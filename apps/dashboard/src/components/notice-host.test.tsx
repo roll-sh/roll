@@ -1,28 +1,28 @@
-import { act, render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { noticeFailed, showNotice } from "@/lib/notice";
+import { setToken } from "@/lib/code-token";
+import { noticeOver, showNotice } from "@/lib/notice";
 import { NoticeHost } from "./notice-host";
 
-/** What a menu or a row couldn't do is said (a pin, a pause, a hide), as an alert, until dismissed
- *  or a few seconds pass; a newer notice replaces it, and its action runs once. */
-it("says what failed, replaces it with the next, runs an action and goes away", async () => {
-  render(<NoticeHost />);
-  act(() => noticeFailed("Couldn't unpin shop-db", new Error("403 only the org's members")));
-  expect(screen.getByRole("alert").textContent).toContain("Couldn't unpin shop-db: 403 only the org's members");
-  await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-  expect(screen.queryByRole("alert")).toBeNull();
-
-  const run = vi.fn();
-  act(() => showNotice({ text: "Hidden", action: { label: "Undo", run } }));
-  await userEvent.click(screen.getByRole("button", { name: "Undo" }));
-  expect(run).toHaveBeenCalledTimes(1);
-  expect(screen.queryByRole("status")).toBeNull();
-
+it("keeps a notice nobody would hear of again until it's dismissed, also when another one comes, and never for the next person", () => {
   vi.useFakeTimers();
-  act(() => showNotice({ text: "Pinned" }));
-  expect(screen.getByRole("status").textContent).toContain("Pinned");
-  act(() => vi.advanceTimersByTime(5000));
-  expect(screen.queryByRole("status")).toBeNull();
+  render(<NoticeHost />);
+  const say = (text: string, stays?: boolean) => act(() => showNotice({ text, stays }));
+  say("A key was made", true);
+  act(() => vi.advanceTimersByTime(60_000));
+  act(noticeOver);
+  expect(screen.getByText("A key was made")).toBeVisible();
+  say("Saved");
+  expect(screen.queryByText("A key was made")).toBeNull();
+  act(() => vi.advanceTimersByTime(5_000));
+  expect(screen.getByText("A key was made")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByText("A key was made")).toBeNull();
+  say("Another was made", true);
+  act(() => setToken("somebody-else"));
+  expect(screen.queryByText("Another was made")).toBeNull();
+  say("Deleted it");
+  act(() => setToken("the-third"));
+  expect(screen.queryByText("Deleted it")).toBeNull();
   vi.useRealTimers();
 });

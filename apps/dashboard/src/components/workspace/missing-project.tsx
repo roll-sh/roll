@@ -1,11 +1,17 @@
 import { ArrowUpRight, Plus } from "lucide-react";
+import { useEffect, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { loadWorkspace, useWorkspace, type WorkspaceState } from "@/lib/workspace-store";
+import { useSession } from "@/lib/accounts-session";
+import { loadWorkspace, useWorkspace, type Ended, type WorkspaceState } from "@/lib/workspace-store";
 import { AppShell } from "../app-shell";
 import { LoadFailed, SkeletonCrumb } from "../loading";
 import { useMarkBusy } from "../mark-state";
+import { useDeletedProjects } from "./back";
 import { openNewProject } from "./new-project-open";
 import { ProjectIcon } from "./project-icon";
+import { DeletedRow } from "./recently-deleted";
+import { near } from "./settings/words";
+import { metAs } from "./team/people";
 
 const btn =
   "inline-flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3";
@@ -18,7 +24,7 @@ const PICK = 5;
  * A project page whose project isn't in the workspace (deleted, or a link from another roll): the
  * way out. `to` is the same page in another project (its canvas, its secrets).
  */
-export function MissingProject({ crumb, to }: { crumb: string; to: (id: string) => string }) {
+export function MissingProject({ id, crumb, to }: { id: string; crumb: string; to: (id: string) => string }) {
   const ws = useWorkspace();
   useMarkBusy(ws.status === "loading");
   return (
@@ -27,17 +33,65 @@ export function MissingProject({ crumb, to }: { crumb: string; to: (id: string) 
         ws.status === "loading" ? (
           <SkeletonCrumb />
         ) : (
-          crumb
+          (ws.ended?.get(id)?.project.name ?? crumb)
         )
       }
       bleed
     >
-      <NoSuchProject ws={ws} to={to} />
+      {ws.status === "ready" ? <WhatBecame id={id} ws={ws} to={to} /> : <NoSuchProject ws={ws} to={to} />}
     </AppShell>
   );
 }
 
-export function NoSuchProject({ ws, to }: { ws: WorkspaceState; to: (id: string) => string }) {
+/** Whoever had it open, or may bring it back, hears what became of it. To anybody else there never was one. */
+export function WhatBecame({ id, ws, to }: { id: string; ws: WorkspaceState; to: (id: string) => string }) {
+  const deleted = useDeletedProjects();
+  const { again } = deleted;
+  // What was heard before it was deleted doesn't have it.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- once: never heard before, it's being asked already
+  useEffect(() => void (deleted.at && again()), [id]);
+  const ended = ws.ended?.get(id);
+  const mine = deleted.value?.projects.find((p) => p.id === id);
+  if (mine)
+    return (
+      <Became title="This project was deleted">
+        <ul className="mt-5 rounded-xl border border-line-2 bg-sheet text-left inset-shadow-highlight">
+          <DeletedRow it={mine} again={again} />
+        </ul>
+      </Became>
+    );
+  if (ended?.by && ended.at) return <Deleted {...ended} by={ended.by} at={ended.at} days={deleted.value?.days} />;
+  if (!ended && !deleted.at && !deleted.error) return null;
+  return <NoSuchProject ws={ws} to={to} was={ended?.project.name} />;
+}
+
+function Deleted({ project, by, at, days }: Ended & { by: string; at: number; days?: number }) {
+  const session = useSession();
+  const who = session.status === "signed_in" && session.user.id === by ? "You" : by === "operator" ? "An admin of roll" : (metAs(by) ?? "Somebody");
+  return (
+    <Became title={`${project.name} was deleted`}>
+      <p className="mt-1.5 text-pretty text-[12.5px] text-muted">
+        {who} deleted it {near(at)}.{days ? ` ${project.org ? `An owner of ${project.org.display_name || project.org.name}` : "Whoever it belongs to"} can bring it back for ${days} days.` : ""}
+      </p>
+    </Became>
+  );
+}
+
+function Became({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div className="rise mx-auto w-full max-w-[560px] px-4 py-20 text-center">
+      <h1 className="text-[18px] font-semibold tracking-[-0.045em]">{title}</h1>
+      {children}
+      <div className="mt-5 flex justify-center">
+        <Link href="/dashboard" className={btn}>
+          All projects
+        </Link>
+      </div>
+    </div>
+  );
+}
+
+export function NoSuchProject({ ws, to, was }: { ws: WorkspaceState; to: (id: string) => string; /** What it was called, for somebody who had it. */ was?: string }) {
   if (ws.status === "loading") return null;
   if (ws.status === "error")
     return (
@@ -48,9 +102,9 @@ export function NoSuchProject({ ws, to }: { ws: WorkspaceState; to: (id: string)
   const some = ws.projects.slice(0, PICK);
   return (
     <div className="rise mx-auto w-full max-w-[420px] px-4 py-20 text-center">
-      <h1 className="text-[18px] font-semibold tracking-[-0.045em]">There&apos;s no such project</h1>
+      <h1 className="text-[18px] font-semibold tracking-[-0.045em]">{was ? `You can't open ${was} any more` : "There's no such project"}</h1>
       <p className="mt-1.5 text-[12.5px] text-muted">
-        It may have been deleted, or the link is to another roll.{some.length > 0 ? " Pick one of yours:" : " Make one to start."}
+        It was deleted, or you aren&apos;t in it (any more). Whoever runs it can invite you.{some.length > 0 ? " Pick one of yours:" : " Make one to start."}
       </p>
       {some.length > 0 && (
         <ul className="mt-5 divide-y divide-line rounded-xl border border-line-2 bg-sheet text-left inset-shadow-highlight">

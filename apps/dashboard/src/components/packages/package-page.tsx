@@ -57,7 +57,7 @@ export function PackageTabs({ pkg, tabs, tab }: { pkg: Package; tabs: PackageTab
           >
             <Icon className="size-4" />
             {label}
-            {t === "versions" && pkg.versions > 0 && <span className="rounded-full bg-panel-2 px-1.5 font-mono text-[10.5px] text-muted tabular-nums">{pkg.versions}</span>}
+            {t === "versions" && pkg.versions > 0 && <span className="rounded-full bg-panel-2 px-1.5 font-mono text-[11.5px] text-muted tabular-nums">{pkg.versions}</span>}
           </Link>
         );
       })}
@@ -213,7 +213,7 @@ function Overview({ pkg, versions, now }: { pkg: Package; versions: Version[]; n
             <h2 className={`${h2} mb-3`}>Platforms</h2>
             <ul className="flex flex-wrap gap-1.5">
               {platforms.map((p) => (
-                <li key={platformName(p)} className="rounded-md border border-line px-1.5 py-0.5 font-mono text-[11.5px] text-muted">
+                <li key={platformName(p)} className="rounded-md border border-line px-1.5 py-0.5 font-mono text-[12.5px] text-muted">
                   {platformName(p)}
                 </li>
               ))}

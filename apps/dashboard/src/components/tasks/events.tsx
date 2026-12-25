@@ -1,7 +1,7 @@
 import { usePaged } from "./use-paged";
 import { Send } from "lucide-react";
 import { useState } from "react";
-import { formatTime, rel, tasks } from "@/lib/tasks-api";
+import { formatTime, rel, tasks } from "./was";
 import {
   CodeBlock,
   CopyButton,

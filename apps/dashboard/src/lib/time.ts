@@ -25,6 +25,12 @@ export function untilMs(ms: number, now = Date.now()) {
   return `in ${Math.round(s / 86400)}d`;
 }
 
+/** A moment to say "since": "24 Dec, 15:40" in the viewer's own words. */
+export const momentMs = (ms: number) => new Date(ms).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
+/** The time of day of a moment in Unix seconds, "15:40" in the viewer's own words. */
+export const timeOfDay = (s: number) => new Date(s * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+
 /** `ago` for Unix milliseconds. */
 export function agoMs(ms: number, now = Date.now()) {
   return ago(ms / 1000, now / 1000);

@@ -1,5 +1,9 @@
 import { useSyncExternalStore } from "react";
 import { copyPlain } from "./clipboard";
+import { subscribeToken } from "./code-token";
+import { errorText, inWords } from "./error-text";
+import { lookAgain, looks, NoAnswer } from "./in-time";
+import { Meanwhile } from "./only-mine";
 
 /**
  * One short notice at a time for the whole dashboard (Linear's and Vercel's toast): what an action
@@ -12,20 +16,36 @@ export interface Notice {
   /** Something failed: said as an alert, and it stays a little longer. */
   error?: boolean;
   action?: { label: string; run: () => void };
+  /** Nobody would hear of it again: it stays until it's dismissed, and comes back after another one. */
+  stays?: boolean;
 }
 
-let now: (Notice & { key: number }) | null = null;
+type Shown = Notice & { key: number };
+let now: Shown | null = null;
 let key = 0;
 const subs = new Set<() => void>();
+/** Those that stay and had to make room. */
+let waiting: Shown[] = [];
 
 export function showNotice(n: Notice | null) {
-  now = n && { ...n, key: ++key };
+  if (n && now?.stays) waiting.push(now);
+  now = n ? { ...n, key: ++key } : (waiting.pop() ?? null);
   for (const f of subs) f();
 }
+/** What was just said isn't so any more. One that stays has nothing to do with that. */
+export function noticeOver() {
+  if (now && !now.stays) showNotice(null);
+}
+// They're about what one person did, so they aren't the next one's to read or to press.
+subscribeToken(() => {
+  waiting = [];
+  if (now) showNotice(null);
+});
 
-/** What failed, in the page's words, then the error's own. */
+/** What failed, in the page's words, then the error's own. Where nobody knows whether it did, that, and another look. */
 export function noticeFailed(what: string, e: unknown) {
-  showNotice({ text: `${what}: ${e instanceof Error ? e.message : String(e)}`, error: true });
+  if (e instanceof Meanwhile || (e instanceof NoAnswer && !e.reads)) return showNotice({ text: e.message, error: true, action: looks.size ? { label: "Look again", run: lookAgain } : undefined });
+  showNotice({ text: `${what}: ${inWords(errorText(e))}`, error: true });
 }
 
 /** Copies `text`; when the browser refused (or there's no clipboard), says so and how, rather than nothing. */

@@ -92,7 +92,7 @@ describe("code token", () => {
     const assign = vi.fn();
     Object.assign(window, { location: { pathname: "/dashboard/projects", search: "?x=1", assign } });
     const t = await import("./code-token");
-    // A signed-in admin's background call refused (the tasks tenants): they stay where they are.
+    // A signed-in admin's background call refused (a list that isn't theirs): they stay where they are.
     t.setSignedInCheck(async () => true);
     t.requestSignIn();
     await new Promise((r) => setTimeout(r, 0));

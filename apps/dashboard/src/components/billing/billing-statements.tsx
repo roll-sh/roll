@@ -53,14 +53,14 @@ export function Statements({ statements, failed = 0, onRetry, names = new Map() 
                   <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-200 motion-reduce:transition-none ${shown ? "rotate-90" : ""}`} strokeWidth={1.5} />
                   <span className="min-w-0 flex-1">
                     <span className="block text-[13px] font-medium">{monthName(s.period)}</span>
-                    <span className="block truncate text-[11.5px] text-subtle">
+                    <span className="block truncate text-[12.5px] text-subtle">
                       {s.plan} · {STATE[s.state]}
                       {s.invoice ? ` · ${INVOICE[s.invoice.state] ?? s.invoice.state}` : ""}
                     </span>
                   </span>
                   <span className="text-right">
                     <span className="block font-mono text-[13px] font-medium tabular-nums">{formatUsd(s.total_due_usd)}</span>
-                    <span className="block text-[11px] text-subtle">due</span>
+                    <span className="block text-[12px] text-subtle">due</span>
                   </span>
                 </button>
                 <Collapse open={shown}>
@@ -92,7 +92,7 @@ export function StatementDetail({ s, names = new Map() }: { s: Statement; names?
         <div className="scroll-fade-x overflow-x-auto">
           <table className="w-full min-w-[520px] text-[12px]">
             <thead>
-              <tr className="border-b border-line text-left text-[11px] text-subtle">
+              <tr className="border-b border-line text-left text-[12px] text-subtle">
                 <th className="px-3 py-2 font-medium">Product</th>
                 <th className="px-3 py-2 font-medium">Resource</th>
                 <th className="px-3 py-2 text-right font-medium">Quantity</th>
@@ -105,7 +105,7 @@ export function StatementDetail({ s, names = new Map() }: { s: Statement; names?
                   <td className="px-3 py-1.5 text-muted">{productLabel(l.product)}</td>
                   <td className="px-3 py-1.5">
                     <Resource id={l.resource} name={names.get(l.resource)} />
-                    <span className="block text-[11px] text-subtle">{l.description}</span>
+                    <span className="block text-[12px] text-subtle">{l.description}</span>
                   </td>
                   <td className="px-3 py-1.5 text-right font-mono whitespace-nowrap text-muted tabular-nums">{quantity(l)}</td>
                   <td className="px-3 py-1.5 text-right font-mono tabular-nums" title={`$${l.amount_usd}`}>
@@ -125,7 +125,7 @@ export function StatementDetail({ s, names = new Map() }: { s: Statement; names?
         </div>
       </div>
       {nanos(s.asleep_free_usd) > 0n && (
-        <p className="mt-2 text-[11.5px] text-subtle">
+        <p className="mt-2 text-[12.5px] text-subtle">
           Sleeping machines kept {formatUsd(s.asleep_free_usd)} of disk for free, already off these amounts. The plan covers {s.asleep_free_gb.toLocaleString("en-US")} GB.
         </p>
       )}
@@ -154,7 +154,7 @@ function Total({ label, amount, hint, strong = false }: { label: string; amount:
     <div className="flex items-baseline justify-between gap-3">
       <dt className={strong ? "font-medium" : "text-muted"}>
         {label}
-        {hint && <span className="ml-1.5 text-[11px] text-subtle">{hint}</span>}
+        {hint && <span className="ml-1.5 text-[12px] text-subtle">{hint}</span>}
       </dt>
       <dd className={`font-mono tabular-nums ${strong ? "text-[14px] font-semibold" : ""}`} title={`$${amount}`} data-total={label}>
         {neg ? `−${formatUsd(amount.slice(1))}` : formatUsd(amount)}

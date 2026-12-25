@@ -11,6 +11,8 @@ import { onDemand, useWarm } from "./on-demand";
 const Sheet = onDemand(() => import("./agents/ui/dialog").then((m) => m.DialogSheet));
 const Plain = onDemand(() => import("./agents/ui/dialog").then((m) => m.Dialog));
 const WARM = [Sheet, Plain];
+/** The sheet's code, for ⌘K: whether it's here, and loading it (palette.tsx). */
+export const sheetCode = { here: Sheet.here, load: Sheet.load, warm: Sheet.warm };
 
 /** Whether it has been open: mounted from the render it first opens on, then kept. */
 function useOpened(open: boolean) {

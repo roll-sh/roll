@@ -767,7 +767,7 @@ function AddMenuButton({
   return (
     <Menu>
       <MenuTrigger aria-label="Add" title="Add a machine or model access" className="flex h-7 items-center gap-1 rounded-md px-2 text-[12px] text-fg/85 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-popup-open:bg-fg/[0.07]">
-        <Plus className="size-3.5 stroke-[1.75]" /> Add
+        <Plus className="size-3.5 stroke-[1.75]" /> <span className="@max-[250px]/zoom:sr-only">Add</span>
       </MenuTrigger>
       <MenuPopup side="top" align="end" sideOffset={8} className="w-[284px]">
         <MenuGroup>

@@ -1,0 +1,663 @@
+/* A function's code: its files, the one that's open, and what it answers. */
+.fn-page {
+  height: 100%;
+  min-height: 560px;
+}
+.fn-went {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding-left: 6px;
+  color: var(--muted);
+}
+.fn-went .an-link {
+  margin-left: 10px;
+}
+.fn-do {
+  display: flex;
+  gap: 8px;
+}
+.fn-do kbd {
+  opacity: 0.6;
+  font: inherit;
+  font-weight: 450;
+}
+.fn-do [data-quiet] {
+  border-color: transparent;
+  background: none;
+  color: var(--muted);
+}
+.fn-do [data-quiet]:hover {
+  color: var(--fg);
+}
+.fn-note {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 10px;
+  margin: -8px 0 14px;
+}
+.fn-main {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 176px minmax(0, 1fr) minmax(300px, 27cqw);
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-height: 0;
+}
+.fn-main > :is(.fn-editor, .fn-try) {
+  grid-row: 1 / -1;
+}
+.fn-main[data-alone] {
+  grid-template-columns: 176px minmax(0, 1fr);
+}
+
+.fn-files {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-height: 0;
+  margin-left: -9px;
+  padding-right: 14px;
+  overflow: auto;
+}
+.fn-files > div {
+  position: relative;
+  flex: none;
+}
+.fn-files > div > button:first-child,
+.fn-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 7px;
+  color: var(--muted);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 120ms,
+    color 120ms;
+}
+.fn-files > div > button:first-child span {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fn-files > div > button:first-child:hover,
+.fn-add:hover {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+  color: var(--fg);
+}
+.fn-files [aria-current] {
+  background: color-mix(in oklab, var(--fg) 7%, transparent);
+  color: var(--fg);
+}
+.fn-files svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.5;
+}
+.fn-files i {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.fn-files i[data-bad] {
+  background: var(--danger);
+}
+.fn-out {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--muted);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 120ms;
+}
+.fn-files > div:hover .fn-out,
+.fn-out:focus-visible {
+  opacity: 1;
+}
+.fn-out:hover {
+  color: var(--fg);
+}
+.fn-files > div:has(.fn-out):is(:hover, :focus-within) > button:first-child {
+  padding-right: 32px;
+}
+.fn-files form {
+  flex: none;
+  padding: 2px 0 2px 9px;
+}
+.fn-files form input {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: transparent;
+  font-size: 13px;
+}
+.fn-files form small {
+  display: block;
+  padding-top: 5px;
+  color: var(--danger);
+  font-size: 12.5px;
+}
+.fn-keys {
+  grid-area: 2 / 1;
+  margin-left: -9px;
+  padding: 14px 23px 0 9px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+/* One set of measures for all three layers, or the colours leave the words. */
+.fn-editor {
+  --gutter: calc(var(--wide) * 1ch + 34px);
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  font-family: var(--font-geist-mono, ui-monospace, monospace);
+  font-size: 12.5px;
+  line-height: 21px;
+  tab-size: 2;
+  transition: border-color 150ms;
+}
+.fn-editor:focus-within {
+  border-color: var(--line-3);
+}
+.fn-editor :is(ol, pre, textarea) {
+  position: absolute;
+  top: 0;
+  left: 0;
+  margin: 0;
+  padding: 14px 18px 14px var(--gutter);
+  overflow: hidden;
+  border: 0;
+  background: none;
+  font: inherit;
+  letter-spacing: 0;
+  white-space: pre;
+  tab-size: inherit;
+}
+.fn-editor pre {
+  min-width: 100%;
+  color: color-mix(in srgb, var(--fg) 84%, var(--bg));
+  pointer-events: none;
+}
+.fn-editor textarea {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  outline: none;
+  color: transparent;
+  caret-color: var(--fg);
+  resize: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+/* A line goes on to the right. */
+.fn-editor::after {
+  position: absolute;
+  inset: 1px 0 14px auto;
+  width: 36px;
+  background: linear-gradient(to right, transparent, var(--panel));
+  opacity: 0;
+  pointer-events: none;
+  content: "";
+  transition: opacity 150ms;
+}
+.fn-editor[data-more]::after {
+  opacity: 1;
+}
+.fn-editor textarea::selection {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: transparent;
+}
+.fn-editor ol {
+  z-index: 1;
+  min-height: 100%;
+  width: calc(var(--gutter) - 8px);
+  padding-inline: 0 14px;
+  background: var(--panel);
+  color: var(--subtle);
+  text-align: right;
+  list-style: none;
+  pointer-events: none;
+  user-select: none;
+}
+.fn-editor li[data-lost] {
+  color: var(--danger);
+  font-weight: 600;
+}
+.fn-editor pre > i {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  height: 21px;
+  background: color-mix(in oklab, var(--danger) 11%, transparent);
+  animation: fn-in 150ms var(--ease-out-soft);
+}
+.fn-editor[data-wrong] textarea {
+  padding-bottom: 52px;
+}
+.fn-wrong {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  left: 10px;
+  z-index: 2;
+  min-height: 32px;
+  padding: 6px 12px;
+  overflow-wrap: anywhere;
+  border: 1px solid color-mix(in oklab, var(--danger) 32%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--danger) 8%, var(--panel));
+  color: var(--soft);
+  font-family: var(--font-geist-sans, sans-serif);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  animation: fn-in 200ms var(--ease-out-soft);
+}
+.fn-wrong:disabled {
+  cursor: default;
+}
+
+/* What changes in the code, where somebody goes back. */
+.ap-ask.fn-wide {
+  display: flex;
+  flex-direction: column;
+  width: min(620px, calc(100vw - 32px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ap-ask.fn-wide > * {
+  flex: none;
+}
+.ap-ask.fn-wide > .fn-changes {
+  flex: 0 1 auto;
+  min-height: 140px;
+}
+.fn-changes {
+  max-height: min(340px, 45vh);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  overscroll-behavior: contain;
+}
+.fn-changes h4 {
+  position: sticky;
+  left: 0;
+  display: flex;
+  gap: 10px;
+  padding: 9px 12px 5px;
+  font-size: 13px;
+  font-weight: 555;
+}
+.fn-changes h4 span {
+  color: var(--muted);
+  font-weight: 450;
+}
+.fn-changes ol {
+  width: max-content;
+  min-width: 100%;
+  padding-bottom: 8px;
+  font-family: var(--font-geist-mono, ui-monospace, monospace);
+  font-size: 12.5px;
+  line-height: 20px;
+}
+.fn-changes li {
+  display: flex;
+  min-height: 20px;
+  color: var(--muted);
+}
+.fn-changes li b {
+  flex: none;
+  width: 28px;
+  font-weight: 450;
+  text-align: center;
+}
+.fn-changes li :is(ins, del) {
+  text-decoration: none;
+}
+.fn-changes li code {
+  padding-right: 14px;
+  font: inherit;
+  white-space: pre;
+  tab-size: 2;
+}
+.fn-changes [data-is="add"] {
+  background: color-mix(in oklab, var(--ok) 11%, transparent);
+  color: var(--fg);
+}
+.fn-changes [data-is="del"] {
+  background: color-mix(in oklab, var(--danger) 11%, transparent);
+  color: var(--fg);
+}
+.fn-changes [data-is="gap"] {
+  min-height: 0;
+  margin: 6px 0;
+  border-top: 1px dashed var(--line-2);
+}
+
+.fn-try {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding-left: 24px;
+  overflow: auto;
+}
+.fn-try h2 {
+  padding-bottom: 12px;
+}
+.fn-ask {
+  display: flex;
+  gap: 6px;
+}
+.fn-ask :is(select, input),
+.fn-fields textarea {
+  min-width: 0;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  transition: border-color 120ms;
+}
+.fn-ask :is(select, input) {
+  height: 32px;
+  padding: 0 9px;
+}
+.fn-ask input {
+  flex: 1;
+  width: 0;
+}
+.fn-try :is(input, select, textarea):focus {
+  border-color: var(--line-3);
+  outline: none;
+}
+.fn-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.fn-more:hover {
+  color: var(--fg);
+}
+.fn-more svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 1.5;
+  transition: transform 150ms var(--ease-out-soft);
+}
+.fn-more[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.fn-try form > .fn-more {
+  margin-top: 6px;
+}
+.fn-fields {
+  display: grid;
+  gap: 6px;
+  padding-top: 4px;
+}
+.fn-fields textarea {
+  padding: 7px 9px;
+  font-family: var(--font-geist-mono, ui-monospace, monospace);
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.fn-answer {
+  padding-top: 14px;
+  animation: fn-in 200ms var(--ease-out-soft);
+}
+@keyframes fn-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.fn-answer header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+  color: var(--muted);
+}
+.fn-answer header > * {
+  flex: none;
+}
+.fn-old {
+  margin: -4px 0 8px;
+  color: var(--muted);
+}
+.fn-why {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.fn-answer header b {
+  color: var(--ok);
+  font-size: 15px;
+  font-weight: 600;
+}
+.fn-answer header b[data-bad] {
+  color: var(--danger);
+}
+.fn-copy {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-left: auto;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.fn-copy:hover {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.fn-copy svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.5;
+}
+.fn-answer dl {
+  padding: 2px 0 10px;
+  font-size: 12.5px;
+}
+.fn-answer dl > div {
+  display: flex;
+  gap: 10px;
+  padding: 2px 0;
+}
+.fn-answer dt {
+  flex: none;
+  color: var(--muted);
+}
+.fn-answer dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.fn-answer pre,
+.fn-answer ol {
+  font-family: var(--font-geist-mono, ui-monospace, monospace);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fn-answer pre {
+  max-height: 46cqh;
+  padding: 11px 13px;
+  overflow: auto;
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.fn-answer h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 0 4px;
+  font-size: 13px;
+  font-weight: 555;
+}
+.fn-answer ol {
+  color: var(--soft);
+}
+.fn-answer ol [data-bad] {
+  color: var(--danger);
+}
+
+.fn-failed {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 14px;
+  animation: fn-in 200ms var(--ease-out-soft);
+}
+.fn-failed p {
+  flex: 1 1 300px;
+  min-width: 0;
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.fn-failed strong {
+  color: var(--danger);
+  font-weight: 555;
+}
+
+@container rb (max-width: 1000px) {
+  .fn-page {
+    height: auto;
+  }
+  .fn-main,
+  .fn-main[data-alone] {
+    flex: none;
+    grid-template-columns: 160px minmax(0, 1fr);
+  }
+  .fn-editor {
+    height: max(340px, 56cqh);
+  }
+  /* Beside the code it's about, not under everything. */
+  .fn-failed {
+    order: 1;
+    padding: 0 0 14px;
+  }
+  .fn-main {
+    order: 2;
+  }
+  .fn-main > .fn-try {
+    grid-area: 3 / 1 / auto / -1;
+    padding: 28px 0 0;
+  }
+}
+@container rb (max-width: 675px) {
+  .fn-page .ap-bar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 14px 0;
+  }
+  .fn-do {
+    width: 100%;
+    margin: 0;
+  }
+  .fn-went {
+    padding-left: 0;
+  }
+  .fn-do > button {
+    flex: 1;
+  }
+  .fn-do kbd {
+    display: none;
+  }
+  .fn-main,
+  .fn-main[data-alone] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+  }
+  .fn-main > :is(.fn-editor, .fn-keys, .fn-try) {
+    grid-area: auto;
+  }
+  /* The files go in a row that moves sideways. */
+  .fn-files {
+    flex-direction: row;
+    align-items: center;
+    margin: 0 calc(-1 * var(--pad)) 10px;
+    padding: 0 var(--pad);
+    scrollbar-width: none;
+  }
+  .fn-files > div > button:first-child,
+  .fn-add {
+    width: auto;
+    white-space: nowrap;
+  }
+  .fn-files > div:has(.fn-out) > button:first-child {
+    padding-right: 34px;
+  }
+  .fn-out {
+    opacity: 1;
+  }
+  .fn-keys {
+    margin: 0;
+    padding: 12px 0 0;
+  }
+  .fn-files form input {
+    width: 180px;
+  }
+}
+@media (pointer: coarse) {
+  .fn-files > div > button:first-child,
+  .fn-add,
+  .fn-ask :is(select, input),
+  .fn-ask .rp-button,
+  .fn-files form input {
+    height: 40px;
+  }
+  .fn-out {
+    top: 4px;
+    width: 32px;
+    height: 32px;
+  }
+  .fn-try :is(input, select, textarea),
+  .fn-files form input,
+  .fn-editor {
+    font-size: 16px;
+  }
+  .fn-more {
+    min-height: 40px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fn-answer,
+  .fn-wrong,
+  .fn-editor pre > i,
+  .fn-failed {
+    animation: none;
+  }
+}

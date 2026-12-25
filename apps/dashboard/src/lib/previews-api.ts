@@ -868,6 +868,14 @@ export const pageLabel = (path: string) =>
 /** "1.2 s" or "380 ms". */
 export const duration = (ms: number) => (ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`);
 
+export interface LeftEmpty {
+  /** As the rules name it: `redis:<id>` or `search:<id>`. */
+  resource: string;
+  /** Its name, or its id to whoever may not read it. */
+  name: string;
+  may_copy: boolean;
+}
+
 export interface PreviewSettings {
   enabled: boolean;
   /** Globs on the change's branch. */
@@ -948,6 +956,10 @@ export interface PreviewSettings {
   oauth_callback_paths?: Record<string, string>;
   /** roll's, not a rule: the project's stable OAuth redirect URI to register with the provider (docs/previews.md, "OAuth callbacks"); a trusted preview's services get it as `ROLL_OAUTH_REDIRECT_URI`. Ignored when sent back. */
   oauth_redirect_uri?: string;
+  /** roll's, not a rule: what previews get empty because it's protected and no rule says to copy it, and whether whoever asked may say so (docs/previews.md, "A protected Redis is empty in previews"). Ignored when sent back. */
+  empty?: LeftEmpty[];
+  /** roll's, not a rule: a named environment's own copies start these empty, whatever a rule copies into previews, and making it takes `copies` (`EnvironmentPut`). Without it they're copied. Ignored when sent back. */
+  empty_environments?: LeftEmpty[];
   /** Variables for a family of branches: a branch glob → `{name: value}`, over `env`. */
   env_for: Record<string, Record<string, string>>;
   /** Wake the change's services as soon as a new head is deployed (a warm first visit). */

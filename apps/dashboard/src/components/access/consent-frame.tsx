@@ -40,7 +40,7 @@ export function ConsentPage({ children }: { children: ReactNode }) {
   const { state } = useMarkState();
   return (
     <LucideProvider strokeWidth={1.5}>
-      <main className="relative isolate min-h-svh overflow-hidden bg-bg">
+      <main className="relative isolate min-h-svh overflow-clip bg-bg">
         <Link href="/" aria-label="roll home" className="absolute top-6 left-5 z-10 sm:left-10 md:top-8 md:left-[clamp(2.5rem,5vw,6rem)]">
           <RollLogo state={state} size={20} />
         </Link>

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type GithubRepoChoice } from "@/lib/code-api";
@@ -131,6 +131,14 @@ describe("importing from GitHub", () => {
     api.githubRepos.mockRejectedValue(new ApiError("expired", 409, { connected: false, reconnect: true }));
     picker();
     expect(await screen.findByText("Reconnect GitHub")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue with GitHub" })).toBeEnabled();
+    cleanup();
+
+    // GitHub refusing to renew it for a day: since when, and connecting again beside it.
+    api.githubMe.mockResolvedValue({ connected: true, enabled: true, login: "ada-gh", id: 1, avatar_url: null, expires_at: null, refused_since: 1_766_500_000 });
+    api.githubRepos.mockRejectedValue(new ApiError("roll can't reach GitHub right now", 503, null));
+    picker();
+    expect(await screen.findByText(/^GitHub hasn't accepted roll's sign-in since .+ Connect again if it stays like this\.$/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Continue with GitHub" })).toBeEnabled();
   });
 });

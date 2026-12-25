@@ -15,6 +15,8 @@ import {
 } from "@/lib/mcp-gateway-api";
 import { workspaceApi, type WorkspaceProject } from "@/lib/workspace-api";
 import { manages } from "@/lib/workspace-members";
+import { confirmAction } from "../confirm-dialog";
+import { leaving } from "../resource/mcp_upstream/words";
 import { btn, CopyButton, ErrorNote, Panel, useCopy } from "../ui";
 import type { UpstreamHome } from "./mcp-upstream-admin";
 import { onDemand, useWarm } from "../on-demand";
@@ -25,7 +27,8 @@ const RegisterUpstream = onDemand(() => import("./mcp-upstream-admin").then((m) 
 const UpstreamReview = onDemand(() => import("./mcp-upstream-admin").then((m) => m.UpstreamReview));
 const ActionChip = onDemand(() => import("./mcp-upstream-admin").then((m) => m.ActionChip));
 const ADMIN = [RegisterUpstream, UpstreamReview, ActionChip];
-import { relative, usePoll } from "./shell";
+import { relative, Unread, usePoll } from "./shell";
+import { ifMine } from "./use-access";
 
 /**
  * The MCP servers roll fronts (docs/mcp.md, "Gateway"). Everyone signed in sees the ones they
@@ -36,7 +39,7 @@ import { relative, usePoll } from "./shell";
  */
 export function McpServers({ admin }: { admin: boolean }) {
   useWarm(ADMIN, true);
-  const { data: upstreams, refresh } = usePoll(() => gatewayApi.upstreams().catch(() => null), 15_000);
+  const { data: upstreams, error: unread, refresh } = usePoll(() => ifMine(gatewayApi.upstreams), 15_000);
   const [landing, setLanding] = useState<{ outcome: ConnectOutcome; upstream: string | null } | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [focus, setFocus] = useState(false);
@@ -75,7 +78,7 @@ export function McpServers({ admin }: { admin: boolean }) {
     if ((landing || focus) && shown) section.current?.scrollIntoView({ block: focus ? "start" : "center" });
   }, [landing, focus, shown]);
 
-  if (!upstreams) return null;
+  if (!upstreams) return <Unread reads={[{ what: "the MCP servers", error: unread, refresh }]} />;
   // Nothing to connect to and nothing to say: a person who registers none sees no empty panel.
   if (upstreams.length === 0 && !registers && !landing) return null;
   const notice = landing && landingNotice(landing);
@@ -145,8 +148,8 @@ function RegistryUrl() {
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-5 py-2.5 text-[12px]">
       <span className="text-muted">MCP registry for clients that sign in with a roll token</span>
-      <span className="flex min-w-0 items-center gap-1 rounded-lg border border-line bg-bg px-2 py-1">
-        <code title={url} className="truncate font-mono text-[11px] text-muted">
+      <span className="flex min-w-0 items-center gap-1 rounded-lg border border-line-2 bg-raised px-2 py-1">
+        <code title={url} className="truncate font-mono text-[12px] text-muted">
           {url}
         </code>
         <CopyButton id="registry" text={url} copied={copied} onCopy={copy} />
@@ -196,23 +199,25 @@ function UpstreamRow({
       if (!href) throw new Error(`${u.name}'s sign-in page isn't a web address, so roll didn't open it.`);
       browser.leave(href);
     });
-  const disconnect = () =>
-    run(async () => {
+  const disconnect = async () => {
+    if (!(await confirmAction(leaving(u.name), { action: "Sign out", danger: false }))) return;
+    await run(async () => {
       await gatewayApi.disconnect(u.id);
       await refresh();
     });
+  };
   const conn = u.connection;
   return (
     <li>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-5 py-3">
-        <button onClick={onToggle} aria-expanded={open} className="flex min-w-0 items-center gap-2 text-left">
+        <button onClick={onToggle} aria-expanded={open} className="flex max-w-full min-w-0 items-center gap-2 text-left">
           <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
-          <span className="font-mono text-[13px] font-medium">{u.name}</span>
+          <span className="min-w-0 font-mono text-[13px] font-medium wrap-anywhere">{u.name}</span>
         </button>
         <span className="min-w-0 truncate font-mono text-[12px] text-subtle">{u.origin}</span>
         <span className="font-mono text-[12px] text-subtle">{offering(u)}</span>
         {project && u.project && (
-          <a href={`/dashboard/projects/${encodeURIComponent(u.project)}`} className="inline-flex items-center min-h-6 rounded border border-line px-1.5 py-0.5 text-[11.5px] text-muted hover:text-fg" title="Its project's members reach it as their roles there allow">
+          <a href={`/dashboard/projects/${encodeURIComponent(u.project)}`} className="inline-flex items-center min-h-6 rounded border border-line px-1.5 py-0.5 text-[12.5px] text-muted hover:text-fg" title="Its project's members reach it as their roles there allow">
             {project}
           </a>
         )}
@@ -313,7 +318,7 @@ function ItemList({ label, items }: { label: string; items: OfferedItem[] }) {
   if (items.length === 0) return null;
   return (
     <div className="mt-3 space-y-1.5">
-      <h4 className="text-[11px] text-subtle">{label}</h4>
+      <h4 className="text-[12px] text-subtle">{label}</h4>
       <ul className="grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
         {items.map((i) => (
           <li key={i.name} className="min-w-0 truncate font-mono">

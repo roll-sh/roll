@@ -7,8 +7,10 @@
 
 import { apiPath } from "./api-path";
 import { withSession, readyToWrite } from "./code-token";
+import { forRead } from "./in-time";
 import { startEarly, viaEarly } from "./prefetch";
 import { reaching } from "./reach";
+import { Unreachable } from "./roll-api";
 
 export class ApiError extends Error {
   constructor(
@@ -17,6 +19,12 @@ export class ApiError extends Error {
     readonly body: unknown,
   ) {
     super(message);
+  }
+
+  /** The refusal's code, when the server gave one (`reauth_required`). */
+  get code(): string | undefined {
+    const code = (this.body as { code?: unknown } | null | undefined)?.code;
+    return typeof code === "string" ? code : undefined;
   }
 }
 
@@ -29,7 +37,7 @@ export function codeCall(base: string, token?: string | (() => string | undefine
     const t = typeof token === "function" ? token() : token;
     return t ? { authorization: `Bearer ${t}` } : {};
   };
-  const request = async (method: string, path: string, body?: unknown): Promise<Response> => {
+  const request = async (method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> => {
     await before?.();
     await readyToWrite(method);
     const headers: Record<string, string> = auth();
@@ -41,13 +49,17 @@ export function codeCall(base: string, token?: string | (() => string | undefine
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
+        signal,
       }),
-    ));
+    )).catch((e) => {
+      throw e instanceof TypeError ? new Unreachable() : e;
+    });
   };
 
   // `quiet`: a GET started ahead of the page (`prefetch`), which must never ask for sign-in itself.
-  const send = async <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => {
-    const res = await request(method, path, body);
+  const send = <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => forRead(method, (signal) => sendOnce<T>(method, path, body, quiet, signal));
+  const sendOnce = async <T>(method: string, path: string, body: unknown, quiet: boolean, signal?: AbortSignal): Promise<T> => {
+    const res = await request(method, path, body, signal);
     const text = await res.text();
     let data: unknown = null;
     try {

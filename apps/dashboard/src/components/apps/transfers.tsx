@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { appsApi, refused, type Source, type Transfer, type TransferAccepted } from "@/lib/apps-api";
+import { appsApi, isOperatorOnly, refused, type Source, type Transfer, type TransferAccepted } from "@/lib/apps-api";
 import { loadWorkspace } from "@/lib/workspace-store";
 import { btn, input, LoadError, Panel } from "../ui";
 import { message, until, type Runner } from "./shared";
@@ -70,7 +70,8 @@ export function TransfersPanel({ project, projectName, runner }: { project: stri
         setIncoming(ts.filter((t) => t.state === "pending" && t.to_project === project));
         setError(null);
       },
-      (e: unknown) => setError(message(e)),
+      // Somebody who can't be offered one is told nothing about it.
+      (e: unknown) => setError(isOperatorOnly(e) ? null : message(e)),
     );
   useEffect(() => {
     void load();

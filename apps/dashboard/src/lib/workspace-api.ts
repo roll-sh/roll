@@ -5,7 +5,8 @@
  */
 
 import type { IdentityColor } from "./agents-api";
-import { call } from "./roll-api";
+import type { Action } from "./access-api";
+import { call, callQuiet } from "./roll-api";
 
 export const RESOURCE_KINDS = ["postgres", "redis", "stream", "bucket", "nosql", "search", "queue", "tasks", "repo", "service", "mcp_upstream"] as const;
 export type ResourceKind = (typeof RESOURCE_KINDS)[number];
@@ -17,8 +18,19 @@ export interface PlacedResource {
   x: number;
   y: number;
   added_at: number;
+  /**
+   * Which project it belongs to (docs/workspace.md, "Where a card's resource belongs"). `elsewhere` only where the
+   * caller sees that project, `nowhere` only to roll's admins: for anybody else both are left out, and look the same.
+   */
+  home?: "here" | "elsewhere" | "nowhere";
+  /** Another project's canvas has it too: `true` when the caller sees that one, `false` only to roll's admins, who see them all. */
+  shared?: boolean;
   /** While its product is still making it, or gave up (docs/workspace.md, "Provisioning"); absent once ready. */
   provisioning?: Provisioning;
+  /** Since when its repository is another owner's. */
+  moved_at?: number;
+  /** Its bucket was deleted. */
+  deleted?: boolean;
 }
 
 /** A resource being made: a repo importing, a service's first deploy (docs/workspace.md, "Provisioning"). */
@@ -49,7 +61,48 @@ export interface WorkspaceProject {
   created_at: number;
   /** The caller's role in it, when they're a member (none: the operator, or an admin). */
   role?: Role;
+  /** Where its Secrets card was put, the same for everyone; null until somebody moves it. */
+  secrets_at?: { x: number; y: number } | null;
   resources: PlacedResource[];
+}
+
+/** A project that was deleted and can still come back (docs/workspace.md, "Bringing one back"). */
+/** What this person may still bring back, and for how many days a project can be from the moment it's deleted. */
+export interface DeletedProjects {
+  days: number;
+  projects: DeletedWorkspaceProject[];
+}
+export interface DeletedWorkspaceProject {
+  id: string;
+  name: string;
+  icon: WorkspaceIcon | null;
+  owner?: string;
+  org?: { id: string; name: string; display_name: string };
+  /** In ms, like `until`: it's gone for good then. */
+  deleted_at: number;
+  /** `usr_…`, `operator` or `token:<name>`, as everywhere. */
+  deleted_by: string;
+  /** Their handle: whoever deleted it may not be in any project the caller sees. */
+  deleted_by_name?: string;
+  until: number;
+  /** How many people come back with it. */
+  members: number;
+  /** How many cards are on its canvas then: what it held that wasn't deleted. */
+  cards: number;
+  /** What it keeps in Secrets, in words and without a name; null for nothing. */
+  holds: string | null;
+  /** The access tokens that name it and open it again, `named` those the caller may see. Absent: the server can't say. */
+  tokens?: { count: number; named: { id: string; name: string }[] };
+}
+
+/** What was spent a day, by who pays, project and product (docs/workspace.md, "Spend"): dollars at list price, 31 days (UTC), today the last. */
+export interface SpendDays {
+  /** The first day (unix day). */
+  start: number;
+  /** `project` is null for what's in none, and `ref` for what's no card (an agent's computer). `product` as billing names it: `postgres`, `apps`, `machines`, … */
+  rows: { account: string; project: string | null; product: string; ref: string | null; usd: number[] }[];
+  /** The products whose usage couldn't be read: the rows are without them. */
+  unread: string[];
 }
 
 /** The built-in roles (docs/members.md), weakest first. */
@@ -78,10 +131,49 @@ export interface Invite {
   email: string;
   role: Role;
   environments: string[] | null;
+  /** `waiting_admin`: they came with it, and wait to be let into roll (docs/members.md, "Invite and accept"). */
   state: "pending" | "waiting_admin" | "used" | "revoked";
+  /** `waiting_admin` only: since when. */
+  waiting_since?: number;
   created_by: string;
   created_at: number;
   expires_at: number;
+  /** The repositories it opens (docs/members.md, "The code with an invite"); left out for none. */
+  repos?: InvitedRepo[];
+  /** Only to the person it's for: it opens no code, though whoever invited could have opened some. */
+  code_left_out?: boolean;
+}
+
+/**
+ * What a landing on a repository does to Production, now: no service follows it, somebody else has to say yes first, it
+ * goes live by itself, or it can't be said. `branches`: the ones it's about. Never which service or project.
+ */
+export interface Production {
+  state: "nowhere" | "asks_first" | "straight" | "unknown";
+  branches: string[];
+}
+/** A repository to open with an invite, as the canvas names it. */
+export interface InviteRepo {
+  ref: string;
+  permission: "read" | "write";
+}
+/** One the signed-in admin manages, so they can open it in an invite. */
+export interface InvitableRepo {
+  ref: string;
+  production: Production;
+}
+/** `name` is null for a reader who can't see it; `production` only to the person the invite is for. */
+export interface InvitedRepo {
+  name: string | null;
+  permission: "read" | "write";
+  production?: Production;
+}
+/** What came of one once the invite is accepted: `later` is tried again, `out` is final. */
+export interface AcceptedRepo {
+  name: string | null;
+  permission: "read" | "write";
+  state: "in" | "out" | "later";
+  why?: string;
 }
 
 /** A set of people that holds roles on projects (docs/members-v1-1.md). */
@@ -151,6 +243,8 @@ export const WORKSPACE_EVENT_KINDS = [
   "resource.removed",
   "resource.state",
   "resource.changed",
+  "resource.owner_changed",
+  "resource.renamed",
 ] as const;
 export type WorkspaceEventKind = (typeof WORKSPACE_EVENT_KINDS)[number];
 
@@ -175,8 +269,10 @@ export interface WorkspaceEventPage {
  * One event of the live feed (docs/workspace.md, "The live feed"): a project's event with its
  * place in one sequence across every project the caller sees. `data` by kind:
  * `resource.placed` {kind, ref, x, y, added_at, moved, provisioning}, `resource.removed` {kind, ref,
- * reason: removed | moved | deleted}, `resource.state` {kind, ref, state: creating | ready |
+ * reason: removed | moved | deleted | renamed}, `resource.state` {kind, ref, state: creating | ready |
  * failed, error}, `resource.changed` {kind, ref, part, id, state, …: read its product again},
+ * `resource.owner_changed` {kind, ref, state: moved | back, moved_at},
+ * `resource.renamed` {kind, ref, to: its ref now},
  * `project.*` {name, …}; the members' kinds as in {@link WorkspaceEvent}.
  */
 export interface LiveEvent {
@@ -216,11 +312,29 @@ export interface RoleRules {
   roles: { role: Role; rules: unknown[] }[];
   products: string[];
   developer_default: "unprotected" | "all" | "none";
+  /** An invite can open code here. A rolld from before leaves it out, and refuses an invite that asks for it. */
+  invite_repos?: boolean;
 }
+
+/** What a move into a project would do, asked before it (docs/workspace.md, "Homes"). */
+export interface MoveAsks {
+  from: { id: string; name: string } | null;
+  /** It won't happen, and why. `environment_copy`: it's an environment's own copy, made for an app that stays. `at`: what stands in the way, where the person can open it, in the project with that id. */
+  refused: { code: string; error: string; at?: { kind: ResourceKind; ref: string; project: string } | null } | null;
+  uses: MoveUse[];
+  /** Apps in projects the person isn't in use it too. Never which, or how many. */
+  more: boolean;
+  /** Sent along with the move, it says that the person has seen this list. None where nothing uses it. */
+  yes: string | null;
+}
+/** `keeps`: it goes on using it. `copies`: environments with a copy of their own, which goes along (a branch inside a database) or stays where it is, with its data. */
+export type MoveUse = { project: { id: string; name: string }; keeps: boolean } & ({ what: "app"; id?: string; name: string; deleted: boolean; copies: { environment: string; goes: boolean }[] } | { what: "logs" });
 
 const project = (id: string) => `/v1/workspace/projects/${encodeURIComponent(id)}`;
 const resource = (id: string, kind: ResourceKind, ref: string) =>
   `${project(id)}/resources/${kind}/${encodeURIComponent(ref)}`;
+
+export const inviteReposPath = (id: string) => `${project(id)}/invite-repos`;
 
 export const workspaceApi = {
   projects: () => call<WorkspaceProject[]>("GET", "/v1/workspace/projects"),
@@ -242,16 +356,30 @@ export const workspaceApi = {
     call<WorkspaceProject>("PATCH", project(id), patch),
   /** `confirm` repeats the project's name: roll secrets refuses (409 `project_holds_secrets`) without it while the project holds secrets. */
   remove: (id: string, confirm?: string) => call<null>("DELETE", confirm ? `${project(id)}?confirm=${encodeURIComponent(confirm)}` : project(id)),
-  /** Adds the resource, moves it on the canvas, or takes it from another project. */
-  place: (id: string, kind: ResourceKind, ref: string, x: number, y: number) =>
-    call<PlacedResource>("PUT", resource(id, kind, ref), { x, y }),
+  spend: () => callQuiet<SpendDays>("/v1/workspace/spend"),
+  /** Brings one back with its people, its Secrets and the cards of what still exists. 409 `name_taken` when another one has its name now: give it a new one. `rotation_failed`: secrets roll couldn't make a new value for. */
+  restore: (id: string, name?: string) => call<{ project: WorkspaceProject; rotation_failed: string[] }>("POST", `${project(id)}/restore`, name ? { name } : {}),
+  /** Moves cards that are already here, in one write (docs/workspace.md, "Moving cards"): by `<kind>:<ref>`, and `secrets` for the Secrets card. */
+  arrange: (id: string, positions: Record<string, { x: number; y: number }>) =>
+    call<{ moved: string[]; missing: string[] }>("PATCH", `${project(id)}/canvas`, { positions }),
+  /** Adds the resource, or takes it from another project. */
+  /** `target`: a bucket's id. */
+  place: (id: string, kind: ResourceKind, ref: string, x: number, y: number, target?: string) =>
+    call<PlacedResource>("PUT", resource(id, kind, ref), { x, y, ...(target && { target }) }),
+  /** Makes the project its home: its people get in then, and the old one's don't (docs/workspace.md, "Homes"). Said again, it changes nothing. */
+  setHome: (id: string, kind: ResourceKind, ref: string, yes?: string | null) =>
+    call<{ kind: ResourceKind; ref: string; project: string }>("PUT", `${project(id)}/homes/${kind}/${encodeURIComponent(ref)}`, yes ? { yes } : undefined),
+  /** What that would do. It changes nothing. */
+  homeAsks: (id: string, kind: ResourceKind, ref: string) => callQuiet<MoveAsks>(`${project(id)}/homes/${kind}/${encodeURIComponent(ref)}`),
   /** Takes the resource out of the project; the resource itself stays. */
   unplace: (id: string, kind: ResourceKind, ref: string) => call<null>("DELETE", resource(id, kind, ref)),
   members: (id: string) => call<Member[]>("GET", `${project(id)}/members`),
-  /** The link (with its token) is in the answer once. */
-  invite: (id: string, email: string, role: Role, environments: string[] | null) =>
-    call<Invite & { url: string }>("POST", `${project(id)}/invites`, { email, role, environments }),
+  /** The link (with its token) is in the answer once. `mailed`: whether it was mailed too, which never says if the address has an account (an older server leaves it out, and mails only those who have one). `replaced_repos`: what the invite this one replaced would have opened, and this one doesn't. */
+  invite: (id: string, email: string, role: Role, environments: string[] | null, repos: InviteRepo[] = []) =>
+    call<Invite & { url: string; mailed?: boolean; replaced_repos?: InvitedRepo[] }>("POST", `${project(id)}/invites`, { email, role, environments, ...(repos.length ? { repos } : {}) }),
   invites: (id: string) => call<Invite[]>("GET", `${project(id)}/invites`),
+  /** What became of an invite, for whoever has its link, signed in or not. */
+  peekInvite: (token: string) => call<{ state: "open" | "used" | "revoked" | "expired" | "unknown" }>("POST", "/v1/workspace/invites/peek", { token }),
   revokeInvite: (id: string, invite: string) => call<null>("DELETE", `${project(id)}/invites/${encodeURIComponent(invite)}`),
   setRole: (id: string, user: string, role: Role, environments: string[] | null) =>
     call<Member>("PATCH", `${project(id)}/members/${encodeURIComponent(user)}`, { role, environments }),
@@ -268,6 +396,20 @@ export const workspaceApi = {
     const qs = p.toString();
     return call<WorkspaceEventPage>("GET", `${project(id)}/events${qs ? `?${qs}` : ""}`);
   },
+  /** What the signed-in person may do on the project's cards: all of them, or only `keys`. Read it with `canDo`. */
+  can: async (id: string, keys: string[] = []): Promise<ProjectCan> => {
+    const page = (after?: string) => {
+      const q = new URLSearchParams([...keys.map((k) => ["resource", k]), ...(after ? [["after", after]] : [])]).toString();
+      return call<ProjectCan>("GET", `${project(id)}/can${q ? `?${q}` : ""}`);
+    };
+    const all = await page();
+    for (let { next } = all; next; ) {
+      const more = await page(next);
+      Object.assign(all.resources, more.resources);
+      next = more.next;
+    }
+    return { ...all, next: null };
+  },
   /** The groups with a role on the project. */
   projectGroups: (id: string) => call<GroupRole[]>("GET", `${project(id)}/groups`),
   /** Gives the group a role here, or changes the one it has. */
@@ -281,13 +423,55 @@ export const workspaceApi = {
   groups: () => call<Group[]>("GET", "/v1/workspace/groups"),
   /** The signed-in person's own pending invites. */
   myInvites: () => call<Invite[]>("GET", "/v1/workspace/invites"),
-  accept: (token: string) => call<Member>("POST", `/v1/workspace/invites/${encodeURIComponent(token)}/accept`),
+  accept: (token: string) => call<Member & { repos?: AcceptedRepo[] }>("POST", `/v1/workspace/invites/${encodeURIComponent(token)}/accept`),
   /** The signed-in person's shortcuts to what's in their orgs, newest first. */
   shortcuts: () => call<Shortcut[]>("GET", "/v1/workspace/shortcuts"),
   pin: (kind: Shortcut["kind"], ref: string) => call<Shortcut>("PUT", `/v1/workspace/shortcuts/${kind}/${encodeURIComponent(ref)}`),
   unpin: (kind: Shortcut["kind"], ref: string) => call<null>("DELETE", `/v1/workspace/shortcuts/${kind}/${encodeURIComponent(ref)}`),
   decline: (token: string) => call<null>("POST", `/v1/workspace/invites/${encodeURIComponent(token)}/decline`),
 };
+
+/** What somebody may do now, and what they can't but could ask for. */
+export interface Allowed {
+  can: Action[];
+  ask: Action[];
+  /** When each action in `can` that's only borrowed ends (ms). Left out when none is. */
+  until?: Partial<Record<Action, number>>;
+}
+/** One card, or one environment of it. `protected` is null where the product has no such mark. */
+export interface AllowedHere extends Allowed {
+  protected: boolean | null;
+}
+/** `members`: whether the project's people reach it by their role here, whoever asks. */
+export type CardCan = AllowedHere & { members?: boolean; environments?: Record<string, AllowedHere>; more?: boolean };
+/** `GET …/can` (docs/workspace.md, "What you may do here"). Read it with `canDo`. */
+export interface ProjectCan {
+  /**
+   * The project itself: `write` adds cards and takes them off, `admin` is for its people. `arrange`: they may
+   * move its cards (without it nothing drags). `create`: the kinds they may make here.
+   */
+  project: Allowed & { arrange: boolean; create: ResourceKind[] };
+  /** By the canvas's key (`redis:db_x`, `secrets`). Null: its product decides itself (a repo), or it couldn't be read just now. */
+  resources: Record<string, CardCan | null>;
+  /** When the first of them all ends (ms), a token's own end included: ask again then. */
+  until: number | null;
+  /** The next page's `after`. */
+  next: string | null;
+}
+
+/**
+ * Whether `action` goes through on a card (`key`, or `project` for the project itself) in `environment`:
+ * `yes`, `ask` (they could ask for it), `no`, `product` when only the card's product can say (a repo), or
+ * `unread` when roll couldn't read it just now: not a no, but nothing to offer either.
+ * An environment the answer doesn't know gets the card's own, which holds in all of them, and
+ * everything is a no until the answer is there. rolld decides each request again when it's made.
+ */
+export function canDo(answer: ProjectCan | undefined, key: string, environment: string | undefined, action: Action): "yes" | "ask" | "no" | "product" | "unread" {
+  const card = key === "project" ? answer?.project : answer?.resources[key];
+  if (card === null) return key.startsWith("repo:") ? "product" : "unread";
+  const here = (card && "environments" in card && environment !== undefined && Object.hasOwn(card.environments ?? {}, environment) && card.environments?.[environment]) || card;
+  return here?.can.includes(action) ? "yes" : here?.ask.includes(action) ? "ask" : "no";
+}
 
 /** The workspace rule for project names (crates/roll-workspace). */
 export const PROJECT_NAME = /^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/;

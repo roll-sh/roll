@@ -67,7 +67,7 @@ vi.mock("@/lib/apps-api", async (orig) => {
         },
         deploys: () => reads.deploys(),
         alerts: () => reads.alerts(),
-        ackAlert: async (_: string, id: string) => {
+        ackAlert: async ({ id }: { id: string }) => {
           reads.acked.push(id);
           return {};
         },

@@ -2,11 +2,11 @@ import { X } from "lucide-react";
 import { useEffect } from "react";
 import { showNotice, useNotice } from "@/lib/notice";
 
-/** The shell's one notice (`showNotice`): at the foot of the window, 5 s (7 for a failure), or until dismissed. */
+/** The shell's one notice (`showNotice`): at the foot of the window, 5 s (7 for a failure), or until dismissed: always, for one that `stays`. */
 export function NoticeHost() {
   const n = useNotice();
   useEffect(() => {
-    if (!n) return;
+    if (!n || n.stays) return;
     const t = setTimeout(() => showNotice(null), n.error ? 7000 : 5000);
     return () => clearTimeout(t);
   }, [n]);
@@ -20,7 +20,7 @@ export function NoticeHost() {
           className="pop pop-in pointer-events-auto flex max-w-[min(520px,100%)] items-center gap-2.5 rounded-xl py-2 pr-1.5 pl-3.5 text-[13px]"
         >
           {n.error && <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-danger" />}
-          <span className="min-w-0 flex-1 leading-snug">{n.text}</span>
+          <span className="min-w-0 flex-1 leading-snug wrap-anywhere">{n.text}</span>
           {n.action && (
             <button
               type="button"

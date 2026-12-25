@@ -1,13 +1,25 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { plainRules, siteCode, siteOf, siteRedirectOk } from "./consent";
+import type { Preset } from "./access-api";
+import { plainRules, rulesOfChoice, siteCode, siteOf, siteRedirectOk, type Choice } from "./consent";
 
 describe("consent words and links", () => {
   it("says what rules allow, ask about and leave out", () => {
     const p = plainRules([{ product: "*", resources: "*", actions: { read: "allow", write: "allow", delete: "ask", deploy: "ask" } }]);
     expect(p.can).toHaveLength(2);
     expect(p.asks).toBe("Asks you before deleting things or shipping to production");
-    expect(p.cant).toBe("Can't read secrets or manage people and tokens");
+    expect(p.cant).toBe("Can't open rows, files or messages, read secrets or manage people and tokens");
+  });
+
+  it("allows nothing where one project was meant and none is picked", () => {
+    const agent: Preset = { id: "agent", name: "Agent", description: "", rules: [{ product: "*", resources: "*", actions: { write: "allow" } }] };
+    const dev: Preset = { id: "development", name: "Dev", description: "", needs_project: true, rules: [{ product: "*", resources: "project", actions: { write: "allow" } }] };
+    const at = (c: Partial<Choice>) => rulesOfChoice({ tab: agent, project: null, custom: [], ...c }).map((r) => r.resources);
+    expect(at({})).toEqual(["*"]);
+    expect(at({ one: true })).toEqual([]);
+    expect(at({ tab: dev })).toEqual([]);
+    expect(at({ one: true, project: "prj_shop" })).toEqual([[{ project: "prj_shop" }]]);
+    expect(at({ tab: dev, project: "" })).toEqual(["*"]);
   });
 
   it("takes a site as people type it", () => {

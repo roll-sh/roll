@@ -23,6 +23,7 @@ import {
   type SizeUnit,
   type StorageInfo,
 } from "@/lib/storage-api";
+import { mayPause, mayShorten, sure } from "../resource/bucket/settings/goes";
 import { iconBtn } from "../tasks/ui";
 import { btn, Confirm, input, Panel, SaveBar } from "../ui";
 import { PolicyPanel, PublicAccessBlockPanel } from "./access";
@@ -91,7 +92,10 @@ function AccessPanel({ bucket, info, busy, run }: { bucket: Bucket; info: Storag
         className="space-y-5 px-5 py-4"
         onSubmit={(e) => {
           e.preventDefault();
-          run("access", () => storageApi.updateBucket(bucket.name, { public: isPublic, recover_days: recover }));
+          const save = () => run("access", () => storageApi.updateBucket(bucket.name, { public: isPublic, recover_days: recover }));
+          // The next sweep goes by it for what's in the trash already.
+          if (recover >= bucket.recover_days) save();
+          else void mayShorten(bucket, recover).then((goes) => (goes === null ? undefined : save()));
         }}
       >
         <div className="grid gap-x-3 gap-y-4 sm:grid-cols-2">
@@ -336,7 +340,10 @@ function VersioningPanel({ bucket, busy, run }: { bucket: Bucket; busy: string |
         className="space-y-5 px-5 py-4"
         onSubmit={(e) => {
           e.preventDefault();
-          if (dirty && choice !== "off") run("versioning", () => storageApi.updateBucket(bucket.name, { versioning: choice }));
+          const save = () => run("versioning", () => storageApi.updateBucket(bucket.name, { versioning: choice === "off" ? undefined : choice }));
+          if (!dirty || choice === "off") return;
+          if (choice === "Enabled") save();
+          else void mayPause(bucket).then((yes) => (yes ? save() : undefined));
         }}
       >
         <div className="grid gap-x-3 gap-y-4 sm:grid-cols-2">
@@ -534,7 +541,11 @@ function LifecyclePanel({ bucket, busy, run }: { bucket: Bucket; busy: string | 
         className="space-y-4 px-5 py-4"
         onSubmit={(e) => {
           e.preventDefault();
-          if (valid) run("lifecycle", () => storageApi.updateBucket(bucket.name, { lifecycle: rules }));
+          const save = async () => {
+            for (const r of rules) if ((await sure(bucket, r, bucket.lifecycle.find((o) => o.id === r.id))) === null) return;
+            run("lifecycle", () => storageApi.updateBucket(bucket.name, { lifecycle: rules }));
+          };
+          if (valid) void save();
         }}
       >
         <p className="text-[13px] text-muted">

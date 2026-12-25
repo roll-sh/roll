@@ -136,7 +136,8 @@ function TasksConsole() {
           </div>
           {health && (
             <p className="font-mono text-[11px] text-subtle">
-              tasks {health.version} · {health.store.split(" ")[0]} · {health.auth ? "token auth" : "open"}
+              tasks {health.version} · {health.store && `${health.store.split(" ")[0]} · `}
+              {health.auth ? "token auth" : "open"}
             </p>
           )}
         </div>

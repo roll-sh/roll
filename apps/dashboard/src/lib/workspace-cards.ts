@@ -1,11 +1,12 @@
 /**
  * Where each resource sits on a canvas this person sees, kept by the workspace store as it changes
- * (`lib/workspace-store.ts`), with nothing else imported: a bot's receipt links to the card of what
+ * (`lib/workspace-store.ts`), with nothing large imported: a bot's receipt links to the card of what
  * it made (`/dashboard/projects/{project}?card=kind:ref`) without bringing the store and every
  * product's client into the pages the chat is on.
  */
 
 import { useSyncExternalStore } from "react";
+import { cardHref } from "../components/resource/address";
 
 export interface CardLink {
   project: string;
@@ -23,7 +24,7 @@ export function setCards(projects: readonly { id: string; resources: readonly { 
   for (const p of projects)
     for (const r of p.resources) {
       const key = `${r.kind}:${r.ref}`;
-      const link = { project: p.id, key, href: `/dashboard/projects/${encodeURIComponent(p.id)}?card=${encodeURIComponent(key)}` };
+      const link = { project: p.id, key, href: cardHref(p.id, key) };
       next.set(key, link);
       if (!next.has(r.ref)) next.set(r.ref, link);
     }

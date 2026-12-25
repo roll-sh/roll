@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import cases from "../../../../crates/roll-secrets/src/dotenv-cases.json";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { APPS_ERROR_CODES, appsApi, deployChange, followLog, formatFirewall, formatHeaders, parseEnv, parseFirewall, parseHeaders, refused, toEnv, type DeployStatus, type EnvironmentSummary, type InstanceState, type Service } from "./apps-api";
+import { APPS_ERROR_CODES, appsApi, canPassAlerts, deployChange, followLog, formatFirewall, formatHeaders, parseEnv, parseFirewall, parseHeaders, refused, toEnv, type DeployStatus, type EnvironmentSummary, type InstanceState, type Service } from "./apps-api";
 import { service } from "./workspace-resources";
 
 const svc = (env: Partial<EnvironmentSummary>, id = "svc_a"): Service => ({
@@ -130,6 +130,36 @@ describe("following a log", () => {
     expect(lines).toEqual(["done"]);
     expect(fetchFn).toHaveBeenCalledTimes(1);
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("a new service", () => {
+  it("is asked for in its project: anywhere else only roll's own admins may make one", async () => {
+    const asked = vi.fn(async (_url: string | URL | Request) => Response.json(svc({}), { status: 201 }));
+    vi.stubGlobal("fetch", asked);
+    await appsApi.create({ project: "prj_a", name: "web", source: { kind: "upload" } });
+    expect(String(asked.mock.calls[0]![0])).toMatch(/\/v1\/apps\/projects\/prj_a\/services$/);
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("taking an alert", () => {
+  it("goes where an older server has it, and is all that's offered there", async () => {
+    const alert = { id: "alr_1", service: "svc_a", environment: "production" };
+    const asked = vi.fn(async (url: string | URL | Request) =>
+      String(url).includes("/projects/") ? Response.json({ ...alert, acked: { by: "usr_1", at: 1 } }) : Response.json({ error: "this isn't open to members yet", code: "operator_only" }, { status: 403 }),
+    );
+    vi.stubGlobal("fetch", asked);
+    expect(canPassAlerts()).toBe(true);
+    expect((await appsApi.ackAlert(alert, "prj_a")).acked?.by).toBe("usr_1");
+    expect(canPassAlerts()).toBe(false);
+    await appsApi.ackAlert(alert, "prj_a");
+    expect(asked.mock.calls.map(([url]) => String(url).replace(/^.*\/v1\/apps/, ""))).toEqual([
+      "/services/svc_a/environments/production/alerts/alr_1/ack",
+      "/projects/prj_a/alerts/alr_1/ack",
+      "/projects/prj_a/alerts/alr_1/ack",
+    ]);
     vi.unstubAllGlobals();
   });
 });

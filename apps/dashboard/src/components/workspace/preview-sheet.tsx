@@ -1,7 +1,7 @@
 import { copyOrSay } from "@/lib/notice";
 import { HorizonMark } from "@roll/brand";
-import { Check, Copy, ExternalLink, Eye, Moon, Pin, RefreshCw, RotateCcw, Search, Smartphone, SquareTerminal, Sun, Trash2, X } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { Check, Copy, ExternalLink, Moon, Pin, RefreshCw, RotateCcw, Smartphone, SquareTerminal, Sun, Trash2, X } from "lucide-react";
+import { type ReactNode, useEffect, useState } from "react";
 import { appsApi, followShell as followAppsShell } from "@/lib/apps-api";
 import { codeApi, type PreviewRead } from "@/lib/code-api";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -10,8 +10,11 @@ import { TerminalScreen } from "@/components/terminal-screen";
 import { type RestorePoint, a11yWords, checkSummary, seoWords, duration, followShell, downloadFiles, openUrl, pageGroup, pageLabel, previewsApi, runsWith, noteCropUrl, retryWords, screenshotUrl, resourceId, thanMain, type CaughtMail, type NoteAssignment, type PageCheck, type Preview, type PreviewActivity, type PreviewService, type PreviewVisitor, type PreviewKind, type PreviewShare, type PreviewWebhook, type RequestLine, type ServiceMetrics, type ErrorGroup, type TraceSummary, type TraceSpan, type RouteTime, type Repeated, UNTAKEN_STORIES } from "@/lib/previews-api";
 import { workFromError } from "@/lib/preview-work";
 import { verdict, type VerdictTarget } from "@/lib/preview-verdict";
+import { toDo } from "@/lib/reauth";
 import { formatBytes } from "@/lib/roll-api";
 import { Head, Label, Rows, Stat, Tabs } from "./inspector";
+import { KindTile } from "./kind";
+import { useShownOnce } from "../resource/here";
 import { FeedbackForm, type PreviewFeedback } from "./preview-feedback";
 import { replyBody, replyOf } from "@/lib/preview-replies";
 import { FlowResults } from "./preview-flows";
@@ -35,7 +38,7 @@ function RefuseButton({ disabled, busy, onRefuse }: { disabled: boolean; busy: b
   const [why, setWhy] = useState("");
   if (!asking) {
     return (
-      <button type="button" disabled={disabled} onClick={() => setAsking(true)} className="h-6 shrink-0 rounded-md px-2 text-[11.5px] text-muted hover:text-fg disabled:opacity-40">
+      <button type="button" disabled={disabled} onClick={() => setAsking(true)} className="h-6 shrink-0 rounded-md px-2 text-[13px] text-muted hover:text-fg disabled:opacity-40">
         Refuse
       </button>
     );
@@ -57,9 +60,9 @@ function RefuseButton({ disabled, busy, onRefuse }: { disabled: boolean; busy: b
         onChange={(ev) => setWhy(ev.target.value)}
         placeholder="Why, for the pull request's author"
         aria-label="Why it's refused"
-        className="h-6 w-48 rounded-md border border-line-2 bg-transparent px-2 text-[11.5px] text-fg placeholder:text-subtle"
+        className="h-6 w-48 rounded-md border border-line-2 bg-transparent px-2 text-[13px] text-fg placeholder:text-subtle"
       />
-      <button type="submit" disabled={disabled} className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-danger hover:bg-fg/[0.05] disabled:opacity-40">
+      <button type="submit" disabled={disabled} className="h-7 rounded-md border border-line-2 px-2 text-[13px] text-danger hover:bg-fg/[0.05] disabled:opacity-40">
         {busy ? "Refusing…" : "Refuse"}
       </button>
     </form>
@@ -82,9 +85,9 @@ const KIND_NAME: Record<PreviewKind, string> = {
 };
 
 const small =
-  "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] text-muted inset-shadow-highlight transition-colors hover:border-line-3 hover:text-fg disabled:opacity-40";
+  "flex h-8 items-center gap-1.5 rounded-lg border border-line-2 bg-raised px-3 text-[13px] font-medium text-soft inset-shadow-highlight transition-colors hover:border-line-3 hover:text-fg disabled:opacity-40";
 
-const input = "h-7 rounded-md border border-line-2 bg-canvas px-2 font-mono text-[11.5px] outline-none transition-colors focus:border-accent/60";
+const input = "h-8 rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[13px] outline-none transition-colors focus:border-accent/60";
 
 type Act = <T>(fn: () => Promise<T>) => Promise<T>;
 
@@ -159,15 +162,13 @@ export function PreviewSheet({
     <>
       <Head
         tile={
-          <span className="grid size-[30px] shrink-0 place-items-center rounded-md border border-line-2 bg-raised inset-shadow-highlight">
-            <Eye className="size-3.5" />
-          </span>
+          <KindTile kind="service" size={36} />
         }
         title={p.title}
         sub={
           <>
             <StateDot state={p.state} />
-            {STATE_LABEL[p.state]} · <span className="truncate font-mono">{previewOf(p) || p.slug}</span>
+            {STATE_LABEL[p.state]} <span className="truncate text-subtle">{previewOf(p) || p.slug}</span>
           </>
         }
         actions={
@@ -177,19 +178,19 @@ export function PreviewSheet({
               target="_blank"
               rel="noreferrer"
               title={p.page ? `Opens ${p.page}, the page this change is about` : undefined}
-              className="flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-2 text-[11px] text-muted inset-shadow-highlight hover:border-line-3 hover:text-fg"
+              className="flex h-8 items-center gap-1.5 rounded-lg bg-fg px-3 text-[13px] font-medium text-bg transition-opacity hover:opacity-85"
             >
-              Open {p.page && <span className="max-w-[160px] truncate font-mono text-subtle">{p.page}</span>} <ExternalLink className="size-3.5" />
+              Open {p.page && <span className="max-w-[160px] truncate font-mono text-[12px] opacity-70">{p.page}</span>} <ExternalLink className="size-3.5" />
             </a>
           )
         }
         onClose={onClose}
       />
       <Tabs tabs={["Overview", "Activity", "Logs", "Shell", "Requests", "Errors"] as const} value={tab} onChange={setTab} />
-      <div key={tab} className="rise flex-1 overflow-y-auto p-3 [scrollbar-width:none]">
+      <div key={tab} className="rise flex-1 overflow-y-auto p-5 [scrollbar-width:thin]">
         {tab === "Overview" ? (
           <>
-            {p.error && <p className="mb-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] break-words whitespace-pre-line text-danger">{p.error}</p>}
+            {p.error && <p className="mb-3 rounded-lg border border-danger/40 bg-danger/10 px-3.5 py-2.5 text-[13px] break-words whitespace-pre-line text-danger">{p.error}</p>}
             {p.state === "failed" && p.change && p.trusted && (
               <div className="-mt-1.5 mb-3 flex justify-end">
                 <AskBot previewId={p.id} />
@@ -208,7 +209,7 @@ export function PreviewSheet({
             {reviewPage !== undefined && <PageFromReview p={p} page={reviewPage} busy={busy} gone={gone} run={run} />}
             {p.state === "awaiting_approval" &&
               (p.pull?.fork ? (
-                <div className="mb-3 flex items-center gap-2 rounded-lg border border-accent/40 bg-accent/[0.06] px-2.5 py-2 text-[11.5px] text-muted">
+                <div className="mb-3 flex items-center gap-2 rounded-lg border border-accent/40 bg-accent/[0.06] px-3.5 py-2.5 text-[13px] text-muted">
                   <span className="min-w-0 flex-1">
                     <a href={p.pull.url || undefined} target="_blank" rel="noreferrer" className="text-accent hover:underline">
                       Pull request #{p.pull.number}
@@ -219,18 +220,18 @@ export function PreviewSheet({
                     type="button"
                     disabled={busy !== null || gone}
                     onClick={() => run("approve", () => previewsApi.approve(p.id, p.head))}
-                    className="h-6 shrink-0 rounded-md border border-line-2 bg-raised px-2 text-[11px] text-fg inset-shadow-highlight hover:border-line-3 disabled:opacity-50"
+                    className="h-7 shrink-0 rounded-md border border-line-2 bg-raised px-2 text-[12.5px] text-fg inset-shadow-highlight hover:border-line-3 disabled:opacity-50"
                   >
                     {busy === "approve" ? "Approving…" : "Approve and run"}
                   </button>
                 </div>
               ) : (
-                <p className="mb-3 rounded-lg border border-accent/40 bg-accent/[0.06] px-2.5 py-2 text-[11.5px] text-muted">
+                <p className="mb-3 rounded-lg border border-accent/40 bg-accent/[0.06] px-3.5 py-2.5 text-[13px] text-muted">
                   A pull request from a fork: a writer approves its head (<span className="font-mono text-fg">approve-run</span>) before its services run.
                 </p>
               ))}
             {p.pull && p.state !== "awaiting_approval" && (
-              <p className="mb-3 text-[11.5px] text-muted">
+              <p className="mb-3 text-[13px] text-muted">
                 <a href={p.pull.url || undefined} target="_blank" rel="noreferrer" className="text-accent hover:underline">
                   Pull request #{p.pull.number}
                 </a>
@@ -238,16 +239,110 @@ export function PreviewSheet({
               </p>
             )}
             {!p.trusted && p.reaches === "roll" && (
-              <p className="mb-3 text-[11.5px] text-muted">
+              <p className="mb-3 text-[13px] text-muted">
                 Reaches roll only: a pull request from a fork can't call anything outside roll but the project&apos;s allowed hosts, so a call to an outside API fails here. The project&apos;s rules can open it (A fork&apos;s preview reaches: Anything).
               </p>
             )}
             <VerdictStrip p={p} onTab={setTab} />
+            <span data-section="visual" />
+            {p.screenshot_at ? <Screenshot id={p.id} at={p.screenshot_at} change={p.visual_change} phone={p.phone_screenshot} base={p.base_change} pages={p.pages} /> : null}
+            {p.visual_review && p.visual_review.state !== "unchanged" && (
+              <div className="mt-1.5 flex items-center gap-2 text-[13px]">
+                {p.visual_review.state === "accepted" ? (
+                  <span className="text-subtle">Accepted by {p.visual_review.by ?? "someone"} at this push.</span>
+                ) : p.visual_review.state === "refused" ? (
+                  <>
+                    <span className="min-w-0 break-words text-danger">
+                      Refused by {p.visual_review.by ?? "someone"}
+                      {p.visual_review.reason ? `: ${p.visual_review.reason}` : ""}. A new push asks again{p.visual_review.required ? "; it can't land meanwhile" : ""}.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy !== null || gone}
+                      onClick={() => run("accept", () => previewsApi.acceptVisual(p.id, p.visual_review?.head))}
+                      className="ml-auto h-7 shrink-0 rounded-md border border-line-2 px-2 text-[13px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
+                    >
+                      {busy === "accept" ? "Accepting…" : "Accept anyway"}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-soft">
+                      {p.visual_review.pages.some((pg) => pg.failed && !pg.by)
+                        ? `A flow failed where ${p.visual_review.branch}'s doesn't`
+                        : p.visual_review.pages.some((pg) => pg.path !== UNTAKEN_STORIES)
+                        ? `Differs from ${p.visual_review.branch} by ${Math.max(p.visual_review.percent, 0.1).toFixed(1)}%`
+                        : `${storiesUntaken(p.visual_review.untaken ?? 0)} the pull request touched weren't taken (past the run's 40, or out of its time)`}
+                      : waiting for a review{p.visual_review.required ? " before it can land" : ""}.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy !== null || gone}
+                      onClick={() => run("accept", () => previewsApi.acceptVisual(p.id, p.visual_review?.head))}
+                      className="ml-auto h-7 shrink-0 rounded-md border border-line-2 px-2 text-[13px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
+                    >
+                      {busy === "accept" ? "Accepting…" : p.visual_review.pages.length > 1 ? "Accept all" : "Accept"}
+                    </button>
+                    <RefuseButton disabled={busy !== null || gone} busy={busy === "refuse"} onRefuse={(why) => run("refuse", () => previewsApi.refuseVisual(p.id, p.visual_review?.head, why))} />
+                  </>
+                )}
+              </div>
+            )}
+            {p.visual_review && p.visual_review.state === "changed" && p.visual_review.pages.length > 1 && (
+              <ul className="mt-1 space-y-0.5 text-[13px]" aria-label="Pages to review">
+                {p.visual_review.pages.map((pg, i, all) => (
+                  <li key={pg.path} className="flex min-w-0 items-center gap-2">
+                    <span className="truncate font-mono text-[12.5px] text-muted">{pg.path === UNTAKEN_STORIES ? `${storiesUntaken(p.visual_review?.untaken ?? 0)} not taken` : pageLabel(pg.path)}</span>
+                    {pg.group && all.findIndex((x) => x.group === pg.group) === i && !pg.by && (
+                      <button
+                        type="button"
+                        disabled={busy !== null || gone}
+                        title="These pages changed the same way (Percy's grouped diffs): accept them together"
+                        onClick={() => run(`accept:group:${pg.group}`, () => previewsApi.acceptVisual(p.id, p.visual_review?.head, undefined, pg.group ?? undefined))}
+                        className="shrink-0 rounded px-1.5 text-[12.5px] text-accent hover:underline disabled:opacity-40"
+                      >
+                        {busy === `accept:group:${pg.group}` ? "Accepting…" : `Accept the ${all.filter((x) => x.group === pg.group).length} changed the same way`}
+                      </button>
+                    )}
+                    {pg.failed ? (
+                      <span className="shrink-0 text-[12.5px] text-danger">failed at step {pg.failed.step}</span>
+                    ) : (
+                      pg.path !== UNTAKEN_STORIES && <span className="shrink-0 font-mono text-[12.5px] tabular-nums text-subtle">{Math.max(pg.percent, 0.1).toFixed(1)}%</span>
+                    )}
+                    {pg.unstable && <span className="shrink-0 text-subtle" title="Two captures a second apart differ: the difference may be only that">moves by itself</span>}
+                    {pg.by ? (
+                      <span className="ml-auto shrink-0 text-subtle">accepted by {pg.by}</span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy !== null || gone}
+                        onClick={() => run(`accept:${pg.path}`, () => previewsApi.acceptVisual(p.id, p.visual_review?.head, pg.path))}
+                        className="ml-auto h-7 shrink-0 rounded-md border border-line-2 px-2 text-[13px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
+                      >
+                        {busy === `accept:${pg.path}` ? "Accepting…" : pg.path === UNTAKEN_STORIES ? "Accept as not taken" : "Accept"}
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {p.visual_review && (p.visual_review.flows || p.visual_review.engines_missed) && (
+              <FlowResults flows={(p.visual_review.flows ?? []).map((f) => ({ name: f.name, engine: f.engine, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop, retried: f.retried ? `step ${f.retried.step}: ${f.retried.why}` : null, steady_on_main: f.steady_on_main, kept_from: f.kept_from, kept_why: f.kept_why, replayed_why: f.replayed_why, sign_in: f.sign_in, quarantined: f.quarantined }))} branch={p.visual_review.branch} missed={p.visual_review.engines_missed} />
+            )}
+            {p.visual_review?.state === "changed" && p.visual_review.pages.some((pg) => pg.unstable && !pg.by) && (
+              <p className="mt-1 text-[13px] text-subtle">
+                {p.visual_review.pages
+                  .filter((pg) => pg.unstable && !pg.by)
+                  .map((pg) => pageLabel(pg.path))
+                  .join(", ")}{" "}
+                moves by itself (two captures a second apart differ), so the difference may be only that: Hide in the rules can blank what moves.
+              </p>
+            )}
             <RegressionsAccept p={p} />
             <SignOff p={p} onChange={onChange} />
             <TimelineLine p={p} />
             {p.intercepted && (
-              <p className="mb-3 text-[11.5px] text-muted">
+              <p className="mb-3 text-[13px] text-muted">
                 Keys it never holds:{" "}
                 {p.intercepted.keys.length > 0 && (
                   <>
@@ -268,21 +363,21 @@ export function PreviewSheet({
             <span data-section="services" />
             <Label>Services</Label>
             {p.services.length ? (
-              <div className="rounded-lg border border-line-2 bg-raised inset-shadow-highlight">
+              <div className="rounded-xl border border-line-2 bg-raised inset-shadow-highlight">
                 {p.services.map((s) => (
-                  <div key={s.name} className="border-t border-line px-2.5 py-1.5 first:border-t-0">
-                    <div className="flex items-center gap-2 text-[12px]">
+                  <div key={s.name} className="border-t border-line px-3.5 py-2.5 first:border-t-0">
+                    <div className="flex items-center gap-2 text-[13px]">
                       <StateDot state={s.state} />
                       <span className="font-medium">{s.name}</span>
-                      <span className="text-[11px] text-subtle">{s.state}</span>
-                      {metrics.get(s.name) && <span className="font-mono text-[10.5px] text-subtle">{metricsText(metrics.get(s.name)!)}</span>}
-                      {s.deployed && <span className="ml-auto font-mono text-[10.5px] text-subtle">{s.deployed.slice(0, 8)}</span>}
+                      <span className="text-[12.5px] text-subtle">{s.state}</span>
+                      {metrics.get(s.name) && <span className="text-[12.5px] text-subtle tabular-nums">{metricsText(metrics.get(s.name)!)}</span>}
+                      {s.deployed && <span className="ml-auto font-mono text-[12px] text-subtle">{s.deployed.slice(0, 8)}</span>}
                     </div>
                     {s.worker ? (
-                      <p className="mt-0.5 min-h-6 text-[11px] leading-6 text-subtle">A worker: nothing to open. It runs while a web service is awake.</p>
+                      <p className="mt-0.5 min-h-6 text-[12.5px] leading-6 text-subtle">A worker: nothing to open. It runs while a web service is awake.</p>
                     ) : (
                     <div className="mt-0.5 flex items-center gap-2">
-                      <a href={openUrl(s)} target="_blank" rel="noreferrer" className="flex min-h-6 min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline">
+                      <a href={openUrl(s)} target="_blank" rel="noreferrer" className="flex min-h-6 min-w-0 items-center gap-1 font-mono text-[12.5px] text-accent hover:underline">
                         <span className="truncate">{host(s.url)}</span>
                         <ExternalLink className="size-3.5 shrink-0" />
                       </a>
@@ -293,7 +388,7 @@ export function PreviewSheet({
                         aria-label={`Open ${s.name} on a phone`}
                         title="Open it on a phone: scan the code"
                         // On a phone already, its link is the way: the code is for another one.
-                        className="ml-auto grid size-6 shrink-0 place-items-center rounded-md text-muted hover:text-fg aria-pressed:text-fg max-sm:hidden"
+                        className="ml-auto grid size-7 shrink-0 place-items-center rounded-md text-muted hover:text-fg aria-pressed:text-fg max-sm:hidden"
                       >
                         <Smartphone className="size-3.5" strokeWidth={1.5} />
                       </button>
@@ -301,27 +396,27 @@ export function PreviewSheet({
                     )}
                     <RunsWith p={p} s={s} />
                     {phoneFor === s.name && <PhoneCode id={p.id} service={s.name} />}
-                    {s.error && <p className="mt-0.5 text-[11px] break-words whitespace-pre-line text-danger">{s.error}</p>}
+                    {s.error && <p className="mt-0.5 text-[12.5px] break-words whitespace-pre-line text-danger">{s.error}</p>}
                   </div>
                 ))}
               </div>
             ) : (
               <div className="space-y-2">
-                <p className="text-[11.5px] text-subtle">
+                <p className="text-[13px] text-subtle">
                   {p.no_services ? `${p.no_services.why[0].toUpperCase()}${p.no_services.why.slice(1)}: it has its data only.` : "No services: a repo in this project runs here once its roll.toml has a [preview] section."}
                 </p>
-                {p.no_services && !p.no_services.suggestion && p.no_services.suggestion_why && <p className="text-[11.5px] text-subtle">Nothing to suggest: {p.no_services.suggestion_why}.</p>}
+                {p.no_services && !p.no_services.suggestion && p.no_services.suggestion_why && <p className="text-[13px] text-subtle">Nothing to suggest: {p.no_services.suggestion_why}.</p>}
                 {p.no_services?.suggestion && <SuggestPreview projectId={p.project} only={p.repo} />}
               </div>
             )}
             {(p.state === "ready" || p.state === "sleeping") && p.trusted && <Promote preview={p} />}
             <span data-section="secrets" />
             {!!p.served_secrets?.length && (
-              <div className="rounded-lg border border-danger/40 bg-danger/5 px-3 py-2 text-[12px]" role="alert">
+              <div className="rounded-lg border border-danger/40 bg-danger/5 px-3 py-2 text-[13px]" role="alert">
                 <p className="text-danger">
                   Its pages serve {p.served_secrets.length === 1 ? "a secret value" : `${p.served_secrets.length} secret values`}: anyone who opens the preview can read {p.served_secrets.length === 1 ? "it" : "them"}.
                 </p>
-                <ul className="mt-1 space-y-0.5 font-mono text-[11px] break-words text-soft">
+                <ul className="mt-1 space-y-0.5 font-mono text-[12.5px] break-words text-soft">
                   {p.served_secrets.map((x) => (
                     <li key={`${x.key} ${x.path}`}>
                       {x.key} in {x.path}
@@ -331,7 +426,7 @@ export function PreviewSheet({
               </div>
             )}
             {p.skipped && (!!p.skipped.pages?.length || !!p.skipped.stories) && (
-              <p className="text-[11.5px] text-subtle">
+              <p className="text-[13px] text-subtle">
                 Not taken in its last screenshot run:{" "}
                 {[
                   p.skipped.pages?.length ? `${p.skipped.pages.join(", ")} (a run takes ten pages)` : "",
@@ -349,14 +444,14 @@ export function PreviewSheet({
                 <Label>Browser checks</Label>
                 <ul className="space-y-1" title="Production's browser checks, run on this head's deployment as it went live (roll apps)">
                   {p.browser_checks.map((c) => (
-                    <li key={`${c.service}/${c.name}`} className="text-[12px]">
+                    <li key={`${c.service}/${c.name}`} className="text-[13px]">
                       <div className="flex items-center gap-2">
                         <span className={`size-1.5 shrink-0 rounded-full ${c.state === "passed" ? "bg-ok" : c.state === "failed" ? "bg-danger" : "bg-accent motion-safe:animate-pulse"}`} />
                         <span title={c.name} className="min-w-0 truncate">{c.name}</span>
                         <span className="shrink-0 text-subtle">{c.service}</span>
-                        <span className={`ml-auto shrink-0 font-mono text-[11px] ${c.state === "failed" ? "text-danger" : "text-subtle"}`}>{c.state === "pending" ? "running" : c.state}</span>
+                        <span className={`ml-auto shrink-0 font-mono text-[12.5px] ${c.state === "failed" ? "text-danger" : "text-subtle"}`}>{c.state === "pending" ? "running" : c.state}</span>
                       </div>
-                      {c.error && <p className="mt-0.5 ml-3.5 font-mono text-[10.5px] break-words text-subtle">{c.error}</p>}
+                      {c.error && <p className="mt-0.5 ml-3.5 font-mono text-[12px] break-words text-subtle">{c.error}</p>}
                       {c.files && <CheckFiles files={c.files} check={c.name} />}
                     </li>
                   ))}
@@ -368,15 +463,15 @@ export function PreviewSheet({
                 <Label>Earlier pushes</Label>
                 <ul className="space-y-1">
                   {p.earlier?.map((x) => (
-                    <li key={`${x.service}@${x.revision}`} className="flex items-center gap-2 text-[12px]">
+                    <li key={`${x.service}@${x.revision}`} className="flex items-center gap-2 text-[13px]">
                       <span className="shrink-0 text-soft">{x.service}</span>
-                      <span className="shrink-0 font-mono text-[10.5px] text-subtle">{x.revision.replace(/^cs_/, "").slice(0, 10)}</span>
+                      <span className="shrink-0 font-mono text-[12px] text-subtle">{x.revision.replace(/^cs_/, "").slice(0, 10)}</span>
                       {!!x.own_data?.length && (
-                        <span className="shrink-0 text-[10.5px] text-subtle" title={`Its own copy of the ${x.own_data.join(", ")} data as this push left it; the rest is the preview's`}>
+                        <span className="shrink-0 text-[12px] text-subtle" title={`Its own copy of the ${x.own_data.join(", ")} data as this push left it; the rest is the preview's`}>
                           own data
                         </span>
                       )}
-                      <a href={openUrl(x)} target="_blank" rel="noreferrer" className="ml-auto flex min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline" title={x.own_data?.length ? "On its own copy of the data, asleep until opened" : "On the preview's data, asleep until opened"}>
+                      <a href={openUrl(x)} target="_blank" rel="noreferrer" className="ml-auto flex min-w-0 items-center gap-1 font-mono text-[12.5px] text-accent hover:underline" title={x.own_data?.length ? "On its own copy of the data, asleep until opened" : "On the preview's data, asleep until opened"}>
                         <span className="truncate">{host(x.url)}</span>
                         <ExternalLink className="size-3.5 shrink-0" />
                       </a>
@@ -386,14 +481,14 @@ export function PreviewSheet({
                     ?.filter((x) => x.startable)
                     .slice(0, 5)
                     .map((x) => (
-                      <li key={`gone:${x.service}@${x.revision}`} className="flex items-center gap-2 text-[12px]">
+                      <li key={`gone:${x.service}@${x.revision}`} className="flex items-center gap-2 text-[13px]">
                         <span className="shrink-0 text-soft">{x.service}</span>
-                        <span className="shrink-0 font-mono text-[10.5px] text-subtle">{x.revision.replace(/^cs_/, "").slice(0, 10)}</span>
-                        <span className="shrink-0 text-[10.5px] text-subtle">not kept</span>
+                        <span className="shrink-0 font-mono text-[12px] text-subtle">{x.revision.replace(/^cs_/, "").slice(0, 10)}</span>
+                        <span className="shrink-0 text-[12px] text-subtle">not kept</span>
                         <button
                           disabled={busy !== null || gone}
                           onClick={() => run(`start:${x.service}@${x.revision}`, () => previewsApi.startPush(p.id, x.revision, x.service))}
-                          className="ml-auto shrink-0 text-[11px] text-muted hover:text-fg disabled:opacity-40"
+                          className="ml-auto shrink-0 text-[12.5px] text-muted hover:text-fg disabled:opacity-40"
                           title={`Kept again in place of the oldest kept push of ${x.service}, on the preview's data; its link starts it on the next visit`}
                         >
                           {busy === `start:${x.service}@${x.revision}` ? <span className="shimmer">Starting…</span> : "Start again"}
@@ -405,7 +500,7 @@ export function PreviewSheet({
             )}
 
             <Label>
-              <span>Data branches</span>
+              <span>Its own data</span>
               {p.resources.length > 1 && !gone && (
                 <button disabled={busy !== null} onClick={() => void resetAll()} className="text-muted hover:text-fg disabled:opacity-40">
                   {busy === "reset" ? <span className="shimmer">Resetting…</span> : "Reset all"}
@@ -413,36 +508,36 @@ export function PreviewSheet({
               )}
             </Label>
             {p.masked_by_default && p.masked_by_default.length > 0 && (
-              <p className="mb-1.5 text-[11.5px] break-words text-soft">
+              <p className="mb-1.5 text-[13px] break-words text-soft">
                 Masked by default, as they look like people's data and no rule names them:{" "}
                 {p.masked_by_default.map((m, i) => (
                   <span key={`${m.resource}:${m.column}`}>
                     {i > 0 ? ", " : ""}
-                    <span className="font-mono text-[11px] text-fg" title={m.why}>
+                    <span className="font-mono text-[12.5px] text-fg" title={m.why}>
                       {m.column}
                     </span>
                   </span>
                 ))}
-                . A rule in the masking settings, or <code className="font-mono text-[11px]">keep</code>, says otherwise.
+                . A rule in the masking settings, or <code className="font-mono text-[12.5px]">keep</code>, says otherwise.
               </p>
             )}
             {p.resources.length ? (
-              <div className="rounded-lg border border-line-2 bg-raised inset-shadow-highlight">
+              <div className="rounded-xl border border-line-2 bg-raised inset-shadow-highlight">
                 {p.resources.map((r) => {
                   const Icon = PREVIEW_KIND_ICON[r.kind];
                   const id = resourceId(r);
                   return (
-                    <div key={id} className="flex items-center gap-2 border-t border-line px-2.5 py-1.5 first:border-t-0">
+                    <div key={id} className="flex items-center gap-2 border-t border-line px-3.5 py-2.5 first:border-t-0">
                       <Icon className="size-3.5 shrink-0 text-muted" strokeWidth={1.5} />
                       <div className="min-w-0 flex-1 leading-tight">
-                        <div className="flex items-center gap-1.5 text-[11.5px]">
+                        <div className="flex items-center gap-1.5 text-[13px]">
                           <StateDot state={r.state} />
                           <span className="max-w-[50%] shrink-0 truncate">{names.get(id) ?? r.parent}</span>
                           <span className="shrink-0 text-subtle">→</span>
-                          <span className="min-w-0 truncate font-mono text-[11px]">{r.ref ?? "—"}</span>
+                          <span className="min-w-0 truncate font-mono text-[12.5px]">{r.ref ?? "—"}</span>
                         </div>
                         <Dotted
-                          className="mt-0.5 font-mono text-[10.5px] text-subtle"
+                          className="mt-1 text-[12.5px] text-subtle"
                           items={[
                             KIND_NAME[r.kind],
                             r.mode === "schema" ? "schema only" : r.mode === "subset" ? "subset" : "branch",
@@ -455,16 +550,16 @@ export function PreviewSheet({
                             ),
                           ]}
                         />
-                        {r.error && <p className="mt-0.5 text-[11px] break-words whitespace-pre-line text-danger">{r.error}</p>}
+                        {r.error && <p className="mt-0.5 text-[12.5px] break-words whitespace-pre-line text-danger">{r.error}</p>}
                       </div>
                       {!gone && r.ref && r.kind === "postgres" && r.state === "ready" && (
-                        <button onClick={() => setBrowsing(browsing === id ? null : id)} aria-expanded={browsing === id} className="min-h-6 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg">
+                        <button onClick={() => setBrowsing(browsing === id ? null : id)} aria-expanded={browsing === id} className="min-h-7 shrink-0 rounded-md px-2 py-0.5 text-[12.5px] text-muted hover:bg-fg/[0.06] hover:text-fg">
                           Tables
                         </button>
                       )}
                       {/* A fork's preview takes no SQL: its branch holds what the fork's code made. */}
                       {!gone && p.trusted && r.ref && r.kind === "postgres" && r.state === "ready" && (
-                        <button onClick={() => setQuerying(querying === id ? null : id)} aria-expanded={querying === id} className="min-h-6 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg">
+                        <button onClick={() => setQuerying(querying === id ? null : id)} aria-expanded={querying === id} className="min-h-7 shrink-0 rounded-md px-2 py-0.5 text-[12.5px] text-muted hover:bg-fg/[0.06] hover:text-fg">
                           SQL
                         </button>
                       )}
@@ -478,7 +573,7 @@ export function PreviewSheet({
                           }}
                           aria-label={`Reset ${names.get(id) ?? r.parent}`}
                           title="Branch it again from its parent"
-                          className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
+                          className="grid size-7 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
                         >
                           <RotateCcw className={`size-3.5 ${busy === `reset:${id}` ? "animate-spin [animation-direction:reverse] motion-reduce:animate-none" : ""}`} />
                         </button>
@@ -488,25 +583,25 @@ export function PreviewSheet({
                 })}
               </div>
             ) : (
-              <p className="text-[11.5px] text-subtle">No data branches.</p>
+              <p className="text-[13px] text-subtle">No data branches.</p>
             )}
             {browsing && <DataBrowser key={browsing} previewId={p.id} resource={browsing} />}
             {querying && <BranchSql key={querying} previewId={p.id} resource={querying} name={names.get(querying) ?? querying} />}
             {!gone && p.resources.some((r) => r.kind === "postgres" && r.ref) && <RestorePoints previewId={p.id} busy={busy} run={run} />}
             {!!p.copies?.count && (
-              <p className="mt-1.5 font-mono text-[11px] text-subtle tabular-nums" title="Each earlier push's own copy of the data, as its head left it: counted in the cost above">
+              <p className="mt-1.5 text-[12.5px] text-subtle tabular-nums" title="Each earlier push's own copy of the data, as its head left it: counted in the cost above">
                 earlier pushes' copies: {p.copies.count} · {formatBytes(p.copies.bytes)} · {money(p.copies.usd_month)}/mo asleep
               </p>
             )}
 
             {p.release && (
               <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
-                <p className="font-mono text-[11px] text-subtle tabular-nums" title="The project's release (migrations), run on this preview's data before its services">
+                <p className="text-[12.5px] text-subtle tabular-nums" title="The project's release (migrations), run on this preview's data before its services">
                   release {duration(p.release.ms)}
                   {p.release.before_ms != null ? ` · ${thanMain(p.release.ms, p.release.before_ms, "the push before") ?? "as before"}` : ""}
                 </p>
                 {p.release.locks && p.release.locks.length > 0 && (
-                  <p className="min-w-0 break-words font-mono text-[11px] text-danger tabular-nums" title="Locks the release held that made others wait, sampled while it ran: on production it would hold them as long">
+                  <p className="min-w-0 break-words font-mono text-[12.5px] text-danger tabular-nums" title="Locks the release held that made others wait, sampled while it ran: on production it would hold them as long">
                     {p.release.locks
                       .slice(0, 3)
                       .map((l) => `${l.mode === "AccessExclusiveLock" ? "ACCESS EXCLUSIVE" : l.mode.replace(/Lock$/, "").replace(/([a-z])([A-Z])/g, "$1 $2").toUpperCase()} on ${l.table} ${duration(l.ms)}`)
@@ -514,9 +609,9 @@ export function PreviewSheet({
                   </p>
                 )}
                 {p.rehearsal && p.rehearsal.ok === null ? (
-                  <span className="text-[11px] text-subtle">rehearsing on today's data…</span>
+                  <span className="text-[12.5px] text-subtle">rehearsing on today's data…</span>
                 ) : p.rehearsal ? (
-                  <span className={`min-w-0 break-words font-mono text-[11px] tabular-nums ${p.rehearsal.ok ? "text-subtle" : "text-danger"}`} title="The release once more on fresh branches of the parents as they are now (masked as the rules say)">
+                  <span className={`min-w-0 break-words font-mono text-[12.5px] tabular-nums ${p.rehearsal.ok ? "text-subtle" : "text-danger"}`} title="The release once more on fresh branches of the parents as they are now (masked as the rules say)">
                     on today's data {p.rehearsal.ok ? `passed in ${duration(p.rehearsal.ms ?? 0)}` : `failed: ${p.rehearsal.error ?? "see the activity"}`}
                   </span>
                 ) : null}
@@ -527,7 +622,7 @@ export function PreviewSheet({
                     disabled={busy !== null || gone || p.rehearsal?.ok === null}
                     onClick={() => run("rehearse", () => previewsApi.rehearse(p.id))}
                     title="Run the release once more on fresh branches of the parents as they are now: a preview's data may be days old"
-                    className="h-6 rounded-md px-2 text-[11px] text-muted hover:text-fg disabled:opacity-40"
+                    className="h-6 rounded-md px-2 text-[12.5px] text-muted hover:text-fg disabled:opacity-40"
                   >
                     {busy === "rehearse" ? "Asking…" : "Rehearse on today's data"}
                   </button>
@@ -539,7 +634,7 @@ export function PreviewSheet({
                 <span data-section="schema" />
                 <Label>Schema changes</Label>
                 {p.schema_risks && p.schema_risks.length > 0 && (
-                  <ul className="mb-1.5 space-y-0.5 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[11.5px] text-danger">
+                  <ul className="mb-1.5 space-y-0.5 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[13px] text-danger">
                     {p.schema_risks.map((r, i) => (
                       <li key={i} className="break-words">
                         {r}
@@ -547,7 +642,7 @@ export function PreviewSheet({
                     ))}
                   </ul>
                 )}
-                <pre className="max-h-48 overflow-auto rounded-lg border border-line-2 bg-raised px-2.5 py-1.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] inset-shadow-highlight">
+                <pre className="max-h-48 overflow-auto rounded-lg border border-line-2 bg-raised px-2.5 py-1.5 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] inset-shadow-highlight">
                   {p.schema_changes.map((l, i) => (
                     <div key={i} className={l.startsWith("- ") ? "text-danger" : l.startsWith("+ ") ? "text-fg" : "text-subtle"}>
                       {l}
@@ -555,11 +650,11 @@ export function PreviewSheet({
                   ))}
                 </pre>
                 {p.schema_overlaps && p.schema_overlaps.length > 0 && (
-                  <ul className="mt-1.5 space-y-0.5 text-[11.5px] text-soft" aria-label="Other pull requests changing these tables">
+                  <ul className="mt-1.5 space-y-0.5 text-[13px] text-soft" aria-label="Other pull requests changing these tables">
                     {p.schema_overlaps.map((o) => (
                       <li key={o.preview} className="break-words">
-                        <span className="font-mono text-[11px] text-fg">{o.branch || o.preview}</span> also changes{" "}
-                        <span className="font-mono text-[11px]">{o.tables.join(", ")}</span>: whichever lands second migrates a table the first changed.
+                        <span className="font-mono text-[12.5px] text-fg">{o.branch || o.preview}</span> also changes{" "}
+                        <span className="font-mono text-[12.5px]">{o.tables.join(", ")}</span>: whichever lands second migrates a table the first changed.
                       </li>
                     ))}
                   </ul>
@@ -567,112 +662,18 @@ export function PreviewSheet({
               </>
             )}
 
-            <span data-section="visual" />
-            {p.screenshot_at ? <Screenshot id={p.id} at={p.screenshot_at} change={p.visual_change} phone={p.phone_screenshot} base={p.base_change} pages={p.pages} /> : null}
-            {p.visual_review && p.visual_review.state !== "unchanged" && (
-              <div className="mt-1.5 flex items-center gap-2 text-[11.5px]">
-                {p.visual_review.state === "accepted" ? (
-                  <span className="text-subtle">Accepted by {p.visual_review.by ?? "someone"} at this push.</span>
-                ) : p.visual_review.state === "refused" ? (
-                  <>
-                    <span className="min-w-0 break-words text-danger">
-                      Refused by {p.visual_review.by ?? "someone"}
-                      {p.visual_review.reason ? `: ${p.visual_review.reason}` : ""}. A new push asks again{p.visual_review.required ? "; it can't land meanwhile" : ""}.
-                    </span>
-                    <button
-                      type="button"
-                      disabled={busy !== null || gone}
-                      onClick={() => run("accept", () => previewsApi.acceptVisual(p.id, p.visual_review?.head))}
-                      className="ml-auto h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
-                    >
-                      {busy === "accept" ? "Accepting…" : "Accept anyway"}
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <span className="text-soft">
-                      {p.visual_review.pages.some((pg) => pg.failed && !pg.by)
-                        ? `A flow failed where ${p.visual_review.branch}'s doesn't`
-                        : p.visual_review.pages.some((pg) => pg.path !== UNTAKEN_STORIES)
-                        ? `Differs from ${p.visual_review.branch} by ${Math.max(p.visual_review.percent, 0.1).toFixed(1)}%`
-                        : `${storiesUntaken(p.visual_review.untaken ?? 0)} the pull request touched weren't taken (past the run's 40, or out of its time)`}
-                      : waiting for a review{p.visual_review.required ? " before it can land" : ""}.
-                    </span>
-                    <button
-                      type="button"
-                      disabled={busy !== null || gone}
-                      onClick={() => run("accept", () => previewsApi.acceptVisual(p.id, p.visual_review?.head))}
-                      className="ml-auto h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
-                    >
-                      {busy === "accept" ? "Accepting…" : p.visual_review.pages.length > 1 ? "Accept all" : "Accept"}
-                    </button>
-                    <RefuseButton disabled={busy !== null || gone} busy={busy === "refuse"} onRefuse={(why) => run("refuse", () => previewsApi.refuseVisual(p.id, p.visual_review?.head, why))} />
-                  </>
-                )}
-              </div>
-            )}
-            {p.visual_review && p.visual_review.state === "changed" && p.visual_review.pages.length > 1 && (
-              <ul className="mt-1 space-y-0.5 text-[11.5px]" aria-label="Pages to review">
-                {p.visual_review.pages.map((pg, i, all) => (
-                  <li key={pg.path} className="flex min-w-0 items-center gap-2">
-                    <span className="truncate font-mono text-[11px] text-muted">{pg.path === UNTAKEN_STORIES ? `${storiesUntaken(p.visual_review?.untaken ?? 0)} not taken` : pageLabel(pg.path)}</span>
-                    {pg.group && all.findIndex((x) => x.group === pg.group) === i && !pg.by && (
-                      <button
-                        type="button"
-                        disabled={busy !== null || gone}
-                        title="These pages changed the same way (Percy's grouped diffs): accept them together"
-                        onClick={() => run(`accept:group:${pg.group}`, () => previewsApi.acceptVisual(p.id, p.visual_review?.head, undefined, pg.group ?? undefined))}
-                        className="shrink-0 rounded px-1.5 text-[11px] text-accent hover:underline disabled:opacity-40"
-                      >
-                        {busy === `accept:group:${pg.group}` ? "Accepting…" : `Accept the ${all.filter((x) => x.group === pg.group).length} changed the same way`}
-                      </button>
-                    )}
-                    {pg.failed ? (
-                      <span className="shrink-0 text-[11px] text-danger">failed at step {pg.failed.step}</span>
-                    ) : (
-                      pg.path !== UNTAKEN_STORIES && <span className="shrink-0 font-mono text-[11px] tabular-nums text-subtle">{Math.max(pg.percent, 0.1).toFixed(1)}%</span>
-                    )}
-                    {pg.unstable && <span className="shrink-0 text-subtle" title="Two captures a second apart differ: the difference may be only that">moves by itself</span>}
-                    {pg.by ? (
-                      <span className="ml-auto shrink-0 text-subtle">accepted by {pg.by}</span>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busy !== null || gone}
-                        onClick={() => run(`accept:${pg.path}`, () => previewsApi.acceptVisual(p.id, p.visual_review?.head, pg.path))}
-                        className="ml-auto h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
-                      >
-                        {busy === `accept:${pg.path}` ? "Accepting…" : pg.path === UNTAKEN_STORIES ? "Accept as not taken" : "Accept"}
-                      </button>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-            {p.visual_review && (p.visual_review.flows || p.visual_review.engines_missed) && (
-              <FlowResults flows={(p.visual_review.flows ?? []).map((f) => ({ name: f.name, engine: f.engine, state: f.state, step: f.failed?.step, why: f.failed?.why ?? f.stop, retried: f.retried ? `step ${f.retried.step}: ${f.retried.why}` : null, steady_on_main: f.steady_on_main, kept_from: f.kept_from, kept_why: f.kept_why, replayed_why: f.replayed_why, sign_in: f.sign_in, quarantined: f.quarantined }))} branch={p.visual_review.branch} missed={p.visual_review.engines_missed} />
-            )}
-            {p.visual_review?.state === "changed" && p.visual_review.pages.some((pg) => pg.unstable && !pg.by) && (
-              <p className="mt-1 text-[11.5px] text-subtle">
-                {p.visual_review.pages
-                  .filter((pg) => pg.unstable && !pg.by)
-                  .map((pg) => pageLabel(pg.path))
-                  .join(", ")}{" "}
-                moves by itself (two captures a second apart differ), so the difference may be only that: Hide in the rules can blank what moves.
-              </p>
-            )}
-            {/* What else differs from main, after the picture and its review: words, API, endpoints. */}
+            {/* What else differs from main: words, API, endpoints. */}
             {p.base_change?.text && <TextAgainst diff={p.base_change.text} branch={p.base_change.branch} />}
             <span data-section="api" />
             {p.base_change?.api && <TextAgainst diff={p.base_change.api} branch={p.base_change.branch} what="api" />}
             {p.base_change?.api_breaking && <ApiBreaking items={p.base_change.api_breaking} />}
-            {p.base_change?.api_unread && <p className="mt-1.5 text-[11.5px] text-danger">Its OpenAPI document couldn't be read (gone, broken, or too big or slow): its API isn't compared with {p.base_change.branch}'s.</p>}
+            {p.base_change?.api_unread && <p className="mt-1.5 text-[13px] text-danger">Its OpenAPI document couldn't be read (gone, broken, or too big or slow): its API isn't compared with {p.base_change.branch}'s.</p>}
             <span data-section="endpoints" />
             {p.base_change?.endpoints && <Endpoints items={p.base_change.endpoints} branch={p.base_change.branch} />}
             <span data-section="checks" />
             {(p.page_health || p.page_links || p.page_a11y || p.page_speed) && <ChecksHeading p={p} />}
             {p.page_health && (p.page_health.errors > 0 || p.page_health.failed > 0) && (
-              <div className="mt-1.5 space-y-0.5 text-[11.5px] text-danger">
+              <div className="mt-1.5 space-y-0.5 text-[13px] text-danger">
                 {p.page_health.errors > 0 && (
                   <p className="break-words">
                     {p.page_health.errors} {p.page_health.errors === 1 ? "error" : "errors"} while it loaded{p.page_health.first_error ? `: ${p.page_health.first_error}` : ""}
@@ -690,20 +691,20 @@ export function PreviewSheet({
               </div>
             )}
             {p.page_links && p.page_links.broken.length > 0 && (
-              <p className="mt-1.5 text-[11.5px] break-words text-danger">
+              <p className="mt-1.5 text-[13px] break-words text-danger">
                 {p.page_links.broken.length} broken {p.page_links.broken.length === 1 ? "link" : "links"} of {p.page_links.checked}:{" "}
-                <span className="font-mono text-[11px]">{p.page_links.broken.map((b) => `${b.path} ${b.status || "no answer"}`).join(", ")}</span>
+                <span className="font-mono text-[12.5px]">{p.page_links.broken.map((b) => `${b.path} ${b.status || "no answer"}`).join(", ")}</span>
                 {p.base_change?.links_added != null && ` (${p.base_change.links_added === 0 ? "none" : p.base_change.links_added} new against ${p.base_change.branch})`}
               </p>
             )}
             {p.page_a11y?.seo && seoWords(p.page_a11y.seo).length > 0 && (
-              <p className="mt-1.5 text-[11.5px] text-muted">
+              <p className="mt-1.5 text-[13px] text-muted">
                 SEO: {seoWords(p.page_a11y.seo).join(", ")}
                 {p.base_change?.seo_added != null && ` (${p.base_change.seo_added === 0 ? "none" : p.base_change.seo_added} new against ${p.base_change.branch})`}
               </p>
             )}
             {p.page_a11y && a11yWords(p.page_a11y).length > 0 && (
-              <p className="mt-1.5 text-[11.5px] text-muted" title={p.page_a11y.issues.map((i) => i.first).filter(Boolean).join("\n")}>
+              <p className="mt-1.5 text-[13px] text-muted" title={p.page_a11y.issues.map((i) => i.first).filter(Boolean).join("\n")}>
                 Accessibility: {a11yWords(p.page_a11y).join(", ")}
                 {p.base_change?.a11y_added != null && ` (${p.base_change.a11y_added === 0 ? "none" : p.base_change.a11y_added} new against ${p.base_change.branch})`}
               </p>
@@ -711,7 +712,7 @@ export function PreviewSheet({
             {p.page_speed && (
               <div title="Timed by the browser that took the screenshot">
                 <Dotted
-                  className="mt-1.5 font-mono text-[11px] text-subtle tabular-nums"
+                  className="mt-1.5 text-[12.5px] text-subtle tabular-nums"
                   items={[
                     `load ${duration(p.page_speed.now.load_ms)}${
                       p.page_speed.before && p.page_speed.before.load_ms !== p.page_speed.now.load_ms
@@ -727,7 +728,7 @@ export function PreviewSheet({
               </div>
             )}
             {p.page_speed && (p.page_speed.now.lcp_ms != null || p.page_speed.now.cls != null) && (
-              <p className="mt-0.5 font-mono text-[11px] text-subtle tabular-nums" title="Core Web Vitals, measured by the browser that took the screenshot">
+              <p className="mt-0.5 text-[12.5px] text-subtle tabular-nums" title="Core Web Vitals, measured by the browser that took the screenshot">
                 {[
                   p.page_speed.now.lcp_ms != null ? `LCP ${duration(p.page_speed.now.lcp_ms)}` : "",
                   p.page_speed.now.lcp_ms != null && p.base_change ? thanMain(p.page_speed.now.lcp_ms, p.base_change.lcp_ms, p.base_change.branch) : "",
@@ -754,25 +755,25 @@ export function PreviewSheet({
             <Label>Details</Label>
             <Rows
               rows={[
-                ["repo", p.repo],
-                ...(p.branch ? ([["branch", p.branch]] as [string, string][]) : []),
-                ["head", p.head.slice(0, 12)],
-                ...(p.runs ? ([["runs", `${p.runs.slice(0, 12)} (later pushes touched only ignored paths)`]] as [string, string][]) : []),
-                ["slug", p.slug],
-                ["last visit", since(p.last_active_at)],
-                ...(p.last_reset_at ? ([["last reset", since(p.last_reset_at)]] as [string, string][]) : []),
+                ["Repository", p.repo],
+                ...(p.branch ? ([["Branch", p.branch]] as [string, string][]) : []),
+                ["Commit", p.head.slice(0, 12)],
+                ...(p.runs ? ([["Runs", `${p.runs.slice(0, 12)} (later pushes touched only ignored paths)`]] as [string, string][]) : []),
+                ["Name", p.slug],
+                ["Last visit", since(p.last_active_at)],
+                ...(p.last_reset_at ? ([["Last reset", since(p.last_reset_at)]] as [string, string][]) : []),
                 [
-                  "expires",
+                  "Goes away",
                   p.kept_until && p.kept_until > Date.now()
                     ? `kept until ${new Date(p.kept_until).toLocaleDateString()}`
                     : p.goes_at
-                      ? `goes ${new Date(p.goes_at).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })}`
+                      ? `${new Date(p.goes_at).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })}`
                       : p.expires_at
                       ? new Date(p.expires_at).toLocaleDateString()
                       : "with its pull request",
                 ],
-                ["created by", p.created_by],
-                ...(p.reported_by ? ([["reported by", `${p.reported_by}: the pull request hears from that project's preview, not this one`]] as [string, string][]) : []),
+                ["Made by", p.created_by],
+                ...(p.reported_by ? ([["Reported by", `${p.reported_by}: the pull request hears from that project's preview, not this one`]] as [string, string][]) : []),
               ]}
             />
           </>
@@ -788,8 +789,8 @@ export function PreviewSheet({
           <Errors preview={p} />
         )}
       </div>
-      <div className="border-t border-line px-3 py-2">
-        {error && <p className="mb-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[11.5px] break-words text-danger">{error}</p>}
+      <div className="border-t border-line px-5 py-3">
+        {error && <p className="mb-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[13px] break-words text-danger">{error}</p>}
         {deleting ? (
           <Confirm
             word={p.slug}
@@ -803,7 +804,7 @@ export function PreviewSheet({
             Its services stop, and every data branch and its secrets environment are deleted. The parents stay as they are.
           </Confirm>
         ) : gone ? (
-          <p className="text-[11.5px] text-subtle">
+          <p className="text-[13px] text-subtle">
             <span className="shimmer">Deleting its services and branches…</span>
           </p>
         ) : (
@@ -820,7 +821,7 @@ export function PreviewSheet({
             <button className={small} disabled={busy !== null} onClick={() => run("refresh", () => previewsApi.refresh(p.id))} title="Redeploy its services now">
               <RefreshCw className="size-3.5" /> Refresh
             </button>
-            {retryWords(p, Date.now()) && <span className="font-mono text-[11px] text-subtle">{retryWords(p, Date.now())}</span>}
+            {retryWords(p, Date.now()) && <span className="font-mono text-[12.5px] text-subtle">{retryWords(p, Date.now())}</span>}
             {p.resources.length > 0 && (
               <button className={small} disabled={busy !== null} onClick={() => void resetAll()} title="Branch every resource again from its parent">
                 <RotateCcw className="size-3.5" /> Reset data
@@ -863,7 +864,7 @@ function CheckFiles({ files, check }: { files: { service_id: string; environment
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
   return (
-    <span className="mt-0.5 ml-3.5 flex gap-3 text-[11px]">
+    <span className="mt-0.5 ml-3.5 flex gap-3 text-[12.5px]">
       <button type="button" className="text-accent hover:underline" onClick={() => void open("screenshot")}>
         Screenshot of the failure
       </button>
@@ -877,7 +878,7 @@ function CheckFiles({ files, check }: { files: { service_id: string; environment
 /** Links for someone outside the team, each open until it ends (or is revoked). */
 function Shares({ id }: { id: string }) {
   const [list, setList] = useState<PreviewShare[] | null>(null);
-  const [made, setMade] = useState<string | null>(null);
+  const [made, setMade] = useShownOnce<{ id: string; url: string }>("the link");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [label, setLabel] = useState("");
@@ -892,6 +893,7 @@ function Shares({ id }: { id: string }) {
       live = false;
     };
   }, [id]);
+  const gone = (which: string) => setMade((was) => (was?.id === which ? undefined : was));
   const act = async (fn: () => Promise<void>) => {
     setBusy(true);
     try {
@@ -904,21 +906,26 @@ function Shares({ id }: { id: string }) {
       setBusy(false);
     }
   };
-  if (!list) return error ? <p className="text-[11.5px] text-danger">{error}</p> : null;
+  if (!list) return error ? <p className="text-[13px] text-danger">{error}</p> : null;
   const open = list.filter((x) => !x.revoked && x.expires_at > Date.now());
+  const share = (hours: number) =>
+    act(async () => {
+      const { url, id: link } = await previewsApi.share(id, hours, { label, notes });
+      setMade({ id: link, url }, { name: label.trim() ? `The link for ${label.trim()}` : "A link to the preview", end: () => previewsApi.unshare(id, link) });
+    });
   return (
     <>
       <Label>Share</Label>
-      <p className="text-[11.5px] text-subtle">A link for someone outside the team, open until it ends. Revoke it any time.</p>
+      <p className="text-[13px] text-subtle">A link for someone outside the team, open until it ends. Revoke it any time.</p>
       <input
         value={label}
         onChange={(e) => setLabel(e.target.value)}
         maxLength={60}
         placeholder="Who it's for (optional), e.g. Acme's review"
         aria-label="Who the link is for"
-        className="h-7 w-full rounded-md border border-line-2 bg-canvas px-2 text-[11.5px] outline-none placeholder:text-subtle focus:border-accent/60"
+        className="h-7 w-full rounded-md border border-line-2 bg-canvas px-2 text-[13px] outline-none placeholder:text-subtle focus:border-accent/60"
       />
-      <label className="flex items-center gap-1.5 text-[11.5px] text-muted">
+      <label className="flex items-center gap-1.5 text-[13px] text-muted">
         <input type="checkbox" checked={notes} onChange={(e) => setNotes(e.target.checked)} />
         They may leave notes on the pages (as guests, with a name)
       </label>
@@ -927,39 +934,39 @@ function Shares({ id }: { id: string }) {
           [24, "For a day"],
           [168, "For a week"],
         ].map(([hours, text]) => (
-          <button key={hours} type="button" className={small} disabled={busy} onClick={() => void act(async () => setMade((await previewsApi.share(id, hours as number, { label, notes })).url))}>
+          <button key={hours} type="button" className={small} disabled={busy} onClick={() => void share(hours as number)}>
             {text}
           </button>
         ))}
       </div>
       {made && (
         <div className="flex items-center gap-1.5 rounded-md border border-line-2 bg-canvas px-2 py-1.5">
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={made}>
-            {made}
+          <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]" title={made.url}>
+            {made.url}
           </span>
-          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyOrSay(made)}>
+          <button type="button" className="text-[13px] text-accent hover:underline" onClick={() => void copyOrSay(made.url)}>
             Copy
           </button>
         </div>
       )}
-      {made && <p className="text-[11px] text-subtle">Shown only now: roll keeps no copy of it.</p>}
+      {made && <p className="text-[12.5px] text-subtle">Shown only now: roll keeps no copy of it.</p>}
       {open.length > 0 && (
         <ul className="space-y-1">
           {open.map((x) => (
-            <li key={x.id} className="flex items-center gap-2 text-[11.5px]">
+            <li key={x.id} className="flex items-center gap-2 text-[13px]">
               <span className="font-mono text-subtle">{x.label || x.id}</span>
               <span className="min-w-0 flex-1 truncate text-muted">
                 until {new Date(x.expires_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
                 {x.notes ? " · takes notes" : ""}
               </span>
-              <button type="button" className="text-muted hover:text-danger disabled:opacity-40" disabled={busy} onClick={() => void act(() => previewsApi.unshare(id, x.id))}>
+              <button type="button" className="text-muted hover:text-danger disabled:opacity-40" disabled={busy} onClick={async () => (await confirmAction(`Revoke ${x.label ? `the link for ${x.label}` : "this link"}? Whoever has it can't open the preview any more.`, { action: "Revoke it", danger: false })) && void act(() => previewsApi.unshare(id, x.id).then(() => gone(x.id)))}>
                 Revoke
               </button>
             </li>
           ))}
         </ul>
       )}
-      {error && <p className="text-[11.5px] text-danger">{error}</p>}
+      {error && <p className="text-[13px] text-danger">{error}</p>}
     </>
   );
 }
@@ -967,7 +974,7 @@ function Shares({ id }: { id: string }) {
 /** URLs for webhooks into the private preview (Stripe's, GitHub's): one path each, until revoked. */
 function Webhooks({ id }: { id: string }) {
   const [list, setList] = useState<PreviewWebhook[] | null>(null);
-  const [made, setMade] = useState<string | null>(null);
+  const [made, setMade] = useShownOnce<{ id: string; url: string }>("the webhook's address");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [path, setPath] = useState("");
@@ -982,6 +989,7 @@ function Webhooks({ id }: { id: string }) {
       live = false;
     };
   }, [id]);
+  const gone = (which: string) => setMade((was) => (was?.id === which ? undefined : was));
   const act = async (fn: () => Promise<void>) => {
     setBusy(true);
     try {
@@ -994,18 +1002,21 @@ function Webhooks({ id }: { id: string }) {
       setBusy(false);
     }
   };
-  if (!list) return error ? <p className="text-[11.5px] text-danger">{error}</p> : null;
+  if (!list) return error ? <p className="text-[13px] text-danger">{error}</p> : null;
   const open = list.filter((x) => !x.revoked);
-  const field = "h-7 min-w-0 rounded-md border border-line-2 bg-canvas px-2 text-[11.5px] outline-none placeholder:text-subtle focus:border-accent/60";
+  const field = "h-7 min-w-0 rounded-md border border-line-2 bg-canvas px-2 text-[13px] outline-none placeholder:text-subtle focus:border-accent/60";
   return (
     <>
       <Label>Webhooks</Label>
-      <p className="text-[11.5px] text-subtle">A URL for a webhook (Stripe, GitHub): requests to that one path get in, for as long as the preview lives.</p>
+      <p className="text-[13px] text-subtle">A URL for a webhook (Stripe, GitHub): requests to that one path get in, for as long as the preview lives.</p>
       <form
         className="flex gap-1.5"
         onSubmit={(e) => {
           e.preventDefault();
-          void act(async () => setMade((await previewsApi.webhook(id, path.trim(), label.trim())).url));
+          void act(async () => {
+            const { url, id: hook } = await previewsApi.webhook(id, path.trim(), label.trim());
+            setMade({ id: hook, url }, { name: `The webhook for ${label.trim() || path.trim()}`, unseen: "its address", end: () => previewsApi.unwebhook(id, hook) });
+          });
         }}
       >
         <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="/api/stripe" aria-label="The path it lets in" className={`${field} flex-1 font-mono`} />
@@ -1016,32 +1027,32 @@ function Webhooks({ id }: { id: string }) {
       </form>
       {made && (
         <div className="flex items-center gap-1.5 rounded-md border border-line-2 bg-canvas px-2 py-1.5">
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={made}>
-            {made}
+          <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]" title={made.url}>
+            {made.url}
           </span>
-          <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => void copyOrSay(made)}>
+          <button type="button" className="text-[13px] text-accent hover:underline" onClick={() => void copyOrSay(made.url)}>
             Copy
           </button>
         </div>
       )}
-      {made && <p className="text-[11px] text-subtle">Shown only now: roll keeps no copy of it.</p>}
+      {made && <p className="text-[12.5px] text-subtle">Shown only now: roll keeps no copy of it.</p>}
       {open.length > 0 && (
         <ul className="space-y-1">
           {open.map((x) => (
-            <li key={x.id} className="flex items-center gap-2 text-[11.5px]">
+            <li key={x.id} className="flex items-center gap-2 text-[13px]">
               <span title={x.path} className="min-w-0 truncate font-mono text-subtle">{x.path}</span>
               <span className="min-w-0 flex-1 truncate text-muted">
                 {x.label ? `${x.label} · ` : ""}
                 {x.hits} {x.hits === 1 ? "request" : "requests"}
               </span>
-              <button type="button" className="text-muted hover:text-danger disabled:opacity-40" disabled={busy} onClick={() => void act(() => previewsApi.unwebhook(id, x.id))}>
+              <button type="button" className="text-muted hover:text-danger disabled:opacity-40" disabled={busy} onClick={async () => (await confirmAction(`Revoke the webhook for ${x.label || x.path}? What's sent to its URL doesn't reach the preview any more, and a new one has another URL.`, { action: "Revoke it", danger: false })) && void act(() => previewsApi.unwebhook(id, x.id).then(() => gone(x.id)))}>
                 Revoke
               </button>
             </li>
           ))}
         </ul>
       )}
-      {error && <p className="text-[11.5px] text-danger">{error}</p>}
+      {error && <p className="text-[13px] text-danger">{error}</p>}
     </>
   );
 }
@@ -1066,7 +1077,7 @@ function Vars({ id }: { id: string }) {
   const save = async (change: Record<string, string | null>) => {
     setBusy(true);
     try {
-      setVars((await previewsApi.setVars(id, change)).vars);
+      setVars((await toDo("Change this preview's variables", () => previewsApi.setVars(id, change))).vars);
       setError(null);
       return true;
     } catch (e) {
@@ -1076,15 +1087,15 @@ function Vars({ id }: { id: string }) {
       setBusy(false);
     }
   };
-  if (!vars) return error ? <p className="text-[11.5px] text-danger">{error}</p> : null;
+  if (!vars) return error ? <p className="text-[13px] text-danger">{error}</p> : null;
   return (
     <>
       <Label>Variables</Label>
-      <p className="text-[11.5px] text-subtle">Its own, over the project's. Its services redeploy with them.</p>
+      <p className="mb-2.5 text-[13px] text-subtle">Only for this preview, over the project's own. Its services deploy again when one changes.</p>
       {Object.keys(vars).length > 0 && (
-        <ul className="space-y-1">
+        <ul className="mb-2.5 space-y-1.5">
           {Object.entries(vars).map(([k, v]) => (
-            <li key={k} className="group flex items-center gap-2 font-mono text-[11.5px]">
+            <li key={k} className="group flex items-center gap-2 font-mono text-[13px]">
               <span className="shrink-0">{k}</span>
               <span className="min-w-0 flex-1 truncate text-muted">{v}</span>
               <button className="text-subtle hover:text-danger disabled:opacity-40" disabled={busy} onClick={() => void save({ [k]: null })} aria-label={`Remove ${k}`}>
@@ -1107,10 +1118,10 @@ function Vars({ id }: { id: string }) {
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="NAME" aria-label="Name" spellCheck={false} className={`${input} w-[38%]`} />
         <input value={value} onChange={(e) => setValue(e.target.value)} placeholder="value" aria-label="Value" spellCheck={false} className={`${input} min-w-0 flex-1`} />
         <button type="submit" className={small} disabled={busy || !name.trim()}>
-          Set
+          {Object.hasOwn(vars, name.trim()) ? "Replace it" : "Set"}
         </button>
       </form>
-      {error && <p className="text-[11.5px] text-danger">{error}</p>}
+      {error && <p className="text-[13px] text-danger">{error}</p>}
     </>
   );
 }
@@ -1130,8 +1141,8 @@ function ActivityList({ id, updated }: { id: string; updated: number }) {
       live = false;
     };
   }, [id, updated]);
-  if (error) return <p className="text-[11.5px] text-danger">{error}</p>;
-  if (!items) return <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>;
+  if (error) return <p className="text-[13px] text-danger">{error}</p>;
+  if (!items) return <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>;
   return (
     <>
       {visitors.length > 0 && (
@@ -1139,8 +1150,8 @@ function ActivityList({ id, updated }: { id: string; updated: number }) {
           <Label>Who opened it</Label>
           <ul className="mt-2 space-y-1.5">
             {visitors.map((v) => (
-              <li key={v.who} className="flex gap-2.5 text-[12px]">
-                <span className="w-14 shrink-0 pt-px text-right font-mono text-[10.5px] text-subtle" title={new Date(v.last_at).toLocaleString()}>
+              <li key={v.who} className="flex gap-2.5 text-[13px]">
+                <span className="w-16 shrink-0 text-[12.5px] text-subtle" title={new Date(v.last_at).toLocaleString()}>
                   {since(v.last_at)}
                 </span>
                 <span className="min-w-0 flex-1 truncate font-mono text-soft">{v.who}</span>
@@ -1152,8 +1163,8 @@ function ActivityList({ id, updated }: { id: string; updated: number }) {
       {items.length ? (
         <ol className="space-y-2">
           {items.map((a, i) => (
-            <li key={`${a.at}-${i}`} className="flex gap-2.5 text-[12px]">
-              <span className="w-14 shrink-0 pt-px text-right font-mono text-[10.5px] text-subtle" title={new Date(a.at).toLocaleString()}>
+            <li key={`${a.at}-${i}`} className="flex gap-2.5 text-[13px]">
+              <span className="w-16 shrink-0 text-[12.5px] text-subtle" title={new Date(a.at).toLocaleString()}>
                 {since(a.at)}
               </span>
               <span className="min-w-0 flex-1 break-words text-soft">{a.message}</span>
@@ -1161,7 +1172,7 @@ function ActivityList({ id, updated }: { id: string; updated: number }) {
           ))}
         </ol>
       ) : (
-        <p className="text-[11.5px] text-subtle">Nothing yet.</p>
+        <p className="text-[13px] text-subtle">Nothing yet.</p>
       )}
     </>
   );
@@ -1256,7 +1267,7 @@ function Screenshot({
             const groups = (["Pages", "Views", "States", "Stories"] as const).map((g) => [g, all.filter((x) => pageGroup(x) === g)] as const).filter(([, xs]) => xs.length);
             return groups.map(([g, xs]) => (
               <div key={g} className="flex items-start gap-1" role="group" aria-label={g}>
-                {groups.length > 1 && <span className="w-12 shrink-0 pt-1 text-[10.5px] text-subtle">{g}</span>}
+                {groups.length > 1 && <span className="w-12 shrink-0 pt-1 text-[12px] text-subtle">{g}</span>}
                 <div className="flex min-w-0 flex-wrap gap-1">
           {xs.map((x) => (
             <button
@@ -1270,7 +1281,7 @@ function Screenshot({
                 setMain(false);
               }}
               aria-pressed={path === x}
-              className={`h-6 max-w-40 truncate rounded-md border px-1.5 font-mono text-[11px] transition-colors ${path === x ? "border-line-2 bg-panel text-fg" : "border-transparent text-muted hover:text-fg"}`}
+              className={`h-6 max-w-40 truncate rounded-md border px-1.5 font-mono text-[12.5px] transition-colors ${path === x ? "border-line-2 bg-panel text-fg" : "border-transparent text-muted hover:text-fg"}`}
             >
               {pageLabel(x)}
             </button>
@@ -1281,15 +1292,15 @@ function Screenshot({
           })()}
         </div>
       )}
-      {diff && <p className="mb-1 text-[11.5px] text-subtle">Marked: what differs from {baseChange ? baseChange.branch : "the push before"}.</p>}
+      {diff && <p className="mb-1 text-[13px] text-subtle">Marked: what differs from {baseChange ? baseChange.branch : "the push before"}.</p>}
       {other && other.errors > 0 && (
-        <p className="mb-1 text-[11.5px] text-danger">
+        <p className="mb-1 text-[13px] text-danger">
           {other.errors} {other.errors === 1 ? "error" : "errors"} while it loaded.
         </p>
       )}
       {other && <PageChecks page={other} branch={baseChange?.branch ?? "main"} />}
       {baseChange && (
-        <p className="mb-1 text-[11.5px] text-subtle">
+        <p className="mb-1 text-[13px] text-subtle">
           {main
             ? `On ${baseChange.branch}${baseChange.head ? ` at ${baseChange.head.replace(/^cs_/, "").slice(0, 10)}, where this pull request left it` : ""}.`
             : (() => {
@@ -1299,7 +1310,7 @@ function Screenshot({
         </p>
       )}
       {change && (
-        <p className="mb-1.5 text-[11.5px] text-subtle">
+        <p className="mb-1.5 text-[13px] text-subtle">
           {(() => {
             if (before) return `At ${since}, before this push.`;
             const pct = phone ? change.phone_percent : change.percent;
@@ -1313,11 +1324,11 @@ function Screenshot({
           <img
             src={src}
             alt={other ? `The first service's ${other.path}` : phone ? "The first service's page at a phone's width" : "The first service's page"}
-            className={`max-h-56 rounded-lg border border-line-2 object-cover object-top ${phone && !other ? "mx-auto w-28" : "w-full"}`}
+            className={`max-h-72 rounded-xl border border-line-2 object-cover object-top ${phone && !other ? "mx-auto w-28" : "w-full"}`}
           />
         </a>
       ) : (
-        <p className="text-[11.5px] text-muted">No screenshot of {path} yet.</p>
+        <p className="text-[13px] text-muted">No screenshot of {path} yet.</p>
       )}
     </>
   );
@@ -1354,7 +1365,7 @@ function PageChecks({ page, branch }: { page: PageCheck; branch: string }) {
   const slow = stepSlower(page.step_ms, page.against?.step_ms);
   if (!page.step && !page.base_none && !page.play && !slow && !a11y.length && !seo.length && !broken.length && !page.against?.text?.added_n && !page.against?.text?.removed_n) return null;
   return (
-    <div className="mb-1.5 space-y-0.5 text-[11.5px]">
+    <div className="mb-1.5 space-y-0.5 text-[13px]">
       {page.step && page.step_at ? (
         <p className="break-words text-danger">
           Its flow failed at step {page.step_at}: {page.step}
@@ -1377,10 +1388,10 @@ function PageChecks({ page, branch }: { page: PageCheck; branch: string }) {
           {page.play_step && (
             <>
               {" at "}
-              <span className="font-mono text-[11px]">{page.play_step}</span>
+              <span className="font-mono text-[12.5px]">{page.play_step}</span>
             </>
           )}
-          : {page.play_error ? <span className="font-mono text-[11px]">{page.play_error}</span> : "the story's play function, or its render, threw."}
+          : {page.play_error ? <span className="font-mono text-[12.5px]">{page.play_error}</span> : "the story's play function, or its render, threw."}
         </p>
       )}
       {page.play === "passed" && <p className="text-soft">Its interaction test passed.</p>}
@@ -1391,7 +1402,7 @@ function PageChecks({ page, branch }: { page: PageCheck; branch: string }) {
       )}
       {broken.length > 0 && (
         <p className="break-words text-danger">
-          {broken.length} broken {broken.length === 1 ? "link" : "links"}: <span className="font-mono text-[11px]">{broken.map((b) => `${b.path} ${b.status || "no answer"}`).join(", ")}</span>
+          {broken.length} broken {broken.length === 1 ? "link" : "links"}: <span className="font-mono text-[12.5px]">{broken.map((b) => `${b.path} ${b.status || "no answer"}`).join(", ")}</span>
           {new_(page.against?.links_added)}
         </p>
       )}
@@ -1422,7 +1433,7 @@ function RegressionsAccept({ p }: { p: Preview }) {
   const routes = p.slower_routes?.routes.length ?? 0;
   const errors = p.new_errors?.total ?? 0;
   if (!p.regressions || !p.change || routes + errors === 0) return null;
-  if (p.regressions_accepted) return <p className="mb-3 text-[11.5px] text-subtle">Its regressions against main were accepted by {p.regressions_accepted.by} at this push.</p>;
+  if (p.regressions_accepted) return <p className="mb-3 text-[13px] text-subtle">Its regressions against main were accepted by {p.regressions_accepted.by} at this push.</p>;
   const accept = async () => {
     setBusy(true);
     setError(null);
@@ -1435,9 +1446,9 @@ function RegressionsAccept({ p }: { p: Preview }) {
     }
   };
   return (
-    <div className="mb-3 flex flex-wrap items-center gap-2 text-[11.5px]">
+    <div className="mb-3 flex flex-wrap items-center gap-2 text-[13px]">
       <span className="text-muted">{p.regressions === "required" ? "They keep it from landing until they're fixed or accepted." : "They fail roll/regressions until they're fixed or accepted."}</span>
-      <button type="button" disabled={busy} onClick={() => void accept()} className="h-6 rounded-md border border-line-2 px-2 hover:bg-fg/[0.05] disabled:opacity-50">
+      <button type="button" disabled={busy} onClick={() => void accept()} className="h-7 rounded-md border border-line-2 px-2 hover:bg-fg/[0.05] disabled:opacity-50">
         Accept them
       </button>
       {error && <span className="text-danger">{error}</span>}
@@ -1481,13 +1492,13 @@ function VerdictStrip({ p, onTab }: { p: Preview; onTab: (tab: "Requests" | "Err
     for (const ms of [50, 300, 900]) setTimeout(go, ms);
   };
   if (!items.length) {
-    return p.base_change ? <p className="mb-3 text-[11.5px] text-subtle">Nothing new against {p.base_change.branch}: its pages, API and checks are as they were.</p> : null;
+    return p.base_change ? <p className="mb-3 text-[13px] text-subtle">Nothing new against {p.base_change.branch}: its pages, API and checks are as they were.</p> : null;
   }
-  const tone = { danger: "border-danger/40 text-danger", attention: "border-accent/40 text-accent", note: "border-line-2 text-muted" } as const;
+  const tone = { danger: "bg-danger/12 text-danger hover:bg-danger/20", attention: "bg-accent/12 text-accent hover:bg-accent/20", note: "bg-fg/[0.06] text-soft hover:bg-fg/[0.1]" } as const;
   return (
     <div className="mb-3 flex flex-wrap gap-1.5" role="list" aria-label="What changed">
       {items.map((v, i) => (
-        <button key={i} role="listitem" type="button" onClick={() => jump(v.target)} className={`h-6 rounded-md border px-2 text-[11.5px] hover:bg-fg/[0.05] ${tone[v.tone]}`}>
+        <button key={i} role="listitem" type="button" onClick={() => jump(v.target)} className={`h-7 rounded-full px-3 text-[13px] transition-colors ${tone[v.tone]}`}>
           {v.text}
         </button>
       ))}
@@ -1526,7 +1537,7 @@ function Promote({ preview: p }: { preview: Preview }) {
   if (!services.length) return null;
   const env = `pv-${p.id.replace(/^pv_/, "")}`;
   return (
-    <div className="mt-1.5 text-[11.5px]">
+    <div className="mt-1.5 text-[13px]">
       {done && <p className="text-subtle">Promoting {done} to production: its build, not built again (roll apps).</p>}
       {error && <p className="break-words text-danger">{error}</p>}
       <div className="flex flex-wrap gap-1.5">
@@ -1535,7 +1546,7 @@ function Promote({ preview: p }: { preview: Preview }) {
             key={s.id}
             type="button"
             onClick={() => setAsking(s)}
-            className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05]"
+            className="h-7 rounded-md border border-line-2 px-2 text-[13px] text-fg hover:bg-fg/[0.05]"
             title="Deploy this preview's build of it to production as is, with production's variables"
           >
             Promote {s.name} to production
@@ -1601,7 +1612,7 @@ function NoteRequests({ previewId, requests }: { previewId: string; requests: Re
               <span className="text-subtle">{r.ms} ms</span>
             </>
           );
-          const line = "flex w-full items-baseline gap-2 px-2.5 py-1 font-mono text-[10.5px]";
+          const line = "flex w-full items-baseline gap-2 px-2.5 py-1 font-mono text-[12px]";
           return (
             <div key={`${r.at}-${i}`} className="border-b border-line last:border-b-0">
               {r.trace ? (
@@ -1710,11 +1721,11 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [change, review]);
-  if (error) return <p className="text-[11.5px] text-danger">{error}</p>;
-  if (state === "done") return <p className="text-[11.5px] text-subtle">This note is resolved: the page no longer lists it.</p>;
-  const button = "h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] whitespace-nowrap text-fg hover:bg-fg/[0.05] disabled:opacity-40";
+  if (error) return <p className="text-[13px] text-danger">{error}</p>;
+  if (state === "done") return <p className="text-[13px] text-subtle">This note is resolved: the page no longer lists it.</p>;
+  const button = "h-7 shrink-0 rounded-md border border-line-2 px-2 text-[13px] whitespace-nowrap text-fg hover:bg-fg/[0.05] disabled:opacity-40";
   return (
-    <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[11.5px] inset-shadow-highlight">
+    <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[13px] inset-shadow-highlight">
       <p className="text-muted">A note on the preview's page</p>
       {note && (
         <p className="mt-1 break-words text-fg">
@@ -1726,9 +1737,9 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         <figure className="mt-1.5">
           <img src={crop.url} alt={crop.own ? "Their screen when they left the note" : "The part of the page the note is about"} className="max-h-48 max-w-full rounded-md border border-line-2" />
           {crop.own ? (
-            <figcaption className="mt-0.5 text-[10.5px] text-subtle">Their own screen, from their browser</figcaption>
+            <figcaption className="mt-0.5 text-[12px] text-subtle">Their own screen, from their browser</figcaption>
           ) : (
-            crop.as && <figcaption className="mt-0.5 font-mono text-[10.5px] text-subtle">As they saw it: {crop.as}</figcaption>
+            crop.as && <figcaption className="mt-0.5 font-mono text-[12px] text-subtle">As they saw it: {crop.as}</figcaption>
           )}
         </figure>
       )}
@@ -1749,7 +1760,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         onValue={setReply}
         placeholder="Reply…"
         rows={2}
-        className="mt-2 w-full rounded-md border border-line-2 bg-canvas px-2 py-1.5 text-[11.5px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60"
+        className="mt-2 w-full rounded-md border border-line-2 bg-canvas px-2 py-1.5 text-[13px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60"
       />
       <div className="mt-1.5 flex flex-wrap justify-end gap-1.5">
         <button
@@ -1823,14 +1834,14 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         )}
       </div>
       {made !== null && where.repo && (
-        <p className="mt-1 text-right text-[11px]">
+        <p className="mt-1 text-right text-[12.5px]">
           <a href={`/${where.repo}/work`} className="text-accent hover:underline">
             Open the repo's work
           </a>
         </p>
       )}
       {asked && where.repo && where.number !== null && (
-        <p className="mt-1 text-right text-[11px]">
+        <p className="mt-1 text-right text-[12.5px]">
           <a href={`/${where.repo}/changes/${where.number}`} className="text-accent hover:underline">
             @{asked} answers on the change
           </a>
@@ -1859,25 +1870,25 @@ function Mail({ id }: { id: string }) {
   return (
     <>
       <Label>Mail caught ({list.length})</Label>
-      <div className="rounded-lg border border-line-2 bg-raised inset-shadow-highlight">
+      <div className="rounded-xl border border-line-2 bg-raised inset-shadow-highlight">
         {list.map((m) => (
-          <div key={m.id} className="border-t border-line px-2.5 py-1.5 first:border-t-0">
+          <div key={m.id} className="border-t border-line px-3.5 py-2.5 first:border-t-0">
             <button
               type="button"
               onClick={async () => setOpen(open?.id === m.id ? null : { id: m.id, text: await previewsApi.mailText(id, m.id).catch(errorText) })}
               aria-expanded={open?.id === m.id}
-              className="flex w-full min-w-0 items-center gap-2 text-left text-[11.5px]"
+              className="flex w-full min-w-0 items-center gap-2 text-left text-[13px]"
             >
               <span className="truncate">{m.subject ?? "(no subject)"}</span>
-              <span className="ml-auto shrink-0 truncate font-mono text-[10.5px] text-subtle">to {m.to.join(", ")}</span>
+              <span className="ml-auto shrink-0 truncate font-mono text-[12px] text-subtle">to {m.to.join(", ")}</span>
             </button>
             {open?.id === m.id && (
-              <pre className="mt-1 max-h-56 overflow-auto rounded-md border border-line px-2 py-1.5 font-mono text-[10.5px] whitespace-pre-wrap [overflow-wrap:anywhere] text-muted">{open.text}</pre>
+              <pre className="mt-1 max-h-56 overflow-auto rounded-md border border-line px-2 py-1.5 font-mono text-[12px] whitespace-pre-wrap [overflow-wrap:anywhere] text-muted">{open.text}</pre>
             )}
           </div>
         ))}
       </div>
-      <p className="mt-1 text-[11px] text-subtle">Its services' mail stops here: nobody in its data got it.</p>
+      <p className="mt-1 text-[12.5px] text-subtle">Its services' mail stops here: nobody in its data got it.</p>
     </>
   );
 }
@@ -1905,7 +1916,7 @@ function CopyConnection({ previewId, kind, parent, name }: { previewId: string; 
       }}
       aria-label={`Copy ${name}'s connection`}
       title={state === "copied" ? "Copied" : state === "none" ? "No connection to copy" : "Copy its connection (the branch's own credentials)"}
-      className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
+      className="grid size-7 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
     >
       {state === "copied" ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
     </button>
@@ -1940,10 +1951,10 @@ function useServiceMetrics(p: Preview): Map<string, ServiceMetrics> {
   return m;
 }
 
-/** `0.25 CPU · 96 of 256 MB`. */
+/** `0.25 CPU, 96 of 256 MB`. */
 function metricsText(m: ServiceMetrics): string {
   const mb = Math.round(m.memory_bytes / (1024 * 1024));
-  return `${m.cpu < 0.01 ? "0" : m.cpu.toFixed(2)} CPU · ${mb}${m.memory_mb > 0 ? ` of ${m.memory_mb}` : ""} MB`;
+  return `${m.cpu < 0.01 ? "0" : m.cpu.toFixed(2)} CPU, ${mb}${m.memory_mb > 0 ? ` of ${m.memory_mb}` : ""} MB`;
 }
 
 /** Its latest requests through roll (Vercel's request log): newest first, errors at a glance. */
@@ -1958,7 +1969,7 @@ function Replay({ preview: p }: { preview: Preview }) {
   const ran = (r?.requests.length ?? 0) - refused;
   const said = (s: number) => (s === 0 ? "no answer" : String(s));
   return (
-    <div className="mb-3 flex flex-col gap-1.5 rounded-lg border border-line-2 bg-canvas px-2.5 py-2 text-[11.5px]">
+    <div className="mb-3 flex flex-col gap-1.5 rounded-lg border border-line-2 bg-canvas px-2.5 py-2 text-[13px]">
       <div className="flex items-center gap-2">
         <span className="min-w-0 flex-1 text-muted">
           {!r ? "Replay its recent requests against main's preview." : r.ok === null ? "Replaying against main's preview…" : r.error ? `Couldn't replay: ${r.error}` : differs.length ? `${differs.length} of ${r.requests.length} answered differently from main's` : ran === 0 ? "Nothing was exercised: both sides refused every request" : `All ${ran} exercised answered as main's did`}
@@ -1977,13 +1988,13 @@ function Replay({ preview: p }: { preview: Preview }) {
               setBusy(false);
             }
           }}
-          className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
+          className="h-7 rounded-md border border-line-2 px-2 text-[13px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
         >
           {r ? "Replay again" : "Replay"}
         </button>
       </div>
       {differs.slice(0, 8).map((q) => (
-        <p key={`${q.service}${q.method}${q.path}`} className="min-w-0 break-words font-mono text-[10.5px] text-danger">
+        <p key={`${q.service}${q.method}${q.path}`} className="min-w-0 break-words font-mono text-[12px] text-danger">
           {q.method && q.method !== "GET" ? `${q.method} ` : ""}{q.path} {said(q.status)} (main {said(q.main_status)}){q.removed.length ? ` · lost ${q.removed.slice(0, 4).join(", ")}` : ""}
         </p>
       ))}
@@ -2017,7 +2028,7 @@ function Requests({ preview: p }: { preview: Preview }) {
     <>
       {p.change && <Replay preview={p} />}
       <div className="mb-2 flex items-center gap-2">
-        <label className="flex flex-1 items-center gap-1.5 text-[11.5px] text-muted">
+        <label className="flex flex-1 items-center gap-1.5 text-[13px] text-muted">
           <input type="checkbox" checked={errorsOnly} onChange={(e) => setErrorsOnly(e.target.checked)} className="accent-accent" />
           Errors only (4xx, 5xx)
         </label>
@@ -2026,15 +2037,15 @@ function Requests({ preview: p }: { preview: Preview }) {
         </button>
       </div>
       {error ? (
-        <p className="text-[11.5px] text-danger">{error}</p>
+        <p className="text-[13px] text-danger">{error}</p>
       ) : !list ? (
-        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
+        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : !shown.length ? (
-        <p className="text-[11.5px] text-subtle">{list.length ? "No errors among its latest requests." : "No requests through roll yet (services on roll apps keep their own)."}</p>
+        <p className="text-[13px] text-subtle">{list.length ? "No errors among its latest requests." : "No requests through roll yet (services on roll apps keep their own)."}</p>
       ) : (
         <div className="max-h-[60vh] overflow-auto rounded-lg border border-line-2 bg-canvas [scrollbar-width:thin]">
           {shown.map((r, i) => (
-            <div key={`${r.at}-${i}`} className="flex items-baseline gap-2 border-b border-line px-2.5 py-1 font-mono text-[10.5px] last:border-b-0">
+            <div key={`${r.at}-${i}`} className="flex items-baseline gap-2 border-b border-line px-2.5 py-1 font-mono text-[12px] last:border-b-0">
               <span className="text-subtle">{new Date(r.at).toLocaleTimeString()}</span>
               <span className={r.status >= 500 ? "text-danger" : r.status >= 400 ? "text-fg" : "text-muted"}>{r.status}</span>
               <span className="text-muted">{r.method}</span>
@@ -2085,19 +2096,19 @@ function Traces({ preview: p, n }: { preview: Preview; n: number }) {
   return (
     <div className="mt-3 border-t border-line pt-3" data-section="routes">
       <Label>Traces</Label>
-      {error && <p className="mb-1.5 text-[11.5px] text-danger">{error}</p>}
+      {error && <p className="mb-1.5 text-[13px] text-danger">{error}</p>}
       {routes.length > 0 && (
         <div className="mb-2 rounded-lg border border-line-2 bg-canvas">
           {/* A route a row of its own: its name the full width (a sheet is narrow), its times under it. */}
           {routes.slice(0, 12).map((r) => (
             <div key={r.name} className="border-b border-line px-2.5 py-1 font-mono last:border-b-0" title={r.slower ? "clearly slower than main's preview" : undefined}>
-              <div className="flex items-baseline gap-2 text-[10.5px]">
+              <div className="flex items-baseline gap-2 text-[12px]">
                 <span className={`min-w-0 flex-1 truncate ${r.slower || r.over_budget ? "text-danger" : "text-soft"}`} title={r.name}>
                   {r.name}
                 </span>
                 {r.repeated && <RepeatedTag repeated={r.repeated} />}
               </div>
-              <div className="flex flex-wrap gap-x-3 text-[10px] text-subtle tabular-nums">
+              <div className="flex flex-wrap gap-x-3 text-[11.5px] text-subtle tabular-nums">
                 <span>{r.count}×</span>
                 <span className={r.slower || r.over_budget ? "text-danger" : "text-muted"}>p50 {r.p50_ms} ms</span>
                 {r.budget_ms != null && <span className={r.over_budget ? "text-danger" : ""}>budget {r.budget_ms} ms</span>}
@@ -2116,7 +2127,7 @@ function Traces({ preview: p, n }: { preview: Preview; n: number }) {
       <div className="max-h-[50vh] overflow-auto rounded-lg border border-line-2 bg-canvas [scrollbar-width:thin]">
         {list.map((t) => (
           <div key={t.trace} className="border-b border-line last:border-b-0">
-            <button onClick={() => void show(t.trace)} className="flex w-full items-baseline gap-2 px-2.5 py-1 text-left font-mono text-[10.5px] hover:bg-fg/[0.04]">
+            <button onClick={() => void show(t.trace)} className="flex w-full items-baseline gap-2 px-2.5 py-1 text-left font-mono text-[12px] hover:bg-fg/[0.04]">
               <span className="text-subtle">{new Date(t.start_ms).toLocaleTimeString()}</span>
               <span className={`min-w-0 flex-1 truncate ${t.error ? "text-danger" : "text-soft"}`} title={t.name}>
                 {t.name}
@@ -2126,7 +2137,7 @@ function Traces({ preview: p, n }: { preview: Preview; n: number }) {
               <span className="text-muted">{t.ms} ms</span>
             </button>
             {open?.trace === t.trace && open.repeated && (
-              <p className="px-2.5 pt-1 font-mono text-[10px] text-danger">
+              <p className="px-2.5 pt-1 font-mono text-[11.5px] text-danger">
                 runs {open.repeated.count}× <span className="text-soft">{open.repeated.statement}</span>. One query a row is an N+1: batch it, or join.
               </p>
             )}
@@ -2141,7 +2152,7 @@ function Traces({ preview: p, n }: { preview: Preview; n: number }) {
 /** A statement a trace runs many times (Sentry's N+1), the statement in its title. */
 function RepeatedTag({ repeated }: { repeated: Repeated }) {
   return (
-    <span className="shrink-0 rounded border border-danger/40 px-1 text-[9.5px] text-danger" title={`${repeated.count}× ${repeated.statement}`}>
+    <span className="shrink-0 rounded border border-danger/40 px-1 text-[11px] text-danger" title={`${repeated.count}× ${repeated.statement}`}>
       N+1
     </span>
   );
@@ -2154,7 +2165,7 @@ function Waterfall({ spans }: { spans: TraceSpan[] }) {
   return (
     <div className="space-y-0.5 px-2.5 pt-0.5 pb-2">
       {spans.map((s) => (
-        <div key={s.span} className="font-mono text-[10px]" title={(s.attrs ?? []).map(([k, v]) => `${k}=${v}`).join("\n")}>
+        <div key={s.span} className="font-mono text-[11.5px]" title={(s.attrs ?? []).map(([k, v]) => `${k}=${v}`).join("\n")}>
           <div className="flex items-baseline gap-2">
             <span title={s.name} className={`min-w-0 flex-1 truncate ${s.error ? "text-danger" : "text-muted"}`}>{s.name}</span>
             <span className="text-subtle">{Math.round((s.end - s.start) / 1e6)} ms</span>
@@ -2185,7 +2196,7 @@ function ErrorTrace({ preview: p, trace }: { preview: Pick<Preview, "id">; trace
   const ms = spans?.length ? Math.round((Math.max(...spans.map((s) => s.end)) - Math.min(...spans.map((s) => s.start))) / 1e6) : 0;
   return (
     <div className="rise border-t border-line pt-1.5">
-      <p className="px-2.5 font-mono text-[10px] text-subtle">
+      <p className="px-2.5 font-mono text-[11.5px] text-subtle">
         {error ? <span className="text-danger">{error}</span> : spans ? `its request's trace: ${spans.length} spans, ${ms} ms` : "its request's trace…"}
       </p>
       {spans && <Waterfall spans={spans} />}
@@ -2227,7 +2238,7 @@ function Errors({ preview: p }: { preview: Preview }) {
           aria-label="Span"
           value={minutes}
           onChange={(e) => setMinutes(Number(e.target.value))}
-          className="h-7 min-w-0 flex-1 rounded-md border border-line-2 bg-canvas px-2 text-[11.5px] outline-none focus:border-accent/60"
+          className="h-7 min-w-0 flex-1 rounded-md border border-line-2 bg-canvas px-2 text-[13px] outline-none focus:border-accent/60"
         >
           {ERROR_SPANS.map(([m, label]) => (
             <option key={m} value={m}>
@@ -2240,11 +2251,11 @@ function Errors({ preview: p }: { preview: Preview }) {
         </button>
       </div>
       {error ? (
-        <p className="text-[11.5px] text-danger">{error}</p>
+        <p className="text-[13px] text-danger">{error}</p>
       ) : !list ? (
-        <div className="text-[11.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
+        <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       ) : !list.length ? (
-        <p className="text-[11.5px] text-subtle">No errors in its output.</p>
+        <p className="text-[13px] text-subtle">No errors in its output.</p>
       ) : (
         <ul className="overflow-hidden rounded-lg border border-line-2 bg-canvas" aria-label="Errors">
           {list.map((g) => {
@@ -2253,19 +2264,19 @@ function Errors({ preview: p }: { preview: Preview }) {
             return (
               <li key={key} className="border-b border-line last:border-b-0">
                 <button onClick={() => setOpen(shown ? null : key)} aria-expanded={shown} className="flex w-full items-baseline gap-2 px-2.5 py-1.5 text-left hover:bg-fg/[0.03]">
-                  <span className="w-9 shrink-0 text-right font-mono text-[10.5px] text-danger tabular-nums" title={`${g.count} since ${new Date(g.first_seen).toLocaleString()}`}>
+                  <span className="w-9 shrink-0 text-right font-mono text-[12px] text-danger tabular-nums" title={`${g.count} since ${new Date(g.first_seen).toLocaleString()}`}>
                     {g.count > 999 ? "999+" : `${g.count}×`}
                   </span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-soft" title={g.title}>
+                  <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-soft" title={g.title}>
                     {g.title}
                   </span>
-                  {several && <span className="shrink-0 font-mono text-[10.5px] text-subtle">{g.service}</span>}
-                  <span className="shrink-0 text-[10.5px] text-subtle" title={new Date(g.last_seen).toLocaleString()}>
+                  {several && <span className="shrink-0 font-mono text-[12px] text-subtle">{g.service}</span>}
+                  <span className="shrink-0 text-[12px] text-subtle" title={new Date(g.last_seen).toLocaleString()}>
                     {since(g.last_seen)}
                   </span>
                 </button>
                 {shown && (
-                  <pre className="rise max-h-[40vh] overflow-auto border-t border-line px-2.5 py-2 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap text-soft [scrollbar-width:thin]">{g.sample}</pre>
+                  <pre className="rise max-h-[40vh] overflow-auto border-t border-line px-2.5 py-2 font-mono text-[12px] leading-relaxed whitespace-pre-wrap text-soft [scrollbar-width:thin]">{g.sample}</pre>
                 )}
                 {shown && g.trace && <ErrorTrace preview={p} trace={g.trace} />}
                 {shown && p.repo && <ErrorWork preview={p} group={g} />}
@@ -2316,12 +2327,12 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
       <Label>
         <span>Restore points</span>
       </Label>
-      <div className="rounded-lg border border-line-2 bg-raised inset-shadow-highlight">
+      <div className="rounded-xl border border-line-2 bg-raised inset-shadow-highlight">
         {points?.points.map((pt) => (
-          <div key={pt.id} className="flex items-center gap-2 border-t border-line px-2.5 py-1.5 first:border-t-0">
+          <div key={pt.id} className="flex items-center gap-2 border-t border-line px-3.5 py-2.5 first:border-t-0">
             <div className="min-w-0 flex-1 leading-tight">
-              <div className="truncate text-[11.5px]">{pt.label || "Restore point"}</div>
-              <div className="mt-0.5 truncate font-mono text-[10.5px] text-subtle">
+              <div className="truncate text-[13px]">{pt.label || "Restore point"}</div>
+              <div className="mt-0.5 truncate text-[12.5px] text-subtle">
                 {since(pt.at)} · {pt.by} · {pt.data.join(", ")}
               </div>
             </div>
@@ -2332,7 +2343,7 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
                   run(`restore:${pt.id}`, () => previewsApi.restorePoint(previewId, pt.id));
               }}
               title="Put the data back as this point left it: its services sleep meanwhile, and the seed doesn't run again"
-              className="min-h-6 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
+              className="min-h-7 shrink-0 rounded-md px-2 py-0.5 text-[12.5px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
             >
               {busy === `restore:${pt.id}` ? <span className="shimmer">Putting back…</span> : "Restore"}
             </button>
@@ -2342,14 +2353,14 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
                 if (await confirmAction(`Delete the restore point "${pt.label || pt.id}"?`)) act(`delete:${pt.id}`, () => previewsApi.deletePoint(previewId, pt.id));
               }}
               aria-label={`Delete ${pt.label || pt.id}`}
-              className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
+              className="grid size-7 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
             >
               <Trash2 className="size-3.5" strokeWidth={1.5} />
             </button>
           </div>
         ))}
         <form
-          className="flex items-center gap-2 border-t border-line px-2.5 py-1.5 first:border-t-0"
+          className="flex items-center gap-2 border-t border-line px-3.5 py-2.5 first:border-t-0"
           onSubmit={(e) => {
             e.preventDefault();
             act("save", async () => {
@@ -2365,14 +2376,14 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
             placeholder={full ? `${points?.max} kept at most: delete one first` : "Label (optional), e.g. before the test run"}
             disabled={full}
             aria-label="Restore point label"
-            className="h-6 min-w-0 flex-1 bg-transparent text-[11.5px] outline-none placeholder:text-subtle"
+            className="h-6 min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
           />
-          <button type="submit" disabled={full || working !== null || !points} className="min-h-6 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40">
+          <button type="submit" disabled={full || working !== null || !points} className="min-h-7 shrink-0 rounded-md px-2 py-0.5 text-[12.5px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40">
             {working === "save" ? <span className="shimmer">Saving…</span> : "Save now"}
           </button>
         </form>
       </div>
-      {error && <p className="mt-1 text-[11.5px] break-words text-danger">{error}</p>}
+      {error && <p className="mt-1 text-[13px] break-words text-danger">{error}</p>}
     </>
   );
 }
@@ -2404,14 +2415,14 @@ function DataBrowser({ previewId, resource }: { previewId: string; resource: str
       live = false;
     };
   }, [previewId, resource, table]);
-  if (error) return <p className="mt-1.5 text-[11.5px] text-danger">{error}</p>;
+  if (error) return <p className="mt-1.5 text-[13px] text-danger">{error}</p>;
   if (!tables) return <div className="mt-1.5"><Connecting shape="lines" rows={2} label="Reading its tables…" /></div>;
   return (
-    <div className="mt-1.5 rounded-lg border border-line-2 bg-canvas p-2 text-[11.5px]">
+    <div className="mt-1.5 rounded-lg border border-line-2 bg-canvas p-2 text-[13px]">
       {!tables.length ? (
         <p className="text-subtle">The branch's role can read no tables.</p>
       ) : (
-        <select aria-label="Table" value={table ?? ""} onChange={(e) => setTable(e.target.value || null)} className="h-7 w-full rounded-md border border-line-2 bg-canvas px-2 font-mono text-[11px] outline-none focus:border-accent/60">
+        <select aria-label="Table" value={table ?? ""} onChange={(e) => setTable(e.target.value || null)} className="h-7 w-full rounded-md border border-line-2 bg-canvas px-2 font-mono text-[12.5px] outline-none focus:border-accent/60">
           <option value="">A table…</option>
           {tables.map((t) => (
             <option key={t.name} value={t.name}>
@@ -2423,7 +2434,7 @@ function DataBrowser({ previewId, resource }: { previewId: string; resource: str
       {table && !rows && <p className="mt-1.5 text-subtle">Reading {table}…</p>}
       {rows && (
         <div className="mt-1.5 max-h-[40vh] overflow-auto [scrollbar-width:thin]">
-          <table className="w-max min-w-full border-collapse font-mono text-[10.5px]">
+          <table className="w-max min-w-full border-collapse font-mono text-[12px]">
             <thead>
               <tr>
                 {rows.columns.map((c) => (
@@ -2458,7 +2469,7 @@ function ErrorWork({ preview: p, group }: { preview: Preview; group: ErrorGroup 
   const [state, setState] = useState<"idle" | "busy" | { made: number } | { error: string }>("idle");
   if (typeof state === "object" && "made" in state)
     return (
-      <p className="border-t border-line px-2.5 py-1.5 text-[11px] text-soft">
+      <p className="border-t border-line px-2.5 py-1.5 text-[12.5px] text-soft">
         Issue #{state.made}
         {" · "}
         <a href={`/${p.repo}/work`} className="text-accent hover:underline">
@@ -2467,7 +2478,7 @@ function ErrorWork({ preview: p, group }: { preview: Preview; group: ErrorGroup 
       </p>
     );
   return (
-    <div className="flex items-center justify-end gap-2 border-t border-line px-2.5 py-1.5 text-[11px]">
+    <div className="flex items-center justify-end gap-2 border-t border-line px-2.5 py-1.5 text-[12.5px]">
       {typeof state === "object" && "error" in state && <span className="mr-auto text-danger">{state.error}</span>}
       <button
         type="button"
@@ -2482,7 +2493,7 @@ function ErrorWork({ preview: p, group }: { preview: Preview; group: ErrorGroup 
             setState({ error: errorText(e) });
           }
         }}
-        className="h-6 rounded-md border border-line-2 px-2 text-fg hover:bg-fg/[0.05] disabled:opacity-40"
+        className="h-7 rounded-md border border-line-2 px-2 text-fg hover:bg-fg/[0.05] disabled:opacity-40"
       >
         {state === "busy" ? "Making…" : "Make an issue"}
       </button>
@@ -2519,7 +2530,7 @@ function Shell({ preview: p }: { preview: Preview }) {
       live = false;
     };
   }, [p.project, env]);
-  if (!p.services.length) return <p className="text-[11.5px] text-subtle">No services, so no shell.</p>;
+  if (!p.services.length) return <p className="text-[13px] text-subtle">No services, so no shell.</p>;
   const apps = onApps[service] ?? null;
   const open = async () => {
     setError(null);
@@ -2541,7 +2552,7 @@ function Shell({ preview: p }: { preview: Preview }) {
           value={service}
           disabled={!!session}
           onChange={(e) => setService(e.target.value)}
-          className="h-7 min-w-0 flex-1 rounded-md border border-line-2 bg-canvas px-2 font-mono text-[11.5px] outline-none focus:border-accent/60"
+          className="h-7 min-w-0 flex-1 rounded-md border border-line-2 bg-canvas px-2 font-mono text-[13px] outline-none focus:border-accent/60"
         >
           {p.services.map((s) => (
             <option key={s.name} value={s.name}>
@@ -2550,11 +2561,11 @@ function Shell({ preview: p }: { preview: Preview }) {
           ))}
         </select>
         {session ? (
-          <button onClick={() => setSession(null)} aria-label="Close the shell" className="flex h-7 items-center gap-1.5 rounded-md border border-line-2 px-2.5 text-[11.5px] text-soft hover:bg-fg/[0.06] hover:text-fg">
+          <button onClick={() => setSession(null)} aria-label="Close the shell" className="flex h-7 items-center gap-1.5 rounded-md border border-line-2 px-2.5 text-[13px] text-soft hover:bg-fg/[0.06] hover:text-fg">
             <X className="size-3.5" /> Close
           </button>
         ) : (
-          <button onClick={() => void open()} disabled={state === "opening"} className="flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[11.5px] font-medium text-canvas disabled:opacity-60">
+          <button onClick={() => void open()} disabled={state === "opening"} className="flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[13px] font-medium text-canvas disabled:opacity-60">
             <SquareTerminal className="size-3.5" /> {state === "opening" ? "Opening…" : state === "ended" ? "Open another" : "Open a shell"}
           </button>
         )}
@@ -2586,8 +2597,8 @@ function Shell({ preview: p }: { preview: Preview }) {
         />
       ) : (
         <>
-          {error && <p className="mb-1.5 text-[11.5px] leading-relaxed text-danger">{error}</p>}
-          <p className="text-[11.5px] leading-relaxed text-subtle">
+          {error && <p className="mb-1.5 text-[13px] leading-relaxed text-danger">{error}</p>}
+          <p className="text-[13px] leading-relaxed text-subtle">
             {state === "ended" ? "The shell ended." : "bash (or sh) in the running service, with the preview's variables and its branches' data, never production's. A service that's asleep is started and kept awake while the shell is open; the activity says who opened it."}{" "}
             From a terminal: <code className="font-mono text-soft">{apps ? `roll apps ssh -s ${service} -e ${env}` : `roll preview shell ${p.id} -s ${service}`}</code>.
           </p>
@@ -2632,15 +2643,15 @@ function FilesAndPorts({ preview: p, service, apps, env }: { preview: Preview; s
             onChange={(e) => setPath(e.target.value)}
             aria-label="A path in the service"
             placeholder="/app/report.csv"
-            className="h-7 min-w-0 flex-1 rounded-md border border-line-2 bg-canvas px-2 font-mono text-[11.5px] outline-none focus:border-accent/60"
+            className="h-7 min-w-0 flex-1 rounded-md border border-line-2 bg-canvas px-2 font-mono text-[13px] outline-none focus:border-accent/60"
           />
-          <button onClick={() => void download()} disabled={busy || !path.trim().startsWith("/")} className="flex h-7 shrink-0 items-center rounded-md border border-line-2 px-2.5 text-[11.5px] text-soft hover:bg-fg/[0.06] hover:text-fg disabled:opacity-50">
+          <button onClick={() => void download()} disabled={busy || !path.trim().startsWith("/")} className="flex h-7 shrink-0 items-center rounded-md border border-line-2 px-2.5 text-[13px] text-soft hover:bg-fg/[0.06] hover:text-fg disabled:opacity-50">
             {busy ? "Reading…" : "Download"}
           </button>
         </div>
       )}
-      {error && <p className="mb-1.5 text-[11.5px] text-danger">{error}</p>}
-      <p className="text-[11.5px] leading-relaxed text-subtle">
+      {error && <p className="mb-1.5 text-[13px] text-danger">{error}</p>}
+      <p className="text-[13px] leading-relaxed text-subtle">
         {apps ? (
           <>
             Files: <code className="font-mono text-soft">roll apps cp -s {service} -e {env} ./file :/tmp/</code>. A port here: <code className="font-mono text-soft">roll apps proxy -s {service} -e {env}</code>.
@@ -2680,7 +2691,7 @@ function RunsWith({ p, s }: { p: Preview; s: PreviewService }) {
   if (!w) return null;
   const head = w.head.replace(/^cs_/, "").slice(0, 10);
   return (
-    <p className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-subtle">
+    <p className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12.5px] text-subtle">
       <span className="shrink-0">Runs</span>
       {w.url && /^https?:\/\//.test(w.url) ? (
         <a href={w.url} target="_blank" rel="noreferrer" className="truncate text-accent hover:underline">
@@ -2690,7 +2701,7 @@ function RunsWith({ p, s }: { p: Preview; s: PreviewService }) {
         <span className="truncate">{w.label}</span>
       )}
       <span className="shrink-0">at</span>
-      <span className="shrink-0 font-mono text-[10.5px]" title={`Asked by ${w.by}. It follows that change until it lands or closes.`}>
+      <span className="shrink-0 font-mono text-[12px]" title={`Asked by ${w.by}. It follows that change until it lands or closes.`}>
         {head}
       </span>
     </p>
@@ -2704,9 +2715,9 @@ function TimelineLine({ p }: { p: Preview }) {
   const shown = t.steps.filter((x) => x.step !== "ready");
   const items = shown.map((x, i) => `${x.step} ${duration(x.at - (i === 0 ? t.started_at : shown[i - 1].at))}`);
   return (
-    <div className="mb-3 flex flex-wrap items-baseline gap-x-1.5 text-[11.5px] text-muted" title={`How ${t.head.replace(/^cs_/, "").slice(0, 10)} came up, step by step`}>
+    <div className="mb-3 flex flex-wrap items-baseline gap-x-1.5 text-[13px] text-muted" title={`How ${t.head.replace(/^cs_/, "").slice(0, 10)} came up, step by step`}>
       <span>{ready ? `Up in ${duration(ready.at - t.started_at)}:` : "So far:"}</span>
-      <Dotted className="font-mono text-[11px] text-subtle tabular-nums" items={items} />
+      <Dotted className="text-[12.5px] text-subtle tabular-nums" items={items} />
     </div>
   );
 }
@@ -2735,11 +2746,11 @@ export function ThreadPopup({ preview, review, close = () => window.close() }: {
         <span className="truncate">{p ? `Note on ${p.title || p.slug}` : "Note"}</span>
       </div>
       {!preview ? (
-        <p className="text-[12.5px] text-muted">This link doesn't name a preview.</p>
+        <p className="text-[13.5px] text-muted">This link doesn't name a preview.</p>
       ) : error ? (
-        <p className="text-[12.5px] text-danger">{error}</p>
+        <p className="text-[13.5px] text-danger">{error}</p>
       ) : !p ? (
-        <p className="shimmer text-[12.5px] text-muted">Opening the preview…</p>
+        <p className="shimmer text-[13.5px] text-muted">Opening the preview…</p>
       ) : (
         <NoteThread previewId={p.id} change={p.change} review={review} where={p} onDone={() => setTimeout(close, 900)} />
       )}
@@ -2752,10 +2763,10 @@ function MainOnChangeLine({ m }: { m: NonNullable<Preview["main_on_change"]> }) 
   const said = (s: number) => (s === 0 ? "no answer" : String(s));
   const broke = m.pages.filter((x) => (x.main_status > 0 && x.main_status < 500) && (x.status === 0 || x.status >= 500));
   const title = "Main's live build, taking no traffic, on a copy of this pull request's branches as its release left them: while the pull request deploys, the version before it serves on this schema";
-  if (m.error) return <span className="min-w-0 break-words text-[11px] text-subtle" title={title}>main's code on this data: {m.error}</span>;
-  if (broke.length === 0) return <span className="text-[11px] text-subtle" title={title}>main's code still answers on this data ({m.pages.length} {m.pages.length === 1 ? "page" : "pages"})</span>;
+  if (m.error) return <span className="min-w-0 break-words text-[12.5px] text-subtle" title={title}>main's code on this data: {m.error}</span>;
+  if (broke.length === 0) return <span className="text-[12.5px] text-subtle" title={title}>main's code still answers on this data ({m.pages.length} {m.pages.length === 1 ? "page" : "pages"})</span>;
   return (
-    <span className="min-w-0 break-words font-mono text-[11px] text-danger tabular-nums" title={title}>
+    <span className="min-w-0 break-words font-mono text-[12.5px] text-danger tabular-nums" title={title}>
       main's code breaks on this data: {broke.slice(0, 3).map((x) => `${x.path} ${said(x.status)} (main ${said(x.main_status)})`).join(" · ")}
     </span>
   );
@@ -2769,9 +2780,9 @@ function PageFromReview({ p, page, busy, gone, run }: { p: Preview; page: string
   const pg = review?.pages.find((x) => x.path === page);
   const label = page === "" ? "Its first page" : pageLabel(page);
   return (
-    <div className="mb-3 flex items-center gap-2 rounded-lg border border-line-2 px-2.5 py-2 text-[11.5px]" aria-label="The page you came from">
+    <div className="mb-3 flex items-center gap-2 rounded-lg border border-line-2 px-2.5 py-2 text-[13px]" aria-label="The page you came from">
       <span className="min-w-0 flex-1 text-muted">
-        <span className="font-mono text-[11px] text-fg">{label}</span>{" "}
+        <span className="font-mono text-[12.5px] text-fg">{label}</span>{" "}
         {!review || !pg
           ? `has nothing to review against ${review?.branch ?? "main"} at this push.`
           : pg.by
@@ -2783,7 +2794,7 @@ function PageFromReview({ p, page, busy, gone, run }: { p: Preview; page: string
           type="button"
           disabled={busy !== null || gone}
           onClick={() => run(`accept:${pg.path}`, () => previewsApi.acceptVisual(p.id, review.head, pg.path))}
-          className="h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
+          className="h-7 shrink-0 rounded-md border border-line-2 px-2 text-[13px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
         >
           {busy === `accept:${pg.path}` ? "Accepting…" : "Accept this page"}
         </button>

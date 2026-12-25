@@ -7,7 +7,7 @@
  * revealed value for as long as it's shown and no longer.
  */
 
-import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncEdit, SyncKind, Health, WhoAmI, Place, Found, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, FindingRef, Dismissal, DismissReason, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, CaRevokeReason, Ca, AcmeSettings, AcmeChange, NewAcmeKey, AcmeDevicePage, NewAcmeDevice, AcmeDevicesAdded, AcmeDevicesRemoved, EstBinding, EstSettings, NewEstBinding, NewEstKey, NewEstProxy, NewEstProxyKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitKeyType, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, SinkTested, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails, RevealRequest, RevealRequestState, NewRevealRequest, Lasting, LastingAccess, RenewedLasting } from "@roll/secrets/types";
+import type { MoveStops, BackupSchedule, NewBackupSchedule, Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncEdit, SyncKind, Health, WhoAmI, Place, Found, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, FindingRef, Dismissal, DismissReason, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, CaRevokeReason, Ca, AcmeSettings, AcmeChange, NewAcmeKey, AcmeDevicePage, NewAcmeDevice, AcmeDevicesAdded, AcmeDevicesRemoved, EstBinding, EstSettings, NewEstBinding, NewEstKey, NewEstProxy, NewEstProxyKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitKeyType, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, SinkTested, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails, RevealRequest, RevealRequestState, NewRevealRequest, Lasting, LastingAccess, RenewedLasting } from "@roll/secrets/types";
 import type { Grant, TokenPage } from "./access-api";
 import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
@@ -90,7 +90,8 @@ export function secretsApi(project: string) {
     deleteByLabel: (label: string) => req<{ deleted: string[] }>("DELETE", `${P}/environments${qs({ label })}`),
     order: (order: string[]) => req<Environment[]>("PUT", `${P}/environments/order`, { order }),
     environment: (env: string) => req<Environment>("GET", E(env)),
-    updateEnvironment: (env: string, patch: { slug?: string; name?: string; expires_at?: number | null; max_age_days?: number | null }) => req<Environment>("PATCH", E(env), patch),
+    /** A new slug that something names answers 409 `confirm_required`, saying what; `confirm` repeats the new slug. */
+    updateEnvironment: (env: string, patch: { slug?: string; name?: string; expires_at?: number | null; max_age_days?: number | null }, confirm?: string) => req<Environment>("PATCH", `${E(env)}${qs({ confirm })}`, patch),
     /** A standard environment is kept for the recovery window; `confirm` repeats the slug when it's protected or something reads it (409 `confirm_required`, naming what breaks); a protected one with approvals answers 202 with the change request that deletes it. */
     deleteEnvironment: (env: string, confirm?: string) => req<EnvironmentDeleted>("DELETE", `${E(env)}${qs({ confirm })}`),
     /** What deleting `env` would do: its secrets, the window, whether it needs a confirm or a change request, and what breaks. */
@@ -323,7 +324,10 @@ export function secretsApi(project: string) {
     gateways: () => req<Gateway[]>("GET", `${P}/gateways`),
     addGateway: (g: { name: string; token?: boolean }) => req<MadeGateway>("POST", `${P}/gateways`, g),
     deleteGateway: (id: string) => req<null>("DELETE", `${P}/gateways/${enc(id)}`),
-    /** Stop the project's scheduled backups (the backups made stay in the bucket). */
+    /** The project's scheduled backups into one of its buckets (admin); null: none. */
+    backupSchedule: () => req<BackupSchedule | null>("GET", `${P}/backup/schedule`),
+    setBackupSchedule: (b: NewBackupSchedule) => req<BackupSchedule>("PUT", `${P}/backup/schedule`, b),
+    /** Stop them (the backups made stay in the bucket). */
     deleteBackupSchedule: () => req<null>("DELETE", `${P}/backup/schedule`),
     updateOutsideDatabase: (id: string, ch: { name?: string; url?: string; ca?: string }) => req<OutsideDatabase>("PATCH", `${P}/outside-databases/${enc(id)}`, ch),
     rotateOutsideAdmin: (id: string) => req<OutsideDatabase>("POST", `${P}/outside-databases/${enc(id)}/rotate-admin`),
@@ -465,6 +469,8 @@ export const secretsGuardrails = () => req<Guardrails>("GET", "/v1/secrets/polic
 /** Every exception to the policy: each project below a floor (its `off_policy` findings), and grants with a secrets rule that outlive `max_token_days` (same 403). */
 export type PolicyReport = { policy: Guardrails; projects: ProjectFindings[]; grants: { id: string; name: string; kind: string; user: string | null; created_at: number; expires_at: number | null }[] };
 export const secretsPolicyReport = () => req<PolicyReport>("GET", "/v1/secrets/policy/report");
+/** What stops in the project a resource is at home in once it moves to another: for its admins (404 for anybody else). `lib/secrets-moves.ts` says it. */
+export const moveStops = (kind: string, ref: string) => req<MoveStops>("GET", `/v1/secrets/moves/${encodeURIComponent(kind)}/${encodeURIComponent(ref)}`);
 /** roll's OIDC issuer, which a GCP pool or an Azure federated credential trusts (public). */
 export const secretsIssuer = () => req<{ issuer: string; jwks_uri: string }>("GET", "/v1/secrets/oidc/.well-known/openid-configuration");
 /** Every project, environment and folder holding `key` (`PREFIX*` for a prefix) that the caller may read. */

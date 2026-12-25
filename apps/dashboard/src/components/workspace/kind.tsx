@@ -15,15 +15,31 @@ export const KIND_ICON: Record<ResourceKind, LucideIcon> = {
   mcp_upstream: Cable,
 };
 
-/** A resource kind's icon on a raised tile. */
+/** The family a kind belongs to, as on the marketing pages: `data-family` sets its colour (`--family`, globals.css). */
+export const KIND_FAMILY: Record<ResourceKind, "data" | "build" | "messaging" | "platform"> = {
+  postgres: "data",
+  redis: "data",
+  nosql: "data",
+  search: "data",
+  bucket: "data",
+  stream: "messaging",
+  queue: "messaging",
+  tasks: "messaging",
+  repo: "build",
+  service: "build",
+  mcp_upstream: "platform",
+};
+
+/** A resource kind's icon on a tile of its family's colour. */
 export function KindTile({ kind, size = 24 }: { kind: ResourceKind; size?: number }) {
   const Icon = KIND_ICON[kind];
   return (
     <span
-      className="grid shrink-0 place-items-center rounded-md border border-line-2 bg-raised text-fg inset-shadow-highlight"
-      style={{ width: size, height: size }}
+      data-family={KIND_FAMILY[kind]}
+      className="grid shrink-0 place-items-center border border-[color-mix(in_oklab,var(--family)_24%,var(--raised))] bg-[color-mix(in_oklab,var(--family)_13%,var(--raised))] text-(--family)"
+      style={{ width: size, height: size, borderRadius: size > 26 ? size * 0.28 : 6 }}
     >
-      <Icon className="size-3.5" />
+      <Icon size={Math.max(14, Math.round(size * 0.48))} strokeWidth={1.75} />
     </span>
   );
 }

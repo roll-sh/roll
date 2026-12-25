@@ -1,0 +1,101 @@
+/* What a bucket's settings have besides the shared parts (../../settings.css). */
+.bs-is { color: var(--muted); font-size: 13px; }
+.ls-setting .bs-says { max-width: 520px; margin: 0 0 10px; }
+.bs-says { max-width: 520px; margin-bottom: 10px; color: var(--muted); font-size: 13px; text-wrap: pretty; }
+.ls-lines + .bs-says { margin-top: 10px; }
+/* In the line it's asked in, as if it weren't there. */
+.bs-sure { display: contents; }
+.ls-setting .bs-none { margin-top: -4px; }
+.bs-none { color: var(--muted); font-size: 13px; }
+.ls-setting .bs-wrong, .bs-wrong { margin: 8px 0 0; color: var(--danger); font-size: 12.5px; }
+/* What a line has to say besides, under it. */
+.ls-line:has(+ .bs-also) { border-bottom: 0; }
+.bs-also { margin-top: -8px; padding: 0 0 12px 25px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12.5px; text-wrap: pretty; }
+.bs-also:last-child { border-bottom: 0; }
+.ls-add:has(+ .ls-add), .ls-add + .ls-add { vertical-align: top; }
+.bs-address { display: flex; min-width: 0; align-items: center; gap: 9px; height: 40px; padding: 0 5px 0 12px; border-radius: 9px; background: color-mix(in oklab, var(--fg) 4%, transparent); color: var(--muted); font-size: 13px; }
+.bs-address > svg { width: 15px; height: 15px; }
+.bs-address code { overflow: hidden; color: var(--fg); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.bs-address span { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bs-of { display: flex; flex: 1; min-width: 180px; align-items: center; gap: 8px; }
+.bs-of svg { width: 14px; height: 14px; color: var(--muted); }
+.bs-of small { margin-left: auto; padding-left: 20px; color: var(--muted); }
+.ls-line > .bs-file { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--fg); text-overflow: ellipsis; cursor: pointer; }
+.ls-line > .bs-file:hover { text-decoration: underline; text-underline-offset: 3px; }
+.ls-line > .bs-late { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ls-line > .bs-to { display: flex; align-items: center; gap: 10px; }
+.bs-to svg { flex: none; width: 15px; height: 15px; color: var(--subtle); }
+.bs-to span { overflow: hidden; text-overflow: ellipsis; }
+.bs-to small { min-width: 0; overflow: hidden; color: var(--subtle); font-size: 12px; flex-shrink: 20; }
+.bs-late[data-bad] { color: var(--danger); }
+/* A name is read before who made it. */
+.ls-line > .bs-below[data-wide] { flex-shrink: 20; }
+/* On a phone nothing of these is cut either: it goes on below. */
+@container rp (width < 480px) {
+  .ls-line > :is(.bs-file, .bs-late) { padding: 11px 0; overflow-wrap: anywhere; text-align: left; white-space: normal; }
+  .bs-address { height: auto; min-height: 40px; padding-block: 6px; }
+  .bs-address > svg { flex: none; }
+  .bs-address code { overflow-wrap: anywhere; white-space: normal; }
+  /* The words go below before the address does. */
+  .bs-address span { min-width: min-content; white-space: normal; }
+}
+.ls-line .bu-copy { margin-right: -8px; }
+.bs-more { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; color: var(--subtle); cursor: pointer; transition: rotate 0.15s ease-out, color 0.12s; }
+.bs-more:hover { color: var(--fg); }
+.bs-more svg { width: 14px; height: 14px; }
+.bs-more[aria-expanded="true"] { rotate: 180deg; }
+.bs-under { padding: 4px 0 12px; border-bottom: 1px solid var(--line); animation: ls-in 0.16s ease-out; }
+.ls-folded .bs-under .ls-setting { padding: 7px 0; border: 0; }
+.bs-under .ls-setting strong { color: var(--muted); font-size: 13px; }
+.bs-policy { display: block; width: 100%; padding: 11px 13px; border: 1px solid var(--line-3); border-radius: 9px; outline: none; background: var(--canvas); font: 12px/19px var(--font-geist-mono); overflow: auto; resize: vertical; }
+.bs-policy:focus { border-color: var(--accent); }
+.bs-policy[aria-invalid="true"] { border-color: var(--danger); }
+.bs-acts { display: flex; gap: 8px; margin-top: 10px; }
+.bs-secret { display: flex; align-items: center; gap: 8px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.ls-setting .bs-secret p { flex: 1; margin: 0; }
+.bs-secret code { font-size: 12px; white-space: nowrap; }
+.bs-secret .ls-button { height: 32px; padding: 0 12px; font-size: 13px; }
+.bs-link { display: inline-flex; align-items: center; gap: 6px; color: var(--accent); }
+.bs-link svg { width: 13px; height: 13px; }
+.bs-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+/* Several things that are saved together. */
+.bs-form { margin: 10px 0; padding: 14px 16px 16px; border: 1px solid var(--line-2); border-radius: 11px; background: color-mix(in oklab, var(--fg) 2.5%, transparent); animation: ls-in 0.16s ease-out; }
+.bs-row { display: grid; grid-template-columns: 168px minmax(0, 1fr); align-items: start; gap: 6px 16px; padding: 5px 0; }
+.bs-row > span { color: var(--muted); font-size: 13px; line-height: 34px; }
+.bs-row > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; min-height: 34px; }
+.bs-field { display: flex; flex: 1 1 150px; align-items: center; height: 34px; padding: 0 11px; border: 1px solid var(--line-3); border-radius: 8px; color: var(--muted); font-size: 13px; cursor: text; }
+.bs-field:focus-within { border-color: var(--accent); }
+.bs-field[data-short] { flex: 0 0 120px; }
+.bs-field input { flex: 1; width: 0; min-width: 0; color: var(--fg); outline: none; }
+.bs-field input::placeholder { color: var(--subtle); }
+.bs-field input:placeholder-shown + span { display: none; }
+.bs-chip { height: 30px; padding: 0 11px; border: 1px solid var(--line-2); border-radius: 8px; color: var(--muted); font-size: 12.5px; white-space: nowrap; cursor: pointer; transition: color 0.12s, background-color 0.12s, border-color 0.12s; }
+.bs-chip:hover { color: var(--fg); }
+.bs-chip[aria-pressed="true"] { border-color: var(--line-3); background: color-mix(in oklab, var(--fg) 11%, transparent); color: var(--fg); }
+.bs-chip[data-more] { border-color: transparent; }
+.ls-setting .bs-form > p, .bs-form > p { max-width: none; margin: 8px 0 0; font-size: 13px; }
+.ls-setting .bs-form > p[role="alert"], .bs-form > p[role="alert"] { color: var(--danger); }
+.bs-form footer { display: flex; gap: 8px; margin-top: 12px; }
+/* Who notices when a bucket goes, one under the other. */
+.ls-setting p:has(> .bs-goes) { max-width: none; }
+.ls [data-section="delete"] .ls-setting:has(.bs-goes) { align-items: start; }
+.bs-goes { display: grid; margin-top: 12px; border-top: 1px solid var(--line); }
+.bs-goes > span { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2px 20px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+.bs-goes b { font-weight: 400; color: var(--fg); overflow-wrap: anywhere; }
+@container ls (width < 560px) {
+  .ls-line:has(> .bs-below) { flex-wrap: wrap; height: auto; padding-block: 8px; }
+  .ls-line:has(> .bs-below) > .bs-to:not(:empty) { flex: 1 1 60%; }
+  .ls-line > .bs-below:not(:empty) { order: 9; flex: 1 0 100%; white-space: normal; }
+  .bs-row { grid-template-columns: minmax(0, 1fr); }
+  .bs-row .ls-choice { overflow: auto hidden; scrollbar-width: none; }
+  .bs-secret { flex-wrap: wrap; }
+  /* What goes with a bucket is a lot to say beside a button. */
+  .ls [data-section="delete"] .ls-setting { grid-template-columns: minmax(0, 1fr); row-gap: 12px; justify-items: start; }
+  .ls-setting .bs-secret p { flex: 1 0 100%; }
+}
+@media (pointer: coarse) {
+  .bs-field, .bs-chip { height: 40px; }
+  .bs-field input, .bs-policy { font-size: 16px; }
+  .bs-more { width: 40px; height: 40px; }
+}

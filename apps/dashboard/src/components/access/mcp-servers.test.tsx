@@ -33,6 +33,7 @@ const fake = vi.hoisted(() => ({
   removeHook: vi.fn(),
   setMask: vi.fn(),
   setRecording: vi.fn(),
+  recordingsBefore: vi.fn(async () => ({ records: [] as unknown[] })),
   stopRecording: vi.fn(),
   recordings: vi.fn(),
   recording: vi.fn(),
@@ -78,6 +79,11 @@ describe("the MCP servers panel", () => {
     await waitFor(() => expect(fake.leave).toHaveBeenCalledWith("https://auth.linear.example/authorize?state=s"));
     expect(fake.connect).toHaveBeenCalledWith("mcpu_linear", "/dashboard/access");
 
+    // Leaving is asked first, as on the server's own page.
+    const asked = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    await userEvent.click(within(row("github")).getByRole("button", { name: "Disconnect" }));
+    await waitFor(() => expect(asked).toHaveBeenCalledTimes(1));
+    expect(fake.disconnect).not.toHaveBeenCalled();
     await userEvent.click(within(row("github")).getByRole("button", { name: "Disconnect" }));
     await waitFor(() => expect(within(row("github")).getByText("Not connected")).toBeInTheDocument());
     expect(fake.disconnect).toHaveBeenCalledWith("mcpu_github");
@@ -345,6 +351,7 @@ describe("the MCP servers panel", () => {
     await waitFor(() => expect(fake.setHook).toHaveBeenCalledWith("mcpu_github", "https://hooks.example/roll"));
     expect(await panel.findByRole("status")).toHaveTextContent("whsec_c2VjcmV0LXNpZ25pbmcta2V5LTAxMjM0NTY3");
     expect(panel.getByText("https://hooks.example")).toBeInTheDocument();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
     await userEvent.click(panel.getByRole("button", { name: "Take it off" }));
     await waitFor(() => expect(fake.removeHook).toHaveBeenCalledWith("mcpu_github"));
     expect(await panel.findByText(/No hook/)).toBeInTheDocument();
@@ -399,6 +406,21 @@ describe("the MCP servers panel", () => {
     await userEvent.click(panel.getByRole("button", { name: "Record its calls" }));
     await waitFor(() => expect(fake.setRecording).toHaveBeenCalledWith("mcpu_github", 7));
     expect(await panel.findByText(/each kept 7 days/)).toBeInTheDocument();
+
+    // Fewer days delete what's older: asked first, and a no sends nothing. More days don't ask.
+    const asked = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fake.recordingsBefore.mockResolvedValue({ records: [call] });
+    await userEvent.clear(days);
+    await userEvent.type(days, "2");
+    await userEvent.click(panel.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(asked).toHaveBeenCalledWith(expect.stringContaining("The one call that's older")));
+    expect(fake.setRecording).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(panel.getByRole("button", { name: "Save" })).toBeEnabled());
+    await userEvent.clear(days);
+    await userEvent.type(days, "30");
+    await userEvent.click(panel.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(fake.setRecording).toHaveBeenCalledWith("mcpu_github", 30));
+    expect(asked).toHaveBeenCalledTimes(1);
 
     // Each record says what sensitive data it carried, by kind, before anyone reads it.
     expect(await panel.findByText("card ×1, national id ×2")).toBeInTheDocument();

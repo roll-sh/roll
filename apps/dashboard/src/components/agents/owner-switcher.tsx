@@ -7,8 +7,15 @@
 
 import { useEffect, useState } from "react";
 import { codeApi, type Owner } from "@/lib/code-api";
+import { Portrait } from "../repo/avatar";
 import { Picker, type PickerOption } from "./ui/picker";
 import { chooseOwner } from "./use-connection";
+
+/** Where the agents' header is too narrow for everything, their picture alone: a square like the icon buttons beside it. */
+const FACE = {
+  only: "@max-[1010px]/agents-header:grid @max-[1010px]/agents-header:size-7 @max-[1010px]/agents-header:min-h-0 @max-[1010px]/agents-header:place-items-center @max-[1010px]/agents-header:border-transparent @max-[1010px]/agents-header:bg-transparent @max-[1010px]/agents-header:p-0 @max-[1010px]/agents-header:shadow-none @max-[1010px]/agents-header:inset-shadow-none @max-[1010px]/agents-header:[&>:not(:first-child)]:hidden",
+  hidden: "@min-[1010px]/agents-header:hidden",
+};
 
 export function OwnerSwitcher({ owner, className }: { owner: string; className?: string }) {
   const [owners, setOwners] = useState<readonly Owner[] | null>(null);
@@ -35,6 +42,7 @@ export function OwnerSwitcher({ owner, className }: { owner: string; className?:
       value={owner}
       onChange={(v) => v && v !== owner && chooseOwner(v)}
       className={className}
+      face={owner ? { ...FACE, picture: <Portrait name={owner} org={owners?.find((o) => o.name === owner)?.kind === "org"} size={20} /> } : undefined}
     />
   );
 }

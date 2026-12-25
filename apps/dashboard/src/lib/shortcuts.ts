@@ -53,12 +53,15 @@ const subscribe = (l: () => void) => {
   return () => listeners.delete(l);
 };
 
-/** The shortcuts, read again whenever `deps` change (the workspace's projects, the person's orgs). */
-export function useShortcuts(deps: unknown[] = []): ShortcutsState {
+/**
+ * The shortcuts. The sidebar has them read again whenever `deps` change (the workspace's projects, the person's orgs);
+ * whoever gives none only shows what's known, and there can be a hundred of those.
+ */
+export function useShortcuts(deps?: unknown[]): ShortcutsState {
   const s = useSyncExternalStore(subscribe, () => state, () => serverState);
   useEffect(() => {
-    void loadShortcuts();
-  }, deps); // eslint-disable-line react-hooks/exhaustive-deps
+    if (deps || state.status === "loading") void loadShortcuts();
+  }, deps ?? []); // eslint-disable-line react-hooks/exhaustive-deps
   return s;
 }
 

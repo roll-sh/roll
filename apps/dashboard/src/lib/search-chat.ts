@@ -104,7 +104,8 @@ export function sourcesOf(hits: ChatHit[], fields: SourceFields, max = MAX_SOURC
       .filter(([f]) => f !== fields.title)
       .flatMap(([, ps]) => ps.slice(0, 2).map(stripEm));
     const plain = fields.text.map((f) => fieldText(h._source, f)).find((t) => t);
-    const passages = highlighted.length ? highlighted.slice(0, 3) : plain ? [plain.slice(0, PLAIN_PASSAGE)] : [];
+    // Two fields can say the same: it's sent once.
+    const passages = highlighted.length ? [...new Set(highlighted)].slice(0, 3) : plain ? [plain.slice(0, PLAIN_PASSAGE)] : [];
     const s: Source = {
       n: sources.length + 1,
       index: h._index,
@@ -358,8 +359,8 @@ function embedStep(plan: ChatPlan, lang: "python" | "javascript"): string {
   if (!plan.embed) return "";
   const path = JSON.stringify(`/_inference/text_embedding/${encodeURIComponent(plan.embed)}`);
   return lang === "python"
-    ? `vector = requests.post(URL + ${path}, headers=HEADERS, json={"input": question}).json()["text_embedding"][0]["embedding"]\n`
-    : `const vector = (await fetch(URL + ${path}, { method: "POST", headers: HEADERS, body: JSON.stringify({ input: question }) }).then((r) => r.json())).text_embedding[0].embedding;\n`;
+    ? `vector = post(${path}, {"input": question}).json()["text_embedding"][0]["embedding"]\n`
+    : `const vector = (await (await post(${path}, { input: question })).json()).text_embedding[0].embedding;\n`;
 }
 
 /** A body template as a Python or JavaScript literal, its placeholders as variables. */
@@ -386,7 +387,7 @@ export function chatCode(lang: Language, plan: ChatPlan, target: Target): string
         `curl -sS -X ${plan.search.method} ${shellQuote(url + plan.search.path)} \\\n  ${auth} \\\n  -H 'content-type: application/json' \\\n  -d ${shellQuote(search)}`,
         "",
         plan.prompt
-          ? "# 2. Answer from the hits (the prompt the Playground built from step 1's hits)"
+          ? "# 2. Answer from the hits (the prompt built from step 1's hits)"
           : "# 2. Answer from the hits: put step 1's hits in the <sources> block, as the Python and JavaScript versions do",
         `curl -sSN -X POST ${shellQuote(url + chatPath)} \\\n  ${auth} \\\n  -H 'content-type: application/json' \\\n  -d ${shellQuote(chat)}`,
         "",
@@ -407,8 +408,14 @@ TEXT = ${literal(plan.fields.text, "python", 0)}
 
 question = ${JSON.stringify(plan.question || "How do I reset my password?")}
 
+def post(path, body, **more):
+    resp = requests.post(URL + path, headers=HEADERS, json=body, **more)
+    if not resp.ok:
+        raise SystemExit(f"{resp.status_code} {resp.text}")
+    return resp
+
 # 1. Retrieve
-${embedStep(plan, "python")}hits = requests.post(URL + ${JSON.stringify(plan.search.path)}, headers=HEADERS, json=${search}).json()["hits"]["hits"][:${MAX_SOURCES}]
+${embedStep(plan, "python")}hits = post(${JSON.stringify(plan.search.path)}, ${search}).json()["hits"]["hits"][:${MAX_SOURCES}]
 
 # 2. The prompt: the sources are quoted data inside a random boundary
 boundary = secrets.token_hex(16)
@@ -424,7 +431,8 @@ def field(src, name):
 
 blocks = []
 for n, hit in enumerate(hits, 1):
-    passages = [p.replace("<em>", "").replace("</em>", "") for f, ps in hit.get("highlight", {}).items() if f != TITLE for p in ps[:2]][:3]
+    passages = [p.replace("<em>", "").replace("</em>", "") for f, ps in hit.get("highlight", {}).items() if f != TITLE for p in ps[:2]]
+    passages = list(dict.fromkeys(passages))[:3]
     if not passages:
         passages = [str(t)[:${PLAIN_PASSAGE}] for t in (field(hit.get("_source", {}), f) for f in TEXT) if t][:1]
     lines = [f'<source n="{n}" index="{esc(hit["_index"])}" id="{esc(hit["_id"])}">']
@@ -437,8 +445,7 @@ user = f'<sources boundary="{boundary}">\\n' + ("\\n".join(blocks) or "(no sourc
 messages = [{"role": "system", "content": FRAME + ("\\n\\n" + INSTRUCTIONS if INSTRUCTIONS else "")}, {"role": "user", "content": user}]
 
 # 3. Stream the answer (server-sent events); print it as text
-with requests.post(URL + ${JSON.stringify(chatPath)}, headers=HEADERS, json={"messages": messages, "max_completion_tokens": ${MAX_OUTPUT_TOKENS}}, stream=True) as resp:
-    resp.raise_for_status()
+with post(${JSON.stringify(chatPath)}, {"messages": messages, "max_completion_tokens": ${MAX_OUTPUT_TOKENS}}, stream=True) as resp:
     event = "message"
     for line in resp.iter_lines(decode_unicode=True):
         line = line.lstrip("\\ufeff")
@@ -460,7 +467,7 @@ for n, hit in enumerate(hits, 1):
     }
     case "javascript": {
       const search = templateLiteral(plan, "javascript");
-      return `// Node 18+ (fetch is built in)
+      return `// Save it as ask.mjs, then: node ask.mjs (Node 18 or newer)
 const URL = ${JSON.stringify(url)};
 const HEADERS = { Authorization: \`ApiKey \${process.env.${KEY_ENV}}\`, "Content-Type": "application/json" };
 const FRAME = ${JSON.stringify(FRAME)};
@@ -469,9 +476,14 @@ const TITLE = ${JSON.stringify(plan.fields.title)};
 const TEXT = ${literal(plan.fields.text, "javascript", 0)};
 
 const question = ${JSON.stringify(plan.question || "How do I reset my password?")};
+const post = async (path, body) => {
+  const resp = await fetch(URL + path, { method: "POST", headers: HEADERS, body: JSON.stringify(body) });
+  if (!resp.ok) throw new Error(\`\${resp.status} \${await resp.text()}\`);
+  return resp;
+};
 
 // 1. Retrieve
-${embedStep(plan, "javascript")}const found = await fetch(URL + ${JSON.stringify(plan.search.path)}, { method: "POST", headers: HEADERS, body: JSON.stringify(${search}) }).then((r) => r.json());
+${embedStep(plan, "javascript")}const found = await (await post(${JSON.stringify(plan.search.path)}, ${search})).json();
 const hits = found.hits.hits.slice(0, ${MAX_SOURCES});
 
 // 2. The prompt: the sources are quoted data inside a random boundary
@@ -483,7 +495,8 @@ const field = (src, name) => {
   return v && typeof v === "object" ? v.text : v;
 };
 const blocks = hits.map((hit, i) => {
-  let passages = Object.entries(hit.highlight ?? {}).filter(([f]) => f !== TITLE).flatMap(([, ps]) => ps.slice(0, 2).map((p) => p.replace(/<\\/?em>/g, ""))).slice(0, 3);
+  let passages = Object.entries(hit.highlight ?? {}).filter(([f]) => f !== TITLE).flatMap(([, ps]) => ps.slice(0, 2).map((p) => p.replace(/<\\/?em>/g, "")));
+  passages = [...new Set(passages)].slice(0, 3);
   if (!passages.length) passages = TEXT.map((f) => field(hit._source, f)).filter(Boolean).slice(0, 1).map((t) => String(t).slice(0, ${PLAIN_PASSAGE}));
   const title = field(hit._source, TITLE);
   return [\`<source n="\${i + 1}" index="\${esc(hit._index)}" id="\${esc(hit._id)}">\`, ...(title ? [\`title: \${esc(title)}\`] : []), ...passages.map(esc), "</source>"].join("\\n");
@@ -492,8 +505,7 @@ const user = \`<sources boundary="\${boundary}">\\n\${blocks.join("\\n") || "(no
 const messages = [{ role: "system", content: FRAME + (INSTRUCTIONS ? \`\\n\\n\${INSTRUCTIONS}\` : "") }, { role: "user", content: user }];
 
 // 3. Stream the answer (server-sent events); write it as text
-const resp = await fetch(URL + ${JSON.stringify(chatPath)}, { method: "POST", headers: HEADERS, body: JSON.stringify({ messages, max_completion_tokens: ${MAX_OUTPUT_TOKENS} }) });
-if (!resp.ok) throw new Error(await resp.text());
+const resp = await post(${JSON.stringify(chatPath)}, { messages, max_completion_tokens: ${MAX_OUTPUT_TOKENS} });
 const decoder = new TextDecoder();
 let buf = "";
 for await (const bytes of resp.body) {
@@ -580,7 +592,7 @@ for s in (roll or {}).get("sources", []):
     print(f"[{s['n']}] {s['_index']}/{s['_id']}")
 `;
   }
-  return `// Node 18+ or a browser page (fetch: EventSource can't POST)
+  return `// Save it as ask.mjs, then: node ask.mjs (Node 18 or newer)
 const URL = ${JSON.stringify(url)};
 const resp = await fetch(URL + ${JSON.stringify(`/_roll/chat/${encodeURIComponent(profile)}/_answer`)}, {
   method: "POST",

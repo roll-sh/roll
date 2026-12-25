@@ -63,6 +63,10 @@ export interface JudgmentList {
   queries?: number;
   ratings?: number;
   built_at?: number;
+  /** Of a list made from clicks: the index they were in. */
+  clicks?: { index?: string };
+  /** Made from clicks, and past its days: it can't be read any more and goes by itself. */
+  expired?: boolean;
 }
 
 /** What a judgment list's index starts with (`search_control::judgments::PREFIX`). */
@@ -98,13 +102,15 @@ export function parseJudgments(text: string): Judgment[] {
     return list as Judgment[];
   }
   const lines = t.split(/\r?\n/).filter((l) => l.trim());
-  const head = lines[0].split(",").map((h) => h.trim().toLowerCase());
+  // A spreadsheet puts what has a comma in quotes, and a quote in it twice.
+  const cells = (line: string) => [...("," + line).matchAll(/,\s*(?:"((?:[^"]|"")*)"|([^,]*))\s*(?=,|$)/g)].map((m) => (m[1]?.replaceAll('""', '"') ?? m[2]).trim());
+  const head = cells(lines[0]).map((h) => h.toLowerCase());
   const col = (...names: string[]) => head.findIndex((h) => names.includes(h));
   const [q, d, r, ix] = [col("query"), col("_id", "doc_id", "docid"), col("rating", "grade"), col("_index", "index")];
   if (q < 0 || d < 0 || r < 0) throw new Error("The CSV's header names query, _id (or doc_id) and rating.");
   const out = new Map<string, Rating[]>();
   lines.slice(1).forEach((line, n) => {
-    const f = line.split(",").map((x) => x.trim());
+    const f = cells(line);
     const rating = Number(f[r]);
     if (f[q] === undefined || f[d] === undefined || !Number.isInteger(rating)) throw new Error(`Line ${n + 2} needs a query, a document id and a whole-number rating.`);
     const doc: Rating = { _id: f[d], rating };

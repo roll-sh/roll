@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MarkStateProvider } from "@/components/mark-state";
@@ -125,6 +125,22 @@ describe("the Previews tab", () => {
     await u.click(confirm);
     expect(api.remove).toHaveBeenCalledWith("pv_abc");
     expect(await within(list).findByRole("button", { name: "Checkout redesign: Deleting" })).toBeInTheDocument();
+  });
+
+  it("shows why the rules couldn't be read and no form with the defaults, until they are", async () => {
+    const u = userEvent.setup({ delay: null });
+    const why = "This project's preview rules were written by a newer roll. Try again in a few minutes.";
+    api.settings.mockRejectedValueOnce(new Error(why));
+    view();
+    expect(await screen.findByRole("alert")).toHaveTextContent(why);
+    await u.click(screen.getByRole("button", { name: "Rules" }));
+    const rules = await screen.findByRole("dialog", { name: "Preview rules" });
+    expect(within(rules).getByText(why)).toBeInTheDocument();
+    expect(within(rules).queryByRole("switch")).toBeNull();
+    await u.keyboard("{Escape}");
+    await u.click(await screen.findByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(api.putSettings).not.toHaveBeenCalled();
   });
 
   it("lists a worker among a preview's services with nothing to open", async () => {

@@ -71,6 +71,19 @@ describe("a folder's actions", () => {
   });
 });
 
+it("the question before a rotation starts on Keep, and a held Enter doesn't answer it", async () => {
+  fn("folders").mockResolvedValue({ path: "/", folders: [], can: ["read", "write"] });
+  fn("secrets").mockResolvedValue([{ ...secret, link: { kind: "redis", ref: "cache", field: "url", mode: "managed", options: {} } }]);
+  render(<EnvView env={env} />);
+  await screen.findByText("DATABASE_URL");
+  await act(async () => void fireEvent.click(screen.getByRole("button", { name: "More for DATABASE_URL" })));
+  await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name: /Rotate/ })));
+  expect(screen.getByRole("button", { name: "Keep" })).toHaveFocus();
+  // Stopped before the browser presses the button.
+  expect(fireEvent.keyDown(screen.getByRole("button", { name: "Rotate" }), { key: "Enter", repeat: true })).toBe(false);
+  expect(fn("rotate")).not.toHaveBeenCalled();
+});
+
 describe("a folder", () => {
   it("is deleted from the environment's menu once its name is typed, and the view goes up a level", async () => {
     ctx.search = { path: "/payments" };

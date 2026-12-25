@@ -107,7 +107,7 @@ export const useExportJob = () => useSyncExternalStore(subscribe, () => job, () 
 
 /** Writes the view's documents as `format`: the save picker or the in-browser file, the pages
  * through `search`, until the end, the cap, Cancel or the in-browser limit. */
-async function runExport(state: DiscoverState, cluster: ExportCluster, format: ExportFormat, search: (body: Record<string, unknown> | string) => Promise<ExportPage>) {
+export async function startExport(state: DiscoverState, cluster: ExportCluster, format: ExportFormat, search: (body: Record<string, unknown> | string) => Promise<ExportPage>) {
   if (job?.state === "running") return;
   // The view as it is now: later edits don't change a running export.
   const view = { ...state, columns: [...state.columns] };
@@ -152,11 +152,14 @@ async function runExport(state: DiscoverState, cluster: ExportCluster, format: E
   }
 }
 
+/** Ends the one under way, with nothing saved. */
+export const stopExport = () => void (stopping = true);
+
 /**
  * The bar's Export panel: the view's documents (its query, filters and range as they are when it
  * starts) as CSV or NDJSON, the time field and the visible columns, at most [`EXPORT_MAX_ROWS`].
  * Pages are read with `search_after` through Discover's own search (lib/search-export.ts). The
- * export runs outside the panel ([`runExport`]): closing it doesn't stop one.
+ * export runs outside the panel ([`startExport`]): closing it doesn't stop one.
  */
 export function ExportPanel({
   state,
@@ -199,16 +202,14 @@ export function ExportPanel({
       <div className="flex flex-wrap items-center gap-2">
         {exportable &&
           (["csv", "ndjson"] as const).map((f) => (
-            <button key={f} type="button" disabled={running || busyElsewhere} onClick={() => void runExport(state, cluster, f, search)} className={btn}>
+            <button key={f} type="button" disabled={running || busyElsewhere} onClick={() => void startExport(state, cluster, f, search)} className={btn}>
               <Download className="size-3.5" strokeWidth={1.5} /> {f === "csv" ? "CSV" : "NDJSON"}
             </button>
           ))}
         {running && (
           <button
             type="button"
-            onClick={() => {
-              stopping = true;
-            }}
+            onClick={stopExport}
             className={btn}
           >
             <X className="size-3.5" strokeWidth={1.5} /> Cancel

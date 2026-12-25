@@ -6,6 +6,7 @@
  */
 
 import { accountsCall as call, sessionApi } from "./accounts-session";
+import { toDo } from "./reauth";
 
 export { acceptSignIn, AccountsError, refreshSession, sessionApi, signOut, useSession } from "./accounts-session";
 
@@ -399,59 +400,59 @@ export const accountsApi = {
   activity: (before?: number) => call<{ events: Activity[] }>("GET", `/me/activity${before ? `?before=${before}` : ""}`),
   updateMe: (name: string) => call<User>("PATCH", "/me", { name }),
   /** Move your account to `email`: a code goes there (docs/accounts.md, "Your address"). */
-  changeEmail: (email: string) => call<{ challenge: string }>("POST", "/me/email", { email }),
-  confirmEmail: (challenge: string, code: string) => call<User>("POST", "/me/email/confirm", { challenge, code }),
+  changeEmail: (email: string) => toDo("Change your email address", () => call<{ challenge: string }>("POST", "/me/email", { email })),
+  confirmEmail: (challenge: string, code: string) => toDo("Change your email address", () => call<User>("POST", "/me/email/confirm", { challenge, code })),
   /** Delete your own account for good, `confirm` being your handle (docs/accounts.md, "Deleting your account"). */
-  deleteMe: (confirm: string) => call<null>("DELETE", "/me", { confirm }),
+  deleteMe: (confirm: string) => toDo("Delete your account", () => call<null>("DELETE", "/me", { confirm })),
   sessions: () => call<Session[]>("GET", "/me/sessions"),
   revokeSession: (id: string) => call<null>("DELETE", `/me/sessions/${encodeURIComponent(id)}`),
   /** End every session but this browser's. */
   endOtherSessions: () => call<{ ended: number }>("DELETE", "/me/sessions"),
-  unlink: (provider: Provider | `sso:${string}`) => call<null>("DELETE", `/me/identities/${encodeURIComponent(provider)}`),
-  totpBegin: () => call<{ secret: string; otpauth_url: string; qr_png: string }>("POST", "/me/totp"),
+  unlink: (provider: Provider | `sso:${string}`) => toDo(`Unlink ${SIGNED_IN_WITH[provider.startsWith("sso:") ? "sso" : provider]}`, () => call<null>("DELETE", `/me/identities/${encodeURIComponent(provider)}`)),
+  totpBegin: () => toDo("Set up an authenticator app", () => call<{ secret: string; otpauth_url: string; qr_png: string }>("POST", "/me/totp")),
   totpConfirm: (code: string) => call<{ recovery_codes: string[] }>("POST", "/me/totp/confirm", { code }),
   totpDisable: (code: string) => call<null>("DELETE", "/me/totp", { code }),
   newRecoveryCodes: (code: string) => call<{ recovery_codes: string[] }>("POST", "/me/recovery-codes", { code }),
   passkeys: () => call<{ passkeys: Passkey[] }>("GET", "/me/passkeys").then((r) => r.passkeys),
   passkeyOptions: () =>
-    call<PasskeyOptions<{ challenge: string; user: { id: string; name: string; displayName: string }; excludeCredentials?: { type: "public-key"; id: string }[] }>>("POST", "/me/passkeys/options"),
-  addPasskey: (id: string, name: string, credential: unknown) => call<Passkey>("POST", "/me/passkeys", { id, name, credential }),
+    toDo("Add a passkey", () => call<PasskeyOptions<{ challenge: string; user: { id: string; name: string; displayName: string }; excludeCredentials?: { type: "public-key"; id: string }[] }>>("POST", "/me/passkeys/options")),
+  addPasskey: (id: string, name: string, credential: unknown) => toDo("Add a passkey", () => call<Passkey>("POST", "/me/passkeys", { id, name, credential })),
   renamePasskey: (id: string, name: string) => call<Passkey>("PATCH", `/me/passkeys/${encodeURIComponent(id)}`, { name }),
   passkeyPolicy: () => call<PasskeyPolicy>("GET", "/passkey-policy"),
-  setPasskeyPolicy: (p: PasskeyPolicy) => call<PasskeyPolicy>("PUT", "/passkey-policy", p),
-  removePasskey: (id: string) => call<null>("DELETE", `/me/passkeys/${encodeURIComponent(id)}`),
+  setPasskeyPolicy: (p: PasskeyPolicy) => toDo("Change which passkeys people may use", () => call<PasskeyPolicy>("PUT", "/passkey-policy", p)),
+  removePasskey: (id: string) => toDo("Remove a passkey", () => call<null>("DELETE", `/me/passkeys/${encodeURIComponent(id)}`)),
   sshKeys: () => call<{ ssh_keys: SshKey[] }>("GET", "/me/ssh-keys").then((r) => r.ssh_keys),
   /** Add the line of an `id_….pub` file (sudo mode); `name` defaults to its comment. */
-  sshKeyChallenge: (public_key: string) => call<SshKeyChallenge>("POST", "/me/ssh-keys/challenge", { public_key }),
+  sshKeyChallenge: (public_key: string) => toDo("Add an SSH key", () => call<SshKeyChallenge>("POST", "/me/ssh-keys/challenge", { public_key })),
   /** `signature`: the armored `ssh-keygen -Y sign` output over the challenge's nonce. */
-  addSshKey: (public_key: string, signature: string, name?: string) => call<SshKey>("POST", "/me/ssh-keys", { public_key, signature, ...(name ? { name } : {}) }),
+  addSshKey: (public_key: string, signature: string, name?: string) => toDo("Add an SSH key", () => call<SshKey>("POST", "/me/ssh-keys", { public_key, signature, ...(name ? { name } : {}) })),
   removeSshKey: (id: string) => call<null>("DELETE", `/me/ssh-keys/${encodeURIComponent(id)}`),
   /** Your data as one JSON document (sudo mode): a file to save. */
-  exportData: () => call<Record<string, unknown>>("POST", "/me/export"),
+  exportData: () => toDo("Download your data", () => call<Record<string, unknown>>("POST", "/me/export")),
   accountPolicy: () => call<AccountPolicy>("GET", "/policy"),
-  setAccountPolicy: (p: AccountPolicy) => call<AccountPolicy>("PUT", "/policy", p),
+  setAccountPolicy: (p: AccountPolicy) => toDo("Change what people need to sign in", () => call<AccountPolicy>("PUT", "/policy", p)),
   domainPolicy: () => call<DomainPolicy>("GET", "/domain-policy"),
-  setDomainPolicy: (p: DomainPolicy) => call<DomainPolicy>("PUT", "/domain-policy", p),
+  setDomainPolicy: (p: DomainPolicy) => toDo("Change who may sign up", () => call<DomainPolicy>("PUT", "/domain-policy", p)),
   betaRequests: () => call<BetaRequest[]>("GET", "/beta"),
   decideBeta: (id: string, letIn: boolean) => call<BetaRequest>("POST", `/beta/${encodeURIComponent(id)}/${letIn ? "approve" : "decline"}`),
   forgetBeta: (id: string) => call<void>("DELETE", `/beta/${encodeURIComponent(id)}`),
   networkPolicy: () => call<NetworkPolicy>("GET", "/network-policy"),
-  setNetworkPolicy: (p: NetworkPolicy) => call<NetworkPolicy>("PUT", "/network-policy", p),
+  setNetworkPolicy: (p: NetworkPolicy) => toDo("Change which networks may reach roll", () => call<NetworkPolicy>("PUT", "/network-policy", p)),
   requestReset: (reason: string) => call<{ id: string; state: string }>("POST", "/signin/reset-request", { reason }),
   resetRequests: () => call<ResetRequest[]>("GET", "/reset-requests"),
-  decideReset: (id: string, approve: boolean) => call<ResetRequest>("POST", `/reset-requests/${encodeURIComponent(id)}/${approve ? "approve" : "deny"}`),
+  decideReset: (id: string, approve: boolean) => toDo(approve ? "Reset their second factor" : "Decline the reset", () => call<ResetRequest>("POST", `/reset-requests/${encodeURIComponent(id)}/${approve ? "approve" : "deny"}`)),
   reauthInfo: () => call<{ fresh_until: number; methods: ReauthMethod[] }>("GET", "/me/reauth"),
   reauthEmail: () => call<{ challenge: string }>("POST", "/me/reauth/email"),
   reauthPasskeyOptions: () => call<PasskeyOptions<{ challenge: string; rpId: string; allowCredentials?: { type: "public-key"; id: string }[] }>>("POST", "/me/reauth/passkey/options"),
   reauth: (proof: { code: string } | { challenge: string; code: string } | { id: string; credential: unknown }) => call<{ fresh_until: number }>("POST", "/me/reauth", proof),
 
   invites: () => call<Invite[]>("GET", "/invites"),
-  invite: (email: string, opts: { admin?: boolean; handle?: string } = {}) => call<Invite & { token: string; url: string }>("POST", "/invites", { email, ...opts }),
+  invite: (email: string, opts: { admin?: boolean; handle?: string } = {}) => toDo(`Invite ${email}${opts.admin ? " as an admin" : ""}`, () => call<Invite & { token: string; url: string }>("POST", "/invites", { email, ...opts })),
   revokeInvite: (id: string) => call<null>("DELETE", `/invites/${encodeURIComponent(id)}`),
   /** A fresh link for an unused invite (another 7 days, mailed again); the old link stops. */
-  resendInvite: (id: string) => call<Invite & { token: string; url: string }>("POST", `/invites/${encodeURIComponent(id)}/resend`),
+  resendInvite: (id: string) => toDo("Send the invite again", () => call<Invite & { token: string; url: string }>("POST", `/invites/${encodeURIComponent(id)}/resend`)),
   users: () => call<User[]>("GET", "/users"),
-  updateUser: (id: string, patch: { admin?: boolean; disabled?: boolean }) => call<User>("PATCH", `/users/${encodeURIComponent(id)}`, patch),
+  updateUser: (id: string, patch: { admin?: boolean; disabled?: boolean }) => toDo("Change what they may do in roll", () => call<User>("PATCH", `/users/${encodeURIComponent(id)}`, patch)),
   signOutUser: (id: string) => call<null>("DELETE", `/users/${encodeURIComponent(id)}/sessions`),
   /** Admins: a person's security log and sessions, and ending one of them. */
   userActivity: (id: string, before?: number) => call<{ events: Activity[] }>("GET", `/users/${encodeURIComponent(id)}/activity${before ? `?before=${before}` : ""}`),
@@ -460,13 +461,13 @@ export const accountsApi = {
 
   ssoConnections: () => call<SsoConnection[]>("GET", "/sso"),
   addSso: (c: { name?: string; issuer: string; client_id: string; client_secret: string; domains: string[]; enforce?: boolean; provision?: boolean }) =>
-    call<SsoConnection>("POST", "/sso", c),
+    toDo("Add single sign-on", () => call<SsoConnection>("POST", "/sso", c)),
   updateSso: (id: string, c: { name?: string; client_id?: string; client_secret?: string; domains?: string[]; enforce?: boolean; provision?: boolean; session_hours?: number; groups?: boolean; ema?: boolean }) =>
-    call<SsoConnection>("PATCH", `/sso/${encodeURIComponent(id)}`, c),
-  removeSso: (id: string) => call<null>("DELETE", `/sso/${encodeURIComponent(id)}`),
+    toDo("Change single sign-on", () => call<SsoConnection>("PATCH", `/sso/${encodeURIComponent(id)}`, c)),
+  removeSso: (id: string) => toDo("Remove single sign-on", () => call<null>("DELETE", `/sso/${encodeURIComponent(id)}`)),
   /** A SCIM token for the connection (replacing its old one), shown this once. */
-  scimToken: (id: string) => call<{ token: string; base_url: string }>("POST", `/sso/${encodeURIComponent(id)}/scim`),
-  scimOff: (id: string) => call<null>("DELETE", `/sso/${encodeURIComponent(id)}/scim`),
+  scimToken: (id: string) => toDo("Make a new SCIM token", () => call<{ token: string; base_url: string }>("POST", `/sso/${encodeURIComponent(id)}/scim`)),
+  scimOff: (id: string) => toDo("Turn SCIM off", () => call<null>("DELETE", `/sso/${encodeURIComponent(id)}/scim`)),
   /** Check the connection's domains' TXT records now. */
   verifySso: (id: string) => call<SsoConnection>("POST", `/sso/${encodeURIComponent(id)}/verify`),
 };

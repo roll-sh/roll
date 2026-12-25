@@ -15,3 +15,15 @@ export const upstreamsApi = {
   upstreams: async (project?: string) =>
     (await call<Upstream[]>("GET", project ? `/v1/mcp/upstreams?project=${encodeURIComponent(project)}` : "/v1/mcp/upstreams")).map((u): Upstream => ({ ...u, tools: u.tools ?? [] })),
 };
+
+/** How it is for whoever looks: the same words on its card and on its page. Only its page asks the outside server, so only it knows of one that's `silent`. */
+export function standingOf(u: Upstream, silent = false): { says: string; tone: "good" | "quiet" | "bad" } {
+  const mine = u.connection;
+  if (!u.reviewed_at) return { says: "Not set up", tone: "quiet" };
+  if (u.auth === "oauth" && mine !== undefined) {
+    if (!mine) return { says: "Not signed in", tone: "quiet" };
+    if (mine.state === "reconnect") return { says: "Sign in again", tone: "bad" };
+  }
+  if (silent) return { says: "Doesn't answer", tone: "bad" };
+  return u.auth === "oauth" && mine ? { says: "You're signed in", tone: "good" } : { says: "Ready", tone: "good" };
+}

@@ -1,0 +1,124 @@
+/* What was slow. The place is nosql/activity.css. */
+.se-also {
+  gap: 7px;
+}
+.ns-acts section > .se-also {
+  margin-top: 10px;
+}
+.se-named {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  min-width: 0;
+  min-height: 28px;
+}
+.se-named > [data-bad] {
+  color: var(--danger);
+  font-size: 12.5px;
+}
+.ns-slow .se-inone {
+  color: var(--muted);
+}
+.se-inone b {
+  color: var(--fg);
+  font-weight: inherit;
+}
+.se-inone em {
+  font-family: var(--font-geist-sans);
+  font-style: normal;
+}
+.se-limits {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 28px;
+  min-height: 36px;
+}
+.se-limits > .rp-place {
+  margin-left: auto;
+  color: var(--muted);
+}
+.se-limits > .ls-pick:disabled {
+  padding-left: 0;
+  border-color: transparent;
+  background: none;
+  color: var(--fg);
+  opacity: 1;
+}
+.se-limit {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+}
+.se-limit b {
+  min-width: 60px;
+  color: var(--fg);
+  font-weight: 520;
+}
+.ns-acts section > p.se-wrong {
+  color: var(--danger);
+}
+.se-asleep {
+  max-width: 440px;
+  padding-top: 2px;
+}
+.se-asked {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.se-asked table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.se-asked :is(th, td) {
+  height: 38px;
+  padding: 0 0 0 20px;
+  font-weight: inherit;
+  text-align: right;
+  white-space: nowrap;
+}
+.se-asked :is(th, td):first-child {
+  padding-left: 0;
+  text-align: left;
+}
+.se-asked thead th {
+  height: 28px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.se-asked tbody th {
+  font-weight: 520;
+}
+.se-asked td {
+  color: var(--soft);
+}
+.se-asked td i {
+  color: var(--subtle);
+  font-style: normal;
+}
+.se-asked td[data-bad] {
+  color: var(--danger);
+}
+.se-asked + p .ns-follow {
+  display: inline;
+  min-height: 0;
+}
+@container nsa (max-width: 620px) {
+  .se-limits {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .se-limits > .ls-pick {
+    align-self: flex-start;
+  }
+  .se-limits > .rp-place {
+    align-self: flex-start;
+    margin-left: -9px;
+  }
+  .se-limit {
+    justify-content: space-between;
+  }
+}

@@ -1,42 +1,41 @@
-import { ArrowUpRight, Check } from "lucide-react";
-import type { ReactNode } from "react";
+import type { CSSProperties } from "react";
+import { ArrowRight, ArrowUpRight, Laptop } from "lucide-react";
 import { Link } from "@/components/link";
-import { KIND_HOME, fleet, mapBox, spendByKind, tally, type Step, type Tally } from "@/lib/home-overview";
-import { Skeleton } from "../loading";
-import type { WorkspaceProject } from "@/lib/workspace-api";
-import { CARD_H, CARD_W, KIND_LABEL, missing, monthOf, projectMonth, resourceKey, usd, type ResourceState, type ResourceView } from "@/lib/workspace-resources";
-import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
+import { inCents, kindOfProduct, productSaid, type Money } from "@/lib/home-money";
+import { fleet, mapBox, tally, viewsOf, type Tally } from "@/lib/home-overview";
+import { NOTHING, type Waiting } from "@/lib/home-waiting";
+import type { Logo } from "@/lib/logos";
+import type { ListedProject } from "@/lib/project-list";
+import { isViewerAdmin, useViewer } from "@/lib/viewer";
+import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
+import { CARD_H, CARD_W, KIND_LABEL, missing, monthOf, resourceKey, type ResourceState, type ResourceView } from "@/lib/workspace-resources";
+import type { WorkspaceState } from "@/lib/workspace-store";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import type { ContextBilling } from "@/lib/billing-summary";
-import { isInternal, monthView, planLabel, usdOf } from "@/lib/billing-view";
+import { isInternal, monthView, planLabel } from "@/lib/billing-view";
 import { UsageMeter } from "../billing/billing-month";
-import { KIND_ICON, KindTile } from "./kind";
-
-/** A panel on Home: the sheet's frame, a title row, then whatever it holds. */
-export function Panel({ id, title, aside, children, className = "" }: { id?: string; title: string; aside?: ReactNode; children: ReactNode; className?: string }) {
-  return (
-    <section id={id} className={`scroll-mt-16 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight ${className}`}>
-      <div className="flex h-10 items-center gap-2 px-3.5">
-        <h2 className="text-[12.5px] font-semibold tracking-[-0.015em]">{title}</h2>
-        <span className="ml-auto flex min-w-0 items-center gap-2 font-mono text-[10.5px] text-subtle">{aside}</span>
-      </div>
-      {children}
-    </section>
-  );
-}
+import { cardHref, openHref } from "../resource/address";
+import { AllOf } from "../resource/all-of";
+import { colourOf, Face } from "../resource/face";
+import { opensPage } from "../resource/page";
+import { money } from "../resource/spend";
+import { Part, Section } from "./home-parts";
+import { ProjectIcon } from "./project-icon";
+import { ProjectState } from "./project-row";
+import { few } from "./settings/words";
+import { useToFix } from "./to-fix";
 
 const DOT: Record<keyof Omit<Tally, "total">, string> = { running: "bg-ok", asleep: "bg-subtle", failing: "bg-danger" };
-const STATE_WORD: Record<keyof Omit<Tally, "total">, string> = { running: "running", asleep: "scaled to zero", failing: "failing" };
 const STATES = ["running", "asleep", "failing"] as const;
 
-/** "● 4 running ● 1 scaled to zero": a tally in words, each state with its dot. */
-export function TallyWords({ t, short = false }: { t: Tally; short?: boolean }) {
+/** "● 4 running ● 1 asleep": a tally in words, each state with its dot. */
+export function TallyWords({ t }: { t: Tally }) {
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5">
       {STATES.filter((s) => t[s] > 0).map((s) => (
         <span key={s} className={`flex items-center gap-1.5 ${s === "failing" ? "text-danger" : ""}`}>
           <i aria-hidden className={`size-1.5 rounded-full ${DOT[s]}`} />
-          {t[s]} {short && s === "asleep" ? "asleep" : STATE_WORD[s]}
+          {t[s]} {s}
         </span>
       ))}
     </span>
@@ -45,17 +44,98 @@ export function TallyWords({ t, short = false }: { t: Tally; short?: boolean }) 
 
 // ── projects ──
 
-const MAP_FILL: Record<ResourceState, string> = { online: "fill-ok", idle: "fill-subtle", starting: "fill-accent", failed: "fill-danger", missing: "fill-danger" };
+/** How many different things a row shows. */
+const MOST = 8;
+
+const amount = (cents: number) => money(cents / 100);
+/** Room for the longest of them, so what stands before a column of amounts is straight. A comma is half a digit. */
+const asWide = (all: number[]) => ({ "--sum": `${Math.max(...all.map(amount).map((said) => said.length - (said.match(/[.,]/g)?.length ?? 0) / 2))}ch` }) as CSSProperties;
+
+/** What a project's row says first: what's broken in it and what waits for the viewer's yes in its secrets, counted as its header does (a dot until all of it was asked), else what its row in the sidebar says. */
+function Signs({ project, staged, waits }: { project: WorkspaceProject; staged: number; waits: Waiting }) {
+  const { list: broken, counted } = useToFix()(project.id);
+  if (broken.length)
+    return (
+      <>
+        <i className="size-1.5 rounded-full bg-danger" title={counted ? undefined : "Something needs fixing"} />
+        <span className={counted ? "text-danger" : "sr-only"}>{counted ? `${broken.length} to fix` : "Something needs fixing"}</span>
+      </>
+    );
+  if (waits.asks.length)
+    return (
+      <>
+        <i className="size-1.5 rounded-full bg-accent" />
+        <span className="text-fg/80">{waits.asks.length} waiting</span>
+      </>
+    );
+  return <ProjectState project={project} staged={staged} waits={waits} />;
+}
+
+/** Every project there is, in the sidebar's order: what's in it, how that is and what it cost this month. What cost something in none of them is the last row, so the rows are the month's total. */
+export function ProjectsPanel({ listed, needs, ws, spent }: { listed: ListedProject[]; needs: ReadonlyMap<string, Waiting>; ws: WorkspaceState; spent: Money | null | undefined }) {
+  if (!listed.length) return null;
+  return (
+    <Section title="Projects" order="-order-2" aside={spent?.month ? "This month so far" : undefined}>
+      <ul style={asWide([...(spent?.projects.values() ?? []), spent?.outside.cents ?? 0])}>
+        {listed.map(({ project: p, whose }) => {
+          const t = tally(viewsOf(p, ws.inventory));
+          const logos = [...new Map(p.resources.map((r) => [ws.inventory.get(resourceKey(r))?.logo ?? r.kind, { kind: r.kind, logo: ws.inventory.get(resourceKey(r))?.logo }] as [string, { kind: ResourceKind; logo?: Logo }])).values()];
+          const cents = spent?.projects.get(p.id) ?? 0;
+          return (
+            <li key={p.id} className="border-t border-line">
+              <Link href={`/dashboard/projects/${p.id}`} className="-mx-3 flex min-h-14 items-center gap-3 rounded-lg px-3 py-2 text-[13.5px] transition-colors duration-150 hover:bg-fg/[0.04]">
+                <ProjectIcon project={p} className="size-7" />
+                <span className="min-w-0 flex-1 leading-[19px] wrap-anywhere @2xl:w-40 @2xl:flex-none @3xl:w-52">
+                  <span className="font-medium">{p.name}</span>
+                  {whose && <span className="ml-1.5 text-[12.5px] text-subtle">{whose.label}</span>}
+                </span>
+                {/* Those there's no room for wrap out of sight. */}
+                <span className="hidden h-4 min-w-0 flex-1 flex-wrap items-center gap-2.5 overflow-hidden @2xl:flex">
+                  {logos.slice(0, MOST).map((l) => (
+                    <span key={l.logo ?? l.kind} title={l.logo ? undefined : KIND_LABEL[l.kind]}>
+                      <Face {...l} size={16} />
+                    </span>
+                  ))}
+                  {logos.length > MOST && <span className="text-[12px] text-subtle">+{logos.length - MOST}</span>}
+                </span>
+                <span className="flex shrink-0 items-center gap-3 text-[12.5px] whitespace-nowrap text-muted">
+                  <span className="flex items-center gap-1.5">
+                    <Signs project={p} staged={(ws.staged[p.id] ?? []).length} waits={needs.get(p.id) ?? NOTHING} />
+                  </span>
+                  {p.resources.length === 0 ? <span className="text-subtle">Empty</span> : t.total > 0 && <span className="max-sm:hidden"><TallyWords t={t} /></span>}
+                </span>
+                <span className="w-[max(62px,var(--sum))] shrink-0 text-right tabular-nums">
+                  {cents ? amount(cents) : spent?.unsure.has(p.id) && <span title="What it cost couldn't be read" className="text-subtle">–</span>}
+                </span>
+              </Link>
+            </li>
+          );
+        })}
+        {!!spent?.outside.cents && (
+          <li className="flex h-12 items-center gap-3 border-t border-line text-[13px] text-muted">
+            <span className="min-w-0 flex-1 truncate">
+              Not in a project <span className="ml-1.5 text-subtle">{few(spent.outside.products.map(productSaid))}</span>
+            </span>
+            <span className="w-[max(62px,var(--sum))] shrink-0 text-right tabular-nums">{amount(spent.outside.cents)}</span>
+          </li>
+        )}
+      </ul>
+    </Section>
+  );
+}
+
+const MAP_FILL: Record<ResourceState, string> = { online: "fill-ok", idle: "fill-subtle", starting: "fill-accent", failed: "fill-danger", missing: "fill-subtle", off: "fill-subtle", closed: "fill-subtle" };
 
 /**
  * A project's canvas, small: every card where it sits on the canvas (the same positions the
- * canvas draws), its kind's icon and its state's dot. Staged cards are dashed, as on the canvas.
+ * canvas draws), its logo and its state's dot. Staged cards are dashed, as on the canvas.
  * An empty one is the canvas's dots alone.
  */
 export function MiniMap({ project, ws, className = "relative h-[108px] rounded-lg border border-line" }: { project: WorkspaceProject; ws: WorkspaceState; className?: string }) {
   const staged = ws.staged[project.id] ?? [];
+  const admin = isViewerAdmin(useViewer());
   const cards = [
-    ...project.resources.map((r) => ({ key: resourceKey(r), x: r.x, y: r.y, kind: r.kind, view: ws.inventory.get(resourceKey(r)) ?? missing(r, ws.refused, ws.unread) })),
+    ...project.resources.map((r) => ({ key: resourceKey(r), x: r.x, y: r.y, kind: r.kind, view: ws.inventory.get(resourceKey(r)) ?? missing(r, ws, undefined, admin) })),
     ...staged.map((s) => ({ key: s.id, x: s.x, y: s.y, kind: s.kind, view: null })),
   ];
   const box = mapBox(cards);
@@ -64,14 +144,15 @@ export function MiniMap({ project, ws, className = "relative h-[108px] rounded-l
       {cards.length > 0 && (
         <svg viewBox={`${box.x} ${box.y} ${box.w} ${box.h}`} preserveAspectRatio="xMidYMid meet" aria-hidden className="absolute inset-0 size-full">
           {cards.map((c) => {
-            const Icon = KIND_ICON[c.kind];
             return (
               <g key={c.key}>
                 <title>{c.view ? `${c.view.name} · ${c.view.stateLabel}` : "Staged"}</title>
                 <rect x={c.x} y={c.y} width={CARD_W} height={CARD_H} rx={24} strokeWidth={1} vectorEffect="non-scaling-stroke" strokeDasharray={c.view ? undefined : "3 3"} className="fill-raised stroke-line-3" />
-                <Icon x={c.x + 26} y={c.y + (CARD_H - 44) / 2} width={44} height={44} className="text-muted" />
+                <g transform={`translate(${c.x + 26} ${c.y + (CARD_H - 44) / 2})`}>
+                  <Face kind={c.kind} logo={c.view?.logo} size={44} />
+                </g>
                 <rect x={c.x + 86} y={c.y + CARD_H / 2 - 6} width={64} height={12} rx={6} className="fill-fg/15" />
-                {c.view && <circle cx={c.x + CARD_W - 28} cy={c.y + CARD_H / 2} r={8} className={MAP_FILL[c.view.state]} />}
+                {c.view && <circle cx={c.x + CARD_W - 28} cy={c.y + CARD_H / 2} r={8} className={c.view.over ? "fill-danger" : MAP_FILL[c.view.state]} />}
               </g>
             );
           })}
@@ -83,264 +164,186 @@ export function MiniMap({ project, ws, className = "relative h-[108px] rounded-l
 
 // ── this month ──
 
-/** The days of the month as ticks: gone, today, still to come. */
-function MonthTicks({ elapsed, days }: { elapsed: number; days: number }) {
+/** The days of the month as dots: gone, today, still to come. */
+function MonthDots({ elapsed, days }: { elapsed: number; days: number }) {
   return (
-    <div aria-hidden className="flex h-3.5 items-stretch gap-[3px]">
+    <div aria-hidden className="flex h-2 items-center justify-between">
       {Array.from({ length: days }, (_, i) => (
-        <i key={i} className={`flex-1 rounded-[2px] ${i + 1 < elapsed ? "bg-fg/30" : i + 1 === elapsed ? "bg-accent" : "bg-fg/[0.08]"}`} />
+        <i key={i} className={`rounded-full ${i + 1 < elapsed ? "size-1.5 bg-fg/45" : i + 1 === elapsed ? "size-2 bg-accent" : "size-1.5 bg-fg/[0.12]"}`} />
       ))}
     </div>
   );
 }
 
-/** An amount as its figure reads, in cents: a bar is drawn from this, so "$0.00" never has one. */
-export const cents = (v: number) => Math.round(v * 100);
-
-export const NUMBERS_FRAME = "min-w-0 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
-
-/** Home's numbers while they, or their code (`home-numbers.tsx`, loaded on its own), are read. */
-export function NumbersSkeleton() {
-  return (
-    <div aria-hidden className={`${NUMBERS_FRAME} h-[318px] p-4`}>
-      <div className="flex gap-10">
-        {[64, 72, 80].map((w) => (
-          <div key={w} className="space-y-3">
-            <Skeleton className="h-2.5" style={{ width: w }} />
-            <Skeleton className="h-5 w-14" />
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
 /**
- * The month's spend: so far and where it's heading, how far through the month it is, then where
- * the money goes by product. Each project's own figure is on its card beside this, so it isn't
- * listed again here.
- * Nothing until something was spent or billing needs someone, nor while the figures aren't known
- * (`known`: the workspace loaded): never "$0.00".
+ * The month's spend: so far and where it's heading, then where it goes by product, then what a plan
+ * says to it. It's of the same figures as the projects beside it (`home-money.ts`), so either list adds
+ * up to it. Nothing until something was spent or billing needs someone.
  */
-export function MonthPanel({ ws, projects, billing, known }: { ws: WorkspaceState; projects: WorkspaceProject[]; billing: ContextBilling; known: boolean }) {
-  if (billing.status === "loading") return null;
-  if (billing.status === "ready") {
-    const b = billing.summary;
-    return Number(b.usage_usd) > 0 || b.capped || b.past_due_since != null ? <BilledMonthPanel summary={b} href={billing.href} /> : null;
-  }
-  if (!known) return null;
-  const total = spendOf(ws, projects.flatMap((p) => p.resources));
-  return cents(total.usd) > 0 ? <EstimatedMonthPanel ws={ws} projects={projects} /> : null;
-}
-
-/**
- * The context's month as billing has it: used against the plan's included usage (the meter, its
- * cap's room hatched past it), the overage so far, and where the month is heading. Opens billing.
- */
-function BilledMonthPanel({ summary, href }: { summary: BillingSummary; href: string }) {
-  const now = Date.now();
-  const v = monthView(summary, now);
-  const month = monthOf(new Date(now));
-  // roll's own: its usage at list price, none of it charged.
-  const internal = isInternal(summary);
-  return (
-    <Panel
-      id="usage"
-      title={month.label}
-      aside={
-        <Link href={href} className="flex items-center gap-1 font-sans text-[11.5px] text-muted transition-colors hover:text-fg">
-          {planLabel(summary)} · billing <ArrowUpRight className="size-3.5" />
-        </Link>
-      }
-    >
-      <div className="px-3.5 pb-3.5">
-        <div className="flex h-8 items-baseline gap-2.5 font-mono">
-          <span className="text-[24px] leading-8 font-semibold tracking-[-0.05em]">{formatUsd(summary.usage_usd)}</span>
-          <span className="font-sans text-[11.5px] text-subtle">{internal ? "used, never charged" : `of ${formatUsd(summary.included_usd)} included`}</span>
-        </div>
-        {!internal && <UsageMeter v={v} capped={summary.capped} />}
-        <dl className="mt-3 grid grid-cols-2 gap-2 text-[11.5px]">
-          {!internal && Number(summary.overage_usd) > 0 && (
-            <div>
-              <dt className="text-subtle">Overage so far</dt>
-              <dd className="font-mono text-[12.5px] text-fg tabular-nums">{formatUsd(summary.overage_usd)}</dd>
-            </div>
-          )}
-          <div>
-            <dt className="text-subtle">By {month.end}</dt>
-            <dd className="font-mono text-[12.5px] text-fg tabular-nums">≈ {formatUsd(usdOf(v.projected))}</dd>
-          </div>
-        </dl>
-        {summary.capped && (
-          <p className="mt-3 text-[11.5px] leading-relaxed text-muted">
-            {summary.plan === "free"
-              ? "Free's included usage is used up: machines are asleep and nothing is deleted. A paid plan, on the billing page, lets them wake; or the month turning does."
-              : "At the spend cap: machines are asleep and nothing is deleted. Raise the cap on the billing page and they can wake."}
-          </p>
-        )}
-        {summary.past_due_since != null && <p className="mt-3 text-[11.5px] leading-relaxed text-danger">The last payment failed. Billing says how long the plan holds.</p>}
-      </div>
-    </Panel>
-  );
-}
-
-/** Where billing isn't on: the workspace's own estimate of the context's projects. */
-function EstimatedMonthPanel({ ws, projects }: { ws: WorkspaceState; projects: WorkspaceProject[] }) {
+export function MonthPanel({ spent, billing, personal }: { spent: Money | null | undefined; billing: ContextBilling; personal: boolean }) {
+  if (spent === undefined || billing.status === "loading") return null;
+  const plan = billing.status === "ready" ? billing.summary : null;
+  const total = spent?.month ?? 0;
+  if (!total && !plan?.capped && plan?.past_due_since == null) return null;
   const month = monthOf(new Date());
-  const total = spendOf(ws, projects.flatMap((p) => p.resources));
-  const kinds = spendByKind(projects, ws.spend).filter((k) => cents(k.usd) > 0);
-  const most = Math.max(0, ...kinds.map((k) => cents(k.usd)));
-
+  const ends = spent?.ends ?? 0;
+  const most = spent?.products[0]?.cents ?? 0;
   return (
-    <Panel id="usage" title={month.label} aside={`day ${month.elapsed} of ${month.days}`}>
-      <div className="px-3.5 pb-3.5">
-        <div className="flex h-8 items-baseline gap-2.5 font-mono">
-          <span className="text-[24px] leading-8 font-semibold tracking-[-0.05em]">{total.unread ? "≥ " : ""}{usd(total.usd)}</span>
-          <span className="text-[11.5px] text-subtle">
-            ≈ {usd(projectMonth(total.usd, month))} by {month.end}
+    <Section title={`${month.label} spend`} order="-order-1 @4xl:order-none" aside={`Day ${month.elapsed} of ${month.days}`}>
+      <div className="flex flex-wrap items-baseline gap-x-3">
+        <span className="text-[26px] leading-[34px] font-[530] tracking-[-0.04em] tabular-nums">{amount(total)}</span>
+        {spent?.whose && <span className="self-center text-[12.5px] text-muted">{spent.whose}</span>}
+        {ends > total && (
+          <span className="flex items-center gap-1.5 self-center text-[12.5px] text-muted tabular-nums">
+            <ArrowRight className="size-3.5" strokeWidth={1.5} /> about {amount(ends)} by the end of the month
           </span>
-        </div>
-        <div className="mt-3">
-          <MonthTicks elapsed={month.elapsed} days={month.days} />
-        </div>
-
-        {kinds.length > 0 && (
-          <>
-            <h3 className="mt-5 text-[11px] font-medium text-subtle">By product</h3>
-            <ul className="mt-2 space-y-1.5">
-              {kinds.map((k) => (
-                <li key={k.kind} className="flex items-center gap-2.5 text-[12px]">
-                  <span title={KIND_LABEL[k.kind]} className="w-[72px] shrink-0 truncate text-muted">{KIND_LABEL[k.kind]}</span>
-                  <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-fg/[0.06]">
-                    <i className="block h-full min-w-[3px] rounded-full bg-fg/60" style={{ width: `${(cents(k.usd) / most) * 100}%` }} />
-                  </span>
-                  <span className="w-[52px] text-right font-mono text-[11.5px]">{usd(k.usd)}</span>
-                </li>
-              ))}
-            </ul>
-          </>
         )}
-
-        {total.unread && <p className="mt-4 text-[11.5px] leading-relaxed text-subtle">Some resources' spend couldn&apos;t be read just now: the figure is what was. It reads again in a few minutes.</p>}
       </div>
-    </Panel>
+      <div className="mt-3">
+        <MonthDots elapsed={month.elapsed} days={month.days} />
+      </div>
+      {spent?.whose && (
+        <p className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-[12.5px] text-muted tabular-nums">
+          {spent.split.map((w) => (
+            <span key={w.label}>
+              {w.label} <b className="ml-1 text-[13px] font-[480] text-soft">{amount(w.cents)}</b>
+            </span>
+          ))}
+        </p>
+      )}
+      {!!spent?.products.length && (
+        <>
+          <h3 className="sr-only">By product</h3>
+          <ul className="mt-5 space-y-3" style={asWide(spent.products.map((p) => p.cents))}>
+            {spent.products.map(({ product, cents }) => {
+              const kind = kindOfProduct(product);
+              return (
+                <li key={product} className="flex items-center gap-3 text-[13px]">
+                  {kind ? <Face kind={kind} size={17} /> : <Laptop aria-hidden className="size-[17px] shrink-0 text-muted" strokeWidth={1.5} />}
+                  <span className="w-[116px] shrink-0 truncate">{productSaid(product)}</span>
+                  <Part part={cents / most} color={kind && colourOf(kind)} />
+                  <span className="w-[max(52px,var(--sum))] shrink-0 text-right tabular-nums">{amount(cents)}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+      {!!spent?.unread.length && (
+        <p className="mt-4 text-[12.5px] leading-relaxed text-muted">
+          Without {few(spent.unread)}, which couldn&apos;t be read.
+        </p>
+      )}
+      {billing.status === "ready" && <Plan summary={billing.summary} href={billing.href} spent={spent} personal={personal} />}
+    </Section>
+  );
+}
+
+/** What the account's plan says to the month: the meter, and its cap's room hatched past it. */
+function Plan({ summary: s, href, spent, personal }: { summary: BillingSummary; href: string; spent: Money | null; personal: boolean }) {
+  const [used, over, mine] = [inCents(Number(s.usage_usd)), inCents(Number(s.overage_usd)), spent?.accounts.get(s.account) ?? 0];
+  const [internal, whose] = [isInternal(s), personal ? "Your" : "The"];
+  const says = [
+    // Not everything is billed yet, and the two are read a few minutes apart.
+    Math.abs(mine - used) > Math.max(1, mine / 100) && `${whose} plan has counted ${amount(used)} so far.`,
+    internal ? "It's never charged." : over > 0 ? `${spent?.whose ? "Yours is" : "That's"} ${amount(over)} past the ${formatUsd(s.included_usd)} included.` : `${formatUsd(s.included_usd)} a month is included.`,
+  ].filter(Boolean);
+  return (
+    <div className="mt-6 border-t border-line pt-3.5 text-[13px]">
+      <Link href={href} className="group flex items-center gap-1 font-medium">
+        {planLabel(s)} plan <ArrowUpRight className="size-3.5 text-subtle transition-colors duration-150 group-hover:text-fg" />
+      </Link>
+      {!internal && <UsageMeter v={monthView(s, Date.now())} capped={s.capped} />}
+      <p className="mt-2.5 leading-relaxed text-muted tabular-nums">{says.join(" ")}</p>
+      {s.capped && (
+        <p className="mt-2.5 leading-relaxed text-muted">
+          {s.plan === "free"
+            ? "What Free includes is used up, so machines are asleep. Nothing is deleted. They wake on a paid plan, or when the next month starts."
+            : "The spend cap is reached, so machines are asleep. Nothing is deleted. They wake once the cap is raised."}
+        </p>
+      )}
+      {s.past_due_since != null && <p className="mt-2.5 leading-relaxed text-danger">The last payment failed. The billing page says how long the plan holds.</p>}
+    </div>
   );
 }
 
 // ── every resource, by product ──
 
-/** Every resource there is, by state and by product; a product's row opens its own page. */
+/** Every resource there is, by state and by product; a product's row opens the only one, or lists them all. */
 export function FleetPanel({ ws, inventory, branches = 0 }: { ws: WorkspaceState; inventory: WorkspaceState["inventory"]; /** Of them, branches of a project's resource (previews' copies). */ branches?: number }) {
   const all = tally(inventory.values());
   const rows = fleet(inventory, ws.kinds).filter((r) => r.tally.total > 0);
+  const only = (kind: ResourceKind) => {
+    const [key, more] = [...inventory].flatMap(([key, v]) => (v.kind === kind ? [key] : []));
+    return key && !more ? cardHref(ws.projects.find((p) => p.resources.some((r) => resourceKey(r) === key))?.id ?? "", key) : undefined;
+  };
   return (
-    <Panel title="Resources" aside={all.total}>
-      <div className="px-3.5">
-        <div className="flex h-1.5 gap-0.5 overflow-hidden rounded-full bg-fg/[0.06]">
-          {STATES.filter((s) => all[s] > 0).map((s) => (
-            <i key={s} title={`${all[s]} ${STATE_WORD[s]}`} className={`h-full min-w-[3px] ${DOT[s]} ${s === "asleep" ? "opacity-50" : ""}`} style={{ width: `${(all[s] / all.total) * 100}%` }} />
-          ))}
-        </div>
-        <div className="mt-2 min-h-[18px] text-[11.5px] text-muted"><TallyWords t={all} /></div>
-        {branches > 0 && (
-          <p className="mt-0.5 text-[11.5px] text-subtle">
-            {branches} of them {branches === 1 ? "is a branch" : "are branches"} of your projects&apos; resources: previews&apos; copies and dev branches
-          </p>
-        )}
-      </div>
-      <ul className="mt-2.5 grid grid-cols-2 gap-px border-t border-line p-1.5">
+    <Section title="Resources" aside={<TallyWords t={all} />}>
+      <ul className="grid grid-cols-1 gap-x-10 @xl:grid-cols-2">
         {rows.map(({ kind, tally: t }) => (
-          <li key={kind}>
-            <Link href={KIND_HOME[kind]} className="group flex items-center gap-2.5 rounded-lg px-2 py-1.5 transition-colors duration-150 hover:bg-fg/[0.04]">
-              <KindTile kind={kind} />
-              <span title={KIND_LABEL[kind]} className="min-w-0 flex-1 truncate text-[12.5px]">{KIND_LABEL[kind]}</span>
-              {t.failing > 0 && <i aria-label={`${t.failing} failing`} className="size-1.5 rounded-full bg-danger" />}
-              <span className="font-mono text-[11.5px] text-muted tabular-nums">{t.total}</span>
-            </Link>
+          <li key={kind} className="border-t border-line">
+            <AllOf kind={kind} only={only(kind)} className="-mx-3 flex h-12 w-[calc(100%+24px)] items-center gap-3 rounded-lg px-3 text-left transition-colors duration-150 hover:bg-fg/[0.04]">
+              <Face kind={kind} size={18} />
+              <span title={KIND_LABEL[kind]} className="min-w-0 flex-1 truncate text-[13.5px]">
+                {KIND_LABEL[kind]}
+              </span>
+              {/* One dot each, by how it is, while they fit. */}
+              {t.total <= 12 && (
+                <span aria-hidden className="flex gap-1">
+                  {STATES.flatMap((s) => Array.from({ length: t[s] }, (_, i) => <i key={`${s}${i}`} className={`size-1.5 rounded-full ${DOT[s]}`} />))}
+                </span>
+              )}
+              {t.failing > 0 && <span className="sr-only">{t.failing} failing</span>}
+              <span className="min-w-4 text-right text-[13px] text-muted tabular-nums">{t.total}</span>
+            </AllOf>
           </li>
         ))}
       </ul>
-    </Panel>
+      {branches > 0 && (
+        <p className="border-t border-line pt-3 text-[12.5px] text-subtle">
+          {branches} of them {branches === 1 ? "is a copy" : "are copies"} made for previews and dev branches.
+        </p>
+      )}
+    </Section>
   );
 }
 
 // ── not in a project ──
 
-/** One resource no project holds: a link to it in its product, or plain where it has no page. */
+/** One resource no project holds: a link to its page, or plain where it has none. */
 function LooseRow({ v }: { v: ResourceView }) {
+  const href = opensPage(v.kind) ? openHref(resourceKey(v)) : v.href;
   const row = (
     <>
-      <KindTile kind={v.kind} />
-      <span className="min-w-0 flex-1 leading-tight">
-        <span title={v.name} className="block truncate text-[12.5px] font-medium">{v.name}</span>
-        <span title={v.sub} className="block truncate font-mono text-[10.5px] text-subtle">{v.sub}</span>
+      <Face kind={v.kind} logo={v.logo} size={18} />
+      <span className="min-w-0 flex-1 leading-[19px] wrap-anywhere">
+        <span className="mr-2 font-medium">{v.name}</span>
+        <span className="inline-block max-w-full truncate align-bottom text-[12.5px] text-subtle">{v.sub}</span>
       </span>
-      <span className="shrink-0 text-[11px] text-muted">{KIND_LABEL[v.kind]}</span>
+      <span className="shrink-0 text-[12.5px] text-muted">{KIND_LABEL[v.kind]}</span>
     </>
   );
-  return v.href ? (
-    <Link href={v.href} className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 transition-colors duration-150 hover:bg-fg/[0.04]">
+  const frame = "-mx-3 flex min-h-12 items-center gap-3 rounded-lg px-3 py-2 text-[13.5px]";
+  return href ? (
+    <Link href={href} className={`${frame} transition-colors duration-150 hover:bg-fg/[0.04]`}>
       {row}
     </Link>
   ) : (
-    <div className="flex items-center gap-2.5 px-2 py-1.5">{row}</div>
+    <div className={frame}>{row}</div>
   );
 }
 
-/** Resources no project holds yet; a row opens the resource in its product (where it has a page). */
+/** Resources no project holds yet; a row opens the resource. */
 export function LoosePanel({ loose }: { loose: ResourceView[] }) {
   return (
-    <Panel title="Not in a project" aside={loose.length}>
-      <p className="-mt-1 px-3.5 pb-2 text-[11.5px] text-subtle">Add one to a project from its canvas: Add, then pick it.</p>
-      <ul className="border-t border-line p-1.5">
+    <Section title="Not in a project" aside="Add puts one into a project">
+      <ul>
         {loose.map((v) => (
-          <li key={resourceKey(v)}>
+          <li key={resourceKey(v)} className="border-t border-line">
             <LooseRow v={v} />
           </li>
         ))}
       </ul>
-    </Panel>
-  );
-}
-
-// ── what to do next ──
-
-/** The first things a workspace does, in one row, ticked from what exists; the first one not done is the one to do. */
-export function NextSteps({ steps, act }: { steps: Step[]; act: Record<Step["key"], { label: string; href?: string; run?: () => void }> }) {
-  const next = steps.find((s) => !s.done)?.key;
-  return (
-    <section aria-label="Get set up">
-      <ol className="grid gap-px overflow-hidden rounded-xl border border-line-2 bg-sheet p-1 inset-shadow-highlight @xl:grid-cols-2 @4xl:grid-cols-4">
-        {steps.map((s) => {
-          const a = act[s.key];
-          const frame = "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px]";
-          const body = (
-            <>
-              <span aria-hidden className={`grid size-[18px] shrink-0 place-items-center rounded-full border ${s.done ? "border-transparent text-subtle" : s.key === next ? "border-accent" : "border-line-3"}`}>
-                {s.done && <Check className="size-3.5" strokeWidth={2} />}
-              </span>
-              <span className={`min-w-0 truncate ${s.done ? "text-subtle" : s.key === next ? "font-medium text-fg" : "text-muted"}`}>{s.title}</span>
-              {s.done && <span className="sr-only">, done</span>}
-            </>
-          );
-          const live = `${frame} transition-colors duration-150 hover:bg-fg/[0.04]`;
-          return (
-            <li key={s.key} title={s.done ? undefined : `${s.detail} ${a.label}.`}>
-              {s.done ? (
-                <div className={frame}>{body}</div>
-              ) : a.href ? (
-                <Link href={a.href} className={live}>
-                  {body}
-                </Link>
-              ) : (
-                <button onClick={a.run} className={live}>
-                  {body}
-                </button>
-              )}
-            </li>
-          );
-        })}
-      </ol>
-    </section>
+    </Section>
   );
 }

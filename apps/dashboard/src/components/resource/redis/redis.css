@@ -1,0 +1,959 @@
+/* The Redis page. The chart, the spend, the top row and Settings are the frame's. */
+.rd-overview,
+.rd-place {
+  --pad: clamp(24px, 3.35cqw, 60px);
+  display: flex;
+  flex-direction: column;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+.rd-overview {
+  width: 100%;
+  max-width: 1710px;
+  min-height: 100%;
+  margin-inline: auto;
+  padding: 0 var(--pad) clamp(20px, 3cqh, 40px);
+}
+.rd-place {
+  height: 100%;
+}
+.rd-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  height: clamp(70px, 10.4cqh, 122px);
+}
+.rd-controls .rc-ranges {
+  margin-right: 6px;
+  margin-left: auto;
+}
+.rd-quiet {
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.rd-wrong {
+  color: var(--danger);
+  text-wrap: pretty;
+}
+.rd-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.rd-does {
+  color: var(--soft);
+}
+.rd-one,
+.rp-place.rd-branch {
+  color: var(--fg);
+  font-size: 15px;
+  font-weight: 580;
+  letter-spacing: -0.025em;
+}
+.rp-place.rd-branch {
+  min-width: 0;
+  gap: 8px;
+  margin-left: -9px;
+}
+.rd-branch span {
+  overflow: hidden;
+  max-width: 24ch;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rd-branch svg:last-child {
+  width: 14px;
+  color: var(--muted);
+}
+
+/* Memory is full */
+.rd-full {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 0 0 22px;
+  padding: 10px 10px 10px 14px;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--danger) 10%, transparent);
+}
+.rd-full p:first-child {
+  flex: 1;
+  min-width: 24ch;
+}
+.rd-full strong {
+  color: var(--danger);
+  font-weight: 560;
+}
+
+/* How it stands, where no numbers are kept */
+.rd-now {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 2.2fr) repeat(4, minmax(max-content, 1fr));
+  gap: 20px clamp(20px, 3cqw, 48px);
+  padding: 6px 0 34px;
+}
+.rd-now dt {
+  color: var(--muted);
+}
+.rd-now dd {
+  margin-top: 5px;
+  font-size: 19px;
+  font-weight: 540;
+  letter-spacing: -0.03em;
+}
+.rd-now [data-wide] dd {
+  margin-top: 1px;
+  font-size: 27px;
+}
+.rd-now small {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.rd-now[data-asleep] dd {
+  color: var(--muted);
+}
+.rd-now [data-wide] > i {
+  display: block;
+  height: 6px;
+  margin-top: 10px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+}
+.rd-now i i {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--kind) 72%, var(--canvas));
+  transform-origin: left;
+  transition: transform 300ms var(--ease-out-soft);
+}
+.rd-now [data-bad] i i {
+  background: var(--danger);
+}
+
+/* What fills the memory. Its height doesn't depend on what's in it, so nothing above it moves. */
+.rd-bottom {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1.94fr) minmax(0, 1fr);
+  grid-template-rows: clamp(290px, 34.2cqh, 420px);
+  gap: clamp(34px, 4.7cqw, 82px);
+  margin-top: clamp(18px, 3.6cqh, 60px);
+  padding-top: clamp(18px, 3.4cqh, 54px);
+  border-top: 1px solid var(--line-2);
+}
+.rd-bottom[data-alone] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.rd-cost {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 14px;
+}
+.rd-cost > .rc-spend {
+  flex: 1;
+  min-height: 0;
+}
+/* What it costs can take a second line; the days give way, not the table under them. */
+.rd-cost .rc-days {
+  min-height: 26px;
+}
+.rd-awake {
+  width: 100%;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+/* Alone it stands beside what fills the memory, and needs no line of its own. */
+.rd-awake:first-child {
+  margin-top: -5px;
+  border-top: 0;
+}
+.rd-awake :is(th, td) {
+  padding-top: 8px;
+  color: var(--soft);
+  font-weight: 400;
+  text-align: right;
+  white-space: nowrap;
+}
+.rd-awake th {
+  color: var(--muted);
+}
+.rd-awake th[scope="row"] {
+  text-align: left;
+}
+.rd-memory {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+.rd-memory > header,
+.rd-list > header,
+.rd-branches > header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 30px;
+}
+:is(.rd-memory, .rd-list, .rd-branches, .rd-making) h2 {
+  font-size: 15px;
+  font-weight: 555;
+  letter-spacing: -0.025em;
+}
+:is(.rd-memory, .rd-list, .rd-branches) h2 span {
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.rd-memory > header .rp-place {
+  gap: 3px;
+  margin-right: -9px;
+  font-size: 12.5px;
+}
+.rd-memory > header svg {
+  width: 14px;
+}
+.rd-fill {
+  display: flex;
+  flex-direction: column;
+  margin: 5px -10px 0;
+}
+.rd-memory .rd-fill {
+  flex: 1;
+  justify-content: space-between;
+  min-height: 0;
+  max-height: 290px;
+}
+.rd-fill > :is(button, div) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 96px 64px;
+  align-items: center;
+  gap: 18px;
+  padding: 5px 10px 7px;
+  border-radius: 8px;
+  text-align: left;
+}
+.rd-fill > button {
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.rd-fill > button:hover {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.rd-fill > * > span:not(.rd-lane) {
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: right;
+  white-space: nowrap;
+}
+.rd-fill strong {
+  font-weight: 480;
+  text-align: right;
+  white-space: nowrap;
+}
+.rd-lane > span {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  white-space: nowrap;
+}
+.rd-lane :is(code, b) {
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 460;
+  text-overflow: ellipsis;
+}
+.rd-lane small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.rd-lane > i {
+  display: block;
+  height: 4px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.rd-lane > i i {
+  display: block;
+  min-width: 2px;
+  height: 100%;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--kind) 72%, var(--canvas));
+}
+.rd-fill [data-rest] b {
+  color: var(--muted);
+}
+.rd-fill [data-rest] .rd-lane i i {
+  background: var(--faint);
+}
+.rd-fill[data-waiting] {
+  margin-inline: 0;
+  padding: 16px 0 6px;
+}
+.rd-fill[data-waiting] > i {
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.rd-memory > footer {
+  display: flex;
+  flex: none;
+  justify-content: space-between;
+  gap: 18px;
+  margin-top: 15px;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.rd-memory > footer b {
+  margin-left: 4px;
+  color: var(--fg);
+  font-weight: 480;
+}
+.rd-memory > footer button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.rd-memory > footer button:hover {
+  color: var(--fg);
+}
+.rd-memory > footer svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 1.5;
+}
+.rd-empty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 12px;
+  color: var(--muted);
+}
+.rd-empty [role="alert"] {
+  color: var(--danger);
+}
+
+/* A place's own row of controls, and what's under it */
+.rd-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 60px;
+  padding: 0 calc(var(--pad) - 9px) 0 var(--pad);
+}
+.rd-bar .rp-place {
+  gap: 6px;
+  white-space: nowrap;
+}
+.rd-bar .rp-place[data-on="true"] {
+  color: var(--fg);
+}
+.rd-end {
+  margin-left: auto;
+}
+div.rd-end {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow: auto hidden;
+  scrollbar-width: none;
+}
+.rd-search {
+  display: flex;
+  flex: 0 1 280px;
+  align-items: center;
+  gap: 8px;
+  min-width: 90px;
+  height: 32px;
+  margin-left: 8px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+  color: var(--muted);
+}
+.rd-search:focus-within {
+  outline: 1px solid var(--accent);
+}
+.rd-search svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  stroke-width: 1.5;
+}
+.rd-search input {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+  outline: none;
+}
+.rd-search input::placeholder {
+  color: var(--subtle);
+}
+.rd-split {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+}
+.rd-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  padding: 16px var(--pad) 32px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.rd-place > .rd-list {
+  border-top: 1px solid var(--line);
+}
+.rd-list > header {
+  margin-bottom: 8px;
+}
+.rd-list > header > .rp-place {
+  gap: 6px;
+  margin-left: -9px;
+}
+.rd-list > header > span {
+  color: var(--muted);
+}
+.rd-list > .rd-quiet {
+  margin-top: 18px;
+}
+.rd-list > .rd-fill > * {
+  padding-block: 9px 11px;
+}
+.rd-list > .rd-more {
+  align-self: flex-start;
+  margin-top: 14px;
+}
+.rd-rows {
+  flex: none;
+  margin: 0 -10px;
+}
+.rd-rows > * {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 84px 64px 72px;
+  align-items: center;
+  gap: 18px;
+  width: 100%;
+  min-height: 38px;
+  padding: 0 10px;
+  border-radius: 7px;
+  text-align: left;
+  white-space: nowrap;
+}
+.rd-rows > button {
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.rd-rows > button:is(:hover, [aria-current]) {
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.rd-rows > button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.rd-rows code {
+  overflow: hidden;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+}
+.rd-rows span {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+}
+.rd-rows strong {
+  font-weight: 480;
+  text-align: right;
+}
+.rd-slow > * {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 150px) 104px 72px;
+}
+
+/* One key, beside the list */
+.rd-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+.rd-facts {
+  display: grid;
+  gap: 1px;
+  margin-bottom: 10px;
+}
+.rd-facts > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+}
+.rd-facts dt {
+  color: var(--muted);
+}
+.rp-beside .rd-line {
+  margin: 0 -7px 12px;
+}
+.rd-line .rp-copy {
+  height: 28px;
+  color: var(--muted);
+  font-size: inherit;
+}
+.rd-line .rp-copy:hover {
+  color: var(--fg);
+}
+.rd-covered {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 34px 16px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  text-align: center;
+}
+.rd-value {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.rd-value > .rp-button {
+  align-self: flex-start;
+}
+:is(.rd-value pre, .rd-value textarea, .rd-new textarea) {
+  max-height: 60cqh;
+  padding: 11px 13px;
+  overflow: auto;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--canvas);
+  color: var(--soft);
+  font: 12.5px/1.6 var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.rd-value > dl {
+  border-top: 1px solid var(--line);
+  font-family: var(--font-geist-mono);
+  font-size: 12.5px;
+}
+.rd-value dl > div {
+  display: grid;
+  grid-template-columns: minmax(60px, 0.6fr) minmax(0, 1fr);
+  gap: 16px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+}
+.rd-value dl[data-one] > div {
+  grid-template-columns: minmax(0, 1fr);
+}
+.rd-value dt {
+  color: var(--muted);
+}
+.rd-value :is(dt, dd) {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.rd-new {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+}
+.rd-new label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+}
+.rd-new input,
+.rd-naming input {
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line-3);
+  border-radius: 7px;
+  background: var(--canvas);
+  color: var(--fg);
+  outline: none;
+}
+:is(.rd-new, .rd-naming) input:focus,
+:is(.rd-new, .rd-value) textarea:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+.rp-beside :is(.rd-new, form.rd-value) .rd-line {
+  margin: 0;
+}
+.rd-new > .rp-button {
+  align-self: flex-start;
+}
+
+.rd-typed {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+:is(.rd-new, .rd-other) .rd-typed input {
+  width: 64px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line-3);
+  border-radius: 7px;
+  background: var(--canvas);
+  color: var(--fg);
+  outline: none;
+}
+:is(.rd-new, .rd-other) .rd-typed input:focus {
+  border-color: var(--accent);
+}
+.rp-beside .rd-flush {
+  gap: 10px;
+  margin: 0 0 12px;
+  color: var(--muted);
+}
+.rd-other {
+  justify-content: flex-end;
+}
+
+/* The console */
+.rd-try {
+  font: 12px var(--font-geist-mono);
+}
+.rd-console {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 18px var(--pad) 0;
+  border-top: 1px solid var(--line);
+  font: 12.5px/1.65 var(--font-geist-mono);
+}
+.rd-console > [role="log"] {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.rd-console [role="log"] > p,
+.rd-console small {
+  color: var(--muted);
+}
+.rd-console [role="log"] > p {
+  margin-bottom: 12px;
+  font-family: var(--font-geist-sans);
+  font-size: 13px;
+}
+.rd-console [role="log"] > div {
+  margin-bottom: 14px;
+}
+.rd-console [role="log"] > div > p {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+.rd-console pre {
+  color: var(--soft);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.rd-console pre[data-bad] {
+  color: var(--danger);
+}
+.rd-console pre[data-waiting] {
+  color: var(--muted);
+}
+.rd-console form,
+.rd-console label {
+  display: flex;
+  flex: 1 0 auto;
+  gap: 10px;
+  min-height: 52px;
+}
+.rd-console label {
+  cursor: text;
+}
+.rd-console form span {
+  color: var(--kind);
+}
+.rd-console form :is(span, input) {
+  height: 24px;
+  line-height: 24px;
+}
+.rd-console input {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+  outline: none;
+}
+
+/* Going back, and branches */
+.rd-past > .rp-say {
+  min-height: 220px;
+}
+.rd-making {
+  max-width: 560px;
+}
+.rd-branches,
+.rd-past > .rd-making {
+  margin-top: 38px;
+}
+.rd-branches > header {
+  align-items: center;
+}
+.rd-naming {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.rd-naming input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.rd-naming .rp-button {
+  height: 34px;
+}
+.rd-naming > p {
+  flex: 1 0 100%;
+}
+
+@container rb (min-width: 676px) {
+  .rd-past .pg-hold {
+    grid-template-columns: 15px minmax(0, 1fr) auto minmax(76px, max-content);
+  }
+}
+.rd-past .pg-hold b {
+  white-space: nowrap;
+}
+
+/* Connecting */
+.rd-connect {
+  flex: 1;
+  width: min(580px, calc(100vw - 16px));
+  min-width: 0;
+  padding: 14px;
+  overflow: auto;
+  font-size: 13px;
+}
+.rd-connect > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.rd-connect h2 {
+  margin-right: auto;
+  padding-left: 2px;
+  font-size: 15px;
+  font-weight: 555;
+  letter-spacing: -0.025em;
+}
+.rd-connect header .rd-one {
+  display: none;
+}
+.rd-connect .rd-branch {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 520;
+  letter-spacing: 0;
+}
+.rd-connect .rp-place[aria-label="Close"] {
+  width: 30px;
+  padding: 0;
+}
+.rd-tools {
+  display: flex;
+  gap: 2px;
+  margin: 0 -2px 10px;
+  overflow: auto hidden;
+  scrollbar-width: none;
+}
+.rd-tools .rp-place {
+  flex: none;
+  min-height: 28px;
+  padding-inline: 8px;
+  font-size: 12.5px;
+}
+.rd-tools .rp-place[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+.rd-code {
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+.rd-code pre {
+  min-height: 74px;
+  max-height: 260px;
+  padding: 12px 14px;
+  overflow: auto;
+  color: var(--soft);
+  font: 12.5px/20px var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.rd-code[data-first="true"] pre {
+  min-height: 134px;
+}
+.rd-code > div {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-height: 46px;
+  padding: 8px;
+  border-top: 1px solid var(--line);
+}
+.rd-code p {
+  margin-right: auto;
+  padding-left: 6px;
+  color: var(--danger);
+}
+.rd-code small {
+  margin-right: auto;
+  padding-left: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.rd-code .rp-place {
+  gap: 6px;
+  font-size: 12.5px;
+}
+.rd-first {
+  width: min(680px, 100%);
+  margin: auto;
+  padding: 24px 0 60px;
+}
+.rd-first h2 {
+  margin-bottom: 14px;
+  font-size: 20px;
+  font-weight: 580;
+  letter-spacing: -0.03em;
+}
+.rd-first > p {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px;
+  margin-top: 16px;
+  color: var(--muted);
+}
+.rd-first > p + p {
+  gap: 2px 4px;
+  margin-top: 10px;
+}
+.rd-first > p i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: rp-pulse 1.8s ease-in-out infinite;
+}
+
+@container rb (max-width: 819px) {
+  .rd-bottom {
+    grid-template-rows: auto;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rd-memory .rd-fill {
+    max-height: none;
+  }
+  .rd-cost {
+    padding-top: 22px;
+    border-top: 1px solid var(--line);
+  }
+  .rd-now {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rd-now [data-wide] {
+    grid-column: 1 / -1;
+  }
+}
+@container rb (max-width: 675px) {
+  /* It wraps under the sentence: its words start where the sentence does. */
+  .rd-first > p .rp-place {
+    margin-left: -11px;
+  }
+  .rd-overview,
+  .rd-place {
+    --pad: 18px;
+  }
+  .rd-controls {
+    height: 60px;
+    gap: 7px;
+  }
+  .rd-fill > :is(button, div) {
+    grid-template-columns: minmax(0, 1fr) 66px;
+    min-height: 52px;
+  }
+  .rd-fill > * > span:not(.rd-lane) {
+    display: none;
+  }
+  .rd-memory > footer {
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .rd-memory > footer button {
+    min-height: 44px;
+  }
+  .rd-bar {
+    flex-wrap: wrap;
+    padding-block: 8px;
+  }
+  .rd-search {
+    flex: 1 1 60%;
+    order: 1;
+    height: 40px;
+    margin-left: 0;
+  }
+  .rd-search input,
+  .rd-console input,
+  :is(.rd-new, .rd-naming) input,
+  :is(.rd-new, .rd-value) textarea {
+    font-size: 16px;
+  }
+  .rd-rows > * {
+    grid-template-columns: minmax(0, 1fr) 66px;
+    min-height: 46px;
+  }
+  .rd-rows > * > span {
+    display: none;
+  }
+  .rd-slow > * {
+    grid-template-columns: minmax(0, 1fr) auto 64px;
+  }
+  .rd-slow > * > span:last-of-type {
+    display: block;
+  }
+  .rd-try:nth-of-type(n + 3) {
+    display: none;
+  }
+}

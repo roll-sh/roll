@@ -1,0 +1,304 @@
+.pc {
+  position: absolute; inset: 0; isolation: isolate; container-type: inline-size; user-select: none;
+  font-size: 13px; font-variant-numeric: tabular-nums; color: var(--fg);
+}
+/* Clipped and never scrolled, also not by a card that gets the focus out of sight: the camera goes there. */
+.pc-stage { position: absolute; inset: 0; overflow: clip; touch-action: none; }
+.pc-stage:focus { outline: none; }
+.pc-inner { position: absolute; inset: 0; isolation: isolate; }
+.pc-ground { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.pc-world { --k: 1; position: absolute; left: 50%; top: calc(50% - 26px); width: 0; height: 0; }
+
+.pc button {
+  display: flex; align-items: center; justify-content: center; gap: 6px; border-radius: 6px; cursor: pointer;
+  font-size: 12.5px; font-weight: 480; color: var(--muted);
+}
+.pc kbd { display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 4px; background: var(--line-2); font: inherit; font-size: 11px; }
+
+/* A connection: faint at rest, in the colour of what it leads to when it's asked about. */
+.pc-edges { position: absolute; z-index: 0; overflow: visible; pointer-events: none; color: color-mix(in oklab, var(--subtle) 55%, var(--canvas)); animation: pc-fade 0.24s ease-out; }
+.pc-edges g { transition: opacity 0.18s ease-out, color 0.18s ease-out; }
+.pc-edges g path { fill: none; stroke: currentColor; stroke-width: calc(var(--wide, 1.25) * 1px / var(--k)); stroke-linecap: round; stroke-linejoin: round; }
+.pc-edges g .pc-hit { stroke: transparent; stroke-width: calc(16px / var(--k)); pointer-events: stroke; cursor: pointer; }
+.pc-edges g[data-loose] path:not(.pc-hit, .pc-arrow) { stroke-dasharray: 5 5; }
+.pc-edges g[data-bad] { color: var(--danger); }
+.pc-edges .pc-hot:not([data-bad]) { color: var(--kind); }
+.pc-edges .pc-hot path:not(.pc-hit) { stroke-width: calc(max(1.75, var(--wide, 1.25)) * 1px / var(--k)); }
+.pc-edges .pc-quiet { opacity: 0.45; }
+.pc-label {
+  position: absolute; z-index: 3; display: grid; place-items: center; pointer-events: none; border-radius: 5px; white-space: nowrap;
+  background: color-mix(in oklab, var(--kind) 10%, var(--popover)); border: 1px solid color-mix(in oklab, var(--kind) 36%, var(--line-2));
+  font-family: var(--font-geist-mono); line-height: 1; color: var(--fg); animation: pc-fade 0.14s ease-out;
+}
+
+/* A card: its kind's colour strongest in its logo, a breath of it in its ground. */
+.pc-cards { display: contents; }
+.pc-node { --small: max(11.5px, 10px / var(--k, 1)); --text: max(12px, 10px / var(--k, 1)); position: absolute; z-index: 1; font-size: 13px; color: var(--fg); animation: pc-settle 0.22s cubic-bezier(0.2, 0.8, 0.2, 1); transition: opacity 0.18s ease-out; }
+.pc-node:focus { outline: none; }
+.pc-node[data-look~="quiet"] { opacity: 0.55; }
+.pc-node[data-look~="active"] { z-index: 2; }
+.pc-node[data-look~="moving"] { z-index: 4; }
+.pc-node .pc-card {
+  --tint: 6%;
+  position: relative; display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 0; width: 100%; height: 100%; padding: 15px;
+  border: 1px solid color-mix(in oklab, var(--kind) 24%, var(--line-2)); border-radius: 12px; background: color-mix(in oklab, var(--kind) var(--tint), var(--raised));
+  box-shadow: var(--card-shadow), var(--highlight); text-align: left; font-weight: 420; cursor: pointer; transition: background-color 0.12s, border-color 0.12s, box-shadow 0.12s;
+}
+.pc-node .pc-card:hover, .pc-node[data-look~="active"] .pc-card { background: color-mix(in oklab, var(--kind) calc(var(--tint) + 2%), var(--raised)); border-color: color-mix(in oklab, var(--kind) 42%, var(--line-2)); box-shadow: var(--card-shadow-hover), var(--highlight); }
+.pc-node[data-tone="bad"] .pc-card { border-color: color-mix(in oklab, var(--danger) 55%, var(--line-2)); }
+.pc-node[data-staged] .pc-card { border-style: dashed; }
+.pc-node[data-look~="selected"] .pc-card, .pc-node .pc-card:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 2px; }
+.pc-node[data-look~="quiet"] .pc-card:focus-visible { outline: none; }
+.pc-node[data-look~="moving"] .pc-card, .pc[data-drag="pan"] .pc-stage, .pc[data-drag="pan"] .pc-card { cursor: grabbing; }
+.pc-stage[data-space], .pc-stage[data-space] .pc-card { cursor: grab; }
+.pc-stage .pc-card > * { pointer-events: none; }
+
+.pc-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; height: 32px; }
+.pc-title { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.pc-title > span { min-width: 0; }
+.pc-title strong { display: flex; align-items: baseline; gap: 5px; font-size: 15px; font-weight: 580; line-height: 18px; letter-spacing: -0.02em; color: var(--fg); white-space: nowrap; }
+.pc-title > span { flex: 1; }
+.pc-name { display: flex; min-width: 0; white-space: pre; }
+.pc-name > span + span { flex: none; }
+.pc-name > span:first-child, .pc-title small { overflow: hidden; text-overflow: ellipsis; }
+.pc-node .pc-instead { display: none; }
+.pc-world[data-far="dense"] .pc-node .pc-instead { display: flex; }
+.pc-title i { flex: none; font-style: normal; font-size: var(--text); font-weight: 440; letter-spacing: 0; color: color-mix(in oklab, var(--kind) 72%, var(--muted)); }
+.pc-title small { display: block; margin-top: 1px; font-size: var(--text); line-height: 15px; color: var(--muted); white-space: nowrap; }
+.pc-figure { flex: none; text-align: right; white-space: nowrap; }
+.pc-figure b { display: block; font-size: 17px; font-weight: 560; line-height: 18px; letter-spacing: -0.03em; color: var(--fg); }
+.pc-figure small { display: block; margin-top: 1px; font-size: var(--small); line-height: 15px; color: var(--muted); }
+.pc-mid { display: flex; align-items: center; gap: 10px; height: 18px; margin-top: 10px; font-size: var(--text); line-height: 18px; color: var(--muted); white-space: nowrap; }
+.pc-mid > span { overflow: hidden; text-overflow: ellipsis; }
+.pc-world:not([data-far]) :is(.pc-node[data-staged], .pc-node[data-tone="bad"]:not(:has(.pc-links))) .pc-mid > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; align-self: flex-start; white-space: normal; }
+.pc-mid svg { flex: 1; min-width: 0; height: 7px; color: var(--kind); }
+.pc-draw { width: 276px; max-width: 100%; height: 48px; margin-top: 11px; overflow: visible; color: var(--kind); }
+.pc-draw text { font-size: 11px; fill: var(--muted); }
+.pc-foot { position: absolute; left: 15px; right: 15px; bottom: 12px; display: flex; align-items: center; gap: 7px; height: 15px; font-size: var(--small); line-height: 15px; color: var(--soft); white-space: nowrap; }
+.pc-foot > i { flex: none; width: 6px; height: 6px; margin: 0 1px; border-radius: 50%; background: var(--ok); }
+.pc-foot[data-tone="idle"] > i { background: var(--subtle); }
+.pc-foot[data-tone="waiting"] > i { background: none; box-shadow: inset 0 0 0 1.25px var(--accent); }
+.pc-foot > svg, .pc-foot em svg { flex: none; width: 13px; height: 13px; stroke-width: 1.75; }
+.pc-foot[data-tone="busy"] :is(svg, .pc-state), .pc-foot em { color: var(--accent); }
+.pc-foot[data-tone="bad"] > :is(svg, .pc-state) { color: var(--danger); }
+.pc-foot em { display: flex; align-items: center; gap: 4px; font-style: normal; }
+.pc-foot small { overflow: hidden; text-overflow: ellipsis; font-size: var(--small); color: var(--subtle); }
+.pc-state { overflow: hidden; text-overflow: ellipsis; }
+.pc-foot .pc-cost { flex: none; margin-left: auto; transition: opacity 0.12s; }
+.pc-spin { animation: pc-spin 0.9s linear infinite; }
+
+/* What it uses, or what uses it. A name that doesn't fit isn't there (`froms` in card.tsx has measured them), and a number says how many aren't. */
+.pc-links { position: absolute; left: 15px; right: 15px; bottom: 34px; display: flex; align-items: center; height: 18px; font-size: var(--small); color: var(--subtle); white-space: nowrap; pointer-events: none; }
+.pc-links > * { flex: none; }
+/* A name brings its line forward. What's pressed is the card. */
+.pc-to { pointer-events: auto; cursor: pointer; }
+.pc-links[data-alone] { animation: pc-tell 0.15s 0.15s backwards; }
+@keyframes pc-tell { from { opacity: 0; } }
+.pc-node .pc-to {
+  display: flex; align-items: center; --on: calc(min(var(--k) - var(--near), var(--near-to, 999) - var(--k)) * 9999999px); max-width: max(0px, var(--on)); margin-left: clamp(0px, var(--on), 8px); overflow: hidden;
+  justify-content: flex-start; height: 18px; gap: 4px; font-size: var(--small); font-weight: 440; color: var(--soft);
+}
+.pc-to svg { flex: none; }
+.pc-node .pc-to:hover { color: var(--fg); }
+/* Each environment and how many it has. The card opens under them too. "Development" gets more room than "Staging". */
+.pc-envs { position: absolute; left: 15px; right: 15px; top: 58px; display: grid; grid-template-columns: repeat(3, minmax(0, auto)); gap: 10px; pointer-events: none; }
+.pc-envs > span { display: grid; grid-template-columns: auto 1fr; place-content: center stretch; justify-items: start; align-items: center; gap: 0 5px; height: 42px; line-height: 16px; font-size: var(--text); font-weight: 420; color: var(--muted); }
+.pc-envs span span { grid-row: 2; grid-column: 1 / -1; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-envs b { font-size: 14px; font-weight: 540; color: var(--fg); }
+.pc-envs svg { flex: none; width: 10px; height: 10px; }
+.pc-envs em { display: none; font-style: normal; }
+.pc-asked { position: absolute; right: 9px; bottom: 7px; display: flex; gap: 2px; }
+.pc-node .pc-asked button { height: 26px; padding: 0 9px; font-size: 12px; }
+.pc-node .pc-asked button:hover { color: var(--fg); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+/* Beside something to press, its menu always shows and never moves it. */
+.pc-node[data-asked=""] .pc-asked { right: 35px; }
+.pc-node[data-asked] .pc-more { opacity: 1; pointer-events: auto; }
+.pc-node[data-asked=""] .pc-foot { right: 116px; }
+.pc-node .pc-asked button[data-main] { background: var(--fg); color: var(--bg); }
+
+/* What others say on it, over its corner. */
+.pc-marks { position: absolute; z-index: 1; right: 14px; top: 0; display: flex; align-items: center; gap: 4px; translate: 0 -50%; }
+
+.pc-node :is(.pc-more, .pc-port) { position: absolute; opacity: 0; pointer-events: none; transition: opacity 0.15s; }
+.pc-node .pc-more { right: 10px; bottom: 8px; width: 24px; height: 24px; background: color-mix(in oklab, var(--kind) 8%, var(--raised)); }
+.pc-node .pc-more:hover { background: color-mix(in oklab, var(--fg) 8%, var(--raised)); color: var(--fg); }
+.pc-node .pc-port { right: -10px; bottom: 12px; width: 20px; height: 20px; border: 1px solid var(--accent); border-radius: 50%; background: var(--raised); color: var(--accent); }
+/* Beside the button in the corner, never on it. */
+.pc-node:has(.pc-asked) .pc-port { bottom: calc(50% - 10px); }
+.pc-node[data-look~="active"] :is(.pc-more, .pc-port), .pc-node :is(.pc-more, .pc-port):focus-visible { opacity: 1; pointer-events: auto; }
+.pc-node[data-look~="active"] .pc-cost { opacity: 0; }
+.pc[data-drag] :is(.pc-more, .pc-port) { visibility: hidden; }
+
+/*
+ * From further away a card says less, and what it says stays readable: nothing is drawn under 10 px. A
+ * --px is a pixel of the screen there, so every size below is one. Close by it's name and kind, what it
+ * uses, and how it is with its number; further away what it uses goes too.
+ */
+.pc-world[data-far] .pc-node { --px: calc(1px / var(--k)); --side: calc(10 * var(--px)); }
+.pc-world[data-far="small"] .pc-node { --side: calc(7 * var(--px)); }
+.pc-world[data-far] :is(.pc-title small, .pc-mid svg, .pc-foot small, .pc-foot em span) { display: none; }
+/* Out of sight but in its place: the page that opens lets it grow from here. */
+.pc-world[data-far] .pc-draw { position: absolute; visibility: hidden; }
+.pc-world[data-far] .pc-card { padding: calc(8 * var(--px)) var(--side); }
+.pc-world[data-far] .pc-top { display: block; height: auto; }
+.pc-world[data-far] .pc-title { gap: calc(7 * var(--px)); height: calc(20 * var(--px)); }
+.pc-world[data-far] .pc-title > svg { width: calc(19 * var(--px)); height: calc(19 * var(--px)); }
+.pc-world[data-far] .pc-title strong { gap: calc(5 * var(--px)); font-size: calc(13.5 * var(--px)); line-height: 1.3; }
+.pc-world[data-far] .pc-title i { font-size: calc(11 * var(--px)); }
+/* The row between: what it uses, or else a line about it. */
+.pc-world[data-far] :is(.pc-links, .pc-mid) { position: absolute; left: var(--side); right: var(--side); bottom: calc(23 * var(--px) + (100% - 67 * var(--px)) / 2); height: calc(16 * var(--px)); margin: 0; font-size: calc(10.5 * var(--px)); line-height: calc(16 * var(--px)); }
+.pc-world[data-far] .pc-node:not([data-tall]):has(.pc-links) .pc-mid { display: none; }
+.pc-world[data-far] .pc-node[data-tall] .pc-instead { bottom: auto; top: calc(28 * var(--px) + (100% - 83 * var(--px)) / 3); }
+.pc-world[data-far] .pc-node[data-tall] .pc-links { bottom: calc(23 * var(--px) + (100% - 83 * var(--px)) / 3); }
+.pc-world[data-far] .pc-node .pc-to { --on: calc(min(var(--k) - var(--far), var(--far-to, 999) - var(--k)) * 9999999px); margin-left: clamp(0px, var(--on), calc(7 * var(--px))); gap: calc(3 * var(--px)); height: calc(16 * var(--px)); font-size: inherit; }
+.pc-world[data-far] .pc-links svg { width: calc(12 * var(--px)); height: calc(12 * var(--px)); }
+.pc-world[data-far] .pc-foot { left: var(--side); right: var(--side); bottom: calc(8 * var(--px)); height: calc(15 * var(--px)); gap: calc(5 * var(--px)); font-size: calc(11 * var(--px)); line-height: calc(15 * var(--px)); }
+.pc-world[data-far] .pc-foot > i { width: calc(6 * var(--px)); height: calc(6 * var(--px)); margin: 0 var(--px); }
+.pc-world[data-far] .pc-foot :is(svg, em svg) { width: calc(12 * var(--px)); height: calc(12 * var(--px)); }
+.pc-world[data-far] .pc-figure { position: absolute; right: var(--side); bottom: calc(8 * var(--px)); display: flex; align-items: baseline; }
+.pc-world[data-far] .pc-figure b { font-size: calc(12.5 * var(--px)); line-height: calc(15 * var(--px)); }
+.pc-world[data-far] .pc-figure small { margin: 0; overflow: hidden; font-size: calc(10.5 * var(--px)); line-height: calc(15 * var(--px)); white-space: pre; }
+.pc-world[data-far] .pc-figure small::before { content: " "; }
+/* What doesn't fit isn't there (`fits` in card.tsx has measured it): under nothing at all, or as wide as it is. */
+.pc-world[data-far] .pc-figure { overflow: hidden; max-width: calc((var(--k) - var(--number)) * 9999999px); }
+.pc-world[data-far] .pc-figure small { max-width: calc((var(--k) - var(--unit)) * 9999999px); }
+.pc-world[data-far] .pc-node[data-tone="ok"] .pc-state { max-width: max((var(--k) - var(--word)) * 9999999px, (var(--number) - var(--k)) * 9999999px); }
+/* No dot without its word. */
+.pc-world[data-far] .pc-node[data-tone="ok"] .pc-foot > i { max-width: max((var(--k) - var(--word)) * 9999999px, (var(--number) - var(--k)) * 9999999px); }
+.pc-world[data-far] .pc-node:not([data-tone="ok"]) .pc-figure { max-width: calc((var(--k) - var(--word)) * 9999999px); }
+.pc-world[data-far] .pc-node .pc-more { top: calc(6 * var(--px)); bottom: auto; right: calc(6 * var(--px)); width: calc(22 * var(--px)); height: calc(22 * var(--px)); }
+/* Its kind makes room for the dots, whole or not at all: what doesn't fit beside the name is a line further down, out of sight. */
+.pc-world[data-far="dense"] .pc-node[data-look~="active"] .pc-title strong { flex-wrap: wrap; height: 1.3em; margin-right: calc(20 * var(--px)); overflow: hidden; }
+.pc-world[data-far] .pc-more svg { width: calc(15 * var(--px)); height: calc(15 * var(--px)); }
+.pc-world[data-far] .pc-node .pc-port { right: calc(-9 * var(--px)); width: calc(18 * var(--px)); height: calc(18 * var(--px)); }
+.pc-world[data-far="small"] .pc-node .pc-port { right: calc(-12 * var(--px)); }
+.pc-world[data-far] .pc-node:has(.pc-asked) .pc-port { bottom: calc(50% - 9 * var(--px)); }
+.pc-world[data-far] .pc-node .pc-asked { right: calc(5 * var(--px)); bottom: calc(5 * var(--px)); }
+.pc-world[data-far="dense"] .pc-node[data-asked] .pc-figure { max-width: 0; }
+/* What to press beside it goes before the words do: the card opens too, and its page says the same. */
+.pc-world[data-far="dense"] .pc-node[data-asked] { --on: calc((var(--k) - var(--asks)) * 9999999px); }
+.pc-world[data-far="dense"] .pc-node[data-asked] .pc-foot { right: clamp(var(--side), var(--on), calc(var(--room) * var(--px))); }
+.pc-world[data-far="dense"] .pc-node[data-asked] .pc-asked button:not(:focus-visible) { max-width: max(0px, var(--on)); padding: 0 clamp(0px, var(--on), calc(7 * var(--px))); overflow: hidden; }
+.pc-world[data-far] .pc-node[data-asked]:not([data-look~="active"]) .pc-more:not(:focus-visible) { opacity: 0; pointer-events: none; }
+.pc-world[data-far="dense"] .pc-node[data-asked] .pc-state { max-width: none; }
+.pc-world[data-far] .pc-node .pc-asked button { height: calc(21 * var(--px)); padding: 0 calc(7 * var(--px)); font-size: calc(11 * var(--px)); }
+/* Each environment, as wide as the card; where they don't fit (`fits`), how many there are. */
+.pc-world[data-far] .pc-envs { grid-template-columns: repeat(3, minmax(0, auto)); left: calc(10 * var(--px)); right: calc(10 * var(--px)); top: calc(28 * var(--px)); bottom: calc(23 * var(--px)); align-items: center; gap: calc(6 * var(--px)); }
+.pc-world[data-far] .pc-envs > span { height: calc(26 * var(--px)); gap: 0 calc(4 * var(--px)); line-height: calc(12 * var(--px)); font-size: calc(10 * var(--px)); }
+.pc-world[data-far] .pc-envs > span { max-height: max(0px, calc((var(--k) - var(--envs)) * 9999999px)); overflow: hidden; }
+.pc-world[data-far] .pc-envs em { position: absolute; display: block; max-height: max(0px, calc((var(--envs) - var(--k)) * 9999999px)); overflow: hidden; font-size: calc(10.5 * var(--px)); line-height: calc(16 * var(--px)); color: var(--muted); }
+.pc-world[data-far] .pc-envs b { font-size: calc(11.5 * var(--px)); }
+.pc-world[data-far] .pc-envs svg { width: calc(9 * var(--px)); height: calc(9 * var(--px)); }
+.pc-world[data-far="small"] :is(.pc-links, .pc-mid, .pc-envs, .pc-asked, .pc-more, .pc-label, .pc-title i) { display: none; }
+/* The word is red, and so is the edge. */
+.pc-world[data-far="small"] .pc-foot[data-tone="bad"] > svg { display: none; }
+.pc-world[data-far="small"] .pc-title { gap: calc(5 * var(--px)); height: calc(16 * var(--px)); }
+.pc-world[data-far="small"] .pc-title > svg { width: calc(15 * var(--px)); height: calc(15 * var(--px)); }
+.pc-world[data-far="small"] .pc-title strong { font-size: calc(12.5 * var(--px)); }
+.pc-world[data-far="small"] .pc-card { padding-block: calc(6 * var(--px)); }
+.pc-world[data-far="small"] :is(.pc-foot, .pc-figure) { bottom: calc(6 * var(--px)); }
+
+/* What the last thing did, with the way back: as big at every zoom. */
+.pc-note { position: absolute; z-index: 5; transform: translateX(-50%) scale(calc(1 / var(--k, 1))) translate(var(--in, 0px, 0px)); transform-origin: 50% 0; display: flex; align-items: center; gap: 2px; width: max-content; max-width: 440px; min-height: 34px; padding: 4px 4px 4px 12px; border-radius: 9px; font-size: 12.5px; line-height: 18px; color: var(--soft); overflow-wrap: anywhere; text-wrap: pretty; }
+.pc-note > span { min-width: 0; padding-right: 8px; }
+.pc-note button { flex: none; }
+.pc-note > span > span { display: block; margin-top: 2px; color: var(--muted); }
+.pc-note > span > small { display: block; margin-top: 4px; overflow-wrap: anywhere; color: var(--muted); font: 11.5px/16px var(--font-geist-mono); }
+.pc-note[data-long] { flex-wrap: wrap; justify-content: flex-end; width: 340px; padding: 10px 6px 6px 14px; }
+.pc-note[data-long] > span { flex: 1 0 100%; padding-bottom: 4px; }
+.pc .pc-note button { height: 26px; padding: 0 8px; color: var(--fg); }
+.pc .pc-note button[aria-label] { display: grid; place-items: center; min-width: 26px; padding: 0; color: var(--muted); }
+.pc-gone { position: absolute; border: 1px dashed var(--line-3); border-radius: 12px; pointer-events: none; animation: pc-fade 0.18s ease-out; }
+.pc :is(.pc-note, .pc-tidied) button:hover { background: color-mix(in oklab, var(--fg) 7%, transparent); }
+
+/* Several cards at once, and where a dragged one lines up. */
+.pc-marquee { position: absolute; z-index: 5; border: 1px solid color-mix(in oklab, var(--accent) 70%, transparent); border-radius: 3px; background: color-mix(in oklab, var(--accent) 9%, transparent); pointer-events: none; }
+.pc-guides { position: absolute; z-index: 4; overflow: visible; pointer-events: none; }
+.pc-guides path { stroke: var(--accent); stroke-width: 1; opacity: 0.75; }
+
+.pc > footer { position: absolute; z-index: 3; inset: auto 0 0; display: flex; align-items: center; gap: 4px; height: 52px; padding: 0 calc(12px + var(--cover)) 0 12px; pointer-events: none; }
+.pc-right { flex: 1; }
+.pc > footer > :not(.pc-right) { pointer-events: auto; border-radius: 7px; background: var(--canvas); }
+.pc > footer > button { height: 30px; padding: 0 8px; transition: transform 0.16s var(--ease-out-soft); }
+.pc > footer button:hover { color: var(--fg); background: color-mix(in oklab, var(--fg) 6%, var(--canvas)); }
+.pc-tidied { display: flex; align-items: center; gap: 2px; min-height: 30px; padding: 0 0 0 9px; font-size: 12.5px; color: var(--muted); animation: pc-fade 0.18s ease-out; }
+.pc .pc-tidied button { height: 30px; padding: 0 8px; color: var(--fg); }
+.pc-zoom { position: relative; display: flex; align-items: center; }
+.pc-zoom button { width: 30px; height: 30px; }
+.pc-zoom .pc-scale { width: 42px; border-radius: 7px; }
+.pc-zoom div { position: absolute; right: 100%; display: flex; align-items: center; padding-right: 7px; opacity: 0; pointer-events: none; background: var(--canvas); transition: opacity 0.14s; }
+.pc-zoom[data-show] div, .pc-zoom:focus-within div { opacity: 1; pointer-events: auto; }
+.pc-zoom span { font: 11.5px var(--font-geist-mono); }
+.pc > footer:has(.pc-zoom[data-show], .pc-zoom:focus-within) > :is(.pc-tidy, .pc-tidied) { transform: translateX(-108px); }
+
+/* What opens over it. */
+.pc-back { position: absolute; inset: 0; z-index: 10; }
+.pc-line { position: absolute; z-index: 12; width: 280px; padding: 6px; border-radius: 12px; }
+.pc-line > div { display: flex; align-items: center; gap: 4px; }
+.pc .pc-line button { height: 30px; padding: 0 7px; gap: 7px; }
+.pc .pc-line button:hover, .pc .pc-line button:focus-visible { outline: none; color: var(--fg); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.pc .pc-line > div button { min-width: 0; font-size: 13px; font-weight: 520; color: var(--fg); }
+.pc-line button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-line svg { flex: none; }
+.pc-line > div > svg { color: var(--subtle); }
+.pc-line dl { display: grid; gap: 7px; padding: 8px 8px 12px; font-size: 12.5px; line-height: 18px; color: var(--muted); }
+.pc-line code { font-family: var(--font-geist-mono); font-size: 12px; color: var(--fg); user-select: text; }
+.pc-files { margin-left: -7px; }
+.pc-files > span { margin-left: 7px; }
+.pc-line em { font-style: normal; color: var(--danger); }
+.pc .pc-line > button { width: 100%; height: 36px; justify-content: flex-start; border-top: 1px solid var(--line-2); border-radius: 0 0 8px 8px; color: var(--soft); }
+.pc-rest { position: absolute; z-index: 12; display: grid; min-width: 150px; max-width: min(320px, calc(100% - 24px)); max-height: min(286px, calc(100% - 24px)); overflow-y: auto; overscroll-behavior: contain; padding: 5px; border-radius: 10px; }
+.pc .pc-rest button { justify-content: flex-start; gap: 8px; min-height: 30px; padding: 4px 8px; text-align: left; color: var(--soft); }
+.pc .pc-rest button:hover { color: var(--fg); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.pc-rest svg { flex: none; }
+.pc-rest span { overflow-wrap: anywhere; }
+.pc-find { position: absolute; z-index: 12; left: 50%; top: 56px; width: min(380px, calc(100% - 24px)); max-height: calc(100% - 100px); margin-left: calc(min(380px, 100% - 24px) / -2); display: flex; flex-direction: column; border-radius: 12px; overflow: hidden; }
+.pc-find label { flex: none; display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 14px; border-bottom: 1px solid var(--line-2); color: var(--muted); }
+.pc-find input { flex: 1; min-width: 0; outline: none; background: none; font-size: 13.5px; color: var(--fg); }
+.pc-find > div { overflow-y: auto; overscroll-behavior: contain; padding: 5px; }
+.pc .pc-find button { width: 100%; height: 36px; justify-content: flex-start; gap: 10px; padding: 0 9px; font-size: 13px; color: var(--soft); }
+.pc .pc-find button[data-cursor] { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
+.pc-find small { margin-left: auto; font-size: 12px; font-weight: 420; color: var(--subtle); }
+.pc-find button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-find p { padding: 10px 9px; color: var(--muted); }
+
+/* On white, an app's card is white. */
+@media (prefers-color-scheme: light) { .pc-node:is([data-kind="service"], [data-kind="mcp_upstream"]) .pc-card { --tint: 1%; } }
+
+/* A phone: the cards one after the other, wide enough for a thumb. */
+@media (max-width: 639px) {
+  .pc-stage { overflow-y: auto; touch-action: pan-y; padding: 16px 16px 24px; }
+  .pc-inner, .pc-world { position: static; width: auto; height: auto; transform: none !important; }
+  .pc-world { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .pc-node { position: relative; }
+  .pc-node .pc-card { min-height: inherit; height: auto; }
+  .pc-node[data-look~="active"] { z-index: 1; }
+  .pc-links { font-size: 13px; }
+  .pc-node .pc-to { position: relative; max-width: none; margin-left: 14px; overflow: visible; gap: 5px; font-size: 13px; }
+  .pc-links button::after { content: ""; position: absolute; inset: -11px -7px; }
+  .pc-node .pc-more { opacity: 1; pointer-events: auto; right: 4px; bottom: 0; width: 40px; height: 40px; background: none; }
+  .pc-node .pc-cost, .pc-node[data-look~="active"] .pc-cost { opacity: 1; margin-right: 26px; }
+  .pc-port { display: none !important; }
+  /* As high as the line it stands on, with room for a thumb around it. */
+  .pc-node .pc-asked button { position: relative; padding: 0 11px; font-size: 13px; }
+  .pc-node .pc-asked button::after { content: ""; position: absolute; inset: -9px -3px -7px; }
+  .pc-note, .pc-note[data-long] { position: fixed; z-index: 5; inset: auto 16px 16px; width: auto; max-width: none; transform: none; display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 4px 6px 4px 16px; line-height: 19px; border: 1px solid var(--pop-line); border-radius: 12px; background: var(--popover); font-size: 13.5px; text-align: left; }
+  .pc-note[data-long] { justify-content: flex-end; padding: 13px 6px 4px 16px; }
+  .pc .pc-note button { height: 40px; min-width: 48px; font-size: 13.5px; }
+  .pc .pc-rest button { min-height: 44px; font-size: 15px; }
+  .pc-find { left: 0; top: 0; width: 100%; margin: 0; max-height: 100%; border-radius: 0; }
+  .pc-find input { font-size: 16px; }
+  .pc .pc-find button { height: 46px; font-size: 15px; }
+}
+.pc-calls { padding: 14px 16px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--raised); }
+.pc-calls h2 { font-size: 13px; font-weight: 520; }
+.pc-calls p { display: flex; justify-content: space-between; gap: 12px; margin-top: 8px; font-size: 13px; color: var(--muted); }
+.pc-calls small { font-size: 12.5px; color: var(--soft); }
+.pc-calls small[data-bad] { color: var(--danger); }
+
+@keyframes pc-settle { from { opacity: 0; transform: translateY(6px); } }
+@keyframes pc-fade { from { opacity: 0; } }
+@keyframes pc-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .pc *, .pc-inner { transition: none !important; animation: none !important; }
+}

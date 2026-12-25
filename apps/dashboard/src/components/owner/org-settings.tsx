@@ -28,11 +28,13 @@ import {
 } from "@/lib/orgs-api";
 import { loadOrgs } from "@/lib/org-scope";
 import { confirmAction } from "../confirm-dialog";
+import { whenOpened } from "../lazy-dialogs";
 import { NameHint, useOwnerName } from "../code/names";
 import { btn, Connecting, CopyButton, danger, ErrorNote, input, primary, useCopy } from "../ui";
 import { useSiteHost } from "@/lib/site";
 import { workspaceApi, type Group } from "@/lib/workspace-api";
 import { OrgTokens } from "./org-tokens";
+import type { Goes } from "./out-of-org";
 
 /** The org-only settings sections, in the settings nav's order (`OwnerSettings`). */
 export const ORG_SECTIONS = [
@@ -44,6 +46,8 @@ export const ORG_SECTIONS = [
   ["rename", "Rename"],
   ["danger", "Delete"],
 ] as const;
+
+const OutOfOrg = whenOpened(() => import("./out-of-org").then((m) => m.OutOfOrg), ({ who }) => who !== null);
 
 const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 /** A role picker's trigger: as tall as the row's buttons, wide enough for "member". */
@@ -104,6 +108,7 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
   const me = session.status === "signed_in" ? session.user.id : null;
   const { busy, error, run } = useAction(reload);
   const grantable = grantableOrgRoles(org.role);
+  const [goes, setGoes] = useState<OrgMember | null>(null);
   // A long list narrows as a name, an email or a role is typed (GitHub's and Linear's member search).
   const [find, setFind] = useState("");
   const q = find.trim().toLowerCase().replace(/^@/, "");
@@ -165,10 +170,7 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
                     aria-label={`Remove ${m.handle}`}
                     title={`Remove ${m.handle}`}
                     disabled={busy !== null}
-                    onClick={async () => {
-                      if (!(await confirmAction(`Remove ${m.handle} from ${org.name}? They lose its projects and repositories, and their tokens confined to them stop working.`, { action: "Remove" }))) return;
-                      void run(`remove:${m.user}`, () => orgsApi.removeMember(org.id, m.user));
-                    }}
+                    onClick={() => setGoes(m)}
                     className="grid size-8 place-items-center rounded-lg text-subtle transition-colors hover:bg-fg/[0.05] hover:text-danger disabled:opacity-40"
                   >
                     <UserMinus className="size-4" strokeWidth={1.5} />
@@ -182,6 +184,7 @@ export function Members({ org, members, reload }: { org: Org; members: OrgMember
         </ul>
       )}
       <ErrorNote error={error} />
+      <OutOfOrg org={org} who={goes} close={() => setGoes(null)} out={() => run("out", async () => {})} />
     </Section>
   );
 }
@@ -222,34 +225,23 @@ export function VisibilityButton({ org, member, onChanged }: { org: Org; member:
 /** Leaving the org, asked first: any member but its only owner, who's told what to do instead (the API refuses with 409 too). */
 export function LeaveButton({ org, onlyOwner }: { org: Org; onlyOwner: boolean }) {
   const navigate = useNavigate();
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [goes, setGoes] = useState<Goes | null>(null);
   if (onlyOwner) return <span className="text-[12px] text-subtle">Make another owner to leave</span>;
   return (
-    <span className="flex items-center gap-2">
-      {error && <span className="max-w-56 text-[12px] text-danger">{error}</span>}
-      <button
-        type="button"
-        className={btn}
-        disabled={busy}
-        onClick={async () => {
-          const name = org.display_name || org.name;
-          if (!(await confirmAction(`Leave ${name}? You lose its projects and repositories, and your tokens confined to them stop working.`, { action: "Leave", danger: true }))) return;
-          setBusy(true);
-          setError(null);
-          try {
-            await orgsApi.leave(org.id);
-            await loadOrgs();
-            navigate({ href: `/${org.name}` });
-          } catch (e) {
-            setError(e instanceof Error ? e.message : String(e));
-            setBusy(false);
-          }
-        }}
-      >
+    <>
+      <button type="button" className={btn} onClick={() => setGoes({ user: "me", handle: "", me: true })}>
         Leave
       </button>
-    </span>
+      <OutOfOrg
+        org={org}
+        who={goes}
+        close={() => setGoes(null)}
+        out={async () => {
+          await loadOrgs();
+          navigate({ href: `/${org.name}` });
+        }}
+      />
+    </>
   );
 }
 
@@ -258,14 +250,14 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
   const grantable = grantableOrgRoles(org.role);
   const [who, setWho] = useState("");
   const [role, setRole] = useState<OrgRole>("member");
-  const [link, setLink] = useState<{ to: string; url: string } | null>(null);
+  const [link, setLink] = useState<{ to: string; url: string; mailed?: boolean } | null>(null);
   const { copied, copy } = useCopy();
   const { busy, error, run } = useAction(reload);
   const target = who.trim().replace(/^@/, "");
   const by = (w: string): { handle: string } | { email: string } => (w.includes("@") ? { email: w } : { handle: w });
   const send = async (w: string, r: OrgRole) => {
     const made = await orgsApi.invite(org.id, by(w), r);
-    setLink({ to: w, url: made.url });
+    setLink({ to: w, url: made.url, mailed: made.mailed });
   };
   return (
     <Section id="invites" title="Invitations" lead="Invite someone by their handle or email address. The link works once, for them only, for 7 days.">
@@ -281,7 +273,7 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
           <input className={`${input} h-8 w-64 max-w-full`} value={who} onChange={(e) => setWho(e.target.value)} placeholder="grace or grace@example.com" spellCheck={false} autoComplete="off" />
         </Field>
         {/* Not a <label>: a press on its text would open the list and close it again. */}
-        <div className="min-w-0 space-y-1">
+        <div className="flex min-w-0 flex-col items-start gap-1">
           <span className="block text-[11px] text-subtle">Role</span>
           <Select label="Role" value={role} onChange={setRole} options={roleOptions(grantable)} className={ROLE_SELECT} />
         </div>
@@ -292,7 +284,12 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
       {link && (
         <div className="rise mt-3 rounded-xl border border-line bg-panel px-4 py-3 text-[13px]">
           <p className="text-muted">
-            Invited <span className="text-fg">{link.to}</span>. They&apos;re emailed when they have an account (someone without one needs an invite to roll from its admins first); this link shows only now:
+            Invited <span className="text-fg">{link.to}</span>.{" "}
+            {link.mailed === undefined && !link.to.includes("@")
+              ? "We mail it to them, at most twice a day. You can also send the link yourself. It shows only now:"
+              : link.mailed === undefined
+              ? "They're emailed when they have an account (someone without one needs an invite to roll from its admins first); this link shows only now:"
+              : `${link.mailed ? "We've sent it to them. You can also send the link yourself." : "Send this link yourself."} It shows only now:`}
           </p>
           <p className="mt-2 flex items-center gap-2 rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[12px]">
             <span className="min-w-0 flex-1 break-all">{link.url}</span>
@@ -326,7 +323,7 @@ function Invitations({ org, invites, reload }: { org: Org; invites: OrgInvite[] 
                       onClick={() =>
                         void run(`resend:${i.id}`, async () => {
                           const again = await orgsApi.resendInvite(org.id, i.id);
-                          setLink({ to: w, url: again.url });
+                          setLink({ to: w, url: again.url, mailed: again.mailed });
                         })
                       }
                     >

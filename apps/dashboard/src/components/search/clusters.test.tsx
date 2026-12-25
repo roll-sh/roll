@@ -101,6 +101,17 @@ it("creates a cluster and shows its password once: gone once saved, and not ther
     for (let i = 0; i < store.length; i++) expect(store.getItem(store.key(i) ?? "")).not.toContain(PASSWORD);
 });
 
+it("says for a week why a cluster somebody deleted is in the list again", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  serve([
+    cluster("shop", { delete_stopped: { began_at: 1_798_027_200, shown_at: now - 3600 } }),
+    cluster("blog", { delete_stopped: { began_at: null, shown_at: now - 8 * 86_400 } }),
+  ]);
+  render(page());
+  expect(await screen.findByText(/is here again: its deletion didn't finish on Dec 23\. Delete it again if you don't need it\./)).toHaveTextContent(/^shop/);
+  expect(screen.getAllByText(/is here again/)).toHaveLength(1);
+});
+
 it("restores a deleted cluster, asking for a new name when another cluster took its own", async () => {
   const user = userEvent.setup();
   const gone = { ...cluster("logs"), id: "sc_old", deleted_at: Math.floor(Date.now() / 1000) - 3600, purge_at: Math.floor(Date.now() / 1000) + 6 * 86_400 } as unknown as DeletedSearchCluster;

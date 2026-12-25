@@ -11,7 +11,7 @@ export function Card({ id, title, aside, children, className = "" }: { id?: stri
     <section id={id} className={`scroll-mt-20 min-w-0 rounded-xl border border-line bg-panel ${className}`}>
       <div className="flex min-h-11 items-center justify-between gap-3 px-4 pt-3 pb-1">
         <h2 className="text-[13px] font-semibold tracking-[-0.015em]">{title}</h2>
-        {aside && <div className="text-[11.5px] text-subtle">{aside}</div>}
+        {aside && <div className="text-[12.5px] text-subtle">{aside}</div>}
       </div>
       {children}
     </section>
@@ -75,9 +75,9 @@ function InternalMonth({ summary, v }: { summary: BillingSummary; v: MonthView }
 function Figure({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
     <div className="min-w-0">
-      <dt className="text-[11.5px] text-subtle">{label}</dt>
+      <dt className="text-[12.5px] text-subtle">{label}</dt>
       <dd className="mt-0.5 truncate font-mono text-[14px] font-medium tracking-[-0.02em] tabular-nums">{value}</dd>
-      {hint && <dd className="truncate text-[11px] text-subtle">{hint}</dd>}
+      {hint && <dd className="truncate text-[12px] text-subtle">{hint}</dd>}
     </div>
   );
 }
@@ -108,7 +108,7 @@ export function UsageMeter({ v, capped }: { v: Pick<MonthView, "usage" | "includ
         {room > 0n && <i aria-hidden className="absolute inset-y-0 w-px bg-bg" style={{ left: `${inc * 100}%` }} />}
         {proj > used && <i aria-hidden className="absolute inset-y-0 w-0.5 rounded-full bg-fg/35" style={{ left: `calc(${proj * 100}% - 1px)` }} />}
       </div>
-      <div className="mt-1.5 flex justify-between text-[11px] text-subtle">
+      <div className="mt-1.5 flex justify-between text-[12px] text-subtle">
         <span>Included</span>
         {room > 0n ? <span>Cap +{formatUsd(usdOf(room))}</span> : <span>{v.cap == null ? "No cap" : "Stops here"}</span>}
       </div>
@@ -127,7 +127,7 @@ export function SpendBreakdown({ statement, names }: { statement: Statement | nu
   return (
     <Card title="Spend" aside={statement.lines.length ? `${resources.length} ${resources.length === 1 ? "resource" : "resources"}` : undefined}>
       {statement.lines.length === 0 ? (
-        <p className="px-4 pb-4 text-[12.5px] text-subtle">Nothing used yet this month. An idle machine that has scaled to zero costs nothing.</p>
+        <p className="px-4 pb-4 text-[12.5px] text-subtle">Nothing used yet this month. A machine costs nothing while it sleeps.</p>
       ) : (
         <>
           <ul className="space-y-2 px-4 pb-3">
@@ -154,9 +154,9 @@ export function SpendBreakdown({ statement, names }: { statement: Statement | nu
                 <tr key={r.key}>
                   <td className="py-2 pl-4 align-top">
                     <Resource id={r.resource} name={r.resource ? names.get(r.resource) : undefined} />
-                    <span className="block text-[11px] text-subtle">{productLabel(r.product)}</span>
+                    <span className="block text-[12px] text-subtle">{productLabel(r.product)}</span>
                     {/* A phone has no room for the What column: what it was goes under it. */}
-                    <span className="block text-[11px] text-muted sm:hidden">{r.description}</span>
+                    <span className="block text-[12px] text-muted sm:hidden">{r.description}</span>
                   </td>
                   <td className="py-2 pr-3 align-top text-muted max-sm:hidden">{r.description}</td>
                   <td className="py-2 pr-4 text-right align-top font-mono text-[12px] tabular-nums">{formatUsd(usdOf(r.amount))}</td>
@@ -177,7 +177,7 @@ export function Resource({ id, name }: { id: string | null; name: string | undef
   return (
     <>
       <span className="block text-[13px] font-medium">{name}</span>
-      <span className="block font-mono text-[11px] text-subtle">{id}</span>
+      <span className="block font-mono text-[12px] text-subtle">{id}</span>
     </>
   );
 }
@@ -243,7 +243,7 @@ export function SpendCap({ owner, summary, manages, onChanged }: { owner: Billin
             }}
           >
             <label className="block space-y-1">
-              <span className="block text-[11px] text-subtle">Overage allowed each month, in US dollars</span>
+              <span className="block text-[12px] text-subtle">Overage allowed each month, in US dollars</span>
               <span className="flex items-center gap-2">
                 <span className="relative min-w-0 flex-1">
                   <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono text-[13px] text-subtle">$</span>
@@ -274,7 +274,7 @@ export function SpendCap({ owner, summary, manages, onChanged }: { owner: Billin
             </div>
           </form>
         )}
-        {!manages && <p className="text-[11.5px] text-subtle">Owners and admins change the cap.</p>}
+        {!manages && <p className="text-[12.5px] text-subtle">Owners and admins change the cap.</p>}
         <ErrorNote error={error} />
       </div>
     </Card>

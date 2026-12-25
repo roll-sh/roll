@@ -150,4 +150,17 @@ describe("SharesList", () => {
     expect(within(list).queryByText("Second")).toBeNull();
   });
 
+  it("shows only whose somebody else's private link is, and revokes it", async () => {
+    agents.shares.mockResolvedValue([{ ...summary, id: "shh_1", title: "", thread: "", url: "", threads: 0, runs: 0, bytes: 0, created_by: "ana", private: true }]);
+    agents.revokeShare.mockResolvedValue(undefined);
+    render(<SharesList owner="acme" />);
+    const list = await screen.findByRole("list", { name: "Shares" });
+    expect(within(list).getByText("A private conversation")).toBeInTheDocument();
+    expect(within(list).getByText(/ · by ana$/)).toBeInTheDocument();
+    expect(within(list).queryByRole("link")).toBeNull();
+    expect(within(list).queryByRole("button", { name: /copy/i })).toBeNull();
+    await userEvent.click(within(list).getByRole("button", { name: "Revoke ana's link" }));
+    await userEvent.click(within(list).getByRole("button", { name: "Revoke link" }));
+    expect(agents.revokeShare).toHaveBeenCalledWith("acme", "shh_1");
+  });
 });

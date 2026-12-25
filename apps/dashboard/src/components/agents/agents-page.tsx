@@ -228,6 +228,8 @@ export function AgentsSurface({
   const canvas = useRef<CanvasHandle>(null);
   // The prompt bar's dock: the canvas keeps cards clear of it.
   const dock = useRef<HTMLDivElement>(null);
+  // And the canvas's zoom bar: the prompt bar keeps clear of that.
+  const [zoomBar, setZoomBar] = useState<HTMLDivElement | null>(null);
   const views = useCanvasViews(services.canvas, client.owner, data.canvas?.revision ?? 0);
   const root = useRef<HTMLDivElement | null>(null);
   useFocusRescue(root);
@@ -591,15 +593,15 @@ export function AgentsSurface({
     <>
       <button
         onClick={() => startNew()}
-        className="ml-1 inline-flex h-7 items-center gap-1.5 rounded-md bg-fg pr-2.5 pl-2 text-[12.5px] font-medium tracking-[-0.01em] text-bg shadow-card inset-shadow-[0_1px_0_rgb(255_255_255/0.25)] transition-[opacity,scale] duration-150 hover:opacity-90 active:scale-[0.97]"
+        className="ml-1 inline-flex h-7 items-center gap-1.5 rounded-md bg-fg pr-2.5 pl-2 @max-[640px]/agents-header:ml-0.5 @max-[640px]/agents-header:w-7 @max-[640px]/agents-header:justify-center @max-[640px]/agents-header:px-0 text-[12.5px] font-medium tracking-[-0.01em] text-bg shadow-card inset-shadow-[0_1px_0_rgb(255_255_255/0.25)] transition-[opacity,scale] duration-150 hover:opacity-90 active:scale-[0.97]"
         title={`New agent (${hint})`}
       >
         <Plus className="size-3.5" strokeWidth={2} />
-        <span className="max-sm:sr-only">New agent</span>
+        <span className="@max-[640px]/agents-header:sr-only">New agent</span>
       </button>
       {onClose && (
         <>
-          <span className="mx-1 h-4 w-px bg-line-2" aria-hidden />
+          <span className="mx-1 h-4 w-px bg-line-2 max-sm:hidden" aria-hidden />
           <IconButton label="Close (Esc)" onClick={onClose}>
             <X className="size-4" strokeWidth={1.75} />
           </IconButton>
@@ -615,19 +617,22 @@ export function AgentsSurface({
         {chrome === "window" && <MarkDriver client={client} />}
         <div className="flex min-h-0 flex-1 flex-col">
           <header className="@container/agents-header chrome-in relative z-10 flex h-12 shrink-0 items-center gap-3 pr-2 pl-2 max-sm:gap-2 max-sm:pr-1 max-sm:pl-1" data-drag-region data-titlebar>
-            <span className="flex shrink-0 items-center gap-2.5">
+            <span className="flex shrink-0 items-center gap-2.5 max-sm:gap-1.5">
               {menu}
               <SidebarToggle open={sidebar} onToggle={() => setSidebar(!sidebar)} />
-              {chrome === "window" ? <WindowHome /> : <HeaderMark />}
+              {chrome === "window" ? <WindowHome /> : <HeaderMark className={admin ? "@max-[23rem]/agents-header:hidden" : undefined} />}
               <h2 className="text-[14px] font-[590] tracking-[-0.02em]">Agents</h2>
               {admin && (
                 <span data-nodrag>
-                  <OwnerSwitcher owner={client.owner} className="w-36 max-sm:w-28" />
+                  <OwnerSwitcher owner={client.owner} className="w-36 @max-[1010px]/agents-header:w-auto" />
                 </span>
               )}
             </span>
             <span className="h-4 w-px shrink-0 bg-line-2 max-sm:hidden" aria-hidden />
-            <span className="flex min-w-0 items-center gap-2 text-[12.5px] text-muted">
+            {/* What gives way as the header itself narrows (a docked panel does it in a wide window too), so nothing covers
+                anything: the search shortens (1100), the owner is their picture (1010), what waits is its number (910), the
+                search is its icon (820), the words show only whole (715: else on a second line, clipped), New agent is its + (640). */}
+            <span className="flex min-w-0 items-center gap-2 text-[12.5px] text-muted @max-[715px]/agents-header:h-[22px] @max-[715px]/agents-header:flex-1 @max-[715px]/agents-header:flex-wrap @max-[715px]/agents-header:overflow-y-clip">
               {(() => {
                 // "All idle" only when it's true: not beside something waiting, not with every machine offline.
                 const anyOnline = [...data.machines.values()].some((r) => reachable(r.value));
@@ -643,8 +648,10 @@ export function AgentsSurface({
                 const [dot, label] = status();
                 return (
                   <>
-                    <span className={`size-1.5 shrink-0 rounded-full ${dot}`} aria-hidden />
-                    <span className="truncate">{label}</span>
+                    <span className="flex h-[22px] shrink-0 items-center" title={label}>
+                      <span className={`size-1.5 rounded-full ${dot}`} aria-hidden />
+                    </span>
+                    <span className="truncate @max-[715px]/agents-header:order-1">{label}</span>
                   </>
                 );
               })()}
@@ -652,26 +659,26 @@ export function AgentsSurface({
                 <button
                   onClick={() => openThread(requests[0].thread)}
                   aria-label={`${requests.length} waiting for you`}
-                  className="inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-full border border-accent/30 bg-accent/10 pr-2 pl-1 text-[11.5px] max-sm:pr-1 font-medium text-accent transition-colors duration-150 hover:bg-accent/20"
+                  className="inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-full border border-accent/30 bg-accent/10 pr-2 pl-1 text-[11.5px] @max-[910px]/agents-header:pr-1 font-medium text-accent transition-colors duration-150 hover:bg-accent/20"
                   data-nodrag
                 >
                   <span className="grid h-4 min-w-4 place-items-center rounded-full bg-accent px-1 font-mono text-[10px] font-semibold text-white tabular-nums">{requests.length}</span>
-                  <span className="max-sm:hidden">waiting for you</span>
+                  <span className="@max-[910px]/agents-header:hidden">waiting for you</span>
                 </button>
               )}
-              {demo && <span className="shrink-0 rounded-[5px] max-sm:hidden border border-line-2 px-1.5 text-[10px] leading-[18px] font-medium tracking-[0.06em] text-subtle uppercase">Demo</span>}
+              {demo && <span className="shrink-0 rounded-[5px] @max-[715px]/agents-header:hidden border border-line-2 px-1.5 text-[10px] leading-[18px] font-medium tracking-[0.06em] text-subtle uppercase">Demo</span>}
             </span>
             <span className="ml-auto flex shrink-0 items-center gap-0.5 text-muted" data-nodrag>
               {/* A docked chat can leave the canvas narrow even in a wide window. */}
               <button
                 onClick={() => openPalette()}
-                className="mr-2 flex h-7 w-60 items-center gap-2 rounded-md border border-line bg-fg/[0.03] pr-1 pl-2.5 text-[12.5px] text-subtle inset-shadow-highlight transition-colors duration-150 hover:border-line-2 hover:bg-fg/[0.05] hover:text-muted @max-[960px]/agents-header:w-44 @max-[780px]/agents-header:w-7 @max-[780px]/agents-header:justify-center @max-[780px]/agents-header:border-0 @max-[780px]/agents-header:bg-transparent @max-[780px]/agents-header:px-0"
+                className="mr-2 max-sm:mr-0 flex h-7 w-60 items-center gap-2 rounded-md border border-line bg-fg/[0.03] pr-1 pl-2.5 text-[12.5px] text-subtle inset-shadow-highlight transition-colors duration-150 hover:border-line-2 hover:bg-fg/[0.05] hover:text-muted @max-[1100px]/agents-header:w-44 @max-[820px]/agents-header:w-7 @max-[820px]/agents-header:justify-center @max-[820px]/agents-header:border-0 @max-[820px]/agents-header:bg-transparent @max-[820px]/agents-header:px-0"
                 title="Search, run an action, or say what to do (⌘K)"
                 aria-label="Command palette"
               >
                 <Search className="size-3.5 shrink-0" strokeWidth={1.75} />
-                <span className="min-w-0 flex-1 truncate text-left @max-[780px]/agents-header:hidden">Search or ask agents…</span>
-                <kbd className="rounded-[4px] border border-line-2 bg-fg/[0.04] px-1 font-sans text-[10.5px] leading-[16px] text-subtle @max-[780px]/agents-header:hidden">⌘K</kbd>
+                <span className="min-w-0 flex-1 truncate text-left @max-[820px]/agents-header:hidden">Search or ask agents…</span>
+                <kbd className="rounded-[4px] border border-line-2 bg-fg/[0.04] px-1 font-sans text-[10.5px] leading-[16px] text-subtle @max-[820px]/agents-header:hidden">⌘K</kbd>
               </button>
               {/* On a phone these are under More; the bar keeps its room for what is live. */}
               <span className="flex max-sm:hidden">
@@ -735,6 +742,7 @@ export function AgentsSurface({
                       phone={phone}
                       onLaunch={onLaunch}
                       keepClear={dock}
+                      zoomBar={setZoomBar}
                       bulk={bulk}
                       onAddMachine={snap.loaded !== false && data.machines.size === 0 && snap.conn !== "connecting" ? openAddMachine : undefined}
                       onAdd={setAdding}
@@ -748,7 +756,7 @@ export function AgentsSurface({
               <AnimatePresence initial={false}>{launchError && <LaunchError key={launchError} text={launchError} />}</AnimatePresence>
               {/* Beside an open conversation too (the canvas narrows; the draft stays); on a phone, under what's waiting. */}
               {/* A phone's "Waiting for you" rides over the canvas; a list or board has them under Needs you (it covered 40% of them). */}
-              {data.machines.size > 0 && <PromptBar ref={dock} above={phone && shown.kind === "canvas" && layoutOf(display) === "canvas" && requests.length > 0 && <PhoneWaiting client={client} />} />}
+              {data.machines.size > 0 && <PromptBar ref={dock} zoomBar={zoomBar} above={phone && shown.kind === "canvas" && layoutOf(display) === "canvas" && requests.length > 0 && <PhoneWaiting client={client} />} />}
             </div>
             <RightDock
               phone={phone}
@@ -866,10 +874,10 @@ function LaunchError({ text }: { text: string }) {
 }
 
 /** The dashboard surface's logo: the Horizon mark, following the shared state. */
-function HeaderMark() {
+function HeaderMark({ className = "" }: { className?: string }) {
   const state = useMarkStateValue();
   return (
-    <span className="flex items-center" aria-hidden>
+    <span className={`flex items-center ${className}`} aria-hidden>
       <HorizonMark state={state} size={22} label="" />
     </span>
   );
@@ -1051,6 +1059,7 @@ function CanvasViewBody({
   phone,
   onLaunch,
   keepClear,
+  zoomBar,
   bulk,
   onAddMachine,
   onAdd,
@@ -1073,6 +1082,7 @@ function CanvasViewBody({
   phone: boolean;
   onLaunch?: (source: string, at: { x: number; y: number }) => void;
   keepClear?: React.RefObject<HTMLElement | null>;
+  zoomBar?: React.Ref<HTMLDivElement>;
   bulk: Bulk;
   /** No machines yet: the canvas shows its one way to add the first. */
   onAddMachine?: () => void;
@@ -1378,6 +1388,7 @@ function CanvasViewBody({
             matters={matters}
             onLaunch={onLaunch}
             keepClear={keepClear}
+            zoomBar={zoomBar}
             host={absorbed.host}
             links={links}
             onConnect={access.ctx.editable ? (m, card) => access.ctx.connect(m, card) : undefined}

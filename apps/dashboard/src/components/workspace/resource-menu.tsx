@@ -6,7 +6,7 @@ import { isPinned, pin, unpin, useShortcuts } from "@/lib/shortcuts";
 import { useWorkspace } from "@/lib/workspace-store";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
 
-export const moreClass = "grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg";
+export const moreClass = "grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg";
 
 /**
  * A resource sheet's More menu. Its own module, loaded with the canvas's other on-demand parts
@@ -21,10 +21,12 @@ export function ResourceMenu({ view, onRemove }: { view: ResourceView; onRemove?
   const inOrg = ws.projects.some((p) => p.owner?.startsWith("org_") && p.resources.some((r) => r.kind === view.kind && r.ref === view.ref));
   const pinnable = inOrg && session.status === "signed_in" && shortcuts.status !== "none";
   const pinned = isPinned(shortcuts, view.kind, view.ref);
+  // Somebody who may only look, in a project of their own view: nothing to choose, so no button.
+  if (!pinnable && !onRemove) return null;
   return (
     <Menu>
       <MenuTrigger className={moreClass} aria-label={`More for ${view.name}`}>
-        <MoreHorizontal className="size-3.5" />
+        <MoreHorizontal className="size-4" />
       </MenuTrigger>
       <MenuPopup align="end" className="w-60">
         {pinnable && (

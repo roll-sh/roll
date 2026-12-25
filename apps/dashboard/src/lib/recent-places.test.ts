@@ -16,3 +16,12 @@ it("⌘K's Recent: the newest pages that are still places, not the one open, a p
   expect(recentJumps(targets, visited, "/dashboard/projects/prj_1").map((j) => j.label)).toEqual(["shop-events", "shop secrets", "Redis"]);
   expect(recentJumps(targets, visited, "/dashboard", 2)).toHaveLength(2);
 });
+
+it("⌘K's Recent has a card once, by its own name, whatever was opened on its page", () => {
+  const cache = "/dashboard/projects/prj_1?card=redis:db_1";
+  const visited = [`${cache}&range=6h`, "/dashboard/projects/prj_1?card=secrets&env=production", `${cache}&place=keys`, "/dashboard/projects/prj_1"];
+  const all = [...targets, place(cache, "shop-cache"), place(`${cache}&place=settings`, "shop-cache settings"), place("/dashboard/projects/prj_1?card=secrets", "shop secrets")];
+  expect(recentJumps(all, visited, "/dashboard").map((j) => j.label)).toEqual(["shop-cache", "shop secrets", "shop"]);
+  // Not the one that's open, on whichever of its places.
+  expect(recentJumps(all, visited, `${cache}&place=settings`).map((j) => j.label)).toEqual(["shop secrets", "shop"]);
+});

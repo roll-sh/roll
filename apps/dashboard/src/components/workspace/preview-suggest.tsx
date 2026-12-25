@@ -6,7 +6,7 @@ import { previewsApi, type RepoSuggestion } from "@/lib/previews-api";
 import { errorText } from "./previews-common";
 
 const btn =
-  "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium whitespace-nowrap inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
+  "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[13px] font-medium whitespace-nowrap inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
 
 /**
  * The `[preview]` roll suggests for the project's repos that have none (`GET …/suggest`), each
@@ -41,13 +41,13 @@ function Suggestion({ s, compact }: { s: RepoSuggestion; compact: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [made, setMade] = useState<Change | null>(null);
   return (
-    <div className="rounded-lg border border-line-2 bg-panel p-2.5 text-[11.5px]">
+    <div className="rounded-lg border border-line-2 bg-panel p-2.5 text-[13px]">
       {!compact && (
         <p className="text-muted">
           <span className="font-mono text-soft">{s.repo}</span> has no <span className="font-mono">[preview]</span>: roll suggests this, from its files.
         </p>
       )}
-      <pre className="mt-1.5 overflow-x-auto rounded-md border border-line bg-canvas px-2 py-1.5 font-mono text-[11px] leading-relaxed text-soft">{s.toml}</pre>
+      <pre className="mt-1.5 overflow-x-auto rounded-md border border-line bg-canvas px-2 py-1.5 font-mono text-[12.5px] leading-relaxed text-soft">{s.toml}</pre>
       <p className="mt-1.5 text-subtle">{s.why}</p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         {made ? (

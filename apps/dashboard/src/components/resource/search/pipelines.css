@@ -1,0 +1,450 @@
+/* Pipelines: the list is models.css */
+.se-pipes > div > .ls-text {
+  width: 100%;
+  max-width: 320px;
+}
+.se-pipes li > button {
+  grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) 62px 14px;
+}
+.se-pipes li > button > span:nth-child(3) {
+  text-align: right;
+}
+.se-pipes .ns-follow {
+  justify-self: start;
+  font-size: 13px;
+}
+
+/* One of them: its steps, and a document to try them on */
+.se-pipe {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+}
+.se-pipewrong {
+  flex: none;
+  padding: 10px var(--pad);
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.4;
+  animation: rp-come 160ms;
+}
+.se-pipe p[role="alert"],
+.se-pipe small[role="alert"] {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.se-pipebody {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1.25fr) minmax(320px, 1fr);
+  min-height: 0;
+  font-size: 13px;
+}
+.se-pipebody > * {
+  min-width: 0;
+  padding: 22px var(--pad) 48px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.se-pipebody > div {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.se-pipebody > div > * {
+  flex: none;
+  width: 100%;
+  max-width: 720px;
+}
+.se-pipebody > * + * {
+  border-left: 1px solid var(--line);
+}
+.se-pipebody h3 {
+  color: var(--subtle);
+  font-size: 13px;
+  font-weight: 500;
+}
+.se-pipebody p {
+  color: var(--muted);
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.se-pipe label:not([data-line]) {
+  display: grid;
+  gap: 7px;
+}
+.se-pipe label small {
+  margin-left: 6px;
+  color: var(--subtle);
+  font-size: 12px;
+}
+.se-pipe label > small {
+  margin-left: 0;
+}
+.se-pipe .ls-text {
+  width: 100%;
+}
+.se-pipe textarea.ls-text {
+  height: auto;
+  padding: 9px 11px;
+  font: 12.5px/20px var(--font-geist-mono);
+  resize: vertical;
+}
+.se-pipe .ls-folded > div > p {
+  margin-bottom: 8px;
+}
+
+/* Its steps */
+.se-steps {
+  margin: 4px -12px 0;
+}
+.se-steps > li {
+  border-radius: 8px;
+  transition: background-color 120ms;
+}
+.se-steps > li + li {
+  border-top: 1px solid var(--line);
+}
+.se-steps > li[data-open] {
+  border-color: transparent;
+  background: color-mix(in oklab, var(--fg) 3.5%, transparent);
+}
+.se-steps > li[data-open] + li {
+  border-color: transparent;
+}
+.se-steps > li > button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.se-steps > li:not([data-open]) > button:hover {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.se-steps > li > button > i {
+  width: 14px;
+  color: var(--subtle);
+  font-size: 12px;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+.se-steps > li > button > span {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 1px 10px;
+  align-items: baseline;
+  min-width: 0;
+}
+.se-steps strong {
+  font-size: 13.5px;
+  font-weight: 520;
+}
+.se-steps :is(code, small) {
+  overflow: hidden;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-steps > li > button small {
+  color: var(--subtle);
+  font-family: var(--font-geist-mono);
+}
+.se-steps em {
+  flex: none;
+  color: var(--subtle);
+  font-size: 12px;
+  font-style: normal;
+  animation: rp-come 160ms;
+}
+.se-steps em[data-did="success"] {
+  color: var(--ok);
+}
+.se-steps em[data-did="error"] {
+  color: var(--danger);
+}
+.se-steps > li > button > svg {
+  flex: none;
+  width: 14px;
+  color: var(--subtle);
+  transition: rotate 150ms ease-out;
+}
+.se-steps > li[data-open] > button > svg {
+  rotate: 90deg;
+}
+.se-steps > li > div {
+  display: grid;
+  gap: 12px;
+  padding: 4px 14px 10px 38px;
+  animation: ls-in 160ms ease-out;
+}
+.se-steps dl {
+  display: grid;
+  gap: 9px;
+}
+.se-steps dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 11rem) minmax(0, 1fr);
+  gap: 2px 16px;
+}
+.se-steps dt {
+  color: var(--muted);
+}
+.se-steps dd {
+  font-family: var(--font-geist-mono);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.se-steps dd[data-plain] {
+  font-family: inherit;
+  font-size: inherit;
+}
+.se-steps > li > div > div > span {
+  color: var(--muted);
+}
+@container rb (width < 560px) {
+  .se-steps dl > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.se-steps fieldset,
+.se-stepmore {
+  display: grid;
+  gap: 13px;
+  min-width: 0;
+}
+.se-steps [data-line] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 28px;
+}
+.se-steps label > small,
+.se-steps label > span > small {
+  white-space: normal;
+}
+.se-steps .ls-folded > button {
+  height: 34px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.se-steps .ls-folded > div {
+  padding-top: 6px;
+}
+.se-stepmore > div > span {
+  color: var(--soft);
+}
+.se-steps footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-left: -9px;
+}
+.se-steps footer .rp-place {
+  gap: 6px;
+  font-size: 12.5px;
+}
+.se-pipe .se-addstep {
+  gap: 7px;
+  margin: 6px 0 0 -9px;
+  color: var(--fg);
+}
+.se-steppick.ns-pick {
+  width: 340px;
+}
+.se-steppick.ns-pick [role="option"] {
+  height: 44px;
+}
+.se-steppick [role="option"] > span {
+  display: grid;
+  color: var(--fg);
+}
+.se-steppick [role="option"] small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.se-steppick code {
+  color: var(--subtle);
+  font-size: 11.5px;
+}
+
+/* Which indexes run it */
+.se-runs {
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+.se-runs > p {
+  margin-top: 6px;
+}
+.se-runs ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.se-runs li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+}
+.se-runs li small {
+  padding-right: 6px;
+  color: var(--subtle);
+  font-size: 12px;
+}
+.se-runs li button {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  color: var(--subtle);
+  cursor: pointer;
+}
+.se-runs li button:hover {
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+.se-runs li svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* A document, and what it becomes */
+.se-trying {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.se-trying > * {
+  flex: none;
+}
+.se-trying > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 20px;
+}
+.se-trying > header .rp-place {
+  gap: 5px;
+  height: 26px;
+  margin: -3px -9px -3px 0;
+  font-size: 12.5px;
+}
+.se-trying > div:nth-of-type(1) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.se-trying > [aria-live] {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  margin-top: 10px;
+  animation: ls-in 160ms ease-out;
+  transition: opacity 160ms;
+}
+.se-trying > [data-stale] {
+  opacity: 0.55;
+}
+.se-trying > [aria-live] > * {
+  max-width: 100%;
+}
+.se-trying > [aria-live] > :is(dl, .ls-folded) {
+  width: 100%;
+}
+.se-trying dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.4fr);
+  gap: 14px;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+  font: 12.5px/19px var(--font-geist-mono);
+}
+.se-trying dl > div:first-child {
+  border-top: 0;
+}
+.se-trying dt {
+  position: relative;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.se-trying dd {
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.se-trying dd small {
+  display: block;
+  color: var(--subtle);
+  font-size: 12px;
+}
+.se-trying dd i {
+  color: var(--subtle);
+  font: 12.5px var(--font-geist-sans);
+}
+.se-trying [data-how="new"] dt::before {
+  position: absolute;
+  left: -13px;
+  content: "+";
+  color: var(--ok);
+}
+.se-trying [data-how="gone"] dt {
+  color: var(--subtle);
+  text-decoration: line-through;
+}
+.se-trying [data-how="same"] :is(dt, dd) {
+  color: var(--subtle);
+}
+@container rb (width < 860px) {
+  .se-pipe {
+    overflow: hidden auto;
+  }
+  .se-pipewrong {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--canvas);
+  }
+  .se-pipebody {
+    display: block;
+    flex: none;
+  }
+  .se-pipebody > * {
+    overflow: visible;
+  }
+  .se-pipebody > * + * {
+    border-top: 1px solid var(--line);
+    border-left: 0;
+  }
+  .se-pipebody > div {
+    padding-bottom: 28px;
+  }
+}
+@container rb (width < 760px) {
+  .se-pipes li > button {
+    grid-template-columns: minmax(0, 1fr) 14px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .se-pipe * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

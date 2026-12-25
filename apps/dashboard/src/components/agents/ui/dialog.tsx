@@ -14,6 +14,7 @@
 import { Dialog as Primitive } from "@base-ui/react/dialog";
 import { X } from "lucide-react";
 import { Suspense, useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { unlessHeld } from "@/lib/held-key";
 import { cn } from "./cn";
 import { useContentGlide } from "../glide";
 import { onDemand } from "../../on-demand";
@@ -58,6 +59,7 @@ export function DialogSheet({
   viewportClassName,
   initialFocus,
   finalFocus,
+  over = false,
   entrance = "pop",
   children,
 }: {
@@ -81,6 +83,8 @@ export function DialogSheet({
   initialFocus?: () => HTMLElement | null;
   /** What takes focus when it has closed; the default is Base UI's (what was focused when it opened). */
   finalFocus?: () => HTMLElement | null;
+  /** Over popovers and menus too (z-[130]). */
+  over?: boolean;
   /** How it arrives: `pop` (scale 0.98 and a fade, 200 ms), or `spring` for a dialog that's a
    *  moment of its own (Add a machine): from 0.9, lower and blurred, on an out-expo curve over 420 ms. */
   entrance?: DialogEntrance;
@@ -113,11 +117,12 @@ export function DialogSheet({
     el.style.transformOrigin = `${Math.round(o.x - r.left)}px ${Math.round(o.y - r.top)}px`;
   }, []);
   const layer = useLayer();
+  const z = over ? "z-[135]" : "z-[125]";
   return (
     <Primitive.Root open={shown} onOpenChange={(next) => !next && !busy && onClose()} onOpenChangeComplete={(now) => !now && onExited?.()}>
-      <Primitive.Portal container={container ?? undefined} {...layer}>
-        <Primitive.Backdrop className={cn(backdropClassName ?? "fixed inset-0 z-[125] bg-(--scrim) backdrop-blur-[3px]", "transition-opacity duration-200 ease-out data-ending-style:opacity-0 data-ending-style:duration-[170ms] motion-safe:data-starting-style:opacity-0 motion-reduce:transition-none")} />
-        <Primitive.Viewport className={viewportClassName ?? "fixed inset-0 z-[125] grid grid-rows-[1fr_auto_3fr] justify-items-center overflow-y-auto p-3 sm:p-4"}>
+      <Primitive.Portal container={container ?? undefined} {...layer} data-over={over ? "" : undefined}>
+        <Primitive.Backdrop className={cn(backdropClassName ?? `fixed inset-0 ${z} bg-(--scrim) backdrop-blur-[3px]`, "transition-opacity duration-200 ease-out data-ending-style:opacity-0 data-ending-style:duration-[170ms] motion-safe:data-starting-style:opacity-0 motion-reduce:transition-none")} />
+        <Primitive.Viewport className={viewportClassName ?? `fixed inset-0 ${z} grid grid-rows-[1fr_auto_3fr] justify-items-center overflow-y-auto p-3 sm:p-4`}>
           <Primitive.Popup
             ref={attach}
             aria-label={label}
@@ -129,6 +134,7 @@ export function DialogSheet({
                 return el && active instanceof HTMLElement && el.contains(active) && active !== el ? active : el;
               })
             }
+            onKeyDownCapture={unlessHeld}
             // In on the drawer curve over 200 ms, out on an ease-in over 170 ms (`POP_IN`/`POP_OUT`).
             className={cn(ENTRANCE[entrance], "outline-none motion-reduce:transition-none [-webkit-app-region:no-drag]", className)}
             // The caller's choice first; else what had focus as it opened.
@@ -162,6 +168,7 @@ export function Dialog({
   children,
   footer,
   className,
+  over = false,
   busy = false,
   entrance = "pop",
 }: {
@@ -175,6 +182,8 @@ export function Dialog({
   /** Buttons, right-aligned under a hairline. */
   footer?: ReactNode;
   className?: string;
+  /** Over popovers and menus too (z-[130]): what one of them asks. */
+  over?: boolean;
   /** Working on something that mustn't be left half done: Escape, a press outside and × wait. */
   busy?: boolean;
   /** How it arrives; with `spring` its header rises a beat after the sheet too. */
@@ -187,6 +196,7 @@ export function Dialog({
       onExited={onExited}
       busy={busy}
       entrance={entrance}
+      over={over}
       className={cn("row-start-2 flex max-h-[calc(100dvh-1.5rem)] w-[min(520px,100%)] min-w-0 flex-col rounded-2xl border border-line-2 bg-sheet text-fg shadow-sheet inset-shadow-highlight", className)}
     >
       <DialogLayout title={title} lead={lead} footer={footer} busy={busy} rise={entrance === "spring"}>

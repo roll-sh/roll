@@ -1,7 +1,8 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type { Checkup, Grant, Policy, Simulation, TokenPage, TokenQuery } from "@/lib/access-api";
+import type { Checkup, Grant, TokenPage, TokenQuery } from "@/lib/access-api";
+import { ApiError } from "@/lib/roll-api";
 import { AccessOverview } from "./overview";
 
 const checkup: Checkup[] = [
@@ -25,10 +26,7 @@ const tokens = vi.fn(async (q: TokenQuery = {}): Promise<TokenPage> => {
   if (q.q) return { tokens: [], next: null };
   return q.after === "p2" ? { tokens: [grant(3)], next: null } : { tokens: [grant(1), grant(2)], next: "p2" };
 });
-// The what-if answers when the test says so; a save answers with what it was given.
-let replayed: (s: Simulation) => void = () => {};
-const simulate = vi.fn((_change: unknown) => new Promise<Simulation>((answer) => (replayed = answer)));
-const setPolicy = vi.fn(async (p: Policy) => p);
+const alerts = vi.fn(async (): Promise<unknown[]> => []);
 
 vi.mock("@/lib/access-api", async (orig) => ({
   ...(await orig<typeof import("@/lib/access-api")>()),
@@ -44,13 +42,14 @@ vi.mock("@/lib/access-api", async (orig) => ({
     checkup: async () => ({ computed_at: Date.now(), tokens: checkup }),
     catalog: async () => ({ products: ["postgres", "redis", "apps", "access"], actions: [], presets: [], routes: [], operator_only: [], api_url: "" }),
     revoke: (id: string) => revoke(id),
-    policy: async () => ({ max_days: null, require_expiry: false, max_idle_days: null }),
-    simulate: (change: unknown) => simulate(change),
-    setPolicy: (p: Policy) => setPolicy(p),
-    notify: async () => ({ chat: null }),
+    activity: async () => ({ calls: 0, tools: [], connections: [], days_asked: 7 }),
+    latestAlerts: () => alerts(),
+    machineClients: async () => [],
+    workloads: async () => ({ tokens: [], next: null }),
   },
 }));
-vi.mock("@/lib/workspace-store", () => ({ useWorkspace: () => ({ projects: [] }) }));
+vi.mock("@/lib/workspace-store", () => ({ useWorkspace: () => ({ projects: [] }), workspaceState: () => ({ projects: [] }) }));
+vi.mock("./use-waiting", () => ({ useWaiting: () => ({ requests: [], secrets: [], previews: [], count: 0 }) }));
 vi.mock("../link", () => ({ Link: ({ children, href, className }: { children: React.ReactNode; href: string; className?: string }) => <a href={href} className={className}>{children}</a> }));
 vi.mock("./shell", async (orig) => ({ ...(await orig<typeof import("./shell")>()), AccessShell: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 
@@ -64,15 +63,17 @@ describe("the access page", () => {
     const panel = (await screen.findByText(/Needs attention \(2\)/)).closest("section") ?? document.body;
     const names = within(panel as HTMLElement).getAllByRole("link").map((a) => a.textContent);
     expect(names.indexOf("root")).toBeLessThan(names.indexOf("old-ci"));
+    const asked = vi.spyOn(window, "confirm").mockReturnValue(true);
     await userEvent.click(within(panel as HTMLElement).getByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(revoke).toHaveBeenCalledWith("tok_old"));
+    expect(asked).toHaveBeenCalledWith(expect.stringContaining("It was never used"));
 
     // Every client starts in search mode, and its checkbox turns it off.
     await userEvent.click(await screen.findByRole("tab", { name: "VS Code" }));
     await waitFor(() => expect(screen.getAllByText(/tools=search/).length).toBeGreaterThan(0));
     await userEvent.click(screen.getByRole("tab", { name: "Claude Code" }));
     await waitFor(() => expect(screen.getAllByText(/tools=search/).length).toBeGreaterThan(0));
-    await userEvent.click(screen.getByRole("checkbox", { name: /^Search:/ }));
+    await userEvent.click(screen.getByRole("checkbox", { name: /^Look tools up/ }));
     await waitFor(() => expect(screen.queryAllByText(/tools=search/)).toHaveLength(0));
     await userEvent.click(await screen.findByRole("button", { name: "Redis" }));
     expect(screen.getAllByText(/\/v1\/mcp\?toolsets=redis/).length).toBeGreaterThan(0);
@@ -81,26 +82,6 @@ describe("the access page", () => {
     await userEvent.click(within(screen.getByRole("group", { name: "Apps areas" })).getByRole("button", { name: "Observe" }));
     expect(screen.getAllByText(/toolsets=apps\.observe,redis/).length).toBeGreaterThan(0);
   });
-});
-
-/**
- * An edit to the policy (here the flow guard) isn't saved where it's made: the review shows what it
- * changes and replays it against the last week's requests, and Save waits for that answer.
- */
-it("a policy edit is saved only from its review, once the what-if has answered", async () => {
-  render(<AccessOverview />);
-  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Flow guard" }), "refuse");
-  const dialog = await screen.findByRole("dialog");
-  expect(within(dialog).getByText(/ask a person →/)).toBeTruthy();
-  expect(simulate).toHaveBeenCalledWith({ policy: { flow_guard: "refuse" }, replace: true });
-  const save = within(dialog).getByRole("button", { name: "Save" });
-  expect((save as HTMLButtonElement).disabled).toBe(true);
-  expect(setPolicy).not.toHaveBeenCalled();
-
-  replayed({ days: 7, since: 0, rows: [], totals: { replayed: 3, changed: 1, gained: 0, lost: 1, may: 0, skipped: 0 }, capped: false });
-  await within(dialog).findByText(/1 that went through would be refused or asked/);
-  await userEvent.click(save);
-  await waitFor(() => expect(setPolicy).toHaveBeenCalledWith(expect.objectContaining({ flow_guard: "refuse" })));
 });
 
 /**
@@ -124,4 +105,27 @@ it("pages and searches the token list on the server, sending a pasted token's hi
   await waitFor(() => expect(tokens).toHaveBeenCalledWith(expect.objectContaining({ hint: "rlt_…wxyz" })));
   expect(await screen.findByRole("link", { name: "ci-7" })).toBeTruthy();
   expect(JSON.stringify(tokens.mock.calls)).not.toContain(secret);
+});
+
+/** A row's buttons are Edit and what the token needs now (a suspended one's Resume); the rest is behind "…", ending it too. */
+it("keeps what a token doesn't need now behind its row's menu", async () => {
+  tokens.mockResolvedValueOnce({ tokens: [{ ...grant(1), suspended: { at: 1, why: "admin", by: "operator" } }, grant(2)], next: null });
+  render(<AccessOverview />);
+  const row = (name: string) => within(screen.getByRole("link", { name }).closest("li") as HTMLElement);
+  await screen.findByRole("link", { name: "ci-1" });
+  expect(row("ci-1").getByRole("button", { name: "Resume" })).toBeTruthy();
+  expect(row("ci-2").getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent)).toEqual(["Show details", "Edit", "More for ci-2"]);
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  await userEvent.click(row("ci-2").getByRole("button", { name: "More for ci-2" }));
+  await userEvent.click(await screen.findByRole("menuitem", { name: /^Revoke/ }));
+  await waitFor(() => expect(revoke).toHaveBeenCalledWith("tok_2"));
+});
+
+/** A list that failed is said in words, never as the code that arrived, and one press reads it again. */
+it("says what couldn't be read, and reads it again", async () => {
+  alerts.mockRejectedValueOnce(new ApiError("internal_error", 500));
+  render(<AccessOverview />);
+  const note = await screen.findByText(/Couldn't load alerts/);
+  await userEvent.click(within(note.closest("[role=alert]") as HTMLElement).getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(screen.queryByText(/Couldn't load alerts/)).toBeNull());
 });

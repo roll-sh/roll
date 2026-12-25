@@ -51,11 +51,14 @@ export interface SseOptions {
   /** Delays between reconnects, in ms; the last one repeats. */
   backoff?: number[];
   /** An answer that isn't worth trying again (a credential refused, a cap reached): no more
-   * reconnects, and `onStopped` hears why. */
+   * reconnects, and `onStopped` hears why. Without it a refusal (401, 403, 404) is tried once more:
+   * the server ends a stream when its session or the right to it is gone, and asking on is pointless. */
   stopOn?: (status: number) => boolean;
   onStopped?: (status: number) => void;
   fetch?: typeof fetch;
 }
+
+const REFUSED = [401, 403, 404];
 
 /** Follow `url` until the returned function is called. A function is asked again on every reconnect. */
 export function streamSse(url: string | (() => string), opts: SseOptions): () => void {
@@ -63,6 +66,7 @@ export function streamSse(url: string | (() => string), opts: SseOptions): () =>
   const backoff = opts.backoff ?? [500, 1000, 2000, 5000, 10000];
   const doFetch = opts.fetch ?? fetch;
   let attempt = 0;
+  let refused = 0;
   (async () => {
     while (!ctrl.signal.aborted) {
       const target = typeof url === "function" ? url() : url;
@@ -75,7 +79,8 @@ export function streamSse(url: string | (() => string), opts: SseOptions): () =>
       }
       try {
         const res = await doFetch(target, withSession({ headers: { accept: "text/event-stream", ...opts.headers?.() }, signal: ctrl.signal, cache: "no-store" }));
-        if (!res.ok && opts.stopOn?.(res.status)) {
+        refused = REFUSED.includes(res.status) ? refused + 1 : 0;
+        if (!res.ok && (opts.stopOn ? opts.stopOn(res.status) : refused > 1)) {
           opts.onOpen?.(false);
           opts.onStopped?.(res.status);
           return;
@@ -111,6 +116,10 @@ export interface ScreenHandlers {
   onChunk: (bytes: Uint8Array) => void;
   onReset: () => void;
   onClosed: () => void;
+  /** The connection went, or it's back. It's tried again by itself. */
+  onOpen?: (open: boolean) => void;
+  /** It isn't there any more, or isn't for whoever asks: not tried again. */
+  onGone?: () => void;
 }
 
 /** A shell session's screen over SSE (roll apps' and previews' `…/shell/sessions/{sh}/screen`):
@@ -120,9 +129,12 @@ export function followScreen(url: string, headers: () => Record<string, string>,
   let opened = false;
   const stop = streamSse(url, {
     headers,
+    stopOn: opts.onGone && ((status) => status === 401 || status === 403 || status === 404),
+    onStopped: opts.onGone,
     onOpen: (open) => {
       if (open && opened) opts.onReset();
       if (open) opened = true;
+      opts.onOpen?.(open);
     },
     onEvent: (ev) => {
       if (ev.event === "closed") {

@@ -1,0 +1,1018 @@
+/* What every opened card shares: how it opens, its top row, and the states it can stand in. */
+.rp-page {
+  --head: 54px;
+  position: absolute;
+  inset: 0;
+  /* Over the project's bar. */
+  z-index: 25;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+  outline: none;
+  container: rp / inline-size;
+  color: var(--fg);
+}
+.rp-ground,
+.rp-frame {
+  position: absolute;
+  inset: 0;
+}
+.rp-ground {
+  z-index: -2;
+  background: var(--canvas);
+}
+.rp-frame {
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  fill: var(--raised);
+  stroke: var(--line-3);
+  visibility: hidden;
+}
+.rp-page[data-off] {
+  translate: 0 -300vh;
+}
+.rp-page[data-moving] .rp-frame {
+  visibility: visible;
+}
+.rp-ghost {
+  z-index: -1;
+  pointer-events: none;
+}
+.rp-ghost > * {
+  animation: none;
+}
+.rp-ghost [data-card-face] {
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+}
+.rp-ghost [data-card-title] {
+  visibility: hidden;
+}
+
+.rp-number,
+.rp-drawing {
+  position: absolute;
+  inset: 0;
+  z-index: 9;
+  pointer-events: none;
+}
+.rp-number {
+  right: auto;
+  bottom: auto;
+  color: var(--fg);
+  line-height: 1.2;
+  white-space: nowrap;
+  transform-origin: 0 0;
+}
+.rp-number i {
+  font-style: normal;
+}
+.rp-drawing {
+  width: 100%;
+  height: 100%;
+}
+
+/* The top row */
+.rp-head {
+  position: relative;
+  z-index: 8;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  height: var(--head);
+  padding: 0 14px 0 11px;
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.rp-rule {
+  position: absolute;
+  inset: auto 0 0;
+  border-bottom: 1px solid var(--line);
+}
+.rp-back {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.rp-back:hover {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+}
+.rp-back svg {
+  width: 16px;
+  height: 16px;
+  color: var(--soft);
+  stroke-width: 1.5;
+}
+.rp-slash {
+  margin: 0 8px 0 -6px;
+  color: var(--faint);
+}
+.rp-adds {
+  margin: 0 8px 0 -6px;
+}
+/* The places need the room. It's under "…" too. */
+@container rp (width < 1180px) {
+  .rp-adds {
+    display: none;
+  }
+}
+.rp-menu {
+  display: none;
+}
+.rp-title {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  transform-origin: top left;
+}
+.rp-title > div {
+  min-width: 0;
+}
+.rp-title :is(strong, p, .rp-where, .rp-where span) {
+  overflow: hidden;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.rp-title strong {
+  display: block;
+  font-size: 15px;
+  font-weight: 580;
+  letter-spacing: -0.02em;
+  line-height: 18px;
+}
+.rp-title p {
+  min-height: 15px;
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 15px;
+}
+.rp-title strong i {
+  color: var(--muted);
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 440;
+  letter-spacing: 0;
+}
+.rp-where {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 15px;
+  cursor: pointer;
+  transition: color 120ms;
+}
+.rp-where svg {
+  width: 12px;
+  height: 12px;
+  opacity: 0;
+  stroke-width: 1.5;
+  transition: opacity 120ms;
+}
+.rp-where:hover {
+  color: var(--fg);
+}
+.rp-page:not([data-moving]) .rp-where:is(:hover, :focus-visible, [data-copied]) svg,
+.rp-where[data-copied] svg {
+  opacity: 1;
+}
+.rp-where[data-copied] svg {
+  color: var(--ok);
+}
+/* Gives way first, then the title; the places never do. Where both don't fit, what's wrong stays; without room for its words, its dot. */
+.rp-state {
+  display: flex;
+  flex: 0 9999 auto;
+  flex-wrap: wrap;
+  align-content: flex-end;
+  gap: 4px 14px;
+  min-width: 6px;
+  height: 18px;
+  margin-left: 9px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+button.rp-state {
+  cursor: pointer;
+}
+button.rp-state:hover {
+  color: var(--fg);
+}
+.rp-said {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 7px;
+  min-width: 6px;
+  height: 18px;
+  overflow: hidden;
+}
+.rp-said > i {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 6px 0;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.rp-said[data-tone="quiet"] > i {
+  background: var(--subtle);
+}
+.rp-said[data-tone="busy"] > i {
+  background: var(--accent);
+  animation: rp-pulse 1.6s ease-in-out infinite;
+}
+.rp-said[data-tone="bad"] {
+  color: var(--danger);
+}
+.rp-said[data-tone="bad"] > i {
+  background: var(--danger);
+}
+/* What's wrong is read before where it answers, which Connect says too. */
+@container rp (width >= 760px) {
+  .rp-title:has(~ .rp-state [data-tone="bad"]) {
+    flex-shrink: 9999;
+    min-width: 148px;
+  }
+  .rp-state:has([data-tone="bad"]) {
+    flex-shrink: 1;
+  }
+  .rp-said[data-tone="bad"] {
+    flex-wrap: nowrap;
+  }
+  .rp-said[data-tone="bad"] > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+.rp-head nav {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  margin-left: auto;
+}
+.rp-main {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-left: 6px;
+}
+.rp-place {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 470;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    color 120ms,
+    background-color 120ms,
+    transform 120ms;
+}
+.rp-place:is(:hover, [aria-current], [data-here], [data-popup-open]) {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.rp-place:active {
+  transform: scale(0.97);
+}
+.rp-place svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.5;
+}
+.rp-more {
+  flex: none;
+  width: 30px;
+  padding: 0;
+}
+.rp-room {
+  /* The sides of every place. */
+  --pad: clamp(24px, 3.35cqw, 60px);
+  /* The line over an overview's chart: every kind's begins at the same height. */
+  --over: clamp(70px, 10.4cqh, 122px);
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+/* Something else stands in for all of its places. */
+.rp-room:empty {
+  display: none;
+}
+/* What's in a place sizes itself by it: `cqw`, `cqh`, `@container rb`. */
+.rp-body {
+  position: relative;
+  container: rb / size;
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  outline: none;
+}
+
+/* A place no tab names: its name over it, at its own left edge, and its buttons at the end of that line. */
+.rp-at {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  /* The line is asked for its width as what's under it is. */
+  container: rb / inline-size;
+}
+/* It says its own, as what's opened in it does. */
+.rp-at:has(> .rp-body h1) > .rp-line {
+  display: none;
+}
+.rp-line {
+  flex: none;
+  border-bottom: 1px solid transparent;
+  font-size: 13px;
+  line-height: 1.4;
+  transition: border-color 120ms;
+}
+.rp-at[data-under] > .rp-line {
+  border-color: var(--line);
+}
+.rp-line > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 24px;
+  box-sizing: border-box;
+  max-width: var(--column);
+  min-height: 64px;
+  margin-inline: auto;
+  padding: 6px var(--pad) 0;
+}
+.rp-called,
+.rp-item,
+.rp-of,
+.rp-tools {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+/* All the room is the name's, until the buttons have a line of their own. */
+.rp-called {
+  flex: 9999 1 auto;
+  gap: 18px;
+}
+.rp-tools {
+  flex: 1 1 auto;
+  gap: 8px;
+}
+.rp-tools:empty,
+.rp-called:has(> .rp-item) > h1 {
+  display: none;
+}
+.rp-called h1 {
+  overflow: hidden;
+  font-size: 20px;
+  font-weight: 590;
+  letter-spacing: -0.03em;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rp-of {
+  flex: none;
+  order: 1;
+  max-width: 60%;
+}
+/* The only one there is: nothing to choose. */
+.rp-of > strong {
+  color: var(--muted);
+  font-size: 15px;
+  font-weight: 470;
+}
+/* What's opened in it: the place is the way back. */
+.rp-item {
+  font-size: 20px;
+  letter-spacing: -0.03em;
+}
+.rp-item > button {
+  flex: none;
+  color: var(--muted);
+  font-weight: 470;
+  cursor: pointer;
+  transition: color 120ms;
+}
+.rp-item > button:hover {
+  color: var(--fg);
+}
+.rp-item > button::after {
+  margin: 0 9px;
+  color: var(--faint);
+  font-weight: 400;
+  content: "/";
+}
+.rp-item > button svg {
+  display: none;
+}
+.rp-item h1 > * {
+  display: inline-block;
+  margin-right: 9px;
+  vertical-align: -0.17em;
+}
+/* With a scrollbar that takes room, the name still stands over what it's the name of. */
+.rp-at[data-column] > :is(.rp-line, .rp-body),
+.rp-at .ls {
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+}
+.rp-at[data-column] > .rp-line {
+  overflow: hidden;
+}
+/* The settings have their own, and their sections are named under it. */
+.rp-at .ls-column h2 {
+  font-size: 16px;
+  letter-spacing: -0.02em;
+}
+@container rb (width >= 800px) {
+  .rp-at > .rp-line:has(+ [data-place="settings"]) {
+    --pad: 32px;
+  }
+  .rp-at .ls :is(.ls-nav, .ls-column) {
+    padding-top: 26px;
+  }
+}
+
+/* A column next to it: the page gets narrower, nothing is covered. */
+.rp-beside {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: clamp(320px, 27cqw, 440px);
+  border-left: 1px solid var(--line-2);
+  background: var(--canvas);
+  font-size: 13px;
+  outline: none;
+  animation: rp-beside 0.18s var(--ease-out-soft);
+}
+.rp-beside > header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 48px;
+  padding: 0 10px 0 20px;
+}
+.rp-beside > header strong {
+  overflow: hidden;
+  margin-right: auto;
+  font-size: 14px;
+  font-weight: 560;
+  letter-spacing: -0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rp-beside > div {
+  flex: 1;
+  min-height: 0;
+  padding: 0 20px 20px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+@keyframes rp-beside {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+}
+
+.rp-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 520;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 120ms,
+    background-color 120ms,
+    opacity 120ms,
+    transform 120ms;
+}
+.rp-button:hover {
+  border-color: var(--line-3);
+}
+.rp-button:active {
+  transform: scale(0.98);
+}
+.rp-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.rp-button[data-main] {
+  border-color: transparent;
+  background: var(--fg);
+  color: var(--bg);
+}
+.rp-button[data-main]:hover {
+  opacity: 0.9;
+}
+.rp-button svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.5;
+}
+
+/* What stands in a place that has nothing to show, and why. */
+/* What broke, where the page or the place would be. */
+.rp-broken {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  min-height: 0;
+  padding: 0 16px;
+  overflow: auto;
+}
+.rp-body > .rp-broken {
+  height: 100%;
+}
+.rp-say {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 6px;
+  max-width: 420px;
+  min-height: min(100%, 420px);
+  margin: auto;
+  padding: 24px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  text-align: center;
+}
+.rp-say strong {
+  font-size: 16px;
+  font-weight: 580;
+  letter-spacing: -0.02em;
+}
+.rp-say :is(strong, p) {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.rp-say p {
+  color: var(--muted);
+  text-wrap: balance;
+}
+.rp-say .rp-button {
+  margin-top: 10px;
+}
+.rp-ways {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+/* An address that names what isn't here. */
+.rp-note {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 16px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+  color: var(--soft);
+  font-size: 13px;
+}
+.rp-note button {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.rp-note button:hover {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.rp-note svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.5;
+}
+.rp-users {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.rp-app,
+.rp-ask {
+  color: var(--accent);
+}
+.rp-ask {
+  min-height: 24px;
+  cursor: pointer;
+}
+:is(.rp-app, .rp-ask):hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.rp-seconds { font-variant-numeric: tabular-nums; }
+.rp-lost {
+  position: absolute;
+  z-index: 24;
+  /* In the strip under the cards, where Find and Tidy stand at either side. */
+  bottom: 6px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  max-width: calc(100% - 32px);
+  padding: 7px 8px 7px 14px;
+  border: 1px solid var(--pop-line);
+  border-radius: 11px;
+  background: var(--popover);
+  box-shadow: var(--pop-shadow);
+  color: var(--soft);
+  font-size: 13px;
+  transform: translateX(-50%);
+}
+.rp-lost .rp-button {
+  flex: none;
+}
+.rp-lost > button[aria-label] {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-left: -8px;
+  border-radius: 7px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.rp-lost > button[aria-label]:hover {
+  color: var(--fg);
+}
+.rp-lost > button[aria-label] svg {
+  width: 14px;
+  height: 14px;
+}
+.rp-wait {
+  display: grid;
+  gap: 12px;
+  padding: 24px;
+}
+.rp-wait i {
+  height: 44px;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+  animation: rp-pulse 1.6s ease-in-out infinite;
+}
+/* The shape of what comes. It's on the screen before any script has run. */
+.rp-outline {
+  --pad: clamp(24px, 3.35cqw, 60px);
+  --ink: color-mix(in oklab, var(--kind) 14%, color-mix(in oklab, var(--fg) 5%, transparent));
+  display: grid;
+  grid-template: clamp(70px, 10.4cqh, 122px) minmax(236px, 28.8cqh) / clamp(177px, 17.2cqw, 258px) minmax(0, 1fr);
+  column-gap: clamp(30px, 3.6cqw, 66px);
+  max-width: 1710px;
+  margin-inline: auto;
+  padding: 0 var(--pad);
+  animation: rp-come 200ms 80ms backwards;
+}
+.rp-outline[data-stood] {
+  animation: none;
+}
+.rp-outline i {
+  width: 112px;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--ink);
+}
+.rp-outline p {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  justify-content: space-between;
+}
+.rp-outline p i {
+  width: 76px;
+}
+.rp-outline p i + i {
+  width: 188px;
+}
+.rp-outline div {
+  display: grid;
+  align-items: center;
+}
+.rp-outline i:nth-child(3n + 2) {
+  width: 84px;
+}
+.rp-outline i:nth-child(4n + 3) {
+  width: 138px;
+}
+/* Where the chart's own lines are. */
+.rp-outline hr {
+  height: auto;
+  margin: 10px 52px 0 0;
+  border: solid var(--line);
+  border-width: 0 0 1px;
+  background: repeating-linear-gradient(var(--line) 0 1px, transparent 1px 25%);
+}
+.rp-outline[data-rows] {
+  grid-template: clamp(70px, 10.4cqh, 122px) auto / minmax(0, 1fr);
+}
+.rp-outline[data-rows] div {
+  grid-auto-rows: 38px;
+}
+/* The place's name is there already. */
+.rp-at .rp-outline {
+  grid-template: auto / minmax(0, 1fr);
+  max-width: var(--column, none);
+  padding-top: 12px;
+}
+.rp-at .rp-outline p {
+  display: none;
+}
+.rp-blank {
+  display: inline-block;
+  width: 56px;
+  height: 0.72em;
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--fg) 9%, transparent);
+}
+/* On the server there's no panel to put it in: it stands where the canvas will, and covers the bar too. */
+main:has(> .rp-coming) {
+  position: static;
+}
+
+@media (max-width: 767px) {
+  .rp-outline:not([data-rows]) {
+    --pad: 18px;
+    grid-template: 60px auto 240px / minmax(0, 1fr);
+  }
+  .rp-outline:not([data-rows]) > div {
+    grid-auto-rows: 38px;
+  }
+  .rp-menu {
+    display: grid;
+    place-items: center;
+    min-width: 40px;
+    height: 40px;
+  }
+  .rp-menu button {
+    width: 40px;
+    height: 40px;
+  }
+}
+@media (pointer: coarse) {
+  /* Words in a sentence, with room around them for a finger. Little at the sides: the next one is a comma away. */
+  :is(.rp-app, .rp-ask) {
+    position: relative;
+  }
+  :is(.rp-app, .rp-ask)::after {
+    position: absolute;
+    inset: -13px -3px;
+    content: "";
+  }
+  .rp-note button {
+    width: 40px;
+    height: 40px;
+  }
+  .rp-button {
+    height: 40px;
+    padding: 0 14px;
+  }
+}
+/* On a phone: the way back, what it is and how it does, its button and the rest. The places are a row of their own. */
+@container rp (width < 760px) {
+  .rp-page > * {
+    --head: 100px;
+  }
+  .rp-head {
+    display: grid;
+    grid-template: 22px 22px / auto auto minmax(0, 1fr) auto auto;
+    gap: 0 4px;
+    height: var(--head);
+    padding: 6px 6px 50px;
+  }
+  /* It has no places. */
+  .rp-head:has(> nav:empty) {
+    --head: 56px;
+    padding-bottom: 6px;
+  }
+  .rp-head > * {
+    grid-row: 1 / 3;
+    align-self: center;
+  }
+  .rp-head > .rp-rule {
+    grid-area: auto;
+  }
+  .rp-menu {
+    grid-column: 1;
+  }
+  .rp-back {
+    grid-column: 2;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+  }
+  .rp-head > .rp-slash,
+  .rp-back span,
+  .rp-title strong i {
+    display: none;
+  }
+  .rp-title {
+    grid-column: 3;
+  }
+  .rp-title strong {
+    line-height: 20px;
+  }
+  /* The whole name takes the address along. */
+  .rp-where {
+    margin: 0;
+    line-height: 18px;
+  }
+  .rp-where::after {
+    position: absolute;
+    inset: -4px 0;
+    content: "";
+  }
+  /* How it does stands where its address was; the address is under Connect. */
+  .rp-title:has(~ .rp-state) :is(.rp-where, p) {
+    visibility: hidden;
+  }
+  .rp-head > .rp-state {
+    z-index: 1;
+    grid-area: 2 / 3;
+    align-self: start;
+    justify-self: start;
+    max-width: calc(100% - 42px);
+    margin: 0 0 0 42px;
+    pointer-events: none;
+  }
+  .rp-head > button.rp-state {
+    pointer-events: auto;
+  }
+  /* Too long is cut: a dot alone says nothing. */
+  .rp-said {
+    flex-wrap: nowrap;
+  }
+  .rp-said > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .rp-main {
+    grid-column: 4;
+    margin: 0;
+  }
+  .rp-main > * {
+    min-height: 40px;
+  }
+  .rp-head > nav {
+    position: absolute;
+    grid-area: auto;
+    inset: auto 0 6px;
+    gap: 0;
+    margin: 0;
+    padding: 0 7px;
+    overflow: auto hidden;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+  }
+  .rp-place {
+    flex: none;
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0 11px;
+    font-size: 14px;
+  }
+  .rp-room {
+    --pad: 18px;
+    --over: 60px;
+  }
+  .rp-at[data-column] {
+    --pad: 16px;
+  }
+  /* One step back, and the room is the name's. */
+  .rp-item > button:not(:nth-last-child(2)),
+  .rp-item > button::after {
+    display: none;
+  }
+  .rp-item > button {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    margin-left: -11px;
+  }
+  .rp-item > button svg {
+    display: block;
+    width: 18px;
+    height: 18px;
+    stroke-width: 1.5;
+  }
+  .rp-item > button span {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+  .rp-line > div {
+    row-gap: 4px;
+    min-height: 56px;
+    padding-block: 8px;
+  }
+  .rp-more {
+    grid-column: 5;
+    width: 40px;
+    padding: 0;
+  }
+  .rp-beside {
+    position: absolute;
+    z-index: 8;
+    inset: 0;
+    width: auto;
+    border: 0;
+  }
+}
+/* How it does is what somebody opened it for: said in more than a word or two it has a line of its own, and the address its place back.
+   It begins under the name, and further left when it needs that. */
+@container rp (width < 480px) {
+  .rp-head:has(> .rp-state[data-long]) {
+    --head: 122px;
+    grid-template-rows: 22px 22px 22px;
+  }
+  .rp-head:has(> .rp-state[data-long]):has(> nav:empty) {
+    --head: 78px;
+  }
+  .rp-title:has(~ .rp-state[data-long]) :is(.rp-where, p) {
+    visibility: visible;
+  }
+  .rp-head > .rp-state[data-long] {
+    flex-wrap: nowrap;
+    grid-area: 3 / 1 / 4 / -1;
+    align-self: center;
+    justify-self: stretch;
+    max-width: none;
+    margin: 0 8px;
+  }
+  .rp-state[data-long]::before {
+    flex: 0 9999 108px;
+    content: "";
+  }
+}
+@keyframes rp-come {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes rp-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rp-page * {
+    animation-duration: 0s !important;
+    transition-duration: 0s !important;
+  }
+}

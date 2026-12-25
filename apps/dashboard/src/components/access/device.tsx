@@ -1,6 +1,7 @@
 import { MonitorSmartphone } from "lucide-react";
 import { useEffect, useState } from "react";
 import { accessApi } from "@/lib/access-api";
+import { toDo } from "@/lib/reauth";
 import { takeReturn } from "@/lib/return-to";
 import { ago } from "@/lib/time";
 import { AllowForm } from "./allow-form";
@@ -67,18 +68,20 @@ function Ask({ code, again }: { code: string; again: () => void }) {
   }
   if (loaded.state !== "ready") return <LoadState loaded={loaded} what="sign this device in" />;
   const { me, value: request } = loaded;
-  const catalog = request.client.first_party ? loaded.cli : loaded.catalog;
+  // roll's own CLI, by its id (never by the name a client gave itself).
+  const cli = request.client.first_party;
   if (request.not_allowed) return <Problem title={`${request.client.name} can't sign in`} text={`${request.not_allowed}.`} next="" />;
   const asked = ago(request.created_at / 1000, Date.now() / 1000);
   const client = { ...request.client, uri: request.client.uri ?? undefined, redirect_uris: [], created_at: 0, last_used_at: null };
   return (
     <AllowForm
       me={me}
-      catalog={catalog}
+      catalog={cli ? loaded.cli : loaded.catalog}
       clientName={request.client.name}
       scope={request.scope}
+      cli={cli ? "there" : undefined}
       onAllow={async (a) => {
-        const { pending } = await accessApi.allowDevice(request.user_code, a);
+        const { pending } = await toDo(`Let ${request.client.name} in`, () => accessApi.allowDevice(request.user_code, a));
         setDone(pending ? "waits" : "allowed");
       }}
       onDeny={async () => {
@@ -102,8 +105,8 @@ function Ask({ code, again }: { code: string; again: () => void }) {
       }
       notice={
         <>
-          {!request.client.first_party && <NotRolls client={client} />}
-          <p>roll never sends you a code to enter. If someone gave you this one, they&apos;re trying to get into your account.</p>
+          {!cli && <NotRolls client={client} />}
+          <p>Only allow it if you started this yourself, on a device in front of you. roll never sends you a code to enter: if someone gave you this one, they&apos;re trying to get into your account.</p>
         </>
       }
     />

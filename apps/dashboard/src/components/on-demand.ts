@@ -7,10 +7,25 @@ import { createElement, lazy, useEffect, type ComponentType } from "react";
  */
 export function onDemand<P extends object>(load: () => Promise<ComponentType<P>>) {
   let ready: ComponentType<P> | null = null;
-  const get = () => load().then((c) => (ready = c));
+  let coming: Promise<ComponentType<P>> | null = null;
+  // Asked for once, however many ask; again after it failed.
+  const get = () =>
+    (coming ??= load().then(
+      (c) => (ready = c),
+      (e: unknown) => {
+        coming = null;
+        throw e;
+      },
+    ));
   const Lazy = lazy(() => get().then((c) => ({ default: c })));
   const View = (props: P) => createElement((ready ?? Lazy) as ComponentType<P>, props);
-  return Object.assign(View, { warm: () => void get().catch(() => {}) });
+  return Object.assign(View, {
+    warm: () => void get().catch(() => {}),
+    /** The same, for who waits for it or says that it failed. */
+    load: get as () => Promise<unknown>,
+    /** Its code has come: it renders at once. */
+    here: () => !!ready,
+  });
 }
 
 /**

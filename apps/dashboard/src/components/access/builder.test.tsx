@@ -23,7 +23,9 @@ vi.mock("@/lib/mcp-gateway-api", () => ({
  * them, and the summary says what the token can do with their names.
  */
 
-const catalog: Catalog = { products: ["postgres", "mcp", "redis", "search", "secrets"], actions: [], presets: [], routes: [], operator_only: [], api_url: "" };
+const catalog: Catalog = { products: ["postgres", "mcp", "redis", "search", "secrets"], actions: [], presets: [
+  { id: "project", name: "This project only", description: "Works in one project.", needs_project: true, rules: [{ product: "*", resources: "project", actions: { read: "allow" } }] },
+], routes: [], operator_only: [], api_url: "" };
 
 function Harness({ onRules, start = [{ product: "postgres", resources: "*", actions: { read: "allow" } }] }: { onRules: (r: Rule[]) => void; start?: Rule[] }) {
   const [rules, setRules] = useState<Rule[]>(start);
@@ -40,6 +42,19 @@ function Harness({ onRules, start = [{ product: "postgres", resources: "*", acti
 }
 
 describe("the builder", () => {
+  it("allows nothing with a project's preset until a project is picked, or every project", async () => {
+    const seen: Rule[][] = [];
+    render(<Harness onRules={(r) => seen.push(r)} />);
+    await userEvent.click(screen.getByRole("button", { name: /This project only/ }));
+    expect(seen.at(-1)).toEqual([]);
+    await userEvent.selectOptions(screen.getByLabelText("Which project?"), "shop");
+    expect(seen.at(-1)).toEqual([{ product: "*", resources: [{ project: "prj_shop" }], actions: { read: "allow" } }]);
+    await userEvent.selectOptions(screen.getByLabelText("Where"), "");
+    await userEvent.click(screen.getByRole("button", { name: /This project only/ }));
+    await userEvent.selectOptions(screen.getByLabelText("Which project?"), "*");
+    expect(seen.at(-1)).toEqual([{ product: "*", resources: "*", actions: { read: "allow" } }]);
+  });
+
   it("narrows a product to the resources ticked by name", async () => {
     const seen: Rule[][] = [];
     render(<Harness onRules={(r) => seen.push(r)} />);

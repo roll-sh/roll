@@ -56,14 +56,14 @@ export function Sessions({ preview: p }: { preview: Preview }) {
     <section>
       <Label>Sessions</Label>
       {data.sessions.length === 0 ? (
-        <p className="text-[11.5px] text-subtle">
+        <p className="text-[13px] text-subtle">
           None kept yet. A team member&apos;s visit is kept when something goes wrong on it (an error, a failed request, a rage click), for {data.days}{" "}
           {data.days === 1 ? "day" : "days"}.
         </p>
       ) : (
         <ul className="space-y-1">
           {data.sessions.map((s) => (
-            <li key={s.id} className="text-[12px]">
+            <li key={s.id} className="text-[13px]">
               <button
                 type="button"
                 aria-expanded={open === s.id}
@@ -73,14 +73,14 @@ export function Sessions({ preview: p }: { preview: Preview }) {
                 }}
                 className="flex w-full items-baseline gap-2.5 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-fg/[0.04]"
               >
-                <span className="w-14 shrink-0 text-right font-mono text-[10.5px] text-subtle" title={new Date(s.at).toLocaleString()}>
+                <span className="w-14 shrink-0 text-right font-mono text-[12px] text-subtle" title={new Date(s.at).toLocaleString()}>
                   {since(s.at)}
                 </span>
                 <span className="min-w-0 flex-1 truncate">
-                  <span className="font-mono text-soft">{s.by}</span> <span className="font-mono text-[11px] text-muted">{s.path || "/"}</span>
+                  <span className="font-mono text-soft">{s.by}</span> <span className="font-mono text-[12.5px] text-muted">{s.path || "/"}</span>
                 </span>
-                <span className={`shrink-0 text-[11px] ${s.why.length ? "text-danger" : "text-subtle"}`}>{whyWords(s.why)}</span>
-                <span className="w-10 shrink-0 text-right font-mono text-[10.5px] text-subtle tabular-nums">{duration(s.ms)}</span>
+                <span className={`shrink-0 text-[12.5px] ${s.why.length ? "text-danger" : "text-subtle"}`}>{whyWords(s.why)}</span>
+                <span className="w-10 shrink-0 text-right font-mono text-[12px] text-subtle tabular-nums">{duration(s.ms)}</span>
               </button>
               {open === s.id && (
                 <div className="px-1.5 pb-2">
@@ -122,7 +122,7 @@ const WHY_FILTER: { value: NonNullable<SessionFilter["why"]> | ""; label: string
 ];
 
 const select =
-  "h-7 min-w-0 rounded-md border border-line-2 bg-raised px-1.5 text-[12px] text-soft outline-none transition-colors hover:border-line-3 focus-visible:border-accent";
+  "h-7 min-w-0 rounded-md border border-line-2 bg-raised px-1.5 text-[13px] text-soft outline-none transition-colors hover:border-line-3 focus-visible:border-accent";
 
 /** A step of what a person did, as the filter is being written: what kind, and its selector, path or status. */
 type StepDraft = { kind: "" | "click" | "visit" | "error" | "status"; value: string };
@@ -189,20 +189,20 @@ function addFunnel(a: SessionFunnel | null, b: SessionFunnel | null): SessionFun
 function Funnel({ funnel, steps, more }: { funnel: SessionFunnel; steps: StepDraft[]; more: boolean }) {
   return (
     <section aria-label="Funnel" className="mt-3 rounded-xl border border-line-2 bg-panel px-3 py-2.5 inset-shadow-highlight">
-      <p className="text-[11.5px] text-subtle">
+      <p className="text-[13px] text-subtle">
         Of {funnel.read} {funnel.read === 1 ? "session" : "sessions"} read{more ? " so far" : ""}
       </p>
       <ol className="mt-1.5 space-y-1">
         {funnel.reached.map((n, i) => {
           const share = funnel.read ? n / funnel.read : 0;
           return (
-            <li key={i} className="flex items-center gap-2 text-[12px]">
-              <span className="w-4 shrink-0 text-right font-mono text-[10.5px] text-subtle">{i + 1}</span>
+            <li key={i} className="flex items-center gap-2 text-[13px]">
+              <span className="w-4 shrink-0 text-right font-mono text-[12px] text-subtle">{i + 1}</span>
               <span className="min-w-0 flex-1 truncate text-soft">{stepWords(steps[i] ?? { kind: "", value: "" })}</span>
               <span className="relative h-1 w-24 shrink-0 overflow-hidden rounded-full bg-fg/[0.06]" aria-hidden="true">
                 <span className="absolute inset-y-0 left-0 rounded-full bg-fg/40" style={{ width: `${Math.round(share * 100)}%` }} />
               </span>
-              <span className="w-20 shrink-0 text-right font-mono text-[11px] text-muted tabular-nums">
+              <span className="w-20 shrink-0 text-right font-mono text-[12.5px] text-muted tabular-nums">
                 {n} · {Math.round(share * 100)}%
               </span>
             </li>
@@ -288,7 +288,7 @@ function SavedFilters({ projectId, current, onApply }: { projectId: string; curr
         </button>
       )}
       {current && naming === null && !applied && (
-        <button type="button" onClick={() => setNaming("")} className="h-7 rounded-md border border-line-2 px-2 text-[12px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg">
+        <button type="button" onClick={() => setNaming("")} className="h-7 rounded-md border border-line-2 px-2 text-[13px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg">
           Save filter
         </button>
       )}
@@ -301,7 +301,7 @@ function SavedFilters({ projectId, current, onApply }: { projectId: string; curr
           }}
         >
           <input autoFocus value={naming} onChange={(e) => setNaming(e.target.value)} maxLength={60} placeholder="Name it" aria-label="Saved filter's name" className={`${select} w-36 px-2`} />
-          <button type="submit" disabled={!naming.trim()} className="h-7 rounded-md border border-line-2 bg-raised px-2 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50">
+          <button type="submit" disabled={!naming.trim()} className="h-7 rounded-md border border-line-2 bg-raised px-2 text-[13px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50">
             Save
           </button>
           <button type="button" onClick={() => (setNaming(null), setError(null))} aria-label="Don't save it" className="grid size-7 place-items-center rounded-md text-subtle hover:text-fg">
@@ -310,7 +310,7 @@ function SavedFilters({ projectId, current, onApply }: { projectId: string; curr
         </form>
       )}
       {error && (
-        <span role="alert" className="text-[11.5px] text-danger">
+        <span role="alert" className="text-[13px] text-danger">
           {error}
         </span>
       )}
@@ -374,14 +374,14 @@ function LinkedSession({ linked, previews, onClose }: { linked: { session: strin
         <span className="min-w-0 truncate">
           {meta ? (
             <>
-              <span className="font-medium text-soft">{meta.by}</span> <span className="font-mono text-[11.5px] text-muted">{meta.path || "/"}</span>{" "}
-              <span className={`text-[11.5px] ${meta.why.length ? "text-danger" : "text-subtle"}`}>{whyWords(meta.why)}</span>
+              <span className="font-medium text-soft">{meta.by}</span> <span className="font-mono text-[13px] text-muted">{meta.path || "/"}</span>{" "}
+              <span className={`text-[13px] ${meta.why.length ? "text-danger" : "text-subtle"}`}>{whyWords(meta.why)}</span>
             </>
           ) : (
             <span className="text-soft">A linked session</span>
           )}
         </span>
-        {p && <span className="shrink-0 font-mono text-[11px] text-subtle">{previewOf(p)}</span>}
+        {p && <span className="shrink-0 font-mono text-[12.5px] text-subtle">{previewOf(p)}</span>}
         <button type="button" onClick={onClose} aria-label="Close the linked session" className="ml-auto grid size-6 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.05] hover:text-fg">
           <X className="size-3.5" strokeWidth={1.5} />
         </button>
@@ -577,25 +577,25 @@ export function ProjectSessions({
             type="button"
             onClick={() => setPath("")}
             aria-label={`Any page, not only ${path}`}
-            className="flex h-7 items-center gap-1 rounded-md border border-line-3 bg-fg/[0.07] px-2 font-mono text-[11px] text-fg"
+            className="flex h-7 items-center gap-1 rounded-md border border-line-3 bg-fg/[0.07] px-2 font-mono text-[12.5px] text-fg"
           >
             {path} <X className="size-3.5" strokeWidth={1.5} aria-hidden="true" />
           </button>
         )}
       </div>
       {error && (
-        <p role="alert" className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">
+        <p role="alert" className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
           Sessions didn&apos;t load: {error}
         </p>
       )}
       {!data && !error && (
-        <div className="mt-6 text-[12.5px] text-subtle">
+        <div className="mt-6 text-[13.5px] text-subtle">
           <Connecting shape="lines" rows={2} label="Loading…" />
         </div>
       )}
       {data?.funnel && steps.did && <Funnel funnel={data.funnel} steps={drafts} more={!!data.next} />}
       {data && !error && data.sessions.length === 0 && (
-        <p className="mt-4 text-[12.5px] text-subtle">
+        <p className="mt-4 text-[13.5px] text-subtle">
           {filtered
             ? "No kept session matches."
             : data.on
@@ -621,7 +621,7 @@ export function ProjectSessions({
         <button
           onClick={() => void loadMore()}
           disabled={more}
-          className="mt-3 h-7 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50"
+          className="mt-3 h-7 rounded-md border border-line-2 bg-raised px-2.5 text-[13px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50"
         >
           {more ? "Loading…" : "Show older sessions"}
         </button>
@@ -649,41 +649,41 @@ function SessionRow({ session: s, open, onToggle, onPath, onPreview }: { session
       >
         <div className="flex items-center gap-2 text-[13px]">
           <span className="shrink-0 font-medium text-soft">{s.by}</span>
-          <span className="min-w-0 truncate font-mono text-[11.5px] text-muted">{s.path || "/"}</span>
-          <span className={`shrink-0 text-[11.5px] ${s.why.length ? "text-danger" : "text-subtle"}`}>{whyWords(s.why)}</span>
+          <span className="min-w-0 truncate font-mono text-[13px] text-muted">{s.path || "/"}</span>
+          <span className={`shrink-0 text-[13px] ${s.why.length ? "text-danger" : "text-subtle"}`}>{whyWords(s.why)}</span>
           {s.outside && (
-            <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-muted" title="On a fork's preview: its page's words are from outside the team, shown as text only">
+            <span className="shrink-0 rounded border border-line-2 px-1 text-[12px] text-muted" title="On a fork's preview: its page's words are from outside the team, shown as text only">
               outside the team
             </span>
           )}
-          <span className="ml-auto shrink-0 text-[11px] text-subtle" title={new Date(s.at).toLocaleString()}>
+          <span className="ml-auto shrink-0 text-[12.5px] text-subtle" title={new Date(s.at).toLocaleString()}>
             {since(s.at)}
           </span>
         </div>
         {s.error && (
-          <p title={s.error} className="mt-1 truncate font-mono text-[11px] text-danger">
+          <p title={s.error} className="mt-1 truncate font-mono text-[12.5px] text-danger">
             {s.error}
           </p>
         )}
-        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted">
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] text-muted">
           {/* main's preview is titled by its branch: said once. */}
           {s.title !== previewOf(s) && (
             <span title={s.title} className="min-w-0 truncate">
               {s.title}
             </span>
           )}
-          <span className="shrink-0 font-mono text-[11px] text-subtle">{previewOf(s)}</span>
+          <span className="shrink-0 font-mono text-[12.5px] text-subtle">{previewOf(s)}</span>
           {holds && <span className="shrink-0 text-subtle">{holds}</span>}
-          <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{duration(s.ms)}</span>
+          <span className="shrink-0 font-mono text-[12.5px] text-subtle tabular-nums">{duration(s.ms)}</span>
         </div>
       </button>
       {open && (
         <div className="px-3 pb-3">
           <div className="flex flex-wrap gap-1.5">
-            <button type="button" onClick={onPath} className="h-6 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg">
+            <button type="button" onClick={onPath} className="h-6 rounded-md border border-line-2 px-2 text-[12.5px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg">
               Only this page
             </button>
-            <button type="button" onClick={onPreview} className="h-6 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg">
+            <button type="button" onClick={onPreview} className="h-6 rounded-md border border-line-2 px-2 text-[12.5px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg">
               Open its preview
             </button>
           </div>

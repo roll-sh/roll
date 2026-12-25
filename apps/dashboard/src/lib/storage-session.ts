@@ -13,8 +13,10 @@
  */
 
 import { operatorHeaders, requestSignIn, withSession } from "./code-token";
+import { forRead } from "./in-time";
 import { forgetEarly, startEarly, viaEarly } from "./prefetch";
 import { reaching } from "./reach";
+import { withReauth } from "./reauth";
 import { apiUrl, ROLL_API } from "./roll-api";
 
 // --- Errors ------------------------------------------------------------------------------------
@@ -234,15 +236,17 @@ function onStatus(status: number, sentSession: boolean) {
 
 // --- Requests ----------------------------------------------------------------------------------
 
+type CallOpts = { anonymous?: boolean; signal?: AbortSignal; /** The workspace project it's made in (`X-Roll-Project`). */ project?: string };
+
 /**
  * `call` for `/v1/storage/...`: the same JSON handling, plus the account / session headers.
  * Errors are `StorageError`s (with the API's `code`); a network failure rejects as fetch does.
  */
-export function storageCall<T>(method: string, path: string, body?: unknown, opts: { anonymous?: boolean } = {}): Promise<T> {
+export function storageCall<T>(method: string, path: string, body?: unknown, opts: CallOpts = {}): Promise<T> {
   // Through `viaEarly` (lib/prefetch.ts), keyed by who's asking too: a console session or another
   // account never takes an answer started for someone else.
-  if (opts.anonymous) return send<T>(method, path, body, opts);
-  return viaEarly(method, earlyKey(path), () => send<T>(method, path, body, opts));
+  if (opts.anonymous || opts.signal) return send<T>(method, path, body, opts);
+  return viaEarly(method, earlyKey(path), () => withReauth(() => send<T>(method, path, body, opts), `${method} ${path}`));
 }
 
 const earlyKey = (path: string) => `${ROLL_API}${path}|${JSON.stringify(storageHeaders())}`;
@@ -254,11 +258,14 @@ export function prefetchStorage(...paths: string[]) {
 }
 
 // `quiet`: started early, so a 401 neither ends the session nor asks for sign-in from a hover.
-async function send<T>(method: string, path: string, body?: unknown, opts: { anonymous?: boolean } = {}, quiet = false): Promise<T> {
+// `opts.signal` is a look its page ends by itself.
+const send = <T>(method: string, path: string, body?: unknown, opts: CallOpts = {}, quiet = false): Promise<T> =>
+  opts.signal ? sendOnce<T>(method, path, body, opts, quiet) : forRead(method, (signal) => sendOnce<T>(method, path, body, { ...opts, signal }, quiet));
+async function sendOnce<T>(method: string, path: string, body: unknown, opts: CallOpts, quiet: boolean): Promise<T> {
   if (!opts.anonymous) assertSessionLive();
   const auth = opts.anonymous ? {} : storageHeaders();
   const sentSession = Boolean(getSession()) && "authorization" in auth;
-  const headers: Record<string, string> = { ...auth };
+  const headers: Record<string, string> = { ...auth, ...(opts.project && { "x-roll-project": opts.project }) };
   if (body !== undefined) headers["content-type"] = "application/json";
   const res = await reaching(fetch(
     apiUrl(path),
@@ -267,6 +274,7 @@ async function send<T>(method: string, path: string, body?: unknown, opts: { ano
       headers: Object.keys(headers).length ? headers : undefined,
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
+      signal: opts.signal,
     }),
   ));
   const text = await res.text();

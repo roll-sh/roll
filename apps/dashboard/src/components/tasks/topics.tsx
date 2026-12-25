@@ -1,6 +1,6 @@
 import { Plus, Radio, Trash2, X } from "lucide-react";
 import { useState } from "react";
-import { rel, tasks, type Topic, type TopicEndpoint } from "@/lib/tasks-api";
+import { rel, tasks, type Topic, type TopicEndpoint } from "./was";
 import { btn, CopyButton, Empty, ICON, iconBtn, InlineError, input, Loading, Panel, primary, useActions, useNow, usePoll } from "./ui";
 import { confirmAction } from "@/components/confirm-dialog";
 

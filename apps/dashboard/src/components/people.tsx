@@ -10,6 +10,8 @@ import { PersonCredentials } from "./person-credentials";
 import { SignInAsYourself } from "./sign-in-yourself";
 import { Connecting, EmptyPanel } from "./ui";
 import { copyPlain } from "@/lib/clipboard";
+import { onlyMine } from "@/lib/only-mine";
+import { toDo } from "@/lib/reauth";
 import { confirmAction } from "@/components/confirm-dialog";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
@@ -87,7 +89,7 @@ export function PeoplePage({ yourself = false }: { yourself?: boolean }) {
   );
 }
 
-function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; users: User[]; mine: string; onSaved: (p: DomainPolicy) => void }) {
+export function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; users: User[]; mine: string; onSaved: (p: DomainPolicy) => void }) {
   // Nothing saved yet: the admin's own domain, open to everyone there, is offered (one press of
   // Save); nothing holds until it's saved.
   const suggested = policy.domains.length === 0 && mine.includes("@");
@@ -96,13 +98,36 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
   const [beta, setBeta] = useState(Boolean(policy.beta));
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
+  /** What was there before the save, and after it: for Undo. */
+  const [saved, setSaved] = useState<{ was: DomainPolicy; is: DomainPolicy } | null>(null);
   const domains = parseDomains(text);
   const changed = domains.join(",") !== policy.domains.join(",") || (open && domains.length > 0) !== policy.open || beta !== Boolean(policy.beta);
   // Accounts the list as typed would stop: said before saving, not found out after.
   const stops = domains.length === 0 || beta ? [] : users.filter((u) => !u.disabled && !domains.includes(u.email.slice(u.email.lastIndexOf("@") + 1)));
   // And the ones the beta would start again: the list alone was stopping them.
   const starts = policy.beta || !beta || policy.domains.length === 0 ? [] : users.filter((u) => !u.disabled && !policy.domains.includes(u.email.slice(u.email.lastIndexOf("@") + 1)));
+  /** The policy is saved whole, so it's read right before: only what I changed goes on top of what others did since. */
+  const put = async (was: DomainPolicy, mine: DomainPolicy) => {
+    setError(null);
+    setSaving(true);
+    try {
+      const now = await accountsApi.domainPolicy();
+      const list = onlyMine(was.domains, mine.domains, now.domains);
+      const opens = mine.open === was.open ? now.open : mine.open;
+      const asks = Boolean(mine.beta) === Boolean(was.beta) ? Boolean(now.beta) : Boolean(mine.beta);
+      const is = await accountsApi.setDomainPolicy({ domains: list, open: opens && list.length > 0, beta: asks });
+      setText(is.domains.join(", "));
+      setOpen(is.open);
+      setBeta(Boolean(is.beta));
+      onSaved(is);
+      return { was: now, is };
+    } catch (err) {
+      setError(errorText(err));
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  };
   const choice = "flex cursor-pointer items-start gap-2.5 px-4 py-3 text-[12.5px]";
   return (
     <Section title="Who can sign in" lead="Whose email addresses can have an account. A change holds at once, for sessions and tokens alike.">
@@ -110,20 +135,7 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
         className={card}
         onSubmit={async (e) => {
           e.preventDefault();
-          setError(null);
-          setSaving(true);
-          try {
-            const saved = await accountsApi.setDomainPolicy({ domains, open: open && domains.length > 0, beta });
-            setText(saved.domains.join(", "));
-            setOpen(saved.open);
-            setBeta(Boolean(saved.beta));
-            onSaved(saved);
-            setSaved(true);
-          } catch (err) {
-            setError(errorText(err));
-          } finally {
-            setSaving(false);
-          }
+          setSaved(await put(policy, { domains, open: open && domains.length > 0, beta }));
         }}
       >
         <div className="flex flex-wrap items-center gap-3 px-4 py-3">
@@ -132,7 +144,7 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
           </label>
           <input id="domains" value={text} onChange={(e) => setText(e.target.value)} placeholder="roll.sh" spellCheck={false} autoCapitalize="none" className={`${field} min-w-48 flex-1 font-mono`} />
         </div>
-        <p className="border-t border-line px-4 py-2.5 text-[12px] text-muted">
+        <p className="border-t border-line px-4 py-2.5 text-[12px] text-muted [overflow-wrap:anywhere]">
           {beta ? (domains.length === 0 ? "Any address can sign in once an admin has added it or let it in." : `${atDomains(domains)} addresses, and anyone an admin has added or let in.`) : domains.length === 0 ? "No domain listed: any address an admin adds can sign in." : `Only ${atDomains(domains)} addresses can sign in. Everyone else is turned away, whoever added them.`}
           {policy.domains.length === 0 && changed && <span className="text-subtle"> Suggested from your own address: nothing holds until you save.</span>}
         </p>
@@ -145,7 +157,7 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
         </label>
         <label className={`${choice} border-t border-line ${domains.length === 0 ? "opacity-50" : ""}`}>
           <input type="radio" name="join" className="mt-0.5" disabled={domains.length === 0} checked={open && domains.length > 0} onChange={() => setOpen(true)} />
-          <span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">
             <span className="block font-medium">Anyone with {domains.length === 0 ? "one of these addresses" : `a ${atDomains(domains)} address`}</span>
             <span className="block text-muted">Their first sign-in makes their account: a link sent to their address, or Google for a Workspace domain. Never as an admin.</span>
           </span>
@@ -176,7 +188,14 @@ function WhoCanSignIn({ policy, users, mine, onSaved }: { policy: DomainPolicy; 
               {error}
             </span>
           )}
-          {saved && !changed && !error && <span className="arrive text-[12px] text-muted">Saved. It holds from now.</span>}
+          {saved && !changed && !error && (
+            <span className="arrive flex items-center gap-2 text-[12px] text-muted">
+              Saved. It holds from now.
+              <button type="button" disabled={saving} className="font-medium text-accent hover:underline" onClick={async () => (await put(saved.is, saved.was)) && setSaved(null)}>
+                Undo
+              </button>
+            </span>
+          )}
         </div>
       </form>
     </Section>
@@ -221,8 +240,8 @@ function BetaList({ asked, on, reload }: { asked: BetaRequest[]; on: boolean; re
         <div className={card}>
           {asked.map((r) => (
             <div key={r.id} className={`arrive flex flex-wrap items-center gap-3 border-t border-line px-4 py-2.5 transition-opacity duration-200 first:border-t-0 ${r.state === "declined" ? "opacity-60" : ""}`}>
-              <span className="min-w-0 flex-1 leading-tight">
-                <span className="block truncate text-[12.5px]">
+              <span className="min-w-0 flex-1 leading-snug [overflow-wrap:anywhere] max-sm:basis-full">
+                <span className="block text-[12.5px]">
                   {r.name || r.login || r.email}
                   {r.login && (
                     <a href={`https://github.com/${encodeURIComponent(r.login)}`} target="_blank" rel="noreferrer" className="ml-2 font-mono text-[11px] text-muted hover:text-fg">
@@ -230,7 +249,7 @@ function BetaList({ asked, on, reload }: { asked: BetaRequest[]; on: boolean; re
                     </a>
                   )}
                 </span>
-                <span className="block truncate text-[11px] text-subtle">
+                <span className="block text-[11px] text-subtle">
                   {r.name || r.login ? `${r.email} · ` : ""}
                   <span className={ASKED[r.state].tone}>{ASKED[r.state].label}</span> · asked {VIA[r.via]} {when(r.asked_at)}
                 </span>
@@ -342,12 +361,12 @@ function PeopleList({ users, invites, policy, me, reload }: { users: User[]; inv
           {shown.map((t) => (
             <div key={t.key} className="border-t border-line first:border-t-0">
               <div className={`arrive flex flex-wrap items-center gap-3 px-4 py-2.5 transition-opacity duration-200 ${t.state === "off" ? "opacity-60" : ""}`}>
-                <span className="min-w-0 flex-1 leading-tight">
-                  <span className="block truncate text-[12.5px]">
+                <span className={`min-w-0 flex-1 leading-snug [overflow-wrap:anywhere] ${t.user?.id === me ? "" : "max-sm:basis-full"}`}>
+                  <span className="block text-[12.5px]">
                     {t.user ? t.user.name || t.user.handle : t.email}
                     {t.admin && <span className="ml-2 text-[11px] text-accent">admin</span>}
                   </span>
-                  <span className="block truncate text-[11px] text-subtle">
+                  <span className="block text-[11px] text-subtle">
                     {t.user ? `${t.email} · ` : ""}
                     <span className={STATE[t.state].tone}>{STATE[t.state].label}</span>
                     {t.user?.last_active_at ? ` · last here ${when(t.user.last_active_at)}` : t.invite ? ` · added ${when(t.invite.created_at)}` : ""}
@@ -373,7 +392,7 @@ function PeopleList({ users, invites, policy, me, reload }: { users: User[]; inv
                       onClick={async () => {
                         const u = t.user!;
                         if (u.admin || (await confirmAction(`Make ${u.name || u.handle} an admin? They manage roll: people, tokens and every product.`, { action: "Make admin" })))
-                          act(accountsApi.updateUser(u.id, { admin: !u.admin }));
+                          act(toDo(u.admin ? `Make ${u.name || u.handle} no admin any more` : `Make ${u.name || u.handle} an admin`, () => accountsApi.updateUser(u.id, { admin: !u.admin })));
                       }}
                       className={btn}
                     >
@@ -383,7 +402,7 @@ function PeopleList({ users, invites, policy, me, reload }: { users: User[]; inv
                       onClick={async () => {
                         const u = t.user!;
                         if (u.disabled || (await confirmAction(`Turn off ${u.name || u.handle}? They're signed out everywhere and their roll code tokens are revoked; turning them on again gives none of those back.`, { action: "Turn off", word: u.handle })))
-                          act(accountsApi.updateUser(u.id, { disabled: !u.disabled }));
+                          act(toDo(u.disabled ? `Turn ${u.name || u.handle} on again` : `Turn ${u.name || u.handle} off`, () => accountsApi.updateUser(u.id, { disabled: !u.disabled })));
                       }}
                       className={`${btn} ${t.user.disabled ? "" : "text-danger"}`}
                     >

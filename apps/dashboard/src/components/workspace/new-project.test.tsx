@@ -10,7 +10,7 @@ import { setNewProjectOpen } from "./new-project-open";
 
 const { orgs, ws, navigate } = vi.hoisted(() => ({
   orgs: { list: vi.fn(), create: vi.fn() },
-  ws: { createProject: vi.fn(), stage: vi.fn() },
+  ws: { createProject: vi.fn(), stage: vi.fn(), deploy: vi.fn() },
   navigate: vi.fn(),
 }));
 vi.mock("@/lib/code-api", async (orig) => ({ ...(await orig<typeof import("@/lib/code-api")>()), ...(await import("@/test/api")).apiModule }));
@@ -21,7 +21,7 @@ vi.mock("@/lib/accounts-session", async (orig) => ({
 }));
 vi.mock("@/lib/workspace-store", async (orig) => ({
   ...(await orig<typeof import("@/lib/workspace-store")>()),
-  useWorkspace: () => ({ projects: [], inventory: new Map(), kinds: new Set(["repo"]), staged: {} }) as unknown as WorkspaceState,
+  useWorkspace: () => ({ projects: [], inventory: new Map(), kinds: new Set(["repo", "service", "postgres"]), staged: {} }) as unknown as WorkspaceState,
   workspace: ws,
 }));
 vi.mock("@tanstack/react-router", async (orig) => ({ ...(await orig<typeof import("@tanstack/react-router")>()), useNavigate: () => navigate }));
@@ -56,7 +56,6 @@ describe("a new project's owner", () => {
     await u.click(await screen.findByRole("option", { name: /New organisation/ }));
     await u.type(screen.getByRole("textbox", { name: "Organisation name" }), "acme");
     expect(await screen.findByText(/acme is free/)).toBeInTheDocument();
-    expect(screen.getByText(/the project, its new repositories and its bill are the organisation's/)).toBeInTheDocument();
     await u.click(screen.getByRole("button", { name: "Create project" }));
 
     await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith({ href: "/dashboard/projects/prj_1" }));
@@ -65,4 +64,21 @@ describe("a new project's owner", () => {
     expect(orgs.create.mock.invocationCallOrder[0]).toBeLessThan(ws.createProject.mock.invocationCallOrder[0]);
     expect(orgsState().scope).toBe("org_acme");
   });
+});
+
+it("makes the database it starts with, and asks for the code on the canvas", async () => {
+  const u = userEvent.setup();
+  ws.createProject.mockResolvedValue({ id: "prj_1", owner: "usr_ada", name: "shop", description: "", icon: null, created_at: 0, resources: [] });
+  ws.stage.mockReturnValue({ name: "shop-db" });
+  setNewProjectOpen(true);
+  render(<NewProjectDialog />);
+
+  await u.click(await screen.findByRole("button", { name: /Postgres/ }));
+  await u.click(screen.getByRole("button", { name: "Your code" }));
+  await u.type(screen.getByRole("textbox", { name: "Name" }), "shop{Enter}");
+
+  await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith({ href: "/dashboard/projects/prj_1?add=service" }));
+  expect(ws.createProject).toHaveBeenCalledWith("shop", { org: undefined });
+  expect(ws.stage.mock.calls).toEqual([["prj_1", "postgres", "shop-db"]]);
+  expect(ws.deploy).toHaveBeenCalledWith("prj_1");
 });

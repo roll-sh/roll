@@ -489,7 +489,7 @@ function OptionInput({ spec, value, onChange }: { spec: OptionSpec; value: unkno
   if (spec.kind === "bool")
     return (
       <label className="flex items-center gap-2 self-end pb-1.5 text-[13px] text-muted">
-        <input type="checkbox" checked={value === true} onChange={(e) => onChange(e.target.checked ? true : undefined)} className="accent-accent" />
+        <input type="checkbox" checked={optionText(spec, value) === true} onChange={(e) => onChange(optionValue(spec, e.target.checked))} className="accent-accent" />
         <span className="font-mono text-[12px]">{spec.label ?? spec.key}</span>
       </label>
     );

@@ -1,0 +1,132 @@
+/* Why a text is found */
+.se-try {
+  display: grid;
+  gap: 10px;
+}
+/* Two choices beside each other, each under its name. */
+.se-try > div {
+  display: grid;
+  grid-template: auto auto / minmax(0, 1fr) minmax(0, 1.15fr);
+  grid-auto-flow: column;
+  gap: 7px 10px;
+  margin: 0 0 10px;
+}
+.se-try .ls-pick {
+  width: 100%;
+  min-width: 0;
+}
+.se-try .ls-pick > span {
+  flex: 1;
+  overflow: hidden;
+  min-width: 0;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+.se-try > label {
+  display: grid;
+  gap: 7px;
+}
+.se-try > label ~ label {
+  margin-top: 10px;
+}
+.se-try .ls-text {
+  width: 100%;
+}
+.se-try textarea.ls-text {
+  height: auto;
+  min-height: 76px;
+  padding: 8px 11px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.se-try ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.se-try li {
+  display: flex;
+  overflow: hidden;
+  max-width: 100%;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--muted);
+}
+.se-try code {
+  overflow: hidden;
+  padding: 2px 7px;
+  color: var(--soft);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: pre;
+  transition:
+    background-color 160ms,
+    color 160ms;
+}
+.se-try code + code {
+  border-left: 1px solid var(--line-2);
+}
+.se-try code[data-same] {
+  background: color-mix(in oklab, var(--kind) 26%, transparent);
+  color: var(--fg);
+}
+.se-try > p {
+  color: var(--muted);
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.se-try > p[role="status"] {
+  margin-top: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.se-try > p[data-found] {
+  color: var(--fg);
+}
+.se-try [data-bad] {
+  color: var(--danger);
+}
+.ns-rowsof > .ns-made {
+  border-top: 0;
+}
+.ns-rowsof:has(> .rp-beside) > .ns-made {
+  grid-template-columns: minmax(0, 1fr);
+}
+.ns-rowsof:has(> .rp-beside) > .se-made td:nth-child(2) {
+  width: 28%;
+}
+.ns-rowsof:has(> .rp-beside) > .ns-made > aside {
+  display: none;
+}
+.se-made td .se-tries {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  max-width: none;
+  text-align: left;
+  cursor: pointer;
+}
+.se-made td .se-tries > span:first-child {
+  flex: 1;
+  max-width: 62ch;
+}
+.se-made td .se-tries > span:last-child {
+  padding-left: 12px;
+  color: var(--accent);
+  opacity: 0;
+  white-space: nowrap;
+  transition: opacity 120ms;
+}
+.se-made tr:hover .se-tries > span:last-child,
+.se-tries:focus-visible > span:last-child {
+  opacity: 1;
+}
+/* The longest types stay on one line, and what a field does gets the room of the word "Try". */
+@container rb (width > 675px) and (width < 960px) {
+  .se-made.se-made td:nth-child(2) {
+    width: 28%;
+  }
+  .se-made td .se-tries > span:last-child {
+    display: none;
+  }
+}

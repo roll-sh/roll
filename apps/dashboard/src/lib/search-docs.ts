@@ -79,6 +79,7 @@ export interface JsonSpan {
   kind: "object" | "array" | "string" | "number" | "literal";
   /** Members of an object, in order (keys decoded). */
   entries?: [string, JsonSpan][];
+  /** Left out for a list deeper than was asked for. */
   items?: JsonSpan[];
 }
 
@@ -86,19 +87,38 @@ const isWs = (c: string | undefined) => c === " " || c === "\n" || c === "\r" ||
 
 /** Index just past the string that starts at `i` (a `"`). */
 function stringEnd(text: string, i: number): number {
-  let j = i + 1;
-  while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
-  if (j >= text.length) throw new Error("unterminated string");
-  return j + 1;
+  for (let j = text.indexOf('"', i + 1); j >= 0; j = text.indexOf('"', j + 1)) {
+    // A quote after an odd number of backslashes is part of the string.
+    let k = j;
+    while (k > i + 1 && text[k - 1] === "\\") k--;
+    if ((j - k) % 2 === 0) return j + 1;
+  }
+  throw new Error("unterminated string");
+}
+
+/** A string token's value. A large answer is mostly keys, and few need decoding. */
+const decoded = (token: string) => (/[\\\u0000-\u001f]/.test(token) ? (JSON.parse(token) as string) : token.slice(1, -1));
+
+/** Index just past the list that starts at `i` (a `[`), by its brackets alone. */
+function listEnd(text: string, i: number): number {
+  const mark = /["[\]]/g;
+  let depth = 0;
+  for (mark.lastIndex = i; ; ) {
+    const c = mark.exec(text)?.[0];
+    if (!c) throw new Error("unterminated list");
+    if (c === '"') mark.lastIndex = stringEnd(text, mark.lastIndex - 1);
+    else if ((depth += c === "[" ? 1 : -1) === 0) return mark.lastIndex;
+  }
 }
 
 const SCALAR = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
 
 /**
  * Where every value of a JSON text is, without converting any (numbers stay text). Throws on
- * malformed input.
+ * malformed input. Lists inside more than `lists` others are only passed over: a document can hold
+ * tens of thousands of items nobody asked about, and what's in them isn't checked.
  */
-export function jsonSpans(text: string): JsonSpan {
+export function jsonSpans(text: string, lists = Infinity): JsonSpan {
   let i = 0;
   const skip = () => {
     while (isWs(text[i])) i++;
@@ -108,10 +128,14 @@ export function jsonSpans(text: string): JsonSpan {
     if (text[i] !== c) throw new Error(`expected ${c} at ${i}`);
     i++;
   };
-  const value = (): JsonSpan => {
+  const value = (within: number): JsonSpan => {
     skip();
     const start = i;
     const c = text[i];
+    if (c === "[" && within >= lists) {
+      i = listEnd(text, i);
+      return { start, end: i, kind: "array" };
+    }
     if (c === "{" || c === "[") {
       const close = c === "{" ? "}" : "]";
       i++;
@@ -126,12 +150,12 @@ export function jsonSpans(text: string): JsonSpan {
             skip();
             if (text[i] !== '"') throw new Error(`expected a key at ${i}`);
             const end = stringEnd(text, i);
-            const key = JSON.parse(text.slice(i, end)) as string;
+            const key = decoded(text.slice(i, end));
             i = end;
             expect(":");
-            entries.push([key, value()]);
+            entries.push([key, value(within)]);
           } else {
-            items.push(value());
+            items.push(value(within + 1));
           }
           skip();
           if (text[i] === ",") {
@@ -154,7 +178,7 @@ export function jsonSpans(text: string): JsonSpan {
     i += m[0].length;
     return { start, end: i, kind: c === "t" || c === "f" || c === "n" ? "literal" : "number" };
   };
-  const root = value();
+  const root = value(0);
   skip();
   if (i < text.length) throw new Error(`unexpected text at ${i}`);
   return root;
@@ -164,40 +188,30 @@ function member(span: JsonSpan | undefined, key: string): JsonSpan | undefined {
   return span?.entries?.find(([k]) => k === key)?.[1];
 }
 
-/**
- * The `_source` of each hit of a search response, exactly as the response holds it (`undefined`
- * for a hit without one); `[]` when the text isn't a search response.
- */
-export function hitSources(responseText: string): (string | undefined)[] {
-  let root: JsonSpan;
-  try {
-    root = jsonSpans(responseText);
-  } catch {
-    return [];
-  }
-  return (member(member(root, "hits"), "hits")?.items ?? []).map((h) => {
-    const s = member(h, "_source");
-    return s && responseText.slice(s.start, s.end);
-  });
+/** A hit's `_source` and `sort`, exactly as the response holds them (`undefined` where it has none). */
+export interface HitText {
+  source?: string;
+  /** As text, so a `date_nanos` value or a long past 2^53 goes back in `search_after` exactly as the cluster sent it. */
+  sort?: string;
 }
 
-/**
- * The `sort` array of each hit of a search response as the response's own text (`undefined` for
- * a hit without one), so a `date_nanos` value or a long past 2^53 goes back in `search_after`
- * exactly as the cluster sent it.
- */
-export function hitSortTexts(responseText: string): (string | undefined)[] {
+/** Each hit of a search response as text, read in one go; `[]` when the text isn't a search response. */
+export function hitTexts(responseText: string): HitText[] {
   let root: JsonSpan;
   try {
-    root = jsonSpans(responseText);
+    root = jsonSpans(responseText, 1);
   } catch {
     return [];
   }
-  return (member(member(root, "hits"), "hits")?.items ?? []).map((h) => {
-    const s = member(h, "sort");
-    return s && responseText.slice(s.start, s.end);
-  });
+  const text = (s: JsonSpan | undefined) => s && responseText.slice(s.start, s.end);
+  return (member(member(root, "hits"), "hits")?.items ?? []).map((h) => ({ source: text(member(h, "_source")), sort: text(member(h, "sort")) }));
 }
+
+/** The `_source` of each hit ([`hitTexts`]). */
+export const hitSources = (responseText: string) => hitTexts(responseText).map((h) => h.source);
+
+/** The `sort` array of each hit ([`hitTexts`]). */
+export const hitSortTexts = (responseText: string) => hitTexts(responseText).map((h) => h.sort);
 
 /**
  * JSON text re-indented by `indent` spaces (0: one compact line), token by token, so numbers,
@@ -209,6 +223,11 @@ export function formatJson(text: string, indent = 2): string {
   } catch {
     return text;
   }
+  return spaced(text, indent);
+}
+
+/** [`formatJson`] of text that's known to be JSON. */
+function spaced(text: string, indent: number): string {
   const out: string[] = [];
   let depth = 0;
   const nl = () => (indent ? `\n${" ".repeat(depth * indent)}` : "");
@@ -261,13 +280,15 @@ export function sourceCells(source: string | undefined, raw = false): Map<string
   if (source === undefined) return out;
   let root: JsonSpan;
   try {
-    root = jsonSpans(source);
+    root = jsonSpans(source, 0);
   } catch {
     return out;
   }
   const leaf = (s: JsonSpan) => {
     const t = source.slice(s.start, s.end);
-    return s.kind === "string" && !raw ? (JSON.parse(t) as string) : formatJson(t, 0);
+    if (s.kind === "string") return raw ? t : decoded(t);
+    // Most lists are stored without spaces between their items, and are then as short as they get.
+    return s.kind === "array" && /[[\]{},:]\s|\s[[\]{},:]/.test(t) ? spaced(t, 0) : t;
   };
   const walk = (s: JsonSpan, prefix: string) => {
     if (s.kind === "object") {

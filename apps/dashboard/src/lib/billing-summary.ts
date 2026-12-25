@@ -9,9 +9,11 @@
  */
 
 import { useEffect, useSyncExternalStore } from "react";
+import { useSession } from "./accounts-session";
 import { billingApi, billingPage, type BillingOwner, type BillingSummary } from "./billing-api";
 import { orgsState, useOrgs, type Scope } from "./org-scope";
 import { ApiError } from "./roll-api";
+import type { WorkspaceProject } from "./workspace-api";
 
 export type ContextBilling =
   | { status: "loading" }
@@ -80,14 +82,26 @@ const subscribe = (l: () => void) => {
 export function useContextBilling(): ContextBilling {
   const { scope, status } = useOrgs();
   // An org's context waits for the org list (its name makes the address).
-  const ready = scope === "personal" || status !== "loading";
+  return useBilling(scope === "personal" || status !== "loading" ? scope : null);
+}
+
+/** Whether a project's account is on Free, once that's known: the viewer's own, or an org's they're in. */
+export function useOnFree({ owner }: Pick<WorkspaceProject, "owner">): boolean {
+  const session = useSession();
+  const { orgs } = useOrgs();
+  const mine = session.status === "signed_in" && session.user?.id === owner;
+  const billing = useBilling(mine ? "personal" : orgs.some((o) => o.id === owner) ? (owner as Scope) : null);
+  return billing.status === "ready" && billing.summary.plan === "free";
+}
+
+function useBilling(scope: Scope | null): ContextBilling {
   const state = useSyncExternalStore(
     subscribe,
-    () => (ready ? (cache.get(scope) ?? LOADING) : LOADING),
+    () => (scope && cache.get(scope)) || LOADING,
     () => LOADING,
   );
   useEffect(() => {
-    if (ready && !cache.has(scope)) void load(scope);
-  }, [ready, scope]);
+    if (scope && !cache.has(scope)) void load(scope);
+  }, [scope]);
   return state;
 }

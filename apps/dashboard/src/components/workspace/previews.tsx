@@ -1,17 +1,18 @@
 import { GitBranch, MessageSquare, MonitorPlay, Settings2 } from "lucide-react";
-import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SkeletonList } from "../loading";
 import { matches, openNotes, type PreviewShow } from "@/lib/preview-filter";
 import { openUrl, previewsApi, type Preview, type PreviewSettings, type PreviewUsage } from "@/lib/previews-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { resourceKey, type ResourceView } from "@/lib/workspace-resources";
 import { Inspector } from "./inspector";
+import { KindTile } from "./kind";
 import { SuggestPreview } from "./preview-suggest";
 import type { PreviewFeedback } from "./preview-feedback";
 import { ProjectNotes } from "./preview-notes";
 import { ProjectSessions } from "./preview-sessions";
 import { errorText, money, usePreviewMark, usePreviews } from "./previews-common";
-import { FILTER_FROM, ListFilter, PreviewRow, toReview } from "./preview-rows";
+import { FILTER_FROM, ListFilter, PreviewCard, previewGrid, toReview } from "./preview-rows";
 import { Connecting } from "../loading";
 import { Link } from "../link";
 import { whenOpened } from "../lazy-dialogs";
@@ -25,8 +26,8 @@ const PreviewSettingsDialog = whenOpened(() => import("./preview-settings").then
 const SHEET = [PreviewSheet];
 
 const btn =
-  "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium whitespace-nowrap inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
-const field = "h-8 rounded-lg border border-line-2 bg-canvas px-2.5 text-[12.5px] outline-none transition-colors focus:border-accent/60";
+  "flex h-8 items-center gap-1.5 rounded-lg border border-line-2 bg-raised px-3 text-[13px] font-medium whitespace-nowrap inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
+const field = "h-9 rounded-lg border border-line-2 bg-canvas px-3 text-[13px] outline-none transition-colors focus:border-accent/60";
 
 /** A parent resource's name by `"<kind>:<ref>"`, from the canvas's inventory. */
 export function resourceNames(project: WorkspaceProject, inventory: Map<string, ResourceView>) {
@@ -128,9 +129,11 @@ export function ProjectPreviews({
       window.location.assign(url);
     }
   }, [go, opened]);
-  useEffect(() => {
+  const readRules = useCallback(() => {
+    setSettingsError(null);
     previewsApi.settings(project.id).then(setSettings, (e) => setSettingsError(errorText(e)));
   }, [project.id]);
+  useEffect(readRules, [readRules]);
   // The total follows the list (a new, slept or deleted preview changes it).
   useEffect(() => {
     if (list) previewsApi.usage(project.id).then(setUsage, () => {});
@@ -146,40 +149,15 @@ export function ProjectPreviews({
 
   return (
     <>
-      {/* On a wide screen the list makes room for the open sheet (340 px and its 8 px inset), so
-          no row hides under it; on a narrow one the sheet covers the list, as a drawer does. */}
-      <div className={`absolute inset-0 overflow-y-auto [scrollbar-width:thin] transition-[padding] duration-300 ease-drawer motion-reduce:transition-none ${opened ? "lg:pr-[356px]" : ""}`}>
-        <div className="mx-auto w-full max-w-[960px] px-4 pt-5 pb-10">
-          <header className="flex flex-wrap items-end gap-x-4 gap-y-3">
+      {/* On a wide screen the list makes room for the open sheet (522 px and its insets), so
+          no card hides under it; on a narrow one the sheet covers the list, as a drawer does. */}
+      <div className={`absolute inset-0 overflow-y-auto [scrollbar-width:thin] transition-[padding] duration-300 ease-drawer motion-reduce:transition-none ${opened ? "xl:pr-[538px]" : ""}`}>
+        <div className="mx-auto w-full max-w-[1180px] px-4 pt-8 pb-16 md:px-6">
+          <header className="flex flex-wrap items-start gap-x-4 gap-y-4">
             {/* Room for the summary line: on a narrow screen the buttons go under it, not beside. */}
             <div className="min-w-0 flex-1 basis-[220px]">
-              <div className="flex items-baseline gap-3">
-                <h1 className="text-[18px] font-semibold tracking-[-0.045em]">Previews</h1>
-                <Link href="/dashboard/previews" className="text-[12px] text-accent hover:underline">
-                  Yours in every project
-                </Link>
-              </div>
-              <p className="mt-0.5 font-mono text-[11px] text-subtle tabular-nums">
-                {usage ? (
-                  <>
-                    {usage.previews} {usage.previews === 1 ? "preview" : "previews"} · {money(usage.month_to_date_usd)} this month · {money(usage.sleeping_usd_month)}/mo asleep ·{" "}
-                    {money(usage.active_usd_hour)}/h active
-                    {!!usage.max_usd_month && (
-                      <span className={(usage.spent_usd_month ?? 0) >= usage.max_usd_month * 0.8 ? "text-danger" : undefined}>
-                        {" "}
-                        · {money(usage.spent_usd_month ?? 0)} of the {money(usage.max_usd_month)} budget
-                        {usage.budget_asleep_since
-                          ? ": previews are asleep until it's raised or the month ends"
-                          : (usage.spent_usd_month ?? 0) >= usage.max_usd_month
-                            ? ": new previews wait"
-                            : ""}
-                      </span>
-                    )}
-                  </>
-                ) : (
-                  " "
-                )}
-              </p>
+              <h1 className="text-[26px] leading-[1.15] font-semibold tracking-[-0.045em]">Previews</h1>
+              <Spent usage={usage} />
             </div>
             <div className="flex flex-wrap gap-1.5">
               <button
@@ -193,7 +171,7 @@ export function ProjectPreviews({
               >
                 <MessageSquare className="size-3.5" strokeWidth={1.5} />
                 Notes
-                {noted.open > 0 && <span className={`font-mono tabular-nums ${noted.unanswered ? "text-accent" : "text-subtle"}`}>{noted.open}</span>}
+                {noted.open > 0 && <span className={`tabular-nums ${noted.unanswered ? "text-accent" : "text-subtle"}`}>{noted.open}</span>}
               </button>
               {(settings?.sessions?.on || linked) && (
                 <button
@@ -217,16 +195,19 @@ export function ProjectPreviews({
                 <Settings2 className="size-3.5" strokeWidth={1.5} />
                 Rules
               </button>
+              <Link href="/dashboard/previews" className={btn}>
+                Yours in every project
+              </Link>
             </div>
           </header>
 
-          {settingsError && <p className="mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{settingsError}</p>}
+          {settingsError && <Unread error={settingsError} again={readRules} className="mt-4" />}
           {settings && !settings.enabled && (
-            <div className="rise mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-line-2 bg-panel px-3 py-2.5 inset-shadow-highlight">
-              <p className="min-w-0 flex-1 text-[12.5px] text-muted">
+            <div className="rise mt-5 flex flex-wrap items-center gap-3 rounded-xl border border-line-2 bg-raised px-4 py-3 inset-shadow-highlight">
+              <p className="min-w-0 flex-1 text-[13px] text-muted">
                 Previews are off for {project.name}. Pull requests get none until they're on; you can still preview a branch.
               </p>
-              <button onClick={turnOn} className="h-7 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90">
+              <button onClick={turnOn} className="h-8 rounded-lg bg-fg px-3 text-[13px] font-medium text-bg transition-opacity hover:opacity-90">
                 Turn on
               </button>
             </div>
@@ -246,7 +227,7 @@ export function ProjectPreviews({
             />
           )}
 
-          {error && !list && <p className="mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">Previews didn't load: {error}</p>}
+          {error && !list && <p className="mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3.5 py-2.5 text-[13px] text-danger">Previews didn't load: {error}</p>}
           {inNotes && (
             <ProjectNotes
               projectId={project.id}
@@ -264,14 +245,14 @@ export function ProjectPreviews({
             // Filtered only once there are enough to need it (a short list is read at a glance).
             const shown = list.length >= FILTER_FROM ? list.filter((p) => matches(p, text, show)) : list;
             return shown.length ? (
-              <ul className="mt-3 overflow-hidden rounded-xl border border-line-2 bg-panel inset-shadow-highlight" aria-label="Previews">
+              <ul className={previewGrid} aria-label="Previews">
                 {/* Those waiting for a visual review first (a stable sort keeps the rest newest first). */}
                 {[...shown].sort((a, b) => Number(toReview(b)) - Number(toReview(a))).map((p) => (
-                  <PreviewRow key={p.id} preview={p} open={p.id === openId} onOpen={() => setOpenId(p.id)} />
+                  <PreviewCard key={p.id} preview={p} open={p.id === openId} onOpen={() => setOpenId(p.id)} />
                 ))}
               </ul>
             ) : (
-              <p className="mt-4 text-[12.5px] text-subtle">
+              <p className="mt-5 text-[13px] text-subtle">
                 No preview matches.{" "}
                 <button
                   onClick={() => {
@@ -286,11 +267,11 @@ export function ProjectPreviews({
             );
           })()}
           {listing && list && list.length === 0 && <Empty projectId={project.id} repos={repos} onBranch={() => setBranching(true)} />}
-          {listing && !list && !error && <div className="mt-6 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
+          {listing && !list && !error && <div className="mt-6 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
         </div>
       </div>
 
-      <Inspector open={!!opened} onClose={() => setOpenId(null)}>
+      <Inspector peek open={!!opened} onClose={() => setOpenId(null)}>
         {opened && (
           <Suspense
             fallback={
@@ -330,6 +311,7 @@ export function ProjectPreviews({
         resources={data}
         names={names}
         settings={settings}
+        unread={settingsError && !settings ? <Unread error={settingsError} again={readRules} /> : undefined}
         open={rules}
         onClose={() => setRules(false)}
         onSaved={(s) => {
@@ -341,14 +323,46 @@ export function ProjectPreviews({
   );
 }
 
+/** Why the rules aren't here. */
+const Unread = ({ error, again, className = "" }: { error: string; again: () => void; className?: string }) => (
+  <div role="alert" className={`flex flex-wrap items-center gap-3 rounded-lg border border-danger/40 bg-danger/10 px-3.5 py-2.5 ${className}`}>
+    <p className="min-w-0 flex-1 basis-[220px] text-[13px] text-danger">{error}</p>
+    <button type="button" className={btn} onClick={again}>
+      Try again
+    </button>
+  </div>
+);
+
+/** What the project's previews cost, and how much of their budget is gone. */
+function Spent({ usage: u }: { usage: PreviewUsage | null }) {
+  if (!u) return <p className="mt-1.5 h-5" />;
+  const max = u.max_usd_month ?? 0;
+  const spent = u.spent_usd_month ?? 0;
+  return (
+    <div data-family="build" className="mt-1.5">
+      <p className="text-[13.5px] text-muted" title={`${money(u.sleeping_usd_month)} a month while they sleep, ${money(u.active_usd_hour)} an hour while they all run`}>
+        {u.previews} {u.previews === 1 ? "copy" : "copies"} of this project. {max ? `${money(spent)} of the ${money(max)} budget spent this month.` : `${money(u.month_to_date_usd)} this month.`}
+      </p>
+      {max > 0 && (
+        <>
+          <div className="spent-meter mt-3 max-w-[360px]" data-thin data-full={spent >= max * 0.8 || undefined} style={{ ["--part" as string]: `${Math.min(100, Math.max(spent > 0 ? 2 : 0, (spent / max) * 100))}%` }}>
+            <i />
+          </div>
+          {(u.budget_asleep_since || spent >= max) && (
+            <p className="mt-2 text-[13px] text-danger">{u.budget_asleep_since ? "They stay asleep until the budget is raised or the month ends." : "New previews wait until the budget is raised or the month ends."}</p>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 function Empty({ projectId, repos, onBranch }: { projectId: string; repos: string[]; onBranch: () => void }) {
   return (
-    <div className="rise mt-10 grid place-items-center px-4 text-center">
-      <span className="grid size-9 place-items-center rounded-lg border border-line-2 bg-raised inset-shadow-highlight">
-        <GitBranch className="size-4" strokeWidth={1.5} />
-      </span>
-      <h2 className="mt-3 text-[15px] font-semibold tracking-[-0.03em]">No previews yet</h2>
-      <p className="mt-1 max-w-[440px] text-[12.5px] text-muted">
+    <div className="rise mt-14 grid place-items-center px-4 text-center">
+      <KindTile kind="service" size={52} />
+      <h2 className="mt-4 text-[20px] font-semibold tracking-[-0.035em]">No previews yet</h2>
+      <p className="mt-1.5 max-w-[52ch] text-[13.5px] leading-relaxed text-pretty text-muted">
         {repos.length ? (
           <>
             A pull request in <span className="font-mono text-soft">{repos.join(", ")}</span> gets its own copy of this project: every service at its head and a branch of
@@ -359,7 +373,7 @@ function Empty({ projectId, repos, onBranch }: { projectId: string; repos: strin
         )}
       </p>
       {repos.length > 0 && (
-        <p className="mt-2 max-w-[440px] text-[11.5px] text-subtle">
+        <p className="mt-2 max-w-[56ch] text-[12.5px] leading-relaxed text-pretty text-subtle">
           Its services are the project's roll apps services, or a repo's <span className="font-mono">roll.toml</span> <span className="font-mono">[preview]</span>. A repo with a
           Compose file becomes roll apps services with New service → A file.
         </p>
@@ -398,7 +412,7 @@ function BranchForm({
   const [error, setError] = useState<string | null>(null);
   return (
     <form
-      className="rise mt-4 rounded-xl border border-line-2 bg-panel p-3 inset-shadow-highlight"
+      className="rise mt-5 rounded-xl border border-line-2 bg-raised p-4 inset-shadow-highlight"
       onSubmit={async (e) => {
         e.preventDefault();
         if (!repo || !branch.trim() || busy) return;
@@ -431,15 +445,15 @@ function BranchForm({
           className={`${field} min-w-[140px] flex-1 font-mono`}
           spellCheck={false}
         />
-        <button type="submit" disabled={!repo || !branch.trim() || busy} className="h-8 rounded-lg bg-fg px-3 text-[12.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
+        <button type="submit" disabled={!repo || !branch.trim() || busy} className="h-9 rounded-lg bg-fg px-3.5 text-[13px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
           {busy ? "Creating…" : "Create preview"}
         </button>
-        <button type="button" onClick={onCancel} className="h-8 rounded-lg px-2.5 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
+        <button type="button" onClick={onCancel} className="h-9 rounded-lg px-3 text-[13px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Cancel
         </button>
       </div>
-      <p className="mt-2 text-[11px] text-subtle">It runs until you delete it or its time without a push or visit runs out.</p>
-      {error && <p className="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-1.5 text-[12px] text-danger">{error}</p>}
+      <p className="mt-2.5 text-[12.5px] text-subtle">It runs until you delete it or its time without a push or visit runs out.</p>
+      {error && <p className="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">{error}</p>}
     </form>
   );
 }

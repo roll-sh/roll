@@ -1,0 +1,840 @@
+/* A repository: main as a line, what landed on it, and which landing each app runs. */
+.rr {
+  display: flex;
+  flex-direction: column;
+  max-width: 1710px;
+  min-height: 100%;
+  margin-inline: auto;
+  padding: 0 var(--pad) 40px;
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.rr-controls {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+  min-height: var(--over);
+}
+.rr-controls h2,
+.rr-title h2,
+.rr-first h2 {
+  font-size: 15px;
+  font-weight: 570;
+  letter-spacing: -0.02em;
+}
+.rr h2 small {
+  margin-left: 4px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.rr-controls > div,
+.rr-ways {
+  display: flex;
+  gap: 4px;
+}
+.rr-controls .rp-place,
+.rr-title .rp-place {
+  font-size: 12.5px;
+}
+.rr .rp-place[aria-pressed="true"],
+.rr-clone .rp-place[aria-pressed="true"],
+.rr-first .rp-place[aria-pressed="true"] {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.rr .rp-button {
+  height: 30px;
+  padding: 0 10px;
+  background: none;
+  font-size: 12.5px;
+}
+.rr .rp-button[data-main] {
+  background: var(--fg);
+}
+.rr-quiet {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.rr-none {
+  margin: 14px 0 0;
+}
+
+.rr-note {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  min-height: 46px;
+  margin-bottom: 12px;
+  padding: 8px 8px 8px 14px;
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.rr-note[data-bad] {
+  background: color-mix(in oklab, var(--danger) 11%, transparent);
+}
+.rr-note > svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+}
+.rr-note[data-bad] > svg {
+  color: var(--danger);
+}
+.rr-note strong {
+  font-weight: 560;
+}
+.rr-note > span {
+  flex: 1;
+  min-width: 0;
+  color: var(--soft);
+}
+.rr-note b {
+  color: var(--fg);
+  font-weight: 480;
+}
+
+/* The line */
+.rr-line {
+  --main: 84px;
+  --mid: 0.5;
+  position: relative;
+  display: grid;
+  flex: none;
+  grid-template-columns: clamp(200px, 19cqw, 280px) minmax(0, 1fr);
+  gap: clamp(28px, 3.4cqw, 60px);
+  height: calc(var(--main) + var(--apps) * var(--lane));
+  margin-bottom: 34px;
+}
+.rr-lanes {
+  display: grid;
+  grid-template-rows: var(--main) repeat(var(--apps), var(--lane));
+}
+.rr-lanes > * {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  white-space: nowrap;
+  transition: opacity 120ms;
+}
+.rr-lanes > div {
+  display: grid;
+  align-content: center;
+  gap: 1px;
+}
+.rr-lanes > a > span {
+  flex: 1;
+  min-width: 0;
+}
+.rr-lanes strong,
+.rr-lanes span span,
+.rr-lanes > div > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rr-lanes strong {
+  font-size: 13.5px;
+  font-weight: 520;
+  line-height: 1.35;
+}
+.rr-lanes > div strong {
+  font-size: 15px;
+  font-weight: 555;
+}
+.rr-lanes span span,
+.rr-lanes > div > span {
+  color: var(--muted);
+  font-size: 12px;
+}
+.rr-lanes em,
+.rr-lanes [data-bad] {
+  color: var(--danger);
+  font-style: normal;
+}
+.rr-lanes small {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.rr-lanes a:hover strong {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.rr-line[data-picked] .rr-lanes > a:not([data-lit]) {
+  opacity: 0.45;
+}
+
+.rr-tracks {
+  position: relative;
+}
+.rr-main-track,
+.rr-next-track {
+  position: absolute;
+  top: calc(var(--main) * var(--mid) - 1px);
+  height: 2px;
+  border-radius: 1px;
+}
+.rr-main-track {
+  left: 0;
+  background: color-mix(in oklab, var(--kind) 80%, var(--canvas));
+}
+.rr-main-track[data-red] {
+  background: color-mix(in oklab, var(--danger) 85%, var(--canvas));
+}
+.rr-next-track {
+  right: 0;
+  background: repeating-linear-gradient(90deg, var(--faint) 0 4px, transparent 4px 9px);
+}
+.rr-queue {
+  position: absolute;
+  right: 0;
+  top: calc(var(--main) * var(--mid) + 14px);
+  min-height: 24px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 24px;
+  white-space: nowrap;
+}
+.rr-queue:hover {
+  color: var(--fg);
+}
+.rr-run,
+.rr-failed {
+  position: absolute;
+  top: calc(var(--main) + (var(--row) + var(--mid)) * var(--lane) - 2px);
+}
+.rr-run {
+  height: 4px;
+  border-right: 3px solid var(--canvas);
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--kind) 24%, var(--canvas));
+  transition: background-color 120ms;
+}
+.rr-run[data-live] {
+  border: 0;
+  background: color-mix(in oklab, var(--kind) 80%, var(--canvas));
+}
+.rr-run[data-lit] {
+  background: var(--kind);
+}
+.rr-failed {
+  width: 8px;
+  height: 8px;
+  margin: -2px -4px;
+  border: 1.5px solid var(--danger);
+  border-radius: 50%;
+  background: var(--canvas);
+}
+.rr-land {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  pointer-events: none;
+}
+.rr-land > i {
+  position: absolute;
+  top: calc(var(--main) * var(--mid));
+  left: -0.5px;
+  height: calc(var(--main) * (1 - var(--mid)) + (var(--row) + var(--mid)) * var(--lane));
+  border-left: 1px solid var(--line-3);
+  transition: border-color 120ms;
+}
+.rr-land > b {
+  position: absolute;
+  top: calc(var(--main) + (var(--row) + var(--mid)) * var(--lane));
+  width: 9px;
+  height: 9px;
+  margin: -4.5px;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--kind) 80%, var(--canvas));
+  box-shadow: 0 0 0 3px var(--canvas);
+}
+.rr-land > a {
+  position: absolute;
+  top: calc(var(--main) * var(--mid));
+  left: 0;
+  display: grid;
+  place-items: center;
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: 50%;
+  translate: -50% -50%;
+  pointer-events: auto;
+}
+.rr-land em {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  color: var(--fg);
+  font-size: 11.5px;
+  font-style: normal;
+  font-weight: 560;
+}
+.rr-line:not([data-dots]) .rr-land > a,
+.rr-soon {
+  min-width: 0;
+  min-height: 0;
+  background: var(--canvas);
+  box-shadow:
+    0 0 0 3px var(--canvas),
+    0 0 0 4.5px color-mix(in oklab, var(--kind) 80%, var(--canvas));
+  transition: box-shadow 120ms;
+}
+/* What a finger or a pointer can hit is larger than what's drawn. */
+.rr-line:not([data-dots]) .rr-land > a::after,
+.rr-soon::after {
+  position: absolute;
+  inset: -5px;
+  border-radius: 50%;
+  content: "";
+}
+.rr-land u {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--kind);
+  box-shadow: 0 0 0 2px var(--canvas);
+}
+.rr-land u[data-many] {
+  width: 10px;
+  height: 10px;
+}
+.rr-line[data-dots] .rr-land > b {
+  width: 7px;
+  height: 7px;
+  margin: -3.5px;
+  box-shadow: 0 0 0 1px var(--canvas);
+}
+.rr-land[data-lit] {
+  z-index: 3;
+}
+.rr-land[data-lit] > i {
+  border-color: var(--kind);
+}
+.rr-land[data-lit] :is(b, u) {
+  background: var(--kind);
+}
+.rr-line:not([data-dots]) .rr-land[data-lit] > a {
+  box-shadow:
+    0 0 0 3px var(--canvas),
+    0 0 0 5px var(--kind);
+}
+.rr-line:not([data-dots]) .rr-land[data-red] > a {
+  box-shadow:
+    0 0 0 3px var(--canvas),
+    0 0 0 4.5px color-mix(in oklab, var(--danger) 85%, var(--canvas));
+}
+.rr-line:not([data-dots]) .rr-land:is([data-red="broke"], [data-red][data-lit]) > a {
+  box-shadow:
+    0 0 0 3px var(--canvas),
+    0 0 0 5.5px var(--danger);
+}
+.rr-land[data-red] u {
+  background: var(--danger);
+}
+.rr-soon {
+  position: absolute;
+  top: calc(var(--main) * var(--mid));
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 3px var(--canvas),
+    0 0 0 4.5px var(--accent);
+  translate: -50% -50%;
+}
+.rr-tick {
+  position: absolute;
+  top: calc(100% + 10px);
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  translate: -50% 0;
+}
+.rr-tick[data-at="end"] {
+  translate: -100% 0;
+}
+.rr-tick[data-at="start"] {
+  translate: 0 0;
+}
+.rr-peek {
+  position: absolute;
+  z-index: 5;
+  top: calc(var(--main) * var(--mid) + 22px);
+  width: 280px;
+  margin-left: 14px;
+  padding: 11px 13px 12px;
+  border-radius: 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+  pointer-events: none;
+}
+.rr-peek[data-flip] {
+  translate: calc(-100% - 28px) 0;
+}
+.rr-peek strong {
+  display: block;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 540;
+}
+.rr-peek p {
+  margin-top: 4px;
+}
+.rr-peek p:first-child {
+  margin: 0;
+}
+.rr-peek b {
+  color: var(--fg);
+  font-weight: 480;
+}
+.rr-peek [data-bad] {
+  color: var(--danger);
+}
+
+/* What taking a landing out does */
+.rr-will {
+  display: grid;
+  gap: 12px;
+  color: var(--soft);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.rr-will li {
+  display: flex;
+  gap: 10px;
+}
+.rr-will svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  color: var(--muted);
+}
+.rr-will span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rr-will [data-bad] svg {
+  color: var(--danger);
+}
+.rr-will a {
+  color: var(--accent);
+}
+.rr-answers {
+  display: flex;
+  gap: 8px;
+}
+
+/* What's open, and what landed */
+.rr-both {
+  display: grid;
+  grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr);
+  gap: clamp(28px, 4.4cqw, 76px);
+  margin-top: 26px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line-2);
+}
+.rr-agents {
+  margin-bottom: 24px;
+}
+.rr-agents .rr-quiet {
+  flex: 1;
+  margin-left: 12px;
+}
+.rr-agents > .rp-place {
+  margin-left: -9px;
+}
+.rr-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+}
+.rr-title .rp-place:not(.rp-more) {
+  gap: 3px;
+  margin-right: -9px;
+}
+.rr-list {
+  margin: 6px -10px 0;
+}
+.rr-list > li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  min-height: 52px;
+  padding: 0 10px;
+  border-radius: 8px;
+  transition: background-color 120ms;
+}
+.rr-list.rr-pulls > li {
+  grid-template-columns: 22px minmax(0, 1fr) minmax(0, auto) 88px;
+}
+.rr-list > li:hover {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.rr-list > li > a:not(.rp-button) {
+  align-self: stretch;
+  align-content: center;
+  min-width: 0;
+}
+/* A row lights up whole, so it opens whole. Its buttons stay on top. */
+.rr-list > li {
+  position: relative;
+}
+.rr-list > li > a:not(.rp-button)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.rr-list > li > :is(button, .rp-button) {
+  position: relative;
+  z-index: 1;
+}
+.rr-list a > strong,
+.rr-list a > span,
+.rr-is,
+.rr-went {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rr-list a > strong {
+  font-size: 13px;
+  font-weight: 500;
+}
+.rr-list a > span,
+.rr-is,
+.rr-went {
+  color: var(--muted);
+  font-size: 12px;
+}
+.rr-went {
+  max-width: 180px;
+  color: var(--soft);
+}
+.rr-is {
+  max-width: 260px;
+  font-size: 12.5px;
+}
+.rr-is[data-tone="bad"] {
+  color: var(--danger);
+}
+.rr-is[data-tone="busy"] {
+  color: var(--accent);
+}
+.rr-is[data-tone="good"] {
+  color: var(--soft);
+}
+.rr-list .rp-button {
+  justify-self: end;
+}
+
+/* How to get it, and how to fill it */
+.rr-clone > div {
+  width: min(480px, calc(100vw - 24px));
+  padding: 12px 18px 18px;
+  font-size: 13px;
+}
+.rr-ways {
+  margin: 8px -9px 10px;
+}
+.rr-code {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 10px 10px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+}
+.rr-code pre {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 0;
+  font: 12.5px / 1.65 var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+/* What's wrong in roll.toml: the reason, and the line itself */
+.rr-toml {
+  display: grid;
+  gap: 8px;
+}
+.rr-toml pre {
+  padding: 8px 12px;
+  overflow-x: auto;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  font: 12.5px / 1.6 var(--font-geist-mono);
+}
+.rr-code + .rr-quiet {
+  margin-top: 10px;
+}
+.rr-first {
+  width: min(620px, 100%);
+  margin: auto;
+  padding: clamp(40px, 16vh, 170px) 24px 60px;
+}
+.rr-first h2 {
+  font-size: 19px;
+  letter-spacing: -0.03em;
+}
+.rr-waiting {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 24px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.rr-waiting i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: rp-pulse 1.6s ease-in-out infinite;
+}
+.rr-progress {
+  width: 220px;
+  height: 4px;
+  margin-top: 12px;
+  overflow: hidden;
+  border-radius: 2px;
+  appearance: none;
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+}
+.rr-progress::-webkit-progress-bar {
+  background: none;
+}
+.rr-progress::-webkit-progress-value {
+  background: var(--accent);
+  transition: width 300ms;
+}
+.rr-progress::-moz-progress-bar {
+  background: var(--accent);
+}
+
+/* Side by side they'd cut each other's titles. */
+@container rp (width < 980px) {
+  .rr-both {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container rp (width < 760px) {
+  .rr {
+    padding: 0 var(--pad) 32px;
+  }
+  .rr-controls {
+    padding: 14px 0 6px;
+  }
+  .rr-controls > div {
+    margin-left: -9px;
+  }
+  .rr-note {
+    flex-wrap: wrap;
+    padding: 12px 14px;
+  }
+  .rr-note > strong {
+    flex: 1;
+  }
+  .rr-note > span {
+    flex-basis: 100%;
+  }
+  /* The first time would touch the next one. */
+  .rr-tick[data-at="start"] {
+    display: none;
+  }
+  /* Each name stands over its own line. */
+  .rr-line {
+    --mid: 0.68;
+    --main: 110px;
+    --lane: 66px !important;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .rr-line > * {
+    grid-area: 1 / 1;
+  }
+  .rr-lanes > * {
+    align-self: start;
+  }
+  .rr-lanes > div,
+  .rr-lanes > a > span {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .rr-lanes > a {
+    gap: 8px;
+    min-height: 26px;
+  }
+  .rr-lanes svg {
+    width: 16px;
+    height: 16px;
+  }
+  /* What goes down to a line passes behind the names on its way. Between them a tap is for the line. */
+  .rr-lanes {
+    position: relative;
+    z-index: 1;
+    pointer-events: none;
+  }
+  .rr-lanes > * {
+    pointer-events: auto;
+  }
+  .rr-lanes :is(a strong, span span, small) {
+    background: var(--canvas);
+    box-shadow: 0 0 0 3px var(--canvas);
+  }
+  .rr-peek {
+    left: 0 !important;
+    width: 100%;
+    margin: 0;
+    translate: none;
+  }
+  .rr-peek[data-flip] {
+    translate: none;
+  }
+  .rr-list.rr-pulls > li {
+    grid-template-columns: 22px minmax(0, 1fr) auto;
+    padding-block: 8px;
+  }
+  .rr-pulls > li > .rr-is {
+    grid-area: 2 / 2;
+  }
+  .rr-pulls > li > :is(.rp-button, i) {
+    grid-area: 1 / 3 / 3;
+  }
+}
+@media (pointer: coarse) {
+  .rr .rp-button {
+    height: 40px;
+  }
+}
+
+.rr-stands {
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.rr-wrong {
+  color: var(--danger) !important;
+  font-size: 12.5px;
+  font-style: normal;
+  overflow-wrap: anywhere;
+}
+.rr-adds {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 14px;
+}
+.rr-adds > .ls-typing {
+  flex: 1 0 100%;
+}
+.rr-leads {
+  display: flex !important;
+  flex: 1 !important;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 43px;
+  color: var(--fg);
+}
+.rr-leads svg {
+  width: 14px;
+  height: 14px;
+  color: var(--subtle);
+}
+.rr-leads:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.rr-once {
+  margin: 10px 0 4px;
+  color: var(--muted);
+}
+.rr-once b {
+  display: block;
+  color: var(--fg);
+  font-weight: 480;
+}
+.rr-once .rr-code {
+  margin-top: 8px;
+}
+.ls-line:has(> .rr-held) {
+  flex-wrap: wrap;
+}
+.ls-line > .rr-sent {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 43px;
+  text-align: left;
+  cursor: pointer;
+}
+.rr-sent b {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rr-sent svg {
+  width: 14px;
+  height: 14px;
+  color: var(--subtle);
+  transition: rotate 150ms ease-out;
+}
+.rr-sent[aria-expanded="true"] svg {
+  rotate: 90deg;
+}
+.rr-sent [data-bad] {
+  color: var(--danger);
+}
+.rr-sent > .ls-less {
+  margin-left: auto;
+}
+.ls-line > .rr-held {
+  flex: 1 0 100%;
+  min-width: 0;
+  padding: 0 0 12px 24px;
+  white-space: normal;
+}
+.rr-held pre {
+  max-height: 280px;
+  overflow: auto;
+  color: var(--soft);
+  font: 12px / 1.6 var(--font-geist-mono);
+}
+.rr-more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+}
+.rr-apart {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 24px;
+  color: var(--soft);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rr-sent svg {
+    transition: none;
+  }
+}

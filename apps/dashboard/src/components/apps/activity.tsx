@@ -136,7 +136,7 @@ export function describe(e: AppEvent, all = false): string {
     case "scale.in":
       return `scaled ${e.kind === "scale.out" ? "out" : "in"} from ${String(d.from ?? "")} to ${String(d.to ?? "")} instances${where} (${String(d.reason ?? "")})`;
     case "cron.failed":
-      return `saw a scheduled run fail${where}${d.exit_code != null ? ` (exit ${String(d.exit_code)})` : ""}`;
+      return `saw ${d.schedule ? String(d.schedule) : "a scheduled run"} fail${where}${d.exit_code != null ? ` (exit ${String(d.exit_code)})` : ""}`;
     case "job.failed":
       return `saw a job fail${where}${d.exit_code != null ? ` (exit ${String(d.exit_code)})` : ""}`;
     case "alert.metric":
@@ -157,6 +157,7 @@ export function describe(e: AppEvent, all = false): string {
     case "alert.latency":
     case "alert.capacity":
     case "alert.log": {
+      if (d.share !== undefined) return `alerted: ${String(d.share)}% of ${String(d.requests ?? "")} requests took longer than ${String(d.seconds ?? "")} s (the alert is at ${String(d.threshold ?? "")}%)${where}`;
       // Each alert's unit: a share of the memory limit, of requests, milliseconds, or lines.
       const unit = e.kind === "alert.latency" ? " ms" : e.kind === "alert.log" ? " lines" : "%";
       const what = { "alert.memory": "memory", "alert.cpu": "CPU", "alert.errors": "5xx answers", "alert.latency": "p95 latency", "alert.capacity": "requests over capacity", "alert.log": `lines matching ${String(d.pattern ?? "")}` }[e.kind];
@@ -174,7 +175,10 @@ export function describe(e: AppEvent, all = false): string {
       return `built a deployment that waits to go live${where}`;
     case "error.new":
       return `saw a new error${where}: ${String(d.name ?? "an error")}`;
+    case "audit.schedule.run":
+      return `ran ${String(d.schedule ?? "a schedule")}${where}, before it was due`;
     case "alert.resolved":
+      if (d.alert === "cron.failed") return d.removed ? `stopped watching ${String(d.schedule ?? "its schedule")}, which doesn't run any more${where}` : `saw ${String(d.schedule ?? "its schedule")} work again${where}`;
       if (d.alert === "alert.route") return `cleared the ${d.method ? `${String(d.method)} ` : ""}${String(d.route ?? "")} ${d.kind === "latency" ? "latency" : "5xx"} alert${where}`;
       return `cleared the ${String(d.alert ?? "alert.").slice(6)} alert${where}`;
     case "domain.active":

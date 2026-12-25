@@ -1,0 +1,1100 @@
+/* A stream's page and a queue host's. The chart, the spend and the top row are the frame's. */
+.fl {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 1710px;
+  min-height: 100%;
+  margin-inline: auto;
+  padding: 0 var(--pad) clamp(20px, 3cqh, 40px);
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+:is(.fl, .fl-connect, .fl-pop, .fl-split) h2 {
+  font-size: 15px;
+  font-weight: 560;
+  letter-spacing: -0.025em;
+}
+.fl h2 small {
+  margin-left: 7px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.fl-quiet {
+  color: var(--muted);
+  font-size: 12.5px;
+  text-wrap: pretty;
+}
+:is(.fl, .fl-connect, .fl-pop, .fl-split) [data-bad] {
+  color: var(--danger);
+}
+/* What came along when it was moved here: apart from what's under it. */
+.fl-came {
+  margin-bottom: 16px;
+}
+.fl-came a {
+  color: var(--accent);
+}
+.fl-came a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.fl-top {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 24px;
+  min-height: var(--over);
+}
+.fl-top .rc-ranges {
+  margin-left: auto;
+  margin-right: 6px;
+}
+/* Its height doesn't depend on what's in it, so nothing above it moves. */
+.fl-both {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1.94fr) minmax(0, 1fr);
+  grid-template-rows: minmax(clamp(276px, 34.2cqh, 400px), auto);
+  gap: clamp(34px, 4.7cqw, 82px);
+  margin-top: clamp(18px, 3.4cqh, 54px);
+  padding-top: clamp(18px, 3.2cqh, 48px);
+  border-top: 1px solid var(--line-2);
+}
+.fl-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 30px;
+}
+.fl-title .rp-place {
+  gap: 3px;
+  margin-right: -9px;
+}
+.fl-title .rp-place svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Topics on the overview: a line that ends now, and who stands where on it */
+.fl-lanes {
+  margin: 8px -10px 0;
+}
+.fl-lanes li {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 176px) minmax(0, 1fr) 118px;
+  gap: clamp(16px, 2.2cqw, 34px);
+  align-items: center;
+  height: clamp(46px, 6cqh, 58px);
+  padding: 0 10px;
+  border-radius: 8px;
+  transition: background-color 120ms;
+}
+.fl-lanes li:hover {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+/* The topic's link is as wide as its row, and under what's said of a group. */
+.fl-lanes li > .fl-name::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 8px;
+}
+.fl-lanes li > .fl-name:focus-visible {
+  outline: none;
+}
+.fl-lanes li > .fl-name:focus-visible::after {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.fl-lanes a:not(.fl-name) {
+  z-index: 1;
+}
+.fl-lanes :is(.fl-lane > a, a.fl-end > span) {
+  text-decoration: underline transparent;
+  text-underline-offset: 3px;
+  transition: text-decoration-color 120ms;
+}
+.fl-lanes li:has(a:not(.fl-name):is(:hover, :focus-visible)) :is(.fl-lane > a, a.fl-end > span) {
+  text-decoration-color: currentColor;
+}
+a.fl-end {
+  position: relative;
+}
+.fl-name {
+  display: grid;
+  min-width: 0;
+}
+.fl-name > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fl-name strong {
+  font-weight: 510;
+}
+.fl-name small {
+  min-height: 1.4em;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.fl-lane {
+  position: relative;
+  height: 34px;
+}
+.fl-lane > i {
+  position: absolute;
+  bottom: 8px;
+  left: 0;
+  width: 100%;
+  height: 2px;
+  border-radius: 1px;
+  background: color-mix(in oklab, var(--kind) 58%, var(--raised));
+}
+li[data-late] .fl-lane > i:first-child {
+  width: 66%;
+}
+.fl-lane > i[data-unread] {
+  left: 66%;
+  width: 34%;
+  bottom: 5px;
+  height: 8px;
+  border-radius: 0;
+  background: repeating-linear-gradient(-55deg, color-mix(in oklab, var(--danger) 70%, transparent) 0 1px, transparent 1px 5px);
+}
+.fl-lane > b {
+  position: absolute;
+  bottom: 5px;
+  left: 66%;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  border-radius: 50%;
+  background: var(--danger);
+  box-shadow: 0 0 0 3px var(--canvas);
+}
+.fl-lane > b[data-now] {
+  right: -4px;
+  left: auto;
+  margin: 0;
+  background: var(--kind);
+}
+.fl-lane > :is(a, small) {
+  position: absolute;
+  top: 0;
+  overflow: hidden;
+  max-width: 48%;
+  font-size: 12px;
+  font-style: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fl-lane > a {
+  right: 34%;
+  max-width: 62%;
+  color: var(--danger);
+}
+.fl-lane > small {
+  right: 0;
+  max-width: 100%;
+  color: var(--muted);
+}
+li[data-late] .fl-lane > small {
+  max-width: 32%;
+}
+.fl-end small {
+  display: block;
+  color: var(--muted);
+}
+.fl-end {
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* A month, where there's no bill by the day */
+.fl-month {
+  display: flex;
+  flex-direction: column;
+}
+.fl-month > strong {
+  margin: 10px 0 14px;
+  font-size: 28px;
+  font-weight: 540;
+  letter-spacing: -0.045em;
+  line-height: 1.2;
+}
+.fl-month > .fl-quiet {
+  margin-top: 12px;
+}
+.fl-facts > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 36px;
+  border-bottom: 1px solid var(--line);
+}
+.fl-facts > div:last-child {
+  border: 0;
+}
+.fl-facts dt {
+  flex: none;
+  color: var(--muted);
+}
+.fl-facts dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+.fl-again {
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+/* Connect */
+.fl-connect {
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(640px, 84dvh);
+  padding: 14px 16px 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 13px;
+}
+.fl-connect > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.fl-connect > header .rp-place {
+  margin-right: -6px;
+}
+.fl-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 8px -9px 10px;
+}
+.fl-tools > i {
+  flex-basis: 100%;
+}
+.fl-tools .rp-place {
+  font-size: 12.5px;
+}
+.fl-tools [aria-pressed="true"] {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.fl-code {
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+}
+.fl-code pre {
+  max-height: 260px;
+  padding: 13px 14px 4px;
+  overflow: auto;
+  font: 12.5px / 1.65 var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  white-space: pre-wrap;
+}
+.fl-code > div {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 8px;
+}
+.fl-code .rp-place {
+  gap: 6px;
+  font-size: 12.5px;
+}
+.fl-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-top: 12px;
+}
+.fl-key > p {
+  flex: 1 1 240px;
+}
+.fl-make {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.fl-make p {
+  flex: 1 0 100%;
+}
+.fl-make input {
+  flex: 1;
+  min-width: 160px;
+}
+.fl-named {
+  display: flex;
+  flex: 1;
+  gap: 10px;
+  align-items: center;
+}
+.fl-named > span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.fl-first {
+  width: min(660px, 100%);
+  margin: auto;
+  padding: 32px 0;
+}
+.fl .fl-first h2 {
+  font-size: 22px;
+  letter-spacing: -0.04em;
+}
+.fl-waiting {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 22px;
+  color: var(--muted);
+}
+.fl-waiting i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: rp-pulse 1.6s ease-in-out infinite;
+}
+
+/* A list, and the one that's open next to it */
+.fl-split {
+  display: grid;
+  grid-template-columns: clamp(280px, 27cqw, 380px) minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.fl-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--line-2);
+}
+.fl-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 12px 10px clamp(12px, 1.6cqw, 24px);
+}
+.fl-find {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-3);
+  border-radius: 8px;
+  color: var(--subtle);
+  transition: border-color 120ms;
+}
+.fl-find:focus-within {
+  border-color: var(--accent);
+}
+.fl-find svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.fl-find input {
+  flex: 1;
+  min-width: 0;
+  outline: none;
+  color: var(--fg);
+}
+.fl-find input::placeholder {
+  color: var(--muted);
+}
+.fl-list ul {
+  flex: 1;
+  min-height: 0;
+  padding: 2px 8px 24px clamp(4px, 1cqw, 14px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+/* Hundreds of rows: only those in sight are laid out. */
+.fl-list li {
+  content-visibility: auto;
+  contain-intrinsic-height: auto 52px;
+}
+.fl-list li a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  height: 52px;
+  padding: 0 10px;
+  border-radius: 8px;
+  outline-offset: -2px;
+  transition: background-color 120ms;
+}
+.fl-list li a:hover {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.fl-list li a[aria-current] {
+  background: color-mix(in oklab, var(--fg) 7%, transparent);
+}
+.fl-list li span {
+  display: grid;
+  min-width: 0;
+}
+.fl-list li :is(strong, small) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fl-list li strong {
+  font-weight: 510;
+}
+.fl-list li small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.fl-list li em {
+  flex: none;
+  max-width: 55%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-style: normal;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fl-list li em[data-bad] {
+  color: var(--danger);
+}
+.fl-none {
+  padding: 14px clamp(12px, 1.6cqw, 24px);
+}
+.fl-one {
+  scroll-padding-bottom: 24px;
+  min-width: 0;
+  min-height: 0;
+  padding: 20px clamp(20px, 3cqw, 48px) 56px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  container: fl-one / inline-size;
+}
+.fl-one > * {
+  max-width: 940px;
+}
+.fl-one > .fl-back {
+  display: none;
+}
+/* Its name and what's done with it stay in sight. */
+.fl-one-head {
+  position: sticky;
+  z-index: 2;
+  top: -20px;
+  margin-top: -10px;
+  padding: 10px 0;
+  background: var(--canvas);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 34px;
+}
+.fl-split .fl-one-head h2 {
+  min-width: 0;
+  font-size: 20px;
+  font-weight: 580;
+  letter-spacing: -0.03em;
+  overflow-wrap: anywhere;
+}
+.fl-one-head > * + * {
+  flex: none;
+}
+/* Two buttons leave no room for a name on a phone. */
+@container fl-one (width < 520px) {
+  .fl-one-head:has(.fl-does > :nth-child(2)) {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .fl-one-head:has(.fl-does > :nth-child(2)) h2 {
+    flex: 1 0 100%;
+  }
+}
+/* The topic, where from, a time and the button: more than fits beside the row's name. */
+.fl-rules .ls-control:has(.ls-choice) {
+  flex-wrap: wrap;
+}
+.fl-rules .ls-setting:has(.ls-choice):has(.ls-text) {
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 10px;
+}
+@container fl-one (width < 680px) {
+  .fl-rules .ls-setting:has(.ls-choice) {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 10px;
+  }
+}
+.fl-says {
+  margin-top: 0;
+}
+.fl-says:not([data-bad]) {
+  color: var(--muted);
+}
+.fl-stuck {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+  text-wrap: pretty;
+}
+.fl-stuck b {
+  font-weight: 540;
+}
+.fl-stuck p:last-child {
+  max-width: 560px;
+  color: var(--muted);
+}
+.fl-figures {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 14px 28px;
+  margin-top: 18px;
+  padding: 16px 0 18px;
+  border-block: 1px solid var(--line-2);
+}
+.fl-one-head + .fl-figures {
+  margin-top: 8px;
+}
+.fl-figures dt {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.fl-figures dd {
+  margin-top: 2px;
+  font-size: 15px;
+  font-weight: 510;
+  letter-spacing: -0.015em;
+}
+.fl-one section {
+  margin-top: 26px;
+}
+.fl-one h3 {
+  font-size: 14px;
+  font-weight: 540;
+  letter-spacing: -0.015em;
+}
+.fl-one h3 a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.fl-one .fl-title {
+  flex-wrap: wrap;
+}
+.fl-does {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+}
+.fl-lines {
+  margin-top: 4px;
+}
+.fl-lines li {
+  border-bottom: 1px solid var(--line);
+}
+.fl-lines li:last-child {
+  border: 0;
+}
+.fl-lines li > :is(a, div, button) {
+  display: flex;
+  width: 100%;
+  min-height: 40px;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+}
+.fl-lines :is(strong, span) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fl-lines strong {
+  font-weight: 480;
+}
+.fl-lines span {
+  color: var(--muted);
+}
+.fl-lines em {
+  flex: none;
+  margin-left: auto;
+  color: var(--muted);
+  font-style: normal;
+}
+.fl-lines em[data-bad] {
+  color: var(--danger);
+}
+/* Who it was is the point: said whole, and the rest gives way. */
+.fl-opened strong {
+  flex: none;
+  max-width: 45%;
+}
+.fl-lines a:hover strong {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.fl-decide {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-top: 10px;
+}
+.fl-folds {
+  margin-top: 26px;
+  border-top: 1px solid var(--line-2);
+}
+.fl-folds > * + * {
+  border-top: 1px solid var(--line);
+}
+.fl-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 8px;
+}
+.fl-bar .fl-find {
+  flex: 0 1 260px;
+}
+.fl-bar > .fl-quiet {
+  flex: 1;
+  min-width: 90px;
+}
+.fl-bar .rp-place {
+  gap: 6px;
+}
+.fl-bar svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Messages that somebody opened */
+.fl-messages {
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.fl-messages > li {
+  border-bottom: 1px solid var(--line);
+}
+.fl-messages > li > button {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 110px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+  width: calc(100% + 16px);
+  height: 34px;
+  margin: 0 -8px;
+  padding: 0 8px;
+  text-align: left;
+  cursor: pointer;
+  outline-offset: -2px;
+}
+.fl-messages[data-dated] > li > button {
+  grid-template-columns: 112px minmax(0, 110px) minmax(0, 1fr);
+}
+.fl-messages > li > button:hover {
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+}
+.fl-messages :is(code, pre) {
+  font: 12px / 1.6 var(--font-geist-mono);
+}
+.fl-messages button code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fl-messages :is(time, [data-key]) {
+  color: var(--muted);
+  font-size: 12px;
+}
+.fl-messages > li > div {
+  padding: 4px 0 14px;
+}
+.fl-messages pre {
+  max-height: 340px;
+  margin-bottom: 6px;
+  padding: 12px 14px;
+  overflow: auto;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  white-space: pre-wrap;
+}
+.fl-messages .fl-facts {
+  margin-bottom: 10px;
+}
+.fl-more {
+  margin-top: 12px;
+}
+
+/* A group's partitions: what it hasn't read of each */
+.fl-parts {
+  margin-top: 6px;
+}
+.fl-parts li {
+  display: grid;
+  grid-template-columns: 86px minmax(40px, 1fr) 66px minmax(0, 190px) 66px;
+  gap: 14px;
+  align-items: center;
+  height: 32px;
+}
+.fl-parts > li > i {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--fg) 7%, transparent);
+}
+.fl-parts i i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--kind);
+}
+.fl-parts i[data-bad] i {
+  background: var(--danger);
+}
+.fl-parts b {
+  font-weight: 480;
+  text-align: right;
+}
+.fl-parts :is(small, time) {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fl-parts time {
+  text-align: right;
+}
+.fl-rest {
+  margin: 4px 0 0 -9px;
+}
+.fl-table {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.fl-table table {
+  width: 100%;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.fl-table :is(th, td) {
+  height: 32px;
+  padding-right: 22px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+.fl-table th {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+/* A small form over the page */
+.fl-pop form {
+  display: grid;
+  gap: 16px;
+  width: min(380px, calc(100vw - 24px));
+  padding: 16px;
+  font-size: 13px;
+}
+.fl-field {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+}
+.fl-field > span:first-child {
+  font-weight: 480;
+}
+.fl-field small {
+  color: var(--muted);
+  font-size: 12.5px;
+  text-wrap: pretty;
+}
+.fl-field :is(.ls-text, textarea) {
+  width: 100%;
+}
+.fl-field textarea {
+  min-height: 116px;
+  padding: 9px 11px;
+  border: 1px solid var(--line-3);
+  border-radius: 8px;
+  outline: none;
+  background: transparent;
+  font: 12.5px / 1.6 var(--font-geist-mono);
+  resize: vertical;
+}
+.fl-field textarea:focus {
+  border-color: var(--accent);
+}
+.fl-pop .rp-button {
+  justify-self: end;
+}
+
+/* Settings: a new key, and what it is */
+.fl-made {
+  margin-top: 14px;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--line-3);
+  border-radius: 10px;
+  font-size: 13px;
+}
+.fl-made > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.fl-made strong {
+  font-weight: 540;
+}
+.fl-made > .fl-once {
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  margin: 6px 0 10px;
+}
+.fl-once > button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+.fl-once > code {
+  min-width: 0;
+  font: 12.5px / 1.5 var(--font-geist-mono);
+  overflow-wrap: anywhere;
+}
+.fl-made > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ls-column .fl-about {
+  margin-top: 8px;
+  font-size: 13px;
+}
+.rp-copy.fl-copy,
+.rp-copy.ls-button {
+  color: var(--fg);
+}
+.fl-copy {
+  flex-direction: row-reverse;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+/* Protecting it: what goes on opening it */
+.fl-protect {
+  display: grid;
+  gap: 14px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.fl-protect fieldset {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.fl-protect ul {
+  display: grid;
+  gap: 1px;
+  max-height: min(320px, 40vh);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.fl-protect li + li {
+  border-top: 1px solid var(--line);
+}
+.fl-protect label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+.fl-protect > label {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.fl-protect input {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+.fl-protect label > span {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.fl-protect b {
+  font-weight: 520;
+}
+.fl-protect :is(small, p) {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* Who opened what */
+.fl-page {
+  width: 100%;
+  max-width: 920px;
+  margin-inline: auto;
+  padding: 30px clamp(20px, 3cqw, 40px) 60px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.fl-page h2 {
+  margin-bottom: 4px;
+  font-size: 20px;
+  font-weight: 580;
+  letter-spacing: -0.03em;
+}
+.fl-page .fl-lines {
+  margin-top: 18px;
+}
+
+@container rb (width < 900px) {
+  .fl-both {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+  }
+  /* One of the two: the list, or what was opened from it. */
+  .fl-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .fl-list {
+    border: 0;
+  }
+  .fl-split:not([data-open]) .fl-one,
+  .fl-split[data-open] .fl-list {
+    display: none;
+  }
+  .fl-one > .fl-back {
+    display: flex;
+    gap: 6px;
+    margin: -6px 0 10px -9px;
+  }
+  .fl-back svg {
+    width: 14px;
+    height: 14px;
+  }
+}
+@container rb (width < 620px) {
+  .fl {
+    padding-bottom: 28px;
+  }
+  .fl-lanes li {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .fl-lane {
+    display: none;
+  }
+  .fl-one {
+    padding-inline: 16px;
+  }
+  .fl-messages > li > button {
+    grid-template-columns: 58px minmax(0, 1fr);
+  }
+  .fl-messages > li > button [data-key] {
+    display: none;
+  }
+  .fl-opened li > div {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 12px;
+    padding: 10px 0;
+  }
+  .fl-opened :is(strong, span) {
+    max-width: none;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .fl-opened span {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  .fl-parts li {
+    grid-template-columns: 78px minmax(20px, 1fr) 62px 60px;
+  }
+  .fl-parts small {
+    display: none;
+  }
+}
+/* A finger needs more room than the words take. */
+@media (pointer: coarse) {
+  .fl-came a {
+    position: relative;
+  }
+  :is(.fl-came a, a.fl-end)::after {
+    content: "";
+    position: absolute;
+    inset: -14px -8px;
+  }
+  a.fl-end::after {
+    inset: -7px -10px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.fl, .fl-split, .fl-connect) * {
+    animation: none;
+    transition: none;
+  }
+}
+.fl-ends {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.fl-sure {
+  display: grid;
+  gap: 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.fl-sure [data-danger] {
+  color: var(--danger);
+}
+.fl-made + .ls-lines {
+  margin-top: 14px;
+}

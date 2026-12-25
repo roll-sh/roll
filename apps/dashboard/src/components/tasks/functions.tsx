@@ -13,7 +13,7 @@ import {
   type Run,
   type RunDetail,
   type RunStatus,
-} from "@/lib/tasks-api";
+} from "./was";
 import { MessageList } from "./messages";
 import {
   btn,

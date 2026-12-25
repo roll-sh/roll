@@ -7,7 +7,7 @@ import { MakeHead, PickRowsLoading } from "./pick-row";
  * Making something on the canvas: a popup in the middle of it, as tall as what it asks, easing as
  * its steps change. The side sheet (`Inspector`) is for looking at what's already there.
  */
-export function MakeDialog({ open, label, width = 480, onClose, onExited, children }: { open: boolean; label: string; width?: number; onClose: () => void; onExited?: () => void; children: ReactNode }) {
+export function MakeDialog({ open, label, width = 480, onClose, onExited, finalFocus, children }: { open: boolean; label: string; width?: number; onClose: () => void; onExited?: () => void; /** What has the keyboard once it has closed (`DialogSheet`). */ finalFocus?: () => HTMLElement | null; children: ReactNode }) {
   // The insides keep their own height (capped to the window); the popup's follows it.
   const inside = useRef<HTMLDivElement>(null);
   return (
@@ -15,6 +15,7 @@ export function MakeDialog({ open, label, width = 480, onClose, onExited, childr
       open={open}
       onClose={onClose}
       onExited={onExited}
+      finalFocus={finalFocus}
       label={label}
       style={{ width: `min(${width}px, 100%)` }}
       className="row-start-2 min-w-0 overflow-hidden rounded-2xl border border-line-2 bg-sheet text-fg shadow-sheet inset-shadow-highlight"

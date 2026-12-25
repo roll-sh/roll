@@ -13,7 +13,7 @@ export { canManageRepo, canWrite, isAdmin } from "./code-perms";
 // ── blockers and live summaries (their own small modules: the repo pages load them) ──
 
 export { blockerCopy, type BlockerAction, type BlockerCopy } from "./queue-blockers";
-export { queueBusy, queueStripText, shouldPlayLanding, summaryFromEvent, summaryFromStats, type QueueSummary } from "./queue-live";
+export { queueBusy, shouldPlayLanding, summaryFromEvent, summaryFromStats, type QueueSummary } from "./queue-live";
 import { queueBusy } from "./queue-live";
 
 // ── landing ──

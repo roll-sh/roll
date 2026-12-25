@@ -1180,7 +1180,7 @@ function PreviewPart({ change, busy, run, writer }: { change: Change; busy: stri
                       : "border border-line-2"
               }`}
             />
-            {p.state === "sleeping" ? "scaled to zero" : p.state}
+            {p.state === "sleeping" ? "asleep" : p.state}
           </span>
         )
       }
@@ -1231,7 +1231,7 @@ function PreviewPart({ change, busy, run, writer }: { change: Change; busy: stri
         <div className="space-y-3">
           <p className="text-[12px] text-subtle">
             A preview runs this pull request from <span className="font-mono">roll.toml</span> with its own branch of the
-            repo&apos;s Postgres and Redis, and scales to zero when idle.
+            repo&apos;s Postgres and Redis, and goes to sleep when nobody uses it.
           </p>
           {open && writer && (
             <button onClick={() => run("preview", () => codeApi.createPreview(change.id))} disabled={busy !== null} className={btn}>

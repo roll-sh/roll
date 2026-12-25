@@ -1,7 +1,7 @@
 import { usePaged } from "./use-paged";
 import { RotateCcw, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { tasks } from "@/lib/tasks-api";
+import { tasks } from "./was";
 import { MessageList } from "./messages";
 import { btn, Empty, ICON, iconBtn, InlineError, input, LoadMore, Loading, Panel, Spinner, useActions, usePoll } from "./ui";
 import { confirmAction } from "@/components/confirm-dialog";

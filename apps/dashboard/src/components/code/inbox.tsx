@@ -1,11 +1,12 @@
-import { ChevronDown, CircleCheck, CircleDot, GitPullRequest, Inbox, ListFilter, Mail, type LucideIcon } from "lucide-react";
+import { ChevronDown, CircleCheck, CircleDot, GitPullRequest, Inbox, KeyRound, ListFilter, Mail, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { cn } from "@/components/agents/ui/cn";
 import { AppShell } from "@/components/app-shell";
 import { Loaded, LoadFailed, Skeleton } from "@/components/loading";
 import { btn, ErrorNote } from "@/components/ui";
+import { Link } from "@/components/link";
 import { codeApi, type Change, type InboxItem, type WorkItem } from "@/lib/code-api";
-import { useReviewAsks, type ReviewAsk } from "@/lib/home-waiting";
+import { useReviewAsks, useSecretAsks, type ReviewAsk } from "@/lib/home-waiting";
 import { refreshInboxCount, useInboxCount, useInboxLatest } from "@/lib/inbox-count";
 import { noticeFailed, showNotice } from "@/lib/notice";
 import { label, NotificationRow, ReviewRow, WorkRow } from "./inbox-rows";
@@ -224,6 +225,7 @@ function useInboxPage(done: boolean, unread: boolean | undefined, reason: string
 
 export function CodeInbox() {
   const asks = useReviewAsks();
+  const secrets = useSecretAsks();
   const [view, setView] = useState<InboxView>("inbox");
   const [folded, setFolded] = useState(false);
   const [reason, setReason] = useState("");
@@ -232,6 +234,7 @@ export function CodeInbox() {
   const unread = view === "unread";
   const filtered = unread || !!reason;
   const reviews = view === "inbox" && !reason ? asks : [];
+  const yours = view === "inbox" && !reason ? secrets : [];
   const { shown, ready, error, retry, more, loadingMore, older, totalUnread, mark, mute, toggleRead } = useInboxPage(done, unread || undefined, reason || undefined);
   const now = useNow(60_000);
   const { matches, days, visible } = arrange(shown, reviews, folded, now);
@@ -308,6 +311,21 @@ export function CodeInbox() {
         ) : (
           <>
             <InvitationsStrip />
+            {yours.length > 0 && (
+              <section aria-label="Waiting for your yes" className={reviews.length > 0 ? "border-b border-line" : undefined}>
+                <h2 className={heading}>Waiting for your yes</h2>
+                <ul className={list}>
+                  {yours.map((s) => (
+                    <li key={s.key} className="transition-colors duration-150 hover:bg-fg/[0.035] motion-reduce:transition-none">
+                      <Link href={s.href} className="flex min-h-14 items-center gap-2.5 py-3 pr-5 pl-6 text-[13.5px] leading-5 font-[550] tracking-[-0.013em] -outline-offset-2 @2xl:gap-3.5 @2xl:pl-8">
+                        <KeyRound aria-hidden className="size-4 shrink-0 text-muted" />
+                        {s.text}
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
             {reviews.length > 0 && (
               <section aria-label="Waiting on your review">
                 <h2>
@@ -334,12 +352,12 @@ export function CodeInbox() {
                 <>
                   {error && <div className="mx-5"><ErrorNote error={error} /></div>}
                   {[...days].map(([day, rows], index) => (
-                    <section key={day} className={reviews.length > 0 || index > 0 ? "border-t border-line" : undefined}>
+                    <section key={day} className={reviews.length > 0 || yours.length > 0 || index > 0 ? "border-t border-line" : undefined}>
                       <h2 className={heading}>{day}</h2>
                       <ul className={list}>{rows.map((i) => row(i))}</ul>
                     </section>
                   ))}
-                  {!shown.length && !reviews.length && !more && (filtered ? (
+                  {!shown.length && !reviews.length && !yours.length && !more && (filtered ? (
                     <Empty icon={reason ? ListFilter : Mail} title={reason ? "No matching notifications" : "No unread notifications"}>
                       <button type="button" className={cn(btn, "mt-2")} onClick={() => { if (unread) setView("inbox"); setReason(""); }}>Clear filters</button>
                     </Empty>

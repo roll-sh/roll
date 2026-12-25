@@ -172,7 +172,7 @@ function Rows({ list, rows, a, onAct }: { list: AnalyticsList; rows: QueryRow[];
 /** A/B tests on search applications: each variant's trials, click-through and conversion rate
  * with their 95% intervals, against the baseline's (the difference with its interval, and the
  * z-test's p-value or why it can't call one yet), and promoting a variant into its application. */
-function Experiments({ cluster, list }: { cluster: SearchCluster; list: ExperimentResult[] }) {
+export function Experiments({ cluster, list }: { cluster: SearchCluster; list: ExperimentResult[] }) {
   const [stored, setStored] = useState<Record<string, StoredExperiment[]>>({});
   const [asking, setAsking] = useState<{ application: string; experiment: string; variant: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -363,7 +363,7 @@ function Switches({ cluster, indices, enabled, onChanged }: { cluster: SearchClu
       </div>
       {off && (
         <Confirm word={off} action="Turn off and delete" busy={busy} onConfirm={() => set(off, false)} onCancel={() => setOff(null)}>
-          Stops recording searches of <span className="font-mono text-fg">{off}</span> and deletes every query kept for it.
+          Stops recording searches of <span className="font-mono text-fg">{off}</span> and deletes every query kept for it, the suggestions built from them and the judgment lists made from its clicks. That can&apos;t be undone.
         </Confirm>
       )}
       {error && <p className="text-[13px] text-danger">{error}</p>}

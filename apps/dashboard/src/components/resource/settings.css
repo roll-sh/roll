@@ -1,0 +1,189 @@
+/* The page's own width decides its layout, not the window's: the sidebar takes a part of that. */
+.ls-frame { position: relative; flex: 1; min-width: 0; height: 100%; min-height: 0; display: flex; flex-direction: column; container: ls / size; }
+.ls {
+  position: relative; flex: 1; min-height: 0; overflow: hidden auto; scrollbar-width: thin;
+  /* What's brought into sight stands clear of `.ls-kept`. */
+  scroll-padding: 24px 0 88px;
+  display: grid; grid-template-columns: 168px minmax(0, 680px); justify-content: center; gap: 72px; padding: 0 32px;
+  font-size: 13.5px; line-height: 1.5; color: var(--fg);
+}
+.ls svg { flex: none; stroke-width: 1.7; }
+/* In a low window it scrolls by itself. */
+.ls-nav { position: sticky; top: 0; align-self: start; display: grid; gap: 1px; max-height: 100cqh; margin-left: -10px; padding: 44px 0 24px; overflow: hidden auto; scrollbar-width: none; }
+.ls-nav button { height: 32px; padding: 0 10px; border-radius: 7px; text-align: left; color: var(--muted); cursor: pointer; white-space: nowrap; transition: color 0.12s, background-color 0.12s; }
+.ls-nav button:hover { color: var(--fg); }
+.ls-nav [aria-current] { color: var(--fg); background: color-mix(in oklab, var(--fg) 7%, transparent); }
+.ls-nav :is([data-group], [data-last]):not(:first-child) { margin-top: 12px; }
+
+/* The end of the last section can be scrolled over `.ls-kept`, also when that has several lines. */
+.ls-column { padding: 44px 0 max(12vh, 160px); }
+.ls-column section:focus { outline: none; }
+.ls-column section + section { margin-top: 60px; }
+.ls-column section[data-last] { margin-top: 72px; padding-top: 22px; border-top: 1px solid var(--line-2); }
+.ls-column h2 { margin-bottom: 6px; font-size: 20px; line-height: 1.3; font-weight: 580; letter-spacing: -0.03em; }
+.ls-column section[data-last] h2 { display: none; }
+
+.ls-setting { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 32px; align-items: center; padding: 18px 0; }
+.ls-setting + :is(.ls-setting, .ls-folded) { border-top: 1px solid var(--line); }
+/* Where a link led: a light that goes out again. */
+.ls-setting[data-named] { position: relative; }
+.ls-setting[data-named]::before { content: ""; position: absolute; inset: 4px -14px; border-radius: 9px; background: var(--fg); opacity: 0; pointer-events: none; animation: ls-named 2.4s ease-out; }
+.ls-setting strong { font-weight: 450; font-size: 14px; letter-spacing: -0.005em; }
+.ls-setting :is(strong, p) { overflow-wrap: anywhere; }
+.ls-setting p { margin-top: 2px; max-width: 460px; color: var(--muted); font-size: 13px; text-wrap: pretty; }
+.ls-setting > .ls-more:first-child { margin-top: -6px; }
+.ls-control { display: flex; align-items: center; gap: 8px; }
+.ls-more { grid-column: 1 / -1; min-width: 0; margin-top: 14px; }
+
+.ls-choice { display: flex; padding: 2px; border-radius: 9px; background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.ls-choice button { height: 28px; padding: 0 12px; border-radius: 7px; font-size: 13px; color: var(--muted); white-space: nowrap; cursor: pointer; transition: color 0.12s, background-color 0.12s; }
+.ls-choice button:hover { color: var(--fg); }
+.ls-choice [aria-checked="true"] { color: var(--fg); background: color-mix(in oklab, var(--fg) 13%, transparent); }
+@media (prefers-color-scheme: light) { .ls-choice [aria-checked="true"] { background: var(--panel); box-shadow: 0 0 0 1px var(--line-3); } }
+
+.ls-pick { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 9px 0 11px; border-radius: 8px; border: 1px solid var(--line-3); font-size: 13px; white-space: nowrap; cursor: pointer; transition: background-color 0.12s, border-color 0.12s; }
+.ls-pick:is(:hover, [data-popup-open]) { background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.ls-pick svg:last-child { width: 13px; height: 13px; color: var(--subtle); }
+.ls-pick[data-plain] { height: 28px; padding: 0 6px 0 8px; margin: 0 -2px 0 -8px; border-color: transparent; }
+
+.ls-lines { border-top: 1px solid var(--line); }
+.ls-line { display: flex; align-items: center; gap: 10px; min-height: 44px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+.ls-line:last-child { border-bottom: 0; }
+.ls-line > * { flex: none; white-space: nowrap; }
+.ls-line b { font-weight: 450; color: var(--fg); }
+.ls-line code { font-size: 12px; color: var(--soft); }
+.ls-line > :is(b, code, span)[data-wide] { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Alone in its line it's a sentence, which is read whole. */
+.ls-line > span[data-wide]:only-child { padding: 11px 0; overflow-wrap: anywhere; white-space: normal; text-wrap: pretty; }
+/* On a phone nothing in a line is cut: it goes on below. */
+@container rp (width < 480px) { .ls-line > :is(b, code, span)[data-wide] { padding: 11px 0; overflow-wrap: anywhere; white-space: normal; text-wrap: pretty; } }
+.ls-line > svg { width: 15px; height: 15px; color: var(--subtle); }
+/* What comes after it stands at the end of the line. */
+.ls-line > .ls-less { margin-right: 10px; }
+.ls-line > .ls-gap { flex: 1 1 0; min-width: 0; }
+/* An id, which is also its copy button. */
+.ls-line .ls-copy.ls-copy:not(.rp-button) { display: inline-flex; flex-direction: row-reverse; align-items: center; gap: 8px; height: 28px; margin-right: -8px; padding: 0 8px; border-radius: 7px; font: 12px var(--font-geist-mono); color: var(--soft); cursor: pointer; transition: color 0.12s, background-color 0.12s; }
+.ls-line .ls-copy.ls-copy:not(.rp-button):hover { color: var(--fg); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.ls-remove { display: grid; place-items: center; width: 26px; height: 26px; margin-right: -6px; border-radius: 6px; color: var(--subtle); cursor: pointer; transition: color 0.12s, background-color 0.12s; }
+.ls-remove:hover { color: var(--fg); background: color-mix(in oklab, var(--fg) 7%, transparent); }
+.ls-remove svg { width: 14px; height: 14px; }
+.ls-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+.ls-dot[data-waiting] { background: var(--accent); animation: ls-pulse 1.6s ease-in-out infinite; }
+
+.ls-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line-3); font-size: 13px; font-weight: 470; white-space: nowrap; cursor: pointer; transition: background-color 0.12s, color 0.12s, transform 0.12s; }
+.ls-button:hover { background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.ls-button:active { transform: scale(0.98); }
+.ls-button[data-quiet] { border-color: transparent; color: var(--muted); }
+.ls-button[data-quiet]:hover { color: var(--fg); }
+.ls-button[data-danger] { color: var(--danger); }
+.ls-button[data-danger]:hover { background: color-mix(in oklab, var(--danger) 11%, transparent); border-color: color-mix(in oklab, var(--danger) 45%, transparent); }
+.ls-button:disabled { opacity: 0.45; pointer-events: none; }
+.ls-line .ls-button { height: 28px; padding: 0 10px; font-size: 12.5px; }
+.ls-ticks { display: grid; gap: 12px; font-size: 13px; }
+.ls-ticks label { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.ls-ticks input { flex: none; width: 14px; height: 14px; margin-top: 3px; accent-color: var(--accent); }
+.ls-ticks label > span { display: grid; gap: 2px; }
+.ls-ticks b { font-weight: 520; }
+.ls-ticks b + span { color: var(--muted); }
+.ls-add { display: inline-flex; align-items: center; gap: 7px; height: 32px; margin: 8px 0 0 -8px; padding: 0 10px 0 8px; border-radius: 7px; font-size: 13px; color: var(--soft); cursor: pointer; transition: background-color 0.12s, color 0.12s; }
+.ls-add:hover { color: var(--fg); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.ls-add svg { width: 14px; height: 14px; }
+.ls-typing { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 10px; }
+.ls-typing input { flex: 1; min-width: 180px; height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--line-3); outline: none; font-size: 13px; }
+.ls-typing input:focus { border-color: var(--accent); }
+.ls-typing input[aria-invalid="true"] { border-color: var(--danger); }
+.ls-typing p { flex: 1 0 100%; font-size: 12.5px; color: var(--danger); }
+
+/* Each size a bar: from the smallest it may be to the largest. */
+.ls-sizes { position: relative; display: flex; height: 92px; cursor: ew-resize; touch-action: pan-y; user-select: none; }
+.ls-sizes > div { position: relative; flex: 1; display: flex; flex-direction: column; justify-content: flex-end; padding: 0 2px; }
+.ls-sizes i { flex: none; border-radius: 4px; background: color-mix(in oklab, var(--fg) 9%, transparent); transition: background-color 0.12s; }
+.ls-sizes div > span { display: grid; place-items: center; flex: none; height: 26px; color: var(--subtle); font-size: 12px; font-variant-numeric: tabular-nums; transition: color 0.12s; }
+.ls-sizes[data-held] :is(i, span) { transition: none; }
+.ls-sizes > div:hover i { background: color-mix(in oklab, var(--fg) 18%, transparent); }
+.ls-sizes [data-in] i { background: color-mix(in oklab, var(--kind, var(--accent)) 46%, transparent); }
+.ls-sizes [data-end] i { background: var(--kind, var(--accent)); }
+.ls-sizes [data-in] span { color: var(--soft); }
+.ls-sizes [data-end] span { color: var(--fg); font-weight: 520; }
+.ls-sizes > b { position: absolute; inset-block: 0; border-radius: 6px; outline: none; pointer-events: none; }
+.ls-sizes > b:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+.ls-setting .ls-refused { display: flex; max-width: none; align-items: center; gap: 9px; margin-top: 12px; color: var(--fg); font-size: 13px; }
+.ls-refused > svg { flex: none; width: 15px; height: 15px; color: var(--danger); }
+.ls-refused > span { min-width: 0; }
+.ls-refused > button { flex: none; margin-left: auto; }
+.ls-under em { font-style: normal; color: var(--danger); }
+.ls-setting .ls-under { display: flex; max-width: none; flex-wrap: wrap; justify-content: space-between; gap: 2px 24px; min-height: 20px; margin-top: 8px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.ls-meter { display: block; height: 4px; border-radius: 2px; overflow: hidden; background: color-mix(in oklab, var(--fg) 8%, transparent); }
+.ls-meter i { display: block; height: 100%; border-radius: 2px; background: var(--family, var(--accent)); transform-origin: left; transition: transform 0.25s ease-out; }
+.ls-meter[data-close] i { background: var(--danger); }
+.ls-amount { display: inline-flex; align-items: center; width: 128px; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line-3); color: var(--muted); font-size: 13px; cursor: text; }
+.ls-amount:focus-within { border-color: var(--accent); }
+.ls-amount input { flex: 1; min-width: 0; outline: none; color: var(--fg); }
+.ls-amount input:placeholder-shown + span { display: none; }
+.ls-amount:has([aria-invalid="true"]) { border-color: var(--danger); }
+.ls-typed { display: contents; }
+.ls-typed[data-asks] { display: grid; justify-items: end; gap: 6px; }
+.ls-typed small { max-width: 280px; color: var(--soft); font-size: 12.5px; text-align: end; text-wrap: balance; animation: ls-in 0.16s ease-out; }
+.ls-typed small button { padding: 4px 1px; margin-block: -4px; color: var(--accent); font-variant-numeric: tabular-nums; cursor: pointer; }
+.ls-typed small button:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+.ls-folded > button { display: flex; align-items: center; gap: 8px; width: 100%; height: 48px; font-size: 14px; color: var(--soft); cursor: pointer; }
+.ls-folded > button:hover { color: var(--fg); }
+.ls-folded > button svg { width: 14px; height: 14px; margin-left: -2px; color: var(--subtle); transition: rotate 0.15s ease-out; }
+.ls-folded[data-open] > button svg { rotate: 90deg; }
+.ls-folded > button span { margin-left: auto; color: var(--muted); font-size: 13px; }
+.ls-folded > div { padding: 0 0 14px 20px; animation: ls-in 0.16s ease-out; }
+.ls-folded .ls-setting { padding: 12px 0; }
+
+.ls-kept { position: absolute; left: 50%; bottom: 26px; translate: -50% 0; z-index: 8; display: flex; align-items: center; gap: 8px; width: max-content; max-width: calc(100% - 32px); min-height: 36px; padding: 7px 14px 7px 12px; border-radius: 9px; font-size: 13px; background: var(--popover); border: 1px solid var(--pop-line); box-shadow: var(--shadow-pop, none); animation: ls-in 0.18s ease-out; }
+.ls-kept svg { flex: none; width: 14px; height: 14px; color: var(--ok); }
+.ls-kept button { margin-left: 6px; color: var(--accent); white-space: nowrap; cursor: pointer; }
+.ls-kept button svg { color: var(--muted); }
+.ls-kept[data-failed] { padding-block: 9px; }
+.ls-kept[data-failed] > svg { color: var(--danger); }
+
+@keyframes ls-in { from { opacity: 0; transform: translateY(4px); } }
+@keyframes ls-named { 0%, 40% { opacity: 0.07; } }
+@keyframes ls-pulse { 50% { opacity: 0.35; } }
+@container ls (width < 1000px) {
+  .ls-line .ls-less { display: none; }
+}
+@container ls (width < 800px) {
+  /* not a grid: the bar would stick only inside its own row */
+  .ls { display: block; padding: 0 16px; scroll-padding-top: 72px; }
+  .ls-nav { z-index: 3; display: flex; gap: 2px; margin: 0 -16px; padding: 8px 16px; overflow: auto hidden; scrollbar-width: none; background: var(--canvas); border-bottom: 1px solid var(--line); }
+  .ls-nav button { margin: 0; flex: none; }
+  .ls-nav :is([data-group], [data-last]):not(:first-child) { margin: 0 0 0 8px; }
+  .ls-column { padding-top: 24px; }
+}
+@container ls (width < 560px) {
+  .ls-setting:has(.ls-choice) { grid-template-columns: minmax(0, 1fr); row-gap: 10px; }
+}
+.ls-field { display: grid; gap: 5px; }
+.ls-field small { max-width: 280px; color: var(--danger); font-size: 12px; }
+.ls-field small[data-theirs] { color: var(--muted); overflow-wrap: anywhere; }
+.ls-field small button { color: var(--fg); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.ls-text { width: 280px; height: 32px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--line-3); outline: none; font: 12.5px var(--font-geist-mono); color: var(--fg); transition: border-color 0.12s; }
+.ls-text[data-words] { font: 13px var(--font-geist-sans); }
+.ls-text:hover { border-color: var(--faint); }
+.ls-text:focus { border-color: var(--accent); }
+.ls-text[aria-invalid="true"] { border-color: var(--danger); }
+.ls-text::placeholder { font-family: var(--font-geist-sans); color: var(--subtle); }
+@container ls (width < 720px) {
+  .ls-setting:has(.ls-text) { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
+  .ls-control:has(.ls-text), .ls-field, .ls-text { width: 100%; }
+}
+
+/* A finger needs more than a pointer. */
+@media (pointer: coarse) {
+  .ls-choice button, .ls-pick, .ls-pick[data-plain], .ls-button, .ls-line .ls-button, .ls-add, .ls-amount, .ls-nav button { height: 40px; }
+  .ls-typing input { height: 42px; font-size: 16px; }
+  .ls-text, .ls-text[data-words] { height: 40px; font-size: 16px; }
+  .ls-amount input { font-size: 16px; }
+  .ls-choice button { min-width: 44px; }
+  .ls-remove { width: 40px; height: 40px; margin-right: -10px; }
+  .ls-line { min-height: 48px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ls-frame * { animation: none !important; transition: none !important; }
+}

@@ -6,6 +6,8 @@ const overlaps = (a: { x: number; y: number }, b: { x: number; y: number }) => M
 describe("where a new card goes on the canvas", () => {
   it("lands where the canvas was right-clicked, or clear of the card already there", () => {
     expect(spotAt([], { x: 410.4, y: 96.6 })).toEqual({ x: 410, y: 97 });
+    // Left of the first card and above it too.
+    expect(spotAt([], { x: -300, y: -80 })).toEqual({ x: -300, y: -80 });
     const there = [{ x: 400, y: 80 }];
     const at = spotAt(there, { x: 420, y: 100 });
     expect(at.x).toBe(420);

@@ -30,7 +30,7 @@ const settings = {
   env: {},
   env_for: {},
   github: { comment: true, status: true, deployment: true },
-  checks: { screenshot: true, logins: { admin: { page: "/login", steps: [{ type: ["#pw", "***"] }, { press: "Enter" }] } } },
+  checks: { screenshot: true, budget: { load_ms: 0, bytes: 0, lcp_ms: 0, cls: 0 }, logins: { admin: { page: "/login", steps: [{ type: ["#pw", "***"] }, { press: "Enter" }] } } },
   access: "link",
   feedback: true,
   note_mail: true,
@@ -50,6 +50,19 @@ it("saves a sign-in for another service's flows", async () => {
   fireEvent.change(field, { target: { value: JSON.stringify(logins) } });
   await userEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(vi.mocked(previewsApi.putSettings).mock.calls[0][1].checks?.logins).toEqual(logins);
+});
+
+/** Somebody else may save other rules while the form is open: a save sends what was changed in it and nothing
+ * else, though roll leaves out empty rules and the form has a field for each. Untouched, there's nothing to save. */
+it("sends only the rules that were changed", async () => {
+  vi.mocked(previewsApi.putSettings).mockReset().mockResolvedValue(settings);
+  render(<PreviewSettingsDialog projectId="prj_1" resources={[]} names={new Map()} settings={settings} open onClose={() => {}} onSaved={() => {}} />);
+  const save = screen.getByRole("button", { name: "Save" });
+  expect(save).toBeDisabled();
+  fireEvent.change(screen.getByRole("spinbutton", { name: /^Delete after/ }), { target: { value: "240" } });
+  fireEvent.change(screen.getByRole("textbox", { name: /^API document/ }), { target: { value: "/openapi.json" } });
+  await userEvent.click(save);
+  expect(vi.mocked(previewsApi.putSettings).mock.calls).toEqual([["prj_1", { ttl_hours: 240, checks: { openapi: "/openapi.json" } }]]);
 });
 
 /** What a spent budget does is chosen beside the budget: nothing to choose with no budget, and

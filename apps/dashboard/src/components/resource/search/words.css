@@ -1,0 +1,462 @@
+/* Synonyms, rules and suggestions. The column and its rows are models.css. */
+.se-words > div {
+  gap: 38px;
+}
+.se-words-wait {
+  max-width: 808px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 24px;
+}
+.se-words section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.se-words h2 {
+  margin-bottom: 3px;
+  font-size: 15px;
+  font-weight: 570;
+  letter-spacing: -0.015em;
+}
+.se-words li > button {
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.7fr) minmax(0, 1.5fr) 14px;
+  min-height: 46px;
+}
+.se-words li strong {
+  font-weight: 520;
+}
+.se-words p[data-none] {
+  color: var(--subtle);
+  font-size: 13px;
+}
+.se-words p[data-none]:empty {
+  display: none;
+}
+.se-words p[role="alert"] {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.se-words-said,
+.se-words-by {
+  animation: rp-beside 160ms var(--ease-out-soft);
+}
+.se-words > div > .se-words-said {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--soft);
+  font-size: 13px;
+}
+.se-words :is(.se-words-said, .se-words-by p) button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.se-words-said svg {
+  width: 13px;
+}
+.se-words-by {
+  display: grid;
+  gap: 10px;
+}
+.se-words-by b {
+  color: var(--fg);
+  font-weight: 520;
+}
+.se-words-by > div,
+.se-words-text > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* The list itself: a line for each, changed where it stands */
+.se-words :is(.se-same, .se-ruled) > li {
+  display: flex;
+  align-items: center;
+  min-height: 42px;
+  padding-right: 12px;
+}
+.se-words .se-same > li > :is(button:first-child, div) {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+  min-height: 42px;
+  padding: 6px 12px;
+  color: var(--fg);
+  font-size: 13.5px;
+}
+.se-words .se-same.se-same li > :is(button, div) > span {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-words .se-same span > i,
+.se-words .se-same span span > i {
+  color: var(--subtle);
+  font-style: normal;
+}
+.se-words li > button.ls-remove {
+  display: grid;
+  flex: none;
+  width: 28px;
+  min-height: 28px;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+.se-words li:is(:hover, :focus-within) > button.ls-remove {
+  opacity: 1;
+}
+.se-words li:is(:hover, :focus-within) > button.ls-remove:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+.se-words .se-same form {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 5px 0 5px 1px;
+}
+.se-words .se-same form .ls-text {
+  flex: 1;
+  min-width: 180px;
+}
+.se-words .se-same form p {
+  flex-basis: 100%;
+  padding-left: 11px;
+}
+.se-words [data-weighed] div > i {
+  flex: none;
+  width: 90px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--fg) 7%, transparent);
+}
+.se-words [data-weighed] div > i > i {
+  display: block;
+  height: 100%;
+  background: color-mix(in oklab, var(--kind) 60%, var(--raised));
+  transform-origin: 0 50%;
+}
+.se-words [data-weighed] small {
+  flex: none;
+  width: 96px;
+  color: var(--muted);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.se-words-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 8px;
+}
+.se-words-add .ls-text {
+  width: 100%;
+  height: 34px;
+}
+.se-words-add p,
+.se-words-text p {
+  grid-column: 1 / -1;
+  color: var(--subtle);
+  font-size: 12.5px;
+}
+.se-words-text {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.se-words-text textarea.ls-text {
+  width: 100%;
+  height: auto;
+  padding: 10px 12px;
+  line-height: 1.6;
+  resize: vertical;
+}
+/* Twice, as a form's own labels stand under their names. */
+.se-words-find.se-words-find {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 11px;
+  border: 1px solid var(--line-3);
+  border-radius: 8px;
+  transition: border-color 120ms;
+}
+.se-words-find:focus-within {
+  border-color: var(--accent);
+}
+.se-words-find svg {
+  flex: none;
+  width: 14px;
+  color: var(--subtle);
+}
+.se-words-find input {
+  flex: 1;
+  min-width: 0;
+  outline: none;
+  font-size: 13px;
+}
+.se-words-find input::placeholder {
+  color: var(--subtle);
+}
+
+/* Rules in their order */
+.se-words .se-ruled {
+  margin: 0 -12px;
+}
+.se-words .se-ruled > li > button:first-child {
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+.se-ruled > li > button:first-child > strong {
+  white-space: nowrap;
+}
+.se-ruled > li > button:first-child:disabled {
+  cursor: default;
+}
+.se-words-try {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.se-words-try .ls-text {
+  width: 130px;
+  height: 34px;
+}
+.se-words-try .se-words-find {
+  min-width: 220px;
+}
+.se-words-found {
+  display: grid;
+  gap: 8px;
+  transition: opacity 160ms;
+}
+.se-words-found[data-asking] {
+  opacity: 0.55;
+}
+.se-words-found li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  font-size: 13.5px;
+}
+.se-words-found li > i {
+  color: var(--subtle);
+  font-size: 12px;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+.se-words-found li > :is(span, small) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-words-found small {
+  color: var(--subtle);
+}
+.se-words-found small:has(svg) {
+  color: var(--fg);
+}
+.se-words-found small svg {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 5px;
+  color: var(--accent);
+  vertical-align: -2px;
+}
+
+/* Suggestions */
+.se-words-on {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+}
+.se-words-on > span {
+  display: grid;
+  gap: 4px;
+}
+.se-words-on small {
+  max-width: 62ch;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.se-words section > .ls-text {
+  width: 100%;
+  height: 34px;
+}
+.se-words .se-never {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+}
+.se-words .se-never > li {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  font-size: 13px;
+}
+.se-words .se-never > li:not(:has(button)) {
+  padding-right: 10px;
+}
+.se-words .se-never > li > button {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  min-height: 22px;
+  margin-left: 3px;
+  padding: 0;
+  border-radius: 5px;
+}
+.se-words .se-never svg {
+  width: 12px;
+}
+
+/* One rule */
+.se-rule fieldset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  min-width: 0;
+}
+.se-rule fieldset > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.se-rule fieldset > div > span {
+  flex: none;
+}
+.se-rule fieldset > div > .ls-text {
+  flex: 1;
+  width: 60px;
+  height: 28px;
+}
+.se-rule fieldset > div > .ls-remove {
+  margin-left: auto;
+}
+.se-rule small {
+  color: var(--subtle);
+  font-size: 12px;
+}
+.se-rule .ls-add {
+  justify-self: start;
+  margin-top: 0;
+}
+.se-rule ol > li {
+  gap: 2px;
+  min-height: 40px;
+}
+.se-rule ol > li > span {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.se-rule ol .ls-remove {
+  flex: none;
+  margin: 0;
+}
+.se-rule ol .ls-remove:disabled {
+  opacity: 0.3;
+}
+.se-rule .se-finder {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.se-finder > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.se-finder > div > .ls-text {
+  flex: 1;
+  width: 60px;
+}
+.se-finder li > button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ns-rowsof:has(> .rp-beside) > .se-words li > button {
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.8fr) 14px;
+}
+.ns-rowsof:has(> .rp-beside) > .se-words .se-ruled > li > button:first-child {
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+}
+@container rb (width < 760px) {
+  .se-words > div {
+    gap: 32px;
+  }
+  .se-words li > button {
+    grid-template-columns: minmax(0, 1fr) 14px;
+  }
+  .se-words .se-ruled > li > button:first-child {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .se-ruled > li > button:first-child > strong {
+    white-space: normal;
+  }
+  .se-words-add {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .se-words-add button:nth-of-type(2) {
+    grid-column: 1 / -1;
+  }
+  .se-words [data-weighed] div > i {
+    display: none;
+  }
+}
+@media (hover: none) {
+  .se-words li > button.ls-remove {
+    opacity: 1;
+  }
+  .se-words li > button.ls-remove:disabled {
+    opacity: 0.25;
+  }
+}
+@media (pointer: coarse) {
+  .se-words li > button.ls-remove {
+    width: 40px;
+    height: 40px;
+  }
+  .se-words :is(.ls-text, .se-words-find) {
+    height: 42px;
+    font-size: 16px;
+  }
+  .se-words-find input {
+    font-size: 16px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .se-words-said,
+  .se-words-by {
+    animation: none;
+  }
+}

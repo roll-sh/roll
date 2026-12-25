@@ -100,7 +100,7 @@ export function ErrorNote({ error, onClose }: { error: string | null | undefined
     <p className="rise flex items-start gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
       <span className="min-w-0 flex-1 break-words">{error}</span>
       {onClose && (
-        <button onClick={onClose} aria-label="Dismiss" className="shrink-0 opacity-70 hover:opacity-100">
+        <button type="button" onClick={onClose} aria-label="Dismiss" className="shrink-0 opacity-70 hover:opacity-100">
           <X {...ICON} />
         </button>
       )}

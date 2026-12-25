@@ -26,11 +26,11 @@ export function TextAgainst({ diff, branch, what = "words" }: { diff: TextDiff; 
   const more = diff.added_n + diff.removed_n - diff.added.length - diff.removed.length;
   const label = what === "api" ? `Its API against ${branch}` : `Its words against ${branch}`;
   return (
-    <div className="mt-1.5 text-[11.5px]" aria-label={label}>
+    <div className="mt-1.5 text-[13px]" aria-label={label}>
       <p className={what === "api" && diff.removed_n > 0 ? "text-danger" : "text-muted"}>
         {what === "api" ? `${label}: ${diff.added_n} added, ${diff.removed_n} removed${diff.removed_n > 0 ? " (breaking for its callers)" : ""}` : `${label}: ${diff.added_n} new, ${diff.removed_n} gone`}
       </p>
-      <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] [overflow-wrap:anywhere]">
+      <ul className="mt-0.5 space-y-0.5 font-mono text-[12.5px] [overflow-wrap:anywhere]">
         {diff.removed.map((l, i) => (
           <li key={`-${i}`} className="text-subtle line-through decoration-white/20">
             − {l}
@@ -53,9 +53,9 @@ export function TextAgainst({ diff, branch, what = "words" }: { diff: TextDiff; 
 export function Endpoints({ items, branch }: { items: EndpointTime[]; branch: string }) {
   if (!items.length) return null;
   return (
-    <div className="mt-1.5 text-[11.5px]" aria-label={`Its endpoints against ${branch}`}>
+    <div className="mt-1.5 text-[13px]" aria-label={`Its endpoints against ${branch}`}>
       <p className="text-muted">Its endpoints against {branch}</p>
-      <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] tabular-nums">
+      <ul className="mt-0.5 space-y-0.5 font-mono text-[12.5px] tabular-nums">
         {items.map((e) => (
           <li key={e.path} className={endpointSlower(e) ? "text-danger" : "text-fg"}>
             GET {e.path} {e.ms} ms{e.main_ms != null ? ` (${branch} ${e.main_ms} ms)` : ""}
@@ -79,9 +79,9 @@ export function Endpoints({ items, branch }: { items: EndpointTime[]; branch: st
 export function ApiBreaking({ items }: { items: string[] }) {
   if (!items.length) return null;
   return (
-    <div className="mt-1.5 text-[11.5px]" aria-label="What it breaks in the operations it keeps">
+    <div className="mt-1.5 text-[13px]" aria-label="What it breaks in the operations it keeps">
       <p className="text-danger">It breaks callers of the operations it keeps:</p>
-      <ul className="mt-0.5 space-y-0.5 font-mono text-[11px] text-fg [overflow-wrap:anywhere]">
+      <ul className="mt-0.5 space-y-0.5 font-mono text-[12.5px] text-fg [overflow-wrap:anywhere]">
         {items.map((b, i) => (
           <li key={i}>{b}</li>
         ))}
@@ -109,11 +109,11 @@ export function PhoneCode({ id, service }: { id: string; service: string }) {
       if (url) URL.revokeObjectURL(url);
     };
   }, [id, service]);
-  if (error) return <p className="mt-1 text-[11px] text-danger">{error}</p>;
+  if (error) return <p className="mt-1 text-[12.5px] text-danger">{error}</p>;
   return (
     <div className="mt-1.5 flex items-center gap-2.5">
       {src ? <img src={src} alt={`A QR code that opens ${service} on a phone`} className="size-28 rounded-md bg-white p-1" /> : <div className="size-28 rounded-md bg-fg/[0.04]" />}
-      <p className="text-[11px] text-subtle">Scan it with a phone's camera: it opens with the preview's access, so share it only with people who may see it.</p>
+      <p className="text-[12.5px] text-subtle">Scan it with a phone's camera: it opens with the preview's access, so share it only with people who may see it.</p>
     </div>
   );
 }

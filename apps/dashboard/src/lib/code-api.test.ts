@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, createCodeApi, dispatchEvent, isNotFound, landOutcome, subscribe, validOwnerName, validRepoName } from "./code-api";
+import { onReauthRequired } from "./reauth";
 
 type Call = { url: string; init: RequestInit };
 
@@ -54,6 +55,18 @@ describe("requests", () => {
     expect(JSON.parse(calls[6].init.body as string)).toEqual({ agent: "agent-1", labels: ["ui"], lease_s: 60 });
     expect((calls[0].init.headers as Record<string, string>)["content-type"]).toBeUndefined();
     expect(calls.every((c) => c.init.cache === "no-store")).toBe(true);
+  });
+
+  it("makes a token once the person confirmed it's them, when roll asks for that", async () => {
+    let fresh = false;
+    const calls = mockFetch(() => (fresh ? json(201, { token: "rlc_new" }) : json(403, { error: "confirm it's you first", code: "reauth_required" })));
+    onReauthRequired(async (why, asked) => {
+      expect([why, asked]).toEqual(["reauth_required", "POST /v1/code/owners/acme/tokens"]);
+      fresh = true;
+    });
+    await expect(createCodeApi("http://api").createToken("acme", "agent")).resolves.toEqual({ token: "rlc_new" });
+    expect(calls).toHaveLength(2);
+    onReauthRequired(null);
   });
 
   it("reads the token on every request and runs `before` first", async () => {

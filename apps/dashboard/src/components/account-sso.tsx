@@ -1,8 +1,10 @@
 import { Building2, Copy } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { accessApi, tieForAgents, untieForAgents, type EnterpriseIdp } from "@/lib/access-api";
+import { changeIdps } from "@/lib/access-idps";
 import { accountsApi, ssoDomains, type SsoConnection } from "@/lib/accounts-api";
 import { copyPlain } from "@/lib/clipboard";
+import { confirmAction } from "./confirm-dialog";
 
 const card = "rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 const btn = "flex h-7 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
@@ -27,7 +29,7 @@ export function SsoSection() {
   useEffect(() => {
     accessApi.enterprise().then((e) => setIdps(e.idps), () => setIdps(null));
   }, []);
-  const saveIdps = (next: EnterpriseIdp[]) => accessApi.setIdps(next).then((r) => setIdps(r.idps), (e) => setError(errorText(e)));
+  const saveIdps = (change: (now: EnterpriseIdp[]) => EnterpriseIdp[]) => changeIdps(change).then((r) => setIdps(r.idps), (e) => setError(errorText(e)));
   const change = (id: string, c: { enforce?: boolean; provision?: boolean; session_hours?: number; groups?: boolean; ema?: boolean }) => accountsApi.updateSso(id, c).then(load, (e) => setError(errorText(e)));
   return (
     <section id="sso" className="rise scroll-mt-16">
@@ -126,14 +128,14 @@ export function SsoSection() {
                 {idps.some((i) => i.sso === c.id) ? (
                   <>
                     Agents sign in through it too (enterprise sign-in, for its verified domains).
-                    <button onClick={() => void saveIdps(untieForAgents(idps, c.id))} className={btn}>
+                    <button onClick={() => void saveIdps((now) => untieForAgents(now, c.id))} className={btn}>
                       Stop
                     </button>
                   </>
                 ) : (
                   <>
                     Let it sign in your people&apos;s agents too (enterprise sign-in), for the domains it proved.
-                    <button disabled={c.verified.length === 0} onClick={() => void saveIdps(tieForAgents(idps, c))} className={btn}>
+                    <button disabled={c.verified.length === 0} onClick={() => void saveIdps((now) => tieForAgents(now, c))} className={btn}>
                       Use for agents too
                     </button>
                   </>
@@ -193,14 +195,21 @@ export function SsoSection() {
 /** SCIM: the provider creates and deactivates its people; its token is shown once. */
 function Scim({ connection: c, onChange, onError }: { connection: SsoConnection; onChange: () => void; onError: (e: string | null) => void }) {
   const [made, setMade] = useState<{ token: string; base_url: string } | null>(null);
-  const mint = () =>
-    accountsApi.scimToken(c.id).then(
+  const mint = async () => {
+    // A leaked one is revoked already: nothing stops then.
+    if (c.scim && !c.scim_leaked && !(await confirmAction(`Make a new SCIM token for ${c.name}? The old one stops at once. Until ${c.name} has the new one, nobody who leaves is turned off in roll.`, { action: "Make a new one", danger: false }))) return;
+    await accountsApi.scimToken(c.id).then(
       (m) => {
         setMade(m);
         onChange();
       },
       (e) => onError(errorText(e)),
     );
+  };
+  const off = async () => {
+    if (!(await confirmAction(`Turn SCIM off for ${c.name}? Whoever leaves your company keeps their account in roll until an admin turns it off.`, { action: "Turn it off", danger: false }))) return;
+    await accountsApi.scimOff(c.id).then(onChange, (e) => onError(errorText(e)));
+  };
   return (
     <div className="mt-2 text-[12px] text-muted">
       {made ? (
@@ -230,11 +239,11 @@ function Scim({ connection: c, onChange, onError }: { connection: SsoConnection;
             </span>
           )}
           {c.scim ? "The provider manages its people over SCIM (it deactivates whoever leaves)." : "Let the provider create and deactivate its people (SCIM)."}
-          <button onClick={mint} className={c.scim_leaked ? `${btn} font-medium text-danger` : btn}>
+          <button onClick={() => void mint()} className={c.scim_leaked ? `${btn} font-medium text-danger` : btn}>
             {c.scim || c.scim_leaked ? "New token" : "Turn on SCIM"}
           </button>
           {c.scim && (
-            <button onClick={() => accountsApi.scimOff(c.id).then(onChange, (e) => onError(errorText(e)))} className={btn}>
+            <button onClick={() => void off()} className={btn}>
               Turn off
             </button>
           )}

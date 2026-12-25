@@ -1,18 +1,18 @@
 {
   "entry": {
-    "kib": 500,
-    "why": "every page, public ones too: 478 KiB on 2026-12-09 (#2198)"
+    "kib": 522,
+    "why": "every page, public ones too: 519 KiB on 2026-12-25 with the new project pages: the list of parts that load on demand is longer, and the dates and errors every page writes are said in words; 500 before"
   },
   "home": {
-    "kib": 925,
-    "why": "the dashboard's first page: 884 KiB on 2026-12-09 (#2199); 922 on 2026-12-11 with the sidebar's Inbox row and its unread count (#2469), which every page shows"
+    "kib": 988,
+    "why": "the dashboard's first page: 983 KiB on 2026-12-25, when it began to show what needs you, each project's resources and what they cost; 922 before"
   },
   "repo": {
-    "kib": 590,
-    "why": "a repository's page, public: 586 KiB on 2026-12-13, after it stopped loading the owner's repository list (owner-repos and what it pulls in) for one topic pill (#2665); 632 before"
+    "kib": 614,
+    "why": "a repository's page, public: 611 KiB on 2026-12-25, what every page grew by that day; 590 before"
   },
   "change": {
-    "kib": 990,
-    "why": "a change's page: 946 KiB on 2026-12-15, after asking for a review (its reviewer picker, base-ui's combobox and floating-ui) moved to the writer's lazy page (#2809); 1,120 before"
+    "kib": 1014,
+    "why": "a change's page: 1,011 KiB on 2026-12-25, what every page grew by that day; 985 before"
   }
 }

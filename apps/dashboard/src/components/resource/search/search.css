@@ -1,0 +1,145 @@
+/* The search page. What it shares with a NoSQL database is in nosql/nosql.css. */
+.se-offer {
+  gap: 6px;
+}
+.ns-bottom.se-bottom {
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.84fr) minmax(0, 1fr);
+  gap: clamp(28px, 4cqw, 68px);
+}
+.se-nothing > header .rp-place svg {
+  width: 14px;
+}
+.se-nothing > header h2,
+.se-nothing > header .rp-place {
+  white-space: nowrap;
+}
+.se-missed > div {
+  position: relative;
+  display: grid;
+  align-items: center;
+  gap: 0 12px;
+  padding: 0 9px 7px;
+}
+.se-missed > div {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.se-indexes > button {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.se-missed strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-rows.se-missed u,
+.ns-rows.se-indexes u {
+  right: 9px;
+}
+/* A word that's there and isn't shown. */
+.se-missed s {
+  display: inline-block;
+  width: var(--w);
+  height: 9px;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--fg) 13%, transparent);
+  vertical-align: -1px;
+}
+.se-nothing > footer[data-bad] {
+  color: var(--danger);
+}
+.rp-note.se-capped {
+  color: var(--danger);
+}
+.rp-note:is(.se-capped, .se-back) button {
+  flex: none;
+  width: auto;
+  padding: 0 10px;
+  color: var(--fg);
+}
+
+/* A key made while connecting */
+.se-make {
+  display: grid;
+  flex: 1;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 4px 2px 6px;
+}
+.se-make > * {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 12px;
+}
+.se-make span:first-child {
+  flex: none;
+  width: 70px;
+  color: var(--muted);
+}
+.se-make input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  outline: none;
+  transition: border-color 120ms;
+}
+.se-make input::placeholder {
+  color: var(--subtle);
+}
+.se-make input:focus {
+  border-color: var(--accent);
+}
+.se-make footer {
+  justify-content: space-between;
+  padding-top: 2px;
+}
+.ns-code .se-make p {
+  padding: 0;
+}
+.ns-code > .se-refused {
+  margin: 0;
+  padding: 0 14px 12px;
+}
+.ns-addresses > p[data-calm] {
+  color: var(--muted);
+}
+
+@container rb (max-width: 1100px) {
+  .ns-bottom.se-bottom {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: clamp(276px, 34.2cqh, 420px) auto;
+  }
+  .se-bottom > :last-child {
+    grid-column: 1 / -1;
+    min-height: 236px;
+    padding-top: 22px;
+    border-top: 1px solid var(--line);
+  }
+}
+@container rb (max-width: 675px) {
+  .ns-bottom.se-bottom {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+  }
+  .se-nothing > header {
+    flex-wrap: wrap;
+  }
+  .se-nothing > header {
+    height: auto;
+    padding-bottom: 8px;
+  }
+  .se-nothing > header .rp-place {
+    margin-left: -10px;
+  }
+}
+@media (pointer: coarse) {
+  .se-make input {
+    height: 40px;
+    font-size: 16px;
+  }
+}

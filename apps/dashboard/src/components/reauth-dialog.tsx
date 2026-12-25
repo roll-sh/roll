@@ -2,11 +2,12 @@ import { Suspense, useEffect, useState } from "react";
 import { onReauthRequired, type ReauthReason } from "@/lib/reauth";
 import { onDemand, useWarm } from "./on-demand";
 
-/** A call that waits for a proof: why, which call it was, and how to let it go on or refuse it. */
+/** A call that waits for a proof: why, which call it was, what the person pressed (`toDo`), and how to let it go on or refuse it. */
 export interface Asked {
   id: number;
   why: ReauthReason;
   asked?: string;
+  what?: string;
   resolve: () => void;
   reject: (e: Error) => void;
 }
@@ -26,7 +27,7 @@ export function ReauthDialog() {
   const [pending, setPending] = useState<Asked | null>(null);
   useWarm(WARM, true);
   useEffect(() => {
-    onReauthRequired((why, asked) => new Promise<void>((resolve, reject) => setPending({ id: ++asks, why, asked, resolve, reject })));
+    onReauthRequired((why, asked, what) => new Promise<void>((resolve, reject) => setPending({ id: ++asks, why, asked, what, resolve, reject })));
     return () => onReauthRequired(null);
   }, []);
   if (!pending) return null;

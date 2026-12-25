@@ -1,5 +1,5 @@
 import { Check, ChevronRight, Hand } from "lucide-react";
-import { Fragment, useEffect, useId, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import {
   accessApi,
   ACTION_HELP,
@@ -7,6 +7,7 @@ import {
   DAYS,
   describeRule,
   draftOf,
+  hasEnvironments,
   needsProject,
   nextEffect,
   presetRules,
@@ -23,12 +24,16 @@ import {
   type Quota as QuotaT,
   type Rule,
 } from "@/lib/access-api";
+import { tabName } from "@/lib/consent";
 import { gatewayApi } from "@/lib/mcp-gateway-api";
 import { loadInventory, resourcesByProduct } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
 import { Collapse } from "../agents/animated-height";
 import { input } from "../ui";
+import { PresetLines } from "./preset-lines";
+import { Select } from "./select";
 
+const listed = new Intl.ListFormat("en-US");
 const ENVIRONMENTS = ["development", "staging", "production", "preview"];
 
 /**
@@ -42,16 +47,24 @@ export function Builder({
   rules,
   onChange,
   askOtherwise = false,
+  start = null,
 }: {
   catalog: Catalog;
   rules: Rule[];
   onChange: (rules: Rule[], preset: string | null) => void;
   /** Whether what the rules don't allow asks instead (the summary's last line). */
   askOtherwise?: boolean;
+  /** The preset `rules` started from, when the page picked one. */
+  start?: string | null;
 }) {
   const ws = useWorkspace();
   const draft = draftOf(rules);
-  const [preset, setPreset] = useState<string | null>(null);
+  const [preset, setPreset] = useState<string | null>(start);
+  const picked = catalog.presets.find((p) => p.id === preset);
+  // Narrowed to some environments, a rule for one of these would match nothing (roll refuses it).
+  const without = draft?.environments.length ? rules.filter((r) => !hasEnvironments(r.product)).map((r) => r.product) : [];
+  // A preset that means nothing without a project, and none picked: no rules until there is one.
+  const waiting = rules.length === 0 && picked && needsProject(picked) ? picked : undefined;
   const [limits, setLimits] = useState(Boolean(draft?.hours || draft?.quota));
   // What this rolld runs, and any product the rules name already (so editing never drops one).
   const products = ["*", ...catalog.products, ...rules.map((r) => r.product).filter((p) => p !== "*" && !catalog.products.includes(p))].filter((p, i, all) => all.indexOf(p) === i);
@@ -73,9 +86,17 @@ export function Builder({
   // Secrets' resources are the workspace's projects themselves (no canvas kind of their own).
   const inventory = { ...canvas, mcp: upstreams, secrets: ws.projects.map((p) => ({ id: p.id, name: p.name })) };
 
+  // Pressing one that asks for a project goes to the question.
+  const which = useRef<HTMLSelectElement>(null);
+  const [asked, setAsked] = useState(0);
+  useEffect(() => {
+    if (asked) which.current?.focus();
+  }, [asked]);
   const apply = (p: Preset) => {
+    const next = presetRules(p, draft?.project ?? undefined);
     setPreset(p.id);
-    onChange(presetRules(p, draft?.project ?? undefined), p.id);
+    onChange(next, p.id);
+    if (next.length === 0) setAsked((n) => n + 1);
   };
   const edit = (d: Draft) => {
     setPreset(null);
@@ -94,20 +115,39 @@ export function Builder({
               onClick={() => apply(p)}
               aria-pressed={preset === p.id}
               title={p.description}
-              className={`rounded-full border px-3 py-1 text-[12.5px] transition-colors duration-150 ${preset === p.id ? "border-fg text-fg" : "border-line text-muted hover:border-line-2 hover:text-fg"}`}
+              className={`rounded-full border px-3 py-1 text-[12.5px] max-sm:min-h-10 transition-colors duration-150 ${preset === p.id ? "border-fg text-fg" : "border-line text-muted hover:border-line-2 hover:text-fg"}`}
             >
-              {p.name}
+              {tabName(p)}
             </button>
           ))}
         </div>
-        {preset && <p className="mt-2 text-[12px] leading-snug text-muted">{catalog.presets.find((p) => p.id === preset)?.description}</p>}
+        {picked && (
+          <div className="pt-1">
+            <PresetLines preset={picked} />
+          </div>
+        )}
       </fieldset>
 
-      {draft === null ? (
+      {waiting ? (
+        <label className="block max-w-sm space-y-1.5">
+          <span className="block text-[12px]">Which project?</span>
+          <Select ref={which} value="" onChange={(e) => onChange(presetRules(waiting, e.target.value), waiting.id)} className={`${input} w-full`}>
+            <option value="" disabled>
+              Pick a project
+            </option>
+            {ws.projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+            <option value="*">Every project, including new ones</option>
+          </Select>
+        </label>
+      ) : draft === null ? (
         <div className="space-y-1.5">
           <p className="text-[12px] text-subtle">These rules are more specific than the builder shows; pick a preset to start over.</p>
           {rules.map((r, i) => (
-            <p key={i} className="rounded-lg border border-line bg-bg px-3 py-2 text-[12px] text-muted">
+            <p key={i} className="rounded-lg border border-line-2 bg-raised px-3 py-2 text-[12px] text-muted">
               {describeRule(r)}
             </p>
           ))}
@@ -117,7 +157,7 @@ export function Builder({
           <fieldset className="grid gap-4 sm:grid-cols-2">
             <label className="block space-y-1.5">
               <span className="block text-[12px] text-subtle">Where</span>
-              <select
+              <Select
                 value={draft.project ?? ""}
                 onChange={(e) => edit({ ...draft, project: e.target.value || null })}
                 className={`${input} w-full`}
@@ -128,10 +168,7 @@ export function Builder({
                     Only project {p.name}
                   </option>
                 ))}
-              </select>
-              {draft.project === null && preset && catalog.presets.find((p) => p.id === preset && needsProject(p)) && (
-                <span className="block text-[11px] text-subtle">Pick a project for this preset to mean "this project only".</span>
-              )}
+              </Select>
             </label>
             <div className="space-y-1.5">
               <span className="block text-[12px] text-subtle">Environments</span>
@@ -144,7 +181,7 @@ export function Builder({
                       type="button"
                       aria-pressed={on}
                       onClick={() => edit({ ...draft, environments: on ? draft.environments.filter((e) => e !== env) : [...draft.environments, env] })}
-                      className={`rounded-full border px-2.5 py-1 text-[12px] transition-colors duration-150 ${
+                      className={`rounded-full border px-2.5 py-1 text-[12px] max-sm:min-h-10 max-sm:px-3 transition-colors duration-150 ${
                         on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"
                       }`}
                     >
@@ -153,8 +190,8 @@ export function Builder({
                   );
                 })}
               </div>
-              <span className="block text-[11px] text-subtle">
-                {draft.environments.length ? "Only resources in these environments." : "Any environment."}
+              <span className="block text-[12px] text-subtle">
+                {!draft.environments.length ? "Any environment." : without.length ? `${listed.format(without.map(productName))} ${without.length === 1 ? "has" : "have"} no environments, so this reaches nothing there. Use a second token for that.` : "Only resources in these environments."}
               </span>
             </div>
           </fieldset>
@@ -162,7 +199,7 @@ export function Builder({
           <Matrix draft={draft} products={products} inventory={inventory} onChange={edit} />
 
           <div>
-            <button type="button" onClick={() => setLimits(!limits)} aria-expanded={limits} className="flex items-center gap-1 text-[12px] text-muted transition-colors hover:text-fg">
+            <button type="button" onClick={() => setLimits(!limits)} aria-expanded={limits} className="flex items-center gap-1 max-sm:min-h-10 text-[12px] text-muted transition-colors hover:text-fg">
               <ChevronRight className={`size-3.5 transition-transform duration-150 ${limits ? "rotate-90" : ""}`} /> Hours and daily limits
               {!limits && (draft.hours || draft.quota) && <span className="text-accent">set</span>}
             </button>
@@ -175,7 +212,7 @@ export function Builder({
           </div>
         </>
       )}
-      <Summary rules={rules} askOtherwise={askOtherwise} inventory={inventory} projectName={(id) => ws.projects.find((p) => p.id === id)?.name ?? id} />
+      {!waiting && <Summary rules={rules} askOtherwise={askOtherwise} inventory={inventory} projectName={(id) => ws.projects.find((p) => p.id === id)?.name ?? id} />}
     </div>
   );
 }
@@ -254,7 +291,7 @@ function Matrix({
                       onClick={() => set(p, a, nextEffect(e))}
                       aria-label={`${productName(p)} ${a}: ${e ?? "off"}`}
                       title={`${ACTION_HELP[a]}: ${e === "allow" ? "allowed" : e === "ask" ? "asks you first" : "not allowed"}. Click to change.`}
-                      className={`inline-grid h-6 w-12 place-items-center rounded-md border transition-colors duration-150 ${
+                      className={`inline-grid h-6 w-12 place-items-center rounded-md border max-sm:h-10 transition-colors duration-150 ${
                         e === "allow"
                           ? "border-fg/40 bg-fg/10 text-fg"
                           : e === "ask"
@@ -283,17 +320,17 @@ function Matrix({
       </div>
       {rest.length > 0 && (
         <div className="border-t border-line px-3 py-2">
-          <select value="" onChange={(e) => e.target.value && setAdded([...added, e.target.value])} aria-label="Set one product apart" className="h-7 rounded-md border border-line bg-panel px-2 text-[12px] text-muted outline-none focus:border-line-2">
+          <Select within="inline-block" value="" onChange={(e) => e.target.value && setAdded([...added, e.target.value])} aria-label="Set one product apart" className="h-7 rounded-md border border-line bg-panel px-2 text-[12px] text-muted outline-none focus:border-line-2">
             <option value="">Set one product apart…</option>
             {rest.map((p) => (
               <option key={p} value={p}>
                 {productName(p)}
               </option>
             ))}
-          </select>
+          </Select>
         </div>
       )}
-      <p className="flex flex-wrap gap-x-4 gap-y-1 border-t border-line px-3 py-2 text-[11px] text-subtle">
+      <p className="flex flex-wrap gap-x-4 gap-y-1 border-t border-line px-3 py-2 text-[12px] text-subtle">
         <span className="flex items-center gap-1">
           <Check className="size-3.5" /> runs
         </span>
@@ -313,7 +350,7 @@ function Pick({ product, chosen, known, onChange }: { product: string; chosen: s
   const extra = chosen.filter((c) => !known.some((k) => k.id === c));
   return (
     <div className="space-y-2">
-      <p className="text-[11px] text-subtle">
+      <p className="text-[12px] text-subtle">
         {chosen.length ? `Only these ${productName(product)} resources, wherever they are.` : `Every ${productName(product)} resource the place above covers. Tick some to narrow it.`}
       </p>
       {known.length > 0 && (
@@ -322,7 +359,7 @@ function Pick({ product, chosen, known, onChange }: { product: string; chosen: s
             <label key={k.id} className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 ${chosen.includes(k.id) ? "border-fg/40 text-fg" : "border-line text-muted"}`}>
               <input type="checkbox" checked={chosen.includes(k.id)} onChange={() => toggle(k.id)} className="size-3" />
               {k.name}
-              {k.name !== k.id && <span className="font-mono text-[10px] text-subtle">{k.id}</span>}
+              {k.name !== k.id && <span className="font-mono text-[11px] text-subtle">{k.id}</span>}
             </label>
           ))}
         </div>
@@ -338,7 +375,7 @@ function Pick({ product, chosen, known, onChange }: { product: string; chosen: s
         }}
       >
         {extra.map((id) => (
-          <button key={id} type="button" onClick={() => toggle(id)} className="min-h-6 rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[11px] text-fg" title="Remove">
+          <button key={id} type="button" onClick={() => toggle(id)} className="min-h-6 rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[12px] text-fg" title="Remove">
             {id} ×
           </button>
         ))}
@@ -353,7 +390,7 @@ function Pick({ product, chosen, known, onChange }: { product: string; chosen: s
                 ? "A project, or some of its encryption keys: prj_…/payments or prj_…/pay-* (only through their own routes: encrypt, sign, HMAC)"
                 : undefined
           }
-          className={`${input} h-7 w-44 font-mono text-[11px]`}
+          className={`${input} h-7 w-44 font-mono text-[12px]`}
           aria-label={`${productName(product)} resource ids`}
         />
       </form>
@@ -391,7 +428,7 @@ function Hours({ hours, onChange }: { hours: HoursT | undefined; onChange: (hour
                   aria-pressed={on}
                   disabled={on && days.length === 0}
                   onClick={() => onChange({ ...hours, days: days.length === DAYS.length ? undefined : days })}
-                  className={`min-h-6 rounded-full border px-2 py-0.5 text-[11px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
+                  className={`min-h-6 rounded-full border px-2 py-0.5 text-[12px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
                 >
                   {d}
                 </button>
@@ -400,7 +437,7 @@ function Hours({ hours, onChange }: { hours: HoursT | undefined; onChange: (hour
           </div>
         </div>
       )}
-      <span className="block text-[11px] text-subtle">{hours ? "Outside these hours the rules don't match (an end before the start runs past midnight)." : "Any time."}</span>
+      <span className="block text-[12px] text-subtle">{hours ? "Outside these hours the rules don't match (an end before the start runs past midnight)." : "Any time."}</span>
     </div>
   );
 }
@@ -433,7 +470,7 @@ function Quota({ draft, onChange }: { draft: Draft; onChange: (quota: QuotaT | u
           </label>
         ))}
       </div>
-      <span className="block text-[11px] text-subtle">{draft.quota ? "Past the count, a request asks a person instead (counts start again at 00:00 UTC)." : "No daily limit."}</span>
+      <span className="block text-[12px] text-subtle">{draft.quota ? "Past the count, a request asks a person instead (counts start again at 00:00 UTC)." : "No daily limit."}</span>
     </div>
   );
 }
@@ -451,13 +488,13 @@ function Keys({ keys, onChange }: { keys: string[]; onChange: (keys: string[]) =
         setText("");
       }}
     >
-      <span className="text-[11px] text-subtle">{keys.length ? "Only these keys:" : "Every key of the folders it reaches. Name keys to narrow it:"}</span>
+      <span className="text-[12px] text-subtle">{keys.length ? "Only these keys:" : "Every key of the folders it reaches. Name keys to narrow it:"}</span>
       {keys.map((k) => (
-        <button key={k} type="button" onClick={() => onChange(keys.filter((x) => x !== k))} className="min-h-6 rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[11px] text-fg" title="Remove">
+        <button key={k} type="button" onClick={() => onChange(keys.filter((x) => x !== k))} className="min-h-6 rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[12px] text-fg" title="Remove">
           {k} ×
         </button>
       ))}
-      <input value={text} onChange={(e) => setText(e.target.value)} placeholder="STRIPE_KEY" className={`${input} h-7 w-40 font-mono text-[11px]`} aria-label="Secrets keys" />
+      <input value={text} onChange={(e) => setText(e.target.value)} placeholder="STRIPE_KEY" className={`${input} h-7 w-40 font-mono text-[12px]`} aria-label="Secrets keys" />
     </form>
   );
 }
@@ -507,7 +544,7 @@ function Parts({ product, of, chosen, toggle }: { product: string; of: { id: str
   };
   if (names === null) {
     return (
-      <p className="text-[11px] text-subtle">
+      <p className="text-[12px] text-subtle">
         <button type="button" onClick={load} className="text-accent hover:underline">
           Only some {kind} of {of.name}…
         </button>
@@ -517,15 +554,15 @@ function Parts({ product, of, chosen, toggle }: { product: string; of: { id: str
   }
   return (
     <div className="space-y-1">
-      <p className="text-[11px] text-subtle">
+      <p className="text-[12px] text-subtle">
         {kind[0].toUpperCase() + kind.slice(1)} of {of.name}: {parts.note}
       </p>
       <div className="flex flex-wrap gap-1.5">
-        {names.length === 0 && <span className="text-[11px] text-subtle">None yet.</span>}
+        {names.length === 0 && <span className="text-[12px] text-subtle">None yet.</span>}
         {names.map(({ name: n }) => {
           const id = `${of.id}/${n}`;
           return (
-            <label key={id} className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${chosen.includes(id) ? "border-fg/40 text-fg" : "border-line text-muted"}`}>
+            <label key={id} className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[12px] ${chosen.includes(id) ? "border-fg/40 text-fg" : "border-line text-muted"}`}>
               <input type="checkbox" checked={chosen.includes(id)} onChange={() => toggle(id)} className="size-3" aria-label={`${of.name} ${parts.one} ${n}`} />
               {n}
             </label>
@@ -559,16 +596,16 @@ function Values({ of, tool, arg, chosen, toggle }: { of: { id: string; name: str
         setText("");
       }}
     >
-      <span className="text-[11px] text-subtle">
+      <span className="text-[12px] text-subtle">
         <span className="font-mono">{tool}</span> {mine.length ? `only for ${arg}:` : `takes a ${arg}. Name values to allow only those:`}
       </span>
       {mine.map((c) => (
-        <button key={c} type="button" onClick={() => toggle(c)} className="min-h-6 rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[11px] text-fg" title="Remove">
+        <button key={c} type="button" onClick={() => toggle(c)} className="min-h-6 rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[12px] text-fg" title="Remove">
           {c.slice(prefix.length)} ×
         </button>
       ))}
-      <input value={text} onChange={(e) => setText(e.target.value)} placeholder="acme/site or acme/*" className={`${input} h-7 w-44 font-mono text-[11px]`} aria-label={`${of.name} ${tool} ${arg} values`} aria-invalid={Boolean(problem)} aria-describedby={problem ? problemId : undefined} spellCheck={false} autoComplete="off" />
-      {problem && <span id={problemId} className="text-[11px] text-danger">{problem}</span>}
+      <input value={text} onChange={(e) => setText(e.target.value)} placeholder="acme/site or acme/*" className={`${input} h-7 w-44 font-mono text-[12px]`} aria-label={`${of.name} ${tool} ${arg} values`} aria-invalid={Boolean(problem)} aria-describedby={problem ? problemId : undefined} spellCheck={false} autoComplete="off" />
+      {problem && <span id={problemId} className="text-[12px] text-danger">{problem}</span>}
     </form>
   );
 }

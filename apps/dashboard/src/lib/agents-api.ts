@@ -2314,6 +2314,8 @@ export interface ShareSummary {
   bytes: number;
   created_at: Millis;
   created_by: string;
+  /** Somebody else's, of a thread that's theirs alone: only `id` (it ends the link, but doesn't open it), `created_at` and `created_by` say anything. */
+  private?: boolean;
 }
 
 // ── decoders ──
@@ -3452,6 +3454,7 @@ export const shareSummaryD = obj<ShareSummary>({
   bytes: int,
   created_at: int,
   created_by: str,
+  private: optional(bool),
 });
 
 // ── helpers ──

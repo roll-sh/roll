@@ -16,11 +16,19 @@ function note(ok: boolean) {
   for (const l of listeners) l();
 }
 
+const refusals = new Set<(url: string) => void>();
+/** Told of every request rolld answers with a 403. */
+export function subscribeRefused(reader: (url: string) => void) {
+  refusals.add(reader);
+  return () => void refusals.delete(reader);
+}
+
 /** `fetch(…)` as a client makes it, noting whether rolld answered. A browser's network failure is a `TypeError`. */
 export async function reaching(request: Promise<Response>): Promise<Response> {
   try {
     const res = await request;
     note(true);
+    if (res.status === 403) for (const l of refusals) l(res.url);
     return res;
   } catch (e) {
     if (e instanceof TypeError) note(false);
