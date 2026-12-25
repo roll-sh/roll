@@ -79,6 +79,9 @@ export function Samples({ names, changed, open }: { names: string[]; changed: ()
       await esRaw(c.id, "POST", `/${s.id}/_refresh`);
       show(s.id);
     });
+  const anew = async (s: SampleDataset) => {
+    if (await confirmAction(`Make ${s.id} anew? Everything in it is deleted, also what was added since, and its ${formatCount(s.docs)} documents are put in again.`, { action: "Make it anew", danger: true })) await add(s);
+  };
   const remove = async (s: SampleDataset) => {
     if (await confirmAction(`Delete ${s.id}? Its ${formatCount(s.docs)} documents go with it. You can add it again.`, { action: "Delete", danger: true })) await doing(s, () => clear(c, s));
   };
@@ -113,7 +116,7 @@ export function Samples({ names, changed, open }: { names: string[]; changed: ()
                         </MenuTrigger>
                         <MenuPopup align="end">
                           <MenuItem onClick={() => open(s.id)}>Open its index</MenuItem>
-                          <MenuItem onClick={() => void add(s)}>Make it anew</MenuItem>
+                          <MenuItem onClick={() => void anew(s)}>Make it anew</MenuItem>
                           <MenuItem variant="destructive" onClick={() => void remove(s)}>
                             Delete
                           </MenuItem>

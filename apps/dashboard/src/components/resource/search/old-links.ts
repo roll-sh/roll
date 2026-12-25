@@ -15,15 +15,19 @@ const NOW: Record<string, Asked> = {
   playground: { place: "tools", item: "compare" },
   alerts: { place: "tools", item: "watches" },
   snapshots: { place: "tools", item: "snapshots" },
+  usage: { place: "settings", item: "limits" },
   settings: { place: "settings" },
 };
 
 type Cluster = { id: string; name: string; parent_id: string | null; flavor: string };
 type Project = { id: string; resources: readonly { kind: string; ref: string }[] };
 
+/** The one a link names, by its id or its name. */
+export const named = <C extends { id: string; name: string }>(id: string, clusters: readonly C[]) => clusters.find((c) => c.id === id) ?? clusters.find((c) => c.name === id);
+
 /** The card a cluster opens from: its own, or for a branch the one it was made from, however far up. */
 export function homeOf(id: string, clusters: readonly Cluster[], projects: readonly Project[]) {
-  const asked = clusters.find((c) => c.id === id) ?? clusters.find((c) => c.name === id);
+  const asked = named(id, clusters);
   for (let c = asked, steps = 0; c && steps < 100; c = clusters.find((p) => p.id === c!.parent_id), steps++) {
     const { id: ref } = c;
     const project = projects.find((p) => p.resources.some((r) => r.kind === "search" && r.ref === ref));

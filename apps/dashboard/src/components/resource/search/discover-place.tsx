@@ -13,7 +13,7 @@ import { cellText, formatJson, nextSort, sortField, timeBuckets, timeFieldOf, to
 import { hitKey, liveProblem } from "@/lib/search-tail";
 import { keyTaken } from "@/lib/opened";
 import { useNarrow } from "@/lib/use-narrow";
-import { openHref } from "../address";
+import { asksFor, openHref, usePageAddress } from "../address";
 import { Grid, type GridColumn, type GridItem, type GridRow } from "../grid";
 import { PlaceTools } from "../named";
 import { looksLikeAKey } from "../service/log-model";
@@ -58,7 +58,8 @@ type Read = { /** What was asked for. */ of: string; took: number } & ({ hits: F
 /** Documents over time, across as many indexes as a pattern names: logs, orders, events. */
 export function Discover() {
   const { cluster: c } = useSearch();
-  const came = useCame(c);
+  const { asked } = usePageAddress();
+  const came = useCame(c, !asked.branch || asksFor(asked)(c) || (asked.branch === "main" && !c.parent_id));
   return came ? <Here key={c.id} /> : <div className="ns-place se-discover" aria-busy />;
 }
 

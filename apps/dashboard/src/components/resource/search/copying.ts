@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from "react";
 import { ApiError } from "@/lib/roll-api";
-import { esJson, indexPath, searchApi } from "@/lib/search-api";
+import { esJson, esReason, indexPath, searchApi } from "@/lib/search-api";
 import { aliasBody, LOST, mergeStarted, migrateApi, QUEUED_RETRY_MS, queuedPicks, queueRetryDelay, replaceRow, retryableStart, shouldStartQueued, sourceFrom, taskPoll, taskProgress, type MigrateRequest, type MigrateStarted, type SourceForm, type TaskBody, type TaskProgress, type TaskState } from "@/lib/search-migrate";
+import { parsed } from "./requests";
 
 /** One index on its way here, or here. */
 export type Row = MigrateStarted & {
@@ -172,18 +173,28 @@ export const deleteRow = (id: string, r: Row) =>
     await esJson(id, "DELETE", indexPath(r.dest));
     return { deleted: true };
   });
+/** What a name leads to now besides this copy. */
+async function ledTo(id: string, r: Row, alias: string): Promise<string[]> {
+  const { status, body } = await searchApi.request(id, "GET", `/_alias/${encodeURIComponent(alias)}`);
+  if (status === 404) return [];
+  if (status >= 400) throw new Error(esReason(parsed(body), status));
+  return Object.keys(JSON.parse(body) as object).filter((i) => i !== r.dest);
+}
 /** Lets a name lead to it. One that leads elsewhere is moved, once somebody said so: otherwise a search by it would find both. */
 export const nameRow = (id: string, r: Row, alias: string, moves: (from: string[]) => Promise<boolean>) =>
   doing(id, r, "name", async () => {
-    const { status, body } = await searchApi.request(id, "GET", `/_alias/${encodeURIComponent(alias)}`);
-    const from = status === 200 ? Object.keys(JSON.parse(body) as object).filter((i) => i !== r.dest) : [];
+    const from = await ledTo(id, r, alias);
     if (from.length && !(await moves(from))) return {};
     await esJson(id, "POST", "/_aliases", { actions: [...from.map((index) => ({ remove: { index, alias } })), ...aliasBody(alias, r.dest).actions] });
     return { named: alias };
   });
 /** Goes on with one that stopped, brings what changed since, or lets its old name lead to it. */
-export const stepRow = (id: string, r: Row, step: "copy" | "catch_up" | "cutover", { key, since, alias }: { key?: string; since?: string; alias?: string }) =>
+export const stepRow = (id: string, r: Row, step: "copy" | "catch_up" | "cutover", { key, since, alias, moves }: { key?: string; since?: string; alias?: string; moves?: (from: string[]) => Promise<boolean> }) =>
   doing(id, r, "step", async () => {
+    if (alias && moves) {
+      const from = await ledTo(id, r, alias);
+      if (from.length && !(await moves(from))) return {};
+    }
     const run = runs.get(id)!;
     const { indices } = await migrateApi.start(id, {
       source: sourceFrom({ ...run.form!, apiKey: key ?? "" }),

@@ -21,6 +21,18 @@ it("fills in what a link to Discover looks for and takes it out of the address",
   expect(kept.current[0]).toMatchObject({ view: "logs-roll.apps-d1", range: { last: "15m" }, filters: [{ field: "roll.service_id", value: "svc_a", negate: false }, { field: "service.environment", value: "production", negate: false }] });
 });
 
+it("keeps a branch's view for the branch while only what it was made from is known", async () => {
+  window.history.replaceState(null, "", appLogsHref({ cluster: "sc_5", stream: "logs-shop", service: "svc_a", environment: "production" }));
+  const { result, rerender } = renderHook(({ id, meant }) => useCame({ ...c, id }, meant), { initialProps: { id: "sc_5", meant: false } });
+  expect(result.current).toBe(true);
+  expect(window.location.hash).not.toBe("");
+  rerender({ id: "sc_6", meant: true });
+  expect(result.current).toBe(false);
+  await waitFor(() => expect(result.current).toBe(true));
+  const draft = (id: string) => renderHook(() => useDraft<DiscoverState | undefined>("discover:" + id, () => undefined)).result.current[0];
+  expect([draft("sc_5"), draft("sc_6")?.view]).toEqual([undefined, "logs-shop"]);
+});
+
 it("waits for nothing without one", () => {
   window.history.replaceState(null, "", "/dashboard/open/search/sc_1?place=discover");
   expect(renderHook(() => useCame(c)).result.current).toBe(true);

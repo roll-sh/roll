@@ -13,11 +13,12 @@ export function viewIn(hash: string, flavor: string): DiscoverState | undefined 
 /**
  * What a link to Discover looks for is behind its `#`, which a browser sends to nobody. It's filled in, read when
  * somebody says so, and taken out of the address. True once that's done: at once where there's nothing to do.
+ * `meant`: this is the one the link is of. Until its branch is known a page shows what that was made from.
  */
-export function useCame(c: SearchCluster): boolean {
+export function useCame(c: SearchCluster, meant = true): boolean {
   const [hash, taken] = useState(() => (window.location.hash.startsWith("#discover?") ? window.location.hash : ""));
   useEffect(() => {
-    if (!hash) return;
+    if (!hash || !meant) return;
     let here = true;
     const named = hashSaved(hash);
     // Gone, or not for this person: what the link itself says still opens.
@@ -37,6 +38,6 @@ export function useCame(c: SearchCluster): boolean {
     return () => {
       here = false;
     };
-  }, [hash, c.id, c.flavor]);
-  return !hash;
+  }, [hash, meant, c.id, c.flavor]);
+  return !hash || !meant;
 }

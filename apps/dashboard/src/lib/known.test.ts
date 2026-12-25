@@ -14,18 +14,23 @@ it("shows what was heard last at once, and nothing of the person before", async 
   expect(first.result.current.value).toBe("maya's");
   first.unmount();
 
-  let answer = (_: string) => {};
-  const slow = () => new Promise<string>((r) => (answer = r));
+  const answers: ((said: string) => void)[] = [];
+  const slow = () => new Promise<string>((r) => answers.push(r));
   const again = renderHook(() => useKnown<string>("/v1/a", { read: slow }));
   expect(again.result.current.value).toBe("maya's");
-  // Signed out while it was asking: the late answer isn't for whoever looks now.
+  // Their role changed while it was asking: the late answer isn't for whoever looks now, and it's asked for again at once.
+  void again.result.current.again();
   const same = sameEyes();
   expect(same()).toBe(true);
   act(forgetKnown);
   expect(same()).toBe(false);
-  answer("maya's, later");
+  answers[0]("maya's, later");
   await settle();
   expect(again.result.current.value).toBeUndefined();
+  expect(answers).toHaveLength(2);
+  answers[1]("noa's");
+  await settle();
+  expect(again.result.current.value).toBe("noa's");
 });
 
 it("drops what it knew when the answer is no, and keeps it when nobody answers", async () => {
