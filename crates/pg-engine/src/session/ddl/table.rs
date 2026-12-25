@@ -2936,7 +2936,7 @@ impl Ddl<'_, '_> {
                 continue;
             };
             crate::exec::dml::check_without_overlaps(t, &bix, &vals)?;
-            if let Some(other) =
+            if let Some((_, other)) =
                 crate::exec::dml::exclusion_conflict(t, &bix, &vals, Some(&dkey), None, crate::exec::dml::ExclWait::Wait, self.ctx)?
             {
                 let detail = crate::exec::dml::key_detail(t, &bix, &vals, self.ctx, "");
