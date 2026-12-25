@@ -1,4 +1,5 @@
-import { Check, ChevronRight, Info, Server, X } from "lucide-react";
+import { useNavigate } from "@tanstack/react-router";
+import { Check, Info, Server, X } from "lucide-react";
 import { Suspense, useEffect, useRef, useState } from "react";
 import {
   authorizeHref,
@@ -9,74 +10,67 @@ import {
   registryUrl,
   withoutLanding,
   type ConnectOutcome,
-  type OfferedItem,
-  type OfferedTool,
   type Upstream,
 } from "@/lib/mcp-gateway-api";
 import { workspaceApi, type WorkspaceProject } from "@/lib/workspace-api";
 import { manages } from "@/lib/workspace-members";
+import { keepUp } from "@/lib/workspace-store";
 import { confirmAction } from "../confirm-dialog";
+import { Link } from "../link";
+import { openHref } from "../resource/address";
 import { leaving } from "../resource/mcp_upstream/words";
 import { btn, CopyButton, ErrorNote, Panel, useCopy } from "../ui";
 import type { UpstreamHome } from "./mcp-upstream-admin";
 import { onDemand, useWarm } from "../on-demand";
 
-// Registering a server and reviewing one (and a server's tools) open on a click: their code loads
-// once the page is idle or when first opened, not with the page.
+// Registering a server opens on a click: its code loads once the page is idle or when first opened,
+// not with the page.
 const RegisterUpstream = onDemand(() => import("./mcp-upstream-admin").then((m) => m.RegisterUpstream));
-const UpstreamReview = onDemand(() => import("./mcp-upstream-admin").then((m) => m.UpstreamReview));
-const ActionChip = onDemand(() => import("./mcp-upstream-admin").then((m) => m.ActionChip));
-const ADMIN = [RegisterUpstream, UpstreamReview, ActionChip];
+const ADMIN = [RegisterUpstream];
 import { relative, Unread, usePoll } from "./shell";
 import { ifMine } from "./use-access";
 
 /**
  * The MCP servers roll fronts (docs/mcp.md, "Gateway"). Everyone signed in sees the ones they
- * reach, connects their own account to one that takes a sign-in, and reads which tools it gives
- * their agents; the operator, and a project's admins for its servers, also register servers and
- * review what each lists. Hidden while the list doesn't answer (a roll code token, or a rolld
- * without the gateway). `?mcp=<id>` opens that server (a project's canvas links here).
+ * reach and connects their own account to one that takes a sign-in; the operator, and a project's
+ * admins for its servers, also register servers. A server's name leads to its page, where its tools
+ * are and an admin reviews them. Hidden while the list doesn't answer (a roll code token, or a rolld
+ * without the gateway).
  */
 export function McpServers({ admin }: { admin: boolean }) {
   useWarm(ADMIN, true);
   const { data: upstreams, error: unread, refresh } = usePoll(() => ifMine(gatewayApi.upstreams), 15_000);
   const [landing, setLanding] = useState<{ outcome: ConnectOutcome; upstream: string | null } | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
-  const [focus, setFocus] = useState(false);
   const [adding, setAdding] = useState(false);
   const section = useRef<HTMLDivElement>(null);
-  // The caller's projects: their names, and the ones they manage (an admin there registers and
-  // reviews its servers). rolld decides anyway; this only shows what it would allow.
+  const navigate = useNavigate();
+  // The caller's projects: their names, and the ones they manage (an admin there registers its
+  // servers). rolld decides anyway; this only shows what it would allow.
   const [projects, setProjects] = useState<WorkspaceProject[]>([]);
   useEffect(() => {
     workspaceApi.projects().then(setProjects, () => {});
   }, []);
   const names = new Map(projects.map((p) => [p.id, p.name]));
   const managed = new Set(projects.filter((p) => manages(p.role)).map((p) => p.id));
-  const mayManage = (u: Upstream) => admin || (!!u.project && managed.has(u.project));
   const homes: UpstreamHome[] = [...(admin ? [{ id: null, name: "The whole deployment" }] : []), ...projects.filter((p) => managed.has(p.id)).map((p) => ({ id: p.id, name: p.name }))];
   const registers = admin || homes.length > 0;
 
   // A sign-in's way back: say how it went once, and take it out of the address (a reload, or a
-  // copied link, shouldn't say it again). A server asked for by id opens, once, the same way.
+  // copied link, shouldn't say it again).
   useEffect(() => {
+    // The address roll's MCP registry gives a server: it has a page.
+    const asked = new URLSearchParams(window.location.search).get("mcp");
+    if (asked) return void navigate({ href: openHref(`mcp_upstream:${asked}`), replace: true });
     const l = connectLanding(window.location.search);
-    const q = new URLSearchParams(window.location.search);
-    const asked = q.get("mcp");
-    if (!l && !asked) return;
-    if (l) setLanding(l);
-    if (asked) {
-      setOpen(asked);
-      setFocus(true);
-      q.delete("mcp");
-    }
-    window.history.replaceState(window.history.state, "", `${window.location.pathname}${withoutLanding(q.toString() ? `?${q}` : "")}${window.location.hash}`);
-  }, []);
-  // Back where they pressed Connect, or at the server they asked for, once the panel is there.
+    if (!l) return;
+    setLanding(l);
+    window.history.replaceState(window.history.state, "", `${window.location.pathname}${withoutLanding(window.location.search)}${window.location.hash}`);
+  }, [navigate]);
+  // Back where they pressed Connect, once the panel is there.
   const shown = upstreams !== null;
   useEffect(() => {
-    if ((landing || focus) && shown) section.current?.scrollIntoView({ block: focus ? "start" : "center" });
-  }, [landing, focus, shown]);
+    if (landing && shown) section.current?.scrollIntoView({ block: "center" });
+  }, [landing, shown]);
 
   if (!upstreams) return <Unread reads={[{ what: "the MCP servers", error: unread, refresh }]} />;
   // Nothing to connect to and nothing to say: a person who registers none sees no empty panel.
@@ -116,11 +110,10 @@ export function McpServers({ admin }: { admin: boolean }) {
             <RegisterUpstream
               homes={homes}
               onCancel={() => setAdding(false)}
+              // Nothing is offered before a review, which is on its page. That page finds it once the workspace knows it.
               onMade={async (made) => {
-                setAdding(false);
-                await refresh();
-                // Nothing is offered before a review: open it.
-                setOpen(made.id);
+                await keepUp();
+                await navigate({ href: openHref(`mcp_upstream:${made.id}`) });
               }}
             />
           </Suspense>
@@ -133,7 +126,7 @@ export function McpServers({ admin }: { admin: boolean }) {
         )}
         <ul className="divide-y divide-line">
           {upstreams.map((u) => (
-            <UpstreamRow key={u.id} u={u} project={u.project ? (names.get(u.project) ?? u.project) : null} admin={mayManage(u)} open={open === u.id} onToggle={() => setOpen((o) => (o === u.id ? null : u.id))} refresh={refresh} onGone={() => setOpen(null)} />
+            <UpstreamRow key={u.id} u={u} project={u.project ? (names.get(u.project) ?? u.project) : null} refresh={refresh} />
           ))}
         </ul>
       </Panel>
@@ -164,20 +157,12 @@ function RegistryUrl() {
 function UpstreamRow({
   u,
   project,
-  admin,
-  open,
-  onToggle,
   refresh,
-  onGone,
 }: {
   u: Upstream;
   /** The project it's at home in, by name: its members reach it by role. `null`: the deployment's. */
   project: string | null;
-  admin: boolean;
-  open: boolean;
-  onToggle: () => void;
   refresh: () => Promise<void>;
-  onGone: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -210,10 +195,9 @@ function UpstreamRow({
   return (
     <li>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-5 py-3">
-        <button onClick={onToggle} aria-expanded={open} className="flex max-w-full min-w-0 items-center gap-2 text-left">
-          <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} strokeWidth={1.5} />
-          <span className="min-w-0 font-mono text-[13px] font-medium wrap-anywhere">{u.name}</span>
-        </button>
+        <Link href={openHref(`mcp_upstream:${u.id}`)} className="inline-flex min-h-6 min-w-0 items-center truncate font-mono text-[13px] font-medium hover:underline">
+          {u.name}
+        </Link>
         <span className="min-w-0 truncate font-mono text-[12px] text-subtle">{u.origin}</span>
         <span className="font-mono text-[12px] text-subtle">{offering(u)}</span>
         {project && u.project && (
@@ -269,7 +253,6 @@ function UpstreamRow({
           </div>
         )}
       </div>
-      {open && <Suspense fallback={null}>{admin ? <UpstreamReview upstream={u} refresh={refresh} onGone={onGone} /> : <OfferedTools u={u} />}</Suspense>}
     </li>
   );
 }
@@ -286,59 +269,4 @@ function offering(u: Upstream): string {
     .filter(([n]) => n > 0)
     .map(([n, word]) => `${n} ${word}${n === 1 ? "" : "s"}`);
   return said.length ? said.join(" · ") : "not reviewed";
-}
-
-/** What a server gives a person's agent: its pinned tools, as they're listed, each with its action, and its prompts and resources. */
-function OfferedTools({ u }: { u: Upstream }) {
-  const prompts = u.prompts ?? [];
-  const resources = u.resources ?? [];
-  return (
-    <div className="border-t border-line bg-panel-2 px-5 py-3 text-[12px]">
-      {u.tools.length + prompts.length + resources.length === 0 ? (
-        <p className="text-subtle">Nothing yet: an admin reviews what this server lists before any of it is offered.</p>
-      ) : (
-        <>
-          <p className="mb-2 text-muted">
-            {u.auth === "oauth"
-              ? "Listed to your agents while you're connected, and run there as you:"
-              : u.project
-                ? "Listed to the project's members' agents as their roles allow, with the project's credential:"
-                : "Listed to the operator's tokens, with the operator's credential:"}
-          </p>
-          {u.tools.length > 0 && <ToolList tools={u.tools} />}
-          <ItemList label="Prompts" items={prompts} />
-          <ItemList label="Resources" items={resources} />
-        </>
-      )}
-    </div>
-  );
-}
-
-function ItemList({ label, items }: { label: string; items: OfferedItem[] }) {
-  if (items.length === 0) return null;
-  return (
-    <div className="mt-3 space-y-1.5">
-      <h4 className="text-[12px] text-subtle">{label}</h4>
-      <ul className="grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
-        {items.map((i) => (
-          <li key={i.name} className="min-w-0 truncate font-mono">
-            {i.listed_as}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-function ToolList({ tools }: { tools: OfferedTool[] }) {
-  return (
-    <ul className="grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
-      {tools.map((t) => (
-        <li key={t.name} className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 truncate font-mono">{t.listed_as}</span>
-          <ActionChip action={t.action} />
-        </li>
-      ))}
-    </ul>
-  );
 }

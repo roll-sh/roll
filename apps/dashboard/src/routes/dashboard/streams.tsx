@@ -1,10 +1,9 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { Streams } from "@/components/streams";
-import { pageHead } from "@/lib/head";
-import { prefetch } from "@/lib/roll-api";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
+/** A stream's address before it was a card's page: roll's MCP server still gives it. */
 export const Route = createFileRoute("/dashboard/streams")({
-  head: () => pageHead({ title: "Streams" }),
-  loader: () => prefetch("/v1/kafka", "/v1/streams"),
-  component: Streams,
+  beforeLoad: async ({ search }) => {
+    const { stream } = search as { stream?: unknown };
+    throw redirect({ href: stream ? (await import("@/components/resource/address")).openHref(`stream:${stream}`) : "/dashboard", replace: true });
+  },
 });

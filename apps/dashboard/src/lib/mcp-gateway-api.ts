@@ -133,13 +133,6 @@ export function constraintsText(c: Constraints | undefined): string {
   return c && Object.keys(c).length ? JSON.stringify(c, null, 2) : "";
 }
 
-/** One spelling of a JSON value, its objects' keys in order: two that say the same compare equal. */
-function canonical(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
-  if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`;
-  return JSON.stringify(v);
-}
-
 /** A pinned tool as a curation answers it. */
 export interface CuratedTool extends OfferedTool {
   /** What its annotations said at its review; `action` is the stricter of this and the curation's. */
@@ -282,19 +275,6 @@ export interface RecordedContent extends RecordedCall {
 
 export const RETENTION_DEFAULT = 30;
 export const RETENTION_MAX = 365;
-
-/** Why `text` can't be a retention in days, before it's sent (rolld checks it again). `null`: it can. */
-export function retentionProblem(text: string): string | null {
-  const n = Number(text.trim());
-  return text.trim() !== "" && Number.isInteger(n) && n >= 1 && n <= RETENTION_MAX ? null : `Kept 1 to ${RETENTION_MAX} days.`;
-}
-
-/** Who made a recorded call, in a few words. */
-export function recordedCaller(c: RecordedCall["caller"]): string {
-  if (c.operator) return "operator";
-  if (c.person && c.grant) return `${c.person} (${c.grant})`;
-  return c.person ?? c.grant ?? "-";
-}
 
 /** A record's content as text to read: JSON, with what a reader can't see written out. */
 export const recordedText = (v: unknown): string => seen(JSON.stringify(v, null, 2) ?? "null");
@@ -652,56 +632,11 @@ export function reviewRows(d: UpstreamDetail): ReviewRow[] {
   return [...tools, ...d.unpinned.map((t) => unpinnedRow("tool", t)), ...items("prompt", d.prompts, d.unpinned_prompts), ...items("resource", d.resources, d.unpinned_resources)];
 }
 
-/**
- * What a curation form changes, as the body the route takes: only the fields that moved, an
- * empty alias or description, or no action or resource argument of the operator's, as `null` (the upstream's own again). `null`: nothing moved.
- */
-export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null; resourceArg: string | null; constraints?: Constraints }): Partial<Curation> | null {
-  const change: Partial<Curation> = {};
-  const alias = form.alias.trim() || null;
-  const description = form.description.trim() || null;
-  if (alias !== was.alias) change.alias = alias;
-  if (description !== was.description) change.description = description;
-  if (form.hidden !== was.hidden) change.hidden = form.hidden;
-  if (form.action !== (was.action ?? null)) change.action = form.action;
-  if (form.resourceArg !== (was.resource_arg ?? null)) change.resource_arg = form.resourceArg;
-  if (form.constraints && canonical(form.constraints) !== canonical(was.constraints ?? {})) change.constraints = form.constraints;
-  return Object.keys(change).length ? change : null;
-}
-
-/** A limit as its field holds it: empty is none. `undefined`: not a whole number of calls from 1 to 100,000. */
-export function limitField(text: string): number | null | undefined {
-  const t = text.trim();
-  if (!t) return null;
-  const n = Number(t);
-  return /^\d+$/.test(t) && n >= 1 && n <= 100_000 ? n : undefined;
-}
-
-/**
- * What a limits form changes, as the body the route takes: only the limits that moved, an empty
- * field as `null` (no limit). `null`: nothing moved, or a field isn't a limit.
- */
-export function limitsChange(was: Limits, form: { all: string; each: string }): Partial<Limits> | null {
-  const all = limitField(form.all);
-  const each = limitField(form.each);
-  if (all === undefined || each === undefined) return null;
-  const change: Partial<Limits> = {};
-  if (all !== was.calls_per_minute) change.calls_per_minute = all;
-  if (each !== was.per_caller_per_minute) change.per_caller_per_minute = each;
-  return Object.keys(change).length ? change : null;
-}
-
 /** Why a call last failed, as text: the upstream's own words with nothing unseen in them. */
 export const lastErrorText = (e: LastError): string => ("upstream_text" in e ? seen(e.upstream_text) : e.text);
 
 /** A review opens with what's offered now ticked (by `rowKey`): pinning it again changes nothing. One roll refuses to pin again (hidden characters) starts unticked. */
 export const offeredKeys = (rows: ReviewRow[]): string[] => rows.filter((r) => r.state === "offered" && !refusedRow(r)).map(rowKey);
-
-/** Whether pinning `picked` (by `rowKey`) would change what's offered. */
-export function reviewChanges(rows: ReviewRow[], picked: ReadonlySet<string>): boolean {
-  const pinnedNow = rows.filter((r) => r.pinned !== undefined);
-  return pinnedNow.some((r) => r.state !== "offered" || !picked.has(rowKey(r))) || rows.some((r) => r.state === "new" && picked.has(rowKey(r)));
-}
 
 /** What a review pins: each name with the hash it was read with, and each tool whose findings were acknowledged with their digest. */
 export interface ReviewBody {
@@ -722,10 +657,6 @@ export function reviewBody(rows: ReviewRow[], picked: ReadonlySet<string>, ackno
   const acks = ticked.filter((r) => needsAcknowledgement(r) && r.findingsDigest && acknowledged.has(rowKey(r))).map((r) => [r.name, r.findingsDigest as string]);
   return { tools: of("tool"), prompts: of("prompt"), resources: of("resource"), ...(acks.length ? { acknowledge: Object.fromEntries(acks) } : {}) };
 }
-
-/** The ticked rows that can't be pinned yet: findings nobody acknowledged, or characters nobody can see. */
-export const blockedRows = (rows: ReviewRow[], picked: ReadonlySet<string>, acknowledged: ReadonlySet<string>): ReviewRow[] =>
-  rows.filter((r) => r.hash && picked.has(rowKey(r)) && (refusedRow(r) || (needsAcknowledgement(r) && !acknowledged.has(rowKey(r)))));
 
 // Characters a reader can't see, or that reorder what they see: controls, zero-width and
 // bidirectional marks, and Unicode's tag block (text hidden from people and read by models).

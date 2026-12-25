@@ -11,7 +11,7 @@ import { useTitle } from "@/lib/use-title";
 import { isViewerAdmin, useViewer } from "@/lib/viewer";
 import { RESOURCE_KINDS, type WorkspaceProject } from "@/lib/workspace-api";
 import { KIND_LABEL, type ResourceView } from "@/lib/workspace-resources";
-import { knowEarly, loadWorkspace, useWorkspace } from "@/lib/workspace-store";
+import { keepUp, knowEarly, loadWorkspace, useWorkspace } from "@/lib/workspace-store";
 import { onDemand } from "../on-demand";
 import { Address, askedOf, cardHref, openHref } from "./address";
 import { cardOfAddress, Coming } from "./coming";
@@ -55,14 +55,21 @@ export function OpenPage({ kind, of }: { kind: string; of: string }) {
     if (to) void router.navigate({ href: to + window.location.hash, replace: true });
   }, [to, early, router]);
 
-  const coming = waits || !!to;
+  const unread = is && (ws.status === "error" || ws.unread?.has(is)) ? KIND_LABEL[is] : undefined;
+  // Made a moment ago, or in a storage account just switched to: everything is read once more before it's said to be gone.
+  const [looked, setLooked] = useState("");
+  const looks = !!is && ws.status === "ready" && !at && !host && !unread && !ws.refused?.has(is) && looked !== card;
+  useEffect(() => {
+    if (looks) void keepUp().finally(() => setLooked(card));
+  }, [looks, card]);
+
+  const coming = waits || looks || !!to;
   useMarkBusy(coming);
   const shows = coming && !!cardOfAddress(card, "");
   useEffect(() => {
     if (shows) ResourcePages.warm();
   }, [shows]);
   const view = coming ? undefined : at?.view;
-  const unread = is && (ws.status === "error" || ws.unread?.has(is)) ? KIND_LABEL[is] : undefined;
   useTitle(coming || view ? null : (unread ?? "Not found"));
   return (
     <AppShell bleed crumb={coming ? <SkeletonCrumb /> : view ? NOWHERE : (unread ?? "Not found")}>

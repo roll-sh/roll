@@ -1,10 +1,8 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { NosqlDatabases } from "@/components/nosql/databases";
-import { pageHead } from "@/lib/head";
-import { prefetch } from "@/lib/roll-api";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
+/** The address of a list that Home and ⌘K have now. */
 export const Route = createFileRoute("/dashboard/nosql/")({
-  head: () => pageHead({ title: "NoSQL" }),
-  loader: () => prefetch("/v1/nosql", "/v1/nosql/databases"),
-  component: NosqlDatabases,
+  beforeLoad: () => {
+    throw redirect({ href: "/dashboard", replace: true });
+  },
 });

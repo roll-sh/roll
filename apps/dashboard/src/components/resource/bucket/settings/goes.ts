@@ -1,7 +1,8 @@
 import { confirmAction } from "@/components/confirm-dialog";
 import { formatBytes } from "@/lib/roll-api";
 import { lifecycleExtras, storageApi, type Bucket, type LifecycleRule } from "@/lib/storage-api";
-import { asked } from "../data";
+import { asked, isOlder } from "../data";
+import { find } from "../older";
 import { some } from "../files/words";
 import { startSaid } from "./parts";
 
@@ -86,7 +87,7 @@ async function files(b: Bucket, prefix: string, before: number): Promise<Count> 
   const out = none();
   let cursor: string | null = null;
   for (let look = 0; look < LOOKS; look++) {
-    const p: Awaited<ReturnType<typeof storageApi.find>> = await asked(storageApi.find(b.name, { prefix: prefix || undefined, deep: true, only: { before }, limit: 1000, cursor }));
+    const p: Awaited<ReturnType<typeof find>> = await find(b.name, { prefix: prefix || undefined, deep: true, only: { before }, limit: 1000, cursor });
     out.files += p.objects.length;
     out.bytes += p.objects.reduce((n, o) => n + o.size, 0);
     out.unseen ||= p.without_private;
@@ -157,6 +158,8 @@ export async function sure(b: Bucket, r: LifecycleRule, was?: LifecycleRule): Pr
   part(old, "file", passed ? "there already" : `older than ${days(r.expire_days ?? 0)}`, b.versioning === "Enabled" ? kept : trash);
   part(older, "older version", `out of use for more than ${days(r.noncurrent_days ?? 0)}`, trash);
   if (uploads) says.push(`Uploads ${where} that began more than ${days(r.abort_multipart_days!)} ago and aren't finished end within the hour. roll can't say how many there are.`);
-  const title = counted.length ? `Delete ${counted.join(" and ")} within a day?` : takes(old) || takes(older) ? "Delete what's old already within a day?" : "End unfinished uploads?";
+  // A server from before looks a day after it was started, which can be later.
+  const soon = isOlder() ? "" : " within a day";
+  const title = counted.length ? `Delete ${counted.join(" and ")}${soon}?` : takes(old) || takes(older) ? `Delete what's old already${soon}?` : "End unfinished uploads?";
   return (await confirmAction(`${title} ${says.join(" ")}`, { action: "Save the rule", keep: "Go back", danger: true })) || null;
 }

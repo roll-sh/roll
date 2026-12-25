@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SearchCluster } from "./search-api";
-import { linkBody, linkTargets, parsePatterns, remoteRows, suggestAlias, validAlias, type RemoteLink } from "./search-remotes";
+import { linkBody, linkTargets, remoteRows, suggestAlias, validAlias, type RemoteLink } from "./search-remotes";
 
 const link = (alias: string, cluster: string | null, connected = true): RemoteLink => ({ alias, cluster, cluster_id: `id-${cluster}`, key_id: "k", minted: true, created_at: 1, connected });
 
@@ -35,7 +35,6 @@ describe("linking", () => {
   it("checks aliases and builds the request", () => {
     expect([validAlias("logs-2"), validAlias("a_b"), validAlias(""), validAlias("a:b"), validAlias("x".repeat(65))]).toEqual([true, true, false, false, false]);
     expect(suggestAlias("logs", ["logs", "logs-2"])).toBe("logs-3");
-    expect(parsePatterns(" logs-*, metrics-*  audit ")).toEqual(["logs-*", "metrics-*", "audit"]);
     expect(linkBody("ann-logs", true, [])).toEqual({ cluster: "ann-logs", skip_unavailable: true, access: { search: [{ names: ["*"] }] } });
     expect(linkBody("ann-logs", false, ["logs-*"]).access.search[0].names).toEqual(["logs-*"]);
   });

@@ -104,9 +104,12 @@ const audited = (e: AuditEvent): Call => ({
   outcome: e.decision === "deny" || e.status === 403 ? "denied" : e.status >= 400 ? "failed" : "reached",
   ms: e.duration_ms,
 });
-/** The last calls: everybody's where they're recorded and one may see them, one's own from the audit log where they aren't. */
-export function useCalls(u: Upstream | null | undefined): Heard<Calls> {
-  const on = !!u?.recording;
+/**
+ * The last calls: everybody's where they're recorded and one may see them, one's own from the audit log where they aren't.
+ * `kept`: those that were recorded, also while nothing more is.
+ */
+export function useCalls(u: Upstream | null | undefined, kept = false): Heard<Calls> {
+  const on = kept || !!u?.recording;
   const viewer = useViewer();
   // The audit log answers a person with their own calls, and whoever runs roll with everybody's.
   const operator = viewer.status === "signed_in" && viewer.admin;

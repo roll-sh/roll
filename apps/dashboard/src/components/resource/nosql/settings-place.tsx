@@ -197,8 +197,8 @@ function Protected({ kept }: { kept: Kept }) {
   const letIn = async () => {
     // Who may open this one would have the protected one's password with it, so the server parts them first.
     const parts = db.parent_id && !db.own_logins_at && all.some((d) => d.id !== db.id && d.protected);
-    if (!(await confirmAction(`Let developers into ${inFull(all, db)}? They see its rows, can change them and get its password.${parts ? " It gets a new password, so that this one doesn't open a branch that only admins open: whatever is connected to it now needs the new one." : ""}${SWITCH ? "" : " You can't take that back here for now."}`, { action: "Let them in", danger: false }))) return;
-    const say = `Developers can open ${name} now`;
+    if (!(await confirmAction(`Let developers change ${inFull(all, db)}? They can change its rows then, and get its password.${parts ? " It gets a new password, so that this one doesn't work on a branch that only admins change: whatever is connected to it now needs the new one." : ""}${SWITCH ? "" : " You can't take that back here for now."}`, { action: "Let them", danger: false }))) return;
+    const say = `Developers can change ${name} now`;
     if (SWITCH) save({ protected: false }, say, { done: () => void again(), undone: () => void again() });
     else void kept.save(() => change(db, { protected: false }).finally(() => void again()), { say });
   };
@@ -206,10 +206,10 @@ function Protected({ kept }: { kept: Kept }) {
     return (
       <Setting
         name="Developers"
-        hint="They can't open its rows, change it or get its password. Admins can."
+        hint="They can't change it or get its password. Admins can."
         control={
           <button type="button" className="ls-button" onClick={() => void letIn()}>
-            Let them in
+            Let them change it
           </button>
         }
       />
@@ -218,7 +218,7 @@ function Protected({ kept }: { kept: Kept }) {
     <>
       <Setting
         name="Protected"
-        hint={db.protected ? "Only admins open its rows, change it and get its password." : "Developers open its rows, change them and get its password too."}
+        hint={db.protected ? "Only admins change it and get its password." : "Developers change its rows and get its password too."}
         control={
           <Switch
             checked={!!db.protected}
@@ -242,7 +242,7 @@ function Protected({ kept }: { kept: Kept }) {
         close={() => ask(false)}
         protect={(along) => {
           const set = (to: boolean) => change(db, { protected: to }).then(() => along(to)).finally(() => void again());
-          void kept.save(() => set(true), { say: `Only admins open ${name} now`, undo: () => set(false) });
+          void kept.save(() => set(true), { say: `Only admins change ${name} now`, undo: () => set(false) });
         }}
       />
     </>

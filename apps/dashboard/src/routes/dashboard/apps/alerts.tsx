@@ -1,7 +1,9 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { openHref } from "@/components/resource/address";
+import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { AlertRow } from "@/components/apps/notifications";
 import { AppShell } from "@/components/app-shell";
+import { Link } from "@/components/link";
 import { LoadFailed } from "@/components/loading";
 import { Connecting } from "@/components/loading";
 import { appsApi, type OpenAlert } from "@/lib/apps-api";
@@ -66,7 +68,7 @@ export const Route = createFileRoute("/dashboard/apps/alerts")({
               </ul>
               <p className="mt-2 text-[12px] text-subtle">
                 Acknowledging stops its escalation; it stays open until it clears. {found.environment} ·{" "}
-                <Link to="/dashboard/apps/$id" params={{ id: found.service }} search={{ env: found.environment }} className="text-accent">
+                <Link href={openHref(`service:${found.service}`, { place: "alerts", env: found.environment })} className="text-accent">
                   Open the service
                 </Link>
               </p>

@@ -6,7 +6,7 @@ import { lifecycleExtras, lifecycleHasAction, RECOVER_OPTIONS, retentionLabel, t
 import { useOpenCard } from "../../open";
 import { AskAdmins } from "../../people";
 import { AddButton, Choice, Line, Lines, Pick, Setting } from "../../settings";
-import { useHere } from "../data";
+import { isOlder, useHere } from "../data";
 import { some } from "../files/words";
 import { useChange, type Kept } from "./change";
 import { mayPause, mayShorten, sure, UPLOADS_END } from "./goes";
@@ -128,7 +128,7 @@ function ByAge({ kept }: { kept: Kept }) {
   };
   const sentence = (r: LifecycleRule) => says(r).replace(/^./, (c) => c.toUpperCase());
   return (
-    <Setting name="Delete by age" hint={rules.length ? "Once a day, what's older than this goes." : "Files in a folder can go by themselves once they're old."}>
+    <Setting name="Delete by age" hint={rules.length ? (isOlder() ? "What's older than this goes by itself." : "Once a day, what's older than this goes.") : "Files in a folder can go by themselves once they're old."}>
       {rules.length > 0 && (
         <Lines>
           {rules.map((r) =>

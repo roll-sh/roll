@@ -1,22 +1,7 @@
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
 import type { Plan } from "@/lib/apps-api";
-import { Label, Rows } from "../workspace/sheet-rows";
-
-/*
- * A build plan as roll detected it: New service shows it before the first deploy, a deployment's
- * details after. Its own module: the service page shows it without loading New service (and the
- * clients its import panel brings).
- */
-
-export function PlanDetails({ plan }: { plan: Plan }) {
-  return (
-    <>
-      <Label>Build plan</Label>
-      <PlanBody plan={plan} />
-    </>
-  );
-}
+import { Rows } from "../workspace/sheet-rows";
 
 export function PlanBody({ plan }: { plan: Plan }) {
   const rows: [string, string][] = [

@@ -69,14 +69,6 @@ export interface JudgmentList {
   expired?: boolean;
 }
 
-/** What a judgment list's index starts with (`search_control::judgments::PREFIX`). */
-export const LIST_PREFIX = "roll-judgments-";
-
-/** Whether `name` can name a list: 1 to 64 of a-z, 0-9, _ and -, starting with a letter or digit. */
-export function validListName(name: string): boolean {
-  return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(name);
-}
-
 /** The route's limits (`search_control::evaluate`). */
 export const MAX_QUERIES = 500;
 export const MAX_RATINGS = 200;
@@ -122,11 +114,6 @@ export function parseJudgments(text: string): Judgment[] {
   return [...out].map(([query, ratings]) => ({ query, ratings }));
 }
 
-/** A starting configuration: a `match` on one field, with `{{query}}` where each query goes. */
-export function matchConfiguration(name: string, field: string): EvalConfiguration {
-  return { name, request: { query: { match: { [field]: "{{query}}" } } } };
-}
-
 /** A configuration from its editor's text (the name kept apart). Throws with what's wrong. */
 export function parseConfiguration(name: string, text: string): EvalConfiguration {
   let v: unknown;
@@ -140,16 +127,4 @@ export function parseConfiguration(name: string, text: string): EvalConfiguratio
   // A bare search body is the common paste: take it as the request.
   if (!("request" in o) && !("template" in o) && !("application" in o)) return { name, request: o };
   return { ...(o as Omit<EvalConfiguration, "name">), name };
-}
-
-/** A score to four places; "—" when a configuration scored nothing. */
-export function scoreText(v: number | null | undefined): string {
-  return v == null ? "—" : v.toFixed(4);
-}
-
-/** A change in score with its sign: "+0.1250", "−0.0400". */
-export function changeText(v: number | null | undefined): string {
-  if (v == null) return "—";
-  if (v === 0) return "0.0000";
-  return `${v > 0 ? "+" : "−"}${Math.abs(v).toFixed(4)}`;
 }

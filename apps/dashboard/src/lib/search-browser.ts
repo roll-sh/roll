@@ -4,7 +4,7 @@
  * Origins are checked as `search_server::cors` checks them, so the form refuses what the API would.
  */
 
-import type { BrowserKey, BrowserKeyUsage, BrowserRefusal } from "./search-api";
+import type { BrowserKeyUsage, BrowserRefusal } from "./search-api";
 
 /**
  * An allowed origin as written (`*`, `/regex/` or `scheme://host[:port]`), kept as a browser sends
@@ -40,34 +40,6 @@ export function readOrigin(raw: string): { origin: string } | { error: string } 
     return { origin: n === defaultPort ? `${scheme}://${hp[1]}` : `${scheme}://${hp[1]}:${n}` };
   }
   return { origin: `${scheme}://${hp[1]}` };
-}
-
-/** One origin a line; blank lines are skipped. */
-export function parseOrigins(text: string): { origins: string[]; errors: string[] } {
-  const origins: string[] = [];
-  const errors: string[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    const r = readOrigin(line);
-    if ("error" in r) errors.push(r.error);
-    else if (!origins.includes(r.origin)) origins.push(r.origin);
-  }
-  if (origins.length > 32) errors.push("at most 32 origins");
-  return { origins, errors };
-}
-
-/** What a browser key reaches, in a few words. */
-export function reachOf(k: Pick<BrowserKey, "indices" | "application">): string {
-  if (k.application) return `search application ${k.application}`;
-  const i = k.indices ?? [];
-  return i.length === 1 ? `index ${i[0]}` : `indices ${i.join(", ")}`;
-}
-
-/** A key's limit, e.g. "600/min · 60/min per address". */
-export function limitOf(k: Pick<BrowserKey, "rate_limit">): string {
-  const r = k.rate_limit;
-  if (!r) return "no limit";
-  return r.per_ip_per_minute ? `${r.per_minute}/min · ${r.per_ip_per_minute}/min per address` : `${r.per_minute}/min`;
 }
 
 export type Quickstart = "search-application" | "search-ui" | "instantsearch";
@@ -162,11 +134,4 @@ export function usageSeries(u: BrowserKeyUsage): {
     .filter((r) => r.count > 0)
     .sort((a, b) => b.count - a.count);
   return { requests, throttled, reasons };
-}
-
-/** A count in a few characters: 950, 1.2k, 3.4M. */
-export function shortCount(n: number): string {
-  if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
-  return `${(n / 1_000_000).toFixed(1)}M`;
 }

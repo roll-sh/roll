@@ -1,10 +1,8 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { SearchClusters } from "@/components/search/clusters";
-import { pageHead } from "@/lib/head";
-import { prefetch } from "@/lib/roll-api";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
+/** The address of a list that Home and ⌘K have now. */
 export const Route = createFileRoute("/dashboard/search/")({
-  head: () => pageHead({ title: "Search" }),
-  loader: () => prefetch("/v1/search", "/v1/search/clusters"),
-  component: SearchClusters,
+  beforeLoad: () => {
+    throw redirect({ href: "/dashboard", replace: true });
+  },
 });

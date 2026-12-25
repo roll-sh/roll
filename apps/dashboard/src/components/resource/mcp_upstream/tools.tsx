@@ -19,7 +19,7 @@ export function Tools() {
   const rest = hits.filter((r) => !undecided(r));
   const parts: (readonly [string, readonly ReviewRow[], string?])[] = [
     ["Changed", waiting, manages ? "off until you decide" : "off until an admin decides"],
-    ...groups.map(([action, name]) => [name, rest.filter((r) => r.kind === "tool" && r.action === action), beyond(project.role, action) ? `not as a ${project.role}` : undefined] as const),
+    ...groups.map(([action, name]) => [name, rest.filter((r) => r.kind === "tool" && r.action === action), beyond(up, project.role, action) ? `not as a ${project.role}` : undefined] as const),
     ["Prompts", rest.filter((r) => r.kind === "prompt" && r.state !== "skipped")],
     ["Resources", rest.filter((r) => r.kind === "resource" && r.state !== "skipped")],
     ["Can't be used", rest.filter((r) => r.state === "skipped")],

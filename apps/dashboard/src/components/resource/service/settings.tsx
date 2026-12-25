@@ -17,6 +17,7 @@ import { Environments } from "./parts";
 import { GetsIn } from "./settings-access";
 import { Away } from "./settings-away";
 import { Build, Disk, Health, Source, Start } from "./settings-code";
+import { Counts } from "./settings-counts";
 import { Its } from "./settings-env";
 import { Firewall } from "./settings-firewall";
 import { Deploys, GoingLive, OnlyLook } from "./settings-live";
@@ -101,6 +102,7 @@ function All({ desk }: { desk: Desk }) {
     everywhere("start", "Start", <Start s={s} />),
     ...(service.run.type === "worker" || http ? [everywhere("work", "Work it gets", <Work s={s} />)] : []),
     ...(service.run.type === "cron" || service.run.udp ? [] : [everywhere("health", "Health", <Health s={s} />)]),
+    ...(service.run.type === "cron" ? [] : [everywhere("counts", "Its own numbers", <Counts s={s} />)]),
     here("size", "Size", <Size s={s} />),
     ...(service.run.volume ? [everywhere("disk", "Disk", <Disk s={s} />)] : []),
     ...(service.template ? [here("password", "Password", <Password s={s} />)] : []),
@@ -115,8 +117,8 @@ function All({ desk }: { desk: Desk }) {
     { id: "about", title: "About", children: <><About s={s} /><Away s={s} /></> },
     ...(may.manage ? [{ id: "delete", title: "Delete", last: true, children: <><DeleteHere s={s} /><Delete s={s} /></> }] : []),
   ];
-  // What it is, how it runs, who gets what, and this environment. An app without health checks runs from its size on.
-  const starts = [sections.some((x) => x.id === "health") ? "health" : "size", "live", "environment"];
+  // What it is, how it runs, who gets what, and this environment. How it runs begins with the first of these three it has.
+  const starts = [["health", "counts", "size"].find((id) => sections.some((x) => x.id === id)), "live", "environment"];
   return <SettingsPage key={env.name} sections={sections.map((x) => (starts.includes(x.id) ? { ...x, group: true } : x))} kept={kept} />;
 }
 
@@ -185,6 +187,7 @@ function Delete({ s: { service, env } }: { s: S }) {
       says={
         <>
           It stops in {listed(all.length > 4 ? [...all.slice(0, 3), `${all.length - 3} more`] : all)}, and its deployments, logs and variables go with it.
+          {service.run.volume && ` After 48 hours ${all.length > 1 ? "their disks are" : "its disk is"} deleted for good.`}
           {own.length > 0 && ` ${listed(own.length > 3 ? [...own.slice(0, 2), `${own.length - 2} more`] : own)} ${own.length === 1 ? "stops" : "stop"} answering.`}
           {users.length > 0 && ` ${listed(users)} ${users.length === 1 ? "uses" : "use"} it, and can't any more.`}
         </>

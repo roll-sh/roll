@@ -19,6 +19,8 @@ export function Calls() {
   const { up, calls, manages, nameOf } = useOpenServer();
   const { asked, go } = usePageAddress();
   const only = asked.show === "failed";
+  // What was kept while keeping was on, and is there until its time is over.
+  const before = !up.recording && asked.show === "kept";
   const chips = [
     ["of", asked.of],
     ["by", asked.by && nameOf(asked.by)],
@@ -26,7 +28,7 @@ export function Calls() {
   return (
     <div className="mu">
       <div className="mu-top">
-        <h2>{!calls.value ? "Calls" : calls.value.own ? "Your calls" : "Everybody's calls"}</h2>
+        <h2>{before ? "Calls kept before" : !calls.value ? "Calls" : calls.value.own ? "Your calls" : "Everybody's calls"}</h2>
         <div className="mu-filters">
           {chips.map(
             ([key, says]) =>
@@ -37,12 +39,17 @@ export function Calls() {
                 </button>
               ),
           )}
-          <button className="rp-place" aria-pressed={!only} onClick={() => go({ show: null, item: null })}>
+          <button className="rp-place" aria-pressed={!only && !before} onClick={() => go({ show: null, item: null })}>
             All
           </button>
           <button className="rp-place" aria-pressed={only} onClick={() => go({ show: "failed", item: null })}>
             Failed
           </button>
+          {before && (
+            <button className="rp-place" aria-pressed>
+              Kept before
+            </button>
+          )}
         </div>
       </div>
       <Heard of={calls} what="its calls">
@@ -58,6 +65,8 @@ export function Calls() {
                 </ul>
               ) : list.length ? (
                 <p className="mu-quiet mu-none">{only ? "None of these failed." : "None like that."}</p>
+              ) : before ? (
+                <p className="mu-quiet mu-none">None of them is left.</p>
               ) : (
                 <div className="mu-start">
                   <Say title="No calls yet">Connect an agent, and what it calls shows up here.</Say>
@@ -68,7 +77,9 @@ export function Calls() {
                 <span>
                   {up.recording
                     ? `Kept for ${up.recording.retention_days} days, since ${dated(up.recording.set_at)}. Calls over a limit or without a sign-in aren't listed.`
-                    : `${own ? "Only your own calls are here" : "These are everybody's, since you run this roll"}${recorded ? "" : ", from the audit log"}. ${manages ? (own ? "Everybody's can be kept, with what they send and get." : "They can be kept with what they send and get.") : ""}`}
+                    : before
+                      ? "Nothing more is kept. Each of these goes when its time is over."
+                      : `${own ? "Only your own calls are here" : "These are everybody's, since you run this roll"}${recorded ? "" : ", from the audit log"}. ${manages ? (own ? "Everybody's can be kept, with what they send and get." : "They can be kept with what they send and get.") : ""}`}
                 </span>
                 {manages && (
                   <button className="rp-place" onClick={() => go({ place: "settings" })}>

@@ -180,7 +180,7 @@ export function isBase64(s: string) {
   return text.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(text);
 }
 
-/** The logins that are deleted with a host: those that work nowhere else. `ends`: the server does that. An older one leaves them. */
+/** The logins that are deleted with a host: those that work nowhere else. `ends`: the server does that. */
 export function loginsGo(ends: boolean, logins?: { list: readonly Pick<Login, "own">[] }) {
   if (!ends) return "";
   if (!logins) return "The logins that only work here are deleted too. ";

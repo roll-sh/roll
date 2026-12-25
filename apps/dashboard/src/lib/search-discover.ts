@@ -54,8 +54,6 @@ export interface DiscoverState {
 
 /** The documents a page of the table shows. */
 export const DISCOVER_PAGE = 50;
-/** The documents the field sidebar's top values are counted over (`sampler`'s `shard_size`). */
-export const SAMPLE_SIZE = 500;
 /** The rows a piped query (ES|QL, PPL) returns when it doesn't say. */
 export const PIPED_LIMIT = 100;
 
@@ -106,22 +104,6 @@ export function searchBody(s: DiscoverState, from = 0, size = DISCOVER_PAGE, zon
     ...(sort ? { sort } : {}),
     ...(s.timeField ? { fields: timeValue(s.timeField) } : {}),
     ...(s.timeField && from === 0 ? { aggs: { over_time: { auto_date_histogram: { field: s.timeField, buckets: 60, time_zone: zone } } } } : {}),
-  };
-}
-
-/** The top values of one field over a sample of the view's matching documents (about
- * [`SAMPLE_SIZE`] a shard: `sampler` keeps each shard's best, which are all equal under filters). */
-export function sampleBody(s: Pick<DiscoverState, "query" | "filters" | "range" | "timeField">, field: string, size = 5): Record<string, unknown> {
-  return { size: 0, query: viewQuery(s), aggs: { sample: { sampler: { shard_size: SAMPLE_SIZE }, aggs: { top: { terms: { field, size } } } } } };
-}
-
-/** A field's top values from [`sampleBody`]'s answer, and how many documents were sampled. */
-export function topValues(resp: unknown): { sampled: number; values: { value: string | number | boolean; count: number }[] } {
-  type Bucket = { key: string | number | boolean; key_as_string?: string; doc_count: number };
-  const sample = (resp as { aggregations?: { sample?: { doc_count?: number; top?: { buckets?: Bucket[] } } } } | null)?.aggregations?.sample;
-  return {
-    sampled: sample?.doc_count ?? 0,
-    values: (sample?.top?.buckets ?? []).map((b) => ({ value: b.key_as_string ?? b.key, count: b.doc_count })),
   };
 }
 

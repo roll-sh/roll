@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { ArrowRight, Check, Copy } from "lucide-react";
 import { Switch } from "@/components/agents/ui/switch";
 import { confirmAction } from "@/components/confirm-dialog";
 import { inTurn, onlyMine } from "@/lib/only-mine";
@@ -10,12 +10,13 @@ import { gatewayApi, hookUrlProblem, lastErrorText, NO_LIMITS, RETENTION_DEFAULT
 import { formatCount } from "@/lib/format-count";
 import { useViewer } from "@/lib/viewer";
 import { workspace } from "@/lib/workspace-store";
+import { usePageAddress } from "../address";
 import { useOpenCard } from "../open";
 import { AddLine, Amount, DeleteForGood, Line, Lines, Pick, Setting, SettingsPage, useKept } from "../settings";
 import { Button } from "../states";
 import { showNotice } from "@/lib/notice";
 import { useShownOnce } from "../here";
-import { setServer, useOpenServer } from "./data";
+import { setServer, useCalls, useOpenServer } from "./data";
 import { Theirs } from "./theirs";
 import { dated, sentence, when, whyOf } from "./words";
 
@@ -136,7 +137,9 @@ function Privacy({ kept }: { kept: Kept }) {
   const { up } = useOpenServer();
   const { card } = useOpenCard();
   const change = useChange(kept);
+  const { go } = usePageAddress();
   const days = up.recording?.retention_days ?? 0;
+  const before = !!useCalls(up, true).value?.list.length;
   const mask = up.mask ?? [];
   const [asks, asked] = useState(0);
   /** They're saved as one list, and somebody else may have hidden another meanwhile: only this one changes. */
@@ -174,7 +177,7 @@ function Privacy({ kept }: { kept: Kept }) {
             ? "Who called what, and how it went. What a call sent and got is never kept here, since it's made with a person's own sign-in."
             : days
               ? "Who called what, how it went, and what it sent and got. Admins can open one, and the audit log says who did."
-              : "Nothing is kept now. What was kept before stays until its time is over."
+              : "Nothing is kept now. Once it's on, roll keeps who called what, how it went, and what everybody's calls sent and got. Admins can open one, and the audit log says who did."
         }
         control={
           <>
@@ -182,7 +185,14 @@ function Privacy({ kept }: { kept: Kept }) {
             <Switch checked={days > 0} aria-label="Keep calls" onCheckedChange={(v) => void keep(v ? RETENTION_DEFAULT : 0)} />
           </>
         }
-      />
+      >
+        {!days && before && (
+          <button type="button" className="ls-add" onClick={() => go({ place: "calls", show: "kept" })}>
+            <ArrowRight />
+            What was kept before stays until its time is over
+          </button>
+        )}
+      </Setting>
       <Setting name="Hide in answers" hint={`Agents get dots in its place, and so does whatever is kept. Found by its shape, so ${card.name} can still send some in a form nobody expects.`}>
         <Lines>
           {SENSITIVE_KINDS.map(({ kind, label, masked }) => {
@@ -327,7 +337,7 @@ function About() {
   const c = up.credential;
   const facts: (readonly [string, string | null | undefined])[] = [
     ["Address", up.origin],
-    ["Sign-in", up.auth === "oauth" ? `Everybody's own${up.oauth?.issuer ? `, at ${up.oauth.issuer.replace(/^https?:\/\//, "")}` : ""}` : "The project's key"],
+    ["Sign-in", up.auth === "oauth" ? `Everybody's own${up.oauth?.issuer ? `, at ${up.oauth.issuer.replace(/^https?:\/\//, "")}` : ""}` : up.project ? "The project's key" : "One key, of whoever runs this roll"],
     ["Asks for", up.oauth?.scopes],
     ["Key", c && `${!c.ref ? "Kept by roll" : manages ? c.ref : "A secret of the project"}, sent as ${c.header}${c.scheme ? ` ${c.scheme}` : ""}`],
     ["App", up.service ? `${up.service.environment}, at ${up.service.path}` : up.stdio && `mcp-${up.name}, which roll runs`],

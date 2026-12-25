@@ -9,7 +9,7 @@ The rest is design.
 
 Code: `crates/search-es/src/xpack/entsearch/experiments.rs` (configuration, assignment, events),
 `crates/search-es/src/analytics.rs` (the counts), `crates/search-control/src/analytics.rs` (the
-results and the z-test), the Relevance tab's Experiments (`components/search/analytics.tsx`).
+results and the z-test), Search words' tests (`components/resource/search/words-tests.tsx`).
 Where this design or the request left a choice open, the stricter one:
 
 - **Where an experiment lives.** On the search application itself, as roll's extension of its

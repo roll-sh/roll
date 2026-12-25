@@ -4,6 +4,7 @@ import { PlaceTools } from "../named";
 import { Outline } from "../outline";
 import { Heard, Say } from "../states";
 import type { Desk } from "./desk";
+import { windowOf } from "./figures";
 import { Goal } from "./figures-goal";
 import { Instances } from "./figures-instances";
 import { Disk, Own, OwnOff } from "./figures-own";
@@ -17,7 +18,7 @@ import { Environments } from "./parts";
 import "./figures.css";
 
 /** How long the numbers that aren't about a range go back. */
-const FIXED: Partial<Record<SubjectId, string>> = { routes: "The last hour", instances: "The last hour", goal: "The last 28 days", disk: "The last week" };
+const FIXED: Partial<Record<SubjectId, string>> = { routes: "The last hour", instances: "The last hour", disk: "The last week" };
 
 /**
  * Where somebody digs. Every question about the app has its answer beside its name, and the one that's
@@ -28,7 +29,7 @@ export function Numbers({ desk }: { desk: Desk }) {
   const figures = useAllFigures(desk);
   const { open, subjects, range, short, at } = figures;
   const env = app.env.value;
-  const fixed = open && FIXED[open];
+  const fixed = open === "goal" ? `The last ${windowOf(figures.goal.value?.slo ?? figures.run?.slo)}` : open && FIXED[open];
   const list = useRef<HTMLElement>(null);
   const been = useRef(false);
   // On a phone the list is a strip that scrolls: what's open is brought into it.

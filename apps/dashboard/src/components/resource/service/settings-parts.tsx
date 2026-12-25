@@ -304,6 +304,11 @@ function unfit(form: HTMLFormElement): string | undefined {
 }
 type FieldProps = Omit<ComponentProps<"input">, "name"> & { name: string; /** What it asks for. */ says: string; wide?: boolean };
 export const Field = ({ says, wide, ...rest }: FieldProps) => <input placeholder={says} aria-label={says} data-wide={wide || undefined} autoComplete="off" spellCheck={false} {...rest} />;
+const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+/** Which requests to a route are meant: "" is all of them. */
+export const Method = ({ value, onChange }: { value: string; onChange: (method: string) => void }) => (
+  <Pick label="Which requests" value={value} options={[["", "Any request"], ...[...METHODS, ...(value && !METHODS.includes(value) ? [value] : [])].map((m) => [m, m] as const)] as const} onChange={onChange} />
+);
 /** For a form with more than its placeholders can say: what each one is stands beside it. */
 export const Ask = ({ children, what }: { children: ReactNode; what: string }) => (
   <label className="ap-named">

@@ -31,14 +31,8 @@ const WEBP_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../src/assets
 const SHOTS = {
   canvas: { path: `/dashboard/projects/${SHOP}` },
   // en-GB: the tail's times fit their column without an AM/PM.
-  streams: { path: `/dashboard/streams`, wait: 6000, locale: "en-GB" },
-  service: {
-    path: "/dashboard/apps/svc_web",
-    before: async (page) => {
-      await page.getByText("Build steps", { exact: true }).click();
-      await page.waitForTimeout(500);
-    },
-  },
+  streams: { path: "/dashboard/open/stream/st_orders", wait: 6000, locale: "en-GB" },
+  service: { path: "/dashboard/open/service/svc_web" },
   secrets: { path: `/dashboard/projects/${SHOP}/secrets` },
   search: { path: "/dashboard/search/sc_catalog#discover?view=search-log&tf=%40timestamp&range=24h&col=query&col=results&col=latency_ms&col=country&col=device", wait: 3000, scene: { loaded: true } },
   // The repo's pages load on the server when opened directly, out of the fixtures' reach: open

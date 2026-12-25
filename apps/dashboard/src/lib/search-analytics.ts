@@ -3,8 +3,6 @@
  * which searches find nothing and which results nobody clicks, and the Relevance tab's actions
  * that answer them (a synonym, a query rule).
  */
-import type { RuleDraft } from "./search-relevance";
-import { emptyDraft } from "./search-relevance";
 
 export const ANALYTICS_RANGES = ["24h", "7d", "30d"] as const;
 export type AnalyticsRange = (typeof ANALYTICS_RANGES)[number];
@@ -84,32 +82,11 @@ export interface ExperimentResult {
   variants: VariantResult[];
 }
 
-/** How a comparison reads: "p 0.012, significant", "not yet significant", "not enough data". */
-export function comparisonText(c: Comparison | undefined): string {
-  if (!c) return "baseline";
-  if (c.state === "not_enough_data") return "not enough data";
-  const p = c.p_value == null ? "" : `p ${c.p_value < 0.001 ? "<0.001" : c.p_value.toFixed(3)}, `;
-  return `${p}${c.state === "significant" ? "significant" : "not yet significant"}`;
-}
-
 /** A share in percentage points with its sign, to one decimal: "+2.4", "−0.8", "0.0". */
 function points(v: number): string {
   const p = Math.round(v * 1000) / 10;
   if (p === 0) return "0.0";
   return `${p > 0 ? "+" : "\u2212"}${Math.abs(p).toFixed(1)}`;
-}
-
-/** A rate's interval: "9.1–14.6%"; "" without one. */
-export function intervalText(i: [number, number] | null | undefined): string {
-  if (!i) return "";
-  return `${(i[0] * 100).toFixed(1)}\u2013${(i[1] * 100).toFixed(1)}%`;
-}
-
-/** A difference against the baseline with its interval: "+2.4 pts (−0.3 to +5.1)"; "" without one. */
-export function differenceText(c: Comparison | undefined): string {
-  if (!c || c.difference == null) return "";
-  const i = c.interval ? ` (${points(c.interval[0])} to ${points(c.interval[1])})` : "";
-  return `${points(c.difference)} pts${i}`;
 }
 
 /** An experiment as its application keeps it (`GET _application/search_application/{name}`). */
@@ -134,9 +111,6 @@ export function promotePath(application: string, experiment: string): string {
 
 export type AnalyticsList = "top" | "no_results" | "low_ctr";
 
-/** What a query row's action opens in the Relevance tab. */
-export type Prefill = { kind: "synonym"; query: string } | { kind: "rule"; query: string };
-
 /** A share as a whole percent; a share above zero but under 1% is "<1%", never "0%". */
 export function percent(v: number | null | undefined): string {
   if (v == null) return "—";
@@ -152,50 +126,10 @@ export function analyticsQuery(index: string | null, range: AnalyticsRange): str
   return q.toString();
 }
 
-/** Indices with analytics on, from `GET /_settings/<setting>?flat_settings=true`. */
-export function enabledIndices(settings: Record<string, { settings?: Record<string, unknown> }>): string[] {
-  return Object.entries(settings)
-    .filter(([, v]) => String(v.settings?.[ANALYTICS_SETTING] ?? "false").toLowerCase() === "true")
-    .map(([k]) => k)
-    .sort();
-}
-
 /** One per hour (or day) of the range, zero where nothing was recorded, oldest first. */
 export function fillPoints(a: Pick<SearchAnalytics, "from" | "step_s" | "points">, now = Date.now() / 1000): SearchAnalytics["points"] {
   const by = new Map(a.points.map((p) => [p.at, p]));
   const out: SearchAnalytics["points"] = [];
   for (let at = a.from; at <= now; at += a.step_s) out.push(by.get(at) ?? { at, searches: 0, no_hits: 0, clicks: 0 });
   return out;
-}
-
-/** A synonym rule to start from: the query, then the term it should also match. */
-export function synonymPrefill(query: string): string {
-  return `${query}, `;
-}
-
-/** A rule id from a query: lower-case words joined by dashes, at most 40 characters. */
-export function ruleIdFor(query: string): string {
-  const id = query
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40)
-    .replace(/-+$/, "");
-  return id ? `query-${id}` : "query-rule";
-}
-
-/** A query rule that pins documents when a search's `query_string` is exactly the query. */
-export function rulePrefill(query: string): RuleDraft {
-  return { ...emptyDraft(ruleIdFor(query)), criteria: [{ type: "exact", metadata: "query_string", values: query }] };
-}
-
-/** What the empty state says, by why the list is empty. */
-export function emptyText(list: AnalyticsList, a: SearchAnalytics): string {
-  if (a.totals.searches === 0) return "No searches recorded in this range.";
-  if (list === "no_results") return "Every search found something.";
-  if (list === "low_ctr")
-    return a.totals.clicks === 0
-      ? "No clicks reported yet: send search_click events to see which results people pick."
-      : "No query with results has a click-through under 20%.";
-  return "No searches recorded in this range.";
 }

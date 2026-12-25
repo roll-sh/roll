@@ -8,6 +8,7 @@ import { When } from "./alerts-when";
 import type { Desk } from "./desk";
 import { Goal } from "./figures-goal";
 import type { Figures } from "./figures-read";
+import { Counts } from "./settings-counts";
 import { useSettings } from "./settings-save";
 import { Work } from "./settings-work";
 
@@ -48,11 +49,12 @@ it("keeps the other routes that are watched, and every other alert, when one is 
   render(<When desk={of} />);
   press(/^More to watch for/);
   press("Add a route");
-  type("/checkout", "/pay");
+  // The same route as one that's there, for every request to it.
+  type("/checkout", "/checkout");
   type("Share that fails, in %", "5");
   press("Add");
   await waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
-  expect(sent.mock.calls[0][1].run?.alerts).toMatchObject({ ...alerts, routes: [checkout, users, { route: "/pay", error_pct: 5 }] });
+  expect(sent.mock.calls[0][1].run?.alerts).toMatchObject({ ...alerts, routes: [checkout, users, { route: "/checkout", error_pct: 5 }] });
   press("Stop watching /users");
   await waitFor(() => expect(sent).toHaveBeenCalledTimes(2));
   expect(sent.mock.calls[1][1].run?.alerts).toMatchObject({ ...alerts, routes: [checkout] });
@@ -81,5 +83,23 @@ it("keeps the goals of single routes when the app's own changes", async () => {
   type("Share that should go well, in %", "99.5");
   press("Save");
   await waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
-  expect(sent.mock.calls[0][1]).toEqual({ run: { slo: { ...slo, objective: 99.5 } } });
+  expect(sent.mock.calls[0][1]).toEqual({ run: { slo: { ...slo, objective: 99.5, window_days: 28 } } });
+  press("Add a route");
+  type("/checkout", "/pay");
+  press("Add");
+  await waitFor(() => expect(sent).toHaveBeenCalledTimes(2));
+  expect(sent.mock.calls[1][1]).toEqual({ run: { slo: { ...slo, routes: [...slo.routes, { route: "/pay", objective: 99.9 }] } } });
+  press("Take POST /checkout's goal away");
+  await waitFor(() => expect(sent).toHaveBeenCalledTimes(3));
+  expect(sent.mock.calls[2][1]).toEqual({ run: { slo: { ...slo, routes: [] } } });
+});
+
+it("keeps what else is counted in its log, and names one from its words", async () => {
+  const failed = { name: "payments_failed", pattern: "payment failed" };
+  render(<Set of={desk({ log_metrics: [failed] } as Partial<Run>)}>{(s) => <Counts s={s} />}</Set>);
+  press("Count something");
+  type("payment failed", "Timed out!");
+  press("Add");
+  await waitFor(() => expect(sent).toHaveBeenCalledTimes(1));
+  expect(sent.mock.calls[0][1]).toEqual({ run: { log_metrics: [failed, { name: "timed_out", pattern: "Timed out!" }] } });
 });

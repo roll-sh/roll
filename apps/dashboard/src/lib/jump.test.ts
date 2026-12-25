@@ -1,6 +1,5 @@
 import { expect, it } from "vitest";
-import { KIND_HOME } from "./home-overview";
-import { findJumps, jumpTargets, orgJumps, PAGES } from "./jump";
+import { findJumps, jumpTargets, orgJumps } from "./jump";
 import type { WorkspaceProject } from "./workspace-api";
 import type { ResourceView } from "./workspace-resources";
 
@@ -17,7 +16,6 @@ it("⌘K finds a project, its secrets, a resource and a page by the start of any
   expect(hrefs("cache")[0]).toBe(card);
   expect(hrefs("cache settings")).toEqual([`${card}&place=settings`]);
   expect(findJumps(targets, "cache")[0].hint).toBe("Redis · shop");
-  expect(hrefs("redis")).toContain("/dashboard/redis");
   // Only the products this rolld runs: no Streams page without streams.
   expect(hrefs("streams")).toEqual([]);
   // All of storage is only for whoever runs this roll: nobody is led to a page that turns them away.
@@ -27,17 +25,10 @@ it("⌘K finds a project, its secrets, a resource and a page by the start of any
   expect(hrefs("ache")).toEqual([]);
 });
 
-it("⌘K has a row for all of a kind once their old page is gone, and only for more than one", () => {
-  const { redis } = KIND_HOME;
-  const pages = [...PAGES];
+it("⌘K has a row for all of a kind that has no page for them, and only for more than one", () => {
   const all = (...names: string[]) => findJumps(jumpTargets([], new Map(names.map((n) => [`redis:${n}`, { ...cache, ref: n, name: n }])), new Set(["redis"])), "redis").find((j) => "kind" in j && j.id === "kind:redis");
-  expect(all("a", "b")).toBeUndefined();
-  delete KIND_HOME.redis;
-  PAGES.splice(0, PAGES.length, ...pages.filter((p) => p.href !== redis));
   expect(all("a", "b")).toMatchObject({ label: "Redis", hint: "All 2", kind: "redis" });
   expect(all("a")).toBeUndefined();
-  KIND_HOME.redis = redis;
-  PAGES.splice(0, PAGES.length, ...pages);
 });
 
 /** The same project with an app in it, on a rolld that runs them. */

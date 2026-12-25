@@ -84,7 +84,7 @@ export function SlowSearches() {
       >
         {!!lines.length && !shown && !can.contents && (
           <span className="ns-says ns-onlyadmins">
-            Only people who may open what&apos;s stored see their text. <AskAdmins environment={markOf(c)} />
+            Their text is hidden from you. <AskAdmins environment={markOf(c)} />
           </span>
         )}
         {shown && recorded && <span className="ns-says ns-onlyadmins">Opening the text is recorded</span>}
@@ -381,7 +381,7 @@ function One({ slow: s, text, asking, read, close }: { slow: Slow; text: boolean
           <Text>{pretty}</Text>
         </pre>
       ) : (
-        !text && <p className="ns-reason">{can.contents ? `${s.phase === "index" ? "The document" : "What it looked for"} is read when you ask for it${recorded ? ", and that's recorded" : ""}.` : <>Only people who may open what&apos;s stored see its text. <AskAdmins environment={markOf(c)} /></>}</p>
+        !text && <p className="ns-reason">{can.contents ? `${s.phase === "index" ? "The document" : "What it looked for"} is read when you ask for it${recorded ? ", and that's recorded" : ""}.` : <>Its text is hidden from you. <AskAdmins environment={markOf(c)} /></>}</p>
       )}
       {cut && <p className="ns-reason">Only its beginning is kept, so it can&apos;t be asked again from here.</p>}
       {reason && <p className="ns-reason">{reason}</p>}

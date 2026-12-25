@@ -15,7 +15,7 @@ import { Choice, Folded, Line, Lines, Pick, Setting } from "../../settings";
 import { WhoCan } from "../../who-can";
 import { AppsHere } from "../apps";
 import { CopyIt } from "../copy";
-import { asked, openness, pathOf, rulesOf, setBucket, useBranches, useHere, useInside, why, type Known } from "../data";
+import { asked, isOlder, openness, pathOf, rulesOf, setBucket, useBranches, useHere, useInside, why, type Known } from "../data";
 import { anyone, openInBranches, privateOver, signedStay } from "../files/doing";
 import { moment, some, when } from "../files/words";
 import { nameOf, useFolder, within } from "../folder";
@@ -164,7 +164,7 @@ function Folders({ kept }: { kept: Kept }) {
   const kepts = paths.filter((p) => !anyone(b, p)).map((p) => openInBranches(branches, p));
   // The same for every private folder: said once, over them.
   const once = kepts.length > 1 && kepts.every((k) => k === kepts[0]) ? kepts[0] : undefined;
-  if (!paths.length && !b.private_folders && !edits && !lost) return null;
+  if (b.folders === undefined || (!paths.length && !b.private_folders && !edits && !lost)) return null;
   return (
     <Setting name={b.public ? "Except these folders" : "Folders of their own"} hint={lost ? `They can't be read: a newer server may have written them.${stuck ? ` They can be replaced once ${b.public_access_blocked ? "whoever runs this roll allows public buckets" : "making it public isn't blocked below"}.` : ""}` : paths.length || b.private_folders ? once && `${once}.` : adds === "private" ? "A folder can stay private while the rest is public." : "A folder can be public while the rest is private."}>
       {(paths.length > 0 || !!b.private_folders) && (
@@ -267,7 +267,7 @@ function Opened() {
   const { bucket: b } = useHere();
   const { go } = usePageAddress();
   const { visit } = useFolder();
-  const first = useKnown<OpenedPage>(`${pathOf(b.name)}/opened`, { every: 30_000, read: () => asked(storageApi.opened(b.name)) });
+  const first = useKnown<OpenedPage>(isOlder() ? null : `${pathOf(b.name)}/opened`, { every: 30_000, read: () => asked(storageApi.opened(b.name)) });
   const [older, add] = useState<Older | null>(null);
   const [n, show] = useState(SHOWN);
   const [state, say] = useState<{ busy?: boolean; wrong?: string }>({});
@@ -286,8 +286,8 @@ function Opened() {
       say({ wrong: why(e) });
     }
   };
-  // An older server doesn't write it down.
-  if (noRoute(first.error)) return null;
+  // Only where the server has it.
+  if (isOlder() || noRoute(first.error)) return null;
   const line = (r: OpenedRow) => (
     <Line key={r.id}>
       <Portrait name={r.by.name} size={22} />

@@ -19,17 +19,6 @@ export { useAction };
 
 export type Run = ReturnType<typeof useAction>["run"];
 
-/** Active (in memory) or scaled to zero. */
-export function RedisStateDot({ state }: { state: RedisStatus["state"] | undefined }) {
-  return (
-    <span
-      className={`inline-block size-2 shrink-0 rounded-full ${
-        state === "active" ? "bg-ok" : "border border-line-2 bg-transparent"
-      }`}
-    />
-  );
-}
-
 export function stateLabel(state: RedisStatus["state"] | undefined) {
   return state === "active" ? "active" : "scaled to zero";
 }

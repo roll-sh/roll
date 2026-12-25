@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Plus, Search } from "lucide-react";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/agents/ui/menu";
-import { redisApi, type RedisKey } from "@/lib/redis-api";
+import type { RedisKey } from "@/lib/redis-api";
 import { AskAdmins } from "../people";
 import { Button, Say, Wait } from "../states";
 import { Asleep, BranchMenu } from "./branch-menu";
-import { awake, markOf, useRedis, why } from "./data";
+import { awake, keysOf, markOf, useRedis, why } from "./data";
 import { FillLines, rowsOf, useFill, type Row } from "./fill";
 import { NewKey, OpenKey } from "./key";
 import { bytes, counted, kindOf, kindsOf, leaves, patternOf, startsWith, types } from "./words";
@@ -13,7 +13,7 @@ import { bytes, counted, kindOf, kindsOf, leaves, patternOf, startsWith, types }
 type Search = { match: string; type: string };
 type Listed = Search & { keys: readonly RedisKey[]; cursor: string | null; busy?: boolean; failed?: string };
 
-/** Some of the keys, asked for by somebody. */
+/** Some of the keys, once somebody asks for them. */
 function useListed(id: string) {
   const [listed, set] = useState<Listed | null>(null);
   /** An answer to an older question isn't shown over a newer one. */
@@ -23,7 +23,7 @@ function useListed(id: string) {
       const mine = ++turn.current;
       set({ ...what, keys: from?.keys ?? [], cursor: from?.cursor ?? null, busy: true });
       try {
-        const page = await redisApi.keys(id, { ...what, cursor: from?.cursor ?? "0" });
+        const page = await keysOf(id, { ...what, cursor: from?.cursor ?? "0" });
         if (mine !== turn.current) return;
         // A scan may name a key twice.
         const had = new Set(from?.keys.map((k) => k.key));
@@ -47,6 +47,14 @@ export function Keys() {
   return <In key={db.id} />;
 }
 
+function NotTheirs() {
+  const { db } = useRedis();
+  return (
+    <Say title={db.protected ? "Only admins can list its keys here" : "Your role can't list its keys"}>
+      <AskAdmins environment={markOf(db)} />
+    </Say>
+  );
+}
 function In() {
   const { db, can, looking } = useRedis();
   const up = awake(db);
@@ -136,7 +144,9 @@ function In() {
           </>
         )}
       </div>
-      {!up ? (
+      {!up && !can.contents ? (
+        <NotTheirs />
+      ) : !up ? (
         <Asleep>Looking at its keys wakes it.</Asleep>
       ) : (
         <div className="rd-split">
@@ -144,10 +154,12 @@ function In() {
             {listed ? (
               <>
                 <header>
-                  <button className="rp-place" onClick={back}>
-                    <ArrowLeft />
-                    What fills it
-                  </button>
+                  {fill.value !== null && (
+                    <button className="rp-place" onClick={back}>
+                      <ArrowLeft />
+                      What fills it
+                    </button>
+                  )}
                   <span role="status">{listed.busy && !listed.keys.length ? "Looking" : `${counted(listed.keys.length, "key")}${listed.cursor ? ", and there may be more" : ""}`}</span>
                 </header>
                 {listed.keys.length > 0 && (
@@ -166,8 +178,8 @@ function In() {
                       >
                         <code>{k.key}</code>
                         <span>{kindOf(k.type)}</span>
-                        <span>{leaves(k.ttl_ms)}</span>
-                        <strong>{bytes(k.bytes)}</strong>
+                        <span>{!k.binary && leaves(k.ttl_ms)}</span>
+                        <strong>{!k.binary && bytes(k.bytes)}</strong>
                       </button>
                     ))}
                   </div>
@@ -177,7 +189,7 @@ function In() {
                     {listed.failed}
                   </p>
                 )}
-                {!listed.keys.length && !listed.busy && !listed.failed && !listed.cursor && <Say title="No such key">{listed.match ? "None of its keys has a name like that." : "There's nothing of this type in it."}</Say>}
+                {!listed.keys.length && !listed.busy && !listed.failed && !listed.cursor && <Say title={listed.match || listed.type ? "No such key" : "No keys in it"}>{listed.match ? "None of its keys has a name like that." : listed.type ? "There's nothing of this type in it." : "They show here once something writes to it."}</Say>}
                 {(listed.cursor || listed.failed) && (
                   <Button className="rd-more" disabled={listed.busy} onClick={() => void ask({ match: listed.match, type: listed.type }, listed)}>
                     {listed.busy ? "Looking" : listed.failed ? "Try again" : "Look for more"}
@@ -198,7 +210,7 @@ function In() {
                     {fill.value.looked_at < fill.value.keys && `Worked out from ${counted(fill.value.looked_at, "key")}. `}
                     {!can.contents && (
                       <>
-                        Only admins can see the keys&apos; names and open their values. <AskAdmins environment={markOf(db)} />
+                        {db.protected ? "Only admins can list its keys here." : "Your role can't list its keys."} <AskAdmins environment={markOf(db)} />
                       </>
                     )}
                   </p>
@@ -216,9 +228,7 @@ function In() {
                   Find some by name, or list them all.
                 </Say>
               ) : (
-                <Say title="Only admins can see its keys">
-                  <AskAdmins environment={markOf(db)} />
-                </Say>
+                <NotTheirs />
               )
             ) : (
               <Wait />

@@ -98,7 +98,7 @@ export interface NosqlDb {
   /** Point-in-time restore window, seconds. */
   history_retention: number;
   read_only: boolean;
-  /** Only admins open what it holds and change it. A server that doesn't let a project's members in yet says nothing. */
+  /** Only admins change it and get its password. A server that doesn't let a project's members in yet says nothing. */
   protected?: boolean;
   /** How many databases on the other side of `protected` open with this one's password. Only one asked for by itself says it. */
   logins_shared?: number;
@@ -414,13 +414,6 @@ export const RETENTION_OPTIONS = [
   { label: "35 days", value: 35 * 86_400 },
 ];
 
-export const EXPIRY_PRESETS = [
-  { label: "24h", s: 86_400 },
-  { label: "72h", s: 3 * 86_400 },
-  { label: "7d", s: 7 * 86_400 },
-  { label: "30d", s: 30 * 86_400 },
-];
-
 export const EVERY_OPTIONS = [
   { label: "Once", value: 0 },
   { label: "Every hour", value: 3600 },
@@ -459,20 +452,9 @@ export function formatSpan(s: number) {
   return `${s}s`;
 }
 
-/** Long durations, e.g. connection time: `42s`, `12.5 min`, `3.2 h`. */
-export function formatSeconds(s: number) {
-  if (s < 60) return `${Math.round(s)}s`;
-  if (s < 3600) return `${(s / 60).toFixed(1)} min`;
-  return `${(s / 3600).toFixed(1)} h`;
-}
-
 /** Hide the password in a `cql://user:pass@host` URL. */
 export function maskCqlUrl(url: string) {
   return url.replace(/^(cqls?:\/\/[^:/@]*:)[^@]+@/, "$1••••••••@");
-}
-
-export function maskSecret(s: string) {
-  return s.length > 8 ? `${s.slice(0, 4)}••••••••` : "••••••••";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -498,15 +480,6 @@ export function cqlUrl(d: Pick<NosqlDb, "endpoints" | "credentials" | "tls">) {
 
 export const DRIVERS = ["java", "python", "go", "rust", "node", "cqlsh"] as const;
 export type Driver = (typeof DRIVERS)[number];
-
-export const DRIVER_LABEL: Record<Driver, string> = {
-  java: "Java",
-  python: "Python",
-  go: "Go",
-  rust: "Rust",
-  node: "Node.js",
-  cqlsh: "cqlsh",
-};
 
 type SnippetDb = Pick<NosqlDb, "name" | "endpoints" | "credentials" | "tls" | "server_name" | "datacenter">;
 

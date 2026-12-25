@@ -5,7 +5,7 @@ import { splitArgs } from "@/lib/redis-api";
 import { BranchMenu } from "./branch-menu";
 import { Still } from "../doing";
 import { span } from "../postgres/words";
-import { awake, run, useRedis, why } from "./data";
+import { asClient, awake, useRedis, why } from "./data";
 import { counted, written } from "./words";
 
 type Entry = { n: number; line: string; from?: number; text?: string; more?: number; failed?: string; ms?: number };
@@ -63,7 +63,7 @@ function In() {
     say({ from: began });
     ask(true);
     try {
-      const { text, more } = written(await run(db.id, args));
+      const { text, more } = written(await asClient(db.id, args));
       say({ text, more, ms: performance.now() - began });
     } catch (e) {
       say({ failed: why(e), ms: performance.now() - began });

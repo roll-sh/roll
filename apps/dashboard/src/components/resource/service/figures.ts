@@ -1,4 +1,4 @@
-import type { Analytics, AppSeries, CspGroup, Metrics, ProfileFrame, RouteStat, SloIndicator, SloReport, SplitStat, Vital, VitalName, Vitals } from "@/lib/apps-api";
+import type { Analytics, AppSeries, CspGroup, Metrics, ProfileFrame, RouteStat, Slo, SloIndicator, SloReport, SplitStat, Vital, VitalName, Vitals } from "@/lib/apps-api";
 import { formatCount } from "@/lib/format-count";
 import { as, sizeOf } from "../chart";
 import type { Series } from "../numbers";
@@ -87,46 +87,6 @@ export function oddOne(all: readonly SplitStat[]): { it: SplitStat; why: string;
 export const instanceName = (id: string) => id.replace(/^ins_/, "");
 
 /* Over time */
-/** The most steps a chart draws; more of them can't be told apart. */
-const STEPS = 360;
-/**
- * `…/metrics` as the chart reads numbers, for a server that has none of these in `/numbers`. It says 0
- * where nothing was measured, so what can't be a real 0 is left out: a latency without a request, what
- * an instance used while none ran.
- */
-export function seriesOf(m: Metrics): Series {
-  const own = m.step ?? 1;
-  const by = Math.max(1, Math.ceil(m.minutes.length / STEPS));
-  const step_s = own * by * 60;
-  const n = Math.ceil(m.minutes.length / by);
-  const each = <T,>(f: (from: number, to: number) => T) => Array.from({ length: n }, (_, i) => f(i * by, Math.min(m.minutes.length, (i + 1) * by)));
-  const sum = (v: readonly number[], a: number, b: number) => v.slice(a, b).reduce((x, y) => x + y, 0);
-  const most = (v: readonly number[], a: number, b: number) => Math.max(0, ...v.slice(a, b));
-  const awake = each((a, b) => (most(m.instances, a, b) || sum(m.requests, a, b) ? 1 : 0));
-  /** A second of it. */
-  const rate = (v: readonly number[]) => each((a, b) => (awake[a / by] ? sum(v, a, b) / ((b - a) * own * 60) : null));
-  const slow = (v: readonly number[]) => each((a, b) => (sum(m.requests, a, b) ? most(v, a, b) : null));
-  const all = (v: readonly number[]) => v.reduce((a, b) => a + b, 0);
-  const woke = m.cold_start_ms.filter((_, i) => m.cold_starts[i]);
-  const from = (m.minutes[0] ?? 0) * 60;
-  return {
-    range: "24h",
-    step_s,
-    from,
-    to: from + n * step_s,
-    awake,
-    series: {
-      requests: rate(m.requests),
-      latency_p95_ms: slow(m.p95_ms),
-      latency_p99_ms: slow(m.p99_ms),
-      cold_starts: rate(m.cold_starts),
-      cold_start_p95_ms: each((a, b) => (sum(m.cold_starts, a, b) ? most(m.cold_start_ms, a, b) : null)),
-      over_capacity: rate(m.over_capacity),
-      egress_bytes: rate(m.egress_bytes),
-    },
-    totals: { requests: all(m.requests), latency_p99_ms: null, cold_starts: all(m.cold_starts), cold_start_p95_ms: woke.length ? Math.max(...woke) : null, over_capacity: all(m.over_capacity), egress_bytes: all(m.egress_bytes) },
-  } as Series;
-}
 /** Every step with its numbers as they were counted, for a spreadsheet. A step without one stays empty. */
 export function csvOf(n: Series): string {
   const keys = Object.keys(n.series).filter((k) => n.series[k]);
@@ -202,16 +162,18 @@ export function allowOf({ directive, blocked }: Pick<CspGroup, "directive" | "bl
 /* Its goal */
 /** "99.96%", as many digits as tell it from its goal; it never rounds up to 100. */
 export const kept = (v: number) => `${v === 100 ? "100" : (Math.floor(v * 1000) / 1000).toFixed(3).replace(/\.?0+$/, "")}%`;
+/** How far back it counts: "28 days", or "day". */
+export const windowOf = (slo?: Slo | null) => ((slo?.window_days ?? 28) === 1 ? "day" : `${slo?.window_days ?? 28} days`);
 export function sayGoal(r: SloReport): Said {
   const { slo, availability: a, latency: l, burning } = r;
   if (!slo) return { title: "It has no goal" };
-  const days = slo.window_days ?? 28;
+  const last = windowOf(slo);
   if (!a || a.sli === null) return { title: `Its goal is ${slo.objective}%`, text: "Nobody asked it anything yet, so there's nothing to count." };
   const lost = [a, l].filter((x): x is SloIndicator => !!x && (x.budget_left ?? 1) < 0);
   const quick = burning && `In the last ${burning.window === "1h" ? "hour" : "six hours"} ${burning.indicator === "latency" ? "too many were slow" : "requests failed"} ${Math.round(burning.burn_rate)} times as fast as the goal allows.`;
-  if (lost.length) return { title: "It missed its goal", text: quick || `${kept((lost[0].sli ?? 0))} of the requests ${lost[0] === l ? "were fast enough" : "got an answer"} in the last ${days} days. The goal is ${slo.objective}%.`, bad: true };
+  if (lost.length) return { title: "It missed its goal", text: quick || `${kept((lost[0].sli ?? 0))} of the requests ${lost[0] === l ? "were fast enough" : "got an answer"} in the last ${last}. The goal is ${slo.objective}%.`, bad: true };
   if (quick) return { title: "It's using up its room fast", text: quick, bad: true };
-  return { title: "It keeps its goal", text: `${kept(a.sli)} of the requests got an answer in the last ${days} days. The goal is ${slo.objective}%.` };
+  return { title: "It keeps its goal", text: `${kept(a.sli)} of the requests got an answer in the last ${last}. The goal is ${slo.objective}%.` };
 }
 /** How many more may still go wrong before the goal is missed. */
 export const roomOf = (i: SloIndicator, objective: number) => Math.max(0, Math.floor(i.total * (1 - objective / 100)) - i.bad);

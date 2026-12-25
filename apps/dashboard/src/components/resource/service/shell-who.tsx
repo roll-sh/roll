@@ -25,7 +25,8 @@ export function Who({ desk: { app, who } }: { desk: Desk }) {
   // Who's in it now comes first.
   const ins = here.filter((e) => DID[e.kind]).sort((a, b) => Number(open.has(b)) - Number(open.has(a)) || b.at - a.at);
   const ends = here.filter((e) => e.kind === "audit.exec.session");
-  if (!ins.length) return null;
+  // Only where the server says which shell each one was.
+  if (!ins.length || !here.some((e) => e.data.shell)) return null;
   const shown = all ? ins : ins.slice(0, 5);
   return (
     <section>

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
-import { authorizeHref, browser, gatewayApi, needsAcknowledgement, NO_CURATION, offeredKeys, reviewBody, rowKey, withoutLanding, type Curation, type ItemKind, type ReviewRow, type Upstream } from "@/lib/mcp-gateway-api";
+import { authorizeHref, browser, gatewayApi, needsAcknowledgement, NO_CURATION, offeredKeys, reviewBody, reviewRows, rowKey, withoutLanding, type Curation, type ItemKind, type ReviewRow, type Upstream } from "@/lib/mcp-gateway-api";
 import type { Heard } from "@/lib/known";
 import { showNotice } from "@/lib/notice";
 import { ApiError } from "@/lib/roll-api";
@@ -56,23 +56,30 @@ export function useActions(ref: string, name: string, { server, detail, rows }: 
   };
 
   const review: Actions["review"] = async (key, more, read, without) => {
-    const now = [...rows];
-    const picked = new Set([...offeredKeys(now), ...more.map(rowKey)]);
-    if (without) picked.delete(rowKey(without));
     if (!(await deletes(more))) return false;
-    // A review keeps exactly what it names, so what somebody still has to decide about goes with it.
-    const others = now.filter((r) => r.state === "changed" && !picked.has(rowKey(r)) && r !== without);
-    if (others.length) {
-      const [some, it, stays] = [listed(others.map((r) => r.name)), others.length > 1 ? "them" : "it", others.length > 1 ? "They stay" : "It stays"];
-      const yes = await confirmAction(
-        `${without ? `Take ${without.name} off` : `Allow ${listed(more.map((r) => r.name))}`} before you've decided about ${some}? ${stays} off until you allow ${it} too, and what was set for ${it} here is forgotten.`,
-        { action: without ? "Take it off" : "Allow it", keep: "Go back", danger: false },
-      );
-      if (!yes) return false;
-    }
     failed(key);
     work(key);
     try {
+      // A review keeps exactly what it names, so what somebody else allowed meanwhile has to be in it. These go as they were read.
+      const fresh = await gatewayApi.upstream(ref);
+      const these = new Map(more.map((r) => [rowKey(r), r]));
+      const now = (fresh.reachable ? reviewRows(fresh) : rows).map((r) => these.get(rowKey(r)) ?? r);
+      now.push(...more.filter((r) => !now.includes(r)));
+      const picked = new Set([...offeredKeys(now), ...these.keys()]);
+      if (without) picked.delete(rowKey(without));
+      const rest = now.filter((r) => !picked.has(rowKey(r)) && !(without && rowKey(r) === rowKey(without)));
+      const undecided = rest.filter((r) => r.state === "changed");
+      const unseen = rest.filter((r) => r.state === "offered");
+      if (undecided.length || unseen.length) {
+        const does = without ? `Take ${without.name} off` : `Allow ${listed(more.map((r) => r.name))}`;
+        const [it, stays] = undecided.length > 1 ? ["them", "They stay"] : ["it", "It stays"];
+        const goes = unseen.length && `${listed(unseen.map((r) => r.name))} ${unseen.length > 1 ? "go" : "goes"} off with this and can't be allowed again: ${unseen.length > 1 ? "their definitions hold" : "its definition holds"} characters nobody can see.`;
+        const yes = await confirmAction(
+          [undecided.length ? `${does} before you've decided about ${listed(undecided.map((r) => r.name))}? ${stays} off until you allow ${it} too, and what was set for ${it} here is forgotten.` : `${does}?`, goes].filter(Boolean).join(" "),
+          { action: without ? "Take it off" : "Allow it", keep: "Go back", danger: false },
+        );
+        if (!yes) return false;
+      }
       heardDetail(ref, await gatewayApi.review(ref, reviewBody(now, picked, new Set(read ? more.filter(needsAcknowledgement).map(rowKey) : []))));
       await server.again();
       return true;

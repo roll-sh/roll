@@ -12,7 +12,7 @@ import { useOpenCard } from "../../open";
 import { AskAdmins } from "../../people";
 import { Button } from "../../states";
 import { CopyIt } from "../copy";
-import { asked, why } from "../data";
+import { asked, isOlder, why } from "../data";
 import { nameOf } from "../folder";
 import { download } from "./doing";
 import { endOf, kindWord, Sign } from "./look";
@@ -89,9 +89,9 @@ export function Details({ bucket: b, item, pictures, close, move, remove, change
   const { can } = useOpenCard();
   const { path, name, open } = item;
   const info = useAnswer<ObjectInfo>(() => storageApi.object(b.name, path), path + item.at);
-  const links = useAnswer<Pick<LinkList, "links">>(() => (can.contents ? storageApi.links(b.name, { key: path }) : Promise.resolve({ links: [] })), path);
+  const links = useAnswer<Pick<LinkList, "links">>(() => (can.contents && !isOlder() ? storageApi.links(b.name, { key: path }) : Promise.resolve({ links: [] })), path);
   // Links and who opened what, where the server keeps them.
-  const kept = !noRoute(links.error);
+  const kept = !isOlder() && !noRoute(links.error);
   const [seen, see] = useState(open && pictures);
   const [wrong, say] = useState("");
   const address = open ? addressOf(b, path) : `s3://${b.name}/${path}`;
@@ -152,7 +152,7 @@ export function Details({ bucket: b, item, pictures, close, move, remove, change
       {wrong && <p className="bx-wrong">{wrong}</p>}
       {can.contents && <Links bucket={b} path={path} open={open} list={links} kept={kept} />}
       {b.versioning && <Versions bucket={b} path={path} mayDelete={!!remove} changed={changed} />}
-      {i ? <More of={i} bucket={b} /> : info.error && <Unheard what="how it's stored" again={info.again} />}
+      {i ? <More of={i} bucket={b} open={i.public ?? open} /> : info.error && <Unheard what="how it's stored" again={info.again} />}
     </Beside>
   );
 }
@@ -377,7 +377,7 @@ export function GoneDetails({ bucket: b, path, mayDelete, close, changed }: { bu
 }
 
 /** What few need: how it was stored and what goes out with it. */
-function More({ of: i, bucket: b }: { of: ObjectInfo; bucket: Bucket }) {
+function More({ of: i, bucket: b, open }: { of: ObjectInfo; bucket: Bucket; open: boolean }) {
   const lock = i.lock && [i.lock.mode && i.lock.retain_until ? `${i.lock.mode === "COMPLIANCE" ? "by nobody" : "only by who may lift it"} until ${moment(i.lock.retain_until)}` : "", i.lock.legal_hold ? "legal hold" : ""].filter(Boolean).join(", ");
   const rows: [string, string | null | undefined][] = [
     ["Can be deleted", lock],
@@ -394,7 +394,7 @@ function More({ of: i, bucket: b }: { of: ObjectInfo; bucket: Bucket }) {
     ...Object.entries(i.metadata),
     ...Object.entries(i.tags).map(([k, v]): [string, string] => [k, v || "tag"]),
   ];
-  const resized = i.public && b.api_public_url && renders({ dir: false, type: i.content_type }) ? b.api_public_url.replace("/object/public/", "/render/image/public/") + "/" + i.key.split("/").map(encodeURIComponent).join("/") + "?width=480" : null;
+  const resized = open && b.api_public_url && renders({ dir: false, type: i.content_type }) ? b.api_public_url.replace("/object/public/", "/render/image/public/") + "/" + i.key.split("/").map(encodeURIComponent).join("/") + "?width=480" : null;
   return (
     <details className="bx-part">
       <summary>How it&apos;s stored</summary>
@@ -432,10 +432,14 @@ export function FolderDetails({ bucket: b, shelf, item, close, go, move, remove 
   return (
     <Beside title={item.name} close={close}>
       <dl>
-        <dt>Size</dt>
-        <dd>{item.bytes === undefined ? "Not counted yet" : formatBytes(item.bytes)}</dd>
-        <dt>Files</dt>
-        <dd>{item.count?.toLocaleString("en-US") ?? "Not counted yet"}</dd>
+        {!isOlder() && (
+          <>
+            <dt>Size</dt>
+            <dd>{item.bytes === undefined ? "Not counted yet" : formatBytes(item.bytes)}</dd>
+            <dt>Files</dt>
+            <dd>{item.count?.toLocaleString("en-US") ?? "Not counted yet"}</dd>
+          </>
+        )}
         <dt>Who can open it</dt>
         <dd>
           {item.open ? <Globe /> : <Lock />}

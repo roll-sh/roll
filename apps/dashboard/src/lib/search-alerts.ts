@@ -4,7 +4,6 @@
  * the Performance tab says about them.
  */
 
-import { formatLatency, formatRate } from "./search-performance";
 
 export type AlertMetric = "p99_ms" | "p95_ms" | "error_rate" | "throttle_rate" | "request_rate" | "month_cost_usd" | "spend_cap_pct";
 
@@ -47,58 +46,4 @@ export interface AlertDelivery {
   last_error: string | null;
   created_at: number;
   delivered_at: number | null;
-}
-
-/** Which Performance chart a metric belongs beside (none for the month's cost). */
-export type AlertChart = "rate" | "latency" | "errors" | "rejections";
-
-export function chartOf(m: AlertMetric): AlertChart | null {
-  switch (m) {
-    case "request_rate":
-      return "rate";
-    case "p99_ms":
-    case "p95_ms":
-      return "latency";
-    case "error_rate":
-      return "errors";
-    case "throttle_rate":
-      return "rejections";
-    default:
-      return null;
-  }
-}
-
-/** A metric's value as its chart shows it. */
-export function formatAlertValue(m: AlertMetric, v: number | null): string {
-  if (v == null) return "—";
-  switch (m) {
-    case "p99_ms":
-    case "p95_ms":
-      return formatLatency(v);
-    case "error_rate":
-    case "throttle_rate":
-      return `${v < 0.1 && v > 0 ? v.toFixed(2) : v.toFixed(1)}%`;
-    case "request_rate":
-      return `${formatRate(v)}/s`;
-    case "month_cost_usd":
-      return `$${v.toFixed(2)}`;
-    case "spend_cap_pct":
-      return `${Math.round(v)}% of the cap`;
-  }
-}
-
-const LABELS: Record<AlertMetric, string> = {
-  p99_ms: "p99",
-  p95_ms: "p95",
-  error_rate: "5xx",
-  throttle_rate: "429s",
-  request_rate: "requests",
-  month_cost_usd: "this month's cost",
-  spend_cap_pct: "this month's cost",
-};
-
-/** `p99 > 500 ms over 5m`, `this month's cost > $50.00`. */
-export function ruleText(r: Pick<AlertRule, "metric" | "op" | "threshold" | "window">): string {
-  const over = r.window ? ` over ${r.window}` : "";
-  return `${LABELS[r.metric]} ${r.op} ${formatAlertValue(r.metric, r.threshold)}${over}`;
 }

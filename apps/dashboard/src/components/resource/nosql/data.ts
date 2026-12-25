@@ -215,11 +215,7 @@ export function useRecorded() {
   return useKeepsOpened(can.contents ? pathOf(db.id) : null);
 }
 
-/**
- * The branches being reset from here. The server writes a branch's settings back as they were when its reset began, so a
- * change made meanwhile would be undone unseen: a column hidden then would be shown again. Until its reset leaves them
- * alone (the server patch `next`), nothing changes them before it's done.
- */
+/** The branches being reset from here: nothing changes their settings before that's done. */
 const resets = new Set<string>();
 export const RESETTING = "Resetting";
 const unlessReset = (d: NosqlDb) => {

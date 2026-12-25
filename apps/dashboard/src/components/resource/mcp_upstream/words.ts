@@ -188,3 +188,6 @@ export function whyFailed(outcome: string, server: string): string | undefined {
 }
 
 export const leaving = (name: string) => `Sign out at ${name}? Your agents can't use it until you sign in again. Everybody else stays signed in.`;
+
+/** A server of no project, with one key: roll's operator gave it, and nobody else's agents reach it. */
+export const ROLLS_KEY = "Only the agents of whoever runs this roll, with the key they gave it.";

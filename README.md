@@ -6,7 +6,7 @@ Serverless infrastructure for everything.
 
 ```
 apps/
-  dashboard/        TanStack Start app — marketing site (/, /products, /products/<product>, /brand), dashboard (/dashboard, /dashboard/code, /dashboard/databases, /dashboard/streams, /dashboard/tasks, /dashboard/storage, /dashboard/nosql), public repo pages (/<owner>/<repo>)
+  dashboard/        TanStack Start app — marketing site (/, /products, /products/<product>, /brand), dashboard (/dashboard, /dashboard/code, /dashboard/databases, /dashboard/tasks, /dashboard/storage, /dashboard/nosql), public repo pages (/<owner>/<repo>)
 packages/
   brand/            @roll/brand — logo geometry, animation engine, React components, SVG assets
   tasks/            @roll/tasks — TypeScript SDK: client, pull consumer, signature verification, workflows
@@ -462,8 +462,8 @@ curl -N localhost:7070/v1/streams/shop/topics/orders/tail     # Server-Sent Even
 
 Unauthenticated Kafka connections use the `default` stream (`--default-stream`). Other streams
 authenticate with SASL SCRAM-SHA-256/512 or PLAIN using a stream key, and each stream is its own
-isolated cluster: topics, groups, transactions and quotas. `/dashboard/streams` shows throughput, topics,
-partitions (hot vs object-storage bytes), keys, a live tail and the AWS cost next to MSK.
+isolated cluster: topics, groups, transactions and quotas. A stream's page on its project's canvas
+shows throughput, topics, groups, keys and a live tail.
 
 How it works:
 

@@ -1,15 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { BrowserKeyUsage } from "./search-api";
-import { parseOrigins, quickstart, usageSeries } from "./search-browser";
+import { quickstart, readOrigin, usageSeries } from "./search-browser";
 
 describe("browser search", () => {
   it("reads allowed origins as the cluster keeps them, refusing what it would", () => {
-    const r = parseOrigins("HTTPS://Shop.Example.com:443/\nhttp://localhost:3000\n\n/https://.*\\.preview\\.example/\n*\nhttp://localhost:3000");
-    expect(r.errors).toEqual([]);
-    expect(r.origins).toEqual(["https://shop.example.com", "http://localhost:3000", "/https://.*\\.preview\\.example/", "*"]);
-    for (const bad of ["shop.example.com", "ftp://x", "https://x/path", "https://x:0", "/(/"]) {
-      expect(parseOrigins(bad).errors, bad).toHaveLength(1);
-    }
+    const kept = ["HTTPS://Shop.Example.com:443/", "http://localhost:3000", "/https://.*\\.preview\\.example/", "*"].map(readOrigin);
+    expect(kept).toEqual(["https://shop.example.com", "http://localhost:3000", "/https://.*\\.preview\\.example/", "*"].map((origin) => ({ origin })));
+    for (const bad of ["shop.example.com", "ftp://x", "https://x/path", "https://x:0", "/(/"]) expect(readOrigin(bad), bad).toHaveProperty("error");
   });
 
   it("fills the quickstart in with the cluster's endpoint and the new key", () => {

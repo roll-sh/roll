@@ -1,8 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { ahead, saving, setKnown, useKnown, type Heard } from "@/lib/known";
-import { redisApi, type RedisArchive, type RedisDb, type RedisReply, type RedisSettings } from "@/lib/redis-api";
-import { ApiError, call } from "@/lib/roll-api";
+import { noRoute } from "@/lib/not-open";
+import { dataApi, redisApi, RespError, respArray, respText, type RedisArchive, type RedisDb, type RedisKey, type RedisKeys, type RedisReply, type RedisSettings, type Resp } from "@/lib/redis-api";
+import { call } from "@/lib/roll-api";
 import { asksFor, usePageAddress } from "../address";
 import { begun, reworded, wrong, type Doing } from "../doing";
 import { none, numbersAhead, spendAhead, useNumbers, useSpend, type OrNone, type Window } from "../numbers";
@@ -34,8 +35,7 @@ export function databaseAhead(ref: string) {
 
 /** A server that has no such route yet answers as one that keeps no numbers. */
 function orNone<T>(heard: Heard<OrNone<T>>): Heard<OrNone<T>> {
-  const missing = heard.error instanceof ApiError && heard.error.status === 404;
-  return missing ? { ...heard, value: none, error: undefined } : heard;
+  return noRoute(heard.error) ? { ...heard, value: none, error: undefined } : heard;
 }
 export const useRedisNumbers = (id: string | null, window: Window) => orNone(useNumbers(id && pathOf(id), window));
 export const useBill = (id: string, month?: string) => orNone(useSpend(pathOf(id), month));
@@ -59,6 +59,59 @@ export async function run(id: string, command: readonly string[]): Promise<Redis
   const said = await redisApi.command(id, command);
   if (said.error !== undefined) throw new Error(said.error);
   return said.result;
+}
+
+/** Runs one command as any client does: with its own password, read for this and kept nowhere. */
+export async function asClient(id: string, command: readonly string[]): Promise<RedisReply> {
+  const { rest, token } = await accessOf(id);
+  const said = await dataApi({ rest_url: rest, rest_token: token }).run([...command]);
+  if (said.t === "error") throw new RespError(said.v);
+  return told(said);
+}
+/** Bytes that aren't text are written out, and a number too big for one stays as it was sent. */
+function told(r: Resp): RedisReply {
+  if (r.t === "array" || r.t === "map") return respArray(r).map(told);
+  if (r.t === "bool") return r.v;
+  if (r.t === "error") return `(error) ${r.v}`;
+  if (r.t === "int" && Number.isSafeInteger(Number(r.v))) return Number(r.v);
+  return respText(r);
+}
+
+const SOME = 100;
+/** Some of its keys, asked for as any client does: with its own password, read for this and kept nowhere. */
+export async function keysOf(id: string, { match, type, cursor }: { match: string; type: string; cursor: string }): Promise<RedisKeys> {
+  const { rest, token } = await accessOf(id);
+  const api = dataApi({ rest_url: rest, rest_token: token });
+  const found: Resp[] = [];
+  let next = cursor;
+  // A name few keys have takes many looks. After these, somebody says whether to look on.
+  for (let looks = 0; looks < 50 && found.length < SOME; looks++) {
+    const said = await api.run(["SCAN", next, "COUNT", "500", ...(match ? ["MATCH", match] : []), ...(type ? ["TYPE", type] : [])]);
+    if (said.t === "error") throw new RespError(said.v);
+    const [at, keys] = respArray(said);
+    found.push(...respArray(keys));
+    next = respText(at) ?? "0";
+    if (next === "0") break;
+  }
+  const names = found.map((k) => ({ key: respText(k) ?? "", ...(isText(k) ? {} : { binary: true as const }) }));
+  const text = names.filter((n) => !n.binary);
+  const about = await api.pipeline(text.flatMap(({ key }) => [["TYPE", key], ["PTTL", key], ["MEMORY", "USAGE", key]]));
+  const known = text.flatMap(({ key }, i): RedisKey[] => {
+    const [kind, ttl, size] = about.slice(i * 3, i * 3 + 3).map(respText);
+    // It went meanwhile.
+    if (ttl === "-2") return [];
+    return [{ key, type: kind ?? "", ttl_ms: Number(ttl) < 0 ? null : Number(ttl), bytes: Number(size) || 0 }];
+  });
+  return { cursor: next === "0" ? null : next, keys: [...known, ...names.filter((n) => n.binary).map((n) => ({ ...n, type: "", ttl_ms: null, bytes: 0 }))] };
+}
+function isText(name: Resp) {
+  if (name.t !== "bulk") return true;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(name.v);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** A new password, and with `cut` the end of every connection that was opened with the one before. */
@@ -94,11 +147,11 @@ export type Redis = {
   draft: Draft | null;
   setDraft: (draft: Draft | null) => void;
   /** Answers why not, or nothing once it's there. */
-  /** Answers why not, or nothing once it's there. */
   create: (name: string, draft: Draft) => Promise<unknown>;
-  restore: (at: number) => Promise<void>;
+  /** `held`: what it holds until then can be opened afterwards. */
+  restore: (at: number, held: boolean) => Promise<void>;
   /** The last one brought back here, and to when. */
-  restored: { id: string; at: number } | null;
+  restored: { id: string; at: number; before: string } | null;
   remove: (db: Db) => Promise<void>;
   /** Shows it at once and sends it. */
   change: (to: Settings) => Promise<void>;
@@ -196,15 +249,15 @@ export function useActions(ref: string, list: readonly Db[] | undefined, again: 
         }
       },
       restored,
-      restore: async (at) => {
+      restore: async (at, held) => {
         const sure = await confirmAction(
-          `Restore ${db.name} to ${momentAt(at)}? Everything written to it in the last ${theLast(Date.now() / 1000 - at)} is taken back, whoever wrote it. What it holds now can be opened as a branch for as long as its history is kept. Its connections are closed, and its address stays the same.`,
+          `Restore ${db.name} to ${momentAt(at)}? Everything written to it in the last ${theLast(Date.now() / 1000 - at)} is taken back, whoever wrote it. ${held ? "What it holds now can be opened as a branch for as long as its history is kept. " : ""}Its connections are closed, and its address stays the same.`,
           { action: `Restore ${db.name}`, danger: true, word: db.name },
         );
         if (!sure) return;
         await act(db, "Restoring", async () => {
-          await redisApi.restore(db.id, at);
-          setRestored({ id: db.id, at });
+          const { previous_state } = await redisApi.restore(db.id, at);
+          setRestored({ id: db.id, at, before: previous_state });
         });
       },
       remove: async (d) => {

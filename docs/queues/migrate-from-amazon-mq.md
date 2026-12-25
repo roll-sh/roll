@@ -137,9 +137,8 @@ roll queues migrate --stop
 
 ## Cost
 
-The dashboard's **Queues → Usage** page (`/dashboard/queues/usage`) and `roll queues usage`
-price your metered workload on roll. They also show what the same workload would cost on an
-Amazon MQ 3-node cluster, which is billed while idle. The figures come from the code's current
+`roll queues usage` prices your metered workload on roll. It also shows what the same workload
+would cost on an Amazon MQ 3-node cluster, which is billed while idle. The figures come from the code's current
 price tables, so read them there rather than from this page.
 
 ## Differences / not supported

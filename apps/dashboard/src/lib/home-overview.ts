@@ -10,14 +10,7 @@ type Inventory = ReadonlyMap<string, ResourceView>;
 
 /** The page with every one of a kind, until its resources open pages of their own: its line goes with that page. */
 export const KIND_HOME: Partial<Record<ResourceKind, string>> = {
-  service: "/dashboard/apps",
   postgres: "/dashboard/databases",
-  redis: "/dashboard/redis",
-  nosql: "/dashboard/nosql",
-  search: "/dashboard/search",
-  stream: "/dashboard/streams",
-  bucket: "/dashboard/storage",
-  queue: "/dashboard/queues",
   tasks: "/dashboard/tasks",
   repo: "/dashboard/code",
   mcp_upstream: "/dashboard/access",

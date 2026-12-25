@@ -15,8 +15,8 @@ type Left = Replayed["left"][number];
 type Target = { target_exchange?: string; target_routing_key?: string };
 /** What was sent, what couldn't go, and what wasn't tried after that. */
 export type Went = { went: number; stayed: number; untried: number; left: readonly Left[]; more: boolean; /** The queue went away in the middle. */ lost?: boolean };
-/** The server sends about a hundred a second, and the button says how far it is after each call. */
-const most = 200;
+/** About a second's work for the server, and the button says how far it is after each call. */
+const most = 100;
 
 /** Sends failed messages again, a call at a time. It stops after one with some that can't go: tried twice, a message can arrive twice. */
 export async function sendAgain(ask: (body: object) => Promise<Replayed>, n: number, target: Target, heard: (went: number) => void = () => {}): Promise<Went> {

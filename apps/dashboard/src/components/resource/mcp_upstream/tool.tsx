@@ -139,7 +139,7 @@ export function Tool({ row }: { row: ReviewRow }) {
             </div>
           )}
         </dl>
-        {row.action && beyond(project.role, row.action) && <p>Your agents can&apos;t call it: a {project.role} only {project.role === "viewer" ? "reads" : "reads and writes"}.</p>}
+        {row.action && beyond(up, project.role, row.action) && <p>Your agents can&apos;t call it: a {project.role} only {project.role === "viewer" ? "reads" : "reads and writes"}.</p>}
         {row.action && its && its !== row.action && <p className="mu-quiet">{card.name} says it {does[its].toLowerCase()}. An admin has it count as more.</p>}
         <div className="mu-folds">
           {now && (

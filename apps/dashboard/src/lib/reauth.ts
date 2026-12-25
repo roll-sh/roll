@@ -47,6 +47,9 @@ export function needsReauth(e: unknown): boolean {
   return reauthReason(e) !== null;
 }
 
+/** Whether somebody is being asked for one right now: what they pressed hasn't begun. */
+export const proving = () => asking !== null;
+
 /** Run `once`; when it asks for a recent proof, ask the person to confirm, then run it once more. */
 export async function withReauth<T>(once: () => Promise<T>, asked?: string): Promise<T> {
   const what = doing;

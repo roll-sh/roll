@@ -199,4 +199,4 @@ against RabbitMQ 4; see [docs/benchmarks/queues-scale.md](../benchmarks/queues-s
 - Cross-AZ bytes: a client's connection and its queue's owner may be in different zones (the
   internal RPC); S3 is reached through the VPC's gateway endpoint at no transfer cost.
 - Metering: messages, GB-months stored, connection-hours. Prices are derived from AWS list
-  prices, and the dashboard compares them with Amazon MQ and CloudAMQP for the same workload.
+  prices, and `roll queues usage` compares them with Amazon MQ and CloudAMQP for the same workload.

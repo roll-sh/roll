@@ -2,6 +2,7 @@ import { useCallback, useLayoutEffect, useState, type ReactNode } from "react";
 import { Check, ChevronDown, KeyRound, Plus, X } from "lucide-react";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/agents/ui/menu";
 import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "@/components/agents/ui/popover";
+import { notOpen } from "@/lib/not-open";
 import type { Bucket } from "@/lib/storage-api";
 import { usePageAddress } from "../address";
 import { useOpenCard } from "../open";
@@ -69,7 +70,9 @@ export function Ways({ first, here }: { first?: boolean; here: (bucket: string) 
   const address = (b.public_url ?? b.url).replace(/\/$/, "") + "/";
   return (
     <>
-      {can.contents ? (
+      {notOpen(heard.error) ? (
+        <p className="bk-say">It takes a key, and whoever runs this roll makes them.</p>
+      ) : can.contents ? (
         making || (heard.value && !key) ? (
           <NewKey key={b.name} here={() => here(b.name)} first={first} close={key && (() => make(false))} />
         ) : (
@@ -104,7 +107,7 @@ export function Ways({ first, here }: { first?: boolean; here: (bucket: string) 
           It takes a key, and making one takes the right to open private files. <AskAdmins />
         </p>
       )}
-      {heard.error && !heard.value && (
+      {heard.error && !heard.value && !notOpen(heard.error) && (
         <p className="bk-say">
           Couldn&apos;t read its keys.{" "}
           <button type="button" className="bx-inline" onClick={() => void heard.again()}>

@@ -1,27 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  addFilter,
-  anchorBody,
-  chartBody,
-  chartData,
-  chartOf,
-  edited,
-  esqlText,
-  fromSpec,
-  hashSaved,
-  hashToState,
-  initialState,
-  localTime,
-  pplText,
-  sampleBody,
-  searchBody,
-  stateToHash,
-  surroundingBody,
-  toSpec,
-  viewFields,
-  valuesField,
-  withFilter,
-  type DiscoverState,
+  addFilter, anchorBody, chartBody, chartData, chartOf, edited, esqlText, fromSpec, hashSaved, hashToState, initialState, localTime, pplText, searchBody, stateToHash, surroundingBody, toSpec, viewFields, valuesField, withFilter, type DiscoverState,
 } from "./search-discover";
 
 const NOW = Date.UTC(2026, 10, 26, 12, 0, 0);
@@ -52,11 +31,6 @@ describe("Discover's requests", () => {
   });
 
   it("samples about 500 documents of the view for a field's top 5 values", () => {
-    expect(sampleBody(base, "host.keyword")).toEqual({
-      size: 0,
-      query: searchBody(base).query,
-      aggs: { sample: { sampler: { shard_size: 500 }, aggs: { top: { terms: { field: "host.keyword", size: 5 } } } } },
-    });
     const fields = viewFields({
       fields: {
         _id: { _id: { type: "_id", metadata_field: true, aggregatable: true } },

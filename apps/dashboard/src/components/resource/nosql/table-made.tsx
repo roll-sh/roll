@@ -127,7 +127,7 @@ export function TableMade({ table: t, schema, open }: { table: Table; schema: No
         )}
         {!can.contents && (
           <p className="ns-why">
-            Its rows are for people who may open what&apos;s stored. <AskAdmins />
+            Its rows are hidden from you. <AskAdmins />
           </p>
         )}
       </aside>

@@ -117,7 +117,7 @@ export function Overview() {
         <Now />
       )}
       <div className="rd-bottom" data-alone={spends || awakeFor ? undefined : ""}>
-        {fill.value !== null && <WhatFills fill={fill} />}
+        {fill.value && <WhatFills fill={fill} />}
         {(spends || awakeFor) && (
           <div className="rd-cost">
             {spends && (

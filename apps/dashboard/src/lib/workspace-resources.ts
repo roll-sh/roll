@@ -5,6 +5,7 @@
  * the same rate carried to its end.
  */
 
+import { openHref } from "@/components/resource/address";
 import { appLogo } from "./app-logo";
 import type { Logo } from "./logos";
 import type { Look } from "./look";
@@ -183,7 +184,7 @@ function redis(d: RedisDb): ResourceView {
     holds: { used: d.status.used_memory ?? null, of: d.max_memory_mb * 1024 ** 2 },
     connect: maskRedis(d.redis_url),
     copy: d.redis_url,
-    href: `/dashboard/redis/${encodeURIComponent(d.id)}`,
+    href: openHref(`redis:${d.id}`),
     facts: [
       ["region", d.region],
       ["memory", `${d.max_memory_mb} MB max`],
@@ -209,7 +210,7 @@ function stream(s: StreamInfo): ResourceView {
       ["in", formatBytes(s.throughput.total_in_bytes)],
     ],
     connect: s.bootstrap,
-    href: `/dashboard/streams?stream=${encodeURIComponent(s.id)}`,
+    href: openHref(`stream:${s.id}`),
     facts: [
       ["region", s.region],
       ["topics", String(s.topics)],
@@ -238,7 +239,7 @@ function bucket(b: Bucket): ResourceView {
       ["trash", `${b.recover_days} d`],
     ],
     connect: b.endpoint,
-    href: `/dashboard/storage/${encodeURIComponent(b.name)}`,
+    href: openHref(`bucket:${b.name}`),
     facts: [
       ["region", b.region],
       ["objects", groupDigits(b.objects)],
@@ -268,7 +269,7 @@ function nosql(d: NosqlDb): ResourceView {
       ["datacenter", d.datacenter],
     ],
     connect: d.endpoints.cql,
-    href: `/dashboard/nosql/${encodeURIComponent(d.id)}`,
+    href: openHref(`nosql:${d.id}`),
     facts: [
       ["engine", DIALECT_LABEL[d.dialect]],
       ["datacenter", d.datacenter],
@@ -298,7 +299,7 @@ function search(c: SearchCluster): ResourceView {
       ["stored", formatBytes(c.stored_bytes)],
     ],
     connect: c.url,
-    href: `/dashboard/search/${encodeURIComponent(c.id)}`,
+    href: openHref(`search:${c.id}`),
     facts: [
       ["engine", engine],
       ["user", c.username],
@@ -360,7 +361,7 @@ function vhost(v: VHost): ResourceView {
       ["connections", String(v.connections)],
     ],
     connect: maskUri(v.amqp_url),
-    href: `/dashboard/queues/queues?vhost=${encodeURIComponent(v.name)}`,
+    href: openHref(`queue:${v.name}`),
     facts: [
       ["queues", String(v.queues)],
       ["messages", String(v.messages_ready + v.messages_unacked)],
@@ -410,7 +411,7 @@ export function service(s: Service): ResourceView {
     ],
     ...(env?.active ? { live: { at: env.active.created_at, ...(env.active.revision ? { revision: env.active.revision } : {}) } } : {}),
     connect: env?.url ?? undefined,
-    href: `/dashboard/apps/${encodeURIComponent(s.id)}`,
+    href: openHref(`service:${s.id}`),
     toDeploy: s.environments.filter((e) => e.needs_deploy && e.active && !e.ephemeral).map((e) => e.name),
     facts: [
       ["source", sourceLabel(s.source)],
@@ -437,8 +438,7 @@ export function mcpUpstream(u: Upstream): ResourceView {
       ["tools", String(u.tools.length)],
       ["calls carry", u.auth === "oauth" ? "each sign-in" : "project key"],
     ],
-    // Opened in MCP & access: its review for the project's admins, its tools for its members.
-    href: `/dashboard/access?mcp=${encodeURIComponent(u.id)}`,
+    href: openHref(`mcp_upstream:${u.id}`),
     facts: [
       ["origin", u.origin],
       ["calls carry", auth],

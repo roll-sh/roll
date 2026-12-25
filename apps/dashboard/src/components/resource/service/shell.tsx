@@ -146,7 +146,7 @@ function Closed({ desk, ways, way, pick, button, gone, opened }: ClosedProps) {
             </Folded>
           )}
           {no && <Refused {...no} />}
-          <small>Who opens one, and when, is written down where everybody in the project can see it. What&apos;s typed and printed isn&apos;t. It closes when you leave this page.</small>
+          <small>Who opens one, and when, is written down. What&apos;s typed and printed isn&apos;t. It closes when you leave this page.</small>
         </>
       )}
     </form>

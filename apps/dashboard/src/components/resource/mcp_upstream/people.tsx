@@ -7,7 +7,7 @@ import { useOpenCard } from "../open";
 import { Who } from "../repo/line";
 import { Button, Failed, Wait } from "../states";
 import { dropPerson, setServer, useOpenServer } from "./data";
-import { dated, leaving, when, whyOf } from "./words";
+import { dated, leaving, ROLLS_KEY, when, whyOf } from "./words";
 
 const may = { viewer: "Calls what reads", developer: "Calls what reads and writes", admin: "Calls everything, and decides what's on", owner: "Calls everything, and decides what's on" };
 
@@ -48,9 +48,9 @@ export function People() {
       <div className="mu-top">
         <div>
           <h2>
-            People <small>{people.length}</small>
+            People {people.length > 0 && <small>{people.length}</small>}
           </h2>
-          <p className="mu-quiet">{own ? `Everybody signs in at ${card.name} for themselves, so an agent sees what its person can see there.` : `Every call carries the project's key, so all agents see the same at ${card.name}.`}</p>
+          <p className="mu-quiet">{own ? `Everybody signs in at ${card.name} for themselves, so an agent sees what its person can see there.` : up.project ? `Every call carries the project's key, so all agents see the same at ${card.name}.` : ROLLS_KEY}</p>
         </div>
       </div>
       {state.wrong && (

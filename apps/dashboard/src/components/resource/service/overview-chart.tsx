@@ -4,11 +4,12 @@ import type { Heard } from "@/lib/known";
 import type { NumbersRange } from "@/lib/numbers-api";
 import { searchOf } from "../address";
 import { Chart, Ranges, type Follow, type Below } from "../chart";
-import { none, numbersAhead, useNumbers, useUsual, useWindow, type OrNone, type Series } from "../numbers";
+import { none, numbersAhead, useNumbers, useUsual, useWindow, type Series } from "../numbers";
 import { Spend } from "../spend";
 import { goingOn } from "./backups-model";
 import type { Desk } from "./desk";
 import { liveRun, livesOf } from "./model";
+import { useSeries } from "./minutes";
 import { effectOf, hoursOf, marksOf, numbersAt, readingsOf, readyOf, restsOf, unmeasured, useBill, type Effect } from "./numbers";
 import { envName, memory } from "./words";
 
@@ -49,19 +50,19 @@ export function useFigures(desk: Desk) {
   const day = useUsual(at, began);
   const usual = close ?? day;
   const window = useWindow(asked, usual);
-  const heard = useNumbers(at, window);
+  const heard = useSeries(at, window, app.site);
   const alerts = app.service.value?.run.alerts;
   const first = useMemo(() => Math.min(...[...livesOf(app.deploys.value ?? []).values()].map((l) => l.from)), [app.deploys.value]);
-  const value = useMemo<OrNone<Series> | undefined>(() => (heard.value && heard.value !== none ? readyOf(heard.value, alerts, first) : heard.value), [heard.value, alerts, first]);
-  const of: Heard<OrNone<Series>> = { ...heard, value };
-  return { at, usual, window, began, off: !at || value === none, of };
+  const value = useMemo(() => heard.value && readyOf(heard.value, alerts, first), [heard.value, alerts, first]);
+  const of: Heard<Series> = { ...heard, value };
+  return { at, usual, window, began, of };
 }
 export type Figures = ReturnType<typeof useFigures>;
 
 /** How long the chart is, in the top row. */
-export function HowLong({ desk, figures: { at, usual, window, began, off } }: { desk: Desk; figures: Figures }) {
-  if (off) return null;
-  return <Ranges {...window} since={began} ahead={(range) => numbersAhead(at!, { range })} pick={({ range, to }) => desk.go({ to: null, at: null, ...(to === undefined && { range: range === usual ? null : range }) })} />;
+export function HowLong({ desk, figures: { at, usual, window, began } }: { desk: Desk; figures: Figures }) {
+  if (!at) return null;
+  return <Ranges {...window} since={began} ahead={(range) => numbersAhead(at, { range })} pick={({ range, to }) => desk.go({ to: null, at: null, ...(to === undefined && { range: range === usual ? null : range }) })} />;
 }
 
 /** What it's asked and what that takes, with every deploy where it went live. */
@@ -74,7 +75,7 @@ export function Figure({ desk, figures: { window, began, of }, follow }: { desk:
   const pending = app.pending.value;
   // While another range is on its way the chart keeps the last one, and so what's read from it.
   const last = useRef<Series>(undefined);
-  if (of.value && of.value !== none) last.current = of.value;
+  if (of.value) last.current = of.value;
   const numbers = last.current;
   const run = useSame(useMemo(() => liveRun({ service, env, events: events ?? [], pending }, deploys?.find((d) => d.id === env.active?.id)?.created_at ?? 0), [service, env, events, pending, deploys]));
   const readings = useMemo(() => (numbers ? readingsOf(numbers, run) : []), [numbers, run]);

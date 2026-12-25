@@ -42,7 +42,7 @@ deliberate: it can't collide with a service type Elastic adds later. A crawl is 
 - Branches inherit crawlers waiting for adoption, so a branch never crawls with its parent's
   credentials.
 - Writes go through the cluster, as the user who last configured the connector.
-- Kibana and the dashboard's connectors panel (#318, `components/search/connectors.tsx`) show
+- Kibana and the cluster's page (`components/resource/search/connectors-place.tsx`) show
   crawlers with no extra work.
 
 A separate `/v1/search/…/crawlers` API would have duplicated all of this. As a connector, a
@@ -636,7 +636,7 @@ to see why pages are missing.
 | A rule whose hits nest spends a page's text visits: later rules are dropped and counted, earlier fields stay | unit test in `crawler/html.rs` |
 | A tenant change carries no proof across owners | `search-control/tests/control.rs` (`crawler_site_tokens_follow_the_clusters_project`) |
 | The routes' catalogue rows; the MCP tools | `rolld/tests/auth.rs`; docs/mcp.md and `pnpm test:mcp-sweep` |
-| The dashboard's crawl box | `apps/dashboard/src/components/search/connectors.test.tsx` |
+| The dashboard's crawl box | `apps/dashboard/src/components/resource/search/connectors.test.ts` |
 | `roll search crawler import` | `roll-cli/tests/search.rs` |
 
 ## Phases

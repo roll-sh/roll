@@ -1,7 +1,7 @@
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft, LogIn, LogOut, ShieldCheck, UserRound } from "lucide-react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { cleanCode, passwordProblems } from "@/lib/storage-passwords";
 import { inMs } from "@/lib/storage-api";
@@ -9,6 +9,7 @@ import {
   accountLabel,
   accountsApi,
   acknowledgeEnded,
+  assertSessionLive,
   clearSession,
   consoleApi,
   errorCode,
@@ -27,7 +28,7 @@ import {
 } from "@/lib/storage-session";
 import { AppShell } from "../app-shell";
 import { useMarkActions } from "../mark-state";
-import { btn, EmptyPanel, ErrorNote, input, panel, primary } from "../ui";
+import { btn, Connecting, EmptyPanel, ErrorNote, input, panel, primary } from "../ui";
 import { Field } from "./shared";
 
 export const SIGNIN_HREF = "/dashboard/storage/-/signin";
@@ -39,6 +40,31 @@ export const ROLES_HREF = "/dashboard/storage/-/roles";
 /** The console session (IAM user signed in), or `null` in operator mode. */
 export function useConsoleSession() {
   return useSyncExternalStore(subscribe, () => getSession(), () => null);
+}
+
+/** The list and a bucket's page as they were, for an IAM user signed in here. Everybody else goes to `to` once it's known. */
+export function ForIamUser({ to, children }: { to: string | undefined; children: ReactNode }) {
+  const navigate = useNavigate();
+  const session = useConsoleSession();
+  const was = useRef(false);
+  useEffect(() => {
+    try {
+      assertSessionLive();
+    } catch {
+      // It ran out while nobody was here, which counts as ended below.
+    }
+    // The server knows of no session, so the browser is asked, not the first render.
+    if (getSession()) was.current = true;
+    else if (was.current || sessionEnded()) void navigate({ href: SIGNIN_HREF, replace: true });
+    else if (to) void navigate({ href: to, replace: true });
+  }, [session, to, navigate]);
+  return session ? (
+    children
+  ) : (
+    <AppShell crumb="Storage">
+      <Connecting />
+    </AppShell>
+  );
 }
 
 /** The account the operator acts in (`null`: the default). */
@@ -403,7 +429,7 @@ export function StorageSignIn() {
         )}
         <p className="mt-4 text-[12px] text-subtle">
           Running rolld yourself?{" "}
-          <Link href="/dashboard/storage" className="text-accent hover:underline">
+          <Link href="/dashboard/storage" onClick={acknowledgeEnded} className="text-accent hover:underline">
             Continue as the operator
           </Link>{" "}
           — no sign-in needed.

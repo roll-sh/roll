@@ -15,13 +15,15 @@ vi.mock("./page", async (orig) => ({ ...(await orig<object>()), opensPage: () =>
 vi.mock("./pages", () => ({ ResourcePages: ({ project, cards, add }: { project: WorkspaceProject; cards: Map<string, ResourceView>; add?: () => void }) => <p>{`${project.name}: ${[...cards.values()].map((c) => c.name)}${add ? ", to add" : ""}`}</p> }));
 vi.mock("./add-to-project", () => ({ AddToProject: () => null }));
 const ws = { status: "ready", projects: [] as unknown[], inventory: new Map<string, unknown>(), unread: new Set() };
-vi.mock("@/lib/workspace-store", () => ({ useWorkspace: () => ws, knowEarly: vi.fn(), loadWorkspace: vi.fn() }));
+const keepUp = vi.fn(async () => {});
+vi.mock("@/lib/workspace-store", () => ({ useWorkspace: () => ws, knowEarly: vi.fn(), loadWorkspace: vi.fn(), keepUp: () => keepUp() }));
 
 const { OpenPage } = await import("./open-page");
 const cache = { kind: "redis", ref: "rdb_1", name: "cache" };
 
 beforeEach(() => {
   navigate.mockClear();
+  keepUp.mockReset().mockResolvedValue();
   search = "";
   ws.projects = [];
   ws.inventory = new Map();
@@ -43,7 +45,16 @@ it("shows what's in no project by itself, and offers one", async () => {
   expect(navigate).not.toHaveBeenCalled();
 });
 
-it("says the same of what was never there and of what isn't theirs", () => {
+it("reads everything once more for what it doesn't know, then says the same of what was never there and of what isn't theirs", async () => {
   render(<OpenPage kind="redis" of="rdb_1" />);
-  expect(screen.getByRole("heading").textContent).toBe("Not found");
+  expect(screen.queryByRole("heading")).toBeNull();
+  expect((await screen.findByRole("heading")).textContent).toBe("Not found");
+  expect(keepUp).toHaveBeenCalledTimes(1);
+});
+
+it("opens what was made since everything was read", async () => {
+  keepUp.mockImplementation(async () => void (ws.inventory = new Map([["redis:rdb_1", cache]])));
+  render(<OpenPage kind="redis" of="rdb_1" />);
+  expect(await screen.findByText("Not in a project: cache, to add")).toBeTruthy();
+  expect(screen.queryByText("Not found")).toBeNull();
 });

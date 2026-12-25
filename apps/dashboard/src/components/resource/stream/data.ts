@@ -24,7 +24,8 @@ type Offset = { topic: string; partition: number; committed_offset: number; high
 type GroupAnswer = {
   group_id: string;
   group: { state: string; members: { member_id: string; /** Who it is and where it connects from: only for somebody who may open messages. */ client_id?: string; client_host?: string; assigned: [string, number[]][] }[] } | null;
-  http_consumers: { consumer: string; partitions: { topic: string; partition: number }[] }[];
+  /** Not said right after it was moved: nobody reads for it then. */
+  http_consumers?: { consumer: string; partitions: { topic: string; partition: number }[] }[];
   offsets: Offset[];
   lag: number;
 };
@@ -45,7 +46,7 @@ export function groupOf(a: GroupAnswer): Group {
     on: [...by].map(([topic, parts]) => ({ topic, parts: parts.sort((x, y) => x.partition - y.partition), lag: parts.reduce((n, p) => n + p.lag, 0), last: newest(parts) })).sort((x, y) => y.lag - x.lag || x.topic.localeCompare(y.topic)),
     readers: [
       ...(a.group?.members ?? []).map((m, i): Reader => ({ id: m.member_id, name: m.client_id === undefined ? `Reader ${i + 1}` : m.client_id || m.member_id, from: m.client_host?.replace(/^\//, ""), holds: m.assigned })),
-      ...a.http_consumers.map((c): Reader => {
+      ...(a.http_consumers ?? []).map((c): Reader => {
         const holds = new Map<string, number[]>();
         for (const p of c.partitions) holds.set(p.topic, [...(holds.get(p.topic) ?? []), p.partition]);
         return { id: c.consumer, name: c.consumer, from: "HTTP", holds: [...holds] };

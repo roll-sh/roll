@@ -1,6 +1,7 @@
 import { formatCount } from "@/lib/format-count";
 import { useKnown } from "@/lib/known";
 import { redisApi } from "@/lib/redis-api";
+import { money } from "../spend";
 import { lasted } from "../trace";
 import { pathOf, type Db } from "./data";
 import { bytes } from "./words";
@@ -53,9 +54,27 @@ export function Awake({ of, used }: { of: NonNullable<ReturnType<typeof useAwake
               ))}
             </tr>
             <tr>
+              <th scope="row">Traffic in</th>
+              {of.map((u) => (
+                <td key={u.days}>{bytes(u.net_in_bytes)}</td>
+              ))}
+            </tr>
+            <tr>
               <th scope="row">Traffic out</th>
               {of.map((u) => (
                 <td key={u.days}>{bytes(u.net_out_bytes)}</td>
+              ))}
+            </tr>
+            <tr>
+              <th scope="row">Stored</th>
+              {of.map((u) => (
+                <td key={u.days}>{bytes(u.storage_bytes)}</td>
+              ))}
+            </tr>
+            <tr>
+              <th scope="row">At AWS prices</th>
+              {of.map((u) => (
+                <td key={u.days}>{money(u.cost.total_usd)}</td>
               ))}
             </tr>
           </>

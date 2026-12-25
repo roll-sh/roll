@@ -35,15 +35,23 @@ const SHOWS = { value: "", per_second: "a second", mean: "on average" };
 export function OwnOff({ desk }: { desk: Desk }) {
   const { put, busy } = useMeasure(desk);
   return (
-    <TurnOn title="Numbers the app counts itself" may={desk.rights.deploy} busy={busy} on={() => void put({ traces: true }, { traces: false }, "On. It counts from the next deploy")}>
-      Orders placed, jobs waiting, whatever it knows. An app with OpenTelemetry sends them by itself once this is on, from the next deploy.
-    </TurnOn>
+    <>
+      <TurnOn title="Numbers the app counts itself" may={desk.rights.deploy} busy={busy} on={() => void put({ traces: true }, { traces: false }, "On. It counts from the next deploy")}>
+        Orders placed, jobs waiting, whatever it knows. An app with OpenTelemetry sends them by itself once this is on, from the next deploy.
+      </TurnOn>
+      <p className="an-foot">
+        It has them for Prometheus, or only in its log?
+        <Where desk={desk} item="counts">
+          Read them from there
+        </Where>
+      </p>
+    </>
   );
 }
 export function Own({ desk, figures, own }: { desk: Desk; figures: Figures; own: AppMetrics }) {
   const { asked, go } = desk;
   const [find, setFind] = useState("");
-  if (!own.series.length) return <Say title="It hasn't sent any yet">They come when an app with OpenTelemetry sends metrics to the address roll gives it. That&apos;s from the first deploy after it was turned on.</Say>;
+  if (!own.series.length) return <Say title="There are none yet">{desk.app.env.value?.traces ? "They come when an app with OpenTelemetry sends metrics to the address roll gives it. That's from the first deploy after it was turned on." : "They're read while the app runs, from the first deploy after that was set."}</Say>;
   const words = find.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const found = own.series.filter((s) => words.every((w) => (seriesId(s) + " " + metricName(s.name)).toLowerCase().includes(w)));
   return (
@@ -62,6 +70,11 @@ export function Own({ desk, figures, own }: { desk: Desk; figures: Figures; own:
       </ul>
       {!found.length && <p className="ap-none">None is called that.</p>}
       {own.cut && <p className="ap-none">It sends more than {formatCount(own.series.length)}. These are the first.</p>}
+      <div className="an-foot">
+        <Where desk={desk} item="counts">
+          Where they come from
+        </Where>
+      </div>
     </>
   );
 }

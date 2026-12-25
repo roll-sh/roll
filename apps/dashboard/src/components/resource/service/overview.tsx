@@ -24,15 +24,15 @@ import type { Desk } from "./desk";
 import { Command, DeployButton, upCommand } from "./deploy";
 import { FolderIn, takesFolder } from "./folder";
 import type { Need } from "./model";
-import { aheadOf, liveRun, titleOf, under } from "./model";
+import { aheadOf, titleOf, under } from "./model";
 import { GoBack } from "./go-back";
 import { RunsHere } from "./jobs";
 import { isLost } from "./links";
 import { Cost, Figure, HowLong, useEffectOf, useFigures, type Figures } from "./overview-chart";
-import { At, By, Environments, Limit, useNow } from "./parts";
+import { At, By, Environments, Limit } from "./parts";
 import { DeployRows } from "./rows";
 import { SizeBack } from "./size-back";
-import { ago, envName, from, lostLink, memory, sha, span, stamp, until } from "./words";
+import { ago, envName, from, lostLink } from "./words";
 
 export function Overview({ desk }: { desk: Desk }) {
   const { app } = desk;
@@ -45,7 +45,7 @@ export function Overview({ desk }: { desk: Desk }) {
         {(env) => (
           <>
             <Needs desk={desk} />
-            {!env.active ? <Nothing desk={desk} /> : app.service.value?.run.type === "cron" ? <RunsHere desk={desk} /> : figures.off ? <Now desk={desk} /> : <Figure desk={desk} figures={figures} follow={spent} />}
+            {!env.active ? <Nothing desk={desk} /> : app.service.value?.run.type === "cron" ? <RunsHere desk={desk} /> : !figures.at ? <div className="ap-now" aria-busy="true" /> : <Figure desk={desk} figures={figures} follow={spent} />}
             <div className="ap-bottom" data-three="">
               <Recent desk={desk} />
               <Around desk={desk} />
@@ -170,56 +170,6 @@ export function Taker({ desk, alert }: { desk: Desk; alert: OpenAlert }) {
       {taker.who.kind === "person" && <Portrait name={taker.who.name} size={16} />}
       {taker.name} {taker.me ? "are" : "is"} on it
     </button>
-  );
-}
-
-/** What's live and what it runs on, where the server keeps no numbers of before. */
-function Now({ desk }: { desk: Desk }) {
-  const { app, who, host } = desk;
-  const env = app.env.value!;
-  const service = app.service.value;
-  const deploys = app.deploys.value;
-  const now = useNow(30_000);
-  const live = deploys?.find((d) => d.id === env.active?.id);
-  if (!service || !deploys) return <div className="ap-now" aria-busy="true" />;
-  const run = liveRun({ service, env, events: app.events.value ?? [], pending: app.pending.value }, live?.created_at ?? 0);
-  const up = env.instances.filter((i) => i.state === "running").length;
-  const most = Math.max(run.max_instances, run.min_instances, 1);
-  const going = env.instances.reduce((n, i) => n + i.in_flight, 0);
-  const asleep = env.state === "stopped" || env.state === "suspended";
-  const down = env.state === "crashed" || !!env.crash_loop;
-  const since = live && (live.finished_at ?? live.created_at);
-  const facts: [string, string, string?][] = [];
-  // The top row says that it sleeps. How long waking takes is what the last one took, where that was measured.
-  if (!asleep) facts.push(["Running", String(up), most > 1 ? `of up to ${most}` : undefined]);
-  else if (env.last_cold_start) facts.push(["Last woke in", `${(env.last_cold_start.ms / 1000).toFixed(1)} s`]);
-  facts.push([most === 1 ? "Size" : "Each has", `${run.cpu} CPU`, memory(run.memory_mb)]);
-  if (service.run.type === "web" && !asleep && !down) facts.push(["Answering now", String(going), going === 1 ? "request" : "requests"]);
-  if (env.scaling && env.scaling.backlog !== null) facts.push(["Waiting", String(env.scaling.backlog), "to be worked on"]);
-  return (
-    <section className="ap-now">
-      <div>
-        <h2>{live ? titleOf(live, deploys).title : "An older deployment"}</h2>
-        {live && (
-          <div className="ap-line">
-            <By who={who(live.person ?? live.actor)} />
-            {sha(live.revision) && <code>{sha(live.revision)}</code>}
-            <At ms={since!}>{down || env.paused ? `deployed ${ago(since!)}` : `live for ${span(now - since!)}`}</At>
-          </div>
-        )}
-        {!env.url && host && <Command>{host}</Command>}
-      </div>
-      <dl>
-        {facts.map(([name, value, more]) => (
-          <div key={name}>
-            <dt>{name}</dt>
-            <dd>
-              {value} {more && <small>{more}</small>}
-            </dd>
-          </div>
-        ))}
-      </dl>
-    </section>
   );
 }
 

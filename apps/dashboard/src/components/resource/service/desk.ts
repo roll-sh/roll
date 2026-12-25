@@ -1,10 +1,12 @@
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { appsApi, type DataRollback, type NewDeploy, type VolumeWork } from "@/lib/apps-api";
-import { hostOf, mainEnvironment, PRODUCTION } from "@/lib/apps-services";
+import { env as envPath, hostOf, mainEnvironment, PRODUCTION } from "@/lib/apps-services";
 import { useSession } from "@/lib/accounts-session";
 import { appLogo } from "@/lib/app-logo";
+import { NoAnswer } from "@/lib/in-time";
+import { setKnown } from "@/lib/known";
 import { noticeFailed, showNotice } from "@/lib/notice";
-import { toDo } from "@/lib/reauth";
+import { proving, toDo } from "@/lib/reauth";
 import { service as viewOf } from "@/lib/workspace-resources";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -14,8 +16,8 @@ import { useMay } from "@/components/workspace/may";
 import { problemsOf, take } from "@/components/workspace/team/problem";
 import { Here, usePageAddress, type Change } from "../address";
 import type { Can, PageCard } from "../page";
-import { goingOn } from "./backups-model";
-import { useApp, usePeople, type App, type Deploy } from "./data";
+import { endedAs, goingOn } from "./backups-model";
+import { useApp, usePeople, type App, type Deploy, type Env } from "./data";
 import { packed, type Folder } from "./folder-files";
 import { startsWithout } from "./links";
 import { needsOf, sizeSaid, titleOf, type Do, type Need, type SizeField } from "./model";
@@ -65,11 +67,19 @@ function useDataBack({ id, name, env, again }: App, see?: (deploy: string) => vo
   return { going: going && back, start: set };
 }
 
+/** Longer than this without an answer, it's being done. */
+const SOON = 2_000;
 /** A backup or a restore goes on by itself. Whoever asked for it hears how it ended wherever they are on the page by then. */
-function useDisk({ name, env, show, again }: App, place: string | undefined, see: (backup: string | null) => void) {
+export function useDisk({ id, name, env, show, act, again }: App, me: string | undefined, place: string | undefined, see: (backup: string | null) => void) {
   const mine = useRef<string>(undefined);
-  const latest = useRef(see);
-  latest.current = see;
+  /** Where they are when it's done, with what may be opened from there. Nothing once the page is closed. */
+  const here = useRef<{ place?: string; see?: typeof see }>({});
+  useEffect(() => {
+    here.current = { place, see };
+    return () => void (here.current = {});
+  });
+  /** What was asked for here, by the environment's path, where the answer is all the server says of it. */
+  const [asked, setAsked] = useState<Readonly<Record<string, VolumeWork | undefined>>>({});
   const work = env.value?.volume_work;
   const going = !!goingOn(work);
   const went = useRef(going);
@@ -78,18 +88,65 @@ function useDisk({ name, env, show, again }: App, place: string | undefined, see
     if (went.current && !going) void again();
     went.current = going;
   }, [going, again]);
+  /** The place itself says it too. */
+  const tell = useCallback((text: string) => {
+    const { place, see } = here.current;
+    if (place !== "backups") showNotice({ text, action: see && { label: "See them", run: () => see(null) } });
+  }, []);
   useEffect(() => {
     if (!work?.finished_at || work.id !== mine.current) return;
     mine.current = undefined;
     const made = work.kind === "backup";
-    // The place itself says the rest.
-    if (place === "backups") return void (made && !work.error && latest.current(null));
-    if (work.error) noticeFailed(made ? "Couldn't back it up" : "Couldn't restore its files", new Error(work.error));
-    else showNotice({ text: `The files of ${envName(name)} are ${made ? "backed up" : "restored"}`, action: { label: "See them", run: () => latest.current(null) } });
-  }, [work, place, name]);
-  return (begun: VolumeWork) => {
-    mine.current = begun.id;
-    show({ volume_work: begun });
+    if (made && !work.error && here.current.place === "backups") return here.current.see?.(null);
+    if (!work.error) tell(`The files of ${envName(name)} are ${made ? "backed up" : "restored"}`);
+    else if (here.current.place !== "backups") noticeFailed(made ? "Couldn't back it up" : "Couldn't restore its files", new Error(work.error));
+  }, [work, name, tell]);
+  return {
+    /** What was done last with an environment's disk, or is being done. */
+    workOf: (e: Env): VolumeWork | undefined => e.volume_work ?? asked[envPath(id, e.name)],
+    backUp: async () => {
+      const begun = await act("backup", "Couldn't back it up", () => appsApi.backUp(id, name));
+      if (!begun) return;
+      if ("kind" in begun) {
+        mine.current = begun.id;
+        return show({ volume_work: begun });
+      }
+      // It's there already.
+      if (here.current.place === "backups") here.current.see?.(null);
+      else tell(`The files of ${envName(name)} are backed up`);
+    },
+    /** What was there is backed up first. `from`: another environment, whose backup it is. Answers with what it is by now: begun, or done. */
+    restore: async (to: string, backup: string, from?: string) => {
+      const begun: VolumeWork = { id: `${to}:${Date.now()}`, kind: "restore", actor: me ?? null, backup, from, started_at: Date.now(), finished_at: null };
+      const put = (w?: VolumeWork) => setAsked((all) => ({ ...all, [envPath(id, to)]: w }));
+      const said = from ? `Copy files to ${envName(to)}` : `Restore ${envName(to)}'s files`;
+      try {
+        const answer = await toDo(said, () => {
+          const slow = setInterval(() => {
+            if (proving()) return;
+            clearInterval(slow);
+            put(begun);
+          }, SOON);
+          return appsApi.restore(id, to, backup, from).finally(() => clearInterval(slow));
+        });
+        if ("kind" in answer) {
+          put(undefined);
+          if (to === name) mine.current = answer.id;
+          setKnown<Env>(envPath(id, to), (was) => ({ ...was, volume_work: answer }));
+          return answer;
+        }
+        // It was all done before the answer came, which only names the backup.
+        const ended = endedAs(begun, await appsApi.backups(id, to).catch(() => []), Date.now());
+        put(ended);
+        void again();
+        tell(from ? `${envName(from)}'s files are copied to ${envName(to)}` : `The files of ${envName(to)} are restored`);
+        return ended;
+      } catch (e) {
+        put(undefined);
+        if (here.current.place !== "backups" || e instanceof NoAnswer) noticeFailed(from ? `Couldn't copy them to ${envName(to)}` : "Couldn't restore its files", e);
+        throw e;
+      }
+    },
   };
 }
 
@@ -214,7 +271,7 @@ export function useDesk(card: PageCard, project: WorkspaceProject, can: Can) {
 
   /** Somewhere on this page, in the environment that's chosen. */
   const visit = (place: string | null, more: Record<string, string | null | undefined> = {}) => go({ place, ...more });
-  const follow = useDisk(app, asked.place, (item) => go({ place: "backups", item }, asked.place === "backups"));
+  const disk = useDisk(app, me, asked.place, (item) => go({ place: "backups", item }, asked.place === "backups"));
   const act = {
     ...hand.act,
     /** Its files stay chosen until they're there, to try again. */
@@ -249,16 +306,8 @@ export function useDesk(card: PageCard, project: WorkspaceProject, can: Can) {
       // Going without something is asked everywhere.
       if (await goesOn(without ? PRODUCTION : name, says, "Restart")) await run("restart", "Couldn't restart it", () => appsApi.restart(id, name));
     },
-    backUp: async () => {
-      const begun = await run("backup", "Couldn't back it up", () => appsApi.backUp(id, name));
-      if (begun) follow(begun);
-    },
-    /** What was there is backed up first. */
-    restore: async (backup: string) => {
-      const begun = await toDo(`Restore ${envName(name)}'s files`, () => appsApi.restore(id, name, backup));
-      follow(begun);
-      return begun;
-    },
+    backUp: disk.backUp,
+    restore: disk.restore,
     pause: async () => {
       if (!(await confirmAction(`Pause ${service?.name} in ${envName(name)}? Nobody gets an answer, nothing runs on a schedule, and pushes don't deploy until somebody resumes it.`, { danger: true }))) return;
       await run("pause", "Couldn't pause it", () => appsApi.putEnvironment(id, name, { paused: true }));
@@ -348,5 +397,6 @@ export function useDesk(card: PageCard, project: WorkspaceProject, can: Can) {
     handed,
     handEnv,
     sent,
+    workOf: disk.workOf,
   };
 }

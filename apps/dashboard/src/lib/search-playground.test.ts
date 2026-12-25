@@ -2,19 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import {
-  buildRequest,
-  copyAs,
-  defaultConfig,
-  explainQueries,
-  explainRequest,
-  explanationOf,
-  movementLabel,
-  offerOf,
-  rankMovement,
-  rawFrom,
-  semanticTargets,
-  type Config,
-  type Inputs,
+  buildRequest, copyAs, defaultConfig, explainQueries, explanationOf, offerOf, rankMovement, rawFrom, semanticTargets, type Config, type Inputs,
 } from "./search-playground";
 
 const offer = offerOf([
@@ -113,12 +101,6 @@ test("explain uses _explain, or a search limited to the doc for a semantic query
     parts.map((p) => p.label),
     ["keyword", "semantic"],
   );
-  const kw = explainRequest(".ds-logs-1", "a/b", parts[0].query);
-  assert.equal(kw.path, "/.ds-logs-1/_explain/a%2Fb");
-  assert.deepEqual(JSON.parse(kw.body), { query: parts[0].query });
-  const sem = explainRequest("docs", "a", parts[1].query);
-  assert.equal(sem.path, "/docs/_search");
-  assert.deepEqual(JSON.parse(sem.body).query.bool.filter, [{ ids: { values: ["a"] } }]);
   assert.equal(explainQueries({ ...base, mode: "raw", raw: 'POST /d/_search\n{"knn": {}}' }, q), "Explain accounts for a body's query; this body has none.");
 
   const tree = { value: 2, description: "weight(title:x)", details: [] };
@@ -132,15 +114,15 @@ test("explain uses _explain, or a search limited to the doc for a semantic query
 test("rank movement between A and B", () => {
   const m = rankMovement(["a", "b", "c", "d"], ["c", "b", "e", "a"]);
   assert.deepEqual(
-    [...m.b].map(([k, v]) => [k, movementLabel(v)]),
+    [...m.b],
     [
-      ["c", "↑2"],
-      ["b", "="],
-      ["e", "new"],
-      ["a", "↓3"],
+      ["c", { kind: "up", by: 2 }],
+      ["b", { kind: "same" }],
+      ["e", { kind: "new" }],
+      ["a", { kind: "down", by: 3 }],
     ],
   );
-  assert.deepEqual([...m.a].map(([k, v]) => [k, movementLabel(v)]), [["d", "gone"]]);
+  assert.deepEqual([...m.a], [["d", { kind: "gone" }]]);
 });
 
 test("copy as curl, Python and JavaScript emits the exact request without a key", () => {

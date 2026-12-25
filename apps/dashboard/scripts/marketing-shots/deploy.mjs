@@ -139,7 +139,7 @@ export function prepareDeployment() {
 export const deploymentShots = ["dark", "light"].flatMap((scheme) => Array.from({ length: 7 }, (_, at) => ({
   name: `deploy/${scheme}-${at}`,
   scheme,
-  path: at === 4 ? "/dashboard/apps/svc_web" : `/dashboard/projects/${SHOP}`,
+  path: at === 4 ? "/dashboard/open/service/svc_web" : `/dashboard/projects/${SHOP}`,
   viewport: { width: 1512, height: 756 },
   scale: 2,
   init: prepareDeployment,
