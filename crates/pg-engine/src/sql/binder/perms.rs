@@ -132,6 +132,26 @@ impl Perms {
         if members {
             sub_select_locks(plan, &mut |oid, mode| self.note_lock(oid, mode));
         }
+        // (expand_inherited_rtentry: every member in the mode of the table the query names, and the partitioned
+        // tables between, each before what is under it.)
+        let found = self.locks.split_off(self.named_locks);
+        let above = |oid: u32| cat.table(oid).and_then(|t| t.inherits.first().copied());
+        for (oid, mode) in found {
+            let named = |oid: u32| self.locks[..self.named_locks].iter().find(|l| l.0 == oid).map(|l| l.1);
+            let (mut way, mut top) = (vec![oid], None);
+            while top.is_none()
+                && let Some(p) = above(*way.last().unwrap())
+            {
+                top = named(p);
+                if top.is_none() {
+                    way.push(p);
+                }
+            }
+            // (Under no table the query names: its ancestors aren't the statement's.)
+            way.truncate(if top.is_some() { way.len() } else { 1 });
+            let mode = if top == Some(LockMode::RowShare) { mode.max(LockMode::RowShare) } else { mode };
+            way.into_iter().rev().for_each(|oid| self.note_lock(oid, mode));
+        }
         let tables: Vec<(u32, LockMode)> = self.locks.clone();
         for (oid, mode) in tables {
             if let Some(t) = cat.table(oid) {
@@ -193,10 +213,11 @@ fn plan_locks(plan: &Plan, note: &mut dyn FnMut(u32, LockMode)) {
         }
         Plan::Merge(m) => {
             note(m.rules.table.oid, LockMode::RowExclusive);
-            for m in &m.members {
-                note(m.rules.table.oid, LockMode::RowExclusive);
-            }
-            plan_locks(&m.source, note);
+            // (Those of the target's members that the query reads: the others are pruned.)
+            plan_locks(&m.source, &mut |oid, mode| {
+                let target = m.members.iter().any(|x| x.rules.table.oid == oid);
+                note(oid, if target { mode.max(LockMode::RowExclusive) } else { mode });
+            });
         }
         Plan::Filter { input, .. }
         | Plan::Project { input, .. }

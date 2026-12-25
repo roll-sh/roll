@@ -13,7 +13,7 @@ use crate::catalog::{ConstraintKind, FkAction, IndexKey, Table};
 use crate::error::{Error, Frame, Result, code};
 use crate::sql::expr::{Expr, eval, eval_bool};
 use crate::sql::plan::{
-    BoundIndex, ConflictAction, CopyLines, DeletePlan, InsertPlan, OldNew, PartLeaf, PartRouting,
+    BoundIndex, ConflictAction, CopyLines, DeletePlan, InsertPlan, OldNew, PartLeaf, PartRouter, PartRouting, PartTarget,
     RowMark, TableRules, UpdatePlan, Wait,
 };
 use crate::storage::keys::{encode_value, index_prefix, prefix_end};
