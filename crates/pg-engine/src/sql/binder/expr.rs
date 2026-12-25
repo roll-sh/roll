@@ -859,6 +859,7 @@ impl Binder<'_, '_> {
             let mut rowtype_used: Option<(u32, i16)> = None;
             let mut hit: Option<(Option<i32>, String)> = None;
             let mut lat: u8 = 0;
+            let mut of_target = false;
             let mut rel_seen = false;
             for r in &scope.rels {
                 match qual {
@@ -895,6 +896,7 @@ impl Binder<'_, '_> {
                             rowtype_used = c.rowtype_col;
                             hit = Some((c.src, r.alias.clone()));
                             lat = r.lateral;
+                            of_target = r.target;
                         }
                     }
                     // RETURNING's old / new, and a rule action's, are only reached by name.
@@ -919,6 +921,7 @@ impl Binder<'_, '_> {
                             rowtype_used = c.rowtype_col;
                             hit = Some((c.src, r.alias.clone()));
                             lat = r.lateral;
+                            of_target = r.target;
                         }
                     }
                 }
@@ -1053,6 +1056,7 @@ impl Binder<'_, '_> {
             {
                 found = Some(e);
                 used = u;
+                of_target = scope.rels.iter().any(|r| r.target && r.table.as_ref().is_some_and(|t| t.oid == u.0) && qual.is_none_or(|q| Self::rel_matches(r, q)));
             }
             if found.is_some()
                 && conflict == Some(super::VarConflict::Error)
@@ -1133,6 +1137,7 @@ impl Binder<'_, '_> {
                 // or an updatable view's RETURNING expression hides its identity.
                 *origin = used;
                 self.note_col(used.0, used.1);
+                self.target_read |= of_target;
                 self.note_rowtype_col(rowtype_used);
                 if let Some((src, refname)) = hit
                     && loc >= 0
@@ -1282,6 +1287,7 @@ impl Binder<'_, '_> {
             });
             let exists = r.exists_col;
             let row_ty = r.row_ty.clone();
+            self.target_read |= r.target;
             if r.scalar_row
                 && !self.deparse
                 && let [(_, e)] = cols.as_slice()
@@ -1983,6 +1989,7 @@ impl Binder<'_, '_> {
             whole_var: false,
             scalar_row: false,
             row_ty: None,
+            target: false,
         };
         let mut lvl = super::Level::new();
         lvl.barrier = true;

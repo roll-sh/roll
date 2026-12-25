@@ -881,8 +881,13 @@ impl Session {
                         crate::catalog::quote_ident(st.name())
                     );
                 }
-                let t = match cat.lookup(schema, &rv.relname, &self.state.search_path())? {
-                    Some(Relation::Table(t)) if t.partkey.is_some() || t.is_foreign() => {
+                let found = cat.lookup(schema, &rv.relname, &self.state.search_path())?;
+                let queried = match &found {
+                    Some(Relation::Table(t)) if t.partkey.is_some() => self.copy_as_query(t)?,
+                    _ => false,
+                };
+                let t = match found {
+                    Some(Relation::Table(t)) if t.partkey.is_some() && !queried || t.is_foreign() => {
                         return Err(Error::new(
                             code::WRONG_OBJECT_TYPE,
                             format!(
@@ -2373,6 +2378,12 @@ fn view_column_error(v: &crate::catalog::ViewDef, cols: &[String]) -> Option<Err
 }
 
 impl crate::session::Session {
+    /// Whether COPY TO of `t` is a query, its row security applying to the role (DoCopy): `SELECT ..
+    /// FROM ONLY t`, which a partitioned table may be too (it has no rows of its own).
+    fn copy_as_query(&mut self, t: &Table) -> Result<bool> {
+        Ok(t.rls && self.with_ctx(&[], |ctx| Binder::new(ctx, Vec::new()).rls_enabled(t))?)
+    }
+
     /// What DoCopy (and, for COPY TO, BeginCopyTo before ProcessCopyOptions) refuses about a
     /// COPY's relation and column list: a missing relation, a column list naming no column
     /// or one twice, a relation COPY TO can't read.
@@ -2393,11 +2404,18 @@ impl crate::session::Session {
                     .hint("Try the COPY (SELECT ...) TO variant.")
             })
         };
+        let queried = match &rel {
+            Relation::Table(t) if t.partkey.is_some() && !s.is_from => match self.copy_as_query(t) {
+                Ok(q) => q,
+                Err(e) => return Some(e),
+            },
+            _ => false,
+        };
         match rel {
             Relation::Table(t) => target_columns(&t, cols).err().or_else(|| {
                 if t.is_foreign() {
                     refused("foreign table", &t.name)
-                } else if t.partkey.is_some() {
+                } else if t.partkey.is_some() && !queried {
                     refused("partitioned table", &t.name)
                 } else {
                     None

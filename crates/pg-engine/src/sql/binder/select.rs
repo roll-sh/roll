@@ -3515,6 +3515,7 @@ impl Binder<'_, '_> {
                     log.stars.push((loc, items));
                 }
             }
+            self.target_read |= self.scope().rels.iter().any(|r| r.target && !r.qualified_only);
             for t in &mut out {
                 self.note_col(t.table, t.attnum);
                 t.domain = self.declared_domain(&t.expr);
@@ -3539,6 +3540,7 @@ impl Binder<'_, '_> {
                 continue;
             };
             // (A recursive term's SEARCH / CYCLE columns aren't its reference's `p.*`.)
+            let of_target = r.target;
             let cols: Vec<ScopeCol> = r.cols.iter().filter(|c| !c.hidden && c.attnum != super::AUX_ATTNUM).cloned().collect();
             let items = (self.refs.is_some() && loc >= 0)
                 .then(|| star_items(std::slice::from_ref(r), Some(quals)));
@@ -3557,6 +3559,7 @@ impl Binder<'_, '_> {
                     log.stars.push((loc, items));
                 }
             }
+            self.target_read |= of_target;
             for c in cols {
                 let e = self.lift(lvl, c.expr.clone());
                 self.note_col(c.table, c.attnum);

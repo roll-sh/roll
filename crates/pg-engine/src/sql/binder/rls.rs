@@ -228,14 +228,25 @@ impl Binder<'_, '_> {
         Ok(())
     }
 
-    /// Whether the statement reads columns of `t` (needs SELECT on it, as RETURNING or a
-    /// WHERE does): then SELECT policies apply to its rows too.
-    pub(crate) fn reads_table(&self, t: u32) -> bool {
-        let as_user = self.check_as;
-        self.perms.rels.iter().any(|p| {
-            p.oid == t
-                && p.as_user == as_user
-                && (!p.select_cols.is_empty() || p.privs & crate::catalog::acl::SELECT != 0)
-        })
+    /// Runs `f` as the role whose row security a write to the relation the statement names, `view`'s
+    /// table through it, is under: the owner of the innermost view, the statement's own role with
+    /// security_invoker (rewriteTargetView's checkAsUser).
+    pub(crate) fn as_target_role<R>(&mut self, view: Option<&super::views::ViewBase>, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let saved = self.check_as;
+        if let Some((v, ..)) = view.and_then(|v| v.layers.last()) {
+            self.check_as = if v.option("security_invoker") { self.definer } else { Some(v.owner) };
+        }
+        let r = f(self);
+        self.check_as = saved;
+        r
+    }
+
+    /// Binds a statement that writes, `f`, whose target is its own: a statement in its WITH, or in a
+    /// rule's action, has another.
+    pub(crate) fn for_own_target<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let outer = std::mem::take(&mut self.target_read);
+        let r = f(self);
+        self.target_read = outer;
+        r
     }
 }

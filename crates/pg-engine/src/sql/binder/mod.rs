@@ -457,6 +457,8 @@ pub struct ScopeRel {
     pub scalar_row: bool,
     /// A function in FROM returning a named composite: its whole-row reference's type.
     pub row_ty: Option<DataType>,
+    /// What the statement writes (RETURNING's old and new are it too): `Binder::target_read`.
+    pub target: bool,
 }
 
 /// `ScopeCol::attnum` of a recursive self-reference's SEARCH / CYCLE column: `merged` (not
@@ -871,6 +873,9 @@ pub struct Binder<'b, 'a> {
     pub(crate) expanded: bool,
     /// Role relation privileges are checked as (a view's owner inside its query).
     pub(crate) check_as: Option<u32>,
+    /// The statement being bound reads a column of its target (`ScopeRel::target`): it needs SELECT
+    /// on it, whatever it reads of the same table as another relation.
+    pub(crate) target_read: bool,
     /// Inside an inlined SECURITY DEFINER body: its owner (what current_user is there).
     pub(crate) definer: Option<u32>,
     /// Tables whose policies are being expanded (to catch recursion).
@@ -1120,6 +1125,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             perms: perms::Perms::new(over),
             expanded: false,
             check_as: None,
+            target_read: false,
             definer: None,
             rls_stack: Vec::new(),
             view_stack: Vec::new(),
@@ -3255,6 +3261,7 @@ pub fn table_rel(t: &Arc<Table>, alias: &str, schema: Option<String>) -> ScopeRe
         whole_var: false,
         scalar_row: false,
         row_ty: None,
+        target: false,
     }
 }
 
@@ -3298,6 +3305,7 @@ pub fn derived_rel(alias: &str, cols: &[OutCol], offset: usize) -> ScopeRel {
         whole_var: false,
         scalar_row: false,
         row_ty: None,
+        target: false,
     }
 }
 

@@ -262,6 +262,28 @@ pub fn check_rls(
     Ok(())
 }
 
+/// A new row's row-level security checks, and its row as they read it: another's than the one going in when it
+/// is routed to a partition, whose BEFORE ROW triggers have it first (ExecInsert).
+#[derive(Clone, Copy)]
+pub struct RowRls<'a> {
+    checks: &'a [crate::sql::plan::RlsCheck],
+    as_read: Option<&'a dyn Fn(&[Value]) -> Row>,
+}
+
+impl<'a> RowRls<'a> {
+    pub fn of(checks: &'a [crate::sql::plan::RlsCheck]) -> Self {
+        RowRls { checks, as_read: None }
+    }
+
+    fn check(&self, row: &[Value], ctx: &ExecCtx) -> Result<()> {
+        match self.as_read {
+            _ if self.checks.is_empty() => Ok(()),
+            Some(f) => check_rls(self.checks, &f(row), ctx),
+            None => check_rls(self.checks, row, ctx),
+        }
+    }
+}
+
 /// check_row with these row-level security checks instead of the rules' own.
 pub fn check_row_rls(
     rules: &TableRules,
@@ -269,21 +291,19 @@ pub fn check_row_rls(
     row: &[Value],
     ctx: &ExecCtx,
 ) -> Result<()> {
-    check_row_except(rules, rls, row, &[], ctx)
+    check_row_except(rules, RowRls::of(rls), row, &[], ctx)
 }
 
 /// `check_row_rls`, the domains of the columns in `checked` left out (`new_row_checked`
 /// checked them as the row was formed).
 fn check_row_except(
     rules: &TableRules,
-    rls: &[crate::sql::plan::RlsCheck],
+    rls: RowRls,
     row: &[Value],
     checked: &[usize],
     ctx: &ExecCtx,
 ) -> Result<()> {
-    if !rls.is_empty() {
-        check_rls(rls, row, ctx)?;
-    }
+    rls.check(row, ctx)?;
     let t = &rules.table;
     // The values' domains are checked as the row is formed, before its constraints.
     for (i, d) in rules.domain_checks.iter().enumerate() {
@@ -612,7 +632,7 @@ fn from_leaf(leaf: &PartLeaf, row: &[Value]) -> Row {
 /// root's own checks, then the leaf it belongs to. AFTER ROW events are queued per leaf.
 pub fn insert_routed(
     routing: &PartRouting,
-    rls: &[crate::sql::plan::RlsCheck],
+    rls: RowRls,
     row: Row,
     after: &mut Vec<(usize, AfterRow)>,
     ctx: &ExecCtx,
@@ -731,13 +751,12 @@ fn leaf_arbiters(leaf: &PartLeaf, arbiters: &[u32], ctx: &ExecCtx) -> Vec<u32> {
 
 pub fn insert_routed_oc(
     routing: &PartRouting,
-    rls: &[crate::sql::plan::RlsCheck],
+    rls: RowRls,
     row: Row,
     on_conflict: Option<&crate::sql::plan::OnConflict>,
     after: &mut Vec<(usize, AfterRow)>,
     ctx: &ExecCtx,
 ) -> Result<Routed> {
-    check_rls(rls, &row, ctx)?;
     if let Some(levels) = &routing.check
         && !crate::sql::binder::partition::check_levels(levels, &mut |key| {
             key.iter().map(|e| eval(e, &row, ctx)).collect()
@@ -766,7 +785,12 @@ pub fn insert_routed_oc(
     }
     let (target, vals) = to_leaf(l, row);
     let mut queue = Vec::new();
-    let r = insert_new(&l.rules, &target, vals, &[], leaf_on_conflict(l, on_conflict, ctx).as_ref(), &mut queue, ctx)?;
+    let as_read = |r: &[Value]| {
+        let row = from_leaf(l, r);
+        rls.as_read.map_or_else(|| row.clone(), |f| f(&row))
+    };
+    let rls = RowRls { checks: rls.checks, as_read: Some(&as_read) };
+    let r = insert_new(&l.rules, &target, vals, rls, leaf_on_conflict(l, on_conflict, ctx).as_ref(), &mut queue, ctx)?;
     after.extend(queue.into_iter().map(|a| (leaf, a)));
     Ok(routed(l, leaf, r))
 }
@@ -3126,7 +3150,7 @@ fn fk_parent_action(
                             }
                         }
                         if !partition_ok(&rules, &nrow, ctx)? {
-                            move_row(&rules, routing, &dkey, &crow, nrow, &mut routed_after, ctx)?;
+                            move_row(&rules, &[], routing, &dkey, &crow, nrow, &mut routed_after, ctx)?;
                             continue;
                         }
                     }
@@ -3822,7 +3846,7 @@ fn prepare_insert(
     rules: &TableRules,
     target: &[usize],
     src: Row,
-    rls: &[crate::sql::plan::RlsCheck],
+    rls: RowRls,
     given: Given,
     ctx: &ExecCtx,
 ) -> Result<std::result::Result<Prepared, Inserted>> {
@@ -3882,7 +3906,7 @@ pub fn insert_new(
     rules: &TableRules,
     target: &[usize],
     src: Row,
-    rls: &[crate::sql::plan::RlsCheck],
+    rls: RowRls,
     on_conflict: Option<&crate::sql::plan::OnConflict>,
     after: &mut Vec<AfterRow>,
     ctx: &ExecCtx,
@@ -3896,7 +3920,7 @@ fn insert_new_given(
     rules: &TableRules,
     target: &[usize],
     src: Row,
-    rls: &[crate::sql::plan::RlsCheck],
+    rls: RowRls,
     on_conflict: Option<&crate::sql::plan::OnConflict>,
     given: Given,
     after: &mut Vec<AfterRow>,
@@ -5192,7 +5216,7 @@ impl InsertNode {
                     let row = new_row(rules, &self.plan.target, src, ctx)?;
                     insert_routed_oc(
                         &routing,
-                        &rules.rls_checks,
+                        RowRls::of(&rules.rls_checks),
                         row,
                         self.plan.on_conflict.as_ref(),
                         &mut self.routed_after,
@@ -5248,7 +5272,7 @@ impl InsertNode {
                 rules,
                 &self.plan.target,
                 src,
-                &rules.rls_checks,
+                RowRls::of(&rules.rls_checks),
                 self.plan.on_conflict.as_ref(),
                 Given::of(&self.plan),
                 &mut self.after,
@@ -5528,7 +5552,7 @@ impl InsertNode {
         // (A COPY row's defaults and constraints fail it before it is buffered, as
         // ExecConstraints does in CopyFrom: the buffer's rows before it never go in.)
         let (row, checked) = new_row_checked(rules, &plan.target, src, Given::of(plan), ctx)?;
-        check_row_except(rules, &[], &row, if checked { &plan.target } else { &[] }, ctx)?;
+        check_row_except(rules, RowRls::of(&[]), &row, if checked { &plan.target } else { &[] }, ctx)?;
         // Opening the sink assigns the XID. Defaults and CHECKs on the
         // first row can still see an unassigned XID until the write.
         if let Some(sink) = open {
@@ -5802,7 +5826,12 @@ impl InsertNode {
                                 .detail("The result tuple would appear in a different partition than the original tuple."));
                         }
                         check_rls(rls_new, &from_leaf(l, &g), ctx)?;
-                        update_row_rls(rules, &[], &c.existing, &existing, new, ctx)?
+                        let stored = update_row_rls(rules, &[], &c.existing, &existing, new, ctx)?;
+                        // (The views written through check the row as the root's.)
+                        if !self.plan.rules.view_checks.is_empty() {
+                            check_view_options(&self.plan.rules, &from_leaf(l, &stored), ctx)?;
+                        }
+                        stored
                     }
                     None => update_row_rls(rules, rls_new, &c.existing, &existing, new, ctx)?,
                 };
@@ -6403,6 +6432,7 @@ impl UpdateNode {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn move_row(
     rules: &TableRules,
+    rls: &[crate::sql::plan::RlsCheck],
     routing: &PartRouting,
     dkey: &[u8],
     old: &Row,
@@ -6418,8 +6448,8 @@ pub(super) fn move_row(
         ));
     };
     let me = &*leaf_of(routing, mi, ctx);
-    // (The RLS UPDATE check and the views' check options look at the row as the destination
-    // partition's BEFORE INSERT triggers leave it: after the insert below.)
+    // (The RLS UPDATE check, `rls` over this partition's row, and the views' check options look at the
+    // row as the destination partition's BEFORE INSERT triggers leave it.)
     // ExecCrossPartitionUpdateForeignKey: a foreign key of its own pointing at an ancestor
     // between the source partition and the updated table can't follow the move.
     {
@@ -6476,24 +6506,23 @@ pub(super) fn move_row(
         .iter()
         .map(|m| m.map_or(Value::Null, |j| new[j].clone()))
         .collect();
+    let as_mine = |row: &[Value]| {
+        let mut mine = vec![Value::Null; t.columns.len()];
+        for (m, v) in me.map.iter().zip(row) {
+            if let Some(j) = m {
+                mine[*j] = v.clone();
+            }
+        }
+        mine
+    };
+    let checks = RowRls { checks: rls, as_read: Some(&as_mine) };
     let Some((leaf, stored, key)) = trigger::moving_row(|| {
-        insert_routed(routing, &[], root_row, routed_after, ctx)
+        insert_routed(routing, checks, root_row, routed_after, ctx)
     })?
     else {
         return Ok(None);
     };
-    {
-        let mut moved = vec![Value::Null; t.columns.len()];
-        for (i, m) in me.map.iter().enumerate() {
-            if let Some(j) = m
-                && let Some(v) = stored.get(i)
-            {
-                moved[*j] = v.clone();
-            }
-        }
-        check_rls(&rules.rls_checks, &moved, ctx)?;
-        check_view_options(rules, &moved, ctx)?;
-    }
+    check_view_options(rules, &as_mine(&stored), ctx)?;
     // Foreign keys referencing the partitioned table act on the move as an UPDATE of it
     // (ExecCrossPartitionUpdateForeignKey).
     if trigger::any(&rules.triggers, true, false, tt::UPDATE, ctx) {
@@ -6814,7 +6843,7 @@ impl Node for UpdateNode {
                         let b = crate::ext::postgres_fdw::modify::Back::of(named, &[], tt::UPDATE, &exprs, None);
                         crate::ext::postgres_fdw::modify::routed_back(named, b)
                     };
-                    let moved = move_row(rules, routing, &dkey, &old, new, &mut routed, ctx);
+                    let moved = move_row(rules, &rules.rls_checks, routing, &dkey, &old, new, &mut routed, ctx);
                     if self.plan.inh {
                         self.ordered
                             .extend(routed.into_iter().map(|(k, a)| (Owner::Leaf(k), a)));

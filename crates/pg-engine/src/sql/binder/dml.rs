@@ -776,8 +776,8 @@ impl Binder<'_, '_> {
             self.count_cte_refs(pg_query::NodeEnum::InsertStmt(Box::new(s.clone())));
         }
         match &s.with_clause {
-            Some(w) => self.with_ctes(w, |b| b.bind_insert_body(s)),
-            None => self.bind_insert_body(s),
+            Some(w) => self.with_ctes(w, |b| b.for_own_target(|b| b.bind_insert_body(s))),
+            None => self.for_own_target(|b| b.bind_insert_body(s)),
         }
     }
 
@@ -1056,6 +1056,7 @@ impl Binder<'_, '_> {
             Some(v) => v.scope_rel(&alias),
             None => table_rel(&t, &alias, None),
         };
+        rel.target = true;
         // (Under its own name, `schema.table.col` reaches it too, as in UPDATE / DELETE.)
         match &view {
             Some(v) if alias == v.view.name => {
@@ -1098,16 +1099,20 @@ impl Binder<'_, '_> {
             Ok((oc, returning, cols, old_new))
         })();
         self.level().scope = saved;
+        // (SELECT is needed on the target, so its SELECT policies apply, to read it in RETURNING and for
+        // what ON CONFLICT names: transformOnConflictArbiter.)
+        let reads_target = self.target_read || s.on_conflict_clause.as_ref().is_some_and(|c| c.infer.is_some());
         let (on_conflict, returning, cols, old_new) = r?;
         let mut rules = rules;
-        if self.rls_enabled(&t)? {
-            self.rls_checks(&t, super::rls::INSERT, false, false, &mut rules.rls_checks)?;
-            if !crate::sql::binder::ast::returning(&s.returning_clause).is_empty()
-                && self.reads_table(t.oid)
-            {
-                self.rls_checks(&t, super::rls::SELECT, true, false, &mut rules.rls_checks)?;
+        self.as_target_role(view.as_ref(), |b| {
+            if b.rls_enabled(&t)? {
+                b.rls_checks(&t, super::rls::INSERT, false, false, &mut rules.rls_checks)?;
+                if reads_target {
+                    b.rls_checks(&t, super::rls::SELECT, true, false, &mut rules.rls_checks)?;
+                }
             }
-        }
+            Ok(())
+        })?;
         let plan_checks = rules.view_checks.clone();
         let plan = InsertPlan {
             rules,
@@ -1459,18 +1464,17 @@ impl Binder<'_, '_> {
                         None => None,
                     };
                     let (mut rls_existing, mut rls_new) = (Vec::new(), Vec::new());
-                    if self.rls_enabled(t)? {
+                    // (SELECT's too: what the clause infers its index from is read.)
+                    self.as_target_role(view, |b| {
                         use super::rls::{SELECT, UPDATE};
-                        let reads = self.reads_table(t.oid);
-                        self.rls_checks(t, UPDATE, true, true, &mut rls_existing)?;
-                        if reads {
-                            self.rls_checks(t, SELECT, true, true, &mut rls_existing)?;
+                        if b.rls_enabled(t)? {
+                            b.rls_checks(t, UPDATE, true, true, &mut rls_existing)?;
+                            b.rls_checks(t, SELECT, true, true, &mut rls_existing)?;
+                            b.rls_checks(t, UPDATE, false, false, &mut rls_new)?;
+                            b.rls_checks(t, SELECT, true, false, &mut rls_new)?;
                         }
-                        self.rls_checks(t, UPDATE, false, false, &mut rls_new)?;
-                        if reads {
-                            self.rls_checks(t, SELECT, true, false, &mut rls_new)?;
-                        }
-                    }
+                        Ok(())
+                    })?;
                     Ok(ConflictAction::Update {
                         sets,
                         filter,
@@ -1718,6 +1722,19 @@ impl Binder<'_, '_> {
             ));
         }
         Ok(out)
+    }
+
+    /// `rls_checks` for a MERGE's target, through a view as what is under it is checked.
+    fn merge_rls(
+        &mut self,
+        t: &Arc<Table>,
+        view: Option<&super::views::ViewBase>,
+        cmd: char,
+        force_using: bool,
+        conflict: bool,
+        out: &mut Vec<crate::sql::plan::RlsCheck>,
+    ) -> Result<()> {
+        self.as_target_role(view, |b| b.rls_checks(t, cmd, force_using, conflict, out))
     }
 
     /// `SET a = x, (b, c) = (y, z), d = DEFAULT`: (column, expression) pairs.
@@ -2401,6 +2418,7 @@ impl Binder<'_, '_> {
             None => table_rel(t, alias, None),
         };
         rel.key_col = Some(n);
+        rel.target = true;
         if self.want_sys {
             rel.sys_col = Some(n + 1);
         }
@@ -2593,8 +2611,8 @@ impl Binder<'_, '_> {
             self.count_cte_refs(pg_query::NodeEnum::MergeStmt(Box::new(s.clone())));
         }
         match &s.with_clause {
-            Some(w) => self.with_ctes(w, |b| b.bind_merge_body(s)),
-            None => self.bind_merge_body(s),
+            Some(w) => self.with_ctes(w, |b| b.for_own_target(|b| b.bind_merge_body(s))),
+            None => self.for_own_target(|b| b.bind_merge_body(s)),
         }
     }
 
@@ -2640,6 +2658,8 @@ impl Binder<'_, '_> {
         if whens.iter().any(|w| merge_cmd(w) == pb::CmdType::CmdNothing) {
             let oid = view.as_ref().map_or(t.oid, |v| v.view.oid);
             self.require_rel(oid, crate::catalog::acl::SELECT);
+            // (So its SELECT policies apply, as for a column read.)
+            self.target_read = true;
         }
         let alias = rv
             .alias
@@ -2692,7 +2712,18 @@ impl Binder<'_, '_> {
         let saved = std::mem::take(&mut self.level().scope);
         let saved_unreachable = std::mem::take(&mut self.unreachable);
         let saved_merge = std::mem::replace(&mut self.in_merge, true);
-        let r = self.bind_merge_inner(s, &whens, &t, view.as_ref(), &alias, rv);
+        // (Whether it reads its target, which decides if the SELECT policies apply, is known once all
+        // of it is bound: a MERGE that doesn't after all, a rare one, is bound again.)
+        let perms = self.perms.clone();
+        let mut r = self.bind_merge_inner(s, &whens, &t, view.as_ref(), &alias, rv, true);
+        let analyzed_only = self.deps.is_some() || self.refs.is_some() || self.unplanned || self.deparse;
+        if r.is_ok() && !self.target_read && !analyzed_only && self.as_target_role(view.as_ref(), |b| b.rls_enabled(&t))? {
+            self.level().scope = Default::default();
+            self.unreachable = Vec::new();
+            // (Nor what the SELECT policies read: no privilege on it is needed.)
+            self.perms = perms;
+            r = self.bind_merge_inner(s, &whens, &t, view.as_ref(), &alias, rv, false);
+        }
         self.in_merge = saved_merge;
         self.level().scope = saved;
         self.unreachable = saved_unreachable;
@@ -2707,6 +2738,7 @@ impl Binder<'_, '_> {
         view: Option<&super::views::ViewBase>,
         alias: &str,
         rv: &pb::RangeVar,
+        reads: bool,
     ) -> Result<(Plan, Vec<OutCol>)> {
         use crate::sql::plan::{JoinKind, MergeAction, MergeCmd, MergePlan};
         let n = t.columns.len();
@@ -2781,6 +2813,7 @@ impl Binder<'_, '_> {
             None => table_rel(t, alias, None),
         };
         trel.key_col = Some(n);
+        trel.target = true;
         if self.want_sys {
             trel.sys_col = Some(n + 1);
         }
@@ -2861,9 +2894,9 @@ impl Binder<'_, '_> {
                 tp = super::optimize::add_filter(&self.cat, tp, f);
             }
         }
-        let rls = self.rls_enabled(t)?;
+        let rls = self.as_target_role(view, |b| b.rls_enabled(t))?;
         self.rls_sys = trel.sys_col;
-        if rls && let Some(q) = self.rls_using(t, super::rls::SELECT)? {
+        if rls && reads && let Some(q) = self.as_target_role(view, |b| b.rls_using(t, super::rls::SELECT))? {
             // Rows the user can't see never match. (Ahead of a view's quals.)
             tp = super::optimize::add_security_filter(&self.cat, tp, q);
         }
@@ -2918,7 +2951,6 @@ impl Binder<'_, '_> {
         if let Some(v) = view {
             rules.view_checks = v.checks();
         }
-        let reads = self.reads_table(t.oid);
         let mut actions = Vec::new();
         for w in whens {
             let when = merge_when(w);
@@ -2949,13 +2981,13 @@ impl Binder<'_, '_> {
                     let (mut rls_existing, mut rls_new) = (Vec::new(), Vec::new());
                     if rls {
                         use super::rls::{SELECT, UPDATE};
-                        self.rls_checks(t, UPDATE, true, true, &mut rls_existing)?;
+                        self.merge_rls(t, view, UPDATE, true, true, &mut rls_existing)?;
                         if reads {
-                            self.rls_checks(t, SELECT, true, true, &mut rls_existing)?;
+                            self.merge_rls(t, view, SELECT, true, true, &mut rls_existing)?;
                         }
-                        self.rls_checks(t, UPDATE, false, false, &mut rls_new)?;
+                        self.merge_rls(t, view, UPDATE, false, false, &mut rls_new)?;
                         if reads {
-                            self.rls_checks(t, SELECT, true, false, &mut rls_new)?;
+                            self.merge_rls(t, view, SELECT, true, false, &mut rls_new)?;
                         }
                     }
                     MergeCmd::Update {
@@ -2967,9 +2999,9 @@ impl Binder<'_, '_> {
                 pb::CmdType::CmdDelete => {
                     let mut rls_existing = Vec::new();
                     if rls {
-                        self.rls_checks(t, super::rls::DELETE, true, true, &mut rls_existing)?;
+                        self.merge_rls(t, view, super::rls::DELETE, true, true, &mut rls_existing)?;
                         if reads {
-                            self.rls_checks(t, super::rls::SELECT, true, true, &mut rls_existing)?;
+                            self.merge_rls(t, view, super::rls::SELECT, true, true, &mut rls_existing)?;
                         }
                     }
                     MergeCmd::Delete { rls_existing }
@@ -3045,11 +3077,11 @@ impl Binder<'_, '_> {
                     }
                     let mut rls_new = Vec::new();
                     if rls {
-                        self.rls_checks(t, super::rls::INSERT, false, false, &mut rls_new)?;
+                        self.merge_rls(t, view, super::rls::INSERT, false, false, &mut rls_new)?;
                         if !crate::sql::binder::ast::returning(&s.returning_clause).is_empty()
                             && reads
                         {
-                            self.rls_checks(t, super::rls::SELECT, true, false, &mut rls_new)?;
+                            self.merge_rls(t, view, super::rls::SELECT, true, false, &mut rls_new)?;
                         }
                     }
                     MergeCmd::Insert {
@@ -3093,7 +3125,7 @@ impl Binder<'_, '_> {
                 if child.partkey.is_some() || child.temporary && Some(child.schema) != my_temp {
                     continue;
                 }
-                members.push(self.merge_member(t, &child, &actions)?);
+                members.push(self.merge_member(t, &child, &rules, &actions)?);
             }
         }
         // (Through an updatable view, its base table's.)
@@ -3124,6 +3156,7 @@ impl Binder<'_, '_> {
         &mut self,
         parent: &Arc<Table>,
         child: &Arc<Table>,
+        main: &TableRules,
         actions: &[crate::sql::plan::MergeAction],
     ) -> Result<crate::sql::plan::MergeMember> {
         use crate::sql::plan::MergeCmd;
@@ -3152,6 +3185,12 @@ impl Binder<'_, '_> {
         rules
             .triggers
             .retain(|tr| tr.trig.tgtype & crate::catalog::trigger_type::ROW != 0);
+        // (The views' check options over its columns, as `update_member`'s.)
+        rules.view_checks = main
+            .view_checks
+            .iter()
+            .map(|(n, e)| (n.clone(), super::inherit::to_child(e.clone(), parent, child)))
+            .collect();
         let mut update_cols = Vec::new();
         let cmds = actions
             .iter()
@@ -3227,8 +3266,8 @@ impl Binder<'_, '_> {
             self.count_cte_refs(pg_query::NodeEnum::UpdateStmt(Box::new(s.clone())));
         }
         match &s.with_clause {
-            Some(w) => self.with_ctes(w, |b| b.bind_update_body(s)),
-            None => self.bind_update_body(s),
+            Some(w) => self.with_ctes(w, |b| b.for_own_target(|b| b.bind_update_body(s))),
+            None => self.for_own_target(|b| b.bind_update_body(s)),
         }
     }
 
@@ -3339,24 +3378,24 @@ impl Binder<'_, '_> {
             // The members' rows are checked against the named table's policies.
             let mut source = source;
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
-            if let Some(q) = self.rls_using(&t, super::rls::UPDATE)? {
+            let reads = self.target_read;
+            source = self.as_target_role(view.as_ref(), |b| {
                 use super::rls::{SELECT, UPDATE};
-                let reads = self.reads_table(t.oid);
+                let Some(q) = b.rls_using(&t, UPDATE)? else { return Ok(source) };
                 let mut quals = vec![q];
-                if reads {
-                    // (list_append_unique: the same quals once.)
-                    if let Some(q) = self.rls_using(&t, SELECT)?
-                        && !quals.iter().any(|x| x.same_as(&q))
-                    {
-                        quals.push(q);
-                    }
+                // (list_append_unique: the same quals once.)
+                if reads
+                    && let Some(q) = b.rls_using(&t, SELECT)?
+                    && !quals.iter().any(|x| x.same_as(&q))
+                {
+                    quals.push(q);
                 }
-                source = super::optimize::add_security_filter(&self.cat, source, Expr::And(quals));
-                self.rls_checks(&t, UPDATE, false, false, &mut rules.rls_checks)?;
+                b.rls_checks(&t, UPDATE, false, false, &mut rules.rls_checks)?;
                 if reads {
-                    self.rls_checks(&t, SELECT, true, false, &mut rules.rls_checks)?;
+                    b.rls_checks(&t, SELECT, true, false, &mut rules.rls_checks)?;
                 }
-            }
+                Ok(super::optimize::add_security_filter(&b.cat, source, Expr::And(quals)))
+            })?;
             let mut members = Vec::new();
             let mut route = None;
             if inh {
@@ -3428,8 +3467,8 @@ impl Binder<'_, '_> {
             self.count_cte_refs(pg_query::NodeEnum::DeleteStmt(Box::new(s.clone())));
         }
         match &s.with_clause {
-            Some(w) => self.with_ctes(w, |b| b.bind_delete_body(s)),
-            None => self.bind_delete_body(s),
+            Some(w) => self.with_ctes(w, |b| b.for_own_target(|b| b.bind_delete_body(s))),
+            None => self.for_own_target(|b| b.bind_delete_body(s)),
         }
     }
 
@@ -3474,18 +3513,19 @@ impl Binder<'_, '_> {
                 self.bind_returning(&s.returning_clause, (&alias, width, 0, t.columns.len()))?;
             let mut source = source;
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
-            if let Some(q) = self.rls_using(&t, super::rls::DELETE)? {
+            let reads = self.target_read;
+            source = self.as_target_role(view.as_ref(), |b| {
+                let Some(q) = b.rls_using(&t, super::rls::DELETE)? else { return Ok(source) };
                 let mut quals = vec![q];
-                if self.reads_table(t.oid) {
-                    // (list_append_unique: the same quals once.)
-                    if let Some(q) = self.rls_using(&t, super::rls::SELECT)?
-                        && !quals.iter().any(|x| x.same_as(&q))
-                    {
-                        quals.push(q);
-                    }
+                // (list_append_unique: the same quals once.)
+                if reads
+                    && let Some(q) = b.rls_using(&t, super::rls::SELECT)?
+                    && !quals.iter().any(|x| x.same_as(&q))
+                {
+                    quals.push(q);
                 }
-                source = super::optimize::add_security_filter(&self.cat, source, Expr::And(quals));
-            }
+                Ok(super::optimize::add_security_filter(&b.cat, source, Expr::And(quals)))
+            })?;
             let indexes = self.bound_indexes(&t)?;
             let triggers = self.bound_triggers(&t)?;
             let shown = view.is_none().then(|| alias.clone());

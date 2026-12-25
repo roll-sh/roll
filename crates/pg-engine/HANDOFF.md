@@ -42173,6 +42173,28 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Which row-security policies a write is under (agent 365, cand/a365-31, 2026-12-25)
+
+`tests/sql/a365_row_security.sql` is the table of get_row_security_policies: every policy has a bit of a column for USING and one for
+WITH CHECK, so each statement shows what it is under. The whole of it (28 roles, views, partitions and settings, 16 sets of policies,
+83,504 cases against 18.6) was run from a script; the golden has nine of those. All old, all found by random writes:
+- **INSERT .. ON CONFLICT (id) / ON CONSTRAINT** didn't check the SELECT policies on the new row without RETURNING: a role put in rows
+  18.6 refuses. What the clause infers its index from is read, so they apply (`transformOnConflictArbiter`).
+- **A write through a view was under the caller's policies**, not the view owner's: refused or no rows where 18.6 writes, and
+  allowed where the owner may not. `as_target_role` (security_invoker: the caller's).
+- Whether SELECT policies apply was asked of the table, not of the target: `UPDATE t .. FROM t x`, `MERGE INTO t USING t x` that read only x
+  were under them. `ScopeRel::target` / `Binder::target_read` say it of the target itself. A MERGE that reads nothing of its target
+  (`ON true`) sees every row, and its actions' policies refuse them; it is bound a second time for that.
+- **A row routed to a partition was checked before the partition's BEFORE ROW trigger** (and before generated columns), so a trigger
+  could make it one the policy forbids; so was a row a MERGE moves. `RowRls` checks it where ExecInsert does.
+- COPY t TO of a partitioned table is a query under row security (`FROM ONLY t`: no rows); ROW_COUNT after EXECUTE of a SELECT of no columns.
+- **From the review (-31b).** A MERGE with a DO NOTHING action needs SELECT on its target (`transformMergeStmt`), so its SELECT policies
+  apply: it changed rows they hide. The second bind of a MERGE that reads nothing of its target puts the first one's privileges back: it asked
+  for what the SELECT policies read.
+- WITH CHECK OPTION wasn't checked for a partition's row changed by ON CONFLICT DO UPDATE, nor for the rows of a partition or a child a
+  MERGE changes (`merge_member`); a MERGE's failing row shows the columns its actions assign.
+Open: SET ROLE / SET SESSION AUTHORIZATION inside a function is 0A000 (18.6 runs it).
+
 ## Values read of the wrong row or column (agent 365, cand/a365-28, 2026-12-25)
 
 The first part of -28: what the reviews of -26b / -26c left open, and what a check that tells two values of one type
