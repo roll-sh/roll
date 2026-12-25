@@ -17,7 +17,8 @@ select list, CTEs, statements prepared and run with several values, and changes 
 MERGE, INSERT SELECT), each with the table after it. Rows are compared in order where the query asks for one.
 
 Both servers run in containers of their own (removed at the end) with autovacuum off. Exit
-status 1 when some query differs; each is printed with its settings, to run by hand.
+status 1 when some query differs (each is printed with its settings, to run by hand), and when a seed compared less than
+half of its queries, because 18.6 was gone or refused them.
 A seed of 2,500 queries takes about 40 s. `tests/random_joins.rs` is the small fixed set the
 gate runs, which needs no PostgreSQL. With a checked build (`--profile verify-checked`) the
 engine's own assertions count too: every plan node's rows are as wide as its plan says
@@ -480,7 +481,12 @@ def main():
         print(f"seed {seed}: {len(queries)} queries, {rows} with rows, {len(slow)} left out as slow, {len(bad)} different", flush=True)
         for i in bad:
             print(f"-- query {i}\n" + "\n".join(queries[i][0]) + f"\n{queries[i][1]}\n--   18.6   {want.get(i, [])[:4]}\n--   engine {got.get(i, [])[:4]}")
-        counts.update({"queries": len(queries), "with-rows": rows, "different": len(bad), "pg-slow": sum("57014" in str(want.get(i)) for i in slow)})
+        # (Two servers that give nothing, or the same error to everything, differ nowhere.)
+        full = sum(i not in slow and not any("ERROR:" in x for x in want.get(i, [])) for i in range(there))
+        if 2 * full < len(queries):
+            print(f"FAILS: only {full} of the {len(queries)} queries of seed {seed} were compared (18.6 {'gave nothing at all' if not want else f'was gone from query {there} on' if there < len(queries) else 'refused or ran into the time limit at the others'})", flush=True)
+            counts["short"] += 1
+        counts.update({"queries": len(queries), "compared": full, "with-rows": rows, "different": len(bad), "pg-slow": sum("57014" in str(want.get(i)) for i in slow)})
         if keep:
             late = [i for i in sorted(slow) if "57014" not in str(want.get(i))]
             lost = [i for i in bad if gone(got.get(i))]
@@ -493,7 +499,9 @@ def main():
         seed += 1
     if opts["--ports"]:
         print(json.dumps(dict(area=opts["--shapes"], next=seed, counts=counts)))
-    sys.exit(1 if counts["different"] else 0)
+    if not counts["queries"]:
+        print("FAILS: no query was compared")
+    sys.exit(1 if counts["different"] or counts["short"] or not counts["queries"] else 0)
 
 
 if __name__ == "__main__":

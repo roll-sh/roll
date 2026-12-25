@@ -283,6 +283,7 @@ def main():
                 pg2, en2 = both(port, port, P, o)
                 if verdict(pg2, en2)[0] is None and k not in ("damage", "hang"):
                     k = "flaky"
+            cnt["compared"] += sum(map(len, P)) if k != "oracle" else 0
             if k:
                 cnt[k] += 1
             if k and k not in ("flaky", "oracle"):

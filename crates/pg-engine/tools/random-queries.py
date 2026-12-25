@@ -15,7 +15,7 @@ cursor. A seed is `<area>-<n>` and the same everywhere while random-queries/gen.
 One shard an area, side by side, for --seconds (55). What counts as different: other rows, another order where the
 query asks for one, a lost connection and an internal error (XX000: in a checked build the engine's own
 assertions). An error only one side gives and a query past 2.5 s are listed after, as `also`. Exit status 1 when
-something is different. --keep: every difference as JSON, for random-queries/shrink.py.
+something is different, and when a shard compared none or less than half of its queries. --keep: every difference as JSON, for random-queries/shrink.py.
 A server that crashes is named, with its last lines; 18.6 does, too, and the shards go on after it.
 --ports: on two servers that run already and take postgres without a password; no Docker. tools/farm runs the areas on
 machines of their own without end, and those of random-queries/kept.py and random-sessions/ with them.
@@ -44,7 +44,12 @@ def shards(opts, ports, d):
     for k, a in enumerate(areas):
         out = open(f"{d}/{k}.out").read()
         try:
-            counts.update(json.loads(out.splitlines()[-1])["counts"])
+            c = collections.Counter(json.loads(out.splitlines()[-1])["counts"])
+            counts.update(c)
+            # (Two servers that give nothing, or the same error to everything, differ nowhere.)
+            if c["dead"] or not c["compared"] or 2 * c["compared"] < c["queries"] + c["pg-gone"]:
+                why = "".join(l + "; " for l in out.splitlines() if l.startswith("dead: "))
+                broken.append(f"shard {a}-{seeds[k]} FAILS: {why}only {c['compared']} of its {c['queries'] + c['pg-gone']} queries were compared ({c['pg-gone']} times 18.6 was gone, {c['pg-slow']} past its time limit, {c['pg-errors']} errors)")
         except (ValueError, IndexError):
             broken.append(f"shard {a}-{seeds[k]} ended early: {out[-600:]}")
         if os.path.exists(f"{d}/{k}.jsonl"):
