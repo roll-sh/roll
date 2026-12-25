@@ -1,0 +1,1283 @@
+== read committed: the name's new table is written
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+  s1 <- ok
+s2: INSERT INTO t VALUES (1,2,3)
+  s2 <- ok
+s2: UPDATE t SET a = a + 10
+  s2 <- ok
+s2: DELETE FROM t WHERE a = 17
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F1= g pk pk_pkey q t t_old w z
+F2= 11|2|3
+F3= 1|1 ; 2|2
+== while the statement waits for its lock
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: INSERT INTO t VALUES (1,2)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F1
+F4= 1|2|NULL ; 7|7|7
+F3
+== repeatable read: the catalog is newer than the snapshot
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ
+  s2 <- ok
+s2: SELECT count(*) FROM t
+  s2 <- 2
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; INSERT INTO u VALUES (8,8,8); CREATE TABLE late(x int); INSERT INTO late VALUES (1); COMMIT
+  s1 <- ok
+s2: SELECT count(*) FROM u
+  s2 <- 1
+s2: SELECT count(*) FROM late
+  s2 <- 0
+s1: ALTER TABLE w ADD c int DEFAULT 5; ALTER TABLE w RENAME TO w2; INSERT INTO w2 VALUES (5,5)
+  s1 <- ok
+s2: SELECT * FROM w2
+  s2 <- ok
+s2: INSERT INTO w2 VALUES (6,6)
+  s2 <- ok
+s2: SELECT * FROM w2
+  s2 <- 6|6
+s2: COMMIT
+  s2 <- ok
+F5= g late pk pk_pkey q t u w2 z
+F3
+F6= ERR 42P01 relation "t_old" does not exist
+== an index, a constraint, a trigger and a foreign key made meanwhile
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: CREATE INDEX ti ON t(a); ALTER TABLE t ADD CHECK (b < 100)
+  s1 <- ok
+s1: CREATE FUNCTION tw() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO w VALUES (NEW.a); RETURN NEW; END'; CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tw()
+  s1 <- ok
+s2: INSERT INTO t VALUES (50,50)
+  s2 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s2: INSERT INTO t VALUES (51,100)
+  s2 <- ERR 23514 new row for relation "t" violates check constraint "t_b_check"
+s2: ROLLBACK TO s
+  s2 <- ok
+s1: ALTER TABLE g ADD UNIQUE (i); ALTER TABLE g ADD FOREIGN KEY (i) REFERENCES pk
+  s1 <- ok
+s2: INSERT INTO g VALUES (1)
+  s2 <- ok
+s2: INSERT INTO g VALUES (1)
+  s2 <- ERR 23505 duplicate key value violates unique constraint "g_i_key"
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: INSERT INTO g VALUES (3)
+  s2 <- ERR 23503 insert or update on table "g" violates foreign key constraint "g_i_fkey"
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+s3: SET enable_seqscan = off
+  s3 <- ok
+s3: SELECT b FROM t WHERE a = 50
+  s3 <- 50
+F7= g g_i_key pk pk_pkey q t ti u w z
+F8= 1|1 ; 2|2 ; 50|50
+F6
+F9= 50
+F10= ok
+== savepoint: others' changes stay, its own go
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s2: CREATE TABLE y(i int)
+  s2 <- ok
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t; CREATE TABLE o(i int)
+  s1 <- ok
+s2: ALTER TABLE t ADD d int
+  s2 <- ok
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: SELECT * FROM o
+  s2 <- ok
+s2: INSERT INTO t VALUES (1,2,3)
+  s2 <- ok
+s2: SELECT * FROM y
+  s2 <- ERR 42P01 relation "y" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: CREATE TABLE y(i int, j int)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F11= g o pk pk_pkey q t t_old w y z
+F12= 7|7|7
+F3
+== savepoint: with no DDL before it
+s2: BEGIN
+  s2 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s2: CREATE TABLE y(i int)
+  s2 <- ok
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+  s1 <- ok
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: INSERT INTO t VALUES (1,2,3)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F13= g pk pk_pkey q t t_old w
+F14= 1|2|3 ; 7|7|7
+F3
+== savepoint: a failed statement, then the block goes on
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s2: SELECT 1/0
+  s2 <- ERR 22012 division by zero
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+  s1 <- ok
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: ALTER TABLE t ADD d int
+  s2 <- ok
+s2: RELEASE s
+  s2 <- ok
+s2: INSERT INTO t VALUES (1,2,3,4)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F1
+F15= 1|2|3|4 ; 7|7|7|NULL
+F3
+== savepoint: another's new table truncated, then rolled back
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s1: CREATE TABLE o(i int); INSERT INTO o VALUES (1),(2),(3)
+  s1 <- ok
+s2: TRUNCATE o
+  s2 <- ok
+s2: SELECT count(*) FROM o
+  s2 <- 0
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: SELECT count(*) FROM o
+  s2 <- 3
+s2: COMMIT
+  s2 <- ok
+F16= g o pk pk_pkey q t u w z
+F3
+F6
+F17= 3
+== exception block
+s1: BEGIN
+  s1 <- ok
+s1: LOCK TABLE g; ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+  s1 <- ok
+s2: DO $$BEGIN CREATE TABLE z(i int); BEGIN CREATE TABLE y(i int); PERFORM count(*) FROM g; RAISE EXCEPTION 'x'; EXCEPTION WHEN raise_exception THEN NULL; END; INSERT INTO t VALUES (1,2,3); END$$
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F1
+F14
+F3
+== a cursor keeps its plan and locks
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: DECLARE c CURSOR FOR SELECT a, f() FROM t
+  s2 <- ok
+s2: FETCH 1 FROM c
+  s2 <- 1|1
+s1: CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'
+  s1 <- ok
+s1: SET lock_timeout = '100ms'
+  s1 <- ok
+s1: +ALTER TABLE t RENAME TO t_old
+  s1 <- ERR 55P03 canceling statement due to lock timeout
+s2: FETCH 1 FROM c
+  s2 <- 2|1
+s2: SELECT f(), count(*) FROM g
+  s2 <- 2|0
+s2: FETCH 1 FROM c
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F18= g pk pk_pkey q t u w z
+F3
+F6
+== prepared statements, PL/pgSQL, views and types
+s2: PREPARE p AS SELECT sum(a) FROM t
+  s2 <- ok
+s2: EXECUTE p
+  s2 <- 3
+s2: SELECT nt()
+  s2 <- 3
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+  s1 <- ok
+s2: EXECUTE p
+  s2 <- 7
+s2: SELECT nt()
+  s2 <- 7
+s1: CREATE OR REPLACE VIEW v AS SELECT 2 AS one; ALTER TYPE e ADD VALUE 'b'
+  s1 <- ok
+s2: SELECT * FROM v
+  s2 <- 2
+s2: SELECT 'b'::e
+  s2 <- b
+s2: COMMIT
+  s2 <- ok
+F1
+F12
+F3
+== a function another replaced first
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 3'
+  s1 <- ok
+s2: SELECT f()
+  s2 <- 3
+s2: CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F18
+F3
+F6
+F19= 2
+== a sequence another altered
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: SELECT nextval('q')
+  s2 <- 1
+s2: COMMIT
+  s2 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE y(i int DEFAULT nextval('q'))
+  s2 <- ok
+s1: ALTER SEQUENCE q INCREMENT 10
+  s1 <- ok
+s2: INSERT INTO y DEFAULT VALUES
+  s2 <- ok
+s2: SELECT nextval('q')
+  s2 <- 21
+s2: ROLLBACK
+  s2 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q INCREMENT 100 RESTART 1000
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE y(i int)
+  s2 <- ok
+s2: SELECT nextval('q'), nextval('q')
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1000|1100
+s2: ALTER SEQUENCE q CYCLE
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F20= g pk pk_pkey q t u w y z
+F3
+F6
+F21= 100|t
+F22= 1200
+== a sequence whose change it waits for, drawn once
+s2: SELECT nextval('q')
+  s2 <- 1
+s1: BEGIN
+  s1 <- ok
+s1: ALTER SEQUENCE q INCREMENT 100
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE y(i int)
+  s2 <- ok
+s2: SELECT nextval('q')
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 101
+s2: COMMIT
+  s2 <- ok
+F23= g pk pk_pkey q t u w y
+F3
+F6
+== a sequence of its own beside another's changes
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE y(i serial, j int)
+  s2 <- ok
+s2: INSERT INTO y(j) VALUES (1)
+  s2 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s2: ALTER SEQUENCE y_i_seq INCREMENT 5
+  s2 <- ok
+s1: ALTER SEQUENCE q INCREMENT 10; CREATE TABLE o(i int)
+  s1 <- ok
+s2: INSERT INTO y(j) VALUES (2)
+  s2 <- ok
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: INSERT INTO y(j) VALUES (3)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F24= g o pk pk_pkey q t u w y y_i_seq
+F3
+F6
+F25= 1|1 ; 2|3
+F17
+== where rows go
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: INSERT INTO t VALUES (3,3)
+  s2 <- ok
+s1: ALTER TABLE t SET (fillfactor = 10)
+  s1 <- ok
+s2: INSERT INTO t SELECT g, g FROM generate_series(4, 40) g
+  s2 <- ok
+s2: SELECT count(DISTINCT (ctid::text::point)[0]) FROM t
+  s2 <- 2
+s2: COMMIT
+  s2 <- ok
+F18
+F26= 1|1 ; 2|2 ; 3|3 ; 4|4 ; 5|5 ; 6|6 ; 7|7 ; 8|8 ; 9|9 ; 10|10 ; 11|11 ; 12|12 ; 13|13 ; 14|14 ; 15|15 ; 16|16 ; 17|17 ; 18|18 ; 19|19 ; 20|20 ; 21|21 ; 22|22 ; 23|23 ; 24|24 ; 25|25 ; 26|26 ; 27|27 ; 28|28 ; 29|29 ; 30|30 ; 31|31 ; 32|32 ; 33|33 ; 34|34 ; 35|35 ; 36|36 ; 37|37 ; 38|38 ; 39|39 ; 40|40
+F6
+== a temporary table
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TEMP TABLE tt(i int) ON COMMIT DROP
+  s2 <- ok
+s2: INSERT INTO tt VALUES (1)
+  s2 <- ok
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t; CREATE TEMP TABLE tt(j int); CREATE TABLE o(i int)
+  s1 <- ok
+s2: INSERT INTO tt SELECT c FROM t
+  s2 <- ok
+s2: SELECT * FROM tt
+  s2 <- 1 ; 7
+s2: COMMIT
+  s2 <- ok
+s2: SELECT * FROM tt
+  s2 <- ERR 42P01 relation "tt" does not exist
+s1: DROP TABLE tt
+  s1 <- ok
+F27= g o pk pk_pkey q t t_old w
+F12
+F3
+== rights taken away, and row security
+s2@rvo: BEGIN
+  s2 <- ok
+s2@rvo: CREATE TABLE z(i int)
+  s2 <- ok
+s1: REVOKE ALL ON t FROM rvo
+  s1 <- ok
+s2@rvo: SAVEPOINT s
+  s2 <- ok
+s2@rvo: SELECT * FROM t
+  s2 <- ERR 42501 permission denied for table t
+s2@rvo: ROLLBACK TO s
+  s2 <- ok
+s1: ALTER TABLE u ENABLE ROW LEVEL SECURITY
+  s1 <- ok
+s2@rvo: SELECT * FROM u
+  s2 <- ok
+s2@rvo: COMMIT
+  s2 <- ok
+F18
+F3
+F6
+== a role each
+s2: BEGIN
+  s2 <- ok
+s2: ALTER ROLE rvo CONNECTION LIMIT 70
+  s2 <- ok
+s1: ALTER ROLE rvp CONNECTION LIMIT 80
+  s1 <- ok
+s2: SELECT rolname, rolconnlimit FROM pg_roles WHERE rolname IN ('rvo', 'rvp') ORDER BY 1
+  s2 <- rvo|70 ; rvp|80
+s2: COMMIT
+  s2 <- ok
+F28= g pk pk_pkey q t u w
+F3
+F6
+F29= rvo|70 ; rvp|80
+== one table, one after the other
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: ALTER TABLE t ADD c int DEFAULT 9; COMMENT ON COLUMN t.a IS 'theirs'; CREATE STATISTICS st ON a, b FROM t
+  s1 <- ok
+s2: ALTER TABLE t ADD d int DEFAULT 8
+  s2 <- ok
+s2: COMMENT ON COLUMN t.d IS 'ours'
+  s2 <- ok
+s2: INSERT INTO t VALUES (5,5,5,5)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F18
+F30= 1|1|9|8 ; 2|2|9|8 ; 5|5|5|5
+F6
+F31= a|theirs ; b|NULL ; c|NULL ; d|ours
+== partitions another attaches
+s0: CREATE TABLE p(a int, b int) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)
+  s0 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)
+  s1 <- ok
+s2: INSERT INTO p VALUES (1,1),(2,2)
+  s2 <- ok
+s2: CREATE INDEX pi ON p(b)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F32= g p1 p1_b_idx p2 p2_b_idx pk pk_pkey q t u w z
+F3
+F6
+F33= p1|1|1 ; p2|2|2
+== a name both take
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: CREATE TABLE z(i int, j int)
+  s1 waits
+s2: INSERT INTO z VALUES (1)
+  s2 <- ok
+s2: COMMIT
+  s1 <- ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+  s2 <- ok
+F18
+F3
+F6
+F34= 1
+== a name both take, IF NOT EXISTS
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: CREATE TABLE IF NOT EXISTS z(i int, j int)
+  s1 waits
+s2: CREATE TABLE y(i int)
+  s2 <- ok
+s2: COMMIT
+  s1 <- ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+  s2 <- ok
+F20
+F3
+F6
+== a name another took meanwhile
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: CREATE TABLE y(i int, j int); CREATE TABLE t_a_idx(i int); CREATE TYPE ty AS (i int); CREATE SCHEMA sc
+  s1 <- ok
+s2: CREATE INDEX ON t(a)
+  s2 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s2: CREATE TABLE y(i int)
+  s2 <- ERR 42P07 relation "y" already exists
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: CREATE TABLE ty(i int)
+  s2 <- ERR 42P07 relation "ty" already exists
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: CREATE SCHEMA sc
+  s2 <- ERR 42P06 schema "sc" already exists
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: ALTER TABLE z RENAME TO y
+  s2 <- ERR 42P07 relation "y" already exists
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: CREATE TABLE IF NOT EXISTS y(i int)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F35= g pk pk_pkey q t t_a_idx t_a_idx1 u w y z
+F3
+F6
+== the name of a table it dropped
+s2: BEGIN
+  s2 <- ok
+s2: DROP TABLE w
+  s2 <- ok
+s1: CREATE TABLE w(i int, j int)
+  s1 <- ERR 42P07 relation "w" already exists
+s2: CREATE TABLE o(i int)
+  s2 <- ok
+s2: CREATE TABLE w(k int)
+  s2 <- ok
+s2: INSERT INTO w VALUES (1)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F36= g o pk pk_pkey q t u w
+F3
+F6
+F34
+== the name of a table it renamed
+s2: BEGIN
+  s2 <- ok
+s2: ALTER TABLE w RENAME TO w1
+  s2 <- ok
+s1: CREATE TABLE o(i int)
+  s1 <- ok
+s2: CREATE TABLE w(k int)
+  s2 <- ok
+s2: ALTER TABLE w1 RENAME TO w2
+  s2 <- ok
+s2: CREATE TABLE w1(k int)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F37= g o pk pk_pkey q t u w w1 w2
+F3
+F6
+== what another dropped
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: DROP TABLE w; DROP VIEW v; DROP FUNCTION f(); DROP TYPE e; DROP SEQUENCE q
+  s1 <- ok
+s2: DROP TABLE IF EXISTS w
+  s2 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s2: SELECT * FROM w
+  s2 <- ERR 42P01 relation "w" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: SELECT f()
+  s2 <- ERR 42883 function f() does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: SELECT nextval('q')
+  s2 <- ERR 42P01 relation "q" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: CREATE TABLE y(x e)
+  s2 <- ERR 42704 type "e" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: DROP VIEW v
+  s2 <- ERR 42P01 view "v" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: CREATE TABLE w(j int)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F38= g pk pk_pkey t u w z
+F3
+F6
+== two that ran DDL, turn by turn
+s1: BEGIN
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s1: CREATE TABLE x1(i int)
+  s1 <- ok
+s2: CREATE TABLE y1(i int)
+  s2 <- ok
+s1: ALTER TABLE t ADD c int
+  s1 <- ok
+s2: ALTER TABLE u ADD d int
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+s2: INSERT INTO t VALUES (3,3,3)
+  s2 <- ok
+s2: ALTER TABLE x1 ADD k int
+  s2 <- ok
+s2: CREATE INDEX ON x1(k)
+  s2 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: CREATE TABLE x2(i int)
+  s1 <- ok
+s2: COMMIT
+  s2 <- ok
+s1: INSERT INTO x1 VALUES (1,1)
+  s1 <- ok
+s1: ALTER TABLE u DROP d
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+F39= g pk pk_pkey q t u w x1 x1_k_idx x2 y1
+F40= 1|1|NULL ; 2|2|NULL ; 3|3|3
+F6
+F41= 1|1
+F12
+== serializable: what it read of the table that had the name still counts
+s2: BEGIN ISOLATION LEVEL SERIALIZABLE
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s2: SELECT count(*) FROM t
+  s2 <- 2
+s2: ROLLBACK TO s
+  s2 <- ok
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+  s1 <- ok
+s3: BEGIN ISOLATION LEVEL SERIALIZABLE
+  s3 <- ok
+s3: SELECT count(*) FROM w
+  s3 <- 0
+s3: INSERT INTO t_old VALUES (9,9)
+  s3 <- ok
+s3: COMMIT
+  s3 <- ok
+s2: SELECT count(*) FROM t
+  s2 <- 1
+s2: INSERT INTO w VALUES (1)
+  s2 <- ERR 40001 could not serialize access due to read/write dependencies among transactions
+s2: COMMIT
+  s2 <- ok
+F13
+F12
+F42= 1|1 ; 2|2 ; 9|9
+== prepared after it moved on
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+  s1 <- ok
+s2: ALTER TABLE t ADD d int
+  s2 <- ok
+s2: PREPARE TRANSACTION 'ddl_scenarios_moved'
+  s2 <- ok
+s1: CREATE TABLE o(i int)
+  s1 <- ok
+s1: COMMIT PREPARED 'ddl_scenarios_moved'
+  s1 <- ok
+F43= g o pk pk_pkey q t t_old w z
+F44= 7|7|7|NULL
+F3
+F45= a ; b ; c ; d
+== no DDL before: CREATE TABLE AS is planned again after a wait below a view
+s0: CREATE TABLE big(a int, b int); INSERT INTO big SELECT g, g FROM generate_series(1, 20000) g; CREATE INDEX bi ON big(a); ANALYZE big; CREATE VIEW bv AS SELECT * FROM big WHERE a = 77
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DROP INDEX bi
+  s1 <- ok
+s2: CREATE TABLE n AS SELECT * FROM bv
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F46= big g n pk pk_pkey q t u w
+F3
+F6
+F47= 77|77
+== no DDL before: a table that changes schema takes its indexes' names there
+s0: CREATE SCHEMA o; CREATE TABLE o.x(a int); CREATE INDEX ON o.x(a)
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: ALTER TABLE o.x SET SCHEMA public
+  s1 <- ok
+s2: CREATE INDEX x_a_idx ON w(i)
+  s2 waits
+s3: CREATE TABLE x(a int)
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23505 duplicate key value violates unique constraint "pg_class_relname_nsp_index"
+  s3 <- ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+F48= g pk pk_pkey q t u w x x_a_idx
+F3
+F6
+== it reads a table another altered
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: ALTER TABLE t DROP b; ALTER TABLE t ADD b int DEFAULT 5; ALTER TABLE t ADD c text DEFAULT 'c'
+  s1 <- ok
+s2: SELECT * FROM t ORDER BY 1
+  s2 <- 1|5|c ; 2|5|c
+s1: ALTER TABLE t ALTER a TYPE text USING 'v' || a; ALTER TABLE t DROP c
+  s1 waits
+s2: SELECT * FROM t ORDER BY 1
+  s2 <- 1|5|c ; 2|5|c
+s2: CREATE TABLE cp AS SELECT * FROM t
+  s2 <- ok
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+F49= cp g pk pk_pkey q t u w z
+F50= v1|5 ; v2|5
+F6
+F51= 1|5|c ; 2|5|c
+== it uses what another dropped
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s0: CREATE SCHEMA sc
+  s0 <- ok
+s1: DROP SCHEMA sc; DROP TYPE e; DROP FUNCTION f(); DROP SEQUENCE q
+  s1 <- ok
+s2: SAVEPOINT s
+  s2 <- ok
+s2: CREATE TABLE sc.n(i int)
+  s2 <- ERR 3F000 schema "sc" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: ALTER TABLE t ADD x e
+  s2 <- ERR 42704 type "e" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: ALTER TABLE t ALTER b SET DEFAULT f()
+  s2 <- ERR 42883 function f() does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: ALTER TABLE t ALTER b SET DEFAULT nextval('q')
+  s2 <- ERR 42P01 relation "q" does not exist
+s2: ROLLBACK TO s
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F38
+F3
+F6
+== a table another made since the savepoint isn't one made in it: COPY FREEZE, TRUNCATE
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: SAVEPOINT a
+  s2 <- ok
+s1: CREATE TABLE late(i int); INSERT INTO late VALUES (1), (2)
+  s1 <- ok
+s2: COPY late FROM STDIN (FREEZE) <- 5
+  s2 <- ERR 55000 cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction
+s2: ROLLBACK TO a
+  s2 <- ok
+s2: TRUNCATE late
+  s2 <- ok
+s2: ROLLBACK TO a
+  s2 <- ok
+s2: SELECT * FROM late ORDER BY i
+  s2 <- 1 ; 2
+s2: COMMIT
+  s2 <- ok
+F52= g late pk pk_pkey q t u w z
+F3
+F6
+== DDL over definitions that name what another made while it waited
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: ALTER TABLE t ADD z int DEFAULT (random() * 0)::int
+  s2 waits
+s3: ANALYZE t
+  s3 waits
+s4: CREATE TABLE lk (LIKE t INCLUDING ALL)
+  s4 waits
+s5: ALTER TABLE t ADD UNIQUE (a)
+  s5 waits
+s6: REINDEX TABLE t
+  s6 waits
+s7: CLUSTER t USING ti
+  s7 waits
+s8: ALTER TABLE t ALTER a TYPE bigint
+  s8 waits
+s9: CREATE TABLE made AS SELECT * FROM t
+  s9 waits
+s10: TRUNCATE t
+  s10 waits
+s1: COMMIT
+  s1 <- ok
+  s10 <- ok
+  s2 <- ok
+  s3 <- ok
+  s4 <- ok
+  s5 <- ok
+  s6 <- ok
+  s7 <- ok
+  s8 <- ok
+  s9 <- ok
+F53= g lk lk_expr_idx made nf nq pk pk_pkey q t t_a_key ti u w
+F10
+F6
+F54= ck ck t_a_key
+F55= CREATE INDEX lk_expr_idx ON public.lk USING btree (((a + ((('nf'::regclass)::oid)::integer * 0)))) ; CREATE UNIQUE INDEX t_a_key ON public.t USING btree (a) ; CREATE INDEX ti ON public.t USING btree (((a + ((('nf'::regclass)::oid)::integer * 0))))
+== a transaction's ALTER TABLE t ADD z over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: ALTER TABLE t ADD z int DEFAULT (random() * 0)::int
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56= g nf nq pk pk_pkey q t ti u w z
+F57= 1|1|0 ; 2|2|0
+F6
+F58= ck
+== a transaction's ANALYZE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: ANALYZE t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56
+F3
+F6
+F58
+== a transaction's CREATE TABLE lk over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: CREATE TABLE lk (LIKE t INCLUDING ALL)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F59= g lk lk_expr_idx nf nq pk pk_pkey q t ti u w z
+F3
+F6
+F58
+== a transaction's ALTER TABLE t ADD UNIQUE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: ALTER TABLE t ADD UNIQUE (a)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F60= g nf nq pk pk_pkey q t t_a_key ti u w z
+F3
+F6
+F61= ck t_a_key
+== a transaction's REINDEX over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: REINDEX TABLE t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56
+F3
+F6
+F58
+== a transaction's CLUSTER over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: CLUSTER t USING ti
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56
+F3
+F6
+F58
+== a transaction's ALTER TABLE t ALTER over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: ALTER TABLE t ALTER a TYPE bigint
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56
+F3
+F6
+F58
+== a transaction's CREATE TABLE made over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: CREATE TABLE made AS SELECT * FROM t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F62= g made nf nq pk pk_pkey q t ti u w z
+F3
+F6
+F58
+== a transaction's TRUNCATE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: TRUNCATE t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56
+F10
+F6
+F58
+== a name made by the transaction whose end a row waited for
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; INSERT INTO pk VALUES (9); CREATE TABLE nx(i int)
+  s1 <- ok
+s2: INSERT INTO pk VALUES (9) ON CONFLICT (x) DO UPDATE SET x = CASE WHEN ('n' || 'x')::regclass::oid > 0 THEN 90 END RETURNING x
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 90
+s2: COMMIT
+  s2 <- ok
+F63= g nx pk pk_pkey q t u w z
+F3
+F6
+== repeatable read: a rewrite after a REINDEX over another's rows; an identity copied by LIKE
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ
+  s2 <- ok
+s2: SELECT count(*) FROM pk
+  s2 <- 2
+s1: CREATE INDEX ta ON t (a); UPDATE t SET b = 9 WHERE a = 1
+  s1 <- ok
+s2: REINDEX TABLE t
+  s2 <- ok
+s2: ALTER TABLE t ALTER a TYPE bigint
+  s2 <- ok
+s2: CREATE TABLE idn(i int GENERATED ALWAYS AS IDENTITY); CREATE TABLE lk(LIKE idn INCLUDING IDENTITY)
+  s2 <- ok
+s2: SELECT seqtypid::regtype, seqmax FROM pg_sequence WHERE seqrelid = 'lk_i_seq'::regclass
+  s2 <- bigint|N
+s2: COMMIT
+  s2 <- ok
+F64= g idn idn_i_seq lk lk_i_seq pk pk_pkey q t ta u w
+F65= 1|9 ; 2|2
+F6
+== rights taken away: a table's
+s1: CREATE TABLE sec(x int); INSERT INTO sec VALUES (1); GRANT ALL ON sec TO rvo
+  s1 <- ok
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s2@rvo: SELECT * FROM sec
+  s2 <- 1
+s1: REVOKE ALL ON sec FROM rvo
+  s1 <- ok
+s2@rvo: SELECT * FROM sec
+  s2 <- ERR 42501 permission denied for table sec
+s2@rvo: ROLLBACK
+  s2 <- ok
+s3@rvo: BEGIN; CREATE TABLE z3(i int)
+  s3 <- ok
+s1: GRANT SELECT ON sec TO rvo
+  s1 <- ok
+s3@rvo: SELECT * FROM sec
+  s3 <- 1
+s3@rvo: INSERT INTO sec VALUES (2)
+  s3 <- ERR 42501 permission denied for table sec
+s3@rvo: ROLLBACK
+  s3 <- ok
+F66= g pk pk_pkey q sec t u w
+F3
+F6
+== rights taken away: an object given to someone else
+s1: CREATE SCHEMA so; GRANT ALL ON SCHEMA so TO rvo; CREATE FUNCTION gf() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION gf() OWNER TO rvo; CREATE TABLE gt(i int); ALTER TABLE gt OWNER TO rvo; CREATE TYPE gy AS ENUM ('a'); ALTER TYPE gy OWNER TO rvo; CREATE SCHEMA sg AUTHORIZATION rvo
+  s1 <- ok
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s3@rvo: BEGIN; CREATE TABLE z3(i int)
+  s3 <- ok
+s4@rvo: BEGIN; CREATE TABLE z4(i int)
+  s4 <- ok
+s5@rvo: BEGIN; CREATE TABLE z5(i int)
+  s5 <- ok
+s6@rvo: BEGIN; CREATE TABLE z6(i int)
+  s6 <- ok
+s1: ALTER FUNCTION gf() OWNER TO rvp; ALTER TABLE gt OWNER TO rvp; ALTER TYPE gy OWNER TO rvp; ALTER SCHEMA sg OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER FUNCTION gf() RENAME TO gz
+  s2 <- ERR 42501 must be owner of function gf
+s3@rvo: ALTER TABLE gt SET SCHEMA so
+  s3 <- ERR 42501 must be owner of table gt
+s4@rvo: ALTER TYPE gy RENAME TO gw
+  s4 <- ERR 42501 must be owner of type gy
+s5@rvo: ALTER SCHEMA sg RENAME TO sh
+  s5 <- ERR 42501 must be owner of schema sg
+s6@rvo: ALTER FUNCTION gf() SET SCHEMA so
+  s6 <- ERR 42501 must be owner of function gf
+s2@rvo: COMMIT
+  s2 <- ok
+s3@rvo: COMMIT
+  s3 <- ok
+s4@rvo: COMMIT
+  s4 <- ok
+s5@rvo: COMMIT
+  s5 <- ok
+s6@rvo: COMMIT
+  s6 <- ok
+F67= g gt pk pk_pkey q t u w
+F3
+F6
+F68= gfpublicrvp|gtpublicrvp|gyrvp|sgrvp
+== rights taken away: a membership, and being a superuser
+s1: CREATE ROLE rvg; CREATE ROLE rvm; CREATE ROLE rvs SUPERUSER; GRANT rvg TO rvm; CREATE TABLE sec(x int); GRANT SELECT ON sec TO rvg; GRANT CREATE ON SCHEMA public TO rvm; CREATE TABLE own(i int); ALTER TABLE own OWNER TO rvg
+  s1 <- ok
+s2@rvm: BEGIN; CREATE TABLE z(i int); SELECT count(*) FROM sec
+  s2 <- 0
+s3@rvs: BEGIN; CREATE TABLE z3(i int)
+  s3 <- ok
+s4@rvs: BEGIN; CREATE TABLE z4(i int)
+  s4 <- ok
+s5@rvm: BEGIN; CREATE TABLE z5(i int)
+  s5 <- ok
+s1: REVOKE rvg FROM rvm; ALTER ROLE rvs NOSUPERUSER
+  s1 <- ok
+s2@rvm: SELECT count(*) FROM sec
+  s2 <- ERR 42501 permission denied for table sec
+s3@rvs: SELECT count(*) FROM z3
+  s3 <- 0
+s3@rvs: CREATE ROLE rvn SUPERUSER
+  s3 <- ERR 42501 permission denied to create role
+s4@rvs: ALTER TABLE t RENAME TO tt
+  s4 <- ERR 42501 must be owner of table t
+s5@rvm: ALTER TABLE own RENAME TO own2
+  s5 <- ERR 42501 must be owner of table own
+s2@rvm: COMMIT
+  s2 <- ok
+s3@rvs: COMMIT
+  s3 <- ok
+s4@rvs: COMMIT
+  s4 <- ok
+s5@rvm: COMMIT
+  s5 <- ok
+s1: SELECT string_agg(rolname || rolsuper, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('rvg', 'rvm', 'rvn', 'rvs')
+  s1 <- rvgfalse rvmfalse rvsfalse
+s1: DROP ROLE IF EXISTS rvn; DROP TABLE sec, own; REVOKE ALL ON SCHEMA public FROM rvm; DROP ROLE rvg, rvm, rvs
+  s1 <- ok
+F28
+F3
+F6
+== rights taken away: a table given to someone else while its owner has DDL of its own
+s1: CREATE SCHEMA sa; GRANT ALL ON SCHEMA sa TO rvo; CREATE TABLE sa.par(a int); CREATE TABLE sa.kid() INHERITS (sa.par); CREATE TYPE sa.ct AS (x int, y int); CREATE TABLE sa.typed OF sa.ct; CREATE FUNCTION sa.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE FUNCTION sa.ev() RETURNS int LANGUAGE sql AS 'SELECT 1'
+  s1 <- ok
+s1: ALTER TABLE sa.par OWNER TO rvo; ALTER TABLE sa.kid OWNER TO rvo; ALTER TYPE sa.ct OWNER TO rvo; ALTER TABLE sa.typed OWNER TO rvo; ALTER FUNCTION sa.tf() OWNER TO rvo; ALTER FUNCTION sa.ev() OWNER TO rvo
+  s1 <- ok
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s3@rvo: BEGIN; CREATE TABLE z3(i int)
+  s3 <- ok
+s4@rvo: BEGIN; CREATE TABLE z4(i int)
+  s4 <- ok
+s5@rvo: BEGIN; CREATE TABLE z5(i int)
+  s5 <- ok
+s6@rvo: BEGIN; CREATE TABLE z6(i int)
+  s6 <- ok
+s7@rvo: BEGIN; CREATE TABLE z7(i int)
+  s7 <- ok
+s1: ALTER TABLE sa.kid OWNER TO rvp; ALTER TABLE sa.typed OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TABLE sa.par ALTER a SET DEFAULT sa.ev()
+  s2 <- ERR 42501 must be owner of table kid
+s3@rvo: ALTER TYPE sa.ct DROP ATTRIBUTE y CASCADE
+  s3 <- ERR 42501 must be owner of table typed
+s4@rvo: ALTER TYPE sa.ct RENAME ATTRIBUTE y TO yy CASCADE
+  s4 <- ERR 42501 must be owner of table typed
+s2@rvo: ROLLBACK
+  s2 <- ok
+s3@rvo: ROLLBACK
+  s3 <- ok
+s4@rvo: ROLLBACK
+  s4 <- ok
+s1: ALTER TABLE sa.par OWNER TO rvp
+  s1 <- ok
+s5@rvo: CREATE TRIGGER tg BEFORE INSERT ON sa.par FOR EACH ROW EXECUTE FUNCTION sa.tf()
+  s5 <- ERR 42501 permission denied for table par
+s6@rvo: CREATE RULE ru AS ON INSERT TO sa.par DO ALSO SELECT sa.ev()
+  s6 <- ERR 42501 must be owner of table par
+s7@rvo: CREATE POLICY po ON sa.par USING (sa.ev() > 0)
+  s7 <- ERR 42501 must be owner of table par
+s5@rvo: COMMIT
+  s5 <- ok
+s6@rvo: COMMIT
+  s6 <- ok
+s7@rvo: COMMIT
+  s7 <- ok
+F69= g kid par pk pk_pkey q t typed u w
+F3
+F6
+F70= sa.kid.afalse sa.par.afalse sa.typed.xfalse sa.typed.yfalse
+== rights taken away: a typed table's owner changes while its type's change waits for it
+s1: CREATE SCHEMA sa; GRANT ALL ON SCHEMA sa TO rvo; CREATE TYPE sa.ct AS (x int, y int); CREATE TABLE sa.typed OF sa.ct; ALTER TYPE sa.ct OWNER TO rvo; ALTER TABLE sa.typed OWNER TO rvo
+  s1 <- ok
+s1: BEGIN; ALTER TABLE sa.typed OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TYPE sa.ct DROP ATTRIBUTE y CASCADE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table typed
+s3@rvo: BEGIN; CREATE TABLE z(i int)
+  s3 <- ok
+s1: BEGIN; ALTER TABLE sa.typed OWNER TO rvo
+  s1 <- ok
+s3@rvo: ALTER TYPE sa.ct ADD ATTRIBUTE w int CASCADE
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s3 <- ok
+s3@rvo: COMMIT
+  s3 <- ok
+F71= g pk pk_pkey q t typed u w z
+F3
+F6
+F72= sa.typed.x sa.typed.y sa.typed.w
+== two changes of one composite type
+s1: CREATE TYPE ct AS (x int, y int); CREATE TABLE typed1 OF ct; CREATE TABLE typed2 OF ct
+  s1 <- ok
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s3: BEGIN; CREATE TABLE z3(i int)
+  s3 <- ok
+s4: BEGIN; CREATE TABLE z4(i int)
+  s4 <- ok
+s2: ALTER TYPE ct ADD ATTRIBUTE w int CASCADE
+  s2 <- ok
+s3: ALTER TYPE ct DROP ATTRIBUTE y CASCADE
+  s3 waits
+s4: ALTER TYPE ct RENAME ATTRIBUTE x TO xx CASCADE
+  s4 waits
+LK s2 ct: AccessExclusive, s2 typed1: AccessExclusive, s2 typed2: AccessExclusive
+s2: ALTER TYPE ct DROP ATTRIBUTE y CASCADE
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+  s3 <- ERR 42703 column "y" of relation "ct" does not exist
+  s4 <- ok
+s3: ROLLBACK
+  s3 <- ok
+s4: COMMIT
+  s4 <- ok
+F73= g pk pk_pkey q t typed1 typed2 u w z z4
+F3
+F6
+F74= ct.xx ct.w typed1.xx typed1.w typed2.xx typed2.w
+== rights taken away: a membership, in the middle of the statement that uses it
+s1: CREATE ROLE rvh; CREATE ROLE rvw; GRANT rvh TO rvw; GRANT CREATE ON SCHEMA public TO rvw; SELECT pg_advisory_lock(7)
+  s1 <- 
+s2@rvw: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s3@rvw: BEGIN; CREATE TABLE z3(i int)
+  s3 <- ok
+s2@rvw: SELECT pg_advisory_lock(7), set_config('role', 'rvh', false)
+  s2 waits
+s1: REVOKE rvh FROM rvw
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(7)
+  s1 <- t
+  s2 <- ERR 42501 permission denied to set role "rvh"
+s2@rvw: ROLLBACK
+  s2 <- ok
+s1: GRANT rvh TO rvw; SELECT pg_advisory_unlock_all(); SELECT pg_advisory_lock(8)
+  s1 <-  ; 
+s3@rvw: DO $$BEGIN PERFORM pg_advisory_lock(8); SET ROLE rvh; END$$
+  s3 waits
+s1: REVOKE rvh FROM rvw
+  s1 <- ok
+s1: SELECT pg_advisory_unlock(8)
+  s1 <- t
+  s3 <- ERR 42501 permission denied to set role "rvh"
+s3@rvw: ROLLBACK
+  s3 <- ok
+s1: REVOKE ALL ON SCHEMA public FROM rvw; DROP ROLE rvh, rvw
+  s1 <- ok
+F28
+F3
+F6

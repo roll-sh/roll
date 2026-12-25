@@ -1039,6 +1039,7 @@ fn find_conflict(
                 }
                 let line = unique_wait_context(t, bix, entering, kh.row_key.as_deref(), ctx);
                 ctx.txn.borrow_mut().wait_for_key_holder(&kh, line)?;
+                ctx.waited();
                 continue;
             }
             if let Some(e) = entering {
@@ -1100,6 +1101,7 @@ fn find_conflict(
             }
             let line = unique_wait_context(t, bix, entering, Some(&dkey), ctx);
             ctx.txn.borrow_mut().wait_for_xact(h).map_err(|e| e.inner_context(line))?;
+            ctx.waited();
             continue;
         }
         return Ok(Some(dkey));
@@ -1493,6 +1495,7 @@ pub fn exclusion_conflict(
         if let Some((dkey, h)) = modified {
             let line = wait_context(&dkey);
             ctx.txn.borrow_mut().wait_for_xact(h).map_err(|e| e.inner_context(line))?;
+            ctx.waited();
             continue 'retry;
         }
         for (dkey, kh) in pending {
@@ -1515,6 +1518,7 @@ pub fn exclusion_conflict(
                 }
                 let line = wait_context(&dkey);
                 ctx.txn.borrow_mut().wait_for_key_holder(&kh, line)?;
+                ctx.waited();
                 continue 'retry;
             }
         }

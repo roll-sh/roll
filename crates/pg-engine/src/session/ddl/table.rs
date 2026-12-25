@@ -16,6 +16,7 @@ use crate::sql::binder::ast::{self, inner, names, with_pos};
 use crate::sql::binder::{Clause, Transitions, bound_indexes, resolve_type_name, serial_type};
 use crate::sql::expr::{Expr, eval};
 use crate::sql::plan::{BoundIndex, OutCol};
+use crate::txn::catmerge;
 use crate::types::text::format_value;
 use crate::types::{DataType, Value};
 use pg_query::NodeEnum;
@@ -2024,6 +2025,8 @@ impl Ddl<'_, '_> {
                 // A sequence of its own, with the original's parameters.
                 let mut sq = self.owned_sequence(t, &c.name, t.columns.len(), &c.ty, &[])?;
                 if let Some(old) = c.seq.and_then(|o| self.cat.sequences.get(&o)) {
+                    // (sequence_options has no AS: it is a bigint one, whose bounds are the original's.)
+                    sq.ty = DataType::Int8;
                     sq.start = old.start;
                     sq.increment = old.increment;
                     sq.min = old.min;
@@ -3995,7 +3998,7 @@ impl Ddl<'_, '_> {
     /// `Txn::begin_latest_reads`): older snapshots, and this transaction's own when its
     /// snapshot doesn't see those rows, don't use it (`Txn::note_index_built`).
     pub(super) fn note_index_built(&self, t: &Table, ix: &Index) -> Result<()> {
-        let fresh = !self.base.indexes.get(&ix.oid).is_some_and(|b| b.id == ix.id);
+        let fresh = !self.ctx.sess.db.catalog().indexes.get(&ix.oid).is_some_and(|b| b.id == ix.id);
         let stale = {
             let txn = self.ctx.txn.borrow();
             let start = crate::storage::keys::index_prefix(t.oid, 0);
@@ -4094,9 +4097,11 @@ impl Ddl<'_, '_> {
                 _ => false,
             };
         });
+        // (As others see it: entries this transaction made itself are written again.)
+        let committed = self.ctx.sess.db.catalog();
         local && old.indexes.iter().all(|&oid| self.cat.index(oid).is_some_and(|ix| {
             ix.valid && !ix.not_ready && ix.check_xmin == 0 && ix.method == "btree" && ix.predicate.is_none()
-                && ix.id != 0 && self.base.indexes.get(&oid).is_some_and(|prev| prev.id == ix.id && prev.valid)
+                && ix.id != 0 && committed.indexes.get(&oid).is_some_and(|prev| prev.id == ix.id && prev.valid)
                 && ix.columns.iter().all(|c| matches!(c.key, IndexKey::Column(i) if i != col && i < old.columns.len()))
                 && !ix.include.contains(&col)
         }))
@@ -8693,9 +8698,6 @@ impl Ddl<'_, '_> {
         }
         // (Each table's statistics are reset below: `refresh_after_locks`.)
         let locked: Vec<u32> = tables.iter().map(|t| t.oid).collect();
-        for t in &locked {
-            self.ctx.txn.borrow().check_writable(*t)?;
-        }
         self.refresh_after_locks(&locked)?;
         let tables: Vec<Arc<Table>> =
             tables.into_iter().map(|t| self.cat.tables.get(&t.oid).cloned().unwrap_or(t)).collect();
@@ -8892,24 +8894,17 @@ impl Ddl<'_, '_> {
     }
 
     /// After waiting for a lock: the catalog as other transactions left it (what Postgres
-    /// sees through the invalidations its lock acquisition accepts), while this
-    /// transaction hasn't changed it itself, with this command's edits so far carried onto
-    /// it (an ANALYZE's relations before the one it waited for), and `base` moved along.
-    /// (It took `cur` without them, and kept the old base: the edits were lost, and the
-    /// commit merged from the old base, so a record the other transaction and this command
-    /// both changed since, an autovacuum worker's statistics of a table this command then
-    /// rewrote or dropped, failed as a "concurrent schema change".)
+    /// sees through the invalidations its lock acquisition accepts), with this command's edits
+    /// so far carried onto it (an ANALYZE's relations before the one it waited for), and
+    /// `synced` moved along. (It took `cur` without them, and kept the old base: the
+    /// edits were lost, and the commit merged from the old base, so a record the other
+    /// transaction and this command both changed since, an autovacuum worker's statistics of a
+    /// table this command then rewrote or dropped, failed as a "concurrent schema change".)
     pub(super) fn refresh_catalog(&mut self) -> Result<()> {
-        let cur = {
-            let txn = self.ctx.txn.borrow();
-            if txn.changed_catalog().is_some() {
-                return Ok(());
-            }
-            txn.catalog()
-        };
-        if cur.version != self.base.version {
-            self.cat = crate::txn::catmerge::merge(&self.base, &self.cat, &cur)?;
-            self.base = cur;
+        let cur = self.ctx.txn.borrow().catalog();
+        if cur.version != self.synced.version {
+            let cat = catmerge::merge(&self.synced, &self.cat, &cur)?;
+            (self.cat, self.synced) = (cat, cur);
         }
         Ok(())
     }
@@ -9018,22 +9013,14 @@ impl Ddl<'_, '_> {
         } else {
             crate::txn::locks::WaitPolicy::Block
         };
-        let before = self.ctx.sess.db.catalog().version;
         crate::engine::hold_at(|| format!("relation lock {rel} {name}"));
         self.ctx.txn.borrow_mut().lock_relation(oid, lm, policy, &|| rel.clone())?;
         // RangeVarGetRelidExtended: the name looked up again once the lock is held; a
         // relation another transaction dropped or renamed meanwhile isn't there by it. What
-        // others changed is the committed catalog against the one this transaction's DDL
-        // started from (else the command's): a relation this transaction made is in no
-        // committed catalog, and one it renamed has its old name there. (Read against the
-        // committed catalog alone, a transaction's own new table read as dropped whenever
-        // anything committed while its next statement took its lock: CREATE TABLE then ALTER
-        // TABLE in one transaction failed with "relation does not exist", grouped regress's
-        // join_hash.)
-        let now = self.ctx.sess.db.catalog();
-        if (named || now.version != before) && oid >= crate::catalog::FIRST_USER_OID {
-            let from = self.ctx.txn.borrow().catalog_base().unwrap_or_else(|| self.base.clone());
-            let (was, was_name) = crate::sql::binder::perms::rel_word(&from, oid);
+        // others changed is what the transaction's catalog took in since this command read it.
+        let now = self.ctx.txn.borrow().catalog();
+        if now.version != self.synced.version && oid >= crate::catalog::FIRST_USER_OID {
+            let (was, was_name) = crate::sql::binder::perms::rel_word(&self.synced, oid);
             let (word, name) = crate::sql::binder::perms::rel_word(&now, oid);
             if was != "relation" && (word == "relation" || named && name != was_name) {
                 return Ok(false);
@@ -10545,11 +10532,7 @@ impl Ddl<'_, '_> {
             // earlier table's lock may have taken the drop into the command's catalog
             // already, `refresh_after_locks`: it's gone from there too, and its indexes must
             // not get new file numbers.)
-            if heaps.contains(&table)
-                && !self.ctx.sess.db.catalog().tables.contains_key(&table)
-                && self.ctx.txn.borrow().catalog_base().is_none_or(|b| b.tables.contains_key(&table))
-                && self.cat.tables.get(&table).is_none_or(|t| !t.temporary)
-            {
+            if heaps.contains(&table) && !self.ctx.catalog().tables.contains_key(&table) {
                 continue;
             }
             for &i in &indexes {
