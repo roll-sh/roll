@@ -1042,6 +1042,11 @@ impl Session {
             self.infer_params = false;
             (bq?, generic)
         };
+        if bq.plan.writes() {
+            // (PostgreSQL's reads by that snapshot too, finds the rows CLUSTER moved meanwhile, and
+            // follows an updated one to what it is now. Here a rewritten table's rows are new to it.)
+            self.utility_snapshot = None;
+        }
         let shown: Vec<Value> = if generic { Vec::new() } else { values.clone() };
         let planning = start.elapsed().as_secs_f64();
         let out = self.with_ctx(&values, |ctx| {
