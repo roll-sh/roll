@@ -8016,7 +8016,8 @@ struct Memoize {
     key: usize,
     /// Per key: its rows, its place in the LRU order, its bytes.
     cache: HashMap<Vec<Value>, (Rc<Vec<Row>>, u64, u64)>,
-    /// Cache Mode: binary: keys equal only bit for bit (-0.0 isn't 0.0).
+    /// Cache Mode: binary: keys equal only as they are (`Value::same_image`): the inner side
+    /// may show the value itself, and `1` isn't `1.0`. Kept under `Value::image_key`.
     binary: bool,
     /// The cached tuples' columns (`plan::Memo::tlist`; None: the whole row).
     tlist: Option<Vec<usize>>,
@@ -8619,21 +8620,17 @@ impl NestLoopNode {
         if !self.params.is_empty() {
             let memo_key = match &self.memo {
                 Some(m) => {
-                    let mut k = eval_all(&m.keys, left, ctx)?;
-                    if m.binary {
-                        for v in k.iter_mut() {
-                            match v {
-                                Value::Float8(f) => *v = Value::Int8(f.to_bits() as i64),
-                                Value::Float4(f) => *v = Value::Int4(f.to_bits() as i32),
-                                _ => {}
-                            }
-                        }
-                    }
-                    Some(k)
+                    let k = eval_all(&m.keys, left, ctx)?;
+                    // (With the values themselves beside their images: an entry's bytes are theirs.)
+                    Some(if m.binary && !k.iter().all(Value::equal_is_image) {
+                        (k.iter().map(Value::image_key).collect(), Some(k))
+                    } else {
+                        (k, None)
+                    })
                 }
                 None => None,
             };
-            if let (Some(m), Some(k)) = (&mut self.memo, &memo_key)
+            if let (Some(m), Some((k, _))) = (&mut self.memo, &memo_key)
                 && let Some((rows, at, _)) = m.cache.get_mut(k)
             {
                 // (Now the most recently used.)
@@ -8654,9 +8651,9 @@ impl NestLoopNode {
             let p = eval_all(&self.params, left, ctx)?;
             let rows = ctx.with_outer(Rc::new(p), || self.collect_right(ctx))?;
             let rows = Rc::new(rows);
-            if let (Some(m), Some(k)) = (&mut self.memo, memo_key) {
+            if let (Some(m), Some((k, vals))) = (&mut self.memo, memo_key) {
                 // EMPTY_ENTRY_MEMORY_BYTES and CACHE_TUPLE_BYTES.
-                let mut bytes = (24 + 24 + minimal_len(&k, ctx)) as u64;
+                let mut bytes = (24 + 24 + minimal_len(vals.as_ref().unwrap_or(&k), ctx)) as u64;
                 for r in rows.iter() {
                     bytes += 16 + match &m.tlist {
                         Some(t) => {

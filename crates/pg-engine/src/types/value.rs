@@ -378,6 +378,43 @@ pub fn float_cmp(a: f64, b: f64) -> Ordering {
     }
 }
 
+impl Value {
+    /// Whether every value equal to this one (`==`) is the same in all that can be seen of it.
+    /// Of a kind not listed, no: its equality may hide something (a numeric's scale, a float's
+    /// sign of zero, an interval's `1 mon` and `30 days`, whatever an array or a row holds).
+    #[inline]
+    pub fn equal_is_image(&self) -> bool {
+        use Value::*;
+        matches!(
+            self,
+            Null | Bool(_) | Int2(_) | Int4(_) | Int8(_) | Oid(_) | Char(_) | Text(_) | Bytea(_) | Date(_) | Time(_) | Timestamp(_) | Timestamptz(_) | Uuid(_)
+        )
+    }
+
+    /// A value to keep something under that must hold for this very value and no other of its
+    /// type: two of one type are equal only when the values are the same as stored, which is
+    /// what `storage::row` keeps of any value (datum_image_eq, datum_image_hash).
+    pub fn image_key(&self) -> Value {
+        if self.equal_is_image() {
+            return self.clone();
+        }
+        match self {
+            Value::Float8(f) => Value::Int8(f.to_bits() as i64),
+            Value::Float4(f) => Value::Int4(f.to_bits() as i32),
+            v => {
+                let mut b = Vec::with_capacity(32);
+                crate::storage::row::encode_value(&mut b, v);
+                Value::bytea(b)
+            }
+        }
+    }
+
+    /// Whether the two, of one type, are the same value and not only equal (datum_image_eq).
+    pub fn same_image(&self, other: &Value) -> bool {
+        if self.equal_is_image() { self == other } else { self.image_key() == other.image_key() }
+    }
+}
+
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         self.cmp_total(other) == Ordering::Equal

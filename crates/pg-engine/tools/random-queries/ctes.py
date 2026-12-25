@@ -1,10 +1,16 @@
 """CTEs and sub-selects read inside LATERAL items, at every depth (area `ctes`): run.py's area beside gen.py's.
-A CTE is read by the level it is in, by one inside a LATERAL item, or by a sub-select of that one's select list."""
+A CTE is read by the level it is in, by one inside a LATERAL item, or by a sub-select of that one's select list.
+
+Area `images`: the same over numerics that are equal and not the same (1, 1.0, 1.00: the outer rows' differ in scale only,
+those of one inner table don't, so which of them a max() shows is no question). The answer has the sum of the scales: a value
+kept for one row and given to an equal one shows."""
 from gen import Query
 
+# Column k's value with a scale of its own.
+SCALED = "((%s)::text || (ARRAY['', '.0', '.00'])[1 + (%s) %% 3])::numeric"
 
 class Schema:
-    tz = "UTC"
+    tz, images = "UTC", False
 
     def __init__(s, r):
         s.r = r
@@ -14,6 +20,10 @@ class Schema:
         o = ["CREATE TABLE o (id int, x int, z int)", "INSERT INTO o SELECT i, i % 5, i * 3 % 7 FROM generate_series(1, 6) i",
              "CREATE TABLE t (id int PRIMARY KEY, a int, b int)", f"INSERT INTO t SELECT i, i % 4, i % 3 FROM generate_series(1, {n}) i", "CREATE INDEX ON t (a)",
              "CREATE TABLE u (id int PRIMARY KEY, a int)", "INSERT INTO u SELECT i, i % 4 FROM generate_series(1, 7) i"]
+        if s.images:
+            o = ["CREATE TABLE o (id int, x numeric, z numeric)", f"INSERT INTO o SELECT i, {SCALED % ('i % 3', 'i / 3')}, {SCALED % ('i % 2', 'i')} FROM generate_series(1, 12) i",
+                 "CREATE TABLE t (id int PRIMARY KEY, a numeric, b int)", f"INSERT INTO t SELECT i, {SCALED % ('i % 4', 'i % 4')}, i % 3 FROM generate_series(1, {n}) i", "CREATE INDEX ON t (a)",
+                 "CREATE TABLE u (id int PRIMARY KEY, a numeric)", f"INSERT INTO u SELECT i, {SCALED % ('i % 4', 'i % 4 + 1')} FROM generate_series(1, 7) i"]
         if r.random() < .3:
             o.append("CREATE INDEX ON t (b, a)")
         return o + ([f"ANALYZE {t}" for t in "otu"] if r.random() < .8 else [])
@@ -21,7 +31,7 @@ class Schema:
 
 class G:
     def __init__(s, r, sc):
-        s.r, s.n = r, 0
+        s.r, s.n, s.images = r, 0, sc.images
 
     def name(s):
         s.n += 1
@@ -32,6 +42,8 @@ class G:
 
     def expr(s, sc, d, ctes):
         r, k = s.r, s.r.random()
+        if s.images and r.random() < .15:
+            return f"scale({s.val(sc)}::numeric)"
         if k < .55 or d <= 0:
             return s.val(sc)
         if k < .7:
@@ -47,6 +59,8 @@ class G:
 
     def rel(s, sc, d, ctes):
         r, k, a = s.r, s.r.random(), s.name()
+        if s.images and sc and r.random() < .12:
+            return f"{r.choice(['unnest(ARRAY[%s::numeric, 1.000])', 'string_to_table(%s::text, chr(46))', 'generate_series(%s::numeric, 2)']) % r.choice(sc)} {a}(y)", [f"length({a}.y::text)"]
         if k < .35 or d <= 0:
             return f"{r.choice('tu')} {a}", [f"{a}.id", f"{a}.a"]
         if ctes and k < .55:
@@ -80,4 +94,14 @@ class G:
         while len(q := s.select(["o.x", "o.z", "o.id"], 2, [])) > 1500:
             s.n = 0
         r = s.r
+        if s.images:
+            return Query(f"SELECT o.id, count(*), count(l.y), sum(l.y::numeric), sum(scale(l.y::numeric)) FROM o {r.choice(['JOIN', 'LEFT JOIN'])} LATERAL ({q}) l ON {r.choice(['true', 'l.y::numeric <> o.x', 'true'])} GROUP BY o.id ORDER BY o.id", [], {area}, True)
         return Query(f"SELECT o.id, count(*), count(l.y), sum(l.y) FROM o {r.choice(['JOIN', 'LEFT JOIN'])} LATERAL ({q}) l ON {r.choice(['true', 'l.y <> o.x', 'true'])} GROUP BY o.id ORDER BY o.id", [], {area}, True)
+
+
+class Images:
+    """The area `images` (run.py's KINDS)."""
+    G = G
+
+    class Schema(Schema):
+        images = True
