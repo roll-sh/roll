@@ -1482,7 +1482,7 @@ async fn an_asleep_gateways_sandbox_updates_itself() {
     d.upsert(vec![Stamped { seq: 1, entity: thread_record("thr_1", "waiting") }]).await;
     let db = w.a.code.db.sql();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while db.query_row("SELECT COUNT(*) FROM agent_entities WHERE machine_id = ?", [&machine], |r| r.get::<i64>(0)).unwrap() == 0 {
+    while db.query_row("SELECT COUNT(*) FROM agent_entities WHERE machine_id = ?", [&machine], |r| r.get::<_, i64>(0)).unwrap() == 0 {
         assert!(Instant::now() < deadline, "the thread never reached the mirror");
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
