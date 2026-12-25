@@ -6,7 +6,9 @@ use crate::error::{Error, Result, code};
 use crate::sql::func::{monitor::INFORMATION_SCHEMA_FUNCS, registry};
 use crate::types::DataType;
 use crate::types::text::NameResolver;
+use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// The built-in functions' names by oid (the registry's, then pg_proc's): regprocout looks
@@ -49,12 +51,76 @@ fn procs_by_name() -> &'static HashMap<&'static str, Vec<(u32, &'static [u32])>>
 /// session copies it (`SessionState::shared_search_path`).
 pub type SearchPath = Arc<[String]>;
 
+/// The names of one catalog, seen through a search path.
+struct NamesAt {
+    catalog: Arc<Catalog>,
+    search_path: SearchPath,
+}
+
+/// A context's names: those of the catalog it was made with, until it is bound over another
+/// (`follow`: DDL of its own, or what a lock let in).
 pub struct CatalogNames {
-    pub catalog: Arc<Catalog>,
-    pub search_path: SearchPath,
+    first: NamesAt,
+    moved: AtomicBool,
+    now: RwLock<Option<NamesAt>>,
 }
 
 impl CatalogNames {
+    pub fn new(catalog: Arc<Catalog>, search_path: impl Into<SearchPath>) -> Self {
+        CatalogNames {
+            first: NamesAt { catalog, search_path: search_path.into() },
+            moved: AtomicBool::new(false),
+            now: RwLock::new(None),
+        }
+    }
+
+    #[inline]
+    fn at<R>(&self, f: impl FnOnce(&NamesAt) -> R) -> R {
+        match self.moved.load(Ordering::Acquire) {
+            false => f(&self.first),
+            true => f(self.now.read().as_ref().unwrap_or(&self.first)),
+        }
+    }
+}
+
+macro_rules! names_at {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        impl NameResolver for CatalogNames {
+            fn follow(&self, catalog: &Arc<Catalog>) {
+                *self.now.write() = Some(NamesAt { catalog: catalog.clone(), search_path: self.first.search_path.clone() });
+                self.moved.store(true, Ordering::Release);
+            }
+            $(fn $name(&self $(, $arg: $ty)*) -> $ret { self.at(|n| n.$name($($arg),*)) })*
+        }
+    };
+}
+
+names_at! {
+    fn rel_name(oid: u32) -> Option<String>;
+    fn rel_oid(name: &str) -> Result<u32>;
+    fn type_name(oid: u32) -> Option<String>;
+    fn type_oid(name: &str) -> Result<u32>;
+    fn proc_name(oid: u32) -> Option<String>;
+    fn proc_oid(name: &str) -> Result<u32>;
+    fn procedure_oid(name: &str) -> Result<u32>;
+    fn nsp_name(oid: u32) -> Option<String>;
+    fn nsp_oid(name: &str) -> Result<u32>;
+    fn role_name(oid: u32) -> Option<String>;
+    fn role_oid(name: &str) -> Result<u32>;
+    fn field_domain(rowtype: u32, i: usize) -> Option<u32>;
+    fn array_domain_elem(array: u32) -> Option<u32>;
+    fn enum_labels(oid: u32) -> Option<Vec<String>>;
+    fn catalog_version() -> Option<u64>;
+    fn oper_display(oid: u32, with_args: bool) -> Option<String>;
+    fn opers_named(name: &str) -> Vec<(u32, Option<u32>, u32)>;
+    fn proc_signature(oid: u32) -> Option<String>;
+    fn ts_oid(kind: super::tsearch::TsKind, name: &str) -> Result<u32>;
+    fn ts_name(kind: super::tsearch::TsKind, oid: u32) -> Option<String>;
+    fn collation_oid(parts: &[String]) -> Option<u32>;
+    fn collation_name(oid: u32) -> Option<String>;
+}
+
+impl NamesAt {
     /// A built-in function's name.
     fn builtin_proc_name(&self, oid: u32) -> Option<String> {
         if let Some(f) = super::Function::builtin_trigger(oid, "") {
@@ -78,13 +144,6 @@ impl CatalogNames {
             .iter()
             .find(|(o, _, _)| *o == oid)
             .map(|(_, n, _)| n.to_string())
-    }
-
-    pub fn new(catalog: Arc<Catalog>, search_path: impl Into<SearchPath>) -> Self {
-        CatalogNames {
-            catalog,
-            search_path: search_path.into(),
-        }
     }
 
     /// Every function (oid, argument type oids) named by `parts`: in its schema if qualified,
@@ -278,7 +337,7 @@ pub fn parse_qualified(s: &str) -> Result<Vec<String>> {
     Ok(parts)
 }
 
-impl NameResolver for CatalogNames {
+impl NameResolver for NamesAt {
     fn catalog_version(&self) -> Option<u64> {
         Some(self.catalog.version)
     }

@@ -1,11 +1,11 @@
 //! What DDL does beside other sessions' DDL, step by step, as PostgreSQL 18.6 does it: a table
 //! renamed, replaced, dropped or given away while a command waits for its lock (`names.txt`),
 //! commands of users without rights, and of owners who lose the table meanwhile (`rights.txt`),
-//! the locks each command holds (`locks.txt`), drops' cascades (`drops.txt`),
-//! foreign keys' actions (`actions.txt`), DDL that a command's functions run (`nested.txt`),
-//! what statements of every kind do once they have the locks they waited for (`bound.txt`), and
-//! as whom SECURITY DEFINER functions do it (`definer.txt`).
-//! The files, in `ddl_scenarios/`, each with its
+//! the locks each command holds (`locks.txt`), drops' cascades (`drops.txt`), foreign keys' actions
+//! (`actions.txt`), DDL that a command's functions run (`nested.txt`), as whom SECURITY DEFINER functions
+//! do it (`definer.txt`), transactions that ran DDL going on with what others commit (`moved.txt`), and what
+//! statements of every kind do once they have the locks they waited for (`bound.txt`). The files, in
+//! `ddl_scenarios/`, each with its
 //! transcript recorded from 18.6 (`.out`):
 //!
 //!     S: <sql>          before the first scenario: what every one starts from
@@ -295,18 +295,7 @@ fn unpacked(text: &str) -> BTreeMap<String, String> {
     all
 }
 
-const FILES: [&str; 8] = ["locks", "names", "rights", "drops", "actions", "nested", "bound", "definer"];
-
-/// Refused with 40001 where 18.6 goes on: a transaction that ran DDL keeps the catalog it began with,
-/// and what another session did to the table's columns since can't be told from it (`catmerge`).
-/// Until its catalog moves forward: one that is as 18.6's again comes off the list.
-const REFUSED: [&str; 5] = [
-    "dropcol | pinned | ALTER TABLE t ADD CHECK (a < 100)",
-    "dropcol | pinned | CREATE RULE r2 AS ON UPDATE TO t DO ALSO NOTHING",
-    "dropcol | pinned | ALTER POLICY po ON t USING (a > 1)",
-    "rencol | pinned | ALTER TABLE t ALTER a SET DEFAULT 5",
-    "addcol | pinned | UPDATE t SET a = 77",
-];
+const FILES: [&str; 9] = ["locks", "names", "rights", "drops", "actions", "nested", "definer", "moved", "bound"];
 
 /// Every scenario's transcript, by file.
 fn transcripts(srv: &Server, threads: usize) -> Vec<(&'static str, Vec<(String, String)>)> {
@@ -366,9 +355,9 @@ fn ddl_beside_ddl_as_postgres_does() {
         idle_close: Duration::from_millis(200),
         superuser: "postgres".into(),
         password: Some("pw".into()),
+        max_prepared_transactions: 10,
         // (Its ANALYZEs would take locks the scenarios wait for.)
         settings: vec![("autovacuum".into(), "off".into())],
-        max_prepared_transactions: 10,
         ..Default::default()
     })
     .unwrap();
@@ -380,108 +369,19 @@ fn ddl_beside_ddl_as_postgres_does() {
         let mut recorded = unpacked(&recorded);
         for (n, here) in &done {
             let there = recorded.remove(n).unwrap_or("not recorded\n".into());
-            let refused = REFUSED.contains(&n.as_str());
-            if refused && there == *here {
-                wrong.push(format!("{name}: {n}: as 18.6 now, take it off REFUSED\n"));
-            }
-            if there == *here || refused && here.contains("ERR 40001 ") {
+            if there == *here {
                 continue;
             }
             let (a, b): (Vec<&str>, Vec<&str>) = (there.lines().collect(), here.lines().collect());
-            // (Likewise each statement of `bound`'s after its own DDL, which then writes nothing.)
-            let own = n.ends_with(" | after its own DDL");
-            let refused = |i: usize| own && (b.get(i).is_some_and(|l| l.contains("ERR 40001 ")) || a.get(i).is_some_and(|l| l.starts_with("F ")));
-            let differs = |i: usize| a.get(i) != b.get(i) && !refused(i);
+            let differs = |i: usize| a.get(i) != b.get(i);
             let lines = (0..a.len().max(b.len())).filter(|&i| differs(i)).take(4);
             let shown: String = lines.map(|i| format!("  18.6: {}\n  here: {}\n", a.get(i).unwrap_or(&""), b.get(i).unwrap_or(&""))).collect();
-            if own && shown.is_empty() {
-                continue;
-            }
             wrong.push(format!("{name}: {n}\n{shown}"));
         }
         assert!(recorded.is_empty(), "{name}.out has scenarios {name}.txt doesn't: {:?}", recorded.keys());
     }
     engine.shutdown();
     assert!(wrong.is_empty(), "{} scenarios differ:\n{}", wrong.len(), wrong.join("\n"));
-}
-
-/// A transaction that ran DDL keeps the catalog it began with, so where 18.6 goes on with the
-/// table that has the name now, its next DDL is refused. It never lands on the table that had the
-/// name: ALTER TABLE added its column to that one.
-#[test]
-fn ddl_of_a_transaction_that_ran_ddl_leaves_the_table_that_had_the_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = pg_engine::engine::Engine::open(pg_engine::engine::EngineOptions {
-        data_dir: dir.path().to_path_buf(),
-        sync: false,
-        idle_close: Duration::from_secs(600),
-        superuser: "postgres".into(),
-        ..Default::default()
-    })
-    .unwrap();
-    let mut a = engine.connect(1, "postgres", "postgres", "t").unwrap();
-    let mut b = engine.connect(2, "postgres", "postgres", "t").unwrap();
-    let commands = [
-        "ALTER TABLE t ADD c int",
-        "ALTER TABLE t DROP a",
-        "ALTER TABLE t ALTER a SET NOT NULL",
-        "ALTER TABLE t ALTER a TYPE bigint",
-        "ALTER TABLE t ADD CHECK (a < 100)",
-        "ALTER TABLE t DROP CONSTRAINT ck",
-        "ALTER TABLE t OWNER TO other",
-        "ALTER TABLE t SET (fillfactor = 50)",
-        "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
-        "ALTER TABLE t DISABLE TRIGGER ALL",
-        "ALTER TABLE t INHERIT p",
-        "ALTER TABLE k ADD FOREIGN KEY (x) REFERENCES t",
-        "ALTER TABLE t RENAME a TO z",
-        "ALTER TABLE t SET SCHEMA s",
-        "CREATE INDEX n ON t (a)",
-        "CREATE POLICY po ON t",
-        "CREATE STATISTICS st ON id, a FROM t",
-        "REINDEX INDEX i",
-        "TRUNCATE t",
-        "DROP TABLE t",
-        "GRANT SELECT ON t TO other",
-        "CREATE PUBLICATION pb FOR TABLE t",
-        "DROP TABLE IF EXISTS t",
-        "ALTER TABLE IF EXISTS t ADD c int",
-    ];
-    for (n, command) in commands.into_iter().enumerate() {
-        let run = |s: &mut pg_engine::session::Session, sql: &str| {
-            for q in sql.split("; ") {
-                s.query(q).unwrap_or_else(|e| panic!("{command}: {q}: {e:?}"));
-            }
-        };
-        if n == 0 {
-            run(&mut a, "CREATE ROLE other; CREATE SCHEMA s");
-        }
-        run(&mut a, "CREATE TABLE p (a int); CREATE TABLE k (x int)");
-        for (t, i) in [("t", "i"), ("u", "j")] {
-            run(&mut a, &format!("CREATE TABLE {t} (id int PRIMARY KEY, a int, CONSTRAINT ck CHECK (a > 0)); INSERT INTO {t} VALUES (1, 1); CREATE INDEX {i} ON {t} (a)"));
-        }
-        let state = "SELECT c.relname, c.relowner, c.relacl, c.relnamespace, c.reloptions, c.relrowsecurity, c.relfilenode, \
-             (SELECT string_agg(attname || atttypid || attnotnull, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = c.oid), \
-             (SELECT string_agg(conname, ',' ORDER BY conname) FROM pg_constraint WHERE conrelid = c.oid OR confrelid = c.oid), \
-             (SELECT string_agg(polname, ',') FROM pg_policy WHERE polrelid = c.oid), (SELECT count(*) FROM pg_inherits WHERE inhrelid = c.oid), \
-             (SELECT count(*) FROM pg_index WHERE indrelid = c.oid), (SELECT count(*) FROM pg_publication_rel WHERE prrelid = c.oid), (SELECT count(*) FROM pg_statistic_ext WHERE stxrelid = c.oid), \
-             (SELECT count(*) FROM t_old) FROM pg_class c WHERE relname IN ('t_old', 'i_old') ORDER BY 1";
-        run(&mut b, "BEGIN; CREATE TABLE own (i int)");
-        run(&mut a, "ALTER TABLE t RENAME TO t_old; ALTER INDEX i RENAME TO i_old; ALTER TABLE u RENAME TO t; ALTER INDEX j RENAME TO i");
-        let had = format!("{:?}", a.query(state).unwrap().last().unwrap().rows);
-        // (Refused, or done to the table named t now.)
-        let done = b.query(command);
-        // (Nor passed over: a table has the name.)
-        let skips = "SELECT count(*) FROM pg_class c JOIN pg_attribute a ON attrelid = c.oid WHERE relname = 't' AND attname = 'a'";
-        let there = format!("{:?}", b.query(skips).map(|r| r.last().unwrap().rows.clone()));
-        assert!(!command.contains("IF EXISTS") || done.is_err() || !there.contains("Int8(1)"), "{command}: {done:?}, {there}");
-        b.query("COMMIT").unwrap_or_else(|e| panic!("{command}: {e:?}"));
-        let has = format!("{:?}", a.query(state).unwrap().last().unwrap().rows);
-        assert_eq!(has, had, "{command}");
-        run(&mut a, "DROP TABLE IF EXISTS t, s.t, t_old, k, p, own CASCADE; DROP PUBLICATION IF EXISTS pb");
-    }
-    drop((a, b));
-    engine.shutdown();
 }
 
 /// A statement whose locks let in a newer catalog is bound again, over and over only while it finds
