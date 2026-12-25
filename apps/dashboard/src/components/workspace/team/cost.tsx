@@ -29,7 +29,7 @@ type Branch = { id: string; name: string; protected: boolean; parent_id?: string
 export type Loses = {
   /** Who works with it today and won't. */
   people: string[];
-  /** How many keys to roll stop opening it, and how many of them are theirs. */
+  /** How many keys to roll can't change it any more either, and how many of them are theirs. */
   keys: number;
   theirs: number;
   /** Values that stop filling in: each is read at the rights of whoever linked it (docs/secrets.md, "Who links a resource"). */
@@ -129,6 +129,7 @@ export function CostOf({ cost: { heard, failed, again }, kind, project, called =
     );
   const { people, keys, theirs, values, branches } = heard;
   const some = keys === 1 ? "key" : "keys";
+  const cant = `can't change it${kind === "tasks" ? "" : " or get its password"} any more`;
   const named = values.length > 3 ? values.slice(0, 2) : values;
   const at = (item?: string) => `/dashboard/projects/${encodeURIComponent(project)}${searchOf({ card: "secrets", item })}`;
   return (
@@ -137,10 +138,10 @@ export function CostOf({ cost: { heard, failed, again }, kind, project, called =
         {first && <p>{first}</p>}
         {people.length > 0 ? (
           <p>
-            {list(people)} {people.length === 1 ? "loses" : "lose"} access{keys > 0 && `, and ${keys} ${theirs === keys ? "of their keys" : some}`}.{SHARED.includes(kind) && " A password they know works until you make a new one."}
+            {list(people)} {cant}{keys > 0 && `, and neither can ${keys} ${theirs === keys ? "of their keys" : some}`}.{SHARED.includes(kind) && " A password they know works until you make a new one."}
           </p>
         ) : (
-          (keys > 0 || other) && <p>{[keys > 0 && `${keys} ${some} ${keys === 1 ? "stops" : "stop"} opening it.`, other].filter(Boolean).join(" ")}</p>
+          (keys > 0 || other) && <p>{[keys > 0 && `${keys} ${some} ${cant}.`, other].filter(Boolean).join(" ")}</p>
         )}
         {values.length > 0 && (
           <p>
@@ -166,4 +167,4 @@ export function CostOf({ cost: { heard, failed, again }, kind, project, called =
   );
 }
 /** What every one of these questions says first. */
-export const ONLY_ADMINS = "Only admins will open or change it.";
+export const onlyAdmins = (kind: ResourceKind) => (kind === "tasks" ? "Only admins will change it." : "Only admins will change it or get its password.");

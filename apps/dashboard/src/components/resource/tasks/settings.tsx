@@ -464,7 +464,7 @@ function Signing({ kept }: { kept: Kept }) {
   const [why, ask] = useState(false);
   const signed = useSigned(base);
   const { made, runs, changed, again = false } = signed.value ?? {};
-  /** Not known to have changed yet. Services got the second one under a name their code doesn't read until roll set it right, so whichever wasn't deployed since may only have the first. */
+  /** Not known to have changed yet: a service that wasn't deployed for long may only have the first. */
   const first = !!made && !changed;
   const viewer = useViewer();
   /** Somebody else changed them while this was open: who, and `null` when nothing says. */

@@ -26,7 +26,7 @@ export function MovedRepo({ off }: { /** Takes its card off. */ off?: ReactNode 
         </span>
       }
     >
-      It gets no secrets, previews or rules from this project any more.
+      It stays as it is there.
     </Say>
   );
 }

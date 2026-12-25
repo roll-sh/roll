@@ -58,7 +58,7 @@ async function read(id: string, { key, type }: RedisKey, next?: string): Promise
   }
 }
 
-/** What a key holds, once somebody asks. Kept here only, and written in the audit log as opened. */
+/** What a key holds, once somebody asks. Kept here only. */
 export function Value({ of, changed }: { of: RedisKey; changed: () => void }) {
   const { db, can } = useRedis();
   const [part, set] = useState<Part>();
@@ -93,7 +93,6 @@ export function Value({ of, changed }: { of: RedisKey; changed: () => void }) {
         <Button disabled={busy} onClick={() => void open()}>
           {busy ? "Opening" : "Show value"}
         </Button>
-        <p className="rd-quiet">It&apos;s noted who opened it.</p>
         {wrong}
       </div>
     );
