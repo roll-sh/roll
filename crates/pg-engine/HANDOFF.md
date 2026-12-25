@@ -49392,3 +49392,13 @@ asked before the sub-select's own were pulled up into it: with s gone the clause
 above its own join. `flatten_tree` asks again now, as pull_up_simple_subquery does ("is the subquery still simple enough"):
 `outer_quals_read_frame`, jointree_contains_lateral_outer_refs over the tree with everything pulled up. Such an item is planned apart, as
 in 18.6. Golden `a368_lateral_outer`.
+
+## A LATERAL item and a relation its sub-select reads aren't made one (agent 368, cand/a368-5, 2026-12-25)
+
+`t r1 JOIN q r2 ON r2.s = r1.s AND r2.id = r1.id JOIN LATERAL (SELECT FROM t r4 WHERE r4.s = r2.s AND r4.id >= (SELECT .. WHERE w.d = r1.d)) l ON true`
+ended in XX000 (`column #8 out of range`, `outer reference without an outer row`; classes-1798234538 query 240), since the elimination of self-joins takes LATERAL items
+(2026-10-24). r1 and r4 are one row, so r1 went into r4's item; the sub-select's `r1.d`, a value of the row outside, became the item's own column, which it can't get
+that way. `self_joins` leaves such a pair now, and every item still LATERAL there is never the one removed.
+- 18.6 removes the join there too: we do one index lookup a row more. To do the same, merge_self_join has to turn the item's `Outer` references to the removed relation into
+  its own columns, inside its sub-selects' params too.
+- `random-queries.py --areas placed` writes such joins (12 % of its queries). Goldens `a368_self_join_lateral`, `a368_self_join_kept`.

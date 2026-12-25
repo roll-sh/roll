@@ -10039,6 +10039,7 @@ impl Planner<'_, '_> {
                 &mut sides,
                 &mut clause_meta,
                 if group_phvs.is_empty() { 1 } else { 2 },
+                &laterals,
             );
             // (remove_self_join_rel: LATERAL items' references to the removed relation read
             // the kept one, ChangeVarNodes over lateral_vars.)

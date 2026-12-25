@@ -96,11 +96,27 @@ class G:
             text, vals = f"{text} {kind} {it} ON {on}", vals + v
         return text, vals
 
+    def same(s):
+        """One table joined with itself on its key, the second time in a LATERAL item whose condition reads the first."""
+        r = s.r
+        t, u = (f"t{r.randrange(4)}" for _ in "tu")
+        a, b, c = (s.name("n") for _ in "abc")
+        cols = lambda n: [f"{n}.id", f"{n}.a", f"{n}.b"]
+        first, vals = f"{t} {a}", cols(a)
+        if r.random() < .7:
+            first, vals = f"{first} {r.choice(['JOIN', 'JOIN', 'LEFT JOIN'])} {u} {b} ON {b}.id = {a}.id{r.choice(['', '', f' AND {b}.b = {a}.b'])}", vals + cols(b)
+        l = s.name("s")
+        key = r.choice([v for v in vals if v.endswith(".id")])
+        y, z = (r.choice(cols(c) + cols(c) + ["2"]) for _ in "yz")
+        return f"{first} {r.choice(['JOIN', 'JOIN', 'LEFT JOIN'])} LATERAL (SELECT {y} y, {z} z FROM {t} {c} WHERE {c}.id = {key} AND {s.pred(cols(c), vals)}) {l} ON true", vals + [f"{l}.y", f"{l}.z"]
+
     def query(s, area):
         r = s.r
         while True:
             s.n = 0
-            if r.random() < .6:
+            if r.random() < .12:
+                text, vals, w = *s.same(), ""
+            elif r.random() < .6:
                 # (All of it in a LATERAL item: the conditions read the row outside too.)
                 out = ["o.id", "o.a", "o.b"]
                 inner, v = s.tree(r.choice([1, 1, 2]), out)

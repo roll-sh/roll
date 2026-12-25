@@ -23,7 +23,7 @@ MIN_FREE_GB, MAX_GB = float(os.environ.get("FARM_MIN_FREE_GB", 0)), float(os.env
 PG_PORT, SHARDS = int(os.environ.get("FARM_PORT", 6000)), int(os.environ.get("FARM_SHARDS", 5))
 TURN, ENGINE_AGE, MAX_RSS_MB, MAX_DATA_MB = int(os.environ.get("FARM_TURN", 240)), 3600, 2600, 250
 # How often an area comes up. (The sets with one answer a build run once, see ONCE.)
-AREAS = {"everyday": 14, "classes": 4, "constructs": 5, "dml": 4, "passed": 3, "nested": 3, "equal": 3, "joins": 3, "wide": 4, "ctes": 2, "images": 3, "kept": 4, "owners": 12, "keys": 6,
+AREAS = {"everyday": 14, "classes": 4, "constructs": 5, "dml": 4, "passed": 3, "nested": 3, "equal": 3, "placed": 3, "joins": 3, "wide": 4, "ctes": 2, "images": 3, "kept": 4, "owners": 12, "keys": 6,
          "types": 6, "nodes": 5, "ddl": 3, "beside": 4, "rights": 5, "unique": 1,
          "writers": 3}
 ONCE = ["policies"]  # (On machine 1, or where FARM_ONCE is set.)
