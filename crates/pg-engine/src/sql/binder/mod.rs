@@ -147,6 +147,7 @@ pub struct Analyzed {
     cols: Arc<[OutCol]>,
     params: Vec<DataType>,
     perms: perms::Perms,
+    expanded: bool,
     hidden_rtes: usize,
     param_domains: Vec<(usize, u32)>,
     cat: Arc<Catalog>,
@@ -212,7 +213,7 @@ impl Analyzed {
         #[cfg(not(debug_assertions))]
         let (plan, hidden_rtes) = self.planned(self.plan.clone(), ctx)?;
         let mut perms = self.perms.clone();
-        perms.add_plan_locks(&plan, &self.cat);
+        perms.add_plan_locks(&plan, &self.cat, self.expanded);
         let plan = Arc::new(plan);
         #[cfg(debug_assertions)]
         {
@@ -251,7 +252,7 @@ impl Analyzed {
         let (plan, hidden_rtes) = planned?;
         #[cfg(not(debug_assertions))]
         let (plan, hidden_rtes) = self.planned(plan, ctx)?;
-        self.perms.add_plan_locks(&plan, &self.cat);
+        self.perms.add_plan_locks(&plan, &self.cat, self.expanded);
         let plan = Arc::new(plan);
         #[cfg(debug_assertions)]
         {
@@ -865,6 +866,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) lock_pending: Option<crate::error::Error>,
     /// Privileges the statement needs.
     pub(crate) perms: perms::Perms,
+    /// A table was read with its inheritance members (`Perms::add_plan_locks`).
+    pub(crate) expanded: bool,
     /// Role relation privileges are checked as (a view's owner inside its query).
     pub(crate) check_as: Option<u32>,
     /// Inside an inlined SECURITY DEFINER body: its owner (what current_user is there).
@@ -1111,6 +1114,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             defer_plan: Default::default(),
             lock_pending: None,
             perms: perms::Perms::new(over),
+            expanded: false,
             check_as: None,
             definer: None,
             rls_stack: Vec::new(),
@@ -1627,6 +1631,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             cols: cols.into(),
             params,
             perms: self.perms.clone(),
+            expanded: self.expanded,
             hidden_rtes: self.hidden_rtes,
             param_domains: self.param_domains.clone(),
             cat: self.cat.clone(),

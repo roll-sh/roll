@@ -9325,7 +9325,7 @@ impl Binder<'_, '_> {
     ) -> Plan {
         let mut perms = self.fn_perms.take();
         if let Some(p) = &mut perms {
-            p.add_plan_locks(&plan, &self.cat);
+            p.add_plan_locks(&plan, &self.cat, self.expanded);
         }
         match at {
             Some(SqlFnCall {
@@ -9408,7 +9408,7 @@ impl Binder<'_, '_> {
         {
             return Err(e);
         }
-        b.perms.add_plan_locks(&plan, &b.cat);
+        b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
         Ok((plan, b.hidden_rtes, b.perms))
     }
 }

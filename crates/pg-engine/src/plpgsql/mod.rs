@@ -1006,7 +1006,7 @@ fn body_locked(ctx: &ExecCtx, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<Ou
     let made = |ctx: &ExecCtx| {
         let mut b = Binder::new(ctx, Vec::new());
         let (plan, cols) = bind(&mut b)?;
-        b.perms.add_plan_locks(&plan, &b.cat);
+        b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
         Ok((Arc::new(plan), cols, b.perms))
     };
     let r = crate::sql::binder::perms::locked(ctx, made(ctx)?, |m| &m.2, made)?;
@@ -1079,7 +1079,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                             Ok((b, plan, cols, rtes))
                         };
                         let (mut b, plan, cols) = sql_fn_planned(ctx, f, i, &args, &bind)?;
-                        b.perms.add_plan_locks(&plan, &b.cat);
+                        b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
                         if !crate::sql::binder::perms::lock(&b.perms, ctx)? {
                             again.set(true);
                             return Ok(None);

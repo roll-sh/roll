@@ -577,6 +577,8 @@ impl Session {
         let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
         let path = self.state.search_path();
         let mode = if s.is_from { crate::txn::locks::LockMode::RowExclusive } else { crate::txn::locks::LockMode::AccessShare };
+        // (DoCopy runs under the snapshot PortalRunUtility took, from before the lock.)
+        self.utility_snapshot = self.with_ctx(params, |ctx| Ok(ctx.txn.borrow().utility_snapshot()))?;
         self.with_ctx(params, |ctx| {
             let mut last = None;
             // (One that isn't there, or can't be read, is refused by what looks at it next.)

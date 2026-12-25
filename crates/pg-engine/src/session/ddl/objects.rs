@@ -2742,6 +2742,18 @@ impl Ddl<'_, '_> {
 
     // ── TYPES ──
 
+    /// A type of schema `schema`, a new one or one that moves there or is renamed, can't be called
+    /// `name` if another is: a type of its own, or a table's or a view's. (An array type of that name
+    /// gives way.)
+    pub(super) fn type_name_free(&self, schema: u32, name: &str, moved: bool) -> Result<()> {
+        let relation = matches!(self.cat.relation_in(schema, name), Some(Relation::Table(_) | Relation::View(_)));
+        if !relation && self.cat.type_by_name(Some(schema), name, &[]).is_none() {
+            return Ok(());
+        }
+        let at = if moved { format!(" in schema \"{}\"", self.cat.schema_name(schema)) } else { String::new() };
+        Err(Error::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists{at}")))
+    }
+
     /// Schema and name for a new type; errors if a type or relation of that name exists.
     fn type_target(&mut self, list: &[pb::Node]) -> Result<(u32, String)> {
         let parts = names(list);

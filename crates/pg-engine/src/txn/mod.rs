@@ -1050,6 +1050,13 @@ impl Database {
     }
 }
 
+/// `TxnState::utility_snapshot`.
+pub struct UtilitySnapshot {
+    txn: u64,
+    ts: u64,
+    _pin: SnapshotPin,
+}
+
 struct Savepoint {
     name: String,
     journal_len: usize,
@@ -1901,6 +1908,20 @@ impl TxnState {
     /// Whether `begin_latest_reads` is running.
     fn latest_reads(&self) -> bool {
         self.ddl_reads.as_ref().is_some_and(|d| d.latest.is_some())
+    }
+
+    /// The statement's snapshot, for the contexts a utility statement goes on in (READ COMMITTED: the
+    /// others have one for the transaction).
+    pub fn utility_snapshot(&self) -> Option<UtilitySnapshot> {
+        (!self.isolation.txn_snapshot()).then(|| UtilitySnapshot { txn: self.id, ts: self.snapshot_ts, _pin: self.pin_at(self.snapshot_ts) })
+    }
+
+    /// Read as of `s`, a snapshot of this transaction's.
+    pub fn read_as_of(&mut self, s: &UtilitySnapshot) {
+        if s.txn == self.id && s.ts != self.snapshot_ts {
+            self.snapshot_ts = s.ts;
+            self._pin = Some(self.pin_at(s.ts));
+        }
     }
 
     /// The statement's snapshot, pinned, for `restore_snapshot` (None: it has none).

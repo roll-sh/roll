@@ -124,9 +124,14 @@ impl Perms {
 
     /// The tables `plan` scans or changes that the binding didn't note (inheritance members,
     /// partitions), then the indexes of every table locked, in the table's mode.
-    pub fn add_plan_locks(&mut self, plan: &Plan, cat: &crate::catalog::Catalog) {
+    /// (`members`: some table's inheritance members were put in, maybe in a sub-select, whose plans
+    /// are looked at only then.)
+    pub fn add_plan_locks(&mut self, plan: &Plan, cat: &crate::catalog::Catalog, members: bool) {
         self.named_locks = self.locks.len();
         plan_locks(plan, &mut |oid, mode| self.note_lock(oid, mode));
+        if members {
+            sub_select_locks(plan, &mut |oid, mode| self.note_lock(oid, mode));
+        }
         let tables: Vec<(u32, LockMode)> = self.locks.clone();
         for (oid, mode) in tables {
             if let Some(t) = cat.table(oid) {
@@ -135,6 +140,29 @@ impl Perms {
                 }
             }
         }
+    }
+}
+
+/// `plan_locks` of the sub-selects in a plan's expressions. (Not of what a function's own statement
+/// reads, which is locked as it runs.)
+fn sub_select_locks(plan: &Plan, note: &mut dyn FnMut(u32, LockMode)) {
+    let mut exprs = Vec::new();
+    crate::sql::explain::node_exprs(plan, &mut exprs);
+    for e in exprs {
+        e.walk(&mut |x| {
+            if let crate::sql::expr::Expr::Subquery(s) = x
+                && !matches!(*s.plan, Plan::Context { .. })
+            {
+                plan_locks(&s.plan, note);
+                sub_select_locks(&s.plan, note);
+            }
+        });
+    }
+    for p in crate::sql::explain::plan_inputs(plan) {
+        sub_select_locks(p, note);
+    }
+    if let Plan::With { ctes, .. } = plan {
+        ctes.iter().for_each(|(_, p)| sub_select_locks(p, note));
     }
 }
 
@@ -165,6 +193,9 @@ fn plan_locks(plan: &Plan, note: &mut dyn FnMut(u32, LockMode)) {
         }
         Plan::Merge(m) => {
             note(m.rules.table.oid, LockMode::RowExclusive);
+            for m in &m.members {
+                note(m.rules.table.oid, LockMode::RowExclusive);
+            }
             plan_locks(&m.source, note);
         }
         Plan::Filter { input, .. }

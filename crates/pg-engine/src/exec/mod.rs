@@ -2707,14 +2707,16 @@ impl ExecCtx<'_> {
         if self.stable_snap.borrow().is_some() {
             return f();
         }
-        let kept = match self.txn.try_borrow_mut() {
-            Ok(mut t) if t.snapshot_behind() => {
+        let kept = {
+            // (A caller still reading the transaction: its snapshot.)
+            let Ok(mut t) = self.txn.try_borrow_mut() else { return f() };
+            t.snapshot_behind().then(|| {
                 let kept = (t.id, t.keep_snapshot());
                 t.refresh_read_committed_snapshot();
                 kept
-            }
-            _ => return f(),
+            })
         };
+        let Some(kept) = kept else { return f() };
         let r = f();
         let mut t = self.txn.borrow_mut();
         if t.id == kept.0 {

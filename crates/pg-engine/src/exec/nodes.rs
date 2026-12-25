@@ -536,7 +536,15 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     let plan = match own {
                         Some(own) => {
                             let made = crate::sql::binder::perms::locked(ctx, (plan, own), |m| &m.1, |ctx| match custom {
-                                Some(c) => crate::plpgsql::sql_fn_again(ctx, c).map(|(p, o)| (p, Arc::new(o))),
+                                Some(c) => {
+                                    let (p, o) = crate::plpgsql::sql_fn_again(ctx, c)?;
+                                    // (The calling statement is planned for the columns there were.)
+                                    let width = |p| crate::sql::paths::analyzejoins::col_types(p).len();
+                                    if width(&p) != width(input) {
+                                        return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
+                                    }
+                                    Ok((p, Arc::new(o)))
+                                }
                                 // (A body run when called has no relations of its own.)
                                 None => Err(crate::error::internal("a function's statement that can't be bound again")),
                             })?;
