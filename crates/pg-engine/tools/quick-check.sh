@@ -220,6 +220,8 @@ if [ $ENGINE = 0 ]; then
   line diff ok "$t" "$(wc -l <"$D/changed") files changed, none in crates/pg-engine: nothing to check"
   exit 0
 fi
+# (No tool takes the host's processes or full privileges; the batch train asks the same first.)
+[ ! -f "$TOOLS/test-containers.py" ] || python3 "$TOOLS/test-containers.py" >"$D/diff.log" 2>&1 || fail diff "$t" "tools/test-containers.py"
 CRASH=0
 case " $SEL " in *" CRASH "*) skip crash || CRASH=1 ;; esac
 PGOCFG= CR=crash_random

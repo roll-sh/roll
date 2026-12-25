@@ -254,13 +254,21 @@ commits() {
 }
 # Check out origin's head plus the given candidates; prints the ones that applied.
 apply() {
+  TC=$WT/crates/pg-engine/tools/test-containers.py
   git -C "$WT" cherry-pick --abort 2>/dev/null
   git -C "$WT" checkout -q --detach -f "$ORIGIN" && git -C "$WT" clean -qfd
   for c in "$@"; do
     cs=$(commits "$c") || { echo "candidate $c failed missing-branch" >>"$RUN/apply.log"; continue; }
     [ -n "$cs" ] || { echo "candidate $c empty" >>"$RUN/apply.log"; continue; }
+    before=$(git -C "$WT" rev-parse HEAD)
     if git -C "$WT" -c user.name="pg-engine batch train" -c user.email=batch-train@localhost \
       cherry-pick --allow-empty --keep-redundant-commits $cs >>"$RUN/apply.log" 2>&1; then
+      # (Before anything is built: a tool that takes the host's processes or full privileges.)
+      if [ -f "$TC" ] && ! python3 "$TC" >>"$RUN/apply.log" 2>&1; then
+        git -C "$WT" checkout -q --detach -f "$before"
+        echo "candidate $c failed containers tools/test-containers.py refuses it" >>"$RUN/apply.log"
+        continue
+      fi
       echo "$c"
     else
       git -C "$WT" cherry-pick --abort

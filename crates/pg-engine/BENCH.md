@@ -28453,8 +28453,8 @@ Use the checked campaign above for claims about the current scan and index chang
   server (`engine-start`), runs pgbench from the pinned image on the host network, the
   bench client, the in-process runs, disk and memory probes. `tools/bench/suite.sh <pg|engine|inproc>
   <label>` runs everything; `tools/bench/report.py <dir> <labels...>` makes the tables
-  below. `tools/bench/perf.sh` profiles a running engine with perf from a privileged
-  helper container (the host has no perf and keeps perf_event from users).
+  below. `tools/bench/perf.sh` profiles a running engine in its container with perf on
+  the host, on that one process (`tools/bench/eperf`).
 - Workloads:
   - **pgbench** (PostgreSQL's own client): TPC-B-like read/write and select-only (`-S`),
     scale 1 (100k accounts) and 10 (1M), 1 / 8 / 32 clients, `-M prepared`, 15 s each,
