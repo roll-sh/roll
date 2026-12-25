@@ -1,8 +1,9 @@
 //! rolld with the edge on (`ROLL_EDGE=1`, dev-mode certificates): HTTPS routed by Host to the
 //! API, tasks, code's git routes and the dashboard; connection details naming the public
-//! hostnames; a RabbitMQ stream client over TLS told the name it connected with; valkey-cli over
-//! TLS with the database named by SNI; and a stop that fails `/healthz` at once while the
-//! listeners keep serving. The domain is under `localhost`, so every edge name resolves here.
+//! hostnames; Kafka connections that sign in; a RabbitMQ stream client over TLS
+//! told the name it connected with; valkey-cli over TLS with the database named by SNI; and a stop
+//! that fails `/healthz` at once while the listeners keep serving. The domain is under
+//! `localhost`, so every edge name resolves here.
 //!
 //! valkey-cli runs in Docker (`VALKEY_IMAGE`); without Docker that part is skipped.
 
@@ -31,12 +32,17 @@ impl Drop for Rolld {
     }
 }
 
-/// One HTTPS request through the edge, with the operator token: (status, body).
-async fn https(port: u16, roots: &RootCertStore, host: &str, path: &str) -> (u16, String) {
+/// A TLS connection to the edge's `port`, asking for `host`.
+async fn connect(port: u16, roots: &RootCertStore, host: &str) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots.clone()).with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(ServerName::try_from(host.to_string()).unwrap(), tcp).await.unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(ServerName::try_from(host.to_string()).unwrap(), tcp).await.unwrap()
+}
+
+/// One HTTPS request through the edge, with the operator token: (status, body).
+async fn https(port: u16, roots: &RootCertStore, host: &str, path: &str) -> (u16, String) {
+    let mut tls = connect(port, roots, host).await;
     tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
     tls.flush().await.unwrap();
     let mut out = Vec::new();
@@ -129,6 +135,25 @@ async fn edge_routes_by_host_and_sni_and_drains_on_sigterm() {
     let sid = stream["id"].as_str().unwrap();
     assert_eq!(stream["bootstrap"].as_str(), Some(format!("{sid}.kafka.r1.roll.localhost:{edge_kafka}").as_str()), "{stream}");
     assert_eq!((stream["security_protocol"].as_str(), stream["http"].as_str()), (Some("SASL_SSL"), Some(format!("https://{sid}.kafka.r1.roll.localhost/v1/streams/{sid}").as_str())), "{stream}");
+    // Kafka: every connection signs in. How many of these frames, one after the other, are answered.
+    let answered = async |frames: &[&[u8]]| {
+        let mut tls = connect(edge_kafka, &roots, &format!("{sid}.kafka.r1.roll.localhost")).await;
+        for (i, frame) in frames.iter().enumerate() {
+            tls.write_all(&(frame.len() as u32).to_be_bytes()).await.unwrap();
+            tls.write_all(frame).await.unwrap();
+            tls.flush().await.unwrap();
+            let Ok(len) = tokio::time::timeout(Duration::from_secs(10), tls.read_u32()).await.expect("an answer, or the end") else { return i };
+            tls.read_exact(&mut vec![0; len as usize]).await.unwrap();
+        }
+        frames.len()
+    };
+    // Each request: its key, its version, a correlation id, no client id, then its own fields.
+    let versions: &[u8] = &[0, 18, 0, 0, 0, 0, 0, 1, 0xff, 0xff];
+    let metadata: &[u8] = &[0, 3, 0, 1, 0, 0, 0, 2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let handshake: &[u8] = b"\0\x11\0\0\0\0\0\x03\xff\xff\0\x05PLAIN";
+    let (user, secret) = (stream["connect"]["username"].as_str().unwrap(), stream["connect"]["secret"].as_str().unwrap());
+    assert_eq!(answered(&[versions, metadata]).await, 1);
+    assert_eq!(answered(&[versions, handshake, format!("\0{user}\0{secret}").as_bytes(), metadata]).await, 4);
     // Queues: each vhost at `<label>.mq.…` over TLS on the edge's ports, nothing in the clear.
     let vh: Value = post("/v1/queues/vhosts", json!({ "name": "shop", "credentials": true })).await.unwrap().json().await.unwrap();
     let (user, pass) = (vh["credentials"]["user"].as_str().unwrap(), vh["credentials"]["password"].as_str().unwrap());

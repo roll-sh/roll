@@ -217,6 +217,8 @@ impl Public {
     pub fn streams(&self, cfg: &mut stream_broker::Config) {
         cfg.public_domain = Some(self.hosts.product_domain("kafka"));
         cfg.advertised_port = self.kafka_port;
+        // Behind the edge every connection signs in.
+        cfg.default_stream = None;
     }
 
     /// search: `https://<cluster>.search.<region>.<domain>` (the `Host` label names the
