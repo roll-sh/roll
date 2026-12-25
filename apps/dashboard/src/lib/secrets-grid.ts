@@ -15,7 +15,7 @@ export function filterRows(rows: GridRow[], query: string, status: StatusFilter)
 
 /** How many rows have each status. */
 export function countStatus(rows: GridRow[]): Record<RowStatus, number> {
-  const out: Record<RowStatus, number> = { same: 0, different: 0, missing: 0 };
+  const out: Record<RowStatus, number> = { same: 0, different: 0, missing: 0, hidden: 0 };
   for (const r of rows) out[r.status]++;
   return out;
 }

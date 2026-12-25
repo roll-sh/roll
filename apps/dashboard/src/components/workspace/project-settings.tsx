@@ -1,5 +1,6 @@
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
+import { appsApi } from "@/lib/apps-api";
 import { secretsApi, type Deletion } from "@/lib/secrets-api";
 import { DESCRIPTION_MAX, PROJECT_NAME, workspaceApi, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
 import { codeApi } from "@/lib/code-api";
@@ -78,6 +79,8 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
   // What roll secrets would lose with it, as its refusal would say (never a dry-run delete):
   // unknown to someone who may not read the project's secrets.
   const [deletion, setDeletion] = useState<Deletion | null>(null);
+  // Apps deleted in the last days, which could still be restored: not once their project is gone.
+  const [deletedApps, setDeletedApps] = useState(0);
   useEffect(() => {
     let live = true;
     secretsApi(project.id)
@@ -86,6 +89,10 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
         (o) => live && setDeletion(o.deletion),
         () => live && setDeletion(null),
       );
+    appsApi.deletedServices(project.id).then(
+      (all) => live && setDeletedApps(all.length),
+      () => live && setDeletedApps(0),
+    );
     return () => {
       live = false;
     };
@@ -153,7 +160,7 @@ function Form({ project, onDone }: { project: WorkspaceProject; onDone: () => vo
       {deletes && (
       <div className="rounded-xl border border-danger/30 p-3">
         <div className="text-[12.5px] font-medium">Delete this project</div>
-        <p className="mt-0.5 text-[11.5px] text-subtle">Its databases, buckets, streams and repositories stay. {secretsGoing(deletion)}</p>
+        <p className="mt-0.5 text-[11.5px] text-subtle">Its databases, apps and buckets have to be deleted or moved first. Its repositories stay. {appsGoing(deletedApps)} {secretsGoing(deletion)}</p>
         <div className="mt-2.5 flex gap-2">
           <input value={confirm} onChange={(e) => setConfirm(e.target.value)} placeholder={project.name} aria-label="Type the project's name to delete it" className={`${field} h-8 flex-1 font-mono text-[12px]`} />
           <button
@@ -291,6 +298,12 @@ function MoveToOrg({ project }: { project: WorkspaceProject }) {
       {error && <p className="mt-2 text-[11.5px] text-danger">{error}</p>}
     </div>
   );
+}
+
+/** What the delete says about apps that are deleted already and could still be restored. */
+function appsGoing(n: number): string {
+  if (n === 0) return "";
+  return `${n === 1 ? "1 deleted app" : `${n} deleted apps`} can't be brought back afterwards.`;
 }
 
 /** What the delete says about roll secrets: exactly what goes and for how long it's recoverable, or neutral words without numbers. */

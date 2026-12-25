@@ -1751,6 +1751,11 @@ async fn a_developer_writes_a_search_cluster_only_while_it_isnt_protected() {
     let branch = |name: &str| Some(serde_json::json!({ "name": name }));
     let (s, v) = does(bob, reqwest::Method::POST, format!("{cluster}/branches"), branch("bobs"), None).await;
     assert_eq!(s, 403, "a developer doesn't write a protected cluster: {v}");
+    // Which his page is told before it asks for anything, his secrets' environments beside it.
+    let (s, can) = does(bob, reqwest::Method::GET, format!("/v1/workspace/projects/{project}/can"), None, None).await;
+    assert_eq!((s, &can["resources"][format!("search:{}", c["id"].as_str().unwrap())]), (200, &serde_json::json!({ "protected": true, "can": ["read"], "ask": [], "environments": { "open": { "protected": false, "can": ["read", "write", "reveal"], "ask": [] }, "protected": { "protected": true, "can": ["read"], "ask": [] } }, "members": true })), "{can}");
+    let envs = &can["resources"]["secrets"]["environments"];
+    assert_eq!((&envs["production"]["can"], &envs["development"]["can"]), (&serde_json::json!(["read"]), &serde_json::json!(["read", "write", "reveal"])), "{can}");
     // Opened by Ada, an owner there: Bob writes it.
     let (s, v) = does(ada, reqwest::Method::PATCH, cluster.clone(), Some(serde_json::json!({ "protected": false })), None).await;
     assert_eq!((s, v["protected"].as_bool()), (200, Some(false)), "{v}");

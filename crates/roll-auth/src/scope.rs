@@ -131,16 +131,22 @@ impl<'de> Deserialize<'de> for Selector {
 /// name it: search's indices (`…/indices/{index}/…`), secrets' encryption keys
 /// (`…/transit/{name}/…`, so signing with one key needn't be write on the whole project) and CAs
 /// (`ca:<id>`, `…/cas/{id}/sign`: a login kept for certificates signs under its CA and writes
-/// nothing), and the tools of an upstream MCP server roll fronts (`…/tools/{tool}/call`, so a
-/// token can be given some of a server's tools, never all it has or gains).
+/// nothing), the tools of an upstream MCP server roll fronts (`…/tools/{tool}/call`, so a
+/// token can be given some of a server's tools, never all it has or gains), and a workspace
+/// project's [`CANVAS`].
 pub fn sub_resources(product: &str) -> Option<&'static str> {
     match product {
         "search" => Some("indices"),
         "secrets" => Some("encryption keys and CAs"),
         "mcp" => Some("tools"),
+        "workspace" => Some("canvas"),
         _ => None,
     }
 }
+
+/// The one named part of a workspace project: where its cards stand (docs/workspace.md, "Moving
+/// cards"). `write` on it moves them; adding, taking off and renaming is `write` on the project.
+pub const CANVAS: &str = "canvas";
 
 /// A product whose parts are literal names, one to a request (secrets' encryption keys and CAs, an
 /// upstream's tools): what one name is, and which names carry a value under it. `None`: its
@@ -161,6 +167,8 @@ enum Valued {
     /// plain name or pattern reaches (`*`, `pay*`: encryption keys) never includes one, so a rule
     /// reaches a CA only by naming CAs (`ca:<id>`, `ca:*`).
     Kind(&'static str),
+    /// None (a project's canvas).
+    Nothing,
 }
 
 /// What secrets names a CA in a rule's `index` and a request's: `ca:<id>` (the CA's id, as its
@@ -182,6 +190,7 @@ fn literal_part(product: &str) -> Option<Literal> {
     match product {
         "secrets" => Some(Literal { name: key_name, valued: Valued::Kind(SECRETS_CA) }),
         "mcp" => Some(Literal { name: tool_name, valued: Valued::EveryName }),
+        "workspace" => Some(Literal { name: |n| n == CANVAS, valued: Valued::Nothing }),
         _ => None,
     }
 }
@@ -319,6 +328,8 @@ impl Selector {
     fn covers(&self, other: &Selector, product: &str) -> bool {
         match (self, other) {
             (Selector::Project { project: a }, Selector::Project { project: b }) => a == b,
+            // Whoever holds a workspace project holds its canvas.
+            (Selector::Project { project: a }, Selector::Id { id: b, index: Some(_) }) => product == "workspace" && a == b,
             (Selector::Id { id: a, index: None }, Selector::Id { id: b, .. }) => a == b,
             (Selector::Id { id: a, index: Some(mine) }, Selector::Id { id: b, index: Some(theirs) }) => {
                 a == b
@@ -1078,9 +1089,11 @@ impl Scope {
         }
     }
 
-    /// Whether any rule names this product with this action (what `tools/list` shows).
+    /// Whether any rule names this product with this action (what `tools/list` shows). A rule about
+    /// a project's [`CANVAS`] alone doesn't count: no tool moves cards.
     pub fn may(&self, product: &str, action: Action) -> bool {
-        self.0.iter().any(|r| r.product_matches(product) && r.actions.contains_key(&action))
+        let canvas = |r: &Rule| r.product == "workspace" && matches!(&r.resources, Resources::Some(s) if s.iter().all(|s| matches!(s, Selector::Id { index: Some(_), .. })));
+        self.0.iter().any(|r| r.product_matches(product) && r.actions.contains_key(&action) && !canvas(r))
     }
 
     /// Whether this scope allows everything `other` does. Conservative: each of `other`'s rules
@@ -1127,14 +1140,14 @@ impl Scope {
                                     let valued = match literal.map(|l| l.valued) {
                                         Some(Valued::EveryName) => " (a tool's value as `tool:value` or `tool:prefix*`: no `,`, no space around it, a `*` only at its end)",
                                         Some(Valued::Kind(_)) => " (a CA as `ca:<id>`, or `ca:*` for every CA: no `,`, no space around it, a `*` only at its end)",
-                                        None => "",
+                                        Some(Valued::Nothing) | None => "",
                                     };
                                     out.push(format!("{at}: `index` is 1-200 characters naming at least one of its {kind} or a pattern{valued}"));
                                 } else if literal.is_none() && excludes(ix) {
                                     out.push(format!("{at}: `index` names {kind} and patterns, never an exclusion (`-logs-old`): name only what it reaches"));
                                 }
                             } else {
-                                out.push(format!("{at}: only search's indices, secrets' encryption keys and CAs, and an MCP upstream's tools narrow a resource by name"));
+                                out.push(format!("{at}: only search's indices, secrets' encryption keys and CAs, an MCP upstream's tools and a project's canvas narrow a resource by name"));
                             }
                         }
                     }

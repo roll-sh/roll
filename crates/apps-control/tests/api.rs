@@ -41,6 +41,8 @@ struct FakeCode {
     others: Mutex<BTreeMap<String, OtherRepo>>,
     /// Changes' commits (not on `main`): the files each has over `main`'s.
     changes: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+    /// Runs once while a branch is looked up: what somebody else does meanwhile.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Whether a repo is public, and its files.
@@ -67,6 +69,10 @@ impl FakeCode {
 impl Sources for FakeCode {
     async fn resolve(&self, repo: &str, _branch: Option<&str>) -> anyhow::Result<Revision> {
         anyhow::ensure!(repo == "acme/site", "no repo {repo}");
+        let meanwhile = self.meanwhile.lock().take();
+        if let Some(f) = meanwhile {
+            f();
+        }
         let (sha, message) = self.head.lock().clone();
         Ok(Revision { sha, message })
     }
@@ -1580,6 +1586,18 @@ async fn a_shared_cache_answers_without_reaching_the_app() {
     let (_, r) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/redeploy"), Some(json!({}))).await;
     settled(&w, &id, "production", r["id"].as_str().unwrap()).await;
     assert_eq!(get("/page-a", false).await.0.as_deref(), Some("MISS"));
+}
+
+/// A project deleted while an app is made in it: no app, rather than one that runs in no project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_isnt_made_in_a_project_deleted_meanwhile() {
+    let w = world().await;
+    let (ws, project) = (w.ws.clone(), w.project.clone());
+    *w.code.meanwhile.lock() = Some(Box::new(move || ws.delete(roll_workspace::Scope::All, &project, &Request::new(()).into_parts().0).unwrap()));
+    let (st, e) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "web", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    assert!(e["error"].as_str().unwrap().contains("was deleted meanwhile"), "{e}");
+    assert_eq!(call(&w.api, "GET", &format!("/v1/apps/projects/{}/services", w.project), None).await.1, json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4351,6 +4369,12 @@ async fn a_new_environment_gets_its_own_data_unless_it_shares_production() {
     let (_, v) = call(&w.api, "GET", &format!("{base}/skipped/variables/values"), None).await;
     assert!(v.get("DATABASE_URL").is_none(), "neither a copy nor production's: {v}");
     assert_eq!(w.apps.env_protected(&id, "skipped"), Some(false), "a left-out link holds no data there");
+    // A project's page asks about all of them at once, and is told the same of each.
+    let seen = w.apps.environments_seen(&[id.clone(), "svc_gone".into()]).unwrap();
+    assert!(seen.len() == 1 && ["production", "staging", "later", "plain", "skipped"].iter().all(|e| seen[&id].iter().any(|s| s.name == *e)), "{seen:?}");
+    for e in &seen[&id] {
+        assert_eq!(w.apps.env_protected(&id, &e.name), Some(e.protected), "{e:?}");
+    }
 }
 
 /// One branch per environment and resource (review 37, finding 3): two services' new staging,

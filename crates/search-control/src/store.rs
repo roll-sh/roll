@@ -1238,6 +1238,12 @@ impl Store {
         })?)
     }
 
+    /// Whether the cluster of this id or name is there, synchronously: a deleted one kept for
+    /// restoring isn't ([`Store::id_of`] still answers it).
+    pub fn is_live(&self, id_or_name: &str) -> anyhow::Result<bool> {
+        Ok(self.db.read(|x| x.query_row(&format!("SELECT 1 FROM search_clusters WHERE (id = ?1 OR name = ?1) AND {LIVE} LIMIT 1"), params![id_or_name], |r| r.get::<_, i64>(0)).optional())?.is_some())
+    }
+
     /// Record the workspace project cluster `id` was handed to (`None`: it has no home there any
     /// more), when that changed: the key its tenant's verifications and limits go by
     /// ([`SearchCluster::tenant`]). Whether it wrote.

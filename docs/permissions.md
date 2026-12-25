@@ -510,7 +510,7 @@ type Hours = {
 
 type Selector =
   | { project: string }             // a workspace project: every resource in it, as it is now
-  | { id: string; index?: string }; // one resource, by its product's id; search, secrets and mcp: only some indices, encryption keys and CAs (`ca:<id>`) or tools
+  | { id: string; index?: string }; // one resource, by its product's id; search, secrets and mcp: only some indices, encryption keys and CAs (`ca:<id>`) or tools; workspace: only the project's `canvas`, where its cards stand
 // A selector has exactly these fields: any other is refused, never dropped.
 
 type Product = "workspace" | "postgres" | "redis" | "storage" | "streams" | "nosql" | "queues"

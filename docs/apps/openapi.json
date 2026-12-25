@@ -8445,7 +8445,7 @@
     },
     "/v1/apps/services/{id}/restore": {
       "post": {
-        "description": "Answers `Service`: a deleted service back as it was, its live deployments loaded again and its card placed on the canvas; 409 when it isn't deleted.",
+        "description": "Answers `Service`: a deleted service back as it was, its live deployments loaded again and its card placed on the canvas; 409 when it isn't deleted, 400 when its project is gone or goes meanwhile.",
         "operationId": "postServicesIdRestore",
         "parameters": [
           {
@@ -8459,7 +8459,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`Service`: a deleted service back as it was, its live deployments loaded again and its card placed on the canvas; 409 when it isn't deleted"
+            "description": "`Service`: a deleted service back as it was, its live deployments loaded again and its card placed on the canvas; 409 when it isn't deleted, 400 when its project is gone or goes meanwhile"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

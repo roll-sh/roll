@@ -1973,11 +1973,21 @@ struct Api {
 
 impl Api {
     async fn new() -> Api {
+        Api::pooled(None).await
+    }
+
+    /// [`Api::new`], with at most `connections` of its own to a Postgres.
+    async fn pooled(connections: Option<usize>) -> Api {
         let dir = scratch();
         let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
         let ws = Arc::new(roll_workspace::Workspace::new(ws_db.clone()).unwrap());
         fresh_secrets_db(&dir.path().join("secrets.db"));
-        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "secrets").unwrap();
+        let mut db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "secrets").unwrap();
+        if let (Some(max_connections), code_sql::Backend::Postgres) = (connections, db.backend()) {
+            // The schema `open_or_test` just made, again.
+            let schema = std::fs::read_to_string(dir.path().join("secrets.db.pg-schema")).unwrap();
+            db = code_sql::Db::connect(&std::env::var(code_sql::TEST_DATABASE_ENV).unwrap(), schema.trim(), code_sql::PgOptions { max_connections, ..Default::default() }).unwrap();
+        }
         let fake = Arc::new(Fake::default());
         let mut links = Links::default();
         links.register(fake.clone());
@@ -2693,6 +2703,77 @@ async fn the_grid_flags_differences_and_promote_copies_them() {
     let grid = api.ok(Method::GET, "/grid", None).await;
     let row = grid["rows"].as_array().unwrap().iter().find(|r| r["key"] == "SAME_OR_NOT").unwrap().clone();
     assert_eq!(row["cells"]["production"]["misfit"], "SAME_OR_NOT must be an integer");
+}
+
+/// The whole project in one answer: folders the caller reads somewhere and no others, a status only
+/// from values they may see, and the same number of names as the project's own answer.
+#[tokio::test]
+async fn the_whole_projects_grid_names_only_what_its_reader_may_read() {
+    let api = Api::new().await;
+    for env in ["development", "staging", "production"] {
+        api.set(env, "SHARED", "example-same").await;
+        api.set(env, "OWN", &format!("example-{env}")).await;
+    }
+    let put = async |env: &str, path: &str, key: &str| {
+        api.ok(Method::PUT, &format!("/environments/{env}/secrets/{key}?path={path}"), Some(json!({ "value": "example" }))).await;
+    };
+    put("development", "/payments", "STRIPE_KEY").await;
+    put("staging", "/payments", "STRIPE_KEY").await;
+    put("staging", "/payments/eu", "VAT_KEY").await;
+    api.ok(Method::PUT, "/required", Some(json!([{ "key": "UNSET", "path": "/payments" }]))).await;
+
+    let all = api.ok(Method::GET, "/grid?all=true", None).await;
+    let paths: Vec<&str> = all["grids"].as_array().unwrap().iter().map(|g| g["path"].as_str().unwrap()).collect();
+    assert_eq!((paths, all["truncated"].as_bool()), (vec!["/", "/payments", "/payments/eu"], Some(false)));
+    for g in all["grids"].as_array().unwrap() {
+        assert_eq!(*g, api.ok(Method::GET, &format!("/grid?path={}", g["path"].as_str().unwrap()), None).await, "each as it is alone");
+    }
+    assert_eq!(all["grids"][0]["rows"][1]["cells"]["staging"]["updated_by"], "operator");
+    assert_eq!(api.ok(Method::GET, "", None).await["names"], 5, "one a folder, however many environments");
+
+    // A developer doesn't open production once it's protected: beside a value they can't see,
+    // nothing is said to be the same, nor different.
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    api.member("cat", "developer", None).await;
+    let status = |g: &Value| -> BTreeMap<String, String> { g["rows"].as_array().unwrap().iter().map(|r| (r["key"].as_str().unwrap().into(), r["status"].as_str().unwrap().into())).collect() };
+    let named = |own: &str, shared: &str| BTreeMap::from([("OWN".to_string(), own.to_string()), ("SHARED".to_string(), shared.to_string())]);
+    let (s, seen) = api.as_member("cat", Method::GET, "/grid?all=true", None).await;
+    assert_eq!(s, StatusCode::OK, "{seen}");
+    assert_eq!(status(&seen["grids"][0]), named("different", "hidden"), "development and staging do differ, and she sees both");
+    assert_eq!(status(&all["grids"][0]), named("different", "same"));
+
+    // A token of one folder: the others aren't named, as a subfolder or in the count either.
+    let t = api.token(json!({ "name": "root", "paths": ["/payments/eu"], "actions": ["read"] }));
+    let (s, seen) = api.req(Method::GET, "/grid?all=true", None, Some(&t)).await;
+    assert_eq!(s, StatusCode::OK, "{seen}");
+    let text = seen.to_string();
+    assert!(text.contains("VAT_KEY") && !text.contains("STRIPE_KEY") && !text.contains("UNSET") && !text.contains("SHARED"), "{seen}");
+    assert_eq!(seen["grids"].as_array().unwrap().len(), 1, "{seen}");
+    let (_, p) = api.req(Method::GET, "", None, Some(&t)).await;
+    assert!(p["names"] == 1 || p["names"].is_null(), "{p}");
+
+    // A token of one environment, whatever the folder: what only another one has isn't named, nor
+    // what a deleted one left or a preview has of its own. A key that has to be set in it is.
+    let ephemeral = json!({ "slug": "pr-7", "kind": "ephemeral", "base": "development" });
+    for new in [json!({ "slug": "old", "name": "Old" }), ephemeral] {
+        let (s, e) = api.call(Method::POST, "/environments", Some(new)).await;
+        assert!(s.is_success(), "{e}");
+    }
+    put("old", "/gone", "GONE_KEY").await;
+    put("pr-7", "/trial", "TRIAL_KEY").await;
+    put("staging", "/acquisition", "DEAL_KEY").await;
+    let (s, e) = api.call(Method::DELETE, "/environments/old?confirm=old", None).await;
+    assert!(s.is_success(), "{e}");
+    api.ok(Method::PUT, "/required", Some(json!([{ "key": "UNSET", "path": "/payments" }, { "key": "WAITING", "path": "/acquisition" }, { "key": "FIRST", "path": "/empty" }]))).await;
+    let t = api.token(json!({ "name": "dev", "environments": ["development"], "actions": ["read"] }));
+    let (s, seen) = api.req(Method::GET, "/grid?all=true", None, Some(&t)).await;
+    assert_eq!(s, StatusCode::OK, "{seen}");
+    let rows: Vec<(&str, Vec<&str>)> = seen["grids"].as_array().unwrap().iter().map(|g| (g["path"].as_str().unwrap(), g["rows"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap()).collect())).collect();
+    assert_eq!(rows, [("/", vec!["OWN", "SHARED"]), ("/acquisition", vec!["WAITING"]), ("/empty", vec!["FIRST"]), ("/payments", vec!["STRIPE_KEY", "UNSET"])]);
+    let text = seen.to_string();
+    assert!(!text.contains("/gone") && !text.contains("/trial") && !text.contains("/eu") && !text.contains("DEAL_KEY"), "{seen}");
+    let (_, p) = api.req(Method::GET, "", None, Some(&t)).await;
+    assert_eq!(p["names"], 6, "as many as the rows: {p}");
 }
 
 #[tokio::test]
@@ -11135,6 +11216,63 @@ impl Api {
     }
 }
 
+/// More requests at once than connections, from an admin and from somebody whose rule leaves
+/// protected environments out: none asks which those are while it reads, so none waits for a
+/// connection another holds.
+#[test]
+fn requests_at_once_never_wait_for_each_others_connections() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let in_time = rt.block_on(async {
+        let api = Arc::new(Api::pooled(Some(2)).await);
+        api.member("cat", "developer", None).await;
+        api.member("lead", "admin", None).await;
+        for env in ["development", "staging", "production"] {
+            api.ok(Method::PUT, &format!("/environments/{env}/secrets/KEY?path=/app/web"), Some(json!({ "value": "FAKE-value" }))).await;
+        }
+        let (s, asked) = api.as_member("cat", Method::POST, "/environments/development/requests", Some(json!({ "path": "/app/web", "ops": [{ "op": "set", "key": "KEY", "value": "FAKE-other" }] }))).await;
+        assert!(s.is_success(), "{asked}");
+        let review = format!("/environments/development/requests/{}/review", asked["id"].as_str().unwrap());
+        let paths = ["", "/grid?path=/app/web", "/leases", "/environments/development/folders?path=/app", "/environments/development/changes", "/environments/development/requests"];
+        let ask = |api: Arc<Api>, who: &'static str| {
+            let review = review.clone();
+            async move {
+                // Refused by the write that would count it, which asks what they may do.
+                if who == "cat" {
+                    let (s, v) = api.as_member(who, Method::POST, &review, Some(json!({ "verdict": "approve" }))).await;
+                    assert_eq!(s, StatusCode::FORBIDDEN, "{who}: {v}");
+                }
+                let mut said = vec![];
+                for path in paths {
+                    let (s, v) = api.as_member(who, Method::GET, path, None).await;
+                    assert_eq!(s, StatusCode::OK, "{who} {path}: {v}");
+                    said.push(v);
+                }
+                said
+            }
+        };
+        let alone = [("cat", ask(api.clone(), "cat").await), ("lead", ask(api.clone(), "lead").await)];
+        for (who, said) in &alone {
+            assert!(said[0]["environments"].as_array().unwrap().iter().any(|e| e["slug"] == "development"), "{who}: {}", said[0]);
+        }
+        for _ in 0..40 {
+            let all: Vec<_> = (0..8).map(|i| (i % 2, tokio::spawn(ask(api.clone(), alone[i % 2].0)))).collect();
+            let round = async {
+                for (i, one) in all {
+                    assert_eq!(one.await.unwrap(), alone[i].1);
+                }
+            };
+            // The pool gives a wait up after 30 seconds.
+            if tokio::time::timeout(std::time::Duration::from_secs(25), round).await.is_err() {
+                return false;
+            }
+        }
+        true
+    });
+    // What still waits would keep the test from ending.
+    rt.shutdown_background();
+    assert!(in_time, "requests wait for each other");
+}
+
 /// docs/members.md, "secrets by role", on a project as it's made (nothing protected by hand): a
 /// viewer sees names, never a value; a developer reveals and writes where the role applies, never
 /// production unless it's named (it starts protected with no approvals, so its owner still writes
@@ -11870,6 +12008,10 @@ async fn lasting_access_with_no_use_is_flagged_unused_until_it_reads() {
     api.member("bob", "admin", None).await;
     api.set("production", "DB_URL", "fake-db-url").await;
     api.set("staging", "DB", "${production.DB_URL}").await;
+    let (_, docs) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "docs" }))).await;
+    let docs = docs["id"].as_str().unwrap().to_string();
+    api.ok(Method::PUT, "/environments/production/exports?path=/", Some(json!([{ "project": docs }]))).await;
+    api.ok(Method::PUT, &format!("/v1/secrets/projects/{docs}/environments/staging/imports?path=/"), Some(json!([{ "project": api.project, "environment": "production", "path": "/" }]))).await;
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 0, "reveal_approval": true, "unused_after_days": 1 }))).await;
     let row = || async {
         let (s, list) = api.as_member("bob", Method::GET, "/environments/production/lasting-access", None).await;
@@ -11884,6 +12026,14 @@ async fn lasting_access_with_no_use_is_flagged_unused_until_it_reads() {
     api.db.write(|c| c.execute("UPDATE gated_links SET made_at = made_at - ?", [TWO_DAYS])).unwrap();
     api.db.write(|c| c.execute("UPDATE code_migrations SET at = at - ? WHERE name = 'secrets-lasting-uses-1'", [TWO_DAYS])).unwrap();
     assert_eq!(row().await["unused"], true);
+    // Looking at what a project has isn't a use of what another one shares with it; opening the
+    // folder that takes it in is.
+    let uses = || api.db.read(|c| c.query_row("SELECT COUNT(*) FROM lasting_uses WHERE registration = 'export'", (), |r| r.get::<_, i64>(0))).unwrap();
+    for (path, seen) in [("", 0), ("/grid?all=true", 0), ("/grid?path=/", 1)] {
+        api.ok(Method::GET, &format!("/v1/secrets/projects/{docs}{path}"), None).await;
+        api.secrets.sweep().unwrap();
+        assert_eq!(uses(), seen, "{path}");
+    }
 
     let (s, p) = (api.secrets.clone(), api.project.clone());
     let got = tokio::task::spawn_blocking(move || s.values(&p, "staging", "/", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();

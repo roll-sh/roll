@@ -402,7 +402,8 @@ async fn overview(State(s): S, Who(c): Who, Path(project): Path<String>) -> crat
         let breakglass = s.breakglass(&project)?;
         // What deleting the workspace project would take with it, and for how long it's recoverable.
         let deletion = s.deletion(&project)?;
-        Ok(json!({ "project": project, "environments": envs, "previews": previews, "history_days": history_days, "validity_checks": validity_checks, "leaks": leaks, "breakglass": breakglass, "deletion": deletion }))
+        let names = s.names(&project, &c)?;
+        Ok(json!({ "project": project, "environments": envs, "names": names, "previews": previews, "history_days": history_days, "validity_checks": validity_checks, "leaks": leaks, "breakglass": breakglass, "deletion": deletion }))
     })
     .await?;
     Ok(ok(v))
@@ -509,6 +510,10 @@ async fn purge(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String
 }
 
 async fn grid(State(s): S, Who(c): Who, Path(project): Path<String>, Query(q): Q) -> crate::Result<Response> {
+    // `all`: every folder the caller reads, in one answer.
+    if flag(&q, "all", false) {
+        return Ok(ok(blocking(s, move |s| s.grids(&project, &c)).await?));
+    }
     Ok(ok(blocking(s, move |s| s.grid(&project, &path_of(&q), &c)).await?))
 }
 

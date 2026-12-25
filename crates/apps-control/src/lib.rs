@@ -1580,17 +1580,9 @@ impl Apps {
         let r = row.clone();
         self.db(move |s| s.create_service(&r)).await?;
         self.drains_wanted().await;
-        if let Some(ws) = self.deps.workspace.clone() {
-            let (id, project) = (row.id.clone(), project.clone());
-            let spot = (x.unwrap_or(0.0), y.unwrap_or(0.0));
-            let placed = tokio::task::spawn_blocking(move || {
-                let (x, y) = if spot == (0.0, 0.0) { free_spot(&ws, &project) } else { spot };
-                ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Service, &id, x, y)
-            })
-            .await;
-            if let Ok(Err(e)) = placed {
-                tracing::warn!(service = %row.id, error = %e, "apps: couldn't place the service on its project's canvas");
-            }
+        if let Err(e) = self.place_service(&row.id, &project, (x.unwrap_or(0.0), y.unwrap_or(0.0))).await {
+            let _ = self.purge_service(&row.id, integrations::Deleter::Nobody, None).await;
+            return Err(e);
         }
         self.ensure_environment(&row, PRODUCTION, Some(branch.as_deref()), Some(false), &pname).await?;
         if let Some(set) = variables {
@@ -1628,6 +1620,26 @@ impl Apps {
             self.deploy_as(&row.id, PRODUCTION, json!({}), By { trigger: Trigger::Api, actor: actor.clone() }, None, None, true).await?;
         }
         self.service(&row.id).await
+    }
+
+    /// Puts a service on its project's canvas, at `spot` or, for (0, 0), where there's room. An error
+    /// only when the project was deleted meanwhile: the service would run where nobody finds it, so
+    /// whoever asked takes it back. (Placed in time, it stops the delete: `Workspace::delete`.)
+    async fn place_service(&self, id: &str, project: &str, spot: (f64, f64)) -> Result<()> {
+        use roll_workspace::{Kind, Scope};
+        let Some(ws) = self.deps.workspace.clone() else { return Ok(()) };
+        let (sid, p) = (id.to_string(), project.to_string());
+        let placed = tokio::task::spawn_blocking(move || {
+            let (x, y) = if spot == (0.0, 0.0) { free_spot(&ws, &p) } else { spot };
+            ws.place(Scope::All, &p, Kind::Service, &sid, x, y).map_err(|e| (e, matches!(ws.get(Scope::All, &p), Err(roll_workspace::Error::NotFound(_)))))
+        })
+        .await;
+        match placed {
+            Ok(Err((_, true))) => return Err(Error::BadRequest(format!("project {project} was deleted meanwhile"))),
+            Ok(Err((e, false))) => tracing::warn!(service = %id, error = %e, "apps: couldn't place the service on its project's canvas"),
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn default_branch(&self, repo: &str) -> String {
@@ -2555,9 +2567,19 @@ impl Apps {
         if deleted.is_none() {
             return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
         }
+        // Not into a project that's gone: it would run where nobody finds it. One that goes just now is
+        // seen when its card is placed.
+        self.project_name(&row.project)?;
+        let sid = id.to_string();
+        let by = self.db(move |s| s.deleted_by(&sid)).await?;
         let sid = id.to_string();
         if !self.audited([Audit::service("restored", id, "", actor, json!({}))], move |s| s.set_deleted(&sid, None, None)).await? {
             return Err(Error::Refused(Code::Stale, format!("{} isn't deleted", row.name)));
+        }
+        if let Err(e) = self.place_service(id, &row.project, (0.0, 0.0)).await {
+            let sid = id.to_string();
+            self.db(move |s| s.set_deleted(&sid, deleted, by.as_deref())).await?;
+            return Err(e);
         }
         // A preview's seeded environment back with it: gone if its preview stopped being the repo's
         // own code while the service was deleted (its trust drop listed only services that weren't).
@@ -2581,14 +2603,6 @@ impl Apps {
         }
         self.hosts_changed();
         self.settings_changed();
-        if let Some(ws) = self.deps.workspace.clone() {
-            let (sid, project) = (id.to_string(), row.project.clone());
-            let _ = tokio::task::spawn_blocking(move || {
-                let (x, y) = free_spot(&ws, &project);
-                ws.place(roll_workspace::Scope::All, &project, roll_workspace::Kind::Service, &sid, x, y)
-            })
-            .await;
-        }
         self.resume_service(id).await;
         self.service(id).await
     }
@@ -2979,6 +2993,13 @@ impl Apps {
             Err(Error::NotFound(_)) => true,
             Err(_) => false,
         }
+    }
+
+    /// Every environment of each of `services`, with what [`Apps::env_protected`] says of it
+    /// ([`Store::environments_seen`]).
+    pub fn environments_seen(&self, services: &[String]) -> Result<HashMap<String, Vec<store::EnvironmentSeen>>> {
+        let (resources, asked) = (&self.deps.resources, std::cell::RefCell::new(HashMap::new()));
+        self.store.environments_seen(services, &|p, k, r| asked.borrow_mut().entry((p.to_string(), k.as_str(), r.to_string())).or_insert_with(|| resources.mask_digest(p, k, r)).clone())
     }
 
     /// Whether `service` as a whole (its settings, its links: what production runs at its next

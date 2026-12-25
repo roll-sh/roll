@@ -15,6 +15,7 @@ pub mod audit;
 pub mod audit_chain;
 mod bootstrap;
 mod iam_actions;
+pub mod can;
 pub mod catalog;
 pub mod checkup;
 pub mod constraints;
@@ -464,6 +465,10 @@ pub struct Resolvers {
     /// freeze set or made longer). Stopping needs `admin` alone, whatever the policy says about
     /// deploys: somebody may need it in an incident ([`crate::evaluate::raised`]).
     pub stops: HashMap<&'static str, StopsFn>,
+    /// Per product whose resources have environments: every one of each resource's, with what
+    /// [`Resolvers::environment`] and [`Resolvers::protected`] say of it, for all the resources
+    /// asked about at once ([`crate::can`]). One it can't read is left out.
+    pub environments_of: HashMap<&'static str, EnvironmentsFn>,
     /// Per product: the workspace project a resource is in, for a product that keeps it itself
     /// rather than on the canvas (previews: a preview's project).
     pub projects: HashMap<&'static str, ProjectFn>,
@@ -508,6 +513,10 @@ pub type PersonReachFn = Arc<dyn Fn(&roll_auth::SignedIn, &str, Action) -> bool 
 pub type TurnSpaceFn = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
 /// Whether bot `bot`'s turn (its grant `grant`) may `action` resource `id` now ([`Resolvers::turn_reach`]).
 pub type TurnReachFn = Arc<dyn Fn(&str, &str, &str, Action) -> bool + Send + Sync>;
+
+/// Every environment of each of these resources ([`Resolvers::environments_of`]); an `Err` couldn't
+/// be read, and one that's missing has none. Blocking.
+pub type EnvironmentsFn = Arc<dyn Fn(&[String]) -> HashMap<String, std::result::Result<Vec<can::EnvSeen>, String>> + Send + Sync>;
 
 /// Whether resource `id` is protected as a whole (`None`: not known, so no `unprotected` rule
 /// reaches it). `Err`: the lookup failed.
@@ -593,6 +602,11 @@ impl Resolvers {
     /// Register whether a body only stops deploys: `f(id, env, body)` ([`Resolvers::stops`]).
     pub fn stops_fn(&mut self, product: &'static str, f: impl Fn(&str, &str, &serde_json::Value) -> bool + Send + Sync + 'static) {
         self.stops.insert(product, Arc::new(f));
+    }
+
+    /// Register `product`'s resources' environments: `f(ids)` ([`Resolvers::environments_of`]).
+    pub fn environments_of_fn(&mut self, product: &'static str, f: impl Fn(&[String]) -> HashMap<String, std::result::Result<Vec<can::EnvSeen>, String>> + Send + Sync + 'static) {
+        self.environments_of.insert(product, Arc::new(f));
     }
 
     /// Register the project `product`'s resources are in, for a product that keeps it itself:

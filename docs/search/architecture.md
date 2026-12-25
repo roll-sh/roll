@@ -949,8 +949,8 @@ evaluator and search's catalogue rows. search adds no role checks of its own.
   (`Workspace::trusts` skips a home `Owners::has_person_owner` reports), on every node, whenever
   the pass runs; and only that person or the operator moves it. A stranger's cluster dropped on
   the project's canvas reaches nobody through it, and a purged
-  cluster leaves every canvas. A project still home to live clusters can't be deleted (409); when
-  that can't be read, or on a node without roll search, the delete is answered 503. Inside the
+  cluster leaves every canvas. A project still home to live clusters, or to anything else, can't be
+  deleted (docs/workspace.md): 409, or 503 when that can't be told. Inside the
 delete's transaction, a home made in the project meanwhile, or one whose cluster came alive
 meanwhile (a restore), refuses it too (409, try again). That check reads search's catalog on its
 own, so the other half is search's: a cluster that comes back to life (a failed delete, a

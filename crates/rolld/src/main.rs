@@ -24,6 +24,7 @@ mod cluster;
 mod code;
 mod edge;
 mod eval;
+mod homes;
 mod isolation;
 mod listen;
 mod cache;
@@ -873,6 +874,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         },
         workspace.clone(),
     )?;
+    // The first to be asked when a project is deleted, before roll secrets.
+    homes::guard(&workspace, &access, products_api.clone(), on, cluster.clone());
     // People's accounts in the audit log (sign-ins, invites, SSO and SCIM changes).
     accounts.set_audit(std::sync::Arc::new(accounts::AccessAudit(access.clone())));
     // A chat identity linked to an account (roll code's chat ops) takes a session that proved who
@@ -1125,7 +1128,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         s.control.on_branch(search::home_branches(workspace.clone()));
         // A branch is made only in its parent's project: search checks a request's against it.
         s.control.set_home_of(search::home_of(workspace.clone()));
-        // A home hands a cluster to its project; a project home to clusters isn't deleted.
+        // A home hands a cluster to its project.
         search::members(&s.control, &workspace);
         // A remote link works only while whoever linked it may still administer its target, as
         // roll-access decides it now (a removed or demoted member's links stop at once).
@@ -1138,10 +1141,6 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 tracing::warn!(cluster = id, error = %e, "taking a purged search cluster off its projects failed");
             }
         }));
-    } else {
-        // Search runs on other nodes of the fleet: this one places and homes no cluster (it can't
-        // tell an id from a name) and leaves deleting a project home to some to them.
-        search::members_off(&workspace);
     }
     // roll packages (docs/packages/README.md): an OCI registry under roll code's owners, its
     // callers decided through roll code and roll-access on every request.

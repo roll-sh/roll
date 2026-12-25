@@ -19,6 +19,7 @@
 //! [`api::router`] serves it under `/v1/workspace`.
 
 pub mod api;
+pub mod belongs;
 pub mod elevation;
 pub mod events;
 pub mod feed;
@@ -37,7 +38,7 @@ pub use orgs::{Namespace, Org, OrgChange, OrgGroup, OrgInvite, OrgMember, OrgOwn
 use code_sql::{Db, OptionalExtension, Target, params};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub use api::router;
 pub use elevation::ElevationPolicy;
@@ -97,6 +98,10 @@ pub enum Scope<'a> {
     Member(&'a str),
 }
 
+/// The Secrets card's key among a canvas's `<kind>:<ref>`.
+pub const SECRETS_CARD: &str = "secrets";
+/// How many cards one [`Workspace::arrange`] moves.
+pub const ARRANGE_MAX: usize = 1000;
 /// The longest project name.
 pub const NAME_MAX: usize = 48;
 /// The longest resource ref, in characters.
@@ -214,7 +219,25 @@ pub struct Project {
     /// The caller's role in it, when they're a member.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<roll_auth::roles::Role>,
+    /// Where its Secrets card was put; `null` until somebody moves it.
+    pub secrets_at: Option<Spot>,
     pub resources: Vec<Resource>,
+}
+
+/// A place on the canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spot {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// What [`Workspace::arrange`] did, by the cards' keys.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Arranged {
+    pub moved: Vec<String>,
+    /// Not on this canvas (any more).
+    pub missing: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -252,6 +275,19 @@ pub struct Refusal {
     pub code: String,
     pub message: String,
 }
+
+/// Something a project is still home to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StillHome {
+    pub kind: Kind,
+    pub r#ref: String,
+    /// Its name, or its id where its product says none.
+    pub name: String,
+}
+
+/// Asks the products what a project is still home to ([`Workspace::still_home`]). `Err`: that can't
+/// be told now.
+pub type AsksHome = Box<dyn Fn(&Project) -> std::result::Result<Vec<StillHome>, Refusal> + Send + Sync>;
 
 /// Asked before a project is deleted, outside the transaction (roll secrets refuses while the
 /// project holds secrets, unless a secrets admin confirms).
@@ -317,6 +353,7 @@ pub trait Owners: Send + Sync {
 pub struct Workspace {
     db: Db,
     before_delete: std::sync::RwLock<Vec<BeforeDelete>>,
+    asks_home: std::sync::OnceLock<AsksHome>,
     on_delete: std::sync::RwLock<Vec<OnDelete>>,
     on_canvas: std::sync::RwLock<Vec<OnCanvas>>,
     owners: std::sync::OnceLock<std::sync::Arc<dyn Owners>>,
@@ -370,6 +407,11 @@ impl Workspace {
         // A project's elevation policy (docs/members-v1-1.md): moves with it when it's deleted.
         db.add_column("projects", "elevation", "TEXT")?;
         db.add_column("deleted_projects", "elevation", "TEXT")?;
+        // Where the Secrets card stands: every project has one, placed by nobody until it's moved.
+        for table in ["projects", "deleted_projects"] {
+            db.add_column(table, "secrets_x", "REAL")?;
+            db.add_column(table, "secrets_y", "REAL")?;
+        }
         // A member's own choice to show an org on their public profile (docs/orgs.md).
         db.add_column("org_members", "public", "INTEGER NOT NULL DEFAULT 0")?;
         // An org member's own role apart from their linked groups' (docs/orgs.md, "Groups from an
@@ -392,7 +434,7 @@ impl Workspace {
         })?;
         // Members came after owners: every project's maker is its owner.
         db.migrate("workspace-members", members::migrate)?;
-        let ws = Workspace { db, before_delete: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default(), hub: feed::Hub::new(), feed_key: Default::default(), sessions: Default::default(), probes: Default::default() };
+        let ws = Workspace { db, before_delete: Default::default(), asks_home: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default(), hub: feed::Hub::new(), feed_key: Default::default(), sessions: Default::default(), probes: Default::default() };
         // The cursors' key, made now where this node may write (a read region's comes from its home).
         let _ = ws.feed_key();
         Ok(ws)
@@ -554,9 +596,10 @@ impl Workspace {
     /// ([`Workspace::restore`]); its pending invites end.
     pub fn delete(&self, scope: Scope<'_>, id: &str, request: &axum::http::request::Parts) -> Result<()> {
         let project = self.get(scope, id)?;
-        // The homes the products' hooks were asked about: one made meanwhile (a create placed in
-        // the project between them and this write) wasn't, so the delete is refused, never left
-        // with something that lost its owner to a project that's gone.
+        // The homes and the canvas the products' hooks were asked about: what came meanwhile (a create
+        // placed in the project between them and this write) wasn't, so the delete is refused, never
+        // left with something that lost its owner to a project that's gone. The canvas counts too:
+        // a bucket, a queues host or an app is only there.
         let homes_asked = self.homes_of_project(id)?;
         for f in self.before_delete.read().expect("before_delete").iter() {
             f(&Deleting { project: &project, request }).map_err(Error::Refused)?;
@@ -567,6 +610,10 @@ impl Workspace {
             let homes_now = members::homes_of(c, id)?;
             if homes_now.iter().any(|h| !homes_asked.contains(h)) {
                 return Err(Error::Conflict(format!("something got a home in project {id} while it was being deleted: try again")));
+            }
+            let canvas: Vec<(String, String)> = c.query("SELECT kind, ref FROM resources WHERE project_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if canvas.iter().any(|(kind, r#ref)| !project.resources.iter().any(|r| r.kind.as_str() == kind && &r.r#ref == r#ref)) {
+                return Err(Error::Conflict(format!("something was put in project {id} while it was being deleted: try again")));
             }
             for f in self.in_delete.read().expect("in_delete").iter() {
                 f(id, &homes_now).map_err(Error::Refused)?;
@@ -708,6 +755,18 @@ impl Workspace {
         self.before_delete.write().expect("before_delete").push(f);
     }
 
+    /// Say what a project is still home to with `f` (once).
+    pub fn asks_home(&self, f: AsksHome) {
+        let _ = self.asks_home.set(f);
+    }
+
+    /// What `project` is still home to: what stands in the way of deleting it. `f` may wait for the
+    /// products, so only on a blocking thread.
+    pub fn still_home(&self, project: &Project) -> Result<Vec<StillHome>> {
+        let f = self.asks_home.get().ok_or_else(|| Error::NotFound("this roll doesn't say what a project is home to".into()))?;
+        f(project).map_err(Error::Refused)
+    }
+
     /// Who owns what a person's canvas holds (set once, by rolld).
     pub fn set_owners(&self, owners: std::sync::Arc<dyn Owners>) {
         let _ = self.owners.set(owners);
@@ -843,6 +902,46 @@ impl Workspace {
         self.canvas_changed(id);
         Ok(())
     }
+
+    /// Move cards that are already on project `id`'s canvas, all in one write, and nothing else: one
+    /// that isn't there is named in the answer, never added. `to` is by key (`<kind>:<ref>`, or
+    /// [`SECRETS_CARD`]).
+    pub fn arrange(&self, scope: Scope<'_>, id: &str, to: &BTreeMap<String, Spot>) -> Result<Arranged> {
+        if to.is_empty() || to.len() > ARRANGE_MAX {
+            return Err(Error::BadRequest(format!("positions names 1 to {ARRANGE_MAX} cards")));
+        }
+        if to.values().any(|s| !s.x.is_finite() || !s.y.is_finite()) {
+            return Err(Error::BadRequest("x and y must be finite numbers".into()));
+        }
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            owner_of(c, scope, id)?;
+            let by = events::actor_of(scope);
+            let project = load(c, id)?;
+            let here: HashMap<String, &Resource> = project.resources.iter().map(|r| (format!("{}:{}", r.kind.as_str(), r.r#ref), r)).collect();
+            let mut done = Arranged { moved: Vec::new(), missing: Vec::new() };
+            for (key, spot) in to {
+                let Spot { x, y } = *spot;
+                if key == SECRETS_CARD {
+                    if project.secrets_at != Some(*spot) {
+                        c.execute("UPDATE projects SET secrets_x = ?, secrets_y = ? WHERE id = ?", params![x, y, id])?;
+                        events::emit(c, id, now, events::Kind::ProjectUpdated, id, by, serde_json::json!({ "secrets_at": spot }))?;
+                    }
+                } else if let Some(r) = here.get(key) {
+                    if (r.x, r.y) != (x, y) {
+                        c.execute("UPDATE resources SET x = ?, y = ? WHERE project_id = ? AND kind = ? AND ref = ?", params![x, y, id, r.kind.as_str(), r.r#ref])?;
+                        let data = serde_json::json!({ "kind": r.kind, "ref": r.r#ref, "x": x, "y": y, "added_at": r.added_at, "moved": false, "provisioning": r.provisioning });
+                        events::emit(c, id, now, events::Kind::ResourcePlaced, key, by, data)?;
+                    }
+                } else {
+                    done.missing.push(key.clone());
+                    continue;
+                }
+                done.moved.push(key.clone());
+            }
+            Ok(done)
+        })
+    }
 }
 
 /// What [`Workspace::update`] changes: `None` leaves a field; `icon: Some(None)` clears the icon.
@@ -853,13 +952,14 @@ pub struct Change {
     pub icon: Option<Option<Value>>,
 }
 
-const PROJECT_COLUMNS: &str = "id, owner, name, description, icon, created_at";
+const PROJECT_COLUMNS: &str = "id, owner, name, description, icon, created_at, secrets_x, secrets_y";
 
 fn project_row(r: &code_sql::Row<'_>) -> code_sql::Result<Project> {
     let icon: Option<String> = r.get(4)?;
     // Only checked icons are stored; one that doesn't parse shows as the default.
     let icon = icon.and_then(|s| serde_json::from_str(&s).ok());
-    Ok(Project { id: r.get(0)?, owner: r.get(1)?, org: None, name: r.get(2)?, description: r.get(3)?, icon, created_at: r.get(5)?, role: None, resources: Vec::new() })
+    let secrets_at = r.get::<_, Option<f64>>(6)?.zip(r.get::<_, Option<f64>>(7)?).map(|(x, y)| Spot { x, y });
+    Ok(Project { id: r.get(0)?, owner: r.get(1)?, org: None, name: r.get(2)?, description: r.get(3)?, icon, created_at: r.get(5)?, role: None, secrets_at, resources: Vec::new() })
 }
 
 /// A resource from columns `kind, ref, x, y, added_at` starting at `at`.

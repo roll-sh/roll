@@ -1,8 +1,8 @@
 # Workspace projects
 
 Workspace projects group existing product resources so the dashboard can show them together, and
-remember where each one sits on a canvas. A project only points at resources: deleting a project,
-or taking a resource out of one, never deletes the resource.
+remember where each one sits on a canvas. A project only points at resources: taking one out never
+deletes it, and a project that's still home to any isn't deleted.
 
 - Code: `crates/roll-workspace` (the store and the router), mounted by `crates/rolld/src/workspace.rs`.
 - Client: `apps/dashboard/src/lib/workspace-api.ts`. Change it and this contract together.
@@ -141,7 +141,8 @@ reach. The month's spend stays each context's own.
 ```sql
 projects(id TEXT PRIMARY KEY, owner TEXT NOT NULL DEFAULT '', name TEXT NOT NULL,
          description TEXT NOT NULL DEFAULT '', icon TEXT,  -- icon: checked JSON, see Shapes
-         created_at INTEGER NOT NULL, UNIQUE (owner, name))
+         created_at INTEGER NOT NULL, secrets_x REAL, secrets_y REAL,  -- the Secrets card's place
+         UNIQUE (owner, name))
 resources(owner TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, ref TEXT NOT NULL,
           project_id TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, added_at INTEGER NOT NULL,
           PRIMARY KEY (owner, kind, ref))
@@ -215,6 +216,8 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `DELETE /v1/workspace/projects/{id}?confirm=` | | 204 |
 | `PUT /v1/workspace/projects/{id}/resources/{kind}/{ref}` | `{x, y}` | `Resource` |
 | `DELETE /v1/workspace/projects/{id}/resources/{kind}/{ref}` | | 204 |
+| `PATCH /v1/workspace/projects/{id}/canvas` | `{positions: {<key>: {x, y}}}` | `{moved: string[], missing: string[]}`: cards that are already here, moved ([Moving cards](#moving-cards)) |
+| `GET /v1/workspace/projects/{id}/can?resource=&after=` | | what the caller may do on each card ([What you may do here](#what-you-may-do-here)) |
 | `GET /v1/workspace/projects/{id}/members` | | `Member[]` (emails only for its admins) |
 | `GET /v1/workspace/projects/{id}/events?after=&limit=&kinds=&latest=1` | | `{events: [{seq, at, kind, data}], next}` ([Events](#events)) |
 | `GET /v1/workspace/feed?after=&limit=&latest=1` | | `{events: [{cursor, project, at, kind, data}], next}` (opaque cursors; 410 `{code: "resync", next}`); with `Accept: text/event-stream`, the same events as they're stamped ([The live feed](#the-live-feed)) |
@@ -224,6 +227,7 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `GET /v1/workspace/projects/{id}/invites` | | `Invite[]` (pending; never a token) |
 | `POST /v1/workspace/projects/{id}/invites` | `{email, role, environments?}` | 201 `Invite & {url}` |
 | `DELETE /v1/workspace/projects/{id}/invites/{invite}` | | 204 |
+| `GET /v1/workspace/projects/{id}/homes` | | `{kind, ref, name}[]`: what the project is still home to, which its delete would refuse for (below). For whoever may delete it (403 to its other members); 503 when a product can't say |
 | `PUT /v1/workspace/projects/{id}/homes/{kind}/{ref}` | | `{kind, ref, project}` |
 | `GET /v1/workspace/roles` | | `{roles: [{role, rules}], products, developer_default}` |
 | `GET /v1/workspace/invites` | | the signed-in person's pending `Invite[]` |
@@ -260,6 +264,17 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
   it, `{"error", "code"}`. roll secrets refuses while the project holds secrets: 403 for anyone
   who isn't an admin of them, 409 `project_holds_secrets` until `?confirm=` repeats the project's
   name or id (docs/secrets.md, "Deleting the workspace project").
+- A project that's still home to something isn't deleted: 409 `not_empty`, naming all of it
+  (`crates/rolld/src/homes.rs`), before anybody is asked about its secrets. It would go on running and
+  costing where nobody in the project finds it. Each product is asked whether its thing is there, and
+  a 503 says that one couldn't answer, or doesn't run on this node. Apps are the project's own list in
+  roll apps; a deleted one that could still be restored doesn't count, and isn't restored once its
+  project is gone. What has no home anywhere (an admin's create that names no project gives none, and a bucket, a queues host
+  or a Tasks server can't have one) counts for the only canvas it's on; the refusal says that taking it off the canvas is a way out for who can neither
+  delete nor move it. A repo doesn't
+  count: it's its owner's; nor does a person's own search cluster that's only on the canvas. What gets
+  a home or a place on the canvas while the products are asked stops the delete too (409, try again),
+  and an app being made or restored in a project that goes meanwhile isn't (400).
 - A deleted project and its canvas, members and homes are kept apart (`deleted_projects`,
   `deleted_resources`, `deleted_members`, `deleted_homes`) for at most 91 days, so a product's
   recovery can bring them back (`Workspace::restore`: not over another project of the same name; a
@@ -274,6 +289,98 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 - 404: no such project (or another owner's), or (`DELETE` of a resource) the resource isn't in
   that project.
 - 409: `{"error": "a project named X exists"}`.
+
+### Moving cards
+
+`PATCH …/canvas` sets where cards stand and changes nothing else. A drag sends one, a tidy (or its
+undo) all of them, in one write.
+
+- The keys are the canvas's `<kind>:<ref>`, and `secrets` for the Secrets card, whose place is the
+  project's `secrets_at` (`null` until the dashboard first shows it to somebody who may move cards).
+- A card that isn't on this canvas (any more) is named in `missing` and left alone; the others
+  move. It never adds a card or brings one over from another project: that's `PUT …/resources/…`.
+- 1 to 1000 cards; any other field, in the body or a position, is a 400.
+- It takes `write` on the project's part `canvas`: a developer has it, an admin's `write` on the
+  project covers it, a viewer hasn't. `project.arrange` below says whether the caller does.
+
+### What you may do here
+
+`GET /v1/workspace/projects/{id}/can` says what the caller may do on the project's cards, so a page
+knows which buttons to show before it asks for anything. It's `crates/roll-access/src/can.rs`.
+
+```
+{
+  "project": { "can": ["read"], "ask": [], "arrange": true, "create": ["redis", "service"] },
+  "resources": {
+    "secrets": {
+      "protected": true, "can": ["read"], "ask": ["write", "reveal"], "members": true,
+      "environments": {
+        "production":  { "protected": true,  "can": ["read", "write", "reveal"], "ask": [],
+                         "until": { "write": 1798040700000, "reveal": 1798040700000 } },
+        "development": { "protected": false, "can": ["read", "write", "reveal"], "ask": [] }
+      }
+    },
+    "redis:db_x": {
+      "protected": true, "can": ["read"], "ask": [], "members": true,
+      "environments": {
+        "open":      { "protected": false, "can": ["read", "write", "reveal"], "ask": [] },
+        "protected": { "protected": true,  "can": ["read"], "ask": [] }
+      }
+    },
+    "repo:acme/api": null
+  },
+  "until": 1798040700000,
+  "next": null
+}
+```
+
+- **`can`** is what goes through now, **`ask`** what doesn't but may be asked for: a role for a while
+  that the project's policy offers (docs/permissions.md), or what a token's rules ask a person about.
+  An action in neither is a no. The actions are the gate's: `read`, `write`, `delete`, `reveal`,
+  `deploy`, `admin`. What takes two of them (a new Redis password: `admin` and `reveal`) needs both.
+  It's about a card or an environment as a whole, so two requests can still get a no: one in a
+  folder, on a key or an index that a guardrail names, and one only a lasting `admin` may make
+  (secrets' policies and reviews, a preview's approval and sign-off) from somebody who has the role
+  for a while.
+- **The keys** are the canvas's `<kind>:<ref>`, and `secrets` for the project's secrets, which are
+  on every canvas without being placed. A service and Secrets have `environments`, by name. A Redis
+  database and a search cluster have two, `open` and `protected`: each of their branches has a mark
+  of its own, and this is what holds for a branch with either.
+- **A card's own answer** is its own mark's where the card has one (Redis, search). Elsewhere it
+  holds in every environment, never more: in each one it has, listed or not,
+  and in a protected one nobody made yet. It's what a page goes by for an environment that isn't in
+  `environments`, so a developer's is `["read"]` even where nothing is protected today.
+- **`protected`** is true when the card, or any environment of it, is; null when its product has no
+  such mark (Postgres, streams, queues, NoSQL).
+- **`members`** is whether the project's people reach the card by their role here, whoever asks: false
+  where its product isn't open to members, and for something at home in another project or nowhere,
+  unless one of the project's owners owns it ([Homes](members.md#the-canvas-rule)). It's what a page
+  says before somebody is invited.
+- **What the caller may not read isn't named:** `environments` leaves out one whose `can` has no
+  `read`, and `protected` is null for a card nothing of which they read.
+- **`null` for a card:** the gate can't say. Its product decides about people itself (roll code's
+  repos), and the page goes by the product's own answer; or what the card is about couldn't be read
+  just now, where the gate would answer 503: ask again. It's never "you may not".
+- **A card that isn't there is a no**, and so is everything until the answer has come. A `resource`
+  asked for that isn't on this canvas is missing, as one that doesn't exist is.
+- **`project`** is the project itself: `write` adds cards, takes them off and changes its name (an
+  admin's; a developer makes what `create` names, and it's placed as it's made), `admin` is for its
+  people. `arrange` is whether they may move cards ([Moving cards](#moving-cards)): without it
+  nothing on the canvas drags. `create` has the kinds they may make here now. A repo is never among
+  a person's: roll code decides about those.
+- **`until`** beside a `can` says when each borrowed action in it ends (ms): one that came with a role
+  for a while, or a token's rule for a while. It names only those, and is left out when there are
+  none; what the caller has for good isn't in it. The answer's own `until` is the first moment
+  anything ends, a token's own end included; null when nothing does.
+- **Asking again:** on `member.*`, `group.*` and `resource.*` in the project's events, at `until`,
+  when the window gets focus, and after a 403. A changed protection mark and a decided ask aren't
+  in the events yet.
+- **Limits:** 200 cards a page, by key (`next` is the last one's, for `after`); 200 `resource`
+  parameters; 100 environments a card, with `"more": true` beyond them.
+- Whoever doesn't see the project gets its 404. It's decided on every request by the evaluator every
+  request meets, guardrails included, and never cached. It's never what lets anything through: each
+  request is decided when it's made, and a token's daily quota, an agent's approvals and unusual use
+  are only read there.
 
 ### Members
 
@@ -399,7 +506,7 @@ answers `{events: [], next}` at the head, for a follower that starts from now (w
 | `invite.accepted` | an invite was accepted | `invite`, `user`, `handle`, `role`, `environments` |
 | `invite.revoked` | an invite stopped working unused: `reason` is `revoked`, `replaced` (a new invite to the same address), `declined` (with `user`, `handle`), `inviter_role` (its inviter's role no longer gives it), `inviter_offboarded` or `leaked` | `invite`, `role`, `environments`, `reason` |
 | `project.created` | the project was made (the first event of every project) | `name`, `owner` |
-| `project.updated` | its name, description or icon changed, or it moved into or out of an org | `name`, `description` (each `null` when unchanged), `icon` (whether it changed: never the picture); a move: `owner` |
+| `project.updated` | its name, description or icon changed, its Secrets card was moved, or it moved into or out of an org | `name`, `description` (each `null` when unchanged), `icon` (whether it changed: never the picture); the Secrets card moved: `secrets_at` (`{x, y}`) alone; a move: `owner` |
 | `project.deleted` | it was deleted (kept to be restored) | `name` |
 | `project.restored` | it came back | `name` |
 | `resource.placed` | a resource was put on its canvas (a person, a bot through the API, a create placed with `X-Roll-Project`), moved on it, or moved here from another project | `kind`, `ref`, `x`, `y`, `added_at`, `moved` (from another project, never which), `provisioning` ([Provisioning](#provisioning), or `null`) |
@@ -544,5 +651,28 @@ type Shortcut = { kind: "project" | Kind; ref: string; project: string; org: { i
 ```
 
 A project's resources are ordered by `added_at`.
+
+### Where a card's resource belongs
+
+A project's own answer (the list, one project, and a `PATCH`) says two more things of each `Resource`,
+`{home?: "here" | "elsewhere" | "nowhere", shared?: boolean}` (`belongs.rs`). The other answers with a
+card in them don't. Nothing decides by them: whether members reach it is
+[members.md](members.md)'s "The canvas rule", which a home isn't the only way to pass.
+
+| | The operator and roll's admins | Anyone else |
+| --- | --- | --- |
+| at home in this project | `home: "here"` | the same |
+| at home in another | `home: "elsewhere"` | the same when they see that project, else no `home` |
+| at home in none | `home: "nowhere"`, for a kind that has homes (not an app: roll apps keeps its project) | no `home` |
+| on another project's canvas | `shared: true` | the same when they see one that has it, else no `shared` |
+| on no other | `shared: false` | no `shared` |
+
+A token of the operator's or an admin's with rules of its own counts as anyone else. They see a
+project when they're in it and the request's token reads it (a token may be for one project of theirs);
+a guardrail on a project isn't looked at here. So what a project they don't see has reads the same as
+what nobody has. No answer names the other project.
+
+A field that's left out means "nothing that you see", or that it couldn't be read: the project is
+answered without it then.
 
 A description is at most 280 characters. Icon colours are the dashboard's identity colours (`--id-<color>`).
