@@ -6,8 +6,8 @@
 //! goes to that of every open database, in the order of their oids, and to that of a database
 //! opened while it is held before anyone connects to it (`SharedLocks::opened`): the way
 //! PostgreSQL's fast-path relation locks work. So it waits for the weak ones of any database, and
-//! they for it, each in one queue. Two strong ones meet in the first database's queue; a deadlock
-//! through several databases' locks is found by `deadlock`.
+//! they for it, each in one queue. While it waits in one database it holds the lock in no other; a
+//! deadlock through several databases' locks is found by `deadlock`.
 
 use super::locks::{self, LockMode, WaitPolicy, Waits};
 use super::{Database, TxnState};
@@ -74,6 +74,13 @@ impl Held {
         self.dbs.lock().iter().any(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(db)))
     }
 
+    /// Release it in every database that has it.
+    fn let_go(&self) {
+        for db in std::mem::take(&mut *self.dbs.lock()).iter().filter_map(Weak::upgrade) {
+            db.locks.release(&self.key, self.owner, self.mode);
+        }
+    }
+
     /// Take it in `db` at once, if nothing there is in the way.
     fn take_now(&self, db: &Arc<Database>) {
         let none = AtomicBool::new(false);
@@ -111,7 +118,19 @@ impl SharedLocks {
         let hold = self.hold(key, mode, txn.lock_proc(), txn.depth());
         let (h, me) = (&hold.held, txn.db.clone());
         let mut own = false;
-        loop {
+        // In one database `db`, waiting or only if it is free: whether it is held now.
+        let take = |txn: &mut TxnState, own: &mut bool, db: &Arc<Database>, policy: WaitPolicy| -> Result<bool> {
+            if Arc::ptr_eq(db, &me) {
+                *own = txn.lock(key, mode, policy, &what)?;
+                return Ok(*own);
+            }
+            let got = db.locks.acquire(key, h.owner, txn.lock_proc(), mode, &txn.waits(policy), &what)?;
+            if got {
+                h.dbs.lock().push(Arc::downgrade(db));
+            }
+            Ok(got)
+        };
+        for round in 0.. {
             // (The others' closing isn't held up by the wait in one.)
             let missing: Vec<Weak<Database>> = {
                 let mut all = self.all.lock();
@@ -124,15 +143,21 @@ impl SharedLocks {
             if missing.is_empty() {
                 break;
             }
-            for db in missing {
-                let Some(db) = db.upgrade() else { continue };
-                if Arc::ptr_eq(&db, &me) {
-                    txn.lock(key, mode, WaitPolicy::Block, &what)?;
-                    own = true;
-                } else {
-                    db.locks.acquire(key, h.owner, txn.lock_proc(), mode, &txn.waits(WaitPolicy::Block), &what)?;
-                    h.dbs.lock().push(Arc::downgrade(&db));
+            for db in missing.iter().filter_map(Weak::upgrade) {
+                if take(txn, &mut own, &db, WaitPolicy::SkipLocked)? {
+                    continue;
                 }
+                // It waits there holding it nowhere else, as in PostgreSQL's one queue: who has a weak lock it
+                // waits for may go on to a strong one, ahead of it, and would find it in its way in the others.
+                // (Not for ever: weak ones that come and go could keep it from having all at one time.)
+                if round < 8 {
+                    h.let_go();
+                    if std::mem::take(&mut own) {
+                        txn.unlock(key, mode);
+                    }
+                }
+                take(txn, &mut own, &db, WaitPolicy::Block)?;
+                break;
             }
         }
         if !own {
