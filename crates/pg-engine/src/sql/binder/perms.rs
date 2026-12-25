@@ -490,6 +490,13 @@ pub fn lock(perms: &Perms, ctx: &ExecCtx) -> Result<bool> {
     }
     // (The catalog it was planned over, if that is the statement's now.)
     let planned = ctx.catalog();
+    if perms.named_locks < perms.locks.len() {
+        // (What the tables it names have for members is looked up under their locks.)
+        lock_over(&planned, perms, ctx, perms.named_locks)?;
+        if !perms.current(ctx) {
+            return Ok(false);
+        }
+    }
     lock_over(&planned, perms, ctx, perms.locks.len())?;
     if perms.current(ctx) {
         return Ok(true);
@@ -504,8 +511,25 @@ pub fn lock(perms: &Perms, ctx: &ExecCtx) -> Result<bool> {
     Ok(false)
 }
 
+/// A table's definition without whose child it is (`ALTER TABLE … NO INHERIT` changes no more of it).
+fn alone(t: &crate::catalog::Table) -> Option<serde_json::Value> {
+    fn strip(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                ["inherits", "inhcount", "islocal"].iter().for_each(|k| drop(m.remove(*k)));
+                m.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(t).ok()?;
+    strip(&mut v);
+    Some(v)
+}
+
 /// Whether all that changed of the relations of `perms` between `was` and `now` is that some of their
-/// inheritance children are gone or no longer children.
+/// inheritance children are gone or no longer children, or that they got others.
 fn members_left(was: &crate::catalog::Catalog, now: &crate::catalog::Catalog, perms: &Perms) -> bool {
     use std::sync::Arc;
     let mut left = Vec::new();
@@ -524,15 +548,7 @@ fn members_left(was: &crate::catalog::Catalog, now: &crate::catalog::Catalog, pe
             continue;
         }
         let child = i >= perms.named_locks && old.partbound.is_none() && !old.inherits.is_empty();
-        let same = match new {
-            None => true,
-            Some(n) => {
-                let mut n = (**n).clone();
-                let apart = n.inherits != old.inherits;
-                n.inherits = old.inherits.clone();
-                apart && serde_json::to_value(&n).ok() == serde_json::to_value(&**old).ok()
-            }
-        };
+        let same = new.is_none_or(|n| n.inherits != old.inherits && alone(n) == alone(old));
         if !(child && same) {
             return false;
         }
@@ -544,11 +560,19 @@ fn members_left(was: &crate::catalog::Catalog, now: &crate::catalog::Catalog, pe
             .chain(c.rules.values().filter(|x| x.table == oid).map(|x| (x.oid, Arc::as_ptr(x) as usize)))
             .collect()
     };
-    !left.is_empty()
-        && perms.locks.iter().all(|(oid, _)| {
-            let gone = |c: &u32| left.iter().any(|t| t.oid == *c);
-            left.iter().any(|t| t.oid == *oid) || (of(was, *oid) == of(now, *oid) && was.children(*oid).iter().filter(|c| !gone(c)).eq(now.children(*oid).iter().filter(|c| !gone(c))))
-        })
+    let mut more = false;
+    let as_was = perms.locks.iter().all(|(oid, _)| {
+        if left.iter().any(|t| t.oid == *oid) {
+            return true;
+        }
+        let (old, new) = (was.children(*oid), now.children(*oid));
+        let parted = was.tables.get(oid).is_some_and(|t| t.partkey.is_some());
+        more |= new.iter().any(|c| !old.contains(c));
+        of(was, *oid) == of(now, *oid)
+            && old.iter().all(|c| new.contains(c) || left.iter().any(|t| t.oid == *c))
+            && !(parted && new.iter().any(|c| !old.contains(c)))
+    });
+    as_was && (more || !left.is_empty())
 }
 
 /// A statement whose relations another session changed after it was bound, about to run by what it was
