@@ -33,8 +33,8 @@ export function useAllFigures(desk: Desk) {
   const run = service && { ...service.run, ...env?.run };
   const at = app.at && env?.active ? app.at : null;
   const http = run?.type === "web" && !run.tcp && !run.udp;
-  const window = useWindow(asked);
-  const short = window.range === "30d" ? WEEK : window.range;
+  const window = useWindow(asked, undefined, "90d");
+  const short = window.range === "30d" || window.range === "90d" ? WEEK : window.range;
   const minutes = minutesOf(short, 60);
 
   // What's asked of the last hour, of as long as somebody picks, and of what the goal counts.
@@ -133,12 +133,12 @@ export function useAllFigures(desk: Desk) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `ids` and `run` follow from the service and its environment
   }, [service, env, at, up, short, routes, visitors, speed, blocked, goal, metrics, own]);
 
-  return { at, run, http, open, subjects, range: window.range, short, may: rights, routes, metrics, visitors, speed, blocked, goal, own, measures };
+  return { at, run, http, open, subjects, range: window.range, to: window.to, short, may: rights, routes, metrics, visitors, speed, blocked, goal, own, measures };
 }
 
 /** Its numbers over time: from `/numbers`, and those that isn't asked for there yet from `/metrics`. */
 export function useOverTime(desk: Desk, at: string | null) {
-  const window = useWindow(desk.asked);
+  const window = useWindow(desk.asked, undefined, "90d");
   const heard = useNumbers(at, window);
   const known = heard.value;
   const lacks = known === none || (known && !known.series.latency_p99_ms && !known.series.cold_starts);

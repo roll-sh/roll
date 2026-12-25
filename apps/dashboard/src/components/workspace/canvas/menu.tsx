@@ -24,7 +24,7 @@ export type CardMenu = {
   connect?: (key: string) => void;
   deploy?: (key: string) => void;
   addSecret?: () => void;
-  takeOff?: (key: string) => void;
+  takeOff?: (key: string) => (() => void) | undefined;
   /** The projects it could go to instead of this one. */
   goesTo?: (key: string) => readonly WorkspaceProject[];
   move?: (key: string, to: WorkspaceProject) => void;
@@ -68,6 +68,7 @@ export function CardMenuAt({ on, of, connects, does, close }: { on: MenuAt | und
   const places = says && !gone && opensPage(says.kind) ? placesOf(says.kind, does.may.card(says.kind, key)).filter((p) => !p.more).slice(1) : [];
   const to = (!gone && view && does.goesTo?.(key)) || [];
   const deploys = !!does.deploy && !!view?.toDeploy?.some((env) => does.may.deploys(key, env));
+  const off = does.takeOff?.(key);
   const lets = !gone && view ? does.letIn?.(key) : undefined;
   const adds = !!does.addSecret && says?.kind === "secrets";
   const joins = !!does.connect && connects(key);
@@ -145,7 +146,7 @@ export function CardMenuAt({ on, of, connects, does, close }: { on: MenuAt | und
           </MenuItem>
         )}
         {view && !gone && <Pinned view={view} />}
-        {does.takeOff && says?.kind !== "secrets" && (
+        {off && says?.kind !== "secrets" && (
           <>
             <MenuSeparator />
             {lets && (
@@ -178,7 +179,7 @@ export function CardMenuAt({ on, of, connects, does, close }: { on: MenuAt | und
                 </MenuSubPopup>
               </MenuSub>
             )}
-            <MenuItem onClick={opens(() => does.takeOff!(key))}>
+            <MenuItem onClick={opens(off)}>
               <Unplug strokeWidth={1.5} /> Take off the canvas
             </MenuItem>
           </>

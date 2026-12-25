@@ -321,7 +321,7 @@ async function latest(base: string): Promise<Latest> {
 export const useLatest = (base: string) => useKnown<Latest>(`${base}/runs?latest`, { every: 15_000, read: () => latest(base) });
 
 const day = 86_400;
-export const spans = { "7d": 7, "30d": 30 } as const;
+export const spans = { "7d": 7, "30d": 30, "90d": 90 } as const;
 export type Span = keyof typeof spans;
 /** Tasks counts by the day. Those are real, and what the chart draws until it's asked by the hour. `made`: there's nothing before that, not none. */
 export function useDays(base: string, span: Span, made?: number): Heard<Series> {
@@ -335,7 +335,7 @@ export function useDays(base: string, span: Span, made?: number): Heard<Series> 
       const each = (key: "runs" | "steps" | "events" | "published" | "deliveries" | "delivered" | "failed_attempts" | "dead" | "bytes_in" | "bytes_out") => days.map((u) => (u?.[key] ?? 0) / day);
       const series = { runs: each("runs"), steps: each("steps"), events: each("events"), messages: each("published"), delivered: each("delivered"), failed_tries: each("failed_attempts"), given_up: each("dead"), tries: each("deliveries"), came: each("bytes_in"), went: each("bytes_out") };
       const totals = Object.fromEntries(Object.entries(series).map(([k, v]) => [k, Math.round(v.reduce((a, n) => a + n, 0) * day)]));
-      return { range: span, step_s: day, from: period.start_day * day, to: (period.end_day + 1) * day, awake: days.map(() => 1), series, totals };
+      return { range: span === "7d" ? "7d" : "30d", step_s: day, from: period.start_day * day, to: (period.end_day + 1) * day, awake: days.map(() => 1), series, totals };
     },
   });
   const all = heard.value;

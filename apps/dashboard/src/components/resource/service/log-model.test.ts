@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
-import type { LogDrain } from "@/lib/apps-api";
-import { looksLikeAKey, stoppedCopies, whyStopped, type Kind } from "./log-model";
+import type { LogDrain, LogLine } from "@/lib/apps-api";
+import { asJson, asText, entriesOf, looksLikeAKey, stoppedCopies, whyStopped, type Kind } from "./log-model";
 
 test("a password or a key somebody looks for stays out of the address", () => {
   for (const key of [
@@ -32,6 +32,16 @@ test("what people look for every day goes in it", () => {
     "192.168.10.24",
   ])
     expect(looksLikeAKey(words), words).toBe(false);
+});
+
+test("a file of the lines has all that's shown, the oldest first, as text or one object a line", () => {
+  const line = (t: number, text: string, more: Partial<LogLine> = {}): LogLine => ({ t, stream: "stderr", instance: "ins_1", deployment: "dep_1", text, ...more });
+  const ended = { key: "end", line: line(5, "It ended", { stream: "system" }), more: [], ended: true };
+  const shown = [ended, ...entriesOf([line(1, "up"), line(2, "Error: no", { level: "error", trace: "start" }), line(3, "  at pay.ts:4", { trace: "more" }), line(4, "said\n\"so\"")])];
+  expect(asText(shown)).toBe('1970-01-01T00:00:00.001Z ins_1 up\n1970-01-01T00:00:00.002Z ins_1 Error: no\n  at pay.ts:4\n1970-01-01T00:00:00.004Z ins_1 said\n"so"\n1970-01-01T00:00:00.005Z ins_1 It ended\n');
+  const read = asJson(shown).trimEnd().split("\n").map((l) => JSON.parse(l) as LogLine);
+  expect(read.map((l) => l.text)).toEqual(["up", "Error: no", "  at pay.ts:4", 'said\n"so"']);
+  expect(read[1]).toEqual({ t: 2, stream: "stderr", instance: "ins_1", deployment: "dep_1", text: "Error: no", level: "error", trace: "start" });
 });
 
 test("somebody who counts on a copy of these lines hears why it stopped", () => {

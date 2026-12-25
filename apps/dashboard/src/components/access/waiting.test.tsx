@@ -85,6 +85,8 @@ describe("waiting approvals", () => {
     expect(askLine(waiting("apr_1", "delete"), known)).toBe("cursor wants to delete cache · a Redis database in shop · api uses it");
     // One that's on no canvas has only its id to tell it by.
     expect(askLine(waiting("apr_1", "delete", { resource: "rdb_old" }), known)).toBe("cursor wants to delete a Redis database · a Redis database, rdb_old, in no project you see");
+    // Its product hasn't answered: that isn't the same.
+    expect(askLine(waiting("apr_1", "delete", { resource: "rdb_old" }), { ...known, coming: new Set(["redis"]) })).toBe("cursor wants to delete a Redis database · a Redis database, roll is still reading which one");
   });
 
   /** The top bar said 4 and the page it opens showed 2. */

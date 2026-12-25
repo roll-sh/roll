@@ -6,6 +6,7 @@ import { formatBytes, type PgLink } from "@/lib/roll-api";
 import { usePageAddress } from "../address";
 import { Grid, type GridColumn, type GridItem } from "../grid";
 import { useOpenCard } from "../open";
+import { beside, orderIn, orderOf } from "../order";
 import { Button, Heard, Lost, Say } from "../states";
 import { Asleep, Bar } from "./asleep";
 import { BranchMenu } from "./branch-menu";
@@ -14,15 +15,11 @@ import { useCompute, useDefinitions, useDetail, useNamed, useRows, useTables, ty
 import { TableColumns } from "./table-columns";
 import { TableList } from "./table-list";
 import { RowBeside } from "./table-row";
-import { calledOf, CELL, columnsOf, OPS, ownType, rowsSql, SORTABLE, usualSort, writtenSql, type Filter, type Op, type Sort, type Table } from "./tables";
+import { calledOf, CELL, columnsOf, OPS, ownType, rowsSql, SORTABLE, usualSort, writtenSql, type Filter, type Op, type Table } from "./tables";
 
 /** What somebody asked of a table. It isn't in the address, which would carry what they looked for. */
 type Looked = { term: string; filters: readonly Filter[] };
 const everything: Looked = { term: "", filters: [] };
-const sortOf = (asked: string | undefined, t: Table): Sort | null => {
-  const column = asked?.replace(/^-/, "");
-  return column && t.columns.some(([name]) => name === column) ? { column, desc: asked!.startsWith("-") } : null;
-};
 
 /** A branch's tables. Names and sizes first; rows only of a table somebody opens, never because of a link. */
 export function Tables() {
@@ -104,8 +101,10 @@ function One({ listed, all, looked, look, open, again }: One) {
   const [picking, choose] = useState(false);
   const rowsShown = !!looked && asked.view !== "columns";
   const { term, filters } = looked ?? everything;
-  const sort = useMemo(() => sortOf(asked.sort, table), [asked.sort, table]);
+  const sort = orderOf(asked.sort, (column) => table.columns.some(([name]) => name === column));
   const usual = useMemo(() => usualSort(table), [table]);
+  const order = sort.length || !usual ? sort : [usual];
+  const large = (table.rows ?? 0) > SORTABLE;
 
   const [typed, type] = useState(term);
   useEffect(() => type(term), [term]);
@@ -116,7 +115,10 @@ function One({ listed, all, looked, look, open, again }: One) {
   }, [typed, term, looked, look]);
 
   const [limit, setLimit] = useState(100);
-  const view = useMemo(() => ({ term, filters, sort }), [term, filters, sort]);
+  const by = orderIn(sort);
+  // Its tables are read again whenever somebody comes back: the row that's open stays open then.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- `by` is the whole of `sort`
+  const view = useMemo(() => ({ term, filters, sort }), [term, filters, by]);
   const [viewed, setViewed] = useState(view);
   const [row, openRow] = useState<number>();
   if (viewed !== view) {
@@ -141,10 +143,10 @@ function One({ listed, all, looked, look, open, again }: One) {
           type,
           key: table.key.includes(name),
           to: link && calledOf({ schema: link.schema, name: link.table }),
-          unsorted: (table.rows ?? 0) > SORTABLE && !indexed.has(name) ? "Without an index it takes too long to sort by this" : /^(json|point|xml|box|path|polygon|circle|line|lseg)$/.test(type) ? "It has no order" : undefined,
+          unsorted: large && !indexed.has(name) ? "Without an index it takes too long to sort by this" : /^(json|point|xml|box|path|polygon|circle|line|lseg)$/.test(type) ? "It has no order" : undefined,
         };
       }),
-    [table, detail, indexed],
+    [table, detail, indexed, large],
   );
 
   const filter = (f: Filter) => look({ term, filters: [...filters.filter((o) => o.column !== f.column || o.op !== f.op), f] });
@@ -280,12 +282,22 @@ function One({ listed, all, looked, look, open, again }: One) {
                 columns={columns}
                 rows={rows}
                 cut={CELL}
-                sort={sort ?? usual}
+                sort={order}
                 onSort={(column) => {
-                  const now = sort ?? usual;
-                  const desc = now?.column === column ? !now.desc : false;
-                  go({ sort: desc && column === usual?.column ? null : (desc ? "-" : "") + column }, true);
+                  const now = order.find((s) => s.column === column);
+                  const desc = !!now && !now.desc;
+                  go({ sort: desc && column === usual?.column ? null : orderIn([{ column, desc }]) }, true);
                 }}
+                // A large one is only sorted by what has an index, and one with both columns in this order is rare.
+                onBeside={
+                  large
+                    ? undefined
+                    : (column) => {
+                        // Nothing counts after a key, which no two rows share: it only stays first where somebody asked for that.
+                        const before = order.filter((s) => sort.length > 0 || (s.column !== column && (table.key.length > 1 || s.column !== table.key[0])));
+                        go({ sort: orderIn(beside(before, column)) }, true);
+                      }
+                }
                 current={row}
                 open={openRow}
                 follow={(y, x) => {

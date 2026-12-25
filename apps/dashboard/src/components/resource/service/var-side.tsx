@@ -3,6 +3,7 @@ import { ArrowUpRight, Ellipsis, KeyRound, RotateCw, Unlink } from "lucide-react
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/agents/ui/menu";
 import { confirmAction } from "@/components/confirm-dialog";
 import { appsApi } from "@/lib/apps-api";
+import { unlessHeld } from "@/lib/held-key";
 import { useKnown } from "@/lib/known";
 import { filesSaid, LINKABLE, type FileAccess } from "@/lib/linkable";
 import { noticeFailed, showNotice } from "@/lib/notice";
@@ -293,6 +294,7 @@ function Offers({ of }: { of: Vars }) {
               <form
                 className="sk-box ap-prefix"
                 onKeyDown={(e) => {
+                  unlessHeld(e);
                   if (e.key !== "Escape") return;
                   e.preventDefault();
                   e.stopPropagation();

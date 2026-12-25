@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState } from "react";
-import { ArrowUp, BellPlus, Check, ChevronDown, Download, Ellipsis, Forward, Pause, Play, Search, Telescope, X } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUp, BellPlus, Braces, Check, ChevronDown, Download, Ellipsis, Forward, Pause, Play, Search, Telescope, X } from "lucide-react";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
 import { Popover, PopoverPopup, PopoverTrigger } from "@/components/agents/ui/popover";
 import { drainsFor, logsTarget } from "@/components/apps/search-logs";
@@ -17,11 +17,12 @@ import { calledBy, type Deploy } from "./data";
 import type { Desk } from "./desk";
 import { Errors } from "./errors";
 import { useLines, type Ask } from "./log-data";
-import { entriesOf, finds, isBad, looksLikeAKey, narrowOf, only, spread, stoppedCopies, whyStopped, withEnds, type Entry, type Kind } from "./log-model";
+import { asJson, asText, entriesOf, finds, isBad, looksLikeAKey, narrowOf, only, spread, stoppedCopies, whyStopped, withEnds, type Entry, type Kind } from "./log-model";
 import { Rows } from "./log-rows";
 import { brokenOf, crashesOf, titleOf, wayBack, type Crash } from "./model";
 import { GoBack } from "./go-back";
 import { Environments } from "./parts";
+import { save } from "./save-file";
 import { ago, envName, sha, stamp } from "./words";
 
 const kinds: readonly (readonly [Kind, string])[] = [
@@ -143,19 +144,29 @@ function Lines({ desk, kind, of }: { desk: Desk; kind: Exclude<Kind, "errors">; 
   const end = Number(asked.end) || undefined;
   const [typed, type] = useState(asked.find ?? "");
   const [find, look] = useState(asked.find ?? "");
+  // Going back from the lines around one brings what was looked for again, and forward takes it out. What was never in the address stays.
+  const had = useRef(asked.find);
+  useEffect(() => {
+    const was = had.current;
+    had.current = asked.find;
+    if (!asked.find && (!was || was !== find)) return;
+    type(asked.find ?? "");
+    look(asked.find ?? "");
+  }, [asked.find]);
   const field = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
 
   const crashes = useMemo(() => crashesOf(app.events.value ?? [], app.name), [app.events.value, app.name]);
   const crash = end ? crashes.find((c) => c.at === end && (!asked.instance || c.instance === asked.instance)) : undefined;
-  const words = only[kind as keyof typeof only] as Record<string, { name: string }> | undefined;
+  const words = only[kind as keyof typeof only] as Record<string, { name: string; apart?: boolean }> | undefined;
   const narrow = narrowOf(kind, asked.only);
   const ask: Ask = { id: app.id, env: app.name, kind, deploy: of?.id, instance: asked.instance, narrow, find: find || undefined, end: end && end + (crash ? 1500 : 0) };
   const { lines, live, lost, error, older, asking, stopped, earlier, again } = useLines(ask);
 
   const entries = useMemo(() => {
     const read = entriesOf(lines ?? []);
-    if (kind !== "output" || asked.only === "stderr") return read;
+    // How it ended is in neither of the two it prints to.
+    if (kind !== "output" || asked.only === "stdout" || asked.only === "stderr") return read;
     const from = older ? (read.at(-1)?.line.t ?? 0) : 0;
     const match = finds(find);
     const ends = crashes.filter((c) => (!of || c.deployment === of.id) && (!asked.instance || c.instance === asked.instance) && (!end || c.at <= end) && (find ? true : c.at >= from));
@@ -193,10 +204,23 @@ function Lines({ desk, kind, of }: { desk: Desk; kind: Exclude<Kind, "errors">; 
     look("");
     if (asked.find) go({ find: null }, true);
   };
+  /** In one go: the second of two would put the words back in the address. */
+  const everything = () => {
+    type("");
+    look("");
+    go({ find: null, only: null, instance: null }, true);
+  };
   const reading = !!lines;
   const jump = (to: number | null) => {
     top();
     go({ end: to ? String(to) : null, instance: null });
+  };
+  /** All that was printed until half a minute after a line that was found. */
+  const around = (at: number) => {
+    top();
+    type("");
+    look("");
+    go({ find: null, only: null, end: String(at + 30_000) });
   };
 
   return (
@@ -242,11 +266,14 @@ function Lines({ desk, kind, of }: { desk: Desk; kind: Exclude<Kind, "errors">; 
               <ChevronDown />
             </MenuTrigger>
             <MenuPopup align="end">
-              {[["", { name: "Everything" }] as const, ...Object.entries(words)].map(([id, w]) => (
-                <MenuItem key={id} onClick={() => go({ only: id || null }, true)}>
-                  {w.name}
-                  {(asked.only ?? "") === id && <Check className="ml-auto" />}
-                </MenuItem>
+              {Object.entries({ "": { name: "Everything", apart: false }, ...words }).map(([id, w]) => (
+                <Fragment key={id}>
+                  {w.apart && <MenuSeparator />}
+                  <MenuItem onClick={() => go({ only: id || null }, true)}>
+                    {w.name}
+                    {(asked.only ?? "") === id && <Check className="ml-auto" />}
+                  </MenuItem>
+                </Fragment>
               ))}
             </MenuPopup>
           </Menu>
@@ -335,9 +362,9 @@ function Lines({ desk, kind, of }: { desk: Desk; kind: Exclude<Kind, "errors">; 
               </div>
             )}
             {shown.length ? (
-              <Rows desk={desk} entries={shown} several={!of} crash={crash} many={!asked.instance && instances.length > 1} older={older} asking={asking} earlier={earlier} />
+              <Rows desk={desk} entries={shown} several={!of} crash={crash} many={!asked.instance && instances.length > 1} older={older} asking={asking} earlier={earlier} around={find ? around : undefined} />
             ) : (
-              <Empty desk={desk} kind={kind} of={of} typed={typed} find={find} kept={kept} narrowed={!!asked.only || !!asked.instance} search={search} clear={() => (clear(), go({ only: null, instance: null }, true))} />
+              <Empty desk={desk} kind={kind} of={of} typed={typed} find={find} kept={kept} narrowed={!!asked.only || !!asked.instance} level={!!narrow.level} search={search} clear={everything} />
             )}
           </>
         )}
@@ -441,6 +468,7 @@ function Rest({ desk, entries, find, kind, of }: { desk: Desk; entries: readonly
   const { app, project, rights } = desk;
   const { leave } = usePageAddress();
   const drains = useCopies(desk);
+  const file = `${desk.card.name}-${app.name}-${kind}`;
   const clusters = project.resources.filter((r) => r.kind === "search").map((r) => r.ref);
   const target = kind === "output" && drains.value && clusters.length ? logsTarget(drainsFor(drains.value, app.id, app.name), clusters) : null;
   const tell = async () => {
@@ -459,9 +487,13 @@ function Rest({ desk, entries, find, kind, of }: { desk: Desk; entries: readonly
         <Ellipsis />
       </MenuTrigger>
       <MenuPopup align="end">
-        <MenuItem disabled={!entries.length} onClick={() => save(entries, `${desk.card.name}-${app.name}-${kind}.log`)}>
+        <MenuItem disabled={!entries.length} onClick={() => save(file + ".log", asText(entries))}>
           <Download />
-          Download these lines
+          Download as text
+        </MenuItem>
+        <MenuItem disabled={!entries.length} onClick={() => save(file + ".ndjson", asJson(entries), "application/x-ndjson")}>
+          <Braces />
+          Download as JSON lines
         </MenuItem>
         {kind === "output" && rights.service && (
           <MenuItem disabled={!find || looksLikeAKey(find)} onClick={() => void tell()}>
@@ -487,19 +519,12 @@ function Rest({ desk, entries, find, kind, of }: { desk: Desk; entries: readonly
     </Menu>
   );
 }
-/** The lines as a text file, the oldest first, as a terminal has them. */
-function save(entries: readonly Entry[], name: string) {
-  const text = [...entries].reverse().flatMap((e) => [`${new Date(e.line.t).toISOString()} ${e.line.instance ?? "-"} ${e.line.text}`, ...e.more.map((m) => m.text)]);
-  const url = URL.createObjectURL(new Blob([text.join("\n") + "\n"], { type: "text/plain" }));
-  Object.assign(document.createElement("a"), { href: url, download: name }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
-function Empty({ desk, kind, of, typed, find, kept, narrowed, search, clear }: { desk: Desk; kind: Kind; of?: Deploy; typed: string; find: string; kept: string; narrowed: boolean; search: () => void; clear: () => void }) {
+function Empty({ desk, kind, of, typed, find, kept, narrowed, level, search, clear }: { desk: Desk; kind: Kind; of?: Deploy; typed: string; find: string; kept: string; narrowed: boolean; /** By how bad they say they are. */ level: boolean; search: () => void; clear: () => void }) {
   const env = desk.app.env.value!;
   if (find) return <Say title={`Nothing says “${find}”`} action={<Button onClick={clear}>Show everything</Button>}>In the last {kept}, which is how long lines are kept.</Say>;
   if (typed && kind !== "build") return <Say title="None of the lines here match" action={<Button data-main="" onClick={search}>Look through all {kept}</Button>} />;
-  if (typed || narrowed) return <Say title="None of the lines match" action={<Button onClick={clear}>Show everything</Button>} />;
+  if (typed || narrowed) return <Say title="None of the lines match" action={<Button onClick={clear}>Show everything</Button>}>{level && "Only lines that say it themselves count, as in level=info."}</Say>;
   if (kind === "build") return of && (of.trigger === "rollback" || of.trigger === "settings" || of.trigger === "promote") ? <Say title="Nothing was built">It started a version that was built before.</Say> : <Say title="No lines yet">They show here as it's built.</Say>;
   if (kind === "requests") return <Say title="No requests yet">{desk.host ? `The first one to ${desk.host} shows here.` : "The first one shows here."}</Say>;
   if (env.state === "stopped" || env.state === "suspended") return <Say title="It's asleep">It prints again when it's woken.</Say>;
@@ -507,13 +532,20 @@ function Empty({ desk, kind, of, typed, find, kept, narrowed, search, clear }: {
 }
 
 function Spread({ entries, from }: { entries: readonly Entry[]; from: number }) {
-  const bars = spread(entries, from, Date.now());
+  const now = Date.now();
+  const bars = spread(entries, from, now);
+  const at = (i: number) => stamp(from + ((now - from) * i) / bars.length);
   const most = Math.max(...bars.map((b) => b.all));
   const bad = entries.filter(isBad).length;
   return (
     <div className="ap-spread" role="img" aria-label={`When they were, from ${stamp(from)} to now${bad ? `. ${bad} went wrong` : ""}`}>
       {bars.map((b, i) => (
-        <i key={i} style={{ height: b.all ? `${Math.max(8, (b.all / most) * 100)}%` : 1 }} data-bad={b.bad ? "" : undefined} />
+        <i
+          key={i}
+          style={{ height: b.all ? `${Math.max(8, (b.all / most) * 100)}%` : 1 }}
+          data-bad={b.bad ? "" : undefined}
+          title={b.all ? `${b.all} ${b.all === 1 ? "line" : "lines"}${b.bad ? `, ${b.bad} went wrong` : ""}. ${at(i)} to ${at(i + 1)}` : undefined}
+        />
       ))}
     </div>
   );

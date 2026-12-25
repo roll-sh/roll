@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { rowSql, rowsSql, writtenSql, type Table, type View } from "./tables";
 
 const orders: Table = { id: "16400", schema: "public", name: "orders", kind: "table", rows: 48213, bytes: 1, columns: [["id", "bigint"], ["email", "text"], ['no"te', "text"]], column_count: 3, key: ["id"] };
-const all: View = { term: "", filters: [], sort: null };
+const all: View = { term: "", filters: [], sort: [] };
 
 it("keeps what somebody typed inside its quotes", () => {
   const typed = "x' or 1=1 --\\";
@@ -25,6 +25,6 @@ it("shows the newest first, also where the key is a uuid", () => {
 
 it("hands a table over to SQL as somebody would write it", () => {
   expect(writtenSql(orders, all)).toBe("select *\nfrom orders\norder by id desc\nlimit 100;");
-  const filtered = writtenSql({ ...orders, schema: "shop", name: "order" }, { ...all, filters: [{ column: "email", op: "≠", value: 'see "id" at t.co' }], sort: { column: "email", desc: false } });
-  expect(filtered).toBe(`select *\nfrom shop."order"\nwhere email::text is distinct from 'see "id" at t.co'\norder by email\nlimit 100;`);
+  const filtered = writtenSql({ ...orders, schema: "shop", name: "order" }, { ...all, filters: [{ column: "email", op: "≠", value: 'see "id" at t.co' }], sort: [{ column: "email", desc: false }, { column: 'no"te', desc: true }] });
+  expect(filtered).toBe(`select *\nfrom shop."order"\nwhere email::text is distinct from 'see "id" at t.co'\norder by email, "no""te" desc nulls last\nlimit 100;`);
 });

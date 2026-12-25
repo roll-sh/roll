@@ -3,7 +3,7 @@ import { Moon } from "lucide-react";
 import type { NumbersRange } from "@/lib/numbers-api";
 import type { Heard } from "@/lib/known";
 import { Here } from "./address";
-import { counted, gapAt, isOld, measured, newest, none, RANGES, sinceMade, SPAN, type OrNone, type Series, type Window } from "./numbers";
+import { counted, gapAt, isOld, measured, newest, none, rangesTo, sinceMade, type OrNone, type Range, type Series, type Window } from "./numbers";
 import { Failed, Wait } from "./states";
 import { bands, ceiling, clockAt, dateAt, dayOf, lasted, restAt, ticks, together, trace, type Band, type Rest, type Scale } from "./trace";
 import "./chart.css";
@@ -162,6 +162,8 @@ function Drawn({ numbers: got, waiting, readings, metric, pick, below, to, at: a
   const going = !to && numbers.step_s >= 86_400;
   const root = useRef<HTMLDivElement>(null);
   const cursor = useRef<number | null>(null);
+  /** The step of the address's own moment. */
+  const asked = useRef<number | null>(null);
   const id = useId();
 
   /** How much went wrong with one in a step, or in all of them. */
@@ -310,7 +312,9 @@ function Drawn({ numbers: got, waiting, readings, metric, pick, below, to, at: a
       slider.setAttribute("aria-valuetext", `${time(gap ? i : own)}, ${[gap || (both.length ? both.join(", ") : open.read(v!, drawn.at(own)).join("")), bad ? open.wrong!.say(bad) : ""].filter(Boolean).join(", ")}`);
       if (moved) follow?.current(pointed === null ? null : numbers.from + i * numbers.step_s);
     };
-    show.current(cursor.current === null ? null : Math.min(cursor.current, count - 1));
+    // Only where somebody pointed does it stay at a step: the address's moment can be another one now, or none.
+    show.current(cursor.current === null || cursor.current === asked.current ? null : Math.min(cursor.current, count - 1));
+    asked.current = stays;
     // What's beside it may only listen now.
     if (stays !== null) requestAnimationFrame(() => cursor.current === stays && follow?.current(numbers.from + stays * numbers.step_s));
     if (!sync) return;
@@ -508,10 +512,19 @@ function Marks({ marks, numbers, of }: { marks: readonly Mark[]; numbers: Series
   });
 }
 
+type RangesProps = Window<Range> & {
+  /** The longest there is. */
+  most?: Range;
+  /** When it was made (unix seconds): a range that would show no more than the one before isn't offered. */
+  since?: number;
+  pick: (change: { range?: Range; to?: null }) => void;
+  /** Asks for one that's pointed at. */
+  ahead?: (range: Range) => void;
+};
 /** How long the chart is. A window that ended says when, and goes back to now. */
-export function Ranges({ range, to, pick, ahead, most, since = 0 }: Window & { /** The longest that says something. */ most?: NumbersRange; /** When it was made (unix seconds): a range that would show no more than the one before isn't offered. */ since?: number; pick: (change: { range?: NumbersRange; to?: null }) => void; /** Asks for one that's pointed at. */ ahead?: (range: NumbersRange) => void }) {
-  const age = Date.now() / 1000 - since;
-  const all = RANGES.slice(0, most && RANGES.indexOf(most) + 1).filter((r, i) => r === range || !i || age > SPAN[RANGES[i - 1]]);
+export function Ranges({ range, to, pick, ahead, most = "30d", since }: RangesProps) {
+  const has = rangesTo(most, since);
+  const all = rangesTo(most).filter((r) => r === range || has.includes(r));
   if (!to && all.length === 1) return null;
   return (
     <div className="rc-ranges" role="group" aria-label="Range">

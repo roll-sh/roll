@@ -1,4 +1,4 @@
-import { appsApi, type ImportFile, type Link, type ProjectImport, type Run, type Service, type Source } from "@/lib/apps-api";
+import { appsApi, isPending, type ImportFile, type Link, type ProjectImport, type Run, type Service, type Source } from "@/lib/apps-api";
 import { accessKnown, type FileAccess } from "@/lib/linkable";
 import { looksSecret } from "@/lib/secret-names";
 import { canDo, workspaceApi, type WorkspaceProject } from "@/lib/workspace-api";
@@ -112,6 +112,9 @@ export function planImport(imp: ProjectImport, have: ImportHave): ImportStep[] {
       const has = there.links.find((x) => x.kind === l.kind && x.ref === ref);
       const { access } = (l.kind !== "service" && imp.databases[l.name]) || {};
       if (!ref || !has || (access && has.access && has.access !== access)) out.push(...linkSteps(imp, have, name, l, has ? access : undefined));
+      // Its key ends as it's linked again. A server that doesn't keep the two apart says nothing of `has.access`.
+      if (has?.access === "write" && access === "read" && there.service.environments.some((e) => !e.ephemeral && (e.active || (e.latest && isPending(e.latest.status)))))
+        out.push({ op: "note", service: name, text: `the running app is without the bucket ${l.name} until its next deploy` });
     }
     const run = there.service.run as unknown as Record<string, unknown>;
     const keys = Object.entries(a.run).filter(([k, v]) => !same(run[k], v)).map(([k]) => k);

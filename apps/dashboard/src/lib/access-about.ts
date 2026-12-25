@@ -29,7 +29,7 @@ export interface About {
   href?: string;
 }
 
-type Known = Pick<WorkspaceState, "status" | "projects" | "inventory">;
+type Known = Pick<WorkspaceState, "status" | "projects" | "inventory" | "coming">;
 
 const KIND_OF = Object.fromEntries(Object.entries(KIND_PRODUCT).map(([kind, product]) => [product, kind])) as Partial<Record<string, ResourceKind>>;
 const list = new Intl.ListFormat("en-US");
@@ -71,7 +71,7 @@ function losesOf(v: ResourceView): string | undefined {
 const secretsAt = (project: string) => `${projectAt(project)}${opensPage("secrets") ? searchOf({ card: "secrets" }) : "/secrets"}`;
 
 /** What a request is about; null where its own sentence says all of it. */
-export function aboutAsk(a: Approval, { status, projects, inventory }: Known): About | null {
+export function aboutAsk(a: Approval, { status, projects, inventory, coming }: Known): About | null {
   if (!a.resource || a.resource.startsWith("new in ") || a.method === "ELEVATE" || a.method === "CLIENT") return null;
   const place = [a.environment && capital(a.environment), approvalWhere({ ...a, environment: null })].filter(Boolean).join(", ");
   const at = (is: string) => [is, place].filter(Boolean).join(", ");
@@ -88,6 +88,7 @@ export function aboutAsk(a: Approval, { status, projects, inventory }: Known): A
   const v = view(a.resource) ?? view(a.resource.split("/")[0]);
   const what = KIND[a.product];
   // Its name isn't known: the id is all there is to tell it by, once it's sure that no canvas has it.
+  if (!v && coming?.has(kind)) return { kind, is: at(`${what}, roll is still reading which one`), users: [] };
   if (!v) return status === "ready" ? { kind, is: at(`${what}${isId(a.resource) ? `, ${a.resource},` : ""} in no project you see`), users: [] } : null;
   const parent = v.parent ? view(v.parent) : undefined;
   const homes = homesOf(v, projects);

@@ -9,8 +9,9 @@ import { read } from "../pasted";
 import { AddButton, Folded, Line, Lines, Pick, Setting } from "../settings";
 import type { Desk } from "./desk";
 import type { Settings } from "./settings-save";
+import { At } from "./parts";
 import { Ask, Field, InPlace, Is } from "./settings-parts";
-import { envName, memory, sentence, stamp } from "./words";
+import { ago, envName, memory, sentence, stamp } from "./words";
 
 type Props = { s: Settings };
 const count = new Intl.NumberFormat("en-US");
@@ -162,7 +163,7 @@ function Pushes({ s }: Props) {
                     <span>to</span>
                     <code data-wide>{x.path}</code>
                     <span className="ls-gap" />
-                    {where !== env.name ? <span className="ls-less">In {envName(where)}</span> : state && <Stands of={state} />}
+                    {where !== env.name ? <span className="ap-delivered">In {envName(where)}</span> : state && <Stands of={state} />}
                     {may.service && (
                       <button type="button" className="ls-button" data-quiet aria-label={`Change where ${x.topic} goes`} onClick={() => set(i)}>
                         Change
@@ -179,19 +180,25 @@ function Pushes({ s }: Props) {
     </Setting>
   );
 }
-function Stands({ of: { off, failing_since, last_error, lag, dead_lettered } }: { of: PushState }) {
-  if (off) return <span data-wide title={off}>Off: {off}</span>;
+function Stands({ of: { off, failing_since, last_error, lag, delivered, last_delivered_at: last, dead_lettered } }: { of: PushState }) {
+  if (off) return <span className="ap-delivered">Off: {off}</span>;
   if (failing_since)
     return (
-      <span data-wide data-wrong title={last_error}>
+      <span className="ap-delivered" data-wrong title={last_error}>
         Not taken since {stamp(failing_since)}
         {last_error && `. ${sentence(last_error)}`}
       </span>
     );
+  // Without a count of what waits, nobody could tell.
+  const waits = lag != null && (lag ? `${count.format(lag)} ${lag === 1 ? "waits" : "wait"}` : "Nothing waits");
   return (
-    <span className="ls-less">
-      {lag ? `${count.format(lag)} ${lag === 1 ? "waits" : "wait"}` : "Nothing waits"}
-      {dead_lettered > 0 && `, ${count.format(dead_lettered)} put aside`}
+    <span className="ap-delivered" title="The counts begin again when roll's server restarts.">
+      {[waits, dead_lettered > 0 && `${count.format(dead_lettered)} put aside`, delivered > 0 && `${count.format(delivered)} sent`].filter(Boolean).join(", ")}
+      {last && (
+        <>
+          , the last <At ms={last}>{ago(last)}</At>
+        </>
+      )}
     </span>
   );
 }

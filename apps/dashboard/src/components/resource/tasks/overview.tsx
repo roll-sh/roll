@@ -51,8 +51,11 @@ export function Overview() {
   const { base, fns } = useTasks();
   const { card } = useOpenCard();
   const { asked, go } = usePageAddress();
-  const span: Span = asked.range === "7d" ? "7d" : "30d";
   const made = useMade(card.ref);
+  // Only those it's old enough for: more than the one before would show.
+  const all = Object.keys(spans) as Span[];
+  const ranges = all.filter((s, i) => i < 2 || (made && Date.now() / 1000 - made > spans[all[i - 1]] * 86_400));
+  const span = ranges.find((s) => s === asked.range) ?? "30d";
   const days = useDays(base, span, made);
   // Somebody who only sends messages has nothing to see in runs.
   const quiet = days.value && !days.value.totals.runs && !!days.value.totals.messages;
@@ -61,7 +64,7 @@ export function Overview() {
       <div className="tk-top">
         <span />
         <div className="rc-ranges" role="group" aria-label="Range">
-          {(Object.keys(spans) as Span[]).map((s) => (
+          {ranges.map((s) => (
             <button key={s} aria-pressed={s === span} onClick={() => go({ range: s === "30d" ? null : s, at: null })}>
               {s}
             </button>

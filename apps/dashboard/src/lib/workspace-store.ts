@@ -31,6 +31,7 @@ import {
   resourceKey,
   spentThisMonth,
   spotNear,
+  type Inventory,
   type Spent,
   type Like,
   type ResourceView,
@@ -78,6 +79,8 @@ export interface WorkspaceState {
   unread?: Set<ResourceKind>;
   /** The kinds whose product is off here. */
   off?: Set<ResourceKind>;
+  /** The kinds whose list isn't here yet, in `unread` too: there's nothing to say about them. */
+  coming?: Set<ResourceKind>;
   /** USD this month per `kind:ref`; absent while loading, null when the product couldn't say. */
   spend: Map<string, number | null>;
   /** What the server says that comes to by the end of the month, of the products that say it: null until there's a full day to go by. */
@@ -265,7 +268,7 @@ export async function loadSpend(again = false) {
   }
   const month = monthOf(new Date());
   const alone = askedAlone(state.days);
-  const placed = state.projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => alone(r.kind) && !state.off?.has(r.kind) && !state.refused?.has(r.kind) && (again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)))));
+  const placed = state.projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => alone(r.kind) && !state.coming?.has(r.kind) && !state.off?.has(r.kind) && !state.refused?.has(r.kind) && (again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)))));
   await Promise.all(
     placed.map(async (r) => {
       const v = await spentThisMonth(r.kind, r.ref, month, r.project, !state.days).catch(() => null);
@@ -294,25 +297,63 @@ export function knowEarly(early: WorkspaceProject) {
   set({ early });
 }
 
+/** How long everything waits for the products' lists once the projects are here (ms). After that it goes on without the ones that aren't. */
+const LATE_MS = 1_000;
+const lists = ({ views, kinds, refused, unread, off, coming }: Inventory) => ({ inventory: views, kinds, refused: refused ?? new Set<ResourceKind>(), unread: unread ?? new Set<ResourceKind>(), off, coming });
+
+/** More of the lists are here. What was heard of a resource meanwhile is newer than they are. */
+function arrived(inv: Inventory) {
+  if (state.status !== "ready") return set(lists(inv));
+  const waited = state.coming;
+  // All of them were read again since.
+  if (!waited) return;
+  const views = new Map([...inv.views].filter(([, v]) => waited.has(v.kind)));
+  for (const [key, v] of state.inventory) {
+    const parent = v.parent ?? inv.views.get(key)?.parent;
+    views.set(key, parent === v.parent ? v : { ...v, parent });
+  }
+  set(lists({ ...inv, views }));
+}
+
+/** Everything, or all but what takes too long: that comes after. */
 export function loadWorkspace(): Promise<void> {
   loading ??= (async () => {
     try {
       lastRead = Date.now();
+      const again = state.status === "ready";
       // The live feed's head before the projects are read: whatever's written after it is applied
       // on top, so nothing between the read and the stream is missed.
-      const inventory = loadInventory();
+      let telling: ReturnType<typeof setTimeout> | undefined;
+      let begun: (soFar: () => Inventory) => void;
+      const begins = new Promise<() => Inventory>((go) => (begun = go));
+      const inventory = loadInventory((soFar) => {
+        begun(soFar);
+        if (!again)
+          telling ??= setTimeout(() => {
+            telling = undefined;
+            arrived(soFar());
+          }, 50);
+      }).finally(() => clearTimeout(telling));
       const head = await workspaceApi.feed({ latest: true }).then(
         (p) => p.next,
         () => null,
       );
-      const [projects, inv] = await Promise.all([workspaceApi.projects(), inventory]);
+      const projects = await workspaceApi.projects();
+      const late = Promise.all([begins, new Promise((go) => setTimeout(go, LATE_MS))]).then(([soFar]) => soFar());
+      // Read again, it has them all until the new ones are here.
+      const inv = await (again ? inventory : Promise.race([inventory, late]));
       if (head !== null && cursor === null) cursor = head;
       const ids = new Set(projects.map((p) => p.id));
       const staged = Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
-      set({ status: "ready", error: undefined, projects, early: undefined, ended: undefined, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set(), off: inv.off, staged });
-      for (const [id, list] of Object.entries(staged)) for (const s of list) if (s.lost && s.phase === "staged" && [...inv.views.values()].some((v) => v.kind === s.kind && v.name === s.name)) void workspace.deploy(id, s.id);
+      set({ status: "ready", error: undefined, projects, early: undefined, ended: undefined, ...lists(inv), staged });
+      void inventory.then((all) => {
+        arrived(all);
+        // And what came late cost.
+        if (inv.coming) void spent.then(() => loadSpend());
+        for (const [id, list] of Object.entries(state.staged)) for (const s of list) if (s.lost && s.phase === "staged" && [...all.views.values()].some((v) => v.kind === s.kind && v.name === s.name)) void workspace.deploy(id, s.id);
+      });
       // What it all cost comes after what there is: nobody waits for a cost to see their projects.
-      void loadSpend();
+      const spent = loadSpend();
       if (listeners.size) follow();
     } catch (e) {
       set({ status: "error", error: errorText(e) });
@@ -363,6 +404,7 @@ export async function keepUp(): Promise<void> {
       refused: same([...(state.refused ?? [])], [...(inv.refused ?? [])]) ? state.refused : (inv.refused ?? new Set()),
       unread: same([...(state.unread ?? [])], [...(inv.unread ?? [])]) ? state.unread : (inv.unread ?? new Set()),
       off: same([...(state.off ?? [])], [...(inv.off ?? [])]) ? state.off : inv.off,
+      coming: undefined,
       staged,
     });
     // The month's spend moves slowly and is a read per resource: every few minutes.
@@ -576,8 +618,7 @@ function keepUnread(inv: Awaited<ReturnType<typeof loadInventory>>) {
 }
 
 export async function refreshInventory() {
-  const inv = keepUnread(await loadInventory());
-  set({ inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set(), off: inv.off });
+  set(lists(keepUnread(await loadInventory())));
 }
 
 /** The id of the bucket a deleted one's card is placed for. */

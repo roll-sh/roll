@@ -131,7 +131,9 @@ old page is deleted.
 - **A button that isn't its form's own says `type="button"`**, also in a part that has no form itself, as somebody will put it
   in one. Without it a press on "More" sends the form. `<Button>` and what's in `settings.tsx` and `values.tsx` say it already.
 - Names with values (a secret, a service's variable) are built from `values.tsx`, their list and its bars from `values-list.css`. Every value on screen comes
-  from `useShown()`: one at a time, covered again after twenty seconds, or when the window or the tab is left. What shows one
+  from `useShown()`: one at a time, covered again after twenty seconds, or when the window or the tab is left. The one exception is
+  "Show all in …" on a service (`useAll`, service/vars.ts): every value of one environment, until "Hide them", a save, another
+  environment, or the tab, the place or the page is left. Only the window losing the focus doesn't cover them. What shows one
   by itself, as a password in an address, says `useCovered(shown, hide)` (covered.ts). A key or password that was just made and
   is shown once is `useShownOnce("the new key")` (here.ts): gone when its part is left, also when the answer comes later. `Typed` is covered while somebody types,
   and `plain` only for a reference to another value. `pasted.ts` reads a pasted `.env` or a file.
@@ -203,6 +205,9 @@ const numbers = useNumbers(`/v1/redis/databases/${card.ref}`, window);
 - A series with a step a day (`step_s: 86400`) says days in UTC. Its line ends with yesterday, and today is a ring with
   "Today $2.10" beside it, so half a day never looks like a fall. Its number says "so far today" ("today" on a phone).
 - `useUsual(path, created_at)` is the range to open with: a day, or less where less than that was recorded.
+- The longest range is 30 days, which is what `/numbers` has. Where a server keeps 90 in another answer, as a service's
+  `/metrics` does, the page asks for them: `useWindow(asked, usual, "90d")` and `<Ranges {...window} most="90d">`.
+  Look it up in the product's code first.
 - **Nothing waits for the spend**, which can take more than a second. Give `<Spend>` its place right away with
   `bill={undefined}`: it keeps its size, and what it cost fades in. Nothing beside it may move then.
 - A `bill` with `metered: false`, and `none`, have no spend: leave the part out.

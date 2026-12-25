@@ -191,10 +191,10 @@ export function useToFix(): (project: string) => Fixes {
       const p = ws.status === "ready" && !done.has(id) ? ws.projects.find((p) => p.id === id) : undefined;
       if (p) {
         const secrets = secretsOf(id, was.secrets.get(id), found, count);
-        done.set(id, { list: toFix(p, ws, needs.get(id) ?? NOTHING, looks, secrets, was.cards, admin), counted: allHeard(p, ws, was, secrets) });
+        done.set(id, { list: toFix(p, ws, needs.get(id) ?? NOTHING, looks, secrets, was.cards, admin), counted: !p.resources.some((r) => ws.coming?.has(r.kind)) && allHeard(p, ws, was, secrets) });
       }
       return done.get(id) ?? EMPTY;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only what `toFix` and `secretsOf` read
-  }, [ws.status, ws.projects, ws.inventory, ws.refused, ws.unread, ws.off, needs, looks, found.value, found.at, count, was, admin]);
+  }, [ws.status, ws.projects, ws.inventory, ws.refused, ws.unread, ws.off, ws.coming, needs, looks, found.value, found.at, count, was, admin]);
 }

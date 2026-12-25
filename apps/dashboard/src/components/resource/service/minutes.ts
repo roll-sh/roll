@@ -2,10 +2,10 @@ import { useMemo } from "react";
 import type { Metrics } from "@/lib/apps-api";
 import { useKnown, type Heard } from "@/lib/known";
 import { callQuiet } from "@/lib/roll-api";
-import { none, SPAN, useNumbers, type Series, type Window } from "../numbers";
+import { none, SPAN, useNumbers, type Range, type Series, type Window } from "../numbers";
 
-/** The most steps a chart draws; more of them can't be told apart. */
-const STEPS = 360;
+/** The most steps a chart draws; more of them can't be told apart. The one over 360 is the hour that's running: 90 days are 2161 of them. */
+const STEPS = 361;
 type Counts = readonly (number | null)[];
 const real = (v: Counts) => v.filter((n): n is number => n !== null);
 const sum = (v: Counts) => real(v).reduce((a, b) => a + b, 0);
@@ -67,15 +67,15 @@ export function seriesOf(m: Metrics, { to, site }: { /** Nothing from here on. *
 }
 
 /** The same window from `/metrics`, which only goes back from now: of one that's over it's what came before its end. */
-export function useMinutes(at: string | null, { range, to }: Window, site?: boolean): Heard<Series> {
+export function useMinutes(at: string | null, { range, to }: Window<Range>, site?: boolean): Heard<Series> {
   const minutes = useMemo(() => (to === undefined ? SPAN[range] / 60 : Math.ceil((Date.now() / 1000 - to + SPAN[range]) / 60)), [range, to]);
   const path = at && `${at}/metrics?minutes=${minutes}`;
-  const heard = useKnown<Metrics>(path, { every: to === undefined ? 60_000 : 0, read: () => callQuiet<Metrics>(path!) });
+  const heard = useKnown<Metrics>(path, { every: to !== undefined ? 0 : SPAN[range] > SPAN["24h"] ? 300_000 : 60_000, read: () => callQuiet<Metrics>(path!) });
   const value = useMemo(() => heard.value && seriesOf(heard.value, { to, site }), [heard.value, to, site]);
   return { ...heard, value };
 }
 /** An environment's numbers, whichever of the two its server has. */
-export function useSeries(at: string | null, window: Window, site?: boolean): Heard<Series> {
+export function useSeries(at: string | null, window: Window<Range>, site?: boolean): Heard<Series> {
   const heard = useNumbers(at, window);
   const old = useMinutes(heard.value === none ? at : null, window, site);
   return heard.value === none ? old : { ...heard, value: heard.value };

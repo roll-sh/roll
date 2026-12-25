@@ -56,3 +56,18 @@ it("ends its line with yesterday where a step is a day, and says today beside it
   fireEvent.keyDown(container.querySelector("[role=slider]")!, { key: "ArrowLeft" });
   expect(today.hidden).toBe(true);
 });
+
+it("goes with the moment in its address, back to now too, and keeps a step somebody points at", () => {
+  const chart = (cu: number[], at?: number, from = 0) => <Chart of={{ value: { ...line(cu), from, to: from + 180 }, at: 1, again: async () => {} }} readings={[{ key: "cu", name: "Compute", ...as.count }]} pick={() => {}} at={at} />;
+  const { container, rerender } = render(chart([1, 2, 3], 130));
+  const says = () => [container.querySelector("[data-reading]")!.textContent, container.querySelector<HTMLElement>(".rc-marker")!.hidden];
+  expect(says()).toEqual(["3", false]);
+  // A minute later the same moment is a step further back.
+  rerender(chart([2, 3, 4], 130, 60));
+  expect(says()).toEqual(["3", false]);
+  rerender(chart([5, 6, 7], undefined, 60));
+  expect(says()).toEqual(["7", true]);
+  fireEvent.keyDown(container.querySelector("[role=slider]")!, { key: "ArrowLeft" });
+  rerender(chart([7, 8, 9], undefined, 60));
+  expect(says()).toEqual(["8", false]);
+});

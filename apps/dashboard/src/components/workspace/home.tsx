@@ -81,7 +81,8 @@ export function Home() {
   const money = useMoney({ ws, projects, scope: orgs.scope, account: viewer.status === "signed_in" ? (viewer.user?.id ?? null) : null, orgs: orgs.orgs, owners, me, billing });
   const roster = useRoster().bots;
   const bots = useBotDays(personal ? roster : roster.filter((r) => r.bot.owner === org));
-  const known = ws.status === "ready";
+  // All of it: what's said here is counted from everything there is.
+  const known = ws.status === "ready" && !ws.coming;
   const needs = useNeedsYou();
   const reviews = useReviewAsks();
   const invites = useInviteAsks();

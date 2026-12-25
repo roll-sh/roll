@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import type * as Api from "@/lib/roll-api";
 import { ApiError } from "@/lib/roll-api";
-import { countedSince, none, nowOf, numbersOf } from "./numbers";
+import { countedSince, none, nowOf, numbersAhead, numbersOf, rangesTo, windowOf } from "./numbers";
 
 const answer = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/roll-api", async (orig) => ({ ...(await orig<typeof Api>()), callQuiet: answer }));
@@ -48,4 +48,20 @@ it("says how much was counted since a moment only when it was counted all of tha
   expect(await countedSince("/v1/projects/p/branches/b", "rows_changed", to - 4000)).toBeNull();
   answer.mockResolvedValueOnce({ from: to - 600, to, step_s: 60, awake: on, series: { rows_changed: Array(10).fill(1) } });
   expect(await countedSince("/v1/projects/p/branches/b", "rows_changed", to - 4000)).toBeNull();
+});
+
+it("has 90 days only on a page that asks for them, and only of what's older than 30", () => {
+  const now = Math.floor(Date.now() / 1000);
+  const days = (n: number) => now - n * 86_400;
+  expect(rangesTo("90d", days(60))).toEqual(["1h", "6h", "24h", "7d", "30d", "90d"]);
+  expect(rangesTo("90d", days(20)).at(-1)).toBe("30d");
+  expect(rangesTo("30d", days(60)).at(-1)).toBe("30d");
+  expect(windowOf({ range: "90d" }, "24h", "90d").range).toBe("90d");
+  // Remembered, or in a link, on a page without them: the longest it has. A range nobody knows is the usual one.
+  expect([windowOf({ range: "90d" }).range, windowOf({ range: "1y" }, "6h", "90d").range]).toEqual(["30d", "6h"]);
+  // The server has nothing from before them, so they never end earlier than now.
+  expect(windowOf({ range: "90d", to: String(days(50)) }, "24h", "90d").to).toBeUndefined();
+  answer.mockClear();
+  numbersAhead("/v1/apps/services/svc_1/environments/production", { range: "90d" });
+  expect(answer).not.toHaveBeenCalled();
 });

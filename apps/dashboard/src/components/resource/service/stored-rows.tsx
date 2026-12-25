@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUpRight, ChevronDown, KeyRound, ListFilter, RefreshCw, SquareTerminal, Table2, X } from "lucide-react";
 import { Popover, PopoverPopup, PopoverTrigger } from "@/components/agents/ui/popover";
-import { appsApi, type BrowseFilter, type BrowseOp, type BrowseSort, type TemplateColumns, type TemplateField, type TemplateTable } from "@/lib/apps-api";
+import { appsApi, type BrowseFilter, type BrowseOp, type TemplateColumns, type TemplateField, type TemplateTable } from "@/lib/apps-api";
 import { kindOf, MAX_FILTERS, opsFor, PAGE, takesValue } from "@/lib/apps-browse";
 import { formatCount } from "@/lib/format-count";
-import { Grid, type GridColumn, type GridItem, type GridRow } from "../grid";
+import { Grid, type GridColumn, type GridItem, type GridRow, type GridSort } from "../grid";
+import { beside, orderIn, orderOf } from "../order";
 import { Button, Failed, Say, Wait } from "../states";
 import type { Desk } from "./desk";
-import { browseOf, calledIn, cellOf, inWords, keyOf, likeIt, opName, sayFilter, shownRows, sortOf, typeOf, usualSort, WORDS, written, type Kind } from "./stored";
+import { browseOf, calledIn, cellOf, inWords, keyOf, likeIt, opName, sayFilter, shownRows, typeOf, usualSort, WORDS, written, type Kind } from "./stored";
 import { StoredList } from "./stored-list";
 import { Coming, GetFile, isUp, NotUp, OneRow } from "./stored-parts";
 import { refusalOf } from "./words";
@@ -34,7 +35,7 @@ function useFields({ app }: Desk, t: TemplateTable, up: boolean) {
   return { ...said, again: read };
 }
 
-type Asked = { sort: BrowseSort | null; filters: readonly BrowseFilter[] };
+type Asked = { sort: readonly GridSort[]; filters: readonly BrowseFilter[] };
 type Read = { of: Asked; columns: string[]; rows: GridRow[]; more: boolean };
 /** Rows, some more each time the end is near. What they replace stays until they're here. */
 function useRows({ app }: Desk, t: TemplateTable, asked: Asked | null, up: boolean) {
@@ -100,29 +101,31 @@ export function StoredRows({ desk, template, table, tables, cut, looked, look, o
   const fields = useFields(desk, table, up);
   const known = fields.value?.fields;
   const shows = !!looked && asked.show !== "columns";
-  const usual = known || template === "mongodb" ? usualSort(template, known ?? [], table.rows) : fields.error ? null : undefined;
-  const order = sortOf(asked.sort, known ?? []) ?? usual;
+  const usual = known ? usualSort(template, known, table.rows) : fields.error ? null : undefined;
+  const about = useMemo(() => new Map((known ?? []).map((f) => [f.name, f])), [known]);
+  const chosen = orderOf(asked.sort, (column) => about.has(column));
+  const order = chosen.length ? chosen : usual === undefined ? undefined : usual ? [usual] : [];
   // The same order again is the same rows, however often the names are heard.
-  const [column, desc] = [order?.column, !!order?.desc];
-  const sort = useMemo(() => (order === undefined ? undefined : column === undefined ? null : { column, desc }), [order === undefined, column, desc]); // eslint-disable-line react-hooks/exhaustive-deps
-  const now = useMemo<Asked | null>(() => (looked && sort !== undefined ? { sort, filters: looked } : null), [looked, sort]);
+  const sort = useMemo(() => order, [order === undefined, orderIn(order ?? [])]); // eslint-disable-line react-hooks/exhaustive-deps
+  const now = useMemo<Asked | null>(() => (looked && sort ? { sort, filters: looked } : null), [looked, sort]);
   const { read, error, asking, again, more } = useRows(desk, table, now, up && shows);
   const [row, openRow] = useState<number>();
   useEffect(() => openRow(undefined), [now]);
 
-  const about = useMemo(() => new Map((known ?? []).map((f) => [f.name, f])), [known]);
   /** The table a foreign key points at, where it's one of these. */
   const target = useCallback((f: TemplateField | undefined) => f?.references && tables.find((t) => t.name === f.references!.table && t.database === (f.references!.database ?? table.database)), [tables, table.database]);
+  /** A collection's fields are those of its first documents, and the server sorts by no other. */
+  const unnamed = known ? "The first 100 documents don't have it. Only a query can sort by it" : `Couldn't read what the ${words.columns.toLowerCase()} are`;
   const columns = useMemo(
     () =>
       // MySQL names no columns where it finds no rows.
       (read?.columns.length ? read.columns : read ? [...about.keys()] : []).map((name): GridColumn => {
         const f = about.get(name);
         const to = target(f);
-        return { name, type: typeOf(f), key: f?.primary_key, to: to && called(to), unsorted: f && kindOf(f, template) === "json" ? "It has no order" : undefined };
+        return { name, type: typeOf(f), key: f?.primary_key, to: to && called(to), unsorted: f ? (kindOf(f, template) === "json" ? "It has no order" : undefined) : unnamed };
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `called` follows from the tables, which `target` has
-    [read?.columns, about, target, template],
+    [read?.columns, about, target, template, unnamed],
   );
   const rows = useMemo(() => read?.rows.map((r) => r.map((v, i) => cellOf(about.get(read.columns[i]), v))), [read, about]);
   const filters = looked ?? [];
@@ -184,7 +187,7 @@ export function StoredRows({ desk, template, table, tables, cut, looked, look, o
         </div>
         <div className="ns-end">
           {shows && !!known?.length && <FilterButton template={template} fields={known} add={filter} />}
-          <button type="button" className="rp-place" title="Write this as a query" aria-label="Write this as a query" onClick={() => write(written(template, table, several, sort ?? null, filters))}>
+          <button type="button" className="rp-place" title="Write this as a query" aria-label="Write this as a query" onClick={() => write(written(template, table, several, sort ?? [], filters))}>
             <SquareTerminal />
             <span>Query</span>
           </button>
@@ -224,11 +227,18 @@ export function StoredRows({ desk, template, table, tables, cut, looked, look, o
                 columns={columns}
                 rows={rows}
                 cut={CELL}
-                sort={sort ? { column: sort.column, desc: !!sort.desc } : null}
+                sort={sort}
                 onSort={(column) => {
-                  const desc = sort?.column === column ? !sort.desc : false;
-                  const same = usual?.column === column && !!usual.desc === desc;
-                  go({ sort: same ? null : (desc ? "-" : "") + column }, true);
+                  const was = sort?.find((s) => s.column === column);
+                  const desc = !!was && !was.desc;
+                  const same = usual?.column === column && usual.desc === desc;
+                  go({ sort: same ? null : orderIn([{ column, desc }]) }, true);
+                }}
+                onBeside={(column) => {
+                  // Nothing counts after a key, which no two rows share: it only stays first where somebody asked for that.
+                  const alone = template === "mongodb" || (usual && about.get(usual.column)?.primary_key && known?.filter((f) => f.primary_key).length === 1);
+                  const before = chosen.length || !usual || alone || usual.column === column ? chosen : [usual];
+                  go({ sort: orderIn(beside(before, column)) }, true);
                 }}
                 current={row}
                 open={openRow}
@@ -266,8 +276,8 @@ export function StoredRows({ desk, template, table, tables, cut, looked, look, o
             </span>
             {rows && read!.more && count >= MOST && <span>Filter to find the others</span>}
             <span className="ns-kept">{`It's recorded who opens ${words.rows}`}</span>
-            {!!count && !error && <GetFile desk={desk} name={table.name} ask={() => ({ browse: browseOf(table, sort ?? null, filters, 0) })} />}
-            <button type="button" className="rp-place rp-more" title={up ? "Read again" : "It isn't running"} aria-label="Read again" disabled={asking || !up || !now} onClick={again}>
+            {!!count && !error && <GetFile desk={desk} name={table.name} ask={() => ({ browse: browseOf(table, sort ?? [], filters, 0) })} />}
+            <button type="button" className="rp-place rp-more" title={up ? "Read again" : "It isn't running"} aria-label="Read again" disabled={asking || !up || !now} onClick={() => (again(), void fields.again())}>
               <RefreshCw data-turning={asking || undefined} />
             </button>
           </footer>

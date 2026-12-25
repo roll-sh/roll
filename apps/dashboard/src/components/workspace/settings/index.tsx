@@ -25,10 +25,10 @@ import type { Of } from "./parts";
 
 /** What's on the page, whatever it's over. Apart from its frame, which is there before this is. */
 export function Sections({ address, project, open, services, secrets, may: rights }: { address: Address; project: WorkspaceProject; open: boolean } & Partial<Environs>) {
-  const { status, kinds, refused, inventory } = useWorkspace();
+  const { status, kinds, refused, inventory, coming } = useWorkspace();
   // Its deletion was cut off by a closed tab: that comes first, for as long as this is open.
   const cut = useRef<boolean>(undefined);
-  if (status === "ready") cut.current ??= !!cutOff(project, inventory);
+  if (status === "ready" && !coming) cut.current ??= !!cutOff(project, inventory);
   const kept = useKept();
   const may = manages(project.role);
   const apps = kinds.has("service");
@@ -40,7 +40,7 @@ export function Sections({ address, project, open, services, secrets, may: right
   const asks = offers.waiting.length + offers.taken.length > 0;
   const gone = useGone(project);
   const of: Of = { project, may, kept };
-  const last: Section[] = project.role === undefined || project.role === "owner" ? [{ id: "delete", title: "Delete", last: !cut.current, children: <Remove project={project} address={address} /> }] : [];
+  const last: Section[] = project.role === undefined || project.role === "owner" ? [{ id: "delete", title: "Delete", last: !cut.current, children: <Remove key={String(!coming)} project={project} address={address} /> }] : [];
   const sections: Section[] = [
     ...(cut.current ? last : []),
     ...(asks ? [offered] : []),

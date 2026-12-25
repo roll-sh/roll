@@ -27,6 +27,7 @@ beforeEach(() => {
   forgetKnown();
   Object.assign(server, { state: "running", known: "running", busy: false, total: 1, woken: [], asks: [] });
   delete asked.table;
+  delete asked.sort;
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }));
   vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input instanceof Request ? input.url : input), "http://roll");
@@ -42,6 +43,7 @@ beforeEach(() => {
     if (url.pathname.endsWith("/start")) return say({ took_ms: 1 });
     if (server.busy) return say({ error: "the database is busy", code: "busy" }, 503);
     const name = url.searchParams.get("name");
+    if (url.pathname.endsWith("/query")) return say({ results: [{ columns: ["id"], rows: [["7"]], affected: 0 }], took_ms: 1 });
     if (url.pathname.endsWith("/schema")) return say(name ? { tables: [table(name)], total: 1, more: false } : { tables: [table("orders")], total: server.total, more: server.total > 1 });
     return say({ ...table("t"), indexes: [], index_count: 0, references: [], references_count: 0, referenced_by: [], referenced_by_count: 0 });
   });
@@ -77,4 +79,18 @@ it("says how many tables aren't in its list, and opens one of those by its name"
   page.rerender(<Page />);
   expect(await screen.findByRole("button", { name: "Table old_log" })).toBeVisible();
   await waitFor(() => expect(server.asks).toContain("/v1/endpoints/ep_1/schema?wake=false&name=old_log"));
+});
+
+it.each([undefined, "id"])("keeps a row open when its tables are read again, sorted by %s", async (sort) => {
+  Object.assign(asked, { table: "orders" }, sort && { sort });
+  render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "Rows" }));
+  fireEvent.click(await screen.findByTitle("Open row (Enter)"));
+  expect(screen.getByRole("complementary", { name: "orders 7" })).toBeVisible();
+  const lists = () => server.asks.filter((ask) => ask.includes("/schema?")).length;
+  const were = lists();
+  await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Read again" })));
+  await waitFor(() => expect(lists()).toBe(were + 1));
+  await act(async () => {});
+  expect(screen.getByRole("complementary", { name: "orders 7" })).toBeVisible();
 });

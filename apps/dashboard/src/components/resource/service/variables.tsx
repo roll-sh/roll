@@ -1,5 +1,5 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { ChevronRight, ClipboardPaste, Copy, Ellipsis, FileText, Lock, Plus, Search, X } from "lucide-react";
+import { ChevronRight, ClipboardPaste, Copy, Ellipsis, Eye, EyeOff, FileText, Lock, Plus, Search, X } from "lucide-react";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/agents/ui/menu";
 import { confirmAction } from "@/components/confirm-dialog";
 import { appsApi, toEnv } from "@/lib/apps-api";
@@ -185,6 +185,8 @@ function Bar({ v, run: { envs, cell }, of, named, pick }: { v: Var; run: Run; of
 }
 
 const Row = memo(function Row({ v, of, open, unsaved, named, pick }: { v: Var; of: Vars; open: boolean; unsaved: boolean; named: Named; pick: Pick }) {
+  const { values } = of.all;
+  const value = values && Object.hasOwn(values, v.name) ? values[v.name] : "";
   return (
     <div className="sk-row pressable" role="row" data-id={v.name} data-open={open || undefined} onClick={() => pick(v.name)}>
       <span role="cell" className="sk-cell">
@@ -196,6 +198,11 @@ const Row = memo(function Row({ v, of, open, unsaved, named, pick }: { v: Var; o
       {runsOf(v, of).map((run) => (
         <Bar key={run.envs[0].slug} v={v} run={run} of={of} named={named} pick={pick} />
       ))}
+      {value && (
+        <code role="cell" className="ap-opened" onClick={(e) => e.stopPropagation()}>
+          {value}
+        </code>
+      )}
     </div>
   );
 });
@@ -207,7 +214,7 @@ const groups = [
 ] as const;
 
 function List({ of, may, find, pick, add, unsaved, waiting, asks, children }: { of: Vars; may: boolean; find: RefObject<HTMLInputElement | null>; pick: Pick; add: (what: string) => void; unsaved: ReadonlySet<string>; /** One that's being added and isn't saved. */ waiting: boolean; /** What's asked for above the names, out of the way while somebody looks for another one. */ asks: readonly string[]; children: ReactNode }) {
-  const { vars, columns, desk } = of;
+  const { vars, columns, all, desk } = of;
   const { app, asked, go } = desk;
   const named = useLinkNamed();
   const [query, setQuery] = useState("");
@@ -305,14 +312,18 @@ function List({ of, may, find, pick, add, unsaved, waiting, asks, children }: { 
                     Bring over from {c.name}
                   </MenuItem>
                 ))}
+              {may && here?.rights.values && vars.length > 0 && <MenuSeparator />}
+              {here?.rights.values && vars.some((v) => v.cells[here.slug] && !v.cells[here.slug]!.sealed) && (
+                <MenuItem onClick={all.values ? all.hide : () => void all.show()}>
+                  {all.values ? <EyeOff /> : <Eye />}
+                  {all.values ? "Hide them again" : `Show all in ${here.name}`}
+                </MenuItem>
+              )}
               {here?.rights.values && own.length > 0 && (
-                <>
-                  <MenuSeparator />
-                  <MenuItem onClick={copyAll}>
-                    <Copy />
-                    Copy {here.name} as a .env
-                  </MenuItem>
-                </>
+                <MenuItem onClick={copyAll}>
+                  <Copy />
+                  Copy {here.name} as a .env
+                </MenuItem>
               )}
             </MenuPopup>
           </Menu>
@@ -325,6 +336,11 @@ function List({ of, may, find, pick, add, unsaved, waiting, asks, children }: { 
           </button>
         )}
       </div>
+      {here && all.values && (
+        <p className="ap-said" role="status">
+          {here.name}'s values are shown, and opening them is recorded.<button type="button" onClick={all.hide}>Hide them</button>
+        </p>
+      )}
       <div hidden={!above}>{children}</div>
       <div className="sk-table" role="table" aria-label="Variables by environment" style={{ "--envs": columns.length } as CSSProperties} ref={body}>
         <div className="sk-columns" role="row">
@@ -356,7 +372,7 @@ function List({ of, may, find, pick, add, unsaved, waiting, asks, children }: { 
             {groups.map(([from, title]) => {
               const inside = vars.filter((v) => v.from === from);
               if (!inside.length) return null;
-              const shut = !(unfolded[from] ?? inside.some((v) => v.name === open));
+              const shut = !(unfolded[from] ?? (!!all.values || inside.some((v) => v.name === open)));
               return (
                 <div key={from} className="sk-under" role="rowgroup">
                   <div className="sk-folder">

@@ -58,7 +58,7 @@ export function toAsk(views: readonly (ResourceView | undefined)[]) {
     .join("\n");
 }
 
-/** How each of these stands, nothing for one that hasn't said yet: one asked after the other, and again every minute while somebody looks. Not while one is `open`, and that one again when it closes: they may have put it right. */
+/** How each of these stands, nothing for one that hasn't said yet: one of a product asked after the other, and again every minute while somebody looks. Not while one is `open`, and that one again when it closes: they may have put it right. */
 export function useLooks(keys: string, open: string | undefined): ReadonlyMap<string, Heard | undefined> {
   const now = useSyncExternalStore(subscribe, () => told, () => nothing);
   const who = useSyncExternalStore(subscribe, () => era, () => 0);
@@ -67,12 +67,13 @@ export function useLooks(keys: string, open: string | undefined): ReadonlyMap<st
     if (!keys) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
-    const round = async () => {
-      for (const key of keys.split("\n")) {
-        if (document.hidden) break;
+    const all = keys.split("\n");
+    const ask = async (kind: ResourceKind) => {
+      for (const key of all) {
+        if (!key.startsWith(`${kind}:`)) continue;
+        if (document.hidden || !live || who !== era) return;
         if (told.get(key) === null || Date.now() - (asked.get(key) ?? 0) < every - 1000) continue;
         asked.set(key, Date.now());
-        const kind = key.slice(0, key.indexOf(":")) as ResourceKind;
         let says: Heard | undefined;
         try {
           says = await (await readers[kind]!()).read(key.slice(kind.length + 1));
@@ -82,9 +83,12 @@ export function useLooks(keys: string, open: string | undefined): ReadonlyMap<st
         }
         if (who !== era) return;
         if (!told.has(key) || JSON.stringify(says) !== JSON.stringify(told.get(key))) tell(new Map(told).set(key, says));
-        if (!live) return;
       }
-      timer = setTimeout(round, every);
+    };
+    const round = async () => {
+      // No product waits for another one that takes its time.
+      await Promise.all([...new Set(all.map((key) => key.slice(0, key.indexOf(":")) as ResourceKind))].map(ask));
+      if (live && who === era) timer = setTimeout(round, every);
     };
     void round();
     return () => {
