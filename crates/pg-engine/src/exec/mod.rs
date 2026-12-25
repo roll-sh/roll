@@ -1608,6 +1608,11 @@ impl<'a> ExecCtx<'a> {
             .unwrap_or_else(|| self.txn.borrow().catalog())
     }
 
+    /// The catalog that says what a role may do now (`Txn::rights_catalog`).
+    pub fn rights_catalog(&self) -> Arc<Catalog> {
+        self.txn.borrow().rights_catalog()
+    }
+
     /// `f` of `catalog()`, without a reference of its own (a count every session's
     /// statements write): `f` runs with the transaction borrowed, so it must not borrow it
     /// mutably.

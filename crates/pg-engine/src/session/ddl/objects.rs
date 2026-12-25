@@ -4766,7 +4766,7 @@ impl Ddl<'_, '_> {
         let canon = crate::session::settings::canonical_name(&vs.name);
         let value = match kind {
             K::VarSetValue => Some(crate::session::set_value(&vs.name, &vs.args)?),
-            K::VarSetCurrent => Some(self.ctx.sess.settings.borrow().show(&vs.name)?),
+            K::VarSetCurrent => Some(self.ctx.sess.show(&vs.name)?),
             _ => None,
         };
         // GUC_NO_RESET parameters can't be set for the duration of a call.
@@ -4805,14 +4805,15 @@ impl Ddl<'_, '_> {
                     }
                 } else if let Some(identity) = crate::session::identity::Identity::named(&vs.name) {
                     // (Told now, refused when it runs; which the validator does as a function is made.)
-                    if let Some(n) = self.ctx.sess.refusal(&self.cat, identity, &v) {
+                    let rights = self.ctx.rights_catalog();
+                    if let Some(n) = self.ctx.sess.refusal(&rights, identity, &v)? {
                         self.ctx.notice(n);
                         if creating && self.ctx.sess.settings.borrow().bool("check_function_bodies") {
-                            self.ctx.sess.allow(&self.cat, identity, Some(&v), false)?;
+                            self.ctx.sess.allow(&rights, identity, Some(&v), false)?;
                         }
                     }
                 } else {
-                    let may = self.ctx.sess.may_set(&self.cat, &vs.name);
+                    let may = self.ctx.sess.may_set(&self.ctx.rights_catalog(), &vs.name);
                     self.ctx.sess.settings.borrow().check(&vs.name, &v, may)?;
                 }
                 let item = format!("{canon}={v}");
@@ -4823,7 +4824,7 @@ impl Ddl<'_, '_> {
             }
             None => {
                 if !config.is_empty() {
-                    self.ctx.sess.may_unset(&self.cat, &canon)?;
+                    self.ctx.sess.may_unset(&self.ctx.rights_catalog(), &canon)?;
                 }
                 if let Some(i) = at {
                     config.remove(i);

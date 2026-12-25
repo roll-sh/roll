@@ -24,9 +24,10 @@ const CURSOR_OPT_HOLD: i32 = 0x0020;
 impl Session {
     // ── SET / RESET ──
 
-    /// The transaction's catalog, else the latest.
+    /// The latest catalog, with what the transaction changed: not the one its last statement read, since
+    /// when rights may have been taken away.
     fn catalog_now(&self) -> std::sync::Arc<crate::catalog::Catalog> {
-        self.txn.as_ref().map_or_else(|| self.state.db.catalog(), |t| t.borrow().catalog())
+        self.txn.as_ref().map_or_else(|| self.state.db.catalog(), |t| t.borrow().rights_catalog())
     }
 
     /// A startup-packet setting (process_startup_options). Superusers' parameters are set by whether the
@@ -203,7 +204,7 @@ impl Session {
         let value: Option<String> = match kind {
             K::VarSetDefault | K::VarReset => None,
             // FROM CURRENT: the value it has (GetConfigOptionByName).
-            K::VarSetCurrent => Some(self.state.settings.borrow().show(name)?),
+            K::VarSetCurrent => Some(self.state.show(name)?),
             _ => Some(set_value(name, &s.args)?),
         };
         match name {
@@ -1622,7 +1623,7 @@ pub(crate) fn routine_set(ctx: &crate::exec::ExecCtx, s: &pb::VariableSetStmt) -
     };
     drop(st);
     if let Some(identity) = Identity::named(name) {
-        let allowed = ctx.sess.allow(&ctx.catalog(), identity, value.as_deref(), false)?;
+        let allowed = ctx.sess.allow(&ctx.rights_catalog(), identity, value.as_deref(), false)?;
         ctx.sess.settings.borrow_mut().act_as(allowed, ActAs::Set { local: s.is_local, in_txn: true });
         return Ok(());
     }
@@ -1632,7 +1633,7 @@ pub(crate) fn routine_set(ctx: &crate::exec::ExecCtx, s: &pb::VariableSetStmt) -
         ),
         v => v,
     };
-    let may = ctx.sess.may_set(&ctx.catalog(), name);
+    let may = ctx.sess.may_set(&ctx.rights_catalog(), name);
     ctx.sess.settings.borrow_mut().set_granted(name, value.as_deref(), s.is_local, true, may)
 }
 
@@ -1654,6 +1655,15 @@ impl Session {
     }
 
     pub(super) fn load_stmt(&mut self, s: &pb::LoadStmt) -> Result<QueryResult> {
+        // check_restricted_library_name.
+        if !self.state.is_superuser(&self.catalog_now())
+            && s.filename.strip_prefix("$libdir/plugins/").is_none_or(|l| l.contains('/'))
+        {
+            return Err(Error::new(
+                code::INSUFFICIENT_PRIVILEGE,
+                format!("access to library \"{}\" is not allowed", s.filename),
+            ));
+        }
         let lib = s.filename.trim_start_matches("$libdir/");
         let lib = lib.strip_suffix(".so").unwrap_or(lib);
         match lib {

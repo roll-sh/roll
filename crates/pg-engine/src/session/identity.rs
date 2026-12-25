@@ -46,6 +46,30 @@ impl Identity {
     }
 }
 
+/// `role` or `session_authorization` as `Settings` keeps it, what it goes back to included: the role by its
+/// oid (one renamed since is still it, one made since with its name isn't) and whether it was a superuser;
+/// None: no role ("none").
+pub(super) struct Kept<'a> {
+    pub name: &'a str,
+    pub role: Option<(u32, bool)>,
+}
+
+impl<'a> Kept<'a> {
+    pub fn text(&self) -> String {
+        match self.role {
+            Some((oid, superuser)) => format!("{}\0{oid}\0{superuser}", self.name),
+            None => self.name.to_string(),
+        }
+    }
+
+    pub fn read(text: &'a str) -> Kept<'a> {
+        let mut parts = text.split('\0');
+        let name = parts.next().unwrap_or_default();
+        let role = parts.next().and_then(|o| o.parse().ok()).map(|oid| (oid, parts.next() == Some("true")));
+        Kept { name, role }
+    }
+}
+
 /// Whether settings set `name` only as an `Allowed`.
 pub fn guarded(name: &str) -> bool {
     Identity::named(name).is_some() || name.eq_ignore_ascii_case("is_superuser")
@@ -105,26 +129,29 @@ impl SessionState {
     /// `value` of `identity` (None: RESET), if the session may take it. `definer`: it is a SET clause of a
     /// SECURITY DEFINER function, which is its owner by then.
     pub fn allow(&self, cat: &Catalog, identity: Identity, value: Option<&str>, definer: bool) -> Result<Allowed> {
-        // (GUC_NOT_WHILE_SEC_REST, whatever the value.)
-        let within = if definer || self.definer.borrow().len() > self.sro.get() as usize {
-            Some("security-definer function")
-        } else if self.sro.get() > 0 || self.settings.borrow().is_restricted() {
-            Some("security-restricted operation")
-        } else {
-            None
-        };
-        if let Some(within) = within {
-            return Err(Error::new(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("cannot set parameter \"{}\" within {within}", identity.name()),
-            ));
-        }
+        self.not_within(identity, definer)?;
         self.checked(cat, identity, value).map_err(Refused::error)
     }
 
     /// As `allow`, for a value that is only stored: the NOTICE it gets when it would be refused.
-    pub fn refusal(&self, cat: &Catalog, identity: Identity, value: &str) -> Option<Error> {
-        self.checked(cat, identity, Some(value)).err().map(Refused::notice)
+    pub fn refusal(&self, cat: &Catalog, identity: Identity, value: &str) -> Result<Option<Error>> {
+        self.not_within(identity, false)?;
+        Ok(self.checked(cat, identity, Some(value)).err().map(Refused::notice))
+    }
+
+    /// GUC_NOT_WHILE_SEC_REST: refused there, whatever the value.
+    fn not_within(&self, identity: Identity, definer: bool) -> Result<()> {
+        let within = if definer || self.definer.borrow().len() > self.sro.get() as usize {
+            "security-definer function"
+        } else if self.sro.get() > 0 || self.settings.borrow().is_restricted() {
+            "security-restricted operation"
+        } else {
+            return Ok(());
+        };
+        Err(Error::new(
+            code::INSUFFICIENT_PRIVILEGE,
+            format!("cannot set parameter \"{}\" within {within}", identity.name()),
+        ))
     }
 
     fn checked(&self, cat: &Catalog, identity: Identity, value: Option<&str>) -> std::result::Result<Allowed, Refused> {
@@ -169,10 +196,10 @@ impl SessionState {
 
     /// Whether the role in force may take a stored setting of `name` away (GUCArrayDelete's check).
     pub fn may_unset(&self, cat: &Catalog, name: &str) -> Result<()> {
-        if super::settings::is_restricted(name) && !self.may_set(cat, name) {
-            return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\"")));
+        if let Some(identity) = Identity::named(name) {
+            self.not_within(identity, false)?;
         }
-        Ok(())
+        self.settings.borrow().check_unset(name, self.may_set(cat, name))
     }
 
     /// superuser(): whether the role in force is one.

@@ -48923,16 +48923,21 @@ a partitioned table or a PL/pgSQL variable made before the wait, and validates b
 Open: the extended protocol locks nothing at Parse and Bind (18.6 does, and plans at Bind).
 
 **Who a session acts as is checked in one place** (a367-59, 2026-12-25). SECURITY: any login could become a superuser:
+**Who a session acts as is checked in one place** (a367-59b, 2026-12-25). SECURITY: any login could become a superuser:
 `set_config('role', 'postgres', false)`, a function with `SET role = postgres`, or `ALTER ROLE ... SET
 session_authorization`. The check was in the SET statement alone. `session/identity.rs` makes an `Allowed` (check_role,
 check_session_authorization, not inside a SECURITY DEFINER function or a security-restricted operation), its fields
 private, and `Settings::act_as` takes nothing else; every other setter refuses `role`, `session_authorization` and
-`is_superuser` by name. Don't add a way around it: a new way in calls `SessionState::allow`. A role is remembered by oid
-(`Settings::roles`), so one renamed is still it, and one made later with its name isn't.
+`is_superuser` by name. Don't add a way around it: a new way in calls `SessionState::allow`. The value kept, also
+the one RESET or a rollback goes back to, has the role's oid (`Kept`): one renamed is still it, one made later with its
+name isn't. Rights are asked of `Txn::rights_catalog`: the latest, with the transaction's own changes merged in (its own
+catalog, once it has done DDL, misses what others took away since).
 What only superusers may set is asked of the role in force (`SessionState::may_set`: also GRANT SET ON PARAMETER),
 which every setter is told: not `is_superuser`, which is what the client was told and stays the caller's inside a
 definer function. `set_default` took a login's startup options as granted: `log_statement`, `session_replication_role`.
+A parameter nobody knows yet (a library's, before LOAD) is stored only by who may set superusers', and one set before the
+library is loaded doesn't count if it is one (`Settings::doubtful`). SHOW from code goes through `SessionState::show`.
 With it: SET ROLE and SET SESSION AUTHORIZATION in functions and procedures; a stored role that isn't allowed is a
 NOTICE when stored and a WARNING at login, which goes on (the login failed); settings of ALTER ROLE / DATABASE apply the
-most specific first. Test: `tests/acting_role.rs`, 1,863 lines recorded from 18.6, with logins and startup parameters.
+most specific first. Test: `tests/acting_role.rs`, 2,430 lines recorded from 18.6, with logins and startup parameters.
 Open until a367-58b: inside a LANGUAGE sql definer function the role in force is still the caller's.

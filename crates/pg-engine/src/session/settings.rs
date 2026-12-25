@@ -6,7 +6,7 @@
 //! (sub)transaction nest level, undone or merged at savepoint and transaction end the way
 //! `AtEOXact_GUC` does.
 
-use super::identity::guarded;
+use super::identity::{Identity, Kept, guarded};
 use crate::error::{Error, Result, code, internal};
 use crate::types::datetime::TimeZone;
 use crate::types::text::{FormatCtx, IntervalStyle};
@@ -460,9 +460,9 @@ pub struct Settings {
     /// The client is connected over TCP (not a Unix socket or embedded): the keepalive
     /// settings at 0 show the socket's own values.
     pub tcp: bool,
-    /// The roles the names were that `role` and `session_authorization` were set to (`act_as`): a role of
-    /// the name made since is another.
-    roles: std::collections::HashMap<String, u32>,
+    /// Placeholders with a value, or one to go back to, of who may not set superusers' parameters: the library
+    /// that defines one as such doesn't take it (`reserve_prefix`; a placeholder's own scontext and srole).
+    doubtful: std::collections::HashSet<String>,
     /// Security-restricted operations under way (`restrict_search_path`).
     restricted: usize,
 }
@@ -501,7 +501,7 @@ impl Default for Settings {
             client: Vec::new(),
             order: Vec::new(),
             tcp: false,
-            roles: Default::default(),
+            doubtful: Default::default(),
             restricted: 0,
         }
     }
@@ -1356,9 +1356,12 @@ pub(crate) fn note_later(e: Error) {
     NAME_NOTICES.with(|n| n.borrow_mut().push(e));
 }
 
-/// Whether only superusers may set (and stop setting) `name`, and the roles granted it.
-pub(crate) fn is_restricted(name: &str) -> bool {
-    find(name).is_some_and(|d| matches!(d.context, Context::Superuser | Context::SuBackend))
+fn denied(name: &str) -> Error {
+    Error::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\""))
+}
+
+fn unrecognized(name: &str) -> Error {
+    err!(UNDEFINED_OBJECT, "unrecognized configuration parameter \"{name}\"").routine_at("find_option", 1276)
 }
 
 /// How `Settings::act_as` changes who the session is.
@@ -1524,8 +1527,8 @@ impl Settings {
                 statement_timeout: self.int("statement_timeout"),
                 max_stack_depth: self.int("max_stack_depth"),
                 search_path: search_path_items(self.get_str("search_path").unwrap_or_default()),
-                role: self.get_str("role").and_then(|n| self.role_of(n)),
-                session: self.get_str("session_authorization").and_then(|n| self.role_of(n)),
+                role: self.kept(Identity::Role).and_then(|k| k.role).map(|r| r.0),
+                session: self.kept(Identity::SessionAuthorization).and_then(|k| k.role).map(|r| r.0),
                 path_memo: PathMemo::default(),
                 planner: std::sync::OnceLock::new(),
                 joins: std::sync::OnceLock::new(),
@@ -1672,8 +1675,7 @@ impl Settings {
     /// The session's login (InitializeSessionUserId).
     pub fn log_in(&mut self, user: &str, oid: u32, superuser: bool) {
         self.touched("session_authorization");
-        self.defaults.insert("session_authorization".into(), user.to_string());
-        self.roles.insert(user.to_string(), oid);
+        self.defaults.insert("session_authorization".into(), Kept { name: user, role: Some((oid, superuser)) }.text());
         self.values.insert("is_superuser".into(), if superuser { "on" } else { "off" }.into());
         self.stats_fetch_assigned();
     }
@@ -1681,16 +1683,12 @@ impl Settings {
     /// The session acts as `allowed` says: the only way `role`, `session_authorization` and
     /// `is_superuser` change (`identity`).
     pub fn act_as(&mut self, allowed: super::identity::Allowed, how: ActAs) {
-        use super::identity::Identity;
         let (identity, value, superuser) = allowed.into_parts();
         // (InitializeSessionUserId sets it with priority over both, PGC_S_OVERRIDE: they are checked only.)
         if identity == Identity::SessionAuthorization && matches!(how, ActAs::Default | ActAs::Client) {
             return;
         }
-        if let Some((name, Some(oid))) = &value {
-            self.roles.insert(name.clone(), *oid);
-        }
-        let value = value.map(|v| v.0);
+        let value = value.map(|(name, oid)| Kept { name: &name, role: oid.map(|o| (o, superuser)) }.text());
         let mut set = vec![(identity.name(), value.clone())];
         // (set_config_with_handle: SET SESSION AUTHORIZATION sets role to none, its RESET resets it.)
         if identity == Identity::SessionAuthorization {
@@ -1741,21 +1739,59 @@ impl Settings {
     }
 
     /// The role `role` or `session_authorization` names (None: none, or the login's).
-    pub fn acting_as(&self, identity: super::identity::Identity) -> Option<u32> {
+    pub fn acting_as(&self, identity: Identity) -> Option<u32> {
         let d = self.derived();
         match identity {
-            super::identity::Identity::Role => d.role,
-            super::identity::Identity::SessionAuthorization => d.session,
+            Identity::Role => d.role,
+            Identity::SessionAuthorization => d.session,
         }
     }
 
     /// The role RESET makes it.
-    pub fn reset_identity(&self, identity: super::identity::Identity) -> Option<u32> {
-        self.role_of(self.defaults.get(identity.name())?)
+    pub fn reset_identity(&self, identity: Identity) -> Option<u32> {
+        Kept::read(self.defaults.get(identity.name())?).role.map(|r| r.0)
     }
 
-    fn role_of(&self, name: &str) -> Option<u32> {
-        if name.is_empty() || name == "none" { None } else { self.roles.get(name).copied() }
+    fn kept(&self, identity: Identity) -> Option<Kept<'_>> {
+        let name = identity.name();
+        self.values.get(name).or_else(|| self.defaults.get(name)).map(|v| Kept::read(v))
+    }
+
+    /// is_superuser is what it is for the role that the end of a transaction or a function went back to. (Its
+    /// own entries miss a change that left it as it was: SET LOCAL ROLE to a superuser, then SET ROLE to
+    /// another.)
+    fn follow_identity(&mut self) {
+        let of = |i| self.kept(i).and_then(|k| k.role);
+        let Some((_, superuser)) = of(Identity::Role).or_else(|| of(Identity::SessionAuthorization)) else {
+            return;
+        };
+        let su = if superuser { "on" } else { "off" };
+        if self.get_str("is_superuser") != Some(su) {
+            self.touched("is_superuser");
+            self.values.insert("is_superuser".into(), su.into());
+            self.changed.push("is_superuser".into());
+        }
+    }
+
+    /// `check_setting` of a value to store (ALTER ROLE / DATABASE ... SET), with the parameters of the
+    /// libraries this session has (validate_option_array_item).
+    pub fn check_stored(&self, name: &str, value: &str, may: bool) -> Result<String> {
+        match self.def(name) {
+            Some(d) if d.module.is_some() => {
+                check_context(d, may, false)?;
+                normalize(d, value)
+            }
+            _ => {
+                let v = check_setting(name, value, may)?;
+                self.check_known(name, may)?;
+                Ok(v)
+            }
+        }
+    }
+
+    /// After a panic: no security-restricted operation is under way.
+    pub fn clear_restricted(&mut self) {
+        self.restricted = 0;
     }
 
     /// Whether a security-restricted operation is under way.
@@ -1904,7 +1940,26 @@ impl Settings {
 
     /// Validate `name = value` as SET would, without applying it (`may`: see `set_granted`).
     pub fn check(&self, name: &str, value: &str, may: bool) -> Result<()> {
-        self.clone().set_granted(name, Some(value), false, false, may)
+        self.clone().set_granted(name, Some(value), false, false, may)?;
+        self.check_known(name, may)
+    }
+
+    /// validate_option_array_item: a parameter nobody here knows may turn out to be superusers', so only
+    /// who may set those stores it.
+    fn check_known(&self, name: &str, may: bool) -> Result<()> {
+        if may || self.def(name).is_some() {
+            return Ok(());
+        }
+        if name.contains('.') { Err(denied(name)) } else { Err(unrecognized(name)) }
+    }
+
+    /// Whether who `may` (or may not) set superusers' parameters may take a stored setting of `name` away.
+    pub fn check_unset(&self, name: &str, may: bool) -> Result<()> {
+        match self.def(name) {
+            Some(d) if !may && matches!(d.context, Context::Superuser | Context::SuBackend) => Err(denied(d.name)),
+            None if !name.contains('.') => Err(unrecognized(name)),
+            _ => self.check_known(name, may),
+        }
     }
 
     /// `start_transaction`'s value of `canon`, while it is kept out of `values` (`txn_view`).
@@ -1975,6 +2030,13 @@ impl Settings {
         defined.sort_by(|a, b| a.0.cmp(&b.0));
         defined.dedup_by(|a, b| a.0 == b.0);
         for (n, d) in defined {
+            if self.doubtful.remove(&n) && matches!(d.context, Context::Superuser | Context::SuBackend) {
+                self.values.remove(&n);
+                self.defaults.remove(&n);
+                self.stack.remove(&n);
+                warnings.push(denied(d.name).at_severity(crate::error::Severity::Warning));
+                continue;
+            }
             for map in [&mut self.values, &mut self.defaults] {
                 let Some(v) = map.remove(&n) else { continue };
                 match normalize(d, &v) {
@@ -2056,6 +2118,7 @@ impl Settings {
                     .or_else(|| get(d.name))
                     .or_else(|| self.config.get(d.name).map(String::as_str))
                     .or_else(|| self.file.differing(d.name))
+                    .map(|v| if guarded(d.name) { Kept::read(v).name } else { v })
                     .unwrap_or(d.default),
             ),
             None if name.bytes().any(|c| c.is_ascii_uppercase()) => {
@@ -2152,7 +2215,7 @@ impl Settings {
         startup: bool,
     ) -> Result<()> {
         // (`role`, `session_authorization`: `act_as`. is_superuser: nobody's to set.)
-        if let Some(i) = super::identity::Identity::named(name) {
+        if let Some(i) = Identity::named(name) {
             return Err(internal(format!("parameter \"{}\" set without a check", i.name())));
         }
         let def = self.def(name);
@@ -2197,6 +2260,13 @@ impl Settings {
                     );
                 }
                 check_custom_name(name, &self.reserved)?;
+                if value.is_some() && !granted {
+                    if !self.doubtful.contains(&canon) {
+                        self.doubtful.insert(canon.clone());
+                    }
+                } else if !self.stack.contains_key(&canon) {
+                    self.doubtful.remove(&canon);
+                }
                 value.map(str::to_string)
             }
         };
@@ -2324,6 +2394,7 @@ impl Settings {
         // (The parameter stacked last is restored first, as guc_stack_list has them.)
         let mut stacks: Vec<_> = std::mem::take(&mut self.stack).into_iter().collect();
         stacks.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.first().map_or(0, |e| e.seq)));
+        let identity = stacks.iter().any(|(n, _)| guarded(n));
         for (name, mut stack) in stacks {
             // The value to go back to: that of the outermost entry ended (popped last).
             let mut restore: Option<Option<String>> = None;
@@ -2404,6 +2475,9 @@ impl Settings {
                 self.changed.push(name);
             }
         }
+        if identity {
+            self.follow_identity();
+        }
     }
 
     /// `NewGUCNestLevel`: a function with SET clauses starts; returns its level.
@@ -2420,6 +2494,7 @@ impl Settings {
         probe.stack.clear();
         probe.set_granted(name, Some(value), false, false, may)?;
         let v = probe.values.remove(&canon);
+        self.doubtful = probe.doubtful;
         self.push_old(&canon, StackState::Save);
         self.touched(&canon);
         match v {

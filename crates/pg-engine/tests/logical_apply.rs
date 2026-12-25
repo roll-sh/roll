@@ -326,6 +326,8 @@ fn run_as_owner_and_privileges() {
     x.both("CREATE TABLE t (id int PRIMARY KEY, v text)");
     x.both("CREATE TABLE r (id int PRIMARY KEY, v text)");
     rows(&mut x.s, "CREATE ROLE app; ALTER TABLE t OWNER TO app; ALTER TABLE r OWNER TO app");
+    // (A role stored for the database doesn't stop the workers, and isn't whom they act as.)
+    rows(&mut x.s, "CREATE ROLE stored; ALTER DATABASE postgres SET role = 'stored'");
     rows(&mut x.s, "CREATE TABLE who (u text)");
     rows(&mut x.s, "GRANT INSERT ON who TO app");
     rows(

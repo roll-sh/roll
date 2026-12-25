@@ -129,7 +129,7 @@ fn set_config(a: &[Value], c: &FnCtx) -> Result<Value> {
             &c.exec.search_path,
         )?);
     }
-    let cat = c.exec.catalog();
+    let cat = c.exec.rights_catalog();
     if let Some(identity) = crate::session::identity::Identity::named(name) {
         let allowed = c.exec.sess.allow(&cat, identity, value.as_deref(), false)?;
         let how = crate::session::settings::ActAs::Set { local, in_txn: true };

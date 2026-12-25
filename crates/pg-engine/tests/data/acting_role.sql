@@ -131,3 +131,48 @@ create function imm(int) returns int language plpgsql immutable as $$ begin perf
 create role tmp; grant tmp to cal; set session authorization cal; set role tmp; select current_user;
 \second alter role tmp rename to tmp2
 select current_user; show role; set role tmp2; select current_user; reset role; reset session authorization; select current_user, session_user;
+\db its name taken
+create role cal login password 'pw'; create role bob login superuser password 'pw'; create role mem superuser; create role own superuser; create role other; grant all on schema public to public;
+\login cal
+\second alter role cal rename to tmp; create role cal superuser; grant cal to tmp
+set role cal; select current_user, session_user; reset role; select current_user, session_user, current_setting('is_superuser');
+\second revoke cal from tmp
+select current_user, session_user; set role postgres; create role tmp2;
+\login bob
+begin; select 1;
+\second alter role bob nosuperuser
+set session authorization postgres; rollback; select current_user, session_user;
+\second alter role bob superuser
+set role other; begin; set local role mem; set role own; commit; show is_superuser; reset role; begin; set local session authorization tmp; set role other; commit; select current_user; show is_superuser;
+\db parameters nobody knows
+create role cal login password 'pw'; grant all on schema public to public;
+\login cal
+alter role cal set my.thing = 'x'; alter role cal set auto_explain.log_min_duration = 0; create function f1() returns text language sql set my.thing = 'a' as 'select 1::text'; do $$ declare x text; begin execute 'show data_directory' into x; end $$; set my.thing = 'x'; show my.thing;
+\login postgres
+alter role cal set my.thing = 'y';
+\login cal
+show my.thing; alter role cal reset my.thing; alter role cal reset all; select rolconfig from pg_roles where rolname = 'cal';
+\db the login decides, the most specific setting wins
+create role cal login password 'pw'; create role bob login superuser password 'pw'; create role mem; alter role cal in database acting_role set work_mem = '1MB'; alter role cal set work_mem = '2MB'; alter role cal set role = 'mem'; alter role cal in database acting_role set role = 'cal'; grant mem to cal; alter database acting_role set work_mem = '3MB'; alter database acting_role set log_statement = 'none';
+\login cal
+show work_mem; show log_statement; select current_user;
+\login bob
+show work_mem; set session authorization cal; set session authorization mem; select current_user, session_user; set session authorization postgres; reset session authorization; select current_user, session_user;
+\db after its own changes, rights taken away by others count
+create role cal login createrole password 'pw'; create role bob login superuser password 'pw'; create role mem; create role own; grant mem, own to cal; grant all on schema public to public; grant create on database acting_role to cal; grant set on parameter log_statement to cal;
+\login cal
+begin; create table t1(a int); set role mem; reset role; set local log_statement = 'all';
+\second revoke mem from cal; revoke set on parameter log_statement from cal
+create table t3(a int); savepoint a; set role mem; rollback to a; select set_config('role', 'mem', false); rollback to a; set local log_statement = 'none'; rollback to a; select set_config('log_statement', 'none', true); rollback to a; do $$ begin set role mem; end $$; rollback to a; set role own; select current_user; rollback;
+\second grant mem to cal
+begin; create role later; grant later to cal; set role later; select current_user; reset role;
+\second revoke mem from cal
+create temp table t4(a int); set role later; select current_user; reset role; savepoint a; set role mem; rollback to a; commit; set role later; select current_user; reset role;
+\login bob
+begin; create table t2(a int);
+\second alter role bob nosuperuser
+savepoint a; set session authorization postgres; rollback to a; set log_statement = 'none'; rollback to a; set role mem; rollback; select current_user, session_user;
+\db stored within a definer function, libraries, FROM CURRENT
+create role cal login password 'pw'; create role mem; grant mem to cal; grant all on schema public to public;
+\login cal
+create function d1() returns void language plpgsql security definer as $$ begin alter role cal set role = mem; end $$; select d1(); create function d2() returns void language plpgsql security definer as $$ begin alter role cal reset role; end $$; alter role cal set role = mem; select d2(); alter role cal reset role; select d2(); create function d3() returns void language plpgsql security definer as $$ begin alter function d1() set role = mem; end $$; select d3(); select rolconfig from pg_roles where rolname = 'cal'; load 'auto_explain'; load '$libdir/auto_explain'; load '$libdir/plugins/a/b'; create function f1() returns int language sql set data_directory from current as 'select 1'; set data_directory from current; create function f2() returns int language sql set work_mem = '1MB' as 'select 1'; alter function f2() reset my.thing; alter function f2() reset nothing; alter function f2() reset log_statement; alter function f2() reset work_mem; alter role cal set work_mem = '1MB'; alter role cal reset my.thing; alter role cal reset nothing; alter role cal reset log_statement; alter role all set work_mem = '1MB'; set auto_explain.log_analyze = on; show auto_explain.log_analyze;

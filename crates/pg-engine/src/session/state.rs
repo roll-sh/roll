@@ -707,6 +707,7 @@ impl SessionState {
     pub(crate) fn clear_running(&self) {
         self.definer.borrow_mut().clear();
         self.sro.set(0);
+        self.settings.borrow_mut().clear_restricted();
         self.frames.borrow_mut().clear();
         self.in_use.borrow_mut().clear();
         *self.copy_progress.borrow_mut() = None;
@@ -822,6 +823,12 @@ impl SessionState {
             .detail("Only roles with privileges of the \"pg_read_all_settings\" role may examine this parameter.")),
             _ => Ok(()),
         }
+    }
+
+    /// SHOW of a parameter whoever asks may examine. (`Settings::show` is the engine's own.)
+    pub fn show(&self, name: &str) -> crate::error::Result<String> {
+        self.check_examine(name)?;
+        self.settings.borrow().show(name)
     }
 
     /// The current database's pg_database oid.

@@ -408,8 +408,9 @@ fn open_worker<'a>(
         .get(&sub.owner)
         .map(|r| r.name.clone())
         .ok_or_else(|| format!("role {} of subscription \"{}\" does not exist", sub.owner, sub.name))?;
+    // (ROLE NONE first: a role stored for the database or the login may not set what follows.)
     sess.query(&format!(
-        "SET session_replication_role = replica; SET search_path = ''; SET datestyle = ISO; \
+        "SET ROLE NONE; SET session_replication_role = replica; SET search_path = ''; SET datestyle = ISO; \
          SET intervalstyle = postgres; SET extra_float_digits = 3; SET synchronous_commit = {}; \
          SET SESSION AUTHORIZATION {}",
         walrcv::literal(&sub.synccommit),

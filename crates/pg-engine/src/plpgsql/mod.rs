@@ -836,7 +836,7 @@ impl<'a> ConfigGuard<'a> {
                 value.to_string()
             };
             // (As its owner already, a SECURITY DEFINER function's: fmgr_security_definer.)
-            let cat = ctx.catalog();
+            let cat = ctx.rights_catalog();
             if let Some(identity) = crate::session::identity::Identity::named(name) {
                 let allowed = ctx.sess.allow(&cat, identity, Some(&value), f.security_definer)?;
                 g.settings.borrow_mut().act_as(allowed, crate::session::settings::ActAs::Saved);
@@ -1186,7 +1186,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                         // SHOW: the setting is read (its row goes nowhere in a procedure).
                         Some(NodeEnum::VariableShowStmt(v)) => {
                             let started = std::time::Instant::now();
-                            ctx.sess.settings.borrow().show(&v.name)?;
+                            ctx.sess.show(&v.name)?;
                             sql_fn_pgss(ctx, f, &text, 0, started);
                         }
                         Some(n) => {
@@ -4739,7 +4739,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     Compiled::Utility(node) => {
                         match node.node.as_ref() {
                             Some(NodeEnum::VariableShowStmt(v)) if !v.name.eq_ignore_ascii_case("all") => {
-                                let shown = child.sess.settings.borrow().show(&v.name)?;
+                                let shown = child.sess.show(&v.name)?;
                                 let cols = vec![OutCol::new(v.name.to_ascii_lowercase(), DataType::Text)];
                                 return Ok((vec![vec![text(&shown)]], cols, 1));
                             }

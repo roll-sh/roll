@@ -584,7 +584,7 @@ impl Ddl<'_, '_> {
                 if !self.is_superuser() {
                     return Err(Error::new(
                         code::INSUFFICIENT_PRIVILEGE,
-                        "permission denied to alter role",
+                        "permission denied to alter setting",
                     )
                     .detail(
                         "Only roles with the SUPERUSER attribute may alter settings globally.",
@@ -654,13 +654,13 @@ impl Ddl<'_, '_> {
                 match crate::session::identity::Identity::named(&set.name) {
                     // (Told now; a login that isn't allowed to goes on without it.)
                     Some(i) => {
-                        if let Some(n) = self.ctx.sess.refusal(&self.cat, i, &value) {
+                        if let Some(n) = self.ctx.sess.refusal(&self.ctx.rights_catalog(), i, &value)? {
                             self.ctx.notice(n);
                         }
                     }
                     None => {
-                        let may = self.ctx.sess.may_set(&self.cat, &set.name);
-                        crate::session::settings::check_setting(&set.name, &value, may)?;
+                        let may = self.ctx.sess.may_set(&self.ctx.rights_catalog(), &set.name);
+                        self.ctx.sess.settings.borrow().check_stored(&set.name, &value, may)?;
                     }
                 }
                 // (validate_option_array_item finds the parameter creating placeholders: a
@@ -672,12 +672,12 @@ impl Ddl<'_, '_> {
             // (SET ... TO DEFAULT removes the entry, as RESET does.)
             Ok(K::VarReset | K::VarSetDefault) => {
                 if entry.is_some() {
-                    self.ctx.sess.may_unset(&self.cat, &set.name)?;
+                    self.ctx.sess.may_unset(&self.ctx.rights_catalog(), &set.name)?;
                 }
                 list.retain(|(n, _)| !n.eq_ignore_ascii_case(&set.name))
             }
             // (GUCArrayReset: what it may not take away stays.)
-            Ok(K::VarResetAll) => list.retain(|(n, _)| self.ctx.sess.may_unset(&self.cat, n).is_err()),
+            Ok(K::VarResetAll) => list.retain(|(n, _)| self.ctx.sess.may_unset(&self.ctx.rights_catalog(), n).is_err()),
             _ => {}
         }
         if let Some(i) = entry {

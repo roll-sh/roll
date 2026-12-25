@@ -2229,6 +2229,33 @@ impl TxnState {
         }
     }
 
+    /// The catalog that says whom a session may act as: the latest, whatever the statement or the
+    /// transaction has read, with what this transaction changed. (After its own DDL a transaction goes on
+    /// with a catalog of its own, which misses a role taken away by another session since.)
+    pub fn rights_catalog(&self) -> Arc<Catalog> {
+        use crate::catalog::shared::SharedCatalog;
+        let now = self.db.catalog();
+        let (Some(own), Some(base)) = (&self.catalog, &self.catalog_base_cat) else {
+            return now;
+        };
+        if base.shared_stamp == now.shared_stamp {
+            return own.clone();
+        }
+        // (Comments on databases, which need their oids, decide nothing.)
+        let none = Default::default();
+        let [b, o, n] = [base, own, &now].map(|c| SharedCatalog::extract(c, &none));
+        match SharedCatalog::merge(&b, &o, &n) {
+            Some(merged) => {
+                let mut c = (**own).clone();
+                merged.apply(&mut c, &none, now.shared_stamp.0);
+                c.bump();
+                Arc::new(c)
+            }
+            // (Both changed the same: what is committed. This transaction can't commit.)
+            None => now,
+        }
+    }
+
     /// The catalog the next statement begins with (`begin_statement`): the transaction's own,
     /// or the one published now.
     pub fn next_catalog(&self) -> Arc<Catalog> {
