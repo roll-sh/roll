@@ -304,7 +304,7 @@ fn parse_options(opts: &[pb::Node], supported: &[&'static str]) -> Result<SubOpt
             "copy_data" => o.copy_data = def_bool(d)?,
             "synchronous_commit" => {
                 let v = def_arg_str(d).unwrap_or_default();
-                crate::session::settings::check_setting("synchronous_commit", &v)?;
+                crate::session::settings::check_setting("synchronous_commit", &v, false)?;
                 o.synchronous_commit = Some(v);
             }
             "refresh" => o.refresh = def_bool(d)?,

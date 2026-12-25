@@ -1,6 +1,8 @@
 //! SET / SHOW / RESET, PREPARE / EXECUTE / DEALLOCATE, EXPLAIN, cursors and DISCARD.
 
 use super::cursor::Cursor;
+use super::identity::Identity;
+use super::settings::ActAs;
 use super::{Outcome, Prepared, QueryResult, Session, TxnStatus, warning};
 use crate::catalog::quote_ident;
 use crate::error::{Error, Result, code};
@@ -22,20 +24,22 @@ const CURSOR_OPT_HOLD: i32 = 0x0020;
 impl Session {
     // ── SET / RESET ──
 
-    /// Whether the current role holds `privilege` (SET, ALTER SYSTEM) on parameter `name`
-    /// (pg_parameter_acl).
-    fn parameter_granted(&self, name: &str, privilege: u32) -> bool {
-        let cat = self
-            .txn
-            .as_ref()
-            .map(|t| t.borrow().catalog())
-            .unwrap_or_else(|| self.state.db.catalog());
-        let lname = name.to_ascii_lowercase();
-        cat.parameters.iter().find(|p| p.1 == lname).is_some_and(|p| {
-            let role = self.state.current_role(&cat);
-            let db_owner = self.state.db_owner(&cat);
-            cat.obj_mask(crate::catalog::acl::ObjKind::Parameter, p.0, role, db_owner).0 & privilege != 0
-        })
+    /// The transaction's catalog, else the latest.
+    fn catalog_now(&self) -> std::sync::Arc<crate::catalog::Catalog> {
+        self.txn.as_ref().map_or_else(|| self.state.db.catalog(), |t| t.borrow().catalog())
+    }
+
+    /// A startup-packet setting (process_startup_options). Superusers' parameters are set by whether the
+    /// login is one, whatever role it has asked for before.
+    pub fn set_client_default(&self, name: &str, value: &str) -> Result<()> {
+        let cat = self.catalog_now();
+        if let Some(identity) = Identity::named(name) {
+            let allowed = self.state.allow(&cat, identity, Some(value), false)?;
+            self.state.settings.borrow_mut().act_as(allowed, ActAs::Client);
+            return Ok(());
+        }
+        let may = cat.is_superuser(self.state.user_oid) || self.state.parameter_granted(&cat, name, crate::catalog::acl::SET);
+        self.state.settings.borrow_mut().set_client_default(name, value, may)
     }
 
     /// ALTER SYSTEM SET / RESET / RESET ALL (AlterSystemSetConfigFile): postgresql.auto.conf
@@ -62,14 +66,15 @@ impl Session {
                 )));
             }
         };
-        if st.get_str("is_superuser") != Some("on") {
+        let cat = self.catalog_now();
+        if !self.state.is_superuser(&cat) {
             if reset_all {
                 return Err(Error::new(
                     code::INSUFFICIENT_PRIVILEGE,
                     "permission denied to perform ALTER SYSTEM RESET ALL",
                 ));
             }
-            if !self.parameter_granted(name, crate::catalog::acl::ALTER_SYSTEM) {
+            if !self.state.parameter_granted(&cat, name, crate::catalog::acl::ALTER_SYSTEM) {
                 return Err(Error::new(
                     code::INSUFFICIENT_PRIVILEGE,
                     format!("permission denied to set parameter \"{name}\""),
@@ -234,10 +239,12 @@ impl Session {
                 )?;
                 return Ok(QueryResult::command(tag));
             }
-            "role" | "session_authorization" => {
-                return self.set_role(name, value, s.is_local, in_txn, tag);
-            }
             _ => {}
+        }
+        if let Some(identity) = Identity::named(name) {
+            let allowed = self.state.allow(&self.catalog_now(), identity, value.as_deref(), false)?;
+            self.state.settings.borrow_mut().act_as(allowed, ActAs::Set { local: s.is_local, in_txn });
+            return Ok(QueryResult::command(tag));
         }
         // check_temp_buffers: fixed once temporary tables have been used.
         if name.eq_ignore_ascii_case("temp_buffers")
@@ -321,8 +328,7 @@ impl Session {
             }
             v => v,
         };
-        // SET granted on the parameter (GRANT SET ON PARAMETER).
-        let granted = self.parameter_granted(name, crate::catalog::acl::SET);
+        let granted = self.state.may_set(&self.catalog_now(), name);
         self.state.settings.borrow_mut().set_granted(
             name,
             value.as_deref(),
@@ -331,129 +337,6 @@ impl Session {
             granted,
         )?;
         Ok(QueryResult::command(tag))
-    }
-
-    /// SET ROLE / SET SESSION AUTHORIZATION (and their RESETs).
-    fn set_role(
-        &mut self,
-        name: &str,
-        value: Option<String>,
-        local: bool,
-        in_txn: bool,
-        tag: &str,
-    ) -> Result<QueryResult> {
-        let cat = self
-            .txn
-            .as_ref()
-            .map(|t| t.borrow().catalog())
-            .unwrap_or_else(|| self.state.db.catalog());
-        if !self.state.definer.borrow().is_empty() {
-            return Err(Error::new(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("cannot set parameter \"{name}\" within security-definer function"),
-            ));
-        }
-        let value = value.filter(|v| !(name == "session_authorization" && v == "default"));
-        let target = match value.as_deref() {
-            None | Some("none") => None,
-            Some(v) => Some(
-                cat.role_by_name(v)
-                    .ok_or_else(|| {
-                        Error::new(
-                            code::INVALID_PARAMETER_VALUE,
-                            format!("role \"{v}\" does not exist"),
-                        )
-                    })?
-                    .oid,
-            ),
-        };
-        if name == "role" {
-            if let Some(r) = target {
-                let session = self.state.session_role(&cat);
-                if !cat.can_set_role(session, r) {
-                    return Err(Error::new(
-                        code::INSUFFICIENT_PRIVILEGE,
-                        format!(
-                            "permission denied to set role \"{}\"",
-                            value.as_deref().unwrap_or_default()
-                        ),
-                    ));
-                }
-            }
-            let v = target.map(|r| cat.roles[&r].name.clone());
-            // (RESET ROLE: back to the session's own value, the startup packet's say.)
-            let v = match (&value, v) {
-                (None, _) => None,
-                (_, v) => Some(v.unwrap_or_else(|| "none".into())),
-            };
-            self.state.settings.borrow_mut().set("role", v.as_deref(), local, in_txn)?;
-        } else {
-            // Only a superuser login may become someone else.
-            if let Some(r) = target
-                && r != self.state.user_oid
-                && !cat.is_superuser(self.state.user_oid)
-            {
-                return Err(Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to set session authorization",
-                ));
-            }
-            let v = target
-                .map(|r| cat.roles[&r].name.clone())
-                .unwrap_or_else(|| self.state.user.clone());
-            let mut st = self.state.settings.borrow_mut();
-            st.set("session_authorization", Some(&v), local, in_txn)?;
-            st.set("role", Some("none"), local, in_txn)?;
-        }
-        self.refresh_superuser(&cat, local, in_txn, name == "session_authorization");
-        Ok(QueryResult::command(tag))
-    }
-
-    /// The startup packet's `role` (PGC_S_CLIENT, the session's reset value): check_role's
-    /// checks, then is_superuser as that role has it (assign_role).
-    pub fn apply_startup_role(&self) -> Result<()> {
-        let role = self.state.settings.borrow().role().to_string();
-        if role.is_empty() || role == "none" {
-            return Ok(());
-        }
-        let cat = self.state.db.catalog();
-        let Some(r) = cat.role_by_name(&role) else {
-            return Err(Error::new(code::INVALID_PARAMETER_VALUE, format!("role \"{role}\" does not exist")));
-        };
-        if !cat.can_set_role(self.state.session_role(&cat), r.oid) {
-            return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied to set role \"{role}\""))
-                .routine("call_string_check_hook"));
-        }
-        self.refresh_superuser(&cat, false, false, false);
-        Ok(())
-    }
-
-    /// is_superuser as the current role has it, set (in the transaction, as `local`) by
-    /// role's or session_authorization's assign hook (SetConfigOption): stacked after the
-    /// parameter, and marked for its report before session_authorization (whose assignment
-    /// marks it last), so the client hears session_authorization first.
-    pub(crate) fn refresh_superuser(
-        &self,
-        cat: &crate::catalog::Catalog,
-        local: bool,
-        in_txn: bool,
-        before_session_authorization: bool,
-    ) {
-        let me = self.state.current_role(cat);
-        let su = if cat.is_superuser(me) { "on" } else { "off" };
-        let mut st = self.state.settings.borrow_mut();
-        if st.get_raw("is_superuser").as_deref() == Some(su) {
-            return;
-        }
-        st.set_internal_in("is_superuser", su, local, in_txn);
-        let at = match before_session_authorization {
-            true => st.changed.iter().rposition(|n| n == "session_authorization"),
-            false => None,
-        };
-        match at {
-            Some(i) => st.changed.insert(i, "is_superuser".into()),
-            None => st.changed.push("is_superuser".into()),
-        }
     }
 
     fn set_transaction(&mut self, opts: &[pb::Node]) -> Result<()> {
@@ -1333,7 +1216,8 @@ impl Session {
                 }
                 // As DiscardAll: back to the login role first (what drops the temporary
                 // tables then), then every other setting.
-                self.set_role("session_authorization", None, false, false, "RESET")?;
+                let allowed = self.state.allow(&self.catalog_now(), Identity::SessionAuthorization, None, false)?;
+                self.state.settings.borrow_mut().act_as(allowed, ActAs::Set { local: false, in_txn: false });
                 self.state.settings.borrow_mut().reset_all();
                 self.prepared.retain(|n, _| n.is_empty());
                 self.prepared_listed = false;
@@ -1732,20 +1616,24 @@ pub(crate) fn routine_set(ctx: &crate::exec::ExecCtx, s: &pb::VariableSetStmt) -
         _ => {}
     }
     let name = s.name.as_str();
-    if matches!(name, "role" | "session_authorization") {
-        return Err(crate::error::unsupported(format!("SET {name} inside a function")));
-    }
     let value = match kind {
         K::VarSetDefault | K::VarReset => None,
         _ => Some(set_value(name, &s.args)?),
     };
+    drop(st);
+    if let Some(identity) = Identity::named(name) {
+        let allowed = ctx.sess.allow(&ctx.catalog(), identity, value.as_deref(), false)?;
+        ctx.sess.settings.borrow_mut().act_as(allowed, ActAs::Set { local: s.is_local, in_txn: true });
+        return Ok(());
+    }
     let value = match value {
         Some(v) if name.eq_ignore_ascii_case("default_text_search_config") => Some(
             crate::catalog::tsearch::check_ts_config_setting(&ctx.catalog(), &v, &ctx.search_path)?,
         ),
         v => v,
     };
-    st.set(name, value.as_deref(), s.is_local, true)
+    let may = ctx.sess.may_set(&ctx.catalog(), name);
+    ctx.sess.settings.borrow_mut().set_granted(name, value.as_deref(), s.is_local, true, may)
 }
 
 impl Session {

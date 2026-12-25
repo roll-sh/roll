@@ -48921,3 +48921,18 @@ TRANSACTION and a rewrite): the row's own key tells whether it changed. DECLARE 
 before it waits for partitions. Stricter than 18.6, on purpose: it stores a value the new domain constraint forbids through
 a partitioned table or a PL/pgSQL variable made before the wait, and validates beside a column added meanwhile; here 23514.
 Open: the extended protocol locks nothing at Parse and Bind (18.6 does, and plans at Bind).
+
+**Who a session acts as is checked in one place** (a367-59, 2026-12-25). SECURITY: any login could become a superuser:
+`set_config('role', 'postgres', false)`, a function with `SET role = postgres`, or `ALTER ROLE ... SET
+session_authorization`. The check was in the SET statement alone. `session/identity.rs` makes an `Allowed` (check_role,
+check_session_authorization, not inside a SECURITY DEFINER function or a security-restricted operation), its fields
+private, and `Settings::act_as` takes nothing else; every other setter refuses `role`, `session_authorization` and
+`is_superuser` by name. Don't add a way around it: a new way in calls `SessionState::allow`. A role is remembered by oid
+(`Settings::roles`), so one renamed is still it, and one made later with its name isn't.
+What only superusers may set is asked of the role in force (`SessionState::may_set`: also GRANT SET ON PARAMETER),
+which every setter is told: not `is_superuser`, which is what the client was told and stays the caller's inside a
+definer function. `set_default` took a login's startup options as granted: `log_statement`, `session_replication_role`.
+With it: SET ROLE and SET SESSION AUTHORIZATION in functions and procedures; a stored role that isn't allowed is a
+NOTICE when stored and a WARNING at login, which goes on (the login failed); settings of ALTER ROLE / DATABASE apply the
+most specific first. Test: `tests/acting_role.rs`, 1,863 lines recorded from 18.6, with logins and startup parameters.
+Open until a367-58b: inside a LANGUAGE sql definer function the role in force is still the caller's.

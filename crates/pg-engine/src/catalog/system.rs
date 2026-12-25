@@ -6288,7 +6288,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
         PgSettings => {
             let settings = ctx.sess.settings.borrow();
             // (Where a value comes from: for superusers and pg_read_all_settings.)
-            let see_files = settings.get_str("is_superuser") == Some("on")
+            let see_files = cat.is_superuser(ctx.current_user())
                 || cat.has_privs_of_role(ctx.current_user(), crate::catalog::ROLE_PG_READ_ALL_SETTINGS, ctx.db_owner());
             for r in settings.all() {
                 // (GUC_SUPERUSER_ONLY parameters are left out without those privileges.)

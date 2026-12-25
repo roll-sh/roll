@@ -835,7 +835,16 @@ impl<'a> ConfigGuard<'a> {
             } else {
                 value.to_string()
             };
-            g.settings.borrow_mut().set_saved(name, &value)?;
+            // (As its owner already, a SECURITY DEFINER function's: fmgr_security_definer.)
+            let cat = ctx.catalog();
+            if let Some(identity) = crate::session::identity::Identity::named(name) {
+                let allowed = ctx.sess.allow(&cat, identity, Some(&value), f.security_definer)?;
+                g.settings.borrow_mut().act_as(allowed, crate::session::settings::ActAs::Saved);
+                continue;
+            }
+            let _d = DefinerGuard::enter(ctx, f);
+            let may = ctx.sess.may_set(&cat, name);
+            g.settings.borrow_mut().set_saved(name, &value, may)?;
         }
         Ok(g)
     }

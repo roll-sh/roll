@@ -129,9 +129,16 @@ fn set_config(a: &[Value], c: &FnCtx) -> Result<Value> {
             &c.exec.search_path,
         )?);
     }
-    let mut s = c.exec.sess.settings.borrow_mut();
-    s.set(name, value.as_deref(), local, true)?;
-    Ok(text(s.show(name)?))
+    let cat = c.exec.catalog();
+    if let Some(identity) = crate::session::identity::Identity::named(name) {
+        let allowed = c.exec.sess.allow(&cat, identity, value.as_deref(), false)?;
+        let how = crate::session::settings::ActAs::Set { local, in_txn: true };
+        c.exec.sess.settings.borrow_mut().act_as(allowed, how);
+    } else {
+        let may = c.exec.sess.may_set(&cat, name);
+        c.exec.sess.settings.borrow_mut().set_granted(name, value.as_deref(), local, true, may)?;
+    }
+    Ok(text(c.exec.sess.settings.borrow().show(name)?))
 }
 fn pg_settings_get_flags(a: &[Value], _: &FnCtx) -> Result<Value> {
     Ok(

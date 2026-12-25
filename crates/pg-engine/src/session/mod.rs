@@ -9,6 +9,7 @@ pub mod current;
 pub mod cursor;
 pub(crate) mod explain_spi;
 pub mod fastpath;
+pub mod identity;
 pub(crate) use utility::{bind_call, bind_call_typed};
 pub mod ddl;
 pub mod settings;
@@ -673,21 +674,31 @@ impl Session {
                 .fatal());
             }
         }
-        // Most specific last: global, database, role, role in database.
-        let mut settings = self.state.settings.borrow_mut();
+        // (process_settings: the most specific first, which one less so doesn't override.)
+        let mut set: Vec<String> = Vec::new();
         for (r, d) in [
-            (0, None),
-            (0, Some(dbname)),
-            (role.oid, None),
             (role.oid, Some(dbname)),
+            (role.oid, None),
+            (0, Some(dbname)),
+            (0, None),
         ] {
-            if let Some(e) = cat
-                .role_settings
-                .iter()
-                .find(|e| e.role == r && e.database.as_deref() == d)
-            {
-                for (k, v) in &e.settings {
-                    let _ = settings.set_default(k, v);
+            let Some(e) = cat.role_settings.iter().find(|e| e.role == r && e.database.as_deref() == d) else { continue };
+            for (k, v) in &e.settings {
+                let known = set.iter().any(|n| n.eq_ignore_ascii_case(k));
+                let state = &self.state;
+                // (Whoever stored it was allowed to; whom it makes the session is asked again.)
+                let done = match identity::Identity::named(k) {
+                    Some(i) => state.allow(&cat, i, Some(v), false).map(|a| {
+                        if !known {
+                            state.settings.borrow_mut().act_as(a, settings::ActAs::Default);
+                        }
+                    }),
+                    None if known => Ok(()),
+                    None => state.settings.borrow_mut().set_default(k, v, true),
+                };
+                match done {
+                    Ok(()) => set.push(k.clone()),
+                    Err(e) => settings::note_later(e.at_severity(crate::error::Severity::Warning)),
                 }
             }
         }

@@ -38,7 +38,7 @@ impl Session {
             local: conn.local.clone(),
             lines: conn.lines.clone(),
             session: Some(SessionWho {
-                user: st.session_authorization().to_string(),
+                user: st.get_str("session_authorization").unwrap_or_default().to_string(),
                 // (The startup packet's: none for a physical walsender.)
                 database: conn.startup.as_ref().map_or_else(|| self.state.database.clone(), |s| s.database.clone()),
                 // (Not applied yet while authenticating.)

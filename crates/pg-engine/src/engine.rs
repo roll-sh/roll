@@ -1128,7 +1128,7 @@ impl Engine {
         // over the current file layer (including SIGHUP changes).
         let weak = self.me.clone();
         let arg = |name| self.argv.iter().rev().find(|(k, _)| k == name)
-            .and_then(|(_, v)| crate::session::settings::check_setting(name, v).ok()?.parse::<u32>().ok());
+            .and_then(|(_, v)| crate::session::settings::check_setting(name, v, true).ok()?.parse::<u32>().ok());
         let delay = arg("commit_delay");
         let siblings = arg("commit_siblings");
         let file_delay = self.conf.commit_delay.clone();

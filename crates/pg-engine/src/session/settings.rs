@@ -6,7 +6,8 @@
 //! (sub)transaction nest level, undone or merged at savepoint and transaction end the way
 //! `AtEOXact_GUC` does.
 
-use crate::error::{Error, Result, code};
+use super::identity::guarded;
+use crate::error::{Error, Result, code, internal};
 use crate::types::datetime::TimeZone;
 use crate::types::text::{FormatCtx, IntervalStyle};
 use crate::{bail, err};
@@ -459,6 +460,11 @@ pub struct Settings {
     /// The client is connected over TCP (not a Unix socket or embedded): the keepalive
     /// settings at 0 show the socket's own values.
     pub tcp: bool,
+    /// The roles the names were that `role` and `session_authorization` were set to (`act_as`): a role of
+    /// the name made since is another.
+    roles: std::collections::HashMap<String, u32>,
+    /// Security-restricted operations under way (`restrict_search_path`).
+    restricted: usize,
 }
 
 /// The kernel's keepalive values a new TCP socket has (idle, interval, count): what
@@ -495,6 +501,8 @@ impl Default for Settings {
             client: Vec::new(),
             order: Vec::new(),
             tcp: false,
+            roles: Default::default(),
+            restricted: 0,
         }
     }
 }
@@ -516,9 +524,9 @@ struct Derived {
     max_stack_depth: i64,
     /// `search_path` split into schema names (None: `$user`).
     search_path: Vec<Option<String>>,
-    /// `role` and `session_authorization`.
-    role: String,
-    session_authorization: String,
+    /// The roles `role` and `session_authorization` are (`acting_as`).
+    role: Option<u32>,
+    session: Option<u32>,
     /// `session_search_path`'s last answer.
     path_memo: PathMemo,
     /// A new transaction's characteristics (`default_transaction_isolation`, `…_read_only`),
@@ -1221,7 +1229,8 @@ fn normalize(def: &Def, raw: &str) -> Result<String> {
 
 /// Whether the context of `d` lets it change now (`set_config_with_handle`'s context
 /// checks). `startup`: from the connection's startup packet.
-fn check_context(d: &Def, superuser: bool, granted: bool, startup: bool) -> Result<()> {
+/// Whether SET takes `d` now; `may`: also one only superusers may set.
+fn check_context(d: &Def, may: bool, startup: bool) -> Result<()> {
     let cant = |msg: String| Error::new(code::CANT_CHANGE_RUNTIME_PARAM, msg);
     match d.context {
         Context::Internal => Err(cant(format!(
@@ -1236,7 +1245,7 @@ fn check_context(d: &Def, superuser: bool, granted: bool, startup: bool) -> Resu
             "parameter \"{}\" cannot be changed now",
             d.name
         ))),
-        Context::SuBackend if startup && !superuser && !granted => Err(Error::new(
+        Context::SuBackend if startup && !may => Err(Error::new(
             code::INSUFFICIENT_PRIVILEGE,
             format!("permission denied to set parameter \"{}\"", d.name),
         )),
@@ -1244,7 +1253,7 @@ fn check_context(d: &Def, superuser: bool, granted: bool, startup: bool) -> Resu
             "parameter \"{}\" cannot be set after connection start",
             d.name
         ))),
-        Context::Superuser if !superuser && !granted => Err(Error::new(
+        Context::Superuser if !may => Err(Error::new(
             code::INSUFFICIENT_PRIVILEGE,
             format!("permission denied to set parameter \"{}\"", d.name),
         )),
@@ -1252,11 +1261,12 @@ fn check_context(d: &Def, superuser: bool, granted: bool, startup: bool) -> Resu
     }
 }
 
-/// A value `SET name = value` would accept, normalised (ALTER ROLE / DATABASE … SET).
-pub fn check_setting(name: &str, value: &str) -> Result<String> {
+/// A value `SET name = value` would accept, normalised (ALTER ROLE / DATABASE … SET); `may`: see
+/// `Settings::set_granted`.
+pub fn check_setting(name: &str, value: &str, may: bool) -> Result<String> {
     match find(name) {
         Some(d) => {
-            check_context(d, true, true, false)?;
+            check_context(d, may, false)?;
             if d.name == "DateStyle" {
                 return normalize_datestyle(value, d.default);
             }
@@ -1332,6 +1342,36 @@ const SUPERUSER_ONLY: &[&str] = &[
     "ssl_tls13_ciphers",
     "unix_socket_directories",
 ];
+
+/// A GUC_IS_NAME value as it is kept: truncated, with its NOTICE (`take_name_notices`).
+pub(crate) fn as_name(v: &str) -> String {
+    if let Some(e) = crate::sql::scs::truncation_notice(v) {
+        note_later(e);
+    }
+    crate::catalog::truncate_ident(v).to_string()
+}
+
+/// A notice of a setting made where none can be sent, until the session sends it (`take_name_notices`).
+pub(crate) fn note_later(e: Error) {
+    NAME_NOTICES.with(|n| n.borrow_mut().push(e));
+}
+
+/// Whether only superusers may set (and stop setting) `name`, and the roles granted it.
+pub(crate) fn is_restricted(name: &str) -> bool {
+    find(name).is_some_and(|d| matches!(d.context, Context::Superuser | Context::SuBackend))
+}
+
+/// How `Settings::act_as` changes who the session is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ActAs {
+    Set { local: bool, in_txn: bool },
+    /// A function's SET clause, for its duration.
+    Saved,
+    /// ALTER ROLE / DATABASE ... SET at login: what RESET goes back to.
+    Default,
+    /// The startup packet's, likewise.
+    Client,
+}
 
 /// The canonical name of `name` when it is a GUC_SUPERUSER_ONLY parameter.
 pub fn superuser_only(name: &str) -> Option<&'static str> {
@@ -1484,11 +1524,8 @@ impl Settings {
                 statement_timeout: self.int("statement_timeout"),
                 max_stack_depth: self.int("max_stack_depth"),
                 search_path: search_path_items(self.get_str("search_path").unwrap_or_default()),
-                role: self.get_str("role").unwrap_or_default().to_string(),
-                session_authorization: self
-                    .get_str("session_authorization")
-                    .unwrap_or_default()
-                    .to_string(),
+                role: self.get_str("role").and_then(|n| self.role_of(n)),
+                session: self.get_str("session_authorization").and_then(|n| self.role_of(n)),
                 path_memo: PathMemo::default(),
                 planner: std::sync::OnceLock::new(),
                 joins: std::sync::OnceLock::new(),
@@ -1606,8 +1643,9 @@ impl Settings {
     }
 
     /// A login-time default (ALTER ROLE / DATABASE ... SET): validated like SET; RESET returns to it.
-    pub fn set_default(&mut self, name: &str, value: &str) -> Result<()> {
-        self.set_full(name, Some(value), false, false, true, true)?;
+    /// `may`: see `set_granted`.
+    pub fn set_default(&mut self, name: &str, value: &str, may: bool) -> Result<()> {
+        self.set_full(name, Some(value), false, false, may, true)?;
         let canon = canonical_name(name);
         if let Some(v) = self.values.remove(&canon) {
             self.defaults.insert(canon.clone(), v);
@@ -1618,24 +1656,117 @@ impl Settings {
     }
 
     /// A startup-packet setting (PGC_S_CLIENT): what RESET returns to, source "client".
-    pub fn set_client_default(&mut self, name: &str, value: &str) -> Result<()> {
-        self.set_default(name, value)?;
+    pub fn set_client_default(&mut self, name: &str, value: &str, may: bool) -> Result<()> {
+        self.set_default(name, value, may)?;
+        self.note_client(name);
+        Ok(())
+    }
+
+    fn note_client(&mut self, name: &str) {
         let canon = canonical_name(name);
         if !self.client.contains(&canon) {
             self.client.push(canon);
         }
-        Ok(())
     }
 
-    /// A setting from the connection's startup packet (`options`, or a plain parameter).
-    pub fn set_startup(&mut self, name: &str, value: &str) -> Result<()> {
-        self.set_full(name, Some(value), false, false, false, true)
+    /// The session's login (InitializeSessionUserId).
+    pub fn log_in(&mut self, user: &str, oid: u32, superuser: bool) {
+        self.touched("session_authorization");
+        self.defaults.insert("session_authorization".into(), user.to_string());
+        self.roles.insert(user.to_string(), oid);
+        self.values.insert("is_superuser".into(), if superuser { "on" } else { "off" }.into());
+        self.stats_fetch_assigned();
+    }
+
+    /// The session acts as `allowed` says: the only way `role`, `session_authorization` and
+    /// `is_superuser` change (`identity`).
+    pub fn act_as(&mut self, allowed: super::identity::Allowed, how: ActAs) {
+        use super::identity::Identity;
+        let (identity, value, superuser) = allowed.into_parts();
+        // (InitializeSessionUserId sets it with priority over both, PGC_S_OVERRIDE: they are checked only.)
+        if identity == Identity::SessionAuthorization && matches!(how, ActAs::Default | ActAs::Client) {
+            return;
+        }
+        if let Some((name, Some(oid))) = &value {
+            self.roles.insert(name.clone(), *oid);
+        }
+        let value = value.map(|v| v.0);
+        let mut set = vec![(identity.name(), value.clone())];
+        // (set_config_with_handle: SET SESSION AUTHORIZATION sets role to none, its RESET resets it.)
+        if identity == Identity::SessionAuthorization {
+            set.push(("role", value.map(|_| "none".to_string())));
+        }
+        let su = if superuser { "on" } else { "off" };
+        if self.get_raw("is_superuser").as_deref() != Some(su) {
+            set.push(("is_superuser", Some(su.to_string())));
+        }
+        let state = match how {
+            ActAs::Set { local: true, in_txn: true } => Some(StackState::Local),
+            ActAs::Set { in_txn: true, .. } => Some(StackState::Set),
+            ActAs::Saved => Some(StackState::Save),
+            _ => None,
+        };
+        for (name, value) in set {
+            if let Some(state) = state {
+                self.push_old(name, state);
+            }
+            self.touched(name);
+            let default = matches!(how, ActAs::Default | ActAs::Client) && name == "role";
+            match value {
+                Some(v) if default => {
+                    self.values.remove(name);
+                    self.defaults.insert(name.to_string(), v);
+                }
+                Some(v) => {
+                    self.values.insert(name.to_string(), v);
+                }
+                None => {
+                    self.values.remove(name);
+                }
+            }
+            if how == ActAs::Client && default {
+                self.note_client(name);
+            }
+            // (is_superuser is marked before session_authorization, whose assignment marks it last: the
+            // client hears session_authorization first.)
+            if REPORTED.contains(&name) {
+                let at = self.changed.iter().rposition(|n| n == "session_authorization");
+                match at.filter(|_| name == "is_superuser" && identity == Identity::SessionAuthorization) {
+                    Some(i) => self.changed.insert(i, name.to_string()),
+                    None => self.changed.push(name.to_string()),
+                }
+            }
+        }
+        self.stats_fetch_assigned();
+    }
+
+    /// The role `role` or `session_authorization` names (None: none, or the login's).
+    pub fn acting_as(&self, identity: super::identity::Identity) -> Option<u32> {
+        let d = self.derived();
+        match identity {
+            super::identity::Identity::Role => d.role,
+            super::identity::Identity::SessionAuthorization => d.session,
+        }
+    }
+
+    /// The role RESET makes it.
+    pub fn reset_identity(&self, identity: super::identity::Identity) -> Option<u32> {
+        self.role_of(self.defaults.get(identity.name())?)
+    }
+
+    fn role_of(&self, name: &str) -> Option<u32> {
+        if name.is_empty() || name == "none" { None } else { self.roles.get(name).copied() }
+    }
+
+    /// Whether a security-restricted operation is under way.
+    pub fn is_restricted(&self) -> bool {
+        self.restricted > 0
     }
 
     /// A value of the cluster's configuration file (source "configuration file", as
     /// `gucs.tsv` gives it): what the session starts with and RESET returns to.
     pub fn set_config_file(&mut self, name: &str, value: &str) {
-        if let Some(d) = self.def(name) {
+        if let Some(d) = self.def(name).filter(|d| !guarded(d.name)) {
             let canon = d.name;
             // (Stored as SET stores it: `64kB` of a kB parameter is `64`.)
             let value = normalize(d, value).unwrap_or_else(|_| value.to_string());
@@ -1649,7 +1780,8 @@ impl Settings {
     /// `--shared-preload-libraries`; PGC_S_ARGV): above the configuration files.
     pub fn set_command_line(&mut self, name: &str, value: &str) {
         // (An extension library's parameter too: it applies once the library is loaded.)
-        if let Some(d) = find_any(name) {
+        if guarded(name) {
+        } else if let Some(d) = find_any(name) {
             let Ok(v) = normalize(d, value) else { return };
             self.touched(d.name);
             self.config.insert(d.name.to_string(), v);
@@ -1669,7 +1801,7 @@ impl Settings {
     /// A value the server sets as it starts, keeping the parameter's own source (hba_file's
     /// "override": SelectConfigFiles' PGC_S_OVERRIDE).
     pub fn set_server_start(&mut self, name: &str, value: &str) {
-        if let Some(d) = find(name) {
+        if let Some(d) = find(name).filter(|d| !guarded(d.name)) {
             self.touched(d.name);
             self.config.insert(d.name.to_string(), value.to_string());
         }
@@ -1770,37 +1902,15 @@ impl Settings {
         Ok(())
     }
 
-    /// Validate `name = value` as SET would, without applying it.
-    pub fn check(&self, name: &str, value: &str) -> Result<()> {
-        self.clone().set(name, Some(value), false, false)
-    }
-
-    /// The value SET gave a parameter in this session, if any (for `restore_raw`).
-    pub fn session_value(&self, name: &str) -> Option<String> {
-        let canon = canonical_name(name);
-        self.txn_value(&canon).map(str::to_string).or_else(|| self.values.get(&canon).cloned())
+    /// Validate `name = value` as SET would, without applying it (`may`: see `set_granted`).
+    pub fn check(&self, name: &str, value: &str, may: bool) -> Result<()> {
+        self.clone().set_granted(name, Some(value), false, false, may)
     }
 
     /// `start_transaction`'s value of `canon`, while it is kept out of `values` (`txn_view`).
     fn txn_value(&self, canon: &str) -> Option<&'static str> {
         let (v, _) = self.txn_view.as_ref()?;
         TXN_START.iter().position(|n| *n == canon).map(|i| v[i])
-    }
-
-    /// Put back a value saved with `session_value` (a function's SET clauses on exit).
-    pub fn restore_raw(&mut self, name: &str, prev: Option<String>) {
-        self.stack_txn_start();
-        let canon = canonical_name(name);
-        self.touched(&canon);
-        match prev {
-            Some(v) => {
-                self.values.insert(canon, v);
-            }
-            None => {
-                self.values.remove(&canon);
-            }
-        }
-        self.stats_fetch_assigned();
     }
 
     /// check_client_encoding: an encoding with conversions to and from the database's
@@ -1822,22 +1932,16 @@ impl Settings {
         Err(e)
     }
 
-    /// Set a value the server owns (session_authorization, is_superuser), bypassing checks.
-    pub fn set_internal(&mut self, name: &str, value: &str) {
+    /// Set a value the server owns, bypassing checks.
+    pub fn set_internal(&mut self, name: &'static str, value: &str) {
+        debug_assert!(!guarded(name), "{name} is set by act_as");
+        if guarded(name) {
+            return;
+        }
         let canon = canonical_name(name);
         self.touched(&canon);
         self.values.insert(canon, value.to_string());
         self.stats_fetch_assigned();
-    }
-
-    /// `set_internal` by a parameter's assign hook (is_superuser by role's): in a
-    /// transaction, undone with it (and with `local`, at its end). Not marked for report.
-    pub fn set_internal_in(&mut self, name: &str, value: &str, local: bool, in_txn: bool) {
-        if in_txn {
-            let canon = canonical_name(name);
-            self.push_old(&canon, if local { StackState::Local } else { StackState::Set });
-        }
-        self.set_internal(name, value);
     }
 
     /// A module reserves its prefix (`MarkGUCPrefixReserved`): placeholders under it go, with
@@ -2013,7 +2117,8 @@ impl Settings {
             || self.file.custom(&name.to_ascii_lowercase()).is_some()
     }
 
-    /// SET name = value. `local` reverts at transaction end; `in_txn` reverts on rollback.
+    /// SET name = value, of a parameter anybody may set. `local` reverts at transaction end; `in_txn`
+    /// reverts on rollback.
     pub fn set(
         &mut self,
         name: &str,
@@ -2024,8 +2129,8 @@ impl Settings {
         self.set_granted(name, value, local, in_txn, false)
     }
 
-    /// SET, where `granted` says the role holds SET on the parameter (pg_parameter_acl), so a
-    /// superuser-only one may be set too.
+    /// SET, where `granted` says the role in force may set the parameter also if it is superusers' to set
+    /// (`SessionState::may_set`).
     pub fn set_granted(
         &mut self,
         name: &str,
@@ -2046,6 +2151,10 @@ impl Settings {
         granted: bool,
         startup: bool,
     ) -> Result<()> {
+        // (`role`, `session_authorization`: `act_as`. is_superuser: nobody's to set.)
+        if let Some(i) = super::identity::Identity::named(name) {
+            return Err(internal(format!("parameter \"{}\" set without a check", i.name())));
+        }
         let def = self.def(name);
         let canon = match def {
             Some(d) => d.name.to_string(),
@@ -2053,8 +2162,7 @@ impl Settings {
         };
         let new = match def {
             Some(d) => {
-                let superuser = self.get_str("is_superuser") == Some("on");
-                check_context(d, superuser, granted, startup)?;
+                check_context(d, granted, startup)?;
                 if value.is_none() && d.flag("NO_RESET") {
                     bail!(
                         FEATURE_NOT_SUPPORTED,
@@ -2305,11 +2413,12 @@ impl Settings {
     }
 
     /// A function's SET clause (GUC_ACTION_SAVE at the level `push_nest` gave).
-    pub fn set_saved(&mut self, name: &str, value: &str) -> Result<()> {
+    /// `may`: see `set_granted`.
+    pub fn set_saved(&mut self, name: &str, value: &str, may: bool) -> Result<()> {
         let canon = canonical_name(name);
         let mut probe = self.clone();
         probe.stack.clear();
-        probe.set(name, Some(value), false, false)?;
+        probe.set_granted(name, Some(value), false, false, may)?;
         let v = probe.values.remove(&canon);
         self.push_old(&canon, StackState::Save);
         self.touched(&canon);
@@ -2332,6 +2441,7 @@ impl Settings {
     /// sees `search_path` as `pg_catalog, pg_temp`, at a nest level of its own that
     /// `pop_restricted` ends.
     pub fn restrict_search_path(&mut self) -> usize {
+        self.restricted += 1;
         let level = self.push_nest();
         self.push_old("search_path", StackState::Save);
         self.touched("search_path");
@@ -2344,6 +2454,7 @@ impl Settings {
     /// ends: every change made at that level goes, what a function it ran SET included
     /// (`AtEOXact_GUC(false, level)`).
     pub fn pop_restricted(&mut self, level: usize) {
+        self.restricted = self.restricted.saturating_sub(1);
         self.subxact_leave(level, false);
     }
 
@@ -2550,16 +2661,6 @@ impl Settings {
         let path: crate::catalog::names::SearchPath = path.into();
         *memo = Some((user.to_string(), pid, path.clone()));
         path
-    }
-
-    /// `get_str("role")`, or "".
-    pub fn role(&self) -> &str {
-        &self.derived().role
-    }
-
-    /// `get_str("session_authorization")`, or "".
-    pub fn session_authorization(&self) -> &str {
-        &self.derived().session_authorization
     }
 
     pub fn timezone(&self) -> TimeZone {

@@ -99,6 +99,17 @@ impl PgClient {
         password: &str,
         database: &str,
     ) -> std::io::Result<(Option<PgClient>, Vec<Event>)> {
+        Self::connect_params(addr, user, password, database, &[])
+    }
+
+    /// `connect_events` with more startup parameters (`options`, a setting).
+    pub fn connect_params(
+        addr: &str,
+        user: &str,
+        password: &str,
+        database: &str,
+        params: &[(&str, &str)],
+    ) -> std::io::Result<(Option<PgClient>, Vec<Event>)> {
         let mut events = Vec::new();
         let stream = TcpStream::connect(addr)?;
         stream.set_nodelay(true)?;
@@ -114,11 +125,7 @@ impl PgClient {
         };
         let mut out = BytesMut::new();
         frontend::startup_message(
-            [
-                ("user", user),
-                ("database", database),
-                ("client_encoding", "UTF8"),
-            ],
+            [("user", user), ("database", database), ("client_encoding", "UTF8")].into_iter().chain(params.iter().copied()),
             &mut out,
         )?;
         c.stream.write_all(&out)?;

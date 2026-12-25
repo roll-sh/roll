@@ -651,7 +651,18 @@ impl Ddl<'_, '_> {
         match K::try_from(set.kind) {
             Ok(K::VarSetValue) => {
                 let value = super::super::utility::set_value(&set.name, &set.args)?;
-                crate::session::settings::check_setting(&set.name, &value)?;
+                match crate::session::identity::Identity::named(&set.name) {
+                    // (Told now; a login that isn't allowed to goes on without it.)
+                    Some(i) => {
+                        if let Some(n) = self.ctx.sess.refusal(&self.cat, i, &value) {
+                            self.ctx.notice(n);
+                        }
+                    }
+                    None => {
+                        let may = self.ctx.sess.may_set(&self.cat, &set.name);
+                        crate::session::settings::check_setting(&set.name, &value, may)?;
+                    }
+                }
                 // (validate_option_array_item finds the parameter creating placeholders: a
                 // custom one now exists in this session, as LOAD's reservation sees.)
                 self.ctx.sess.settings.borrow_mut().add_placeholder(&set.name);
@@ -660,9 +671,13 @@ impl Ddl<'_, '_> {
             }
             // (SET ... TO DEFAULT removes the entry, as RESET does.)
             Ok(K::VarReset | K::VarSetDefault) => {
+                if entry.is_some() {
+                    self.ctx.sess.may_unset(&self.cat, &set.name)?;
+                }
                 list.retain(|(n, _)| !n.eq_ignore_ascii_case(&set.name))
             }
-            Ok(K::VarResetAll) => list.clear(),
+            // (GUCArrayReset: what it may not take away stays.)
+            Ok(K::VarResetAll) => list.retain(|(n, _)| self.ctx.sess.may_unset(&self.cat, n).is_err()),
             _ => {}
         }
         if let Some(i) = entry {

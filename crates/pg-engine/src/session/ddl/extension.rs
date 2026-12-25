@@ -406,10 +406,10 @@ impl Ddl<'_, '_> {
             let mut st = settings.borrow_mut();
             let verbose = !matches!(st.get_str("client_min_messages"), Some("warning" | "error"));
             if verbose {
-                st.set_saved("client_min_messages", "warning")?;
+                st.set_saved("client_min_messages", "warning", false)?;
             }
             if st.get_str("check_function_bodies") != Some("off") {
-                st.set_saved("check_function_bodies", "off")?;
+                st.set_saved("check_function_bodies", "off", false)?;
             }
             let mut path = quote_ident(schema);
             for (_, rs) in required_schemas {
@@ -419,7 +419,7 @@ impl Ddl<'_, '_> {
                 }
             }
             path.push_str(", pg_temp");
-            st.set_saved("search_path", &path)?;
+            st.set_saved("search_path", &path, false)?;
         }
         let definer = &self.ctx.sess.definer;
         if switch {

@@ -2641,7 +2641,7 @@ impl Ddl<'_, '_> {
             } else {
                 format!("{}, {cur}", crate::catalog::quote_ident(&name))
             };
-            if let Err(e) = st.set_saved("search_path", &path) {
+            if let Err(e) = st.set_saved("search_path", &path, false) {
                 st.pop_nest(level);
                 return Err(e);
             }
@@ -3892,7 +3892,7 @@ impl Ddl<'_, '_> {
                 }
                 "set" => {
                     if let Some(NodeEnum::VariableSetStmt(vs)) = d.arg.as_deref().and_then(inner) {
-                        self.apply_config(&mut config, vs)?;
+                        self.apply_config(&mut config, vs, true)?;
                     }
                 }
                 "language" => language = def_arg_str(d).unwrap_or_default().to_lowercase(),
@@ -4249,6 +4249,8 @@ impl Ddl<'_, '_> {
         if f.config.is_empty() {
             return run(self);
         }
+        // (Not as its owner: that is for a call.)
+        let f = &Function { security_definer: false, ..f.clone() };
         crate::plpgsql::with_config(self.ctx, f, |ctx, _| run(&Ddl::new(ctx, self.sql)))
     }
 
@@ -4753,6 +4755,7 @@ impl Ddl<'_, '_> {
         &self,
         config: &mut Vec<String>,
         vs: &pb::VariableSetStmt,
+        creating: bool,
     ) -> Result<()> {
         use pb::VariableSetKind as K;
         let kind = K::try_from(vs.kind).unwrap_or(K::VarSetValue);
@@ -4800,8 +4803,17 @@ impl Ddl<'_, '_> {
                             ),
                         ));
                     }
+                } else if let Some(identity) = crate::session::identity::Identity::named(&vs.name) {
+                    // (Told now, refused when it runs; which the validator does as a function is made.)
+                    if let Some(n) = self.ctx.sess.refusal(&self.cat, identity, &v) {
+                        self.ctx.notice(n);
+                        if creating && self.ctx.sess.settings.borrow().bool("check_function_bodies") {
+                            self.ctx.sess.allow(&self.cat, identity, Some(&v), false)?;
+                        }
+                    }
                 } else {
-                    self.ctx.sess.settings.borrow().check(&vs.name, &v)?;
+                    let may = self.ctx.sess.may_set(&self.cat, &vs.name);
+                    self.ctx.sess.settings.borrow().check(&vs.name, &v, may)?;
                 }
                 let item = format!("{canon}={v}");
                 match at {
@@ -4810,6 +4822,9 @@ impl Ddl<'_, '_> {
                 }
             }
             None => {
+                if !config.is_empty() {
+                    self.ctx.sess.may_unset(&self.cat, &canon)?;
+                }
                 if let Some(i) = at {
                     config.remove(i);
                 }
@@ -4983,7 +4998,7 @@ impl Ddl<'_, '_> {
                 "set" => {
                     if let Some(NodeEnum::VariableSetStmt(vs)) = d.arg.as_deref().and_then(inner) {
                         let mut config = std::mem::take(&mut nf.config);
-                        self.apply_config(&mut config, vs)?;
+                        self.apply_config(&mut config, vs, false)?;
                         nf.config = config;
                     }
                 }

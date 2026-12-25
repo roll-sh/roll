@@ -1255,6 +1255,7 @@ fn handle(
         c.error(&e);
         return c.flush();
     }
+    crate::session::settings::take_name_notices();
     let mut s = match engine.connect(pid, &database, &user, &app) {
         Ok(s) => s,
         Err(e) => {
@@ -1280,7 +1281,6 @@ fn handle(
     // which win over them.)
     let mut settings: Vec<(String, String)> = Vec::new();
     let mut switch_error = None;
-    crate::session::settings::take_name_notices();
     for (k, v) in &params {
         if k == "options" && switch_error.is_none() {
             let (set, err) = parse_options(v);
@@ -1309,16 +1309,12 @@ fn handle(
             continue;
         }
         // Startup-packet values (PGC_S_CLIENT) are what RESET returns to.
-        if let Err(e) = s.state.settings.borrow_mut().set_client_default(&k, &v) {
+        if let Err(e) = s.set_client_default(&k, &v) {
             c.error(&e.fatal());
             return c.flush();
         }
     }
     if let Some(e) = switch_error {
-        c.error(&e.fatal());
-        return c.flush();
-    }
-    if let Err(e) = s.apply_startup_role() {
         c.error(&e.fatal());
         return c.flush();
     }

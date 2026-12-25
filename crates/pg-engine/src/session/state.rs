@@ -572,15 +572,7 @@ impl SessionState {
             settings.set_config_file("server_encoding", name);
             settings.set_config_file("client_encoding", name);
         }
-        settings.set_internal("session_authorization", user);
-        settings.set_internal(
-            "is_superuser",
-            if role.is_none_or(|r| r.superuser) {
-                "on"
-            } else {
-                "off"
-            },
-        );
+        settings.log_in(user, user_oid, role.is_none_or(|r| r.superuser));
         let proc = cluster.proc_of(pid);
         SessionState {
             db,
@@ -765,14 +757,9 @@ impl SessionState {
         crate::error::frames_text(&self.frames.borrow())
     }
 
-    /// session_user: the login role, or SET SESSION AUTHORIZATION's.
-    pub fn session_role(&self, cat: &crate::catalog::Catalog) -> u32 {
-        let st = self.settings.borrow();
-        let name = st.session_authorization();
-        if name.is_empty() || name == self.user {
-            return self.user_oid;
-        }
-        cat.role_by_name(name).map_or(self.user_oid, |r| r.oid)
+    /// session_user: the login role, or SET SESSION AUTHORIZATION's. (By the oid it had when it was set.)
+    pub fn session_role(&self, _cat: &crate::catalog::Catalog) -> u32 {
+        self.settings.borrow().acting_as(super::identity::Identity::SessionAuthorization).unwrap_or(self.user_oid)
     }
 
     /// current_user: a SECURITY DEFINER function's owner, SET ROLE's role, or the session user.
@@ -780,17 +767,8 @@ impl SessionState {
         if let Some(r) = self.definer.borrow().last() {
             return *r;
         }
-        {
-            let st = self.settings.borrow();
-            let role = st.role();
-            if !role.is_empty()
-                && role != "none"
-                && let Some(r) = cat.role_by_name(role)
-            {
-                return r.oid;
-            }
-        }
-        self.session_role(cat)
+        let role = self.settings.borrow().acting_as(super::identity::Identity::Role);
+        role.unwrap_or_else(|| self.session_role(cat))
     }
 
     /// The current database's owner.
@@ -829,11 +807,8 @@ impl SessionState {
     /// Whether the current user has the privileges of pg_read_all_settings (superusers do):
     /// what GUC_SUPERUSER_ONLY parameters and pg_settings' sourcefile need.
     pub fn reads_all_settings(&self) -> bool {
-        if self.settings.borrow().get_str("is_superuser") == Some("on") {
-            return true;
-        }
         let cat = self.db.catalog();
-        cat.has_privs_of_role(self.current_role(&cat), crate::catalog::ROLE_PG_READ_ALL_SETTINGS, self.db_owner(&cat))
+        self.is_superuser(&cat) || cat.has_privs_of_role(self.current_role(&cat), crate::catalog::ROLE_PG_READ_ALL_SETTINGS, self.db_owner(&cat))
     }
 
     /// GetConfigOptionByName's check: a GUC_SUPERUSER_ONLY parameter (file locations,
