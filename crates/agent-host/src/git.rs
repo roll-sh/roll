@@ -486,17 +486,20 @@ pub async fn toplevel(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Whether git tracks `name` in `dir`, or anything under it.
+#[cfg(target_os = "linux")]
 pub(crate) async fn tracks_any(dir: &Path, name: &str) -> anyhow::Result<bool> {
     Ok(!git(dir, &["ls-files", "-z", "--"]).arg(literal(name)).cap(256).text().await?.is_empty())
 }
 
 /// Whether git ignores the folder `name` in `dir`.
+#[cfg(target_os = "linux")]
 pub(crate) async fn ignores(dir: &Path, name: &str) -> anyhow::Result<bool> {
     let ignored = git(dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--"]).arg(literal(name)).cap(4096);
     Ok(ignored.text().await?.split('\0').any(|p| p.trim_end_matches('/') == name))
 }
 
 /// A path as it's written, never a pattern.
+#[cfg(target_os = "linux")]
 fn literal(name: &str) -> String {
     format!(":(literal){name}")
 }
