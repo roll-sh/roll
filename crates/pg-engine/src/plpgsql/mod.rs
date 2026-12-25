@@ -4874,7 +4874,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                             ],
                             None => child.routine_command(|| collect(&plan, &child, None))?,
                         };
-                        let n = if cols.is_empty() {
+                        // (A SELECT of no columns has rows too.)
+                        let n = if cols.is_empty() && rows.is_empty() {
                             child.processed.get()
                         } else {
                             rows.len() as u64

@@ -287,13 +287,13 @@ pub fn insert(tg: &Target, row: Row, ctx: &ExecCtx) -> Result<()> {
     match &tg.route {
         None => {
             let mut after = Vec::new();
-            dml::insert_new(rules, &all, row.clone(), &[], None, &mut after, ctx)
+            dml::insert_new(rules, &all, row.clone(), dml::RowRls::of(&[]), None, &mut after, ctx)
                 .map_err(|e| unique_conflict(e, rules, &row, None, "insert_exists", ctx))?;
             fire(rules, after, tt::INSERT, &[], ctx)
         }
         Some(routing) => {
             let mut routed = Vec::new();
-            dml::insert_routed(routing, &[], row, &mut routed, ctx)?;
+            dml::insert_routed(routing, dml::RowRls::of(&[]), row, &mut routed, ctx)?;
             fire_routed(routing, routed, ctx)
         }
     }

@@ -33,6 +33,8 @@ pub struct MergeNode {
     trans: bool,
     events: Vec<u16>,
     update_cols: Vec<usize>,
+    /// The target's columns its actions assign: what a failing row's description may show.
+    assigned: Vec<usize>,
     done: bool,
     /// A joined row whose target a concurrent update made no longer match, waiting for its
     /// WHEN NOT MATCHED [BY TARGET] action after the target's NOT MATCHED BY SOURCE one.
@@ -88,6 +90,12 @@ impl MergeNode {
                 .iter()
                 .any(|e| super::dml::reads_transition(&plan.rules.triggers, *e));
         let source = super::nodes::open(&plan.source, ctx)?;
+        let mut assigned = update_cols.clone();
+        for a in &plan.actions {
+            if let MergeCmd::Insert { target, .. } = &a.cmd {
+                assigned.extend(target);
+            }
+        }
         Ok(MergeNode {
             plan,
             source,
@@ -97,6 +105,7 @@ impl MergeNode {
             trans,
             events,
             update_cols,
+            assigned,
             done: false,
             pending: None,
         })
@@ -158,7 +167,7 @@ impl MergeNode {
                     if let Some(routing) = p.route.clone() {
                         let new = new_row(rules, target, src, ctx)?;
                         let mut routed = Vec::new();
-                        let r = insert_routed(&routing, rls_new, new, &mut routed, ctx);
+                        let r = insert_routed(&routing, super::dml::RowRls::of(rls_new), new, &mut routed, ctx);
                         self.ordered
                             .extend(routed.into_iter().map(|(k, a)| (Owner::Leaf(k), a)));
                         let Some((leaf, stored, key)) = r? else {
@@ -183,7 +192,7 @@ impl MergeNode {
                         );
                     }
                     let mut queued = Vec::new();
-                    let r = insert_new(rules, target, src, rls_new, None, &mut queued, ctx);
+                    let r = insert_new(rules, target, src, super::dml::RowRls::of(rls_new), None, &mut queued, ctx);
                     self.ordered
                         .extend(queued.into_iter().map(|a| (Owner::Root, a)));
                     return match r? {
@@ -371,9 +380,8 @@ impl MergeNode {
                             }
                         }
                         if !partition_ok(rules, &new, ctx)? {
-                            super::dml::check_row_rls(rules, rls_new, &new, ctx)?;
                             let mut routed = Vec::new();
-                            let r = move_row(rules, routing, &dkey, &old, new, &mut routed, ctx);
+                            let r = move_row(rules, rls_new, routing, &dkey, &old, new, &mut routed, ctx);
                             self.ordered
                                 .extend(routed.into_iter().map(|(k, a)| (Owner::Leaf(k), a)));
                             let Some((stored, table, key)) = r? else {
@@ -555,6 +563,7 @@ fn check_target_rls(checks: &[RlsCheck], row: &[Value], ctx: &ExecCtx) -> Result
 
 impl Node for MergeNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let _target = super::dml::DmlTarget::push(self.plan.rules.table.clone(), self.assigned.iter().copied());
         if self.done {
             return Ok(None);
         }
