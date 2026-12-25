@@ -472,7 +472,7 @@ pub fn check_row_security(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
             continue;
         }
         let owner = cat.has_privs_of_role(user, t.owner, db_owner);
-        if owner && !t.rls_force {
+        if owner && !ctx.sess.forces_rls(t) {
             continue;
         }
         let e = Error::new(
@@ -637,7 +637,7 @@ pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
 }
 
 /// `check`'s privileges of the relations and functions, over `cat`.
-fn check_privileges(perms: &Perms, cat: &crate::catalog::Catalog, ctx: &ExecCtx) -> Result<()> {
+pub(crate) fn check_privileges(perms: &Perms, cat: &crate::catalog::Catalog, ctx: &ExecCtx) -> Result<()> {
     let me = ctx.sess.current_role(cat);
     // (Looked up only when a check needs it: a superuser's need none.)
     let owner_cell = std::cell::OnceCell::new();

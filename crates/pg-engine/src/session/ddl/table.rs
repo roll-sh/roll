@@ -3696,6 +3696,7 @@ impl Ddl<'_, '_> {
             .into_iter()
             .map(|r| key_of(&ref_cols.iter().map(|c| r[*c].clone()).collect::<Vec<_>>()))
             .collect();
+        let mut each = !(crate::exec::ri::may_check_at_once(parent, ref_cols, self.ctx) && crate::exec::ri::may_check_at_once(t, cols, self.ctx));
         for r in self.scan_rows(t) {
             self.ctx.check()?;
             let (_, row) = r?;
@@ -3710,6 +3711,9 @@ impl Ddl<'_, '_> {
             }
             if nulls > 0 {
                 continue;
+            }
+            if std::mem::take(&mut each) {
+                crate::exec::dml::fk_lookup_allowed(t, parent, cols, ref_cols, self.ctx)?;
             }
             // (Compared as the referenced columns' type: an int key can reference numeric.)
             let as_ref: Vec<Value> = vals

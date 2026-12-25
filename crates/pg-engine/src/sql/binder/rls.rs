@@ -27,7 +27,7 @@ impl Binder<'_, '_> {
             return Ok(false);
         }
         let owner = cat.has_privs_of_role(user, t.owner, self.ctx.db_owner());
-        if owner && !t.rls_force {
+        if owner && !self.ctx.sess.forces_rls(t) {
             return Ok(false);
         }
         if self

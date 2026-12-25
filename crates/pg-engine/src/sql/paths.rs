@@ -4189,7 +4189,7 @@ impl Planner<'_, '_> {
             let rls = top.rls
                 && !cat.is_superuser(me)
                 && !cat.roles.get(&me).is_some_and(|r| r.bypass_rls)
-                && (top.rls_force || !cat.has_privs_of_role(me, top.owner, dbo));
+                && (self.ctx.sess.forces_rls(&top) || !cat.has_privs_of_role(me, top.owner, dbo));
             let table = !rls
                 && cat
                     .rel_mask(top.oid, me, dbo)

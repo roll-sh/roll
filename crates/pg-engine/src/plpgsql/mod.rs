@@ -2131,15 +2131,19 @@ struct Place {
 
 /// What a routine's statements' names and formatting depend on besides the caller's
 /// context: the session's settings (their generation), the catalog's version and the
-/// current role (schemas the role may not use are left out of the path).
-fn sync_key(ctx: &ExecCtx) -> (u64, u64, u32) {
+/// current role (schemas the role may not use are left out of the path), and whether FORCE ROW
+/// LEVEL SECURITY binds it.
+fn sync_key(ctx: &ExecCtx) -> SyncKey {
     let cat = ctx.txn.borrow().catalog();
     (
         ctx.sess.settings.borrow().generation(),
         cat.version,
         ctx.sess.current_role(&cat),
+        ctx.sess.rls_unforced.get(),
     )
 }
+
+type SyncKey = (u64, u64, u32, bool);
 
 /// The context a routine's statements run in (`Interp::cx`): its caller's, or one seeing the
 /// session's search path and settings as a statement of the routine changed them.
@@ -2166,7 +2170,7 @@ struct Interp<'c, 'a> {
     /// Set once they changed: a context seeing them.
     resynced: RefCell<Option<Rc<ExecCtx<'c>>>>,
     /// What `resync` last saw (`sync_key`); None before the routine's first statement.
-    synced: Cell<Option<(u64, u64, u32)>>,
+    synced: Cell<Option<SyncKey>>,
     body_key: String,
     /// A DO block's statements' plan counters (its plans live for its run).
     do_plans: RefCell<HashMap<(u32, u64, usize), crate::session::state::PlPlans>>,
@@ -2777,7 +2781,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             .collect();
         let pl_vars: Vec<_> = self.vars.iter().map(|v| (&v.coll, v.declared_domain())).collect();
         let key = format!(
-            "{}#{:?}#{:?}#{}#{}#{}#{:?}#{:?}#{:?}#{:?}#{}#{:?}#{:?}#{:?}",
+            "{}#{:?}#{:?}#{}#{}#{}#{:?}#{:?}#{:?}#{:?}#{}#{:?}#{:?}#{:?}#{}",
             self.body_key,
             // (A DO block's expressions are scanned under the setting it runs with: see
             // `lexed`.)
@@ -2794,7 +2798,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             self.cx().current_user(),
             row_security,
             enrs,
-            pl_vars
+            pl_vars,
+            self.cx().sess.rls_unforced.get()
         );
         if keep && let Some(c) = PLANS.with(|p| p.borrow().get(&key).cloned()) {
             return Ok(c);

@@ -1191,6 +1191,8 @@ pub struct DeferredFk {
     pub recheck: Option<Vec<u8>>,
     /// The command that must recheck this row at statement end. None while deferred.
     pub stmt_cid: Option<u32>,
+    /// The role that queued it, which the recheck runs as.
+    pub role: u32,
 }
 
 /// A heavyweight lock key as a transaction keeps it: inline up to 24 bytes (a relation's,

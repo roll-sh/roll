@@ -49081,7 +49081,7 @@ for: ALTER TYPE SET (receive, ..) and SUPPORT (superuser), an index's schema, a 
 FROM, a new partition's trigger function, CHECKPOINT, ALTER DATABASE .. SET TABLESPACE. DROP and RENAME DATABASE looked the
 name up again after the check: they take the oid. Tests: `tests/data/{reassign,ddl}_rights.sql`, recorded from 18.6.
 Open: shell, row and array types, ALTER EXTENSION (none allows more); a table called as an existing type is made; a superuser
-reads another session's temporary table; foreign keys' queries run as the caller, not the table's owner (a369-0d).
+reads another session's temporary table.
 
 **A restricted operation leaves nothing in the session** (a369-0d, 2026-12-25). SECURITY: the owner's function that a superuser's
 ANALYZE runs (as the owner, since a369-0e) could make a temporary view in the superuser's session, in front of their own table:
@@ -49089,3 +49089,14 @@ their next SELECT ran the owner's code as them. `session/maintain.rs` refuses wh
 (`check_temp`), PREPARE, DEALLOCATE, CLOSE, LISTEN, UNLISTEN, DISCARD (`check_utility`); WITH HOLD, deferred triggers and SET ROLE
 were refused already. CREATE MATERIALIZED VIEW's first contents are restricted too. Golden `a369_restricted_operation`, with what may
 stay behind (advisory locks, currval) and what may not (settings).
+
+**A foreign key's queries run as the table's owner** (a369-0d, 2026-12-25). SECURITY: CASCADE, SET NULL and SET DEFAULT ran as whoever
+changed the referenced table, so with REFERENCES on a superuser's table alone, a login's trigger on its child ran as the superuser
+who deleted a row there. Now as ri_PerformCheck: every query of a foreign key (the check, NO ACTION / RESTRICT, the actions, deferred
+ones at COMMIT, a partition's) is the owner's of the table it reads or changes, and the owner's rights are the ones asked for:
+SELECT and UPDATE to look a key up, DELETE or UPDATE to act, USAGE of the schema (`exec/ri.rs` `as_owner`). SET ROLE is refused
+inside, names are found by the owner's path, FORCE ROW LEVEL SECURITY doesn't bind the owner there (`SessionState::rls_unforced`,
+part of PL/pgSQL's plan keys). AFTER events and deferred rechecks remember the role that queued them and run as it. A new key's rows
+are checked at once if the caller may read both tables, else each is looked up as the owner (RI_Initial_Check). Golden
+`a369_foreign_key_owner`. Differs on purpose: 18.6 keeps a plan made without FORCE for the owner's next statement of the same
+function, so their policies are skipped there too; ours are not.

@@ -33,6 +33,7 @@ pub mod skipcount;
 pub mod spill;
 mod storedrow;
 pub mod replication;
+pub(crate) mod ri;
 pub mod rowsize;
 pub mod toast;
 pub mod trigger;
