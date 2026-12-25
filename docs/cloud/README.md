@@ -572,7 +572,7 @@ So a compute needs its project's other computes and the WAL route, and nothing e
   request. `RUST_LOG=rolld::auth=debug` lists every route with its access at startup, and
   `crates/rolld/tests/auth.rs` walks that list.
 - **Scoped tokens.** Besides the operator token, rolld takes scoped tokens (`rlt_…`) and OAuth
-  connections from MCP clients (`rlo_…`): the operator builds them (dashboard "MCP & access",
+  connections from MCP clients (`rlo_…`): the operator builds them (dashboard "Connections",
   `roll token create`) with products, resources, actions, expiry and addresses. One evaluator in
   front of every route decides them (docs/permissions.md); roll's MCP server is `/v1/mcp`
   (docs/mcp.md). Their store is the system database's `access` schema.

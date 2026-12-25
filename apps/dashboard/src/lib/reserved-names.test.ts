@@ -22,7 +22,7 @@ describe("reserved names", () => {
   });
 
   it("cover every static file at the top level", () => {
-    for (const f of readdirSync(join(__dirname, "..", "..", "public"))) expect(RESERVED_NAMES, f).toContain(f);
+    for (const f of readdirSync(join(__dirname, "..", "..", "public"))) expect(RESERVED_NAMES, f).toContain(f.toLowerCase());
   });
 
   it("include the names a valid owner could otherwise take", () => {

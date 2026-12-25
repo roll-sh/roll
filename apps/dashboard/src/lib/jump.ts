@@ -20,7 +20,7 @@ interface JumpRow {
   label: string;
   /** What it is, on the right: "Project", "Redis · shop", "Action". */
   hint: string;
-  /** Other words it's found by, not shown ("tokens" finds MCP and access). */
+  /** Other words it's found by, not shown ("tokens" finds Connections). */
   also?: string;
   /** What it's a part of. A search that names only that finds that first, and its parts after everything else. */
   of?: string;
@@ -121,7 +121,7 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?:
   { label: "Repositories", href: "/dashboard/code", kind: "repo" },
   { label: "Inbox", href: "/dashboard/inbox", kind: "repo", also: "notifications mentions replies assigned" },
   { label: "Your previews", href: "/dashboard/previews", kind: "repo", also: "deployments my changes pull requests" },
-  { label: "MCP and access", href: "/dashboard/access", also: "tokens keys oauth connections" },
+  { label: "Connections", href: "/dashboard/access", also: "mcp access tokens keys oauth" },
   { label: "New token", href: "/dashboard/access/new", also: "api key" },
   { label: "Connect a site", href: "/dashboard/access/site", also: "oauth app authorization login with roll client id" },
   { label: "Approvals", href: "/dashboard/access/approvals" },

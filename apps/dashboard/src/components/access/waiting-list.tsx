@@ -168,7 +168,8 @@ function Waiting({ a, close }: { a: Approval; close?: () => void }) {
   const about = aboutAsk(a, known);
   return (
     <Row who={a.grant_name} says={<Asks a={a} about={about} names={names} onOpen={close} />} about={about} onOpen={close}>
-      {a.asked_because && a.method !== "ELEVATE" && <p className="text-subtle">{askedBecause(a.asked_because.kind)}</p>}
+      {/* That its own rules ask is what every one of these is: only another reason is worth a line. */}
+      {a.asked_because && a.asked_because.kind !== "rule" && a.method !== "ELEVATE" && <p className="text-subtle">{askedBecause(a.asked_because.kind)}</p>}
       <div className="flex items-center gap-1.5">
         {review ? (
           <Link href={askHref(a)} onClick={close} className={yes}>

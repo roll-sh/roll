@@ -4,7 +4,7 @@ Every request made with a token, every MCP tool call, and every change to access
 with the decision (allow, ask or deny) and the rule that decided it. Rules:
 [permissions.md, "Audit"](../permissions.md#audit).
 
-In the dashboard: **MCP & access** → **Audit log**.
+In the dashboard: **Connections** → **Everything they did**.
 
 ## Read it
 

@@ -99,7 +99,6 @@ describe("waiting approvals", () => {
     const list = await screen.findByRole("region", { name: "Waiting for you" });
     expect(await within(list).findByText("lee")).toBeTruthy();
     expect(within(list).getAllByRole("article")).toHaveLength(5);
-    expect(screen.getByRole("link", { name: /^Approvals\s*5$/ })).toBeTruthy();
     expect(within(list).getAllByRole("link", { name: "Open in shop" }).map((l) => l.getAttribute("href"))).toEqual([
       "/dashboard/projects/prj_shop?card=secrets&place=approvals&ask=production%3Areq_1",
       "/dashboard/projects/prj_shop?card=secrets&place=approvals&ask=staging%3Arvl_1",

@@ -28,7 +28,7 @@ const dir = new URL("./dist/client", import.meta.url).pathname;
 const assets = serveAssets(dir, fromBucket());
 const files = staticMiddleware({ dir });
 /** Types of files in public/ that srvx's table doesn't know (`curl roll.sh/install.sh | sh`). */
-const TYPES = { ".sh": "application/x-sh" };
+const TYPES = { ".sh": "application/x-sh", ".md": "text/markdown; charset=utf-8" };
 
 const inherited = process.env.ROLL_LISTEN_FDS?.split(",")[0]?.split("=").pop();
 const listen = inherited

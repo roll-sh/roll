@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { auditDays, namedId, sponsorOf, describeAlert, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, gateProgress, rememberable, rememberChoices, rememberCovers, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, tokenSearch, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetFor, presetRules, rulesMissing, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, type Rule, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
+import { auditDays, namedId, sponsorOf, describeAlert, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, gateProgress, rememberable, rememberChoices, rememberCovers, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, tokenSearch, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetRules, rulesMissing, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, type Rule, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
 
 const presets: Preset[] = [
   { id: "read-only", name: "Read only", description: "", rules: [{ product: "*", resources: "*", actions: { read: "allow" } }] },
@@ -36,13 +36,10 @@ describe("access", () => {
     expect(JSON.parse(mcpConfig("vscode", url, "rlt_x").text).mcpServers.roll).toEqual({ type: "http", url, headers: { Authorization: "Bearer rlt_x" } });
   });
 
-  it("reads the consent request, starts from the asked preset, and fills in the project", () => {
+  it("reads the consent request, and fills in the project", () => {
     const ok = parseAuthorize({ client_id: "cli_1", redirect_uri: "http://127.0.0.1:5000/cb", code_challenge: "x".repeat(43), response_type: "code", scope: "read-only" });
     expect("error" in ok).toBe(false);
     expect(parseAuthorize({ client_id: "c", redirect_uri: "r", response_type: "code", code_challenge: "x", code_challenge_method: "plain" })).toHaveProperty("error");
-    expect(presetFor("read-only", presets)?.id).toBe("read-only");
-    expect(presetFor(undefined, presets)?.id).toBe("agent");
-    expect(presetFor("full", [...presets, { id: "full", name: "Full", description: "", rules: [] }])?.id).toBe("agent");
     expect(presetRules(presets[2], "prj_a")[0].resources).toEqual([{ project: "prj_a" }]);
     // Nobody picked a project: no rules yet, never every resource. Every project is said out loud.
     expect(presetRules(presets[2])).toEqual([]);

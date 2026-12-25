@@ -29,7 +29,7 @@ Code it also adds the rule in [Claude Code](#claude-code) to `~/.claude/settings
 `roll mcp config <client>` prints that client's config. `<client>` is `claude-code` (the default),
 `cursor`, `vscode`, `claude-desktop`, `codex` or `json`.
 
-In the dashboard: **MCP & access** → **Connect & tokens** → **Connect an MCP client**, then the
+In the dashboard: **Connections** → **Set it up by hand**, then the
 client's tab. Cursor and VS Code have one-click install links there.
 
 ### Claude Code

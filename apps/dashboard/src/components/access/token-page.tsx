@@ -1,11 +1,14 @@
-import { useEffect, useState } from "react";
+import { ChevronRight } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
 import { accessApi, productName, proposedRule, statusOf, type AgentSees, type Approval, type AuditEvent, type Grant, type Tightened } from "@/lib/access-api";
 import { askSaid, EVERYTHING, wholeRule, type Names } from "@/lib/access-words";
 import { toDo } from "@/lib/reauth";
+import { Collapse } from "../agents/animated-height";
 import { Link } from "../link";
 import { btn, Connecting, EmptyPanel, ErrorNote, Panel, primary } from "../ui";
 import { ClientDiff } from "./client-change";
 import { Saying, Sentence, useNames, usePeople } from "./names";
+import { ConnectionAsks, ConnectionBody, ConnectionTile, heldBecause, isBusy, usePresets } from "./connection";
 import { GrantRow } from "./overview";
 import { TokenLimits } from "./token-limits";
 import { AccessShell, relative, Unread } from "./shell";
@@ -46,23 +49,21 @@ const NONE: Approval[] = [];
 
 function Token({ id }: { id: string }) {
   const { data: g, error, missing, refresh } = usePoll(() => accessApi.token(id), 10_000);
-  const events = usePoll(() => accessApi.audit({ grant: id, limit: 30 }), 15_000);
   const approvals = usePoll(() => accessApi.approvals(undefined, id), 15_000);
   const networks = usePoll(() => ifMine(() => accessApi.networks(id)), 30_000);
   const sees = usePoll(() => ifMine(() => accessApi.agentSees(id)), 60_000);
   const names = useNames(usePeople(), approvals.data ?? NONE);
 
+  const presets = usePresets();
+  const live = !!g && statusOf(g) === "active";
+
   return (
-    <AccessShell tab="overview">
-      <div className="space-y-6">
-        <Link href="/dashboard/access" className="inline-flex min-h-6 items-center text-[12px] text-muted hover:text-fg">
-          ← Tokens and connections
-        </Link>
+    <AccessShell tab="overview" at={g?.name ?? "Connection"}>
+      <div className="space-y-8 pt-2 pb-16">
         {g && (
           <Unread
             reads={[
               { what: "this token", error, refresh, shown: true },
-              { what: "its requests", ...events, shown: events.data !== null },
               { what: "its approvals", ...approvals, shown: approvals.data !== null },
               { what: "where it's used from", ...networks, shown: networks.data !== null },
               { what: "what an agent sees with it", ...sees, shown: sees.data !== null },
@@ -84,35 +85,54 @@ function Token({ id }: { id: string }) {
           )
         ) : (
           <>
-            {statusOf(g) !== "active" && (
-              <p className="rounded-lg border border-line px-4 py-3 text-[13px] text-muted">
-                This token is {statusOf(g)}: nothing below works any more.
-              </p>
-            )}
-            <Panel title="Token">
-              <ul>
-                <GrantRow g={g} refresh={refresh} linked={false} />
-              </ul>
-            </Panel>
-            {g.client_changed && statusOf(g) === "active" && <ClientChanged g={g} change={g.client_changed} approvals={approvals.data ?? []} />}
-            <Panel title="What it may do">
-              <div className="space-y-1 p-5 text-[13px]">
-                {g.rules.map((r, i) => (
-                  <p key={i} className="text-muted">
-                    {wholeRule(r, names)}
-                  </p>
-                ))}
-                {!g.rules.some((r) => wholeRule(r, names) === EVERYTHING) && <p className="text-[12px] text-subtle">{g.ask_otherwise ? "Anything else waits for your approval." : "Anything else is refused."}</p>}
+            <header className="flex items-center gap-4">
+              <ConnectionTile g={g} className="size-12" />
+              <div className="min-w-0">
+                <h1 className="truncate text-[1.75rem] leading-[1.15] font-semibold tracking-[-0.045em]">{g.name}</h1>
+                <p className="mt-0.5 text-[14px] text-muted">
+                  {live ? (heldBecause(g) ?? (isBusy(g) ? "Working now" : g.last_used_at ? `Last used ${relative(g.last_used_at)}` : "Not used yet")) : statusOf(g) === "revoked" ? `Removed ${relative(g.revoked_at)}. It doesn't work any more.` : `Ended ${relative(g.expires_at)}. It doesn't work any more.`}
+                </p>
               </div>
-            </Panel>
-            {statusOf(g) === "active" && <TokenLimits g={g} refresh={refresh} />}
-            {statusOf(g) === "active" && <Proposed g={g} refresh={refresh} names={names} />}
-            {statusOf(g) === "active" && <Temporary g={g} refresh={refresh} names={names} />}
-            {statusOf(g) === "active" && <Tighten g={g} refresh={refresh} names={names} />}
-            {sees.data && <AgentSeesPanel sees={sees.data} />}
-            <Approvals list={approvals.data ?? []} names={names} />
-            <Networks list={networks.data ?? []} />
-            {(events.data || !events.error) && <Requests id={id} events={events.data} names={names} />}
+            </header>
+            {live && <ConnectionAsks asks={(approvals.data ?? []).filter((a) => a.state === "pending" && a.method !== "CLIENT")} />}
+            {g.client_changed && live && <ClientChanged g={g} change={g.client_changed} approvals={approvals.data ?? []} />}
+            {live && <Proposed g={g} refresh={refresh} names={names} />}
+            {live && (
+              <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_24rem] xl:gap-12">
+                <div className="min-w-0 space-y-8">
+                  <ConnectionBody g={g} presets={presets} names={names} refresh={refresh} whole />
+                  <Temporary g={g} refresh={refresh} names={names} />
+                </div>
+                <div id="limits" className="min-w-0">
+                  <TokenLimits g={g} refresh={refresh} />
+                </div>
+              </div>
+            )}
+            <div className="border-y border-line">
+              <Fold title="Details" hint="Its exact rules, name, secret and where it's used from">
+                <div className="space-y-6">
+                  <Panel title="What it may do">
+                    <div className="space-y-1 p-5 text-[13px]">
+                      {g.rules.map((r, i) => (
+                        <p key={i} className="text-muted">
+                          {wholeRule(r, names)}
+                        </p>
+                      ))}
+                      {!g.rules.some((r) => wholeRule(r, names) === EVERYTHING) && <p className="text-[12px] text-subtle">{g.ask_otherwise ? "Anything else waits for your approval." : "Anything else is refused."}</p>}
+                    </div>
+                  </Panel>
+                  <Panel title="Change it exactly">
+                    <ul>
+                      <GrantRow g={g} refresh={refresh} linked={false} />
+                    </ul>
+                  </Panel>
+                  {live && <Tighten g={g} refresh={refresh} names={names} />}
+                  {sees.data && <AgentSeesPanel sees={sees.data} />}
+                  <Approvals list={approvals.data ?? []} names={names} />
+                  <Networks list={networks.data ?? []} />
+                </div>
+              </Fold>
+            </div>
           </>
         )}
       </div>
@@ -347,45 +367,6 @@ function Approvals({ list, names }: { list: Approval[]; names: Names }) {
   );
 }
 
-function Requests({ id, events, names }: { id: string; events: AuditEvent[] | null; names: Names }) {
-  return (
-    <Panel
-      title="What it did"
-      aside={
-        events?.[0]?.client ? (
-          <span className="truncate text-[12px] text-subtle">
-            Last from a client that says it's <bdi>{events[0].client}</bdi>
-          </span>
-        ) : undefined
-      }
-    >
-      {events === null ? (
-        <div className="p-5">
-          <Connecting shape="lines" />
-        </div>
-      ) : events.length === 0 ? (
-        <p className="p-5 text-[12px] text-subtle">None yet.</p>
-      ) : (
-        <ul className="divide-y divide-line">
-          {events.map((e) => (
-            <li key={e.id} className="flex items-baseline gap-3 px-5 py-2 text-[13px] leading-5 text-muted">
-              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
-                <Sentence e={e} names={names} />
-              </span>
-              <span className="shrink-0 text-[12px] text-subtle">{relative(e.at)}</span>
-            </li>
-          ))}
-          <li className="px-5 py-2 text-[12px]">
-            <Link href={`/dashboard/access/audit?grant=${encodeURIComponent(id)}`} className="text-accent hover:underline">
-              Everything it did
-            </Link>
-          </li>
-        </ul>
-      )}
-    </Panel>
-  );
-}
-
 /**
  * What a refused request proposed (roll's `widen` link: `?add=product:action&id=…`): the person
  * allows it, has it ask each time, or lets it be. Nothing changes until they choose.
@@ -441,5 +422,22 @@ function Proposed({
         <ErrorNote error={error} />
       </div>
     </Panel>
+  );
+}
+
+/** A line that opens what's rarely needed. */
+function Fold({ title, hint, children }: { title: string; hint: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section>
+      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="group flex w-full items-center gap-3 py-3.5 text-left text-[13.5px]">
+        <span className="font-medium">{title}</span>
+        <span className="min-w-0 truncate text-subtle max-sm:hidden">{hint}</span>
+        <ChevronRight className={`ml-auto size-4 shrink-0 text-subtle transition-transform duration-150 group-hover:text-fg motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
+      </button>
+      <Collapse open={open}>
+        <div className="pb-6">{children}</div>
+      </Collapse>
+    </section>
   );
 }

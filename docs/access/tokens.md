@@ -1,7 +1,7 @@
 # Tokens
 
 A token is a grant's secret ([Concepts](concepts.md)). It's shown once, when it's made. The
-dashboard has all of this on **MCP & access** → **Connect & tokens**, and each token has its own page,
+dashboard has all of this on **Connections**, and each token has its own page,
 `/dashboard/access/tokens/<id>`.
 
 ## Make one

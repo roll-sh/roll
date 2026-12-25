@@ -2059,29 +2059,6 @@ export function parseAuthorize(search: Record<string, unknown>): AuthorizeReques
   return r;
 }
 
-/** Presets a client's `scope` never preselects: the person picks them on purpose. */
-const NEVER_PRESELECTED = new Set(["full"]);
-
-/**
- * The preset a client's `scope` asks for (the first known one), else the agent preset. A client
- * can't preselect full access: anyone can register a client, so what it asks for is a hint.
- */
-export function presetFor(scope: string | undefined, presets: Preset[]): Preset | undefined {
-  const asked = (scope ?? "").split(/\s+/).filter((s) => s && !NEVER_PRESELECTED.has(s));
-  return presets.find((p) => asked.includes(p.id)) ?? presets.find((p) => p.id === "agent") ?? presets[0];
-}
-
-/**
- * What `roll login`'s page starts from: the preset it asks for, else "Ask me first". `here`: the
- * answer goes back to this very computer. A code can be sent to anybody, so with one it never
- * starts from "Works as you", whatever was asked (the server holds that too).
- */
-export function cliPreset(scope: string | undefined, presets: Preset[], here: boolean): Preset | undefined {
-  const may = here ? presets : presets.filter((p) => p.id !== "as-you");
-  const known = (scope ?? "").split(/\s+/).some((s) => may.some((p) => p.id === s));
-  return presetFor(known ? scope : "developer", may);
-}
-
 /** An error back to the client (the redirect was registered and the request came from it). */
 export function denyRedirect(redirect: string, state?: string, issuer?: string, why = "The user denied the request"): string {
   const u = new URL(redirect);

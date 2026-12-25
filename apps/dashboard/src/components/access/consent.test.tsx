@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Catalog, DeviceRequest, Me, OAuthClient, Rule, StepUp } from "@/lib/access-api";
 import { accountsApi } from "@/lib/accounts-api";
-import { deploysUnasked } from "@/lib/consent";
+import { deploysUnasked, startOf } from "@/lib/consent";
 import { withReauth } from "@/lib/reauth";
 import { MarkStateProvider } from "../mark-state";
 import { Consent as Page } from "./consent";
@@ -23,27 +23,31 @@ const Device = (p: Search) => (
 
 const CLIENT: OAuthClient = { id: "https://claude.ai/oauth/claude-code", name: "Claude Code", redirect_uris: ["http://127.0.0.1:33418/callback"], created_at: 1, last_used_at: null };
 const ME: Me = { kind: "operator", user: { id: "usr_ada", handle: "ada" }, locked: true };
+const FULL: Rule[] = [{ product: "*", resources: "*", actions: { read: "allow", write: "allow", delete: "allow", reveal: "allow", deploy: "allow", admin: "allow" } }];
+const READS: Rule[] = [{ product: "*", resources: "*", actions: { read: "allow" } }];
 const CATALOG: Catalog = {
   products: ["postgres", "apps"],
   actions: ["read", "write", "delete", "reveal", "deploy", "admin"],
-  presets: [{ id: "agent", name: "Agent", description: "Read", rules: [{ product: "*", resources: "*", actions: { read: "allow" } }] }],
+  presets: [
+    { id: "read-only", name: "Read-only", description: "", rules: READS },
+    { id: "agent", name: "Agent", description: "", rules: [{ product: "*", resources: "*", actions: { read: "allow", write: "allow", delete: "ask" } }] },
+    { id: "full", name: "Full access", description: "", rules: FULL },
+  ],
   routes: [],
   operator_only: [],
   api_url: "http://127.0.0.1:7070",
 };
 const proposal = (rule: StepUp["rule"]): StepUp => ({ id: "stp_abc", connection: { id: "tok_conn", name: "Claude Code on laptop", client_id: CLIENT.id }, rule, waits_for_admin: false });
 const CLI: OAuthClient = { id: "roll-cli", name: "roll CLI", first_party: true, redirect_uris: ["http://127.0.0.1:7878/callback"], created_at: 1, last_used_at: null };
-const AS_YOU: Rule[] = [{ product: "*", resources: "*", actions: { read: "allow", write: "allow", deploy: "allow", delete: "ask", reveal: "ask", admin: "ask" } }];
 const ASK_FIRST: Rule[] = [{ product: "*", resources: "*", actions: { read: "allow", write: "ask", deploy: "ask" } }];
 const CLI_CATALOG: Catalog = {
   ...CATALOG,
   presets: [
     ...CATALOG.presets,
-    { id: "as-you", name: "Works as you", description: "", cli_only: true, rules: AS_YOU },
     { id: "developer", name: "Developer's CLI", description: "", cli_only: true, rules: ASK_FIRST },
   ],
 };
-const ASKED: DeviceRequest = { user_code: "XJDS-MRKV", client: CLI, scope: "as-you developer", network: "203.0.113.0/24", same_network: false, created_at: Date.now(), expires_at: Date.now() + 600_000 };
+const ASKED: DeviceRequest = { user_code: "XJDS-MRKV", client: CLI, scope: "developer", network: "203.0.113.0/24", same_network: false, created_at: Date.now(), expires_at: Date.now() + 600_000 };
 const allowDevice = vi.fn(async (_code: string, _a: { rules: Rule[] }) => ({ pending: false }));
 let client = CLIENT;
 let catalog = CATALOG;
@@ -118,11 +122,10 @@ describe("consent: roll's own CLI", () => {
   });
   const sent = (call: unknown) => (call as { rules: Rule[] }).rules;
 
-  it("starts from working as the person where the answer stays on this computer, and one click makes it ask first", async () => {
-    render(<Consent search={search("as-you developer")} />);
-    expect((await screen.findByRole("radio", { name: "Works as you" })).getAttribute("aria-checked")).toBe("true");
-    await userEvent.click(screen.getByRole("button", { name: "I use coding agents here" }));
-    expect(screen.getByRole("radio", { name: "Ask me first" }).getAttribute("aria-checked")).toBe("true");
+  it("starts from full access where the answer stays on this computer, and one click makes it ask first", async () => {
+    render(<Consent search={search("developer")} />);
+    expect((await screen.findByRole("radio", { name: "Full access" })).getAttribute("aria-checked")).toBe("true");
+    await userEvent.click(screen.getByRole("radio", { name: "Ask first" }));
     await userEvent.click(screen.getByRole("button", { name: /^Allow/ }));
     await waitFor(() => expect(authorize).toHaveBeenCalledTimes(1));
     expect(sent(authorize.mock.calls[0][0])).toEqual(ASK_FIRST);
@@ -130,20 +133,32 @@ describe("consent: roll's own CLI", () => {
 
   it("never starts there with a code, which anybody can send, whatever it asked for", async () => {
     render(<Device search={{ code: "XJDS-MRKV" }} />);
-    expect((await screen.findByRole("radio", { name: "Ask me first" })).getAttribute("aria-checked")).toBe("true");
-    expect(screen.getByRole("radio", { name: "Works as you" })).toBeTruthy();
+    expect((await screen.findByRole("radio", { name: "Ask first" })).getAttribute("aria-checked")).toBe("true");
     expect(screen.getByText("XJDS-MRKV")).toBeTruthy();
     expect(screen.getByText(/another network/)).toBeTruthy();
     await userEvent.click(screen.getByRole("button", { name: /^Allow/ }));
     await waitFor(() => expect(allowDevice).toHaveBeenCalledTimes(1));
     expect(sent(allowDevice.mock.calls[0][1])).toEqual(ASK_FIRST);
   });
+});
 
-  it("isn't offered to a client that only calls itself roll's CLI", async () => {
-    client = { ...CLI, id: "cli_other", first_party: false };
-    render(<Consent search={search("as-you developer")} />);
-    expect(await screen.findByRole("button", { name: "Allow roll CLI" })).toBeTruthy();
-    expect(screen.queryByText("Works as you")).toBeNull();
+/** An agent is connected with one yes, with full access; what isn't on this computer starts from asking first. */
+describe("consent: what it starts from", () => {
+  const presets = CATALOG.presets;
+  const every = "read-only agent full";
+  it("is one yes to full access for an app on this computer", async () => {
+    render(<Consent search={search(every)} />);
+    expect((await screen.findByRole("radio", { name: "Full access" })).getAttribute("aria-checked")).toBe("true");
+    await userEvent.click(screen.getByRole("button", { name: "Allow Claude Code" }));
+    await waitFor(() => expect(authorize).toHaveBeenCalledTimes(1));
+    expect((authorize.mock.calls[0][0] as { rules: Rule[] }).rules).toEqual(FULL);
+  });
+  it("keeps to less when the app asked for less, and asks first for a site, or where an admin would have to approve", () => {
+    expect(startOf("", presets, { here: true })?.id).toBe("full");
+    expect(startOf("read-only", presets, { here: true })?.id).toBe("read-only");
+    expect(startOf("full", presets, { here: false })?.id).toBe("agent");
+    expect(startOf(every, presets, { here: false })?.id).toBe("agent");
+    expect(startOf("", presets, { here: true }, () => true)?.id).toBe("agent");
   });
 });
 

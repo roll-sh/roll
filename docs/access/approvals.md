@@ -32,7 +32,7 @@ waits by itself and prints the link.
 
 ## Decide
 
-In the dashboard: **MCP & access** → **Approvals**. Or:
+In the dashboard: **Connections** → **What you allowed**. Or:
 
 ```sh
 roll mcp approvals
