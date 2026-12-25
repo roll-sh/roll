@@ -10,7 +10,7 @@ import { AskAdmins } from "../people";
 import { Pick } from "../settings";
 import { BranchMenu } from "./branch-menu";
 import { calledIn, markOf, rightsOf, useSearch, why } from "./data";
-import { EXPIRES, namesIn } from "./settings-parts";
+import { EXPIRES, MadeWith, namesIn, useMadeWith } from "./settings-parts";
 import { accessOf, snippet, TOOL_NAME, TOOLS, type Access, type Tool } from "./snippets";
 import { sameEyes } from "@/lib/known";
 import { madeUnseen, useShownOnce, useStill } from "../here";
@@ -102,6 +102,7 @@ function Code({ cluster, tool, made, keep }: { cluster: SearchCluster; tool: Too
 
 /** Each thing it's reached by, for a client that asks for them one by one. */
 function Addresses({ cluster: c }: { cluster: SearchCluster }) {
+  const shown = !!useMadeWith(c);
   const rows = [
     ["Address", c.url],
     ["Host", c.host],
@@ -119,7 +120,7 @@ function Addresses({ cluster: c }: { cluster: SearchCluster }) {
           </div>
         ))}
       </dl>
-      <p data-calm="">{`The password of ${c.username} was shown once, when ${c.password_rotated_at ? "it was last changed" : "the cluster was made"}. An app needs only a key.`}</p>
+      <p data-calm="">{`${shown ? "" : `roll can't show the password of ${c.username}. An admin gives it a new one in Settings. `}An app needs only a key.`}</p>
     </div>
   );
 }
@@ -132,6 +133,7 @@ function Ways({ cluster }: { cluster: SearchCluster }) {
   const still = useStill(cluster.id);
   return (
     <>
+      <MadeWith of={cluster} />
       <div className="ns-tools" role="group" aria-label="Language">
         {[...TOOLS, "all" as const].map((t) => (
           <button key={t} className="rp-place" aria-pressed={t === tool} onClick={() => pick(t)}>

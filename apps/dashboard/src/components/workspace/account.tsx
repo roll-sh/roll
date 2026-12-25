@@ -1,10 +1,9 @@
 import { Cable, ChartNoAxesColumn, Check, ChevronsUpDown, KeyRound, LogOut, Settings, UserRound, Users } from "lucide-react";
-import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { Owner } from "@/lib/code-api";
 import { codeShell } from "@/lib/code-shell";
-import { signOut, useSession } from "@/lib/accounts-session";
-import { getToken, setToken, useOperatorToken } from "@/lib/code-token";
+import { useSession } from "@/lib/accounts-session";
+import { useOperatorToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
 import { useSigninHref } from "@/lib/signin-href";
 import { seedColor } from "@/lib/agents-identity";
@@ -13,6 +12,7 @@ import { tint } from "../agents/identity";
 import { chooseOwner, useShownOwner } from "../agents/use-connection";
 import { openGatewayMe } from "../agents/gateway/popup-state";
 import { useDismiss, walkArrows } from "@/components/menu-keys";
+import { signOutHere } from "../sign-out-here";
 import { formatUsd } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";
 
@@ -36,16 +36,9 @@ export function PersonAvatar({ name, size = 22 }: { name: string; size?: number 
  * with the owner to work as (admins can be any), Connections (tokens, approvals, the audit log;
  * Home's "Connect an agent" makes a new one), the agents' settings and signing out.
  */
-/** Signing out: the token this browser kept and the session, both (the account menu and ⌘K). */
-export async function signOutHere(signedIn: boolean) {
-  if (getToken()) setToken(null);
-  if (signedIn) await signOut();
-}
-
 export function AccountMenu() {
   const shown = useShownOwner();
   const session = useSession();
-  const navigate = useNavigate();
   const user = session.status === "signed_in" ? session.user : null;
   const operator = useOperatorToken();
   const billing = useContextBilling();
@@ -180,10 +173,9 @@ export function AccountMenu() {
           <Settings className="size-3.5" /> Agent settings
         </button>
         <button
-          onClick={async () => {
+          onClick={() => {
             setOpen(false);
-            await signOutHere(!!user);
-            navigate({ href: "/signin" });
+            void signOutHere("/signin");
           }}
           className={`${item} text-muted hover:text-fg`}
         >

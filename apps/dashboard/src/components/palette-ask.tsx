@@ -20,7 +20,7 @@ import { goToOne } from "./ask-line";
 import type { Typed } from "./palette";
 import { BotAvatar } from "./bots/bot-avatar";
 import { Face } from "./resource/face";
-import { signOutHere } from "./workspace/account";
+import { signOutHere } from "./sign-out-here";
 import { openNewProject } from "./workspace/new-project-open";
 import { useRunsRoll } from "@/lib/runs-roll";
 import { openNewBot } from "./bots/new-bot-open";
@@ -71,7 +71,7 @@ export function PaletteAsk({ kind, onClose, typed, onHere }: { /** Opened with e
     "new-project": openNewProject,
     "new-bot": () => openNewBot(),
     "agent-settings": () => showAgents({ kind: "settings", target: "owner" }),
-    "sign-out": () => void signOutHere(session.status === "signed_in").then(() => navigate({ href: "/signin" })),
+    "sign-out": () => void signOutHere("/signin"),
   };
   const to: AskTo | null = asking
     ? {

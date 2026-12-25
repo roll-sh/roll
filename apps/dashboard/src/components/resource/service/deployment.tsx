@@ -133,6 +133,8 @@ function Why({ desk, d }: { desk: Desk; d: Deployment }) {
   const [says, setSays] = useState<Explanation>();
   const [asking, setAsking] = useState(false);
   const { why, fix } = whyFailed(d);
+  // Node signs off with its version after every error, which says nothing of why. A build has it after its step.
+  const printed = d.error_detail?.replace(/(^| \()its last output: Node\.js v[^\s)]+\)?$/, "");
   // The model that reads it is the one of a repository's owner.
   const explains = d.explainable ?? app.service.value?.source.kind === "repo";
   const ask = async (again: boolean) => {
@@ -148,8 +150,7 @@ function Why({ desk, d }: { desk: Desk; d: Deployment }) {
     <section className="ap-why">
       {why && <strong>{why}</strong>}
       {fix && <p>{fix}</p>}
-      {/* Node signs off with its version after every error, which says nothing of why. */}
-      {d.error_detail && !/^its last output: Node\.js v\S+$/.test(d.error_detail) && <pre>{d.error_detail}</pre>}
+      {printed && <pre>{printed}</pre>}
       {says && (
         <>
           <strong>{says.summary}</strong>

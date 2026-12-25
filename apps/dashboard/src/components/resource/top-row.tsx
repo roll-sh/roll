@@ -84,6 +84,8 @@ export function TopRow({ name, sub, logo, where, state, tone, note, onState, pla
   const add = actions.find((a) => a.id === ADD);
   const back = `Back to ${useContext(Here)?.address.only ? "Home" : project.name || "the canvas"}`;
   const called = name || card.name || undefined;
+  /** Not said twice: a card nobody can read has only its kind for a name. */
+  const kind = labelOf(card.kind);
   const { link } = usePageAddress();
   const { place, to, visit } = useWhere(places);
   const menu = useContext(ShellMenu);
@@ -112,7 +114,7 @@ export function TopRow({ name, sub, logo, where, state, tone, note, onState, pla
         <Face kind={card.kind} logo={logo ?? card.logo} />
         <div>
           <strong>
-            {called ?? <Blank />} <i>{labelOf(card.kind)}</i>
+            {called ?? <Blank />} {kind !== called && <i>{kind}</i>}
           </strong>
           {where ? <Where text={where} /> : <p>{sub ?? card.sub}</p>}
         </div>
@@ -123,7 +125,7 @@ export function TopRow({ name, sub, logo, where, state, tone, note, onState, pla
           {noted && <Said tone="bad">{noted}</Said>}
         </State>
       )}
-      <nav aria-label={called ?? labelOf(card.kind)}>
+      <nav aria-label={called ?? kind}>
         {places
           .filter((p) => !p.more)
           .map((p) => (

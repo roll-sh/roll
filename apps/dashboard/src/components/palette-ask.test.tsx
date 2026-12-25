@@ -63,7 +63,7 @@ it("only goes places on a roll without agents", async () => {
   expect(screen.queryAllByRole("option")).toEqual([]);
   await userEvent.clear(box);
   await userEvent.type(box, "audit");
-  expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([expect.stringContaining("Audit log")]);
+  expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([expect.stringContaining("Everything they did")]);
 });
 
 it("lists every one of a kind when it's opened with one, what's down first, and asks nobody", async () => {

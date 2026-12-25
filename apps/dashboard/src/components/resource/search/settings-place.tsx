@@ -3,6 +3,7 @@ import { ArrowRight } from "lucide-react";
 import { Switch } from "@/components/agents/ui/switch";
 import { confirmAction } from "@/components/confirm-dialog";
 import { formatCount } from "@/lib/format-count";
+import { dropPassword } from "@/lib/new-password";
 import { formatBytes } from "@/lib/roll-api";
 import { IDLE_OPTIONS, searchApi, type IpRule } from "@/lib/search-api";
 import { workspace } from "@/lib/workspace-store";
@@ -26,7 +27,7 @@ import { Elsewhere } from "./settings-elsewhere";
 import { Keys } from "./settings-keys";
 import { Log } from "./settings-log";
 import { Others } from "./settings-others";
-import { AddForm, Input, Is, ShownOnce, useSave, useWait, type Kept } from "./settings-parts";
+import { AddForm, Input, Is, MadeWith, ShownOnce, useMadeWith, useSave, useWait, type Kept } from "./settings-parts";
 import { WebPages } from "./settings-web";
 import { useShownOnce } from "../here";
 import "../nosql/settings.css";
@@ -149,13 +150,16 @@ function Protected({ kept }: { kept: Kept }) {
 function Password() {
   const { cluster: c, all, again } = useSearch();
   const [made, keep] = useShownOnce<string>("the new password");
+  const first = !!useMadeWith(c);
   const { busy, run, no } = useWait();
   const apps = useApps();
   const change = async () => {
     const use = apps.length ? ` ${names(apps)} ${apps.length === 1 ? "connects" : "connect"} to it: with a key of ${apps.length === 1 ? "its" : "their"} own nothing changes, with this password ${apps.length === 1 ? "it needs" : "they need"} the new one.` : "";
     if (!(await confirmAction(`Give ${inFull(all, c)} a new password? Whatever uses the old one is refused from the next request on. Keys go on working.${use}`, { action: "New password", danger: true }))) return;
     await run("password", async () => {
-      keep((await searchApi.rotatePassword(c.id)).password || undefined);
+      const { password } = await searchApi.rotatePassword(c.id);
+      dropPassword(c.id);
+      keep(password || undefined);
       void again();
     });
   };
@@ -163,7 +167,7 @@ function Password() {
     <Setting
       id="password"
       name={all.length > 1 ? `Password of ${calledIn(all, c)}` : "Password"}
-      hint={`Of its own user ${c.username}, who may do everything. ${c.password_rotated_at ? `Changed on ${moment(c.password_rotated_at)}.` : "It was shown when it was made."} An app needs only a key.`}
+      hint={`Of its own user ${c.username}, who may do everything. ${c.password_rotated_at ? `Changed on ${moment(c.password_rotated_at)}.` : first ? "It's shown here once." : "roll can't show it, but gives it a new one."} An app needs only a key.`}
       control={
         !made && (
           <button type="button" className="ls-button" disabled={!!busy} onClick={() => void change()}>
@@ -172,6 +176,7 @@ function Password() {
         )
       }
     >
+      <MadeWith of={c} />
       {made && <ShownOnce title="It has a new password" all={[{ name: "User", value: c.username, open: true }, { name: "Password", value: made }]} done={() => keep(undefined)} />}
       {no}
     </Setting>

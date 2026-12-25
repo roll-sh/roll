@@ -9,6 +9,7 @@ import { openHref } from "@/components/resource/address";
 import { appLogo } from "./app-logo";
 import type { Logo } from "./logos";
 import type { Look } from "./look";
+import { holdsPassword } from "./new-password";
 import { resourceKey } from "./resource-key";
 import type { Upstream } from "./mcp-gateway-api";
 import { standingOf, upstreamsApi } from "./mcp-upstreams";
@@ -698,15 +699,15 @@ export function nextName(name: string, taken: ReadonlySet<string>) {
   for (let i = 2; ; i++) if (!taken.has(`${base}-${i}`)) return `${base}-${i}`;
 }
 
-/** What a new one is asked to be, beside its name, that can't be changed once it's made. What's left out is roll's own choice. */
-export type Like = { pg_version?: number; dialect?: NosqlDb["dialect"]; datacenter?: string; rack?: string; cluster_name?: string; queue_type?: string };
+/** What a new one is asked to be, beside its name. What's left out is roll's own choice. `backups`: false leaves out a search cluster's daily copy. */
+export type Like = { backups?: false; pg_version?: number; dialect?: NosqlDb["dialect"]; datacenter?: string; rack?: string; cluster_name?: string; queue_type?: string };
 
 /** What a create answers when the thing was made and couldn't be put in its project: why, in a sentence. */
 export const outsideWhy = (answer: object) => (answer as { workspace_error?: string }).workspace_error?.replace(/^(created|restored), but not put in the workspace project: /, "");
 
 /** Creates the resource in its product: its ref, and why it isn't in the project where rolld says so. `projectId`: the
  * project it's made in, which every product is told: a member's role there decides, and its people get in. */
-export async function createResource(kind: ResourceKind, name: string, projectId?: string, { pg_version, queue_type, ...nosql }: Like = {}): Promise<{ ref: string; outside?: string }> {
+export async function createResource(kind: ResourceKind, name: string, projectId?: string, { pg_version, queue_type, backups, ...nosql }: Like = {}): Promise<{ ref: string; outside?: string }> {
   const is = (ref: string, answer: object) => ({ ref, outside: outsideWhy(answer) });
   const id = <T extends { id: string }>(made: T) => is(made.id, made);
   switch (kind) {
@@ -722,8 +723,12 @@ export async function createResource(kind: ResourceKind, name: string, projectId
     }
     case "nosql":
       return id(await nosqlDatabasesApi.create({ name, ...nosql }, projectId));
-    case "search":
-      return id(await clustersApi.create(name, {}, projectId));
+    case "search": {
+      const hold = holdsPassword();
+      const made = await clustersApi.create(name, backups === false ? { backups } : {}, projectId);
+      hold(made.id, made.password);
+      return id(made);
+    }
     case "queue": {
       const made = await qapi.createVhost({ name, default_queue_type: queue_type }, projectId);
       return is(made.ref ?? made.name, made);

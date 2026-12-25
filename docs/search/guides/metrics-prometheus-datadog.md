@@ -21,7 +21,8 @@ Datadog Agent 7 parse.
 ## 1. Make a token that can read one cluster
 
 A scraper needs only `read` on the cluster. Make a token for it in the dashboard
-(**Access → New token**: product Search, the cluster, Read) or from a terminal:
+(**Connections → Make a key → Choose exactly what it can do**: product Search, the cluster, Read) or
+from a terminal:
 
 ```sh
 roll token create prometheus --product search --resource srch_… --allow read

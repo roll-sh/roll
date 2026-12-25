@@ -1,8 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { ConfirmHost } from "@/components/confirm-dialog";
+import { notifyTokenChanged } from "@/lib/code-token";
 import type { SearchCluster } from "@/lib/search-api";
+import { createResource } from "@/lib/workspace-resources";
 import type { Can } from "../page";
 import { First } from "./connect";
 import { SearchHere, useBranches } from "./data";
@@ -39,7 +41,7 @@ beforeEach(() => {
       if (path === "/request") return { status: 200, body: JSON.stringify(body.path === "/_security/api_key" ? { api_keys: [{ id: "k_0", name: "shop", creation: 1, invalidated: false }] } : {}) };
       if (path === "/password") return { ...c, password: KEY };
       if (path === "") return c;
-      if (pathname === "/v1/search/clusters") return [c];
+      if (pathname === "/v1/search/clusters") return reads ? [c] : { ...c, password: KEY };
       return reads ? undefined : {};
     };
     const answer = answers();
@@ -151,6 +153,45 @@ it("goes back in time only once its name is typed", async () => {
   fireEvent.change(sure.getByRole("textbox"), { target: { value: "catalog" } });
   fireEvent.click(sure.getByRole("button", { name: "Take it back" }));
   await waitFor(() => expect(sent.map(([what]) => what)).toEqual(["POST /reset"]));
+});
+
+it("puts back what it held only once its name is typed, from that copy", async () => {
+  render(<Page first />);
+  void here!.putBack({ ...c, id: "sc_copy", name: "catalog-undo-x1", parent_id: "sc_1", parent_at: 1000 } as SearchCluster);
+  const sure = await asked(/no copy of that is kept/);
+  expect(sure.getByRole("button", { name: "Put it back" })).toBeDisabled();
+  fireEvent.submit(sure.getByRole("textbox"));
+  expect(sent).toEqual([]);
+  fireEvent.change(sure.getByRole("textbox"), { target: { value: "catalog" } });
+  fireEvent.click(sure.getByRole("button", { name: "Put it back" }));
+  await waitFor(() => expect(sent).toEqual([["POST /reset", { from: "sc_copy" }]]));
+});
+
+it("shows whoever made it its password, covered, until they have it, and nobody who signs in after them", async () => {
+  const stored = () => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, location.href, history.state]);
+  expect(await createResource("search", "catalog", "prj_a", { backups: false })).toEqual({ ref: "sc_1", outside: undefined });
+  expect(sent.splice(0)).toEqual([["POST /v1/search/clusters", { name: "catalog", backups: false }]]);
+  const { container, unmount } = render(<Page first />);
+  const box = within(screen.getByText("Its password").closest<HTMLElement>(".se-once")!);
+  expect(container.innerHTML).not.toContain(KEY);
+  fireEvent.click(box.getByRole("button", { name: "Show" }));
+  expect(container.innerHTML).toContain(KEY);
+  expect(stored()).not.toContain(KEY);
+  unmount();
+  // It's still there when they come back, until they say they have it.
+  render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "I have it" }));
+  expect(screen.queryByText("Its password")).toBeNull();
+  cleanup();
+
+  await createResource("search", "catalog", "prj_a");
+  expect(sent).toEqual([["POST /v1/search/clusters", { name: "catalog" }]]);
+  // The answer to what the one before them made comes late.
+  const late = createResource("search", "catalog", "prj_a");
+  act(() => notifyTokenChanged());
+  await act(async () => void (await late));
+  render(<Page first />);
+  expect(screen.queryByText("Its password")).toBeNull();
 });
 
 const LOST = [

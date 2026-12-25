@@ -68,13 +68,13 @@ token, through the same gate as any other request. So:
   log validation is: `roll access audit verify [--file export.jsonl --jwks keys.json [--allow-unsigned-tail]] [--since TIME]`
   says where it breaks, if it does ([Tamper evidence](permissions.md#tamper-evidence);
   `GET /v1/access/audit/digests` has no tool, see `no-tool.txt`). The same rows add up to how agents use the server
-  (`GET /v1/access/activity`, `access_activity`, the access page's Agent activity): per tool its
+  (`GET /v1/access/activity`, `access_activity`, Agent activity on `/dashboard/access/audit`): per tool its
   calls, refused and failed ones, average, median, 95th percentile and longest duration and last
   call, per connection and per day, 1-30 days back; a person sees their own connections' only.
   When a tool's server errors jump (10 or more 5xx answers in 15 minutes, a quarter or more of its
   calls and three times its rate over the day before), every admin is mailed and it's posted where
   approvals go, by one node, at most once in six hours per tool; it's kept for the operator's feed
-  too (`GET /v1/access/alerts`, MCP Events' `access.alert`), and the access page lists the latest
+  too (`GET /v1/access/alerts`, MCP Events' `access.alert`), and that page lists the latest
   alerts beside Agent activity (a token's links to it).
 
 roll code had an MCP server of its own at `/v1/code/mcp`, and it stays for roll code owner tokens
@@ -1088,7 +1088,7 @@ tool's `approval_pending` answer (`flow`). The audit row's decision is `ask (flo
   about, and nothing lets a later call through.
 - The person sees what goes out. An upstream's tool call's approval keeps `{tool, arguments}`: the
   arguments the agent sends, redacted as any request's body is (a secret-named field redacted,
-  strings cut at 2 KiB), and the access page shows them as the agent's own words. The request hash
+  strings cut at 2 KiB), and the approval's page shows them as the agent's own words. The request hash
   binds the exact arguments. A chat card or mail about it keeps only their keys and each one's
   length (`redacts_body: ["arguments"]` on the call's catalogue row), as a SQL body's.
 - A tool the guard can hold takes the `approval` argument whatever the token's rules say
@@ -1099,7 +1099,7 @@ tool's `approval_pending` answer (`flow`). The audit row's decision is `ask (flo
 - roll's own quiet work for a grant (an MCP Events delivery, a completion) is refused rather than
   asked, as every ask of it is.
 
-**The policy** (`PUT /v1/access/policy`, the access page's policy, Terraform's
+**The policy** (`PUT /v1/access/policy`, **Connections → Rules for your team**, Terraform's
 `roll_access_policy`): `flow_guard` is `ask` (the default), `refuse` (the call is refused, `403
 {"code": "flow_guard", "flow": …}`) or `off`, and `flow_guard_acts` is what else it holds (below). Calls of the API itself are never guarded: a
 script's flow is the code a person wrote, and CI doesn't read strangers' text to decide what to
@@ -2259,7 +2259,7 @@ scope="…"` (RFC 6750). Decided 2026-12-10:
   count them: "it asked for N more scopes", "approve N scopes there". The connection's stored `why`
   and the 403 for the operator's own credential do too. Decided 2026-12-15 (safest; the review's
   rule named plain words, which let its own example through). Decided 2026-12-14: the 409 carries what the upstream asked for, as it wrote it, in `wanted_scopes`:
-  `{outside: true, upstream_text}`, an outside record that lockdown withholds. The access page
+  `{outside: true, upstream_text}`, an outside record that lockdown withholds. The dashboard
   shows the scopes connecting again asks for as the upstream's words.
 - Only the person widens it: they connect again signed in to roll, in their browser, and
   `…/connect` asks for the union. roll never asks the authorization server for more on its own,

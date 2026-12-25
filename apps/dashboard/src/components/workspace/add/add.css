@@ -71,6 +71,14 @@
 .ad-field .ad-chips button[aria-checked="true"] { border-color: var(--accent); color: var(--fg); }
 .ad-field .ad-chips .ad-quiet { border-color: transparent; color: var(--subtle); }
 .ad-field .ad-chips button:hover { color: var(--fg); }
+.ad-turn { display: grid; gap: 4px; padding: 0 10px 12px 44px; }
+.ad-field .ad-turn button { justify-self: start; gap: 8px; height: 26px; padding: 0; color: var(--fg); }
+.ad-field .ad-turn button:hover { background: none; }
+.ad-turn i { width: 28px; height: 16px; padding: 2px; border-radius: 8px; background: color-mix(in oklab, var(--fg) 16%, transparent); transition: background-color 0.15s; }
+.ad-turn i::after { content: ""; display: block; width: 12px; height: 12px; border-radius: 6px; background: white; transition: translate 0.15s; }
+.ad-turn [aria-checked="true"] i { background: var(--accent); }
+.ad-turn [aria-checked="true"] i::after { translate: 12px; }
+.ad-field .ad-turn p { padding: 0; font-size: 12.5px; line-height: 18px; text-wrap: pretty; }
 .ad-asks { display: grid; gap: 6px; padding: 0 10px 12px 44px; }
 .ad-asks label { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); align-items: center; gap: 10px; }
 .ad-asks label:has(button) { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto; }
@@ -155,6 +163,7 @@
   .ad-asks label, .ad-asks label:has(button) { grid-template-columns: 1fr; gap: 4px; }
   .ad-field .ad-asks button { height: 40px; }
   .ad-asks input { height: 42px; }
+  .ad-field .ad-turn button { height: 40px; font-size: 13.5px; }
   .ad-tiles { grid-template-columns: repeat(min(4, var(--columns)), 1fr); }
   /* No room for the version beside the mark: the arrow alone. */
   .ad-field .ad-tiles .ad-corner { font-size: 0; }
@@ -165,4 +174,5 @@
 @media (prefers-reduced-motion: reduce) {
   .ad-field, .ad-place .ad-field, .ad-back, .ad-back[data-dim] { animation: none; }
   .ad-spin { animation-duration: 2.4s; }
+  .ad-turn i, .ad-turn i::after { transition: none; }
 }

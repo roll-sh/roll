@@ -51,7 +51,9 @@ it("tells a folder from the start of a name", () => {
 });
 
 it("says what a shorter time in the trash takes before it's saved, and offers no Undo for it", async () => {
-  const day = (ago: number, size: number, locked = 0) => ({ key: `f${ago}`, size, deleted_at: Date.now() - ago * DAY, expires_at: Date.now() + (locked || 7 - ago) * DAY });
+  // One clock for all: a file that stays a millisecond longer than the others counts as locked.
+  const now = Date.now();
+  const day = (ago: number, size: number, locked = 0) => ({ key: `f${ago}`, size, deleted_at: now - ago * DAY, expires_at: now + (locked || 7 - ago) * DAY });
   vi.spyOn(storageApi, "trash").mockResolvedValue({ objects: [day(0.5, 1024), day(2, 2048), day(5, 2048), day(6, 9999, 30)], hidden: { objects: 0, prefixes: 0 }, next_cursor: null } as unknown as Awaited<ReturnType<typeof storageApi.trash>>);
   const saved = vi.spyOn(storageApi, "updateBucket").mockResolvedValue(bucket);
   Object.assign(bucket, { versioning: "Enabled", trash_bytes: 15119 });

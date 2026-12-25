@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { accessApi, productName, proposedRule, statusOf, type AgentSees, type Approval, type AuditEvent, type Grant, type Tightened } from "@/lib/access-api";
 import { askSaid, EVERYTHING, wholeRule, type Names } from "@/lib/access-words";
 import { toDo } from "@/lib/reauth";
+import { useTitle } from "@/lib/use-title";
 import { Collapse } from "../agents/animated-height";
 import { Link } from "../link";
 import { btn, Connecting, EmptyPanel, ErrorNote, Panel, primary } from "../ui";
@@ -56,6 +57,7 @@ function Token({ id }: { id: string }) {
 
   const presets = usePresets();
   const live = !!g && statusOf(g) === "active";
+  useTitle(g && `${g.name} · Connections`);
 
   return (
     <AccessShell tab="overview" at={g?.name ?? "Connection"}>

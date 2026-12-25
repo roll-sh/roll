@@ -240,7 +240,8 @@ function Apps({ kept }: { kept: Kept }) {
       { say: () => said },
     );
     set(undefined);
-    if (!elsewhere) return;
+    // A yes that was refused leaves the address too, to change or to add again.
+    if (!elsewhere) return "move" in app && !said ? false : undefined;
     kept.done();
     if (!("url" in app)) return;
     if (!(await confirmAction(moves(elsewhere), { action: "Move it", danger: elsewhere.schedules.length + elsewhere.functions.length > 0 }))) return false;
@@ -471,22 +472,26 @@ function useConnected(base: string | null) {
 
 /** The live deployments of the services here from before a moment: the last change of the keys, so they don't have the new ones. */
 type Behind = Connected & { envs: EnvironmentSummary[]; going: boolean };
+/** `unseen`: gone, or in a project this person can't open, so nothing says which keys they have. */
+type Deployed = { late: Behind[]; unseen: readonly Connected[] };
 const goes = ["queued", "building", "deploying"];
 const useBehind = (base: string, services: readonly Connected[], before: number | undefined) =>
-  useKnown<Behind[]>(before && services.length ? `${base}/stats?behind=${before},${services.map((s) => s.id)}` : null, {
+  useKnown<Deployed>(before && services.length ? `${base}/stats?behind=${before},${services.map((s) => s.id)}` : null, {
     every: 5000,
     read: async () => {
       const all = await Promise.all(
         services.map(async (s) => {
-          // Gone, or in a project this person can't open: not theirs to deploy.
           const environments = await appsApi.service(s.id).then((it) => it.environments, (e) => {
-            if (e instanceof ApiError && (e.status === 404 || e.status === 403)) return [];
+            if (e instanceof ApiError && (e.status === 404 || e.status === 403)) return undefined;
             throw e;
           });
-          return { s, envs: environments.filter((e) => !e.ephemeral && e.active && e.active.created_at < before!) };
+          return { s, envs: environments?.filter((e) => !e.ephemeral && e.active && e.active.created_at < before!) };
         }),
       );
-      return all.filter(({ envs }) => envs.length).map(({ s, envs }) => ({ ...s, envs, going: envs.some((e) => goes.includes(e.latest?.status ?? "")) }));
+      return {
+        late: all.flatMap(({ s, envs }) => (envs?.length ? { ...s, envs, going: envs.some((e) => goes.includes(e.latest?.status ?? "")) } : [])),
+        unseen: all.flatMap(({ s, envs }) => (envs ? [] : s)),
+      };
     },
   });
 
@@ -512,9 +517,23 @@ function Signing({ kept }: { kept: Kept }) {
   const viewer = useViewer();
   /** Somebody else changed them while this was open: who, and `null` when nothing says. */
   const [other, meanwhile] = useState<string | null>();
-  const behind = useBehind(base, services, changed ?? (made && runs));
-  const late = behind.value ?? [];
+  const before = changed ?? (made && runs);
+  const behind = useBehind(base, services, before);
+  const { late = [], unseen = [] } = behind.value ?? {};
   const lateNames = listed(late.map((s) => s.name));
+  const settled = ready && !(before && services.length && !behind.value && !behind.error);
+  const seen = behind.value ? services.filter((s) => !unseen.some((u) => u.id === s.id)) : [];
+  const keysNow = first ? "both keys" : "the new keys";
+  /** Why a change may lock out a service that nothing here shows. */
+  const unsure = !made || !settled
+    ? ""
+    : unread || (services.length > 0 && !behind.value)
+    ? `roll couldn't check whether every service that's connected has ${keysNow}.`
+    : unseen.length === 1
+    ? `You can't open ${unseen[0]!.name}, so roll can't say whether it has ${keysNow}. If it's still there, somebody in its project can tell you.`
+    : unseen.length
+    ? `You can't open ${listed(unseen.map((s) => s.name))}, so roll can't say whether they have ${keysNow}. If they're still there, somebody in their projects can tell you.`
+    : "";
   /** Such a server gives a service only the current one, so after a change each refuses its calls until it's deployed. */
   const cut = made ? [] : services;
   const all = !made && unread;
@@ -531,13 +550,13 @@ function Signing({ kept }: { kept: Kept }) {
     // Whoever has neither of the two there are now has none after another change.
     const breaks = late.length > 0 || cuts;
     const question = !made
-      ? `Change the signing keys? ${cuts ? `${all ? "Every service that's connected" : cutNames} ${one ? "refuses" : "refuse"} roll's calls from then on, until ${one ? "it's" : "they're"} deployed again. ` : ""}An app that ${cuts ? "runs elsewhere and " : ""}only has the current key refuses roll's calls until it has both new ones. If somebody else has the keys, change them a second time once your apps have the new ones. This can't be undone.`
+      ? `Change the signing keys? ${cuts ? `${all ? "Every service that's connected" : cutNames} ${one ? "refuses" : "refuse"} roll's calls from then on, until ${one ? "it's" : "they're"} deployed again. ` : ""}An app that ${cuts ? "runs elsewhere and " : ""}only has the current key refuses roll's calls until it has both new ones. If somebody else has the keys, change them a second time once your apps have the new ones.`
       : first && breaks
-      ? `Change them now? ${lateNames} may only have the current one, and then ${late.length === 1 ? "refuses" : "refuse"} roll's calls until ${late.length === 1 ? "it's" : "they're"} deployed. This can't be undone.`
+      ? `Change them now? ${lateNames} may only have the current one, and then ${late.length === 1 ? "refuses" : "refuse"} roll's calls until ${late.length === 1 ? "it's" : "they're"} deployed.`
       : breaks
-      ? `Change them now? ${lateNames} ${late.length === 1 ? "hasn't" : "haven't"} been deployed since the last change, and ${late.length === 1 ? "refuses" : "refuse"} roll's calls until ${late.length === 1 ? "it is" : "they are"}. This can't be undone.`
-      : `Change the signing keys${again ? " again" : ""}? The next one becomes the current one, and there's a new next one. An app that only has the current one refuses roll's calls until it has both new ones. This can't be undone.`;
-    if (!(await confirmAction(question, { action: "Change them", danger: breaks }))) return;
+      ? `Change them now? ${lateNames} ${late.length === 1 ? "hasn't" : "haven't"} been deployed since the last change, and ${late.length === 1 ? "refuses" : "refuse"} roll's calls until ${late.length === 1 ? "it is" : "they are"}.`
+      : `Change the signing keys${again ? " again" : ""}? The next one becomes the current one, and there's a new next one. An app that only has the current one refuses roll's calls until it has both new ones.`;
+    if (!(await confirmAction(`${question}${unsure && ` ${unsure}`} This can't be undone.`, { action: "Change them", danger: breaks || !!unsure }))) return;
     ask(false);
     meanwhile(undefined);
     let taken = false;
@@ -585,7 +604,7 @@ function Signing({ kept }: { kept: Kept }) {
         !again &&
         !why && (
           // Only a server that keeps when they changed can lead through a second time.
-          <button className="ls-button" disabled={!ready || (!signed.value && !signed.error)} onClick={() => (made ? ask(true) : void change(false))}>
+          <button className="ls-button" disabled={!settled || (!signed.value && !signed.error)} onClick={() => (made ? ask(true) : void change(false))}>
             Change them
           </button>
         )
@@ -599,13 +618,13 @@ function Signing({ kept }: { kept: Kept }) {
       {why && !again && (
         <div className="tk-why" role="group" aria-label="Why do they change?" onKeyDown={unlessHeld}>
           <p>Why do they change?</p>
-          <button className="ls-button" onClick={() => void change(true)}>
+          <button className="ls-button" disabled={!settled} onClick={() => void change(true)}>
             Somebody left
           </button>
-          <button className="ls-button" onClick={() => void change(true)}>
+          <button className="ls-button" disabled={!settled} onClick={() => void change(true)}>
             One leaked
           </button>
-          <button className="ls-button" onClick={() => void change(false)}>
+          <button className="ls-button" disabled={!settled} onClick={() => void change(false)}>
             Just to have new ones
           </button>
           <button className="ls-button" data-quiet="" autoFocus onClick={() => ask(false)}>
@@ -626,14 +645,15 @@ function Signing({ kept }: { kept: Kept }) {
           <p>Whoever had the old keys can still call your apps as if they were roll. It takes two changes to end that.</p>
           <ol>
             <li data-done="">Changed the first time {since(changed!)}</li>
-            <li data-done={services.length > 0 && behind.value && !late.length ? "" : undefined}>
-              {late.length ? `Deploy ${lateNames}, then come back` : services.length && behind.value ? `${listed(services.map((s) => s.name))} ${services.length === 1 ? "has" : "have"} the new keys` : "Give your apps both new keys, then come back"}
+            <li data-done={seen.length > 0 && !late.length && !unsure ? "" : undefined}>
+              {late.length ? `Deploy ${lateNames}, then come back` : seen.length ? `${listed(seen.map((s) => s.name))} ${seen.length === 1 ? "has" : "have"} the new keys` : "Give your apps both new keys, then come back"}
               {late.length > 0 && <Lines>{rows}</Lines>}
+              {unsure && <small>{unsure}</small>}
               {services.length > 0 && <small>An app that runs elsewhere gets both by hand.</small>}
             </li>
             <li>
               Change them the second time
-              <button className="ls-button" onClick={() => void change(false)}>
+              <button className="ls-button" disabled={!settled} onClick={() => void change(false)}>
                 Change them again
               </button>
             </li>

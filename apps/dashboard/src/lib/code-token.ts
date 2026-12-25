@@ -9,6 +9,7 @@ import { useSyncExternalStore } from "react";
 import { forgetEarly } from "./prefetch";
 import { writeHint } from "./signed-in-hint";
 import { stashReturn } from "./return-to";
+import { isLeaving } from "./whose-tab";
 
 const KEY = "roll.code.token";
 /** "1" while the saved token is the operator's. */
@@ -145,6 +146,8 @@ export function requestSignIn() {
 }
 
 function openSignIn() {
+  // Signed out just now, and on the way to where that leads.
+  if (isLeaving()) return;
   // In the dashboard, the sign-in page (it takes the operator token only while no sign-in is set up); elsewhere, the token prompt.
   const { pathname, search } = window.location;
   if (pathname === "/dashboard" || pathname.startsWith("/dashboard/")) {

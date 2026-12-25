@@ -1,5 +1,5 @@
 /**
- * What a waiting request is about, for everywhere one is shown (the approvals page, the top bar's list, the access page's block, Home, a
+ * What a waiting request is about, for everywhere one is shown (the approvals page, the top bar's list, Connections' block, Home, a
  * browser's notice): what the thing is and where, who uses it, and what a delete takes with it. Said from what the workspace knows of its
  * cards, and nothing where it doesn't.
  */

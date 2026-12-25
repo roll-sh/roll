@@ -14,7 +14,7 @@ const FAILED = { completed: true, error: { type: "illegal_state_exception", reas
 
 /** The cluster: its index, how the task it knows stands, and what it was told to delete. */
 let index: { uuid: string; state?: string; aliases: object; docs: number } | undefined;
-let task: { id: string; from: string; body?: object };
+let task: { id: string; from: string; body?: object; /** It was told to stop, and hasn't yet. */ stopping?: boolean; /** The cluster doesn't know it any more. */ lost?: boolean; /** Its number is another copy's now. */ another?: boolean };
 let later: MigrateStarted;
 let deleted: string[];
 beforeEach(() => {
@@ -23,8 +23,8 @@ beforeEach(() => {
   task = { id: "n:1", from: "meilisearch https://ms.example" };
   deleted = [];
   const says = (method: string, path: string): [number, unknown] => {
-    if (path.startsWith("/_tasks?")) return [200, { nodes: task.body ? {} : { n: { tasks: { [task.id]: { description: `reindex from [${task.from}][shop] to [shop]`, status: { total: 100, created: 5 } } } } } }];
-    if (path.startsWith("/_tasks/")) return [200, task.body];
+    if (path.startsWith("/_tasks?")) return [200, { nodes: task.body || task.lost ? {} : { n: { tasks: { [task.id]: { cancelled: task.stopping, description: `reindex from [${task.from}][shop] to [shop]`, status: { total: 100, created: 5 } } } } } }];
+    if (path.startsWith("/_tasks/")) return task.lost ? [404, {}] : [200, { ...task.body, task: { description: `reindex from [${task.from}][shop] to [${task.another ? "logs" : "shop"}]` } }];
     if (method === "DELETE") return (deleted.push(path), [200, { acknowledged: true }]);
     if (!index) return [404, {}];
     if (path === "/shop/_count") return [200, { count: index.docs }];
@@ -137,6 +137,42 @@ it.each<[string, () => void]>([
   expect(deleted).toEqual([]);
 });
 
+it.each<[string, () => void, RegExp, string]>([
+  ["finished after all", () => (task.body = DONE), /finished after all/, "Here"],
+  ["the cluster knows no more", () => (task.lost = true), /can't tell whether that copy finished/, "Stopped"],
+  ["whose number another copy has now", () => ((task.body = DONE), (task.another = true)), /can't tell whether that copy finished/, "Stopped"],
+])("keeps the index of a copy that was told to stop and %s", async (_, then, says, now) => {
+  // As one from Elasticsearch: it doesn't say itself whether it's whole.
+  index!.state = undefined;
+  begin(MADE);
+  render(<Page />);
+  await looks();
+  task.stopping = true;
+  await looks();
+  then();
+  fireEvent.click(offer()!);
+  await screen.findByText(says);
+  expect(screen.getByText(now)).toBeInTheDocument();
+  expect(screen.queryByText(/^Delete shop\?/)).toBeNull();
+  expect(deleted).toEqual([]);
+});
+
+it.each<[string, () => void]>([
+  ["knows it no more", () => (task.lost = true)],
+  ["gave its number to another one", () => ((task.body = DONE), (task.another = true))],
+])("deletes the index of a copy that wrote on it that it stopped, when the cluster slept since and %s", async (_, slept) => {
+  begin(MADE);
+  render(<Page />);
+  await looks();
+  task.body = ENDED;
+  index!.state = "stopped";
+  await looks();
+  slept();
+  const yes = await ask();
+  fireEvent.click(yes.getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(deleted).toEqual(["/shop"]));
+});
+
 it("keeps the index when its documents change while the question stands there", async () => {
   begin(MADE);
   render(<Page />);
@@ -148,4 +184,21 @@ it("keeps the index when its documents change while the question stands there", 
   fireEvent.click(yes.getByRole("button", { name: "Delete" }));
   await screen.findByText(/Its documents changed meanwhile/);
   expect(deleted).toEqual([]);
+});
+
+it("says that others are being copied when a step finds no room, and doesn't wait for a turn that never comes", async () => {
+  begin(MADE);
+  render(<Page />);
+  await looks();
+  index!.state = "done";
+  task.body = DONE;
+  await looks();
+  later = { index: "shop", dest: "shop", queued: true };
+  fireEvent.click(screen.getByRole("button", { name: "Bring what changed" }));
+  await screen.findByText("Others are being copied. Try again when one is done.");
+  expect(screen.queryByText("Waits for its turn")).toBeNull();
+  // It's offered again, and nothing sends it as a whole copy meanwhile.
+  expect(screen.getByRole("button", { name: "Bring what changed" })).toBeEnabled();
+  await looks();
+  expect(screen.getByText("Here")).toBeInTheDocument();
 });

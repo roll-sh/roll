@@ -5,7 +5,7 @@ import { WaitingRows } from "./waiting-list";
 
 const SHOWN = 5;
 
-/** What waits for your yes, at the top of the access page: the same rows the top bar's button opens. Nothing while none wait. */
+/** What waits for your yes, at the top of Connections: the same rows the top bar's button opens. Nothing while none wait. */
 export function WaitingPanel() {
   const { requests, secrets, previews, count } = useWaiting();
   if (!count) return null;

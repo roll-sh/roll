@@ -120,7 +120,11 @@ const often: readonly (readonly [string, string])[] = [
   ["0 9 * * 1", "Mondays at 9"],
 ];
 const mine = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
-const zones = () => ["UTC", ...new Set([mine(), ...Intl.supportedValuesOf("timeZone")])].filter((z, i) => z !== "UTC" || !i).map((id) => ({ id, says: id === mine() ? "Yours" : undefined }));
+const zones = () => {
+  // Asked once: it's slow, and there are over 400 of them.
+  const here = mine();
+  return [...new Set(["UTC", here, ...Intl.supportedValuesOf("timeZone")])].map((id) => ({ id, says: id === here ? "Yours" : undefined }));
+};
 const wrongOften = (v: string) => (/^@/.test(v) || [5, 6].includes(v.split(/\s+/).length) ? undefined : "Five fields, as 0 9 * * 1, or @every 10m");
 
 /** One schedule: what it starts, when, and what it did last. */

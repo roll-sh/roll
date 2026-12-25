@@ -580,9 +580,11 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
           corner={(i) => {
             const choice = i.does.type === "make" ? choices[i.does.kind] : undefined;
             if (!choice) return;
+            const run = () => (setText(i.title.toLowerCase() + " "), pick(i.id));
+            if ("turn" in choice) return { about: `${i.title}: ${choice.turn.toLowerCase()}, or name it`, run };
             const now = (i.does.type === "make" && liked[i.does.kind]?.[choice.key]) || choice.is;
             // Its row, where it's chosen, and named by typing on.
-            return { says: typeof now === "number" ? String(now) : undefined, about: `${i.title} ${choice.of.find((o) => o.value === now)?.name}: choose another, or name it`, run: () => (setText(i.title.toLowerCase() + " "), pick(i.id)) };
+            return { says: typeof now === "number" ? String(now) : undefined, about: `${i.title} ${choice.of.find((o) => o.value === now)?.name}: choose another, or name it`, run };
           }}
           files={known && bucket !== undefined ? { is: files!, set: setAccess, may: gives, project } : undefined}
           options={preset && (() => lands.sheet({ app: preset }, spot()))}

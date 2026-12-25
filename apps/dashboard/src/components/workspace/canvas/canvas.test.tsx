@@ -379,8 +379,11 @@ describe("the project's canvas", () => {
     for (const [key, spot] of [["redis:rdb_cache", ".pc-title strong"], ["redis:rdb_cache", ".pc-marks i"], ["service:svc_api", '[data-to="redis:rdb_cache"]']]) {
       fireEvent.click(card(key).querySelector(spot)!);
       await waitFor(() => expect(open()).toBe(true));
+      // The browser's own address is a moment behind.
+      await waitFor(() => expect(window.location.search).toBe(`?card=${key}`));
       fireEvent.click(screen.getByRole("button", { name: "Close the page" }));
       await waitFor(() => expect(open()).toBe(false));
+      await waitFor(() => expect(window.location.search).toBe(""));
     }
   });
 
@@ -397,6 +400,10 @@ describe("the project's canvas", () => {
       expect(screen.queryByRole("menuitem", { name: "Take off the canvas" })).toBeNull();
       fireEvent.click(open);
       await waitFor(() => expect(document.querySelector("[data-canvas]")!.hasAttribute("inert")).toBe(true));
+      await waitFor(() => expect(window.location.search).toBe("?card=redis:rdb_cache"));
+      fireEvent.click(screen.getByRole("button", { name: "Close the page" }));
+      await waitFor(() => expect(document.querySelector("[data-canvas]")!.hasAttribute("inert")).toBe(false));
+      await waitFor(() => expect(window.location.search).toBe(""));
     } finally {
       ws.inventory.set("redis:rdb_cache", cache);
       delete ws.coming;

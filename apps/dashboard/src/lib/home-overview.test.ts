@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { changePills, fleet, mapBox, nextSteps, tally } from "./home-overview";
+import { changePills, fleet, headline, mapBox, nextSteps, tally } from "./home-overview";
 import type { ResourceKind, WorkspaceProject } from "./workspace-api";
 import { CARD_H, CARD_W, type ResourceState, type ResourceView } from "./workspace-resources";
 
@@ -43,6 +43,13 @@ describe("Home's overview", () => {
     ]);
   });
 
+  it("says no number and calls nothing working while a product hasn't answered, nor when it couldn't be read", () => {
+    const says = (n: number, late: string[] = [], lost: string[] = []) => headline(n, { more: false, fresh: false, needed: true, late, lost });
+    expect([says(0), says(1), says(3)]).toEqual(["Everything is working", "One thing needs you", "3 things need you"]);
+    expect([says(0, ["Streams"]), says(0, ["Streams", "Redis"]), says(3, ["Streams"])]).toEqual(["Still reading Streams", "Still reading the rest", "Something needs you"]);
+    expect([says(0, [], ["Streams"]), says(3, [], ["Streams"])]).toEqual(["Streams couldn't be read", "3 things need you"]);
+  });
+
   it("ticks a setup step from what exists", () => {
     const done = (steps: ReturnType<typeof nextSteps>) => steps.filter((s) => s.done).map((s) => s.key);
     expect(done(nextSteps([], new Map(), false))).toEqual([]);
@@ -51,6 +58,8 @@ describe("Home's overview", () => {
     // An app has its code from somewhere.
     const shop = project("shop", ["service", "svc_a"]);
     expect(done(nextSteps([shop], inventory(view("service", "svc_a")), false))).toEqual(["project", "repo"]);
+    // Known from the project, before its product's list is here.
+    expect(done(nextSteps([shop], new Map(), false))).toEqual(["project", "repo"]);
     // Only looking at somebody's project is no start of one's own.
     expect(done(nextSteps([{ ...shop, role: "viewer" }], inventory(view("service", "svc_a")), false))).toEqual([]);
   });

@@ -221,8 +221,12 @@ async function callOnce<T>(method: string, path: string, body?: unknown, headers
 function answerOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false, background = false): Promise<{ data: T; res: Response }> {
   return forRead(method, (signal) => sendOnce<T>(method, path, body, headers, quiet, background, signal));
 }
+/** A change to a project is sent though the page is left right after it: a card put down before a reload stays there.
+ *  The browser takes 64 KB at a time this way, which an icon's picture is over. */
+const outlasts = (method: string, path: string, body = "") => method !== "GET" && path.startsWith("/v1/workspace/") && body.length < 16_000;
 async function sendOnce<T>(method: string, path: string, body: unknown, headers: Record<string, string> | undefined, quiet: boolean, background: boolean, signal?: AbortSignal): Promise<{ data: T; res: Response }> {
   await readyToWrite(method);
+  const sent = body === undefined ? undefined : JSON.stringify(body);
   let res: Response;
   try {
     res = await reaching(fetch(
@@ -230,9 +234,10 @@ async function sendOnce<T>(method: string, path: string, body: unknown, headers:
       withSession({
         method,
         headers: withMinSeq(path, headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body)),
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: sent,
         cache: "no-store",
         signal,
+        ...(outlasts(method, path, sent) && { keepalive: true }),
       }),
     ));
   } catch (e) {

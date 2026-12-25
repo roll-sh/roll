@@ -11,7 +11,7 @@ import { ConnectPanel } from "./overview";
 import { AccessShell } from "./shell";
 import { useShownOnce } from "../resource/here";
 
-/** `/dashboard/access/new`: a name, how much it can do and until when, then the token, shown once.
+/** `/dashboard/access/new`: a name, how much it can do and until when, then the key (its token, `rlt_…`), shown once.
  *  The whole builder and the rarer limits open in place. */
 export function NewToken() {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
@@ -26,9 +26,9 @@ export function NewToken() {
   const [choice, setChoice] = useState<Choice>({ tab: null, project: null, custom: [] });
   const [exact, setExact] = useState(false);
   const [limits, setLimits] = useState(false);
-  // The lifetime picked; one the token policy doesn't allow falls to its longest.
+  // The lifetime picked; one the team's rules don't allow falls to its longest.
   const [expiryMs, setExpiryMs] = useState<number | null>(30 * 86_400_000);
-  // The token policy (the operator's to read): its caps apply here before the API refuses.
+  // The team's rules (the operator's to read): their caps apply here before the API refuses.
   const [policy, setPolicy] = useState<Policy | null>(null);
   useEffect(() => {
     accessApi.policy().then(setPolicy, () => {});
@@ -40,7 +40,7 @@ export function NewToken() {
   const [askOtherwise, setAskOtherwise] = useState(false);
   const [decoy, setDecoy] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [made, setMade] = useShownOnce<{ grant: Grant; token: string }>("the new token");
+  const [made, setMade] = useShownOnce<{ grant: Grant; token: string }>("the new key");
 
   useEffect(() => {
     accessApi
@@ -68,11 +68,11 @@ export function NewToken() {
   const missing = rulesMissing(rules, choice.tab?.id ?? choice.from, catalog?.presets ?? []);
   // As the page goes, top to bottom: the first is what's said beside the button.
   const problems = [
-    ...(name.trim() ? [] : ["Name the token"]),
+    ...(name.trim() ? [] : ["Name the key"]),
     ...(missing ? [missing] : []),
     ...ipProblems(ipList),
     ...(rate.problem ? [rate.problem] : []),
-    ...(rateCap !== null && rate.rate !== null && rate.rate > rateCap ? [`The token policy allows at most ${rateCap} requests a minute`] : []),
+    ...(rateCap !== null && rate.rate !== null && rate.rate > rateCap ? [`Your team's rules allow at most ${rateCap} requests a minute`] : []),
     ...(startMs !== null && !(startMs > Date.now()) ? ["The start has to be later than now"] : []),
   ];
 
@@ -81,8 +81,8 @@ export function NewToken() {
     setError(null);
     try {
       const ms = expiries[expiry].ms;
-      const made = await toDo(`Make the token ${name.trim()}`, () => accessApi.create({ name: name.trim(), rules, not_before: startMs, expires_at: ms === null ? null : (startMs ?? Date.now()) + ms, ip_allow: ipList, rate_per_minute: rate.rate ?? rateCap, ask_otherwise: askOtherwise, decoy }));
-      setMade(made, { name: `The token ${made.grant.name}`, end: () => accessApi.revoke(made.grant.id) });
+      const made = await toDo(`Make the key ${name.trim()}`, () => accessApi.create({ name: name.trim(), rules, not_before: startMs, expires_at: ms === null ? null : (startMs ?? Date.now()) + ms, ip_allow: ipList, rate_per_minute: rate.rate ?? rateCap, ask_otherwise: askOtherwise, decoy }));
+      setMade(made, { name: `The key ${made.grant.name}`, end: () => accessApi.revoke(made.grant.id) });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -98,7 +98,7 @@ export function NewToken() {
         error ? <ErrorNote error={error} /> : <Connecting />
       ) : (
         <div className={`mx-auto transition-[max-width] duration-200 ease-out motion-reduce:transition-none ${exact ? "max-w-[54rem]" : "max-w-[32rem]"}`}>
-          <h1 className="text-2xl font-semibold tracking-[-0.04em]">New token</h1>
+          <h1 className="text-2xl font-semibold tracking-[-0.04em]">New key</h1>
           <p className="mt-1 text-[13px] text-muted">For the API, the CLI and MCP. It can do exactly what you pick here.</p>
           {/* The rules builder has forms of its own, so this one's fields name it (`form`) and nothing is inside it. */}
           <form
@@ -146,7 +146,7 @@ export function NewToken() {
                 <Field label="Only from these networks">
                   <input form="new-token" value={ips} onChange={(e) => setIps(e.target.value)} placeholder="10.0.0.0/8, 203.0.113.4" className={`${input} w-full font-mono text-[12px]`} />
                 </Field>
-                <Field label={rateCap !== null ? `Requests a minute (at most ${rateCap}: the token policy)` : "Requests a minute"}>
+                <Field label={rateCap !== null ? `Requests a minute (at most ${rateCap}: your team's rules)` : "Requests a minute"}>
                   <input form="new-token" value={rateText} onChange={(e) => setRateText(e.target.value)} inputMode="numeric" placeholder={rateCap !== null ? String(rateCap) : "No limit"} className={`${input} w-full font-mono text-[12px]`} />
                 </Field>
                 <Field label="Works only from">
@@ -172,7 +172,7 @@ export function NewToken() {
                   Cancel
                 </Link>
                 <button type="submit" form="new-token" disabled={busy || problems.length > 0} className={`${primary} max-sm:min-h-10`}>
-                  {busy ? <span className="shimmer">Creating…</span> : "Create token"}
+                  {busy ? <span className="shimmer">Making it…</span> : "Make the key"}
                 </button>
               </div>
             </div>

@@ -173,6 +173,11 @@ Set-Cookie: __Host-roll_session=<token>; Path=/; HttpOnly; Secure; SameSite=Lax;
 - Signing in always issues a new token. A user with a second factor first gets a session at
   level `mfa`, which only the second-factor routes below accept; passing it replaces that
   session with a new `full` one.
+- A tab of the dashboard is one person's at a time (`apps/dashboard/src/lib/whose-tab.ts`). When
+  they sign out, or somebody else signs in, the page is loaded anew, so nothing a page remembers
+  has to be emptied by name. What pages keep in the browser's storage is put aside when somebody
+  else signs in, and back when its person returns. The same person signing in again finds the tab
+  as it was.
 
 ### CSRF
 

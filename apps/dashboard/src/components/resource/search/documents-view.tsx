@@ -122,7 +122,8 @@ export function Documents({ of: h, made }: { of: Held; made: Made }) {
   // What was there before isn't what this asked for, once it's known that it didn't work.
   const read = error && last?.of !== asked ? undefined : last;
   const [picked, pick] = usePicked(c.id, h.name);
-  const [at, open] = useState<number>();
+  /** The document that's open, as it was read. `saved`: it was changed since, so only the list says how it is. */
+  const [opened, open] = useState<{ hit: Hit; saved?: boolean }>();
   const [making, make] = useState(false);
   const [of, setOf] = useState(asked);
   if (of !== asked) {
@@ -149,7 +150,11 @@ export function Documents({ of: h, made }: { of: Held; made: Made }) {
     type("");
     set({ ...asked, words: "", range: { last: null } });
   };
-  const one = at === undefined ? undefined : read?.hits[at];
+  // Read again, it's the same document wherever it stands by now, with what's typed in it. Not among them any more, it stays as it was read.
+  const at = opened && read ? (read.hits.includes(opened.hit) ? read.hits.indexOf(opened.hit) : read.hits.findIndex((h) => h._index === opened.hit._index && h._id === opened.hit._id && h._routing === opened.hit._routing)) : -1;
+  const found = read?.hits[at];
+  if (opened && found && found !== opened.hit) open({ hit: found });
+  const one = found ?? (opened?.saved ? undefined : opened?.hit);
   const count = read?.hits.length ?? 0;
   const only = !!asked.words.trim() || narrowed || (!("gte" in range) && range.last !== null);
   return (
@@ -199,8 +204,8 @@ export function Documents({ of: h, made }: { of: Held; made: Made }) {
               const field = sortField(column, made.fields);
               if (field) order(nextSort(asked.sort, column, field));
             }}
-            current={at}
-            open={(y) => (make(false), open(y))}
+            current={at < 0 ? undefined : at}
+            open={(y) => (make(false), open({ hit: read.hits[y] }))}
             items={(y): GridItem[] => [{ name: "Copy as JSON", icon: Braces, run: () => void copyOrSay(formatJson(read.hits[y].source ?? "null")) }]}
             end={read.more && !asking && !error && !asleep && count < MOST ? () => void more() : undefined}
           >
@@ -213,7 +218,7 @@ export function Documents({ of: h, made }: { of: Held; made: Made }) {
           </Grid>
         )}
         {making && <DocumentEditor title="New document" close={() => make(false)} save={(id, text) => save(id, text)} />}
-        {one && !making && <One key={one._index + one._id} hit={one} saved={() => void again()} close={() => open(undefined)} />}
+        {one && !making && <One key={JSON.stringify([one._index, one._id, one._routing])} hit={one} saved={() => (open((was) => was && { ...was, saved: true }), void again())} close={() => open(undefined)} />}
       </div>
       <footer className="ns-foot">
         <span role="status">{read ? (read.more ? `${formatCount(count)} of ${formatCount(read.total)}` : `${formatCount(count)} ${count === 1 ? "document" : "documents"}`) : error || (asleep && !asking) ? "" : "Reading"}</span>

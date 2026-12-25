@@ -3,6 +3,7 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 
 import type { CodeInfo } from "@/lib/code-api";
 import { codeInfoWith, codeShell } from "@/lib/code-shell";
 import { getToken, markOperator, onSignInRequest, setToken, subscribeToken } from "@/lib/code-token";
+import { signOutHere } from "../sign-out-here";
 import { btn, input, primary } from "../ui";
 import { useModal } from "../use-modal";
 
@@ -45,7 +46,7 @@ export function SignIn() {
   return (
     <>
       {signedIn ? (
-        <button onClick={() => setToken(null)} className={btn} title="Sign out of roll in this browser">
+        <button onClick={() => void signOutHere()} className={btn} title="Sign out of roll in this browser">
           <span className="size-1.5 rounded-full bg-accent" aria-hidden />
           <span className="font-mono">{auth.operator ? "operator" : who.kind === "admin" ? "admin" : who.owner}</span>
           <LogOut className="size-3.5" />

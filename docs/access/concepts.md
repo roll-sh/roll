@@ -10,7 +10,7 @@ One name for each thing, as [permissions.md](../permissions.md) uses them. When 
 | **operator token** | `ROLL_ADMIN_TOKEN`: everything. The person who runs roll. | rolld's environment |
 | **session** | A signed-in person in the dashboard. Their project roles decide what it reaches. | signing in at `/signin` |
 | **grant** | One row of rules, an expiry, an address list and a name. Every token and connection is one. | the builder, `roll token create`, the consent screen |
-| **token** | A grant's secret, `rlt_…`. Shown once. Sent as `Authorization: Bearer`. | `roll token create`, **New token** |
+| **token** | A grant's secret, `rlt_…`. Shown once. Sent as `Authorization: Bearer`. | `roll token create`, **Connections** → **Make a key** |
 | **connection** | An OAuth client's grant: its secrets are a one-hour access token (`rlo_…`) and a refresh token (`rlf_…`) that rotate. | a client signing in through the consent screen, or `roll login` |
 | **machine client** | Automation with no person (CI, a scheduled agent) that trades its key or secret for an hour's token. | `roll token client create` |
 | **workload** | A CI job that signs in with its own OIDC token, for minutes. | an identity's login |

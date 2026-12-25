@@ -17,7 +17,7 @@ import type { Given } from "../../resource/pasted";
 import { widthOf } from "../canvas/measure";
 import { few } from "../settings/words";
 import type { Adding } from "./index";
-import type { Choice } from "./choices";
+import type { Choice, Turn } from "./choices";
 import type { Read } from "./code";
 import { stackOf, type Files, type Held, type Item, type Scope, type Takes } from "./items";
 import { boxSays, takeFocus } from "./coming";
@@ -99,6 +99,20 @@ function Chooses({ choice, like, prefer }: { choice: Choice; like: Like; prefer:
   );
 }
 
+/** Something it has unless it's switched off here. */
+function Turns({ turn, like, prefer }: { turn: Turn; like: Like; prefer: (like: Like) => void }) {
+  const on = like[turn.key] !== false;
+  return (
+    <div className="ad-turn">
+      <button type="button" role="switch" aria-checked={on} onClick={() => prefer({ [turn.key]: on ? false : undefined })}>
+        <i aria-hidden="true" />
+        {turn.turn}
+      </button>
+      <p>{on ? turn.on : turn.off}</p>
+    </div>
+  );
+}
+
 export function Field(p: {
   adding: Adding;
   /** What was just made here, and lies under this. `still`: it's being made. */
@@ -161,8 +175,8 @@ export function Field(p: {
   plan?: ImportRead;
   /** Without this of the file's. */
   leave: (name: string) => void;
-  /** What of the picked one can't be changed once it's made, and what's said of it so far. */
-  choice?: Choice;
+  /** What of the picked one is chosen when it's made, and what's said of it so far. */
+  choice?: Choice | Turn;
   like: Like;
   prefer: (like: Like) => void;
   /** On a tile: what it would be, and the way to its choices. */
@@ -383,7 +397,7 @@ export function Field(p: {
             </button>
           </div>
         )}
-        {on && !making && p.choice && <Chooses key={p.choice.key} choice={p.choice} like={p.like} prefer={p.prefer} />}
+        {on && !making && p.choice && ("turn" in p.choice ? <Turns turn={p.choice} like={p.like} prefer={p.prefer} /> : <Chooses key={p.choice.key} choice={p.choice} like={p.like} prefer={p.prefer} />)}
         {reading && (
           <div className="ad-chips" aria-hidden="true">
             <i />

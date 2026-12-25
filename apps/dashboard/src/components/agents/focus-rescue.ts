@@ -39,11 +39,26 @@ export function rescueTarget(parent: Node, prev: Node | null, next: Node | null,
   return null;
 }
 
-/** Runs `go` once nothing has the focus: at once, or when a question that was asked over the page has closed. */
+/**
+ * Runs `go` once nothing has the focus: at once, or when a question that was asked over the page has closed. A busy
+ * computer closes it late, so this looks until it's gone, for ten seconds at most. Whoever went on themselves
+ * meanwhile, to another place or with the pointer, stays where they are.
+ */
 export function onceFree(go: () => void) {
   const free = () => !document.activeElement || document.activeElement === document.body || !document.activeElement.isConnected;
-  if (free()) go();
-  else if (document.activeElement!.closest("[role=dialog], [role=alertdialog]")) setTimeout(() => free() && go(), 300);
+  if (free()) return go();
+  const question = document.activeElement!.closest("[role=dialog], [role=alertdialog]");
+  if (!question) return;
+  const keyboard = lastInputWasKeyboard();
+  const end = Date.now() + 10_000;
+  const look = () => {
+    if (keyboard && !lastInputWasKeyboard()) return;
+    if (!free() && !question.contains(document.activeElement)) return;
+    if (!question.isConnected) go();
+    else if (Date.now() < end) setTimeout(look, 100);
+  };
+  // Not before the question has given the focus back itself, where it can.
+  setTimeout(look, 300);
 }
 
 export function useFocusRescue(root: RefObject<HTMLElement | null>) {

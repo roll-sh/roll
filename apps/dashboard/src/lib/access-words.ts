@@ -283,7 +283,7 @@ const CHANGED: Record<string, string> = {
   forget: "take back an earlier yes to {t}",
   connect: "connect {t}",
   refuse: "refuse to connect an app",
-  policy: "change the token policy",
+  policy: "change the rules for the team",
   notify: "change where requests are posted",
   add_sink: "send the log to a tool",
   remove_sink: "stop sending the log to a tool",

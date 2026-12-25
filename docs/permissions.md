@@ -1594,7 +1594,7 @@ tokens protect a daemon that requires `ROLL_ADMIN_TOKEN`; the dashboard says so 
 Some things nobody should do, whatever their own grant says: delete a production database, reveal
 production's secrets to an agent. AWS says so for an organisation with service and resource
 control policies, GCP with deny policies. In roll it's the policy's `never`
-(`PUT /v1/access/policy`, the access page's policy, Terraform's `roll_access_policy`): rules hold
+(`PUT /v1/access/policy`, **Connections → Rules for your team**, Terraform's `roll_access_policy`): rules hold
 no exclusions and an effect is only `allow` or `ask`, so without it the only way to say "never"
 was to audit every grant.
 
@@ -1627,7 +1627,7 @@ was to audit every grant.
   past it: one isn't opened, one given before (sent again with `X-Roll-Approval`) doesn't count,
   and a remembered one doesn't either. The audit row is a `deny` whose `rule` is `{kind: "never",
   index, text, allowed_by}`: the entry, and the grant's rule that had allowed or asked
-  ("Which rule decided"), so the access page shows it as "deny (policy)". A guardrail about a
+  ("Which rule decided"), so the audit log shows it as "deny, by the policy". A guardrail about a
   product takes the items it names out of a list of it (a list is refused whole only by an entry
   about every resource), and an entry about `reveal` takes credentials out of answers, as a
   narrower rule would; the product's own second checks through the grant
@@ -2526,7 +2526,7 @@ rotation"); without the key nothing is chained
 ### Audit sinks
 
 The operator can stream the log to a SIEM (Datadog, Splunk, a Lambda) or an OpenTelemetry
-collector: the audit page's "Stream to a SIEM", `roll access sinks add https://…` (or
+collector: "Send the log to your own tool" under "Everything they did", `roll access sinks add https://…` (or
 `--otlp https://…/v1/logs --header NAME`), or
 `POST /v1/access/audit/sinks {url, from_start?, kind?, headers?}` (`roll-access/src/sinks.rs`).
 A sink's `kind` is `webhook` (the default) or `otlp`.
@@ -2631,8 +2631,8 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
 - `POST /v1/access/tokens` with their session makes a grant with `user: "usr_…"`, and so does the
   consent screen. A token theirs makes is theirs too.
 - **An admin approves what reaches far** (GitHub's organization approval of fine-grained tokens).
-  The policy's `approve_people` (`["admin", "reveal"]`, set on the access page) names actions.
-  A person's own token whose rules reach one of them, or that asks for anything else, is made
+  The policy's `approve_people` (`["admin", "reveal"]`, set under Connections, "Rules for your team") names
+  actions. A person's own token whose rules reach one of them, or that asks for anything else, is made
   `pending`: it answers 403 `pending_approval` until an admin approves it (403, not 401: an MCP
   client given a 401 signs in again, for a connection that's only waiting)
   (`POST /v1/access/tokens/{id}/approve`) or denies it (`…/deny`: revoked, "an admin denied it").
@@ -2770,7 +2770,7 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   (`rlt_…a1b2`: its prefix and last four characters, as Stripe lists keys) so a token found in a
   config or a leak report can be matched to its row; rotating changes it. The last six characters
   are a checksum of the rest, so the hint tells nothing about the secret. An OAuth connection has
-  none (its tokens change every hour). The access page's search takes a whole token pasted in,
+  none (its tokens change every hour). The search on Connections takes a whole token pasted in,
   turns it into its hint in the browser, and sends only the hint: the secret is never sent (the
   list refuses a `hint` or `q` that holds one, `400`).
 - A product that makes tokens of its own for its caller (roll secrets' project tokens) makes them
@@ -2857,7 +2857,7 @@ writes a policy from activity:
 
 ### Checkup
 
-The access page opens with what needs attention (`GET /v1/access/checkup`, `roll_access::checkup`,
+"Everything they did" (`/dashboard/access/audit`) opens with what needs attention (`GET /v1/access/checkup`, `roll_access::checkup`,
 `roll token checkup`, which prints each fix's command),
 as Google's security checkup and GitHub's security overview do: each live token with a finding,
 most serious first, and its fix.
@@ -2912,8 +2912,8 @@ from the grants and two counts (networks, machine clients), so a fix shows at on
 - Before any scan has run (the first answer after an upgrade), `computed_at` is `null` and the answer
   is the live findings alone; one node (claimed for ten minutes) runs the first scan in the
   background.
-- The access page shows when narrower findings were worked out ("As of 14:05"), and so does `roll
-  token checkup`.
+- The list says when narrower findings were worked out ("As of 14:05"), and so does `roll token
+  checkup`.
 
 #### Key rotation
 
@@ -3189,7 +3189,7 @@ expected the file's entries to join it. Decided 2026-12-05 (safest):
 ### Who can do X
 
 `GET /v1/access/reach?product=&resource=&action=` (`roll access who-can <product> <resource>
-<action>`, the MCP tool `access_who_can`, the access page's "Who can…" box) answers every
+<action>`, the MCP tool `access_who_can`, "Who can…" under "Rules for your team") answers every
 principal that can do one action on one resource, as GCP's Policy Analyzer, AWS IAM Access
 Analyzer and OpenFGA's ListUsers do. The token list's `?product=&resource=` lists only the tokens
 whose rules name a resource; this one is what the evaluator decides.
@@ -3823,7 +3823,7 @@ tokens. Both are off by default. Decided 2026-12-06 (safest; kept):
 ## Listing tokens
 
 `GET /v1/access/tokens` answers a page at a time, filtered and ordered in the database (Okta's and
-Entra's lists do the same): no request reads every grant, and the access page asks only for the
+Entra's lists do the same): no request reads every grant, and the Connections page asks only for the
 page it shows. Decided 2026-12-06 (safest; an unbounded answer was the bug, so it's a breaking
 change and roll's own clients changed with it):
 
@@ -3845,7 +3845,7 @@ change and roll's own clients changed with it):
   asked}`, from per-hour counters (`grant_activity`) the audit writer adds to in the same write as
   the grants' usage counts, never a scan of the audit log per request. Only a token's own requests
   count (`source` `api` or `mcp`), as before. An upgrade fills the last day from the audit log once.
-- **Roll's own clients.** The access page searches and pages on the server and polls only the page
+- **Roll's own clients.** The Connections page searches and pages on the server and polls only the page
   it shows, and People's view of one person (`user`) asks for their working ones a page at a time;
   `roll token list` takes `--search`, `--user`, `--status`, `--hint`, `--limit`,
   `--after` and `--all` (every page); `access_list_tokens` takes the same fields; roll secrets'

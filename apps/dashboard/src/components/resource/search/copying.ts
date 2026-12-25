@@ -79,6 +79,10 @@ const MADE = `?filter_path=${encodeURIComponent("*.settings.index.uuid,*.aliases
 type Made = { settings?: { index?: { uuid?: string } }; aliases?: object; mappings?: { _meta?: { roll_import?: { copy?: { state?: string; started_ms?: number } } } } };
 /** What tells the index of an unfinished copy from any other of its name. Nothing where it was finished meanwhile, or a name leads to it that the copy didn't bring. */
 async function markOf(id: string, r: Row): Promise<string | undefined> {
+  return (await madeBy(id, r))?.mark;
+}
+/** The same, and whether the copy itself wrote on it that it ended early, as those from a hosted service do. */
+async function madeBy(id: string, r: Row): Promise<{ mark: string; stopped: boolean } | undefined> {
   const { status, body } = await searchApi.request(id, "GET", indexPath(r.dest) + MADE);
   if (status !== 200) return undefined;
   const all = JSON.parse(body) as Record<string, Made>;
@@ -86,7 +90,7 @@ async function markOf(id: string, r: Row): Promise<string | undefined> {
   const uuid = is?.settings?.index?.uuid;
   const copy = is?.mappings?._meta?.roll_import?.copy;
   if (Object.keys(all).length !== 1 || !uuid || copy?.state === "done" || Object.keys(is!.aliases ?? {}).some((a) => !r.aliases?.includes(a))) return undefined;
-  return `${uuid} ${copy?.started_ms ?? ""}`;
+  return { mark: `${uuid} ${copy?.started_ms ?? ""}`, stopped: copy?.state === "stopped" };
 }
 /** Whether its index may be deleted from here: the copy was begun on this page, made the index itself and has never finished. Where that isn't known, it stays. */
 export const canGo = (r: Row) => !!r.own && !r.step && !r.deleted && ["cancelled", "failed"].includes(stateOf(r));
@@ -198,9 +202,21 @@ export const stopRow = (id: string, r: Row) =>
   });
 /** How many documents go with its index, unless that isn't what this copy left any more. */
 async function goesWith(id: string, r: Row): Promise<number> {
-  if (!canGo(r) || (await markOf(id, r)) !== r.own) throw new Error("The index isn't as this copy left it, so nothing was deleted. Look at it under Indexes.");
+  const made = canGo(r) ? await madeBy(id, r) : undefined;
+  if (!made || made.mark !== r.own) throw new Error("The index isn't as this copy left it, so nothing was deleted. Look at it under Indexes.");
+  const intoIt = (t: TaskBody["task"]) => !!t?.description?.endsWith(` to [${r.dest}]`);
   const { nodes } = await esJson<Listed>(id, "GET", RUNNING);
-  if (Object.values(nodes ?? {}).some((n) => Object.values(n.tasks ?? {}).some((t) => t.description?.endsWith(` to [${r.dest}]`)))) throw new Error("Something is still being copied into it. Try again once that has ended.");
+  if (Object.values(nodes ?? {}).some((n) => Object.values(n.tasks ?? {}).some(intoIt))) throw new Error("Something is still being copied into it. Try again once that has ended.");
+  // Stopped as its last page came in, it may have finished all the same.
+  const task = await searchApi.request(id, "GET", `/_tasks/${encodeURIComponent(r.task!)}`);
+  const poll = taskPoll(task.status, task.body);
+  // A cluster that slept has forgotten it, and may have given its number to another one since.
+  const at = poll.kind === "task" && intoIt(poll.body.task) ? taskProgress(poll.body) : undefined;
+  if (!at && !made.stopped) throw new Error("roll can't tell whether that copy finished after all, so nothing was deleted. Look at the index under Indexes.");
+  if (at?.state === "done") {
+    one(id, r.dest, { at, own: undefined });
+    throw new Error("The copy finished after all, so nothing was deleted.");
+  }
   await esJson(id, "POST", `${indexPath(r.dest)}/_refresh`);
   return (await esJson<{ count: number }>(id, "GET", `${indexPath(r.dest)}/_count`)).count;
 }
@@ -246,6 +262,8 @@ export const stepRow = (id: string, r: Row, step: "copy" | "catch_up" | "cutover
     const now = indices[0];
     if (!now) throw new Error("Nothing was said about it. Try again.");
     if (now.error) throw new Error(now.error);
+    // Nothing was begun, and nothing begins it by itself later: whoever pressed does.
+    if (now.queued) throw new Error("Others are being copied. Try again when one is done.");
     change(id, (o) => ({ ...o, rows: replaceRow(o.rows, { ...now, ...(now.resumed && { own: r.own }) }) }));
     if (now.task) {
       change(id, (o) => ({ ...o, seen: false }));

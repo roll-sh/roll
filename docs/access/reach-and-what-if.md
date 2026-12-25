@@ -13,8 +13,9 @@ roll access who-can mcp mcpu_… write --index create_issue
 It lists every token, connection, machine client, enterprise app, workload and person whose rules
 reach that action on that resource, with `allow` or `ask` and the rule or project role that gives
 it. `resource` is the product's own id (`owner/repo` for code). An admin sees everyone; anyone else
-sees only their own. In the dashboard: the **Who can…** panel on **Connect & tokens** (the
-operator's). Rules: [permissions.md, "Who can do X"](../permissions.md#who-can-do-x).
+sees only their own. In the dashboard: the **Who can…** panel under **Connections** →
+**Rules for your team** (the operator's). Rules:
+[permissions.md, "Who can do X"](../permissions.md#who-can-do-x).
 
 ## Which rule decided a request
 
@@ -62,4 +63,4 @@ Any test whose decision differs exits 1. Rules:
 | --- | --- |
 | Tokens that need attention | `roll token checkup` |
 | A token's rules narrowed to what it used | `roll token tighten tok_…` |
-| Nobody, ever (a guardrail) | the policy's `never`, in the **Token policy** panel ([Guardrails](../permissions.md#guardrails)) |
+| Nobody, ever (a guardrail) | the policy's `never`, under **Rules for your team** ([Guardrails](../permissions.md#guardrails)) |

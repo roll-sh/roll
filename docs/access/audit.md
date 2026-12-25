@@ -55,7 +55,8 @@ roll access sinks
 
 The first prints a signing secret, once. With `--otlp`, a bare `--header NAME` reads its value from
 stdin. `roll access sinks` lists the sinks and how their last batches went; `retry`, `skip` and
-`rm` act on one. In the dashboard: the **Stream to a SIEM** panel on the **Audit log** tab. Rules:
+`rm` act on one. In the dashboard: **Everything they did** → **Send the log to your own
+tool**. Rules:
 [permissions.md, "Audit sinks"](../permissions.md#audit-sinks).
 
 ## The old names

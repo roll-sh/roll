@@ -74,19 +74,29 @@ function useRows(cql: string | undefined, may: boolean) {
 export function TableRows({ table: t, looked, look }: { table: Table; looked: Looked; look: (of: Looked) => void }) {
   const recorded = useRecorded();
   const { db } = useNosql();
-  const asked = useMemo(() => (looked ? lookup(t, looked) : { cql: everyRow(t) }), [t, looked]);
+  const asked = looked ? lookup(t, looked) : { cql: everyRow(t) };
+  const cql = "cql" in asked ? asked.cql : undefined;
   // Asleep: what's on screen stays, and nothing wakes it but a click.
   const asleep = db.state !== "running";
-  const { read, error, asking, again, more } = useRows("cql" in asked ? asked.cql : undefined, !asleep);
-  const [row, open] = useState<number>();
-  const [of, setOf] = useState(asked);
-  if (of !== asked) {
-    setOf(asked);
+  const { read, error, asking, again, more } = useRows(cql, !asleep);
+  const [opened, open] = useState<{ columns: Read["columns"]; row: GridRow }>();
+  // By what's asked, not by the table: its tables are read again whenever somebody comes back, and the row that's open stays open then.
+  const [of, setOf] = useState(cql);
+  if (of !== cql) {
+    setOf(cql);
     open(undefined);
   }
+  // Read again, it's the one with the same key, wherever it stands by now. Not among them any more, it stays as it was read.
+  const y = useMemo(() => {
+    if (!opened || !read) return -1;
+    const keyOf = (columns: Read["columns"], row: GridRow) => JSON.stringify([...t.partition_key, ...t.clustering_key].map((k) => row[columns.findIndex((c) => c.name === k)]));
+    const key = keyOf(opened.columns, opened.row);
+    return read.rows.findIndex((r) => r === opened.row || keyOf(read.columns, r) === key);
+  }, [opened, read, t]);
+  const one = opened && read && y >= 0 ? { columns: read.columns, row: read.rows[y] } : opened;
   const columns = useMemo(() => read?.columns.map((c): GridColumn => ({ name: c.name, type: c.type, key: t.partition_key.includes(c.name) || t.clustering_key.includes(c.name) })), [read?.columns, t]);
   const keyed = t.partition_key.every((k) => typable(t.columns.find((c) => c.name === k)?.type ?? ""));
-  const only = (y: number) => look(Object.fromEntries(t.partition_key.map((k) => [k, read!.rows[y][read!.columns.findIndex((c) => c.name === k)] ?? ""])));
+  const only = (columns: Read["columns"], row: GridRow) => look(Object.fromEntries(t.partition_key.map((k) => [k, row[columns.findIndex((c) => c.name === k)] ?? ""])));
   const count = read?.rows.length ?? 0;
   return (
     <>
@@ -131,9 +141,9 @@ export function TableRows({ table: t, looked, look }: { table: Table; looked: Lo
             columns={columns!}
             rows={read.rows}
             cut={CELL}
-            current={row}
-            open={open}
-            items={keyed && !looked ? (y): GridItem[] => [{ name: `Only this ${partitionOf(t)}`, icon: KeyRound, run: () => only(y) }] : undefined}
+            current={y < 0 ? undefined : y}
+            open={(y) => open({ columns: read.columns, row: read.rows[y] })}
+            items={keyed && !looked ? (y): GridItem[] => [{ name: `Only this ${partitionOf(t)}`, icon: KeyRound, run: () => only(read.columns, read.rows[y]) }] : undefined}
             end={read.next && !asking && !error && !asleep && count < MOST ? () => void more() : undefined}
           >
             {!count && (
@@ -144,7 +154,7 @@ export function TableRows({ table: t, looked, look }: { table: Table; looked: Lo
             )}
           </Grid>
         )}
-        {read && row !== undefined && read.rows[row] && <RowBeside table={t} columns={read.columns} row={read.rows[row]} only={keyed && !looked ? () => only(row) : undefined} close={() => open(undefined)} />}
+        {read && one && <RowBeside table={t} columns={one.columns} row={one.row} only={keyed && !looked ? () => only(one.columns, one.row) : undefined} close={() => open(undefined)} />}
       </div>
       <footer className="ns-foot">
         <span role="status">{read ? (read.next ? `The first ${formatCount(count)}` : `${formatCount(count)} ${count === 1 ? "row" : "rows"}`) : error || (asleep && !asking) ? "" : "Reading"}</span>

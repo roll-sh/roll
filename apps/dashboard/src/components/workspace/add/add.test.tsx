@@ -109,6 +109,35 @@ describe("adding to a project", () => {
     expect(again.to.make).toHaveBeenLastCalledWith("postgres", "old", { x: 10, y: 20 }, undefined, { pg_version: 16 });
   });
 
+  it("makes a search cluster with a daily backup unless it's switched off, and says what that costs", async () => {
+    const info = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => (String(url).endsWith("/v1/search") ? new Response(JSON.stringify({ backup_days: 14 })) : new Response("{}", { status: 404 })));
+    const kinds = ["service", "search"];
+    const { to, box } = open({ kinds });
+    type(box, "search");
+    const backup = await screen.findByRole("switch", { name: "Daily backup" });
+    expect(backup).toBeChecked();
+    expect(screen.getByText(/One copy a day, kept for 14 days\. .*charged as storage/)).toBeTruthy();
+    fireEvent.click(backup);
+    fireEvent.click(backup);
+    expect(backup).toBeChecked();
+    fireEvent.click(backup);
+    expect(backup).not.toBeChecked();
+    type(box, "search products");
+    await enter(box);
+    expect(to.make).toHaveBeenLastCalledWith("search", "products", { x: 10, y: 20 }, undefined, { backups: false });
+    cleanup();
+    forgetKnown();
+    info.mockClear();
+    // A server that makes none has nothing to switch off.
+    info.mockImplementation(async (url) => (String(url).endsWith("/v1/search") ? new Response(JSON.stringify({ backup_days: 0 })) : new Response("{}", { status: 404 })));
+    const none = open({ kinds });
+    type(none.box, "search");
+    await waitFor(() => expect(info).toHaveBeenCalled());
+    expect(screen.queryByRole("switch")).toBeNull();
+    await enter(none.box);
+    expect(none.to.make).toHaveBeenLastCalledWith("search", expect.any(String), { x: 10, y: 20 }, undefined, undefined);
+  });
+
   it("says how a repository runs before it's deployed, and joins it to the database that's here", async () => {
     const { to, box } = open({ stores: ["main"] });
     type(box, "acme/reports");

@@ -116,17 +116,17 @@ const PROJECT_PAGES: { label: string; path: string; kind?: ResourceKind; apps?: 
 /** The dashboard's own pages ⌘K opens; `conventions.test.ts` checks every app route is one, or
  *  says why not. A page with `kind` is listed only where that product runs, one with `agents` only
  *  where there are agents. */
-export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?: true; /** Only for whoever runs this roll. */ runs?: true; also?: string }[] = [
+export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?: true; /** Only for whoever runs this roll. */ runs?: true; /** What's said beside it, when its name needs it: "Page" otherwise. */ hint?: string; also?: string }[] = [
   { label: "Home", href: "/dashboard" },
   { label: "Repositories", href: "/dashboard/code", kind: "repo" },
   { label: "Inbox", href: "/dashboard/inbox", kind: "repo", also: "notifications mentions replies assigned" },
   { label: "Your previews", href: "/dashboard/previews", kind: "repo", also: "deployments my changes pull requests" },
   { label: "Connections", href: "/dashboard/access", also: "mcp access tokens keys oauth" },
-  { label: "New token", href: "/dashboard/access/new", also: "api key" },
-  { label: "Connect a site", href: "/dashboard/access/site", also: "oauth app authorization login with roll client id" },
-  { label: "Approvals", href: "/dashboard/access/approvals" },
-  { label: "Audit log", href: "/dashboard/access/audit" },
-  { label: "Token policy", href: "/dashboard/access/policy", runs: true, also: "who can access guardrails lifetime sso scim" },
+  { label: "New key", href: "/dashboard/access/new", hint: "Connections", also: "make api token access" },
+  { label: "Connect a website", href: "/dashboard/access/site", hint: "Connections", also: "site oauth app authorization login with roll client id" },
+  { label: "What you allowed", href: "/dashboard/access/approvals", hint: "Connections", also: "approvals approve deny requests waiting" },
+  { label: "Everything they did", href: "/dashboard/access/audit", hint: "Connections", also: "audit log activity history" },
+  { label: "Rules for your team", href: "/dashboard/access/policy", runs: true, hint: "Connections", also: "token policy who can access guardrails lifetime sso scim" },
   { label: "Agents", href: "/dashboard/agents", agents: true },
   { label: "Account", href: "/dashboard/account", also: "profile passkeys sessions two-factor 2fa security email" },
   { label: "Billing", href: "/dashboard/settings/billing", also: "plan spend cap invoices payment subscription" },
@@ -167,7 +167,7 @@ export function kindJumps(kind: ResourceKind, projects: readonly WorkspaceProjec
 
 /**
  * Every place ⌘K can open and every action, in the order a tie shows them: actions ("new" is New
- * project before New token), pages, projects and their secrets, resources, then the projects' other
+ * project before New key), pages, projects and their secrets, resources, then the projects' other
  * pages ("shop" shows shop's cards before its logs; "shop logs" names them).
  */
 export function jumpTargets(
@@ -182,7 +182,7 @@ export function jumpTargets(
   runs = false,
 ): Jump[] {
   const out: Jump[] = ACTIONS.filter((a) => agents || !a.agents).map((a) => ({ id: `action:${a.action}`, label: a.label, hint: "Action", action: a.action }));
-  out.push(...PAGES.filter((p) => (!p.kind || kinds.has(p.kind)) && (agents || !p.agents) && (runs || !p.runs)).map((p) => ({ id: `page:${p.href}`, label: p.label, hint: "Page", href: p.href, also: p.also })));
+  out.push(...PAGES.filter((p) => (!p.kind || kinds.has(p.kind)) && (agents || !p.agents) && (runs || !p.runs)).map((p) => ({ id: `page:${p.href}`, label: p.label, hint: p.hint ?? "Page", href: p.href, also: p.also })));
   // Where a kind has no page with all of them any more, ⌘K is that page.
   const many = new Map<ResourceKind, number>();
   for (const v of inventory.values()) many.set(v.kind, (many.get(v.kind) ?? 0) + 1);
@@ -219,8 +219,10 @@ function wordStart(text: string, token: string): number {
 
 /**
  * The places whose name (or kind) has a word starting with each word typed: "shop sec" finds
- * "shop secrets", "cache" finds "shop-cache". A name that starts with the query comes first, and
- * what only belongs to something of that name comes last ("cache" isn't shop-cache's metrics).
+ * "shop secrets", "cache" finds "shop-cache". A name that starts with the query comes first. What's
+ * inside a project or a resource comes after the pages, whichever word found them: "keys" leads to
+ * Connections however many caches have Keys. What only belongs to something of that name comes last
+ * ("cache" isn't shop-cache's metrics).
  */
 export function findJumps(targets: Jump[], query: string, max = 6): Jump[] {
   const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -234,7 +236,8 @@ export function findJumps(targets: Jump[], query: string, max = 6): Jump[] {
     if (!tokens.every((t) => wordStart(hay, t) !== -1)) return;
     const label = j.label.toLowerCase();
     const part = j.of && tokens.every((t) => wordStart(j.of!, t) !== -1);
-    const score = part ? 3 : label.startsWith(q) ? 0 : tokens.every((t) => wordStart(j.label, t) !== -1) ? 1 : 2;
+    const near = label.startsWith(q) ? 0 : tokens.every((t) => wordStart(j.label, t) !== -1) ? 1 : 2;
+    const score = part ? 5 : near && j.of ? near + 2 : near;
     scored.push({ j, score, at });
   });
   return scored

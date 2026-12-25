@@ -19,7 +19,7 @@ roll token create agent --preset read-only --ask-otherwise
 ```
 
 For every agent at once, whatever their tokens allow: the policy's `agents_ask`, in the dashboard's
-**Token policy** panel. The dashboard shows what a policy change would do before it saves it
+**Rules for your team** page. The dashboard shows what a policy change would do before it saves it
 ([Reach and what-if](reach-and-what-if.md)). Rules:
 [permissions.md, "Who is told, and why it asked"](../permissions.md#who-is-told-and-why-it-asked).
 
