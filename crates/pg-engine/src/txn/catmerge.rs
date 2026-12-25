@@ -997,6 +997,31 @@ mod tests {
         eng.shutdown();
     }
 
+    /// One name both sides gave an object that isn't a relation: refused as it comes in, not at the commit.
+    #[test]
+    fn a_name_both_sides_made_is_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = crate::engine::Engine::open(crate::engine::EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+        let mut s = eng.connect(1, "postgres", "postgres", "merge-test").unwrap();
+        for (make, drop) in [
+            ("CREATE TYPE nm AS ENUM ('a')", "DROP TYPE nm"),
+            ("CREATE FUNCTION nm() RETURNS int LANGUAGE sql AS 'SELECT 1'", "DROP FUNCTION nm"),
+            ("CREATE PUBLICATION nm", "DROP PUBLICATION nm"),
+        ] {
+            let base = s.state.db.catalog();
+            s.query(make).unwrap();
+            let own = s.state.db.catalog();
+            s.query(drop).unwrap();
+            s.query(make).unwrap();
+            let cur = s.state.db.catalog();
+            assert_eq!([advance(&base, &own, &cur).is_ok(), merge(&base, &own, &cur).is_ok()], [false; 2], "{make}");
+            assert!(advance(&base, &base, &cur).is_ok() && advance(&base, &own, &base).is_ok(), "{make}");
+            s.query(drop).unwrap();
+        }
+        drop(s);
+        eng.shutdown();
+    }
+
     /// A transaction's catalog that took in others' commits as they came (`advance`), then
     /// committed, is what one commit merge of all of theirs gives: over random DDL of both, on
     /// objects of their own and on one relation, comment lists, statistics and header lists they
