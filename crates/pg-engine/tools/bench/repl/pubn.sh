@@ -60,10 +60,10 @@ while [ $r -lt "$ROUNDS" ]; do
     end=$(q $P_PUB postgres "SELECT pg_current_wal_lsn()")
     want=$(rows_digest "$P_PUB" postgres)
     if [ "$PUB" = engine ]; then pid=$(cat "$WORK/$A-epub.pid"); c0=$(cpu_pid "$pid"); m0=$(rss_pid "$pid"); peak_start "$pid" "$WORK/peak"; fi
-    # PERF=<a privileged container with perf, --pid=host, $WORK mounted>: a profile of the
-    # engine publisher's catch-up in $WORK/perf-<round>-<N>.data (PERF_SECS, default 3).
+    # PERF=1: a profile of the engine publisher's catch-up in $WORK/perf-<round>-<N>.data (eperf;
+    # PERF_SECS, default 3; WORK under ~/.cache).
     if [ -n "${PERF:-}" ] && [ "$PUB" = engine ]; then
-      docker exec "$PERF" perf record -F 999 --call-graph "${PERF_CALLGRAPH:-fp}" -C "$E_CPUS" -o "$WORK/perf-$r-$n.data" -- sleep "${PERF_SECS:-3}" >/dev/null 2>&1 &
+      "$(dirname "$0")/../eperf" record "$pid" "${PERF_SECS:-3}" "$WORK/perf-$r-$n.data" > "$WORK/perf-$r-$n.log" 2>&1 &
       sleep 1
     fi
     t=$(now)
