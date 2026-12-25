@@ -7,6 +7,7 @@
 //! (written before the engine started, or by a path that doesn't report here) is laid out
 //! afresh from its rows the first time it is needed.
 
+use crate::session::maintain::AsOwner;
 use super::ExecCtx;
 use super::dml::index_values;
 use super::scan::decode_table_row;
@@ -2510,6 +2511,8 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         .iter()
         .map(|bix| (bix.index.oid, btree_opts(bix).unwrap_or_else(default_opts), Vec::new()))
         .collect();
+    // (A model is made for whichever statement needs it first.)
+    let _owner = AsOwner::for_indexes(ctx.sess, t.owner, missing.iter().copied());
     if restore.is_none() {
         // (The scan holds no borrow of the transaction: `layout` may take one.)
         let mut it = ctx.txn.borrow().scan(&start, &end);
@@ -5685,6 +5688,7 @@ fn gin_model(
         let Some(heap) = rf.heaps.get(&t.oid) else {
             return Ok(None);
         };
+        let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [bix]);
         for (k, bytes) in &raw {
             let row = decode_table_row(t, bytes)?;
             let Some(vals) = index_values(bix, &row, ctx)? else {
@@ -6040,6 +6044,7 @@ fn gist_model(
         let Some(heap) = rf.heaps.get(&t.oid) else {
             return Ok(None);
         };
+        let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [bix]);
         for (k, bytes) in &raw {
             let row = decode_table_row(t, bytes)?;
             let Some(vals) = index_values(bix, &row, ctx)? else {
@@ -9144,6 +9149,7 @@ fn hash_codes(
     let ty = bix.keys[0].ty();
     let mut codes: Vec<(Option<Tid>, u32)> = Vec::new();
     let mut keys = Vec::new();
+    let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [bix]);
     for (k, v) in &raw {
         let row = decode_table_row(t, v)?;
         let Some(vals) = index_values(bix, &row, ctx)? else {

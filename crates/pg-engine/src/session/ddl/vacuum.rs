@@ -4,6 +4,7 @@
 //! CLUSTER also rewrites a table in index order.
 
 use super::Ddl;
+use crate::session::maintain::AsOwner;
 use crate::catalog::{Index, RelStats, Relation, Table, relsize};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{const_str, def_arg_str, inner, ival, sval, with_pos};
@@ -208,7 +209,7 @@ impl Ddl<'_, '_> {
                     }
                     // postgres_fdw samples the remote table (and sets its pg_class counts).
                     if crate::ext::postgres_fdw::scan::is_postgres_fdw(&self.cat, &t) {
-                        self.analyze_columns(&t, &[], false)?;
+                        self.analyze_columns(&self.as_owner_of(&t), &t, &[], false)?;
                         self.save()?;
                     }
                     // file_fdw's AnalyzeForeignTable runs with the relations below.
@@ -412,7 +413,7 @@ impl Ddl<'_, '_> {
                         continue;
                     }
                     if analyze && !vacuum && crate::ext::file_fdw::is_file_table(&self.cat, &r) {
-                        self.analyze_columns(&r, &cols, false)?;
+                        self.analyze_columns(&self.as_owner_of(&r), &r, &cols, false)?;
                         // fileAnalyzeForeignTable: the file's pages, the rows it has.
                         let tuples = crate::ext::file_fdw::read_all(&r, self.ctx)?.len() as f64;
                         let pages = crate::ext::file_fdw::estimate(&r, 0, self.ctx).map_or(1.0, |s| s.pages);
@@ -495,6 +496,8 @@ impl Ddl<'_, '_> {
                         continue;
                     }
                 };
+                // (vacuum_rel, do_analyze_rel.)
+                let owner = self.as_owner_of(&r);
                 // (do_analyze_rel's vac_open_indexes.)
                 if analyze && !vacuum {
                     for i in r.indexes.iter().chain(&r.pkey_index) {
@@ -540,11 +543,11 @@ impl Ddl<'_, '_> {
                                 None
                             };
                             let native = self.native_files(&r);
-                            let kept = self.measure_rewritten(&r, None)?;
+                            let kept = self.measure_rewritten(&owner, &r, None)?;
                             if let Some((pages, dead, began)) = before {
                                 self.send_rewrite_end(&r, pages, dead, kept, &began);
                             }
-                            self.rebuild_vacuum_indexes(&r, native)?;
+                            self.rebuild_vacuum_indexes(&owner, &r, native)?;
                             self.rebuild_invalid_indexes(&r, false)?;
                             crate::exec::pgstat::io_rewrite(self.ctx, r.oid);
                         } else if process_toast && r.toast != 0 {
@@ -653,7 +656,7 @@ impl Ddl<'_, '_> {
                             self.analyzing_info(&r, false);
                             super::vacreport::Began::now()
                         });
-                        let read = self.analyze_columns(&r, &cols, false)?;
+                        let read = self.analyze_columns(&owner, &r, &cols, false)?;
                         let live = match read {
                             Some(n) => n,
                             None => self.count_rows(&r)?,
@@ -696,12 +699,12 @@ impl Ddl<'_, '_> {
                     self.analyzing_info(&r, true);
                     let began = super::vacreport::Began::now();
                     if tree {
-                        self.analyze_columns(&r, &cols, true)?;
+                        self.analyze_columns(&owner, &r, &cols, true)?;
                     }
                     self.inherited_sample_info(&r)?;
                     self.analyzed_info(&r, &began);
                 } else if tree {
-                    self.analyze_columns(&r, &cols, true)?;
+                    self.analyze_columns(&owner, &r, &cols, true)?;
                 }
                 if r.partkey.is_some() {
                     crate::exec::pgstat::report_analyze(self.ctx, r.oid, 0, 0, cols.is_empty(), true, 0.0);
@@ -1131,7 +1134,7 @@ impl Ddl<'_, '_> {
 
     /// VACUUM FULL runs expressions as the owner in index order. A native
     /// build already evaluates its predicate and keys during the heap scan.
-    fn rebuild_vacuum_indexes(&mut self, t: &Arc<Table>, mut native: Vec<(u32, (u32, u32))>) -> Result<()> {
+    fn rebuild_vacuum_indexes(&mut self, _: &AsOwner, t: &Arc<Table>, mut native: Vec<(u32, (u32, u32))>) -> Result<()> {
         let indexes = self.binder().bound_indexes(t)?;
         let blocks = crate::exec::sizing::heap_blocks_known(t, &self.cat, &self.ctx.sess.db)
             .flatten()
@@ -1280,7 +1283,7 @@ impl Ddl<'_, '_> {
 
     /// A rewritten table (VACUUM FULL, CLUSTER): heap and every index measured afresh,
     /// nothing all-visible yet.
-    fn measure_rewritten(&mut self, t: &Table, order: Option<&[Vec<u8>]>) -> Result<f64> {
+    fn measure_rewritten(&mut self, _: &AsOwner, t: &Table, order: Option<&[Vec<u8>]>) -> Result<f64> {
         self.measure_rewritten_laid(t, order, false, None)
     }
 
@@ -1599,25 +1602,15 @@ impl Ddl<'_, '_> {
 
     /// Rewrite a table in the order of one of its indexes, which becomes its clustered one.
     fn cluster_rel(&mut self, t: &Arc<Table>, ix: &Index, verbose: bool) -> Result<()> {
-        // As the table's owner (its index functions run as that user).
-        let pushed = t.owner != self.ctx.current_user();
-        if pushed {
-            self.ctx.sess.definer.borrow_mut().push(t.owner);
-            crate::scoped::checkpoint("session::definer");
-        }
-        let level = self.ctx.sess.settings.borrow_mut().restrict_search_path();
-        let r = self.cluster_rel_inner(t, ix, verbose);
-        self.ctx.sess.settings.borrow_mut().pop_restricted(level);
-        if pushed {
-            self.ctx.sess.definer.borrow_mut().pop();
-        }
-        r?;
+        let owner = self.as_owner_of(t);
+        self.cluster_rel_inner(&owner, t, ix, verbose)?;
+        drop(owner);
         // (finish_heap_swap's reindex_relation opens the table again with ShareLock: a lock
         // the transaction holds besides its AccessExclusiveLock, pg_locks shows it.)
         self.note_lock(t.oid, super::table::lockmode::SHARE)
     }
 
-    fn cluster_rel_inner(&mut self, t: &Arc<Table>, ix: &Index, verbose: bool) -> Result<()> {
+    fn cluster_rel_inner(&mut self, _: &AsOwner, t: &Arc<Table>, ix: &Index, verbose: bool) -> Result<()> {
         // (Its indexes' rebuilds report no CREATE INDEX progress: reindex_relation's.)
         let sess = self.ctx.sess;
         let _progress = super::idxprogress::command(&sess.index_progress, 0);

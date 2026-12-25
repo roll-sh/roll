@@ -1,6 +1,7 @@
 //! CREATE INDEX / VIEW / SEQUENCE / SCHEMA / TYPE / DOMAIN / FUNCTION / EXTENSION / ROLE,
 //! COMMENT, and DROP with dependency checks.
 
+use crate::session::maintain::AsOwner;
 use super::table::{rowid_sequence, type_max};
 use super::rights::{Checked, Done, Droppable};
 use super::{Ddl, def_elems, dotted, object_type_word};
@@ -703,22 +704,8 @@ impl Ddl<'_, '_> {
             })
         }
         // (As the table's owner, in a security-restricted operation: index_build's.)
-        let pushed = t.owner != self.ctx.current_user();
-        if pushed {
-            self.ctx.sess.definer.borrow_mut().push(t.owner);
-        }
-        let level = self.ctx.sess.settings.borrow_mut().restrict_search_path();
-        let sro = &self.ctx.sess.sro;
-        sro.set(sro.get() + 1);
-        let r = fold(&pred, self.ctx);
-        let sro = &self.ctx.sess.sro;
-        sro.set(sro.get() - 1);
-        self.ctx.sess.settings.borrow_mut().pop_restricted(level);
-        if pushed {
-            self.ctx.sess.definer.borrow_mut().pop();
-        }
-        r?;
-        Ok(())
+        let _owner = self.as_owner_of(t);
+        fold(&pred, self.ctx).map(drop)
     }
 
     /// The key columns, INCLUDE columns and predicate of an index (or index-backed
@@ -1681,23 +1668,11 @@ impl Ddl<'_, '_> {
                 "CONCURRENTLY and WITH NO DATA options cannot be used together",
             ));
         }
-        let bixs = self.binder().bound_indexes(&storage)?;
         // The rest runs as the view's owner (a security-restricted operation).
-        let pushed = v.owner != self.ctx.current_user();
-        if pushed {
-            self.ctx.sess.definer.borrow_mut().push(v.owner);
-        }
-        let level = self.ctx.sess.settings.borrow_mut().restrict_search_path();
-        let sro = &self.ctx.sess.sro;
-        sro.set(sro.get() + 1);
-        let r = self.refresh_checked(s, &v, &storage, &bixs);
-        let sro = &self.ctx.sess.sro;
-        sro.set(sro.get() - 1);
-        self.ctx.sess.settings.borrow_mut().pop_restricted(level);
-        if pushed {
-            self.ctx.sess.definer.borrow_mut().pop();
-        }
-        r?;
+        let owner = AsOwner::new(self.ctx.sess, v.owner);
+        let bixs = self.binder().bound_indexes(&storage)?;
+        self.refresh_checked(&owner, s, &v, &storage, &bixs)?;
+        drop(owner);
         self.save()?;
         Ok("REFRESH MATERIALIZED VIEW".into())
     }
@@ -1706,6 +1681,7 @@ impl Ddl<'_, '_> {
     /// predicate, simplified, may be none), then the new contents.
     fn refresh_checked(
         &mut self,
+        _: &AsOwner,
         s: &pb::RefreshMatViewStmt,
         v: &Arc<crate::catalog::ViewDef>,
         storage: &Arc<Table>,

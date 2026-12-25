@@ -19,6 +19,7 @@
 use super::ExecCtx;
 use super::dml::index_values;
 use super::scan::decode_table_row;
+use crate::session::maintain::AsOwner;
 use crate::catalog::Table;
 use crate::error::Result;
 use crate::sql::plan::BoundIndex;
@@ -1100,6 +1101,8 @@ fn structure<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, ctx: &ExecCtx)
             && let Some(writes) = db.watch.pending(t.oid, crate::txn::watch::slot(bix.index.oid, false), &st)
         {
             let nopred = unpredicated(bix);
+            // (Others' rows, read for whichever query comes first.)
+            let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [&nopred]);
             for (k, v) in writes {
                 p.written();
                 if let Some(v) = v {
@@ -1136,6 +1139,7 @@ fn build<P: Placing>(t: &Table, bix: &BoundIndex, sh: &Shape, fp: String, ctx: &
     let start = index_prefix(t.oid, 0);
     let end = prefix_end(&start);
     let budget = budget(ctx);
+    let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [&nopred]);
     let read = (|| -> Result<bool> {
         let mut n = 0usize;
         for r in db.store.scan(&start, &end, pin.ts) {
@@ -1469,6 +1473,7 @@ fn own_rows(t: &Table, bix: &BoundIndex, sh: &Shape, q: &Query, ctx: &ExecCtx) -
     };
     let mut own = own;
     let nopred = unpredicated(bix);
+    let _owner = AsOwner::for_indexes(ctx.sess, t.owner, [&nopred]);
     for (k, now, before) in new {
         for v in [now, before].into_iter().flatten() {
             own.grid.add(&k[8..], row_values(t, &nopred, &v, ctx).as_deref());

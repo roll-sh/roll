@@ -15,6 +15,7 @@ pub mod ddl;
 pub mod settings;
 mod serverlog;
 pub use serverlog::truncate_param as serverlog_truncate;
+pub mod maintain;
 pub mod state;
 mod pgss;
 pub(crate) mod litplan;

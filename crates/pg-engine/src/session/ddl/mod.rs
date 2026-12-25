@@ -62,6 +62,7 @@ use crate::exec::{ExecCtx, Row};
 use crate::sql::binder::Binder;
 use crate::sql::binder::ast::inner;
 use crate::storage::keys::{index_prefix, prefix_end};
+use crate::session::maintain::AsOwner;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 use std::sync::Arc;
@@ -1648,6 +1649,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
             found = found.or(Some(oid));
         }
         Ok(found.unwrap())
+    }
+
+    /// See `session::maintain`.
+    fn as_owner_of(&self, t: &Table) -> AsOwner<'a> {
+        AsOwner::new(self.ctx.sess, t.owner)
     }
 
     fn rv_schema(rv: &pb::RangeVar) -> Option<&str> {

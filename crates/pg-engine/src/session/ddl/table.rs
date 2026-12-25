@@ -2,6 +2,7 @@
 //! table-rewrite machinery they share.
 
 use super::rights::Done;
+use crate::session::maintain::AsOwner;
 use super::{Ddl, def_elems};
 use crate::catalog::system;
 use crate::catalog::{
@@ -2932,6 +2933,8 @@ impl Ddl<'_, '_> {
         else {
             return Ok(());
         };
+        // (IndexCheckExclusion is in index_build.)
+        let _owner = self.as_owner_of(t);
         for (dkey, row) in self.table_rows(t)? {
             let Some(vals) = crate::exec::dml::index_values(&bix, &row, self.ctx)? else {
                 continue;
@@ -10540,6 +10543,8 @@ impl Ddl<'_, '_> {
             }
             // (What others committed while the locks were waited for: `lock_and_reread`.)
             self.refresh_after_locks(&[table])?;
+            // (reindex_index, ReindexRelationConcurrently.)
+            let _owner = self.cat.index_table(table).map(|t| self.as_owner_of(&t));
             // ReindexRelationConcurrently for a table that isn't temporary, in its own
             // transactions (`reindex_concurrently`); a temporary one's indexes are rebuilt in
             // place, as reindex_relation does.
@@ -11080,29 +11085,11 @@ thread_local! {
     static INDEX_SCOPE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// Index `ix`'s expressions run as its table's owner with search_path restricted (a
-/// security-restricted operation): the owner pushed (when another role runs the statement)
-/// and the settings level begun, None for an index of plain columns.
-fn index_restrict(ix: &BoundIndex, d: &Ddl) -> (bool, Option<usize>) {
-    let exprs = ix.predicate.is_some() || ix.keys.iter().any(|k| !matches!(k, Expr::Col(..)));
-    let owner = exprs
-        .then(|| d.cat.index_table(ix.index.table).map(|t| t.owner))
-        .flatten()
-        .filter(|o| *o != d.ctx.current_user());
-    if let Some(o) = owner {
-        d.ctx.sess.definer.borrow_mut().push(o);
-    }
-    let level = exprs.then(|| d.ctx.sess.settings.borrow_mut().restrict_search_path());
-    (owner.is_some(), level)
-}
-
-fn index_unrestrict(ctx: &crate::exec::ExecCtx, (owner, level): (bool, Option<usize>)) {
-    if let Some(level) = level {
-        ctx.sess.settings.borrow_mut().pop_restricted(level);
-    }
-    if owner {
-        ctx.sess.definer.borrow_mut().pop();
-    }
+/// Index `ix`'s expressions run as its table's owner (None for an index of plain columns).
+fn index_restrict<'a>(ix: &BoundIndex, d: &Ddl<'_, 'a>) -> Option<AsOwner<'a>> {
+    let table = d.cat.index_table(ix.index.table);
+    debug_assert!(table.is_some(), "an index's table");
+    table.and_then(|t| AsOwner::for_indexes(d.ctx.sess, t.owner, [ix]))
 }
 
 /// A whole build of an index in one security-restricted operation, as PostgreSQL's
@@ -11110,24 +11097,22 @@ fn index_unrestrict(ctx: &crate::exec::ExecCtx, (owner, level): (bool, Option<us
 /// `RestrictSearchPath`) and ends it after the last row. `index_values` of that index's rows
 /// runs inside it: begun and ended per row, the settings level was most of an expression
 /// index's build (10,000 rows: 185 ms against PostgreSQL's 8).
-pub(super) struct IndexScope<'c, 'a> {
-    ctx: &'c crate::exec::ExecCtx<'a>,
-    entered: (bool, Option<usize>),
+pub(super) struct IndexScope<'a> {
+    _owner: Option<AsOwner<'a>>,
     outer: Option<u32>,
 }
 
-impl<'c, 'a> IndexScope<'c, 'a> {
-    pub(super) fn enter(ix: &BoundIndex, d: &Ddl<'c, 'a>) -> IndexScope<'c, 'a> {
-        let entered = index_restrict(ix, d);
+impl<'a> IndexScope<'a> {
+    pub(super) fn enter(ix: &BoundIndex, d: &Ddl<'_, 'a>) -> IndexScope<'a> {
+        let owner = index_restrict(ix, d);
         let outer = INDEX_SCOPE.with(|s| s.replace(Some(ix.index.oid)));
-        IndexScope { ctx: d.ctx, entered, outer }
+        IndexScope { _owner: owner, outer }
     }
 }
 
-impl Drop for IndexScope<'_, '_> {
+impl Drop for IndexScope<'_> {
     fn drop(&mut self) {
         INDEX_SCOPE.with(|s| s.set(self.outer));
-        index_unrestrict(self.ctx, self.entered);
     }
 }
 
@@ -11135,21 +11120,17 @@ pub(super) fn index_values(ix: &BoundIndex, row: &[Value], d: &Ddl) -> Result<Op
     // Building an index runs its expressions as the table's owner (a security-restricted
     // operation), once for the build when it is in an `IndexScope`.
     let scoped = INDEX_SCOPE.with(|s| s.get()) == Some(ix.index.oid);
-    let entered = if scoped { (false, None) } else { index_restrict(ix, d) };
-    let r = (|| {
-        if let Some(p) = &ix.predicate
-            && eval(p, row, d.ctx)? != Value::Bool(true)
-        {
-            return Ok(None);
-        }
-        let mut out = Vec::with_capacity(ix.keys.len());
-        for k in &ix.keys {
-            out.push(eval(k, row, d.ctx)?);
-        }
-        Ok(Some(out))
-    })();
-    index_unrestrict(d.ctx, entered);
-    r
+    let _owner = if scoped { None } else { index_restrict(ix, d) };
+    if let Some(p) = &ix.predicate
+        && eval(p, row, d.ctx)? != Value::Bool(true)
+    {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(ix.keys.len());
+    for k in &ix.keys {
+        out.push(eval(k, row, d.ctx)?);
+    }
+    Ok(Some(out))
 }
 
 /// Whether SQL text mentions an identifier (a cheap dependency test).

@@ -49047,3 +49047,15 @@ one): its point reads by a unique key don't stop after one row (`scan.rs` `one_a
 The foreign key check into a partitioned table locks and reads only the partition the key belongs to (`fk_parents`). That
 is right only because ATTACH and CREATE .. PARTITION OF now lock the tables that refer to the parent, SHARE ROW EXCLUSIVE
 (`partition_fks`, as CloneFkReferenced): keep the two together. tableoid and ctid in a SQL function's body are the row's own.
+
+**Maintenance of a table runs as its owner** (a369-0e, 2026-12-25). SECURITY: any login could become a superuser by waiting:
+a table with `CREATE STATISTICS ON (own_function(a))` was analyzed by autovacuum's worker, which connects as the bootstrap
+superuser and ran the function as that. Also a superuser's ANALYZE of such a table, and VACUUM FULL of one with an exclusion
+constraint on an expression. `session/maintain.rs` `AsOwner` is the one switch now: the table's owner, security-restricted,
+search_path `pg_catalog, pg_temp`, for the WHOLE operation on a table, and the caller's again however it ends. ANALYZE, VACUUM,
+CLUSTER, REINDEX, REFRESH and an index's build hold one; what computes the owner's expressions takes it as an argument.
+`exec/sizing.rs` (an index's size model) and `exec/search.rs` (a GIN or GiST search structure) compute an index's expressions for
+whichever statement comes first, so they switch as well. Tests: golden
+`a369_maintenance_as_owner` (`w` notes in sequences who ran it), autovacuum.rs `a_worker_runs_a_tables_functions_as_its_owner`.
+Compared too, and as 18.6: ALTER TABLE's rewrite (defaults and USING are the caller's, the indexes the owner's), a trigger's
+WHEN, policies, views, logical apply's switch (read, not run). Open: foreign keys' queries (a369-0d); CREATE MATERIALIZED VIEW's restriction.
