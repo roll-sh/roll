@@ -1602,14 +1602,15 @@ s3: COMMIT
 s1: COMMIT
 F: SELECT (SELECT string_agg(p::text, ' ' ORDER BY p) FROM p), (SELECT string_agg(c::text, ' ' ORDER BY id) FROM c), (SELECT string_agg(x::text, ' ') FROM seen), (SELECT count(*) FROM d)
 == rows truncated and moved while a partition, a cursor and a routine's later statement wait
-s1: CREATE TABLE n(i int); INSERT INTO n VALUES (1); CREATE FUNCTION vol() RETURNS text LANGUAGE plpgsql AS 'DECLARE x text; y text; BEGIN SELECT string_agg(i::text, '','') INTO x FROM n; SELECT string_agg(a::text, '','' ORDER BY id) INTO y FROM t; RETURN concat_ws(''/'', x, y, (SELECT string_agg(i::text, '','') FROM n)); END'; CREATE FUNCTION stab() RETURNS text LANGUAGE plpgsql STABLE AS 'DECLARE x text; y text; BEGIN SELECT string_agg(i::text, '','') INTO x FROM n; SELECT string_agg(a::text, '','' ORDER BY id) INTO y FROM t; RETURN concat_ws(''/'', x, y, (SELECT string_agg(i::text, '','') FROM n)); END'
-s1: BEGIN; LOCK TABLE t; UPDATE t SET a = a + 10; UPDATE n SET i = 2; TRUNCATE pt0; TRUNCATE chi
+s1: CREATE TABLE n(i int); INSERT INTO n VALUES (1); CREATE TABLE k(id int PRIMARY KEY, v int); INSERT INTO k VALUES (1, 1); CREATE FUNCTION vol() RETURNS text LANGUAGE plpgsql AS 'DECLARE x text; y text; BEGIN SELECT string_agg(i::text, '','') INTO x FROM n; SELECT string_agg(a::text, '','' ORDER BY id) INTO y FROM t; RETURN concat_ws(''/'', x, y, (SELECT string_agg(i::text, '','') FROM n)); END'; CREATE FUNCTION stab() RETURNS text LANGUAGE plpgsql STABLE AS 'DECLARE x text; y text; BEGIN SELECT string_agg(i::text, '','') INTO x FROM n; SELECT string_agg(a::text, '','' ORDER BY id) INTO y FROM t; RETURN concat_ws(''/'', x, y, (SELECT string_agg(i::text, '','') FROM n)); END'
+s1: BEGIN; LOCK TABLE t; UPDATE t SET a = a + 10; UPDATE n SET i = 2; UPDATE k SET v = 2; TRUNCATE pt0; TRUNCATE chi
 s2: SELECT vol()
 s3: SELECT stab()
 s4: SELECT * FROM pt ORDER BY id
 s5: BEGIN; DECLARE c CURSOR FOR SELECT a FROM t ORDER BY id; FETCH ALL FROM c; COMMIT
 s7: SELECT (SELECT count(*) FROM par), (SELECT count(*) FROM pt)
 s8: SELECT vol(), (SELECT i FROM n)
+s9: UPDATE k SET v = v + length(vol()) WHERE vol() <> '' RETURNING *
 s1: COMMIT
 == the snapshot of a cursor, a COPY, an EXPLAIN and a CREATE TABLE AS is from before a child's lock, a SELECT's and a routine's from after it
 s1: BEGIN; UPDATE chi SET a = a + 10; LOCK TABLE chi
@@ -1622,7 +1623,9 @@ s7: EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * 
 s1: COMMIT
 F: SELECT string_agg(w::text, ' ' ORDER BY id) FROM made w
 == a transaction whose own DDL is rolled back goes on with the tables as they are
-s2: BEGIN; SAVEPOINT a; CREATE TABLE mine(i int); INSERT INTO t(id, a) VALUES (20, 20); ROLLBACK TO a
+s2: BEGIN; INSERT INTO t(id, a) VALUES (19, 19); SAVEPOINT a; CREATE TABLE mine(i int); INSERT INTO pt(id, a) VALUES (3, 20); ROLLBACK TO a
+s2: INSERT INTO t(id, a) VALUES (20, 20); COMMIT
+s2: BEGIN; SAVEPOINT a; CREATE TABLE mine(i int); INSERT INTO t(id, a) VALUES (21, 21); ROLLBACK TO a
 s1: CREATE UNIQUE INDEX ie ON t(a); ALTER TABLE t ADD CHECK (a < 50)
 s2: SAVEPOINT a; INSERT INTO t(id, a) VALUES (21, 60)
 s2: ROLLBACK TO a; INSERT INTO t(id, a) VALUES (22, 11)
@@ -1655,7 +1658,7 @@ s2: COMMIT
 s3: UPDATE t SET a = 34 WHERE id = 3
 s3: ROLLBACK
 s3: SELECT string_agg(a::text, ' ' ORDER BY a) FROM t
-s4: SELECT * FROM gone()
+s4: SELECT gone()
 s4: COMMIT
 == what makes or plans a table by a query waits
 s2: CREATE MATERIALIZED VIEW mv AS SELECT * FROM t; PREPARE q AS SELECT id, a FROM t WHERE id = 1; PREPARE w AS UPDATE t SET e = e + 1 WHERE id = 1

@@ -2501,13 +2501,7 @@ impl Session {
         loop {
             let bq = bind(self)?;
             if self.utility_snapshot.is_none() {
-                let named = self.with_ctx(params, |ctx| {
-                    crate::sql::binder::perms::lock_directly_named(&bq.perms, ctx)?;
-                    Ok(bq.perms.locks.is_empty() || bq.perms.current(ctx))
-                })?;
-                if !named {
-                    continue;
-                }
+                self.with_ctx(params, |ctx| crate::sql::binder::perms::lock_directly_named(&bq.perms, ctx))?;
                 self.utility_snapshot = self.with_ctx(params, |ctx| Ok(ctx.txn.borrow().utility_snapshot()))?;
             }
             if self.with_ctx(params, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
