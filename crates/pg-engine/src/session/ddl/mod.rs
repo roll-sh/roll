@@ -64,6 +64,7 @@ use crate::sql::binder::Binder;
 use crate::sql::binder::ast::inner;
 use crate::storage::keys::{index_prefix, prefix_end};
 use crate::session::maintain::AsOwner;
+use crate::txn::TxnState;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 use std::sync::Arc;
@@ -306,11 +307,15 @@ pub(crate) struct Ddl<'c, 'a> {
     /// LOCK TABLE ... NOWAIT: the relation locks it takes don't wait.
     pub lock_nowait: bool,
     pub cat: Catalog,
-    /// The catalog `cat` was copied from (the base of the transaction's catalog change).
-    base: Arc<Catalog>,
-    /// The transaction's own catalog as `cat` last held it (this command's last save), when that
-    /// is later than `base` (`absorb_own`).
-    held: Option<Arc<Catalog>>,
+    /// The catalog `cat` holds this command's edits against: the one the transaction had when
+    /// `cat` was copied from it, last took in what others committed, or was saved. Not the one
+    /// the statement reads now: a lock taken since (`Txn::accept_catalog`) moved that on to what
+    /// other sessions committed meanwhile, and a relation one of them dropped, still in `cat`,
+    /// read as this command's: its column types locked and found dropped ("referenced type was
+    /// concurrently dropped"), a TOAST table or default privileges given to it, which the
+    /// commit's merge then found changed here and dropped there ("could not serialize access
+    /// due to concurrent schema change"), on DDL of unrelated objects (grouped regress).
+    synced: Arc<Catalog>,
     pub sql: &'c str,
     /// The types of `$n` in the statement (CREATE TABLE AS EXECUTE: the prepared one's).
     pub params: Vec<crate::types::DataType>,
@@ -388,12 +393,11 @@ pub(crate) struct Ddl<'c, 'a> {
 
 impl<'c, 'a> Ddl<'c, 'a> {
     fn new(ctx: &'c ExecCtx<'a>, sql: &'c str) -> Self {
-        let base = ctx.catalog();
+        let synced = ctx.catalog();
         Ddl {
             ctx,
-            cat: (*base).clone(),
-            base,
-            held: None,
+            cat: (*synced).clone(),
+            synced,
             sql,
             typed_cascade: false,
             altering_attributes: None,
@@ -693,9 +697,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
     }
 
     pub(super) fn reload_catalog(&mut self) {
-        self.base = self.ctx.catalog();
-        self.held = None;
-        self.cat = (*self.base).clone();
+        self.synced = self.ctx.catalog();
+        self.cat = (*self.synced).clone();
     }
 
     /// The next of a statement's own transactions (DefineIndex's and
@@ -728,67 +731,44 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// calls): when the transaction's catalog is no longer `before`, carry this command's
     /// edits so far onto it, so neither its changes nor the nested commands' are lost.
     pub(super) fn absorb_nested(&mut self, before: &Arc<Catalog>) -> Result<()> {
-        let cur = self.ctx.catalog();
-        if cur.version == before.version {
+        if self.ctx.catalog().version == before.version {
             return Ok(());
         }
-        self.cat = crate::txn::catmerge::merge(&self.base, &self.cat, &cur)?;
-        self.base = cur;
-        self.held = None;
-        Ok(())
-    }
-
-    /// Before a save: what DDL that ran inside this command (a function its query, a default, a
-    /// check or a USING calls) made of the transaction's catalog since `cat` last held it is
-    /// taken in. Without it the save wrote over the nested DDL; and where that was the
-    /// transaction's first and began from a later catalog than `base` (an exception block or a
-    /// lock before it), over what other sessions had committed in between: their tables were gone.
-    fn absorb_own(&mut self) -> Result<()> {
-        let Some(now) = self.ctx.txn.borrow().changed_catalog() else { return Ok(()) };
-        let had = self.held.as_ref().unwrap_or(&self.base);
-        if now.version != had.version {
-            self.cat = crate::txn::catmerge::merge(had, &self.cat, &now)?;
-            self.held = Some(now);
-        }
-        Ok(())
+        self.refresh_catalog()
     }
 
     /// After waiting for a lock: start over from the catalog other transactions committed
-    /// meanwhile (what Postgres's lock acquisition accepts invalidations for), unless this
-    /// transaction changed the catalog itself (its commit merges then). True if it did.
+    /// meanwhile (what Postgres's lock acquisition accepts invalidations for). True if they did.
     pub(super) fn reload_after_wait(&mut self) -> bool {
-        let unchanged = self.ctx.txn.borrow().changed_catalog().is_none();
-        if unchanged && self.ctx.catalog().version != self.base.version {
+        let moved = self.moved_on();
+        if moved {
             self.reload_catalog();
-            return true;
         }
-        false
-    }
-
-    /// The catalog `cat` holds this command's edits against, which `save` looks for: the
-    /// transaction's own once it has one (an earlier statement's or this command's last
-    /// save), else the one `cat` was copied from (`base`). Not the catalog the statement reads
-    /// now: a lock taken since (`Txn::accept_catalog`) moved that on to what other sessions
-    /// committed meanwhile, and a relation one of them dropped, still in `cat`, read as this
-    /// command's: its column types locked and found dropped ("referenced type was
-    /// concurrently dropped"), a TOAST table or default privileges given to it, which the
-    /// commit's merge then found changed here and dropped there ("could not serialize access
-    /// due to concurrent schema change"), on DDL of unrelated objects (grouped regress).
-    fn edited_from(&self) -> Arc<Catalog> {
-        self.ctx.txn.borrow().changed_catalog().unwrap_or_else(|| self.base.clone())
+        moved
     }
 
     /// Store the edited catalog in the transaction.
     fn save(&mut self) -> Result<()> {
-        self.absorb_own()?;
         self.reserve_names()?;
         self.lock_references()?;
         self.prepare_save();
-        let before = self.edited_from();
-        self.cat.dodge_array_type_names_since(&before);
+        self.cat.dodge_array_type_names_since(&self.synced);
         self.check_new_type_usage()?;
-        self.ctx.txn.borrow_mut().set_catalog_from(self.cat.clone(), &self.base)?;
-        self.held = self.ctx.txn.borrow().changed_catalog();
+        self.store(TxnState::set_catalog_from)
+    }
+
+    /// The edited catalog made the transaction's by `set`. What others committed that the
+    /// transaction took in since `synced`, at a lock, is in it, and in `cat` from here on.
+    fn store(&mut self, set: fn(&mut TxnState, Catalog, &Arc<Catalog>) -> Result<()>) -> Result<()> {
+        let mut txn = self.ctx.txn.borrow_mut();
+        let moved = txn.changed_catalog().is_some_and(|own| own.version != self.synced.with_detached().version);
+        set(&mut txn, self.cat.clone(), &self.synced)?;
+        if let Some(own) = txn.changed_catalog() {
+            if moved {
+                self.cat = (*own).clone();
+            }
+            self.synced = own;
+        }
         Ok(())
     }
 
@@ -815,13 +795,10 @@ impl<'c, 'a> Ddl<'c, 'a> {
         const NSPNAME: u32 = 2684;
         const TYPNAME: u32 = 2704;
         const RELNAME: u32 = 2663;
-        // The catalog this command's edits started from: the transaction's own once it has
-        // one, else `base`. Not the one the statement reads now: that moves on at every lock
-        // the statement takes (`Txn::accept_catalog`), and a relation another transaction
-        // dropped since `base`, still in `cat`, would read as a name made here (an index
-        // build then failed on pg_type_typname_nsp_index once the other session had made
-        // the name again).
-        let before = self.ctx.txn.borrow().changed_catalog().unwrap_or_else(|| self.base.clone());
+        // (`synced`, not the catalog the statement reads now: a relation another transaction
+        // dropped since, still in `cat`, would read as a name made here. An index build then
+        // failed on pg_type_typname_nsp_index once the other session had made the name again.)
+        let before = self.synced.clone();
         // (index, namespace, name, the object given it)
         let mut names: Vec<(u32, u32, String, u32)> = Vec::new();
         for (oid, s) in &self.cat.schemas {
@@ -884,20 +861,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 .lock_unique_key(&key, None, None, crate::txn::locks::WaitPolicy::Block, &what, None)?;
         }
         // What committed meanwhile (the transaction waited for, or one that committed after
-        // this statement's catalog was taken): an object this transaction's DDL didn't start
-        // from (one it dropped and made again had been there).
+        // this statement's catalog was taken).
         let now = self.ctx.sess.db.latest_catalog();
-        let base = self.ctx.txn.borrow().catalog_base().unwrap_or_else(|| before.clone());
-        let known = |oid: u32| {
-            [&base, &before].iter().any(|c| {
-                c.schemas.contains_key(&oid)
-                    || c.tables.contains_key(&oid)
-                    || c.views.contains_key(&oid)
-                    || c.sequences.contains_key(&oid)
-                    || c.indexes.contains_key(&oid)
-                    || c.composites.contains_key(&oid)
-            })
-        };
+        let known = |oid: u32| self.knew(oid);
         for (index, ns, name, mine) in &names {
             let taken = match *index {
                 NSPNAME => now.schema_by_name(name).is_some_and(|s| !known(s.oid)),
@@ -929,9 +895,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// objects this command created or changed refer to is locked (AccessShareLock), so a
     /// concurrent DROP of it waits, and checked to be there still once that lock is held.
     fn lock_references(&mut self) -> Result<()> {
-        let before = self.edited_from();
-        // (What other transactions had committed before this waits.)
-        let committed = self.ctx.sess.db.catalog();
+        let before = self.synced.clone();
         let mut refs: Vec<(u32, u32)> = Vec::new();
         // (IsPinnedObject: what initdb made is pinned, but the public schema.)
         let mut add = |class: u32, oid: u32| {
@@ -983,15 +947,16 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 }
             }
         }
-        for (oid, _, t) in before.tables.changes(&self.cat.tables) {
+        for (_, was, t) in before.tables.changes(&self.cat.tables) {
             let Some(t) = t.filter(|t| !t.temporary) else { continue };
-            // (A table's columns: only one this command made.)
-            if before.tables.contains_key(&oid) {
-                continue;
+            if was.is_none() {
+                add(NAMESPACE_CLASS, t.schema);
             }
-            add(NAMESPACE_CLASS, t.schema);
-            for c in t.columns.iter().filter(|c| !c.dropped) {
-                add(TYPE_CLASS, c.domain.unwrap_or_else(|| ty(&c.ty)));
+            // (The columns it made, or gave another type.)
+            for (i, c) in t.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
+                if !was.and_then(|w| w.columns.get(i)).is_some_and(|w| w.ty == c.ty && w.domain == c.domain) {
+                    add(TYPE_CLASS, c.domain.unwrap_or_else(|| ty(&c.ty)));
+                }
             }
         }
         for (oid, sv) in self.cat.servers.iter() {
@@ -1020,7 +985,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             } else {
                 self.lock_object(class, oid, crate::txn::locks::LockMode::AccessShare)?;
             }
-            let now = self.ctx.sess.db.catalog();
+            let now = self.ctx.catalog();
             let exists = |c: &Catalog| match class {
                 NAMESPACE_CLASS => c.schemas.contains_key(&oid),
                 TYPE_CLASS => before_has_type(c, oid),
@@ -1030,10 +995,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 ROLE_CLASS => c.roles.contains_key(&oid),
                 _ => true,
             };
-            // (Dropped by another transaction meanwhile: committed before the wait, gone
-            // after it. One this transaction made is in neither.)
-            // (Or before this transaction got here: still in its own, older catalog.)
-            if !exists(&now) && (exists(&committed) || self.ctx.txn.borrow().catalog_base().is_some_and(|b| exists(&b))) {
+            // (Dropped by another transaction since this command read it, before or while its lock was
+            // waited for. One this command makes isn't in `synced` yet.)
+            if !exists(&now) && exists(&self.synced) {
                 return Err(match class {
                     ROLE_CLASS => Error::new(
                         code::UNDEFINED_OBJECT,
@@ -1110,7 +1074,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         if self.is_superuser() {
             return Ok(());
         }
-        let before = self.edited_from();
+        let before = self.synced.clone();
         let after = Arc::new(self.cat.clone());
         let on_type = |d: &crate::catalog::depend::Depend| {
             d.refobj.0 == TYPE && d.kind == 'n' && d.refobj.1 >= crate::catalog::FIRST_USER_OID
@@ -1181,16 +1145,13 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// Save with in-place catalog updates only (plain VACUUM's), which take no transaction
     /// id.
     fn save_inplace(&mut self) -> Result<()> {
-        self.absorb_own()?;
         self.prepare_save();
-        self.ctx.txn.borrow_mut().set_catalog_inplace(self.cat.clone(), &self.base)?;
-        self.held = self.ctx.txn.borrow().changed_catalog();
-        Ok(())
+        self.store(TxnState::set_catalog_inplace)
     }
 
     fn prepare_save(&mut self) {
         extension::prune_members(&mut self.cat);
-        let before = self.edited_from();
+        let before = self.synced.clone();
         self.qualify_new_exprs(&before);
         self.add_toast_tables(&before);
         self.apply_default_privileges(&before);
@@ -1729,24 +1690,10 @@ impl<'c, 'a> Ddl<'c, 'a> {
             };
             check(self, &r)?;
             let (oid, mode) = (r.oid(), mode(&r));
-            let named = self.lock_seen(oid, mode, true)?;
-            // (`refresh_catalog` leaves a transaction the catalog it changed itself.)
-            if !named && self.ctx.txn.borrow().changed_catalog().is_some() {
-                // (Another relation has the name by now: refused, not skipped as a missing one, nor
-                // looked up again in the old catalog, which still has the one that had it.)
-                if self.name_moved(Self::rv_schema(rv), &rv.relname) {
-                    return Err(crate::catalog::no_such_relation(Self::rv_schema(rv), &rv.relname));
-                }
-                return Ok(None);
-            }
+            self.lock_seen(oid, mode, true)?;
             self.refresh_catalog()?;
             last = Some(oid);
         }
-    }
-
-    /// Whether the committed catalog has a relation of this name.
-    fn name_moved(&self, schema: Option<&str>, name: &str) -> bool {
-        matches!(self.ctx.sess.db.latest_catalog().lookup(schema, name, self.search_path()), Ok(Some(_)))
     }
 
     /// ChooseRelationName: `base`'s first name no relation in the schema has, those of
@@ -1766,10 +1713,25 @@ impl<'c, 'a> Ddl<'c, 'a> {
         if !matches!(ours, Ok(true)) {
             return true;
         }
-        // (One this transaction dropped or renamed is in the catalog its DDL started from.)
-        let from = self.ctx.txn.borrow().catalog_base().unwrap_or_else(|| self.base.clone());
         let now = self.ctx.sess.db.latest_catalog();
-        now.relation_entry(schema, name).is_some_and(|(_, oid)| from.relation_place(oid).is_none())
+        now.relation_entry(schema, name).is_some_and(|(_, oid)| !self.knew(oid))
+    }
+
+    /// Whether committed object `oid` (a schema, a relation or a composite type) isn't news to
+    /// this command: it was there as the command read the catalog, or this transaction dropped
+    /// it (it's in the catalog the transaction's was made from, and no longer in its own).
+    fn knew(&self, oid: u32) -> bool {
+        let has = |c: &Catalog| {
+            c.schemas.contains_key(&oid)
+                || c.tables.contains_key(&oid)
+                || c.views.contains_key(&oid)
+                || c.sequences.contains_key(&oid)
+                || c.indexes.contains_key(&oid)
+                || c.composites.contains_key(&oid)
+        };
+        let txn = self.ctx.txn.borrow();
+        has(&self.synced)
+            || txn.catalog_base().is_some_and(|b| has(&b)) && txn.changed_catalog().is_some_and(|own| !has(&own))
     }
 
     /// `open_locked` in `mode` with no check before the lock (relation_openrv).
@@ -1780,8 +1742,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
     /// Whether others committed DDL since this command's catalog, which `refresh_catalog` would
     /// take in (after a lock that may have been waited for).
     fn moved_on(&self) -> bool {
-        let txn = self.ctx.txn.borrow();
-        txn.changed_catalog().is_none() && txn.catalog().version != self.base.version
+        self.ctx.txn.borrow().catalog().version != self.synced.version
     }
 
     /// find_all_inheritors(oid, mode): `oid`'s descendants, each locked. One dropped while its

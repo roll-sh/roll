@@ -2153,7 +2153,11 @@ pub fn spi_cursor_stmt(
                 ));
             }
             let types: Vec<_> = params.iter().map(|p| p.1.clone()).collect();
-            let bind = |ctx: &ExecCtx| crate::sql::binder::Binder::new(ctx, types.clone()).bind_statement(q);
+            let bind = |ctx: &ExecCtx| {
+                let mut b = crate::sql::binder::Binder::new(ctx, types.clone());
+                b.transitions = crate::sql::binder::Transitions::Analyzed;
+                b.bind_statement(q)
+            };
             let bq = crate::sql::binder::perms::locked(ctx, bind(ctx)?, |b| &b.perms, bind)?;
             if bq.plan.modifies() {
                 return Err(Error::new(

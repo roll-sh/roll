@@ -114,6 +114,29 @@ impl Perms {
         }
     }
 
+    /// What `other` needs, too.
+    pub fn add(&mut self, other: &Perms) {
+        for r in &other.rels {
+            match self.rels.iter_mut().find(|p| p.oid == r.oid && p.as_user == r.as_user) {
+                Some(p) => {
+                    p.privs |= r.privs;
+                    p.select_cols.extend(&r.select_cols);
+                    p.insert_cols.extend(&r.insert_cols);
+                    p.update_cols.extend(&r.update_cols);
+                }
+                None => self.rels.push(r.clone()),
+            }
+        }
+        for f in &other.funcs {
+            if !self.funcs.contains(f) {
+                self.funcs.push(*f);
+            }
+        }
+        for (oid, mode) in &other.locks {
+            self.note_lock(*oid, *mode);
+        }
+    }
+
     /// Note relation `oid` is locked in `mode` (the stronger, when it already is).
     pub fn note_lock(&mut self, oid: u32, mode: LockMode) {
         match self.locks.iter_mut().find(|(o, _)| *o == oid) {

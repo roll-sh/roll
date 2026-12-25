@@ -5483,12 +5483,48 @@ impl Node for PrefixNode {
     }
 }
 
+/// `input`, which the plan reads in the order of `keys` with no sort: a build with assertions
+/// checks that its rows come so, as `keys` compare them.
+pub(super) fn in_order(input: BoxNode, keys: &[SortKey]) -> BoxNode {
+    #[cfg(debug_assertions)]
+    let input = Box::new(InOrder { input, keys: keys.to_vec(), last: None });
+    #[cfg(not(debug_assertions))]
+    let _ = keys;
+    input
+}
+
+#[cfg(debug_assertions)]
+struct InOrder {
+    input: BoxNode,
+    keys: Vec<SortKey>,
+    last: Option<Vec<Value>>,
+}
+
+#[cfg(debug_assertions)]
+impl Node for InOrder {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let Some(r) = self.input.next(ctx)? else { return Ok(None) };
+        let vals = self.keys.iter().map(|k| eval(&k.expr, &r, ctx)).collect::<Result<Vec<_>>>()?;
+        if let Some(last) = &self.last {
+            for ((a, b), k) in last.iter().zip(&vals).zip(&self.keys) {
+                let o = compare_values(a, b, k, ctx)?;
+                assert!(o != Ordering::Greater, "rows read as ordered by {:?} aren't: {a:?} before {b:?}", k.expr);
+                if o == Ordering::Less {
+                    break;
+                }
+            }
+        }
+        self.last = Some(vals);
+        Ok(Some(r))
+    }
+}
+
 /// `input`'s rows, sorted on its first `presorted` keys already, sorted on `keys` as an
 /// Incremental Sort sorts them (`IncrSortNode`), not counted for EXPLAIN ANALYZE: a window's
 /// past work_mem (`window::Chain`).
 pub(super) fn incremental_sort(input: BoxNode, keys: Vec<SortKey>, presorted: usize) -> BoxNode {
     Box::new(IncrSortNode {
-        input,
+        input: in_order(input, &keys[..presorted]),
         keys,
         presorted,
         key: 0,
@@ -5603,7 +5639,7 @@ impl SortNode {
             })
         });
         Box::new(IncrSortNode {
-            input: self.input.expect("a sort not yet run"),
+            input: in_order(self.input.expect("a sort not yet run"), &self.keys[..self.presorted]),
             keys: self.keys,
             presorted: self.presorted,
             key: self.key,
@@ -6932,7 +6968,7 @@ impl SortedSetOpNode {
     /// (`presorted`), else sorted (`sorted`).
     fn input(&self, plan: &Arc<Plan>, presorted: bool, ctx: &ExecCtx) -> Result<BoxNode> {
         match presorted {
-            true => open(plan, ctx),
+            true => Ok(in_order(open(plan, ctx)?, &self.keys)),
             false => self.sorted(plan, ctx),
         }
     }

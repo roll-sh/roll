@@ -808,6 +808,25 @@ struct UnknownParam {
     unresolved: bool,
 }
 
+/// What `Binder::leave_statement` put aside.
+pub(crate) struct Reach {
+    ctes: Vec<Vec<CteDef>>,
+    future_ctes: Vec<String>,
+    fn_levels: Vec<usize>,
+    transitions: Transitions,
+}
+
+/// Whether a statement sees the transition tables of the trigger function being run: SPI passes them to the function's
+/// own statements alone, so nothing does unless its binder says so.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Transitions {
+    #[default]
+    Unseen,
+    Seen,
+    /// Analyzed with them, run without (a DECLARE CURSOR the function executes).
+    Analyzed,
+}
+
 pub struct Binder<'b, 'a> {
     pub ctx: &'b ExecCtx<'a>,
     pub cat: Arc<Catalog>,
@@ -826,6 +845,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) future_ctes: Vec<String>,
     /// Levels that are SQL function bodies (`$n` reads their arguments).
     pub(crate) fn_levels: Vec<usize>,
+    /// Whether what is bound sees the transition tables of the trigger function being run (p_queryEnv).
+    pub(crate) transitions: Transitions,
     /// Source positions of string literals (keyed by their text's address), for input errors.
     pub(crate) lit_locs: HashMap<usize, i32>,
     /// After `unify` failed: which of its expressions could not be matched with those before
@@ -1089,6 +1110,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     pub fn new(ctx: &'b ExecCtx<'a>, params: Vec<DataType>) -> Self {
         let cat = ctx.catalog();
         note_catalog(&cat);
+        ctx.follow_names(&cat);
         partition::set_pruning(
             ctx.sess
                 .settings
@@ -1108,6 +1130,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             cte_levels: Vec::new(),
             future_ctes: Vec::new(),
             fn_levels: Vec::new(),
+            transitions: Transitions::Unseen,
             lit_locs: HashMap::new(),
             unmatched: None,
             const_colls: HashMap::new(),
@@ -1689,6 +1712,62 @@ impl<'b, 'a> Binder<'b, 'a> {
         Ok(())
     }
 
+    /// Put what the statement being bound has in reach aside, to bind a text that isn't its own: a view's query, a
+    /// policy, a rule, a function's body, a table's expression. In 18.6 those are trees or parsed for themselves,
+    /// so no WITH item, parameter or transition table of whoever uses them can stand for a relation or a value they
+    /// name. EVERY place that binds a stored text goes through here (`apart`).
+    pub(crate) fn leave_statement(&mut self) -> Reach {
+        Reach {
+            ctes: std::mem::take(&mut self.ctes),
+            future_ctes: std::mem::take(&mut self.future_ctes),
+            fn_levels: std::mem::take(&mut self.fn_levels),
+            transitions: std::mem::take(&mut self.transitions),
+        }
+    }
+
+    pub(crate) fn back_in_statement(&mut self, r: Reach) {
+        (self.ctes, self.future_ctes, self.fn_levels, self.transitions) = (r.ctes, r.future_ctes, r.fn_levels, r.transitions);
+    }
+
+    /// Bind an expression of a stored text with `f`, over nothing but `scope`: `leave_statement`, and no name goes on to
+    /// the levels around it. (A PL/pgSQL variable named like a column would win over it, or make it ambiguous.)
+    pub(crate) fn apart<T>(&mut self, scope: Scope, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let reach = self.leave_statement();
+        let l = self.level();
+        let own = (
+            std::mem::replace(&mut l.scope, scope),
+            std::mem::replace(&mut l.barrier, true),
+            l.var_conflict.take(),
+            std::mem::take(&mut l.pl_vars),
+            l.fn_args.take(),
+            std::mem::take(&mut l.fn_quals),
+            std::mem::take(&mut l.fn_aliases),
+        );
+        let r = f(self);
+        let l = self.level();
+        (l.scope, l.barrier, l.var_conflict, l.pl_vars, l.fn_args, l.fn_quals, l.fn_aliases) = own;
+        self.back_in_statement(reach);
+        r
+    }
+
+    /// As a statement of the trigger function being run: with its transition tables.
+    pub(crate) fn of_trigger(mut self) -> Self {
+        self.transitions = Transitions::Seen;
+        self
+    }
+
+    /// The transition table `rv` names, where one is in reach.
+    pub(crate) fn transition_table(&self, rv: &pb::RangeVar) -> Result<Option<std::rc::Rc<crate::exec::Enr>>> {
+        if self.transitions == Transitions::Unseen || !rv.schemaname.is_empty() {
+            return Ok(None);
+        }
+        let found = self.ctx.enrs.borrow().iter().rev().find(|e| e.name == rv.relname).cloned();
+        if found.is_some() && self.transitions == Transitions::Analyzed {
+            return Err(crate::error::internal(format!("executor could not find named tuplestore \"{}\"", rv.relname)));
+        }
+        Ok(found)
+    }
+
     /// Bind an expression over a table's row (CHECK constraints, index expressions,
     /// generated columns).
     pub fn bind_over_table(
@@ -1703,10 +1782,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         if clause == Clause::Policy || self.deparse {
             rel.sys_col = Some(t.columns.len());
         }
-        let saved = std::mem::replace(&mut self.level().scope, Scope { rels: vec![rel] });
-        let r = self.in_clause(clause, |b| b.bind_expr(n));
-        self.level().scope = saved;
-        r
+        self.apart(Scope { rels: vec![rel] }, |b| b.in_clause(clause, |b| b.bind_expr(n)))
     }
 
     // ── coercion ──

@@ -205,6 +205,21 @@ impl DataType {
             _ => false,
         }
     }
+
+    /// Whether an index's entries of this type are in the type's order, its `<`. An enum is keyed
+    /// by its label and jsonb by its text, bare or inside another type: equal values are together,
+    /// but the entries come in another order. Nothing has an order from an index past such a key:
+    /// a path (`paths::index_pathkeys`), a plan read back (`paths::index_order_collated`), a scan's
+    /// rows (`ScanNode::key_order`); no other code gives one.
+    pub fn keyed_in_order(&self) -> bool {
+        match self {
+            DataType::Enum(..) | DataType::Jsonb => false,
+            DataType::Row(r) => r.fields.iter().all(|(_, t)| t.keyed_in_order()),
+            DataType::Array(e) => e.keyed_in_order(),
+            DataType::Range(rt) | DataType::Multirange(rt) => rt.subtype.keyed_in_order(),
+            _ => true,
+        }
+    }
 }
 
 impl std::ops::Deref for RowType {

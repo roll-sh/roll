@@ -4,7 +4,8 @@
 --
 --   twice      a column is there twice: both transactions changed it. The later one is the extra: the
 --              rows hold nothing in it but what was written since.
---   not null   a NOT NULL constraint named after one column stands on another.
+--   not null?  a NOT NULL constraint named after one column stands on another: it may be damage, or the
+--              column was renamed and its old name given to a new one.
 --   partition  a partition without an index its parent has.
 --   values     a column holds values that aren't of its type: it was moved to the end, and the columns
 --              after it one to the left. (A column of any text type takes any value, so it is its
@@ -12,6 +13,14 @@
 --   duplicate  a unique index over rows with the same key: one was written by a transaction that didn't
 --              know the index.
 --   missing    an index without some of the table's rows, for the same reason (REINDEX puts them in).
+--   outside    rows in a partition that its bounds don't let in: written by one that didn't know them.
+--   orphans    rows whose foreign key refers to no row.
+--
+-- And what a PL/pgSQL function wrote whose variable was named like a column, before cand/a367-61: the
+-- variable stood for the column in the table's own expressions (under `variable_conflict = use_variable`).
+--   generated  a stored generated column holds something else than its expression gives (UPDATE the rows).
+--   entries    a btree index on expressions or with a predicate lacks rows under the keys they give
+--              (REINDEX). An entry too many for its predicate isn't found.
 --
 -- What leaves no trace: columns of one type that changed places without a NOT NULL of their own, and
 -- values lost to a new column's default or NULL. Compare those with what the application wrote.
@@ -21,7 +30,7 @@ FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid
 WHERE attnum > 0 AND NOT attisdropped AND c.oid >= 16384
 GROUP BY attrelid, attname HAVING count(*) > 1
 UNION ALL
-SELECT 'not null', conrelid::regclass, quote_ident(a.attname), 'constraint ' || quote_ident(conname)
+SELECT 'not null?', conrelid::regclass, quote_ident(a.attname), 'constraint ' || quote_ident(conname)
 FROM pg_constraint k JOIN pg_class c ON c.oid = conrelid JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = conkey[1]
 WHERE contype = 'n' AND c.oid >= 16384
   AND EXISTS (SELECT FROM pg_attribute o WHERE o.attrelid = c.oid AND o.attnum > 0 AND NOT o.attisdropped
@@ -29,6 +38,7 @@ WHERE contype = 'n' AND c.oid >= 16384
 UNION ALL
 SELECT 'partition', h.inhrelid::regclass, NULL, 'no part of ' || i.indexrelid::regclass
 FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid AND c.relkind = 'p' JOIN pg_inherits h ON h.inhparent = i.indrelid
+  JOIN pg_class part ON part.oid = h.inhrelid AND part.relkind <> 'f'
 WHERE i.indisvalid AND NOT h.inhdetachpending
   AND NOT EXISTS (SELECT FROM pg_index x JOIN pg_inherits p ON p.inhrelid = x.indexrelid
                   WHERE x.indrelid = h.inhrelid AND p.inhparent = i.indexrelid);
@@ -36,9 +46,17 @@ WHERE i.indisvalid AND NOT h.inhdetachpending
 DO $$
 DECLARE c record; n bigint;
 BEGIN
-  FOR c IN SELECT a.attrelid::regclass AS t, quote_ident(attname) AS col, format_type(atttypid, atttypmod) AS ty
-           FROM pg_attribute a JOIN pg_class r ON r.oid = attrelid JOIN pg_type y ON y.oid = atttypid
-           WHERE relkind IN ('r', 'm') AND r.oid >= 16384 AND attnum > 0 AND NOT attisdropped AND typcategory <> 'S'
+  -- (A domain's values as its base type's: those from before a check that isn't valid may break it.
+  -- Composite types, and arrays of domains, may hold such: not looked at.)
+  FOR c IN WITH RECURSIVE base(of, typ) AS (
+             SELECT oid, oid FROM pg_type
+             UNION ALL
+             SELECT of, typbasetype FROM base JOIN pg_type ON oid = typ WHERE typtype = 'd')
+           SELECT a.attrelid::regclass AS t, quote_ident(attname) AS col,
+                  CASE WHEN y.oid = atttypid THEN format_type(atttypid, atttypmod) ELSE format_type(y.oid, NULL) END AS ty
+           FROM pg_attribute a JOIN pg_class r ON r.oid = attrelid JOIN base b ON b.of = atttypid JOIN pg_type y ON y.oid = b.typ AND y.typtype <> 'd'
+           WHERE relkind IN ('r', 'm') AND r.oid >= 16384 AND attnum > 0 AND NOT attisdropped AND y.typcategory <> 'S'
+             AND y.typtype <> 'c' AND NOT EXISTS (SELECT FROM pg_type e WHERE e.oid = y.typelem AND y.typcategory = 'A' AND e.typtype IN ('c', 'd'))
              AND NOT EXISTS (SELECT FROM pg_attribute o WHERE o.attrelid = a.attrelid AND o.attname = a.attname AND o.attnum <> a.attnum AND NOT o.attisdropped)
            ORDER BY 1, attnum LOOP
     BEGIN
@@ -81,6 +99,77 @@ BEGIN
     EXECUTE cond INTO m;
     IF m <> n THEN
       RAISE WARNING 'missing: % of %: % rows of %', i.ix, i.t, m, n;
+    END IF;
+  END LOOP;
+END $$;
+
+DO $$
+DECLARE c record; i record; keys text; same text; given text; q text; n bigint; plan json;
+BEGIN
+  FOR c IN SELECT a.attrelid::regclass AS t, quote_ident(attname) AS col, pg_get_expr(adbin, adrelid) AS expr, format_type(atttypid, atttypmod) AS ty
+           FROM pg_attribute a JOIN pg_class r ON r.oid = attrelid JOIN pg_attrdef d ON adrelid = attrelid AND adnum = attnum
+           WHERE relkind = 'r' AND r.oid >= 16384 AND attgenerated = 's' AND NOT attisdropped ORDER BY 1, attnum LOOP
+    BEGIN
+      EXECUTE format('SELECT count(*) FROM ONLY %s WHERE %s::text IS DISTINCT FROM (%s)::%s::text', c.t, c.col, c.expr, c.ty) INTO n;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'generated: %.%: %', c.t, c.col, SQLERRM;
+      CONTINUE;
+    END;
+    IF n > 0 THEN
+      RAISE WARNING 'generated: %.%: % rows hold something else', c.t, c.col, n;
+    END IF;
+  END LOOP;
+  -- (Each key the rows give, looked for in the index itself; keys with a NULL aren't.)
+  PERFORM set_config('enable_seqscan', 'off', true), set_config('enable_hashjoin', 'off', true), set_config('enable_mergejoin', 'off', true),
+          set_config('enable_material', 'off', true), set_config('enable_memoize', 'off', true), set_config('enable_tidscan', 'off', true), set_config('enable_nestloop', 'on', true),
+          set_config('enable_indexscan', 'on', true), set_config('enable_indexonlyscan', 'on', true), set_config('enable_bitmapscan', 'on', true);
+  FOR i IN SELECT x.indexrelid::regclass AS ix, x.indrelid::regclass AS t, r.relname AS name, x.indexrelid AS oid, x.indnkeyatts AS n,
+                  coalesce(pg_get_expr(indpred, indrelid), 'true') AS pred
+           FROM pg_index x JOIN pg_class r ON r.oid = x.indexrelid JOIN pg_am a ON a.oid = r.relam
+           WHERE x.indexrelid >= 16384 AND r.relkind = 'i' AND amname = 'btree' AND indisvalid AND indisready
+             AND r.relpersistence <> 't' AND (indexprs IS NOT NULL OR indpred IS NOT NULL) ORDER BY 1 LOOP
+    SELECT string_agg(format('(%s) AS k%s', pg_get_indexdef(i.oid, k, false), k), ', '),
+           string_agg(format('(%s) = o.k%s', pg_get_indexdef(i.oid, k, false), k), ' AND '),
+           string_agg(format('(%s) IS NOT NULL', pg_get_indexdef(i.oid, k, false)), ' AND ') INTO keys, same, given FROM generate_series(1, i.n) k;
+    q := format('SELECT count(*) FROM (SELECT ctid AS at, %s FROM ONLY %s WHERE (%s) AND %s) o WHERE (SELECT count(*) FROM ONLY %2$s WHERE (%3$s) AND %5$s AND ctid = o.at) = 0',
+                keys, i.t, i.pred, given, same);
+    BEGIN
+      EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO plan;
+      IF NOT jsonb_path_exists(plan::jsonb, '$.** ? (@."Index Name" == $ix && @."Index Cond" like_regex " = ")', jsonb_build_object('ix', i.name)) THEN
+        RAISE NOTICE 'entries: % of % not looked at: another index is cheaper for its keys', i.ix, i.t;
+        CONTINUE;
+      END IF;
+      EXECUTE q INTO n;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'entries: % of %: %', i.ix, i.t, SQLERRM;
+      CONTINUE;
+    END;
+    IF n > 0 THEN
+      RAISE WARNING 'entries: % of %: % rows aren''t under their keys', i.ix, i.t, n;
+    END IF;
+  END LOOP;
+END $$;
+
+DO $$
+DECLARE r record; n bigint; pairs text; nulls text;
+BEGIN
+  FOR r IN SELECT oid::regclass AS t, pg_get_partition_constraintdef(oid) AS bounds FROM pg_class
+           WHERE relispartition AND relkind = 'r' AND oid >= 16384 ORDER BY 1 LOOP
+    CONTINUE WHEN r.bounds IS NULL;
+    EXECUTE format('SELECT count(*) FROM ONLY %s WHERE (%s) IS FALSE', r.t, r.bounds) INTO n;
+    IF n > 0 THEN
+      RAISE WARNING 'outside: %: % rows its bounds leave out', r.t, n;
+    END IF;
+  END LOOP;
+  FOR r IN SELECT k.* FROM pg_constraint k WHERE contype = 'f' AND convalidated AND conparentid = 0 AND conrelid >= 16384
+             AND NOT coalesce((to_jsonb(k) ->> 'conperiod')::bool, false) AND coalesce((to_jsonb(k) ->> 'conenforced')::bool, true)
+           ORDER BY conrelid::regclass::text, conname LOOP
+    SELECT string_agg(format('p.%I = c.%I', b.attname, a.attname), ' AND '), string_agg(format('c.%I IS NOT NULL', a.attname), ' AND ') INTO pairs, nulls
+      FROM unnest(r.conkey, r.confkey) AS u(k, f)
+      JOIN pg_attribute a ON a.attrelid = r.conrelid AND a.attnum = u.k JOIN pg_attribute b ON b.attrelid = r.confrelid AND b.attnum = u.f;
+    EXECUTE format('SELECT count(*) FROM %s c WHERE %s AND NOT EXISTS (SELECT FROM %s p WHERE %s)', r.conrelid::regclass, nulls, r.confrelid::regclass, pairs) INTO n;
+    IF n > 0 THEN
+      RAISE WARNING 'orphans: % of %: % rows', r.conname, r.conrelid::regclass, n;
     END IF;
   END LOOP;
 END $$;

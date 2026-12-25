@@ -1290,8 +1290,7 @@ impl Binder<'_, '_> {
         src: QSrc,
     ) -> Result<Vec<Piece>> {
         let saved_src = self.rule_src.replace(source);
-        let saved_ctes = std::mem::take(&mut self.ctes);
-        let saved_fns = std::mem::take(&mut self.fn_levels);
+        let saved_reach = self.leave_statement();
         let saved_as = self.check_as.replace(owner);
         let mut lvl = Level::new();
         lvl.barrier = true;
@@ -1310,8 +1309,7 @@ impl Binder<'_, '_> {
         })();
         self.levels.pop();
         self.check_as = saved_as;
-        self.fn_levels = saved_fns;
-        self.ctes = saved_ctes;
+        self.back_in_statement(saved_reach);
         self.rule_src = saved_src;
         r.map_err(strip_position)
     }
@@ -1478,12 +1476,12 @@ impl Binder<'_, '_> {
         lvl.barrier = true;
         lvl.scope = Scope { rels };
         self.levels.push(lvl);
-        let saved_ctes = std::mem::take(&mut self.ctes);
+        let saved_reach = self.leave_statement();
         let r = (|| {
             let e = self.in_clause(Clause::Where, |b| b.bind_expr(n))?;
             self.coerce_bool(e, "WHERE")
         })();
-        self.ctes = saved_ctes;
+        self.back_in_statement(saved_reach);
         self.levels.pop();
         r
     }
@@ -1693,9 +1691,9 @@ impl Binder<'_, '_> {
             rels: vec![derived_rel(refname, &cols, 0), old, new],
         };
         self.levels.push(lvl);
-        let saved_ctes = std::mem::take(&mut self.ctes);
+        let saved_reach = self.leave_statement();
         let r = self.in_clause(Clause::Returning, |b| b.bind_targets(list));
-        self.ctes = saved_ctes;
+        self.back_in_statement(saved_reach);
         self.levels.pop();
         let targets = r?;
         let mut exprs = Vec::new();
@@ -2018,7 +2016,7 @@ impl Binder<'_, '_> {
             }
             // Bind it over OLD / NEW.
             let saved_src = self.rule_src.replace(dummy.clone());
-            let saved_ctes = std::mem::take(&mut self.ctes);
+            let saved_reach = self.leave_statement();
             let saved_v = std::mem::replace(&mut self.rule_validate, true);
             let mut lvl = Level::new();
             lvl.barrier = true;
@@ -2032,7 +2030,7 @@ impl Binder<'_, '_> {
             };
             self.levels.pop();
             self.rule_validate = saved_v;
-            self.ctes = saved_ctes;
+            self.back_in_statement(saved_reach);
             self.rule_src = saved_src;
             let (_, cols) = r?;
             // RETURNING: one list at most, in an unconditional INSTEAD rule, matching the

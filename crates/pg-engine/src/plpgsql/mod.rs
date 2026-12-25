@@ -643,6 +643,7 @@ impl Drop for DepthGuard {
 pub fn run_do(ctx: &ExecCtx, body: &str, atomic: bool) -> Result<()> {
     mark_loaded(ctx);
     let _g = DepthGuard::enter()?;
+    let _own = crate::exec::NoTransitions::enter(ctx);
     let block = parsed(body, "inline_code_block")?;
     ctx.sess.framed(
         Frame::Pl {
@@ -1841,6 +1842,7 @@ fn stmt_kind(k: &StmtKind) -> &'static str {
         StmtKind::ReturnQuery(_) => "RETURN QUERY",
         StmtKind::Raise(_) => "RAISE",
         StmtKind::Assert { .. } => "ASSERT",
+        StmtKind::Sql { sql, .. } if sql.text.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("do")) => "DO",
         StmtKind::Sql { .. } => "SQL statement",
         StmtKind::Perform(_) => "PERFORM",
         StmtKind::Execute { .. } => "EXECUTE",
@@ -1904,7 +1906,10 @@ impl Drop for TriggerDepth {
 pub fn call_trigger(ctx: &ExecCtx, f: &Function, t: TriggerCall) -> Result<Option<Row>> {
     mark_loaded(ctx);
     let _depth = TriggerDepth::enter();
+    let own = ctx.enrs.borrow().clone();
     ctx.in_function(f.volatility != 'v', || {
+        // (SPI_register_trigger_data: this function's, which `in_function` keeps from every other.)
+        *ctx.enrs.borrow_mut() = own;
         with_config(ctx, f, |ctx, f| call_trigger_in(ctx, f, t))
     })
 }
@@ -2011,6 +2016,7 @@ pub fn is_event_trigger_type(t: &DataType) -> bool {
 pub fn call_event_trigger(ctx: &ExecCtx, f: &Function, event: &str, tag: &str) -> Result<()> {
     mark_loaded(ctx);
     let _depth = TriggerDepth::enter();
+    let _own = crate::exec::NoTransitions::enter(ctx);
     with_config(ctx, f, |ctx, f| {
         let _g = DepthGuard::enter()?;
         let _d = DefinerGuard::enter(ctx, f);
@@ -2262,7 +2268,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         // the catalog it was made with: DDL an earlier statement ran, an EXECUTE'd RENAME,
         // leaves them behind, as plancache invalidates plans on it.)
         let fresh = |c: &ExecCtx| {
-            c.fmt().names.as_ref().and_then(|n| n.catalog_version()).is_none_or(|v| v >= key.1)
+            c.fmt().names.as_ref().and_then(|n| n.catalog_version()).is_none_or(|v| v == key.1)
         };
         // The routine's first statement: its caller's context is good unless the session
         // changed under it (a SET clause, a SECURITY DEFINER's role, set_config earlier in
@@ -2462,7 +2468,7 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     fn binder<'x>(&self, cx: &'x ExecCtx<'c>) -> Binder<'x, 'c> {
         let (sig, quals, aliases) = self.signature();
-        let mut b = Binder::new(cx, Vec::new());
+        let mut b = Binder::new(cx, Vec::new()).of_trigger();
         let lvl = &mut b.levels[0];
         lvl.fn_args = Some(sig);
         lvl.pl_vars = self.vars.iter().map(|v| (v.coll.clone(), v.declared_domain())).collect();
@@ -2885,7 +2891,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let mut b = if with_vars {
             self.binder(&cx)
         } else {
-            Binder::new(&cx, Vec::new())
+            Binder::new(&cx, Vec::new()).of_trigger()
         };
         if consts {
             let lvl = &mut b.levels[0];
@@ -4827,7 +4833,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let child = cx.child(&vals);
         let r = (|| -> Result<(Vec<Row>, Vec<OutCol>, u64)> {
             let bind = |ctx: &ExecCtx| {
-                let mut b = Binder::new(ctx, types.clone());
+                let mut b = Binder::new(ctx, types.clone()).of_trigger();
                 // A one-shot plan: always custom, over the USING values (choose_custom_plan).
                 b.param_consts = !vals.is_empty();
                 sess.framed(frame(), |_| bind_node(&mut b, (*node).clone(), None))
@@ -5227,7 +5233,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let child = cx.child(&vals);
         let r = (|| {
             let bind = |ctx: &ExecCtx| {
-                let mut b = Binder::new(ctx, types.clone());
+                let mut b = Binder::new(ctx, types.clone()).of_trigger();
                 // (A plan made for this run: custom over the USING values, choose_custom_plan.)
                 b.param_consts = !vals.is_empty();
                 sess.framed(frame(), |_| bind_node(&mut b, (*node).clone(), None))
