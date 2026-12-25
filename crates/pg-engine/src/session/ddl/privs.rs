@@ -806,7 +806,10 @@ impl Ddl<'_, '_> {
     fn role_dependents(&self, role: u32) -> Result<Vec<String>> {
         use crate::catalog::shdepend;
         const MAX_REPORTED_DEPS: usize = 100;
+        // (As they are now: the statement may have waited for one that was made meanwhile.)
+        let latest = super::LatestReads::now(self.ctx);
         let los = self.large_objects()?;
+        drop(latest);
         let los: Vec<(u32, u32, Option<&Acl>)> = los
             .iter()
             .map(|(o, m)| (*o, m.owner, m.acl.as_ref()))
@@ -853,6 +856,12 @@ impl Ddl<'_, '_> {
         // Objects in other databases are only counted.
         let mut unreported_dbs = 0;
         for (_, name, deps) in shdepend::remote(self.ctx.sess) {
+            // (18.6 reads pg_shdepend, which all databases share.)
+            let Some(deps) = deps else {
+                return Err(Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("role \"{}\" cannot be dropped now", self.role_name(role)))
+                    .detail(format!("Database \"{name}\" cannot be opened: whether objects in it depend on the role isn't known."))
+                    .hint(format!("Restore database \"{name}\", or drop it.")));
+            };
             let n = deps.iter().filter(|d| d.role == role).count();
             if n == 0 {
                 continue;
@@ -1061,6 +1070,11 @@ impl Ddl<'_, '_> {
         let members = self.role_list(&s.grantee_roles)?;
         for &role in &roles {
             self.check_membership_auth(role, s.is_grant)?;
+            // (One backend at a time changes a role's memberships.)
+            let before = self.cat.clone();
+            self.lock_object(super::ROLE_CLASS, role, crate::txn::locks::LockMode::ShareUpdateExclusive)?;
+            self.refresh_catalog()?;
+            self.check_role(&before, role)?;
             let grantor = self.grantor_for(role, granted_by, s.is_grant)?;
             let members: Vec<u32> = members.iter().copied().filter(|m| *m != 0).collect();
             if s.is_grant {
@@ -1584,6 +1598,9 @@ impl Ddl<'_, '_> {
         }
         if stored.is_some() || new != old {
             if t.kind == ObjKind::LargeObject {
+                for i in new.iter().filter(|i| i.grantee != 0 && !old.iter().any(|o| o.grantee == i.grantee)) {
+                    super::lock_role(self.ctx, i.grantee)?;
+                }
                 let mut m = self.lo_meta(t.oid)?;
                 m.acl = Some(new);
                 self.lo_put(t.oid, &m)?;
