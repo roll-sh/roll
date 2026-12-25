@@ -690,6 +690,21 @@ pub fn unwritable(base: &Catalog, now: &Catalog, rel: u32) -> bool {
     {
         return true;
     }
+    // (A constraint of a domain is one of its columns'.)
+    let domains = |c: &Catalog| -> Vec<usize> {
+        let mut out = Vec::new();
+        for col in &is.columns {
+            let mut at = col.domain.and_then(|o| c.domain_type(o)).map(|(d, _)| d.oid);
+            while let Some(d) = at.and_then(|o| c.domains.get(&o)) {
+                out.push(std::sync::Arc::as_ptr(d) as usize);
+                at = d.parent;
+            }
+        }
+        out
+    };
+    if domains(base) != domains(now) {
+        return true;
+    }
     let ready = |c: &Catalog, i: &u32| c.indexes.get(i).map(|i| (i.valid, i.not_ready));
     if is.indexes.iter().chain(&is.pkey_index).any(|i| ready(base, i) != ready(now, i)) || base.children(rel) != now.children(rel) || referrers(base, rel) != referrers(now, rel) {
         return true;

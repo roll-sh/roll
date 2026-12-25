@@ -298,8 +298,6 @@ fn place<'a>(lr: &'a LocalRel, search: Row, sets: Vec<(usize, Value)>, ctx: &Exe
         return Ok(Place { rules: Rules::Own(&lr.target.rules), how: lr.target.search, search, sets, leaf: None });
     };
     let k = crate::exec::dml::route_row(routing, &search, ctx)?;
-    // (apply_handle_tuple_routing: the partition is locked, then looked at.)
-    crate::exec::dml::lock_leaf(routing, k, ctx)?;
     let leaf = crate::exec::dml::leaf_of(routing, k, ctx);
     let width = leaf.rules.table.columns.len();
     let mut sent = vec![false; width];
