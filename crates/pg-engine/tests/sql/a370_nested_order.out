@@ -528,3 +528,125 @@ t | t | [a,B]
 t | 1
 -- SELECT 1
 
+> create table ad (id int, v int[], e e[])
+-- CREATE TABLE
+
+> insert into ad values (1, '{1,2}', '{z,m}'), (2, '[2:3]={1,2}', '[2:3]={z,m}'), (3, '{{1,2}}', '{{z,m}}'), (4, '{{1},{2}}', '{{z},{m}}'), (5, '[-1:0]={1,2}', '[0:1]={z,m}'), (6, '{1,2,0}', '{z,m,z}'), (7, '{}', '{}')
+-- INSERT 0 7
+
+> select id from ad order by v
+id:int4
+7
+5
+1
+2
+3
+4
+6
+-- SELECT 7
+
+> select id from ad order by e
+id:int4
+7
+5
+1
+2
+3
+4
+6
+-- SELECT 7
+
+> create unique index on ad (v)
+-- CREATE INDEX
+
+> create unique index on ad (e)
+-- CREATE INDEX
+
+> insert into ad values (8, '[2:3]={1,2}', null)
+ERROR 23505: duplicate key value violates unique constraint "ad_v_idx"
+DETAIL: Key (v)=([2:3]={1,2}) already exists.
+OBJECTS: schema=public table=ad constraint=ad_v_idx
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_sort = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> select id from ad order by v
+id:int4
+7
+5
+1
+2
+3
+4
+6
+-- SELECT 7
+
+> select id from ad order by e desc
+id:int4
+6
+4
+3
+2
+1
+5
+7
+-- SELECT 7
+
+> select id from ad where v = '[2:3]={1,2}'
+id:int4
+2
+-- SELECT 1
+
+> select id from ad where v > '{1,2}' and v < '{{1},{2}}' order by v
+id:int4
+2
+3
+-- SELECT 2
+
+> reset all
+-- RESET
+
+> create type mood as enum ('low', 'ok', 'high')
+-- CREATE TYPE
+
+> create table md (rid int primary key, m mood)
+-- CREATE TABLE
+
+> insert into md values (16, 'high'), (19, 'low')
+-- INSERT 0 2
+
+> create index on md (m)
+-- CREATE INDEX
+
+> analyze md
+-- ANALYZE
+
+> set enable_seqscan = off
+-- SET
+
+> select distinct m from md except select m from md
+m:user
+-- SELECT 0
+
+> select m from md intersect select distinct m from md order by m
+m:user
+low
+high
+-- SELECT 2
+
+> select m from md union select 'ok' order by m
+m:user
+low
+ok
+high
+-- SELECT 3
+
+> reset all
+-- RESET
+

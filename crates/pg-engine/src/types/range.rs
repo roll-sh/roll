@@ -55,13 +55,26 @@ impl Hash for RangeType {
 
 impl RangeType {
     /// The subtype's collation (`rng_collation`), when bounds don't compare as their bytes do.
+    /// ("default" is the database's: that of the statement running on this thread; `coll_in`
+    /// outside of one.)
     pub fn coll(&self) -> Option<Arc<crate::types::collation::Collation>> {
+        self.coll_or(crate::types::collation::default)
+    }
+
+    /// `coll` in catalog `cat`'s database.
+    pub fn coll_in(&self, cat: &crate::catalog::Catalog) -> Option<Arc<crate::types::collation::Collation>> {
+        self.coll_or(|| crate::types::collation::default_for(cat))
+    }
+
+    fn coll_or(
+        &self,
+        default: impl FnOnce() -> Arc<crate::types::collation::Collation>,
+    ) -> Option<Arc<crate::types::collation::Collation>> {
         if self.collation == 0 || !self.subtype.collatable() {
             return None;
         }
-        // ("default" is the database's: that of the statement running on this thread.)
         let c = if self.collation == crate::types::collation::DEFAULT_OID && self.coll_def.is_none() {
-            crate::types::collation::default()
+            default()
         } else {
             let def = match &self.coll_def {
                 Some(d) => d.clone(),

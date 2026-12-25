@@ -238,6 +238,18 @@ impl TwoPhase {
         self.list.lock().iter().filter(|g| g.valid).map(|g| g.info.clone()).collect()
     }
 
+    /// The prepared transactions of database `db`; `ddl`: only those that made or changed
+    /// objects.
+    pub fn gids(&self, db: u32, ddl: bool) -> Vec<String> {
+        let l = self.list.lock();
+        let mut out: Vec<String> = (l.iter())
+            .filter(|g| g.info.db == db && (!ddl || g.txn.as_ref().is_none_or(|t| t.changed_catalog().is_some())))
+            .map(|g| g.info.gid.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
     /// How many prepared transactions database `db` has (CountOtherDBBackends'
     /// nprepared).
     pub fn in_database(&self, db: u32) -> usize {

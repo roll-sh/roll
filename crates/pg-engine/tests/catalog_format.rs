@@ -331,7 +331,17 @@ fn a_format_4_data_directory_opens_and_upgrades() {
     let class = "SELECT string_agg(c::text, E'\\n' ORDER BY c.oid) FROM pg_class c WHERE c.oid >= 16384";
     let stats = "SELECT string_agg(format('%s %s %s', relid, schemaname, relname), E'\\n' ORDER BY relid) FROM pg_stat_user_tables";
     let dt = "SELECT string_agg(c.relname || ' ' || c.relkind::text, ',' ORDER BY c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'i', 'I', 't') AND n.nspname = 's1'";
-    let want = include_str!("data/catalog_format4.pgclass");
+    // (`ref_lower`, a partial index on an expression, is rebuilt at the first login for index key
+    // format 5: its file is another.)
+    let same_file = |rows: &str| -> String {
+        rows.lines()
+            .map(|l| match l.contains(",ref_lower,") {
+                true => l.split(',').enumerate().map(|(i, f)| if i == 7 { "-" } else { f }).collect::<Vec<_>>().join(",") + "\n",
+                false => format!("{l}\n"),
+            })
+            .collect()
+    };
+    let want = same_file(include_str!("data/catalog_format4.pgclass"));
     let reads = |s: &mut Session| [text(s, class), text(s, stats), text(s, dt)];
     let engine = open(dir.path());
     let first = {
@@ -340,7 +350,7 @@ fn a_format_4_data_directory_opens_and_upgrades() {
         let st = text(&mut s, stats);
         let mut r = reads(&mut s);
         assert_eq!(r[1], st);
-        assert_eq!(format!("{}\n", r[0]), want);
+        assert_eq!(same_file(&r[0]), want);
         r[0].clear();
         r
     };
@@ -351,7 +361,7 @@ fn a_format_4_data_directory_opens_and_upgrades() {
     let engine = open(dir.path());
     let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
     let mut again = reads(&mut s);
-    assert_eq!(format!("{}\n", again[0]), want);
+    assert_eq!(same_file(&again[0]), want);
     again[0].clear();
     assert_eq!(again, first);
     run(

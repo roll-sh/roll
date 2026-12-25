@@ -7,6 +7,14 @@ use pg_engine::session::Session;
 use std::time::Duration;
 
 fn open(dir: &std::path::Path) -> std::sync::Arc<Engine> {
+    open_with(dir, 0)
+}
+
+fn open_prepared(dir: &std::path::Path) -> std::sync::Arc<Engine> {
+    open_with(dir, 5)
+}
+
+fn open_with(dir: &std::path::Path, max_prepared_transactions: usize) -> std::sync::Arc<Engine> {
     Engine::open(EngineOptions {
         data_dir: dir.to_path_buf(),
         cache_bytes: 4 << 20,
@@ -20,7 +28,7 @@ fn open(dir: &std::path::Path) -> std::sync::Arc<Engine> {
         shared_preload_libraries: Vec::new(),
         locale: Default::default(),
         outbound: Vec::new(),
-        max_prepared_transactions: 0,
+        max_prepared_transactions,
         auth_files: Default::default(),
         settings: Vec::new(),
     })
@@ -279,22 +287,21 @@ fn bpchar_index_keys_are_upgraded() {
 fn a_bpchar_columns_planner_end_is_read_from_its_index() {
     // A bound past the statistics has the planner read the column's actual end
     // (get_actual_variable_range): from a format-4 index's end for bpchar, as for text, not
-    // from every row. So of any type whose keys are in its order. (A column no index is on is
-    // never asked for; jsonb's, keyed by its text, is still read from every row: that the count
-    // sees those reads.)
+    // from every row. So of any type whose keys are in its order. (An
+    // oidvector's aren't, so its end is read from every row: that the count sees those reads.)
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
     s.query(
-        "CREATE TABLE e (k char(10), b bpchar, t time, u uuid, i inet, j jsonb); \
+        "CREATE TABLE e (k char(10), b bpchar, t time, u uuid, i inet, j jsonb, p oidvector); \
          INSERT INTO e SELECT 'k' || lpad(g::text, 4, '0'), 'k' || g || repeat(' ', g % 3), '00:00'::time + g * interval '1 second', \
-             lpad(g::text, 32, '0')::uuid, '10.0.0.0'::inet + g, to_jsonb(1000 + g) \
+             lpad(g::text, 32, '0')::uuid, '10.0.0.0'::inet + g, to_jsonb(1000 + g), (1000 + g)::text::oidvector \
            FROM generate_series(1, 1000) g; \
          ANALYZE e; \
-         INSERT INTO e SELECT 'm' || g, 'm' || g, '01:00'::time + g * interval '1 second', lpad((g + 5000)::text, 32, '0')::uuid, '11.0.0.0'::inet + g, to_jsonb(5000 + g) \
+         INSERT INTO e SELECT 'm' || g, 'm' || g, '01:00'::time + g * interval '1 second', lpad((g + 5000)::text, 32, '0')::uuid, '11.0.0.0'::inet + g, to_jsonb(5000 + g), (5000 + g)::text::oidvector \
            FROM generate_series(1, 100) g; \
          CREATE INDEX e_k ON e (k); CREATE INDEX e_b ON e (b DESC); CREATE INDEX e_t ON e (t); \
-         CREATE INDEX e_u ON e (u); CREATE INDEX e_i ON e (i); CREATE INDEX e_j ON e (j)",
+         CREATE INDEX e_u ON e (u); CREATE INDEX e_i ON e (i); CREATE INDEX e_j ON e (j); CREATE INDEX e_p ON e (p)",
     )
     .unwrap();
     let by_rows = |s: &mut Session, conds: &[&str]| {
@@ -305,9 +312,9 @@ fn a_bpchar_columns_planner_end_is_read_from_its_index() {
         pg_engine::exec::scan::column_ends_by_rows_for_test() - at
     };
     assert_eq!(by_rows(&mut s, &["k > 'k1000'", "k < 'k0001'", "b > 'k999'", "b < 'k1'"]), 0);
-    let ends = ["t > '00:16:40'", "t < '00:00:01'", "u > '00000000000000000000000000001000'", "i > '10.0.3.232'"];
+    let ends = ["t > '00:16:40'", "t < '00:00:01'", "u > '00000000000000000000000000001000'", "i > '10.0.3.232'", "j > '2000'"];
     assert_eq!(by_rows(&mut s, &ends), 0);
-    assert!(by_rows(&mut s, &["j > '2000'"]) > 0);
+    assert!(by_rows(&mut s, &["p > '2000'"]) > 0);
 }
 
 /// The warnings an upgrade logs (`tracing`), for the tests that look for one: a subscriber for
@@ -429,7 +436,11 @@ fn enum_nested_and_jsonb_index_keys_are_upgraded() {
              CREATE INDEX t_r ON t (r, id); CREATE INDEX t_j ON t (j, id); CREATE INDEX t_jk ON t ((j -> 'k'), id); \
              CREATE INDEX t_b ON t (b, id); \
              CREATE INDEX t_n ON t (n); CREATE INDEX t_s ON t (s); CREATE INDEX t_hash ON t USING hash (s); \
-             CREATE TABLE x (j jsonb, e e); CREATE INDEX x_text ON x ((j ->> 'k')); CREATE UNIQUE INDEX x_e ON x (e) WHERE j IS NOT NULL",
+             CREATE TABLE x (j jsonb, e e, i int4range, n int); CREATE INDEX x_text ON x ((j ->> 'k')); CREATE UNIQUE INDEX x_e ON x (e) WHERE j IS NOT NULL; \
+             CREATE INDEX x_gin ON x USING gin (j) WHERE e > 'm'; CREATE INDEX x_brin ON x USING brin (n); CREATE INDEX x_gist ON x USING gist (i) WHERE ARRAY[e] > ARRAY['m'::e]; \
+             CREATE TABLE y (e e, id int); INSERT INTO y SELECT e, id FROM t; CREATE INDEX y_id ON y (id); \
+             CREATE INDEX y_p ON y (id) WHERE ARRAY[e] > ARRAY['m'::e]; CREATE UNIQUE INDEX y_x ON y ((ARRAY[e] > ARRAY['m'::e]), id); \
+             CREATE MATERIALIZED VIEW v AS SELECT e, id FROM t; CREATE INDEX v_e ON v (e, id); CREATE INDEX v_id ON v (id)",
         )
         .unwrap();
         // (By a sort first: the order the indexes must give.)
@@ -452,7 +463,10 @@ fn enum_nested_and_jsonb_index_keys_are_upgraded() {
     names.sort();
     assert_eq!(
         names,
-        ["public.t_a", "public.t_b", "public.t_c", "public.t_e", "public.t_j", "public.t_jk", "public.t_r", "public.x_e"]
+        [
+            "public.t_a", "public.t_b", "public.t_c", "public.t_e", "public.t_j", "public.t_jk", "public.t_r", "public.v_e",
+            "public.x_e", "public.x_text", "public.y_p", "public.y_x"
+        ]
     );
     engine.downgrade_index_keys_for_test("postgres").unwrap();
     engine.shutdown();
@@ -467,6 +481,13 @@ fn enum_nested_and_jsonb_index_keys_are_upgraded() {
     assert_eq!(rows(&mut s, invalid), [""; 0]);
     s.query(off).unwrap();
     assert_eq!(all(&mut s), expected);
+    // (A materialized view's; a predicate and an expression that build an array of a bare column.)
+    assert_eq!(rows(&mut s, "SELECT id FROM v ORDER BY e, id"), ["Int4(2)", "Int4(4)", "Int4(3)", "Int4(1)"]);
+    let built = "SELECT id FROM y WHERE ARRAY[e] > ARRAY['m'::e] AND id > 0";
+    assert!(rows(&mut s, &format!("EXPLAIN (COSTS OFF) {built}"))[0].contains("using y_p on y"));
+    assert_eq!(rows(&mut s, built), ["Int4(1)"]);
+    assert_eq!(rows(&mut s, "SELECT id FROM y WHERE (ARRAY[e] > ARRAY['m'::e]) = true AND id > 0"), ["Int4(1)"]);
+    assert_eq!(s.query("INSERT INTO y VALUES ('a', 1)").unwrap_err().code, "23505");
     // A value between two others, with the indexes as they are.
     s.query("ALTER TYPE e ADD VALUE 'x' BEFORE 'm'; ALTER TYPE e ADD VALUE 'b' BEFORE 'z'").unwrap();
     s.query("INSERT INTO t (id, e, c, a, r) VALUES (5, 'x', ROW('x', 1), '{x}', '[x,m]'), (6, 'b', ROW('b', 9), '{b,a}', '[b,x]')").unwrap();
@@ -480,6 +501,195 @@ fn enum_nested_and_jsonb_index_keys_are_upgraded() {
         assert_eq!(order(&mut s, k), want, "{k}");
     }
     assert_eq!(rows(&mut s, "SELECT c::text || a::text || r::text FROM t WHERE c = ROW('a_', 1)::c"), [r#"Text("(a_,1){a_}[a_,m]")"#]);
+}
+
+/// The upgrade runs outside a statement, where the database's default collation isn't the
+/// thread's: in a database under ICU, an index on a composite holding a range of text is rebuilt,
+/// and a partitioned table by such a range is looked at.
+#[test]
+fn a_databases_own_default_collation_counts() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    engine
+        .connect(1, "postgres", "postgres", "t")
+        .unwrap()
+        .query("CREATE DATABASE icu TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US'")
+        .unwrap();
+    let q = "SELECT id FROM t ORDER BY c";
+    let off = "SET enable_seqscan = off; SET enable_sort = off; SET enable_bitmapscan = off";
+    let expected = {
+        let mut s = engine.connect(1, "icu", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TYPE r AS RANGE (subtype = text); CREATE TYPE c AS (r r); CREATE TABLE t (id int, c c); \
+             INSERT INTO t SELECT i, ROW(r(x, NULL))::c FROM unnest(ARRAY['a', 'B', 'b', 'A', 'z']) WITH ORDINALITY u (x, i); CREATE INDEX t_c ON t (c)",
+        )
+        .unwrap();
+        pg_engine::storage::keys::with_legacy_index_keys(|| {
+            s.query(
+                "CREATE TABLE icu_misplaced (r r) PARTITION BY RANGE (r); CREATE TABLE ip1 PARTITION OF icu_misplaced FOR VALUES FROM ('[B,)') TO ('[a,)'); \
+                 CREATE TABLE ipd PARTITION OF icu_misplaced DEFAULT; INSERT INTO icu_misplaced VALUES ('[C,)')",
+            )
+            .unwrap()
+        });
+        let sorted = rows(&mut s, q);
+        s.query(off).unwrap();
+        assert_eq!(rows(&mut s, q), sorted);
+        assert_eq!(sorted, ["Int4(1)", "Int4(4)", "Int4(3)", "Int4(2)", "Int4(5)"]);
+        sorted
+    };
+    engine.downgrade_index_keys_for_test("icu").unwrap();
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "icu", "postgres", "t").unwrap();
+    s.query(off).unwrap();
+    assert_eq!(rows(&mut s, q), expected);
+    assert_eq!(rows(&mut s, "SELECT r::text FROM icu_misplaced WHERE r = '[C,)'"), [r#"Text("[C,)")"#]);
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    assert!(text.lines().any(|l| l.contains("left in the order") && l.contains("public.icu_misplaced")), "{text}");
+}
+
+/// Arrays of the same elements and other dimensions or lower bounds are other values (array_cmp
+/// compares them last): each has a key of its own since format 5, in that order. (Before, a
+/// unique index took one of them and refused the others.)
+#[test]
+fn array_shapes_are_keys_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE TABLE a (id int, v int[]); CREATE TYPE w AS (v int[]); CREATE TABLE b (id int, v w)").unwrap();
+    // (In array_cmp's order, as 18.6 sorts them.)
+    let shapes = [
+        "{}", "{1,2}", "[-1:0]={1,2}", "[2:3]={1,2}", "{{1},{2}}", "{{1,2}}", "[0:0][1:2]={{1,2}}", "[1:1][3:4]={{1,2}}", "{1,2,3}",
+        "{{{1},{2}},{{3},{4}}}", "{{{1,2}},{{3,4}}}", "[2:3][1:1][1:2]={{{1,2}},{{3,4}}}", "{NULL}",
+    ];
+    for (i, v) in shapes.iter().enumerate() {
+        s.query(&format!("INSERT INTO a VALUES ({i}, '{v}'); INSERT INTO b VALUES ({i}, ROW('{v}'))")).unwrap();
+    }
+    let by = |s: &mut Session, t: &str| rows(s, &format!("SELECT id FROM {t} ORDER BY v"));
+    let sorted = (by(&mut s, "a"), by(&mut s, "b"));
+    s.query("CREATE UNIQUE INDEX a_v ON a (v); CREATE UNIQUE INDEX b_v ON b (v)").unwrap();
+    s.query("SET enable_seqscan = off; SET enable_sort = off; SET enable_bitmapscan = off").unwrap();
+    assert!(rows(&mut s, "EXPLAIN (COSTS OFF) SELECT id FROM a ORDER BY v")[0].contains("a_v"));
+    assert_eq!((by(&mut s, "a"), by(&mut s, "b")), sorted);
+    assert_eq!(sorted.0, sorted.1);
+    let at = |v: &str| shapes.iter().position(|x| *x == v).unwrap();
+    let order: Vec<String> = ["{}", "[-1:0]={1,2}", "{1,2}", "[2:3]={1,2}", "[0:0][1:2]={{1,2}}", "{{1,2}}", "[1:1][3:4]={{1,2}}", "{{1},{2}}", "{1,2,3}", "{{{1,2}},{{3,4}}}", "[2:3][1:1][1:2]={{{1,2}},{{3,4}}}", "{{{1},{2}},{{3},{4}}}", "{NULL}"]
+        .iter().map(|v| format!("Int4({})", at(v))).collect();
+    assert_eq!(sorted.0, order);
+    for (i, v) in shapes.iter().enumerate() {
+        assert_eq!(rows(&mut s, &format!("SELECT id FROM a WHERE v = '{v}'")), [format!("Int4({i})")], "{v}");
+        assert_eq!(s.query(&format!("INSERT INTO a VALUES (99, '{v}')")).unwrap_err().code, "23505", "{v}");
+    }
+}
+
+/// A rebuild that fails doesn't keep anyone out: the index is left INVALID with a warning, the
+/// others are rebuilt, and a REINDEX works once what made it fail is mended.
+#[test]
+fn an_index_whose_rebuild_fails_is_left_invalid() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let f = |d: &str| format!("CREATE OR REPLACE FUNCTION f(a jsonb, b int) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN to_jsonb(1 / (b - {d})); END $$");
+    {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(&f("0")).unwrap();
+        s.query(
+            "CREATE TABLE x (j jsonb, n int); INSERT INTO x VALUES ('1', 1), ('2', 2); CREATE INDEX x_f ON x (f(j, n)); CREATE INDEX x_j ON x (j); \
+             CREATE TABLE z (b bpchar[] UNIQUE); ALTER ROLE postgres SET default_transaction_read_only = on",
+        )
+        .unwrap();
+        pg_engine::storage::keys::with_legacy_index_keys(|| {
+            s.query("SET default_transaction_read_only = off; INSERT INTO z VALUES ('{a}'); INSERT INTO z VALUES ('{\"a \"}')").unwrap()
+        });
+        s.query(&f("1")).unwrap();
+        // (Its rebuild in the format before can't succeed either.)
+        s.query("DROP INDEX x_f").unwrap();
+        s.query(&f("0")).unwrap();
+        s.query("CREATE INDEX x_f ON x (f(j, n))").unwrap();
+    }
+    engine.downgrade_index_keys_for_test("postgres").unwrap();
+    {
+        // (No login: the function is replaced as the old build had it when it stopped.)
+        engine.without_index_upgrade_for_test("postgres", &format!("SET default_transaction_read_only = off; {}", f("1"))).unwrap();
+    }
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
+    let invalid = "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid ORDER BY 1";
+    assert_eq!(rows(&mut s, invalid), [r#"Text("x_f")"#, r#"Text("z_b_key")"#]);
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    assert!(text.lines().any(|l| l.contains("WARN") && l.contains("x_f") && l.contains("division by zero")), "{text}");
+    assert!(text.lines().any(|l| l.contains("WARN") && l.contains("z_b_key") && l.contains("remove the duplicates")), "{text}");
+    s.query("SET default_transaction_read_only = off").unwrap();
+    assert_eq!(s.query("REINDEX INDEX x_f").unwrap_err().code, "22012");
+    s.query(&f("0")).unwrap();
+    s.query("REINDEX INDEX x_f; DELETE FROM z WHERE b::text = '{a}'; REINDEX INDEX z_b_key").unwrap();
+    assert_eq!(rows(&mut s, invalid), [""; 0]);
+}
+
+/// Data directories a build of index key format 4 (e8d5686051) wrote and stopped
+/// (`tests/data/index_key_format4.tar.gz` from `index_key_format4.sql`): "postgres" with
+/// prepared transactions, "other" without, "clean" with one and no index to rebuild (refused only
+/// while "postgres" is: the build before, which must finish those, opens both as it starts). The one's login is refused, naming the transaction,
+/// at once and with nothing written (its catalog stays in the format the build before opens);
+/// the other's upgrades and works, as do its later logins. Once the transaction is gone the
+/// first upgrades too.
+#[test]
+fn a_prepared_transaction_stops_only_its_databases_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let tgz = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/index_key_format4.tar.gz");
+    assert!(std::process::Command::new("tar").arg("xzf").arg(tgz).arg("-C").arg(dir.path()).status().unwrap().success());
+    let engine = open_prepared(dir.path());
+    let started = std::time::Instant::now();
+    for _ in 0..2 {
+        let e = engine.connect(1, "postgres", "postgres", "t").err().expect("refused");
+        assert_eq!(e.code, "55000", "{e:?}");
+        assert!(e.message.contains(r#"prepared transactions: "p1", "p2""#), "{e:?}");
+        assert!(e.hint.as_deref().is_some_and(|h| h.contains("previous build")), "{e:?}");
+        let e = engine.connect(1, "clean", "postgres", "t").err().expect("refused");
+        assert!(e.message.contains(r#"while database "postgres" has prepared transactions: "p1", "p2""#), "{e:?}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), 5);
+    assert_eq!(engine.catalog_format_for_test("clean").unwrap(), 5);
+    let off = "SET enable_seqscan = off; SET enable_sort = off; SET enable_bitmapscan = off";
+    let check = |s: &mut Session| {
+        s.query(off).unwrap();
+        assert_eq!(rows(s, "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid"), [""; 0]);
+        for (q, want) in [
+            ("SELECT id FROM t ORDER BY e, id", "2 5 3 1 4"), ("SELECT id FROM t ORDER BY c, id", "2 5 3 1 4"), ("SELECT id FROM t ORDER BY j, id", "2 3 1 4 5"),
+            ("SELECT id FROM mv ORDER BY e, id", "2 5 3 1 4"), ("SELECT id FROM t WHERE ARRAY[e] > ARRAY['m'::e] AND id > 0 ORDER BY id", "1 4"),
+            ("SELECT id FROM arr WHERE v = '[2:3]={1,2}'", ""), ("SELECT id FROM p WHERE v = 'z'", "2"),
+        ] {
+            assert_eq!(rows(s, q).join(" ").replace("Int4(", "").replace(')', ""), want, "{q}");
+        }
+        assert_eq!(s.query("INSERT INTO arr VALUES (3, '{1,2}')").unwrap_err().code, "23505");
+        s.query("INSERT INTO arr VALUES (2, '[2:3]={1,2}'); DELETE FROM arr WHERE id = 2").unwrap();
+    };
+    {
+        let mut s = engine.connect(2, "other", "postgres", "t").unwrap();
+        check(&mut s);
+    }
+    assert_eq!(engine.catalog_format_for_test("other").unwrap(), 6);
+    engine.drop_prepared_for_test("postgres").unwrap();
+    let mut s = engine.connect(3, "postgres", "postgres", "t").unwrap();
+    check(&mut s);
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), 6);
+    {
+        let mut c = engine.connect(4, "clean", "postgres", "t").unwrap();
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM plain"), ["Int8(0)"]);
+        c.query("COMMIT PREPARED 'c1'").unwrap();
+        assert_eq!(rows(&mut c, "SELECT count(*) FROM plain"), ["Int8(1)"]);
+    }
+    // (The databases a server opens as it starts, for their prepared transactions: the build
+    // before, which the refusal sends the user back to, wouldn't start with an upgraded one there.)
+    let registry = std::fs::read_to_string(dir.path().join("databases.json")).unwrap();
+    let registry: serde_json::Value = serde_json::from_str(&registry).unwrap();
+    assert!(registry.get("prepared_dbs").is_none_or(|p| p.as_array().is_some_and(|p| p.len() <= 1)), "{registry}");
 }
 
 /// Before format 5 an enum partition key compared by its labels' text: rows can be in another

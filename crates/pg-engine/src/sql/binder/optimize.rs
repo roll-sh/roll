@@ -4876,12 +4876,9 @@ mod probe_tests {
         types.push(T::array_of(T::Bpchar(-1)));
         assert!(types.len() > 40, "{}", types.len());
         let by = |f: fn(&T, &T) -> bool| types.iter().filter(|t| !f(t, t)).map(|t| t.display()).collect::<std::collections::BTreeSet<_>>();
-        // (jsonb is keyed by its text; bpchar by an index that says how, `paths::bpchar_range_ok`.)
-        let eq = by(eq_probe_ok);
-        assert_eq!(eq, ["character", "jsonb", "jsonb[]"].map(String::from).into(), "types read whole for =");
-        // (Keyed out of their order, or with values of other dimensions under one key.)
-        let mut range = by(probe_ok);
-        range.retain(|t| !t.ends_with("[]"));
-        assert_eq!(range, ["character", "e", "jsonb", "oidvector", "tsquery", "tsvector"].map(String::from).into(), "types read whole for <");
+        // (bpchar is keyed by an index that says how, `paths::bpchar_range_ok`.)
+        assert_eq!(by(eq_probe_ok), ["character"].map(String::from).into(), "types read whole for =");
+        let whole = ["character", "int2vector[]", "oidvector", "oidvector[]", "tsquery", "tsquery[]", "tsvector", "tsvector[]"];
+        assert_eq!(by(probe_ok), whole.map(String::from).into(), "types read whole for <");
     }
 }

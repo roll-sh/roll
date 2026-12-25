@@ -134,7 +134,8 @@ pub fn with_legacy_index_keys<R>(f: impl FnOnce() -> R) -> R {
 /// bpcharcmp compares them; 5 keys an enum's labels by their order keys, bare and inside a
 /// composite, an array or a range (`Collation::enumeration`), bpchar values inside one without
 /// their trailing spaces (`Collation::blank_trimmed`), the strings of a range inside one under
-/// its subtype's collation, and jsonb in jsonb_cmp's order (`put_jsonb`).
+/// its subtype's collation, jsonb in jsonb_cmp's order (`put_jsonb`), and an array's dimensions
+/// and lower bounds after its elements (`put_shape`: `{1,2}` and `[2:3]={1,2}` shared a key).
 pub const INDEX_KEY_FORMAT: u32 = 5;
 
 thread_local! {
@@ -226,6 +227,30 @@ impl KeyColl {
     }
 }
 
+/// An array's dimensions after its elements (index key format 5), as `ArrayValue::cmp_shape`
+/// orders them. One dimension from 1, nearly every array, takes two bytes.
+fn put_shape(out: &mut Vec<u8>, a: &crate::types::array::ArrayValue) {
+    out.push(a.dims.len() as u8);
+    let bound = |out: &mut Vec<u8>, lb: i32| put_u32(out, (lb as u32) ^ (1 << 31));
+    match a.dims.as_slice() {
+        // (Its length is its number of elements.)
+        &[(_, lb)] => {
+            out.push(match lb.cmp(&1) {
+                std::cmp::Ordering::Less => 1,
+                std::cmp::Ordering::Equal => 2,
+                std::cmp::Ordering::Greater => 3,
+            });
+            if lb != 1 {
+                bound(out, lb);
+            }
+        }
+        dims => {
+            dims.iter().for_each(|d| put_u32(out, d.0 as u32));
+            dims.iter().for_each(|d| bound(out, d.1));
+        }
+    }
+}
+
 /// `encode_value` (ascending) with strings, also an array's elements, a range's bounds and
 /// a citext's, keyed under `kc`.
 fn encode_collated(out: &mut Vec<u8>, v: &Value, kc: &KeyColl) {
@@ -246,6 +271,7 @@ fn encode_collated(out: &mut Vec<u8>, v: &Value, kc: &KeyColl) {
                 encode_collated(out, item, kc);
             }
             out.push(ARRAY_END);
+            put_shape(out, a);
         }
         // A composite's fields under their collations, as `encode_value` lays a record out.
         Value::Record(items) if let Some(f) = &kc.coll.fields => {
@@ -340,6 +366,9 @@ pub fn encode_value(out: &mut Vec<u8>, v: &Value, desc: bool) {
                 encode_value(out, item, false);
             }
             out.push(ARRAY_END);
+            if !legacy_index_keys() {
+                put_shape(out, a);
+            }
         }
         Value::Record(items) => {
             out.push(ARRAY);

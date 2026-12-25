@@ -1975,9 +1975,10 @@ fn column_end_by_index(t: &Table, col: usize, min: bool, count: bool, ctx: &Exec
 }
 
 /// A type whose end an index's first entries give (`column_end_by_index`, `index_end`): its keys
-/// are in its order.
+/// are in its order (not an oidvector's: PostgreSQL puts a shorter one first).
 fn end_type(ty: &crate::types::DataType) -> bool {
-    matches!(ty, crate::types::DataType::Bpchar(_)) || (ty.keyed_in_order() && ty.equal_keys())
+    use crate::types::DataType::{Bpchar, Int2Vector, OidVector};
+    matches!(ty, Bpchar(_)) || (ty.equal_keys() && !matches!(ty, OidVector | Int2Vector))
 }
 
 /// The end of an index expression (`VarRef::expr`): the first key column of index `ix`, read
@@ -8984,9 +8985,7 @@ impl Node for ScanNode {
             .iter()
             .map_while(|c| match c.key {
                 // (A backward scan: each key the other way.)
-                IndexKey::Column(i) if c.opclass == 0 && c.collation.is_none() && p.table.columns.get(i).is_some_and(|c| c.ty.keyed_in_order()) => {
-                    Some((place(i)?, c.desc != p.reverse, c.nulls_first != p.reverse))
-                }
+                IndexKey::Column(i) if c.opclass == 0 && c.collation.is_none() => Some((place(i)?, c.desc != p.reverse, c.nulls_first != p.reverse)),
                 _ => None,
             })
             .collect();
