@@ -4,6 +4,7 @@
 //! outbound allow-list; the apply workers (`repl::apply`) do the replicating.
 
 use super::Ddl;
+use super::rights::{Checked, Done};
 use crate::catalog::acl;
 use crate::catalog::{SubRel, Subscription};
 use crate::remote::conn::Conn;
@@ -1075,10 +1076,10 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER SUBSCRIPTION ... RENAME TO (AlterObjectRename_internal).
-    pub(super) fn rename_subscription(&mut self, old: &str, new: &str) -> Result<String> {
+    pub(super) fn rename_subscription(&mut self, old: &str, new: &str) -> Result<Done> {
         let mut x = self.subscription_named(old)?;
+        let may = self.require_owner(x.owner, "subscription", old)?;
         if !self.is_superuser() {
-            self.require_owner(x.owner, "subscription", old)?;
             self.require_database_priv(acl::CREATE)?;
             if !x.password_required {
                 return Err(superuser_only());
@@ -1093,16 +1094,16 @@ impl Ddl<'_, '_> {
         x.name = new.to_string();
         self.cat.subscriptions.insert(x.oid, x);
         self.save()?;
-        Ok("ALTER SUBSCRIPTION".into())
+        Ok(may.done("ALTER SUBSCRIPTION"))
     }
 
     /// ALTER SUBSCRIPTION ... OWNER TO (AlterSubscriptionOwner_internal).
-    pub(super) fn owner_subscription(&mut self, name: &str, new: u32) -> Result<()> {
+    pub(super) fn owner_subscription(&mut self, name: &str, new: u32) -> Result<Option<Checked>> {
         let mut x = self.subscription_named(name)?;
         if x.owner == new {
-            return Ok(());
+            return Ok(None);
         }
-        self.require_owner(x.owner, "subscription", name)?;
+        let may = self.require_owner(x.owner, "subscription", name)?;
         if !x.password_required && !self.is_superuser() {
             return Err(superuser_only());
         }
@@ -1115,6 +1116,6 @@ impl Ddl<'_, '_> {
         self.require_database_priv(acl::CREATE)?;
         x.owner = new;
         self.cat.subscriptions.insert(x.oid, x);
-        Ok(())
+        Ok(Some(may))
     }
 }

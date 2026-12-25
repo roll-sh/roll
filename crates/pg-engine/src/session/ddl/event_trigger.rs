@@ -5,6 +5,7 @@
 //! pg_event_trigger_table_rewrite_oid() / _reason() report.
 
 use super::Ddl;
+use super::rights::{Checked, Done, Droppable};
 use crate::catalog::depend::Addr;
 use crate::catalog::{Catalog, EventTrigger, quote_ident};
 use crate::error::{Error, Result, code};
@@ -1281,7 +1282,7 @@ impl Ddl<'_, '_> {
         Ok("ALTER EVENT TRIGGER".into())
     }
 
-    pub(super) fn rename_event_trigger(&mut self, s: &pb::RenameStmt) -> Result<String> {
+    pub(super) fn rename_event_trigger(&mut self, s: &pb::RenameStmt) -> Result<Done> {
         let old = s.object.as_deref().and_then(ast::sval).unwrap_or_default().to_string();
         let e = self.event_trigger_named(&old)?;
         let new = crate::catalog::truncate_ident(&s.newname);
@@ -1291,17 +1292,20 @@ impl Ddl<'_, '_> {
                 format!("event trigger \"{new}\" already exists"),
             ));
         }
-        self.require_owner(e.owner, "event trigger", &quote_ident(&e.name))?;
+        let may = self.require_owner(e.owner, "event trigger", &quote_ident(&e.name))?;
         let mut e = (*e).clone();
         e.name = new;
         self.cat.event_triggers.insert(e.oid, Arc::new(e));
         self.save()?;
-        Ok("ALTER EVENT TRIGGER".into())
+        Ok(may.done("ALTER EVENT TRIGGER"))
     }
 
-    pub(super) fn event_trigger_owner(&mut self, name: &str, new: u32) -> Result<String> {
+    pub(super) fn event_trigger_owner(&mut self, name: &str, new: u32) -> Result<Option<Checked>> {
         let e = self.event_trigger_named(name)?;
-        self.require_owner(e.owner, "event trigger", &quote_ident(&e.name))?;
+        if e.owner == new {
+            return Ok(None);
+        }
+        let may = self.require_owner(e.owner, "event trigger", &quote_ident(&e.name))?;
         if !self.cat.is_superuser(new) {
             return Err(Error::new(
                 code::INSUFFICIENT_PRIVILEGE,
@@ -1312,16 +1316,15 @@ impl Ddl<'_, '_> {
         let mut e = (*e).clone();
         e.owner = new;
         self.cat.event_triggers.insert(e.oid, Arc::new(e));
-        self.save()?;
-        Ok("ALTER EVENT TRIGGER".into())
+        Ok(Some(may))
     }
 
     /// The event trigger a DROP EVENT TRIGGER names. None: missing, IF EXISTS.
-    pub(super) fn event_trigger_to_drop(&mut self, name: &str, missing_ok: bool) -> Result<Option<u32>> {
+    pub(super) fn event_trigger_to_drop(&mut self, name: &str, missing_ok: bool) -> Result<Option<Droppable>> {
         match self.cat.event_triggers.values().find(|e| e.name == name).cloned() {
             Some(e) => {
-                self.require_owner(e.owner, "event trigger", &quote_ident(&e.name))?;
-                Ok(Some(e.oid))
+                let may = self.require_owner(e.owner, "event trigger", &quote_ident(&e.name))?;
+                Ok(Some(may.drops(crate::catalog::depend::EVENT_TRIGGER, e.oid)))
             }
             None if missing_ok => {
                 self.notice(format!("event trigger \"{name}\" does not exist, skipping"));

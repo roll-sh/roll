@@ -26,6 +26,7 @@ mod basetype;
 mod opclass;
 mod operator;
 mod policy;
+mod rights;
 mod rule;
 pub(crate) mod event_trigger;
 pub(crate) mod extension;
@@ -526,8 +527,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 }
                 self.alter_table(s)?
             }
-            N::RenameStmt(s) => self.rename(s)?,
-            N::AlterObjectSchemaStmt(s) => self.set_schema(s)?,
+            N::RenameStmt(s) => self.rename(s)?.tag(),
+            N::AlterObjectSchemaStmt(s) => self.set_schema(s)?.tag(),
             N::IndexStmt(s) => self.create_index(s)?,
             N::ViewStmt(s) => self.create_view(s)?,
             N::RefreshMatViewStmt(s) => self.refresh_matview(s)?,
@@ -546,7 +547,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             N::CreateExtensionStmt(s) => self.create_extension(s)?,
             N::AlterExtensionStmt(s) => self.alter_extension(s)?,
             N::AlterExtensionContentsStmt(s) => self.alter_extension_contents(s)?,
-            N::CommentStmt(s) => self.comment(s)?,
+            N::CommentStmt(s) => self.comment(s)?.tag(),
             N::DropStmt(s) => self.drop(s)?,
             N::TruncateStmt(s) => self.truncate(s)?,
             N::CreateRoleStmt(s) => self.create_role(s)?,
@@ -556,7 +557,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             N::GrantStmt(g) => self.grant(g)?,
             N::GrantRoleStmt(g) => self.grant_role(g)?,
             N::AlterDefaultPrivilegesStmt(s) => self.alter_default_privileges(s)?,
-            N::AlterOwnerStmt(s) => self.alter_owner(s)?,
+            N::AlterOwnerStmt(s) => self.alter_owner(s)?.tag(),
             N::ReassignOwnedStmt(s) => self.reassign_owned(s)?,
             N::DropOwnedStmt(s) => self.drop_owned(s)?,
             N::AlterDatabaseSetStmt(s) => self.alter_database_set(s)?,

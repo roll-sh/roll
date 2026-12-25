@@ -3,6 +3,7 @@
 //! as SQL text (`Rule`); a view's `_RETURN` rule is the view itself.
 
 use super::Ddl;
+use super::rights::{Done, Droppable};
 use crate::catalog::{Relation, Rule};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{self, inner};
@@ -39,7 +40,7 @@ impl Ddl<'_, '_> {
                     .detail(not_supported_detail(r)));
                 }
             }
-            d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname)
+            d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname).map(drop)
         };
         self.open_locked(rv, |_| super::table::lockmode::ACCESS_EXCLUSIVE, check)?.ok_or_else(|| {
             crate::catalog::no_such_relation(Self::rv_schema(rv), &rv.relname)
@@ -296,12 +297,13 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER RULE name ON relation RENAME TO new.
-    pub(super) fn rename_rule(&mut self, s: &pb::RenameStmt) -> Result<String> {
+    pub(super) fn rename_rule(&mut self, s: &pb::RenameStmt) -> Result<Done> {
         let rv = s
             .relation
             .as_ref()
             .ok_or_else(|| crate::error::internal("rule without relation"))?;
         let rel = self.rule_relation(rv)?;
+        let may = self.require_rel_owner(rel.oid(), rel.kind_name(), &rv.relname)?;
         let (oid, name) = match &rel {
             Relation::Table(t) => (t.oid, t.name.clone()),
             Relation::View(v) => (v.oid, v.name.clone()),
@@ -336,12 +338,12 @@ impl Ddl<'_, '_> {
         r.name = newname;
         self.cat.rules.insert(r.oid, Arc::new(r));
         self.save()?;
-        Ok("ALTER RULE".into())
+        Ok(may.done("ALTER RULE"))
     }
 
     /// The rule a DROP RULE names (pg_rewrite oid), checked droppable by the current user.
     /// None: missing, IF EXISTS.
-    pub(super) fn rule_to_drop(&mut self, parts: &[String], missing_ok: bool) -> Result<Option<u32>> {
+    pub(super) fn rule_to_drop(&mut self, parts: &[String], missing_ok: bool) -> Result<Option<Droppable>> {
         let name = parts.last().cloned().unwrap_or_default();
         let relp = &parts[..parts.len().saturating_sub(1)];
         if missing_ok && self.skip_missing_relation(relp) {
@@ -365,8 +367,8 @@ impl Ddl<'_, '_> {
         };
         match found {
             Some(r) => {
-                self.require_owner(owner, "relation", &rname)?;
-                Ok(Some(r))
+                let may = self.require_owner(owner, "relation", &rname)?;
+                Ok(Some(may.drops(crate::catalog::depend::REWRITE, r)))
             }
             None if missing_ok => {
                 self.notice(format!(

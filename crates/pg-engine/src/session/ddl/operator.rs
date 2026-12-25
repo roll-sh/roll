@@ -2,6 +2,7 @@
 //! function (a user one or a built-in like int4eq).
 
 use super::Ddl;
+use super::rights::{Checked, Done};
 use crate::catalog::Operator;
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{self, inner, names};
@@ -779,38 +780,34 @@ impl Ddl<'_, '_> {
         Ok(TAG.into())
     }
 
-    pub(super) fn operator_owner(&mut self, owa: &pb::ObjectWithArgs, new: u32) -> Result<()> {
-        let Some(o) = self.operator_object(owa, false)? else {
-            return Ok(());
+    pub(super) fn operator_owner(&mut self, owa: &pb::ObjectWithArgs, new: u32) -> Result<Option<Checked>> {
+        let Some(o) = self.operator_object(owa, false)?.filter(|o| o.owner != new) else {
+            return Ok(None);
         };
-        if o.owner != new {
-            self.require_owner(o.owner, "operator", &o.name)?;
-            self.check_new_owner(new, Some(o.schema))?;
-            self.cat.operators.insert(
-                o.oid,
-                Arc::new(Operator {
-                    owner: new,
-                    ..(*o).clone()
-                }),
-            );
-        }
-        Ok(())
+        let may = self.may_give(o.owner, new, Some(o.schema), "operator", &o.name)?;
+        self.cat.operators.insert(
+            o.oid,
+            Arc::new(Operator {
+                owner: new,
+                ..(*o).clone()
+            }),
+        );
+        Ok(Some(may))
     }
 
     pub(super) fn operator_set_schema(
         &mut self,
         owa: &pb::ObjectWithArgs,
         schema: &str,
-    ) -> Result<()> {
+    ) -> Result<Done> {
+        const TAG: &str = "ALTER OPERATOR";
         let Some(o) = self.operator_object(owa, false)? else {
-            return Ok(());
+            return Ok(Done::unchanged(TAG));
         };
-        self.require_owner(o.owner, "operator", &o.name)?;
-        let sc = self.cat.schema_oid(schema)?;
-        if sc == o.schema {
-            return Ok(());
-        }
-        self.require_schema_create(sc)?;
+        let owns = |d: &Self| d.require_owner(o.owner, "operator", &o.name);
+        let Some((sc, may)) = self.may_move(o.schema, schema, owns)? else {
+            return Ok(Done::unchanged(TAG));
+        };
         if self
             .cat
             .find_operator(&[sc], &o.name, o.left.as_ref(), &o.right)
@@ -834,6 +831,6 @@ impl Ddl<'_, '_> {
                 ..(*o).clone()
             }),
         );
-        Ok(())
+        Ok(may.done(TAG))
     }
 }

@@ -49006,3 +49006,18 @@ and without enable_hashagg, over 20 and 200 outer rows and wants as many trees (
 `a368_sub_select_once`. No plan changes (app.py's 50 and lat.py's 7 queries identical). Numbers: BENCH, same title.
 Left: a DISTINCT, a set operation or a grouping with keys still can't rescan (`Node::rescan`): opened again per outer row; `x IN
 (SELECT DISTINCT ..)` runs per row where 18.6 joins (9x). A grouping's `agg_estimate` is kept for one statement only.
+
+**Every ALTER .. RENAME, SET SCHEMA, OWNER TO, COMMENT and DROP asks who may** (a369-0, 2026-12-25). SECURITY: any login
+could rename any schema, database, type and domain: rename `sc` away, one's own schema to `sc`, and the next superuser who
+calls `sc.f()` runs one's code. Found by a table of (command, kind of object) x role against 18.6: 3,384 cases, 151 of them
+allowed here and refused there. Besides those four: owners renamed relations and functions without CREATE on the schema, a
+schema's owner renamed it or gave it away without CREATE on the database, COMMENT ON EXTENSION and DROP of a simple
+extension asked nobody, a schema's owner dropped triggers and commented on conversions in it. Now 0.
+`session/ddl/rights.rs` has the checks, and they alone make a `Checked`. The four commands end in a `Done`, DROP deletes
+`Droppable`s, and both come only from a `Checked` (`Done::unchanged` is for IF EXISTS and for what is so already): an arm
+that forgets to ask doesn't compile, and a kind without an arm is an error (OWNER TO and COMMENT said it was done).
+SET SCHEMA asks for CREATE on the new schema first, then says "done" to anybody if the object is there already, as 18.6.
+Test: `tests/object_rights.rs`, 330 commands from six logins recorded from 18.6. Open (a369-0b; 46 commands that answer
+otherwise, none of them allowing what 18.6 refuses for want of a right): REASSIGN OWNED doesn't ask for the new owner's rights per object; renaming a base
+or shell type says it did and doesn't; row and array types, system objects, ALTER EXTENSION plpgsql, DEPENDS ON EXTENSION;
+ALTER DATABASE .. RENAME isn't undone by ROLLBACK.

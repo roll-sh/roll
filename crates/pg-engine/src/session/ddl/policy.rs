@@ -1,6 +1,7 @@
 //! Row-level security policies: CREATE / ALTER / DROP POLICY.
 
 use super::Ddl;
+use super::rights::{Done, Droppable};
 use crate::catalog::{Policy, Table};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::Clause;
@@ -25,7 +26,7 @@ impl Ddl<'_, '_> {
     /// The table a policy statement names; its owner may manage policies.
     fn policy_table(&mut self, rv: &pb::RangeVar) -> Result<Arc<Table>> {
         let check = |d: &Self, r: &crate::catalog::Relation| match r {
-            crate::catalog::Relation::Table(t) => d.require_owner(t.owner, "table", &t.name),
+            crate::catalog::Relation::Table(t) => d.require_owner(t.owner, "table", &t.name).map(drop),
             _ => Err(Error::new(
                 code::WRONG_OBJECT_TYPE,
                 format!("\"{}\" is not a table", rv.relname),
@@ -194,12 +195,13 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER POLICY name ON table RENAME TO new.
-    pub(super) fn rename_policy(&mut self, s: &pb::RenameStmt) -> Result<String> {
+    pub(super) fn rename_policy(&mut self, s: &pb::RenameStmt) -> Result<Done> {
         let rv = s
             .relation
             .as_ref()
             .ok_or_else(|| crate::error::internal("policy without table"))?;
         let t = self.policy_table(rv)?;
+        let may = self.require_owner(t.owner, "table", &t.name)?;
         let mut p = (*self.find_policy(&t, &s.subname)?).clone();
         let new = crate::catalog::truncate_ident(&s.newname);
         if self
@@ -216,7 +218,7 @@ impl Ddl<'_, '_> {
         p.name = new;
         self.cat.policies.insert(p.oid, Arc::new(p));
         self.save()?;
-        Ok("ALTER POLICY".into())
+        Ok(may.done("ALTER POLICY"))
     }
 
     /// DROP POLICY name ON table.
@@ -226,7 +228,7 @@ impl Ddl<'_, '_> {
         &mut self,
         parts: &[String],
         missing_ok: bool,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<Droppable>> {
         let name = parts.last().cloned().unwrap_or_default();
         let rel = &parts[..parts.len().saturating_sub(1)];
         let rv = Self::name_rv(rel);
@@ -249,7 +251,7 @@ impl Ddl<'_, '_> {
                 ));
             }
         };
-        self.require_owner(t.owner, "relation", &t.name)?;
+        let may = self.require_owner(t.owner, "relation", &t.name)?;
         match self
             .cat
             .policies
@@ -257,7 +259,7 @@ impl Ddl<'_, '_> {
             .find(|p| p.table == t.oid && p.name == name)
             .map(|p| p.oid)
         {
-            Some(oid) => Ok(Some(oid)),
+            Some(oid) => Ok(Some(may.drops(crate::catalog::depend::POLICY, oid))),
             None if missing_ok => {
                 self.notice(format!(
                     "policy \"{name}\" for relation \"{}\" does not exist, skipping",

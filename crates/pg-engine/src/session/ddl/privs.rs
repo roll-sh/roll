@@ -1,6 +1,7 @@
 //! Roles, role membership, GRANT / REVOKE, default privileges and object ownership
 //! (Postgres's user.c and aclchk.c).
 
+use super::rights::{Checked, Done};
 use super::{Ddl, def_elems};
 use crate::catalog::acl::{self, Acl, AclItem, AuthMember, DefaultAcl, ObjKind};
 use crate::catalog::{BOOTSTRAP_SUPERUSER_OID, PG_DATABASE_OWNER_OID, Relation, Role};
@@ -2552,70 +2553,6 @@ impl Ddl<'_, '_> {
 
     // ── ownership ──
 
-    /// Fail unless the current user owns (is a member of the owner of) the object.
-    pub(super) fn require_owner(&self, owner: u32, what: &str, name: &str) -> Result<()> {
-        let me = self.me();
-        if self.cat.has_privs_of_role(me, owner, self.db_owner()) {
-            return Ok(());
-        }
-        Err(Error::new(
-            code::INSUFFICIENT_PRIVILEGE,
-            format!("must be owner of {what} {name}"),
-        ))
-    }
-
-    /// Ownership of an object or of its schema: what DROP needs.
-    pub(super) fn require_owner_or_schema(
-        &self,
-        owner: u32,
-        schema: u32,
-        what: &str,
-        name: &str,
-    ) -> Result<()> {
-        if let Some(s) = self.cat.schemas.get(&schema)
-            && self
-                .cat
-                .has_privs_of_role(self.me(), s.owner, self.db_owner())
-        {
-            return Ok(());
-        }
-        self.require_owner(owner, what, name)
-    }
-
-    /// Ownership of a relation (an index's table), or of its schema: what DROP needs.
-    pub(super) fn require_rel_owner_or_schema(
-        &self,
-        oid: u32,
-        what: &str,
-        name: &str,
-    ) -> Result<()> {
-        let Some((owner, _)) = self.cat.rel_owner(oid) else {
-            return Ok(());
-        };
-        let me = self.me();
-        if self.cat.has_privs_of_role(me, owner, self.db_owner()) {
-            return Ok(());
-        }
-        let schema = self.rel_schema(oid);
-        if let Some(s) = schema.and_then(|s| self.cat.schemas.get(&s))
-            && self.cat.has_privs_of_role(me, s.owner, self.db_owner())
-        {
-            return Ok(());
-        }
-        Err(Error::new(
-            code::INSUFFICIENT_PRIVILEGE,
-            format!("must be owner of {what} {name}"),
-        ))
-    }
-
-    /// Ownership of a relation (an index's table): what ALTER, RENAME, … need.
-    pub(super) fn require_rel_owner(&self, oid: u32, what: &str, name: &str) -> Result<()> {
-        match self.cat.rel_owner(oid) {
-            Some((owner, _)) => self.require_owner(owner, what, name),
-            None => Ok(()),
-        }
-    }
-
     pub(super) fn rel_schema(&self, oid: u32) -> Option<u32> {
         if let Some(t) = self.cat.tables.get(&oid) {
             return Some(t.schema);
@@ -2805,16 +2742,17 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER <object> OWNER TO for everything but tables (ALTER TABLE handles those).
-    pub(super) fn alter_owner(&mut self, s: &pb::AlterOwnerStmt) -> Result<String> {
+    pub(super) fn alter_owner(&mut self, s: &pb::AlterOwnerStmt) -> Result<Done> {
         use pb::ObjectType as O;
         let kind = O::try_from(s.object_type).unwrap_or(O::ObjectTable);
         let tag = format!("ALTER {}", super::object_type_word(kind));
         let new = self.role_oid(s.newowner.as_ref().unwrap())?;
         let obj = s.object.as_deref();
-        match kind {
+        // (None: it is the owner already, which takes no right.)
+        let may: Option<Checked> = match kind {
             O::ObjectEventTrigger => {
                 let name = obj.and_then(const_str).unwrap_or_default();
-                return self.event_trigger_owner(&name, new);
+                self.event_trigger_owner(&name, new)?
             }
             O::ObjectSchema => {
                 let name = obj.and_then(const_str).unwrap_or_default();
@@ -2824,31 +2762,32 @@ impl Ddl<'_, '_> {
                         format!("schema \"{name}\" does not exist"),
                     )
                 })?;
-                if sc.owner != new {
-                    self.require_owner(sc.owner, "schema", &name)?;
-                    self.check_new_owner(new, None)?;
-                    if !self.is_superuser() {
-                        // The new owner needs CREATE on the database.
-                    }
+                if sc.owner == new {
+                    None
+                } else {
+                    let may = self.may_give(sc.owner, new, None, "schema", &name)?;
+                    // (AlterSchemaOwner_internal: of the role that gives it, as for making one.)
+                    self.require_database_priv(acl::CREATE)?;
                     self.reown_acls(ObjKind::Schema, sc.oid, sc.owner, new);
                     self.cat.schemas.get_mut(&sc.oid).unwrap().owner = new;
+                    Some(may)
                 }
             }
             O::ObjectOperator => {
                 let Some(NodeEnum::ObjectWithArgs(owa)) = obj.and_then(inner) else {
-                    return Ok(tag);
+                    return Ok(Done::unchanged(tag));
                 };
-                self.operator_owner(owa, new)?;
+                self.operator_owner(owa, new)?
             }
             O::ObjectTsconfiguration | O::ObjectTsdictionary => {
-                self.owner_ts(super::tsearch::ts_kind(kind).unwrap(), obj, new)?;
+                self.owner_ts(super::tsearch::ts_kind(kind).unwrap(), obj, new)?
             }
             O::ObjectCollation => {
                 let parts = match obj.and_then(inner) {
                     Some(NodeEnum::List(l)) => names(&l.items),
                     _ => Vec::new(),
                 };
-                self.collation_owner(&parts, new)?;
+                self.collation_owner(&parts, new)?
             }
             O::ObjectStatisticExt => {
                 let parts = match obj.and_then(inner) {
@@ -2856,19 +2795,21 @@ impl Ddl<'_, '_> {
                     _ => Vec::new(),
                 };
                 let Some(st) = self.statistics_object(&parts, false)? else {
-                    return Ok(tag);
+                    return Ok(Done::unchanged(tag));
                 };
-                if st.owner != new {
-                    self.require_owner(st.owner, "statistics object", &st.name)?;
-                    self.check_new_owner(new, Some(st.schema))?;
+                if st.owner == new {
+                    None
+                } else {
+                    let may = self.may_give(st.owner, new, Some(st.schema), "statistics object", &st.name)?;
                     let mut x = (*st).clone();
                     x.owner = new;
                     self.cat.statistics.insert(x.oid, Arc::new(x));
+                    Some(may)
                 }
             }
             O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => {
                 let Some(NodeEnum::ObjectWithArgs(owa)) = obj.and_then(inner) else {
-                    return Ok(tag);
+                    return Ok(Done::unchanged(tag));
                 };
                 let Some(f) = self.find_routine(owa, kind)? else {
                     // A built-in one (AlterFunctionOwner works on initdb's routines too):
@@ -2893,9 +2834,10 @@ impl Ddl<'_, '_> {
                         .get(&oid)
                         .copied()
                         .unwrap_or(BOOTSTRAP_SUPERUSER_OID);
+                    let mut done = Done::unchanged(tag.clone());
                     if old != new {
-                        self.require_owner(old, "function", &name)?;
-                        self.check_new_owner(new, Some(crate::catalog::PG_CATALOG_OID))?;
+                        let may = self.may_give(old, new, Some(crate::catalog::PG_CATALOG_OID), "function", &name)?;
+                        done = may.done(tag);
                         let stored = self.cat.acl(ObjKind::Function, oid, 0).cloned();
                         if let Some(acl) = stored.or_else(|| acl::builtin_proc_acl(oid)) {
                             let acl = new_owner_acl(&acl, old, new);
@@ -2908,19 +2850,17 @@ impl Ddl<'_, '_> {
                         }
                     }
                     self.save()?;
-                    return Ok(tag);
+                    return Ok(done);
                 };
-                if f.owner != new {
-                    self.require_owner(
-                        f.owner,
-                        if f.procedure { "procedure" } else { "function" },
-                        &f.name,
-                    )?;
-                    self.check_new_owner(new, Some(f.schema))?;
+                if f.owner == new {
+                    None
+                } else {
+                    let may = self.may_give(f.owner, new, Some(f.schema), "function", &f.name)?;
                     self.reown_acls(ObjKind::Function, f.oid, f.owner, new);
                     let mut nf = (*f).clone();
                     nf.owner = new;
                     self.cat.functions.insert(f.oid, Arc::new(nf));
+                    Some(may)
                 }
             }
             O::ObjectType | O::ObjectDomain => {
@@ -2931,7 +2871,7 @@ impl Ddl<'_, '_> {
                         ..Default::default()
                     },
                     Some(NodeEnum::TypeName(tn)) => tn.clone(),
-                    _ => return Ok(tag),
+                    _ => return Ok(Done::unchanged(tag)),
                 };
                 // A multirange goes with its range type (AlterTypeOwner).
                 if let Ok((DataType::Multirange(rt), None)) =
@@ -2953,10 +2893,11 @@ impl Ddl<'_, '_> {
                         format!("must be owner of type {}", t.name),
                     ));
                 }
-                if t.owner != new {
-                    self.require_owner(t.owner, t.what, &t.name)?;
-                    let schema = self.cat.user_type_name(t.oid).map(|(s, _, _)| s);
-                    self.check_new_owner(new, schema)?;
+                if t.owner == new {
+                    None
+                } else {
+                    let may = self.require_type_owner(t.oid)?;
+                    self.check_new_owner(new, Some(self.cat.obj_schema_of_type(t.oid)))?;
                     self.reown_acls(ObjKind::Type, t.oid, t.owner, new);
                     if let Some(e) = self.cat.enums.get(&t.oid).cloned() {
                         self.cat.enums.insert(
@@ -2990,45 +2931,54 @@ impl Ddl<'_, '_> {
                                 ..(*r).clone()
                             }),
                         );
+                    } else if let Some(b) = self.cat.base_types.get(&t.oid).cloned() {
+                        let mut b = (*b).clone();
+                        b.owner = new;
+                        self.cat.base_types.insert(t.oid, Arc::new(b));
                     }
+                    Some(may)
                 }
             }
             O::ObjectOpclass | O::ObjectOpfamily => {
-                self.owner_opc(kind == O::ObjectOpfamily, obj, new)?;
+                self.owner_opc(kind == O::ObjectOpfamily, obj, new)?
             }
             O::ObjectConversion | O::ObjectLanguage => {
-                self.owner_misc(kind, obj, new)?;
+                self.owner_misc(kind, obj, new)?
             }
             O::ObjectFdw | O::ObjectForeignServer => {
-                self.owner_fdw(kind == O::ObjectForeignServer, obj, new)?;
+                self.owner_fdw(kind == O::ObjectForeignServer, obj, new)?
             }
             O::ObjectPublication => {
                 let name = obj.and_then(const_str).unwrap_or_default();
-                self.owner_publication(&name, new)?;
+                self.owner_publication(&name, new)?
             }
             O::ObjectSubscription => {
                 let name = obj.and_then(const_str).unwrap_or_default();
-                self.owner_subscription(&name, new)?;
+                self.owner_subscription(&name, new)?
             }
             O::ObjectTablespace => {
                 let name = obj.and_then(const_str).unwrap_or_default();
                 let oid = self.tablespace_named(&name)?;
                 let owner = self.cat.tablespace_owner(oid);
-                if owner != new {
-                    self.require_owner(owner, "tablespace", &name)?;
-                    self.check_new_owner(new, None)?;
+                if owner == new {
+                    None
+                } else {
+                    let may = self.may_give(owner, new, None, "tablespace", &name)?;
                     self.set_tablespace_owner(oid, new);
+                    Some(may)
                 }
             }
             O::ObjectLargeobject => {
                 let oid = node_oid(obj, self.ctx.fmt())?;
                 let mut m = self.lo_meta(oid)?;
-                if m.owner != new {
-                    self.require_owner(m.owner, "large object", &oid.to_string())?;
-                    self.check_new_owner(new, None)?;
+                if m.owner == new {
+                    None
+                } else {
+                    let may = self.may_give(m.owner, new, None, "large object", &oid.to_string())?;
                     m.acl = m.acl.map(|a| new_owner_acl(&a, m.owner, new));
                     m.owner = new;
                     self.lo_put(oid, &m)?;
+                    Some(may)
                 }
             }
             O::ObjectDatabase => {
@@ -3039,24 +2989,24 @@ impl Ddl<'_, '_> {
                         format!("database \"{name}\" does not exist"),
                     ));
                 };
-                if owner != new {
-                    self.require_owner(owner, "database", &name)?;
-                    self.check_new_owner(new, None)?;
-                    if !self.is_superuser()
-                        && !self.cat.roles.get(&self.me()).is_some_and(|r| r.create_db)
-                    {
+                if owner == new {
+                    None
+                } else {
+                    let may = self.may_give(owner, new, None, "database", &name)?;
+                    if !self.may_create_db() {
                         return Err(Error::new(
                             code::INSUFFICIENT_PRIVILEGE,
                             "permission denied to change owner of database",
                         ));
                     }
                     self.set_database_owner(oid, owner, new);
+                    Some(may)
                 }
             }
-            _ => {}
-        }
+            _ => return Err(crate::error::unsupported("this ALTER ... OWNER TO")),
+        };
         self.save()?;
-        Ok(tag)
+        Ok(may.map_or_else(|| Done::unchanged(tag.clone()), |m| m.done(tag.clone())))
     }
 
     /// Change a relation's owner (ALTER TABLE / VIEW / SEQUENCE … OWNER TO).

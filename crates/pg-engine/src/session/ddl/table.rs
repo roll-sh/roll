@@ -1,6 +1,7 @@
 //! CREATE TABLE, CREATE TABLE AS, ALTER TABLE, TRUNCATE, LOCK, and the constraint and
 //! table-rewrite machinery they share.
 
+use super::rights::Done;
 use super::{Ddl, def_elems};
 use crate::catalog::system;
 use crate::catalog::{
@@ -5261,7 +5262,7 @@ impl Ddl<'_, '_> {
             rv,
             |r| if matches!(r, Relation::Table(_)) { level } else { 0 },
             |d, r| match r {
-                Relation::Table(t) => d.require_owner(t.owner, if t.is_foreign() { "foreign table" } else { "table" }, &t.name),
+                Relation::Table(t) => d.require_owner(t.owner, if t.is_foreign() { "foreign table" } else { "table" }, &t.name).map(drop),
                 _ => Ok(()),
             },
         )?;
@@ -7593,10 +7594,10 @@ impl Ddl<'_, '_> {
         index: bool,
         name: &str,
         newname: &str,
-    ) -> Result<String> {
+    ) -> Result<Done> {
         use pb::ObjectType as O;
         let tag = format!("ALTER {}", super::object_type_word(kind));
-        self.require_owner(t.owner, if index { "index" } else { "table" }, name)?;
+        let may = self.require_owner(t.owner, if index { "index" } else { "table" }, name)?;
         let wrong = |what: &str| {
             Err(Error::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is not {what}")))
         };
@@ -7633,7 +7634,7 @@ impl Ddl<'_, '_> {
             ));
         }
         let Some(cur) = self.cat.index_table(t.oid) else {
-            return Ok(tag);
+            return Ok(Done::unchanged(tag));
         };
         let mut cur = (*cur).clone();
         let given = (newname != crate::catalog::toast_name(cur.oid, index)).then(|| newname.to_string());
@@ -7644,10 +7645,10 @@ impl Ddl<'_, '_> {
         }
         self.cat.put_storage(cur);
         self.save()?;
-        Ok(tag)
+        Ok(may.done(tag))
     }
 
-    pub(super) fn rename(&mut self, s: &pb::RenameStmt) -> Result<String> {
+    pub(super) fn rename(&mut self, s: &pb::RenameStmt) -> Result<Done> {
         use pb::ObjectType as O;
         let kind = O::try_from(s.rename_type).unwrap_or(O::ObjectTable);
         if let Some(k) = super::tsearch::ts_kind(kind) {
@@ -7663,7 +7664,7 @@ impl Ddl<'_, '_> {
             | O::ObjectForeignTable => {
                 let rv = s.relation.as_ref().unwrap();
                 let check = |d: &Self, r: &Relation| {
-                    d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname)?;
+                    d.may_rename_rel(r, &rv.relname)?;
                     foreign_kind_check(r, kind, s.relation_type, &rv.relname)
                 };
                 // RenameRelation's lock: an index renamed by ALTER INDEX takes SHARE UPDATE
@@ -7683,13 +7684,14 @@ impl Ddl<'_, '_> {
                             "relation \"{}\" does not exist, skipping",
                             rv.relname
                         ));
-                        return Ok(format!("ALTER {}", super::object_type_word(kind)));
+                        return Ok(Done::unchanged(format!("ALTER {}", super::object_type_word(kind))));
                     }
                     return Err(crate::catalog::no_such_relation(
                         Self::rv_schema(rv),
                         &rv.relname,
                     ));
                 };
+                let may = self.may_rename_rel(&rel, &rv.relname)?;
                 let schema = match &rel {
                     Relation::Table(t) => t.schema,
                     Relation::View(v) => v.schema,
@@ -7762,16 +7764,16 @@ impl Ddl<'_, '_> {
                     self.follow_renames(&before, &[super::stored::Change::Rel(oid)])?;
                 }
                 self.save()?;
-                Ok(format!("ALTER {}", super::object_type_word(kind)))
+                Ok(may.done(format!("ALTER {}", super::object_type_word(kind))))
             }
             O::ObjectCollation => {
                 let parts = match s.object.as_deref().and_then(inner) {
                     Some(NodeEnum::List(l)) => names(&l.items),
                     _ => Vec::new(),
                 };
-                self.rename_collation(&parts, &newname)?;
+                let may = self.rename_collation(&parts, &newname)?;
                 self.save()?;
-                Ok("ALTER COLLATION".into())
+                Ok(may.done("ALTER COLLATION"))
             }
             O::ObjectStatisticExt => {
                 let parts = match s.object.as_deref().and_then(inner) {
@@ -7779,9 +7781,9 @@ impl Ddl<'_, '_> {
                     _ => Vec::new(),
                 };
                 let Some(st) = self.statistics_object(&parts, s.missing_ok)? else {
-                    return Ok("ALTER STATISTICS".into());
+                    return Ok(Done::unchanged("ALTER STATISTICS"));
                 };
-                self.require_owner(st.owner, "statistics object", &st.name)?;
+                let may = self.may_rename(st.owner, Some(st.schema), "statistics object", &st.name)?;
                 if self
                     .cat
                     .statistics
@@ -7796,7 +7798,6 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 }
-                self.require_schema_create(st.schema)?;
                 self.cat.statistics.insert(
                     st.oid,
                     Arc::new(crate::catalog::StatExt {
@@ -7805,7 +7806,7 @@ impl Ddl<'_, '_> {
                     }),
                 );
                 self.save()?;
-                Ok("ALTER STATISTICS".into())
+                Ok(may.done("ALTER STATISTICS"))
             }
             O::ObjectAttribute => self.rename_attribute(s, newname),
             O::ObjectColumn => {
@@ -7824,13 +7825,14 @@ impl Ddl<'_, '_> {
                             "relation \"{}\" does not exist, skipping",
                             rv.relname
                         ));
-                        return Ok(tag);
+                        return Ok(Done::unchanged(tag));
                     }
                     return Err(crate::catalog::no_such_relation(
                         Self::rv_schema(rv),
                         &rv.relname,
                     ));
                 };
+                let may = self.require_rel_owner(rel.oid(), rel.kind_name(), &rv.relname)?;
                 // (renameatt_internal: the children are renamed with it.)
                 if rv.inh && matches!(rel, Relation::Table(_)) {
                     self.lock_inheritors(rel.oid(), lockmode::ACCESS_EXCLUSIVE)?;
@@ -7937,21 +7939,22 @@ impl Ddl<'_, '_> {
                     }
                 }
                 self.save()?;
-                Ok(tag)
+                Ok(may.done(tag))
             }
             O::ObjectTabconstraint => {
                 let rv = s.relation.as_ref().unwrap();
                 // (RangeVarCallbackForRenameAttribute.)
-                let check = |d: &Self, r: &Relation| d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname);
+                let check = |d: &Self, r: &Relation| d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname).map(drop);
                 let found = self.open_locked(rv, |_| lockmode::ACCESS_EXCLUSIVE, check)?;
                 if s.missing_ok && found.is_none() {
                     self.notice(format!(
                         "relation \"{}\" does not exist, skipping",
                         rv.relname
                     ));
-                    return Ok("ALTER TABLE".into());
+                    return Ok(Done::unchanged("ALTER TABLE"));
                 }
                 let mut t = (*self.as_table(rv, found)?).clone();
+                let may = self.require_rel_owner(t.oid, "table", &t.name)?;
                 let Some(i) = t.constraints.iter().position(|c| c.name == s.subname) else {
                     return Err(Error::new(
                         code::UNDEFINED_OBJECT,
@@ -8028,7 +8031,7 @@ impl Ddl<'_, '_> {
                 t.constraints[i].name = newname;
                 self.cat.put_table(t);
                 self.save()?;
-                Ok("ALTER TABLE".into())
+                Ok(may.done("ALTER TABLE"))
             }
             O::ObjectSchema => {
                 let Some(sc) = self.cat.schema_by_name(&s.subname).cloned() else {
@@ -8043,6 +8046,7 @@ impl Ddl<'_, '_> {
                         format!("schema \"{newname}\" already exists"),
                     ));
                 }
+                let may = self.may_rename_schema(&sc)?;
                 if newname.starts_with("pg_") {
                     return Err(Error::new(
                         code::RESERVED_NAME,
@@ -8054,7 +8058,7 @@ impl Ddl<'_, '_> {
                 self.cat.schemas.get_mut(&sc.oid).unwrap().name = newname;
                 self.follow_renames(&before, &[super::stored::Change::Schema(sc.oid)])?;
                 self.save()?;
-                Ok("ALTER SCHEMA".into())
+                Ok(may.done("ALTER SCHEMA"))
             }
             O::ObjectType | O::ObjectDomain => {
                 let parts = match s.object.as_deref().and_then(inner) {
@@ -8070,9 +8074,11 @@ impl Ddl<'_, '_> {
                 let Some(oid) = self.cat.type_by_name(schema, &tname, self.search_path()) else {
                     return Err(Error::new(
                         code::UNDEFINED_OBJECT,
-                        format!("type \"{tname}\" does not exist"),
+                        format!("type \"{}\" does not exist", parts.join(".")),
                     ));
                 };
+                // (RenameType: no right on the schema.)
+                let may = self.require_type_owner(oid)?;
                 // (A composite type is a relation too: RenameRelationInternal's check comes first.)
                 let at = self.cat.obj_schema_of_type(oid);
                 if self.cat.composites.contains_key(&oid) && self.cat.name_taken(at, &newname) {
@@ -8109,13 +8115,13 @@ impl Ddl<'_, '_> {
                 }
                 self.follow_renames(&before, &[super::stored::Change::Type(oid)])?;
                 self.save()?;
-                Ok(format!("ALTER {}", super::object_type_word(kind)))
+                Ok(may.done(format!("ALTER {}", super::object_type_word(kind))))
             }
             O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => {
                 let tag = format!("ALTER {}", super::object_type_word(kind));
                 let Some(NodeEnum::ObjectWithArgs(owa)) = s.object.as_deref().and_then(inner)
                 else {
-                    return Ok(tag);
+                    return Ok(Done::unchanged(tag));
                 };
                 let Some(f) = self.find_routine(owa, kind)? else {
                     return Err(Error::new(
@@ -8127,14 +8133,8 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 };
-                self.require_owner(
-                    f.owner,
-                    if f.procedure { "procedure" } else { "function" },
-                    &f.name,
-                )?;
-                if self.cat.functions_named(&newname).any(|o| {
-                    o.oid != f.oid && o.schema == f.schema && o.same_params(&f)
-                }) {
+                let may = self.may_rename(f.owner, Some(f.schema), "function", &f.name)?;
+                if self.cat.functions_named(&newname).any(|o| o.schema == f.schema && o.same_params(&f)) {
                     let sig = self.cat.param_type_names(&f, self.search_path()).join(", ");
                     let schema = self.cat.schema_name(f.schema).to_string();
                     return Err(Error::new(
@@ -8152,7 +8152,7 @@ impl Ddl<'_, '_> {
                 self.cat.functions.insert(f.oid, Arc::new(f));
                 self.follow_renames(&before, &[super::stored::Change::Func(oid)])?;
                 self.save()?;
-                Ok(tag)
+                Ok(may.done(tag))
             }
             O::ObjectRole => {
                 let Some(r) = self
@@ -8195,18 +8195,7 @@ impl Ddl<'_, '_> {
                         format!("role \"{newname}\" already exists"),
                     ));
                 }
-                let me = self.me();
-                if r.superuser {
-                    if !self.cat.is_superuser(me) {
-                        return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to rename role")
-                            .detail("Only roles with the SUPERUSER attribute may rename roles with the SUPERUSER attribute."));
-                    }
-                } else if !self.cat.roles.get(&me).is_some_and(|x| x.create_role || x.superuser)
-                    || !self.is_admin_of_role(me, r.oid)
-                {
-                    return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to rename role")
-                        .detail(format!("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{}\" may rename this role.", r.name)));
-                }
+                let may = self.may_rename_role(&r)?;
                 let mut r = r;
                 r.name = newname;
                 // An MD5 hash is salted with the name.
@@ -8216,14 +8205,18 @@ impl Ddl<'_, '_> {
                 }
                 self.cat.roles.insert(r.oid, r);
                 self.save()?;
-                Ok("ALTER ROLE".into())
+                Ok(may.done("ALTER ROLE"))
             }
             O::ObjectDatabase => {
-                self.ctx
-                    .sess
-                    .cluster
-                    .rename_database(&s.subname, &newname)?;
-                Ok("ALTER DATABASE".into())
+                let Some((_, name, owner)) = self.ctx.sess.databases(&self.cat).into_iter().find(|d| d.1 == s.subname) else {
+                    return Err(Error::new(
+                        code::UNDEFINED_DATABASE,
+                        format!("database \"{}\" does not exist", s.subname),
+                    ));
+                };
+                let may = self.may_rename_database(owner, &name)?;
+                self.ctx.sess.cluster.rename_database(&name, &newname)?;
+                Ok(may.done("ALTER DATABASE"))
             }
             O::ObjectTrigger => self.rename_trigger(s),
             O::ObjectDomconstraint => self.rename_domain_constraint(s),
@@ -8270,18 +8263,12 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn set_schema(&mut self, s: &pb::AlterObjectSchemaStmt) -> Result<String> {
+    pub(super) fn set_schema(&mut self, s: &pb::AlterObjectSchemaStmt) -> Result<Done> {
         use pb::ObjectType as O;
         let kind = O::try_from(s.object_type).unwrap_or(O::ObjectTable);
         if let Some(k) = super::tsearch::ts_kind(kind) {
             return self.set_schema_ts(k, s);
         }
-        let is_rel = matches!(
-            kind,
-            O::ObjectTable | O::ObjectView | O::ObjectMatview | O::ObjectSequence | O::ObjectForeignTable
-        );
-        // (A relation's new schema is looked up once the relation is: IF EXISTS skips first.)
-        let new_schema = if is_rel { 0 } else { self.cat.schema_oid(&s.newschema)? };
         match kind {
             O::ObjectTable
             | O::ObjectView
@@ -8299,13 +8286,14 @@ impl Ddl<'_, '_> {
                             "relation \"{}\" does not exist, skipping",
                             rv.relname
                         ));
-                        return Ok(format!("ALTER {}", super::object_type_word(kind)));
+                        return Ok(Done::unchanged(format!("ALTER {}", super::object_type_word(kind))));
                     }
                     return Err(crate::catalog::no_such_relation(
                         Self::rv_schema(rv),
                         &rv.relname,
                     ));
                 };
+                let may = self.require_rel_owner(rel.oid(), rel.kind_name(), &rv.relname)?;
                 let name = rv.relname.clone();
                 // An owned sequence moves only with its table.
                 if let Relation::Sequence(q) = &rel
@@ -8330,7 +8318,7 @@ impl Ddl<'_, '_> {
                     Relation::Index(_) => None,
                 };
                 if current == Some(new_schema) {
-                    return Ok(format!("ALTER {}", super::object_type_word(kind)));
+                    return Ok(Done::unchanged(format!("ALTER {}", super::object_type_word(kind))));
                 }
                 if self.cat.name_taken(new_schema, &name) {
                     return Err(Error::new(
@@ -8415,13 +8403,13 @@ impl Ddl<'_, '_> {
                 }
                 self.follow_renames(&before, &moved)?;
                 self.save()?;
-                Ok(format!("ALTER {}", super::object_type_word(kind)))
+                Ok(may.done(format!("ALTER {}", super::object_type_word(kind))))
             }
             O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => {
                 let tag = format!("ALTER {}", super::object_type_word(kind));
                 let Some(NodeEnum::ObjectWithArgs(owa)) = s.object.as_deref().and_then(inner)
                 else {
-                    return Ok(tag);
+                    return Ok(Done::unchanged(tag));
                 };
                 let Some(f) = self.find_routine(owa, kind)? else {
                     if s.missing_ok {
@@ -8430,7 +8418,7 @@ impl Ddl<'_, '_> {
                             super::object_type_word(kind).to_lowercase(),
                             self.function_sig(owa)
                         ));
-                        return Ok(tag);
+                        return Ok(Done::unchanged(tag));
                     }
                     return Err(Error::new(
                         code::UNDEFINED_FUNCTION,
@@ -8441,12 +8429,10 @@ impl Ddl<'_, '_> {
                         ),
                     ));
                 };
-                self.require_owner(
-                    f.owner,
-                    if f.procedure { "procedure" } else { "function" },
-                    &f.name,
-                )?;
-                self.require_schema_create(new_schema)?;
+                let owns = |d: &Self| d.require_owner(f.owner, "function", &f.name);
+                let Some((new_schema, may)) = self.may_move(f.schema, &s.newschema, owns)? else {
+                    return Ok(Done::unchanged(tag));
+                };
                 if self.cat.functions.values().any(|o| {
                     o.oid != f.oid
                         && o.name == f.name
@@ -8471,25 +8457,25 @@ impl Ddl<'_, '_> {
                 self.cat.functions.insert(f.oid, Arc::new(f));
                 self.follow_renames(&before, &[super::stored::Change::Func(oid)])?;
                 self.save()?;
-                Ok(tag)
+                Ok(may.done(tag))
             }
             O::ObjectOperator => {
                 let Some(NodeEnum::ObjectWithArgs(owa)) = s.object.as_deref().and_then(inner)
                 else {
-                    return Ok("ALTER OPERATOR".into());
+                    return Ok(Done::unchanged("ALTER OPERATOR"));
                 };
-                self.operator_set_schema(owa, &s.newschema)?;
+                let done = self.operator_set_schema(owa, &s.newschema)?;
                 self.save()?;
-                Ok("ALTER OPERATOR".into())
+                Ok(done)
             }
             O::ObjectCollation => {
                 let parts = match s.object.as_deref().and_then(inner) {
                     Some(NodeEnum::List(l)) => names(&l.items),
                     _ => Vec::new(),
                 };
-                self.collation_set_schema(&parts, &s.newschema)?;
+                let done = self.collation_set_schema(&parts, &s.newschema)?;
                 self.save()?;
-                Ok("ALTER COLLATION".into())
+                Ok(done)
             }
             O::ObjectStatisticExt => {
                 let parts = match s.object.as_deref().and_then(inner) {
@@ -8497,17 +8483,13 @@ impl Ddl<'_, '_> {
                     _ => Vec::new(),
                 };
                 let Some(st) = self.statistics_object(&parts, s.missing_ok)? else {
-                    return Ok("ALTER STATISTICS".into());
+                    return Ok(Done::unchanged("ALTER STATISTICS"));
                 };
-                self.require_owner(st.owner, "statistics object", &st.name)?;
-                self.require_schema_create(new_schema)?;
-                if st.schema != new_schema
-                    && self
-                        .cat
-                        .statistics
-                        .values()
-                        .any(|x| x.schema == new_schema && x.name == st.name)
-                {
+                let owns = |d: &Self| d.require_owner(st.owner, "statistics object", &st.name);
+                let Some((new_schema, may)) = self.may_move(st.schema, &s.newschema, owns)? else {
+                    return Ok(Done::unchanged("ALTER STATISTICS"));
+                };
+                if self.cat.statistics.values().any(|x| x.schema == new_schema && x.name == st.name) {
                     return Err(Error::new(
                         code::DUPLICATE_OBJECT,
                         format!(
@@ -8524,7 +8506,7 @@ impl Ddl<'_, '_> {
                     }),
                 );
                 self.save()?;
-                Ok("ALTER STATISTICS".into())
+                Ok(may.done("ALTER STATISTICS"))
             }
             O::ObjectType | O::ObjectDomain => {
                 let parts = match s.object.as_deref().and_then(inner) {
@@ -8543,20 +8525,10 @@ impl Ddl<'_, '_> {
                         format!("type \"{}\" does not exist", parts.join(".")),
                     ));
                 };
-                let owner = self
-                    .cat
-                    .obj_owner(crate::catalog::acl::ObjKind::Type, oid, self.db_owner())
-                    .unwrap_or(0);
-                self.require_owner(
-                    owner,
-                    if kind == O::ObjectDomain {
-                        "domain"
-                    } else {
-                        "type"
-                    },
-                    &tname,
-                )?;
+                // (AlterTypeNamespace: the owner's, also when it is there already.)
+                let new_schema = self.cat.schema_oid(&s.newschema)?;
                 self.require_schema_create(new_schema)?;
+                let may = self.require_type_owner(oid)?;
                 if self.cat.obj_schema_of_type(oid) != new_schema {
                     self.type_name_free(new_schema, &tname, true)?;
                 }
@@ -8580,7 +8552,7 @@ impl Ddl<'_, '_> {
                 }
                 self.follow_renames(&before, &[super::stored::Change::Type(oid)])?;
                 self.save()?;
-                Ok(format!("ALTER {}", super::object_type_word(kind)))
+                Ok(may.done(format!("ALTER {}", super::object_type_word(kind))))
             }
             O::ObjectOpclass | O::ObjectOpfamily => {
                 self.set_schema_opc(kind == O::ObjectOpfamily, s)

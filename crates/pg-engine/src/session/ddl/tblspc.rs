@@ -4,6 +4,7 @@
 //! is stored apart: a tablespace is a catalog row and each relation's pg_class.reltablespace.
 
 use super::Ddl;
+use super::rights::Done;
 use crate::catalog::Tablespace;
 use crate::catalog::acl::ObjKind;
 use crate::error::{Error, Result, code};
@@ -384,15 +385,9 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER TABLESPACE ... RENAME TO.
-    pub(super) fn rename_tablespace(&mut self, old: &str, new: &str) -> Result<String> {
+    pub(super) fn rename_tablespace(&mut self, old: &str, new: &str) -> Result<Done> {
         let oid = self.tablespace_named(old)?;
-        let owner = self.cat.tablespace_owner(oid);
-        if !self.cat.has_privs_of_role(self.me(), owner, self.db_owner()) {
-            return Err(Error::new(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("must be owner of tablespace {old}"),
-            ));
-        }
+        let may = self.require_owner(self.cat.tablespace_owner(oid), "tablespace", old)?;
         reserved_name(new)?;
         if self.cat.tablespace_oid(new).is_some() {
             return Err(Error::new(
@@ -404,7 +399,7 @@ impl Ddl<'_, '_> {
             t.name = new.to_string();
         }
         self.save()?;
-        Ok("ALTER TABLESPACE".into())
+        Ok(may.done("ALTER TABLESPACE"))
     }
 
     /// ALTER TABLESPACE ... OWNER TO (the caller checked the new owner).

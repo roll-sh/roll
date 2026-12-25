@@ -2,6 +2,7 @@
 //! against the columns already using it).
 
 use super::Ddl;
+use super::rights::Done;
 use crate::catalog::Domain;
 use crate::error::{Error, Result, code};
 use crate::sql::binder::Clause;
@@ -181,7 +182,7 @@ impl Ddl<'_, '_> {
     pub(super) fn alter_domain(&mut self, s: &pb::AlterDomainStmt) -> Result<String> {
         const TAG: &str = "ALTER DOMAIN";
         let d = self.domain_named(&s.type_name)?;
-        self.require_owner(d.owner, "domain", &d.name)?;
+        self.require_type_owner(d.oid)?;
         let mut nd = (*d).clone();
         let missing = |name: &str| {
             Error::new(
@@ -321,14 +322,14 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER DOMAIN … RENAME CONSTRAINT.
-    pub(super) fn rename_domain_constraint(&mut self, s: &pb::RenameStmt) -> Result<String> {
+    pub(super) fn rename_domain_constraint(&mut self, s: &pb::RenameStmt) -> Result<Done> {
         let list = match s.object.as_deref().and_then(inner) {
             Some(NodeEnum::List(l)) => l.items.clone(),
             Some(NodeEnum::TypeName(tn)) => tn.names.clone(),
             _ => Vec::new(),
         };
         let d = self.domain_named(&list)?;
-        self.require_owner(d.owner, "domain", &d.name)?;
+        let may = self.require_type_owner(d.oid)?;
         let mut nd = (*d).clone();
         let (old, new) = (s.subname.as_str(), s.newname.as_str());
         if d.checks.iter().any(|(x, _)| x == new) || d.not_null_name.as_deref() == Some(new) {
@@ -358,6 +359,6 @@ impl Ddl<'_, '_> {
         }
         self.cat.domains.insert(nd.oid, Arc::new(nd));
         self.save()?;
-        Ok("ALTER DOMAIN".into())
+        Ok(may.done("ALTER DOMAIN"))
     }
 }

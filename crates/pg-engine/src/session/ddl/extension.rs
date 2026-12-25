@@ -714,12 +714,12 @@ impl Ddl<'_, '_> {
                 }
             }
             O::ObjectCast => match obj {
-                Some(n) => (CAST, self.cast_to_drop(n, false)?.ok_or_else(unsupported)?),
+                Some(n) => (CAST, self.cast_to_drop(n, false)?.ok_or_else(unsupported)?.address().1),
                 None => return Err(unsupported()),
             },
             O::ObjectAccessMethod | O::ObjectLanguage | O::ObjectConversion | O::ObjectTransform => match obj {
                 Some(n) => {
-                    let (c, o, _) = self.misc_to_drop(kind, n, false)?.ok_or_else(unsupported)?;
+                    let (c, o, _) = self.misc_to_drop(kind, n, false)?.ok_or_else(unsupported)?.address();
                     (c, o)
                 }
                 None => return Err(unsupported()),

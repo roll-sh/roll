@@ -2,6 +2,7 @@
 //! COMMENT, and DROP with dependency checks.
 
 use super::table::{rowid_sequence, type_max};
+use super::rights::{Checked, Done, Droppable};
 use super::{Ddl, def_elems, dotted, object_type_word};
 use crate::catalog::system;
 use crate::catalog::{
@@ -329,8 +330,8 @@ impl Ddl<'_, '_> {
         };
         let found = self.open_locked(rv, |r| if takes(r) { mode } else { 0 }, |d, r| match r {
             r if !takes(r) => Ok(()),
-            Relation::View(v) => d.require_owner(v.owner, "materialized view", &v.name),
-            Relation::Table(t) => d.require_owner(t.owner, "table", &t.name),
+            Relation::View(v) => d.require_owner(v.owner, "materialized view", &v.name).map(drop),
+            Relation::Table(t) => d.require_owner(t.owner, "table", &t.name).map(drop),
             _ => Ok(()),
         })?;
         let (t, word) = match found {
@@ -1005,7 +1006,7 @@ impl Ddl<'_, '_> {
             |r| if matches!(r, Relation::Index(_)) { level } else { 0 },
             |d, r| match r {
                 Relation::Index(ix) => match d.cat.index_table(ix.table) {
-                    Some(t) => d.require_owner(t.owner, "index", &ix.name),
+                    Some(t) => d.require_owner(t.owner, "index", &ix.name).map(drop),
                     None => Ok(()),
                 },
                 _ => Ok(()),
@@ -1451,7 +1452,7 @@ impl Ddl<'_, '_> {
             rv,
             |r| if matches!(r, Relation::View(_)) { level } else { 0 },
             |d, r| match r {
-                Relation::View(v) => d.require_owner(v.owner, word(v), &v.name),
+                Relation::View(v) => d.require_owner(v.owner, word(v), &v.name).map(drop),
                 _ => Ok(()),
             },
         )?;
@@ -2086,7 +2087,7 @@ impl Ddl<'_, '_> {
             rv,
             |r| if matches!(r, Relation::Sequence(_)) { super::table::lockmode::ACCESS_EXCLUSIVE } else { 0 },
             |d, r| match r {
-                Relation::Sequence(q) => d.require_owner(q.owner, "sequence", &q.name),
+                Relation::Sequence(q) => d.require_owner(q.owner, "sequence", &q.name).map(drop),
                 _ => Ok(()),
             },
         )?;
@@ -2150,7 +2151,7 @@ impl Ddl<'_, '_> {
     pub(super) fn alter_sequence(&mut self, s: &pb::AlterSeqStmt) -> Result<String> {
         let rv = s.sequence.as_ref().unwrap();
         // (RangeVarCallbackOwnsRelation.)
-        let check = |d: &Self, r: &Relation| d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname);
+        let check = |d: &Self, r: &Relation| d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname).map(drop);
         let sq = match self.open_locked(rv, |_| super::table::lockmode::SHARE_ROW_EXCLUSIVE, check)? {
             Some(Relation::Sequence(q)) => q,
             None if s.missing_ok => {
@@ -3148,7 +3149,7 @@ impl Ddl<'_, '_> {
                 format!("\"{}\" is not an enum", dotted(&s.type_name)),
             ));
         };
-        self.require_owner(e.owner, "type", &e.name)?;
+        self.require_type_owner(oid)?;
         let mut e = (*e).clone();
         if !s.old_val.is_empty() {
             // RENAME VALUE
@@ -5063,7 +5064,7 @@ impl Ddl<'_, '_> {
 
     // ── COMMENT ──
 
-    pub(super) fn comment(&mut self, s: &pb::CommentStmt) -> Result<String> {
+    pub(super) fn comment(&mut self, s: &pb::CommentStmt) -> Result<Done> {
         use pb::ObjectType as O;
         let kind = O::try_from(s.objtype).unwrap_or(O::ObjectTable);
         let obj = s.object.as_deref();
@@ -5095,21 +5096,22 @@ impl Ddl<'_, '_> {
                 .get_raw("lo_compat_privileges")
                 .as_deref()
                 == Some("on");
-            if !compat && !self.is_superuser() {
-                self.require_owner(m.owner, "large object", &oid.to_string())?;
-            }
+            // (With lo_compat_privileges large objects have no rights: anybody's.)
+            let owner = if compat { self.me() } else { m.owner };
+            let may = self.require_owner(owner, "large object", &oid.to_string())?;
             m.comment = (!s.comment.is_empty()).then(|| s.comment.clone());
             self.lo_put(oid, &m)?;
             super::event_trigger::collect_comment(&self.cat, kind, oid, 0);
-            return Ok("COMMENT".into());
+            return Ok(may.done("COMMENT"));
         }
-        let (oid, sub) = match kind {
+        // (Each with who may: check_object_ownership. None: `comment_right` asks by the object found.)
+        let (oid, sub, may) = match kind {
             O::ObjectTable
             | O::ObjectView
             | O::ObjectMatview
             | O::ObjectSequence
             | O::ObjectIndex
-            | O::ObjectForeignTable => (rel(self, &list())?.oid(), 0),
+            | O::ObjectForeignTable => (rel(self, &list())?.oid(), 0, None),
             O::ObjectColumn => {
                 let parts = list();
                 let col = parts.last().cloned().unwrap_or_default();
@@ -5139,9 +5141,7 @@ impl Ddl<'_, '_> {
                             ),
                         ));
                     };
-                    if !self.is_superuser() {
-                        self.require_owner(c.owner, "type", &c.name)?;
-                    }
+                    let may = self.require_owner(c.owner, "relation", &c.name)?;
                     let (oid, sub) = (c.relid, c.attnum(i));
                     self.cat.drop_comment(oid, sub);
                     if !s.comment.is_empty() {
@@ -5149,7 +5149,7 @@ impl Ddl<'_, '_> {
                     }
                     self.save()?;
                     super::event_trigger::collect_comment(&self.cat, kind, oid, sub);
-                    return Ok("COMMENT".into());
+                    return Ok(may.done("COMMENT"));
                 }
                 let r = rel(self, relparts)?;
                 let idx = match &r {
@@ -5166,7 +5166,7 @@ impl Ddl<'_, '_> {
                         ),
                     )
                 })?;
-                (r.oid(), idx as i32 + 1)
+                (r.oid(), idx as i32 + 1, None)
             }
             O::ObjectTabconstraint => {
                 let parts = list();
@@ -5187,7 +5187,7 @@ impl Ddl<'_, '_> {
                             ),
                         )
                     })?;
-                (c.oid, 0)
+                (c.oid, 0, None)
             }
             O::ObjectSchema => {
                 let n = list().pop().unwrap_or_default();
@@ -5199,21 +5199,22 @@ impl Ddl<'_, '_> {
                         )
                     })?,
                     0,
+                    None,
                 )
             }
             O::ObjectType | O::ObjectDomain => {
                 let Some(NodeEnum::TypeName(tn)) = obj.and_then(inner) else {
-                    return Ok("COMMENT".into());
+                    return Ok(Done::unchanged("COMMENT"));
                 };
-                (self.type_oid(&tn.names)?, 0)
+                (self.type_oid(&tn.names)?, 0, None)
             }
             // ON DOMAIN: (type name, constraint name); the domain's owner may comment.
             O::ObjectDomconstraint => {
                 let Some(NodeEnum::List(l)) = obj.and_then(inner) else {
-                    return Ok("COMMENT".into());
+                    return Ok(Done::unchanged("COMMENT"));
                 };
                 let Some(NodeEnum::TypeName(tn)) = l.items.first().and_then(inner) else {
-                    return Ok("COMMENT".into());
+                    return Ok(Done::unchanged("COMMENT"));
                 };
                 let con = l.items.get(1).and_then(ast::sval).unwrap_or_default().to_string();
                 let toid = self.type_oid(&tn.names)?;
@@ -5230,21 +5231,14 @@ impl Ddl<'_, '_> {
                         format!("constraint \"{con}\" for domain {dname} does not exist"),
                     ));
                 };
-                if !self.is_superuser() {
-                    let owner = self
-                        .cat
-                        .obj_owner(crate::catalog::acl::ObjKind::Type, toid, self.db_owner())
-                        .unwrap_or(0);
-                    self.require_owner(owner, "type", &dname)?;
-                }
-                (coid, 0)
+                (coid, 0, Some(self.require_type_owner(toid)?))
             }
             O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => {
                 let Some(NodeEnum::ObjectWithArgs(owa)) = obj.and_then(inner) else {
-                    return Ok("COMMENT".into());
+                    return Ok(Done::unchanged("COMMENT"));
                 };
                 match self.find_routine(owa, kind)? {
-                    Some(f) => (f.oid, 0),
+                    Some(f) => (f.oid, 0, None),
                     None => {
                         // Built-in functions, by their signature as regprocedure takes it.
                         let sig = self.function_sig(owa);
@@ -5253,7 +5247,7 @@ impl Ddl<'_, '_> {
                             self.search_path().to_vec(),
                         );
                         match crate::types::text::NameResolver::procedure_oid(&names, &sig) {
-                            Ok(oid) if oid < crate::catalog::FIRST_USER_OID => (oid, 0),
+                            Ok(oid) if oid < crate::catalog::FIRST_USER_OID => (oid, 0, None),
                             _ => return Err(self.no_routine(owa, kind)),
                         }
                     }
@@ -5269,21 +5263,21 @@ impl Ddl<'_, '_> {
                         )
                     })?,
                     0,
+                    None,
                 )
             }
             O::ObjectExtension => {
                 let n = list().pop().unwrap_or_default();
-                (
-                    self.cat
-                        .extensions
-                        .iter()
-                        .find(|e| e.1 == n)
-                        .map(|e| e.0)
-                        .unwrap_or(0),
-                    0,
-                )
+                let oid = match self.cat.extensions.iter().find(|e| e.1 == n) {
+                    Some(e) => e.0,
+                    None if n == "plpgsql" => crate::catalog::depend::PLPGSQL_EXT,
+                    None => {
+                        return Err(Error::new(code::UNDEFINED_OBJECT, format!("extension \"{n}\" does not exist")));
+                    }
+                };
+                (oid, 0, Some(self.require_owner(self.extension_owner(oid), "extension", &n)?))
             }
-            O::ObjectRule => (self.rule_oid(&list())?, 0),
+            O::ObjectRule => (self.rule_oid(&list())?, 0, None),
             O::ObjectEventTrigger => {
                 let name = list().pop().unwrap_or_default();
                 let e = self
@@ -5298,10 +5292,7 @@ impl Ddl<'_, '_> {
                             format!("event trigger \"{name}\" does not exist"),
                         )
                     })?;
-                if !self.is_superuser() {
-                    self.require_owner(e.owner, "event trigger", &crate::catalog::quote_ident(&e.name))?;
-                }
-                (e.oid, 0)
+                (e.oid, 0, Some(self.require_owner(e.owner, "event trigger", &crate::catalog::quote_ident(&e.name))?))
             }
             O::ObjectTrigger | O::ObjectPolicy => {
                 let parts = list();
@@ -5337,15 +5328,16 @@ impl Ddl<'_, '_> {
                         )
                     })?,
                     0,
+                    None,
                 )
             }
             O::ObjectStatisticExt => match self.statistics_object(&list(), false)? {
-                Some(st) => (st.oid, 0),
-                None => return Ok("COMMENT".into()),
+                Some(st) => (st.oid, 0, None),
+                None => return Ok(Done::unchanged("COMMENT")),
             },
             O::ObjectCollation => match self.collation_object(&list(), false)? {
-                Some(d) => (d.oid, 0),
-                None => return Ok("COMMENT".into()),
+                Some(d) => (d.oid, 0, None),
+                None => return Ok(Done::unchanged("COMMENT")),
             },
             O::ObjectTsconfiguration
             | O::ObjectTsdictionary
@@ -5354,57 +5346,38 @@ impl Ddl<'_, '_> {
                 let k = super::tsearch::ts_kind(kind).unwrap();
                 let parts = list();
                 let oid = self.ts_object(k, &parts, false)?.unwrap_or(0);
-                if !self.is_superuser() {
-                    self.ts_require_owner(k, oid, &parts.join("."))?;
-                }
-                (oid, 0)
+                (oid, 0, Some(self.ts_require_owner(k, oid, &parts.join("."))?))
             }
             O::ObjectOperator => match s.object.as_deref().and_then(inner) {
                 Some(NodeEnum::ObjectWithArgs(owa)) => match self.operator_object(owa, false)? {
-                    Some(o) => (o.oid, 0),
-                    None => return Ok("COMMENT".into()),
+                    Some(o) => (o.oid, 0, None),
+                    None => return Ok(Done::unchanged("COMMENT")),
                 },
-                _ => return Ok("COMMENT".into()),
+                _ => return Ok(Done::unchanged("COMMENT")),
             },
             O::ObjectDatabase => {
                 // (CreateSharedComments writes pg_shdescription.)
                 crate::exec::pgstat::count_insert(self.ctx, 2396, 1);
                 let n = list().pop().unwrap_or_default();
-                let Some(d) = self
-                    .ctx
-                    .sess
-                    .cluster
-                    .databases()
-                    .into_iter()
-                    .find(|d| d.1 == n)
-                else {
+                let Some(d) = self.ctx.sess.databases(&self.cat).into_iter().find(|d| d.1 == n) else {
                     // (Only a warning: a dump restored under another database name.)
                     self.ctx.notice(crate::session::warning(
                         code::UNDEFINED_DATABASE,
                         format!("database \"{n}\" does not exist"),
                     ));
-                    return Ok("COMMENT".into());
+                    return Ok(Done::unchanged("COMMENT"));
                 };
-                if !self.is_superuser() {
-                    self.require_owner(d.2, "database", &n)?;
-                }
-                (d.0, 0)
+                (d.0, 0, Some(self.require_owner(d.2, "database", &n)?))
             }
             O::ObjectPublication => {
                 let n = list().pop().unwrap_or_default();
                 let p = self.publication_named(&n)?;
-                if !self.is_superuser() {
-                    self.require_owner(p.owner, "publication", &n)?;
-                }
-                (p.oid, 0)
+                (p.oid, 0, Some(self.require_owner(p.owner, "publication", &n)?))
             }
             O::ObjectSubscription => {
                 let n = list().pop().unwrap_or_default();
                 let x = self.subscription_named(&n)?;
-                if !self.is_superuser() {
-                    self.require_owner(x.owner, "subscription", &n)?;
-                }
-                (x.oid, 0)
+                (x.oid, 0, Some(self.require_owner(x.owner, "subscription", &n)?))
             }
             O::ObjectFdw | O::ObjectForeignServer => {
                 let n = list().pop().unwrap_or_default();
@@ -5415,57 +5388,58 @@ impl Ddl<'_, '_> {
                     let f = self.server_named(&n)?;
                     (f.oid, f.owner, "foreign server")
                 };
-                if !self.is_superuser() {
-                    self.require_owner(owner, what, &n)?;
-                }
-                (oid, 0)
+                (oid, 0, Some(self.require_owner(owner, what, &n)?))
             }
             O::ObjectOpclass | O::ObjectOpfamily => {
                 let family = kind == O::ObjectOpfamily;
                 let (am, parts) = self.opc_object(&list())?;
-                let (oid, owner, name) = if family {
+                let (oid, owner, what) = if family {
                     let f = self.opfamily_named(&am, &parts)?;
-                    (f.oid, f.owner, f.name)
+                    (f.oid, f.owner, "operator family")
                 } else {
                     let c = self.opclass_named(&am, &parts)?;
-                    (c.oid, c.owner, c.name)
+                    (c.oid, c.owner, "operator class")
                 };
-                if !self.is_superuser() {
-                    self.require_owner(
-                        owner,
-                        if family { "operator family" } else { "operator class" },
-                        &name,
-                    )?;
-                }
-                (oid, 0)
+                (oid, 0, Some(self.require_owner(owner, what, &list().join("."))?))
             }
-            O::ObjectCast | O::ObjectAccessMethod | O::ObjectLanguage | O::ObjectConversion
-            | O::ObjectTransform => {
+            O::ObjectConversion => {
+                // (Its schema's owner may drop it, not this.)
+                let parts = list();
+                let c = self.conversion_named(&parts)?;
+                (c.oid, 0, Some(self.require_owner(c.owner, "conversion", &parts.join("."))?))
+            }
+            // (Without a schema: who may drop one may comment on it.)
+            O::ObjectCast | O::ObjectAccessMethod | O::ObjectLanguage | O::ObjectTransform => {
                 let Some(node) = obj else {
-                    return Ok("COMMENT".into());
+                    return Ok(Done::unchanged("COMMENT"));
                 };
                 let found = if kind == O::ObjectCast {
                     self.cast_to_drop(node, false)?
-                        .map(|o| (crate::catalog::depend::CAST, o, 0))
                 } else {
                     self.misc_to_drop(kind, node, false)?
                 };
                 match found {
-                    Some((_, o, _)) => (o, 0),
-                    None => return Ok("COMMENT".into()),
+                    Some(o) => (o.address().1, 0, Some(o.checked())),
+                    None => return Ok(Done::unchanged("COMMENT")),
                 }
             }
             O::ObjectTablespace => {
                 let n = list().pop().unwrap_or_default();
                 let oid = self.tablespace_named(&n)?;
-                if !self.is_superuser() {
-                    self.require_owner(self.cat.tablespace_owner(oid), "tablespace", &n)?;
-                }
-                (oid, 0)
+                (oid, 0, Some(self.require_owner(self.cat.tablespace_owner(oid), "tablespace", &n)?))
             }
-            _ => return Ok("COMMENT".into()),
+            _ => return Err(crate::error::unsupported("COMMENT ON this kind of object")),
         };
-        self.check_comment_owner(kind, oid)?;
+        let may = match may {
+            Some(may) => may,
+            None => {
+                let shown = match obj.and_then(inner) {
+                    Some(NodeEnum::ObjectWithArgs(owa)) => names(&owa.objname).join("."),
+                    _ => list().join("."),
+                };
+                self.comment_right(kind, oid, &shown)?
+            }
+        };
         self.cat.drop_comment(oid, sub);
         // An empty comment on a built-in object hides the one Postgres ships with it.
         if !s.comment.is_empty() || oid < crate::catalog::FIRST_USER_OID {
@@ -5473,16 +5447,12 @@ impl Ddl<'_, '_> {
         }
         self.save()?;
         super::event_trigger::collect_comment(&self.cat, kind, oid, sub);
-        Ok("COMMENT".into())
+        Ok(may.done("COMMENT"))
     }
 
     /// check_object_ownership for COMMENT.
-    fn check_comment_owner(&self, kind: pb::ObjectType, oid: u32) -> Result<()> {
-        use crate::catalog::acl::ObjKind;
+    fn comment_right(&self, kind: pb::ObjectType, oid: u32, shown: &str) -> Result<Checked> {
         use pb::ObjectType as O;
-        if self.is_superuser() {
-            return Ok(());
-        }
         match kind {
             O::ObjectColumn
             | O::ObjectTabconstraint
@@ -5538,82 +5508,42 @@ impl Ddl<'_, '_> {
             }
             O::ObjectSchema => {
                 let s = &self.cat.schemas[&oid];
-                self.require_owner(s.owner, "schema", &s.name)
+                self.require_owner(s.owner, "schema", shown)
             }
-            O::ObjectType | O::ObjectDomain => {
-                let owner = self
-                    .cat
-                    .obj_owner(ObjKind::Type, oid, self.db_owner())
-                    .unwrap_or(0);
-                let name = (self.cat.enums.get(&oid).map(|e| e.name.clone()))
-                    .or_else(|| self.cat.composites.get(&oid).map(|c| c.name.clone()))
-                    .or_else(|| self.cat.domains.get(&oid).map(|d| d.name.clone()))
-                    .or_else(|| self.cat.user_type_name(oid).map(|(_, n, _)| n.to_string()))
-                    .unwrap_or_default();
-                self.require_owner(
-                    owner,
-                    if kind == O::ObjectDomain {
-                        "domain"
-                    } else {
-                        "type"
-                    },
-                    &name,
-                )
-            }
+            O::ObjectType | O::ObjectDomain => self.require_type_owner(oid),
             O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => {
-                let f = &self.cat.functions[&oid];
-                self.require_owner(f.owner, routine_word(kind, f.procedure), &f.name)
+                let owner = self.cat.obj_owner(crate::catalog::acl::ObjKind::Function, oid, 0);
+                let word = routine_word(kind, self.cat.functions.get(&oid).is_some_and(|f| f.procedure));
+                self.require_owner(owner.unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID), word, shown)
             }
             O::ObjectStatisticExt => {
                 let st = &self.cat.statistics[&oid];
-                self.require_owner(st.owner, "statistics object", &st.name)
+                self.require_owner(st.owner, "statistics object", shown)
             }
             O::ObjectCollation => match crate::types::collation::def_by_oid(&self.cat, oid) {
-                Some(d) => self.require_owner(d.owner, "collation", &d.name),
-                None => Ok(()),
+                Some(d) => self.require_owner(d.owner, "collation", shown),
+                None => self.require_superuser(format!("must be owner of collation {shown}")),
             },
-            // (Checked by the lookup, against the name as written.)
-            O::ObjectTsconfiguration
-            | O::ObjectTsdictionary
-            | O::ObjectTsparser
-            | O::ObjectTstemplate => Ok(()),
             O::ObjectOperator => {
                 let o = &self.cat.operators[&oid];
-                self.require_owner(o.owner, "operator", &o.name)
+                self.require_owner(o.owner, "operator", shown)
             }
-            O::ObjectRole => {
-                // Roles are "owned" by CREATEROLE users with ADMIN OPTION on them;
-                // superusers only by superusers.
-                let me = self.me();
-                let denied = |d: String| {
-                    Err(Error::new(code::INSUFFICIENT_PRIVILEGE, "permission denied").detail(d))
-                };
-                if self.cat.is_superuser(oid) {
-                    if !self.cat.is_superuser(me) {
-                        return denied("The current user must have the SUPERUSER attribute.".into());
-                    }
-                    return Ok(());
-                }
-                if !self.cat.roles.get(&me).is_some_and(|r| r.create_role || r.superuser) {
-                    return denied("The current user must have the CREATEROLE attribute.".into());
-                }
-                if !self.is_admin_of_role(me, oid) {
-                    return denied(format!(
-                        "The current user must have the ADMIN option on role \"{}\".",
-                        self.role_name(oid)
-                    ));
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+            O::ObjectRole => self.may_comment_role(oid),
+            // (The others are asked where they are found: a kind without a check is nobody's.)
+            _ => Err(crate::error::internal("COMMENT without a check of who may")),
         }
+    }
+
+    /// An extension's owner (initdb's made plpgsql).
+    pub(super) fn extension_owner(&self, oid: u32) -> u32 {
+        self.cat.extension_info.get(&oid).map_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID, |e| e.owner)
     }
 
     // ── DROP ──
 
     pub(super) fn drop(&mut self, s: &pb::DropStmt) -> Result<String> {
         use crate::catalog::depend::{
-            NAMESPACE, OPERATOR, POLICY, PROC, REL, REWRITE, STATEXT, TRIGGER, TYPE,
+            NAMESPACE, OPERATOR, PROC, REL, STATEXT, TYPE,
         };
         // (Dependencies reach a partition whose detach is pending too.)
         self.cat.unview();
@@ -5641,9 +5571,9 @@ impl Ddl<'_, '_> {
             _ => Vec::new(),
         };
         // RemoveObjects: every object looked up and checked, then all deleted together.
-        let mut roots = Vec::new();
+        let mut roots: Vec<Droppable> = Vec::new();
         for o in &s.objects {
-            let root = match kind {
+            let root: Option<Droppable> = match kind {
                 O::ObjectTable
                 | O::ObjectView
                 | O::ObjectMatview
@@ -5658,7 +5588,7 @@ impl Ddl<'_, '_> {
                     let r = self.relation_to_drop(kind, &list(o), s.missing_ok, mode)?;
                     // (RangeVarCallbackForDropRelation.)
                     if s.concurrent
-                        && let Some(oid) = r
+                        && let Some((oid, _)) = r
                         && let Some(ix) = self.cat.indexes.get(&oid)
                         // (A temporary one is dropped non-concurrently anyway.)
                         && self
@@ -5674,7 +5604,7 @@ impl Ddl<'_, '_> {
                     // RangeVarCallbackForDropRelation: an index's table first, then the
                     // relation itself; ACCESS EXCLUSIVE (CONCURRENTLY: SHARE UPDATE EXCLUSIVE).
                     // (`relation_to_drop` took them.)
-                    if let Some(oid) = r {
+                    if let Some((oid, _)) = r {
                         let heap = self.cat.indexes.get(&oid).map(|ix| ix.table);
                         // index_drop's concurrent phases wait out every transaction using
                         // the table (WaitForLockers with AccessExclusiveLock).
@@ -5713,12 +5643,11 @@ impl Ddl<'_, '_> {
                             }
                         }
                     }
-                    r.map(|oid| (REL, oid, 0))
+                    r.map(|(oid, may)| may.drops(REL, oid))
                 }
                 O::ObjectSchema => {
                     let name = ast::sval(o).map(str::to_string).unwrap_or_default();
-                    self.schema_to_drop(&name, s.missing_ok)?
-                        .map(|oid| (NAMESPACE, oid, 0))
+                    self.schema_to_drop(&name, s.missing_ok)?.map(|(oid, may)| may.drops(NAMESPACE, oid))
                 }
                 O::ObjectType | O::ObjectDomain => {
                     let Some(NodeEnum::TypeName(tn)) = inner(o) else {
@@ -5727,8 +5656,7 @@ impl Ddl<'_, '_> {
                     if s.missing_ok && self.missing_names_skipped(&names(&tn.names), &[]) {
                         continue;
                     }
-                    self.type_to_drop(kind, tn, s.missing_ok)?
-                        .map(|(oid, _)| (TYPE, oid, 0))
+                    self.type_to_drop(kind, tn, s.missing_ok)?.map(|(oid, may)| may.drops(TYPE, oid))
                 }
                 O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => {
                     let Some(NodeEnum::ObjectWithArgs(owa)) = inner(o) else {
@@ -5746,13 +5674,8 @@ impl Ddl<'_, '_> {
                             .hint("Use DROP AGGREGATE to drop aggregate functions."));
                         }
                         Some(f) => {
-                            self.require_owner_or_schema(
-                                f.owner,
-                                f.schema,
-                                routine_word(kind, f.procedure),
-                                &f.name,
-                            )?;
-                            Some((PROC, f.oid, 0))
+                            let word = routine_word(kind, f.procedure);
+                            Some(self.require_owner_or_schema(f.owner, f.schema, word, &names(&owa.objname).join("."))?.drops(PROC, f.oid))
                         }
                         None if s.missing_ok => {
                             self.notice(format!(
@@ -5771,12 +5694,13 @@ impl Ddl<'_, '_> {
                         // One its script made: it and its members go as dependencies say.
                         Some(i) if self.cat.extension_info.contains_key(&self.cat.extensions[i].0) => {
                             let oid = self.cat.extensions[i].0;
-                            let owner = self.cat.extension_info[&oid].owner;
-                            self.require_owner(owner, "extension", &name)?;
+                            let may = self.require_owner(self.extension_owner(oid), "extension", &name)?;
                             self.check_extension_drop(oid, &name)?;
-                            roots.push((crate::catalog::depend::EXTENSION, oid, 0));
+                            roots.push(may.drops(crate::catalog::depend::EXTENSION, oid));
                         }
                         Some(i) => {
+                            let oid = self.cat.extensions[i].0;
+                            self.require_owner(self.extension_owner(oid), "extension", &name)?;
                             self.cat.extensions.remove(i);
                         }
                         None if name == "plpgsql" => {
@@ -5797,23 +5721,14 @@ impl Ddl<'_, '_> {
                     }
                     None
                 }
-                O::ObjectTrigger => self
-                    .trigger_to_drop(&list(o), s.missing_ok)?
-                    .map(|oid| (TRIGGER, oid, 0)),
-                O::ObjectPolicy => self
-                    .policy_to_drop(&list(o), s.missing_ok)?
-                    .map(|oid| (POLICY, oid, 0)),
+                O::ObjectTrigger => self.trigger_to_drop(&list(o), s.missing_ok)?,
+                O::ObjectPolicy => self.policy_to_drop(&list(o), s.missing_ok)?,
                 O::ObjectStatisticExt => {
                     let parts = list(o);
                     match self.statistics_object(&parts, s.missing_ok)? {
                         Some(st) => {
-                            self.require_owner_or_schema(
-                                st.owner,
-                                st.schema,
-                                "statistics object",
-                                &st.name,
-                            )?;
-                            Some((STATEXT, st.oid, 0))
+                            let may = self.require_owner_or_schema(st.owner, st.schema, "statistics object", &parts.join("."))?;
+                            Some(may.drops(STATEXT, st.oid))
                         }
                         None => None,
                     }
@@ -5827,15 +5742,13 @@ impl Ddl<'_, '_> {
                     }
                     match self.operator_object(owa, s.missing_ok)? {
                         Some(x) => {
-                            self.require_owner_or_schema(x.owner, x.schema, "operator", &x.name)?;
-                            Some((OPERATOR, x.oid, 0))
+                            let name = names(&owa.objname).join(".");
+                            Some(self.require_owner_or_schema(x.owner, x.schema, "operator", &name)?.drops(OPERATOR, x.oid))
                         }
                         None => None,
                     }
                 }
-                O::ObjectRule => self
-                    .rule_to_drop(&list(o), s.missing_ok)?
-                    .map(|oid| (REWRITE, oid, 0)),
+                O::ObjectRule => self.rule_to_drop(&list(o), s.missing_ok)?,
                 O::ObjectTsconfiguration
                 | O::ObjectTsdictionary
                 | O::ObjectTsparser
@@ -5844,8 +5757,7 @@ impl Ddl<'_, '_> {
                     let parts = list(o);
                     match self.ts_object(k, &parts, s.missing_ok)? {
                         Some(oid) => {
-                            self.ts_require_drop(k, oid, &parts.join("."))?;
-                            Some((crate::catalog::depend::ts_class(k), oid, 0))
+                            Some(self.ts_require_drop(k, oid, &parts.join("."))?.drops(crate::catalog::depend::ts_class(k), oid))
                         }
                         None => None,
                     }
@@ -5866,8 +5778,8 @@ impl Ddl<'_, '_> {
                                     ),
                                 ));
                             }
-                            self.require_owner_or_schema(d.owner, d.namespace, "collation", &d.name)?;
-                            Some((crate::catalog::depend::COLLATION, d.oid, 0))
+                            let may = self.require_owner_or_schema(d.owner, d.namespace, "collation", &parts.join("."))?;
+                            Some(may.drops(crate::catalog::depend::COLLATION, d.oid))
                         }
                         None => {
                             self.notice(format!(
@@ -5879,22 +5791,9 @@ impl Ddl<'_, '_> {
                     }
                 }
                 O::ObjectOpclass | O::ObjectOpfamily => {
-                    let family = kind == O::ObjectOpfamily;
-                    self.opc_to_drop(family, &list(o), s.missing_ok)?.map(|oid| {
-                        (
-                            if family {
-                                crate::catalog::depend::OPFAMILY
-                            } else {
-                                crate::catalog::depend::OPCLASS
-                            },
-                            oid,
-                            0,
-                        )
-                    })
+                    self.opc_to_drop(kind == O::ObjectOpfamily, &list(o), s.missing_ok)?
                 }
-                O::ObjectCast => self
-                    .cast_to_drop(o, s.missing_ok)?
-                    .map(|oid| (crate::catalog::depend::CAST, oid, 0)),
+                O::ObjectCast => self.cast_to_drop(o, s.missing_ok)?,
                 O::ObjectAccessMethod
                 | O::ObjectLanguage
                 | O::ObjectConversion
@@ -5902,27 +5801,15 @@ impl Ddl<'_, '_> {
                 O::ObjectPublication => {
                     let name = ast::sval(o).map(str::to_string).unwrap_or_default();
                     self.publication_to_drop(&name, s.missing_ok)?
-                        .map(|oid| (crate::catalog::depend::PUBLICATION, oid, 0))
                 }
                 O::ObjectFdw | O::ObjectForeignServer => {
                     let server = kind == O::ObjectForeignServer;
                     let name = ast::sval(o).map(str::to_string).unwrap_or_default();
-                    self.fdw_to_drop(server, &name, s.missing_ok)?.map(|oid| {
-                        (
-                            if server {
-                                crate::catalog::depend::SERVER
-                            } else {
-                                crate::catalog::depend::FDW
-                            },
-                            oid,
-                            0,
-                        )
-                    })
+                    self.fdw_to_drop(server, &name, s.missing_ok)?
                 }
                 O::ObjectEventTrigger => {
                     let name = ast::sval(o).map(str::to_string).unwrap_or_default();
                     self.event_trigger_to_drop(&name, s.missing_ok)?
-                        .map(|oid| (crate::catalog::depend::EVENT_TRIGGER, oid, 0))
                 }
                 O::ObjectSubscription => {
                     if !s.missing_ok {
@@ -5946,6 +5833,7 @@ impl Ddl<'_, '_> {
                 roots.push(r);
             }
         }
+        let roots: Vec<_> = roots.into_iter().map(Droppable::address).collect();
         // AcquireDeletionLock: each object (but relations, locked above) is locked
         // AccessExclusiveLock; what others committed meanwhile (an object made to depend
         // on it) is seen once the lock is held.
@@ -6030,7 +5918,7 @@ impl Ddl<'_, '_> {
         parts: &[String],
         missing_ok: bool,
         mode: i32,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<(u32, Checked)>> {
         let mark = self.ctx.txn.borrow().lock_mark();
         let mut last = None;
         loop {
@@ -6041,7 +5929,7 @@ impl Ddl<'_, '_> {
             if found.is_none() || found == last {
                 return Ok(found);
             }
-            let Some(oid) = found else { return Ok(None) };
+            let Some((oid, _)) = found else { return Ok(None) };
             let heap = self.cat.indexes.get(&oid).map(|ix| ix.table);
             if let Some(heap) = heap {
                 self.note_lock_ok(heap, mode)?;
@@ -6076,7 +5964,7 @@ impl Ddl<'_, '_> {
         parts: &[String],
         missing_ok: bool,
         gone: bool,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<(u32, Checked)>> {
         use pb::ObjectType as O;
         let name = parts.last().cloned().unwrap_or_default();
         let schema = if parts.len() > 1 {
@@ -6146,8 +6034,7 @@ impl Ddl<'_, '_> {
                 with_article(actual)
             )));
         }
-        self.require_rel_owner_or_schema(rel.oid(), rel.kind_name(), &name)?;
-        Ok(Some(rel.oid()))
+        Ok(Some((rel.oid(), self.require_rel_owner_or_schema(rel.oid(), rel.kind_name(), &name)?)))
     }
 
     /// Drop an index and the partitions' indexes attached to it.
@@ -6518,7 +6405,7 @@ impl Ddl<'_, '_> {
 
     /// The schema a DROP SCHEMA names, checked droppable by the current user. None: missing,
     /// IF EXISTS.
-    fn schema_to_drop(&mut self, name: &str, missing_ok: bool) -> Result<Option<u32>> {
+    fn schema_to_drop(&mut self, name: &str, missing_ok: bool) -> Result<Option<(u32, Checked)>> {
         let Some(sc) = self.cat.schema_by_name(name).cloned() else {
             if missing_ok {
                 self.notice(format!("schema \"{name}\" does not exist, skipping"));
@@ -6538,8 +6425,7 @@ impl Ddl<'_, '_> {
                 format!("cannot drop schema {name} because it is required by the database system"),
             ));
         }
-        self.require_owner(sc.owner, "schema", name)?;
-        Ok(Some(sc.oid))
+        Ok(Some((sc.oid, self.require_owner(sc.owner, "schema", name)?)))
     }
 
     /// `performMultipleDeletions`: `roots` and what depends on them, reported (an error
@@ -6968,7 +6854,7 @@ impl Ddl<'_, '_> {
         kind: pb::ObjectType,
         tn: &pb::TypeName,
         missing_ok: bool,
-    ) -> Result<Option<(u32, String)>> {
+    ) -> Result<Option<(u32, Checked)>> {
         let parts = names(&tn.names);
         let tname = parts.join(".");
         let oid = match self.type_oid(&tn.names) {
@@ -7007,8 +6893,7 @@ impl Ddl<'_, '_> {
             .or_else(|| range.as_ref().map(|r| r.schema))
             .or_else(|| self.cat.base_types.get(&oid).map(|d| d.ty.schema))
             .unwrap_or(0);
-        self.require_owner_or_schema(owner, schema, "type", &tname)?;
-        Ok(Some((oid, tname)))
+        Ok(Some((oid, self.require_owner_or_schema(owner, schema, "type", &self.type_text(oid))?)))
     }
 }
 

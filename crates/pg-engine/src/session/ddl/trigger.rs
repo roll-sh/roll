@@ -1,6 +1,7 @@
 //! CREATE / DROP / ALTER TRIGGER.
 
 use super::Ddl;
+use super::rights::{Done, Droppable};
 use crate::catalog::{Relation, Table, Trigger, trigger_type as tt};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{self, inner, names};
@@ -523,7 +524,7 @@ impl Ddl<'_, '_> {
         &mut self,
         parts: &[String],
         missing_ok: bool,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<Droppable>> {
         let (name, rel) = (
             parts.last().cloned().unwrap_or_default(),
             &parts[..parts.len().saturating_sub(1)],
@@ -551,17 +552,9 @@ impl Ddl<'_, '_> {
             .cloned()
         {
             Some(x) => {
-                // RemoveObjects' check_object_ownership: owner of the table (or its schema).
-                if self
-                    .require_owner_or_schema(t.owner, t.schema, "relation", &t.name)
-                    .is_err()
-                {
-                    return Err(Error::new(
-                        code::INSUFFICIENT_PRIVILEGE,
-                        format!("must be owner of relation {}", t.name),
-                    ));
-                }
-                Ok(Some(x.oid))
+                // (RemoveObjects: a trigger has no schema of its own, whose owner could drop it.)
+                let may = self.require_owner(t.owner, "relation", &t.name)?;
+                Ok(Some(may.drops(crate::catalog::depend::TRIGGER, x.oid)))
             }
             None if missing_ok => {
                 self.notice(format!(
@@ -577,7 +570,7 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER TRIGGER name ON table RENAME TO new.
-    pub(super) fn rename_trigger(&mut self, s: &pb::RenameStmt) -> Result<String> {
+    pub(super) fn rename_trigger(&mut self, s: &pb::RenameStmt) -> Result<Done> {
         let rv = s
             .relation
             .as_ref()
@@ -585,9 +578,10 @@ impl Ddl<'_, '_> {
         const AEL: i32 = super::table::lockmode::ACCESS_EXCLUSIVE;
         let found = self.open_locked(rv, |_| AEL, |d, r| {
             let t = d.as_table(rv, Some(r.clone()))?;
-            d.require_owner(t.owner, "table", &t.name)
+            d.require_owner(t.owner, "table", &t.name).map(drop)
         })?;
         let t = self.as_table(rv, found)?;
+        let may = self.require_owner(t.owner, "table", &t.name)?;
         // (renametrig: the partitions' clones are renamed with it.)
         if t.partkey.is_some() {
             self.lock_inheritors(t.oid, AEL)?;
@@ -628,7 +622,7 @@ impl Ddl<'_, '_> {
         }
         self.rename_trigger_tree(&trig, &s.newname)?;
         self.save()?;
-        Ok("ALTER TRIGGER".into())
+        Ok(may.done("ALTER TRIGGER"))
     }
 
     fn rename_trigger_tree(&mut self, trig: &Trigger, new: &str) -> Result<()> {

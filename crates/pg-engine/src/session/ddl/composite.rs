@@ -4,6 +4,7 @@
 //! values of the type are rewritten to the new layout.
 
 use super::Ddl;
+use super::rights::Done;
 use crate::catalog::CompositeType;
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::inner;
@@ -436,10 +437,11 @@ impl Ddl<'_, '_> {
         &mut self,
         s: &pb::RenameStmt,
         newname: String,
-    ) -> Result<String> {
+    ) -> Result<Done> {
         let rv = s.relation.as_ref().unwrap();
         let comp = self.composite(rv)?;
-        self.require_owner(comp.owner, "type", &comp.name)?;
+        // (RangeVarCallbackForRenameAttribute: a relation's, to it.)
+        let may = self.require_owner(comp.owner, "table", &comp.name)?;
         let mut fields = comp.fields.clone();
         let Some(i) = fields.iter().position(|(n, _)| *n == s.subname) else {
             return Err(Error::new(
@@ -499,7 +501,7 @@ impl Ddl<'_, '_> {
             layout,
         )?;
         self.save()?;
-        Ok("ALTER TYPE".into())
+        Ok(may.done("ALTER TYPE"))
     }
 
     /// A table column whose type holds composite `oid` (directly, in an array or nested in
