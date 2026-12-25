@@ -9927,7 +9927,12 @@ impl HashJoinNode {
     /// The build failed with `e`: as ExecHashJoin, which would have read the outer side
     /// first, nothing when that has no row (the inner side never ran), else the error (the
     /// outer side's own first, if it fails).
+    /// (A cancel or a timeout met in the build ends the statement whatever the outer side
+    /// holds: dropped, a sub-select run for each row of a join went on for good.)
     fn outer_empty_or(&mut self, e: crate::error::Error, ctx: &ExecCtx) -> Result<Option<super::pipe::Item>> {
+        if e.interrupts() {
+            return Err(e);
+        }
         match self.left.next(ctx)? {
             None => Ok(None),
             Some(_) => Err(e),

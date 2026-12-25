@@ -1564,6 +1564,18 @@ fn implied_by(pred: &[Expr], quals: &[Expr]) -> bool {
     implies_tree(&one(quals), &one(pred))
 }
 
+/// `implied_by` over clauses held elsewhere (`implies_tree` of their AND, none copied).
+fn implied_by_refs(pred: &[Expr], quals: &[&Expr]) -> bool {
+    fn tree(quals: &[&Expr], p: &Expr) -> bool {
+        match classify(p) {
+            PredClass::And(ps) => ps.iter().all(|x| tree(quals, x)),
+            PredClass::Or(ps) => ps.iter().any(|x| tree(quals, x)) || quals.iter().any(|q| implies_tree(q, p)),
+            PredClass::Atom => quals.iter().any(|q| implies_tree(q, p)),
+        }
+    }
+    pred.iter().all(|p| tree(quals, p))
+}
+
 enum PredClass {
     And(Vec<Expr>),
     Or(Vec<Expr>),
@@ -3146,20 +3158,24 @@ impl Planner<'_, '_> {
     }
 
     /// build_paths_for_OR: bitmap index paths for one arm of an OR (`cur` must be used).
-    fn paths_for_or(&self, rel: &Rel, cur: &[Expr], other: &[Expr]) -> Vec<BPath> {
+    /// (`other` by reference, and only what an index can match copied: the OR the arm is of
+    /// is among them, thousands of arms long perhaps, for each arm.)
+    fn paths_for_or(&self, rel: &Rel, cur: &[Expr], other: &[&Expr]) -> Vec<BPath> {
         let mut out = Vec::new();
+        let unmatched = |e: &Expr| matches!(e, Expr::Or(arms) if arms.iter().any(|a| matches!(a, Expr::And(_))));
         let mut all: Vec<Expr> = cur.to_vec();
-        all.extend(other.iter().cloned());
+        all.extend(other.iter().filter(|e| !unmatched(e)).map(|e| (*e).clone()));
         for (ix, ii) in rel.indexes.iter().enumerate() {
             let mut useful_pred = false;
             if !ii.pred.is_empty() {
                 if implied_by(&ii.pred, &rel.quals) {
                     // usable; not useful for the arm
                 } else {
-                    if !implied_by(&ii.pred, &all) {
+                    let every: Vec<&Expr> = cur.iter().chain(other.iter().copied()).collect();
+                    if !implied_by_refs(&ii.pred, &every) {
                         continue;
                     }
-                    if !implied_by(&ii.pred, other) {
+                    if !implied_by_refs(&ii.pred, other) {
                         useful_pred = true;
                     }
                 }
@@ -3220,15 +3236,20 @@ impl Planner<'_, '_> {
 
 
     /// generate_bitmap_or_paths.
-    fn bitmap_or_paths(&self, rel: &Rel, clauses: &[Expr], other: &[Expr]) -> Vec<BPath> {
+    fn bitmap_or_paths(&self, rel: &Rel, clauses: &[Expr], other: &[&Expr]) -> Vec<BPath> {
         let mut out = Vec::new();
-        let mut all: Vec<Expr> = clauses.to_vec();
-        all.extend(other.iter().cloned());
+        if !clauses.iter().any(|c| matches!(c, Expr::Or(_))) {
+            return out;
+        }
+        let all: Vec<&Expr> = clauses.iter().chain(other.iter().copied()).collect();
         for c in clauses {
             let Expr::Or(arms) = c else { continue };
             let mut pathlist = Vec::new();
             let mut ok = true;
             for arm in group_or_args(rel, arms) {
+                if self.ctx.planning_stopped() {
+                    return Vec::new();
+                }
                 let indlist = match &arm {
                     OrArg::One(Expr::And(list)) => {
                         let mut v = self.paths_for_or(rel, list, &all);
@@ -3237,8 +3258,7 @@ impl Planner<'_, '_> {
                     }
                     OrArg::One(e) => self.paths_for_or(rel, std::slice::from_ref(e), &all),
                     OrArg::Group(list) => {
-                        let others: Vec<Expr> =
-                            all.iter().filter(|x| !x.same_as(c)).cloned().collect();
+                        let others: Vec<&Expr> = all.iter().filter(|x| !x.same_as(c)).copied().collect();
                         let v = self.or_group(rel, list, &others);
                         if v.is_empty() {
                             ok = false;
@@ -3262,7 +3282,7 @@ impl Planner<'_, '_> {
     }
 
     /// make_bitmap_paths_for_or_group: the group as one `= ANY`, or arm by arm.
-    fn or_group(&self, rel: &Rel, args: &[Expr], other: &[Expr]) -> Vec<BPath> {
+    fn or_group(&self, rel: &Rel, args: &[Expr], other: &[&Expr]) -> Vec<BPath> {
         let whole = Expr::Or(args.to_vec());
         let mut joint = Vec::new();
         let mut jointcost = 0.0;

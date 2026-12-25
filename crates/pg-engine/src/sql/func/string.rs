@@ -331,15 +331,43 @@ fn replace(a: &[Value], c: &FnCtx) -> Result<Value> {
     if let Some(coll) = c.coll.filter(|k| !k.deterministic) {
         return Ok(text(coll.split(s(&a[0]), from).join(s(&a[2]))));
     }
-    Ok(text(s(&a[0]).replace(from, s(&a[2]))))
+    // (A long one can be cancelled.)
+    let (st, to) = (s(&a[0]), s(&a[2]));
+    if st.len() <= LONG {
+        return Ok(text(st.replace(from, to)));
+    }
+    let (mut out, mut last) = (String::with_capacity(st.len()), 0);
+    for (i, m) in st.match_indices(from) {
+        c.exec.check()?;
+        out.push_str(&st[last..i]);
+        out.push_str(to);
+        last = i + m.len();
+    }
+    out.push_str(&st[last..]);
+    Ok(text(out))
 }
-fn repeat(a: &[Value], _: &FnCtx) -> Result<Value> {
+
+/// Text from which on a function looks at a cancel or a timeout while it makes it.
+const LONG: usize = 1 << 16;
+
+fn repeat(a: &[Value], c: &FnCtx) -> Result<Value> {
     let n = int_arg(&a[1]).max(0) as usize;
     let st = s(&a[0]);
     if st.len().saturating_mul(n) > (1 << 30) {
         bail!(PROGRAM_LIMIT_EXCEEDED, "requested length too large");
     }
-    Ok(text(st.repeat(n)))
+    if st.len() * n <= LONG {
+        return Ok(text(st.repeat(n)));
+    }
+    let each = (LONG / st.len()).max(1);
+    let part = st.repeat(each);
+    let mut out = String::with_capacity(st.len() * n);
+    for _ in 0..n / each {
+        c.exec.check()?;
+        out.push_str(&part);
+    }
+    out.push_str(&part[..st.len() * (n % each)]);
+    Ok(text(out))
 }
 fn reverse(a: &[Value], _: &FnCtx) -> Result<Value> {
     Ok(text(s(&a[0]).chars().rev().collect::<String>()))

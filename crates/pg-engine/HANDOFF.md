@@ -42148,6 +42148,21 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## A cancel stops planning, and a build nothing reads (agent 365, cand/a365-28b, 2026-12-25)
+
+- A hash join that builds before it knows whether its outer side has a row drops the build's error when it has none
+  (`outer_empty_or`). It dropped a cancel and a timeout too: the statement went on, answered as if in time (300 ms given, no
+  error; 18.6 says 57014), and as a sub-select run for each row it never ended. `Error::interrupts` are passed on.
+- Planning asks (`ExecCtx::planning_stopped`, every 16th time): each join relation, each partition a tree is expanded to, each
+  arm of an OR looked up in indexes. A 14-table cycle without GEQO stopped after 23 s, now 0.35; 12 joins 6.8 -> 0.3; 1,500
+  partitions joined four ways 10.7 -> 0.35; an OR of 4,000 ANDs over 30 s -> 0.4 (its arms no longer copy the OR they are of).
+  So do `repeat` and `replace` of long text (0.5 to 1 GB, 1.3 to 3 s).
+- How long each of 80 kinds of long statement goes on after statement_timeout: 0.6 s at most, but VACUUM FULL after a cancelled
+  UPDATE or DELETE of 2,000,000 rows (1 to 7 s). A client that goes away is noticed at the end
+  (`client_connection_check_interval` has no effect).
+Quadratic, for the speed list: `partition_levels` clones and sorts the bounds of all siblings for each partition
+(1,500 x 4: 80% of 4 s), `bitmap_arm_rows` walks the whole OR for each of its arms.
+
 ## Values read of the wrong row or column (agent 365, cand/a365-28, 2026-12-25)
 
 The first part of -28: what the reviews of -26b / -26c left open, and what a check that tells two values of one type
@@ -42174,7 +42189,7 @@ apart found. All old; `tests/sql/a365_passed_rows.sql` has a query or more for e
 Checked fuzzing of the end state: 32,800 queries, 120,500 runs, no row lost or added and no XX000.
 Open: a statement whose values are all of the queries around plans a Memoize where 18.6 has a Materialize (rows right);
 MERGE finds a unique violation before 18.6's "a second time"; the checked build's "a sub-select's estimate changed within a
-statement" (random_page_cost 0.01; costs only); EXISTS over set operations, interrupts and the wider fuzz: next parts of -28.
+statement" (random_page_cost 0.01; costs only); EXISTS over set operations and the wider fuzz: next parts of -28.
 
 ## Rows a claim of the planner lost (agent 365, cand/a365-26b, 2026-12-24)
 

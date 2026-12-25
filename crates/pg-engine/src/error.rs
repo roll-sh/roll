@@ -435,6 +435,19 @@ impl Error {
         self
     }
 
+    /// Whether the statement was told to stop (a cancel, a timeout, the session's end): no
+    /// error of what it runs, which whoever handles that one must pass on.
+    pub fn interrupts(&self) -> bool {
+        matches!(
+            self.code,
+            code::QUERY_CANCELED
+                | code::TRANSACTION_TIMEOUT
+                | code::IDLE_IN_TRANSACTION_SESSION_TIMEOUT
+                | code::ADMIN_SHUTDOWN
+                | code::CRASH_SHUTDOWN
+        )
+    }
+
     pub fn fatal(mut self) -> Self {
         self.severity = Severity::Fatal;
         self

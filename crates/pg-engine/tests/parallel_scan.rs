@@ -2581,6 +2581,40 @@ fn sparse_bitmap_join_times_out() {
     });
 }
 
+/// A timeout ends a statement where it is: in the build of a hash join whose outer side turns out
+/// empty (whose other errors are dropped, as if the inner side never ran), and in the search for a
+/// join order.
+#[test]
+fn a_timeout_ends_an_empty_joins_build_and_a_join_search() {
+    on_session_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open_tenth(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TABLE mid (id int, g int); INSERT INTO mid SELECT i, i % 100 FROM generate_series(1, 30000) i; CREATE TABLE emp (a int); ANALYZE mid",
+        ).unwrap();
+        for i in 1..=14 {
+            s.query(&format!("CREATE TABLE j{i} (a int, b int, c int); CREATE INDEX ON j{i} (a); CREATE INDEX ON j{i} (b)")).unwrap();
+        }
+        let all = |f: &dyn Fn(usize) -> String, n: usize, sep: &str| (1..=n).map(f).collect::<Vec<_>>().join(sep);
+        let cycle = format!(
+            "SELECT count(*) FROM {} WHERE {} AND {}",
+            all(&|i| format!("j{i}"), 14, ", "),
+            all(&|i| format!("j{i}.a = j{}.a", i + 1), 13, " AND "),
+            all(&|i| format!("j{i}.b < j{}.c", (i + 3) % 14 + 1), 13, " AND ")
+        );
+        s.query("SET enable_nestloop = off; SET enable_mergejoin = off; SET geqo = off; SET join_collapse_limit = 20; SET from_collapse_limit = 20; SET statement_timeout = '300ms'").unwrap();
+        let build = "SELECT count(*) FROM (SELECT g, id FROM mid WHERE (SELECT a FROM emp) = 1 OFFSET 0) e \
+                     JOIN (SELECT a.g, count(*) FROM mid a, mid b WHERE a.id + b.id = -1 GROUP BY 1 OFFSET 0) x ON x.g = e.g";
+        for q in [build, &format!("EXPLAIN {cycle}")] {
+            let start = std::time::Instant::now();
+            let got = out(&mut s, q);
+            assert!(got[0].contains("canceling statement due to statement timeout"), "{q}: {got:?}");
+            assert!(start.elapsed().as_secs() < 5, "{q}: {:?}", start.elapsed());
+        }
+    });
+}
+
 /// A correlated sub-select's aggregate over an index scan of a modelled table whose keys have
 /// several rows (TPC-H q20): from its second run on the rows are read by a lookup, their
 /// order, the scans' counts and the rows of an updated table the scan's own. An aggregate a

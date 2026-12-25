@@ -2098,6 +2098,35 @@ impl<'a> ExecCtx<'a> {
         self.est_error.borrow_mut().get_or_insert_with(e);
     }
 
+    /// Whether the statement being planned was told to stop (a cancel, a timeout): planning
+    /// fails with that error, and what is left of it is to be cut short. Asked where planning
+    /// can go on for long (a join search's relations, a partition's joins).
+    pub(crate) fn planning_stopped(&self) -> bool {
+        if self.est_error.borrow().as_ref().is_some_and(Error::interrupts) {
+            return true;
+        }
+        let t = self.ticks.get().wrapping_add(1);
+        self.ticks.set(t);
+        if !t.is_multiple_of(16) || self.txn.try_borrow().is_err() {
+            return false;
+        }
+        match self.check_now() {
+            Ok(()) => false,
+            Err(e) => {
+                *self.est_error.borrow_mut() = Some(e);
+                true
+            }
+        }
+    }
+
+    /// `planning_stopped` as the error itself, where one can be passed on.
+    pub(crate) fn planning_goes_on(&self) -> Result<()> {
+        match self.planning_stopped() {
+            true => Err(self.take_estimate_error().expect("why planning stopped")),
+            false => Ok(()),
+        }
+    }
+
     /// The error a user function's call raised while the planner ran it for an estimate
     /// (`estimate_call`), taken: the statement's planning fails with it.
     pub fn take_estimate_error(&self) -> Option<Error> {

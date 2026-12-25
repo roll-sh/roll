@@ -177,6 +177,8 @@ impl Binder<'_, '_> {
         t: &Arc<Table>,
         top: Option<u32>,
     ) -> Result<Option<Arc<Vec<PartLevel>>>> {
+        // (Asked for each of a table's partitions, perhaps thousands.)
+        self.ctx.planning_goes_on()?;
         let mut out = Vec::new();
         let mut cur = t.clone();
         while let Some(bound) = cur.partbound.clone() {

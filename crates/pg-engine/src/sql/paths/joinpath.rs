@@ -3776,7 +3776,7 @@ impl Search<'_, '_, '_> {
             let own = r.own_param();
             let own: &Rel = own.as_ref().unwrap_or(r);
             if bits.is_empty() {
-                bits = self.pl.bitmap_or_paths(&prel, std::slice::from_ref(&q), &own.quals);
+                bits = self.pl.bitmap_or_paths(&prel, std::slice::from_ref(&q), &own.quals.iter().collect::<Vec<_>>());
             }
             if !bits.iter().any(|b| b.uses_from(nrq)) {
                 if let Some(b) = cheapest_param(&best) {
@@ -4656,6 +4656,9 @@ impl Search<'_, '_, '_> {
 
     /// make_join_rel.
     fn make_join_rel(&mut self, r1: usize, r2: usize) {
+        if self.pl.ctx.planning_stopped() {
+            return;
+        }
         let (mut r1, mut r2) = (r1, r2);
         let mut unique_only = false;
         let jt = if self.general {
@@ -9609,7 +9612,7 @@ impl Planner<'_, '_> {
         order: Option<&Order>,
         sort_exprs: &[Expr],
     ) -> Option<bool> {
-        if !matches!(&*p, Plan::Join { .. }) {
+        if !matches!(&*p, Plan::Join { .. }) || self.ctx.planning_stopped() {
             return None;
         }
         // A subquery's computed outputs that need no PlaceHolderVar are evaluated above
