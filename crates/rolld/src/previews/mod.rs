@@ -634,7 +634,8 @@ impl Api {
     }
 }
 
-fn seg(s: &str) -> String {
+/// One segment of a path, whatever is in it.
+pub(crate) fn seg(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {

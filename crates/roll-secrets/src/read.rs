@@ -328,6 +328,9 @@ pub struct Cell {
     pub fp: String,
     pub version: i64,
     pub updated_at: i64,
+    /// Who set it as it is now; absent for one another project shares, whose people are its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
     pub link: Option<Link>,
     pub reference: bool,
     pub source: &'static str,
@@ -345,6 +348,8 @@ pub struct Cell {
 pub struct GridRow {
     pub key: String,
     pub cells: BTreeMap<String, Option<Cell>>,
+    /// `missing` (some environment here doesn't have it), `different`, `same`, or `hidden`: every
+    /// one has it, and the caller may not see enough of the values to be told which.
     pub status: &'static str,
     /// Every standard environment must define it (`…/required`).
     pub required: bool,
@@ -358,6 +363,18 @@ pub struct Grid {
     pub folders: Vec<String>,
     pub previews: i64,
 }
+
+/// Every folder's grid at once ([`Secrets::grids`]).
+#[derive(Debug, Serialize)]
+pub struct Grids {
+    pub grids: Vec<Grid>,
+    /// It stopped at [`GRIDS_MAX`] folders or [`GRID_ROWS_MAX`] keys: there are more.
+    pub truncated: bool,
+}
+
+/// The most folders, and about the most keys, one [`Grids`] holds.
+const GRIDS_MAX: usize = 100;
+const GRID_ROWS_MAX: usize = 5_000;
 
 #[derive(Debug, Serialize)]
 pub struct Version {
@@ -374,6 +391,91 @@ pub struct Version {
     /// Its value was purged (it can't be revealed or rolled back to).
     pub purged: bool,
     pub expires_at: Option<i64>,
+}
+
+/// One folder's grid ([`Secrets::grid`]); `all`: the project's environments, `required`: its
+/// required keys.
+#[allow(clippy::too_many_arguments)]
+fn grid_in(c: &Conn<'_>, project: &str, path: &str, caller: &Caller, dek: &Dek, dead: &crate::exports::Dead, all: &[EnvRow], required: &[crate::Required]) -> Result<Grid> {
+    let owner = caller.owner();
+    let previews = all.iter().filter(|e| e.kind == Kind::Ephemeral).count() as i64;
+    let envs: Vec<&EnvRow> = all.iter().filter(|e| e.kind == Kind::Standard && caller.allows(Action::Read, &Scope::at(project, &e.slug, path))).collect();
+    let mut views = vec![];
+    let mut folders = BTreeSet::new();
+    for e in &envs {
+        let through = |x: &str, p: &str| caller.allows(Action::Read, &Scope::at(project, x, p));
+        views.push(view_in(c, e, path, owner, &through, None, caller.grants.untrusted(), ROW_COLUMNS, None, 0, &mut HashSet::new(), dead)?);
+        for f in c.query("SELECT path FROM folders WHERE env_id = ?", [&e.id], |r| r.get::<_, String>(0))? {
+            if f != path && names::parents(&f).last().is_some_and(|p| p == path) {
+                folders.insert(f);
+            }
+        }
+    }
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for v in &views {
+        keys.extend(v.iter().map(|e| e.row.key.clone()));
+    }
+    let all_required: Vec<&crate::Required> = required.iter().filter(|r| r.path == path).collect();
+    let required: BTreeSet<String> = all_required.iter().map(|r| r.key.clone()).collect();
+    let typed: HashMap<&str, crate::required::Rule<'_>> = all_required.iter().filter(|r| r.kind.is_some() || r.pattern.is_some()).map(|r| (r.key.as_str(), r.rule())).collect();
+    // Each environment's entries by key: a row looks each environment up once, not by scanning.
+    let by_key: Vec<HashMap<&str, &Entry>> = views.iter().map(|v| v.iter().map(|e| (e.row.key.as_str(), e)).collect()).collect();
+    keys.extend(required.iter().cloned());
+    let rows = keys
+        .into_iter()
+        .map(|key| {
+            let mut cells = BTreeMap::new();
+            for (env, view) in envs.iter().zip(&by_key) {
+                let found = view.get(key.as_str()).copied();
+                let cell = found.map(|e| {
+                    // A row another project shares: its fingerprint is that project's, and its
+                    // value its key's, so neither shows here.
+                    let reveal = e.row.project_id == project && caller.sees(project, &e.env, &e.row.path, &e.row.tags);
+                    let refs = e.row.references(dek, project);
+                    let misfit = match (typed.get(key.as_str()), &e.row.value) {
+                        (Some(r), Some(ct)) if reveal && e.row.link.is_none() && refs.is_empty() => {
+                            dek.open(&value_aad(project, &e.row.id, e.row.version), ct).ok().and_then(|v| r.misfit(v.expose()))
+                        }
+                        _ => None,
+                    };
+                    Cell {
+                        fp: if reveal { e.row.fp.clone() } else { String::new() },
+                        version: e.row.version,
+                        updated_at: e.row.updated_at,
+                        updated_by: (e.row.project_id == project).then(|| e.row.updated_by.clone()),
+                        link: e.row.link.clone(),
+                        reference: !refs.is_empty(),
+                        source: match e.source {
+                            Source::Own => "own",
+                            Source::Import { .. } => "import",
+                            Source::Base { .. } => "base",
+                        },
+                        comment: !e.row.comment.is_empty(),
+                        personal: !e.row.owner.is_empty(),
+                        misfit,
+                        expires_at: e.row.expires_at,
+                    }
+                });
+                cells.insert(env.slug.clone(), cell);
+            }
+            let present: Vec<&Cell> = cells.values().flatten().collect();
+            // Compared by what the caller may see: two values they see that differ do differ, and
+            // beside one they don't, nothing else is said (a sensitive value's too: a guess
+            // written in another environment would show "same").
+            let seen: BTreeSet<&str> = present.iter().map(|c| c.fp.as_str()).filter(|fp| !fp.is_empty()).collect();
+            let status = if present.len() < cells.len() {
+                "missing"
+            } else if seen.len() > 1 {
+                "different"
+            } else if present.len() > 1 && present.iter().any(|c| c.fp.is_empty()) {
+                "hidden"
+            } else {
+                "same"
+            };
+            GridRow { required: required.contains(&key), key, cells, status }
+        })
+        .collect();
+    Ok(Grid { path: path.to_string(), environments: envs.into_iter().map(|e| e.slug.clone()).collect(), rows, folders: folders.into_iter().collect(), previews })
 }
 
 /// Whether entries of another environment's folder may show through an import or a base.
@@ -2326,90 +2428,71 @@ impl Secrets {
     pub fn grid(&self, project: &str, path: &str, caller: &Caller) -> Result<Grid> {
         let path = names::path(path)?;
         caller.need(Action::Read, &Scope::project(project))?;
-        let dek = self.project(project)?;
+        let (dek, dead) = (self.project(project)?, self.dead(project)?);
+        self.db.read(|c| grid_in(c, project, &path, caller, &dek, &dead, &envs::all(c, project)?, &crate::required::of(c, project)?))
+    }
+
+    /// The grid of every folder the caller reads where it is, or where a required key waits in it,
+    /// parents first; one they'd read only in an environment that doesn't have it isn't named, as
+    /// its parent's subfolder either. Looking at names isn't a use of what other projects share.
+    pub fn grids(&self, project: &str, caller: &Caller) -> Result<Grids> {
+        caller.need(Action::Read, &Scope::project(project))?;
+        let (dek, dead) = (self.project(project)?, crate::exports::Dead { uses: None, ..self.dead(project)? });
+        self.db.read(|c| {
+            let (all, required) = (envs::all(c, project)?, crate::required::of(c, project)?);
+            let mut paths: BTreeSet<String> = BTreeSet::new();
+            for e in all.iter().filter(|e| e.kind == Kind::Standard) {
+                let there: Vec<String> = c.query("SELECT path FROM folders WHERE env_id = ?", [&e.id], |r| r.get(0))?;
+                let named = there.into_iter().chain(required.iter().map(|r| r.path.clone())).chain(["/".to_string()]);
+                paths.extend(named.filter(|p| caller.allows(Action::Read, &Scope::at(project, &e.slug, p))));
+            }
+            let mut out = Grids { grids: vec![], truncated: false };
+            let mut rows = 0;
+            for p in &paths {
+                if out.grids.len() == GRIDS_MAX || rows >= GRID_ROWS_MAX {
+                    out.truncated = true;
+                    break;
+                }
+                let mut g = grid_in(c, project, p, caller, &dek, &dead, &all, &required)?;
+                g.folders.retain(|f| paths.contains(f));
+                rows += g.rows.len();
+                out.grids.push(g);
+            }
+            Ok(out)
+        })
+    }
+
+    /// How many secrets the project has: names, one per folder however many environments set it,
+    /// a required one nobody set yet too, over the folders the caller reads. Exactly the rows of
+    /// [`Secrets::grids`], without reading each folder.
+    pub fn names(&self, project: &str, caller: &Caller) -> Result<usize> {
+        caller.need(Action::Read, &Scope::project(project))?;
+        let dead = crate::exports::Dead { uses: None, ..self.dead(project)? };
         let owner = caller.owner();
-        let dead = self.dead(project)?;
-        let (envs, views, folders, previews) = self.db.read(|c| {
-            let all = envs::all(c, project)?;
-            let previews = all.iter().filter(|e| e.kind == Kind::Ephemeral).count() as i64;
-            let envs: Vec<EnvRow> = all.into_iter().filter(|e| e.kind == Kind::Standard && caller.allows(Action::Read, &Scope::at(project, &e.slug, &path))).collect();
-            let mut views = vec![];
-            let mut folders = BTreeSet::new();
-            for e in &envs {
-                let through = |x: &str, p: &str| caller.allows(Action::Read, &Scope::at(project, x, p));
-                views.push(view_in(c, e, &path, owner, &through, None, caller.grants.untrusted(), ROW_COLUMNS, None, 0, &mut HashSet::new(), &dead)?);
-                for f in c.query("SELECT path FROM folders WHERE env_id = ?", [&e.id], |r| r.get::<_, String>(0))? {
-                    if f != path && names::parents(&f).last() == Some(&path) {
-                        folders.insert(f);
+        self.db.read(|c| {
+            let all: Vec<EnvRow> = envs::all(c, project)?.into_iter().filter(|e| e.kind == Kind::Standard).collect();
+            let mut asked: HashMap<(String, String), bool> = HashMap::new();
+            let mut reads = |env: &str, path: &str| *asked.entry((env.to_string(), path.to_string())).or_insert_with(|| caller.allows(Action::Read, &Scope::at(project, env, path)));
+            let mut found: HashSet<(String, String)> = HashSet::new();
+            for e in &all {
+                let own: Vec<(String, String)> = c.query("SELECT path, key FROM secrets WHERE env_id = ? AND (owner = '' OR owner = ?)", [e.id.as_str(), owner.unwrap_or("")], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                found.extend(own.into_iter().filter(|(p, _)| reads(&e.slug, p)));
+                // What a folder imports shows there too.
+                for p in c.query("SELECT DISTINCT path FROM imports WHERE env_id = ?", [&e.id], |r| r.get::<_, String>(0))? {
+                    if reads(&e.slug, &p) {
+                        let through = |x: &str, at: &str| caller.allows(Action::Read, &Scope::at(project, x, at));
+                        let view = view_in(c, e, &p, owner, &through, None, caller.grants.untrusted(), DIGEST_COLUMNS, None, 0, &mut HashSet::new(), &dead)?;
+                        found.extend(view.into_iter().map(|x| (p.clone(), x.row.key)));
                     }
                 }
             }
-            Ok::<_, Error>((envs, views, folders, previews))
-        })?;
-        let mut keys: BTreeSet<String> = BTreeSet::new();
-        for v in &views {
-            keys.extend(v.iter().map(|e| e.row.key.clone()));
-        }
-        let all_required: Vec<crate::Required> = self.db.read(|c| crate::required::of(c, project))?.into_iter().filter(|r| r.path == path).collect();
-        let required: BTreeSet<String> = all_required.iter().map(|r| r.key.clone()).collect();
-        let typed: HashMap<&str, crate::required::Rule<'_>> = all_required.iter().filter(|r| r.kind.is_some() || r.pattern.is_some()).map(|r| (r.key.as_str(), r.rule())).collect();
-        // Each environment's entries by key: a row looks each environment up once, not by scanning.
-        let by_key: Vec<HashMap<&str, &Entry>> = views.iter().map(|v| v.iter().map(|e| (e.row.key.as_str(), e)).collect()).collect();
-        keys.extend(required.iter().cloned());
-        let rows = keys
-            .into_iter()
-            .map(|key| {
-                let mut cells = BTreeMap::new();
-                // The status compares real fingerprints; the cells show them only where the caller
-                // may reveal.
-                let mut fps: Vec<Option<&str>> = vec![];
-                for (env, view) in envs.iter().zip(&by_key) {
-                    let found = view.get(key.as_str()).copied();
-                    // A sensitive row's fingerprint takes no part in comparing (a guess written in
-                    // another environment would show "same"): it compares as itself alone.
-                    fps.push(found.map(|e| if caller.sees(project, &e.env, &e.row.path, &e.row.tags) { e.row.fp.as_str() } else { e.row.id.as_str() }));
-                    let cell = found.map(|e| {
-                        // A row another project shares: its fingerprint is that project's, and its
-                        // value its key's, so neither shows here.
-                        let reveal = e.row.project_id == project && caller.sees(project, &e.env, &e.row.path, &e.row.tags);
-                        let refs = e.row.references(&dek, project);
-                        let misfit = match (typed.get(key.as_str()), &e.row.value) {
-                            (Some(r), Some(ct)) if reveal && e.row.link.is_none() && refs.is_empty() => {
-                                dek.open(&value_aad(project, &e.row.id, e.row.version), ct).ok().and_then(|v| r.misfit(v.expose()))
-                            }
-                            _ => None,
-                        };
-                        Cell {
-                            fp: if reveal { e.row.fp.clone() } else { String::new() },
-                            version: e.row.version,
-                            updated_at: e.row.updated_at,
-                            link: e.row.link.clone(),
-                            reference: !refs.is_empty(),
-                            source: match e.source {
-                                Source::Own => "own",
-                                Source::Import { .. } => "import",
-                                Source::Base { .. } => "base",
-                            },
-                            comment: !e.row.comment.is_empty(),
-                            personal: !e.row.owner.is_empty(),
-                            misfit,
-                            expires_at: e.row.expires_at,
-                        }
-                    });
-                    cells.insert(env.slug.clone(), cell);
+            for r in crate::required::of(c, project)? {
+                if all.iter().any(|e| reads(&e.slug, &r.path)) {
+                    found.insert((r.path, r.key));
                 }
-                let present: Vec<&Cell> = cells.values().flatten().collect();
-                let status = if present.len() < cells.len() {
-                    "missing"
-                } else if present.windows(2).all(|w| w[0].fp == w[1].fp) {
-                    "same"
-                } else {
-                    "different"
-                };
-                GridRow { required: required.contains(&key), key, cells, status }
-            })
-            .collect();
-        Ok(Grid { path, environments: envs.into_iter().map(|e| e.slug).collect(), rows, folders: folders.into_iter().collect(), previews })
+            }
+            Ok(found.len())
+        })
     }
 
     /// Every key of two environments' folder with whether they match (fingerprints only).

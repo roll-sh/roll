@@ -315,10 +315,13 @@ DELETE /v1/tasks/topics/{name}/endpoints                                       c
 POST /v1/tasks/topics/{name}/endpoints                                         covered by tasks_set_topic (a topic's endpoints, whole)
 POST /v1/access/approvals/{id}/approve                                         a person's call (deciding an elevation or a token's ask takes a signed-in approver, never a token)
 GET /v1/access/elevations/{id}                                                 one elevation: access_elevations lists them, with the same fields
+GET /v1/workspace/projects/{id}/can                                            the dashboard's (which buttons a page shows); an agent asks about its own call with access_check
+PATCH /v1/workspace/projects/{id}/canvas                                       the dashboard's (dragging cards: where they stand on a person's canvas)
 GET /v1/workspace/projects/{id}/elevation-policy                               the dashboard's (a project's elevation policy, in its settings)
 PUT /v1/workspace/projects/{id}/elevation-policy                               a person's call: who may elevate in a project, and who approves, is its admins' (members v1.1)
 GET /v1/workspace/feed                                                         an MCP Events feed (workspace.change), mapped by roll MCP's feed table; the dashboard streams it
 GET /v1/workspace/projects/{id}/events                                         an MCP Events feed (workspace.event), mapped by roll MCP's feed table
+GET /v1/workspace/projects/{id}/homes                                          the dashboard's list before a project is deleted; workspace_delete_project's refusal names the same things
 PUT /v1/workspace/projects/{id}/homes/{product}/{ref}                          an admin's: where a product's resource lives for the project (#501)
 GET /v1/workspace/projects/{id}/invites                                        a person's call: invites are a signed-in person's (#501)
 DELETE /v1/workspace/projects/{id}/invites/{invite}                            a person's call: invites are a signed-in person's (#501)

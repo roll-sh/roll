@@ -82,7 +82,7 @@ on every rule. "Member products" are the products whose routes are open to membe
 | role | workspace (the project itself) | each member product | managing members |
 | --- | --- | --- | --- |
 | `viewer` | read | read: names, metadata, history, never a value or a credential | sees the member list (handles and roles) |
-| `developer` | read | viewer's, plus `write` and `reveal`, in its environments (D3); never `delete`, `deploy` or `admin` | as viewer |
+| `developer` | read, and moving its cards on the canvas (`write` on its part `canvas`: never adding one, taking one off or renaming anything) | viewer's, plus `write` and `reveal`, in its environments (D3); never `delete`, `deploy` or `admin` | as viewer |
 | `admin` | read, write | every action in every environment: `read`, `write`, `delete`, `reveal`, `deploy`, `admin` | invites, changes roles up to `admin`, removes non-owners |
 | `owner` | read, write, delete | as admin | as admin, plus owners: makes, demotes and removes owners, deletes the project |
 

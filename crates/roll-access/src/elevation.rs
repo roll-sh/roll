@@ -54,6 +54,18 @@ pub fn reaches(g: &crate::store::Grant) -> bool {
     g.kind == "session" || decisions::ELEVATION_REACHES_OTHER_TOKENS || (g.kind == "oauth" && g.client.as_ref().is_some_and(crate::store::first_party))
 }
 
+/// The weakest of `roles` whose elevation on `project`, in the environment `target` is in, would
+/// allow `action` there.
+pub(crate) fn offered(roles: &[Role], project: &str, target: &roll_auth::scope::Target, action: roll_auth::scope::Action) -> Option<Role> {
+    use roll_auth::scope::{Outcome, Target};
+    let Target::One(r) = target else { return None };
+    let at = r.project.as_deref().or(r.id.as_deref().filter(|_| r.product == "secrets"));
+    if at != Some(project) {
+        return None;
+    }
+    roles.iter().copied().find(|role| Scope(roles::elevation_rules(project, *role, r.environment.as_deref())).outcome(target, action) == Outcome::Allow)
+}
+
 impl Session {
     /// The session as a token that no elevation reaches acts within it (D19): its standing rules.
     pub fn without_elevations(self) -> Session {
@@ -65,9 +77,14 @@ impl Access {
     /// The session grant person `user`'s token `grant` (its id) acts within now (D19): with their
     /// live elevations for `roll login`'s connection, their standing rules for any other token.
     pub fn within_grant(&self, grant: &str, user: &str) -> Result<roll_auth::Grant> {
+        Ok(self.session_within(grant, user)?.grant)
+    }
+
+    /// [`Access::within_grant`], with the elevations in it.
+    pub(crate) fn session_within(&self, grant: &str, user: &str) -> Result<Session> {
         let reach = self.store.get(grant).is_ok_and(|g| reaches(&g));
         let s = self.session(user, None)?;
-        Ok(if reach { s.grant } else { s.standing_grant() })
+        Ok(if reach { s } else { s.without_elevations() })
     }
 
     /// What person `user`, refused `action` on `target` of `product`, could ask for instead
@@ -76,7 +93,7 @@ impl Access {
     /// off, they aren't a member, or no elevation would allow it (the project itself, which an
     /// elevation never manages). Read on each refusal, never cached.
     pub fn elevation_offer(&self, user: &str, target: &roll_auth::scope::Target, action: roll_auth::scope::Action, product: &str) -> Option<Value> {
-        use roll_auth::scope::{Outcome, Target};
+        use roll_auth::scope::Target;
         if product == "workspace" {
             return None;
         }
@@ -85,19 +102,8 @@ impl Access {
             _ => return None,
         };
         let project = r.project.clone().or_else(|| r.id.clone().filter(|_| product == "secrets"))?;
-        let ws = self.workspace.get()?;
-        if !ws.reaches(&project, user).ok()? {
-            return None;
-        }
-        let policy = ws.elevation_policy(roll_workspace::Scope::All, &project).ok()?;
-        if !policy.enabled {
-            return None;
-        }
+        let role = offered(&self.elevation_roles(user, &project)?, &project, target, action)?;
         let env = r.environment.as_deref();
-        let role = [Role::Developer, Role::Admin]
-            .into_iter()
-            .filter(|role| policy.roles.contains(role))
-            .find(|role| Scope(roles::elevation_rules(&project, *role, env)).outcome(target, action) == Outcome::Allow)?;
         let mut q = url::form_urlencoded::Serializer::new(String::new());
         q.append_pair("elevate", role.as_str());
         if let Some(e) = env {
@@ -105,6 +111,17 @@ impl Access {
         }
         let url = format!("{}/dashboard/projects/{project}/members?{}", self.web_url(), q.finish());
         Some(json!({ "project": project, "role": role, "action": action, "environments": env.map(|e| vec![e]), "url": url }))
+    }
+
+    /// The roles `project`'s policy lets its member `user` ask for, weakest first; `None` when it's
+    /// off, or they aren't one.
+    pub(crate) fn elevation_roles(&self, user: &str, project: &str) -> Option<Vec<Role>> {
+        let ws = self.workspace.get()?;
+        if !ws.reaches(project, user).ok()? {
+            return None;
+        }
+        let policy = ws.elevation_policy(roll_workspace::Scope::All, project).ok().filter(|p| p.enabled)?;
+        Some([Role::Developer, Role::Admin].into_iter().filter(|role| policy.roles.contains(role)).collect())
     }
 
     /// `user`'s session now: their memberships' rules (their own and their groups': the standing

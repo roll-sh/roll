@@ -192,6 +192,11 @@ impl Guard {
         self.entries.iter().any(|(_, _, r)| (r.product == "*" || r.product == product) && r.actions.contains_key(&action))
     }
 
+    /// The environments its entries name.
+    pub fn environments(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().flat_map(|(_, n, _)| n.environments.iter().flatten()).map(String::as_str)
+    }
+
     /// Whether any entry is about `product` at all.
     pub fn touches(&self, product: &str) -> bool {
         self.entries.iter().any(|(_, _, r)| r.product == "*" || r.product == product)

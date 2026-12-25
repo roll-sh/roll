@@ -1309,7 +1309,7 @@ impl Secrets {
 
     /// Who may decide `slug`'s reveal requests, for `caller`: looked up once per call.
     fn deciders(&self, project: &str, slug: &str, caller: &Caller) -> Result<Deciders> {
-        Ok(Deciders { me: self.approver_of(caller), standing: self.standing_caller(caller)?, st: self.standing(project, slug, None), reviews: Default::default() })
+        Ok(Deciders { me: self.approver_of(caller), standing: self.standing_caller(caller, project)?, st: self.standing(project, slug, None), reviews: Default::default() })
     }
 
     /// How a mail names `who` (`usr_…`, or a token): their roll code name beside the id when they

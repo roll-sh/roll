@@ -241,14 +241,21 @@ pub fn rules(m: &Membership) -> Vec<Rule> {
             }
         }
     }
+    // A developer works on the canvas every day: they put its cards where they want them, and
+    // change nothing else about the project.
+    if m.role == Role::Developer {
+        let canvas = Selector::Id { id: p.into(), index: Some(crate::scope::CANVAS.into()) };
+        out.push(Rule { resources: Resources::Some(vec![canvas]), ..on("workspace", p, &[Action::Write]) });
+    }
     out
 }
 
 /// The weakest role whose rules let a member `action` `product` in a project (a developer's in the
-/// environments their role reaches), for a refusal to say what would.
+/// environments their role reaches), for a refusal to say what would. A rule about one named part
+/// of it isn't one.
 pub fn weakest_allowed(product: &str, action: Action) -> Option<Role> {
     Role::ALL.into_iter().find(|role| {
-        rules(&Membership { project: String::new(), role: *role, environments: None }).iter().any(|r| r.product == product && r.actions.get(&action) == Some(&Effect::Allow))
+        rules(&Membership { project: String::new(), role: *role, environments: None }).iter().any(|r| r.product == product && r.actions.get(&action) == Some(&Effect::Allow) && !matches!(&r.resources, Resources::Some(s) if s.iter().any(|s| matches!(s, Selector::Id { index: Some(_), .. }))))
     })
 }
 
@@ -289,9 +296,9 @@ pub fn names_project(scope: &Scope, project: &str) -> bool {
 }
 
 /// Whether rules `scope` stay inside `project`: every rule, of any product, names only this
-/// project (`{project}`, or secrets' own `{id}`, which is the project's id), never `*` or another
-/// project, and nothing they don't allow asks a person instead (`ask_otherwise`). Read as data, not
-/// evaluated: anything it can't prove confined reaches further.
+/// project (`{project}`, or the `{id}` of secrets and workspace, which is the project's id), never
+/// `*` or another project, and nothing they don't allow asks a person instead (`ask_otherwise`).
+/// Read as data, not evaluated: anything it can't prove confined reaches further.
 pub fn confined_to(scope: &Scope, ask_otherwise: bool, project: &str) -> bool {
     confined_within(scope, ask_otherwise, |p| p == project)
 }
@@ -304,7 +311,7 @@ pub fn confined_within(scope: &Scope, ask_otherwise: bool, inside: impl Fn(&str)
             Resources::All => false,
             Resources::Some(sel) => sel.iter().all(|s| match s {
                 Selector::Project { project: p } => inside(p),
-                Selector::Id { id, .. } => r.product == "secrets" && inside(id),
+                Selector::Id { id, .. } => matches!(r.product.as_str(), "secrets" | "workspace") && inside(id),
             }),
         })
 }
@@ -415,6 +422,30 @@ mod tests {
             assert_eq!(admin.outcome(&secret("production", true), Action::Admin), Outcome::Allow, "every environment");
             assert_eq!(admin.outcome(&project, Action::Read), Outcome::Deny, "no workspace rule");
             assert!(!may_grant(&admin, "prj_a", Role::Developer, None));
+        }
+        {
+            // Where the cards stand is a developer's too, the rest of the project isn't, and
+            // whoever holds the project holds its canvas.
+            let project = |index: Option<&str>| Target::One(Resource { project: Some("prj_a".into()), index: index.map(Into::into), ..Resource::new("workspace", "prj_a") });
+            for (role, moves, changes) in [(Role::Viewer, false, false), (Role::Developer, true, false), (Role::Admin, true, true), (Role::Owner, true, true)] {
+                let allowed = |index| scope(role, None).outcome(&project(index), Action::Write) == Outcome::Allow;
+                assert_eq!((allowed(Some(crate::scope::CANVAS)), allowed(None)), (moves, changes), "{role:?}");
+            }
+            assert!(may_grant(&scope(Role::Admin, None), "prj_a", Role::Developer, None) && !may_grant(&scope(Role::Developer, None), "prj_a", Role::Admin, None));
+            assert_eq!(weakest_allowed("workspace", Action::Write), Some(Role::Admin));
+            assert!(!scope(Role::Developer, None).may("workspace", Action::Write) && scope(Role::Admin, None).may("workspace", Action::Write), "no tool of a developer's moves cards");
+        }
+        {
+            // A token on a project by its id, its canvas alone included, is the project's: it goes
+            // with its person, and its org's admins can stop it. One that has the project isn't
+            // narrowed to the id, only to the canvas.
+            let named = |resources: Selector| Scope(vec![Rule { resources: Resources::Some(vec![resources]), ..on("workspace", "prj_a", &[Action::Write]) }]);
+            let (project, id) = (Scope(vec![on("workspace", "prj_a", &[Action::Write])]), named(Selector::id("prj_a")));
+            let canvas = named(Selector::Id { id: "prj_a".into(), index: Some(crate::scope::CANVAS.into()) });
+            for rules in [&project, &id, &canvas] {
+                assert!(confined_to(rules, false, "prj_a") && !confined_to(rules, false, "prj_b"), "{rules:?}");
+            }
+            assert!(project.covers(&canvas) && id.covers(&canvas) && !project.covers(&id) && !canvas.covers(&id));
         }
         {
             // An org role (docs/orgs.md): the workspace rule on the org, nothing else; an admin

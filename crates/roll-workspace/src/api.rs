@@ -84,6 +84,7 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/projects", get(list).post(create))
         .route("/v1/workspace/projects/{id}", get(get_one).patch(update).delete(delete_project))
         .route("/v1/workspace/projects/{id}/resources/{kind}/{ref}", put(place).delete(remove))
+        .route("/v1/workspace/projects/{id}/canvas", patch(arrange))
         .route("/v1/workspace/projects/{id}/members", get(members))
         .route("/v1/workspace/projects/{id}/events", get(events))
         .route("/v1/workspace/feed", get(feed))
@@ -91,6 +92,7 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/projects/{id}/members/{user}", patch(set_role).delete(remove_member))
         .route("/v1/workspace/projects/{id}/invites", get(invites).post(invite))
         .route("/v1/workspace/projects/{id}/invites/{invite}", delete(revoke_invite))
+        .route("/v1/workspace/projects/{id}/homes", get(homes))
         .route("/v1/workspace/projects/{id}/homes/{kind}/{ref}", put(set_home))
         .route("/v1/workspace/projects/{id}/groups", get(project_groups))
         .route("/v1/workspace/projects/{id}/elevation-policy", get(elevation_policy).put(set_elevation_policy))
@@ -193,7 +195,7 @@ struct InviteBody {
 }
 
 async fn list(State(ws): S, me: Caller) -> crate::Result<Response> {
-    Ok(Json(blocking(ws, move |ws| ws.list(me.scope())).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, ws.list(me.scope())?))).await?).into_response())
 }
 
 async fn create(State(ws): S, me: Caller, b: Bytes) -> crate::Result<Response> {
@@ -233,7 +235,23 @@ async fn transfer(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) ->
 }
 
 async fn get_one(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Result<Response> {
-    Ok(Json(blocking(ws, move |ws| ws.get(me.scope(), &id)).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, vec![ws.get(me.scope(), &id)?]).remove(0))).await?).into_response())
+}
+
+/// `projects` as they're answered: each card with what this caller may know of where its resource
+/// belongs ([`crate::belongs`]).
+fn told(ws: &Workspace, me: &Caller, projects: Vec<crate::Project>) -> Vec<Value> {
+    let belongs = ws.belongs(&me.actor(), &projects);
+    let with = |(project, belongs): (crate::Project, Vec<crate::belongs::Belongs>)| {
+        let mut project = json!(project);
+        for (card, b) in project["resources"].as_array_mut().into_iter().flatten().zip(belongs) {
+            if let (Some(card), Value::Object(b)) = (card.as_object_mut(), json!(b)) {
+                card.extend(b);
+            }
+        }
+        project
+    };
+    projects.into_iter().zip(belongs).map(with).collect()
 }
 
 fn text(o: &mut Map<String, Value>, k: &str) -> crate::Result<Option<String>> {
@@ -255,7 +273,7 @@ async fn update(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) -> c
     if let Some(k) = o.keys().next() {
         return Err(Error::BadRequest(format!("unknown field {k}")));
     }
-    Ok(Json(blocking(ws, move |ws| ws.update(me.scope(), &id, &change)).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, vec![ws.update(me.scope(), &id, &change)?]).remove(0))).await?).into_response())
 }
 
 /// A product may refuse (roll secrets: `409 project_holds_secrets` until a secrets admin passes
@@ -265,10 +283,36 @@ async fn delete_project(State(ws): S, me: Caller, Path(id): Path<String>, reques
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What the project is still home to, as its delete's refusal names it: for whoever may delete it.
+async fn homes(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Result<Response> {
+    let deletes = me.actor().allowed(&id, roll_auth::scope::Action::Delete);
+    let homes = blocking(ws, move |ws| {
+        let project = ws.get(me.scope(), &id)?;
+        if !deletes {
+            return Err(Error::Forbidden("what a project is still home to is for whoever may delete it".into()));
+        }
+        ws.still_home(&project)
+    })
+    .await?;
+    Ok(Json(homes).into_response())
+}
+
 async fn place(State(ws): S, me: Caller, Path((id, kind, r#ref)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
     let kind = Kind::parse(&kind)?;
     let PlaceBody { x, y } = body(&b)?;
     Ok(Json(blocking(ws, move |ws| ws.place(me.scope(), &id, kind, &r#ref, x, y)).await?).into_response())
+}
+
+/// Only where cards stand: whoever may do this may not add, take off, rename or connect anything.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArrangeBody {
+    positions: std::collections::BTreeMap<String, crate::Spot>,
+}
+
+async fn arrange(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) -> crate::Result<Response> {
+    let ArrangeBody { positions } = body(&b)?;
+    Ok(Json(blocking(ws, move |ws| ws.arrange(me.scope(), &id, &positions)).await?).into_response())
 }
 
 async fn remove(State(ws): S, me: Caller, Path((id, kind, r#ref)): Path<(String, String, String)>) -> crate::Result<StatusCode> {

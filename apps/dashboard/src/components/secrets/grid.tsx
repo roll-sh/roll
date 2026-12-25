@@ -74,6 +74,7 @@ export function OverviewGrid() {
             { value: "missing", label: <span className="px-1.5 text-[11.5px]">Missing {counts.missing}</span>, title: "Set in some environments, not all" },
             { value: "different", label: <span className="px-1.5 text-[11.5px]">Differ {counts.different}</span>, title: "Set everywhere, with different values" },
             { value: "same", label: <span className="px-1.5 text-[11.5px]">Same {counts.same}</span> },
+            ...(counts.hidden ? [{ value: "hidden" as const, label: <span className="px-1.5 text-[11.5px]">Not compared {counts.hidden}</span>, title: "Set everywhere, but you can't open all of these values" }] : []),
           ]}
         />
         <label className="flex h-7 w-52 items-center gap-1.5 rounded-md border border-line-2 bg-panel-2 px-2 text-subtle focus-within:border-accent/60 max-sm:w-full">
@@ -152,12 +153,12 @@ export function OverviewGrid() {
   );
 }
 
-/** Letters for each distinct fingerprint in a row, in column order. */
+/** Letters for each distinct fingerprint in a row, in column order; none for a value you can't open. */
 function groups(row: GridRow, cols: string[]): Map<string, string> {
   const out = new Map<string, string>();
   for (const c of cols) {
     const cell = row.cells[c];
-    if (cell && !out.has(cell.fp)) out.set(cell.fp, String.fromCharCode(97 + out.size));
+    if (cell?.fp && !out.has(cell.fp)) out.set(cell.fp, String.fromCharCode(97 + out.size));
   }
   return out;
 }
@@ -198,6 +199,10 @@ const Row = memo(function Row({ row, cols, path, names, onOpen, onSet }: { row: 
         ) : row.status === "different" ? (
           <span className="text-soft" title="Values differ between environments (by fingerprint)">
             differs
+          </span>
+        ) : row.status === "hidden" ? (
+          <span className="text-subtle" title="Set everywhere, but you can't open all of these values">
+            not compared
           </span>
         ) : (
           <span className="text-subtle">same</span>

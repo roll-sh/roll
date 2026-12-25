@@ -22,6 +22,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access", get(me))
         .route("/v1/access/catalog", get(catalog_view))
         .route("/v1/access/check", post(check))
+        .route("/v1/workspace/projects/{id}/can", get(crate::can::route))
         .route("/v1/access/simulate", post(crate::simulate::route))
         .route("/v1/access/tokens", get(list).post(create))
         .route("/v1/access/tokens/revoke", post(revoke_many))

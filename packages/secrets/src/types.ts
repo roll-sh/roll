@@ -190,7 +190,8 @@ export type ValuesDelta = Values & { delta: boolean; digest: string; basis?: str
 export type CellSource = "own" | "import" | "base";
 /** `misfit`: the typed-key rule the stored value breaks (shown only to whoever may reveal it). */
 export type Cell = { fp: string; version: number; updated_at: number; link: Link | null; reference: boolean; source: CellSource; comment: boolean; personal: boolean; misfit?: string; expires_at?: number };
-export type RowStatus = "same" | "different" | "missing";
+/** `hidden`: set everywhere, but the caller can't compare them all. */
+export type RowStatus = "same" | "different" | "missing" | "hidden";
 export type GridRow = { key: string; cells: Record<string, Cell | null>; status: RowStatus };
 export type Grid = { path: string; environments: string[]; rows: GridRow[]; folders: string[]; previews: number };
 /** `hidden`: in both, but the caller can't compare them (it may not reveal one, or one is sensitive). */

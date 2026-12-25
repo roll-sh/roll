@@ -694,7 +694,23 @@ async fn resources_are_added_moved_and_removed() {
     let (_, pb) = api.call(Method::GET, &format!("/v1/workspace/projects/{b}"), None).await;
     assert_eq!(pb["resources"], json!([]));
 
+    // Moving cards changes where they stand and nothing else: one that isn't on this canvas is
+    // named, never added or pulled over, and the others move all the same. The Secrets card too.
+    api.call(Method::PUT, &repo(&b), Some(json!({ "x": 1, "y": 2 }))).await;
+    let canvas = format!("/v1/workspace/projects/{a}/canvas");
+    let to = json!({ "positions": { "bucket:assets": { "x": 7, "y": 9 }, "repo:acme/site": { "x": 5, "y": 5 }, "secrets": { "x": -3, "y": 4 } } });
+    let (s, r) = api.call(Method::PATCH, &canvas, Some(to)).await;
+    assert_eq!((s, r), (StatusCode::OK, json!({ "moved": ["bucket:assets", "secrets"], "missing": ["repo:acme/site"] })));
+    let (_, pa) = api.call(Method::GET, &format!("/v1/workspace/projects/{a}"), None).await;
+    let (_, pb) = api.call(Method::GET, &format!("/v1/workspace/projects/{b}"), None).await;
+    assert_eq!((pa["resources"].as_array().unwrap().len(), &pa["resources"][0]["x"], &pa["secrets_at"]), (1, &json!(7.0), &json!({ "x": -3.0, "y": 4.0 })), "{pa}");
+    assert_eq!((&pb["resources"][0]["x"], &pb["secrets_at"]), (&json!(1.0), &Value::Null), "{pb}");
+    for bad in [json!({ "positions": {} }), json!({ "positions": { "bucket:assets": { "x": 1 } } }), json!({ "positions": { "bucket:assets": { "x": 1, "y": 1, "ref": "other" } } }), json!({ "positions": { "bucket:assets": { "x": 1, "y": 1 } }, "name": "new" })] {
+        assert_eq!(api.call(Method::PATCH, &canvas, Some(bad.clone())).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
     // A project that doesn't exist takes nothing.
+    assert_eq!(api.call(Method::PATCH, "/v1/workspace/projects/prj_missing/canvas", Some(json!({ "positions": { "secrets": { "x": 1, "y": 1 } } }))).await.0, StatusCode::NOT_FOUND);
     let (s, _) = api.call(Method::PUT, &repo("prj_missing"), Some(json!({ "x": 0, "y": 0 }))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
@@ -943,6 +959,101 @@ async fn a_home_still_a_persons_own_grants_nothing_and_moves_only_with_them() {
     // The operator moves it (what it does with it then is the product's: a hand-over).
     let (s, e) = api.call(Method::PUT, &format!("/v1/workspace/projects/{g}/homes/search/cl_x"), None).await;
     assert_eq!(s, StatusCode::OK, "{e}");
+}
+
+/// What a project's answer says of each card's resource, by its ref: where it's at home, and
+/// whether another project shows it too. Someone in both projects is told of the other one. Someone
+/// in one of them, or a token for one of them, gets the same answer for what the other project has
+/// as for what nobody has.
+#[tokio::test]
+async fn a_card_says_where_its_resource_belongs_only_to_who_sees_that_project() {
+    let api = Api::new();
+    let mut ids = Vec::new();
+    for (who, name) in [("usr_ada", "shop"), ("usr_zoe", "lab")] {
+        let (_, p) = api.call_as(Some(who), Method::POST, "/v1/workspace/projects", Some(json!({ "name": name }))).await;
+        ids.push(p["id"].as_str().unwrap().to_string());
+    }
+    let (shop, lab) = (&ids[0], &ids[1]);
+    // `usr_maya` is an admin of shop and looks at lab; `usr_lee` develops in shop alone.
+    for (owner, id, who, role) in [("usr_ada", shop, "maya", "admin"), ("usr_zoe", lab, "maya", "viewer"), ("usr_ada", shop, "lee", "developer")] {
+        let (_, inv) = api.call_as(Some(owner), Method::POST, &format!("/v1/workspace/projects/{id}/invites"), Some(json!({ "email": format!("{who}@example.com"), "role": role }))).await;
+        let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        assert_eq!(api.call_as(Some(&format!("usr_{who}")), Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
+    }
+    // The operator puts them there.
+    for (id, card) in [
+        (shop, "redis/rdb_here"),
+        (shop, "redis/rdb_theirs"),
+        (shop, "search/cl_theirs"),
+        (shop, "redis/rdb_both"),
+        (shop, "redis/rdb_alone"),
+        (shop, "service/svc_web"),
+        (shop, "bucket/assets"),
+        (lab, "redis/rdb_theirs"),
+        (lab, "redis/rdb_both"),
+        (lab, "bucket/assets"),
+    ] {
+        let (s, e) = api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/resources/{card}"), Some(json!({ "x": 1.5, "y": 0 }))).await;
+        assert_eq!(s, StatusCode::OK, "{card}: {e}");
+    }
+    for (id, card) in [(shop, "redis/rdb_here"), (lab, "redis/rdb_theirs"), (lab, "search/cl_theirs")] {
+        assert_eq!(api.call(Method::PUT, &format!("/v1/workspace/projects/{id}/homes/{card}"), None).await.0, StatusCode::OK, "{card}");
+    }
+    let said = |p: &Value| -> Value {
+        let of = |r: &Value| (r["ref"].as_str().unwrap().to_string(), r.as_object().unwrap().iter().filter(|(k, _)| ["home", "shared"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect::<Value>());
+        p["resources"].as_array().unwrap().iter().map(of).collect()
+    };
+    let at = format!("/v1/workspace/projects/{shop}");
+
+    let (_, p) = api.call(Method::GET, &at, None).await;
+    let operator = json!({
+        "rdb_here": { "home": "here", "shared": false },
+        "rdb_theirs": { "home": "elsewhere", "shared": true },
+        "cl_theirs": { "home": "elsewhere", "shared": false },
+        "rdb_both": { "home": "nowhere", "shared": true },
+        "rdb_alone": { "home": "nowhere", "shared": false },
+        "svc_web": { "shared": false },
+        "assets": { "shared": true },
+    });
+    assert_eq!(said(&p), operator);
+    let card = p["resources"].as_array().unwrap().iter().find(|r| r["ref"] == "rdb_here").unwrap();
+    assert_eq!((&card["kind"], &card["x"]), (&json!("redis"), &json!(1.5)), "the card itself as before");
+
+    // In both: told of what lab has, never that nobody else has something.
+    let (_, p) = api.call_as(Some("usr_maya"), Method::GET, &at, None).await;
+    let both = json!({
+        "rdb_here": { "home": "here" },
+        "rdb_theirs": { "home": "elsewhere", "shared": true },
+        "cl_theirs": { "home": "elsewhere" },
+        "rdb_both": { "shared": true },
+        "rdb_alone": {},
+        "svc_web": {},
+        "assets": { "shared": true },
+    });
+    assert_eq!(said(&p), both);
+
+    // Only in shop, as its owner too: what lab has reads as what nobody has.
+    let alone = json!({ "rdb_here": { "home": "here" }, "rdb_theirs": {}, "cl_theirs": {}, "rdb_both": {}, "rdb_alone": {}, "svc_web": {}, "assets": {} });
+    for who in ["usr_lee", "usr_ada"] {
+        let (_, p) = api.call_as(Some(who), Method::GET, &at, None).await;
+        assert_eq!(said(&p), alone, "{who}");
+    }
+    // The list and a change of the project say the same.
+    let (_, l) = api.call_as(Some("usr_maya"), Method::GET, "/v1/workspace/projects", None).await;
+    assert_eq!(said(l.as_array().unwrap().iter().find(|p| p["id"] == **shop).unwrap()), both);
+    let (_, p) = api.call_as(Some("usr_maya"), Method::PATCH, &at, Some(json!({ "description": "the shop" }))).await;
+    assert_eq!(said(&p), both);
+
+    // `usr_maya`'s own token for shop, within their session: lab isn't its to hear of.
+    let mut req = api.signed(Some("usr_maya"), Request::builder().uri(&at).body(Body::empty()).unwrap());
+    let session = req.extensions().get::<roll_auth::Grant>().unwrap().clone();
+    let only: roll_auth::scope::Scope = serde_json::from_value(json!([{ "product": "*", "resources": [{ "project": shop }], "actions": { "read": "allow" } }])).unwrap();
+    req.extensions_mut().insert(roll_auth::Grant { id: "tok_shop".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(only), ..session.clone() });
+    req.extensions_mut().insert(roll_auth::SessionGrant(session));
+    let resp = api.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let p: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(said(&p), alone);
 }
 
 /// `cl_x` is `usr_x`'s own, a person's.
@@ -1208,6 +1319,12 @@ async fn a_product_may_refuse_a_delete_and_a_deleted_project_comes_back_with_its
     let told = Arc::new(std::sync::Mutex::new(vec![]));
     let t = told.clone();
     api.ws.on_delete(Box::new(move |d| t.lock().unwrap().push(d.project.id.clone())));
+    // What it's still home to, asked beforehand: who may delete it is told, nobody else.
+    api.ws.asks_home(Box::new(|p| Ok(vec![roll_workspace::StillHome { kind: roll_workspace::Kind::Redis, r#ref: "rdb_1".into(), name: format!("{}-cache", p.name) }])));
+    let homes = async |who: &str| api.call_as(Some(who), Method::GET, &at("/homes"), None).await;
+    assert_eq!(homes("usr_ada").await, (StatusCode::OK, json!([{ "kind": "redis", "ref": "rdb_1", "name": "shop-cache" }])));
+    assert_eq!(homes("usr_bob").await.0, StatusCode::FORBIDDEN, "a developer");
+    assert_eq!(homes("usr_carol").await.0, StatusCode::NOT_FOUND, "not in it");
     let (s, e) = api.call_as(Some("usr_ada"), Method::DELETE, &at(""), None).await;
     assert_eq!((s, e["code"].as_str(), e["error"].as_str()), (StatusCode::CONFLICT, Some("holds_things"), Some("shop holds things")));
     assert!(told.lock().unwrap().is_empty());
@@ -1240,6 +1357,28 @@ async fn a_product_may_refuse_a_delete_and_a_deleted_project_comes_back_with_its
     assert_eq!(api.call(Method::DELETE, &at("?confirm=shop"), None).await.0, StatusCode::NO_CONTENT);
     api.ws.forget_deleted(&id).unwrap();
     assert!(matches!(api.ws.restore(&id), Err(roll_workspace::Error::NotFound(_))));
+}
+
+/// What's put in a project while its delete still asks the products stops the delete: a bucket has no
+/// home, only its place on the canvas, and would be left in no project. The next try asks about it.
+#[tokio::test]
+async fn what_comes_into_a_project_while_its_deleted_stops_the_delete() {
+    let api = Api::new();
+    let (_, p) = api.call_as(Some("usr_ada"), Method::POST, "/v1/workspace/projects", Some(json!({ "name": "shop" }))).await;
+    let id = p["id"].as_str().unwrap().to_string();
+    let at = format!("/v1/workspace/projects/{id}");
+    assert_eq!(api.call(Method::PUT, &format!("{at}/resources/bucket/assets"), Some(json!({ "x": 1, "y": 2 }))).await.0, StatusCode::OK);
+    let (ws, comes) = (Arc::downgrade(&api.ws), std::sync::atomic::AtomicBool::new(true));
+    api.ws.before_delete(Box::new(move |d| {
+        if comes.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            ws.upgrade().unwrap().place(roll_workspace::Scope::All, &d.project.id, roll_workspace::Kind::Bucket, "uploads", 0.0, 0.0).unwrap();
+        }
+        Ok(())
+    }));
+    let (s, e) = api.call_as(Some("usr_ada"), Method::DELETE, &at, None).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{e}");
+    assert_eq!(api.call(Method::GET, &at, None).await.1["resources"].as_array().unwrap().len(), 2, "it's all still there");
+    assert_eq!(api.call_as(Some("usr_ada"), Method::DELETE, &at, None).await.0, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
