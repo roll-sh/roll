@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 const MCP: &str = "/v1/code/mcp";
 
 /// The tools docs/code/mcp.md lists.
-const TOOLS: [&str; 133] = [
+const TOOLS: [&str; 134] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "create_change", "revise_change", "land", "get_change",
     "list_changes", "claim_work", "heartbeat_work", "release_work", "complete_work", "list_work", "create_work", "comment", "review", "queue_status",
     "request_ai_review", "list_agent_machines", "list_agent_threads", "create_agent_thread", "send_agent_message", "respond_agent_request",
@@ -24,7 +24,7 @@ const TOOLS: [&str; 133] = [
     "start_preview",
     "stop_preview", "retry_agent_automation_run", "enable_agent_automation", "disable_agent_automation", "delete_agent_automation", "get_agent_automation_catalog",
     "test_agent_automation",
-    "list_agent_sandboxes", "create_agent_sandbox", "start_agent_sandbox", "stop_agent_sandbox", "update_agent_sandbox", "delete_agent_sandbox", "get_agent_sandbox_usage",
+    "list_agent_sandboxes", "create_agent_sandbox", "start_agent_sandbox", "stop_agent_sandbox", "update_agent_sandbox", "resize_agent_sandbox_disk", "delete_agent_sandbox", "get_agent_sandbox_usage",
     "comment_change", "comment_work", "list_bots", "bot_session", "ask_bot", "bot_chat", "chat_bot", "message_bot", "stop_bot_session", "report",
     "remember", "delegate_work", "set_work_blockers", "update_work_plan", "mentionable", "message_teammate", "teammate_replies", "save_to_profile", "read_my_profile", "forget_from_profile", "make_bot", "change_bot",
     "delete_bot", "get_bot_access", "set_bot_access", "set_bot_instructions", "pause_bot", "resume_bot", "list_routines", "make_routine", "change_routine", "remove_routine",
@@ -34,7 +34,7 @@ const TOOLS: [&str; 133] = [
 /// The agents tools (not repo-scoped: `agent_tools_drive_a_machine_like_their_routes`,
 /// `agent_tools_work_in_roll_code_like_their_routes`, `automation_tools_map_onto_their_routes` and
 /// `bot_tools_map_onto_their_routes`).
-const AGENT_TOOLS: usize = 58;
+const AGENT_TOOLS: usize = 59;
 /// The ones that only read (`readOnlyHint`).
 const READ_ONLY: [&str; 53] = [
     "list_repos", "search", "fetch", "search_code", "find_symbol", "file_owners", "read_file", "list_tree", "log", "blame", "get_changeset", "compare", "get_change", "list_changes", "list_work", "queue_status", "list_refs",
@@ -2252,6 +2252,7 @@ async fn automation_tools_map_onto_their_routes() {
         ("start_agent_sandbox", "POST", "/sbx_nope/start", json!({ "owner": "acme", "sandbox": "sbx_nope" })),
         ("stop_agent_sandbox", "POST", "/sbx_nope/stop", json!({ "owner": "acme", "sandbox": "sbx_nope" })),
         ("update_agent_sandbox", "POST", "/sbx_nope/update", json!({ "owner": "acme", "sandbox": "sbx_nope" })),
+        ("resize_agent_sandbox_disk", "POST", "/sbx_nope/disk", json!({ "owner": "acme", "sandbox": "sbx_nope", "max_gb": 64 })),
         ("delete_agent_sandbox", "DELETE", "/sbx_nope", json!({ "owner": "acme", "sandbox": "sbx_nope" })),
     ] {
         let (status, _) = a.req(method, &format!("/v1/code/agents/acme/sandboxes{suffix}"), Some(args.clone()), root).await;
@@ -2347,6 +2348,7 @@ fn every_tool_says_whether_it_holds_an_outsiders_words() {
         ("start_agent_sandbox", "the owner's agents"),
         ("stop_agent_sandbox", "the owner's agents"),
         ("update_agent_sandbox", "the owner's agents"),
+        ("resize_agent_sandbox_disk", "the owner's agents"),
         ("delete_agent_sandbox", "the owner's agents"),
         ("get_agent_sandbox_usage", "the owner's agents"),
         ("comment_change", "the caller's own comment, as posted"),

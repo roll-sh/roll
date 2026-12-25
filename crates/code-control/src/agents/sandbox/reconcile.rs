@@ -10,7 +10,7 @@
 //! go as idle while the owner has sandboxes (`Code::repo_busy`).
 
 use super::store::{self, Observed, SandboxRow};
-use super::{BackendError, BackendState, Desired, EnvChange, PlanLimit, Reconciler, SandboxBackend, SandboxSpec};
+use super::{BackendError, BackendState, Desired, EnvChange, PlanLimit, Reconciler, SandboxBackend, SandboxSpec, Seen};
 use crate::Code;
 use agent_proto::{MachineId, SandboxStatus, StreamEvent};
 use std::collections::BTreeMap;
@@ -432,12 +432,16 @@ impl Code {
                 None => return,
             },
         };
-        let (state, image) = match b.inspect(&backend_id).await {
-            Ok(view) => view,
+        let Seen { state, image, disk } = match b.inspect(&backend_id).await {
+            Ok(seen) => seen,
             Err(e) => return self.note(&s, s.status, Some(Fault::from(e).on(account.as_deref())), None, false).await,
         };
         if let Some(image) = image {
             s.observe_image(image);
+        }
+        if let Some(disk) = disk {
+            s.size.disk_gb = disk.gb;
+            s.disk_max_gb = Some(self.within_plan(&s, disk).max_gb);
         }
         // Only a confirmed cold start is safe. The public status combines sleep and stop,
         // and a busy machine may still show its previous status. One whose daemon never said hello
@@ -487,7 +491,7 @@ impl Code {
         };
         match acted {
             Some(Ok(())) => match b.inspect(&backend_id).await {
-                Ok((state, image)) => {
+                Ok(Seen { state, image, .. }) => {
                     if let Some(image) = image {
                         s.observe_image(image);
                     }
@@ -863,6 +867,8 @@ impl Code {
             backend_id,
             image: s.image.as_deref(),
             image_target: s.image_target.as_deref(),
+            disk_gb: s.size.disk_gb,
+            disk_max_gb: s.disk_max_gb,
             unseal,
         };
         match store::observe(self.db.sql(), &s.id, &o, self.sandboxes.rates(&s.size), code_sql::now_ms()) {

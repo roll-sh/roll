@@ -2323,7 +2323,7 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
        event: machine          id: <cursor>   data: {type: "machine", cursor, machine: Machine}
        event: machine_removed  id: <cursor>   data: {type: "machine_removed", cursor, machine: mch_…}
        event: delta            (no id)        data: {type: "delta", machine, delta: Delta}
-       event: usage            (no id)        data: {type: "usage", machine, usage: {cpu, memory?, disk?}}
+       event: usage            (no id)        data: {type: "usage", machine, usage: {cpu, memory?, disk?, cleared? /* {at, bytes}: what its daemon last cleared by itself, as the disk was almost full */}}
                                               (what the machine is using now: `cpu` percent of all its
                                               CPUs, `memory` and `disk` {used, total} in bytes; every few
                                               seconds while it's connected, the newest wins)
@@ -2736,6 +2736,11 @@ POST   /v1/code/agents/{owner}/sandboxes/{id}/update → Sandbox   no body. Use 
        Home, disk volumes and machine id stay. The writable root, /tmp and VM scratch disk are lost.
        Already current is a no-op. 404 unknown, 409 changing state or unsupported,
        503 unavailable. Only an owner or admin can request this (agents:admin for scoped access).
+POST   /v1/code/agents/{owner}/sandboxes/{id}/disk {gb?, max_gb? /* one of them at least */} → Sandbox
+       gb: its disk's size now, while it runs (nothing on it stops); max_gb: how large it gets by itself as it
+       runs low (docs/code/agents.md, "Room on the disk"), at any time. What isn't given stays. 400 neither;
+       404 unknown; 409 its disk can't change (disk_max_gb unset), it isn't running or it's changing state;
+       422 smaller than it is, or past disk_limit_gb; 503 no room for it now
 DELETE /v1/code/agents/{owner}/sandboxes/{id} → 204 the backend deleted it and its data, and its machine is
        revoked (machine_removed); 202 Sandbox ("deleting") while the backend is still at it (retried).
        Removing a sandbox's machine (DELETE …/machines/{machine}, or `roll agent logout` in it) deletes the
@@ -2763,6 +2768,8 @@ Sandbox = {id /* sbx_… */, name, machine /* mch_… */, size: Size, hourly?: S
            project? /* the workspace project it was made for */,
            account? /* roll's machines: the billing account its machine is in (org_…, usr_…, roll), as last made or moved */,
            copy_of? /* the sandbox (sbx_…) it was made as a copy of */,
+           disk_max_gb? /* how large its disk (size.disk_gb: what it is now) gets by itself; unset where it can't change */,
+           disk_limit_gb? /* the largest its memory and plan allow */,
            plan_limit?: PlanLimit /* the plan limit behind error, when it was one */}
 PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no sooner than retry_after */
                    | "size_not_allowed" | "account_suspended" /* 403s */ | "spend_cap_reached" /* 402 */,
@@ -2770,7 +2777,8 @@ PlanLimit = {code: "limit_reached" | "rate_limited" /* 429s: tried again, no soo
                      | "max_shared" | "max_vm" | "max_disk_gb" | "spend_cap",
              account? /* whose plan: org_… or usr_… */, retry_after? /* seconds */}
 SandboxInfo = {local? /* true: in this server's own Docker, as SandboxList.local */, size /* a Size name */, tier /* as Size.tier */, status /* as Sandbox.status */, hourly?: SandboxPrice,
-               stopped_reason? /* as Sandbox.stopped_reason */}   (Machine.sandbox)
+               stopped_reason? /* as Sandbox.stopped_reason */,
+               disk?: {gb, max_gb} /* its size and what it grows to by itself, where that can change */}   (Machine.sandbox)
 Size = {name /* "standard" */, cpu, memory_gb, disk_gb, tier: "shared" | "vm" /* vm: a microVM with its own kernel (Docker
         runs natively), on the machines backend only; "shared" when a client reads one from before tiers */}
 SandboxPrice = {running: {price_usd /* an hour running */},

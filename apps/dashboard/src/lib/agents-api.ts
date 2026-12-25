@@ -1702,6 +1702,13 @@ export interface SandboxInfo {
   hourly?: SandboxPrice;
   /** Set while `stopped`. */
   stopped_reason?: StopReason;
+  /** Its disk, where that can get larger: what it is, and what it grows to by itself. */
+  disk?: SandboxDisk;
+}
+
+export interface SandboxDisk {
+  gb: number;
+  max_gb: number;
 }
 
 export interface Machine {
@@ -2078,6 +2085,13 @@ export interface MachineUsage {
   memory?: Gauge;
   /** The disk its home is on. */
   disk?: Gauge;
+  /** What its daemon last cleared by itself as the disk was about to be full. */
+  cleared?: DiskFreed;
+}
+
+export interface DiskFreed {
+  at: Millis;
+  bytes: number;
 }
 
 /** Bytes used, of how many. */
@@ -3095,6 +3109,7 @@ export const machineD = obj<Machine>({
       status: literal("creating", "starting", "running", "stopped", "failed", "deleting"),
       hourly: optional(sandboxPriceD),
       stopped_reason: optional(literal("idle", "owner")),
+      disk: optional(obj<SandboxDisk>({ gb: int, max_gb: int })),
     }),
   ),
   appearance: withDefault(
@@ -3341,7 +3356,7 @@ const jsonObjectD: Decoder<Record<string, unknown>> = (v, p) => {
 };
 
 const gaugeD = obj<Gauge>({ used: int, total: int });
-const machineUsageD = obj<MachineUsage>({ cpu: int, memory: optional(gaugeD), disk: optional(gaugeD) });
+const machineUsageD = obj<MachineUsage>({ cpu: int, memory: optional(gaugeD), disk: optional(gaugeD), cleared: optional(obj<DiskFreed>({ at: int, bytes: int })) });
 export const streamEventD: Decoder<StreamEvent> = tagged("type", {
   entity: obj<Mirrored>(mirroredFields),
   machine: obj<{ cursor: number; machine: Machine }>({ cursor: int, machine: machineD }),

@@ -7421,7 +7421,7 @@ impl Home {
     }
 
     fn marks(&self) {
-        self.out.send(DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 1, memory: None, disk: None } }).unwrap();
+        self.out.send(DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 1, memory: None, disk: None, cleared: None } }).unwrap();
     }
 }
 

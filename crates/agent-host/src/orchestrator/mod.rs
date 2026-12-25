@@ -71,6 +71,7 @@ pub struct Host {
     info: tokio::sync::watch::Sender<MachineInfo>,
     probes: probes::Probes,
     /// Held while folders are cleared (`disk.clear`): one at a time.
+    #[cfg(target_os = "linux")]
     clearing: Arc<tokio::sync::Mutex<()>>,
     /// One `publish_info` at a time.
     publishing: AsyncMutex<()>,
@@ -408,6 +409,7 @@ impl Host {
                 features: crate::user::features(),
             }),
             probes,
+            #[cfg(target_os = "linux")]
             clearing: Arc::default(),
             publishing: AsyncMutex::new(()),
             threads: std::sync::Mutex::new(HashMap::new()),
@@ -446,6 +448,7 @@ impl Host {
         projects::spawn_puller(Arc::downgrade(&host));
         settle::spawn_sweeper(Arc::downgrade(&host));
         whole_diff::spawn_counting(Arc::downgrade(&host));
+        disk::spawn_keeper(Arc::downgrade(&host));
         Ok(host)
     }
 

@@ -32,6 +32,7 @@ pub(super) enum Action {
     Start { id: String },
     Stop { id: String },
     Update { id: String },
+    Disk { id: String, gb: Option<u32>, max_gb: Option<u32> },
     Delete { id: String },
 }
 
@@ -45,17 +46,22 @@ impl Action {
             Self::Start { .. } => ("Start", "Running charges resume when it starts."),
             Self::Stop { .. } => ("Stop", "This interrupts running work. A new command can start it again."),
             Self::Update { .. } => ("Update", "The new image discards running processes or the sleep checkpoint. Files on disk are kept."),
+            Self::Disk { .. } => ("Change the disk of", "Nothing on it stops. A disk that got larger can't be made smaller again."),
             Self::Delete { .. } => ("Delete", "This permanently deletes the sandbox, its machine and all files on its disk."),
         };
         let (target, size, state) = match self {
             Self::Create { name, size } => (name.clone(), requested_size(code, Some(&json!(size)))?.clone(), Value::Null),
-            Self::Start { id } | Self::Stop { id } | Self::Update { id } | Self::Delete { id } => {
-                let s = find(code, &o.id, id)?;
+            Self::Start { id } | Self::Stop { id } | Self::Update { id } | Self::Disk { id, .. } | Self::Delete { id } => {
+                let mut s = find(code, &o.id, id)?;
                 if s.desired == Desired::Deleted {
                     return Err(Error::Conflict(format!("Sandbox {id} is being deleted.")));
                 }
                 if matches!(self, Self::Update { .. }) && !s.update_available(backend) {
                     return Err(Error::Conflict("No new image is available for this sandbox.".into()));
+                }
+                if let Self::Disk { gb, max_gb, .. } = self {
+                    super::check_disk(code, &o.id, id, *gb, *max_gb)?;
+                    s.size.disk_gb = gb.unwrap_or(s.size.disk_gb);
                 }
                 let state = json!([s.machine_id, s.backend_id, s.account, s.desired, s.image]);
                 (format!("{} ({id})", s.name), s.size, state)
@@ -71,6 +77,10 @@ impl Action {
             "{} · {} · {} vCPU · {} GB memory · {} GB disk\n${}/hour running · {stopped}\n{warning}",
             o.name, size.name, size.cpu, size.memory_gb, size.disk_gb, price.running.price_usd
         );
+        let body = match self {
+            Self::Disk { max_gb: Some(max), .. } => format!("{body}\nIt grows by itself up to {max} GB, at the same price a GB."),
+            _ => body,
+        };
         Ok(json!({
             "title": format!("{verb} sandbox {target}?"),
             "body": body,
@@ -118,6 +128,7 @@ pub(crate) async fn apply(code: &Arc<Code>, caller: &Caller, o: &Owner, data: &V
         }
         Action::Start { id } => lifecycle(code, &o.id, &id, Desired::Running).await?.0,
         Action::Stop { id } => lifecycle(code, &o.id, &id, Desired::Stopped).await?.0,
+        Action::Disk { id, gb, max_gb } => super::resize_disk(code, &o.id, &id, gb, max_gb).await?.0,
         Action::Update { id } => super::update_image(code, &o.id, &id, target_image.as_deref()).await?.0,
         Action::Delete { id } => {
             let deleted = super::remove(State(code.clone()), caller.clone(), Path((o.name.clone(), id.clone()))).await?.status() == StatusCode::NO_CONTENT;

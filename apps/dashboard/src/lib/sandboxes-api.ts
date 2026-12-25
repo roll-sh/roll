@@ -67,6 +67,10 @@ export interface Sandbox {
   plan_limit: PlanLimit | null;
   /** The sandbox (`sbx_…`) it was made as a copy of. */
   copy_of?: string | null;
+  /** How large its disk gets by itself as it runs low (`size.disk_gb` is what it is now); `null` where it can't change. */
+  disk_max_gb?: number | null;
+  /** The largest disk its size and plan allow. */
+  disk_limit_gb?: number | null;
 }
 
 /**
@@ -187,6 +191,8 @@ export const sandboxD = obj<Sandbox>({
   created_at: int,
   updated_at: int,
   last_active_at: withDefault(nullable(int), () => null),
+  disk_max_gb: withDefault(nullable(int), () => null),
+  disk_limit_gb: withDefault(nullable(int), () => null),
   project: withDefault(nullable(str), () => null),
   account: withDefault(nullable(str), () => null),
   plan_limit: withDefault(nullable(planLimitD), () => null),
@@ -388,6 +394,8 @@ export function createSandboxesApi(
     create: async (owner: string, req: NewSandbox = {}) => (await call(createdD, "POST", base(owner), req))!,
     start: async (owner: string, id: string) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/start`))!,
     update: async (owner: string, id: string) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/update`))!,
+    /** A larger disk now, and how large it may get by itself; what isn't given stays. */
+    disk: async (owner: string, id: string, to: { gb?: number; max_gb?: number }) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/disk`, to))!,
     stop: async (owner: string, id: string) => (await call(sandboxD, "POST", `${base(owner)}/${enc(id)}/stop`))!,
     /** `null` once it's gone (204); the sandbox, `deleting`, while the backend is still at it (202). */
     remove: (owner: string, id: string) => call(sandboxD, "DELETE", `${base(owner)}/${enc(id)}`),

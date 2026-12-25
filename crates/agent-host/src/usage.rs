@@ -3,9 +3,12 @@
 //! container's, of its limits; else the machine's. On Linux it's read from `/proc` and
 //! `/sys/fs/cgroup`; `sysinfo` says it elsewhere.
 
-use agent_proto::{Gauge, MachineUsage};
+use agent_proto::{DiskFreed, Gauge, MachineUsage};
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// What this process last cleared by itself ([`crate::orchestrator`]'s `disk.rs`).
+pub(crate) static CLEARED: std::sync::Mutex<Option<DiskFreed>> = std::sync::Mutex::new(None);
 
 /// The machine's usage every `secs` seconds, for as long as the receiver is kept. `None`: nothing.
 pub(crate) fn every(secs: Option<u32>) -> mpsc::Receiver<MachineUsage> {
@@ -65,7 +68,7 @@ fn disk(_: &std::path::Path) -> Option<Gauge> {
     None
 }
 
-fn home_disk() -> Option<Gauge> {
+pub(crate) fn home_disk() -> Option<Gauge> {
     disk(std::path::Path::new(&std::env::var_os("HOME")?))
 }
 
@@ -117,7 +120,7 @@ mod linux {
                 // Its limits came or went: the next look measures.
                 _ => return None,
             };
-            Some(MachineUsage { cpu, memory: own_memory(&self.root).or_else(|| machine_memory(&self.root)), disk: home_disk() })
+            Some(MachineUsage { cpu, memory: own_memory(&self.root).or_else(|| machine_memory(&self.root)), disk: home_disk(), cleared: *CLEARED.lock().unwrap() })
         }
     }
 
@@ -183,7 +186,7 @@ impl Meter {
         }
         self.sys.refresh_memory();
         let memory = Gauge { used: self.sys.used_memory(), total: self.sys.total_memory() };
-        Some(MachineUsage { cpu: percent(f64::from(self.sys.global_cpu_usage()), 100.0), memory: Some(memory).filter(|m| m.total > 0), disk: home_disk() })
+        Some(MachineUsage { cpu: percent(f64::from(self.sys.global_cpu_usage()), 100.0), memory: Some(memory).filter(|m| m.total > 0), disk: home_disk(), cleared: *CLEARED.lock().unwrap() })
     }
 }
 

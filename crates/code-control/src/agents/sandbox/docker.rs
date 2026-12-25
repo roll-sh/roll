@@ -13,7 +13,7 @@
 //! There's no provider to charge roll: a sandbox costs what the operator says an hour of its size
 //! costs them (`ROLL_SANDBOX_SIZES`), or each resource at `ROLL_SANDBOX_RATES`, else nothing.
 
-use super::{BackendError, BackendImage, BackendState, EnvChange, HourlyCost, ResourceRates, SandboxBackend, SandboxSpec, Size, Tagged};
+use super::{BackendError, BackendImage, BackendState, EnvChange, HourlyCost, ResourceRates, SandboxBackend, SandboxSpec, Seen, Size, Tagged};
 use async_trait::async_trait;
 use std::process::Stdio;
 use std::time::Duration;
@@ -358,7 +358,7 @@ impl SandboxBackend for Docker {
     }
 
     async fn status(&self, backend_id: &str) -> Result<BackendState, BackendError> {
-        Ok(self.inspect(backend_id).await?.0)
+        Ok(self.inspect(backend_id).await?.state)
     }
 
     fn image(&self) -> Option<String> {
@@ -371,10 +371,10 @@ impl SandboxBackend for Docker {
         docker(&["image", "inspect", "-f", format, &self.config.image], TIMEOUT).await.is_ok_and(|l| l.trim() == "two-users")
     }
 
-    async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
+    async fn inspect(&self, backend_id: &str) -> Result<Seen, BackendError> {
         let out = match docker(&["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}} {{.Config.Image}}", check_name(backend_id)?], TIMEOUT).await {
             Ok(o) => o,
-            Err(e) if missing(&e) => return Ok((BackendState::Gone, None)),
+            Err(e) if missing(&e) => return Ok(BackendState::Gone.into()),
             Err(e) => return Err(BackendError::Transient(e)),
         };
         let (state, image) = out.rsplit_once(' ').ok_or_else(|| BackendError::Transient("missing container image".into()))?;
@@ -388,7 +388,7 @@ impl SandboxBackend for Docker {
             "dead" => BackendState::Failed(format!("the container died (exit code {code})")),
             other => BackendState::Failed(format!("docker reports {other:?}")),
         };
-        Ok((state, Some(BackendImage { name: image.into(), pending: false })))
+        Ok(Seen { state, image: Some(BackendImage { name: image.into(), pending: false }), disk: None })
     }
 
     async fn start(&self, backend_id: &str) -> Result<(), BackendError> {

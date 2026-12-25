@@ -13,7 +13,7 @@
 //! symlink is followed.
 
 use crate::git;
-use agent_proto::{DiskItem, DiskKind};
+use agent_proto::{DiskItem, DiskKind, Gauge};
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -97,6 +97,27 @@ struct Folder {
     kind: DiskKind,
     /// Its name alone says so: git has to ignore it.
     by_name: bool,
+}
+
+/// Whether a disk is about to be full: under a twentieth of it free, or under 4 GB of a large one.
+/// Its server makes one that may still grow larger well before this.
+pub(crate) fn nearly_full(disk: Gauge) -> bool {
+    disk.total.saturating_sub(disk.used) < (disk.total / 20).min(4 << 30)
+}
+
+/// What to clear of `items` (the largest first) for a fifth of `disk` to be free again: build
+/// output and downloads nothing uses. Never installed packages: a project doesn't run without them.
+pub(crate) fn enough(items: Vec<DiskItem>, disk: Gauge) -> Vec<String> {
+    let mut free = disk.total.saturating_sub(disk.used);
+    let mut paths = Vec::new();
+    for i in items.into_iter().filter(|i| !i.in_use && i.kind != DiskKind::Packages) {
+        if free >= disk.total / 5 {
+            break;
+        }
+        free += i.bytes;
+        paths.push(i.path);
+    }
+    paths
 }
 
 /// What can be cleared, the largest first.
@@ -521,6 +542,27 @@ mod tests {
         assert!(!target.exists() && tracked.exists() && nested.exists() && h.repo.join(".gitignore").exists());
         assert!(elsewhere.path().join("debug/app").exists());
         assert!(std::fs::read_dir(&h.repo).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(CLEARING)));
+    }
+
+    /// A sandbox whose disk can't grow any more clears what it needs by itself, and only that.
+    #[test]
+    fn a_nearly_full_disk_loses_builds_nothing_uses_until_a_fifth_is_free() {
+        const GB: u64 = 1 << 30;
+        let disk = |used: u64, total: u64| Gauge { used: used * GB, total: total * GB };
+        assert!(nearly_full(disk(39, 40)) && nearly_full(disk(97, 100)) && !nearly_full(disk(37, 40)) && !nearly_full(disk(95, 100)));
+        let item = |path: &str, kind, gb: u64, in_use| DiskItem { path: path.into(), kind, bytes: gb * GB, in_use };
+        let items = || {
+            vec![
+                item("/a/target", DiskKind::Build, 12, true),
+                item("/a/node_modules", DiskKind::Packages, 9, false),
+                item("/b/target", DiskKind::Build, 5, false),
+                item("/h/.npm", DiskKind::Downloads, 3, false),
+                item("/c/.next", DiskKind::Build, 1, false),
+            ]
+        };
+        assert_eq!(enough(items(), disk(39, 40)), ["/b/target", "/h/.npm"]);
+        assert_eq!(enough(items(), disk(99, 100)), ["/b/target", "/h/.npm", "/c/.next"]);
+        assert!(enough(items(), disk(10, 40)).is_empty());
     }
 
     #[tokio::test]

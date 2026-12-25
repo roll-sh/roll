@@ -974,7 +974,7 @@ fn covered_reply(r: &Reply) {
 }
 
 fn usage() -> MachineUsage {
-    MachineUsage { cpu: 43, memory: Some(Gauge { used: 2 << 30, total: 8 << 30 }), disk: Some(Gauge { used: 12 << 30, total: 40 << 30 }) }
+    MachineUsage { cpu: 43, memory: Some(Gauge { used: 2 << 30, total: 8 << 30 }), disk: Some(Gauge { used: 12 << 30, total: 40 << 30 }), cleared: Some(DiskFreed { at: 1_760_000_000_000, bytes: 5 << 30 }) }
 }
 
 fn deltas() -> Vec<Delta> {
@@ -1590,7 +1590,7 @@ fn machine() -> Machine {
         name: "ada-mbp".into(),
         online: true,
         info: Some(info()),
-        sandbox: Some(SandboxInfo { local: false, size: "2cpu-4gb".into(), tier: SandboxTier::Shared, status: SandboxStatus::Running, hourly: Some(hourly()), stopped_reason: None }),
+        sandbox: Some(SandboxInfo { local: false, size: "2cpu-4gb".into(), tier: SandboxTier::Shared, status: SandboxStatus::Running, hourly: Some(hourly()), stopped_reason: None, disk: None }),
         appearance: MachineAppearance { color: Some(MachineColor::Violet), kind: Some(MachineKind::Cloud), role: Some(MachineRole::Management), tags: vec!["eu".into()] },
         temporary: Some(Temporary { lifetime: MachineLifetime::IdleHours(24), expires_at: T + 86_400_000, waiting: Some("it hosts the gateway".into()) }),
         created_at: T,
@@ -1606,13 +1606,13 @@ fn hourly() -> SandboxPrice {
 /// A sandbox asleep (stopped while idle), one on its way up again (in the server's own Docker),
 /// and a VM on roll's machines.
 fn asleep() -> Vec<Machine> {
-    let sandbox = |status, stopped_reason| Some(SandboxInfo { local: false, size: "standard".into(), tier: SandboxTier::Shared, status, hourly: Some(hourly()), stopped_reason });
+    let sandbox = |status, stopped_reason| Some(SandboxInfo { local: false, size: "standard".into(), tier: SandboxTier::Shared, status, hourly: Some(hourly()), stopped_reason, disk: Some(SandboxDisk { gb: 32, max_gb: 100 }) });
     let vm = SandboxPrice { running: HourlyPrice { price_usd: 0.016438 }, stopped: HourlyPrice { price_usd: 0.000438 } };
     vec![
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Idle)), ..machine() },
         Machine { online: false, sandbox: sandbox(SandboxStatus::Stopped, Some(StopReason::Owner)), appearance: MachineAppearance { role: Some(MachineRole::Custom("eval box".into())), ..MachineAppearance::default() }, temporary: Some(Temporary { lifetime: MachineLifetime::At(T + 3_600_000), expires_at: T + 3_600_000, waiting: None }), ..machine() },
         Machine { online: false, sandbox: sandbox(SandboxStatus::Starting, None).map(|s| SandboxInfo { local: true, ..s }), ..machine() },
-        Machine { sandbox: Some(SandboxInfo { local: false, size: "vm".into(), tier: SandboxTier::Vm, status: SandboxStatus::Running, hourly: Some(vm), stopped_reason: None }), ..machine() },
+        Machine { sandbox: Some(SandboxInfo { local: false, size: "vm".into(), tier: SandboxTier::Vm, status: SandboxStatus::Running, hourly: Some(vm), stopped_reason: None, disk: None }), ..machine() },
     ]
 }
 

@@ -399,6 +399,12 @@ impl Billing {
         Ok(self.terms(&self.account_or_free(account)?))
     }
 
+    /// The machines quotas account `account` is held to now (`free`'s without a row).
+    pub fn quotas_of(&self, account: &str) -> Result<Quotas> {
+        let a = self.account_or_free(account)?;
+        Ok(self.quotas(&a, &self.terms(&a), self.now()))
+    }
+
     /// Whether `account` is held to no plan: roll's own (the `internal` plan), or roll's own
     /// namespace (`roll`), which isn't billed. Products with a per-account limit of their own (roll
     /// code's sandboxes an owner may have) lift it when this says so, rather than deciding who

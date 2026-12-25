@@ -1,4 +1,4 @@
-use code_control::agents::sandbox::{BackendError, BackendImage, BackendState, EnvChange, HourlyCost, SandboxBackend, SandboxSpec, Size, Tagged};
+use code_control::agents::sandbox::{BackendError, BackendImage, BackendState, EnvChange, HourlyCost, SandboxBackend, SandboxSpec, Seen, Size, Tagged};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -47,11 +47,11 @@ impl SandboxBackend for Instances {
             _ => "image-v3",
         }.into())
     }
-    async fn inspect(&self, id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
+    async fn inspect(&self, id: &str) -> Result<Seen, BackendError> {
         let pending = self.2.lock().get(id).cloned();
         Ok(match self.0.lock().get(id) {
-            None => (BackendState::Gone, None),
-            Some((state, _, name)) => (state.clone(), Some(BackendImage { pending: pending.is_some(), name: pending.unwrap_or_else(|| name.clone()) })),
+            None => BackendState::Gone.into(),
+            Some((state, _, name)) => Seen { state: state.clone(), image: Some(BackendImage { pending: pending.is_some(), name: pending.unwrap_or_else(|| name.clone()) }), disk: None },
         })
     }
     async fn update_image(&self, id: &str, _: &SandboxSpec, _: bool) -> Result<BackendImage, BackendError> {

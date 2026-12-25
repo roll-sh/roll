@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use code_control::agents::sandbox::docker::{Docker, DockerConfig, Runtime};
 use code_control::agents::sandbox::machines::{Machines, MachinesConfig, list_price};
-use code_control::agents::sandbox::{BackendConfig, BackendError, BackendImage, BackendState, EnvChange, ExternalBackend, HourlyCost, SandboxBackend, SandboxConfig, SandboxSpec, Size, Tier, default_sizes, machines_sizes};
+use code_control::agents::sandbox::{BackendConfig, BackendError, BackendImage, BackendState, EnvChange, ExternalBackend, HourlyCost, SandboxBackend, SandboxConfig, SandboxSpec, Seen, Size, Tier, default_sizes, machines_sizes};
 use common::daemon::Daemon;
 use common::{App, app_with};
 use parking_lot::Mutex;
@@ -682,7 +682,7 @@ async fn an_idle_sandbox_sleeps_and_a_command_wakes_it() {
     loop {
         tokio::select! {
             _ = &mut asleep => break,
-            _ = usage.tick() => d.send(&DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 90, memory: None, disk: None } }).await,
+            _ = usage.tick() => d.send(&DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 90, memory: None, disk: None, cleared: None } }).await,
         }
     }
 }
@@ -878,7 +878,7 @@ async fn the_docker_backend_runs_hardened_containers() {
     let old = inspect(&name, "{{.Id}}");
     updated.update_image(&name, &spec, true).await.unwrap();
     assert_ne!(inspect(&name, "{{.Id}}"), old);
-    assert_eq!(updated.inspect(&name).await.unwrap(), (BackendState::Running, Some(BackendImage { name: updated.image().unwrap(), pending: false })));
+    assert_eq!(updated.inspect(&name).await.unwrap(), Seen { state: BackendState::Running, image: Some(BackendImage { name: updated.image().unwrap(), pending: false }), disk: None });
     assert_eq!(exec("cat /home/roll/marker"), b"kept\n");
     let env = inspect(&name, "{{json .Config.Env}}");
     assert!(env.contains("ROLL_AGENT_TOKEN=rlm_docker_test") && env.contains("ANTHROPIC_API_KEY=sk-ant-x"));
@@ -1021,7 +1021,7 @@ fn each_look_is_charged_at_its_rate_plus_the_markup() {
     let hour = 3_600_000;
     let t0 = chrono::DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z").unwrap().timestamp_millis();
     let look = |status, rates, at| {
-        let o = Observed { status, image: None, image_target: None, error: None, plan_limit: None, backend_id: None, unseal: false };
+        let o = Observed { status, image: None, image_target: None, error: None, plan_limit: None, backend_id: None, disk_gb: 8, disk_max_gb: None, unseal: false };
         store::observe(db.sql(), "sbx_1", &o, rates, t0 + at).unwrap().unwrap()
     };
     look(SandboxStatus::Running, before, 0);
@@ -1179,7 +1179,7 @@ async fn m_create(State(f): State<F>, h: HeaderMap, Json(body): Json<Value>) -> 
     let mut m = json!({
         "id": id, "state": state, "desired": "running", "tier": body["tier"], "image": body["image"], "size": body["size"],
         "home": body["home"], "metadata": body["metadata"], "network": body["network"], "account": body["account"], "host_id": "h_1",
-        "last_wake": null, "disk_used_bytes": 0, "error": null, "usage": null, "created_at": 1, "updated_at": 1,
+        "disk_max_gb": 64, "last_wake": null, "disk_used_bytes": 0, "error": null, "usage": null, "created_at": 1, "updated_at": 1,
     });
     if !f.one_user && body["own_users"].is_u64() {
         m["own_users"] = body["own_users"].clone();
@@ -1262,6 +1262,15 @@ async fn m_action(State(f): State<F>, h: HeaderMap, Path((id, action)): Path<(St
         f.envs.insert(copy.clone(), env);
         f.machines.insert(copy, m.clone());
         return (StatusCode::CREATED, Json(m)).into_response();
+    }
+    if action == "resize" {
+        let m = f.machines.get_mut(&id).unwrap();
+        for (k, at) in [("disk_gb", "/size/disk_gb"), ("disk_max_gb", "/disk_max_gb")] {
+            if body[k].is_u64() {
+                *m.pointer_mut(at).unwrap() = body[k].clone();
+            }
+        }
+        return (StatusCode::ACCEPTED, Json(m.clone())).into_response();
     }
     if action == "image" {
         let m = f.machines.get_mut(&id).unwrap();
@@ -1584,6 +1593,38 @@ async fn updating_a_running_sandbox_keeps_its_machine_and_home() {
     assert_eq!(f.machines[&mid]["state"], "sleeping");
     assert_eq!(f.machines[&mid]["image"], IMAGE);
     assert!(f.asked(&mid, "start").is_empty());
+}
+
+/// The service grows a disk that runs low by itself; its owner sets how far, or makes it larger
+/// now, within what its memory allows. What an hour costs follows its size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandboxs_disk_grows_by_itself_and_by_its_owner() {
+    let w = world(|_| {}).await;
+    let (id, machine, _) = w.running().await;
+    let (mid, _) = w.mock.lock().of(&id);
+    let s = w.until(&id, "its disk known", |s| s["disk_max_gb"] == 64).await;
+    assert_eq!((&s["size"]["disk_gb"], &s["disk_limit_gb"]), (&json!(8), &json!(64)));
+    let hourly = s["hourly"]["stopped"]["price_usd"].as_f64().unwrap();
+
+    w.mock.lock().machines.get_mut(&mid).unwrap()["size"]["disk_gb"] = json!(16);
+    let s = w.until(&id, "grown by itself", |s| s["size"]["disk_gb"] == 16).await;
+    assert!((s["hourly"]["stopped"]["price_usd"].as_f64().unwrap() - 2.0 * hourly).abs() < 1e-9, "{s}");
+    let (_, state) = w.req("GET", "/v1/code/agents/acme/state", None).await;
+    let on_canvas = state["machines"].as_array().unwrap().iter().find(|m| m["id"] == machine.as_str()).unwrap();
+    assert_eq!(on_canvas["sandbox"]["disk"], json!({ "gb": 16, "max_gb": 64 }), "{on_canvas}");
+
+    let path = format!("/v1/code/agents/acme/sandboxes/{id}/disk");
+    let (status, s) = w.req("POST", &path, Some(json!({ "gb": 40, "max_gb": 48 }))).await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    assert_eq!((&s["size"]["disk_gb"], &s["disk_max_gb"]), (&json!(40), &json!(48)));
+    assert_eq!(w.mock.lock().asked(&mid, "resize"), [json!({ "disk_gb": 40, "disk_max_gb": 48 })]);
+    // Never smaller, nor past what a sandbox with its memory may have; neither is asked for.
+    for (body, why) in [(json!({ "gb": 32 }), "only gets larger"), (json!({ "max_gb": 65 }), "up to 64 GB"), (json!({ "gb": 0 }), "up to 64 GB")] {
+        let (status, e) = w.req("POST", &path, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+        assert!(e.to_string().contains(why), "{e}");
+    }
+    assert_eq!(w.mock.lock().asked(&mid, "resize").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
