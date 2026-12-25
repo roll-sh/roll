@@ -4542,9 +4542,9 @@ F1
 F34
 F5
 == rows for a default partition | another took their place while an earlier row waited
-s1: CREATE TABLE m(id int, a int) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE m0d PARTITION OF m0 DEFAULT; CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); CREATE TABLE md PARTITION OF m DEFAULT PARTITION BY RANGE (id); CREATE TABLE md1 PARTITION OF md FOR VALUES FROM (100) TO (200); CREATE TABLE mdd PARTITION OF md DEFAULT; INSERT INTO m VALUES (12, 1), (13, 1); CREATE TABLE mx(a int, id int); CREATE TABLE m0x(a int, id int)
+s1: CREATE TABLE m(id int, a int) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE m0d PARTITION OF m0 DEFAULT; CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); CREATE TABLE md PARTITION OF m DEFAULT PARTITION BY RANGE (id); CREATE TABLE md1 PARTITION OF md FOR VALUES FROM (100) TO (200); CREATE TABLE mdd PARTITION OF md DEFAULT; INSERT INTO m VALUES (12, 1), (13, 1); CREATE TABLE mx(a int, id int); CREATE TABLE m0x(a int, id int); CREATE TABLE w(id int) PARTITION BY RANGE (id); CREATE TABLE w1 PARTITION OF w FOR VALUES FROM (10) TO (20); CREATE TABLE wd PARTITION OF w DEFAULT; CREATE TABLE wx(id int)
   s1 <- ok
-s1: BEGIN; LOCK TABLE m1
+s1: BEGIN; LOCK TABLE m1, w1
   s1 <- ok
 s2: INSERT INTO m VALUES (12, 2), (55, 2)
   s2 waits
@@ -4556,6 +4556,10 @@ s5: UPDATE m SET id = id + 45 WHERE id = 12 AND a = 1
   s5 waits
 s7: INSERT INTO m VALUES (12, 7), (150, 7), (99, 7)
   s7 waits
+s6: INSERT INTO w VALUES (12), (99), (55)
+  s6 waits
+s8: ALTER TABLE w ATTACH PARTITION wx FOR VALUES FROM (50) TO (60)
+  s8 <- ok
 s8: ALTER TABLE m ATTACH PARTITION mx FOR VALUES FROM (50) TO (60)
   s8 <- ok
 s9: ALTER TABLE m0 ATTACH PARTITION m0x FOR VALUES FROM (6) TO (8)
@@ -4566,6 +4570,7 @@ s1: COMMIT
   s3 <- ok
   s4 <- ERR 23514 new row for relation "md" violates partition constraint
   s5 <- ok
+  s6 <- ERR 23514 new row for relation "wd" violates partition constraint
   s7 <- ok
 F32
 F2
@@ -4573,6 +4578,7 @@ F1
 F34
 F5
 F76= m0x(7,3) m1(12,3) m1(12,7) m1(13,1) mx(57,1) mdd(99,7) md1(150,7)
+F77= NULL
 == a foreign key's check | locks the partition its key belongs to
 s1: CREATE TABLE m(id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); CREATE TABLE md PARTITION OF m DEFAULT; INSERT INTO m VALUES (1), (11), (30); CREATE TABLE f(id int REFERENCES m); CREATE TABLE mx(id int PRIMARY KEY)
   s1 <- ok
@@ -4601,8 +4607,8 @@ F32
 F2
 F1
 F34
-F77= f.f_id_fkey f.f_id_fkey_1 f.f_id_fkey_2 f.f_id_fkey_3 f.f_id_fkey_4 m.m_pkey m0.m0_pkey m1.m1_pkey md.md_pkey mx.mx_pkey r.r_pkey
-F78= 1 11 30 55 55
+F78= f.f_id_fkey f.f_id_fkey_1 f.f_id_fkey_2 f.f_id_fkey_3 f.f_id_fkey_4 m.m_pkey m0.m0_pkey m1.m1_pkey md.md_pkey mx.mx_pkey r.r_pkey
+F79= 1 11 30 55 55
 == a foreign key's check | beside a lock of another partition, and a partition's ATTACH beside the check
 s1: CREATE TABLE m(id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); CREATE TABLE md PARTITION OF m DEFAULT; INSERT INTO m VALUES (1), (11), (30); CREATE TABLE f(id int REFERENCES m); CREATE TABLE mx(id int PRIMARY KEY)
   s1 <- ok
@@ -4626,8 +4632,8 @@ F32
 F2
 F1
 F34
-F77
-F79= 1 1 11
+F78
+F80= 1 1 11
 == children of one parent | REPEATABLE READ and SERIALIZABLE
 s1: CREATE TABLE ch(id int PRIMARY KEY, r int REFERENCES r)
   s1 <- ok
@@ -4661,8 +4667,8 @@ F32
 F2
 F1
 F34
-F80= ch.ch_pkey ch.ch_r_fkey r.r_pkey
-F81= (1,11) (2,11) (3,11) (4,11)
+F81= ch.ch_pkey ch.ch_r_fkey r.r_pkey
+F82= (1,11) (2,11) (3,11) (4,11)
 == an exclusion constraint | the rows of transactions that are over, or gave them up
 s1: CREATE TABLE x(id int, a int, CONSTRAINT xa EXCLUDE USING btree (a WITH =)); INSERT INTO x VALUES (1, 1), (2, 2)
   s1 <- ok
@@ -4691,8 +4697,36 @@ F32
 F2
 F1
 F34
-F82= r.r_pkey x.xa
-F83= (1,8) (2,2) (4,7) (5,5) (6,6)
+F83= r.r_pkey x.xa
+F84= (1,8) (2,2) (4,7) (5,5) (6,6)
+== an exclusion constraint | values given up are free at once, whoever writes their rows
+s1: CREATE TABLE x(id int, a int, CONSTRAINT xa EXCLUDE USING btree (a WITH =)); INSERT INTO x VALUES (1, 1), (2, 2)
+  s1 <- ok
+s2: UPDATE x SET a = 7 WHERE id = 1
+  s2 <- ok
+s2: UPDATE x SET a = 9 WHERE id = 1
+  s2 <- ok
+s3: BEGIN; UPDATE x SET a = 8 WHERE id = 1
+  s3 <- ok
+s4: INSERT INTO x VALUES (4, 7)
+  s4 <- ok
+s5: BEGIN; UPDATE x SET a = 5 WHERE id = 2; SAVEPOINT p; UPDATE x SET a = 6 WHERE id = 2; ROLLBACK TO p
+  s5 <- ok
+s6: INSERT INTO x VALUES (6, 6)
+  s6 <- ok
+s7: INSERT INTO x VALUES (7, 5)
+  s7 waits
+s3: COMMIT
+  s3 <- ok
+s5: COMMIT
+  s5 <- ok
+  s7 <- ERR 23P01 conflicting key value violates exclusion constraint "xa"
+F32
+F2
+F1
+F34
+F83
+F85= (1,8) (2,5) (4,7) (6,6)
 == an exclusion constraint | ON CONFLICT DO NOTHING with a snapshot from before the row
 s1: CREATE TABLE x(id int, a int, CONSTRAINT xa EXCLUDE USING btree (a WITH =)); INSERT INTO x VALUES (1, 1), (2, 2)
   s1 <- ok
@@ -4720,8 +4754,8 @@ F32
 F2
 F1
 F34
-F82
-F84= (1,1) (2,2) (3,7)
+F83
+F86= (1,1) (2,2) (3,7)
 == a snapshot with two rows of one unique value | another's old one and its own
 s1: CREATE TABLE y(id int, a int UNIQUE); INSERT INTO y SELECT g, g FROM generate_series(1, 5) g
   s1 <- ok
@@ -4739,15 +4773,15 @@ F32
 F2
 F1
 F34
-F85= r.r_pkey y.y_a_key
-F86= (1,1) (2,50) (3,3) (4,4) (5,5) (9,2)
+F87= r.r_pkey y.y_a_key
+F88= (1,1) (2,50) (3,3) (4,4) (5,5) (9,2)
 == tableoid in a SQL function | the row's own table
 s1: CREATE FUNCTION tq(i int) RETURNS regclass LANGUAGE sql AS 'INSERT INTO pt(id) VALUES (i) RETURNING tableoid::regclass'
   s1 <- ok
 s1: SELECT tq(5), tq(15)
   s1 <- pt0|pt1
 F32
-F87= (1,11,x,1) (2,12,y,2) (5,,,) (11,21,z,3) (15,,,)
+F89= (1,11,x,1) (2,12,y,2) (5,,,) (11,21,z,3) (15,,,)
 F1
 F34
 F5

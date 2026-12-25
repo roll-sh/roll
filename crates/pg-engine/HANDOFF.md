@@ -48992,3 +48992,17 @@ and without enable_hashagg, over 20 and 200 outer rows and wants as many trees (
 `a368_sub_select_once`. No plan changes (app.py's 50 and lat.py's 7 queries identical). Numbers: BENCH, same title.
 Left: a DISTINCT, a set operation or a grouping with keys still can't rescan (`Node::rescan`): opened again per outer row; `x IN
 (SELECT DISTINCT ..)` runs per row where 18.6 joins (9x). A grouping's `agg_estimate` is kept for one statement only.
+
+**A row never stays in a default partition that lost its range, and exclusion constraints wait for whom they must**
+(a364-62d, 2026-12-25). Each of these was wrong before -62b too. A row for a default partition is checked against its
+constraint whenever the catalog has moved since the statement was bound (`route_row`, `routing.over`), not only when its
+own lock waited: after an earlier row's wait or a pause it stayed there beside the ATTACHed partition that owns it.
+An exclusion constraint's entry belongs to its transaction (`locks.rs` `excl_alive`), not to whoever holds the row's lock: an
+ended writer's entry came back when another wrote the row, and a check waited for it without end; a session that had
+PREPAREd a value could insert it again; after a restart a prepared transaction's entries were gone (`twophase::recover`).
+ON CONFLICT DO NOTHING on one is 40001 where the snapshot doesn't see the row, as on a unique index.
+A REPEATABLE READ transaction with writes can see two rows of one unique value (another's old one, its own new one): point
+reads by a unique key stop after one row only without them (`scan.rs` `one_a_key`).
+The foreign key check into a partitioned table locks and reads only the partition the key belongs to (`fk_parents`). That
+is right only because ATTACH and CREATE .. PARTITION OF now lock the tables that refer to the parent, SHARE ROW EXCLUSIVE
+(`partition_fks`, as CloneFkReferenced): keep the two together. tableoid and ctid in a SQL function's body are the row's own.
