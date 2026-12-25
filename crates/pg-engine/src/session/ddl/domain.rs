@@ -36,7 +36,8 @@ impl Ddl<'_, '_> {
     /// index). Arrays of it can't be checked.
     fn domain_columns(&self, d: &Domain) -> Result<Vec<(Arc<crate::catalog::Table>, usize)>> {
         let mut out = Vec::new();
-        for t in self.cat.tables.values() {
+        let stored = self.cat.views.values().filter(|v| v.materialized).filter_map(|v| self.cat.index_table(v.oid));
+        for t in self.cat.tables.values().cloned().chain(stored) {
             for (i, c) in t.columns.iter().enumerate() {
                 if c.dropped {
                     continue;
@@ -80,6 +81,30 @@ impl Ddl<'_, '_> {
         Ok(out)
     }
 
+    /// `d` as it is once the tables with columns of it are locked against writers, whose rows a new
+    /// constraint is then checked against (get_rels_with_domain, ShareLock): one that waited is bound with
+    /// the constraint. (Without, another session's row went in unchecked beside a validated CHECK.)
+    fn domain_locked(&mut self, d: &Domain) -> Result<Domain> {
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let now = self.cat.domains.get(&d.oid).cloned().ok_or_else(|| {
+                Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", d.name))
+            })?;
+            let found: Vec<_> = self.domain_columns(&now)?.into_iter().map(|(t, _)| t).filter(|t| !seen.contains(&t.oid)).collect();
+            if found.is_empty() {
+                return Ok((*now).clone());
+            }
+            for t in found {
+                if seen.insert(t.oid) && self.note_lock_ok(t.oid, super::table::lockmode::SHARE)? && t.partkey.is_some() {
+                    // (It has no rows of its own.)
+                    self.unlock_relation(t.oid, super::table::lockmode::SHARE);
+                }
+            }
+            // (What others committed while a lock was waited for.)
+            self.refresh_catalog()?;
+        }
+    }
+
     /// Whether type `ty` has a value of domain `of` (or one derived from it) inside: a
     /// composite's field, a range's subtype, an array's element, through domains too.
     fn type_has_domain(&self, ty: &crate::types::DataType, of: u32, depth: usize) -> bool {
@@ -117,7 +142,7 @@ impl Ddl<'_, '_> {
     /// No stored value of the domain is NULL.
     fn domain_check_not_null(&self, d: &Domain) -> Result<()> {
         for (t, i) in self.domain_columns(d)? {
-            if self.table_rows(&t)?.iter().any(|(_, r)| r[i].is_null()) {
+            if self.table_rows_at(&t, true)?.iter().any(|(_, r)| r[i].is_null()) {
                 return Err(Error::new(
                     code::NOT_NULL_VIOLATION,
                     format!(
@@ -137,7 +162,7 @@ impl Ddl<'_, '_> {
         let node = ast::parse_expr(sql)?;
         let e = self.binder().bind_domain_check(&node, &d.base)?;
         for (t, i) in self.domain_columns(d)? {
-            for (_, r) in self.table_rows(&t)? {
+            for (_, r) in self.table_rows_at(&t, true)? {
                 if crate::sql::expr::eval(&e, std::slice::from_ref(&r[i]), self.ctx)?
                     == Value::Bool(false)
                 {
@@ -184,7 +209,8 @@ impl Ddl<'_, '_> {
             }
             "O" => {
                 if !d.not_null {
-                    self.domain_check_not_null(&d)?;
+                    nd = self.domain_locked(&d)?;
+                    self.domain_check_not_null(&nd)?;
                     nd.not_null = true;
                     nd.not_null_name = Some(format!("{}_not_null", d.name));
                 }
@@ -208,7 +234,8 @@ impl Ddl<'_, '_> {
                 match pb::ConstrType::try_from(c.contype).unwrap_or(pb::ConstrType::Undefined) {
                     pb::ConstrType::ConstrNotnull => {
                         if !d.not_null {
-                            self.domain_check_not_null(&d)?;
+                            nd = self.domain_locked(&d)?;
+                            self.domain_check_not_null(&nd)?;
                             nd.not_null = true;
                             nd.not_null_name = Some(if c.conname.is_empty() {
                                 format!("{}_not_null", d.name)
@@ -227,6 +254,10 @@ impl Ddl<'_, '_> {
                             .bind_domain_check(e, &d.base)
                             .map_err(|e| e.without_position())?;
                         let sql = ast::deparse_expr(e)?;
+                        if !c.skip_validation {
+                            nd = self.domain_locked(&d)?;
+                        }
+                        let taken = |n: &str| nd.checks.iter().any(|(x, _)| x == n) || nd.not_null_name.as_deref() == Some(n);
                         let name = if c.conname.is_empty() {
                             let base = format!("{}_check", d.name);
                             let mut n = base.clone();
@@ -242,7 +273,7 @@ impl Ddl<'_, '_> {
                         if c.skip_validation {
                             nd.invalid.push(name.clone());
                         } else {
-                            self.domain_check_values(&d, &sql)?;
+                            self.domain_check_values(&nd, &sql)?;
                         }
                         nd.checks.push((name, sql));
                     }
@@ -273,13 +304,13 @@ impl Ddl<'_, '_> {
             }
             "V" => {
                 let name = s.name.as_str();
-                let Some((_, sql)) = d.checks.iter().find(|(x, _)| x == name) else {
+                if !d.checks.iter().any(|(x, _)| x == name) {
                     return Err(missing(name));
-                };
-                if d.invalid.iter().any(|x| x == name) {
-                    self.domain_check_values(&d, sql)?;
-                    nd.invalid.retain(|x| x != name);
                 }
+                nd = self.domain_locked(&d)?;
+                let sql = nd.checks.iter().find(|(x, _)| x == name).map(|c| c.1.clone()).ok_or_else(|| missing(name))?;
+                self.domain_check_values(&nd, &sql)?;
+                nd.invalid.retain(|x| x != name);
             }
             _ => return Err(crate::error::unsupported("this ALTER DOMAIN")),
         }

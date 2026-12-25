@@ -4137,3 +4137,275 @@ F2
 F1
 F34
 F5
+== rows on their way to a partition that is detached
+s1: CREATE TABLE m(id int, a int, b text) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE m00 PARTITION OF m0 FOR VALUES FROM (0) TO (7); CREATE TABLE m01(b text, a int, id int); ALTER TABLE m0 ATTACH PARTITION m01 FOR VALUES FROM (7) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); INSERT INTO m VALUES (1, 1, 'x'), (12, 12, 'y'), (13, 13, 'z'); CREATE FUNCTION inm(i int) RETURNS void LANGUAGE sql AS 'INSERT INTO m VALUES (i, i, ''f'')'
+  s1 <- ok
+s1: BEGIN; ALTER TABLE m0 DETACH PARTITION m00
+  s1 <- ok
+s2: INSERT INTO m VALUES (8, 8, 'n'), (5, 5, 'n'), (14, 14, 'n') RETURNING tableoid::regclass, *
+  s2 waits
+s3: COPY m FROM STDIN (DELIMITER ',') <- 4,4,c
+  s3 waits
+s4: UPDATE m SET id = 3 WHERE id = 12 RETURNING tableoid::regclass, *
+  s4 waits
+s5: MERGE INTO m USING (VALUES (2), (13)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET id = 6 WHEN NOT MATCHED THEN INSERT VALUES (i, i, 'm')
+  s5 waits
+s6: SELECT inm(5)
+  s6 waits
+s7: SELECT * FROM m WHERE id = 1
+  s7 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23514 no partition of relation "m0" found for row
+  s3 <- ERR 23514 no partition of relation "m0" found for row
+  s4 <- ERR 23514 no partition of relation "m0" found for row
+  s5 <- ERR 23514 no partition of relation "m0" found for row
+  s6 <- ERR 23514 no partition of relation "m0" found for row
+  s7 <- ok
+F32
+F2
+F1
+F34
+F5
+F62= m1(12,12,y) m1(13,13,z)
+F63= 1|1|x
+== rows on their way to a partition that is dropped, beside a default one
+s1: CREATE TABLE m(id int, a int, b text) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE m00 PARTITION OF m0 FOR VALUES FROM (0) TO (7); CREATE TABLE m01(b text, a int, id int); ALTER TABLE m0 ATTACH PARTITION m01 FOR VALUES FROM (7) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); INSERT INTO m VALUES (1, 1, 'x'), (12, 12, 'y'), (13, 13, 'z'); CREATE FUNCTION inm(i int) RETURNS void LANGUAGE sql AS 'INSERT INTO m VALUES (i, i, ''f'')'; CREATE TABLE m0d PARTITION OF m0 DEFAULT
+  s1 <- ok
+s1: BEGIN; DROP TABLE m00
+  s1 <- ok
+s2: INSERT INTO m VALUES (8, 8, 'n'), (5, 5, 'n'), (14, 14, 'n') RETURNING tableoid::regclass, *
+  s2 waits
+s3: COPY m FROM STDIN (DELIMITER ',') <- 4,4,c
+  s3 waits
+s4: UPDATE m SET id = 3 WHERE id = 12 RETURNING tableoid::regclass, *
+  s4 waits
+s5: MERGE INTO m USING (VALUES (2), (13)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET id = 6 WHEN NOT MATCHED THEN INSERT VALUES (i, i, 'm')
+  s5 waits
+s6: SELECT inm(5)
+  s6 waits
+s7: SELECT * FROM m WHERE id = 1
+  s7 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- m01|8|8|n ; m0d|5|5|n ; m1|14|14|n
+  s3 <- ok
+  s4 <- m0d|3|12|y
+  s5 <- ok
+  s6 <- NULL
+  s7 <- ok
+F32
+F2
+F1
+F34
+F5
+F64= m0d(2,2,m) m0d(3,12,y) m0d(4,4,c) m0d(5,5,f) m0d(5,5,n) m0d(6,13,z) m01(8,8,n) m1(14,14,n)
+== rows on their way to a partition another table takes the place of
+s1: CREATE TABLE m(id int, a int, b text) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE m00 PARTITION OF m0 FOR VALUES FROM (0) TO (7); CREATE TABLE m01(b text, a int, id int); ALTER TABLE m0 ATTACH PARTITION m01 FOR VALUES FROM (7) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); INSERT INTO m VALUES (1, 1, 'x'), (12, 12, 'y'), (13, 13, 'z'); CREATE FUNCTION inm(i int) RETURNS void LANGUAGE sql AS 'INSERT INTO m VALUES (i, i, ''f'')'
+  s1 <- ok
+s1: BEGIN; ALTER TABLE m0 DETACH PARTITION m00; CREATE TABLE mn(b text, z int DEFAULT 5, a int, id int); ALTER TABLE mn DROP z; ALTER TABLE m0 ATTACH PARTITION mn FOR VALUES FROM (0) TO (7)
+  s1 <- ok
+s2: INSERT INTO m VALUES (8, 8, 'n'), (5, 5, 'n'), (14, 14, 'n') RETURNING tableoid::regclass, *
+  s2 waits
+s3: COPY m FROM STDIN (DELIMITER ',') <- 4,4,c
+  s3 waits
+s4: UPDATE m SET id = 3 WHERE id = 12 RETURNING tableoid::regclass, *
+  s4 waits
+s5: MERGE INTO m USING (VALUES (2), (13)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET id = 6 WHEN NOT MATCHED THEN INSERT VALUES (i, i, 'm')
+  s5 waits
+s6: SELECT inm(5)
+  s6 waits
+s7: SELECT * FROM m WHERE id = 1
+  s7 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- m01|8|8|n ; mn|5|5|n ; m1|14|14|n
+  s3 <- ok
+  s4 <- mn|3|12|y
+  s5 <- ok
+  s6 <- NULL
+  s7 <- ok
+F32
+F2
+F1
+F34
+F5
+F65= mn(2,2,m) mn(3,12,y) mn(4,4,c) mn(5,5,f) mn(5,5,n) mn(6,13,z) m01(8,8,n) m1(14,14,n)
+F63
+== rows on their way to a partition that is split
+s1: CREATE TABLE m(id int, a int, b text) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE m00 PARTITION OF m0 FOR VALUES FROM (0) TO (7); CREATE TABLE m01(b text, a int, id int); ALTER TABLE m0 ATTACH PARTITION m01 FOR VALUES FROM (7) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); INSERT INTO m VALUES (1, 1, 'x'), (12, 12, 'y'), (13, 13, 'z'); CREATE FUNCTION inm(i int) RETURNS void LANGUAGE sql AS 'INSERT INTO m VALUES (i, i, ''f'')'
+  s1 <- ok
+s1: BEGIN; DROP TABLE m00; CREATE TABLE ms PARTITION OF m0 FOR VALUES FROM (0) TO (7) PARTITION BY LIST (id); CREATE TABLE ms5 PARTITION OF ms FOR VALUES IN (5); CREATE TABLE msd PARTITION OF ms DEFAULT
+  s1 <- ok
+s2: INSERT INTO m VALUES (8, 8, 'n'), (5, 5, 'n'), (14, 14, 'n') RETURNING tableoid::regclass, *
+  s2 waits
+s3: COPY m FROM STDIN (DELIMITER ',') <- 4,4,c
+  s3 waits
+s4: UPDATE m SET id = 3 WHERE id = 12 RETURNING tableoid::regclass, *
+  s4 waits
+s5: MERGE INTO m USING (VALUES (2), (13)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET id = 6 WHEN NOT MATCHED THEN INSERT VALUES (i, i, 'm')
+  s5 waits
+s6: SELECT inm(5)
+  s6 waits
+s7: SELECT * FROM m WHERE id = 1
+  s7 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- m01|8|8|n ; ms5|5|5|n ; m1|14|14|n
+  s3 <- ok
+  s4 <- msd|3|12|y
+  s5 <- ok
+  s6 <- NULL
+  s7 <- ok
+F32
+F2
+F1
+F34
+F5
+F66= msd(2,2,m) msd(3,12,y) msd(4,4,c) ms5(5,5,f) ms5(5,5,n) msd(6,13,z) m01(8,8,n) m1(14,14,n)
+== the tables between a partitioned table and its partitions are locked
+s1: CREATE TABLE m(id int, a int, b text) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE m00 PARTITION OF m0 FOR VALUES FROM (0) TO (7); CREATE TABLE m01(b text, a int, id int); ALTER TABLE m0 ATTACH PARTITION m01 FOR VALUES FROM (7) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); INSERT INTO m VALUES (1, 1, 'x'), (12, 12, 'y'), (13, 13, 'z'); CREATE FUNCTION inm(i int) RETURNS void LANGUAGE sql AS 'INSERT INTO m VALUES (i, i, ''f'')'
+  s1 <- ok
+s2: BEGIN; SELECT * FROM m WHERE id = 1
+  s2 <- 1|1|x
+LK s2 m: AccessShare, s2 m0: AccessShare, s2 m00: AccessShare
+s2: ROLLBACK
+  s2 <- ok
+s2: BEGIN; SELECT * FROM m FOR UPDATE
+  s2 <- 1|1|x ; 12|12|y ; 13|13|z
+LK s2 m: RowShare, s2 m0: RowShare, s2 m00: RowShare, s2 m01: RowShare, s2 m1: RowShare
+s2: ROLLBACK
+  s2 <- ok
+s2: BEGIN; UPDATE m SET a = 2 WHERE id = 1
+  s2 <- ok
+LK s2 m: RowExclusive, s2 m0: RowExclusive, s2 m00: RowExclusive
+s2: ROLLBACK
+  s2 <- ok
+s2: BEGIN; INSERT INTO m VALUES (15, 1), (8, 1)
+  s2 <- ok
+LK s2 m: RowExclusive, s2 m0: RowExclusive, s2 m01: RowExclusive, s2 m1: RowExclusive
+s2: ROLLBACK
+  s2 <- ok
+s2: BEGIN; MERGE INTO m USING (VALUES (1)) s(i) ON id = i WHEN MATCHED THEN DELETE
+  s2 <- ok
+LK s2 m: RowExclusive, s2 m0: RowExclusive, s2 m00: RowExclusive
+s2: ROLLBACK
+  s2 <- ok
+s2: BEGIN; SELECT inm(3)
+  s2 <- NULL
+LK s2 m: RowExclusive, s2 m0: RowExclusive, s2 m00: RowExclusive
+s2: ROLLBACK
+  s2 <- ok
+F32
+F2
+F1
+F34
+F5
+== a domain gets a constraint beside writers of its columns
+s1: CREATE DOMAIN d AS int; CREATE DOMAIN dd AS d; CREATE TABLE u(id int, v d); CREATE TABLE u2(id int, v dd); CREATE TABLE pu(id int, v d) PARTITION BY LIST (id); CREATE TABLE pu1 PARTITION OF pu FOR VALUES IN (1); CREATE MATERIALIZED VIEW mu AS SELECT * FROM u; INSERT INTO u VALUES (1, 1)
+  s1 <- ok
+s2: BEGIN; INSERT INTO u2 VALUES (2, 99)
+  s2 <- ok
+s1: ALTER DOMAIN d ADD CONSTRAINT ck CHECK (VALUE < 50)
+  s1 waits
+s2: COMMIT
+  s1 <- ERR 23514 column "v" of table "u2" contains values that violate the new constraint
+  s2 <- ok
+s2: DELETE FROM u2
+  s2 <- ok
+s3: PREPARE w AS INSERT INTO u VALUES (3, 98)
+  s3 <- ok
+s1: BEGIN; ALTER DOMAIN d ADD CONSTRAINT ck CHECK (VALUE < 50)
+  s1 <- ok
+LK s1 mu: Share, s1 pu1: Share, s1 u: Share, s1 u2: Share
+s2: INSERT INTO u VALUES (2, 99)
+  s2 waits
+s3: EXECUTE w
+  s3 waits
+s4: COPY u2 FROM STDIN (DELIMITER ',') <- 4,97
+  s4 waits
+s5: UPDATE u SET v = 5 RETURNING *
+  s5 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23514 value for domain d violates check constraint "ck"
+  s3 <- ERR 23514 value for domain d violates check constraint "ck"
+  s4 <- ERR 23514 value for domain dd violates check constraint "ck"
+  s5 <- 1|5
+s1: BEGIN; ALTER DOMAIN d SET NOT NULL
+  s1 <- ok
+s2: INSERT INTO u2 VALUES (2, NULL)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23502 domain dd does not allow null values
+s1: ALTER DOMAIN d ADD CONSTRAINT late CHECK (VALUE < 10) NOT VALID
+  s1 <- ok
+s2: BEGIN; INSERT INTO u VALUES (6, 6)
+  s2 <- ok
+s1: ALTER DOMAIN d VALIDATE CONSTRAINT late
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+F32
+F2
+F1
+F34
+F5
+F67= (1,5) (6,6)|NULL|cktrue d_not_nulltrue latetrue
+== a cursor outside a transaction is refused before what it reads is waited for
+s1: BEGIN; LOCK TABLE chi
+  s1 <- ok
+s2: DECLARE c CURSOR FOR SELECT * FROM par
+  s2 <- ERR 25P01 DECLARE CURSOR can only be used in transaction blocks
+s3: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM par FOR UPDATE
+  s3 <- ERR 0A000 DECLARE CURSOR WITH HOLD ... FOR UPDATE is not supported
+s1: COMMIT
+  s1 <- ok
+F32
+F2
+F1
+F34
+F5
+== indexes made since a REPEATABLE READ transaction's snapshot, and its COMMIT or PREPARE TRANSACTION
+s1: CREATE TABLE k(id int PRIMARY KEY, a int); INSERT INTO k SELECT g, g FROM generate_series(1, 9) g
+  s1 <- ok
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t
+  s2 <- 4
+s3: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM t
+  s3 <- 4
+s4: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t
+  s4 <- 4
+s1: CREATE UNIQUE INDEX ka ON k(a)
+  s1 <- ok
+s1: ALTER TABLE k DROP CONSTRAINT k_pkey
+  s1 <- ok
+s1: ALTER TABLE k ADD PRIMARY KEY (id)
+  s1 <- ok
+s1: REINDEX TABLE k
+  s1 <- ok
+s1: UPDATE k SET a = 80 WHERE id = 8
+  s1 <- ok
+s2: DELETE FROM k WHERE id = 1
+  s2 <- ok
+s2: UPDATE k SET a = 8 WHERE id = 2
+  s2 <- ok
+s2: PREPARE TRANSACTION 'bound_k'
+  s2 <- ok
+s1: COMMIT PREPARED 'bound_k'
+  s1 <- ok
+s3: UPDATE k SET id = 30 WHERE id = 3
+  s3 <- ok
+s3: COMMIT
+  s3 <- ok
+s4: UPDATE k SET a = 81 WHERE id = 8
+  s4 <- ERR 40001 could not serialize access due to concurrent update
+s4: ROLLBACK
+  s4 <- ok
+F32
+F2
+F1
+F34
+F44
+F68= (2,8) (4,4) (5,5) (6,6) (7,7) (8,80) (9,9) (30,3)

@@ -1026,14 +1026,15 @@ impl Session {
                     .as_deref()
                     == Some("force_generic_plan");
             self.infer_params = o.generic_plan;
-            let bq = self.locked_plan(&values, |me| {
+            let bind = |me: &mut Self| {
                 if !generic && !values.is_empty() && !p.param_types.is_empty() {
                     me.bound_custom(&p, q, &values, false)
                 } else {
                     // (`p` is this EXPLAIN's own: nothing else runs the plan bound here.)
                     me.bound_with(&p, q, &values, declare, true)
                 }
-            });
+            };
+            let bq = self.locked_plan(&values, bind, |_, _| Ok(()));
             self.infer_params = false;
             (bq?, generic)
         };
@@ -1181,21 +1182,24 @@ impl Session {
             plans: Default::default(),
             lit: None,
         };
-        let bq = self.locked_plan(params, |me| me.bound_as(&p, q, params, true))?;
-        if bq.plan.writes() {
-            return Err(Error::new(
-                code::FEATURE_NOT_SUPPORTED,
-                "DECLARE CURSOR must not contain data-modifying statements in WITH",
-            ));
-        }
-        crate::session::cursor::check_read_only(s)?;
-        // After parse analysis (PerformCursorOpen).
-        if !hold && self.status == TxnStatus::Idle {
-            return Err(Error::new(
-                code::NO_ACTIVE_SQL_TRANSACTION,
-                "DECLARE CURSOR can only be used in transaction blocks",
-            ));
-        }
+        // (As parse analysis and PerformCursorOpen refuse it: before it is planned.)
+        let refused = |me: &Self, bq: &crate::sql::binder::BoundQuery| {
+            if bq.plan.writes() {
+                return Err(Error::new(
+                    code::FEATURE_NOT_SUPPORTED,
+                    "DECLARE CURSOR must not contain data-modifying statements in WITH",
+                ));
+            }
+            crate::session::cursor::check_read_only(s)?;
+            if !hold && me.status == TxnStatus::Idle {
+                return Err(Error::new(
+                    code::NO_ACTIVE_SQL_TRANSACTION,
+                    "DECLARE CURSOR can only be used in transaction blocks",
+                ));
+            }
+            Ok(())
+        };
+        let bq = self.locked_plan(params, |me| me.bound_as(&p, q, params, true), refused)?;
         // (CreatePortal: a Bind's portal of the name too.)
         if self.state.cursors.borrow().contains_key(&s.portalname)
             || (!s.portalname.is_empty() && self.portals.contains_key(&s.portalname))

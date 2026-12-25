@@ -22,7 +22,7 @@
 //!
 //!     DDL_SCENARIOS_REF=127.0.0.1:55499 cargo test -p pg-engine --test ddl_scenarios
 //!
-//! (user postgres, password from DDL_SCENARIOS_PASSWORD or `pw`; it makes and drops databases
+//! (one with max_prepared_transactions; user postgres, password from DDL_SCENARIOS_PASSWORD or `pw`; it makes and drops databases
 //! `ddl_scenarios*` and the roles `rvo` and `rvp` there).
 
 mod common;
@@ -367,6 +367,7 @@ fn ddl_beside_ddl_as_postgres_does() {
         password: Some("pw".into()),
         // (Its ANALYZEs would take locks the scenarios wait for.)
         settings: vec![("autovacuum".into(), "off".into())],
+        max_prepared_transactions: 10,
         ..Default::default()
     })
     .unwrap();

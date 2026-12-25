@@ -579,16 +579,22 @@ impl Database {
         pending.unwrap_or_else(|| self.catalog())
     }
 
-    /// When the index entry `k` belongs to was committed, if a snapshot may be older.
+    /// Whether another transaction committed a write of `k` after `since`, which one whose snapshot is from
+    /// then conflicts with. An index's entry doesn't count: whether its row changed, the row's own key
+    /// tells. (An index made or rebuilt since writes the entries of rows as they were; a unique value's
+    /// entry may have gone from a row that gave it up.)
+    fn overtaken(&self, store: &Store, k: &[u8], since: u64) -> Result<bool> {
+        Ok(store.latest_version_ts(k)?.is_some_and(|ts| ts > since) && !self.index_entry(k))
+    }
+
     #[cold]
-    fn index_made(&self, k: &[u8]) -> Option<u64> {
+    fn index_entry(&self, k: &[u8]) -> bool {
         let (Some(t), Some(i)) = (k.first_chunk::<4>(), k.get(4..8).and_then(|i| i.first_chunk::<4>())) else {
-            return None;
+            return false;
         };
         let (table, id) = (u32::from_be_bytes(*t), u32::from_be_bytes(*i));
         let cat = self.latest_catalog();
-        let ix = cat.table_indexes(cat.tables.get(&table)?).into_iter().find(|x| x.id == id)?;
-        self.index_since.made(ix.oid)
+        id != 0 && cat.index_table(table).is_some_and(|t| t.indexes.iter().chain(&t.pkey_index).any(|o| cat.indexes.get(o).is_some_and(|x| x.id == id)))
     }
 
     /// Catalog `c` of the commit at `ts` published, unless a later commit's is already.
@@ -1591,11 +1597,6 @@ impl IndexSince {
             || self.map.lock().get(&oid).is_none_or(|&t| t <= ts)
     }
 
-    /// When index `oid` was committed, when some snapshot may be older.
-    fn made(&self, oid: u32) -> Option<u64> {
-        self.map.lock().get(&oid).copied()
-    }
-
     /// Whether some snapshot may still leave an index out (`pending`). `hint`: a horizon the
     /// store found, no newer than its oldest snapshot now; once every time here is behind it
     /// and no indcheckxmin is pending, the flag goes back to false.
@@ -2008,7 +2009,7 @@ impl TxnState {
         for (k, _) in self.writes_in(start, end)? {
             if !crate::storage::rdel::is_marker(&k)
                 && !multixact::is_state_key(&k)
-                && self.db.store.latest_version_ts(&k)?.is_some_and(|t| t > self.start_ts)
+                && self.db.overtaken(&self.db.store, &k, self.start_ts)?
             {
                 return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
             }
@@ -5580,15 +5581,6 @@ impl TxnState {
         }
         // (The database by reference: a clone's count is written by every session.)
         let db = &self.db;
-        // Whether another transaction committed a write of `k` that this one's snapshot (`since`)
-        // misses. (The entries an index made since got from the rows as they were, `IndexSince`,
-        // say nothing new of a row: its own key tells whether it changed.)
-        let conflicts = |store: &Store, k: &[u8], since: u64| -> Result<bool> {
-            Ok(match store.latest_version_ts(k)? {
-                Some(ts) if ts > since => db.index_made(k).is_none_or(|made| ts > made),
-                _ => false,
-            })
-        };
         // The change stream's commit record (`repl::log`): a placeholder until `check`
         // seals it under the commit lock.
         let xid = self.xid;
@@ -5639,7 +5631,7 @@ impl TxnState {
             }
             if strict {
                 for k in &keys {
-                    if conflicts(store, k, since(k))? {
+                    if db.overtaken(store, k, since(k))? {
                         return Err(Error::new(
                             code::SERIALIZATION_FAILURE,
                             "could not serialize access due to concurrent update",
@@ -5692,7 +5684,7 @@ impl TxnState {
             // (A snapshot transaction's conflict check, key by key as they are written.)
             let store_watch = &self.db.watch;
             let each = |store: &Store, k: &[u8]| -> Result<()> {
-                if strict && !crate::storage::rdel::is_marker(k) && conflicts(store, k, since(k))? {
+                if strict && !crate::storage::rdel::is_marker(k) && db.overtaken(store, k, since(k))? {
                     return Err(Error::new(
                         code::SERIALIZATION_FAILURE,
                         "could not serialize access due to concurrent update",
