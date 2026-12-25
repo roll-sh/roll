@@ -2120,7 +2120,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         // the catalog it was made with: DDL an earlier statement ran, an EXECUTE'd RENAME,
         // leaves them behind, as plancache invalidates plans on it.)
         let fresh = |c: &ExecCtx| {
-            c.fmt().names.as_ref().and_then(|n| n.catalog_version()).is_none_or(|v| v >= key.1)
+            c.fmt().names.as_ref().and_then(|n| n.catalog_version()).is_none_or(|v| v == key.1)
         };
         // The routine's first statement: its caller's context is good unless the session
         // changed under it (a SET clause, a SECURITY DEFINER's role, set_config earlier in

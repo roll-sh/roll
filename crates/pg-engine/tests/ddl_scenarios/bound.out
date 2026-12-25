@@ -1817,6 +1817,10 @@ s19: BEGIN; CREATE TABLE o19(i int)
   s19 <- ok
 s20: BEGIN; CREATE TABLE o20(i int)
   s20 <- ok
+s21: BEGIN; CREATE TABLE o21(i int)
+  s21 <- ok
+s22: BEGIN; CREATE TABLE o22(i int)
+  s22 <- ok
 s1: BEGIN; ALTER TABLE t ADD g int GENERATED ALWAYS AS (a * 2) STORED; ALTER TABLE pt ADD g int GENERATED ALWAYS AS (a * 2) STORED; ALTER TABLE par ADD g int GENERATED ALWAYS AS (a * 2) STORED
   s1 <- ok
 s1: COMMIT
@@ -1859,6 +1863,10 @@ s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDA
   s19 <- 2|30|y|2|60 ; 7|31|NULL|NULL|62
 s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 <- 3|30|z|3|60 ; 8|31|NULL|NULL|62
+s21: SELECT * FROM t WHERE id = 1
+  s21 <- 1|11|x|1|22
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1|22
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -1897,6 +1905,10 @@ s19: COMMIT
   s19 <- ok
 s20: COMMIT
   s20 <- ok
+s21: COMMIT
+  s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F15
 F16
 F17
@@ -2949,6 +2961,10 @@ s19: BEGIN; CREATE TABLE o19(i int)
   s19 <- ok
 s20: BEGIN; CREATE TABLE o20(i int)
   s20 <- ok
+s21: BEGIN; CREATE TABLE o21(i int)
+  s21 <- ok
+s22: BEGIN; CREATE TABLE o22(i int)
+  s22 <- ok
 s1: BEGIN; ALTER TABLE t DROP b CASCADE, ADD b text DEFAULT 'new'; ALTER TABLE pt DROP b CASCADE, ADD b text DEFAULT 'new'; ALTER TABLE par DROP b CASCADE, ADD b text DEFAULT 'new'
   s1 <- ok
 s1: COMMIT
@@ -2991,6 +3007,10 @@ s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDA
   s19 <- 2|30|2|new ; 7|31|NULL|new
 s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 <- 3|30|3|new ; 8|31|NULL|new
+s21: SELECT * FROM t WHERE id = 1
+  s21 <- 1|11|1|new
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|1|new
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -3029,6 +3049,10 @@ s19: COMMIT
   s19 <- ok
 s20: COMMIT
   s20 <- ok
+s21: COMMIT
+  s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F23
 F24
 F25
@@ -3321,6 +3345,10 @@ s19: BEGIN; CREATE TABLE o19(i int)
   s19 <- ok
 s20: BEGIN; CREATE TABLE o20(i int)
   s20 <- ok
+s21: BEGIN; CREATE TABLE o21(i int)
+  s21 <- ok
+s22: BEGIN; CREATE TABLE o22(i int)
+  s22 <- ok
 s1: BEGIN; ALTER TABLE t ALTER e TYPE text USING 'e' || e; ALTER TABLE pt ALTER e TYPE text USING 'e' || e; ALTER TABLE par ALTER e TYPE text USING 'e' || e
   s1 <- ok
 s1: COMMIT
@@ -3363,6 +3391,10 @@ s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDA
   s19 <- 2|30|y|e2 ; 7|31|NULL|NULL
 s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 <- 3|30|z|e3 ; 8|31|NULL|NULL
+s21: SELECT * FROM t WHERE id = 1
+  s21 <- 1|11|x|e1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|e1
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -3401,6 +3433,10 @@ s19: COMMIT
   s19 <- ok
 s20: COMMIT
   s20 <- ok
+s21: COMMIT
+  s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F26
 F27
 F28
