@@ -1370,11 +1370,20 @@ impl Binder<'_, '_> {
         // Through an updatable view, the inference clause names the view's columns.
         let mut infer = oc.infer.clone();
         if let (Some(v), Some(inf)) = (view, infer.as_deref_mut()) {
+            // (The view is the relation asked for the constraint, and has none.)
+            if !inf.conname.is_empty() {
+                return Err(Error::new(
+                    code::UNDEFINED_OBJECT,
+                    format!("constraint \"{}\" for table \"{}\" does not exist", inf.conname, v.view.name),
+                ));
+            }
             for e in &mut inf.index_elems {
                 if let Some(NodeEnum::IndexElem(ie)) = e.node.as_mut()
-                    && let Some(c) = v.cols.iter().find(|c| c.name == ie.name)
-                    && let Some(b) = c.base
+                    && let Some(k) = v.cols.iter().position(|c| c.name == ie.name)
+                    && let Some(b) = v.cols[k].base
                 {
+                    // (It is the view's column that is read: transformOnConflictArbiter.)
+                    self.note_col(v.view.oid, k as i16 + 1);
                     ie.name = t.columns[b].name.clone();
                 }
             }

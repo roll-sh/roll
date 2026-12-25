@@ -42182,6 +42182,11 @@ the view's owner (the caller with security_invoker). Now each output and each WH
 `require_view_bodies` adds it once the statement is bound:
 - an output's, where the statement reads it (`note_col` of the view says so): RETURNING, WHERE, SET, EXCLUDED, a MERGE's ON and actions, a view above;
 - a WHERE's, for UPDATE, DELETE and MERGE; for an INSERT only with a check option. Functions as whoever runs the statement.
+**And it read the table under the view** (cand/a365-34b, found by agent 371): with INSERT, UPDATE and DELETE on a table but no SELECT, `DELETE FROM v RETURNING secret`
+through a view of one's own gave its rows. `require_view_reads` was called by ON CONFLICT DO UPDATE only, since the engine's first commit. The rule is
+`new_perminfo->requiredPerms = view_perminfo->requiredPerms`: a statement that needs SELECT on the view (it reads a column, a MERGE does nothing, a conflict target names one) needs
+it on every relation under it, on all the columns that view's query reads (`ViewBase::reads`, noted as it is bound; they were taken from the names in its text, a
+sub-select's too). Golden a365_view_reads.
 Golden a365_view_needs. A plain SELECT of a view, INSTEAD OF triggers and rules were right (they bind the view's query whole). Different still: 18.6 doesn't
 ask for an output with a sub-select that a SELECT doesn't read; we refuse the statement.
 

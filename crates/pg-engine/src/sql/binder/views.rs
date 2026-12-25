@@ -11,6 +11,7 @@ use crate::sql::expr::Expr;
 use crate::sql::plan::OutCol;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// A view column: its value over the base row, and the base column when it is a plain one.
@@ -40,6 +41,9 @@ pub struct ViewBase {
     /// The views written through, outermost first, each with its columns' places in the
     /// relation under it (and why a column has none).
     pub layers: Vec<(Arc<ViewDef>, Vec<Option<usize>>, Vec<&'static str>)>,
+    /// The columns of the relation under each of `layers` that its query reads, whichever of its
+    /// outputs the statement does.
+    pub reads: Vec<BTreeSet<i16>>,
 }
 
 impl ViewBase {
@@ -342,6 +346,7 @@ impl Binder<'_, '_> {
         // reads don't count as SELECTs here (`require_view_reads`); what else each output and the
         // WHERE need is kept for the statement (`require_view_bodies`).
         let saved_perms = std::mem::take(&mut self.perms);
+        let base_oid = inner_view.as_ref().map_or(base.oid, |iv| iv.view.oid);
         let saved_as = self.check_as;
         self.check_as = if v.option("security_invoker") {
             self.definer
@@ -354,9 +359,9 @@ impl Binder<'_, '_> {
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
         let r = (|| -> Result<_> {
-            let mut targets = Vec::new();
+            let (mut targets, mut reads) = (Vec::new(), BTreeSet::new());
             for item in &targets_list {
-                let (bound, needs) = self.needing(inner_view.as_ref(), |b| {
+                let (bound, needs) = self.needing(base_oid, inner_view.as_ref(), &mut reads, |b| {
                     b.in_clause(super::Clause::Select, |b| b.bind_targets(std::slice::from_ref(item)))
                 })?;
                 let needs = Arc::new(needs);
@@ -364,19 +369,19 @@ impl Binder<'_, '_> {
             }
             let st = std::mem::take(&mut self.level().st);
             let cond = match s.where_clause.as_deref() {
-                Some(w) => Some(self.needing(inner_view.as_ref(), |b| {
+                Some(w) => Some(self.needing(base_oid, inner_view.as_ref(), &mut reads, |b| {
                     let e = b.in_clause(super::Clause::Where, |b| b.bind_expr(w))?;
                     b.coerce_bool(e, "WHERE")
                 })?),
                 None => None,
             };
-            Ok((targets, st, cond))
+            Ok((targets, st, cond, reads))
         })();
         self.back_in_statement(saved_reach);
         self.levels.pop();
         self.check_as = saved_as;
         self.perms = saved_perms;
-        let (targets, st, cond) = r?;
+        let (targets, st, cond, own_reads) = r?;
         if !st.aggs.is_empty() {
             return fail("Views that return aggregate functions are not automatically updatable.");
         }
@@ -437,9 +442,11 @@ impl Binder<'_, '_> {
             .map(|k| if sys_cols.contains(&k) { SYSTEM_COLUMN } else { NON_COLUMN })
             .collect();
         let mut layers = vec![(v.clone(), under, whys)];
+        let mut reads = vec![own_reads];
         let (mut conds, mut cond_needs) = match inner_view {
             Some(iv) => {
                 layers.extend(iv.layers);
+                reads.extend(iv.reads);
                 (iv.conds, iv.cond_needs)
             }
             None => Default::default(),
@@ -455,23 +462,23 @@ impl Binder<'_, '_> {
             conds,
             cond_needs,
             layers,
+            reads,
         }))
     }
 
-    /// Binds a part of a view's query over the relation under it, with what it needs besides that
-    /// relation. Under it is the view `under`, if any: what each column of that needs which is read,
-    /// too. (Of a relation nothing is noted unless it is required: that view's columns are noted at an
-    /// entry of its own.)
-    fn needing<R>(&mut self, under: Option<&ViewBase>, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<(R, Perms)> {
+    /// Binds a part of a view's query over the relation under it, `oid`, with what it needs besides that
+    /// relation, whose columns read go to `reads`. If that is a view, `under`: what each column of it
+    /// needs which is read, too. (Of a relation nothing is noted unless it is required: an entry for it
+    /// is put in to note its columns.)
+    fn needing<R>(&mut self, oid: u32, under: Option<&ViewBase>, reads: &mut BTreeSet<i16>, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<(R, Perms)> {
         let outer = std::mem::take(&mut self.perms);
-        if let Some(u) = under {
-            self.require_rel(u.view.oid, 0);
-        }
+        let at = self.require_rel(oid, 0);
         let r = f(self);
+        reads.extend(&self.perms.rels[at].select_cols);
         if let Some(u) = under {
             self.require_view_outputs(u);
-            self.perms.rels.retain(|p| p.privs != 0);
         }
+        self.perms.rels.retain(|p| p.privs != 0);
         let needs = std::mem::replace(&mut self.perms, outer);
         Ok((r?, needs))
     }
@@ -493,7 +500,15 @@ impl Binder<'_, '_> {
     /// range tables come with what the rewriter takes from them (rewriteTargetView): of each output
     /// read, and of the views' conditions, an INSERT's only where a check option has them
     /// (`insert`).
+    /// A statement that reads the view (needs SELECT on it) reads what is under it, too.
     pub(crate) fn require_view_bodies(&mut self, vb: &ViewBase, insert: bool) {
+        let as_user = self.check_as;
+        let read = |p: &super::perms::RelPerm| {
+            p.oid == vb.view.oid && p.as_user == as_user && (p.privs & crate::catalog::acl::SELECT != 0 || !p.select_cols.is_empty())
+        };
+        if self.perms.rels.iter().any(read) {
+            self.require_view_reads(vb);
+        }
         self.require_view_outputs(vb);
         for (c, needs) in vb.conds.iter().zip(&vb.cond_needs) {
             if c.2 || !insert {
@@ -645,51 +660,12 @@ impl Binder<'_, '_> {
             } else {
                 Some(view.owner)
             };
-            let (next, under): (u32, Vec<Option<String>>) = match vb.layers.get(k + 1) {
-                Some(l) => (l.0.oid, l.0.columns.iter().map(|c| Some(c.0.clone())).collect()),
-                None => (
-                    vb.base.oid,
-                    (vb.base.columns.iter())
-                        .map(|c| (!c.dropped).then(|| c.name.clone()))
-                        .collect(),
-                ),
-            };
-            let named = mentioned_columns(&view.query);
+            let next = vb.layers.get(k + 1).map_or(vb.base.oid, |l| l.0.oid);
             let idx = self.require_rel(next, crate::catalog::acl::SELECT);
-            for (i, c) in under.iter().enumerate() {
-                if let Some(c) = c
-                    && (named.contains(&None) || named.contains(&Some(c.clone())))
-                {
-                    self.perms.rels[idx].select_cols.insert(i as i16 + 1);
-                }
-            }
+            self.perms.rels[idx].select_cols.extend(&vb.reads[k]);
         }
         self.check_as = saved;
     }
-}
-
-/// The column names a view's query mentions (None: a `*`). (Parsed as statements are,
-/// `parse::parse_uncached`: a bare `pg_query::parse` of a deep view's text could fail on the
-/// depth limit the thread's last parse left, and read as a `*`. Walking and dropping the tree
-/// recurse as deep as it goes: with the stack for it.)
-fn mentioned_columns(query: &str) -> Vec<Option<String>> {
-    crate::stack::with_headroom(crate::stack::tree_headroom(query.len()), || {
-        let Ok(stmts) = crate::sql::parse::parse_uncached(query, 0) else {
-            return vec![None];
-        };
-        let tree = pg_query::protobuf::ParseResult { version: super::ast::parse_version(), stmts };
-        let mut out = Vec::new();
-        for (node, ..) in tree.nodes() {
-            if let pg_query::NodeRef::ColumnRef(c) = node {
-                match c.fields.last().and_then(|f| f.node.as_ref()) {
-                    Some(NodeEnum::String(s)) => out.push(Some(s.sval.clone())),
-                    Some(NodeEnum::AStar(_)) => out.push(None),
-                    _ => {}
-                }
-            }
-        }
-        out
-    })
 }
 
 const SINGLE: &str =
