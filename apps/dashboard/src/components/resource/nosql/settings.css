@@ -1,0 +1,89 @@
+/* Settings: what the shared pieces don't have. */
+/* Facts under the last setting: their own first line is enough. */
+.ns-place .ls-setting + .ls-setting:has(> .ls-more:first-child) {
+  border-top: 0;
+  padding-top: 6px;
+}
+/* Around a section's settings, for the time nothing in them can be changed. */
+.ns-still {
+  min-width: 0;
+}
+.ns-still:disabled :is(button, input):not(.ls-button) {
+  opacity: 0.45;
+  pointer-events: none;
+}
+.ns-waits {
+  flex: none;
+  /* In line with the settings under it, which are a column of 920px. */
+  padding: 10px max(min(32px, 4.1vw), (100% - 920px) / 2);
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+}
+.ns-pick.ns-finds {
+  width: 380px;
+  max-width: calc(100vw - 32px);
+}
+.ns-finds button span {
+  font: 12px var(--font-geist-mono);
+}
+.ns-finds button small {
+  overflow: hidden;
+  flex: none;
+  max-width: 45%;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-setting .ls-text {
+  width: 180px;
+  height: 30px;
+}
+.ns-files {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ns-files span {
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ns-exact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ns-exact .ls-text {
+  width: 232px;
+}
+@container ls (width < 720px) {
+  .ns-setting .ls-text {
+    width: min(42cqw, 180px);
+  }
+  .ns-exact {
+    justify-content: flex-start;
+  }
+}
+@media (pointer: coarse) {
+  .ns-setting .ls-text {
+    height: 40px;
+  }
+  .ns-finds button {
+    height: 40px;
+  }
+}
+@container ls (width < 560px) {
+  .ns-setting .ls-text {
+    width: 112px;
+  }
+  .ns-place .ls-line > code[data-wide] {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+}
+.ls-line .ns-read { white-space: normal; }

@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { MarkStateProvider } from "@/components/mark-state";
-import type { Schedule } from "@/lib/tasks-api";
+import type { Schedule } from "./was";
 import { SchedulesTab } from "./schedules";
 import { ActionsProvider } from "./ui";
 

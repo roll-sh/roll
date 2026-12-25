@@ -274,6 +274,7 @@ describe("storageApi requests", () => {
         { key: "k", version_id: "7ffffe6b2c3d4e5fabcdefghijklmnop", is_latest: true, delete_marker: true, size: 0, etag: "", last_modified: 2 },
         { key: "k", version_id: "null", is_latest: false, delete_marker: false, size: 3, etag: "abc", last_modified: 1 },
       ],
+      hidden: { objects: 0, prefixes: 0 },
       next_cursor: "WyJrIiwibnVsbCJd",
     };
     const { result } = await one(() => storageApi.versions("ver"), page);
@@ -856,6 +857,7 @@ describe("contract shapes (docs/storage/architecture.md)", () => {
       name: "ver",
       region: "us-east-1",
       public: false,
+      folders: { "invoices/": "private" },
       recover_days: 7,
       created_at: 1,
       parent: null,
@@ -925,6 +927,7 @@ describe("contract shapes (docs/storage/architecture.md)", () => {
       etag: "e",
       content_type: null,
       last_modified: 1,
+      public: false,
       metadata: {},
       tags: {},
       cache_control: null,
@@ -938,7 +941,7 @@ describe("contract shapes (docs/storage/architecture.md)", () => {
       lock: { mode: "COMPLIANCE", retain_until: 2, legal_hold: null },
     };
     assert.equal(o.lock?.mode, "COMPLIANCE");
-    const t: TrashEntry = { key: "k", size: 1, etag: "e", deleted_at: 1, expires_at: 2, version_id: "null" };
+    const t: TrashEntry = { key: "k", size: 1, etag: "e", deleted_at: 1, expires_at: 2, version_id: "null", replaced: false };
     assert.equal(t.version_id, "null");
   });
 });
@@ -1041,7 +1044,7 @@ describe("versioning helpers", () => {
     assert.match(bucketTagsError([["k", "v".repeat(257)]]) ?? "", /256/);
     assert.match(bucketTagsError([["aws:x", "v"]]) ?? "", /aws:/);
     assert.match(bucketTagsError([["AWS:x", "v"]]) ?? "", /aws:/);
-    assert.match(bucketTagsError([["a", "1"], ["a", "2"]]) ?? "", /Duplicate/);
+    assert.match(bucketTagsError([["a", "1"], ["a", "2"]]) ?? "", /already/);
   });
 });
 

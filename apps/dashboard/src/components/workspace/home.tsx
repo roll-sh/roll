@@ -2,23 +2,26 @@ import { KeyRound } from "lucide-react";
 import { Suspense, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
-import { attention, nextSteps } from "@/lib/home-overview";
-import { invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsYou, useReviewAsks } from "@/lib/home-waiting";
-import type { DeletedProject, ProjectFindings } from "@roll/secrets/types";
-import { allFindings, deletedProjects, recoverEnvironment, recoverProject } from "@/lib/secrets-home";
+import { type Attention, changePills, nextSteps } from "@/lib/home-overview";
+import { approvalPills, invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsYou, useReviewAsks } from "@/lib/home-waiting";
+import type { ProjectFindings } from "@roll/secrets/types";
 import { toFix } from "@/lib/secrets-health";
 import { loadWorkspace, useWorkspace } from "@/lib/workspace-store";
 import { inContext, projectInScope, useOrgs } from "@/lib/org-scope";
 import { useContextBilling } from "@/lib/billing-summary";
+import { askHref, useCounted } from "../access/waiting";
 import { AppShell } from "../app-shell";
 import { onDemand } from "../on-demand";
+import { cardHref } from "../resource/address";
+import { fixPills, useFindings, useToFix } from "./to-fix";
 import { LoadFailed } from "../loading";
 import { threadsOf, useAgents } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
-import { FleetPanel, LoosePanel, MonthPanel, NextSteps, NumbersSkeleton } from "./home-panels";
+import { NextSteps, NumbersSkeleton } from "./home-parts";
 import { openNewProject } from "./new-project-open";
-import { ISSUE_TITLE } from "@/lib/secrets-issues";
-import { useBotDays, useNumbers, useSpend } from "@/lib/home-numbers";
+import { ISSUE_TITLE, resetAt } from "@/lib/secrets-issues";
+import { useBotDays, useNumbers } from "@/lib/home-numbers";
+import { useMoney } from "@/lib/home-money";
 import { useRoster } from "@/lib/bots-roster";
 import { useProjectList } from "@/lib/project-list";
 import { useViewer } from "@/lib/viewer";
@@ -27,8 +30,21 @@ import { takeReturn } from "@/lib/return-to";
 // They show only once their data is here, so their code isn't in the page's first load.
 const NumbersPanel = onDemand(() => import("./home-numbers").then((m) => m.NumbersPanel));
 const ModelsPanel = onDemand(() => import("./home-numbers").then((m) => m.ModelsPanel));
-const ProjectsPanel = onDemand(() => import("./home-numbers").then((m) => m.ProjectsPanel));
+const ProjectsPanel = onDemand(() => import("./home-panels").then((m) => m.ProjectsPanel));
+const FleetPanel = onDemand(() => import("./home-panels").then((m) => m.FleetPanel));
+const LoosePanel = onDemand(() => import("./home-panels").then((m) => m.LoosePanel));
+const MonthPanel = onDemand(() => import("./home-panels").then((m) => m.MonthPanel));
 const BotsPanel = onDemand(() => import("./home-numbers").then((m) => m.BotsPanel));
+const RecentlyDeleted = onDemand(() => import("./recently-deleted").then((m) => m.RecentlyDeleted));
+
+/** A request in one line. Its words come once something waits, not with every Home. */
+function useAskLine(waits: boolean) {
+  const [line, setLine] = useState<typeof import("@/lib/access-about").askLine>();
+  useEffect(() => {
+    if (waits && !line) void import("@/lib/access-about").then((m) => setLine(() => m.askLine), () => {});
+  }, [waits, line]);
+  return line;
+}
 
 /**
  * `/dashboard`: what wants the viewer, then how things are going: what was spent and what the agents
@@ -62,28 +78,67 @@ export function Home() {
   // Everyone whose agents and spend count here: the org, or the viewer and every org they're in.
   const owners = personal ? (orgs.status === "loading" ? [] : [...(me ? [me] : []), ...orgs.orgs.map((o) => o.name)]) : org ? [org] : [];
   const numbers = useNumbers(owners, me);
-  const spend = useSpend(owners, me, billing.status === "loading" ? undefined : billing.status !== "none" || billing.why !== "off");
+  const money = useMoney({ ws, projects, scope: orgs.scope, account: viewer.status === "signed_in" ? (viewer.user?.id ?? null) : null, orgs: orgs.orgs, owners, me, billing });
   const roster = useRoster().bots;
   const bots = useBotDays(personal ? roster : roster.filter((r) => r.bot.owner === org));
   const known = ws.status === "ready";
   const needs = useNeedsYou();
   const reviews = useReviewAsks();
   const invites = useInviteAsks();
-  const waitingOn = known ? projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)).concat(reviewPills(reviews), invitePills(invites)) : [];
-  // What's failing or wants you first (alerts too), then what waits: a stable sort keeps each project's order.
-  const wants = known ? [...attention(projects, inventory), ...waitingOn].sort((a, b) => (a.tone === "danger" ? 0 : 1) - (b.tone === "danger" ? 0 : 1)) : [];
+  // The same ones the top bar's button counts, so its number is a part of the headline's.
+  const asks = useCounted();
+  const line = useAskLine(asks.length > 0);
+  const secrets = useSecretsToFix((project) => personal || context.shows(project));
+  // The same ones a project's header and its row in the sidebar count.
+  const fixes = useToFix();
+  // What's broken, then what waits for a yes, then the rest: a stable sort keeps each project's order.
+  const wants = !known
+    ? []
+    : [
+        ...projects.flatMap((p) => fixPills(p, fixes(p.id))),
+        ...leakedPills(secrets),
+        ...changePills(projects, inventory),
+        ...approvalPills(asks.map((a) => ({ id: a.id, text: line?.(a, ws) ?? `${a.grant_name} needs your approval`, href: askHref(a) }))),
+        ...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)),
+        ...reviewPills(reviews),
+        ...invitePills(invites),
+      ].sort((a, b) => ORDER[a.tone] - ORDER[b.tone]);
   const threads = agents ? threadsOf(agents) : [];
   const waiting = threads.filter((t) => t.status === "waiting").length;
-  const steps = nextSteps(projects, inventory, agents ? agents.machines.size > 0 || agents.threads.size > 0 : null);
+  const worked = !!agents && (agents.machines.size > 0 || agents.threads.size > 0);
+  // Nothing was made yet: no numbers either, so no place is kept for them.
+  const fresh = known && !projects.some((p) => p.resources.length > 0);
+  // Only looking at somebody's project is no start of their own, and what's broken there is nothing they can mend.
+  const theirs = projects.filter((p) => p.role !== "viewer");
+  const watched = new Set(projects.flatMap((p) => (p.role === "viewer" ? [`fix:${p.id}`] : [])));
+  const theirWants = wants.filter((w) => !watched.has(w.key));
+  const needed = waiting > 0 || theirWants.length > 0;
+  const counted = needed ? theirWants : wants;
+  const steps = nextSteps(projects, inventory, worked || bots.length > 0 || !!numbers.value?.days.some((d) => d.runs > 0), ws.kinds.has("service"));
+  // Only once it's known what's there, so no step that's done stands there open for a moment.
+  const setUp = useSetUp(orgs.scope, known && (numbers.value !== undefined || fresh || worked || !owners.length) ? steps.every((s) => s.done) : undefined);
   // An empty project is where the next thing goes.
-  const emptiest = projects.find((p) => !p.resources.length) ?? projects[0];
+  const emptiest = theirs.find((p) => !p.resources.length) ?? theirs[0];
+  // With nothing else on the page yet, each step says what it is, where the projects go.
+  const whole = fresh && !numbers.value?.days.some((d) => d.runs > 0);
+  const first = !setUp && (
+    <NextSteps
+      steps={steps}
+      whole={whole}
+      act={{
+        project: { label: "New project", run: openNewProject },
+        repo: emptiest ? { label: `Add it to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=${ws.kinds.has("service") ? "service" : "repo"}` } : { label: "New project", run: openNewProject },
+        agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
+      }}
+    />
+  );
 
   return (
-    <AppShell wide crumb={<HomeCrumb />} actions={<HomeActions connected={steps.some((s) => s.key === "agent" && s.done)} />}>
-      <h1 className="sr-only">Home</h1>
-      <div className="@container flex flex-col gap-2.5">
+    <AppShell wide crumb={<HomeCrumb />} actions={<HomeActions connected={!known || !projects.length || steps.some((s) => s.key === "agent" && s.done)} />}>
+      <div className="@container flex flex-col gap-7">
+        <h1 className="mt-2 min-h-[35px] text-[28px] leading-tight font-semibold tracking-[-0.045em] text-balance">{known ? headline(counted.reduce((n, w) => n + (w.n ?? 1), waiting), counted.some((w) => w.more), whole, needed) : <span className="sr-only">Home</span>}</h1>
         {(wants.length > 0 || waiting > 0) && (
-          <ul className="arrive mb-1 flex flex-wrap gap-1.5">
+          <ul className="arrive mb-1 flex flex-wrap gap-2">
             {waiting > 0 && (
               <li>
                 <button onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} border-accent/35 text-accent`}>
@@ -93,9 +148,9 @@ export function Home() {
               </li>
             )}
             {wants.map((w) => (
-              <li key={w.key}>
-                <Link href={w.href} className={`${PILL} ${w.tone === "danger" ? "border-danger/35 text-danger" : "border-accent/35 text-accent"}`}>
-                  <i aria-hidden className={`size-1.5 rounded-full ${w.tone === "danger" ? "bg-danger" : "bg-accent"}`} />
+              <li key={w.key} className="min-w-0">
+                <Link href={w.href} className={`${PILL} ${TONE[w.tone][0]}`}>
+                  <i aria-hidden className={`size-1.5 shrink-0 rounded-full ${TONE[w.tone][1]}`} />
                   {w.text}
                 </Link>
               </li>
@@ -103,103 +158,114 @@ export function Home() {
           </ul>
         )}
 
-        <div className="flex flex-col gap-2.5 @4xl:flex-row">
-          <div className="min-w-0 flex-1 empty:hidden">
-            {/* An open daemon has nobody whose numbers these would be. */}
-            {(me || org || viewer.status === "checking") && (
-              <Suspense fallback={<NumbersSkeleton />}>
-                <NumbersPanel numbers={numbers} spend={spend} />
-              </Suspense>
-            )}
-          </div>
-          {/* As tall as the chart: the last panel takes what's left. */}
-          <div className="flex shrink-0 flex-col gap-2.5 empty:hidden @4xl:w-[320px] @4xl:*:last:flex-1">
-            <MonthPanel ws={ws} projects={context.projects} billing={billing} known={known} />
-            {numbers && (
-              <Suspense>
-                <ModelsPanel models={numbers.models} />
-              </Suspense>
-            )}
-          </div>
-        </div>
-
-        {known && steps.some((s) => !s.done) && (
-          <NextSteps
-            steps={steps}
-            act={{
-              project: { label: "New project", run: openNewProject },
-              resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
-              repo: emptiest ? { label: `Add one to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=repo` } : { label: "New project", run: openNewProject },
-              agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
-            }}
-          />
+        {/* An open daemon has nobody whose numbers these would be. */}
+        {(me || org || viewer.status === "checking") && (
+          <Suspense fallback={!fresh && <NumbersSkeleton />}>
+            <NumbersPanel numbers={numbers} money={money} fresh={fresh} />
+          </Suspense>
         )}
 
+        {!whole && first}
+
         {ws.status === "error" && <LoadFailed what="Projects" error={ws.error ?? "unknown error"} onRetry={() => void loadWorkspace()} />}
-        {/* Two columns, each as long as what's in it; one alone takes the whole width. */}
-        <div className="flex flex-col gap-2.5 @3xl:flex-row @3xl:items-start">
-          <div className="flex min-w-0 flex-1 flex-col gap-2.5 empty:hidden">
-            {bots.length > 0 && (
-              <Suspense>
-                <BotsPanel bots={bots} />
-              </Suspense>
-            )}
+        <Suspense>
+          {/* In one column the month comes right after the projects. With nothing for the second one, there's one. */}
+          <div data-read={(money.lost || money.value !== undefined) && (numbers.value !== undefined || numbers.error) && billing.status !== "loading" ? "" : undefined} className="grid gap-x-14 gap-y-10 border-t border-line pt-7 empty:hidden @4xl:grid-cols-[minmax(0,1fr)_minmax(0,340px)] @4xl:data-read:has-[>:last-child:empty]:grid-cols-1">
+            <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:@container @4xl:flex">
+              {whole && first}
+              {known && <ProjectsPanel listed={listed} needs={needs} ws={ws} spent={money.value} />}
+              {bots.length > 0 && <BotsPanel bots={bots} />}
+              {known && inventory.size > 0 && <FleetPanel ws={ws} inventory={inventory} branches={context.branches} />}
+              {known && context.loose.length > 0 && <LoosePanel loose={context.loose} />}
+            </div>
+            <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:flex">
+              <MonthPanel spent={money.lost ? (money.value ?? null) : money.value} billing={billing} personal={personal} />
+              {numbers.value && <ModelsPanel models={numbers.value.models} />}
+            </div>
           </div>
-          <div className="flex min-w-0 flex-1 flex-col gap-2.5 empty:hidden">
-            {known && (
-              <Suspense>
-                <ProjectsPanel listed={listed} needs={needs} ws={ws} />
-              </Suspense>
-            )}
-            {known && inventory.size > 0 && <FleetPanel ws={ws} inventory={inventory} branches={context.branches} />}
-            {known && context.loose.length > 0 && <LoosePanel loose={context.loose} />}
-          </div>
-        </div>
+        </Suspense>
       </div>
 
       {/* Found after the page shows (nothing when none), so below everything that's already there. */}
-      <SecretsToFix shows={(project) => personal || context.shows(project)} />
-      <RecentlyDeleted shows={context.shows} />
+      <SecretsToFix projects={secrets} />
+      <Suspense>
+        <RecentlyDeleted scope={orgs.scope} />
+      </Suspense>
     </AppShell>
   );
 }
 
-const PILL = "flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] transition-colors duration-150 hover:bg-fg/[0.04]";
-
-/** Secrets that need fixing now (open critical and serious findings: leaked, expired, missing, exposed…), in the context's projects: nothing when none. */
-function SecretsToFix({ shows }: { shows: (project: string) => boolean }) {
-  const [projects, setProjects] = useState<ProjectFindings[]>([]);
+const SET_UP = "roll.home.set-up";
+/**
+ * Whether the first steps are behind this context (`done`: every one is, undefined while that isn't
+ * known). Kept in this browser, so deleting the only repository later doesn't start them again.
+ */
+function useSetUp(scope: string, done: boolean | undefined): boolean {
+  const [over, set] = useState<string[]>([]);
   useEffect(() => {
-    let live = true;
-    allFindings().then(
-      (all) => live && setProjects(all.map((p) => ({ ...p, findings: toFix(p.findings) })).filter((p) => p.findings.length)),
-      () => live && setProjects([]),
-    );
-    return () => {
-      live = false;
-    };
+    try {
+      set((localStorage.getItem(SET_UP) ?? "").split(" "));
+    } catch {
+      // No storage (a private window): as what's there says.
+    }
   }, []);
-  const mine = projects.filter((p) => shows(p.project));
+  useEffect(() => {
+    if (!done || over.includes(scope)) return;
+    const all = [...over.filter(Boolean), scope];
+    set(all);
+    try {
+      localStorage.setItem(SET_UP, all.join(" "));
+    } catch {}
+  }, [done, over, scope]);
+  return done !== false || over.includes(scope);
+}
+
+/** How things are, in a sentence. */
+function headline(wants: number, /** Not everything was asked yet, so another number would come after this one. */ more: boolean, fresh: boolean, /** Else it's broken where they may only look. */ needed: boolean): string {
+  if (wants === 1) return `${more ? "Something" : "One thing"} ${needed ? "needs you" : "is broken"}`;
+  if (wants) return `${more ? "At least " : ""}${wants} things ${needed ? "need you" : "are broken"}`;
+  return fresh ? "Welcome to roll" : "Everything is working";
+}
+
+const ORDER = { danger: 0, accent: 1, plain: 2 };
+const TONE = { danger: ["border-danger/35 text-danger", "bg-danger"], accent: ["border-accent/35 text-accent", "bg-accent"], plain: ["border-line-2 text-soft", "bg-subtle"] };
+const PILL = "flex min-h-8 items-center gap-2 rounded-[16px] border px-3.5 py-1 text-[13px] leading-[18px] wrap-anywhere transition-colors duration-150 hover:bg-fg/[0.04]";
+
+const healthOf = (project: string) => `/dashboard/projects/${project}/secrets?view=health`;
+/** A database's leaked password is reset on its own page. One that's in no project comes with no project, to roll's admins only. */
+const putRight = (project: string, { resource }: ProjectFindings["findings"][number]) => (resource ? cardHref(project, `${resource.kind}:${resource.ref}`, { ...resetAt(resource), branch: resource.branch }) : healthOf(project));
+/** Those count at the top too: a project's are in its own pill, and nobody else would hear of these. */
+const leakedPills = (found: ProjectFindings[]): Attention[] => found.filter((p) => !p.project).flatMap((p) => p.findings.flatMap((f) => (f.resource ? [{ key: `leaked:${f.resource.kind}:${f.key}`, tone: "danger" as const, text: `${f.resource.name}: password leaked`, href: putRight("", f) }] : [])));
+
+/** Secrets that need fixing now (open critical and serious findings: leaked, expired, missing, exposed…), in the projects this context shows. */
+function useSecretsToFix(shows: (project: string) => boolean): ProjectFindings[] {
+  // Nothing while they're read, and when they can't be: that says nothing about any of them.
+  const all = useFindings(0).value ?? [];
+  return all.map((p) => ({ ...p, findings: toFix(p.findings) })).filter((p) => p.findings.length && (!p.project || shows(p.project)));
+}
+
+/** Each of them by name: nothing when there are none. */
+function SecretsToFix({ projects: mine }: { projects: ProjectFindings[] }) {
   if (!mine.length) return null;
   return (
     <section className="arrive mt-10">
-      <h2 className="text-[15px] font-semibold tracking-[-0.03em]">Secrets to fix</h2>
-      <div className="mt-3 divide-y divide-line rounded-xl border border-line-2 bg-panel">
+      <h2 className="text-[17px] font-semibold tracking-[-0.03em]">Secrets to fix</h2>
+      <div className="mt-3 divide-y divide-line rounded-xl border border-line-2 bg-sheet">
         {mine.map((p) =>
           p.findings.slice(0, 5).map((f) => (
             <Link
               key={`${p.project}/${f.environment}/${f.path}/${f.key}/${f.issue}`}
-              href={`/dashboard/projects/${p.project}/secrets?view=health`}
-              className="flex items-center gap-3 px-3 py-2 text-[12.5px] transition-colors hover:bg-fg/[0.03]"
+              href={putRight(p.project, f)}
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 px-5 py-3 text-[13px] transition-colors hover:bg-fg/[0.03]"
             >
               <KeyRound className="size-3.5 text-muted" />
-              <span className="text-fg">{p.project_name}</span>
-              <span className="font-mono text-muted">{f.key}</span>
+              <span className="min-w-0 wrap-anywhere text-fg">{p.project_name || "In no project"}</span>
+              <span className="min-w-0 font-mono wrap-anywhere text-muted">{f.resource?.name ?? f.key}</span>
               <span className="text-subtle">{f.environment}</span>
               {/* What it is, as Health calls it, then roll's detail: never the issue's id. */}
-              <span className="ml-auto flex min-w-0 items-baseline gap-2 text-[11.5px]">
+              <span className="flex min-w-0 max-w-full items-baseline gap-2 text-[12.5px] sm:ml-auto">
                 <span className="shrink-0 text-danger">{ISSUE_TITLE[f.issue] ?? f.issue}</span>
-                {f.detail && <span title={f.detail} className="min-w-0 truncate text-muted">{f.detail}</span>}
+                {f.detail && <span title={f.detail} className="min-w-0 wrap-anywhere text-muted sm:truncate">{f.detail}</span>}
               </span>
             </Link>
           )),
@@ -209,68 +275,3 @@ function SecretsToFix({ shows }: { shows: (project: string) => boolean }) {
   );
 }
 
-/** One row of "Recently deleted": a project, or an environment of one. */
-const deletedKey = (d: DeletedProject) => (d.environment ? `${d.project}/${d.environment}` : d.project);
-
-/**
- * Deleted projects and environments whose secrets are still recoverable (roll secrets' window), in
- * the context: an environment by its project's; a whole project (its owner went with it) in the
- * person's own. Nothing when none.
- */
-function RecentlyDeleted({ shows }: { shows: (project: string) => boolean }) {
-  const [deleted, setDeleted] = useState<DeletedProject[]>([]);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    let live = true;
-    deletedProjects().then(
-      (all) => live && setDeleted(all),
-      () => live && setDeleted([]),
-    );
-    return () => {
-      live = false;
-    };
-  }, []);
-  const mine = deleted.filter((d) => shows(d.project));
-  if (!mine.length) return null;
-  const recover = async (p: DeletedProject) => {
-    setBusy(deletedKey(p));
-    setError(null);
-    try {
-      if (p.environment) await recoverEnvironment(p.project, p.environment);
-      else await recoverProject(p.project);
-      setDeleted((all) => all.filter((d) => deletedKey(d) !== deletedKey(p)));
-      if (!p.environment) await loadWorkspace();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-  return (
-    <section className="arrive mt-10">
-      <h2 className="text-[15px] font-semibold tracking-[-0.03em]">Recently deleted</h2>
-      <p className="mt-0.5 text-[12.5px] text-muted">Their secrets are kept until the date shown; restoring a project brings its canvas back, and restoring an environment makes its secrets and references work again.</p>
-      {error && <p className="mt-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
-      <div className="mt-3 divide-y divide-line rounded-xl border border-line-2 bg-panel">
-        {mine.map((p) => (
-          <div key={deletedKey(p)} className="flex items-center gap-3 px-3 py-2 text-[12.5px]">
-            <span className="text-fg">
-              {p.name}
-              {p.environment && <span className="text-muted"> · {p.environment}</span>}
-            </span>
-            <span className="font-mono text-[11px] text-subtle">{p.environment ? "environment" : p.project}</span>
-            <span className="ml-auto text-[11.5px] text-muted">until {new Date(p.purge_at).toLocaleDateString()}</span>
-            <button
-              disabled={busy !== null}
-              onClick={() => void recover(p)}
-              className="h-7 rounded-lg border border-line-2 px-2.5 text-[12px] text-fg transition-colors hover:bg-fg/[0.04] disabled:opacity-40"
-            >
-              {busy === deletedKey(p) ? "Restoring…" : "Restore"}
-            </button>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}

@@ -37,6 +37,31 @@ describe("provisioning on the live feed", () => {
     expect([...a.kinds]).toEqual(["search"]);
   });
 
+  it("shows a repository that went to another owner as gone, whatever has its old name now, until it's back", () => {
+    const main: ResourceView = { kind: "repo", ref: "acme/site", name: "site", sub: "", state: "online", stateLabel: "main", meta: "", stats: [], facts: [] };
+    const moved = applyLive([project([{ kind: "repo", ref: "acme/site", x: 0, y: 0, added_at: 1 }])], [ev(1, "resource.owner_changed", { kind: "repo", ref: "acme/site", state: "moved", moved_at: 10 })], () => true);
+    expect(withProvisioning(main, moved.projects[0].resources[0])).toMatchObject({ state: "missing", stateLabel: "Moved to another owner", moved: true });
+    const back = applyLive(moved.projects, [ev(2, "resource.owner_changed", { kind: "repo", ref: "acme/site", state: "back", moved_at: null })], () => true);
+    expect(withProvisioning(main, back.projects[0].resources[0])).toBe(main);
+  });
+
+  it("shows a deleted bucket's card as deleted until one is placed again", () => {
+    const photos: ResourceView = { kind: "bucket", ref: "photos", name: "photos", sub: "", state: "online", stateLabel: "Private", meta: "", stats: [], facts: [] };
+    const at = { kind: "bucket" as const, ref: "photos", x: 0, y: 0, added_at: 1 };
+    const gone = applyLive([project([at])], [ev(1, "resource.placed", { ...at, deleted: true })], () => true);
+    expect(withProvisioning(photos, gone.projects[0].resources[0])).toMatchObject({ state: "missing", stateLabel: "Deleted" });
+    const again = applyLive(gone.projects, [ev(2, "resource.placed", at)], () => true);
+    expect(withProvisioning(photos, again.projects[0].resources[0])).toBe(photos);
+  });
+
+  it("gives a renamed repository's card its new name in its place, and one card where both were", () => {
+    const at = (ref: string, x: number, moved_at?: number) => ({ kind: "repo" as const, ref, x, y: 0, added_at: 1, moved_at });
+    const renamed = ev(1, "resource.renamed", { kind: "repo", ref: "acme/site", to: "acme/web" });
+    const cards = (was: ReturnType<typeof at>[]) => applyLive([project(was)], [renamed], () => true).projects[0].resources.map((r) => [r.ref, r.x, r.moved_at]);
+    expect(cards([at("acme/site", 5, 10), at("acme/api", 9)])).toEqual([["acme/web", 5, undefined], ["acme/api", 9, undefined]]);
+    expect(cards([at("acme/site", 5), at("acme/web", 7)])).toEqual([["acme/web", 5, undefined]]);
+  });
+
   it("never moves a card back while this tab's own move of it is being written", () => {
     const at = project([{ kind: "redis", ref: "rdb_1", x: 300, y: 0, added_at: 1 }]);
     const a = applyLive([at], [ev(1, "resource.placed", { kind: "redis", ref: "rdb_1", x: 10, y: 0, added_at: 1 })], () => true, () => true);

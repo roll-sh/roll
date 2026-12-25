@@ -1,0 +1,168 @@
+/* The one field that adds: in the middle of the page, at a spot of the canvas, or an empty project's own. */
+.ad-back { position: absolute; inset: 0; z-index: 20; }
+.ad-back[data-dim] { background: color-mix(in oklab, var(--canvas) 62%, transparent); animation: ad-fade 0.14s ease-out; }
+.ad-place { position: absolute; z-index: 21; display: flex; width: min(600px, calc(100% - 24px)); }
+.ad-place[data-place="middle"] { left: 50%; top: 50px; transform: translateX(-50%); }
+.ad-place[data-place="spot"] { left: clamp(12px, var(--x), 100% - 532px); top: var(--top); width: 520px; max-height: calc(100% - var(--top) - 12px); --top: max(8px, min(var(--y), 100% - 540px)); }
+.ad-start { position: absolute; inset: 0; z-index: 12; display: grid; place-items: start center; align-content: start; gap: 20px; padding: clamp(16px, 13vh, 130px) 16px 16px; overflow-y: auto; pointer-events: none; }
+.ad-start > * { pointer-events: auto; }
+/* Its box was here before it: it takes that one's place. */
+.ad-place[data-still] .ad-field, .ad-back[data-still][data-dim] { animation: none; }
+
+.ad-field { display: flex; flex-direction: column; width: 100%; max-height: min(612px, calc(100dvh - 140px)); overflow: hidden; border-radius: 14px; font-size: 13px; color: var(--fg); font-variant-numeric: tabular-nums; animation: pop-in 0.16s var(--ease-out-soft); }
+.ad-inline { max-width: 600px; border: 1px solid var(--pop-line); background: var(--popover); animation: none; }
+.ad-field button { display: flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 8px; border-radius: 6px; font-size: 12.5px; font-weight: 480; color: var(--muted); cursor: pointer; transition: background-color 0.12s, color 0.12s; }
+.ad-field button:hover { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
+.ad-field button:disabled { cursor: default; opacity: 0.6; }
+.ad-top { display: flex; align-items: center; gap: 12px; flex: none; height: 54px; padding: 0 16px; border-bottom: 1px solid var(--line-2); color: var(--muted); }
+.ad-top input { flex: 1; min-width: 0; outline: none; background: none; font-size: 15px; color: var(--fg); }
+.ad-top input::placeholder { color: var(--subtle); }
+.ad-top kbd { display: inline-grid; place-items: center; height: 18px; padding: 0 5px; border-radius: 4px; background: var(--line-2); font: inherit; font-size: 11px; }
+.ad-field :is(.ad-close, .ad-narrow) { display: none; }
+.ad-list { overflow-y: auto; padding: 8px; overscroll-behavior: contain; }
+.ad-field h3 { padding: 6px 10px; font-size: 12px; font-weight: 480; color: var(--subtle); }
+.ad-field :is(.ad-tiles, .ad-wrong, .ad-pick, .ad-wait, .ad-names) + h3 { padding-top: 14px; }
+
+.ad-pick { border-radius: 10px; }
+.ad-pick[data-cursor] { background: color-mix(in oklab, var(--fg) 7%, transparent); }
+.ad-field .ad-row { width: 100%; height: 44px; justify-content: flex-start; gap: 12px; padding: 0 10px; border-radius: 9px; font-size: 13.5px; font-weight: 420; color: var(--muted); }
+.ad-field .ad-pick .ad-row:hover { background: none; color: var(--muted); }
+.ad-row svg { flex: none; }
+/* What gives way first shrinks so much sooner that the next one keeps every pixel: one missing would cut a name short. */
+.ad-row strong { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 530; color: var(--fg); }
+/* Whose it is gives way before what it's called: with one owner every row would read the same. */
+.ad-row strong:has(> .ad-of) { display: flex; }
+.ad-row strong > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ad-row strong > .ad-of { flex-shrink: 1000000; min-width: min(var(--of) * 1em, 4em); }
+.ad-row > span:not([aria-hidden]) { flex: 0 1000000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.ad-row em { display: flex; align-items: center; gap: 10px; flex: none; margin-left: auto; font-style: normal; font-size: 12.5px; white-space: nowrap; color: var(--subtle); }
+.ad-row em kbd { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: 6px; background: var(--fg); color: var(--bg); font: inherit; font-size: 12px; font-weight: 530; }
+/* Its price gives way first, down to its last part (`--least`, in em): what has no room beside the button wraps under it, out of sight. */
+.ad-row em:has(.ad-cost) { flex: 0 1000000000 auto; flex-flow: row-reverse wrap; justify-content: flex-start; min-width: calc(90px + var(--least) * 1em); height: 24px; overflow: hidden; }
+.ad-row em:has(.ad-cost) > kbd, .ad-cost > span { height: 24px; line-height: 24px; }
+.ad-cost { display: contents; }
+.ad-cost > span + span { margin-right: -6px; }
+.ad-field .ad-github { height: auto; min-height: 44px; padding-block: 6px; text-align: left; }
+.ad-github strong { flex: none; }
+.ad-github em { flex: 0 1 auto; min-width: 0; text-align: right; white-space: normal; overflow-wrap: anywhere; }
+.ad-github[data-next], .ad-field .ad-github[data-next]:hover { background: color-mix(in oklab, var(--fg) 7%, transparent); }
+.ad-row em kbd[data-off] { background: color-mix(in oklab, var(--fg) 12%, transparent); color: var(--muted); }
+.ad-busy { display: flex; align-items: center; gap: 8px; line-height: 16px; color: var(--muted); }
+/* What it's waiting for has a name too. */
+.ad-row em:has(> .ad-busy) { flex: 0 1 auto; min-width: 0; text-align: right; white-space: normal; overflow-wrap: anywhere; }
+.ad-busy svg { flex: none; }
+.ad-wait { height: 44px; margin: 0 10px; border-radius: 9px; background: linear-gradient(var(--line-2), var(--line-2)) 34px 50% / 180px 10px no-repeat, radial-gradient(circle at 11px 50%, var(--line-2) 11px, transparent 11.5px); opacity: 0.7; }
+.ad-wait:first-child { margin-bottom: 36px; }
+
+.ad-files { padding: 0 10px 11px 44px; }
+.ad-field .ad-files p { padding: 0; }
+.ad-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 10px 10px 44px; }
+.ad-chips code { font-family: var(--font-geist-mono); font-size: 12px; color: var(--soft); }
+.ad-chips > span { align-self: center; min-width: 0; margin-right: 4px; overflow-wrap: anywhere; font-size: 12.5px; color: var(--muted); }
+.ad-chips[data-ask] > span { color: var(--fg); }
+/* As tall as what comes when it's read, so nothing under it moves. */
+.ad-chips > i { width: 132px; height: 26px; border-radius: 7px; background: var(--line-2); opacity: 0.6; }
+.ad-field .ad-chips button, .ad-field .ad-chip { height: 26px; border: 1px solid var(--line-3); border-radius: 7px; font-size: 12px; color: var(--soft); white-space: nowrap; }
+.ad-field .ad-chips button { height: auto; min-height: 26px; max-width: 100%; padding-block: 4px; line-height: 16px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.ad-field .ad-chip { min-width: 0; max-width: 70%; }
+.ad-chip > span { overflow: hidden; text-overflow: ellipsis; }
+:is(.ad-chips button, .ad-chip) svg { flex: none; }
+.ad-field .ad-chips button:not([aria-pressed="true"], [aria-checked]) { border-style: dashed; color: var(--muted); }
+.ad-field .ad-chips button[aria-checked="true"] { border-color: var(--accent); color: var(--fg); }
+.ad-field .ad-chips .ad-quiet { border-color: transparent; color: var(--subtle); }
+.ad-field .ad-chips button:hover { color: var(--fg); }
+.ad-asks { display: grid; gap: 6px; padding: 0 10px 12px 44px; }
+.ad-asks label { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); align-items: center; gap: 10px; }
+.ad-asks label:has(button) { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto; }
+.ad-field .ad-asks button { height: 30px; border: 1px solid var(--line-3); color: var(--soft); font-size: 12px; }
+.ad-asks span { font-size: 12.5px; color: var(--soft); }
+.ad-asks code { overflow-wrap: anywhere; font-family: var(--font-geist-mono); font-size: 12px; color: var(--soft); }
+.ad-asks input { height: 30px; min-width: 0; padding: 0 10px; border: 1px solid var(--line-3); border-radius: 7px; outline: none; background: var(--canvas); font-size: 12.5px; color: var(--fg); }
+.ad-asks input:focus { border-color: var(--accent); }
+.ad-asks input::placeholder { color: var(--subtle); }
+
+.ad-tiles { display: grid; grid-template-columns: repeat(var(--columns), 1fr); gap: 4px; }
+.ad-field .ad-tiles button { flex-direction: column; gap: 9px; height: 78px; border-radius: 10px; font-size: 13px; color: var(--soft); white-space: nowrap; }
+.ad-pick:not([data-cursor]):hover { background: color-mix(in oklab, var(--fg) 4%, transparent); }
+.ad-field .ad-tiles button:hover { background: color-mix(in oklab, var(--fg) 4%, transparent); }
+.ad-field .ad-tiles button[data-cursor] { background: color-mix(in oklab, var(--fg) 7%, transparent); color: var(--fg); }
+.ad-field .ad-tiles button { position: relative; }
+.ad-field .ad-tiles small { position: absolute; bottom: 3px; font-size: 11px; line-height: 1; color: var(--accent); }
+.ad-tile { position: relative; display: grid; }
+.ad-field .ad-tiles .ad-corner { position: absolute; top: 2px; right: 2px; flex-direction: row; gap: 0; min-width: 24px; height: 24px; padding: 0 3px; border-radius: 8px; font-size: 11px; color: var(--muted); opacity: 0; }
+.ad-field .ad-tiles .ad-corner:hover { background: color-mix(in oklab, var(--fg) 9%, transparent); color: var(--fg); }
+.ad-tile:is(:hover, :focus-within, :has([data-cursor])) .ad-corner { opacity: 1; }
+@media (hover: none) { .ad-field .ad-tiles .ad-corner { opacity: 1; } }
+.ad-field .ad-tiles + .ad-wrong { margin-top: 4px; padding: 10px; border-top: 1px solid var(--line-2); }
+.ad-tiles + .ad-wrong strong { margin-right: 6px; font-weight: 530; color: var(--fg); }
+.ad-place[data-place="spot"] .ad-tiles button { height: 68px; font-size: 12.5px; }
+.ad-field p { padding: 14px 10px; overflow-wrap: anywhere; color: var(--muted); }
+.ad-field :is(.ad-wrong, .ad-note) { padding: 0 10px 10px 44px; font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.ad-field .ad-wrong, .ad-field .ad-wrong p { color: var(--danger); }
+.ad-field .ad-wrong p { padding: 0; }
+.ad-field p:has(button) { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.ad-field :is(p button, .ad-lost > button) { flex: none; height: 26px; border: 1px solid var(--line-3); color: var(--fg); }
+.ad-field .ad-lost > button[aria-disabled] { cursor: default; opacity: 0.6; }
+.ad-lost { display: flex; align-items: center; gap: 12px; padding: 10px; font-size: 12.5px; line-height: 18px; text-wrap: pretty; overflow-wrap: anywhere; color: var(--muted); }
+.ad-lost > div { flex: 1; min-width: 0; }
+.ad-field .ad-made { display: flex; align-items: center; gap: 8px; padding: 6px 10px 12px; font-size: 12.5px; }
+.ad-made span:last-child { margin-left: 2px; }
+.ad-names { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 24px; padding: 6px 10px 12px; font-size: 12px; color: var(--subtle); }
+.ad-names li { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; min-height: 24px; padding: 3px 0; line-height: 18px; }
+.ad-names code { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-geist-mono); color: var(--soft); }
+.ad-names span { flex: none; font-size: 9px; letter-spacing: 1px; }
+.ad-field footer { display: flex; align-items: center; gap: 4px; flex: none; height: 44px; padding: 0 8px; border-top: 1px solid var(--line-2); }
+.ad-field footer .ad-end { margin-left: auto; gap: 3px; }
+
+.ad-spin { animation: ad-spin 0.9s linear infinite; }
+@keyframes ad-spin { to { transform: rotate(360deg); } }
+@keyframes ad-fade { from { opacity: 0; } }
+@keyframes ad-sheet { from { transform: translateY(24px); opacity: 0; } }
+
+@media (max-width: 639px) {
+  .ad-field :is(.ad-wide, .ad-top kbd), .ad-row em kbd svg { display: none; }
+  .ad-field .ad-narrow { display: inline; }
+  .ad-start { padding-top: 16px; }
+  .ad-inline { max-height: none; }
+  .ad-back { background: color-mix(in oklab, var(--bg) 60%, transparent); animation: ad-fade 0.16s ease-out; }
+  .ad-place, .ad-place[data-place] { inset: auto 0 0; width: 100%; max-height: none; transform: none; }
+  .ad-place .ad-field { max-height: 86dvh; padding-bottom: max(8px, env(safe-area-inset-bottom)); border-radius: 18px 18px 0 0; animation: ad-sheet 0.24s cubic-bezier(0.2, 0.8, 0.2, 1); }
+  .ad-top { height: 60px; padding-right: 8px; }
+  .ad-inline .ad-top { padding-right: 16px; }
+  .ad-top input, .ad-asks input { font-size: 16px; }
+  .ad-field .ad-close { display: flex; width: 44px; height: 44px; padding: 0; }
+  .ad-field .ad-row { height: auto; min-height: 50px; padding-block: 8px; font-size: 15px; text-align: left; }
+  .ad-row strong { line-height: 20px; white-space: normal; overflow-wrap: anywhere; }
+  .ad-row strong:has(> .ad-of) { display: block; }
+  .ad-row > span:not([aria-hidden]) { font-size: 13px; }
+  /* The picked one's name, what it is and what it costs, under each other. */
+  .ad-field [data-cursor] .ad-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 1px 12px; padding: 9px 8px 9px 10px; }
+  .ad-field [data-cursor] .ad-row:has(.ad-cost, .shimmer) { min-height: 80px; }
+  [data-cursor] .ad-row svg { grid-row: 1 / span 3; }
+  [data-cursor] .ad-row:not(:has(.ad-cost, > span:not([aria-hidden]))) strong { grid-row: 1 / span 3; align-self: center; }
+  [data-cursor] .ad-row :is(strong, .ad-cost), [data-cursor] .ad-row > span:not([aria-hidden]) { grid-column: 2; }
+  [data-cursor] .ad-row em, [data-cursor] .ad-row em:has(.ad-cost) { display: contents; }
+  .ad-cost { display: flex; flex-flow: row-reverse wrap-reverse; justify-content: flex-end; gap: 0 4px; }
+  .ad-cost > span { height: auto; line-height: inherit; }
+  .ad-cost > span + span { margin: 0; }
+  .ad-github kbd { display: none; }
+  .ad-field :is(p button, .ad-lost > button) { height: 40px; padding: 0 12px; font-size: 13.5px; }
+  [data-cursor] .ad-row em > :is(kbd, .ad-busy) { grid-area: 1 / 3 / span 3; }
+  .ad-busy { max-width: 42vw; }
+  .ad-row em kbd, .ad-row em:has(.ad-cost) > kbd { height: 32px; padding: 0 12px; font-size: 13.5px; }
+  .ad-field .ad-chip { height: 40px; padding: 0 12px; font-size: 13.5px; }
+  .ad-field .ad-chips button { min-height: 40px; padding: 8px 12px; font-size: 13.5px; line-height: 18px; }
+  .ad-asks label, .ad-asks label:has(button) { grid-template-columns: 1fr; gap: 4px; }
+  .ad-field .ad-asks button { height: 40px; }
+  .ad-asks input { height: 42px; }
+  .ad-tiles { grid-template-columns: repeat(min(4, var(--columns)), 1fr); }
+  /* No room for the version beside the mark: the arrow alone. */
+  .ad-field .ad-tiles .ad-corner { font-size: 0; }
+  .ad-names { grid-template-columns: 1fr; font-size: 13px; }
+  .ad-field footer { height: 52px; }
+  .ad-field footer button { height: 40px; font-size: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ad-field, .ad-place .ad-field, .ad-back, .ad-back[data-dim] { animation: none; }
+  .ad-spin { animation-duration: 2.4s; }
+}

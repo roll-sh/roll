@@ -11,10 +11,13 @@ import { Dialog } from "../agents/ui/dialog";
 import { errorText } from "./previews-common";
 import { Flows } from "./preview-flows";
 import { LastingAsks } from "./preview-lasting";
+import { askedOnce, endsLinks, goSooner, losesOf, sessionsGone } from "./preview-loses";
 import { SeedBase, type SeedBaseSaid } from "./preview-seed-base";
 import { SuggestPreview } from "./preview-suggest";
 import { Connecting, enterSubmits, Switch } from "../ui";
 import { copyPlain } from "@/lib/clipboard";
+import { confirmAction } from "../confirm-dialog";
+import { useShownOnce } from "../resource/here";
 
 const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
 const GIB = 1024 ** 3;
@@ -58,6 +61,7 @@ export function PreviewSettingsDialog({
   resources,
   names,
   settings,
+  unread,
   open,
   onClose,
   onSaved,
@@ -67,6 +71,8 @@ export function PreviewSettingsDialog({
   resources: PlacedResource[];
   names: Map<string, string>;
   settings: PreviewSettings | null;
+  /** In the form's place where the rules couldn't be read: never a form with the defaults in it. */
+  unread?: ReactNode;
   open: boolean;
   onClose: () => void;
   onSaved: (s: PreviewSettings) => void;
@@ -108,7 +114,7 @@ export function PreviewSettingsDialog({
           }}
         />
       ) : (
-        <div className="text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
+        unread ?? <div className="text-[13.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
       )}
     </Dialog>
   );
@@ -121,10 +127,24 @@ const words = (text: string) =>
     .map((w) => w.trim())
     .filter(Boolean);
 
-/** The fields that changed, as the API's patch (`resources` and `env` go whole). */
+/** Whether two rules say the same. rolld leaves out a rule that's empty, so nothing and left out are one. */
+function sameRule(a: unknown, b: unknown): boolean {
+  const none = (v: unknown) => v == null || (typeof v === "object" && Object.keys(v).length === 0);
+  if (none(a) || none(b)) return none(a) && none(b);
+  if (typeof a !== "object" || typeof b !== "object") return a === b;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const [x, y] = [a as Record<string, unknown>, b as Record<string, unknown>];
+  return [...new Set([...Object.keys(x), ...Object.keys(y)])].every((k) => sameRule(x[k], y[k]));
+}
+
+/**
+ * The fields that changed, as the API's patch (`resources` and `env` go whole). Never one nobody touched:
+ * it would put back what it was when the form opened, over what somebody else saved since.
+ */
 export function settingsPatch(a: PreviewSettings, b: PreviewSettings): SettingsPatch {
-  const patch: Record<string, unknown> = {};
-  for (const k of Object.keys(b) as (keyof PreviewSettings)[]) if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) patch[k] = b[k];
+  const changed = (was: object, is: object) => Object.fromEntries(Object.entries(is).filter(([k, v]) => !sameRule((was as Record<string, unknown>)[k], v)));
+  const patch: Record<string, unknown> = changed(a, b);
+  for (const k of ["secrets", "github", "checks"] as const) if (patch[k]) patch[k] = changed(a[k] ?? {}, b[k]);
   return patch as SettingsPatch;
 }
 
@@ -261,7 +281,8 @@ function Form({
       widths: words(widths).map(Number),
       openapi: openapi.trim() || null,
       storybook: storybook.trim() || null,
-      story_runs: storyRuns,
+      // One is what's left out.
+      ...(storyRuns !== 1 || saved.checks.story_runs ? { story_runs: storyRuns } : {}),
       endpoints: words(endpoints),
       budget: { ...(s.checks.budget ?? { load_ms: 0, bytes: 0 }), routes: parseRouteBudgets(routeBudgets).routes },
       states: parseStates(states),
@@ -307,6 +328,14 @@ function Form({
     setBusy(true);
     setError(null);
     try {
+      const now = Date.now();
+      const old = sessionsGone(saved, patch, now);
+      const [previews, sessions] = await Promise.all([
+        goSooner(saved, patch) || endsLinks(saved, patch) ? previewsApi.list({ project: projectId }).catch(() => null) : null,
+        old ? previewsApi.projectSessions(projectId, { ...old, limit: 100 }).then((p) => ({ count: p.sessions.length, more: p.next !== null }), () => null) : null,
+      ]);
+      const loses = askedOnce(losesOf(saved, patch, { previews, sessions }, now));
+      if (loses && !(await confirmAction(`${loses.title} ${loses.says}`, { action: loses.action, danger: loses.danger }))) return;
       const rules = await previewsApi.putSettings(projectId, patch);
       onSaved(rules);
       // Rules saved that still wait on a lasting approval: said with Ask, and the form stays open.
@@ -337,7 +366,7 @@ function Form({
   return (
     <form
       noValidate
-      className="space-y-5 text-[12.5px]"
+      className="space-y-5 text-[13.5px]"
       onSubmit={(e) => {
         e.preventDefault();
         if (changed && !busy) void save();
@@ -349,21 +378,21 @@ function Form({
 
       <Section title="Which pull requests">
         <Field label="Branches" note="Globs on the pull request's branch, separated by commas. * is every branch.">
-          <input value={branches} onChange={(e) => setBranches(e.target.value)} className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+          <input value={branches} onChange={(e) => setBranches(e.target.value)} className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
         </Field>
         <Toggle label="Draft changes too" checked={s.drafts} onChange={(v) => set("drafts", v)} />
         <Toggle label="Only when asked" note="Only changes with [preview] in their title get one." checked={s.manual} onChange={(v) => set("manual", v)} />
         <Field label="Paths" note="A pull request must touch one of these, gitignore-style (apps/web/, *.ts). Empty is any path.">
-          <input value={paths} onChange={(e) => setPaths(e.target.value)} placeholder="any path" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+          <input value={paths} onChange={(e) => setPaths(e.target.value)} placeholder="any path" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
         </Field>
         <Field label="Ignored paths" note="Touching only these doesn't count (docs/, *.md).">
-          <input value={ignorePaths} onChange={(e) => setIgnorePaths(e.target.value)} className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+          <input value={ignorePaths} onChange={(e) => setIgnorePaths(e.target.value)} className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
         </Field>
         <Field label="Skipped authors" note="Globs on who opened it (dependabot[bot], *[bot] for every bot account).">
-          <input value={skipAuthors} onChange={(e) => setSkipAuthors(e.target.value)} placeholder="nobody" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+          <input value={skipAuthors} onChange={(e) => setSkipAuthors(e.target.value)} placeholder="nobody" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
         </Field>
         <p className="text-muted">
-          A pull request's title overrides these: <span className="font-mono text-[12px]">[skip preview]</span> skips it, <span className="font-mono text-[12px]">[preview]</span> asks for one.
+          A pull request's title overrides these: <span className="font-mono text-[13px]">[skip preview]</span> skips it, <span className="font-mono text-[13px]">[preview]</span> asks for one.
         </p>
       </Section>
 
@@ -373,7 +402,7 @@ function Form({
           <Choice value={s.data} options={["branch", "schema"]} onChange={(v) => set("data", v)} labels={{ branch: "Branch", schema: "Schema only" }} />
         </Field>
         {resources.length > 0 && looking !== "done" && (
-          <p className="text-[12px] text-muted">
+          <p className="text-[13px] text-muted">
             <button type="button" disabled={looking === "reading"} onClick={lookForPersonalData} className="text-accent hover:underline disabled:opacity-50">
               {looking === "reading" ? "Reading the columns…" : "Look for personal data that isn't masked"}
             </button>{" "}
@@ -398,12 +427,17 @@ function Form({
               // What's masked: the rules but keep, and what looks like people's data with no rule
               // (masked by default, rules or not), known once its columns were looked at.
               const ruled = Object.values(s.masking?.[id] ?? {}).filter((f) => f.trim() !== "keep").length;
-              const unmasked = unmaskedNote(r.kind, mode, looking === "done" && !unread ? ruled + suggestions.length : ruled || null);
+              const leftEmpty = !rule && s.data === "branch" && saved.empty?.some((x) => x.resource === id);
+              const unmasked = leftEmpty
+                ? r.kind === "search"
+                  ? "Protected, so previews get an empty one, with no index until the app makes one. Choose Branch to copy it, with what looks like people's data masked."
+                  : "Protected, so previews get an empty one. Choose Branch to copy it as it is, unmasked."
+                : unmaskedNote(r.kind, mode, looking === "done" && !unread ? ruled + suggestions.length : ruled || null);
               return (
                 <div key={id} className="border-t border-line first:border-t-0">
                   <div className="flex items-center gap-2 px-2.5 py-1.5">
                     <span className="min-w-0 flex-1 truncate">
-                      {names.get(id) ?? r.ref} <span className="text-[11px] text-subtle">{KIND_LABEL[r.kind]}</span>
+                      {names.get(id) ?? r.ref} <span className="text-[12.5px] text-subtle">{KIND_LABEL[r.kind]}</span>
                     </span>
                     <select
                       aria-label={`${names.get(id) ?? r.ref} in previews`}
@@ -415,9 +449,9 @@ function Form({
                         else delete map[id];
                         set("resources", map);
                       }}
-                      className={`${field} h-7 text-[12px]`}
+                      className={`${field} h-7 text-[13px]`}
                     >
-                      <option value="">Default ({s.data === "branch" ? "branch" : schema ? "schema only" : "skipped"})</option>
+                      <option value="">Default ({leftEmpty ? "empty, it's protected" : s.data === "branch" ? "branch" : schema ? "schema only" : "skipped"})</option>
                       <option value="branch">Branch</option>
                       {schema && <option value="schema">Schema only</option>}
                       {r.kind === "postgres" && <option value="subset">Subset</option>}
@@ -437,7 +471,7 @@ function Form({
                         }}
                       />
                       <SubsetSize projectId={projectId} resource={id} name={names.get(id) ?? r.ref} rule={s.subset?.[id]} />
-                      <p className="mt-1 text-[11px] text-subtle">
+                      <p className="mt-1 text-[12.5px] text-subtle">
                         Its structure, then some of its rows, every foreign key holding: one table per line, schema.table = all, none, a share (5%) or where &lt;condition&gt; (run on the parent as a role that only reads); * = the share of the rest (10%). Every row a kept row references comes too; schema.table = with schema.parent brings a table's rows with the parent's rows they reference (and none of its own): an order's items with the order.
                       </p>
                     </div>
@@ -454,12 +488,12 @@ function Form({
                           set("relations", map);
                         }}
                       />
-                      <p className="mt-1 text-[11px] text-subtle">
+                      <p className="mt-1 text-[12.5px] text-subtle">
                         Keys the database doesn't declare (an ORM's, with no foreign key), one per line: schema.table(column) -&gt; schema.table(key). A subset follows each as it follows a foreign key, and a mask on the key is carried to its column, so the two stay equal.
                       </p>
                     </div>
                   )}
-                  {unmasked && <p className="px-2.5 pb-1.5 text-[11px] text-soft">{unmasked}</p>}
+                  {unmasked && <p className="px-2.5 pb-1.5 text-[12.5px] text-soft">{unmasked}</p>}
                   {(r.kind === "nosql" || r.kind === "postgres" || r.kind === "search") && (
                     <div className="px-2.5 pb-2">
                       <LinesArea
@@ -480,7 +514,7 @@ function Form({
                           set("masking", map);
                         }}
                       />
-                      <p className="mt-1 text-[11px] text-subtle">
+                      <p className="mt-1 text-[12.5px] text-subtle">
                         {r.kind === "postgres"
                           ? "Rewritten in each preview's branch before anything serves it, one column per line: schema.table.column = null, redact, hash, email or fixed:<value>, or one that reads like the data: name, first_name, last_name, phone, address, street, city, postcode, or format (same length, separators and kinds of character). The same value gets the same output in every preview of the project. Inside a json or jsonb column: schema.table.column.profile.email = a rule (contacts.phone masks every contact's). A column that looks like people's data and has no rule here is masked too, with no rules at all as well: keep leaves one as it is. The parent is untouched."
                           : r.kind === "search"
@@ -488,7 +522,7 @@ function Form({
                             : "Masked in previews, one column per line: keyspace.table.column = mask function. A column that looks like people's data and has no rule is masked too: keep leaves one as it is. The parent is untouched."}
                       </p>
                       {suggestions.length > 0 && <MaskHints items={suggestions} onAdd={(add) => addMasks(id, add)} />}
-                      {unread && <p className="mt-1.5 text-[11px] text-subtle">Mask suggestions: {unread.why}</p>}
+                      {unread && <p className="mt-1.5 text-[12.5px] text-subtle">Mask suggestions: {unread.why}</p>}
                     </div>
                   )}
                 </div>
@@ -501,7 +535,7 @@ function Form({
             value={s.data_at ?? ""}
             onChange={(e) => set("data_at", e.target.value.trim() || null)}
             placeholder="now"
-            className={`${field} h-8 w-full font-mono text-[12px]`}
+            className={`${field} h-8 w-full font-mono text-[13px]`}
             spellCheck={false}
           />
         </Field>
@@ -543,7 +577,7 @@ function Form({
               value={s.budget_action ?? "notify"}
               disabled={!s.max_usd_month}
               onChange={(e) => set("budget_action", e.target.value as "notify" | "sleep")}
-              className={`${field} h-8 w-full text-[12px] disabled:opacity-50`}
+              className={`${field} h-8 w-full text-[13px] disabled:opacity-50`}
             >
               <option value="notify">Tell the project</option>
               <option value="sleep">Put previews to sleep</option>
@@ -556,7 +590,7 @@ function Form({
 
       <Section title="Secrets">
         <Field label="Inherit from" note="The secrets environment a preview's starts from.">
-          <input value={s.secrets.base} onChange={(e) => set("secrets", { ...s.secrets, base: e.target.value })} className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+          <input value={s.secrets.base} onChange={(e) => set("secrets", { ...s.secrets, base: e.target.value })} className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
         </Field>
         <Toggle
           label="Allow production's secrets"
@@ -565,7 +599,7 @@ function Form({
           onChange={(v) => set("secrets", { ...s.secrets, allow_production: v })}
         />
         {(s.secrets.allow_production || prod) && (
-          <p role="alert" className="flex gap-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">
+          <p role="alert" className="flex gap-2 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[13px] text-danger">
             <AlertTriangle className="mt-px size-3.5 shrink-0" strokeWidth={1.5} />
             {s.secrets.allow_production
               ? "Every preview's code runs with production's secrets: anyone who can push a branch can read them."
@@ -581,7 +615,7 @@ function Form({
                   placeholder="NAME"
                   value={k}
                   onChange={(e) => setEnv(env.map((x, j) => (j === i ? [e.target.value.toUpperCase(), x[1]] : x)))}
-                  className={`${field} h-8 w-2/5 min-w-0 font-mono text-[12px]`}
+                  className={`${field} h-8 w-2/5 min-w-0 font-mono text-[13px]`}
                   spellCheck={false}
                 />
                 <input
@@ -589,7 +623,7 @@ function Form({
                   placeholder="value or roll://ENV/KEY"
                   value={v}
                   onChange={(e) => setEnv(env.map((x, j) => (j === i ? [x[0], e.target.value] : x)))}
-                  className={`${field} h-8 min-w-0 flex-1 font-mono text-[12px]`}
+                  className={`${field} h-8 min-w-0 flex-1 font-mono text-[13px]`}
                   spellCheck={false}
                 />
                 {/* A credential pasted here would sit in the rules as text: offered a key in the
@@ -611,10 +645,10 @@ function Form({
                 </button>
               </div>
             ))}
-            <button type="button" onClick={() => setEnv([...env, ["", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg">
+            <button type="button" onClick={() => setEnv([...env, ["", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[13px] text-muted hover:bg-fg/[0.05] hover:text-fg">
               <Plus className="size-3.5" /> Add a variable
             </button>
-            {kept && <p className="text-[11.5px] text-muted">{kept}</p>}
+            {kept && <p className="text-[13px] text-muted">{kept}</p>}
           </div>
         </Field>
         <Field group label="Per branch" note="For previews of branches a glob matches (feat/payments-*), over the variables above.">
@@ -626,7 +660,7 @@ function Form({
                   placeholder="feat/*"
                   value={g}
                   onChange={(e) => setPerBranch(perBranch.map((x, j) => (j === i ? [e.target.value, x[1], x[2]] : x)))}
-                  className={`${field} h-8 w-1/4 min-w-0 font-mono text-[12px]`}
+                  className={`${field} h-8 w-1/4 min-w-0 font-mono text-[13px]`}
                   spellCheck={false}
                 />
                 <input
@@ -634,7 +668,7 @@ function Form({
                   placeholder="NAME"
                   value={k}
                   onChange={(e) => setPerBranch(perBranch.map((x, j) => (j === i ? [x[0], e.target.value.toUpperCase(), x[2]] : x)))}
-                  className={`${field} h-8 w-1/4 min-w-0 font-mono text-[12px]`}
+                  className={`${field} h-8 w-1/4 min-w-0 font-mono text-[13px]`}
                   spellCheck={false}
                 />
                 <input
@@ -642,7 +676,7 @@ function Form({
                   placeholder="value"
                   value={v}
                   onChange={(e) => setPerBranch(perBranch.map((x, j) => (j === i ? [x[0], x[1], e.target.value] : x)))}
-                  className={`${field} h-8 min-w-0 flex-1 font-mono text-[12px]`}
+                  className={`${field} h-8 min-w-0 flex-1 font-mono text-[13px]`}
                   spellCheck={false}
                 />
                 <button type="button" aria-label="Remove" onClick={() => setPerBranch(perBranch.filter((_, j) => j !== i))} className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
@@ -650,7 +684,7 @@ function Form({
                 </button>
               </div>
             ))}
-            <button type="button" onClick={() => setPerBranch([...perBranch, ["", "", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg">
+            <button type="button" onClick={() => setPerBranch([...perBranch, ["", "", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[13px] text-muted hover:bg-fg/[0.05] hover:text-fg">
               <Plus className="size-3.5" /> Add one for a branch
             </button>
           </div>
@@ -727,7 +761,7 @@ function Form({
             value={s.oauth_callback_path ?? ""}
             onChange={(e) => set("oauth_callback_path", e.target.value.trim() || null)}
             placeholder="/api/auth/callback/google"
-            className={`${field} h-8 w-full font-mono text-[12px]`}
+            className={`${field} h-8 w-full font-mono text-[13px]`}
             spellCheck={false}
           />
         </Field>
@@ -751,7 +785,7 @@ function Form({
         </Field>
         {(s.egress === "roll" || (s.egress_forks ?? "roll") === "roll") && (
           <Field group label="Allowed outside hosts" note="With roll only (for every preview, or a fork's), the hosts outside roll its code may still reach, through a proxy that refuses anything else (api.stripe.com, or *.sentry.io for its subdomains). What it refused is in the preview's activity.">
-            <input value={egressHosts} onChange={(e) => setEgressHosts(e.target.value)} placeholder="api.stripe.com, *.sentry.io" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+            <input value={egressHosts} onChange={(e) => setEgressHosts(e.target.value)} placeholder="api.stripe.com, *.sentry.io" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
           </Field>
         )}
       </Section>
@@ -806,7 +840,7 @@ function Form({
             onChange={(e) => setRouteBudgets(e.target.value)}
             placeholder={"GET /orders 300\nPOST /checkout 800"}
             rows={3}
-            className={`${field} w-full py-1.5 font-mono text-[12px]`}
+            className={`${field} w-full py-1.5 font-mono text-[13px]`}
             spellCheck={false}
           />
         </Field>
@@ -840,37 +874,37 @@ function Form({
         </Field>
         {(s.sign_off ?? "off") !== "off" && (
           <Field label="Who signs off" note="Members of this project who can open its previews, by handle (up to 10).">
-            <input value={signers} onChange={(e) => setSigners(e.target.value)} placeholder="@ada, @bob" aria-label="Who signs off" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+            <input value={signers} onChange={(e) => setSigners(e.target.value)} placeholder="@ada, @bob" aria-label="Who signs off" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
           </Field>
         )}
         {s.checks.screenshot && (
           <Field label="Other pages" note="Taken with / at each push and compared the same way (up to 10: /pricing, or another service's, admin:/users).">
-            <input value={pages} onChange={(e) => setPages(e.target.value)} placeholder="/ only" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+            <input value={pages} onChange={(e) => setPages(e.target.value)} placeholder="/ only" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
           </Field>
         )}
         {s.checks.screenshot && (
           <Field label="More widths" note="The first page at these widths too, each compared and reviewed like a page (up to 3: 768 for a tablet, 1920).">
-            <input value={widths} onChange={(e) => setWidths(e.target.value)} placeholder="desktop and phone only" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+            <input value={widths} onChange={(e) => setWidths(e.target.value)} placeholder="desktop and phone only" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
           </Field>
         )}
         {s.checks.screenshot && (
           <Field label="Endpoints" note="GET paths of the first service's, timed on the preview's data (the median of 10) and compared with main's: up to 5.">
-            <input value={endpoints} onChange={(e) => setEndpoints(e.target.value)} placeholder="/api/users, /api/orders" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+            <input value={endpoints} onChange={(e) => setEndpoints(e.target.value)} placeholder="/api/users, /api/orders" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
           </Field>
         )}
         {s.checks.screenshot && (
           <Field label="API document" note="A path of the first service's serving its OpenAPI document as JSON: its operations are compared with main's, a removed one named as breaking.">
-            <input value={openapi} onChange={(e) => setOpenapi(e.target.value)} placeholder="/openapi.json" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+            <input value={openapi} onChange={(e) => setOpenapi(e.target.value)} placeholder="/openapi.json" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
           </Field>
         )}
         {s.checks.screenshot && (
           <Field label="Storybook" note="The service that serves the preview's Storybook, and its path when not /: each story (up to 40) is taken alone, compared with main's and reviewed like a page.">
-            <input value={storybook} onChange={(e) => setStorybook(e.target.value)} placeholder="web:/storybook/" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+            <input value={storybook} onChange={(e) => setStorybook(e.target.value)} placeholder="web:/storybook/" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
           </Field>
         )}
         {s.checks.screenshot && storybook.trim() && (
           <Field label="Story runs" note="How many screenshot containers take the stories side by side, each up to 40, the pull request's touched stories first: 1 to 4. Each is billed as a browser run.">
-            <select value={storyRuns} onChange={(e) => setStoryRuns(Number(e.target.value))} className={`${field} h-8 w-24 text-[12px]`}>
+            <select value={storyRuns} onChange={(e) => setStoryRuns(Number(e.target.value))} className={`${field} h-8 w-24 text-[13px]`}>
               {[1, 2, 3, 4].map((n) => (
                 <option key={n} value={n}>
                   {n} · {n * 40}
@@ -904,7 +938,7 @@ function Form({
           <Field group label="Other browsers" note="The first page in Firefox and WebKit too (and WebKit at a phone's size, mobile Safari's engine), each compared with main's in that browser and reviewed like a page.">
             <div className="flex gap-4">
               {(["firefox", "webkit", "webkit-phone"] as const).map((b) => (
-                <label key={b} className="flex min-h-6 items-center gap-1.5 text-[12px] text-soft">
+                <label key={b} className="flex min-h-6 items-center gap-1.5 text-[13px] text-soft">
                   <input
                     type="checkbox"
                     checked={(s.checks.browsers ?? []).includes(b)}
@@ -918,7 +952,7 @@ function Form({
         )}
         {s.checks.screenshot && (
           <Field label="Page states" note="Pages reached by a few steps (a cart open, a dialog), each screenshotted and reviewed like a page: a JSON list of {name, page, steps}, steps {click: selector}, {type: [selector, text]}, {press: key} or {wait: ms}. Up to 3.">
-            <textarea value={states} onChange={(e) => setStates(e.target.value)} rows={3} placeholder='[{"name": "cart", "page": "/", "steps": [{"click": "#open-cart"}]}]' className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
+            <textarea value={states} onChange={(e) => setStates(e.target.value)} rows={3} placeholder='[{"name": "cart", "page": "/", "steps": [{"click": "#open-cart"}]}]' className={`${field} w-full py-1.5 font-mono text-[13px]`} spellCheck={false} />
           </Field>
         )}
         {s.checks.screenshot && <Flows projectId={projectId} signIns={saved.checks} />}
@@ -927,14 +961,14 @@ function Form({
             label="Flows' sign-ins"
             note={`Each service's flows sign in first with its own (an admin or an API service), by the service's name: a JSON object of {page, steps}, as a page state's. A typed text may be $NAME, a variable of the preview's; any other is kept sealed and shown as "***", which saving keeps. Never on a fork's preview. The first service's flows use the screenshots' sign-in where they have none here.`}
           >
-            <textarea aria-label="Flows' sign-ins" value={logins} onChange={(e) => setLogins(e.target.value)} rows={3} placeholder='{"admin": {"page": "/login", "steps": [{"type": ["#email", "$ADMIN_EMAIL"]}, {"type": ["#password", "$ADMIN_PASSWORD"]}, {"press": "Enter"}]}}' className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
+            <textarea aria-label="Flows' sign-ins" value={logins} onChange={(e) => setLogins(e.target.value)} rows={3} placeholder='{"admin": {"page": "/login", "steps": [{"type": ["#email", "$ADMIN_EMAIL"]}, {"type": ["#password", "$ADMIN_PASSWORD"]}, {"press": "Enter"}]}}' className={`${field} w-full py-1.5 font-mono text-[13px]`} spellCheck={false} />
           </Field>
         )}
         {s.checks.screenshot && (
           <Field group label="Flows in other browsers" note="Each flow replayed in Firefox and WebKit too, or in WebKit at a phone's size, each browser in runs of its own on fresh copies of the data, its checkpoints compared with main's in that browser and size. The runs go side by side with Chromium's, so a browser adds little time; each run's containers are charged. At a phone's size a step on what only a desktop shows fails, saying so.">
             <div className="flex flex-wrap gap-x-4 gap-y-1">
               {(["firefox", "webkit", "webkit-phone"] as const).map((b) => (
-                <label key={b} className="flex min-h-6 items-center gap-1.5 text-[12px] text-soft">
+                <label key={b} className="flex min-h-6 items-center gap-1.5 text-[13px] text-soft">
                   <input
                     type="checkbox"
                     checked={(s.checks.flow_browsers ?? []).includes(b)}
@@ -948,18 +982,18 @@ function Form({
         )}
         {s.checks.screenshot && (
           <Field label="Hidden in screenshots" note="CSS selectors blanked before each screenshot (a clock, an ad), one per line; animations always stop first.">
-            <textarea value={hide} onChange={(e) => setHide(e.target.value)} rows={2} placeholder=".clock" className={`${field} w-full py-1.5 font-mono text-[12px]`} spellCheck={false} />
+            <textarea value={hide} onChange={(e) => setHide(e.target.value)} rows={2} placeholder=".clock" className={`${field} w-full py-1.5 font-mono text-[13px]`} spellCheck={false} />
           </Field>
         )}
       </Section>
 
       <LastingAsks page={projectId} asks={asks} />
-      {error && !issuersError && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
+      {error && !issuersError && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">{error}</p>}
       <div className="flex justify-end gap-2">
-        <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
+        <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[13.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Cancel
         </button>
-        <button type="submit" disabled={!changed || busy} className="h-8 rounded-lg bg-fg px-3.5 text-[12.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
+        <button type="submit" disabled={!changed || busy} className="h-8 rounded-lg bg-fg px-3.5 text-[13.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
           {busy ? "Saving…" : "Save"}
         </button>
       </div>
@@ -971,11 +1005,11 @@ function Form({
 function MaskHints({ items, onAdd }: { items: MaskSuggestion[]; onAdd: (add: MaskSuggestion[]) => void }) {
   const [all, setAll] = useState(false);
   const shown = all ? items : items.slice(0, 5);
-  const add = "flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-accent hover:bg-fg/[0.05]";
+  const add = "flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[12.5px] text-accent hover:bg-fg/[0.05]";
   return (
     <div className="mt-2 rounded-md border border-line px-2 py-1.5">
       <div className="flex items-center gap-2">
-        <p className="min-w-0 flex-1 text-[11px] text-muted">These look like personal data and aren't masked</p>
+        <p className="min-w-0 flex-1 text-[12.5px] text-muted">These look like personal data and aren't masked</p>
         {items.length > 1 && (
           <button type="button" onClick={() => onAdd(items)} className={add}>
             Add all
@@ -985,7 +1019,7 @@ function MaskHints({ items, onAdd }: { items: MaskSuggestion[]; onAdd: (add: Mas
       <ul className="mt-0.5">
         {shown.map((x) => (
           <li key={x.path} className="flex items-center gap-2">
-            <span className="min-w-0 flex-1 truncate text-[11px] text-subtle" title={`${x.path}: ${x.why}${x.carries?.length ? `, carried to ${x.carries.join(", ")}` : ""}`}>
+            <span className="min-w-0 flex-1 truncate text-[12.5px] text-subtle" title={`${x.path}: ${x.why}${x.carries?.length ? `, carried to ${x.carries.join(", ")}` : ""}`}>
               <span className="font-mono text-soft">{x.path}</span> · {x.why} · <span className="font-mono">{x.rule}</span>
               {x.carries?.length ? <> · carried to <span className="font-mono">{x.carries.join(", ")}</span></> : null}
             </span>
@@ -996,7 +1030,7 @@ function MaskHints({ items, onAdd }: { items: MaskSuggestion[]; onAdd: (add: Mas
         ))}
       </ul>
       {items.length > shown.length && (
-        <button type="button" onClick={() => setAll(true)} className="mt-0.5 h-6 rounded-md px-1 text-[11px] text-muted hover:text-fg">
+        <button type="button" onClick={() => setAll(true)} className="mt-0.5 h-6 rounded-md px-1 text-[12.5px] text-muted hover:text-fg">
           {items.length - shown.length} more
         </button>
       )}
@@ -1016,20 +1050,20 @@ function DatabaseSource({ value, onChange }: { value: PreviewDatabase | null; on
       {value && (
         <div className="grid grid-cols-2 gap-3">
           <Field label="Neon project" note="Its id, from the project's settings.">
-            <input value={neon.project} onChange={(e) => edit({ project: e.target.value.trim() })} placeholder="wispy-pond-12345678" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+            <input value={neon.project} onChange={(e) => edit({ project: e.target.value.trim() })} placeholder="wispy-pond-12345678" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
           </Field>
           <Field label="Parent branch" note="A branch id (br-…). Empty: the default branch.">
             <input
               value={neon.parent ?? ""}
               onChange={(e) => edit({ parent: e.target.value.trim() || undefined })}
               placeholder="default branch"
-              className={`${field} h-8 w-full font-mono text-[12px]`}
+              className={`${field} h-8 w-full font-mono text-[13px]`}
               spellCheck={false}
             />
           </Field>
           <div className="col-span-2">
             <Field label="API key" note="A key in roll secrets, read by roll only to make and delete branches: never given to the preview's code.">
-              <input value={neon.key} onChange={(e) => edit({ key: e.target.value.trim() })} placeholder="roll://development/NEON_API_KEY" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+              <input value={neon.key} onChange={(e) => edit({ key: e.target.value.trim() })} placeholder="roll://development/NEON_API_KEY" className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
             </Field>
           </div>
         </div>
@@ -1041,7 +1075,7 @@ function DatabaseSource({ value, onChange }: { value: PreviewDatabase | null; on
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="space-y-3 border-t border-line pt-4">
-      <h3 className="text-[11.5px] font-medium text-subtle">{title}</h3>
+      <h3 className="text-[13px] font-medium text-subtle">{title}</h3>
       {children}
     </section>
   );
@@ -1057,10 +1091,10 @@ function Job({ label, note, job, placeholder, onChange }: { label: string; note:
   return (
     <div className="grid gap-2">
       <Field label={`${label} image`} note={note}>
-        <input value={job?.image ?? ""} placeholder={placeholder[0]} onChange={(e) => change({ image: e.target.value })} className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+        <input value={job?.image ?? ""} placeholder={placeholder[0]} onChange={(e) => change({ image: e.target.value })} className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
       </Field>
       <Field label={`${label} command`} note="sh -c in the pull request's tree, with the branches' DATABASE_URL, REDIS_URL and the rest.">
-        <input value={job?.run ?? ""} placeholder={placeholder[1]} onChange={(e) => change({ run: e.target.value })} className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />
+        <input value={job?.run ?? ""} placeholder={placeholder[1]} onChange={(e) => change({ run: e.target.value })} className={`${field} h-8 w-full font-mono text-[13px]`} spellCheck={false} />
       </Field>
     </div>
   );
@@ -1069,6 +1103,7 @@ function Job({ label, note, job, placeholder, onChange }: { label: string; note:
 /** The project's bypass secret for CI (acts at once, not on Save): shown once when made. */
 function Bypass({ projectId }: { projectId: string }) {
   const [state, setState] = useState<PreviewBypass | null>(null);
+  const [secret, setSecret] = useShownOnce<string>("the new secret");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -1083,7 +1118,9 @@ function Bypass({ projectId }: { projectId: string }) {
     setBusy(true);
     setError(null);
     try {
-      setState(await f());
+      const { secret, ...now } = await f();
+      setState(now);
+      setSecret(secret ?? undefined, { name: "The new secret for CI", end: () => previewsApi.deleteBypass(projectId).then(() => setState({ enabled: false, created_at: null, header: now.header })) });
       setCopied(false);
     } catch (e) {
       setError(errorText(e));
@@ -1092,24 +1129,32 @@ function Bypass({ projectId }: { projectId: string }) {
     }
   };
   const header = state?.header ?? "x-roll-preview-bypass";
-  const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
+  const rotate = async () => {
+    if (state?.enabled && !(await confirmAction("Make a new secret for CI? The old one stops at once, so tests can't open private previews until CI has the new one.", { action: "Make a new one", danger: false }))) return;
+    await act(() => previewsApi.rotateBypass(projectId));
+  };
+  const remove = async () => {
+    if (!(await confirmAction("Remove the secret for CI? Tests that send it can't open private previews any more.", { action: "Remove", danger: true }))) return;
+    await act(async () => (await previewsApi.deleteBypass(projectId), { enabled: false, created_at: null, header }));
+  };
+  const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[13px] text-muted transition-colors hover:text-fg disabled:opacity-50";
   return (
     <Field group label="Automation" note={`End-to-end tests in CI send this secret as the ${header} header to open private previews. Keep it in your CI's secrets.`}>
-      {state?.secret ? (
+      {secret ? (
         <span className="flex items-center gap-2">
-          <code className={`${field} flex h-8 min-w-0 flex-1 items-center break-all font-mono text-[12px]`}>{state.secret}</code>
+          <code className={`${field} flex h-8 min-w-0 flex-1 items-center break-all font-mono text-[13px]`}>{secret}</code>
           <button
             type="button"
             className={btn}
-            onClick={() => copyPlain(state.secret ?? "").then(() => setCopied(true), () => setCopied(false))}
+            onClick={() => copyPlain(secret).then(() => setCopied(true), () => setCopied(false))}
           >
             {copied ? "Copied" : "Copy"}
           </button>
         </span>
       ) : (
-        <span className="flex items-center gap-2 text-[12px] text-muted">
+        <span className="flex items-center gap-2 text-[13px] text-muted">
           {state === null ? "…" : state.enabled ? (state.made_by ? `A secret is set, made by ${state.made_by}.` : "A secret is set.") : "No secret."}
-          <button type="button" disabled={busy || state === null} className={btn} onClick={() => act(() => previewsApi.rotateBypass(projectId))}>
+          <button type="button" disabled={busy || state === null} className={btn} onClick={() => void rotate()}>
             {state?.enabled ? "Rotate" : "Create a secret"}
           </button>
           {state?.enabled && (
@@ -1117,15 +1162,15 @@ function Bypass({ projectId }: { projectId: string }) {
               type="button"
               disabled={busy}
               className={btn}
-              onClick={() => act(async () => (await previewsApi.deleteBypass(projectId), { enabled: false, created_at: null, header }))}
+              onClick={() => void remove()}
             >
               Remove
             </button>
           )}
         </span>
       )}
-      {state?.secret && <span className="mt-1 block text-[11px] text-subtle">Shown only now; the previous secret stopped working.</span>}
-      {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
+      {secret && <span className="mt-1 block text-[12.5px] text-subtle">Shown only now; the previous secret stopped working.</span>}
+      {error && <span role="alert" className="mt-1 block text-[12.5px] text-danger">{error}</span>}
     </Field>
   );
 }
@@ -1149,7 +1194,7 @@ function TrustedCi({ own, onOwn, rows, onRows, error }: { own: boolean; onOwn: (
   const [copied, setCopied] = useState(false);
   const edit = (i: number, patch: Partial<IssuerRow>) => onRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
   const github = own || rows.some((r) => r.issuer.trim() === GITHUB_ACTIONS_ISSUER);
-  const input = `${field} h-8 min-w-0 font-mono text-[12px]`;
+  const input = `${field} h-8 min-w-0 font-mono text-[13px]`;
   return (
     <Field group label="CI's own token" note="A job opens private previews with the short-lived OIDC token its CI signs for it, sent as the x-roll-preview-oidc header: nothing long-lived kept in CI. The secret keeps working beside it. Never a fork's preview.">
       <div className="space-y-2">
@@ -1173,22 +1218,22 @@ function TrustedCi({ own, onOwn, rows, onRows, error }: { own: boolean; onOwn: (
           <button
             type="button"
             onClick={() => onRows([...rows, { issuer: "", audience: PREVIEW_OIDC_AUDIENCE, subject: "", claims: "" }])}
-            className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg"
+            className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[13px] text-muted hover:bg-fg/[0.05] hover:text-fg"
           >
             <Plus className="size-3.5" strokeWidth={1.5} /> Other issuer
           </button>
         )}
-        {rows.length > 0 && <p className="text-[11px] text-subtle">Its URL (the token's iss), audience (aud), subject (sub, or a pattern with *, naming one tenant of a shared issuer) and other claims to match, as name = pattern pairs.</p>}
-        {error && <p role="alert" className="rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{error}</p>}
+        {rows.length > 0 && <p className="text-[12.5px] text-subtle">Its URL (the token's iss), audience (aud), subject (sub, or a pattern with *, naming one tenant of a shared issuer) and other claims to match, as name = pattern pairs.</p>}
+        {error && <p role="alert" className="rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[13px] text-danger">{error}</p>}
         {github && (
           <div className="rounded-lg border border-line-2">
             <div className="flex items-center gap-2 border-b border-line px-2.5 py-1">
-              <span className="min-w-0 flex-1 text-[11px] text-muted">The workflow</span>
-              <button type="button" className="h-6 rounded-md px-1.5 text-[11px] text-muted hover:text-fg" onClick={() => copyPlain(GITHUB_WORKFLOW).then(() => setCopied(true), () => setCopied(false))}>
+              <span className="min-w-0 flex-1 text-[12.5px] text-muted">The workflow</span>
+              <button type="button" className="h-6 rounded-md px-1.5 text-[12.5px] text-muted hover:text-fg" onClick={() => copyPlain(GITHUB_WORKFLOW).then(() => setCopied(true), () => setCopied(false))}>
                 {copied ? "Copied" : "Copy"}
               </button>
             </div>
-            <pre className="overflow-x-auto px-2.5 py-2 font-mono text-[11px] leading-relaxed text-soft">{GITHUB_WORKFLOW}</pre>
+            <pre className="overflow-x-auto px-2.5 py-2 font-mono text-[12.5px] leading-relaxed text-soft">{GITHUB_WORKFLOW}</pre>
           </div>
         )}
       </div>
@@ -1199,7 +1244,7 @@ function TrustedCi({ own, onOwn, rows, onRows, error }: { own: boolean; onOwn: (
 /** Deploy hooks (act at once, not on Save): a URL a headless CMS calls on publish, shown once when made. */
 function Hooks({ projectId }: { projectId: string }) {
   const [hooks, setHooks] = useState<PreviewHook[] | null>(null);
-  const [made, setMade] = useState<{ id: string; url: string } | null>(null);
+  const [made, setMade] = useShownOnce<{ id: string; url: string }>("the hook's address");
   const [name, setName] = useState("");
   const [globs, setGlobs] = useState("*");
   const [busy, setBusy] = useState(false);
@@ -1227,20 +1272,24 @@ function Hooks({ projectId }: { projectId: string }) {
     act(async () => {
       const r = await previewsApi.createHook(projectId, name.trim(), words(globs));
       setHooks((h) => [...(h ?? []), r.hook]);
-      setMade({ id: r.hook.id, url: new URL(r.path, ROLL_API).toString() });
+      setMade({ id: r.hook.id, url: new URL(r.path, ROLL_API).toString() }, {
+        name: `The deploy hook ${r.hook.name}`,
+        unseen: "its address",
+        end: () => previewsApi.deleteHook(projectId, r.hook.id).then(() => setHooks((all) => (all ?? []).filter((x) => x.id !== r.hook.id))),
+      });
       setCopied(false);
       setName("");
     });
-  const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
+  const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[13px] text-muted transition-colors hover:text-fg disabled:opacity-50";
   return (
     <Field group label="Deploy hooks" note="A headless CMS calls one when content is published: the project's previews of those branches build again at their heads, at most once a minute.">
       {hooks?.length ? (
         <ul className="mb-2 divide-y divide-line rounded-md border border-line-2">
           {hooks.map((h) => (
-            <li key={h.id} className="flex items-center gap-2 px-2.5 py-1.5 text-[12px]">
+            <li key={h.id} className="flex items-center gap-2 px-2.5 py-1.5 text-[13px]">
               <span title={h.name} className="min-w-0 truncate font-medium">{h.name}</span>
-              <span className="min-w-0 truncate font-mono text-[11px] text-muted">{h.branches.join(", ")}</span>
-              <span className="ml-auto shrink-0 text-[11px] text-subtle">
+              <span className="min-w-0 truncate font-mono text-[12.5px] text-muted">{h.branches.join(", ")}</span>
+              <span className="ml-auto shrink-0 text-[12.5px] text-subtle">
                 {h.made_by ? `by ${h.made_by} · ` : ""}
                 {h.fired_at ? `ran ${new Date(h.fired_at).toLocaleString()}` : "not run yet"}
               </span>
@@ -1249,13 +1298,14 @@ function Hooks({ projectId }: { projectId: string }) {
                 disabled={busy}
                 className={btn}
                 aria-label={`Delete the deploy hook ${h.name}`}
-                onClick={() =>
-                  act(async () => {
+                onClick={async () => {
+                  if (!(await confirmAction(`Delete the deploy hook ${h.name}? Its address stops working for good, so what calls it doesn't build previews any more.`, { action: "Delete", danger: true }))) return;
+                  void act(async () => {
                     await previewsApi.deleteHook(projectId, h.id);
                     setHooks((all) => (all ?? []).filter((x) => x.id !== h.id));
-                    if (made?.id === h.id) setMade(null);
-                  })
-                }
+                    if (made?.id === h.id) setMade(undefined);
+                  });
+                }}
               >
                 Delete
               </button>
@@ -1265,21 +1315,21 @@ function Hooks({ projectId }: { projectId: string }) {
       ) : null}
       {made && (
         <span className="mb-2 flex items-center gap-2">
-          <code title={made.url} className={`${field} flex h-8 min-w-0 flex-1 items-center truncate font-mono text-[12px]`}>{made.url}</code>
+          <code title={made.url} className={`${field} flex h-8 min-w-0 flex-1 items-center truncate font-mono text-[13px]`}>{made.url}</code>
           <button type="button" className={btn} onClick={() => copyPlain(made.url).then(() => setCopied(true), () => setCopied(false))}>
             {copied ? "Copied" : "Copy"}
           </button>
         </span>
       )}
-      {made && <span className="mb-2 block text-[11px] text-subtle">Shown only now: POST to it from the CMS's publish webhook. Anyone with it can rebuild these previews.</span>}
+      {made && <span className="mb-2 block text-[12.5px] text-subtle">Shown only now: POST to it from the CMS's publish webhook. Anyone with it can rebuild these previews.</span>}
       <span className="flex items-center gap-2" onKeyDown={enterSubmits(!busy && hooks !== null && !!name.trim() && words(globs).length > 0, () => void create())}>
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (Contentful)" aria-label="Deploy hook name" className={`${field} h-8 min-w-0 flex-1 text-[12px]`} />
-        <input value={globs} onChange={(e) => setGlobs(e.target.value)} aria-label="Deploy hook branches" className={`${field} h-8 w-40 font-mono text-[12px]`} spellCheck={false} />
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (Contentful)" aria-label="Deploy hook name" className={`${field} h-8 min-w-0 flex-1 text-[13px]`} />
+        <input value={globs} onChange={(e) => setGlobs(e.target.value)} aria-label="Deploy hook branches" className={`${field} h-8 w-40 font-mono text-[13px]`} spellCheck={false} />
         <button type="button" disabled={busy || hooks === null || !name.trim() || !words(globs).length} className={btn} onClick={create}>
           Make a hook
         </button>
       </span>
-      {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
+      {error && <span role="alert" className="mt-1 block text-[12.5px] text-danger">{error}</span>}
     </Field>
   );
 }
@@ -1292,10 +1342,10 @@ function OauthCallback({ uri }: { uri: string }) {
   return (
     <Field group label="OAuth sign-in" note="Add this redirect URI to your OAuth app once (Google, GitHub, any provider). Trusted previews get it as ROLL_OAUTH_REDIRECT_URI: use it as your app's redirect URI.">
       <span className="flex items-center gap-2">
-        <code className={`${field} flex h-8 min-w-0 flex-1 items-center break-all font-mono text-[12px]`}>{uri}</code>
+        <code className={`${field} flex h-8 min-w-0 flex-1 items-center break-all font-mono text-[13px]`}>{uri}</code>
         <button
           type="button"
-          className="h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg"
+          className="h-7 rounded-md border border-line-2 px-2.5 text-[13px] text-muted transition-colors hover:text-fg"
           onClick={() => copyPlain(uri).then(() => setCopied(true), () => setCopied(false))}
         >
           {copied ? "Copied" : "Copy"}
@@ -1307,7 +1357,7 @@ function OauthCallback({ uri }: { uri: string }) {
 
 /** `oauth_callback_paths`: a provider's authorize host → the app's path for its answer. */
 function OauthPaths({ rows, onRows }: { rows: [string, string][]; onRows: (r: [string, string][]) => void }) {
-  const input = `${field} h-8 min-w-0 flex-1 font-mono text-[12px]`;
+  const input = `${field} h-8 min-w-0 flex-1 font-mono text-[13px]`;
   const edit = (i: number, at: 0 | 1, v: string) => onRows(rows.map((r, j) => (j === i ? (at === 0 ? [v, r[1]] : [r[0], v]) : r)));
   return (
     <Field group label="By provider" note="A single-page app signs in the same way by sending the browser to /_roll/oauth/start?to=<authorize URL> on its own host (a provider listed here or a well-known one).">
@@ -1315,14 +1365,14 @@ function OauthPaths({ rows, onRows }: { rows: [string, string][]; onRows: (r: [s
         {rows.map(([host, path], i) => (
           <div key={i} className="flex items-center gap-1.5">
             <input aria-label="Provider host" placeholder="github.com" value={host} onChange={(e) => edit(i, 0, e.target.value)} className={input} spellCheck={false} />
-            <span aria-hidden className="text-[12px] text-subtle">→</span>
+            <span aria-hidden className="text-[13px] text-subtle">→</span>
             <input aria-label="App path" placeholder="/auth/github/callback" value={path} onChange={(e) => edit(i, 1, e.target.value)} className={input} spellCheck={false} />
             <button type="button" aria-label="Remove" onClick={() => onRows(rows.filter((_, j) => j !== i))} className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
               <X className="size-3.5" strokeWidth={1.5} />
             </button>
           </div>
         ))}
-        <button type="button" onClick={() => onRows([...rows, ["", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg">
+        <button type="button" onClick={() => onRows([...rows, ["", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[13px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           <Plus className="size-3.5" strokeWidth={1.5} /> Add a provider
         </button>
       </div>
@@ -1335,9 +1385,9 @@ function Field({ label, note, group, children }: { label: string; note?: string;
   const Tag = group ? "div" : "label";
   return (
     <Tag className="block" {...(group ? { role: "group", "aria-labelledby": id } : {})}>
-      <span id={id} className="mb-1 block text-[12px] font-medium">{label}</span>
+      <span id={id} className="mb-1 block text-[13px] font-medium">{label}</span>
       {children}
-      {note && <span className="mt-1 block text-[11px] text-subtle">{note}</span>}
+      {note && <span className="mt-1 block text-[12.5px] text-subtle">{note}</span>}
     </Tag>
   );
 }
@@ -1350,7 +1400,7 @@ function Num({ value, onChange, step = 1 }: { value: number; onChange: (v: numbe
       step={step}
       value={Number.isFinite(value) ? value : 0}
       onChange={(e) => onChange(e.target.value === "" ? 0 : Number(e.target.value))}
-      className={`${field} h-8 w-full font-mono text-[12px] tabular-nums`}
+      className={`${field} h-8 w-full font-mono text-[13px] tabular-nums`}
     />
   );
 }
@@ -1359,8 +1409,8 @@ function Toggle({ label, note, checked, onChange }: { label: string; note?: stri
   return (
     <label className="flex cursor-pointer items-start gap-3">
       <span className="min-w-0 flex-1">
-        <span className="block text-[12.5px] font-medium">{label}</span>
-        {note && <span className="block text-[11px] text-subtle">{note}</span>}
+        <span className="block text-[13.5px] font-medium">{label}</span>
+        {note && <span className="block text-[12.5px] text-subtle">{note}</span>}
       </span>
       <Switch checked={checked} onChange={onChange} />
     </label>
@@ -1377,7 +1427,7 @@ function Choice<T extends string>({ value, options, labels, onChange }: { value:
           role="radio"
           aria-checked={value === o}
           onClick={() => onChange(o)}
-          className={`h-7 rounded-md px-2.5 text-[12px] transition-colors ${value === o ? "bg-panel-3 text-fg" : "text-muted hover:text-fg"}`}
+          className={`h-7 rounded-md px-2.5 text-[13px] transition-colors ${value === o ? "bg-panel-3 text-fg" : "text-muted hover:text-fg"}`}
         >
           {labels[o]}
         </button>
@@ -1398,7 +1448,7 @@ function LinesArea({ lines, min, ...rest }: { lines: string; min: number } & Omi
       defaultValue={lines}
       rows={rows}
       onInput={(e) => setRows(height(e.currentTarget.value))}
-      className={`${field} w-full resize-y py-1.5 font-mono text-[11px]`}
+      className={`${field} w-full resize-y py-1.5 font-mono text-[12.5px]`}
       spellCheck={false}
     />
   );
@@ -1427,7 +1477,7 @@ function RelationsField({ label, relations, onChange }: { label: string; relatio
         }}
       />
       {bad.length > 0 && (
-        <p id={badId} role="alert" className="mt-1 text-[11px] text-danger">
+        <p id={badId} role="alert" className="mt-1 text-[12.5px] text-danger">
           Not taken in: a line is schema.table(column, …) -&gt; schema.table(column, …); not {bad.map((l) => `"${l}"`).join(", ")}.
         </p>
       )}
@@ -1458,7 +1508,7 @@ function SubsetField({ label, rule, onChange }: { label: string; rule: SubsetRul
         }}
       />
       {bad.length > 0 && (
-        <p id={badId} role="alert" className="mt-1 text-[11px] text-danger">
+        <p id={badId} role="alert" className="mt-1 text-[12.5px] text-danger">
           Not taken in: a line is schema.table = all, none, a share (5%), where &lt;condition&gt; or with &lt;parent&gt;; not {bad.map((l) => `"${l}"`).join(", ")}.
         </p>
       )}
@@ -1491,7 +1541,7 @@ function SubsetSize({ projectId, resource, name, rule }: { projectId: string; re
   };
   const e = read && read !== "reading" ? read.estimate : undefined;
   return (
-    <div className="mt-1 text-[11px]">
+    <div className="mt-1 text-[12.5px]">
       <button type="button" disabled={read === "reading"} onClick={estimate} className="text-accent hover:underline disabled:opacity-50">
         {read === "reading" ? "Reading its statistics…" : e ? "Estimate again" : "Estimate its size"}
       </button>{" "}
@@ -1508,7 +1558,7 @@ function SubsetSize({ projectId, resource, name, rule }: { projectId: string; re
                 : "Likely past the deadline, where the subset stops: give its tables smaller shares, or index the keys it follows down."}
             </p>
           )}
-          <table className="w-full font-mono text-[11px] text-muted">
+          <table className="w-full font-mono text-[12.5px] text-muted">
             <tbody>
               {e.tables.filter((t) => t.kept > 0).slice(0, 8).map((t) => (
                 <tr key={t.table}>

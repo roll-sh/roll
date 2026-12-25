@@ -12,11 +12,24 @@
 /** Why a proof is asked for: a change to the account (or a token), or an environment's step-up. */
 export type ReauthReason = "reauth_required" | "step_up_required";
 
-/** `asked` is the call that was refused (`POST /v1/access/tokens`), for the dialog to say what it's for. */
-type Confirm = (why: ReauthReason, asked?: string) => Promise<void>;
+/** `asked` is the call that was refused (`POST /v1/access/tokens`) and `what` what the person pressed (`toDo`), for the dialog to say what it's for. */
+type Confirm = (why: ReauthReason, asked?: string, what?: string) => Promise<void>;
 let confirmIdentity: Confirm | null = null;
 /** The proof being asked for now: calls refused together wait for the same one. */
 let asking: Promise<void> | null = null;
+
+/** What the person pressed, while its call is being started. */
+let doing: string | undefined;
+/** Starts `run`'s call and says what it does ("Open deploys again"), for the dialog, should it ask for a recent proof. Inside another, the outer one's words stand: it knows whose it is. */
+export function toDo<T>(what: string, run: () => Promise<T>): Promise<T> {
+  const was = doing;
+  doing ??= what;
+  try {
+    return run();
+  } finally {
+    doing = was;
+  }
+}
 
 export function onReauthRequired(f: Confirm | null) {
   confirmIdentity = f;
@@ -36,13 +49,14 @@ export function needsReauth(e: unknown): boolean {
 
 /** Run `once`; when it asks for a recent proof, ask the person to confirm, then run it once more. */
 export async function withReauth<T>(once: () => Promise<T>, asked?: string): Promise<T> {
+  const what = doing;
   try {
     return await once();
   } catch (e) {
     const why = reauthReason(e);
     if (!why || !confirmIdentity) throw e;
     if (!asking) {
-      const mine = confirmIdentity(why, asked).finally(() => {
+      const mine = (what ? confirmIdentity(why, asked, what) : confirmIdentity(why, asked)).finally(() => {
         if (asking === mine) asking = null;
       });
       asking = mine;

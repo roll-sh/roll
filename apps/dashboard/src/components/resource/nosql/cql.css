@@ -1,0 +1,272 @@
+/* CQL */
+.ns-does {
+  overflow: hidden;
+  margin-right: 8px;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-run {
+  margin-left: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.ns-run svg {
+  width: 14px;
+}
+.ns-run kbd {
+  margin-left: 2px;
+  font: 11px var(--font-geist-sans);
+  opacity: 0.55;
+}
+.ns-clock {
+  min-width: 38px;
+  color: var(--muted);
+  text-align: right;
+}
+.ns-editor {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  height: clamp(132px, calc(var(--lines) * 22px + 34px), 46cqh);
+  margin: 0 var(--pad) 14px;
+  transition: height 160ms var(--ease-out-soft);
+}
+.ns-editor :is(pre, textarea) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  background: none;
+  font: 13px/22px var(--font-geist-mono);
+  outline: none;
+  resize: none;
+  scrollbar-width: none;
+  tab-size: 2;
+  white-space: pre;
+}
+.ns-editor pre {
+  overflow: hidden;
+  color: var(--fg);
+  pointer-events: none;
+}
+.ns-editor pre > i {
+  position: absolute;
+  visibility: hidden;
+}
+.ns-editor textarea {
+  color: transparent;
+  caret-color: var(--fg);
+}
+.ns-editor textarea::placeholder {
+  color: var(--subtle);
+}
+.ns-editor textarea::selection {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.ns-editor [data-kind="key"] {
+  color: color-mix(in oklab, var(--kind) 78%, var(--fg));
+}
+.ns-editor [data-kind="value"] {
+  color: var(--soft);
+}
+.ns-editor [data-kind="note"] {
+  color: var(--subtle);
+}
+.ns-editor [data-lost] {
+  text-decoration: underline wavy var(--danger);
+  text-decoration-skip-ink: none;
+  text-underline-offset: 4px;
+}
+.ns-next {
+  position: absolute;
+  z-index: 3;
+  width: 260px;
+  margin: 2px 0 0 -10px;
+  padding: 4px;
+  border-radius: 10px;
+  font: 12.5px/18px var(--font-geist-mono);
+}
+.ns-next button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 28px;
+  gap: 12px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--soft);
+  cursor: pointer;
+}
+.ns-next button[data-cursor="true"] {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+.ns-next span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-next small {
+  margin-left: auto;
+  color: var(--subtle);
+  font: 12px var(--font-geist-sans);
+}
+.ns-answer {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.ns-answer > * {
+  transition: opacity 160ms 200ms;
+}
+.ns-answer[data-asking] > * {
+  opacity: 0.5;
+}
+.ns-answer > :first-child:not(.ns-rowsof) {
+  border-top: 1px solid var(--line);
+}
+.ns-wrong {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 16px var(--pad);
+}
+.ns-wrong p {
+  max-width: 90ch;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.ns-wrong small {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ns-written {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+.ns-written pre {
+  flex: 1;
+  padding: 16px var(--pad);
+  overflow: auto;
+  color: var(--soft);
+  font: 12.5px/20px var(--font-geist-mono);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.ns-written > button {
+  position: absolute;
+  top: 12px;
+  right: var(--pad);
+}
+.ns-trace[aria-pressed="true"] {
+  color: var(--accent);
+}
+.ns-foot .ns-two [data-bad] {
+  color: var(--danger);
+}
+.ns-foot .rp-place {
+  gap: 6px;
+  font-size: 12.5px;
+}
+.ns-notice {
+  flex: none;
+  padding: 9px var(--pad);
+  color: var(--muted);
+}
+.ns-foot .ns-two {
+  margin: 0 -4px 0 -4px;
+}
+.ns-foot .ns-two button {
+  height: 24px;
+  padding: 0 8px;
+}
+.ns-start {
+  display: grid;
+  justify-items: start;
+  padding: 18px var(--pad);
+  overflow: auto;
+}
+.ns-start h3 {
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.ns-start button {
+  display: flex;
+  align-items: center;
+  max-width: calc(100% + 18px);
+  height: 32px;
+  gap: 10px;
+  margin: 0 -9px;
+  padding: 0 9px;
+  border-radius: 7px;
+  color: var(--soft);
+  font: 12.5px var(--font-geist-mono);
+  cursor: pointer;
+  transition:
+    color 120ms,
+    background-color 120ms;
+}
+.ns-start button:hover {
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+  color: var(--fg);
+}
+.ns-start svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--subtle);
+  stroke-width: 1.5;
+}
+.ns-start span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-before {
+  width: min(440px, calc(100vw - 16px));
+}
+.ns-before button {
+  font: 12px var(--font-geist-mono);
+}
+.ns-before button:hover {
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+@media (pointer: coarse) {
+  .ns-run kbd {
+    display: none;
+  }
+  /* Under 16px a phone zooms in on what's typed. */
+  .ns-editor :is(pre, textarea) {
+    font-size: 16px;
+  }
+  .ns-start button,
+  .ns-before button {
+    height: 40px;
+  }
+}
+@container rb (max-width: 675px) {
+  .ns-does:not([data-changes]),
+  .ns-foot .ns-took {
+    display: none;
+  }
+  /* What changes something is said before it runs, also where there's little room. */
+  .ns-bar:has([data-changes]) .ns-end {
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .ns-does[data-changes] {
+    flex: 1 0 100%;
+    order: 1;
+    margin: 4px 0 0;
+    white-space: normal;
+  }
+}

@@ -7,6 +7,7 @@
  */
 import { formatJson, type MappedField, sortClause, type TableSort, timeFilter, type TimeRange } from "./search-docs";
 import type { SavedSpec } from "./search-api";
+import { openHref } from "@/components/resource/address";
 
 /** The query languages: KQL and ES|QL on Elasticsearch-flavor clusters, DQL and PPL on OpenSearch ones. */
 export type DiscoverMode = "kql" | "esql" | "dql" | "ppl";
@@ -171,10 +172,10 @@ export function pplText(s: Pick<DiscoverState, "view" | "timeField" | "range" | 
 }
 
 /** The table of an ES|QL (`columns`, `values`) or PPL (`schema`, `datarows`) answer. */
-export function pipedTable(resp: unknown): { columns: string[]; rows: unknown[][] } {
-  const r = (resp ?? {}) as { columns?: { name: string }[]; values?: unknown[][]; schema?: { name: string }[]; datarows?: unknown[][] };
+export function pipedTable(resp: unknown): { columns: string[]; types: string[]; rows: unknown[][] } {
+  const r = (resp ?? {}) as { columns?: { name: string; type: string }[]; values?: unknown[][]; schema?: { name: string; type: string }[]; datarows?: unknown[][] };
   const cols = r.columns ?? r.schema ?? [];
-  return { columns: cols.map((c) => c.name), rows: r.values ?? r.datarows ?? [] };
+  return { columns: cols.map((c) => c.name), types: cols.map((c) => c.type), rows: r.values ?? r.datarows ?? [] };
 }
 
 /** A request Discover sends, as the console takes it. A body that is text is sent as written
@@ -188,8 +189,8 @@ export interface EsRequest {
 /** A request as the console takes it: `METHOD path`, then its body. */
 export const requestText = (r: EsRequest) => `${r.method} ${r.path}\n${typeof r.body === "string" ? formatJson(r.body) : JSON.stringify(r.body, null, 2)}`;
 
-/** `POST /<view>/_search` with `body`. */
-export const viewSearch = (view: string, body: Record<string, unknown> | string): EsRequest => ({ method: "POST", path: `/${encodeURIComponent(view)}/_search`, body });
+/** `POST /<view>/_search` with `body`. The commas between several stay: a project's people may only send a path that hides nothing. */
+export const viewSearch = (view: string, body: Record<string, unknown> | string): EsRequest => ({ method: "POST", path: `/${encodeURIComponent(view).replace(/%2C/g, ",")}/_search`, body });
 
 /** The request a view sends. */
 export function viewRequest(s: DiscoverState, now: number, from = 0, zone = "UTC"): EsRequest {
@@ -313,7 +314,7 @@ export function appLogsHref(a: AppLogs): string {
   const pill = (field: string, value: string): DiscoverFilter => ({ field, value, negate: false });
   const filters = [pill("roll.service_id", a.service), ...(a.environment ? [pill("service.environment", a.environment)] : []), ...(a.deployment ? [pill("roll.deployment", a.deployment)] : [])];
   const s: DiscoverState = { view: a.stream, timeField: "@timestamp", mode: "kql", query: "", filters, range: { last: "15m" }, columns: ["log.level", "message"], sort: null };
-  return `/dashboard/search/${encodeURIComponent(a.cluster)}${stateToHash(s, null, true)}`;
+  return openHref(`search:${a.cluster}`, { place: "discover" }) + stateToHash(s, null, true);
 }
 
 /** [`stateToHash`] read back, what it doesn't hold (or holds wrongly) taken from `base`. */

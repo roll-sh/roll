@@ -15,6 +15,7 @@ import {
   type SearchSettings,
   type SearchUsageAll,
 } from "@/lib/search-api";
+import { stoppedDelete } from "@/lib/search-clusters";
 import { AppShell } from "../app-shell";
 import { ago, btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
 import { CredentialsOnce, keptNote, SearchStateDot, SettingsFields, stateLabel, useAction, useSearchClusters } from "./shared";
@@ -224,6 +225,19 @@ function ClusterList({
         <h2 className="text-[15px] font-medium">Clusters</h2>
         <span className="font-mono text-[12px] text-subtle">{clusters.length}</span>
       </div>
+      {clusters.map((c) => {
+        const why = stoppedDelete(c);
+        return (
+          why && (
+            <p key={c.id} className="border-b border-line px-5 py-3 text-[13px] text-muted">
+              <Link href={`/dashboard/search/${c.id}`} className="text-fg hover:underline">
+                {c.name}
+              </Link>{" "}
+              is here again: its {why}
+            </p>
+          )
+        );
+      })}
       <ul>
         {clusters.map((c) => {
           const on = c.status.state === "loaded";
@@ -310,7 +324,7 @@ function RecentlyDeleted({ deleted, onRestored }: { deleted: DeletedSearchCluste
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);
-      if (msg.includes("is taken")) setRenaming({ id: d.id, name: renaming?.id === d.id ? renaming.name : `${d.name}-restored` });
+      if (/is taken|isn't free/.test(msg)) setRenaming({ id: d.id, name: renaming?.id === d.id ? renaming.name : `${d.name}-restored` });
     } finally {
       setBusy(null);
     }
@@ -355,7 +369,7 @@ function RecentlyDeleted({ deleted, onRestored }: { deleted: DeletedSearchCluste
                     if (valid) restore(d, naming.name);
                   }}
                 >
-                  <span className="text-[12px] text-subtle">{d.name} is taken. Restore as</span>
+                  <span className="text-[12px] text-subtle">{d.name} isn't free. Restore as</span>
                   <input
                     autoFocus
                     value={naming.name}

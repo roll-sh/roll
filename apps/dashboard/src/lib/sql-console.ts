@@ -13,41 +13,67 @@ export function redactSql(sql: string): string {
     .replace(/(\w+:\/\/[^:/\s@'"]+:)[^@\s'"]+@/g, "$1…@");
 }
 
-/** The statements in `sql`, roughly (split on `;` outside quotes, dollar quotes and comments). */
-function statements(sql: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  for (let i = 0; i < sql.length; i++) {
-    const c = sql[i];
-    if (c === "'" || c === '"') {
-      const end = sql.indexOf(c, i + 1);
-      const to = end === -1 ? sql.length : end + 1;
-      cur += sql.slice(i, to);
-      i = to - 1;
-    } else if (c === "-" && sql[i + 1] === "-") {
-      const end = sql.indexOf("\n", i);
-      i = end === -1 ? sql.length : end;
-    } else if (c === "/" && sql[i + 1] === "*") {
-      const end = sql.indexOf("*/", i + 2);
-      i = end === -1 ? sql.length : end + 1;
-    } else if (c === "$") {
-      const tag = sql.slice(i).match(/^\$(\w*)\$/);
-      if (!tag) {
-        cur += c;
-        continue;
+export type Piece = { text: string; from: number; kind: "note" | "text" | "number" | "name" | "code" };
+const PIECES: readonly (readonly [Piece["kind"], RegExp])[] = [
+  ["note", /--[^\n\r]*/y],
+  // A backslash escapes in `E'…'` only, also in the part of it that goes on after a new line.
+  ["text", /[eE]'(?:[^'\\]|\\[\s\S]|''|'(?:[ \t\f\v]|--[^\n\r]*)*[\n\r](?:[ \t\n\r\f\v]|--[^\n\r]*)*')*'?/y],
+  ["text", /'(?:[^']|'')*'?/y],
+  ["name", /"(?:[^"]|"")*"?|[A-Za-z_\u0080-\uffff][\w$\u0080-\uffff]*/y],
+  // `$1`, which begins no quote.
+  ["number", /\d+(?:\.\d+)?|\$\d+/y],
+  ["code", /[ \t\n\r\f\v]+|[\s\S]/y],
+];
+/** SQL as Postgres takes it apart: what's a quote, a comment and a name decides where a statement ends. */
+export function pieces(sql: string): Piece[] {
+  const out: Piece[] = [];
+  for (let at = 0; at < sql.length; ) {
+    const from = at;
+    const add = (kind: Piece["kind"], to: number) => out.push({ kind, from, text: sql.slice(from, (at = to)) });
+    if (sql.startsWith("/*", at)) {
+      // They nest.
+      let depth = 0;
+      const mark = /\/\*|\*\//g;
+      mark.lastIndex = at;
+      for (let m; (m = mark.exec(sql)); ) if (!(depth += m[0] === "/*" ? 1 : -1)) break;
+      add("note", mark.lastIndex || sql.length);
+      continue;
+    }
+    const tag = /\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/y;
+    tag.lastIndex = at;
+    const quote = tag.exec(sql)?.[0];
+    if (quote) {
+      const end = sql.indexOf(quote, at + quote.length);
+      add("text", end < 0 ? sql.length : end + quote.length);
+      continue;
+    }
+    for (const [kind, is] of PIECES) {
+      is.lastIndex = at;
+      if (is.test(sql)) {
+        add(kind, is.lastIndex);
+        break;
       }
-      const end = sql.indexOf(tag[0], i + tag[0].length);
-      const to = end === -1 ? sql.length : end + tag[0].length;
-      cur += sql.slice(i, to);
-      i = to - 1;
-    } else if (c === ";") {
-      out.push(cur);
-      cur = "";
-    } else cur += c;
+    }
   }
-  out.push(cur);
-  return out.map((s) => s.trim()).filter(Boolean);
+  return out;
 }
+
+/** Its statements, without their comments. */
+export function statementPieces(sql: string): Piece[][] {
+  const out: Piece[][] = [[]];
+  for (const p of pieces(sql)) {
+    if (p.kind === "code" && p.text === ";") out.push([]);
+    else out.at(-1)!.push(p.kind === "note" ? { ...p, kind: "code", text: " " } : p);
+  }
+  return out.filter((s) => s.some((p) => p.text.trim()));
+}
+export const statements = (sql: string): string[] =>
+  statementPieces(sql).map((s) =>
+    s
+      .map((p) => p.text)
+      .join("")
+      .trim(),
+  );
 
 /**
  * What in `sql` can't be taken back, said as the question asks it: a `DROP` or `TRUNCATE`, and a

@@ -51,6 +51,7 @@ import { Route as DashboardAccessIndexRouteImport } from './routes/dashboard/acc
 import { Route as DashboardAccessApprovalsRouteImport } from './routes/dashboard/access/approvals'
 import { Route as DashboardAccessAuditRouteImport } from './routes/dashboard/access/audit'
 import { Route as DashboardAccessNewRouteImport } from './routes/dashboard/access/new'
+import { Route as DashboardAccessPolicyRouteImport } from './routes/dashboard/access/policy'
 import { Route as DashboardAccessSiteRouteImport } from './routes/dashboard/access/site'
 import { Route as DashboardAgentsSplatRouteImport } from './routes/dashboard/agents/$'
 import { Route as DashboardAgentsConnectRouteImport } from './routes/dashboard/agents/connect'
@@ -102,6 +103,7 @@ import { Route as OwnerRepoWorkNumberRouteImport } from './routes/$owner/$repo/w
 import { Route as AgentsSIdIndexRouteImport } from './routes/agents/s/$id/index'
 import { Route as AgentsSIdOpengraphImageRouteImport } from './routes/agents/s/$id/opengraph-image'
 import { Route as DashboardAccessTokensIdRouteImport } from './routes/dashboard/access/tokens.$id'
+import { Route as DashboardOpenKindSplatRouteImport } from './routes/dashboard/open/$kind/$'
 import { Route as DashboardOrgsOrgBillingRouteImport } from './routes/dashboard/orgs/$org/billing'
 import { Route as DashboardProjectsIdLogsRouteImport } from './routes/dashboard/projects/$id/logs'
 import { Route as DashboardProjectsIdMembersRouteImport } from './routes/dashboard/projects/$id/members'
@@ -110,8 +112,10 @@ import { Route as DashboardProjectsIdPreviewsRouteImport } from './routes/dashbo
 import { Route as DashboardProjectsIdSecretsRouteImport } from './routes/dashboard/projects/$id_/secrets'
 import { Route as DashboardQueuesQueuesIndexRouteImport } from './routes/dashboard/queues/queues/index'
 import { Route as DashboardStorageChar91Char93AccountsRouteImport } from './routes/dashboard/storage/[-]/accounts'
+import { Route as DashboardStorageChar91Char93AllRouteImport } from './routes/dashboard/storage/[-]/all'
 import { Route as DashboardStorageChar91Char93ApiRouteImport } from './routes/dashboard/storage/[-]/api'
 import { Route as DashboardStorageChar91Char93IamRouteImport } from './routes/dashboard/storage/[-]/iam'
+import { Route as DashboardStorageChar91Char93RolesRouteImport } from './routes/dashboard/storage/[-]/roles'
 import { Route as DashboardStorageChar91Char93SigninRouteImport } from './routes/dashboard/storage/[-]/signin'
 import { Route as OwnerRepoBlobRevSplatRouteImport } from './routes/$owner/$repo/blob/$rev/$'
 import { Route as OwnerRepoChangesNumberOpengraphImageRouteImport } from './routes/$owner/$repo/changes/$number/opengraph-image'
@@ -333,6 +337,11 @@ const DashboardAccessAuditRoute = DashboardAccessAuditRouteImport.update({
 const DashboardAccessNewRoute = DashboardAccessNewRouteImport.update({
   id: '/dashboard/access/new',
   path: '/dashboard/access/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DashboardAccessPolicyRoute = DashboardAccessPolicyRouteImport.update({
+  id: '/dashboard/access/policy',
+  path: '/dashboard/access/policy',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardAccessSiteRoute = DashboardAccessSiteRouteImport.update({
@@ -593,6 +602,11 @@ const DashboardAccessTokensIdRoute = DashboardAccessTokensIdRouteImport.update({
   path: '/dashboard/access/tokens/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DashboardOpenKindSplatRoute = DashboardOpenKindSplatRouteImport.update({
+  id: '/dashboard/open/$kind/$',
+  path: '/dashboard/open/$kind/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardOrgsOrgBillingRoute = DashboardOrgsOrgBillingRouteImport.update({
   id: '/dashboard/orgs/$org/billing',
   path: '/dashboard/orgs/$org/billing',
@@ -639,6 +653,12 @@ const DashboardStorageChar91Char93AccountsRoute =
     path: '/dashboard/storage/-/accounts',
     getParentRoute: () => rootRouteImport,
   } as any)
+const DashboardStorageChar91Char93AllRoute =
+  DashboardStorageChar91Char93AllRouteImport.update({
+    id: '/dashboard/storage/-/all',
+    path: '/dashboard/storage/-/all',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const DashboardStorageChar91Char93ApiRoute =
   DashboardStorageChar91Char93ApiRouteImport.update({
     id: '/dashboard/storage/-/api',
@@ -649,6 +669,12 @@ const DashboardStorageChar91Char93IamRoute =
   DashboardStorageChar91Char93IamRouteImport.update({
     id: '/dashboard/storage/-/iam',
     path: '/dashboard/storage/-/iam',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const DashboardStorageChar91Char93RolesRoute =
+  DashboardStorageChar91Char93RolesRouteImport.update({
+    id: '/dashboard/storage/-/roles',
+    path: '/dashboard/storage/-/roles',
     getParentRoute: () => rootRouteImport,
   } as any)
 const DashboardStorageChar91Char93SigninRoute =
@@ -749,6 +775,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/access/policy': typeof DashboardAccessPolicyRoute
   '/dashboard/access/site': typeof DashboardAccessSiteRoute
   '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
@@ -798,6 +825,7 @@ export interface FileRoutesByFullPath {
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
+  '/dashboard/open/$kind/$': typeof DashboardOpenKindSplatRoute
   '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
   '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
   '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
@@ -805,8 +833,10 @@ export interface FileRoutesByFullPath {
   '/dashboard/projects/$id/previews': typeof DashboardProjectsIdPreviewsRoute
   '/dashboard/projects/$id/secrets': typeof DashboardProjectsIdSecretsRoute
   '/dashboard/storage/-/accounts': typeof DashboardStorageChar91Char93AccountsRoute
+  '/dashboard/storage/-/all': typeof DashboardStorageChar91Char93AllRoute
   '/dashboard/storage/-/api': typeof DashboardStorageChar91Char93ApiRoute
   '/dashboard/storage/-/iam': typeof DashboardStorageChar91Char93IamRoute
+  '/dashboard/storage/-/roles': typeof DashboardStorageChar91Char93RolesRoute
   '/dashboard/storage/-/signin': typeof DashboardStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
@@ -863,6 +893,7 @@ export interface FileRoutesByTo {
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/access/policy': typeof DashboardAccessPolicyRoute
   '/dashboard/access/site': typeof DashboardAccessSiteRoute
   '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
@@ -912,6 +943,7 @@ export interface FileRoutesByTo {
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
+  '/dashboard/open/$kind/$': typeof DashboardOpenKindSplatRoute
   '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
   '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
   '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
@@ -919,8 +951,10 @@ export interface FileRoutesByTo {
   '/dashboard/projects/$id/previews': typeof DashboardProjectsIdPreviewsRoute
   '/dashboard/projects/$id/secrets': typeof DashboardProjectsIdSecretsRoute
   '/dashboard/storage/-/accounts': typeof DashboardStorageChar91Char93AccountsRoute
+  '/dashboard/storage/-/all': typeof DashboardStorageChar91Char93AllRoute
   '/dashboard/storage/-/api': typeof DashboardStorageChar91Char93ApiRoute
   '/dashboard/storage/-/iam': typeof DashboardStorageChar91Char93IamRoute
+  '/dashboard/storage/-/roles': typeof DashboardStorageChar91Char93RolesRoute
   '/dashboard/storage/-/signin': typeof DashboardStorageChar91Char93SigninRoute
   '/$owner/$repo/changes': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci': typeof OwnerRepoCiIndexRoute
@@ -979,6 +1013,7 @@ export interface FileRoutesById {
   '/dashboard/access/approvals': typeof DashboardAccessApprovalsRoute
   '/dashboard/access/audit': typeof DashboardAccessAuditRoute
   '/dashboard/access/new': typeof DashboardAccessNewRoute
+  '/dashboard/access/policy': typeof DashboardAccessPolicyRoute
   '/dashboard/access/site': typeof DashboardAccessSiteRoute
   '/dashboard/agents/$': typeof DashboardAgentsSplatRoute
   '/dashboard/agents/connect': typeof DashboardAgentsConnectRoute
@@ -1028,6 +1063,7 @@ export interface FileRoutesById {
   '/$owner/$repo/work/$number': typeof OwnerRepoWorkNumberRouteWithChildren
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
+  '/dashboard/open/$kind/$': typeof DashboardOpenKindSplatRoute
   '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
   '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
   '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
@@ -1035,8 +1071,10 @@ export interface FileRoutesById {
   '/dashboard/projects/$id/previews': typeof DashboardProjectsIdPreviewsRoute
   '/dashboard/projects/$id_/secrets': typeof DashboardProjectsIdSecretsRoute
   '/dashboard/storage/-/accounts': typeof DashboardStorageChar91Char93AccountsRoute
+  '/dashboard/storage/-/all': typeof DashboardStorageChar91Char93AllRoute
   '/dashboard/storage/-/api': typeof DashboardStorageChar91Char93ApiRoute
   '/dashboard/storage/-/iam': typeof DashboardStorageChar91Char93IamRoute
+  '/dashboard/storage/-/roles': typeof DashboardStorageChar91Char93RolesRoute
   '/dashboard/storage/-/signin': typeof DashboardStorageChar91Char93SigninRoute
   '/$owner/$repo/changes/': typeof OwnerRepoChangesIndexRoute
   '/$owner/$repo/ci/': typeof OwnerRepoCiIndexRoute
@@ -1096,6 +1134,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
+    | '/dashboard/access/policy'
     | '/dashboard/access/site'
     | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
@@ -1145,6 +1184,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
+    | '/dashboard/open/$kind/$'
     | '/dashboard/orgs/$org/billing'
     | '/dashboard/projects/$id/logs'
     | '/dashboard/projects/$id/members'
@@ -1152,8 +1192,10 @@ export interface FileRouteTypes {
     | '/dashboard/projects/$id/previews'
     | '/dashboard/projects/$id/secrets'
     | '/dashboard/storage/-/accounts'
+    | '/dashboard/storage/-/all'
     | '/dashboard/storage/-/api'
     | '/dashboard/storage/-/iam'
+    | '/dashboard/storage/-/roles'
     | '/dashboard/storage/-/signin'
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
@@ -1210,6 +1252,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
+    | '/dashboard/access/policy'
     | '/dashboard/access/site'
     | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
@@ -1259,6 +1302,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
+    | '/dashboard/open/$kind/$'
     | '/dashboard/orgs/$org/billing'
     | '/dashboard/projects/$id/logs'
     | '/dashboard/projects/$id/members'
@@ -1266,8 +1310,10 @@ export interface FileRouteTypes {
     | '/dashboard/projects/$id/previews'
     | '/dashboard/projects/$id/secrets'
     | '/dashboard/storage/-/accounts'
+    | '/dashboard/storage/-/all'
     | '/dashboard/storage/-/api'
     | '/dashboard/storage/-/iam'
+    | '/dashboard/storage/-/roles'
     | '/dashboard/storage/-/signin'
     | '/$owner/$repo/changes'
     | '/$owner/$repo/ci'
@@ -1325,6 +1371,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/approvals'
     | '/dashboard/access/audit'
     | '/dashboard/access/new'
+    | '/dashboard/access/policy'
     | '/dashboard/access/site'
     | '/dashboard/agents/$'
     | '/dashboard/agents/connect'
@@ -1374,6 +1421,7 @@ export interface FileRouteTypes {
     | '/$owner/$repo/work/$number'
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
+    | '/dashboard/open/$kind/$'
     | '/dashboard/orgs/$org/billing'
     | '/dashboard/projects/$id/logs'
     | '/dashboard/projects/$id/members'
@@ -1381,8 +1429,10 @@ export interface FileRouteTypes {
     | '/dashboard/projects/$id/previews'
     | '/dashboard/projects/$id_/secrets'
     | '/dashboard/storage/-/accounts'
+    | '/dashboard/storage/-/all'
     | '/dashboard/storage/-/api'
     | '/dashboard/storage/-/iam'
+    | '/dashboard/storage/-/roles'
     | '/dashboard/storage/-/signin'
     | '/$owner/$repo/changes/'
     | '/$owner/$repo/ci/'
@@ -1433,6 +1483,7 @@ export interface RootRouteChildren {
   DashboardAccessApprovalsRoute: typeof DashboardAccessApprovalsRoute
   DashboardAccessAuditRoute: typeof DashboardAccessAuditRoute
   DashboardAccessNewRoute: typeof DashboardAccessNewRoute
+  DashboardAccessPolicyRoute: typeof DashboardAccessPolicyRoute
   DashboardAccessSiteRoute: typeof DashboardAccessSiteRoute
   DashboardAgentsSplatRoute: typeof DashboardAgentsSplatRoute
   DashboardAgentsConnectRoute: typeof DashboardAgentsConnectRoute
@@ -1472,11 +1523,14 @@ export interface RootRouteChildren {
   DashboardStorageIndexRoute: typeof DashboardStorageIndexRoute
   AgentsSIdOpengraphImageRoute: typeof AgentsSIdOpengraphImageRoute
   DashboardAccessTokensIdRoute: typeof DashboardAccessTokensIdRoute
+  DashboardOpenKindSplatRoute: typeof DashboardOpenKindSplatRoute
   DashboardOrgsOrgBillingRoute: typeof DashboardOrgsOrgBillingRoute
   DashboardProjectsIdSecretsRoute: typeof DashboardProjectsIdSecretsRoute
   DashboardStorageChar91Char93AccountsRoute: typeof DashboardStorageChar91Char93AccountsRoute
+  DashboardStorageChar91Char93AllRoute: typeof DashboardStorageChar91Char93AllRoute
   DashboardStorageChar91Char93ApiRoute: typeof DashboardStorageChar91Char93ApiRoute
   DashboardStorageChar91Char93IamRoute: typeof DashboardStorageChar91Char93IamRoute
+  DashboardStorageChar91Char93RolesRoute: typeof DashboardStorageChar91Char93RolesRoute
   DashboardStorageChar91Char93SigninRoute: typeof DashboardStorageChar91Char93SigninRoute
   AgentsSIdIndexRoute: typeof AgentsSIdIndexRoute
   DashboardQueuesQueuesIndexRoute: typeof DashboardQueuesQueuesIndexRoute
@@ -1780,6 +1834,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/access/new'
       fullPath: '/dashboard/access/new'
       preLoaderRoute: typeof DashboardAccessNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/access/policy': {
+      id: '/dashboard/access/policy'
+      path: '/dashboard/access/policy'
+      fullPath: '/dashboard/access/policy'
+      preLoaderRoute: typeof DashboardAccessPolicyRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/access/site': {
@@ -2139,6 +2200,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardAccessTokensIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dashboard/open/$kind/$': {
+      id: '/dashboard/open/$kind/$'
+      path: '/dashboard/open/$kind/$'
+      fullPath: '/dashboard/open/$kind/$'
+      preLoaderRoute: typeof DashboardOpenKindSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dashboard/orgs/$org/billing': {
       id: '/dashboard/orgs/$org/billing'
       path: '/dashboard/orgs/$org/billing'
@@ -2195,6 +2263,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardStorageChar91Char93AccountsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dashboard/storage/-/all': {
+      id: '/dashboard/storage/-/all'
+      path: '/dashboard/storage/-/all'
+      fullPath: '/dashboard/storage/-/all'
+      preLoaderRoute: typeof DashboardStorageChar91Char93AllRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dashboard/storage/-/api': {
       id: '/dashboard/storage/-/api'
       path: '/dashboard/storage/-/api'
@@ -2207,6 +2282,13 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/storage/-/iam'
       fullPath: '/dashboard/storage/-/iam'
       preLoaderRoute: typeof DashboardStorageChar91Char93IamRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dashboard/storage/-/roles': {
+      id: '/dashboard/storage/-/roles'
+      path: '/dashboard/storage/-/roles'
+      fullPath: '/dashboard/storage/-/roles'
+      preLoaderRoute: typeof DashboardStorageChar91Char93RolesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/storage/-/signin': {
@@ -2418,6 +2500,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardAccessApprovalsRoute: DashboardAccessApprovalsRoute,
   DashboardAccessAuditRoute: DashboardAccessAuditRoute,
   DashboardAccessNewRoute: DashboardAccessNewRoute,
+  DashboardAccessPolicyRoute: DashboardAccessPolicyRoute,
   DashboardAccessSiteRoute: DashboardAccessSiteRoute,
   DashboardAgentsSplatRoute: DashboardAgentsSplatRoute,
   DashboardAgentsConnectRoute: DashboardAgentsConnectRoute,
@@ -2457,12 +2540,16 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardStorageIndexRoute: DashboardStorageIndexRoute,
   AgentsSIdOpengraphImageRoute: AgentsSIdOpengraphImageRoute,
   DashboardAccessTokensIdRoute: DashboardAccessTokensIdRoute,
+  DashboardOpenKindSplatRoute: DashboardOpenKindSplatRoute,
   DashboardOrgsOrgBillingRoute: DashboardOrgsOrgBillingRoute,
   DashboardProjectsIdSecretsRoute: DashboardProjectsIdSecretsRoute,
   DashboardStorageChar91Char93AccountsRoute:
     DashboardStorageChar91Char93AccountsRoute,
+  DashboardStorageChar91Char93AllRoute: DashboardStorageChar91Char93AllRoute,
   DashboardStorageChar91Char93ApiRoute: DashboardStorageChar91Char93ApiRoute,
   DashboardStorageChar91Char93IamRoute: DashboardStorageChar91Char93IamRoute,
+  DashboardStorageChar91Char93RolesRoute:
+    DashboardStorageChar91Char93RolesRoute,
   DashboardStorageChar91Char93SigninRoute:
     DashboardStorageChar91Char93SigninRoute,
   AgentsSIdIndexRoute: AgentsSIdIndexRoute,

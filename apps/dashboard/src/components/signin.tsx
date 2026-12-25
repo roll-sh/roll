@@ -95,6 +95,8 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   // Someone is in a field: a bot on the card reads along.
   const [typing, setTyping] = useState(false);
   const to = safeReturn(returnTo);
+  // Sent here by an invite's link: only the address it went to can answer it.
+  const forInvite = to === "/dashboard/invites";
   // Where a sign-in lands: a mail's link remembers where its person was going.
   // An OAuth page that sent its person here comes first when the return_to was too long to carry.
   const dest = useRef(to === "/dashboard" ? (peekReturn() ?? to) : to);
@@ -301,7 +303,9 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
                         : "Signing you in…"
                       : invited && invited !== "invalid"
                         ? `You're invited as ${invited.email}.`
-                        : "The cloud your agents ship to."}
+                        : forInvite
+                          ? "Use the address your invite was sent to."
+                          : "The cloud your agents ship to."}
           </p>
         </div>
         <SignInCrew step={crew} state={busy ? "thinking" : state} />
@@ -375,6 +379,7 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
             <div className="space-y-4">
               <p className="text-[12.5px] leading-relaxed text-muted">
                 roll is in beta, and we let people in a few at a time. When you&apos;re in, sign in here the same way and your account is made.
+                {forInvite && " Your invite runs out after 7 days: if that's before you're in, ask for a new link."}
               </p>
               <button onClick={() => setCurrent({ kind: "start" })} className={button}>
                 Use another address

@@ -1,0 +1,101 @@
+/* The list of names, a value beside each: folders, rows and bars. Where it stands and what's beside it is each page's. */
+.sk-list { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.sk-tools { display: flex; flex: none; align-items: center; gap: 8px; height: clamp(70px, 9.4cqh, 104px); }
+.sk-find {
+  display: flex; align-items: center; gap: 8px; width: clamp(180px, 24cqw, 300px); height: 32px; margin-left: -10px; padding: 0 9px 0 10px;
+  border-radius: 8px; background: color-mix(in oklab, var(--fg) 4.5%, transparent); color: var(--subtle); transition: background-color 120ms;
+}
+.sk-find:focus-within { background: color-mix(in oklab, var(--fg) 8%, transparent); }
+.sk-find input { flex: 1; min-width: 0; outline: none; color: var(--fg); }
+.sk-find input::placeholder { color: var(--muted); }
+.sk-find svg { flex: none; width: 14px; height: 14px; }
+.sk-find kbd { font: 11px var(--font-geist-mono); }
+.sk-find button { display: grid; place-items: center; width: 24px; height: 24px; margin-right: -5px; cursor: pointer; }
+.sk-end { margin-left: auto; }
+
+/* One thing scrolls, both ways: with more environments than fit, the names stay and the rest goes by. */
+.sk-table {
+  --cols: minmax(190px, 2.35fr) repeat(var(--envs), minmax(96px, 1fr)) 84px;
+  /* The same for every row, whatever is in it. */
+  --least: calc(280px + var(--envs) * 102px);
+  flex: 1; min-height: 0; margin: 0 -10px; padding: 0 10px 40px; overflow: auto; overscroll-behavior: contain; scrollbar-width: none;
+  mask-image: linear-gradient(#000 calc(100% - 40px), transparent);
+}
+.sk-columns, .sk-row, .sk-folder { display: grid; grid-template-columns: var(--cols); align-items: center; gap: 6px; width: 100%; min-width: var(--least); }
+.sk-columns { position: sticky; top: 0; z-index: 2; height: 30px; margin-bottom: 6px; border-bottom: 1px solid var(--line-2); background: var(--canvas); color: var(--muted); font-size: 12px; }
+.sk-columns > span { display: flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; }
+.sk-columns > span > span { overflow: hidden; text-overflow: ellipsis; }
+.sk-columns > span:not(:first-child) { padding-left: 9px; }
+.sk-columns [data-asked] { color: var(--fg); font-weight: 520; }
+.sk-columns svg { flex: none; width: 11px; height: 11px; color: var(--subtle); }
+.sk-row, .sk-folder { position: relative; height: 38px; text-align: left; cursor: pointer; }
+.sk-row { content-visibility: auto; contain-intrinsic-height: 38px; }
+.sk-row, .sk-folder { border-radius: 8px; transition: background-color 100ms; }
+.sk-row:hover, .sk-folder:hover { background: color-mix(in oklab, var(--fg) 3.5%, transparent); box-shadow: -10px 0 0 color-mix(in oklab, var(--fg) 3.5%, transparent), 10px 0 0 color-mix(in oklab, var(--fg) 3.5%, transparent); }
+.sk-row[data-open] { background: color-mix(in oklab, var(--accent) 12%, transparent); box-shadow: -10px 0 0 color-mix(in oklab, var(--accent) 12%, transparent), 10px 0 0 color-mix(in oklab, var(--accent) 12%, transparent); }
+.sk-cell { display: flex; align-items: center; min-width: 0; padding-left: calc(var(--depth, 0) * 20px); }
+.sk-cell .sk-name { display: flex; align-items: center; min-width: 0; min-height: 28px; outline-offset: 2px; white-space: nowrap; cursor: pointer; }
+.sk-name code { overflow: hidden; font-size: 12.5px; text-overflow: ellipsis; }
+.sk-name > small { margin-left: 9px; color: var(--muted); font-size: 12px; }
+.sk-name i { color: var(--subtle); font-size: 12px; font-style: normal; }
+.sk-bar, .sk-gap { display: flex; align-items: center; gap: 6px; min-width: 0; height: 26px; padding: 0 9px; overflow: hidden; border-radius: 6px; font-size: 12px; white-space: nowrap; }
+.sk-bar { background: color-mix(in oklab, var(--kind) 11%, transparent); color: var(--muted); }
+.sk-bar :is(b, span, small) { overflow: hidden; text-overflow: ellipsis; }
+/* How it gets its login stands beside where it's from, or not at all: what doesn't fit goes to a line nobody sees. */
+.sk-bar { flex-wrap: wrap; align-content: flex-start; line-height: 26px; }
+.sk-of { display: flex; align-items: center; gap: 6px; max-width: 100%; }
+.sk-bar b { color: var(--soft); font-weight: 450; }
+.sk-bar small { color: var(--muted); font-size: inherit; }
+.sk-bar[data-bad] { background: color-mix(in oklab, var(--danger) 10%, transparent); color: var(--danger); }
+.sk-blank { padding-left: 9px; color: var(--subtle); }
+.sk-blank svg { width: 12px; height: 12px; }
+.sk-gap { border: 1px dashed var(--line-3); color: var(--subtle); cursor: pointer; transition: color 120ms, border-color 120ms; }
+.sk-gap > span { overflow: hidden; text-overflow: ellipsis; }
+.sk-gap svg { flex: none; width: 12px; height: 12px; margin-left: auto; opacity: 0; }
+.sk-gap:disabled { cursor: default; }
+.sk-gap:not(:disabled):hover { border-color: var(--subtle); color: var(--fg); }
+.sk-gap:is(:hover, :focus-visible) svg { opacity: 1; }
+.sk-gap[data-bad] { border-color: color-mix(in oklab, var(--danger) 50%, transparent); color: var(--danger); }
+.sk-last { padding-left: 9px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.sk-folder .sk-name > svg { flex: none; width: 14px; height: 14px; color: var(--subtle); }
+.sk-folder .sk-name { gap: 8px; }
+.sk-folder .sk-name > svg:first-child { margin-left: -2px; transition: rotate 120ms; }
+.sk-folder [aria-expanded="true"] > svg:first-child { rotate: 90deg; }
+.sk-folder .sk-name > svg.sk-shut { width: 12px; height: 12px; }
+.sk-folder b { overflow: hidden; font-weight: 520; text-overflow: ellipsis; }
+.sk-folder .sk-name > small { margin: 0; }
+.sk-holes { padding-left: 10px; color: var(--danger); font-size: 12px; white-space: nowrap; }
+/* The names stay while the environments go by. */
+@container rb (min-width: 821px) {
+  .sk-table[data-wide] :is(.sk-row, .sk-folder) > .sk-cell, .sk-table[data-wide] .sk-columns > :first-child { position: sticky; left: -10px; z-index: 1; align-self: stretch; margin-left: -10px; padding-left: calc(10px + var(--depth, 0) * 20px); background: linear-gradient(var(--on, transparent) 0 0) var(--canvas); }
+  .sk-table[data-wide] .sk-bar { overflow: clip; }
+  .sk-table[data-wide] .sk-bar > :first-child { position: sticky; left: 205px; }
+  .sk-table[data-wide] :is(.sk-row, .sk-folder):hover { --on: color-mix(in oklab, var(--fg) 3.5%, transparent); }
+  .sk-table[data-wide] .sk-row[data-open] { --on: color-mix(in oklab, var(--accent) 12%, transparent); }
+}
+.sk-none { display: flex; align-items: center; gap: 12px; padding: 40px 0; color: var(--muted); }
+
+@container rb (max-width: 1080px) {
+  .sk-table { --cols: minmax(150px, 2.2fr) repeat(var(--envs), minmax(76px, 1fr)) 58px; --least: calc(214px + var(--envs) * 82px); }
+  .sk-bar, .sk-gap, .sk-last { padding-inline: 7px; font-size: 11.5px; }
+}
+@container rb (max-width: 820px) {
+  .sk-tools { height: 64px; }
+  .sk-find { flex: 1; width: auto; margin-left: 0; }
+  .sk-find input { font-size: 16px; }
+  .sk-find kbd { display: none; }
+  .sk-table { --cols: repeat(var(--envs), minmax(84px, 1fr)); --least: calc(var(--envs) * 88px - 4px); flex: none; padding-bottom: 8px; overflow: auto clip; mask-image: none; }
+  .sk-columns > span:is(:first-child, :last-child), .sk-columns svg { display: none; }
+  .sk-columns > span:not(:first-child) { padding-left: 6px; }
+  .sk-row { gap: 7px 4px; height: auto; padding: 11px 0; contain-intrinsic-height: 76px; }
+  .sk-row > .sk-cell { grid-column: 1 / -1; padding: 0 62px 0 0; }
+  .sk-last { position: absolute; top: 15px; right: 0; padding: 0; }
+  .sk-bar { line-height: 28px; }
+  .sk-bar, .sk-gap { height: 28px; padding: 0 6px; font-size: 11px; }
+  .sk-gap svg { display: none; }
+  .sk-folder { grid-template-columns: 1fr auto; height: 46px; }
+  .sk-holes:empty { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sk-list *, .sk-list *::before { transition: none !important; animation: none !important; }
+}

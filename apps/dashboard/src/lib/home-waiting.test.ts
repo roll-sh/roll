@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
 import type { OpenAlert } from "./apps-api";
-import { askNeedsYou, invitePills, pills, refreshNeedsYou, reviewPills, waitingOf } from "./home-waiting";
-import { callQuiet } from "./roll-api";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { approvalPills, askNeedsYou, invitePills, pills, refreshNeedsYou, reviewPills, useInviteAsks, useNeedsYou, waitingOf } from "./home-waiting";
+import { ApiError, callQuiet } from "./roll-api";
+import { secretAsksAt } from "./secrets-waiting";
 import type { Preview } from "./previews-api";
 import type { WorkspaceProject } from "./workspace-api";
 
@@ -13,17 +15,50 @@ const alert = (over: Partial<OpenAlert>) => ({ id: "alr_1", seq: 1, kind: "alert
 const preview = (over: Partial<Preview>) => ({ id: "pv_1", state: "ready", desired: "active", visual_review: null, notes: { open: 0, unanswered: 0 }, ...over }) as unknown as Preview;
 
 /** Home's line says what waits on someone, once a project, and goes where it's dealt with. */
-it("says a project's unacknowledged alerts and the previews that need someone, each where it's dealt with", () => {
+it("says the previews that need someone, where that's dealt with", () => {
   expect(pills(shop, waitingOf([], [preview({})]))).toEqual([]);
-  // One alert says what it is and goes to its service, in its environment; an acknowledged one has someone on it.
-  expect(pills(shop, waitingOf([alert({}), alert({ id: "alr_2", acked: { by: "ada", at: 2 } })], []))).toEqual([
-    { key: "alerts:prj_shop", tone: "danger", text: "api: errors at 12% · shop", href: "/dashboard/apps/svc_api?env=production" },
-  ]);
-  // Several places' go to the project's notifications.
-  expect(pills(shop, waitingOf([alert({}), alert({ id: "alr_2", service: "svc_web" })], []))[0]).toMatchObject({ text: "2 open alerts in shop", href: "/dashboard/projects/prj_shop?settings=services" });
   // An unanswered note, a changed page or a fork waiting for approval; a resolved note is nobody's.
   const previews = [preview({ notes: { open: 1, unanswered: 1 } }), preview({ state: "awaiting_approval" }), preview({ notes: { open: 2, unanswered: 0 } })];
-  expect(pills(shop, waitingOf([], previews))).toEqual([{ key: "previews:prj_shop", tone: "accent", text: "2 previews need you in shop", href: "/dashboard/projects/prj_shop/previews?show=you" }]);
+  expect(pills(shop, waitingOf([], previews))).toEqual([{ key: "previews:prj_shop", tone: "accent", n: 2, text: "2 previews need you in shop", href: "/dashboard/projects/prj_shop/previews?show=you" }]);
+});
+
+/** A change to a secret that waits for somebody is on Home too, not only inside Secrets: asked of whoever may approve, also in a project without a service. */
+it("asks for what waits in the secrets of the projects this person approves in", async () => {
+  vi.mocked(callQuiet).mockImplementation(async (path: string) => (path.endsWith("/environments") ? [{ slug: "production", name: "Production", kind: "standard" }] : path.includes("/requests?") ? { requests: [{ id: "req_1", by: "usr_2", at: 5, items: [{ key: "STRIPE_KEY", what: ["changed"] }], waiting_on_you: true }, { id: "req_2", waiting_on_you: false }] } : []) as never);
+  const one = { env: "production", id: "req_1", by: "usr_2", does: "change", what: "STRIPE_KEY", where: "Production", at: 5 };
+  vi.mocked(callQuiet).mockClear();
+  // roll's own admin has no role anywhere: asked about in what's theirs, not in a customer's.
+  await askNeedsYou([{ ...shop, owner: "org_1" }, { ...shop, id: "prj_customer", owner: "org_2" }], undefined, new Set(["org_1"]));
+  const { result: admin } = renderHook(() => useNeedsYou());
+  expect([...admin.current].map(([id, w]) => [id, w.asks])).toEqual([["prj_shop", [one]]]);
+  await askNeedsYou([]);
+  vi.mocked(callQuiet).mockClear();
+  await askNeedsYou([{ ...shop, role: "admin" }, { ...shop, id: "prj_docs", role: "developer" }]);
+  expect(vi.mocked(callQuiet).mock.calls.map(([path]) => path).filter((path) => !path.startsWith("/v1/secrets/projects/prj_shop/"))).toEqual([]);
+  expect(pills(shop, waitingOf([], [], [one]))).toEqual([
+    { key: "asks:prj_shop", tone: "accent", n: 1, text: "1 request waits for your yes in shop's secrets", href: "/dashboard/projects/prj_shop?card=secrets&place=approvals&ask=production%3Areq_1" },
+  ]);
+  // Until the new page is open, today's: it picks out a change, and lists those who want to see a value.
+  expect(secretAsksAt("prj_shop", [one], false)).toBe("/dashboard/projects/prj_shop/secrets?env=production&tab=requests&request=req_1");
+  expect(secretAsksAt("prj_shop", [{ env: "production", id: "rvr_1", look: true }], false)).toBe("/dashboard/projects/prj_shop/secrets?env=production&tab=requests");
+  const { result } = renderHook(() => useNeedsYou());
+  expect(result.current.get("prj_shop")?.asks).toEqual([one]);
+  // A read that fails doesn't say that nothing waits.
+  const answers = vi.mocked(callQuiet).getMockImplementation()!;
+  vi.mocked(callQuiet).mockRejectedValue(new ApiError("try again", 503));
+  await act(() => refreshNeedsYou());
+  expect(result.current.get("prj_shop")?.asks).toEqual([one]);
+  // Somebody answered it here: that's heard at once. With nothing waiting, an alert that's taken doesn't ask the secrets again.
+  vi.mocked(callQuiet).mockImplementation(async (path: string) => (path.endsWith("/environments") ? [{ slug: "production", kind: "standard" }] : path.includes("/requests?") ? { requests: [] } : []) as never);
+  await act(() => refreshNeedsYou());
+  expect(result.current.get("prj_shop")?.asks).toEqual([]);
+  vi.mocked(callQuiet).mockClear();
+  await act(() => refreshNeedsYou());
+  expect(callQuiet).not.toHaveBeenCalled();
+  // One that came in since the last read is heard when another in its project is answered.
+  vi.mocked(callQuiet).mockImplementation(answers);
+  await act(() => refreshNeedsYou("prj_shop"));
+  expect(result.current.get("prj_shop")?.asks).toEqual([one]);
 });
 
 /** A new alert while roll is in the background reaches the person, as a new approval does; the
@@ -70,8 +105,30 @@ it("says what waits on your review", () => {
   ]);
 });
 
+/** The top bar says "4 waiting": its four are in Home's list, and in the number above it. */
+it("says every request that waits for a yes, and counts each once", () => {
+  const ask = (id: string) => ({ id, text: `cursor wants to delete ${id}`, href: `/ask/${id}` });
+  const said = approvalPills(["a", "b", "c", "d"].map(ask));
+  expect(said.map((p) => [p.text, p.href])).toEqual([
+    ["cursor wants to delete a", "/ask/a"],
+    ["cursor wants to delete b", "/ask/b"],
+    ["2 more requests wait for your yes", "/ask/c"],
+  ]);
+  expect(said.reduce((n, p) => n + (p.n ?? 1), 0)).toBe(4);
+});
+
 /** An invite still to accept is on Home, as Linear's and Vercel's are. */
 it("says an invite still to accept", () => {
-  const invite = (state: string) => ({ id: `inv_${state}`, project_name: "shop", role: "developer", state });
+  const invite = (state: string) => ({ id: `inv_${state}`, to: "shop", role: "developer", state });
   expect(invitePills([invite("pending"), invite("used"), invite("waiting_admin")]).map((p) => [p.text, p.href])).toEqual([["You're invited to shop as developer", "/dashboard/invites"]]);
+});
+
+/** Whoever lost the mail, or was invited by handle, learns of an organisation's invite here alone. */
+it("says an organisation's invite too, and one kind where the other can't be read", async () => {
+  vi.mocked(callQuiet).mockImplementation(async (path: string) => {
+    if (path === "/v1/org-invites") return [{ id: "oin_1", org_name: "acme", role: "member", state: "pending" }];
+    throw new Error("no");
+  });
+  const { result } = renderHook(() => useInviteAsks());
+  await waitFor(() => expect(invitePills(result.current).map((p) => p.text)).toEqual(["You're invited to acme as member"]));
 });

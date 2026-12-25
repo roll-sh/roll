@@ -41,13 +41,23 @@ function spied(initial: LinearStatus, teams = [{ id: "t1", key: "ENG", name: "En
 function show(linear: LinearApi) {
   const lookup = memoryLookup({ "code/repos": ["roll", "web", "infra"].map((r) => ({ id: r, label: r, key: `acme/${r}`, icon: "repo" })) });
   const h = agentsHarness({ ctx: { services: fakeServices({ linear, lookup }) } });
-  renderAgents(<LinearSettingsSection />, h);
-  return h;
+  return { ...h, ...renderAgents(<LinearSettingsSection />, h) };
 }
 
 beforeEach(() => window.history.replaceState(null, "", "/dashboard/agents/settings/owner"));
 
 describe("the Linear settings", () => {
+  it("refused by Linear for a day: since when, and a way to connect again", async () => {
+    const away = { ...CONNECTED.connection!, error: "roll can't reach Linear right now" };
+    const { unmount } = show(spied({ ...CONNECTED, app: { ...CONNECTED.app, oauth: true }, connection: { ...away, refused_since: Date.now() - 90_000_000 } }));
+    expect(await screen.findByText(/^Linear hasn't accepted roll's sign-in since .+ Connect again if it stays like this\.$/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Connect again" })).toBeEnabled();
+    unmount();
+    show(spied({ ...CONNECTED, connection: away }));
+    expect(await screen.findByText("roll can't reach Linear right now. It stays connected and tries again by itself.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Connect again" })).toBeNull();
+  });
+
   it("not connected: offers roll's app and an API key, and connects with the key", async () => {
     const linear = spied(DISCONNECTED);
     show(linear);

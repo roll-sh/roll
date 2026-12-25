@@ -18,15 +18,20 @@ export const MAX_FILE_BYTES = 100 << 20;
 /** A script (`#!` first) keeps its exec bit: a browser's File has no mode, a shebang says it. */
 const executable = (data: Uint8Array) => data[0] === 0x23 && data[1] === 0x21;
 
-const SKIP = new Set([".git", ".roll", "node_modules", "target", ".venv", "__pycache__", ".next", ".turbo", ".DS_Store"]);
+/** Never in a deploy, at any depth. */
+export const SKIP: ReadonlySet<string> = new Set([".git", ".roll", "node_modules", "target", ".venv", "__pycache__", ".next", ".turbo", ".DS_Store"]);
 /** The most a dropped folder may hold (the API takes 512 MiB). */
 export const MAX_BYTES = 256 << 20;
 
-/** Whether `roll up` leaves this path out: a skipped directory anywhere in it, or a `.env` file. */
+/** A `.env` with somebody's values: not an example, a sample or a template, which only name them. */
+export const envFile = (name: string) => name === ".env" || (name.startsWith(".env.") && ![".env.example", ".env.sample", ".env.template"].includes(name));
+
+/** Whether `roll up` leaves this path out by its name alone: a skipped directory anywhere in it, or a `.env` file. What an
+ *  ignore file leaves out is lib/folder-rules.ts's. */
 export function skipped(path: string): boolean {
   const parts = path.split("/");
   const name = parts[parts.length - 1] ?? "";
-  return parts.some((p) => SKIP.has(p)) || name === ".env" || (name.startsWith(".env.") && name !== ".env.example");
+  return parts.some((p) => SKIP.has(p)) || envFile(name);
 }
 
 const enc = new TextEncoder();

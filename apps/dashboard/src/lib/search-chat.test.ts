@@ -149,9 +149,9 @@ test("view code composes the search and the streamed chat completion", () => {
   assert.ok(py.includes('question = "reset it"'));
   assert.ok(py.includes('"query": question'));
   assert.ok(py.includes('"query_vector": vector'));
-  assert.ok(py.includes('vector = requests.post(URL + "/_inference/text_embedding/e5", headers=HEADERS, json={"input": question})'));
-  assert.ok(py.includes('requests.post(URL + "/help/_search"'));
-  assert.ok(py.includes('requests.post(URL + "/_inference/chat_completion/gpt/_stream"'));
+  assert.ok(py.includes('vector = post("/_inference/text_embedding/e5", {"input": question})'));
+  assert.ok(py.includes('post("/help/_search"'));
+  assert.ok(py.includes('post("/_inference/chat_completion/gpt/_stream"'));
   assert.ok(py.includes('os.environ["ELASTICSEARCH_API_KEY"]'));
   assert.ok(py.includes(`FRAME = ${JSON.stringify(FRAME)}`));
   assert.ok(py.includes('INSTRUCTIONS = "Be brief."'));
@@ -160,7 +160,7 @@ test("view code composes the search and the streamed chat completion", () => {
   const js = chatCode("javascript", plan, target);
   assert.ok(js.includes('const URL = "https://c.search.roll.sh";'));
   assert.ok(js.includes("query: question") && js.includes("query_vector: vector"));
-  assert.ok(js.includes('fetch(URL + "/_inference/chat_completion/gpt/_stream"'));
+  assert.ok(js.includes('post("/_inference/chat_completion/gpt/_stream"'));
   assert.ok(js.includes("process.env.ELASTICSEARCH_API_KEY"));
 
   // curl sends the last turn's messages as they were.

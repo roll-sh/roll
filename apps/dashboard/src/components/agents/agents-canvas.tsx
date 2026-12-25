@@ -135,6 +135,8 @@ export const AgentsCanvas = memo(forwardRef<
      * cards above its top edge, wherever it is at that moment.
      */
     keepClear?: React.RefObject<HTMLElement | null>;
+    /** Gets the zoom bar: the prompt bar leaves it room (prompt-bar.tsx). */
+    zoomBar?: React.Ref<HTMLDivElement>;
     /** Keys shown inside another card (a fork or subagent on its thread's card, `absorbChildren`): that card is what's revealed, focused and marked. */
     host?: ReadonlyMap<string, string>;
     /** Machines' connections to the access cards (`kind: "access"`, laid out in a column of their own). */
@@ -146,7 +148,7 @@ export const AgentsCanvas = memo(forwardRef<
     /** More of the canvas's own controls, first in its toolbar (+ Add). */
     tools?: ReactNode;
   }
->(function AgentsCanvas({ graph, storageKey, order: shownOrder, onOrder, fitKey, direction = "horizontal", onDirection, density, wrap = true, onOpen, render, defaultSize, onEscape, overlay, active = true, selected: selectedKey, highlighted, matters, onLaunch, keepClear, host, links: allLinks = NO_LINKS, onConnect, onDisconnect, tools }, ref) {
+>(function AgentsCanvas({ graph, storageKey, order: shownOrder, onOrder, fitKey, direction = "horizontal", onDirection, density, wrap = true, onOpen, render, defaultSize, onEscape, overlay, active = true, selected: selectedKey, highlighted, matters, onLaunch, keepClear, zoomBar, host, links: allLinks = NO_LINKS, onConnect, onDisconnect, tools }, ref) {
   // A card shown inside another stands for that one.
   const selected = selectedKey && (host?.get(selectedKey) ?? selectedKey);
   const reduced = useReducedMotion();
@@ -1242,7 +1244,9 @@ export const AgentsCanvas = memo(forwardRef<
       {wireGhost && <WireGhost {...wireGhost} />}
       <Minimap ref={minimap} positions={positions} sizeOf={shownSize} nodes={graph.nodes} engine={engine} framed={following} />
       {/* At the top while a phone's waiting request sits at the bottom (`data-waiting` above), so both can be reached. */}
-      <div data-zoom-bar className="chrome-in absolute right-3 bottom-3 flex items-center gap-0.5 rounded-[10px] border border-pop p-0.5 text-muted shadow-pop inset-shadow-highlight glass [[data-waiting]_&]:top-3 [[data-waiting]_&]:bottom-auto">
+      {/* Beside open settings the canvas can be narrower than its bar: the percentage goes, then the word "Add", by the canvas's own width. */}
+      <div className="@container/zoom pointer-events-none absolute inset-x-3 bottom-3 flex justify-end [[data-waiting]_&]:top-3 [[data-waiting]_&]:bottom-auto">
+      <div ref={zoomBar} data-zoom-bar className="chrome-in pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-[10px] border border-pop p-0.5 text-muted shadow-pop inset-shadow-highlight glass">
         {tools && (
           <>
             {tools}
@@ -1254,7 +1258,7 @@ export const AgentsCanvas = memo(forwardRef<
         </ToolButton>
         <button
           onClick={() => engine.current?.zoomBy(1 / (engine.current?.view.k ?? 1))}
-          className="h-7 w-12 rounded-md text-center font-mono text-[11px] tabular-nums transition-colors duration-150 hover:bg-panel-2 hover:text-fg"
+          className="h-7 w-12 rounded-md text-center font-mono text-[11px] tabular-nums @max-[300px]/zoom:hidden transition-colors duration-150 hover:bg-panel-2 hover:text-fg"
           title="Zoom to 100% (0)"
         >
           <span ref={zoomText} />
@@ -1290,6 +1294,7 @@ export const AgentsCanvas = memo(forwardRef<
             <ListRestart className="size-3.5" />
           </ToolButton>
         )}
+      </div>
       </div>
     </div>
   );
@@ -1413,10 +1418,10 @@ function LinkTools({ at, k, asking, detail, onAsk, onKeep, onDisconnect }: { at:
       {asking ? (
         <>
           <span className="px-1.5 text-muted">{asking}</span>
-          <button type="button" autoFocus onClick={onDisconnect} className="h-6 rounded-md bg-danger/10 px-2 font-medium text-danger transition-colors hover:bg-danger/20">
+          <button type="button" onClick={onDisconnect} className="h-6 rounded-md bg-danger/10 px-2 font-medium text-danger transition-colors hover:bg-danger/20">
             Disconnect
           </button>
-          <button type="button" onClick={onKeep} className="h-6 rounded-md px-2 text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
+          <button type="button" autoFocus onClick={onKeep} className="h-6 rounded-md px-2 text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
             Keep
           </button>
         </>

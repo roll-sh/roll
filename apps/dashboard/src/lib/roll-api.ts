@@ -2,12 +2,14 @@
 
 import { apiPath } from "./api-path";
 import { operatorHeaders, requestSignIn, withSession, readyToWrite } from "./code-token";
+import { forRead, inTime } from "./in-time";
 import { startEarly, viaEarly } from "./prefetch";
 import { withReauth } from "./reauth";
 import { reaching } from "./reach";
 import { noteRefusal } from "./elevation-offer";
 import { noteRevealAsk } from "./reveal-ask";
 import { sawSeq, withMinSeq } from "./secrets-seq";
+import { numbersQuery, spendQuery, type Gauge, type Latency, type Numbers, type NumbersRange, type Spend } from "./numbers-api";
 
 /** The API as browsers reach it (`VITE_ROLL_API`, built in), and the server's default. */
 export const ROLL_API = import.meta.env?.VITE_ROLL_API ?? "http://127.0.0.1:7070";
@@ -41,7 +43,11 @@ export interface Branch {
   project_id: string;
   name: string;
   parent_id: string | null;
+  /** The moment of its parent it was made from, where that wasn't "now" (unix seconds). */
+  parent_at?: number | null;
   created_at: number;
+  /** What a restore brought back is only read in when it starts, and it hasn't yet. */
+  pending_recovery?: boolean;
   endpoint: Endpoint | null;
   /** As the project's superuser; where it doesn't sign in from outside (`tenant_superuser` false), only where the endpoint is. */
   connection_uri: string | null;
@@ -63,6 +69,8 @@ export interface Project {
   pg_version: number;
   region: string;
   created_at: number;
+  /** How far back a branch can be restored. */
+  history_retention_s?: number;
   branches: Branch[];
   /** Whether the project's superuser signs in from outside; false on roll's hosted fleet, where code connects as a branch's own role, and to a member who isn't roll's admin. */
   tenant_superuser: boolean;
@@ -79,12 +87,23 @@ export interface Usage {
   daily: { day: number; cu_hours: number }[];
 }
 
+/** `cu` is the compute's size while awake. `connections` are the direct ones; the pooled URL's
+ *  clients are apart, all of them and those waiting for a connection, and not there with no pooler.
+ *  Queries are only there where the server counts them; `latency` is how long clients waited. */
+export type PostgresSeries = "cu" | "queries" | "errors" | Latency<"latency"> | Gauge<"connections" | "pooled_clients" | "pooled_waiting" | "cpu_cores" | "memory_bytes" | "memory_limit_bytes">;
+
+export type PostgresSpend = Spend<"compute" | "stored"> & {
+  /** Those that used anything. `branch_id` and `name` are null for one that's gone. */
+  branches: (Spend<"compute" | "stored"> & { branch_id: string | null; name: string | null })[];
+};
+
 export interface Health {
   ok: boolean;
   version: string;
   pg_versions: number[];
   default_pg_version: number;
   host_cpus: number;
+  pricing: { usd_per_cu_hour: number; usd_per_gb_month: number };
   proxy: string;
 }
 
@@ -158,9 +177,10 @@ export function call<T>(method: string, path: string, body?: unknown, headers?: 
 }
 
 /** A GET in the background whose refusal is only "nothing for you here": a 401 or 403 never asks
- *  anyone to sign in (the inventory's tasks tenants, which only the operator lists). */
+ *  anyone to sign in (the inventory's lists, where a product may be the operator's alone). One
+ *  that isn't answered is given up (lib/in-time.ts). */
 export async function callQuiet<T>(path: string): Promise<T> {
-  return (await answerOnce<T>("GET", path, undefined, undefined, true, true)).data;
+  return (await inTime(() => answerOnce<T>("GET", path, undefined, undefined, true, true))).data;
 }
 
 /** Start the GETs a page will make (a route's `loader`: on hover, and as its navigation starts).
@@ -198,7 +218,10 @@ async function callOnce<T>(method: string, path: string, body?: unknown, headers
 
 /** `quiet`: a 401 doesn't ask for sign-in (a GET started early); `background` also keeps a 403
  *  from offering more access (`callQuiet`). */
-async function answerOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false, background = false): Promise<{ data: T; res: Response }> {
+function answerOnce<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, quiet = false, background = false): Promise<{ data: T; res: Response }> {
+  return forRead(method, (signal) => sendOnce<T>(method, path, body, headers, quiet, background, signal));
+}
+async function sendOnce<T>(method: string, path: string, body: unknown, headers: Record<string, string> | undefined, quiet: boolean, background: boolean, signal?: AbortSignal): Promise<{ data: T; res: Response }> {
   await readyToWrite(method);
   let res: Response;
   try {
@@ -209,6 +232,7 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
         headers: withMinSeq(path, headers ? { ...apiHeaders(body), ...headers } : apiHeaders(body)),
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
+        signal,
       }),
     ));
   } catch (e) {
@@ -244,8 +268,11 @@ export const api = {
   createProject: (name: string, pg_version?: number, projectId?: string) =>
     call<Project & { password?: string }>("POST", "/v1/projects", { name, pg_version }, projectId ? { "x-roll-project": projectId } : undefined),
   deleteProject: (id: string) => call<null>("DELETE", `/v1/projects/${id}`),
-  createBranch: (project: string, name: string, parent?: string) =>
-    call<{ took_ms: number }>("POST", `/v1/projects/${project}/branches`, { name, parent }),
+  /** From `parent` as it is now, or as it was `at` a moment. `schema_only`: its tables without their rows. */
+  createBranch: (project: string, name: string, parent?: string, more?: { at?: number; schema_only?: true }) =>
+    call<{ branch: Omit<Branch, "endpoint">; took_ms: number }>("POST", `/v1/projects/${project}/branches`, { name, parent, ...more }),
+  /** How far back its branches can be restored: an hour to 90 days. */
+  keepHistory: (project: string, history_retention_s: number) => call<Project>("PATCH", `/v1/projects/${project}`, { history_retention_s }),
   /** What a branch can be restored to: unix seconds, `start` to `end` (none before its first WAL is kept). */
   history: (project: string, branch: string) => call<BranchHistory>("GET", `/v1/projects/${project}/branches/${branch}/history`),
   /** Back to a moment, in place (same endpoint and connection string); what it held is kept as `backup_branch`. */
@@ -257,16 +284,89 @@ export const api = {
   /** Give a branch its own role (idempotent): its `app_connection_uri`. */
   appRole: (project: string, branch: string) =>
     call<{ app_connection_uri: string }>("POST", `/v1/projects/${project}/branches/${branch}/app-role`, {}),
+  /** A new password for that role. The one before opens no new connection from then on; what's open stays. */
+  newPassword: (project: string, branch: string) => call<unknown>("POST", `/v1/projects/${project}/branches/${branch}/app-role`, { rotate: true }),
   start: (endpoint: string) => call<{ took_ms: number }>("POST", `/v1/endpoints/${endpoint}/start`),
   suspend: (endpoint: string) => call<Endpoint>("POST", `/v1/endpoints/${endpoint}/suspend`),
   updateEndpoint: (endpoint: string, body: { min_cu?: number; max_cu?: number; suspend_timeout_s?: number }) =>
     call<Endpoint>("PATCH", `/v1/endpoints/${endpoint}`, body),
   usage: (project: string, days = 30) => call<Usage>("GET", `/v1/projects/${project}/usage?days=${days}`),
+  /** A month's spend by day, for the project and each branch. */
+  spend: (project: string, month?: string) => call<PostgresSpend>("GET", `/v1/projects/${project}/spend${spendQuery(month)}`),
+  /** A branch's compute over time. */
+  numbers: (project: string, branch: string, range: NumbersRange, to?: number) =>
+    call<Numbers<PostgresSeries>>("GET", `/v1/projects/${project}/branches/${branch}/numbers${numbersQuery(range, to)}`),
   project: (id: string) => call<Project>("GET", `/v1/projects/${encodeURIComponent(id)}`),
   /** `read_only`: as a role that can only read (Postgres refuses a write), at `read` on the endpoint. */
-  query: (endpoint: string, sql: string, opts?: { read_only?: true }) =>
+  /** `bound`: at most so many rows and bytes of the answer are kept (`cut` says so), and it's cancelled past `ms`. */
+  query: (endpoint: string, sql: string, opts?: { read_only?: true; bound?: { rows: number; bytes: number; ms: number } }) =>
     call<QueryOutput>("POST", `/v1/endpoints/${endpoint}/query`, { sql, ...opts }),
+  // A page asks these four by itself, so none wakes a compute: one that sleeps answers 409 `asleep`. One that's
+  // too busy to say answers 503 `busy`, after ten seconds or two behind a lock.
+  /** Its tables and views, the largest first: names, types, keys and sizes, never a row. `name`: those whose name has that in it, also past where the list ends. */
+  schema: (endpoint: string, name = "") => call<{ tables: PgSchemaTable[]; total: number; more: boolean }>("GET", `/v1/endpoints/${endpoint}/schema?wake=false${name && `&name=${encodeURIComponent(name)}`}`),
+  /** What one is made of. With `definitions` also what its author wrote, for whoever may `reveal`: recorded as opened. */
+  schemaTable: (endpoint: string, table: string, definitions: boolean) => call<PgTableParts>("GET", `/v1/endpoints/${endpoint}/schema/${encodeURIComponent(table)}?wake=false&definitions=${definitions}`),
+  /** What its own roles ran, slowest first, values as `$1`. 409 until `pg_stat_statements` is made. */
+  slowQueries: (endpoint: string, text: boolean) => call<PgStatements>("GET", `/v1/endpoints/${endpoint}/slow-queries?wake=false&text=${text}`),
+  /** Its sessions now, blocked ones first. With `text`, what they run as it was sent, for whoever may `reveal`: recorded as opened. */
+  activity: (endpoint: string, text: boolean) => call<PgStatements>("GET", `/v1/endpoints/${endpoint}/activity?wake=false&text=${text}`),
+  /** One of the extensions roll makes itself, such as `pg_stat_statements`. */
+  createExtension: (endpoint: string, name: string) => call<{ created: boolean }>("POST", `/v1/endpoints/${endpoint}/extensions`, { name }),
 };
+
+/** Rows about statements. `query` is null in each of them when `text_hidden`. */
+export type PgStatements = Pick<QueryResult, "columns" | "rows"> & { text_hidden: boolean };
+export interface PgSchemaTable {
+  /** Its oid: a name can repeat across schemas. */
+  id: string;
+  schema: string;
+  name: string;
+  kind: "table" | "view" | "materialized view" | "foreign table";
+  /** The planner's estimate; null where it was never analysed. */
+  rows: number | null;
+  /** Null while something holds it, as a migration does. */
+  bytes: number | null;
+  /** The first hundred of `column_count`. */
+  columns: { name: string; type: string; nullable: boolean }[];
+  column_count: number;
+  /** Its primary key's columns, in the key's order. */
+  key: string[];
+}
+export interface PgLink {
+  name: string;
+  /** The table at the other end. */
+  schema: string;
+  table: string;
+  columns: string[];
+  their_columns: string[];
+}
+export interface PgTableParts {
+  columns: {
+    name: string;
+    type: string;
+    nullable: boolean;
+    /** The database makes it. */
+    made: boolean;
+    has_default: boolean;
+    default?: string | null;
+    /** The words an enum allows: the first hundred of `label_count`. */
+    labels?: string[] | null;
+    label_count?: number | null;
+    comment?: string | null;
+  }[];
+  // Of each of these three the first two hundred, and how many there are.
+  /** `columns` has a null for an expression. `used` is how often a query read by it. `bytes` is null while something holds the table. */
+  indexes: { name: string; columns: (string | null)[]; unique: boolean; primary: boolean; partial: boolean; bytes: number | null; used: number | null; definition?: string }[];
+  index_count: number;
+  /** Its foreign keys, and those of others that lead here. */
+  references: PgLink[];
+  references_count: number;
+  referenced_by: PgLink[];
+  referenced_by_count: number;
+  /** Defaults, labels, comments and definitions were left out. */
+  definitions_hidden: boolean;
+}
 
 // ── streams (Kafka-compatible) ──
 
@@ -276,6 +376,8 @@ export interface StreamInfo {
   region: string;
   created_at: number;
   cluster_id: string;
+  /** Only the project's admins open its messages or change it. An older server doesn't say. */
+  protected?: boolean;
   bootstrap: string;
   http: string;
   topics: number;
@@ -287,6 +389,10 @@ export interface StreamKey {
   username: string;
   label: string;
   created_at: number;
+  /** The person, or `token:…` where nobody stands behind the token. Null: from before that was kept. */
+  made_by?: string | null;
+  /** It's from before the stream was given to the project it's in. */
+  before?: boolean;
 }
 
 export interface StreamDetail extends StreamInfo {
@@ -383,7 +489,8 @@ export const streams = {
   info: () => call<KafkaInfo>("GET", "/v1/kafka"),
   list: () => call<StreamInfo[]>("GET", "/v1/streams"),
   get: (id: string) => call<StreamDetail>("GET", st(id)),
-  create: (name: string) => call<StreamInfo & { connect: Connect }>("POST", "/v1/streams", { name }),
+  /** With `projectId`, made in that workspace project (`X-Roll-Project`): a member's role there decides, and it's at home there. */
+  create: (name: string, projectId?: string) => call<StreamInfo & { connect: Connect }>("POST", "/v1/streams", { name }, projectId ? { "x-roll-project": projectId } : undefined),
   remove: (id: string) => call<null>("DELETE", st(id)),
   createKey: (id: string, label?: string) => call<StreamKey & { connect: Connect }>("POST", `${st(id)}/keys`, { label }),
   deleteKey: (id: string, username: string) => call<null>("DELETE", `${st(id)}/keys/${encodeURIComponent(username)}`),

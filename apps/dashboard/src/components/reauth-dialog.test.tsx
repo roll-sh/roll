@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { accountsApi } from "@/lib/accounts-api";
-import { withReauth } from "@/lib/reauth";
+import { toDo, withReauth } from "@/lib/reauth";
 import { ReauthDialog } from "./reauth-dialog";
 
 it("a change that needs a fresh proof asks for it, runs again once confirmed, and stands refused when closed", async () => {
@@ -38,7 +38,9 @@ it("someone who signs in with GitHub confirms there, and the change goes on by i
   render(<ReauthDialog />);
   const change = vi.fn().mockRejectedValueOnce(Object.assign(new Error("reauth"), { code: "reauth_required" })).mockResolvedValueOnce("changed");
   let result: Promise<unknown> = Promise.resolve();
-  act(() => void (result = withReauth(change)));
+  act(() => void (result = toDo("Open deploys again", () => toDo("Change an environment", () => withReauth(change)))));
+  // It says what was pressed, in the words of whoever knows whose it is.
+  await screen.findByText(/To open deploys again, roll checks first/);
   fireEvent.click(await screen.findByRole("button", { name: /Continue with GitHub/ }));
   await screen.findByText(/Finish with GitHub/);
   expect(start).toHaveBeenCalledWith("github", { intent: "confirm" });

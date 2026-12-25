@@ -1,0 +1,9 @@
+/* As Secrets folds its own (`.sk-raw`), wherever it stands. */
+.exact { min-width: 0; }
+div.exact > button { display: inline-flex; align-items: center; justify-content: flex-start; gap: 3px; height: auto; min-height: 26px; padding: 0; border-radius: 4px; background: none; color: var(--muted); font-size: 12.5px; font-weight: 400; cursor: pointer; }
+div.exact > button:hover { background: none; color: var(--fg); text-decoration: underline; text-underline-offset: 3px; }
+.exact svg { width: 13px; height: 13px; color: var(--subtle); transition: rotate 0.15s ease-out; }
+.exact > [aria-expanded="true"] svg { rotate: 90deg; }
+.exact > code { display: block; margin: 2px 0 4px; font-family: var(--font-geist-mono); font-size: 12px; line-height: 1.5; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 639px) { div.exact > button { min-height: 40px; } }
+@media (prefers-reduced-motion: reduce) { .exact svg { transition: none; } }

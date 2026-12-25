@@ -1,102 +1,148 @@
-import { Eye, KeyRound, Plus, Settings } from "lucide-react";
 import { useTitle } from "@/lib/use-title";
-import { useLocation, useNavigate } from "@tanstack/react-router";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { secretsApi } from "@/lib/secrets-api";
-import { toFix } from "@/lib/secrets-health";
+import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import type { Finding, Overview } from "@/lib/secrets-api";
+import { useKnown } from "@/lib/known";
+import { ApiError } from "@/lib/roll-api";
 import type { Search } from "@/lib/search";
-import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
-import { CARD_H, CARD_W, CREATABLE, freeSpot, GAP_X, KIND_BLURB, KIND_LABEL, mcpUpstream, missing, resourceKey, service as serviceView, spotAt, spotNear, suggestName, trafficLines, untangle, withProvisioning, type ResourceView } from "@/lib/workspace-resources";
-import { saveSecretsSpot, secretsSpot, type SecretsSpot } from "@/lib/workspace-secrets-card";
-import { manages } from "@/lib/workspace-members";
-import { useWorkspace, workspace, type WorkspaceState } from "@/lib/workspace-store";
+import { workspaceApi, type ResourceKind, type RoleRules, type WorkspaceProject } from "@/lib/workspace-api";
+import { CARD_H, CARD_W, freeSpot, GAP_X, mcpUpstream, missing, outsideWhy, resourceKey, service as serviceView, spotAt, spotNear, spotWithin, trafficLines, untangle, withProvisioning, type ResourceView } from "@/lib/workspace-resources";
+import { onSecretsChanged, secretsSpot } from "@/lib/workspace-secrets-card";
+import { noticeFailed, showNotice } from "@/lib/notice";
+import { toDo } from "@/lib/reauth";
+import { keepUp, loadWorkspace, PlaceError, readEarly, useWorkspace, workspace, workspaceState, type Staged, type WorkspaceState } from "@/lib/workspace-store";
 import { useProjectServices, useProjectTraffic } from "../apps/live";
-import { mainEnvironment } from "@/lib/apps-services";
-import { appsApi, type Service } from "@/lib/apps-api";
-import { FolderDeploy } from "../apps/folder-deploy";
-import { ProjectDrift } from "../apps/project-drift";
-import { LINKABLE } from "@/lib/linkable";
+import { mainEnvironment, PRODUCTION } from "@/lib/apps-services";
+import { appsApi, type Link, type Service } from "@/lib/apps-api";
+import { filesFromDrop } from "@/lib/bundle";
+import { ProjectDrift, useProjectDrift } from "../apps/project-drift";
+import { filesSaid, LINKABLE, useAccessKnown, type FileAccess } from "@/lib/linkable";
 import { AppShell } from "../app-shell";
 import { SkeletonCrumb, SkeletonList } from "../loading";
 import { onDemand, useWarm } from "../on-demand";
 import { useMarkBusy } from "../mark-state";
-import { Board, type Card } from "./board";
-import { useNarrow } from "@/lib/use-narrow";
 import { useKept } from "../agents/ui/kept";
-import { GhostCard, ResourceCard, SecretsCard, StagedCard, type SecretsSummary } from "./cards";
-import { KindTile } from "./kind";
+import { Canvas, CardMenuAt, type Hands, type Marks, type Move, type Note } from "./canvas";
+import type { Card } from "./canvas/cards";
+import { forgetVars } from "./canvas/vars";
+import { useNarrow } from "@/lib/use-narrow";
+import { toAsk, useLooks, withLook } from "./looks";
 import { Inspector, ResourceMenu, ResourceSheet } from "./inspector";
 import type { Making } from "./make-popup";
 import { MakePopup, NewMcpServerSheet, NewRepoSheet, NewServiceSheet } from "./make-sheets";
-import { AddList } from "./add-list";
-import { ConnectList } from "./connect-list";
-import { Dock } from "./dock";
-import { ProjectIcon } from "./project-icon";
-import { ProjectTabs } from "./project-tabs";
+import type { Adding, Lands } from "./add";
+import { AddComing, type Early } from "./add/coming";
+import { Joined } from "./team/joined";
+import { ChangedSince, HaltedLine, inColumn, openTeam, PeopleButton, Team, TeamColumn, useTeamOnCards, useTeamOpen } from "./team";
+import { useMay } from "./may";
+import { closeEnvironment, closePromote, openEnvironment, openPromote, useEnvironmentOpen, usePromoteOpen } from "./environment-open";
+import { appsOf, makes, promotes } from "./environments";
+import { asksSettings, closeSettings, openSettings } from "./settings/open";
+import { Sections as Settings, SettingsOver } from "./settings/over";
+import { useUnset } from "./unset";
+import { askThenGo, askToMove, branchesOf, CardStayed, goesTo, handOver, letsIn, moveCard, usersSaid, whyNot, type Mover, type Yes } from "./moving";
+import { useApart } from "./apart";
+import { few } from "./settings/words";
+import { ChangesLine, InviteButton, ProjectActions, ProjectCrumb, ProjectMenu, ProjectNews } from "./project-header";
+import { Address, askedOf, cardHref } from "../resource/address";
+import { meanwhile } from "./closed";
+import { cardOfAddress, Coming, ComingOver } from "../resource/coming";
+import { opensPage, type CardKind, type PageCard } from "../resource/page";
+import { canvasOf, cardOf } from "../resource/calm";
+import { confirmAction } from "../confirm-dialog";
+import { forgetKnown } from "@/lib/known";
+import { keyTaken, offer, useOpened, type Offer } from "@/lib/opened";
 import { MissingProject } from "./missing-project";
-import { DeployChanges, stagedChanges } from "./deploy-changes";
+import { pathOf, read, type Sent } from "../resource/secrets/read";
+import { envName } from "../resource/service/words";
+import { secretsSay, type SecretsSummary } from "./secrets-say";
+import { tellSecrets, useToFix } from "./to-fix";
+import { stagedChanges } from "./staged-changes";
 import { PreviewsOverlay } from "./previews-overlay";
 import { rememberEnvs } from "@/lib/known-envs";
 import { useOrgs } from "@/lib/org-scope";
-import { LivesIn } from "./shortcuts";
+import { isViewerAdmin, useViewer } from "@/lib/viewer";
 
-// Opened from a click, never on the first paint: settings bring apps' project panels and domains.
-// Loaded once the canvas is up and the browser idle, or on first opening, as the popup's sheets
-// are (make-sheets.ts).
-const ProjectSettings = onDemand(() => import("./project-settings").then((m) => m.ProjectSettings));
-const ON_DEMAND = [MakePopup, NewServiceSheet, NewRepoSheet, NewMcpServerSheet, ProjectSettings, ResourceMenu];
+// Opened from a click, never on the first paint: each brings a product's admin (roll MCP's upstream
+// review and the access client, apps' project panels and domains), loaded when asked for.
+// The Add panel and the project's settings load once the canvas is up and the browser idle, or on
+// first opening, as the popup's sheets do (`make-sheets.ts`), so the canvas's first load is the canvas.
+const Add = onDemand(() => import("./add").then((m) => m.Add));
+const DeployChanges = onDemand(() => import("./deploy-changes").then((m) => m.DeployChanges));
+const NewEnvironment = onDemand(() => import("./new-environment").then((m) => m.NewEnvironment));
+const Promote = onDemand(() => import("./promote").then((m) => m.Promote));
+/** What an app may do with a bucket's files, on their line. */
+const AccessOf = onDemand(() => import("../resource/link-access").then((m) => m.AccessOf));
+/** The page a card opens, over the canvas: drawn ahead once it's here. */
+const ResourcePages = onDemand(() => import("../resource/pages").then((m) => m.ResourcePages));
+const ON_DEMAND = [Add, AccessOf, ResourcePages, MakePopup, NewServiceSheet, NewRepoSheet, NewMcpServerSheet, DeployChanges, NewEnvironment, Promote, Settings, ResourceMenu, ProjectMenu, CardMenuAt];
 
 export type ProjectTab = "canvas" | "previews" | "logs" | "metrics" | "members";
 
 /** The secrets editor: most of a page's code, loaded when its card is first opened. */
 const SecretsCanvasPanel = onDemand(() => import("../secrets/canvas-panel").then((m) => m.SecretsCanvasPanel));
 
+type ToDoNow = typeof import("../resource/secrets/syncs").toDoNow;
+/** How the Secrets page counts what's wrong; its code comes with the page's. */
+const counting = () => import("../resource/secrets/syncs").then((m) => m.toDoNow);
+
 /** The Secrets card's key on the board. */
 const SECRETS = "secrets";
 
 type Spot = { x: number; y: number };
+const kindOf = (key: string) => key.split(":")[0] as CardKind;
+/** What to press in a card's foot. */
+const toPress = (says: string, go: () => void) => ({
+  says,
+  button: (
+    <button type="button" data-main="" onClick={go}>
+      {says}
+    </button>
+  ),
+});
 
-/**
- * The empty canvas's sketch: what a project usually is, as cards that aren't made yet, on the
- * grid's own cells (so the first real card lands where its sketch was). Code on the left, the
- * service that runs it, and what the service reads on the right.
- */
-const SKETCH = {
-  repo: { x: 48, y: 134 },
-  service: { x: 352, y: 134 },
-  data: { x: 656, y: 48 },
-  secrets: { x: 656, y: 220 },
-} as const;
-/** The sketch's middle, and where its foot (the full list, a folder to drop) starts. */
-const SKETCH_MID = (SKETCH.repo.x + SKETCH.data.x + CARD_W) / 2;
-const SKETCH_FOOT = SKETCH.secrets.y + CARD_H + 36;
-const GHOST = "ghost:";
+/** What changed, beside the canvas, and how wide the page has to be for both. */
+const COLUMN = 357;
+const WITH_COLUMN = 940;
+
+/** Where the first card of an empty canvas goes. */
+const FIRST = { x: 48, y: 48 };
+/** The same list each time, or every click draws every card anew. */
+const NOTHING_STAGED: Staged[] = [];
+/** Where the Secrets card goes until somebody puts it somewhere: in a gap among the cards here, or beside the first one. */
+const secretsBeside = (cards: readonly Card[]) => spotWithin(cards) ?? (cards.length ? spotNear([...cards], { x: cards[0].x + CARD_W + GAP_X, y: cards[0].y }) : FIRST);
 
 /**
  * What the Secrets card shows: the project's standard environments with their counts, and what's
- * open in Health. Null while loading, and where the caller can't read the project's secrets (or
+ * open in Health. Null while loading (`reading`), and where the caller can't read the project's secrets (or
  * this rolld doesn't run them): the canvas has no card then.
  */
 function useSecretsSummary(project: string) {
-  const [summary, setSummary] = useState<SecretsSummary | null>(null);
-  const [tick, setTick] = useState(0);
+  const base = pathOf(project);
+  const overview = useKnown<Overview>(base, { read: () => read(base) });
+  const health = useKnown<Finding[]>(`${base}/health`, { read: () => read(`${base}/health`) });
+  const sent = useKnown<Sent>(`${base}/syncs`, { read: () => read(`${base}/syncs`) });
+  const [toDoNow, setToDoNow] = useState<ToDoNow>();
+  useEffect(() => void counting().then((count) => setToDoNow(() => count), () => {}), []);
+  const envs = useMemo(() => overview.value?.environments.filter((e) => e.kind === "standard").sort((a, b) => a.position - b.position), [overview.value]);
+  useEffect(() => envs && rememberEnvs(project, envs), [project, envs]);
+  // Its page counts the same way, of the same answers. One that failed says nothing against them.
+  const known = (h: typeof health | typeof sent) => !!h.value || !!h.error;
+  const serious = toDoNow && known(health) && known(sent) ? toDoNow(health.value ?? [], sent.value ?? { syncs: [], kinds: [] }).bad.length : undefined;
+  // Home and the sidebar read what Health found of every project at once, which has no sync that only fails.
+  const syncs = toDoNow && serious ? Math.max(0, serious - toDoNow(health.value ?? [], { syncs: [], kinds: [] }).bad.length) : 0;
+  const no = overview.error instanceof ApiError && overview.error.status === 403;
+  // A server that runs none has nothing to fix there either.
+  const none = no || (overview.error instanceof ApiError && overview.error.status === 404);
   useEffect(() => {
-    let live = true;
-    const api = secretsApi(project);
-    Promise.all([api.overview(), api.health().catch(() => [])]).then(
-      ([o, h]) => {
-        if (!live) return;
-        const envs = o.environments.filter((e) => e.kind === "standard").sort((a, b) => a.position - b.position);
-        rememberEnvs(project, envs);
-        setSummary({ envs, serious: toFix(h).length });
-      },
-      () => live && setSummary(null),
-    );
-    return () => {
-      live = false;
-    };
-  }, [project, tick]);
-  return { summary, reload: useCallback(() => setTick((n) => n + 1), []) };
+    if (none) tellSecrets(project, 0, 0, overview.at || Date.now());
+    else if (serious !== undefined && health.value) tellSecrets(project, serious, syncs, health.at);
+  }, [project, none, serious, syncs, health.value, health.at, overview.at]);
+  const summary = useMemo((): SecretsSummary | null => (envs && serious !== undefined ? { envs, serious } : null), [envs, serious]);
+  const { again } = overview, { again: checked } = health, { again: listed } = sent;
+  const reload = useCallback(() => void Promise.all([again(), checked(), listed()]), [again, checked, listed]);
+  useEffect(() => onSecretsChanged(reload), [reload]);
+  return { summary, refused: no, reading: !summary && (!overview.error || !!envs), reload };
 }
 
 /**
@@ -106,72 +152,88 @@ function useSecretsSummary(project: string) {
 
 export function ProjectPage({ id, tab = "canvas", children }: { id: string; tab?: ProjectTab; children?: ReactNode }) {
   const ws = useWorkspace();
-  const project = ws.projects.find((p) => p.id === id);
-  if (!project && ws.status === "loading") return <ProjectLoading />;
-  if (!project) return <MissingProject crumb="Project" to={(id) => `/dashboard/projects/${id}`} />;
+  const router = useRouter();
+  /** Which card's page is open, and where in it. */
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- a new one for each project, and for each of its tabs: it keeps the path it was made on
+  const address = useMemo(() => new Address(router), [router, id, tab]);
+  // The canvas stands as soon as the project is known: what its cards say comes after.
+  const early = tab === "canvas" && ws.early?.id === id ? ws.early : undefined;
+  const project = ws.status === "loading" ? early : ws.projects.find((p) => p.id === id);
+  useEffect(() => {
+    if (tab === "canvas") readEarly(id);
+  }, [tab, id]);
+  if (!project && ws.status === "loading") return <ProjectLoading id={id} address={address} canvas={tab === "canvas"} />;
+  if (!project) return <MissingProject id={id} crumb="Project" to={(id) => `/dashboard/projects/${id}`} />;
   return (
-    <Project key={project.id} ws={ws} project={project} tab={tab}>
+    <Project key={project.id} ws={ws} project={project} address={address} tab={tab}>
       {children}
     </Project>
   );
 }
 
-function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: WorkspaceProject; tab: ProjectTab; children?: ReactNode }) {
+function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; project: WorkspaceProject; address: Address; tab: ProjectTab; children?: ReactNode }) {
   const navigate = useNavigate();
   // Where it really lives, named beside it; a person may pin it to their own view.
   const orgs = useOrgs();
   const memberOf = orgs.orgs.find((o) => o.id === project.owner);
   const owningOrg = memberOf ?? project.org;
-  // The tab says which project, and which of its pages ("Previews · shop").
-  useTitle(tab === "canvas" ? project.name : `${{ previews: "Previews", logs: "Logs", metrics: "Metrics", members: "Members" }[tab]} · ${project.name}`);
   const [selected, setSelected] = useState<string | null>(null);
-  /** The Add list, open: over the dock's button, or (`screen`) where the canvas was right-clicked, for a card `at` that spot. */
-  const [adding, setAdding] = useState<{ at?: Spot; screen?: Spot } | null>(null);
-  // Escape in the Add menu gives the keyboard back to the button that opened it.
+  /** Opens a card: its page, or the sheet of a kind that has none yet. */
+  const show = (key: string) => (opensPage(kindOf(key)) ? address.open(key) : setSelected(key));
+  // What this person may see here changed: nothing they saw before is shown again.
+  const role = useRef(project.role);
+  useEffect(() => {
+    if (role.current !== project.role) forgetKnown();
+    role.current = project.role;
+  }, [project.role]);
+  /** The Add panel, open. Each opening is a new one. */
+  const [adding, setAdding] = useState<(Adding & { n: number }) | null>(null);
+  const openings = useRef(0);
+  /** What's typed in the panel's box while the rest of it arrives. */
+  const early = useRef<Early>({ text: "" });
   const addButton = useRef<HTMLButtonElement>(null);
-  /** A card's "+", open: what goes with that card, at the button. */
-  const [connecting, setConnecting] = useState<{ key: string; screen: Spot } | null>(null);
   /** Where the middle of what's in view is, on the canvas (the board fills it in). */
-  const centre = useRef<(() => Spot) | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // `?settings=services` (a service's Settings links here) opens the project's settings there;
-  // `?settings=general` (⌘K) at its first tab. Closing drops it, so the same link opens it again.
-  const asked = useLocation({ select: (l) => (l.search as { settings?: string }).settings });
+  const hands = useRef<Hands | null>(null);
   const path = useLocation({ select: (l) => l.pathname });
-  const [settings, setSettings] = useState(asked === "services" || asked === "general");
-  useEffect(() => {
-    if (asked === "services" || asked === "general") setSettings(true);
-  }, [asked]);
-  const closeSettings = () => {
-    setSettings(false);
-    if (asked) void navigate({ href: path, replace: true });
-  };
-  // Mounted from its first opening on (it's lazy), so it animates closed like any dialog.
-  const [settingsSeen, setSettingsSeen] = useState(settings);
-  useEffect(() => {
-    if (settings) setSettingsSeen(true);
-  }, [settings]);
-  // `?add=service` (a tab with nothing to show yet links here) opens the Add menu; `?add=repo`
-  // (Home, the list of repositories) opens Add a repository.
+  const settings = (section?: string) => openSettings(address, section);
+  // `?add=service` (a tab with nothing to show yet links here) opens the Add panel; `?add=repo`
+  // (Home, the list of repositories, the way back from GitHub) opens it on repositories.
   const askedAdd = useLocation({ select: (l) => (l.search as { add?: string }).add });
-  useEffect(() => {
-    if (askedAdd === "service") setAdding({});
-  }, [askedAdd]);
   /** What's being made in the popup (a staged card's comes from its selection). */
   const [asking, setAsking] = useState<Making | null>(null);
   const live = useProjectServices(project.id, ws.kinds.has("service"));
   const calls = useProjectTraffic(project.id, ws.kinds.has("service") && tab === "canvas");
-  const staged = ws.staged[project.id] ?? [];
-  const busy = staged.some((s) => s.phase === "creating");
-  // Services whose environments changed since their live deployment: staged too (Railway's).
+  const staged = ws.staged[project.id] ?? NOTHING_STAGED;
   const changed = stagedChanges(ws, project);
-  const [reviewing, setReviewing] = useState(false);
-  const pending = staged.length + changed.length;
+  /** The changes that wait, open; `only`: asked for on that card. Kept after, so it closes as it opened. */
+  const [reviewing, setReviewing] = useState<{ open: boolean; only?: string }>();
+  const review = (only?: string) => {
+    setNote(undefined);
+    setReviewing({ open: true, only });
+  };
+  /** What the last thing done here did, on the canvas. */
+  const [note, setNote] = useState<Note>();
+  useEffect(() => {
+    if (!note || note.stays) return;
+    const id = setTimeout(() => setNote(undefined), 20_000);
+    return () => clearTimeout(id);
+  }, [note]);
   const [overlay, setOverlay] = useState(false);
   const canvas = tab === "canvas";
+  /** Why this one of its pages has nothing to show, whoever kept its address. */
+  const lacks = tab === "previews" ? ws.off?.has("repo") && "This roll doesn't make previews." : (tab === "logs" || tab === "metrics") && ws.off?.has("service") && "This roll doesn't run apps.";
   const narrow = useNarrow();
   /** The page's box: where a menu opened from the canvas is placed. */
   const page = useRef<HTMLDivElement>(null);
+  const [wide, setWide] = useState(false);
+  useEffect(() => {
+    const observer = new ResizeObserver(([e]) => setWide(e.contentRect.width >= WITH_COLUMN));
+    observer.observe(page.current!);
+    return () => observer.disconnect();
+  }, []);
+  const team = useTeamOnCards(project);
+  const column = canvas && wide;
+  const news = inColumn(useTeamOpen()) && column;
 
   useEffect(() => setSelected(null), [project.id]);
   // `?card=kind:ref` (a bot's receipt, a link from outside) opens that card, once it's here: a
@@ -179,90 +241,86 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const askedCard = useLocation({ select: (l) => (l.search as { card?: string }).card });
   const hasAsked = !!askedCard && project.resources.some((r) => resourceKey(r) === askedCard);
   useEffect(() => {
-    if (askedCard && hasAsked) setSelected(askedCard);
+    if (askedCard && hasAsked && !opensPage(kindOf(askedCard))) setSelected(askedCard);
   }, [askedCard, hasAsked]);
 
+  /** Puts the panel beside the canvas away. The address doesn't name its card any more, so its link opens it again. */
+  const closeSheet = () => {
+    setSelected(null);
+    if (askedOf(address.get()).card) address.close();
+  };
+
+  const admin = isViewerAdmin(useViewer());
+  /** What each was last called, for the card of one that's gone. */
+  const called = useRef(new Map<string, string>());
+  // Once the canvas is known, so the card's spot is a free one.
+  const ready = ws.status === "ready";
+  // How those stand whose product's list doesn't say: asked again when an opened one closes.
+  const looks = useLooks(useMemo(() => (tab === "canvas" && ready ? toAsk(project.resources.map((r) => ws.inventory.get(resourceKey(r)))) : ""), [tab, ready, project.resources, ws.inventory]), askedCard && opensPage(kindOf(askedCard)) ? askedCard : undefined);
   const resourceCards: Card[] = useMemo(() => {
+    if (!ready) return [];
+    for (const [key, v] of ws.inventory) called.current.set(key, v.name);
     // In the order they were added: a card that covers an earlier one is drawn in the next free cell.
     const placed = [...project.resources].sort((a, b) => (a.added_at ?? 0) - (b.added_at ?? 0));
-    const at = untangle(placed.map((r) => ({ x: r.x, y: r.y })));
+    const fixed = project.secrets_at ? [project.secrets_at] : [];
+    const at = untangle(placed.map((r) => ({ x: r.x, y: r.y })), fixed);
+    // Made and here already: that card is the one.
+    const waits = staged.filter((s) => s.phase !== "creating" || !s.ref || !placed.some((r) => r.kind === s.kind && r.ref === s.ref));
+    // What's still being made steps aside for what somebody else put there meanwhile.
+    const taken = [...fixed, ...at];
+    const aside = waits.map((s) => {
+      const spot = spotNear(taken, s);
+      taken.push(spot);
+      return spot;
+    });
     return [
       ...placed.map((r, i): Card => {
         const key = resourceKey(r);
         // Still being made, or its making failed: said on the card over what its product says.
-        return { type: "placed", key, x: at[i].x, y: at[i].y, view: withProvisioning(ws.inventory.get(key), r) ?? missing(r, ws.refused, ws.unread), addedAt: r.added_at };
+        return { type: "placed", key, x: at[i].x, y: at[i].y, view: withProvisioning(withLook(ws.inventory.get(key), looks), r) ?? missing(r, ws, called.current.get(key), admin), addedAt: r.added_at };
       }),
-      ...staged.map((s): Card => ({ type: "staged", key: s.id, x: s.x, y: s.y, staged: s })),
+      ...waits.map((s, i): Card => ({ type: "staged", key: s.id, ...aside[i], staged: s })),
     ];
-  }, [project.resources, staged, ws.inventory, ws.refused, ws.unread, ws.status]);
+  }, [project.resources, project.secrets_at, staged, ws.inventory, ws.refused, ws.unread, ws.off, ready, looks, admin]);
 
-  // The project's secrets, a card among them: once it holds one, once anything else is here, or
-  // once it was put here. An empty project's canvas stays the list of what it could run.
+  // The project's secrets, a card among them once it holds one, anything else is here or an address asks for them. An empty
+  // project's canvas stays the list of what it could run.
   const secrets = useSecretsSummary(project.id);
-  const [spot, setSpot] = useState<SecretsSpot | null>(() => secretsSpot(project.id));
+  const [spot, setSpot] = useState(() => secretsSpot(project.id));
   /** What the secrets panel opens on (an environment, the add form or the paste dialog); `n` makes each opening a new one. */
   const [secretsAt, setSecretsAt] = useState<{ search: Search; n: number }>({ search: {}, n: 0 });
   const held = secrets.summary?.envs.reduce((n, e) => n + e.secrets, 0) ?? 0;
-  const showSecrets = !!secrets.summary && (held > 0 || resourceCards.length > 0 || !!spot?.pinned);
-  // Where its sketch was on the empty canvas, or the nearest clear spot under that.
-  const secretsXY = useMemo(() => (spot ? { x: spot.x, y: spot.y } : spotAt(resourceCards, SKETCH.secrets)), [spot, resourceCards]);
-  const placeSecrets = (next: SecretsSpot) => {
-    setSpot(next);
-    saveSecretsSpot(project.id, next);
-  };
-  // Its first spot is kept, so the card doesn't move when another takes the one beside it.
-  useEffect(() => {
-    if (showSecrets && !spot) placeSecrets({ ...secretsXY });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, when the card first shows
-  }, [showSecrets]);
+  const showSecrets = ready && !!secrets.summary && (held > 0 || resourceCards.length > 0 || askedCard === SECRETS);
+  const secretsXY = useMemo(() => project.secrets_at ?? spot ?? secretsBeside(resourceCards), [project.secrets_at, spot, resourceCards]);
   const real: Card[] = useMemo(() => (showSecrets ? [...resourceCards, { type: "secrets", key: SECRETS, ...secretsXY }] : resourceCards), [resourceCards, showSecrets, secretsXY]);
-  // Once the canvas is known, so the card's spot is a free one.
-  const ready = ws.status === "ready";
   useWarm(ON_DEMAND, ready);
-  // Nothing here yet: the canvas sketches a start (a phone, whose canvas is a list, gets the list).
+  // Nothing here yet: everything it could run, right on the canvas.
   const empty = canvas && ready && real.length === 0;
-  const canSecret = !!secrets.summary;
-  const ghosts = useMemo(() => {
-    if (!empty || narrow) return [];
-    const data = CREATABLE.find((k) => k !== "service" && ws.kinds.has(k));
-    return [
-      ws.kinds.has("repo") && { key: "repo", ...SKETCH.repo, label: `Add a ${KIND_LABEL.repo.toLowerCase()}` },
-      ws.kinds.has("service") && { key: "service", ...SKETCH.service, label: `Add a ${KIND_LABEL.service.toLowerCase()}` },
-      data && { key: data, ...SKETCH.data, label: `Add ${KIND_LABEL[data]}` },
-      canSecret && { key: "secrets", ...SKETCH.secrets, label: "Add a secret" },
-    ]
-      .filter((g) => !!g)
-      .map((g): Card => ({ type: "ghost", ...g, key: GHOST + g.key }));
-  }, [empty, narrow, ws.kinds, canSecret]);
-  const cards = real.length ? real : ghosts;
-
-  // A service and the databases it links, joined on the canvas (Railway's lines); the sketch's
-  // cards, joined as they would be.
+  // What uses what: a service and what it links, and the repository a service is deployed from.
   const edges = useMemo(() => {
-    const placed = new Set(cards.map((c) => c.key));
-    const lines = ghosts.length
-      ? ([
-          [`${GHOST}repo`, `${GHOST}service`],
-          ...ghosts.filter((g) => g.x === SKETCH.data.x).map((g): [string, string] => [`${GHOST}service`, g.key]),
-        ] as [string, string][])
-      : [
-          ...(live.services ?? []).flatMap((s) => (s.links ?? []).map((l) => [`service:${s.id}`, `${l.kind}:${l.ref}`] as [string, string])),
-          // Asked for from a service's card: joined to it before it's made.
-          ...staged.flatMap((s) => (s.link ? [[`service:${s.link.service}`, s.id] as [string, string]] : [])),
-        ];
-    return lines.filter(([a, b]) => placed.has(a) && placed.has(b));
-  }, [live.services, cards, ghosts, staged]);
+    // Another owner's repository deploys nothing here any more.
+    const placed = new Set(real.filter((c) => c.type !== "placed" || !c.view.moved).map((c) => c.key));
+    const all = [
+      ...(live.services ?? []).flatMap((s) => (s.links ?? []).map((l) => [`service:${s.id}`, `${l.kind}:${l.ref}`] as [string, string])),
+      ...(live.services ?? []).flatMap((s) => (s.source.kind === "repo" ? [[`repo:${s.source.repo}`, `service:${s.id}`] as [string, string]] : [])),
+      // Asked for from a service's card: joined to it before it's made.
+      ...staged.flatMap((s) => (s.link ? [[`service:${s.link.service}`, s.id] as [string, string]] : [])),
+    ];
+    return all.filter(([a, b]) => placed.has(a) && placed.has(b));
+  }, [live.services, real, staged]);
   // What the services sent each other lately, on their lines (a pair with no link gets a dashed one).
   const traffic = useMemo(() => {
-    if (!calls || ghosts.length) return [];
+    if (!calls) return [];
     const envs = new Map((live.services ?? []).map((s) => [s.id, mainEnvironment(s)?.name]));
-    return trafficLines(calls.edges, edges, new Set(cards.map((c) => c.key)), (s) => envs.get(s), calls.seconds);
-  }, [calls, edges, cards, ghosts.length, live.services]);
-  /** What's being made or started: its lines carry a dot, and the field sweeps. */
-  const making = useMemo(
-    () => new Set(cards.filter((c) => (c.type === "staged" && c.staged.phase === "creating") || (c.type === "placed" && c.view.state === "starting")).map((c) => c.key)),
-    [cards],
-  );
+    return trafficLines(calls.edges, edges, new Set(real.map((c) => c.key)), (s) => envs.get(s), calls.seconds);
+  }, [calls, edges, real, live.services]);
+  /** Something is being made or started: the dots move. */
+  const making = real.some((c) => (c.type === "staged" && c.staged.phase === "creating") || (c.type === "placed" && c.view.state === "starting"));
+  // What somebody should see to, as the sidebar and Home count it.
+  const fixes = useToFix()(project.id);
+  const needs = fixes.list;
+  /** The card the header asks the canvas for. */
+  const [seen, setSeen] = useState<{ key: string; n: number }>();
   const current = real.find((c) => c.key === selected) ?? null;
   // What the open card is joined to (a service's databases, a database's services), for its sheet.
   const joined = useMemo(() => {
@@ -270,139 +328,324 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     const others = new Set(edges.flatMap(([a, b]) => (a === current.key ? [b] : b === current.key ? [a] : [])));
     return real.flatMap((c) => (c.type === "placed" && others.has(c.key) ? [c.view] : []));
   }, [current, edges, real]);
-  useEffect(() => {
-    if (askedAdd === "repo" && ready) setAsking({ what: "repo", at: freeSpot(real) });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- asked once, not again as cards move
-  }, [askedAdd, ready]);
-
-  const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
-  /**
-   * Where the next card goes: `at` (a sketch's own spot), where the canvas was asked (clear of the
-   * cards there), else the middle of what's in view (clear of the cards there too), so what was
-   * just added is in front of whoever added it.
-   */
-  const next = (at?: Spot) => {
-    if (at) return at;
-    if (adding?.at) return spotAt(real, adding.at);
-    const mid = centre.current?.();
-    return mid ? spotNear(real, { x: mid.x - CARD_W / 2, y: mid.y - CARD_H / 2 }) : freeSpot(real);
+  /** What didn't happen, then why. It may have been refused for a right that changed, so those are asked for again. */
+  const fail = (what: string) => (e: unknown) => {
+    noticeFailed(what, e);
+    may.again();
   };
-  /** One popup or sheet at a time: opening one closes the lists and the others. */
+  /**
+   * Where the next card goes: beside the card it's for, where the canvas was asked, else the middle of
+   * what's in view, each clear of the cards there. So what was just added is in front of whoever added it.
+   */
+  const next = () => {
+    const of = real.find((c) => c.key === adding?.from);
+    // An app stands left of what it uses, and its repository left of it.
+    if (of) return spotNear(real, { x: of.x + (of.type === "placed" && !["service", "repo"].includes(of.view.kind) ? -1 : 1) * (CARD_W + GAP_X), y: of.y });
+    if (adding?.at) return spotAt(real, adding.at);
+    const mid = real.length ? hands.current?.middle?.() : undefined;
+    return mid ? spotNear(real, { x: mid.x - CARD_W / 2, y: mid.y - CARD_H / 2 }) : real.length ? freeSpot(real) : FIRST;
+  };
+  /** One at a time: opening the popup, a sheet or the Add panel closes the others. */
   const only = () => {
     setAdding(null);
-    setConnecting(null);
     setSelected(null);
     setAsking(null);
   };
-  const stage = (kind: ResourceKind, spot?: Spot) => {
-    const at = next(spot);
-    if (kind === "service") {
-      // A service needs a source before it can be anything: its own popup, made at once.
-      only();
-      setAsking({ what: "service", at });
-      return;
-    }
-    const taken = new Set([...ws.inventory.values()].map((v) => v.name).concat(staged.map((s) => s.name)));
-    const s = workspace.stage(project.id, kind, suggestName(kind, project.name, taken), at);
+  const openAdd = (how: Partial<Adding>) => {
     only();
-    setSelected(s.id);
+    early.current = { text: "" };
+    setAdding({ place: "middle", ...how, n: ++openings.current });
   };
-  /** Makes what's staged (`id`: just that card). One made but not linked is said, not lost. */
-  const create = (id?: string) => {
-    const linked = staged.some((s) => s.link && (!id || s.id === id));
-    void workspace.deploy(project.id, id).then((unlinked) => {
-      // The services' links are theirs to say: read again, so the line turns solid.
-      if (linked) void live.refresh();
-      if (unlinked.length) setError(unlinked.join(" "));
-    }, fail);
-  };
-
-  // A card's "+": what it could be joined to, and what's made new beside it.
-  const of = connecting ? real.find((c) => c.key === connecting.key) : undefined;
-  const plus = of?.type === "placed" ? of : undefined;
-  // Next to it, in the grid the cards keep; the nearest clear spot when that one's taken.
-  const beside = (c: Card, side: 1 | -1) => spotNear(real, { x: c.x + side * (CARD_W + GAP_X), y: c.y });
-  const linkedTo = (service: string) => new Set((live.services ?? []).find((s) => s.id === service)?.links?.map((l) => `${l.kind}:${l.ref}`));
-  const link = (service: string, to: ResourceView) => {
-    setConnecting(null);
-    appsApi.link(service, LINKABLE[to.kind]!, to.ref).then(() => live.refresh(), fail);
-  };
-  const newLinked = (kind: ResourceKind) => {
-    if (!plus) return;
-    const taken = new Set([...ws.inventory.values()].map((v) => v.name).concat(staged.map((s) => s.name)));
-    const s = workspace.stage(project.id, kind, suggestName(kind, project.name, taken), beside(plus, 1), { service: plus.view.ref, kind: LINKABLE[kind]! });
-    only();
-    setSelected(s.id);
-  };
-  const newServiceFor = () => {
-    if (!plus) return;
-    const repo = plus.view.kind === "repo";
-    const at = beside(plus, repo ? 1 : -1);
-    only();
-    setAsking({ what: "service", at, preset: repo ? { repo: plus.view.ref } : { links: [plus.key] } });
-  };
-  // Who arranges the canvas (places, moves, removes; adds): the project's admins and owners, and
-  // the operator. A viewer or developer reads it (roll-auth's roles), so nothing here offers a write.
-  const arranges = manages(project.role);
-  const addMcp = manages(project.role)
-    ? () => {
-        const at = next();
-        only();
-        setAsking({ what: "mcp", at });
-      }
-    : undefined;
-  const addRepo = (spot?: Spot) => {
-    const at = next(spot);
-    only();
-    setAsking({ what: "repo", at });
-  };
-  const addTemplate = () => {
-    const at = next();
-    only();
-    setAsking({ what: "service", at, preset: { way: "template" } });
-  };
-  const attach = (v: ResourceView) => {
-    const at = next();
+  /** The keyboard goes back to where it was asked from. */
+  const closeAdd = () => {
+    // What was made has it already.
+    const mine = !document.activeElement || document.activeElement === document.body || !!document.activeElement.closest(".ad-field");
+    if (!mine) return setAdding(null);
+    if (adding?.from) cardOf(adding.from)?.focus();
+    else if (adding?.place === "middle") addButton.current?.focus();
     setAdding(null);
-    workspace.place(project.id, v.kind, v.ref, at.x, at.y).then(() => setSelected(resourceKey(v)), fail);
   };
-  /** Opens the secrets editor on the canvas: on an environment, or with its add form or paste dialog up. */
+  /** Makes what's staged (`id`: just that card). What isn't made says why on its card; one made but not linked is said here. */
+  const create = (id?: string, making = staged.filter((s) => !id || s.id === id)) => {
+    return workspace.deploy(project.id, id).then(({ made, unlinked }) => {
+      // The services' links are theirs to say: read again, so the line turns solid. One may have been joined while it was being made.
+      void live.refresh();
+      if (unlinked.length) return showNotice({ text: unlinked.join(" "), error: true });
+      for (const { id, name, kind, link } of making) {
+        const ref = made.get(id);
+        if (link && ref) void sayConnected(link.service, appName(link.service), [{ kind: link.kind, ref, access: link.access, name: workspaceState().inventory.get(resourceKey({ kind, ref }))?.name ?? name }]);
+      }
+    });
+  };
+  /** What an app has now, what that lets it do, and the names it's under. */
+  const sayConnected = async (service: string, app: string, to: readonly { kind: ResourceKind; ref?: string; name: string; access?: FileAccess }[], undo?: () => void) => {
+    const key = `service:${service}`;
+    const tasks = to.find((t) => t.kind === "tasks");
+    const [links, queues] = await Promise.all([
+      appsApi.links(service).then((all) => all.filter((l) => to.some((t) => t.kind === l.kind && t.ref === l.ref)), () => []),
+      tasks && tasksMeans(app, tasks.name),
+    ]);
+    const names = links.flatMap((l) => l.vars);
+    // As the link says it, where it says it.
+    const buckets = to.filter((t) => t.kind === "bucket").map((t) => {
+      const is = links.find((l) => l.kind === "bucket" && l.ref === t.ref);
+      return { ...t, prefix: is?.prefix, access: is?.access === "read" ? "read" : is?.access ? "write" : t.access } as const;
+    });
+    const files = (["read", "write", undefined] as const).flatMap((access) => {
+      const of = buckets.filter((b) => b.access === access);
+      return of.length ? [filesSaid(app, few(of.map((b) => b.name)), access)] : [];
+    });
+    const means = [...files, queues].filter(Boolean).join(" ") || undefined;
+    const [one] = buckets;
+    const widens = buckets.length === 1 && one.access === "read" && one.ref && may.on(`bucket:${one.ref}`, "admin") && may.on(key, "write");
+    const widen = () =>
+      void toDo(`Let ${app} add and delete files in ${one.name}`, () => appsApi.link(service, "bucket", one.ref!, one.prefix, undefined, "write")).then(() => {
+        void live.refresh();
+        // Undone, that's all that goes back: the app stays connected and only reads.
+        const back = () => (setNote(undefined), import("../resource/link-access").then((m) => m.readAgain({ id: service, name: app }, one.ref!)).then(live.refresh, fail(`${app} can still add and delete files in ${one.name}`)));
+        void sayConnected(service, app, to.map((t) => (t.kind === "bucket" ? { ...t, access: "write" } : t)), back);
+      }, fail(`${app} still only reads files in ${one.name}`));
+    const runs = (live.services ?? []).find((s) => s.id === service)?.environments.some((e) => e.active && may.deploys(key, e.name));
+    setNote({ key, text: `${app} is connected to ${few(to.map((t) => t.name))}`, means, also: widens ? { name: "Let it add and delete too", run: widen } : undefined, names: names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ") || undefined, more: runs ? { name: "Deploy to use it", run: () => review(key) } : undefined, undo });
+  };
+  const appName = (service: string) => (live.services ?? []).find((s) => s.id === service)?.name ?? "The app";
+
+  const linkedTo = (service: string) => new Set((live.services ?? []).find((s) => s.id === service)?.links?.map((l) => `${l.kind}:${l.ref}`));
+  /** To a bucket, a line lets the app read its files; more is asked for. A server from before has no such choice. */
+  const link = (service: string, to: ResourceView, access: FileAccess | undefined = known && to.kind === "bucket" ? "read" : undefined, prefix?: string) => {
+    appsApi.link(service, LINKABLE[to.kind]!, to.ref, ...(prefix || access ? ([prefix, undefined, access] as const) : [])).then(() => {
+      forgetVars(service);
+      live.refresh();
+      void sayConnected(service, appName(service), [{ ...to, access }], () => (setNote(undefined), disconnect(service, to)));
+    }, fail(`${appName(service)} isn't connected to ${to.name}`));
+  };
+  /** Its variables leave with the next deploy. `undo` is told what it was, which goes with it: its variables' names, and what it could do. */
+  const disconnect = async (service: string, to: Pick<ResourceView, "kind" | "ref" | "name">, undo?: (was?: Link) => void) => {
+    const was = undo && (await appsApi.links(service).catch(() => [])).find((l) => l.kind === LINKABLE[to.kind] && l.ref === to.ref);
+    await appsApi.unlink(service, LINKABLE[to.kind]!, to.ref).then(() => {
+      forgetVars(service);
+      live.refresh();
+      if (undo) setNote({ key: `service:${service}`, text: "Disconnected", undo: () => undo(was) });
+    }, fail(`${appName(service)} is still connected to ${to.name}`));
+  };
+  const viewOf = (key: string) => real.flatMap((c) => (c.type === "placed" && c.key === key ? [c.view] : []))[0];
+  /** The app of two cards and what it would use, where this person may connect them and they aren't yet. */
+  const pairOf = (a: string, b: string, access?: FileAccess) => {
+    const [from, to] = [viewOf(a), viewOf(b)];
+    if (!from || !to) return;
+    const [app, used] = from.kind === "service" ? [from, to] : [to, from];
+    if (app.kind !== "service" || !LINKABLE[used.kind] || linkedTo(app.ref).has(resourceKey(used)) || !may.on(resourceKey(app), "write") || !may.lends(resourceKey(used), access)) return;
+    return { app, used };
+  };
+  /** One card dropped on another: whichever of them is the app takes the other's address. */
+  const join = (a: string, b: string, access?: FileAccess) => {
+    const pair = pairOf(a, b, access);
+    if (pair) link(pair.app.ref, pair.used, access);
+  };
+  // Nothing here offers what this person would be refused.
+  const known = useAccessKnown(live.services);
+  const may = useMay(project, known);
+  /** What an app may do with the files of a bucket it's connected to, from the apps as they were read. */
+  const accessOf = (app: string, bucket: string) => {
+    const s = known && app.startsWith("service:") && bucket.startsWith("bucket:") ? live.services?.find((s) => `service:${s.id}` === app) : undefined;
+    const access = s?.links?.find((l) => `${l.kind}:${l.ref}` === bucket)?.access;
+    return s && access ? { app: s, bucket: bucket.slice(7), access } : undefined;
+  };
+  const { arranges, adds } = may;
+  // The Secrets card's first spot is kept with the project, as any card's: it's the same for everybody, and stays when others are added.
+  useEffect(() => {
+    if (!showSecrets || project.secrets_at) return;
+    setSpot(secretsXY);
+    if (may.moves) void workspace.arrange(project.id, { [SECRETS]: secretsXY }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, when the card first shows
+  }, [showSecrets, may.moves]);
+  // Drawn beside its kept place, since another lies there (two made at once, or made outside the dashboard): kept where it's
+  // seen, so it doesn't move by itself once the other is gone. Not at once: whoever makes it now is about to say where it goes.
+  const aside = resourceCards.filter((c) => c.type === "placed" && project.resources.some((r) => resourceKey(r) === c.key && (r.x !== c.x || r.y !== c.y)));
+  const asides = aside.map((c) => `${c.key} ${c.x} ${c.y}`).join();
+  useEffect(() => {
+    if (!asides || !may.moves) return;
+    const id = setTimeout(() => void workspace.arrange(project.id, Object.fromEntries(aside.map(({ key, x, y }) => [key, { x, y }]))).catch(() => {}), 5000);
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once for the same places
+  }, [asides, may.moves, project.id]);
+  const drift = useProjectDrift(project, arranges ? live.services : null);
+  const deploys = changed.some((c) => may.deploys(`service:${c.service}`, c.env));
+  const environs = !!live.services && appsOf(live.services).some((a) => makes(a, may, ""));
+  /** A new environment, being asked for. Kept after, so it closes as it opened. */
+  const environment = useEnvironmentOpen();
+  const [asksEnvironment, setAsksEnvironment] = useState(false);
+  if (environment.open && !asksEnvironment) setAsksEnvironment(true);
+  const promoted = useMemo(() => (live.services ? promotes(live.services, may) : []), [live.services, may]);
+  const promote = usePromoteOpen();
+  const [asksPromote, setAsksPromote] = useState(false);
+  if (promote.open && !asksPromote) setAsksPromote(true);
+  // Another project's, or none.
+  useEffect(() => () => (closeEnvironment(), closePromote()), [project.id]);
+  /** Opens the secrets, on an environment (`env`) or with the form to add one up (`add`): their page, or the editor beside the canvas. */
   const openSecrets = (search: Search = {}) => {
     only();
+    if (opensPage(SECRETS)) return address.open(SECRETS, search.add === "secret" ? { ...search, add: "one" } : search);
     setSecretsAt((s) => ({ search, n: s.n + 1 }));
     setSelected(SECRETS);
   };
-  const addSecret = secrets.summary
-    ? (how: "secret" | "paste", at?: Spot) => {
-        // Asked for, so it's on the canvas from now on: where it was asked, if it wasn't there yet.
-        if (!spot?.pinned) placeSecrets({ ...(showSecrets ? secretsXY : next(at)), pinned: true });
-        openSecrets({ add: how });
-      }
-    : undefined;
-  const deploy = () => {
-    setSelected(null);
-    // Redeploys are read before they're fired: what changed in each, in one sheet.
-    if (changed.length) setReviewing(true);
-    else create();
+  const writesSecrets = !!secrets.summary && [undefined, ...secrets.summary.envs.map((e) => e.slug)].some((env) => may.on(SECRETS, "write", env));
+  const addSecret = writesSecrets ? () => openSecrets({ add: "secret" }) : undefined;
+  /**
+   * Off the canvas, and nothing else: it runs on, costs what it did, and is under Add. Its place offers
+   * it back. The server takes nothing back that's gone, or that whoever asks can't see, so that asks first.
+   */
+  const takeOff = async (v: Pick<ResourceView, "ref" | "name" | "state" | "moved" | "over"> & { kind: ResourceKind }) => {
+    if (v.state === "missing") {
+      const means = v.moved
+        ? "It belongs to another owner now, and stays as it is there."
+        : v.over
+          ? "It was deleted, so it can't be put back from here."
+          : "It may be there without you being let in. Then it stays as it is, and you can't put its card back yourself.";
+      if (await confirmAction(`Take ${v.name} off the canvas for everybody? ${means}`, { action: "Take it off", danger: false })) await workspace.unplace(project.id, v.kind, v.ref).catch(fail(`${v.name} is still on the canvas`));
+      return;
+    }
+    const key = resourceKey(v);
+    const users = edges.flatMap(([a, b]) => (b === key ? (viewOf(a)?.name ?? []) : []));
+    const said = users.length > 3 ? `${users.slice(0, 3).join(", ")} and ${users.length - 3} more` : users.join(users.length === 2 ? " and " : ", ");
+    if (users.length && !(await confirmAction(`Take ${v.name} off the canvas? ${said} ${users.length === 1 ? "uses" : "use"} it and will go on doing so. It isn't deleted: it runs on, costs what it does now, and is under Add.`, { action: "Take off", danger: false, startsOnYes: "Undo puts it back, and it runs on" }))) return;
+    const at = real.find((c) => c.key === key);
+    try {
+      await workspace.unplace(project.id, v.kind, v.ref);
+      if (at) setNote({ gone: { x: at.x, y: at.y }, text: `${v.name} is off the canvas and still running`, undo: () => (setNote(undefined), void workspace.place(project.id, v.kind, v.ref, at.x, at.y).catch(fail(`${v.name} is still off the canvas`))) });
+    } catch (e) {
+      fail(`${v.name} is still on the canvas`)(e);
+    }
   };
-  const closePopup = () => {
+  const taking = useRef(takeOff);
+  taking.current = takeOff;
+  const products = useKnown<RoleRules>(admin ? "/v1/workspace/roles" : null).value?.products;
+  /** To another project: who can open it changes, so it asks. Half of it done is said on its card, with the way to do the rest. */
+  const moveAway = async (key: string, to: WorkspaceProject, said?: Yes) => {
+    const [r, v] = [project.resources.find((o) => resourceKey(o) === key), viewOf(key)];
+    if (!r || !v) return;
+    const it: Mover = { kind: r.kind, ref: r.ref, name: v.name, under: branchesOf([...ws.inventory.values()], r.kind, r.ref) };
+    let yes = said;
+    try {
+      if (!(await askToMove(it, project, to, { home: r.home, card: true }, (goes, now) => ((yes = now), moveCard(goes, project, to, now)), said))) return;
+      setNote(undefined);
+      showNotice({ text: `${v.name} is in ${to.name} now`, action: { label: `Open ${to.name}`, run: () => void navigate({ href: cardHref(to.id, key) }) } });
+    } catch (e) {
+      const { why, at, no } = whyNot(e);
+      setNote({
+        key,
+        text: e instanceof CardStayed ? `${v.name} belongs to ${to.name} now, but its card is still here. ${why}` : `${v.name} didn't move to ${to.name}. ${why}`,
+        more: at ? { name: `Open ${at.name}`, run: () => void navigate({ href: at.href }) } : no ? undefined : { name: e instanceof CardStayed ? "Move its card" : "Try again", run: () => void moveAway(key, to, yes) },
+        stays: true,
+      });
+    }
+    // Where each is at home now is the server's to say.
+    void keepUp();
+  };
+  /** What's at home nowhere is only open to roll's admins, so its card is all the others see of it. */
+  const letIn = async (key: string, said?: Yes) => {
+    const v = viewOf(key);
+    if (!v) return;
+    const it: Mover = { kind: v.kind, ref: v.ref, name: v.name, under: branchesOf([...ws.inventory.values()], v.kind, v.ref) };
+    const what = `Let the members of ${project.name} in`;
+    let yes = said;
+    try {
+      const went = await askThenGo(it, project, {
+        homes: true,
+        ask: (_, asks) => confirmAction([`${what}? Everybody in ${project.name} gets in, by their role there. ${v.name} is this project's from then on.`, ...usersSaid(asks ?? []).flatMap((s) => ["\n", ...s])], { action: "Let them in", danger: false }),
+        go: (goes, now) => ((yes = now), handOver(goes, project, now, undefined, what)),
+        said,
+      });
+      if (!went) return;
+      setNote({ key, text: `Everybody in ${project.name} can open it now, by their role` });
+    } catch (e) {
+      const { why, at, no } = whyNot(e);
+      setNote({ key, text: `The members can't open ${v.name} yet. ${why}`, more: at ? { name: `Open ${at.name}`, run: () => void navigate({ href: at.href }) } : no ? undefined : { name: "Try again", run: () => void letIn(key, yes) }, stays: true });
+    }
+    void keepUp();
+  };
+  const remove = useCallback(({ kind, ...c }: PageCard) => void (kind !== "secrets" && taking.current({ ...c, kind })), []);
+  // What a card's page starts from.
+  const pageCards = useMemo(() => {
+    const all = new Map(resourceCards.flatMap((c): [string, PageCard][] => (c.type === "placed" ? [[c.key, { ...c.view, key: c.key, spent: ws.spend.get(c.key) }]] : [])));
+    if (secrets.summary) all.set(SECRETS, { kind: SECRETS, key: SECRETS, ref: project.id, name: "Secrets", ...secretsSay(secrets.summary), meta: "", stats: [], facts: [], spent: null });
+    // What the address asks for opens before the canvas knows what its card says.
+    const early = askedCard && !all.has(askedCard) && (askedCard === SECRETS ? secrets.reading : !ready && hasAsked) ? cardOfAddress(askedCard, project.id) : undefined;
+    if (early) all.set(early.key, early);
+    return all;
+  }, [resourceCards, ws.spend, secrets.summary, secrets.reading, project.id, askedCard, hasAsked, ready]);
+  // Add is gone once the popup it asked for is open: closed with nothing made, the keyboard goes back to where Add was asked from.
+  const wayBack = useRef<{ from?: string; go: boolean }>({ go: false });
+  const closeMaking = () => {
+    wayBack.current.go = !!asking;
     setAsking(null);
     if (current?.type === "staged") setSelected(null);
   };
   const secretsOpen = canvas && current?.type === "secrets";
-  /**
-   * A service was made: it stays on the canvas, open. Its card follows the first build as it goes
-   * (queued, building, live, or failed), and its sheet leads to the log; nobody is taken off the
-   * canvas to watch a build.
-   */
-  const landed = (s: Service, at: Spot) => {
+  const reveal = (key: string) => setSeen((was) => ({ key, n: (was?.n ?? 0) + 1 }));
+  /** It was made, and rolld couldn't put it in the project: its card says why, and puts it here when that's pressed. */
+  const outside = (kind: ResourceKind, ref: string, made: { name: string }, at: Spot) => {
+    const why = outsideWhy(made);
+    if (why) workspace.unplaced(project.id, kind, made.name, at, new PlaceError(ref, new Error(why)));
+    return !!why;
+  };
+  /** Apps made here that have never run: the first time one does, its address is said. */
+  const firsts = useRef(new Set<string>());
+  /** An app was made: its card follows the first build as it goes, and nobody is taken off the canvas to watch one. */
+  const landed = (s: Service, at: Spot, links: Service["links"] = []) => {
+    if (outside("service", s.id, s, at)) return;
+    firsts.current.add(s.id);
     workspace.added(project.id, serviceView(s), at.x, at.y);
-    live.refresh();
-    setSelected(resourceKey({ kind: "service", ref: s.id }));
+    void live.refresh();
+    reveal(`service:${s.id}`);
+    const to = links.flatMap((l) => workspaceState().inventory.get(`${l.kind}:${l.ref}`) ?? []);
+    if (to.length) void sayConnected(s.id, s.name, to.map((v) => ({ ...v, access: links.find((l) => l.kind === "bucket" && l.kind === v.kind && l.ref === v.ref)?.access === "read" ? "read" : undefined })));
+  };
+  useEffect(() => {
+    for (const s of live.services ?? []) {
+      const env = firsts.current.has(s.id) ? mainEnvironment(s) : undefined;
+      if (!env?.active || !env.url) continue;
+      firsts.current.delete(s.id);
+      const { url } = env;
+      setNote({ key: `service:${s.id}`, text: `${s.name} is live`, more: { name: "Open it", run: () => void window.open(url, "_blank", "noopener") }, close: () => setNote(undefined) });
+    }
+  }, [live.services]);
+  const lands: Lands = {
+    // Made at once: how that goes shows on its card.
+    make: (kind, name, at, link, like) => {
+      const s = workspace.stage(project.id, kind, name, at, link, like);
+      reveal(s.id);
+      void create(s.id, [s]);
+    },
+    app: landed,
+    repo: (r) => reveal(`repo:${r.full_name}`),
+    server: (u, at) => {
+      if (outside("mcp_upstream", u.id, u, at)) return;
+      const view = mcpUpstream(u);
+      const key = resourceKey(view);
+      // rolld put its card on the canvas; this is where it was asked for.
+      workspace.added(project.id, view, at.x, at.y);
+      void workspace.arrange(project.id, { [key]: at }).catch(fail(`${u.name} is on the canvas, but not where you put it`));
+      reveal(key);
+      // Agents are offered nothing of it before that.
+      setNote({ key, text: "Agents can use it once its tools are reviewed", more: { name: "Review", run: () => (opensPage("mcp_upstream") ? address.open(key) : void navigate({ href: view.href })) } });
+    },
+    place: (v, at) => void workspace.place(project.id, v.kind, v.ref, at.x, at.y).then(() => reveal(resourceKey(v)), fail(`${v.name} isn't on the canvas`)),
+    join,
+    secret: addSecret,
+    askSecret: secrets.summary || secrets.refused ? () => openTeam({ what: "role" }) : undefined,
+    note: (n) => {
+      setNote(n);
+      return () => setNote((now) => (now === n ? undefined : now));
+    },
+    sheet: (which, at) => {
+      wayBack.current = { from: adding?.from, go: false };
+      only();
+      setAsking("repo" in which ? { what: "repo", at } : "server" in which ? { what: "mcp", at, start: which.server } : { what: "service", at, preset: which.app });
+    },
   };
   // What exists opens in the side sheet; what's still to be made, in the popup.
   const sheetOpen = canvas && !!current && current.type !== "staged";
-  const covered = sheetOpen ? (secretsOpen ? 760 : 340) + 16 : 0;
   const toMake = useMemo<Making | null>(() => {
     if (!canvas) return null;
     if (asking || current?.type !== "staged") return asking;
@@ -410,286 +653,363 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     return { what: "staged", staged, linked: staged.link && ws.inventory.get(`service:${staged.link.service}`)?.name };
   }, [canvas, asking, current, ws.inventory]);
   const popup = useKept(toMake);
+  const sheet = sheetOpen ? (secretsOpen ? 760 : 340) + 16 : 0;
+  const covered = Math.max(sheet, news ? COLUMN : 0);
 
-  // `a` opens Add (not while typing, nor over a dialog or a menu).
-  useEffect(() => {
-    if (!canvas) return;
-    const key = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement | null;
-      if (e.key !== "a" || e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented || t?.closest?.("input, textarea, select, [contenteditable], [role=dialog], [role=menu]")) return;
-      e.preventDefault();
-      setConnecting(null);
-      setAdding({});
-    };
-    document.addEventListener("keydown", key);
-    return () => document.removeEventListener("keydown", key);
-  }, [canvas]);
-  /** A sketched card, clicked: the real one is made (or its popup opens) where the sketch was. */
-  const pick = (ghost: Card) => {
-    const at = { x: ghost.x, y: ghost.y };
-    const what = ghost.key.slice(GHOST.length);
-    if (what === "repo") addRepo(at);
-    else if (what === "secrets") addSecret?.("secret", at);
-    else stage(what as ResourceKind, at);
+  /** What stands beside the canvas is under whatever is open over it. */
+  const beside: typeof openTeam = (what, from) => {
+    if (asksSettings(address.get())) closeSettings(address);
+    else if (askedOf(address.get()).card) address.close();
+    openTeam(what, from);
   };
+
+  // What the project can do from here, for ⌘K, the `?` list and their letters. Somebody who may only look gets what shows, not what changes.
+  const opened = !!useOpened();
+  const add = () => {
+    if (opened) address.close();
+    openAdd({});
+  };
+  useEffect(() => {
+    if (ready && adds && (askedAdd === "service" || askedAdd === "repo")) openAdd(askedAdd === "repo" ? { scope: "repo" } : { code: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once each time it's asked
+  }, [askedAdd, ready]);
+  // Closed, the address no longer asks for it.
+  const added = useRef(false);
+  useEffect(() => {
+    if (added.current && !adding && askedAdd) {
+      const rest = new URLSearchParams(window.location.search);
+      rest.delete("add");
+      void navigate({ href: path + (rest.size ? `?${rest}` : ""), replace: true });
+    }
+    added.current = !!adding;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- as it closes
+  }, [adding]);
+  // What's dropped anywhere on the canvas, or pasted while nobody types, is looked at by the Add panel.
+  const takes = canvas && ready && adds && !opened;
+  const [over, setOver] = useState(false);
+  const give = useRef(openAdd);
+  give.current = openAdd;
+  useEffect(() => {
+    if (!takes) return;
+    const paste = (e: ClipboardEvent) => {
+      if (keyTaken(e)) return;
+      const [file] = e.clipboardData?.files ?? [];
+      const text = e.clipboardData?.getData("text") ?? "";
+      if (!file && !text.trim()) return;
+      e.preventDefault();
+      give.current(file ? { dropped: { name: "", files: [{ path: file.name, file }] } } : { pasted: text });
+    };
+    document.addEventListener("paste", paste);
+    return () => document.removeEventListener("paste", paste);
+  }, [takes]);
+  const runs = !ws.off?.has("service") && project.resources.some((r) => r.kind === "service");
+  const offers: (Offer | false)[] = [
+    canvas && ready && adds && !empty && { id: "add", name: "Add something", also: "new app service database storage", letter: opened ? undefined : "a", run: add },
+    canvas && !opened && real.length > 0 && { id: "find", name: "Find a card", also: "search", letter: "/", run: () => hands.current?.find() },
+    canvas && !opened && !narrow && may.moves && real.length > 1 && { id: "tidy", name: "Tidy the canvas", also: "arrange order", run: () => hands.current?.tidy?.() },
+    deploys && { id: "deploy", name: changed.length === 1 ? "Deploy 1 change" : `Deploy ${changed.length} changes`, run: () => review() },
+    { id: "people", name: "People", also: "members roles access who", run: () => openTeam({ what: "people" }) },
+    arranges && { id: "invite", name: "Invite somebody", also: "add member teammate", run: () => openTeam({ what: "people", invite: "" }) },
+    { id: "changed", name: "What changed since your last visit", also: "news recent team", run: () => beside({ what: "happened" }) },
+    { id: "happened", name: "Everything that happened here", also: "history activity audit log who", run: () => beside({ what: "happened", all: true }) },
+    runs && { id: "deploys", name: "Who can deploy to Production", also: "rights approve protect", run: () => openTeam({ what: "deploys" }) },
+    project.resources.some((r) => r.kind === "service" && may.card("service", resourceKey(r)).anywhere.manage) && { id: "stop-deploys", name: "Stop deploys to Production", also: "freeze pause block", run: () => openTeam({ what: "deploys", stop: true }) },
+    environs && { id: "environment", name: "New environment", also: "staging branch copy apps add", run: () => openEnvironment() },
+    promoted.length > 0 && { id: "promote", name: promoted[1]?.up ? `Promote to ${envName(promoted[0].to)}` : `Promote ${envName(promoted[0].from)} to ${envName(promoted[0].to)}`, also: "deploy release staging live", run: () => openPromote({}) },
+    { id: "settings", name: "Project settings", also: "rename delete icon", run: () => settings() },
+  ];
+  useProjectOffers(project.name, offers.filter((o) => !!o));
+  /** From a point of the screen to one of the page's box, where a menu is placed. */
+  const onPage = (p: Spot) => {
+    const box = page.current?.getBoundingClientRect();
+    return { x: p.x - (box?.left ?? 0), y: p.y - (box?.top ?? 0) };
+  };
+  /** For everybody, in one write. What can't be kept goes back to where it was, and says so. */
+  const moveCards = async (to: Move[]) => {
+    // What isn't made yet is only in this browser.
+    const own = (all: readonly Move[]) => all.forEach(({ key, x, y }) => staged.some((s) => s.id === key) && workspace.updateStaged(project.id, key, { x, y }));
+    own(to);
+    const here = to.filter((m) => !staged.some((s) => s.id === m.key));
+    try {
+      if (here.length) await workspace.arrange(project.id, Object.fromEntries([...aside, ...here].map(({ key, x, y }) => [key, { x, y }])));
+      return true;
+    } catch (e) {
+      own(staged.flatMap((s) => (to.some((m) => m.key === s.id) ? [{ key: s.id, x: s.x, y: s.y }] : [])));
+      const [{ key }] = here;
+      noticeFailed(here.length > 1 ? `${here.length} cards are back where they were` : `${key === SECRETS ? "Secrets" : (viewOf(key)?.name ?? "The card")} is back where it was`, e);
+      may.again();
+      return false;
+    }
+  };
+  /** Today's page of a card whose new one isn't open yet, on the part that's asked for. */
+  const todays = (key: string, at: { place?: string; item?: string; env?: string } = {}) => meanwhile(project.id, { card: key, place: at.place, item: at.item, env: at.env }, ws.inventory.get(key)?.href);
+  /** A card, opened: its page, or what its kind has beside the canvas until then. */
+  const openCard = (key: string, more?: { env?: string; add?: boolean; place?: string; item?: string }) => {
+    setNote(undefined);
+    if (key === SECRETS) {
+      if (more?.place) return address.open(SECRETS, { place: more.place });
+      // Its editor keeps where it is when its card is clicked again.
+      if (!more?.env && !more?.add && !opensPage(SECRETS) && selected === SECRETS) return;
+      return openSecrets(more?.add ? { add: "secret" } : more?.env ? { env: more.env } : {});
+    }
+    only();
+    const today = todays(key, more);
+    if (today) void navigate({ href: today });
+    else if (pageCards.has(key) && opensPage(kindOf(key))) address.open(key, more?.place || more?.env ? { place: more.place, item: more.item, env: more.env } : undefined);
+    else setSelected(key);
+  };
+  // An app whose last deploy failed, and whose code asks for a key nobody set: its card says so, and leads there.
+  const unset = useUnset(live.services, ws.inventory, askedCard);
+  const apart = useApart(project.id, canvas && ready && !narrow && !opened && !adding && !toMake && !making && !staged.length, real, edges, live.services, may);
+  const hint: Note | undefined = apart && {
+    key: resourceKey(apart.app),
+    text: `${apart.app.name} isn't connected to ${apart.to.name} yet`,
+    more: { name: "Connect", run: () => join(resourceKey(apart.app), resourceKey(apart.to)) },
+    close: apart.close,
+  };
+  const opens = useRef(openCard);
+  opens.current = openCard;
+  const marks = useMemo(() => {
+    const all = new Map<string, Marks>(team.marks);
+    for (const [key, look] of looks)
+      if (look && look !== "lost" && look.tone === "bad" && look.at)
+        all.set(key, {
+          foot: opensPage(kindOf(key)) || todays(key, look.at) ? toPress(look.many === 1 ? "See it" : "See them", () => opens.current(key, look.at)) : undefined,
+          ...all.get(key),
+        });
+    for (const [key, names] of unset)
+      all.set(key, {
+        foot: may.on(key, "deploy", PRODUCTION) ? toPress(names.length === 1 ? "Set it" : "Set them", () => opens.current(key, { place: "variables" })) : undefined,
+        ...all.get(key),
+        line: names.length > 1 ? `${names.length} keys aren't set: ${names.join(", ")}` : `${names[0]} isn't set`,
+      });
+    return all;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `looks` follows the inventory, which is all `todays` reads
+  }, [team.marks, unset, looks, may]);
 
   return (
     <AppShell
       bleed
       crumbOnPhone
       crumb={
-        <button onClick={() => setSettings(true)} className="min-h-6 flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="Project settings">
-          {owningOrg && (
-            <span className="flex shrink-0 items-center gap-1.5 text-muted">
-              <LivesIn org={owningOrg} />
-              <span aria-hidden className="text-line-3">/</span>
-            </span>
-          )}
-          <ProjectIcon project={project} className="size-5" />
-          <span title={project.name} className="truncate">{project.name}</span>
-          {project.description && <span title={project.description} className="truncate font-normal text-subtle max-lg:hidden">{project.description}</span>}
-        </button>
-      }
-      actions={
         <>
-          {pending > 0 && (
-            <span className="flex items-center gap-2 border-r border-line pr-2 text-[12px] text-muted">
-              <span className="rounded border border-accent/40 px-1.5 font-mono text-[10.5px] text-accent">{pending}</span>
-              <span className="max-md:hidden">{pending === 1 ? "staged change" : "staged changes"}</span>
-              {staged.length > 0 && (
-                <button disabled={busy} onClick={() => workspace.unstage(project.id)} className="rounded px-1.5 py-1 hover:bg-fg/[0.05] hover:text-fg disabled:opacity-50">
-                  Discard
-                </button>
-              )}
-              <button
-                disabled={busy}
-                onClick={deploy}
-                className="h-7 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
-              >
-                {busy ? "Creating…" : changed.length ? "Review and deploy" : staged.length > 1 ? `Create ${staged.length}` : "Create"}
-              </button>
-            </span>
-          )}
-          <ProjectTabs project={project.id} current={tab} />
-          {canvas && (
-            <button
-              className={`grid size-7 place-items-center rounded-md transition-colors ${overlay ? "bg-fg/[0.07] text-fg" : "text-muted hover:bg-fg/[0.05] hover:text-fg"}`}
-              onClick={() => setOverlay((o) => !o)}
-              aria-pressed={overlay}
-              aria-label="Show previews on the canvas"
-              title="Show each preview's branches beside their parents"
-            >
-              <Eye className="size-4" />
-            </button>
-          )}
-          <ProjectDrift project={project} services={live.services} />
-          <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
-            <Settings className="size-4" />
-          </button>
+          <ProjectCrumb project={project} org={owningOrg} settings={() => settings()} />
+          <ProjectNews
+            needs={canvas ? needs : []}
+            counted={fixes.counted}
+            see={() => {
+              const at = needs.findIndex((n) => n.key === seen?.key);
+              setSeen((was) => ({ key: needs[(at + 1) % needs.length].key, n: (was?.n ?? 0) + 1 }));
+            }}
+          >
+            <ChangedSince project={project} />
+            <ProjectDrift project={project.id} drift={drift} />
+          </ProjectNews>
         </>
       }
-    >
-      <div ref={page} className="absolute inset-0 overflow-clip">
-        {!canvas && (
-          <div className={tab === "metrics" || tab === "members" ? "absolute inset-0 overflow-y-auto" : "absolute inset-0"}>{children}</div>
-        )}
-        {canvas && <Board
-          cover={covered}
-          centre={centre}
-          foot={64}
-          cards={cards}
-          edges={edges}
-          traffic={traffic}
-          busy={making}
-          extent={ghosts.length ? { x0: SKETCH.repo.x, y0: -72, x1: SKETCH.data.x + CARD_W, y1: SKETCH_FOOT + (ws.kinds.has("service") ? 150 : 32) } : undefined}
-          selected={selected}
-          onSelect={(k) => {
-            const ghost = k?.startsWith(GHOST) ? ghosts.find((g) => g.key === k) : undefined;
-            if (ghost) return pick(ghost);
-            // Its editor keeps where it is when its card is clicked again.
-            if (k === SECRETS) return void (selected !== SECRETS && openSecrets());
-            setSelected(k);
-            if (k) setAsking(null);
-            setAdding(null);
-            setConnecting(null);
-          }}
-          locked={!arranges}
-          onMove={(c, x, y) => {
-            if (!arranges) return;
-            if (c.type === "secrets") placeSecrets({ x, y, pinned: true });
-            else if (c.type === "staged") workspace.updateStaged(project.id, c.key, { x, y });
-            else if (c.type === "placed") workspace.place(project.id, c.view.kind, c.view.ref, x, y).catch(fail);
-          }}
-          onAddAt={!arranges ? undefined : (at, screen) => {
-            only();
-            setAdding({ at, screen });
-          }}
-          render={(c, on) =>
-            c.type === "placed" ? (
-              <>
-                <ResourceCard view={c.view} spent={ws.spend.get(c.key)} selected={on} />
-                {connects(c.view) && !narrow && (
-                  // The card's port: what goes with it, made or joined from here.
-                  <button
-                    type="button"
-                    aria-label={`Connect ${c.view.name}`}
-                    aria-expanded={connecting?.key === c.key}
-                    title={c.view.kind === "service" ? `Give ${c.view.name} a database` : c.view.kind === "repo" ? `Deploy ${c.view.name}` : `Use ${c.view.name} from a service`}
-                    onClick={(e) => {
-                      const box = page.current?.getBoundingClientRect();
-                      const from = e.currentTarget.getBoundingClientRect();
-                      setAdding(null);
-                      setConnecting((was) => (was?.key === c.key ? null : { key: c.key, screen: { x: from.right - (box?.left ?? 0) + 8, y: from.top - (box?.top ?? 0) - 8 } }));
-                    }}
-                    className={`absolute top-1/2 -right-3 grid size-6 -translate-y-1/2 place-items-center rounded-full border bg-sheet shadow-card transition-[opacity,scale,color,border-color] duration-150 hover:scale-110 hover:border-accent/60 hover:text-accent focus-visible:opacity-100 motion-reduce:transition-none ${
-                      on || connecting?.key === c.key ? "border-accent/60 text-accent opacity-100" : "border-line-3 text-muted opacity-0 group-hover:opacity-100"
-                    }`}
-                  >
-                    <Plus className="size-3.5" />
-                  </button>
-                )}
-              </>
-            ) : c.type === "staged" ? (
-              <StagedCard staged={c.staged} onCreate={() => create(c.key)} />
-            ) : c.type === "ghost" ? (
-              <Ghost what={c.key.slice(GHOST.length)} />
-            ) : (
-              <SecretsCard summary={secrets.summary!} selected={on} onOpen={(env) => openSecrets(env ? { env } : {})} onAdd={() => openSecrets({ add: "secret" })} />
-            )
-          }
-        >
-          {overlay && <PreviewsOverlay projectId={project.id} placed={project.resources} />}
-          {ghosts.length > 0 && (
-            <Sketch
-              away={sheetOpen}
-              name={project.name}
-              drop={
-                ws.kinds.has("service") ? (
-                  <FolderDeploy
-                    compact
-                    env="production"
-                    make={(name) => appsApi.create({ project: project.id, name, source: { kind: "upload" }, ...SKETCH.service })}
-                    onDeployed={(_, s) => {
-                      if (!s) return;
-                      landed(s, SKETCH.service);
-                    }}
-                  />
-                ) : null
-              }
-            />
-          )}
-        </Board>}
-        {empty && narrow && (
-          <Empty
-            ws={ws}
-            project={project}
-            onNew={stage}
-            onAttach={attach}
-            onRepo={() => addRepo()}
-            onTemplate={addTemplate}
-            onMcp={addMcp}
-            onSecret={addSecret}
-            drop={
-              ws.kinds.has("service") ? (
-                <FolderDeploy
-                  compact
-                  env="production"
-                  make={(name) => appsApi.create({ project: project.id, name, source: { kind: "upload" }, x: 48, y: 48 })}
-                  onDeployed={(_, s) => {
-                    if (!s) return;
-                    landed(s, { x: 48, y: 48 });
-                  }}
-                />
-              ) : null
-            }
-          />
-        )}
-        {(() => {
-          const list = <AddList key={adding?.screen ? `${adding.screen.x}:${adding.screen.y}` : "dock"} ws={ws} project={project} open={canvas && !!adding} onNew={stage} onAttach={attach} onRepo={() => addRepo()} onTemplate={addTemplate} onMcp={addMcp} onSecret={addSecret} />;
-          const close = () => {
-            // Opened from the canvas, it has no button to hand the keyboard back to.
-            if (!adding?.screen) addButton.current?.focus();
-            setAdding(null);
-          };
-          return (
+      actions={
+        <ProjectActions
+          project={project}
+          drift={drift}
+          tab={tab}
+          people={
             <>
-              <Pop open={canvas && !!adding?.screen} at={adding?.screen} onClose={close}>
-                {list}
-              </Pop>
-              {canvas && !arranges && (
-                <p className="pointer-events-none absolute right-6 bottom-4 z-10 max-w-[calc(100%-3rem)] rounded-full border border-line-2 bg-panel/90 px-3 py-1.5 text-[12px] text-muted">
-                  View only: your role here is {project.role}. Its admins arrange the canvas.
-                </p>
-              )}
-              {canvas && arranges && (
-                <Dock
-                  left={narrow ? 12 : 176}
-                  right={narrow ? 12 : Math.max(176, covered)}
-                  kinds={QUICK.filter((k) => ws.kinds.has(k))}
-                  open={!!adding && !adding.screen}
-                  add={addButton}
-                  onAdd={() => {
-                    setConnecting(null);
-                    setAdding((a) => (a && !a.screen ? null : {}));
-                  }}
-                  onKind={(k) => stage(k)}
-                  onSecret={addSecret ? () => addSecret("secret") : undefined}
-                >
-                  <Pop open={!!adding && !adding.screen} onClose={close}>
-                    {list}
-                  </Pop>
-                </Dock>
-              )}
+              <PeopleButton project={project} />
+              {arranges && <InviteButton />}
             </>
-          );
-        })()}
-        <Pop open={canvas && !!plus} at={connecting?.screen} onClose={() => setConnecting(null)} width={280}>
-          {plus && (
-            <ConnectList
-              key={plus.key}
-              view={plus.view}
-              linkable={real.flatMap((c) => (c.type === "placed" && c.view.kind !== "service" && LINKABLE[c.view.kind] && c.view.state !== "missing" && !linkedTo(plus.view.ref).has(c.key) ? [c.view] : []))}
-              makeable={CREATABLE.filter((k) => k !== "service" && ws.kinds.has(k) && LINKABLE[k])}
-              services={(live.services ?? []).filter((s) => !s.links?.some((l) => `${l.kind}:${l.ref}` === plus.key))}
-              onLink={link}
-              onNew={newLinked}
-              onNewService={newServiceFor}
-            />
-          )}
-        </Pop>
-        {error && (
-          <button
-            onClick={() => setError(null)}
-            className="rise absolute bottom-3 left-1/2 z-30 -translate-x-1/2 rounded-lg border border-danger/40 bg-sheet px-3 py-1.5 text-[12px] text-danger shadow-pop"
-          >
-            {error}
-          </button>
-        )}
-        <Inspector open={sheetOpen} wide={secretsOpen} onClose={() => setSelected(null)}>
-          {current?.type === "placed" ? (
-            <ResourceSheet
-              key={current.key}
-              view={current.view}
-              spent={ws.spend.get(current.key)}
-              links={joined}
-              onOpen={(v) => setSelected(resourceKey(v))}
-              onClose={() => setSelected(null)}
-              onRemove={
-                arranges
-                  ? () => {
-                      setSelected(null);
-                      workspace.unplace(project.id, current.view.kind, current.view.ref).catch(fail);
+          }
+          overlay={{ on: overlay, toggle: () => setOverlay((o) => !o) }}
+          changes={deploys ? { count: changed.length, deploy: () => review() } : undefined}
+          viewer={arranges || may.moves ? undefined : project.role}
+          settings={settings}
+          previews={!ws.off?.has("repo")}
+          runs={runs}
+          environment={environs ? () => openEnvironment() : undefined}
+          add={ready && adds && !empty ? () => (adding?.place === "middle" ? closeAdd() : openAdd({})) : undefined}
+          addButton={addButton}
+        />
+      }
+    >
+      <div className="absolute inset-0 flex flex-col">
+        <HaltedLine project={project} />
+        {deploys && <ChangesLine count={changed.length} deploy={() => review()} />}
+        <div
+          ref={page}
+          className="relative min-h-0 flex-1 overflow-clip"
+          onDragOver={(e) => {
+            // A sheet with a place of its own for files takes them itself.
+            const ours = takes && !e.defaultPrevented && e.dataTransfer.types.includes("Files");
+            if (ours) e.preventDefault();
+            if (over !== ours) setOver(ours);
+          }}
+          onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setOver(false)}
+          onDrop={(e) => {
+            setOver(false);
+            if (!takes || e.defaultPrevented || !e.dataTransfer.types.includes("Files")) return;
+            e.preventDefault();
+            const { items } = e.dataTransfer;
+            const plain = [...e.dataTransfer.files];
+            const single = items.length === 1 && items[0].webkitGetAsEntry()?.isFile;
+            void filesFromDrop(items).then(({ name, files }) => {
+              if (files.length) openAdd({ dropped: { name: single ? "" : name, files } });
+              else if (plain[0]) openAdd({ dropped: { name: "", files: [{ path: plain[0].name, file: plain[0] }] } });
+            }, fail("Couldn't read what you dropped"));
+          }}
+        >
+          {!canvas && <div className="absolute inset-0 overflow-x-hidden overflow-y-auto [scrollbar-width:thin]">{lacks ? <p className="grid h-full place-items-center px-6 text-center text-[13px] text-muted">{lacks}</p> : children}</div>}
+          {canvas && !ready && <Dots />}
+          {canvas && ready && (
+            <Canvas
+              project={project.id}
+              name={project.name}
+              cards={real}
+              edges={edges}
+              traffic={traffic}
+              secrets={secrets.summary}
+              spend={ws.spend}
+              busy={making}
+              cover={covered}
+              selected={selected}
+              moves={may.moves}
+              removes={arranges}
+              connects={(key) => {
+                const v = viewOf(key);
+                // Everything here is connected to an app, or deployed as one.
+                if (!v || !connects(v) || !ws.kinds.has("service")) return false;
+                if (v.kind === "service") return may.on(key, "write");
+                if (may.makes("service")) return v.kind === "repo" || may.lends(key);
+                return v.kind !== "repo" && may.lends(key) && project.resources.some((r) => r.kind === "service" && may.on(resourceKey(r), "write"));
+              }}
+              joined={!!live.services}
+              files={(a, b) => {
+                const is = accessOf(a, b);
+                return is && (
+                  <Suspense fallback={<span>{is.access === "read" ? "Reads files" : "Reads, adds and deletes files"}</span>}>
+                    <AccessOf {...is} project={project} may={may.on(a, "write")} changed={live.refresh} />
+                  </Suspense>
+                );
+              }}
+              open={openCard}
+              clear={() => {
+                setSelected(null);
+                setAdding(null);
+              }}
+              move={moveCards}
+              joins={(a, b) => !!pairOf(a, b)}
+              link={join}
+              unlink={async (a, b) => {
+                const [from, to] = [viewOf(a), viewOf(b)];
+                if (!from || !to) return;
+                const access = accessOf(a, b)?.access === "write" ? "write" : undefined;
+                if (may.lends(b, access)) void disconnect(from.ref, to, (was) => (setNote(undefined), link(from.ref, to, access, was?.prefix)));
+                // There's no Undo for somebody who couldn't connect them again.
+                else if (await confirmAction(`Disconnect ${from.name} from ${to.name}? Only an admin can connect them again.`, { action: "Disconnect" })) void disconnect(from.ref, to);
+              }}
+              connect={(key, at) => openAdd({ place: "spot", from: key, screen: onPage(at) })}
+              addAt={adds ? (at, screen) => openAdd({ place: "spot", at, screen: onPage(screen) }) : undefined}
+              make={create}
+              drop={(key) => {
+                const v = viewOf(key);
+                if (v) void takeOff(v);
+                else workspace.unstage(project.id, key);
+              }}
+              menu={{
+                may,
+                deploy: review,
+                addSecret: writesSecrets ? () => openSecrets({ add: "secret" }) : undefined,
+                takeOff: arranges
+                  ? (key) => {
+                      const v = viewOf(key);
+                      if (v) void takeOff(v);
                     }
-                  : undefined
-              }
-            />
-          ) : secretsOpen ? (
-            <Suspense fallback={<div aria-busy="true" className="skeleton-in p-4"><SkeletonList rows={5} tile={false} /></div>}>
-              <SecretsCanvasPanel key={secretsAt.n} project={project} initial={secretsAt.search} onClose={() => setSelected(null)} onWrite={secrets.reload} />
+                  : undefined,
+                goesTo: (key) => {
+                  const r = project.resources.find((o) => resourceKey(o) === key);
+                  return r ? goesTo(project, r, ws.projects, { said: may.said, admin }) : [];
+                },
+                move: (key, to) => void moveAway(key, to),
+                letIn: (key) => {
+                  const r = project.resources.find((o) => resourceKey(o) === key);
+                  return r && letsIn(project, r, { said: may.said, admin, products }) ? () => void letIn(key) : undefined;
+                },
+              }}
+              marks={marks}
+              about={team.about}
+              note={note ?? hint}
+              forget={() => setNote(undefined)}
+              asked={seen}
+              hands={hands}
+            >
+              {(box) => overlay && <PreviewsOverlay projectId={project.id} placed={project.resources} box={box} />}
+            </Canvas>
+          )}
+          {canvas && ready && <Behind address={address} cards={pageCards} />}
+          {column && (
+            <div className="absolute inset-y-0 right-0 z-10 border-l border-line-2 bg-canvas empty:hidden" style={{ width: COLUMN }}>
+              <TeamColumn project={project} />
+            </div>
+          )}
+          {empty && !adds && (
+            <div className="pointer-events-none absolute inset-0 grid place-items-center">
+              <Joined project={project} adds={false}>
+                <p className="text-[13px] text-muted">Nothing here yet</p>
+              </Joined>
+            </div>
+          )}
+          {canvas && (
+            <Suspense fallback={<ComingOver address={address} id={project.id} project={project} />}>
+              <ResourcePages address={address} project={project} cards={pageCards} services={live.services} remove={arranges ? remove : undefined} />
             </Suspense>
-          ) : null}
-        </Inspector>
+          )}
+          {canvas && adds && (empty || adding) && (
+            <Suspense fallback={<AddComing above={<Joined project={project} adds />} adding={{ ...adding, place: empty ? "inline" : adding!.place }} from={adding?.from ? viewOf(adding.from) : undefined} links={(["service", "repo", "mcp_upstream"] as const).some((k) => !ws.off?.has(k) && may.makes(k))} early={early} close={closeAdd} />}>
+              <Add
+                early={early}
+                key={adding?.n ?? 0}
+                adding={{ ...adding, place: empty ? "inline" : adding!.place }}
+                ws={ws}
+                project={project}
+                may={may}
+                services={live.services}
+                envs={secrets.summary?.envs ?? []}
+                spot={next}
+                lands={lands}
+                close={closeAdd}
+              />
+            </Suspense>
+          )}
+          {over && <div className="pointer-events-none absolute inset-2 z-40 grid place-items-center rounded-xl border-[1.5px] border-dashed border-accent text-[13px] text-accent">Drop it to add it</div>}
+          <Inspector open={sheetOpen} wide={secretsOpen} onClose={closeSheet}>
+            {current?.type === "placed" ? (
+              <ResourceSheet
+                key={current.key}
+                view={current.view}
+                spent={ws.spend.get(current.key)}
+                links={joined}
+                admin={may.on(current.key, "admin")}
+                onOpen={(v) => {
+                  setSelected(null);
+                  show(resourceKey(v));
+                }}
+                onClose={closeSheet}
+                onRemove={
+                  arranges
+                    ? () => {
+                        setSelected(null);
+                        void takeOff(current.view);
+                      }
+                    : undefined
+                }
+              />
+            ) : secretsOpen ? (
+              <Suspense fallback={<div aria-busy="true" className="skeleton-in p-4"><SkeletonList rows={5} tile={false} /></div>}>
+                <SecretsCanvasPanel key={secretsAt.n} project={project} initial={secretsAt.search} onClose={closeSheet} onWrite={secrets.reload} />
+              </Suspense>
+            ) : null}
+          </Inspector>
+        </div>
       </div>
+      <Team project={project} beside={beside} onLeft={() => void navigate({ href: "/dashboard" }).then(loadWorkspace)} />
       {popup.value && (
         <Suspense fallback={null}>
           <MakePopup
@@ -697,20 +1017,24 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             project={project}
             making={popup.value}
             open={popup.open}
-            onClose={closePopup}
+            onClose={closeMaking}
             onExited={popup.onExited}
+            finalFocus={() => (wayBack.current.go ? ((wayBack.current.from && cardOf(wayBack.current.from)) || addButton.current) : popup.value?.what === "staged" ? cardOf(hands.current?.on() ?? "") : null)}
             onRepo={(r) => {
-              // Its card, selected: the clone line and where it opens are the next thing wanted.
+              // Its page, or its card selected: the clone line and where it opens are the next thing wanted.
               setAsking(null);
-              setSelected(resourceKey({ kind: "repo", ref: r.full_name }));
+              show(resourceKey({ kind: "repo", ref: r.full_name }));
             }}
             onMcp={async (u, at) => {
               // rolld put its card on the canvas; move it to the free spot, then on to its review:
               // nothing is offered to agents before one.
-              workspace.added(project.id, mcpUpstream(u), at.x, at.y);
+              const view = mcpUpstream(u);
+              const key = resourceKey(view);
+              workspace.added(project.id, view, at.x, at.y);
               setAsking(null);
-              await workspace.place(project.id, "mcp_upstream", u.id, at.x, at.y).catch(fail);
-              void navigate({ href: mcpUpstream(u).href });
+              await workspace.arrange(project.id, { [key]: at }).catch(fail(`${u.name} is on the canvas, but not where you put it`));
+              if (opensPage("mcp_upstream")) address.open(key);
+              else void navigate({ href: view.href });
             }}
             onService={(s, at) => {
               setAsking(null);
@@ -728,159 +1052,138 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             onCreate={(id) => {
               // Its card follows the making from here, and says it if it fails.
               setSelected(null);
-              create(id);
+              void create(id);
             }}
           />
         </Suspense>
       )}
-      <DeployChanges ws={ws} project={project} open={reviewing} onClose={() => setReviewing(false)} />
-      {/* Loaded once it's first opened (it brings apps' panels and domains), kept after so it closes as it opens. */}
-      {settingsSeen && (
+      {reviewing && (
         <Suspense fallback={null}>
-          <ProjectSettings project={project} open={settings} initialTab={asked === "services" ? "apps" : "general"} onClose={closeSettings} />
+          <DeployChanges
+            changes={changed}
+            services={live.services ?? []}
+            may={may}
+            {...reviewing}
+            onClose={() => setReviewing({ ...reviewing, open: false })}
+            look={{
+              app: (c) => openCard(`service:${c.service}`, { place: "deployments", env: c.env }),
+              stops: () => openTeam({ what: "deploys" }),
+              role: () => openTeam({ what: "role" }),
+            }}
+          />
         </Suspense>
       )}
+      {!canvas && <TabTitle address={address} title={`${{ previews: "Previews", logs: "Logs", metrics: "Metrics", members: "Members" }[tab]} · ${project.name}`} />}
+      {asksEnvironment && live.services && (
+        <Suspense fallback={null}>
+          <NewEnvironment
+            {...environment}
+            project={project}
+            services={live.services}
+            secrets={secrets.summary?.envs}
+            may={may}
+            nameOf={(key) => viewOf(key)?.name}
+            onClose={closeEnvironment}
+            onChanged={live.refresh}
+            look={{
+              app: (service, env) => openCard(`service:${service}`, { place: "deployments", env }),
+              variables: (service, env) => openCard(`service:${service}`, { place: "variables", env }),
+              secrets: (into, from) => address.open(SECRETS, { place: "compare", from, into }),
+            }}
+          />
+        </Suspense>
+      )}
+      {asksPromote && live.services && (
+        <Suspense fallback={null}>
+          <Promote {...promote} project={project} services={live.services} may={may} onClose={closePromote} onChanged={live.refresh} look={(service, env, item) => openCard(`service:${service}`, { place: "deployments", env, item })} set={(service, env, item) => openCard(`service:${service}`, { place: "variables", env, item })} />
+        </Suspense>
+      )}
+      <Meanwhile address={address} project={project.id} />
+      <SettingsOver address={address} project={project} services={live.services ?? undefined} secrets={secrets.summary?.envs} may={may} />
     </AppShell>
   );
 }
 
+/** The browser's tab says which project, and which of its pages ("Previews · shop"). Its settings, over any of them, say so themselves. */
+function TabTitle({ address, title }: { address: Address; title: string }) {
+  useTitle(asksSettings(useSyncExternalStore(address.subscribe, address.get, address.get)) ? null : title);
+  return null;
+}
+
+/** An address of a page that isn't open yet leads to today's. */
+function Meanwhile({ address, project }: { address: Address; project: string }) {
+  const { inventory } = useWorkspace();
+  const navigate = useNavigate();
+  const asked = askedOf(useSyncExternalStore(address.subscribe, address.get, address.get));
+  const to = meanwhile(project, asked, inventory.get(asked.card ?? "")?.href);
+  // What a link looks for stands behind its #.
+  useEffect(() => void (to && navigate({ href: to + window.location.hash, replace: true })), [to, navigate]);
+  return null;
+}
+
+/** While a card's page is open, nothing on the canvas under it takes the keyboard. The router hears of that a while later, so this asks the page's own address. */
+function Behind({ address, cards }: { address: Address; cards: ReadonlyMap<string, PageCard> }) {
+  const { card } = askedOf(useSyncExternalStore(address.subscribe, address.get, address.get));
+  const open = !!card && cards.has(card) && opensPage(kindOf(card));
+  useLayoutEffect(() => {
+    const canvas = canvasOf();
+    canvas?.toggleAttribute("inert", open);
+    return () => canvas?.removeAttribute("inert");
+  }, [open]);
+  return null;
+}
+
+const Dots = () => <div aria-busy="true" className="absolute inset-0 bg-[radial-gradient(var(--line-3)_1px,transparent_1.3px)] [background-size:20px_20px]" />;
+
 /** The project's frame while the workspace loads: its name's place in the header and the dot grid, so the
- *  page doesn't move when it arrives. */
-function ProjectLoading() {
+ *  page doesn't move when it arrives. An address that asks for a card's page has that page's frame. */
+function ProjectLoading({ id, address, canvas }: { id: string; address: Address; canvas: boolean }) {
   useMarkBusy(true);
+  const search = useSyncExternalStore(address.subscribe, address.get, address.get);
+  const page = canvas && !!cardOfAddress(askedOf(search).card, id);
+  useEffect(() => {
+    if (page) ResourcePages.warm();
+  }, [page]);
   return (
     <AppShell
       bleed
       crumb={<SkeletonCrumb />}
     >
-      <div aria-busy="true" className="absolute inset-0 bg-[radial-gradient(var(--line-3)_1px,transparent_1.3px)] [background-size:20px_20px]">
-        <span className="sr-only" role="status">
-          Loading the project
-        </span>
-      </div>
+      {page ? (
+        <Coming address={address} id={id} />
+      ) : (
+        <>
+          <Dots />
+          <span className="sr-only" role="status">
+            Loading the project
+          </span>
+        </>
+      )}
     </AppShell>
   );
 }
 
-/** A sketched card's face: what it would be, and what a click on it starts. */
-function Ghost({ what }: { what: string }) {
-  if (what === "secrets")
-    return (
-      <GhostCard
-        tile={
-          <span className="grid size-7 shrink-0 place-items-center rounded-md border border-line-2 bg-raised text-fg inset-shadow-highlight">
-            <KeyRound className="size-3.5" />
-          </span>
-        }
-        name="Secrets"
-        sub="variables and secrets"
-        hint="One value per environment, sealed"
-      />
-    );
-  const kind = what as ResourceKind;
-  const hint = kind === "service" ? "A repository, an image or a folder" : kind === "repo" ? "Agents work here, checks run here" : "Made when you deploy";
-  return <GhostCard tile={<KindTile kind={kind} size={28} />} name={KIND_LABEL[kind]} sub={KIND_BLURB[kind]} hint={hint} idle={kind !== "repo"} />;
+/** Says what the project offers. What each does is always the latest. */
+function useProjectOffers(name: string, offers: Offer[]) {
+  const latest = useRef(offers);
+  latest.current = offers;
+  const listed = JSON.stringify(offers);
+  useEffect(() => {
+    const all = JSON.parse(listed) as Omit<Offer, "run">[];
+    return offer("project", { name, offers: all.map((o) => ({ ...o, run: () => latest.current.find((l) => l.id === o.id)?.run() })) });
+  }, [name, listed]);
 }
 
+/** Its product answered for it: it wasn't deleted, isn't switched off, and is open to this person. */
+const there = (v: ResourceView) => v.state !== "missing" && v.state !== "off" && v.state !== "closed";
 /**
- * What an empty canvas says around its sketched cards, drawn on the canvas with them (it pans and
- * zooms as they do): the question over them, and under them the way to everything else (the whole
- * list, as a menu) and a folder dropped to deploy it.
+ * What an app can do with the Tasks server it was just joined to (docs/apps/README.md, "A service's
+ * Tasks key"). Nothing until roll opens Tasks to a project's people: before that it gets a full key.
  */
-function Sketch({ name, drop, away }: { name: string; drop?: ReactNode; /** A sheet is open over it: its words step aside (half of a headline under a panel reads as a mistake). */ away: boolean }) {
-  const fade = `transition-opacity duration-200 ease-out-soft motion-reduce:transition-none ${away ? "pointer-events-none opacity-0" : "opacity-100"}`;
-  return (
-    <>
-      <div className={`rise pointer-events-none absolute w-[640px] -translate-x-1/2 text-center ${fade}`} style={{ left: SKETCH_MID, top: -48 }} aria-hidden={away}>
-        <h2 className="text-[20px] font-semibold tracking-[-0.045em]">What should {name} run?</h2>
-        <p className="mt-1.5 text-[12.5px] text-muted">Pick a card to make it there, or Add anything else from the bar below. Everything scales to zero when it&apos;s idle.</p>
-      </div>
-      {drop && (
-        <div className={`rise absolute w-[440px] -translate-x-1/2 ${fade}`} style={{ left: SKETCH_MID, top: SKETCH_FOOT }} inert={away}>
-          {drop}
-        </div>
-      )}
-    </>
+const tasksMeans = (app: string, server: string) =>
+  workspaceApi.roles().then(
+    ({ products }) => (products.includes("tasks") ? `${app} can start and stop its own work, listen to every event sent to ${server}, and take from every queue there.` : undefined),
+    () => undefined,
   );
-}
-
-/**
- * An empty project on a phone: what it could run, as one list (Railway's "What can we help with?"): deploy your
- * code, a database or storage, its secrets and variables, or something already made. Then a folder
- * dropped anywhere on that list's foot deploys it.
- */
-function Empty({
-  ws,
-  project,
-  onNew,
-  onAttach,
-  onRepo,
-  onTemplate,
-  onMcp,
-  onSecret,
-  drop,
-}: {
-  ws: WorkspaceState;
-  project: WorkspaceProject;
-  onNew: (k: ResourceKind) => void;
-  onAttach: (v: ResourceView) => void;
-  onRepo: () => void;
-  onTemplate: () => void;
-  onMcp?: () => void;
-  onSecret?: (how: "secret" | "paste") => void;
-  drop?: ReactNode;
-}) {
-  return (
-    <div className="pointer-events-none absolute inset-0 overflow-y-auto p-4">
-      <div className="rise pointer-events-auto mx-auto flex min-h-full w-full max-w-[440px] flex-col justify-center py-6">
-        <h2 className="text-center text-[18px] font-semibold tracking-[-0.045em]">What should {project.name} run?</h2>
-        <p className="mt-1 text-center text-[12.5px] text-muted">Everything in a project scales to zero when it&apos;s idle.</p>
-        <div className="mt-5 overflow-hidden rounded-xl border border-line-2 bg-sheet shadow-card inset-shadow-highlight">
-          <AddList ws={ws} project={project} inline onNew={onNew} onAttach={onAttach} onRepo={onRepo} onTemplate={onTemplate} onMcp={onMcp} onSecret={onSecret} />
-        </div>
-        {drop && <div className="mt-3">{drop}</div>}
-      </div>
-    </div>
-  );
-}
-
-const MENU_W = 340;
-/** The Add list at its tallest: its search and 400px of rows. */
-const MENU_H = 464;
-
-/**
- * A menu on the page: where the canvas was asked (`at`, within the page's box, kept whole on it),
- * or in its parent's flow (over the dock). It stays mounted to fade out.
- */
-function Pop({ open, at, width = MENU_W, onClose, children }: { open: boolean; at?: Spot; width?: number; onClose: () => void; children: ReactNode }) {
-  const el = useRef<HTMLDivElement>(null);
-  // Kept while it fades out, so a menu closing doesn't jump back to the corner.
-  const last = useRef(at);
-  if (open) last.current = at;
-  const spot = last.current;
-  // Whole on the page: a right-click near an edge opens it back from there.
-  const box = el.current?.parentElement;
-  const left = spot ? Math.max(8, Math.min(spot.x, (box?.clientWidth ?? Infinity) - width - 8)) : undefined;
-  const top = spot ? Math.max(8, Math.min(spot.y, (box?.clientHeight ?? Infinity) - MENU_H - 8)) : undefined;
-  return (
-    // Closed, it stays mounted to fade out, but out of the Tab order and the screen reader's view.
-    <div
-      ref={el}
-      aria-hidden={!open}
-      inert={!open}
-      style={spot ? { left, top, width } : { width }}
-      className={`z-30 overflow-hidden rounded-xl border border-pop bg-popover shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${spot ? "absolute origin-top-left" : "origin-bottom"} ${
-        open ? "pointer-events-auto scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
-      }`}
-      onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), onClose())}
-    >
-      {children}
-    </div>
-  );
-}
-
-/** One click each in the dock; the rest are in its list. */
-const QUICK: ResourceKind[] = ["service", "postgres", "redis", "bucket"];
-
-/** A card with a "+": a service (a database for it), what a service links (a service for it), a repository (the service that deploys it). */
-const connects = (v: ResourceView) => v.state !== "missing" && (v.kind === "repo" || !!LINKABLE[v.kind]);
+/** A card with a "+": an app (a database for it), what an app links (an app for it), a repository (the app that deploys it). */
+const connects = (v: ResourceView) => there(v) && (v.kind === "repo" || !!LINKABLE[v.kind]);

@@ -28,7 +28,7 @@ it("runs on the preview's branch and shows its rows", async () => {
   await userEvent.type(box, "select email from users");
   await userEvent.click(screen.getByRole("button", { name: /Run/ }));
   expect(previewsApi.query).toHaveBeenCalledWith("pv_1", "postgres:prj_db", "select email from users");
-  expect(await screen.findByText("user-1@example.invalid")).toBeInTheDocument();
+  expect(await screen.findByTitle("user-1@example.invalid")).toBeInTheDocument();
   expect(screen.getByText("null")).toBeInTheDocument();
   expect(screen.getByText(/Cut short/)).toBeInTheDocument();
 });

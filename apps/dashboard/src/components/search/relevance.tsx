@@ -304,7 +304,7 @@ function SynonymSets({ cluster, onOpen }: { cluster: SearchCluster; onOpen: (id:
 
 function NewSynonymSet({ cluster, onCancel, onCreated }: { cluster: SearchCluster; onCancel: () => void; onCreated: (id: string) => void }) {
   const [name, setName] = useState("");
-  const [text, setText] = useState("laptop, notebook\ntv => television");
+  const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const create = async () => {
@@ -333,12 +333,12 @@ function NewSynonymSet({ cluster, onCancel, onCreated }: { cluster: SearchCluste
       </label>
       <label className="grid gap-1 text-[12px] text-subtle">
         Rules, one per line
-        <textarea className={`${input} min-h-24 font-mono text-[12px]`} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />
+        <textarea className={`${input} min-h-24 font-mono text-[12px]`} value={text} onChange={(e) => setText(e.target.value)} placeholder={"laptop, notebook\ntv => television"} spellCheck={false} />
       </label>
       <RuleSyntax />
       {error && <p className="text-[13px] text-danger">{error}</p>}
       <div className="flex gap-2">
-        <button type="submit" className={primary} disabled={busy || !name.trim()}>
+        <button type="submit" className={primary} disabled={busy || !name.trim() || !text.trim()}>
           {busy ? <span className="shimmer">Creating…</span> : "Create set"}
         </button>
         <button type="button" onClick={onCancel} className={btn}>

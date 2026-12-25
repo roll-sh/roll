@@ -37,7 +37,7 @@ export function ProjectHover({ project: p, whose, waits }: { project: WorkspaceP
         </p>
       ))}
       <div className="mt-2.5 flex items-center gap-3 text-[11.5px] text-muted">
-        {t.total ? <TallyWords t={t} short /> : <span className="text-subtle">Nothing running</span>}
+        {t.total ? <TallyWords t={t} /> : <span className="text-subtle">Nothing running</span>}
         {p.resources.length > 0 && (s.usd > 0 || !(s.pending || s.unread)) && (
           <span className="ml-auto shrink-0 font-mono text-[11px] text-subtle" title="This month so far">
             {s.unread ? "≥ " : ""}

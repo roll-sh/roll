@@ -266,15 +266,19 @@ export function ShareLinks({ owner, flush = false }: { owner: string; /** In a s
             {shares.map((s) => (
               <li key={s.id} className={`flex items-center gap-3 ${pad} py-3 text-[13px]`}>
                 <div className="min-w-0 flex-1">
-                  <a href={shareHref(s.id)} target="_blank" rel="noreferrer" className="block truncate font-medium hover:underline">
-                    {s.title}
-                  </a>
+                  {s.private ? (
+                    <span className="block truncate font-medium text-muted">A private conversation</span>
+                  ) : (
+                    <a href={shareHref(s.id)} target="_blank" rel="noreferrer" className="block truncate font-medium hover:underline">
+                      {s.title}
+                    </a>
+                  )}
                   <p className="mt-0.5 font-mono text-[11px] text-subtle">
-                    {new Date(s.created_at).toLocaleString()} · {s.threads > 1 ? `${s.threads} threads · ` : ""}
-                    {s.runs} run{s.runs === 1 ? "" : "s"} · {formatBytes(s.bytes)} · by {s.created_by}
+                    {new Date(s.created_at).toLocaleString()} ·{" "}
+                    {s.private ? "" : `${s.threads > 1 ? `${s.threads} threads · ` : ""}${s.runs} run${s.runs === 1 ? "" : "s"} · ${formatBytes(s.bytes)} · `}by {s.created_by}
                   </p>
                 </div>
-                <CopyButton id={s.id} text={`${origin}${shareHref(s.id)}`} copied={copied} onCopy={copy} />
+                {!s.private && <CopyButton id={s.id} text={`${origin}${shareHref(s.id)}`} copied={copied} onCopy={copy} />}
                 {confirm === s.id ? (
                   <span className="flex items-center gap-1">
                     <button onClick={() => void revoke(s.id)} className="rounded px-1.5 py-0.5 text-[12px] text-danger hover:bg-danger/10">
@@ -285,7 +289,7 @@ export function ShareLinks({ owner, flush = false }: { owner: string; /** In a s
                     </button>
                   </span>
                 ) : (
-                  <button onClick={() => setConfirm(s.id)} className={btn} aria-label={`Revoke ${s.title}`} title="Revoke the link">
+                  <button onClick={() => setConfirm(s.id)} className={btn} aria-label={s.private ? `Revoke ${s.created_by}'s link` : `Revoke ${s.title}`} title="Revoke the link">
                     <Trash2 className="size-3.5" />
                   </button>
                 )}

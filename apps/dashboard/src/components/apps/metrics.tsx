@@ -57,6 +57,9 @@ const MAX_POINTS = 360;
 const COUNTS = ["requests", "errors", "cold_starts", "egress_bytes", "over_capacity"] as const;
 const PEAKS = ["p50_ms", "p95_ms", "p99_ms", "cpu", "memory_bytes", "instances", "cold_start_ms"] as const;
 
+/** CPU or memory to draw: null when nothing in the whole range could be measured (Fargate), which isn't 0. */
+const measured = (values: (number | null)[]) => (values.some((v) => v !== null) ? values.map((v) => v ?? 0) : null);
+
 /** `m` in buckets of `size` minutes (each named by its first): counts summed, the rest their peak. */
 export function bucketed(m: MetricsData, size: number): MetricsData {
   if (size <= 1) return m;
@@ -65,7 +68,10 @@ export function bucketed(m: MetricsData, size: number): MetricsData {
   for (let i = 0; i < m.minutes.length; i += size) {
     out.minutes.push(m.minutes[i]);
     for (const k of COUNTS) out[k].push((m[k] ?? []).slice(i, i + size).reduce((a, v) => a + (v ?? 0), 0));
-    for (const k of PEAKS) out[k].push(Math.max(0, ...m[k].slice(i, i + size).map((v) => v ?? 0)));
+    for (const k of PEAKS) {
+      const some = m[k].slice(i, i + size);
+      (out[k] as (number | null)[]).push(some.length && some.every((v) => v === null) ? null : Math.max(0, ...some.map((v) => v ?? 0)));
+    }
   }
   return out;
 }
@@ -76,6 +82,7 @@ export function panelSeries(m: MetricsData, metric: string): { minutes: number[]
   const b = bucketed(m, Math.ceil(m.minutes.length / MAX_POINTS));
   const pct = (v: number) => `${v.toFixed(v < 10 ? 1 : 0)}%`;
   const of = (values: number[], agg: Agg, format: (v: number) => string) => ({ minutes: b.minutes, values, agg, format });
+  const [cpu, memory] = [measured(b.cpu), measured(b.memory_bytes)];
   switch (metric) {
     case "error_pct":
       return of(b.requests.map((r, i) => (r ? ((b.errors[i] ?? 0) * 100) / r : 0)), "peak", pct);
@@ -91,9 +98,9 @@ export function panelSeries(m: MetricsData, metric: string): { minutes: number[]
     case "p99_ms":
       return of(b[metric], "peak", formatMs);
     case "cpu":
-      return of(b.cpu, "peak", cores);
+      return cpu && of(cpu, "peak", cores);
     case "memory_bytes":
-      return of(b.memory_bytes, "peak", (v) => formatBytes(v));
+      return memory && of(memory, "peak", (v) => formatBytes(v));
     case "instances":
       return of(b.instances, "peak", count);
     default:
@@ -929,6 +936,7 @@ export function MetricsTab({
     if (!m) return [];
     const sum = (a: number[]) => a.reduce((s, v) => s + v, 0);
     const peak = (a: number[]) => Math.max(0, ...a);
+    const [cpu, memory] = [measured(m.cpu), measured(m.memory_bytes)];
     return [
       { title: `Requests / ${per}`, agg: "total" as Agg, series: [{ label: "requests", values: m.requests, color: ink }], format: count, summary: `${sum(m.requests)} in the ${range.label}` },
       { title: `5xx / ${per}`, agg: "total" as Agg, series: [{ label: "5xx", values: m.errors, color: ink }], format: count, summary: `${sum(m.errors)} in the ${range.label}` },
@@ -944,8 +952,8 @@ export function MetricsTab({
         summary: `p99 peaked at ${formatMs(peak(m.p99_ms))}${latencyTarget ? `; scales out past a ${formatMs(latencyTarget)} p95` : ""}`,
         limit: latencyTarget,
       },
-      { title: "CPU (cores)", agg: "peak" as Agg, series: [{ label: "cpu", values: m.cpu, color: ink }], format: cores, summary: `peak ${cores(peak(m.cpu))} cores` },
-      { title: "Memory", agg: "peak" as Agg, series: [{ label: "memory", values: m.memory_bytes, color: ink }], format: (v: number) => formatBytes(v), summary: `peak ${formatBytes(peak(m.memory_bytes))}${memoryMb ? ` of ${formatBytes(memoryMb * 1024 * 1024)}` : ""}`, limit: memoryMb ? memoryMb * 1024 * 1024 : undefined },
+      ...(cpu ? [{ title: "CPU (cores)", agg: "peak" as Agg, series: [{ label: "cpu", values: cpu, color: ink }], format: cores, summary: `peak ${cores(peak(cpu))} cores` }] : []),
+      ...(memory ? [{ title: "Memory", agg: "peak" as Agg, series: [{ label: "memory", values: memory, color: ink }], format: (v: number) => formatBytes(v), summary: `peak ${formatBytes(peak(memory))}${memoryMb ? ` of ${formatBytes(memoryMb * 1024 * 1024)}` : ""}`, limit: memoryMb ? memoryMb * 1024 * 1024 : undefined }] : []),
       { title: `Egress / ${per}`, agg: "total" as Agg, series: [{ label: "egress", values: m.egress_bytes ?? m.minutes.map(() => 0), color: ink }], format: (v: number) => formatBytes(v), summary: `${formatBytes(sum(m.egress_bytes ?? []))} answered in the ${range.label}` },
       { title: "Instances", agg: "peak" as Agg, series: [{ label: "instances", values: m.instances, color: ink }], format: count, summary: `peak ${peak(m.instances)}${maxInstances ? ` of ${maxInstances}` : ""}`, limit: maxInstances },
       {
@@ -1012,8 +1020,8 @@ export function MetricsTab({
                   <td className="px-3 py-1 text-right">{formatMs(m.p50_ms[i])}</td>
                   <td className="px-3 py-1 text-right">{formatMs(m.p95_ms[i])}</td>
                   <td className="px-3 py-1 text-right">{formatMs(m.p99_ms[i])}</td>
-                  <td className="px-3 py-1 text-right">{cores(m.cpu[i] ?? 0)}</td>
-                  <td className="px-3 py-1 text-right">{formatBytes(m.memory_bytes[i])}</td>
+                  <td className="px-3 py-1 text-right">{m.cpu[i] === null ? "—" : cores(m.cpu[i])}</td>
+                  <td className="px-3 py-1 text-right">{m.memory_bytes[i] === null ? "—" : formatBytes(m.memory_bytes[i])}</td>
                   <td className="px-3 py-1 text-right">{formatBytes(m.egress_bytes?.[i] ?? 0)}</td>
                   <td className="px-3 py-1 text-right">{m.instances[i]}</td>
                   <td className="px-3 py-1 text-right">{m.cold_starts[i]}</td>

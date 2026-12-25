@@ -1,0 +1,11 @@
+/* On a touch screen everything that's pressed on the access pages is as high as a finger needs. A switch keeps its shape, and a link inside a sentence its line. */
+@media (pointer: coarse) {
+  .access :is(button:not([role="switch"]), select, input:not([type="checkbox"], [type="radio"]), nav a, a:is(.inline-flex, .flex, .block)) { min-height: 44px; }
+  .access label:has(> input:is([type="checkbox"], [type="radio"])) { min-height: 44px; }
+  .access .ls-amount { height: 44px; }
+  .access .ls-amount input { min-height: 42px; }
+  /* A link alone on its line is pressed above and below its words too, and moves nothing. */
+  .access .reach { padding-block: 13px; margin-block: -13px; }
+  /* Under 16px a phone zooms in on what's typed into. */
+  .access :is(select, input, textarea) { font-size: 16px; }
+}

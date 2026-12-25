@@ -1,42 +1,63 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
-import { appsApi } from "@/lib/apps-api";
-import type { WorkspaceProject } from "@/lib/workspace-api";
-import type { ResourceView } from "@/lib/workspace-resources";
-import type { WorkspaceState } from "@/lib/workspace-store";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { appsApi, type AppEvent, type Service } from "@/lib/apps-api";
 import { DeployChanges } from "./deploy-changes";
+import type { May } from "./may";
 
 vi.mock("@/lib/apps-api", async (orig) => {
   const real = await orig<typeof import("@/lib/apps-api")>();
-  return { ...real, appsApi: { ...real.appsApi, pending: vi.fn(), redeploy: vi.fn() } };
+  return { ...real, appsApi: { ...real.appsApi, activity: vi.fn(), environment: vi.fn(), pending: vi.fn(), redeploy: vi.fn() } };
 });
 vi.mock("@/lib/workspace-store", async (orig) => ({ ...(await orig<typeof import("@/lib/workspace-store")>()), refreshInventory: vi.fn(async () => {}) }));
 
-const view = (ref: string, name: string, toDeploy: string[]): ResourceView => ({ kind: "service", ref, name, sub: "", state: "online", stateLabel: "Running", meta: "", stats: [], href: "", facts: [], toDeploy });
+const app = (id: string, name: string) => ({ id, name, source: { kind: "image", image: "acme/" + name }, run: { memory_mb: 256 }, environments: [] }) as unknown as Service;
+const of = (service: string, name: string, env: string) => ({ service, name, env });
+const row = (name: string) => within(screen.getByRole("checkbox", { name }).closest("li")!);
+const box = (name: string) => screen.getByRole("checkbox", { name }) as HTMLInputElement;
+/** `not`: what they may not deploy to. */
+function open(changes: ReturnType<typeof of>[], { not = "", only, frozen = "" }: { not?: string; only?: string; frozen?: string } = {}) {
+  vi.mocked(appsApi.environment).mockImplementation(async (id, name) => ({ name, active: { id: "dep_1", revision: null, created_at: 100 }, ...(name === frozen && { frozen: true, freeze: { reason: "Christmas" } }) }) as never);
+  const look = { app: vi.fn(), stops: vi.fn(), role: vi.fn() };
+  render(<DeployChanges changes={changes} services={[app("svc_web", "web"), app("svc_api", "api")]} may={{ deploys: (_key: string, env: string) => env !== not } as unknown as May} only={only} open onClose={() => {}} look={look} />);
+  return look;
+}
+beforeEach(() => {
+  vi.mocked(appsApi.redeploy).mockReset().mockResolvedValue({ id: "dep_2" } as never);
+  vi.mocked(appsApi.pending).mockResolvedValue({ variables: { added: ["STRIPE_KEY"], removed: [], changed: [] }, run: ["memory_mb"], secrets: false });
+  vi.mocked(appsApi.activity).mockResolvedValue([{ seq: 1, at: 200, kind: "audit.settings", service: "", environment: "", deployment: null, data: { changes: [{ key: "run.memory_mb", before: 512, after: 256 }] } } as AppEvent]);
+});
 
-describe("deploying a project's staged changes", () => {
-  it("redeploys each picked environment through its own route and says how each went", async () => {
-    vi.mocked(appsApi.pending).mockResolvedValue({ variables: { added: ["STRIPE_KEY"], removed: [], changed: [] }, run: [], secrets: false });
-    vi.mocked(appsApi.redeploy).mockImplementation(async (id, e) => {
-      if (id === "svc_api") throw new Error("the service is paused");
-      return { id: `dep_${id}_${e}` } as never;
+describe("the changes that wait for a deploy", () => {
+  it("says what each was and becomes, deploys what's picked, and says how each went", async () => {
+    vi.mocked(appsApi.redeploy).mockImplementation(async (id) => {
+      if (id === "svc_api") throw new Error("the project's plan is used up");
+      return { id: "dep_2" } as never;
     });
-    const project = { id: "prj_1", name: "shop", resources: [{ kind: "service", ref: "svc_web", x: 0, y: 0 }, { kind: "service", ref: "svc_api", x: 0, y: 0 }] } as unknown as WorkspaceProject;
-    const ws = {
-      staged: {},
-      inventory: new Map([
-        ["service:svc_web", view("svc_web", "web", ["production", "staging"])],
-        ["service:svc_api", view("svc_api", "api", ["production"])],
-      ]),
-    } as unknown as WorkspaceState;
-    render(<DeployChanges ws={ws} project={project} open onClose={() => {}} />);
-    // What changed in each, named, before anything is fired.
-    await waitFor(() => expect(screen.getAllByText(/STRIPE_KEY/).length).toBe(3));
-    fireEvent.click(screen.getByRole("checkbox", { name: "Redeploy web in staging" }));
-    fireEvent.click(screen.getByRole("button", { name: /Deploy 2/ }));
-    await screen.findByText("the service is paused");
-    expect(vi.mocked(appsApi.redeploy).mock.calls.map(([id, e]) => `${id}/${e}`).sort()).toEqual(["svc_api/production", "svc_web/production"]);
-    // The one that failed is offered again; the one that started isn't.
-    expect(screen.getByRole("button", { name: /Retry 1/ })).toBeTruthy();
+    open([of("svc_web", "web", "production"), of("svc_web", "web", "staging"), of("svc_api", "api", "production")]);
+    await waitFor(() => expect(screen.getAllByTitle("512 MB to 256 MB")).toHaveLength(3));
+    expect(screen.getAllByText("STRIPE_KEY")).toHaveLength(3);
+    fireEvent.click(box("web in Staging"));
+    fireEvent.click(screen.getByRole("button", { name: "Deploy 2" }));
+    await screen.findByText("The project's plan is used up.");
+    expect(vi.mocked(appsApi.redeploy).mock.calls.map(([id, env]) => `${id}/${env}`).sort()).toEqual(["svc_api/production", "svc_web/production"]);
+    // Only the one that failed is offered again.
+    expect(screen.getByRole("button", { name: "Try 1 again" })).toBeTruthy();
+  });
+
+  it("says what's in the way before anything is pressed, and deploys around it", async () => {
+    const look = open([of("svc_web", "web", "production"), of("svc_web", "web", "staging"), of("svc_api", "api", "preview")], { not: "production", frozen: "staging" });
+    expect(await screen.findByText(/Deploys are stopped\. Christmas\./)).toBeTruthy();
+    expect(row("web in Production").getByText(/You may not deploy to Production/)).toBeTruthy();
+    expect([box("web in Production"), box("web in Staging"), box("api in Preview")].map((b) => [b.disabled, b.checked])).toEqual([[true, false], [true, false], [false, true]]);
+    fireEvent.click(await screen.findByRole("button", { name: "Deploy 1" }));
+    await waitFor(() => expect(vi.mocked(appsApi.redeploy).mock.calls).toEqual([["svc_api", "preview"]]));
+    fireEvent.click(row("web in Production").getByRole("button", { name: "Ask" }));
+    expect(look.role).toHaveBeenCalled();
+  });
+
+  it("asked for on one card, picks that one only", async () => {
+    open([of("svc_web", "web", "production"), of("svc_api", "api", "production")], { only: "service:svc_api" });
+    await waitFor(() => expect(box("api in Production").checked).toBe(true));
+    expect(box("web in Production").checked).toBe(false);
   });
 });

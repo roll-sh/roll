@@ -43,7 +43,7 @@ export const Route = createFileRoute("/dashboard/apps/alerts")({
       setBusy(true);
       setAckError(null);
       appsApi
-        .ackAlert(project, found.id)
+        .ackAlert(found, project)
         .then((a) => (setFound(a), void refreshNeedsYou()), (e: unknown) => setAckError(e instanceof Error ? e.message : String(e)))
         .finally(() => setBusy(false));
     };

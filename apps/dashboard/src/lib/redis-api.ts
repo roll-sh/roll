@@ -3,8 +3,9 @@
  * the Upstash-compatible HTTP data API every database serves (crates/redis-server/src/http.rs).
  */
 
+import { unheard } from "./in-time";
 import { redisDatabasesApi, redisDb as db } from "./redis-databases";
-import { call } from "./roll-api";
+import { call, callQuiet } from "./roll-api";
 
 export { redisDatabasesApi } from "./redis-databases";
 
@@ -95,7 +96,7 @@ export interface RedisDb extends RedisConnection, RedisSettings {
   parent_id: string | null;
   parent_at: number | null;
   created_at: number;
-  /** Changed, and its password read, only by its workspace project's admins (docs/members.md); a developer reaches it while it's false. A branch never is. */
+  /** Changed, and its password read, only by its workspace project's admins (docs/members.md); a developer reaches it while it's false. A branch starts as its parent is. */
   protected: boolean;
   status: RedisStatus;
   replicas: RedisReplica[];
@@ -123,14 +124,80 @@ export interface RedisUsage {
   };
 }
 
+/** Part of a database's memory: a type of value, or the keys whose names start the same. */
+export interface RedisPart {
+  name: string;
+  keys: number;
+  bytes: number;
+  /** How many of them expire some time. */
+  expiring: number;
+}
+/** What fills its memory. A big one is worked out from the part of its keys that was looked at. */
+export type RedisGroups =
+  | { asleep: true }
+  | {
+      asleep?: undefined;
+      keys: number;
+      looked_at: number;
+      expire_within_hour: number;
+      types: RedisPart[];
+      /** Only for who may open values: the start of a name can say whose it is. */
+      groups?: RedisPart[];
+      other?: RedisPart;
+      names_hidden: boolean;
+    };
+export interface RedisKey {
+  key: string;
+  /** Its name isn't text, so it can't be asked for by what's written here. */
+  binary?: true;
+  type: string;
+  /** Null where it never expires. */
+  ttl_ms: number | null;
+  bytes: number;
+}
+export interface RedisKeys {
+  /** Asks for the next page; null after the last. */
+  cursor: string | null;
+  keys: RedisKey[];
+}
+export type RedisSlow =
+  | { asleep: true }
+  | {
+      asleep?: undefined;
+      /** What counts as slow. Null where somebody turned the log off. */
+      over_ms: number | null;
+      /** The newest first, since it woke. */
+      entries: { /** Unix seconds. */ at: number; ms: number; command: string; client: string; text?: string[] }[];
+      text_hidden: boolean;
+    };
+/** What it held before a restore, until its history is past that. */
+export interface RedisArchive {
+  /** As `branch` takes it. */
+  archive: string;
+  /** Unix seconds. */
+  until: number;
+}
+/** An answer to a command in JSON: a number, text, nothing, or a list of them. */
+export type RedisReply = string | number | boolean | null | RedisReply[];
+
+/** Commands a page looks with. */
+const READS = /^(PING|TYPE|P?TTL|MEMORY|INFO|DBSIZE|EXISTS|SCAN|GET|GETRANGE|STRLEN|[HSZ]SCAN|HGETALL|HLEN|LRANGE|LLEN|SMEMBERS|SCARD|ZRANGE|ZCARD|XRANGE|XREVRANGE|XLEN)$/i;
 
 export const redisApi = {
   info: () => call<RedisInfo>("GET", "/v1/redis"),
   ...redisDatabasesApi,
   get: (id: string) => call<RedisDb>("GET", db(id)),
-  update: (id: string, settings: Partial<RedisSettings> & { name?: string }) => call<RedisDb>("PATCH", db(id), settings),
+  update: (id: string, settings: Partial<RedisSettings> & { name?: string; protected?: boolean }) => call<RedisDb>("PATCH", db(id), settings),
   remove: (id: string) => call<{ deleted: string }>("DELETE", db(id)),
-  branch: (id: string, name: string, at?: number) => call<RedisDb>("POST", `${db(id)}/branches`, { name, at }),
+  branch: (id: string, name: string, at?: number, archive?: string) => call<RedisDb>("POST", `${db(id)}/branches`, { name, at, archive }),
+  archives: (id: string) => callQuiet<RedisArchive[]>(`${db(id)}/archives`),
+  /** Never wakes it. */
+  groups: (id: string, names: boolean) => callQuiet<RedisGroups>(`${db(id)}/groups?names=${names}`),
+  /** Never wakes it. */
+  slow: (id: string, text: boolean) => callQuiet<RedisSlow>(`${db(id)}/slow?text=${text}`),
+  /** Wakes it, as a command does. */
+  keys: (id: string, { match = "", type = "", cursor = "0" }: { match?: string; type?: string; cursor?: string }) => call<RedisKeys>("GET", `${db(id)}/keys?${new URLSearchParams({ cursor, ...(match && { match }), ...(type && { type }) })}`),
+  command: (id: string, command: readonly string[]) => call<{ result: RedisReply; error?: undefined } | { error: string }>("POST", `${db(id)}/command`, { command }).catch((e) => Promise.reject(unheard(e, READS.test(command[0] ?? "")))),
   restore: (id: string, at: number) =>
     call<{ restored_to: number; previous_state: string }>("POST", `${db(id)}/restore`, { at }),
   rotatePassword: (id: string) => call<RedisDb>("POST", `${db(id)}/password`, {}),

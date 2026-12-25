@@ -1,8 +1,11 @@
 import { ArrowUpRight, Check, Copy, KeyRound } from "lucide-react";
 import { useEffect, useState, type RefObject } from "react";
-import { accessApi, catalogFor, lifetimeCap, needsProject, presetRules, waitsForAdmin, type Catalog, type Grant, type Me, type Preset } from "@/lib/access-api";
+import { accessApi, catalogFor, lifetimeCap, needsProject, presetRules, presetText, waitsForAdmin, type Catalog, type Grant, type Me, type Preset } from "@/lib/access-api";
+import { toDo } from "@/lib/reauth";
 import { ROLL_API } from "@/lib/roll-api";
 import { setupPrompt } from "@/lib/setup-prompt";
+import { PresetLines } from "../access/preset-lines";
+import { useHere, useShownOnce } from "../resource/here";
 import { Link } from "../link";
 import { Skeleton } from "../loading";
 import { copyPlain } from "@/lib/clipboard";
@@ -26,7 +29,8 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
   const [preset, setPreset] = useState(OFFERED[0]);
   const [days, setDays] = useState(30);
   const [busy, setBusy] = useState(false);
-  const [made, setMade] = useState<Made | null>(null);
+  const [made, setMade] = useShownOnce<Made>("the new token");
+  const here = useHere(() => {});
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const catalog = loaded?.catalog ?? null;
@@ -54,7 +58,7 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
   /** A choice changed: the prompt made for the old one isn't what's shown any more. */
   const choose = (change: () => void) => {
     change();
-    setMade(null);
+    setMade(undefined);
     setCopied(false);
   };
 
@@ -70,10 +74,10 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
     setBusy(true);
     setError(null);
     try {
-      const { grant, token } = await accessApi.create({ name: `agent setup ${new Date().toISOString().slice(0, 10)}`, rules, expires_at: Date.now() + lasts * DAY });
-      const prompt = setupPrompt({ origin: window.location.origin, api: catalog.api_url || ROLL_API, token, grant, allows: chosen.description });
-      setMade({ prompt, grant });
-      await copy(prompt);
+      const { grant, token } = await toDo("Connect an agent", () => accessApi.create({ name: `agent setup ${new Date().toISOString().slice(0, 10)}`, rules, expires_at: Date.now() + lasts * DAY }));
+      const prompt = setupPrompt({ origin: window.location.origin, api: catalog.api_url || ROLL_API, token, grant, allows: presetText(chosen) });
+      setMade({ prompt, grant }, { name: `The token ${grant.name}`, end: () => accessApi.revoke(grant.id) });
+      if (here()) await copy(prompt);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -100,6 +104,7 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
                   type="button"
                   role="radio"
                   aria-checked={on}
+                  disabled={busy}
                   onClick={() => choose(() => setPreset(p.id))}
                   className={`flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors duration-150 ${on ? "border-line-3 bg-fg/[0.05]" : "border-line hover:border-line-2"}`}
                 >
@@ -108,7 +113,7 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
                   </i>
                   <span className="min-w-0">
                     <span className="block text-[12.5px] font-medium">{p.name}</span>
-                    <span className="mt-0.5 block text-[11.5px] leading-[1.45] text-muted">{p.description}</span>
+                    <PresetLines preset={p} />
                   </span>
                 </button>
               );
@@ -124,6 +129,7 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
                 type="button"
                 role="radio"
                 aria-checked={d === days}
+                disabled={busy}
                 onClick={() => choose(() => setDays(d))}
                 className={`min-h-6 rounded-md px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors duration-150 ${d === days ? "bg-fg/[0.1] text-fg" : "text-muted hover:text-fg"}`}
               >

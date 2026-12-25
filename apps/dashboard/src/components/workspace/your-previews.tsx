@@ -7,7 +7,7 @@ import { matches, type PreviewShow } from "@/lib/preview-filter";
 import { previewsApi, type Preview } from "@/lib/previews-api";
 import { useWorkspace } from "@/lib/workspace-store";
 import { errorText } from "./previews-common";
-import { FILTER_FROM, ListFilter, PreviewRow } from "./preview-rows";
+import { FILTER_FROM, ListFilter, PreviewCard, previewGrid } from "./preview-rows";
 
 /** What each of the page's two views says: the previews of your own changes, or those with
  * something waiting on you. */
@@ -23,6 +23,11 @@ const VIEWS = {
     none: "Nothing waits on you.",
   },
 } as const;
+
+const pageTab = (on: boolean) =>
+  `relative flex h-10 shrink-0 items-center gap-1.5 px-3 text-[13.5px] whitespace-nowrap transition-colors after:absolute after:inset-x-3 after:bottom-0 after:h-0.5 after:rounded-full ${
+    on ? "font-medium text-fg after:bg-fg" : "text-muted after:bg-transparent hover:text-fg"
+  }`;
 
 /** The previews of the signed-in person's own changes (`GET /v1/previews?by=me`), or, with
  * `waiting`, those with something waiting on them (`?for=me`: a review asked of them, notes
@@ -56,7 +61,7 @@ export function YourPreviews({ waiting = false }: { waiting?: boolean }) {
     <Link
       href={href}
       aria-current={on ? "page" : undefined}
-      className={`flex h-7 items-center rounded-md border px-2 text-[11.5px] transition-colors ${on ? "border-line-3 bg-fg/[0.07] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
+      className={pageTab(on)}
     >
       {label}
     </Link>
@@ -65,21 +70,21 @@ export function YourPreviews({ waiting = false }: { waiting?: boolean }) {
   const shown = list && list.length >= FILTER_FROM ? list.filter((p) => matches(p, text, show)) : list;
   return (
     <AppShell crumb="Your previews" full>
-      <h1 className="text-2xl font-semibold tracking-[-0.04em]">Your previews</h1>
-      <nav className="mt-3 flex items-center gap-1" aria-label="Which previews">
+      <h1 className="text-[26px] leading-[1.15] font-semibold tracking-[-0.045em]">Your previews</h1>
+      <p className="mt-1.5 text-[13.5px] text-muted">{view.about}</p>
+      <nav className="mt-6 flex gap-0.5 border-b border-line-2" aria-label="Which previews">
         {tab("/dashboard/previews", !waiting, VIEWS.yours.label)}
         {tab("/dashboard/previews?view=waiting", waiting, VIEWS.waiting.label)}
       </nav>
-      <p className="mt-3 text-[13px] text-muted">{view.about}</p>
-      {error && <p className="mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">Previews didn't load: {error}</p>}
+      {error && <p className="mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">Previews didn't load: {error}</p>}
       {list && list.length >= FILTER_FROM && <ListFilter list={list} text={text} show={show} onText={setText} onShow={setShow} />}
       {list && shown && list.length > 0 && (shown.length ? (
-        <ul className="mt-3 overflow-hidden rounded-xl border border-line-2 bg-panel inset-shadow-highlight" aria-label={waiting ? "Waiting on you" : "Your previews"}>
+        <ul className={previewGrid} aria-label={waiting ? "Waiting on you" : "Your previews"}>
           {shown.map((p) => {
             // A note is what waits: the project's notes beside the preview.
             const notes = (p.waiting?.assigned ?? 0) + (p.waiting?.mentions ?? 0) > 0 ? "&view=notes" : "";
             return (
-              <PreviewRow
+              <PreviewCard
                 key={p.id}
                 preview={p}
                 open={false}
@@ -90,7 +95,7 @@ export function YourPreviews({ waiting = false }: { waiting?: boolean }) {
           })}
         </ul>
       ) : (
-        <p className="mt-4 text-[12.5px] text-subtle">
+        <p className="mt-4 text-[13px] text-subtle">
           No preview matches.{" "}
           <button
             onClick={() => {
@@ -105,7 +110,7 @@ export function YourPreviews({ waiting = false }: { waiting?: boolean }) {
       ))}
       {list && list.length === 0 && <p className="mt-6 text-[13px] text-muted">{view.none}</p>}
       {!list && !error && (
-        <div className="mt-6 text-[12.5px] text-subtle">
+        <div className="mt-6 text-[13px] text-subtle">
           <Connecting shape="lines" rows={2} label="Loading…" />
         </div>
       )}

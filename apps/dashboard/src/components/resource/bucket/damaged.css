@@ -1,0 +1,13 @@
+.bk-damaged { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; color: var(--danger); }
+.bk-damaged svg { width: 14px; height: 14px; flex: none; stroke-width: 1.5; }
+.bk-damaged button { padding: 0 1px; color: var(--fg); text-decoration: underline; text-decoration-color: color-mix(in oklab, var(--fg) 30%, transparent); text-underline-offset: 3px; cursor: pointer; }
+.bk-damaged button:hover { text-decoration-color: currentColor; }
+.bk-damaged small { color: var(--muted); font-size: inherit; }
+.bu > .bk-damaged { margin: 0 0 18px; }
+.bk-lost { display: grid; gap: 14px; }
+.bk-lost p { color: var(--muted); text-wrap: pretty; }
+.bk-lost p button { color: var(--accent); cursor: pointer; }
+.bk-lost li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 14px; padding: 9px 0; border-top: 1px solid var(--line); }
+.bk-lost li strong { font-weight: 500; overflow-wrap: anywhere; }
+.bk-lost li span { color: var(--danger); }
+.bk-lost li small { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }

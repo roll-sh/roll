@@ -14,10 +14,11 @@ const primary = "flex h-11 w-full items-center justify-center gap-2.5 rounded-xl
 const second = "flex h-10 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-line-2 bg-raised px-2 text-[12.5px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50";
 const quiet = "text-[12.5px] text-muted transition-colors hover:text-fg disabled:opacity-50";
 
-
-/** What the refused call was doing, as "roll checks before …" says it. */
+/** What the refused call was doing, as "roll checks before …" says it, where nothing says what was pressed. */
 const DOING: [RegExp, string][] = [
-  [/^POST \/v1\/access\/tokens/, "making a token"],
+  [/^POST \/v1\/(access|code\/owners\/[^/]+)\/tokens/, "making a token"],
+  [/^POST \/v1\/access\/oauth\/(authorize|devices)/, "letting something use your account"],
+  [/^POST \/v1\/access\/approvals/, "approving this"],
   [/^POST \/v1\/accounts\/me\/passkeys/, "adding a passkey"],
   [/^DELETE \/v1\/accounts\/me\/passkeys/, "removing a passkey"],
   [/^POST \/v1\/accounts\/me\/ssh-keys/, "adding an SSH key"],
@@ -28,12 +29,17 @@ const DOING: [RegExp, string][] = [
   [/^DELETE \/v1\/accounts\/me\/identities/, "unlinking a way to sign in"],
   [/^POST \/v1\/accounts\/me\/export/, "exporting your account"],
   [/^DELETE \/v1\/accounts\/me$/, "deleting your account"],
+  [/^PUT \/v1\/access\/enterprise\/idps/, "changing who signs people in"],
+  [/^PUT \/v1\/access\/policy/, "changing the policy"],
+  [/^PUT \/v1\/access\/notify/, "changing who approves in chat"],
+  [/^\w+ \/v1\/access\/audit\/sinks/, "changing where the audit log goes"],
 ];
-function lead({ why, asked = "" }: Asked): string {
+function lead({ why, asked = "", what }: Asked): string {
+  // What was pressed, as its button says it: "Show STRIPE_KEY in production".
+  if (what) return `To ${what.charAt(0).toLowerCase()}${what.slice(1)}, roll checks first. It won't ask again for two hours.`;
   const doing = why === "step_up_required" ? "opening or changing anything protected" : (DOING.find(([route]) => route.test(asked))?.[1] ?? "a change like this");
   return `roll checks before ${doing}. It won't ask again for two hours.`;
 }
-
 
 /** Each way, quickest first: the first one a person has is the big button. */
 const WAYS = {
@@ -241,6 +247,8 @@ export function ReauthBox({ pending, onGone }: { pending: Asked; onGone: () => v
       onExited={onGone}
       busy={busy && view.kind !== "choose"}
       label="Confirm it's you"
+      // It's asked from popovers too (a key made in Connect), and pressing it mustn't close them.
+      over
       className="relative row-start-2 w-[min(400px,100%)] overflow-hidden rounded-[20px] border border-line-2 bg-sheet text-fg shadow-sheet inset-shadow-highlight"
     >
       <button onClick={close} aria-label="Close" className="absolute top-3 right-3 z-10 grid size-8 place-items-center rounded-lg text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg">

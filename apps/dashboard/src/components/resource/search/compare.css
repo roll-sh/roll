@@ -1,0 +1,232 @@
+/* One search, two ways */
+.se-find .rp-place[aria-pressed="true"] {
+  color: var(--accent);
+}
+.se-sides {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+}
+.se-sides[data-both] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.se-sides > section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden auto;
+  scrollbar-width: thin;
+}
+.se-sides > section + section {
+  border-left: 1px solid var(--line);
+}
+.se-sides > section > header {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 44px;
+  padding: 0 12px 0 calc(var(--pad) - 9px);
+  background: var(--canvas);
+}
+.se-sides > section + section > header {
+  padding-left: 11px;
+}
+.se-sides header .ls-pick {
+  flex: 0 1 auto;
+  overflow: hidden;
+  min-width: 0;
+  margin: 0;
+  white-space: nowrap;
+}
+.se-sides header .ls-pick:first-child {
+  flex: none;
+  color: var(--fg);
+  font-weight: 520;
+}
+.se-sides header .rp-more {
+  margin-left: auto;
+}
+.se-sides > section > p,
+.se-sides > section > div > p {
+  padding: 4px var(--pad) 12px;
+  color: var(--muted);
+}
+.se-sides > section + section > p,
+.se-sides > section + section > div > p {
+  padding-left: 20px;
+}
+.se-sides p[role="alert"] {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.se-sides > section > .se-own > p {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.se-sides > section > div {
+  transition: opacity 160ms 200ms;
+}
+.se-sides > section > div[data-asking] {
+  opacity: 0.55;
+}
+.se-sides ol {
+  padding: 0 calc(var(--pad) - 12px) 32px;
+}
+.se-sides > section + section ol {
+  padding-left: 8px;
+}
+.se-sides ol > li {
+  border-radius: 8px;
+}
+.se-sides ol > li > button {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.se-sides ol > li > button:hover {
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+.se-sides ol > li > button > i {
+  color: var(--subtle);
+  font-size: 12px;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+.se-sides ol strong {
+  display: block;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-sides ol small {
+  display: block;
+  overflow: hidden;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-sides ol small b {
+  margin-right: 8px;
+  color: var(--subtle);
+  font-weight: 400;
+}
+.se-sides mark {
+  background: none;
+  color: var(--kind);
+}
+.se-sides ol small mark {
+  color: var(--fg);
+}
+.se-sides ol > li > button > em {
+  color: var(--soft);
+  font-size: 12.5px;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.se-sides ol > li > button > em[data-only] {
+  color: var(--kind);
+}
+.se-sides ol > li > div {
+  display: grid;
+  gap: 12px;
+  padding: 2px 12px 16px 42px;
+  color: var(--muted);
+  font-size: 12.5px;
+  animation: rp-beside 160ms var(--ease-out-soft);
+}
+.se-sides ol h3 {
+  margin-bottom: 4px;
+  color: var(--soft);
+  font-weight: 500;
+}
+.se-sides ol ul > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(40px, 90px) 44px;
+  gap: 12px;
+  align-items: center;
+  min-height: 26px;
+}
+.se-sides ol ul b {
+  color: var(--fg);
+  font-weight: 500;
+}
+.se-sides ol ul > li > span:last-child {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.se-sides ol ul > li > i {
+  overflow: hidden;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--line);
+}
+.se-sides ol ul i i {
+  display: block;
+  height: 100%;
+  background: var(--kind);
+  transform-origin: 0 50%;
+}
+.se-sides ol .ls-folded > button {
+  font-size: 12.5px;
+}
+.se-sides ol pre {
+  max-height: 260px;
+  overflow: auto;
+  font: 11.5px/18px var(--font-geist-mono);
+  scrollbar-width: thin;
+}
+/* Where two don't fit beside each other, one at a time. */
+.se-one.ns-two {
+  display: none;
+}
+@container rb (width < 760px) {
+  .se-one.ns-two {
+    display: grid;
+    flex: none;
+    grid-template-columns: 1fr 1fr;
+    margin: 0 var(--pad) 10px;
+  }
+  .se-one.ns-two button {
+    justify-content: center;
+    height: 36px;
+  }
+  .se-sides[data-both] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .se-sides[data-both] > section:not([data-seen]) {
+    display: none;
+  }
+  .se-sides > section + section {
+    border-left: 0;
+  }
+  .se-sides > section + section > header,
+  .se-sides > section + section ol {
+    padding-left: calc(var(--pad) - 9px);
+  }
+  .se-sides > section + section > p,
+  .se-sides > section + section > div > p {
+    padding-left: var(--pad);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .se-sides * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

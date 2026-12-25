@@ -1,0 +1,18 @@
+/* On a phone the project's name is what gives way, never a button: the frame would shrink both. */
+@media (max-width: 767px) {
+  [data-titlebar] span:has(> [data-more]) { flex-shrink: 0; }
+}
+/* So it does anywhere else, down to its first letters. Only then do the buttons scroll. */
+@media (min-width: 768px) {
+  [data-titlebar] span:has(+ span > [data-more]) { flex-shrink: 1000; min-width: auto; }
+}
+/* Beside an open panel there isn't room for all of them: what's in "…" too goes first, so Add is always there. */
+[data-titlebar]:has([data-more]) { container: bar / inline-size; }
+@container bar (width < 700px) { [data-roomy], [data-titlebar] kbd { display: none; } }
+@container bar (width < 640px) { [data-rest] { display: none; } }
+@container bar (width < 640px) {
+  [data-titlebar]:has([data-changes]) [data-said] { display: none; }
+  [data-titlebar]:has([data-changes]) [data-said] + span { display: inline; }
+}
+@container bar (width < 560px) { [data-titlebar]:has([data-changes]) [data-name] { --least: 8ch; } }
+@container bar (width < 844px) { [data-roomy]:has(~ [data-changes]) { display: none; } }

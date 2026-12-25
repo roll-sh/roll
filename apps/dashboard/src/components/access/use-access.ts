@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { approvalsApi } from "@/lib/access-approvals";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { getToken, operatorHeaders, subscribeToken } from "@/lib/code-token";
 import { ApiError } from "@/lib/roll-api";
 
@@ -48,21 +47,16 @@ export function usePoll<T>(fn: () => Promise<T>, ms: number, key = "") {
   return { data, error, missing, refresh };
 }
 
-/** The approvals waiting right now (the tab's and the header's badge), polled while the operator's. */
-export function usePending(ms = 5000) {
-  const [can, setCan] = useState(mayManageAccess);
-  useEffect(() => subscribeToken(() => setCan(mayManageAccess())), []);
-  const { data } = usePoll(() => (can ? approvalsApi.approvals("pending") : Promise.resolve([])), ms);
-  return can ? (data ?? []) : [];
-}
-
-export const usePendingCount = (ms = 5000) => usePending(ms).length;
+/** A read this account isn't let into, or whose part of roll is off here: what it's for is left
+ *  out, as before. Every other failure is said, with a way to try again. */
+export const hidesFrom = (e: unknown) => e instanceof ApiError && [400, 401, 403, 404].includes(e.status);
+/** `read`, or null where it's not for this account (`hidesFrom`). */
+export const ifMine = <T,>(read: () => Promise<T>): Promise<T | null> => read().catch((e) => (hidesFrom(e) ? null : Promise.reject(e)));
 
 /**
  * Whether this browser acts as the operator: signed in with the operator's token, or not signed
  * in at all (an open daemon). A roll code owner token never asks for approvals (it'd only get 401s).
  */
-function mayManageAccess() {
-  return !getToken() || Object.keys(operatorHeaders()).length > 0;
-}
+const mayManageAccess = () => !getToken() || Object.keys(operatorHeaders()).length > 0;
+export const useMayManage = () => useSyncExternalStore(subscribeToken, mayManageAccess, () => false);
 

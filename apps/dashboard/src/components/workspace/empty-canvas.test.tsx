@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -30,48 +30,64 @@ vi.mock("../apps/live", async (orig) => ({
   useProjectServices: () => ({ services: [], refresh: () => {} }),
   useProjectTraffic: () => null,
 }));
-vi.mock("../apps/project-drift", () => ({ ProjectDrift: () => null }));
+vi.mock("../apps/project-drift", () => ({ ProjectDrift: () => null, useProjectDrift: () => [] }));
 vi.mock("../apps/folder-deploy", () => ({ FolderDeploy: () => null }));
 vi.mock("@/lib/secrets-api", async (orig) => ({
   ...(await orig<typeof import("@/lib/secrets-api")>()),
   secretsApi: () => ({ overview: async () => Promise.reject(new Error("off")), health: async () => [] }),
 }));
 
+// Not here yet, as on a slow line: the project's own letters work before it.
+vi.mock("../resource/pages", () => new Promise<never>(() => {}));
 // The popup's insides have their own tests: here, only what it's opened for and where.
 vi.mock("./make-sheets", async (orig) => ({
   ...(await orig<typeof import("./make-sheets")>()),
   MakePopup: Object.assign(({ making }: { making: Making }) => <output>{JSON.stringify(making)}</output>, { warm: () => {} }),
 }));
 
+/** What the server answers for a project's secrets; nothing else here asks it. */
+vi.mock("../resource/secrets/read", async (orig) => ({
+  ...(await orig<typeof import("../resource/secrets/read")>()),
+  read: async (path: string) => {
+    if (!path.includes("prj_2")) throw new Error("off");
+    return path.endsWith("/health") ? [] : path.endsWith("/syncs") ? { syncs: [], kinds: [] } : { environments: [{ slug: "development", name: "Development", kind: "standard", position: 0, secrets: 0 }] };
+  },
+}));
+
 describe("an empty project's canvas", () => {
-  it("sketches a start, and makes what's picked where its sketch was", () => {
+  it("asks what it should run, and makes what's picked in one press", async () => {
     render(<ProjectPage id="prj_1" />);
-    expect(screen.getByText("What should shop run?")).toBeTruthy();
-    // What this rolld runs, sketched; no secrets card where they can't be read.
-    expect(screen.getByRole("button", { name: "Add a repository" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Add a service" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Add a secret" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Add Postgres" }));
-    expect(vi.mocked(workspace.stage)).toHaveBeenCalledWith("prj_1", "postgres", "shop-db", { x: 656, y: 48 });
+    fireEvent.click(await screen.findByRole("button", { name: "Postgres" }));
+    expect(vi.mocked(workspace.stage)).toHaveBeenCalledWith("prj_1", "postgres", "shop-db", { x: expect.any(Number), y: expect.any(Number) }, undefined, undefined);
+    // What this rolld doesn't run isn't offered.
+    expect(screen.queryByRole("button", { name: "Bucket" })).toBeNull();
   });
 });
 
 describe("a project's canvas with something on it", () => {
-  it("adds from the dock, and a card's + stages what goes with it, linked and beside it", () => {
+  it("makes what goes with a card from its +, linked and beside it", async () => {
     render(<ProjectPage id="prj_2" />);
-    // Always there to add with: the whole list, and the common kinds in one click.
-    const dock = screen.getByRole("toolbar", { name: "Add to the project" });
-    expect(dock.querySelector('[aria-label="New Redis"]')).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Connect api" }));
-    fireEvent.click(screen.getByRole("button", { name: /^New Postgres.+/ }));
-    // Made next to the service it's for, and linked to it once it exists.
-    expect(vi.mocked(workspace.stage)).toHaveBeenLastCalledWith("prj_2", "postgres", "billing-db", { x: 352, y: 48 }, { service: "svc_1", kind: "postgres" });
+    fireEvent.click(await screen.findByRole("button", { name: "Postgres" }));
+    const [id, kind, name, at, link] = vi.mocked(workspace.stage).mock.lastCall!;
+    expect([id, kind, name, link]).toEqual(["prj_2", "postgres", "billing-db", { service: "svc_1", kind: "postgres" }]);
+    // Beside the card it's for, on nothing.
+    expect(at!.x > 48 || at!.y > 48).toBe(true);
   });
 
-  it("adds a repository from the Add menu, its card at a free spot", () => {
+  it("keeps the Secrets card's first place with the project, so it's the same for everybody", async () => {
+    const arrange = vi.spyOn(workspace, "arrange").mockResolvedValue([]);
+    render(<ProjectPage id="prj_2" />);
+    await waitFor(() => expect(arrange).toHaveBeenCalledTimes(1));
+    // Beside the first card, on nothing.
+    expect(arrange).toHaveBeenCalledWith("prj_2", { secrets: { x: 352, y: 48 } });
+  });
+
+  it("adds a repository of another git host from Add, which A opens before a page's code is here, its card at a free spot", async () => {
     render(<ProjectPage id="prj_2" />);
     fireEvent.keyDown(document.body, { key: "a" });
-    fireEvent.click(screen.getByRole("button", { name: /^Repository.+/ }));
-    expect(JSON.parse(screen.getByRole("status").textContent!)).toEqual({ what: "repo", at: { x: expect.any(Number), y: expect.any(Number) } });
+    fireEvent.click(await screen.findByRole("button", { name: /^Repository/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^GitLab, Bitbucket and others/ }));
+    expect(JSON.parse((await screen.findByText(/"what"/)).textContent!)).toEqual({ what: "repo", at: { x: expect.any(Number), y: expect.any(Number) } });
   });
 });

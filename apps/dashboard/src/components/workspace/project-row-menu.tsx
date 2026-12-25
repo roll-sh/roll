@@ -20,7 +20,7 @@ export function ProjectRowMenu({ project: p, at, onTop, onReset, onClose }: { pr
         sideOffset={point ? 2 : 4}
         className="w-48"
       >
-        <MenuItem onClick={() => void navigate({ href: `/dashboard/projects/${p.id}?settings=general` })}>
+        <MenuItem onClick={() => void navigate({ href: `/dashboard/projects/${p.id}?place=settings` })}>
           <Settings className="size-3.5" />
           Settings
         </MenuItem>

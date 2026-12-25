@@ -391,6 +391,8 @@ export function patchOf(s: Service, f: Form): ServicePatch {
       memory_pct: Number(f.alertMemory) || 0,
       error_pct: Number(f.alertErrors) || 0,
       p95_ms: Number(f.alertP95) || 0,
+      // Not in this form: kept as they are.
+      ...(s.run.alerts?.slow_pct !== undefined && { slow_pct: s.run.alerts.slow_pct, slow_ms: s.run.alerts.slow_ms }),
       capacity_pct: Number(f.alertCapacity) || 0,
       ...(f.alertLog.trim() ? { log_match: f.alertLog.trim() } : {}),
       log_count: Number(f.alertLogCount) || 10,
@@ -1340,7 +1342,7 @@ export function SettingsTab({
         <Anchor id="project">
           <section className={`${panel} flex flex-wrap items-center justify-between gap-3 px-5 py-4`}>
             <p className="text-[13px] text-muted">Notifications, log drains, spend limits and the image signing rule are {projectName}'s, shared by its services.</p>
-            <Link href={`/dashboard/projects/${service.project}?settings=services`} className={btn}>
+            <Link href={`/dashboard/projects/${service.project}?place=settings&item=notifications`} className={btn}>
               {projectName}'s settings
             </Link>
           </section>

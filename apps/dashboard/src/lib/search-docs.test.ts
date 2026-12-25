@@ -106,6 +106,9 @@ test("source cells are lossless", () => {
     ["tags", "[1,2.50]"],
     ["z", "null"],
   ]);
+  // A list is passed over by its brackets, whatever its texts hold.
+  assert.deepEqual([...sourceCells('{"l":["]\\"[", [ {"a, b":"c ]"} ], "x\\\\"],"after":1}')], [["l", '["]\\"[",[{"a, b":"c ]"}],"x\\\\"]'], ["after", "1"]]);
+  assert.deepEqual([...sourceCells('{"l":[1,2')], []);
   assert.deepEqual([...sourceCells(undefined)], []);
   assert.deepEqual([...sourceCells("{bad")], []);
   // Same paths as flatten() for what JSON.parse represents exactly.

@@ -8,7 +8,7 @@ import { FIND_FROM, found } from "@/lib/find";
 import { errorText, since } from "./previews-common";
 
 export const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
-export const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[12px] text-muted transition-colors hover:text-fg disabled:opacity-50";
+export const btn = "h-7 rounded-md border border-line-2 px-2.5 text-[13px] text-muted transition-colors hover:text-fg disabled:opacity-50";
 export const NAME = /^[a-z0-9-]{1,40}$/;
 /** A project's flows take 200 checkpoints in all, 5 a flow (roll's `flows::MAX_FLOW_PAGES`: five
  * runs of 40, taken side by side). */
@@ -78,7 +78,7 @@ export function MakeFlow({ projectId, from }: { projectId: string; from: { previ
   if (made) {
     const steps = made.flow.steps.filter((s) => s !== "shot").length;
     return (
-      <p role="status" className="mt-2 text-[11.5px] text-soft">
+      <p role="status" className="mt-2 text-[13px] text-soft">
         Made the flow <span className="font-mono">{made.flow.name}</span>: {plural(steps, "step")}
         {made.flow.to_give ? `; ${made.flow.to_give} typed ${made.flow.to_give === 1 ? "value" : "values"} to give in the previews settings` : ""}. Every later push replays it.
         {made.said.length > 0 && <span className="block text-subtle">{made.said.join("; ")}.</span>}
@@ -89,13 +89,13 @@ export function MakeFlow({ projectId, from }: { projectId: string; from: { previ
   return (
     <div className="mt-2">
       <span className="flex items-center gap-2" onKeyDown={enterSubmits(!busy && ok, () => void make())}>
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="checkout" aria-label="Flow name" className={`${field} h-7 w-40 font-mono text-[12px]`} spellCheck={false} />
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="checkout" aria-label="Flow name" className={`${field} h-7 w-40 font-mono text-[13px]`} spellCheck={false} />
         <button type="button" disabled={busy || !ok} className={btn} onClick={() => void make()}>
           {busy ? "Making…" : "Make a flow from this"}
         </button>
       </span>
-      <span className="mt-1 block text-[11px] text-subtle">Replays these steps on every later push and reviews what it shows against main. What was typed was never kept: you give those values.</span>
-      {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
+      <span className="mt-1 block text-[12.5px] text-subtle">Replays these steps on every later push and reviews what it shows against main. What was typed was never kept: you give those values.</span>
+      {error && <span role="alert" className="mt-1 block text-[12.5px] text-danger">{error}</span>}
     </div>
   );
 }
@@ -161,14 +161,14 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
   const broken = flows?.filter(failing).length ?? 0;
   return (
     <div className="block">
-      <span className="mb-1 flex items-baseline gap-2 text-[12px] font-medium">
+      <span className="mb-1 flex items-baseline gap-2 text-[13px] font-medium">
         Flows
         {flows?.length ? (
-          <span className={`font-normal text-[11px] tabular-nums ${used >= MAX_CHECKPOINTS ? "text-danger" : "text-subtle"}`}>
+          <span className={`font-normal text-[12.5px] tabular-nums ${used >= MAX_CHECKPOINTS ? "text-danger" : "text-subtle"}`}>
             {used} of {MAX_CHECKPOINTS} checkpoints
           </span>
         ) : null}
-        {broken > 0 && <span className="font-normal text-[11px] text-danger">{broken} failing</span>}
+        {broken > 0 && <span className="font-normal text-[12.5px] text-danger">{broken} failing</span>}
       </span>
       {flows && flows.length > FIND_FROM && (
         <input
@@ -177,26 +177,26 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
           placeholder={`Find one of ${flows.length} flows`}
           aria-label="Find a flow"
           spellCheck={false}
-          className={`${field} mb-1.5 h-7 w-full font-mono text-[12px]`}
+          className={`${field} mb-1.5 h-7 w-full font-mono text-[13px]`}
         />
       )}
       {flows?.length && !shown.length ? (
-        <span className="block text-[11.5px] text-subtle">No flow has &ldquo;{find.trim()}&rdquo; in its name or page.</span>
+        <span className="block text-[13px] text-subtle">No flow has &ldquo;{find.trim()}&rdquo; in its name or page.</span>
       ) : flows?.length ? (
         <ul className="divide-y divide-line rounded-md border border-line-2">
           {shown.map((f) => (
-            <li key={f.id} className="px-2.5 py-1.5 text-[12px]">
+            <li key={f.id} className="px-2.5 py-1.5 text-[13px]">
               <button type="button" aria-expanded={open === f.id} onClick={() => setOpen(open === f.id ? null : f.id)} className="flex w-full flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left">
                 <span className="font-mono font-medium">{f.name}</span>
-                <span className="min-w-0 truncate font-mono text-[11px] text-muted">
+                <span className="min-w-0 truncate font-mono text-[12.5px] text-muted">
                   {f.from.service ? `${f.from.service}:` : ""}
                   {f.page}
                 </span>
-                <span className="text-[11px] text-subtle">{plural(f.steps.filter((s) => s !== "shot").length, "step")}</span>
-                {f.to_give > 0 && <span className="text-[11px] text-danger">{f.to_give} to give</span>}
-                <span className={`ml-auto text-[11px] ${f.last_run?.failed || f.last_run?.engines?.some((x) => x.failed) ? "text-danger" : "text-subtle"}`}>{lastRun(f)}</span>
+                <span className="text-[12.5px] text-subtle">{plural(f.steps.filter((s) => s !== "shot").length, "step")}</span>
+                {f.to_give > 0 && <span className="text-[12.5px] text-danger">{f.to_give} to give</span>}
+                <span className={`ml-auto text-[12.5px] ${f.last_run?.failed || f.last_run?.engines?.some((x) => x.failed) ? "text-danger" : "text-subtle"}`}>{lastRun(f)}</span>
               </button>
-              {f.last_run?.failed && open !== f.id && <span className="mt-0.5 block break-words text-[11px] text-danger">{f.last_run.failed.why}</span>}
+              {f.last_run?.failed && open !== f.id && <span className="mt-0.5 block break-words text-[12.5px] text-danger">{f.last_run.failed.why}</span>}
               {f.last_run?.failed && f.last_run.recording && (
                 <button type="button" aria-expanded={watching === f.id} onClick={() => setWatching(watching === f.id ? null : f.id)} className={`${btn} mt-1 inline-flex items-center gap-1.5`}>
                   <Play size={14} strokeWidth={1.5} aria-hidden />
@@ -204,24 +204,24 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
                 </button>
               )}
               {watching === f.id && f.last_run?.recording && (
-                <Suspense fallback={<span className="mt-1 block text-[11px] text-subtle">Opening the player…</span>}>
+                <Suspense fallback={<span className="mt-1 block text-[12.5px] text-subtle">Opening the player…</span>}>
                   <FlowReplay projectId={projectId} flow={f.id} />
                 </Suspense>
               )}
               {f.last_run?.engines
                 ?.filter((x) => x.failed)
                 .map((x) => (
-                  <span key={x.engine} className="mt-0.5 block break-words text-[11px] text-danger">
+                  <span key={x.engine} className="mt-0.5 block break-words text-[12.5px] text-danger">
                     Failed{inEngine(x.engine)} at step {x.failed?.step}: {x.failed?.why}
                   </span>
                 ))}
               {!f.last_run?.failed && f.last_run?.retried && (
-                <span className="mt-0.5 block break-words text-[11px] text-muted">
+                <span className="mt-0.5 block break-words text-[12.5px] text-muted">
                   Its first try failed at step {f.last_run.retried.step}: {f.last_run.retried.why}
                 </span>
               )}
               {f.last_run?.own_data && !ownData && (
-                <span role="note" className="mt-0.5 block text-[11px] text-muted">
+                <span role="note" className="mt-0.5 block text-[12.5px] text-muted">
                   Ran on the preview&apos;s own data, so what it wrote stays there: {f.last_run.own_data}.
                 </span>
               )}
@@ -230,16 +230,16 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
           ))}
         </ul>
       ) : (
-        flows && <span className="block text-[11.5px] text-subtle">None yet. Under a session&apos;s or a note&apos;s replay, &ldquo;Make a flow from this&rdquo; makes one, or import a Playwright test.</span>
+        flows && <span className="block text-[13px] text-subtle">None yet. Under a session&apos;s or a note&apos;s replay, &ldquo;Make a flow from this&rdquo; makes one, or import a Playwright test.</span>
       )}
       {ownData && (
-        <span role="note" className="mt-1 block text-[11px] text-muted">
+        <span role="note" className="mt-1 block text-[12.5px] text-muted">
           They ran on the preview&apos;s own data, so what they wrote stays there: {ownData}.
         </span>
       )}
-      {error && <span role="alert" className="mt-1 block text-[11px] text-danger">{error}</span>}
+      {error && <span role="alert" className="mt-1 block text-[12.5px] text-danger">{error}</span>}
       {importing ? (
-        <Suspense fallback={<span className="mt-1.5 block text-[11px] text-subtle">Opening the importer…</span>}>
+        <Suspense fallback={<span className="mt-1.5 block text-[12.5px] text-subtle">Opening the importer…</span>}>
           <ImportFlow
             projectId={projectId}
             others={used}
@@ -256,7 +256,7 @@ export function Flows({ projectId, signIns = {} }: { projectId: string; signIns?
           Import a Playwright test
         </button>
       )}
-      <span className="mt-1 block text-[11px] text-subtle">
+      <span className="mt-1 block text-[12.5px] text-subtle">
         Steps a team member took, from their session&apos;s replay or a Playwright test, replayed on every push on a copy of the preview&apos;s data, so what they write never stays; each checkpoint is screenshotted and reviewed against main like a page. Up to 100, with 200 checkpoints in all.
       </span>
     </div>
@@ -305,8 +305,8 @@ function FlowEditor({ projectId, flow, signIns, others, onSaved, onDeleted }: { 
       live = false;
     };
   }, [projectId, flow.id, flow.version]);
-  if (error) return <span role="alert" className="mt-2 block text-[11px] text-danger">{error}</span>;
-  if (!full) return <span className="mt-2 block text-[11px] text-subtle">Reading its steps…</span>;
+  if (error) return <span role="alert" className="mt-2 block text-[12.5px] text-danger">{error}</span>;
+  if (!full) return <span className="mt-2 block text-[12.5px] text-subtle">Reading its steps…</span>;
   return <FlowSteps key={full.version} projectId={projectId} flow={full} signIns={signIns} others={others} onSaved={onSaved} onDeleted={onDeleted} />;
 }
 
@@ -356,7 +356,7 @@ function FlowSteps({ projectId, flow, signIns, others, onSaved, onDeleted }: { p
               {isAssertion(s) ? (
                 <CheckEditor step={s} onChange={(next) => setSteps((all) => all.map((x, k) => (k === i ? next : x)))} />
               ) : (
-                <span title={"type" in s ? `type ${s.type[0]}` : stepWords(s)} className="min-w-0 flex-1 truncate font-mono text-[11.5px] max-sm:basis-full">{"type" in s ? `type ${s.type[0]}` : stepWords(s)}</span>
+                <span title={"type" in s ? `type ${s.type[0]}` : stepWords(s)} className="min-w-0 flex-1 truncate font-mono text-[13px] max-sm:basis-full">{"type" in s ? `type ${s.type[0]}` : stepWords(s)}</span>
               )}
               {"type" in s && (
                 <input
@@ -364,10 +364,10 @@ function FlowSteps({ projectId, flow, signIns, others, onSaved, onDeleted }: { p
                   onChange={(e) => setSteps((all) => all.map((x, k) => (k === i ? { type: [s.type[0], e.target.value === "" ? null : e.target.value] } : x)))}
                   placeholder="a value that isn't a secret"
                   aria-label={`Value typed into ${s.type[0]}`}
-                  className={`${field} h-7 w-48 text-[12px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:basis-full`}
+                  className={`${field} h-7 w-48 text-[13px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:basis-full`}
                 />
               )}
-              <label className="flex items-center gap-1 text-[11px] text-subtle">
+              <label className="flex items-center gap-1 text-[12.5px] text-subtle">
                 <input type="checkbox" checked={checkpointAfter(i)} disabled={!checkpointAfter(i) && (shots >= FLOW_CHECKPOINTS || full)} onChange={() => toggleCheckpoint(i)} />
                 checkpoint
               </label>
@@ -378,7 +378,7 @@ function FlowSteps({ projectId, flow, signIns, others, onSaved, onDeleted }: { p
                 Take out
               </button>
               {i === failedAt && failed && (
-                <span role="note" className="basis-full text-[11px] text-danger">
+                <span role="note" className="basis-full text-[12.5px] text-danger">
                   Its last run failed here (step {failed.step}): {failed.why}
                 </span>
               )}
@@ -387,7 +387,7 @@ function FlowSteps({ projectId, flow, signIns, others, onSaved, onDeleted }: { p
         )}
       </ol>
       <span className="flex flex-wrap items-center gap-2">
-        <input value={name} onChange={(e) => setName(e.target.value)} aria-label="Flow name" className={`${field} h-7 w-72 min-w-0 font-mono text-[12px] max-sm:w-auto max-sm:flex-1`} spellCheck={false} />
+        <input value={name} onChange={(e) => setName(e.target.value)} aria-label="Flow name" className={`${field} h-7 w-72 min-w-0 font-mono text-[13px] max-sm:w-auto max-sm:flex-1`} spellCheck={false} />
         <button
           type="button"
           disabled={busy || !changed || !NAME.test(name) || shots < 1 || !checksOk || checkAfterLast || over}
@@ -419,16 +419,16 @@ function FlowSteps({ projectId, flow, signIns, others, onSaved, onDeleted }: { p
           <Download size={14} strokeWidth={1.5} aria-hidden />
           Export as Playwright test
         </button>
-        {shots < 1 && <span className="text-[11px] text-subtle">A flow takes at least one checkpoint.</span>}
+        {shots < 1 && <span className="text-[12.5px] text-subtle">A flow takes at least one checkpoint.</span>}
         {(over || (full && shots < FLOW_CHECKPOINTS)) && (
-          <span className="text-[11px] text-subtle">
+          <span className="text-[12.5px] text-subtle">
             The project&apos;s flows take {MAX_CHECKPOINTS} checkpoints in all, and its other flows have {others}: take one out of another flow first.
           </span>
         )}
-        {!checksOk && <span className="text-[11px] text-subtle">Each check needs what it looks for.</span>}
-        {checkAfterLast && <span className="text-[11px] text-subtle">A check after the last checkpoint never runs: put a checkpoint after it.</span>}
+        {!checksOk && <span className="text-[12.5px] text-subtle">Each check needs what it looks for.</span>}
+        {checkAfterLast && <span className="text-[12.5px] text-subtle">A check after the last checkpoint never runs: put a checkpoint after it.</span>}
       </span>
-      {error && <span role="alert" className="block text-[11px] text-danger">{error}</span>}
+      {error && <span role="alert" className="block text-[12.5px] text-danger">{error}</span>}
     </div>
   );
 }
@@ -454,7 +454,7 @@ function CheckEditor({ step, onChange }: { step: FlowAssertion; onChange: (s: Fl
   const [kind, value] = assertionOf(step);
   return (
     <span className="flex min-w-0 flex-1 items-center gap-2 max-sm:basis-full">
-      <select value={kind} onChange={(e) => onChange(assertion(e.target.value as CheckKind, value))} aria-label="What the check looks for" className={`${field} h-7 text-[12px]`}>
+      <select value={kind} onChange={(e) => onChange(assertion(e.target.value as CheckKind, value))} aria-label="What the check looks for" className={`${field} h-7 text-[13px]`}>
         {(Object.keys(CHECKS) as CheckKind[]).map((k) => (
           <option key={k} value={k}>
             {CHECKS[k].label}
@@ -467,7 +467,7 @@ function CheckEditor({ step, onChange }: { step: FlowAssertion; onChange: (s: Fl
         placeholder={CHECKS[kind].placeholder}
         maxLength={kind === "text" ? 100 : 200}
         aria-label={`The check's ${kind === "text" ? "text" : kind === "path" ? "path" : "selector"}`}
-        className={`${field} h-7 min-w-0 flex-1 text-[12px] ${kind === "text" ? "" : "font-mono"}`}
+        className={`${field} h-7 min-w-0 flex-1 text-[13px] ${kind === "text" ? "" : "font-mono"}`}
         spellCheck={false}
       />
     </span>
@@ -518,7 +518,7 @@ const COVERAGE_OFF: Record<CoverageOff, string> = {
 export function FlowResults({ flows, branch, missed = [] }: { flows: FlowResultLine[]; branch: string; missed?: EngineMissed[] }) {
   if (flows.every((f) => f.state === "passed" && !f.kept_from && !f.quarantined && !f.replayed_why) && missed.length === 0) return null;
   return (
-    <ul aria-label="Flows" className="mt-1 space-y-0.5 text-[11.5px]">
+    <ul aria-label="Flows" className="mt-1 space-y-0.5 text-[13px]">
       {missed.map((m) => (
         <li key={`missed:${m.engine}`} className="break-words text-muted">
           Flows not replayed{inEngine(m.engine)} at this push: {MISSED_WHY[m.why] ?? "its run didn't come back"}. Nothing waits on it.

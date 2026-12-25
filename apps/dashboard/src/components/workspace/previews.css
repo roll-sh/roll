@@ -1,0 +1,79 @@
+/* What a project's previews have spent, one row of dots (previews.tsx), in the kind's family colour. */
+.spent-meter {
+  height: 16px;
+  background: color-mix(in oklab, var(--family) 17%, var(--sheet));
+  mask: radial-gradient(circle at center, #000 2.4px, transparent 2.8px) 0 0 / 8px 8px;
+}
+.spent-meter > i {
+  display: block;
+  height: 100%;
+  width: var(--part);
+  background: var(--family);
+}
+.spent-meter[data-full] > i {
+  background: var(--danger);
+}
+.spent-meter[data-thin] {
+  height: 8px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .spent-meter > i {
+    transition: width 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: spent-fill 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+  }
+}
+@keyframes spent-fill {
+  from {
+    width: 0;
+  }
+}
+
+/* Where a preview's page isn't yet (preview-rows.tsx): a board of dots, a band of them lit while roll works on it. */
+.preview-shot::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: color-mix(in oklab, var(--family) 24%, var(--sheet));
+  mask: radial-gradient(circle at center, #000 1.1px, transparent 1.5px) 50% 0 / 8px 8px;
+}
+.preview-shot[data-page]::before {
+  content: none;
+}
+.preview-shot[data-failed]::before {
+  background: color-mix(in oklab, var(--danger) 26%, var(--sheet));
+}
+.preview-shot > p {
+  padding-block: 6px;
+  background: radial-gradient(closest-side, var(--canvas) 55%, transparent);
+}
+.preview-shot[data-busy]::before {
+  background: linear-gradient(100deg, transparent 38%, var(--family) 50%, transparent 62%) 0 0 / 300% 100% color-mix(in oklab, var(--family) 24%, var(--sheet));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .preview-shot[data-busy]::before {
+    animation: preview-sweep 2.4s linear infinite;
+  }
+}
+@keyframes preview-sweep {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+
+/* A file without a picture (storage/file-look.tsx): its kind's colour over a board of dots. */
+.file-look {
+  background: color-mix(in oklab, var(--tone) 7%, var(--raised));
+}
+.file-look:not(:has(img))::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: color-mix(in oklab, var(--tone) 30%, var(--raised));
+  mask:
+    radial-gradient(circle at center, #000 1px, transparent 1.4px) 50% 50% / 8px 8px,
+    radial-gradient(70% 90% at 50% 100%, #000, transparent);
+  mask-composite: intersect;
+}

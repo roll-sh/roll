@@ -14,7 +14,7 @@ export function ClientDiff({ change }: { change: ClientChange }) {
           <th className="py-1 font-normal">Now</th>
         </tr>
       </thead>
-      <tbody className="divide-y divide-line font-mono text-[11px]">
+      <tbody className="divide-y divide-line font-mono text-[12px]">
         {change.fields.map((f) => (
           <tr key={f} className="align-top">
             <td className="py-1.5 pr-3 text-muted">{f}</td>

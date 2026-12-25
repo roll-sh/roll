@@ -5,8 +5,10 @@
  */
 
 import { withSession } from "./code-token";
+import { onlyMine } from "./only-mine";
 import { shellWord } from "./shell-word";
-import { approvalPath as approval, approvalsApi, askedBecause, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
+import { approvalPath as approval, approvalsApi, approvalWhere, askedBecause, isRoot, PRODUCT_NAMES, productName, query } from "./access-approvals";
+import { agentsAskSaid, approvalSaid, describeHours, DO, neverSaid, NO_NAMES, wholeRule } from "./access-words";
 import { apiHeaders, call, apiUrl, ROLL_API } from "./roll-api";
 
 export { approvableTogether, approvalsApi, approvalWhere, askedBecause, productName, RISKY } from "./access-approvals";
@@ -95,11 +97,7 @@ export interface Hours {
 export const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 export type Day = (typeof DAYS)[number];
 
-/** A window in words: "mon–fri 09:00–18:00 Europe/Berlin". */
-export function describeHours(h: Hours): string {
-  const days = h.days?.length ? `${h.days.join(", ")} ` : "";
-  return `${days}${h.from}–${h.to} ${h.tz}`;
-}
+export { describeHours };
 
 /**
  * The rule a refusal proposed (`?add=product:action&id=…&index=…`: the `widen` link roll answers a
@@ -253,19 +251,19 @@ export interface Suspension {
 /** What a suspension's reason reads as. */
 export const SUSPENDED_WHY: Record<Suspension["why"], string> = {
   admin: "an admin suspended it",
-  person: "its owner or sponsor suspended it",
+  person: "its owner, or whoever answers for it, suspended it",
   org_admin: "an admin of its org suspended it",
   review_missed: "its access review was missed",
-  sponsor_offboarded: "its sponsor was offboarded",
+  sponsor_offboarded: "whoever answered for it left",
 };
 
 /**
- * Who answers for a grant (docs/permissions.md, "Sponsors"): its sponsor, "no sponsor" for a grant
+ * Who answers for a grant (docs/permissions.md, "Sponsors"): its sponsor, that nobody does for a grant
  * no person owns that has none, or null for one that needs none (a person's own, a workload's, a decoy).
  */
-export function sponsorOf(g: Pick<Grant, "sponsor" | "user" | "kind" | "decoy">): string | null {
-  if (g.sponsor) return `sponsored by ${g.sponsor}`;
-  return g.user || g.kind === "workload" || g.decoy ? null : "no sponsor";
+export function sponsorOf(g: Pick<Grant, "sponsor" | "user" | "kind" | "decoy">, name?: string): string | null {
+  if (g.sponsor) return name === "you" ? "you answer for it" : `${name ?? g.sponsor} answers for it`;
+  return g.user || g.kind === "workload" || g.decoy ? null : "nobody answers for it";
 }
 
 /**
@@ -398,9 +396,9 @@ export interface Checkup {
   grant: { id: string; name: string; kind: Grant["kind"]; last_used_at: number | null; expires_at: number | null; created_at: number; sponsor?: string | null; suspended?: Suspension | null };
   /** Most serious first. */
   findings: {
-    kind: "suspended" | "pending" | "unapproved" | "review_due" | "everything" | "refused_identity" | "never_expires" | "secret_client" | "unused" | "narrower" | "roams" | "over_cap" | "no_sponsor";
+    kind: "suspended" | "pending" | "unapproved" | "review_due" | "everything" | "matches_nothing" | "refused_identity" | "never_expires" | "secret_client" | "unused" | "narrower" | "roams" | "over_cap" | "no_sponsor";
     why: string;
-    fix: "approve" | "tighten" | "expire" | "revoke" | "limit_addresses" | "limit_rate" | "rotate_client" | "rotate_identity" | "resume" | "confirm" | "sponsor";
+    fix: "approve" | "tighten" | "edit" | "expire" | "revoke" | "limit_addresses" | "limit_rate" | "rotate_client" | "rotate_identity" | "resume" | "confirm" | "sponsor";
   }[];
 }
 
@@ -416,10 +414,19 @@ export interface CheckupAnswer {
    * needs the previous key. Only to whoever sees every token; `null` without a deployment key.
    */
   reseal?: { key: string; resealed: "all" | number; unopened: number; finished_at: number | null } | null;
+  /** The policy's lines that no request can meet, saved before roll refused them. Only to whoever sees every token. */
+  policy?: DeadLine[];
+}
+
+/** A line of the policy that protects nothing: which, and why. */
+export interface DeadLine {
+  list: "never" | "agents_ask" | "approval_rules";
+  index: number;
+  why: string;
 }
 
 /** Checkup findings, most serious first. */
-const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "refused_identity", "never_expires", "secret_client", "unused", "roams", "narrower", "over_cap", "no_sponsor"];
+const FINDING_ORDER: Checkup["findings"][number]["kind"][] = ["suspended", "pending", "unapproved", "review_due", "everything", "matches_nothing", "refused_identity", "never_expires", "secret_client", "unused", "roams", "narrower", "over_cap", "no_sponsor"];
 
 /** The checkup's tokens, the most serious first (by each one's worst finding, then how many). */
 export function byConcern(list: Checkup[]): Checkup[] {
@@ -431,6 +438,7 @@ export function byConcern(list: Checkup[]): Checkup[] {
 export const FIX_LABEL: Record<Checkup["findings"][number]["fix"], string> = {
   approve: "Approve or deny",
   tighten: "Tighten",
+  edit: "Change its rules",
   expire: "Give it an expiry",
   revoke: "Revoke",
   limit_addresses: "Limit addresses",
@@ -439,7 +447,7 @@ export const FIX_LABEL: Record<Checkup["findings"][number]["fix"], string> = {
   rotate_identity: "Rotate to one project's identity",
   resume: "Resume",
   confirm: "Confirm",
-  sponsor: "Name a sponsor",
+  sponsor: "Name someone",
 };
 
 /** A token's rules narrowed to what it used (`GET /v1/access/tokens/{id}/tighten`). */
@@ -518,14 +526,64 @@ export function wholeEnvironment(a: Pick<Approval, "product" | "scope_path">): b
   return a.product === "secrets" && isRoot(a.scope_path);
 }
 
-/** How long `a` may be remembered: a whole environment's secrets for 8 hours at most (the server refuses longer). */
-export function rememberChoices(a: Pick<Approval, "product" | "scope_path">): typeof REMEMBER {
-  return wholeEnvironment(a) ? REMEMBER.filter((r) => r.value === "once" || r.value === "1h" || r.value === "8h") : REMEMBER;
+/** Everything an approval covers besides what it's about. */
+export function alsoNeeds(a: Pick<Approval, "also" | "also_more">): Rule[] {
+  return [...(a.also ? [a.also] : []), ...(a.also_more ?? [])];
 }
 
-/** Whether approving it can be remembered: it's about one resource, and roll's policy doesn't ask several people for it. */
-export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; flow?: string; unusual?: string }) =>
-  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !elevationRequest(a) && !clientChange(a) && !lendsWholeEnvironment(a) && !a.flow && !a.unusual;
+/** Whether `a` asks to open a stored file: remembered, it covers opening files there and nothing else, and never for good. */
+const opensAFile = (a: { product?: string; route?: string }) => a.product === "storage" && /^\/v1\/storage\/buckets\/\{name\}\/(download|thumbnail)$/.test(a.route ?? "");
+
+/** How long `a` may be remembered: a whole environment's secrets for 8 hours at most (the server refuses longer), what it covers besides included; opening files never for good. */
+export function rememberChoices(a: Pick<Approval, "product" | "scope_path" | "also" | "also_more" | "flow"> & { route?: string }): typeof REMEMBER {
+  if (a.flow) return REMEMBER.filter((r) => r.value === "once" || r.value === "1h");
+  if (opensAFile(a)) return REMEMBER.filter((r) => r.value !== "always");
+  return wholeEnvironment(a) || alsoNeeds(a).some((r) => r.product === "secrets" && (r.paths ?? ["/"]).some(isRoot)) ? REMEMBER.filter((r) => r.value === "once" || r.value === "1h" || r.value === "8h") : REMEMBER;
+}
+
+/** What a product's `reveal` hands over besides what's in it: they can work on after the yes has ended. Streams, queues and search show a key only in the answer that makes it. Storage's own request says it in its line, so its entry is for what another one needs besides. */
+const REVEALS: Record<string, string> = {
+  postgres: "its connection string and password",
+  redis: "its password and REST token",
+  streams: "any key it makes there",
+  queues: "any password it makes there",
+  nosql: "its password and keys",
+  search: "any password or key it makes there",
+  tasks: "the addresses and headers it sends to, with the keys in them",
+  apps: "the values of its variables",
+  previews: "its link, the values of its variables and its databases' connection strings",
+  agents: "the links of shared threads and new webhook secrets",
+  storage: "links and keys to its files",
+};
+
+/** The credentials a yes to reveal for a while shows too, in a sentence; null when it's no reveal or there are none. */
+function alsoShows(a: Pick<Approval, "product" | "action" | "also" | "also_more">): string | null {
+  const products = new Set([...(a.action === "reveal" && a.product !== "storage" ? [a.product] : []), ...alsoNeeds(a).filter((r) => "reveal" in r.actions).map((r) => r.product)]);
+  const shown = [...products].filter((p) => REVEALS[p]).map((p) => (p === a.product ? REVEALS[p] : `${productName(p)}: ${REVEALS[p]}`));
+  return shown.length ? `Also shows ${shown.join("; ")}. What it has seen can keep working after that, until it's changed or deleted.` : null;
+}
+
+/** What remembering `a` for that long lets through, in a line; null when it's for this request alone. The yes is the token's, for the action on the resource, never only for what it asked with: roll code's `deploy` is every push that lands and every change queued to. */
+export function rememberCovers(a: Pick<Approval, "product" | "action" | "resource" | "grant_name" | "environment" | "scope_path" | "scope_key" | "also" | "also_more" | "flow"> & { route?: string }, remember: Remember): string | null {
+  if (remember === "once") return null;
+  if (a.flow) return `Lets ${a.grant_name} make this same call again, with the same arguments, for an hour.`;
+  const how = remember === "always" ? "until someone takes it back" : REMEMBER.find((r) => r.value === remember)!.label.toLowerCase();
+  const where = approvalWhere(a);
+  const what = a.product === "code" && a.action === "deploy" ? `every push and landing to ${a.resource}` : opensAFile(a) ? `opening any file in ${a.resource}` : a.product === "storage" && a.action === "reveal" ? `opening any file in ${a.resource}, and handing out links and keys to them,` : `every ${a.action} on ${a.resource}${where ? ` (${where})` : ""}`;
+  const besides = alsoNeeds(a).length && !opensAFile(a) ? ", and what it also needs," : "";
+  return [`Covers ${what}${besides} by ${a.grant_name}, ${how}, not only this request.`, alsoShows(a)].filter(Boolean).join(" ");
+}
+
+/** A bot's turn's token by its name (`roll-access/src/turns.rs`): it asks each time, and the server refuses to remember a yes to it. */
+const BOTS_TURN = /^bot @\S+ · btn_/;
+
+/** Whether approving it can be remembered: it's about one resource (or it's the flow guard's: the same call again), and roll's policy doesn't ask several people for it. */
+export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { grant_name?: string; method?: string; args?: unknown; product?: string; action?: string; scope_path?: string | null; scope_key?: string | null; route?: string; also?: Rule | null; also_more?: Rule[]; flow?: string; unusual?: string }) =>
+  !a.gates?.length && !BOTS_TURN.test(a.grant_name ?? "") && (Boolean(a.flow) || (Boolean(a.resource && !a.resource.startsWith("new in ")) && !accessRequest(a) && !elevationRequest(a) && !clientChange(a) && !lendsWholeEnvironment(a) && !opensToOthers(a) && !a.unusual));
+
+/** Whether `a` opens a bucket to others (public, a policy, copies of its files): approved once, never remembered (the server refuses), since a yes for a while is for opening files. */
+const opensToOthers = (a: { product?: string; action?: string; route?: string; also?: Rule | null; also_more?: Rule[] }) =>
+  a.product === "storage" && (a.action === "reveal" || alsoNeeds(a).some((r) => r.product === "storage" && "reveal" in r.actions)) && /^\/v1\/storage\/buckets(\/\{name\}(\/rules)?)?$/.test(a.route ?? "");
 
 /** A person's time-boxed elevation (method `ELEVATE`, docs/members-v1-1.md): its role, length and reason. Never remembered. */
 export function elevationRequest(a: { method?: string; args?: unknown }): { role: string; for: string; reason: string } | null {
@@ -534,9 +592,10 @@ export function elevationRequest(a: { method?: string; args?: unknown }): { role
   return { role: String(args.role ?? ""), for: String(args.for ?? ""), reason: String(args.reason ?? "") };
 }
 
-/** Whether `a` lends a whole environment's secrets to another product's route, naming no key: approved once, never remembered (the server refuses), since every later call would reveal every key there. One naming its key (`scope_key`: apps' DNS token as `roll://production/KEY`) is remembered for that key. */
-export function lendsWholeEnvironment(a: { product?: string; scope_path?: string | null; scope_key?: string | null; route?: string }): boolean {
-  return a.product === "secrets" && !a.scope_key && isRoot(a.scope_path) && Boolean(a.route) && !a.route!.startsWith("/v1/secrets");
+/** Whether `a`, or what it covers besides (an upload's code reads its variables), lends a whole environment's secrets to another product's route, naming no key: approved once, never remembered (the server refuses), since every later call would reveal every key there. One naming its key (`scope_key`: apps' DNS token as `roll://production/KEY`) is remembered for that key. */
+export function lendsWholeEnvironment(a: { product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; also?: Rule | null; also_more?: Rule[] }): boolean {
+  if (!a.route || a.route.startsWith("/v1/secrets")) return false;
+  return (a.product === "secrets" && !a.scope_key && isRoot(a.scope_path)) || alsoNeeds(a).some((r) => r.product === "secrets" && !r.keys && (r.paths ?? ["/"]).some(isRoot));
 }
 
 /** An access request (a token asking for one more rule for a while): how long and why, or null for a request waiting to run. */
@@ -618,11 +677,13 @@ export interface Elevation {
 }
 
 export interface Approval {
-  /** The route's own rule a lend's approval covers too (its own action asked as well): approving covers it, remembering keeps it. */
+  /** What the request needs besides that asked as well, as its exact rule: one yes covers it, everyone the policy names for it decides too, and remembering keeps it. `alsoNeeds` reads both. */
   also?: Rule | null;
-  /** The flow guard asked (its rules allow it), and why: approving lets that destination through for an hour, and it can't be remembered. */
+  /** The rest of them, when there are several. */
+  also_more?: Rule[];
+  /** The flow guard asked (its rules allow it), and why: a yes is for this call, or for the same call again for an hour (`remember: "1h"`). */
   flow?: string;
-  /** Asked because it's unusual for its token (its rules allow it), and why: approving lets it through for the rest of the day, and it can't be remembered. */
+  /** Asked because it's unusual for its token (its rules allow it), and why: what a yes lets through later is `asked_because.after_yes`, and it can't be remembered. */
   unusual?: string;
   id: string;
   grant_id: string;
@@ -665,24 +726,26 @@ export interface Approval {
 }
 
 /** What made an approval ask. Two-person rules and a fresh factor are what deciding it takes (`gates`, `fresh_factor_required`), never why it asked. */
-export type AskKind = "rule" | "ask_otherwise" | "agents_ask" | "over_quota" | "flow_guard" | "unusual" | "access_request" | "client_changed" | "elevation";
+export type AskKind = "rule" | "ask_otherwise" | "agents_ask" | "over_quota" | "flow_guard" | "unusual" | "access_request" | "client_changed" | "elevation" | "approval_rule";
 
 /** Why an approval asked, and the rule that asked (or allowed what the policy then asked about), when one did. */
 export interface AskedBecause {
   kind: AskKind;
   rule?: DecidedBy;
+  /** What a yes to an unusual request lets through after it, and until when, in words. */
+  after_yes?: string;
 }
 
 /** "Asked because one of the token's rules asks a person for this", and the rule that did, for the approvals page. */
-export function askedBecauseText(b: AskedBecause): { because: string; rule: string | null } {
+export function askedBecauseText(b: AskedBecause, projectName?: (id: string) => string, resourceName?: (product: string, id: string) => string): { because: string; rule: string | null } {
   const because = askedBecause(b.kind);
   if (!b.rule || b.kind === "ask_otherwise") return { because, rule: null };
   // The policy's agents_ask and a spent quota ask about what a rule allowed: that rule allowed it, it didn't ask.
-  if (b.kind !== "agents_ask" && b.kind !== "over_quota") return { because, rule: decidedByText(b.rule) };
+  if (b.kind !== "agents_ask" && b.kind !== "over_quota") return { because, rule: decidedByText(b.rule, projectName, resourceName) };
   const quota = b.rule.kind === "over_quota" ? b.rule : null;
   const allowed = quota ? quota.rule : b.rule;
   const spent = quota ? `Over its quota of ${quota.quota} ${quota.action} a day (${quota.used} used${quota.grant ? `, on ${quota.grant}` : ""}). ` : "";
-  const text = decidedByText(allowed);
+  const text = decidedByText(allowed, projectName, resourceName);
   const named = ["rule", "temporary", "session", "elevation"].includes(allowed.kind);
   return { because, rule: named ? `${spent}Allowed by ${text[0].toLowerCase()}${text.slice(1)}` : `${spent}${text}` };
 }
@@ -714,6 +777,8 @@ export interface AuditEvent {
   decision: string;
   approval: string | null;
   status: number;
+  /** roll's own code for how it ended, when `status` doesn't say (an MCP server's tool that answered an error: 200 and `tool_error`). */
+  outcome?: string;
   args: unknown;
   ip: string | null;
   duration_ms: number;
@@ -747,24 +812,26 @@ export type DecidedBy =
   | { kind: "hook"; phase: "before" | "after"; outcome: "denied" | "failed" | "redacted"; replaced?: number };
 
 /** "The token's rule 2: Postgres · delete · pa", for an audit row. */
-export function decidedByText(d: DecidedBy): string {
+export function decidedByText(d: DecidedBy, projectName?: (id: string) => string, resourceName?: (product: string, id: string) => string): string {
+  const rule = (r: Rule) => describeRule(r, projectName, resourceName);
+  const also = (by: DecidedBy) => decidedByText(by, projectName, resourceName);
   switch (d.kind) {
     case "rule":
-      return `The token's rule ${d.index + 1}: ${describeRule(d.text)}`;
+      return `The token's rule ${d.index + 1}: ${rule(d.text)}`;
     case "temporary":
-      return `A rule ${d.approval ? `approval ${d.approval}` : "an approval"} allowed for a while: ${describeRule(d.text)}`;
+      return `A rule ${d.approval ? `approval ${d.approval}` : "an approval"} allowed for a while: ${rule(d.text)}`;
     case "session":
-      return `Their role: ${describeRule(d.text)}`;
+      return `Their role: ${rule(d.text)}`;
     case "elevation":
-      return `Their time-boxed elevation${d.approval ? ` (${d.approval})` : ""}: ${describeRule(d.text)}`;
+      return `Their time-boxed elevation${d.approval ? ` (${d.approval})` : ""}: ${rule(d.text)}`;
     case "ask_otherwise":
       return "No rule: the token asks for anything else";
     case "never":
-      return `Refused by guardrail ${d.index + 1}: ${describeNever(d.text)}${d.unmet ? ` (${unmetText(d.unmet)})` : ""}${d.allowed_by ? `. ${decidedByText(d.allowed_by)} had allowed it` : ""}`;
+      return `Refused by guardrail ${d.index + 1}: nobody may ${neverSaid(d.text)}${d.unmet ? ` (${unmetText(d.unmet)})` : ""}${d.allowed_by ? `. ${also(d.allowed_by)} had allowed it` : ""}`;
     case "over_quota":
-      return `Over its quota of ${d.quota} ${d.action} a day (${d.used} used${d.grant ? `, on ${d.grant}` : ""}), so it asked. ${decidedByText(d.rule)}`;
+      return `Over its quota of ${d.quota} ${d.action} a day (${d.used} used${d.grant ? `, on ${d.grant}` : ""}), so it asked. ${also(d.rule)}`;
     case "unmet":
-      return `Outside the constraints a rule allows within: ${d.unmet.map(unmetText).join("; ")}. ${d.rule ? decidedByText(d.rule) : "No other rule allowed it"}`;
+      return `Outside the constraints a rule allows within: ${d.unmet.map(unmetText).join("; ")}. ${d.rule ? also(d.rule) : "No other rule allowed it"}`;
     case "hook": {
       const when = d.phase === "before" ? "before it was sent" : "on its answer";
       if (d.outcome === "redacted") return `The upstream's hook redacted the answer (${d.replaced ?? 0} replaced)`;
@@ -776,7 +843,16 @@ export function decidedByText(d: DecidedBy): string {
 export interface Preset {
   id: string;
   name: string;
+  /** What it does, in a line. */
   description: string;
+  /** What waits for a person's yes, to follow "Asks you first:". */
+  asks?: string;
+  /** For one that asks before nothing, to follow "Never asks you first,". */
+  never_asks?: string;
+  /** What it never does, to follow "Can't". */
+  cannot?: string;
+  /** It means nothing until a project is picked (or every project, said out loud). */
+  needs_project?: boolean;
   /** `resources: "project"` stands for the project the user picks. */
   rules: (Omit<Rule, "resources"> & { resources: Rule["resources"] | "project" })[];
   /** roll's CLI's own (`developer`): offered only on its consent, and refused for any other client. */
@@ -813,10 +889,41 @@ export function waitsForAdmin(me: Me | null, rules: Rule[], askOtherwise: boolea
   return approve.length > 0 && (askOtherwise || rules.some((r) => (Object.keys(r.actions) as Action[]).some((a) => approve.includes(a))));
 }
 
-/** The catalogue as `me` may use it: a user's tokens reach only what their account does. */
+const DATABASES = ["postgres", "redis", "nosql", "search"];
+/** Words of the presets that speak of one product, left out where it doesn't run. */
+const SPEAKS: [words: string, product: string][] = [
+  ["running SQL, ", "postgres"],
+  [", landing code", "code"],
+  [", deploying to production", "apps"],
+  ["apps and ", "apps"],
+];
+/** The lists in them, said again of what does run. */
+const LISTS: [words: string, type: "conjunction" | "disjunction", of: [name: string, products: string[]][]][] = [
+  ["database, bucket or service", "disjunction", [["database", DATABASES], ["bucket", ["storage"]], ["service", ["apps"]]]],
+  ["databases, storage and queues", "conjunction", [["databases", DATABASES], ["storage", ["storage"]], ["queues", ["queues", "streams", "tasks"]]]],
+];
+
+/** What the server's presets say, about everything roll has, said of what runs here. */
+function presetHere(p: Preset, products: readonly string[]): Preset {
+  const runs = (any: string[]) => any.some((x) => products.includes(x));
+  const say = (text: string) => {
+    let said = text;
+    for (const [words, product] of SPEAKS) if (!runs([product])) said = said.replace(words, "");
+    for (const [words, type, of] of LISTS) {
+      const here = of.filter(([, any]) => runs(any)).map(([name]) => name);
+      if (here.length) said = said.replace(words, new Intl.ListFormat("en-GB", { type }).format(here));
+    }
+    return said;
+  };
+  return { ...p, description: say(p.description), ...(p.asks && { asks: say(p.asks) }), ...(p.cannot && { cannot: say(p.cannot) }) };
+}
+
+/** The catalogue as `me` may use it: a user's tokens reach only what their account does, and the presets speak of what runs. */
 export function catalogFor(c: Catalog, me: Me | null, cli = false): Catalog {
-  // roll's CLI's own presets appear only when it's the CLI asking (`OAuthClient.first_party`).
-  const presets = cli ? c.presets : c.presets.filter((p) => !p.cli_only);
+  const presets = c.presets
+    // roll's CLI's own presets appear only when it's the CLI asking (`OAuthClient.first_party`).
+    .filter((p) => (cli || !p.cli_only) && (p.id !== "previews" || c.products.includes("previews")))
+    .map((p) => presetHere(p, c.products));
   if (me?.kind !== "user") return { ...c, presets };
   return { ...c, presets, products: c.products.filter((p) => me.reach.includes(p)) };
 }
@@ -881,6 +988,8 @@ export interface Policy {
    * quarter of that is suspended. Off when left out. `since` is roll's (when they were turned on).
    */
   reviews?: { every_days: number; since?: number } | null;
+  /** What it was when it was read: sent back with a change, which is a 409 `moved` once somebody saved since. */
+  version?: string;
 }
 
 /** One of the policy's guardrails (`never`): a rule's shape with no effect. */
@@ -899,17 +1008,6 @@ export interface Never {
   reason?: string;
 }
 
-/** A guardrail in words: "never delete postgres in production (agents only)", as roll says it. */
-export function describeNever(n: Never): string {
-  const parts = [`never ${n.actions.join(", ")} ${n.product === "*" ? "anything" : n.product}`];
-  if (Array.isArray(n.resources)) parts.push(n.resources.map((r) => ("project" in r ? `project ${r.project}` : r.index ? `${r.id}/${r.index}` : r.id)).join(", "));
-  if (n.environments?.length) parts.push(`in ${n.environments.join(", ")}`);
-  if (n.paths?.length) parts.push(`under ${n.paths.join(", ")}`);
-  if (n.keys?.length) parts.push(`keys ${n.keys.join(", ")}`);
-  if (n.outside) parts.push(`outside constraint set ${n.outside}`);
-  return `${parts.join(" ")}${n.agents_only ? " (agents only)" : ""}`;
-}
-
 export type FlowGuard = "ask" | "refuse" | "off";
 export type Unusual = "alert" | "ask";
 
@@ -922,20 +1020,13 @@ export interface AskRule {
   hours?: Hours;
 }
 
-/** An agents_ask rule in words: "postgres delete in prod*". */
-export function describeAskRule(r: AskRule): string {
-  const what = `${r.product === "*" ? "anything" : r.product} ${r.actions?.length ? r.actions.join(", ") : "any action"}`;
-  const where = r.environments?.length ? `${what} in ${r.environments.join(", ")}` : what;
-  return r.hours ? `${where}, ${describeHours(r.hours)}` : where;
-}
-
 /** A rule of the policy: requests it covers need `approvals` approvals from `approvers` (anyone who may decide when left out), never from the token's own person. */
 export interface ApprovalRule {
   /** A product, or "*". */
   product: string;
   /** Every action when left out. */
   actions?: Action[];
-  /** Every environment when left out (pv-* covers pv-42). */
+  /** Every environment when left out ("preview" is every preview, never one by its own name). */
   environments?: string[];
   approvals: number;
   approvers?: string[];
@@ -943,33 +1034,28 @@ export interface ApprovalRule {
   wait_minutes?: number;
 }
 
-/** "Postgres · delete · production: 2 approvals (from usr_a, usr_b)". */
-export function describeApprovalRule(r: ApprovalRule): string {
-  const what = [productName(r.product), r.actions?.length ? r.actions.join(", ") : "anything", r.environments?.join(", ")].filter(Boolean).join(" · ");
-  const n = r.approvals === 1 ? "1 approval" : `${r.approvals} approvals`;
-  return `${what}: ${n}${r.approvers?.length ? ` from ${r.approvers.join(", ")}` : ""}${r.wait_minutes ? `, within ${r.wait_minutes} min` : ""}`;
-}
+type PolicyNames = typeof NO_NAMES;
 
 /** The policy's settings, as the dashboard names them, with how each value reads. */
-const POLICY_SETTINGS: { [K in keyof Policy]-?: { name: string; read: (v: NonNullable<Policy[K]>) => string | string[]; none?: string } } = {
+const POLICY_SETTINGS: { [K in Exclude<keyof Policy, "version">]-?: { name: string; read: (v: NonNullable<Policy[K]>, names: PolicyNames) => string | string[]; none?: string } } = {
   max_days: { name: "Longest lifetime", read: (d) => `${d} days`, none: "no limit" },
-  require_expiry: { name: "Tokens must expire", read: onOff },
-  max_idle_days: { name: "Unused tokens stop", read: (d) => `after ${d} days`, none: "never" },
+  require_expiry: { name: "Every token expires", read: onOff },
+  max_idle_days: { name: "Stops when nobody used it for", read: (d) => `${d} days`, none: "never" },
   max_rate_per_minute: { name: "Requests a minute, per token", read: (r) => `at most ${r}`, none: "no cap" },
   max_tokens_per_person: { name: "Tokens per person", read: (n) => `at most ${n}`, none: "at most 100" },
-  approve_people: { name: "People's tokens need your approval", read: (a) => a },
-  approval_rules: { name: "Approvals", read: (r) => r.map(describeApprovalRule) },
-  agents_ask: { name: "Agents always ask before", read: (r) => r.map(describeAskRule) },
-  mcp_lockdown: { name: "Agents always in lockdown", read: onOff },
+  approve_people: { name: "An admin says yes to a person's token that can", read: (a) => a.map((x) => DO[x]) },
+  approval_rules: { name: "Several people say yes", read: (r, n) => r.map((x) => approvalSaid(x, n)) },
+  agents_ask: { name: "Agents always ask before they", read: (r, n) => r.map((x) => agentsAskSaid(x, n)) },
+  mcp_lockdown: { name: "Agents never see what strangers wrote", read: onOff },
   mcp_read_only: { name: "Agents only read", read: onOff },
-  mcp_require_grant: { name: "Agents never with the admin token", read: onOff },
-  oauth_clients: { name: "OAuth clients that may connect", read: (c) => c },
-  approval_wait_minutes: { name: "Time to decide", read: (m) => `${m} minutes`, none: "10 minutes" },
-  flow_guard: { name: "Sending data out after reading", read: (f) => ({ ask: "ask a person", refuse: "refuse", off: "let it through" })[f] },
-  flow_guard_acts: { name: "Acting after reading outside text", read: (a) => a },
-  unusual: { name: "Unusual behaviour", read: (u) => ({ alert: "alert only", ask: "alert and ask a person" })[u] },
-  never: { name: "Guardrails", read: (n) => n.map(describeNever) },
-  exempt_admins: { name: "Admins pass guardrails", read: onOff },
+  mcp_require_grant: { name: "Agents need a token of their own", read: onOff },
+  oauth_clients: { name: "Apps that may connect", read: (c) => c },
+  approval_wait_minutes: { name: "An ask waits for", read: (m) => `${m} minutes`, none: "10 minutes" },
+  flow_guard: { name: "After reading something a stranger wrote", read: (f) => ({ ask: "asks", refuse: "is refused", off: "goes on" })[f] },
+  flow_guard_acts: { name: "What that holds", read: (a) => a.map((x) => DO[x]) },
+  unusual: { name: "What a token never did before", read: (u) => ({ alert: "you're told", ask: "you're told, and it asks" })[u] },
+  never: { name: "Nobody may", read: (l, n) => l.map((x) => neverSaid(x, n)) },
+  exempt_admins: { name: "Admins may what nobody may", read: onOff },
   reviews: { name: "Access reviews", read: (r) => `every ${r.every_days} days`, none: "off" },
 };
 
@@ -1003,7 +1089,7 @@ export interface PolicyEditLine {
  * setting that differs, in words, and the what-if replaying it (`null` when none of the changed
  * settings decides requests: lifetimes, approvals, MCP connections and OAuth clients aren't replayed).
  */
-export function policyEdit(before: Policy, after: Policy): { lines: PolicyEditLine[]; replay: SimulateChange | null } {
+export function policyEdit(before: Policy, after: Policy, names: PolicyNames = NO_NAMES): { lines: PolicyEditLine[]; replay: SimulateChange | null } {
   const value = (p: Policy, k: keyof Policy) => {
     const v = p[k];
     // A list's default is empty, except where leaving it out means something else (flow_guard_acts).
@@ -1011,11 +1097,11 @@ export function policyEdit(before: Policy, after: Policy): { lines: PolicyEditLi
   };
   const lines: PolicyEditLine[] = [];
   const policy: Extract<SimulateChange, { policy: unknown }>["policy"] = {};
-  for (const k of Object.keys(POLICY_SETTINGS) as (keyof Policy)[]) {
+  for (const k of Object.keys(POLICY_SETTINGS) as (keyof typeof POLICY_SETTINGS)[]) {
     const [was, now] = [value(before, k), value(after, k)];
     if (JSON.stringify(was) === JSON.stringify(now)) continue;
-    const { name, read, none } = POLICY_SETTINGS[k] as { name: string; read: (v: unknown) => string | string[]; none?: string };
-    const words = (v: unknown) => read(v ?? UNSET[k] ?? []);
+    const { name, read, none } = POLICY_SETTINGS[k] as { name: string; read: (v: unknown, names: PolicyNames) => string | string[]; none?: string };
+    const words = (v: unknown) => read(v ?? UNSET[k] ?? [], names);
     const [w, n] = [words(was), words(now)];
     if (Array.isArray(w) || Array.isArray(n)) {
       const [a, b] = [w as string[], n as string[]];
@@ -1026,6 +1112,35 @@ export function policyEdit(before: Policy, after: Policy): { lines: PolicyEditLi
     if ((REPLAYED as readonly string[]).includes(k)) Object.assign(policy, { [k]: after[k] ?? UNSET[k] ?? [] });
   }
   return { lines, replay: Object.keys(policy).length ? { policy, replace: true } : null };
+}
+
+/**
+ * My change from `was` (what I saw) to `mine`, on top of the policy as it is `now`: it's saved whole,
+ * so a setting I didn't touch stays what somebody made it since, and of a list I add and take out
+ * only my own entries.
+ */
+export function policyOnTop(was: Policy, mine: Policy, now: Policy): Policy {
+  const out: Record<string, unknown> = { ...now };
+  for (const k of Object.keys({ ...was, ...mine }) as (keyof Policy)[]) {
+    if (JSON.stringify(was[k]) === JSON.stringify(mine[k])) continue;
+    const lists = [was, mine, now].map((p) => p[k]);
+    out[k] = lists.some(Array.isArray)
+      ? onlyMine(...(lists.map((l) => (l ?? UNSET[k] ?? []) as unknown[]) as [unknown[], unknown[], unknown[]]))
+      : mine[k];
+  }
+  return out as Policy;
+}
+
+/**
+ * Whether what's asked about a product names an environment, so a rule for some of them can match
+ * (docs/permissions.md, "Rules that match nothing"); of the others only a project or a thing.
+ */
+export const hasEnvironments = (product: string) => product === "*" || product === "secrets" || product === "apps" || product === "previews";
+
+/** The guardrails that hold only in some environments, for who can do something in no particular one: the answer's list is about the others. */
+export function onlyThere(never: Never[], about: { product: string; resource?: string | null; action: Action }, projects: { id: string; resources?: { ref: string }[] }[] = []): Never[] {
+  const on = (r: Rule["resources"] | undefined) => !r || r === "*" || r.some((s) => ("id" in s ? s.id === about.resource && !s.index : s.project === about.resource || projects.some((p) => p.id === s.project && p.resources?.some((x) => x.ref === about.resource))));
+  return never.filter((n) => n.environments?.length && !n.paths?.length && !n.keys?.length && !n.outside && (n.product === "*" || n.product === about.product) && n.actions.includes(about.action) && hasEnvironments(about.product) && on(n.resources));
 }
 
 /** The actions an admin may require approval for in people's tokens, strongest first. */
@@ -1125,6 +1240,8 @@ export interface ReachLine {
   /** A person's: the project and role that give it, or their own resource. */
   role?: { project: string; role: string } | { own: true };
   ask_otherwise?: boolean;
+  /** Somebody else's: what it's called and its rules aren't told here. */
+  private?: boolean;
   expires_at?: number;
   last_used_at?: number;
 }
@@ -1137,6 +1254,10 @@ export interface Reach {
   total: number;
   /** The id to ask `after` for the next page. */
   next: string | null;
+  /** How much of it this is: everyone, whoever reaches it through a project you're an admin of, or you. */
+  seen: "everyone" | "project" | "own";
+  /** Seen from a project: somebody reaches it some other way. */
+  outside?: boolean;
   /** Set when the product decides people's own reach itself: they aren't listed. */
   people?: string;
   /** A guardrail refuses it: everyone it binds is left out. */
@@ -1146,11 +1267,12 @@ export interface Reach {
 }
 
 /** What gives a principal its reach, in words. */
-export function reachWhy(l: ReachLine): string {
-  if (l.role && "role" in l.role) return `${l.role.role} in ${l.role.project}`;
+export function reachWhy(l: ReachLine, names: PolicyNames = NO_NAMES): string {
+  if (l.role && "role" in l.role) return `${l.role.role} in ${names.project(l.role.project) ?? l.role.project}`;
   if (l.role) return "their own";
-  if (l.rule) return describeRule(l.rule);
+  if (l.rule) return wholeRule(l.rule, names);
   if (l.ask_otherwise) return "asks for anything else";
+  if (l.private) return "its rules are theirs to see";
   return "everything";
 }
 
@@ -1350,6 +1472,8 @@ export interface EnterpriseApp {
 
 export interface Enterprise {
   idps: EnterpriseIdp[];
+  /** What the list of providers was when it was read, sent back with a change to it. */
+  version?: string;
   apps: EnterpriseApp[];
   /** What a provider puts in an assertion's `aud`: roll's API URL. */
   audience: string;
@@ -1413,8 +1537,8 @@ export const accessApi = {
     call<{ grant: Grant; client_secret?: string }>("POST", `/v1/access/clients/${encodeURIComponent(id)}/rotate`, r),
   /** The operator's enterprise identity providers and apps (a 403 for anyone else). */
   enterprise: () => call<Enterprise>("GET", "/v1/access/enterprise"),
-  /** Every trusted provider at once: the list replaces the old one. */
-  setIdps: (idps: EnterpriseIdp[]) => call<{ idps: EnterpriseIdp[] }>("PUT", "/v1/access/enterprise/idps", { idps }),
+  /** Every trusted provider at once: the list replaces the old one, unless somebody saved since `version` (409 `moved`). Change it with `changeIdps`. */
+  setIdps: (idps: EnterpriseIdp[], version?: string) => call<{ idps: EnterpriseIdp[]; version?: string }>("PUT", "/v1/access/enterprise/idps", { idps, version }),
   /** A new app: with no key, its secret is in the answer this once. */
   addEnterpriseApp: (a: { name: string; rules: Rule[]; public_jwk?: Record<string, string> | null; metadata?: string[]; issuers?: string[] }) =>
     call<EnterpriseApp & { client_secret?: string }>("POST", "/v1/access/enterprise/apps", a),
@@ -1592,46 +1716,38 @@ export function tokenSearch(typed: string): Pick<TokenQuery, "q" | "hint"> {
   return q ? { q } : {};
 }
 
-/** Who an audit row is by: a change's person (`args.by`), else a request's grant, else the operator. */
-export function auditWho(e: AuditEvent): string {
-  if (e.actor_handle) return e.actor_handle;
-  const args = e.args && typeof e.args === "object" ? (e.args as { by?: unknown; actor?: unknown }) : {};
-  // People's accounts (docs/accounts.md, "Audit"): who acted (a person's id, operator, scim:<connection>).
-  if (e.source === "accounts" && typeof args.actor === "string") return args.actor;
-  const by = e.source === "access" || e.source === "gateway" ? args.by : undefined;
-  if (typeof by === "string") return by;
-  return e.source === "access" ? "operator" : (e.grant_name ?? "operator");
-}
-
-/** What an audit row did: a tool, a request's route, or a change and the token it's about. */
-export function auditWhat(e: AuditEvent): string {
-  if (e.tool) return e.tool;
-  // A product's own event: what it did, in its words (`cluster.delete`).
-  if (e.source === "product" && e.action) return e.action;
-  // An account event: its action (`sign_in`, `scim.update`) or its request.
-  if (e.source === "accounts" || e.source === "gateway") return e.method === "-" ? e.route : `${e.method} ${e.route.replace(/^[A-Z]+ /, "")}`;
-  return e.source === "access" && e.grant_name ? `${e.method} ${e.route} · ${e.grant_name}` : `${e.method} ${e.route}`;
-}
-
-/** A preset's rules for a project (`project` → that project; none picked → every resource). */
+/**
+ * A preset's rules for a project. `"*"` is every project, picked by the person. With nothing
+ * picked, a preset that needs a project has no rules yet, never every resource.
+ */
 export function presetRules(p: Preset, project?: string): Rule[] {
+  if (!project && needsProject(p)) return [];
   return p.rules.map((r) => ({
     ...r,
-    resources: r.resources === "project" ? (project ? [{ project }] : "*") : r.resources,
+    resources: r.resources === "project" ? (project && project !== "*" ? [{ project }] : "*") : r.resources,
   }));
 }
 
-/** Whether a preset needs a project to mean what it says. */
-export const needsProject = (p: Preset) => p.rules.some((r) => r.resources === "project");
+/** Whether a preset needs a project to mean what it says: as the server says, or by its rules. The command line's own mean everywhere. */
+export const needsProject = (p: Preset) => p.needs_project ?? (!p.cli_only && p.rules.some((r) => r.resources === "project"));
+
+/** What's still missing before rules allow anything: `preset` is the builder's, `null` once edited. */
+export function rulesMissing(rules: Rule[], preset: string | null | undefined, presets: Preset[]): string | null {
+  if (rules.length) return null;
+  return presets.some((p) => p.id === preset && needsProject(p)) ? "Pick a project" : "Choose what it may do";
+}
+
+/** A preset in one text, for a prompt or another place with no room for its lines. */
+export const presetText = (p: Preset) => [p.description, p.asks && `Asks you first: ${p.asks}.`, p.never_asks && `Never asks you first, ${p.never_asks}.`, p.cannot && `Can't ${p.cannot}.`].filter(Boolean).join(" ");
 
 /** Every product a rule can name ("*" first). */
 export const PRODUCTS = Object.keys(PRODUCT_NAMES);
 
 export const ACTION_HELP: Record<Action, string> = {
-  read: "See metadata and data",
+  read: "See names, sizes and settings",
   write: "Create and change",
   delete: "Delete, drop, restore over",
-  reveal: "See passwords, keys and secret values",
+  reveal: "Open rows, files and messages, and see passwords",
   deploy: "Land on main, deploy to production",
   admin: "Manage keys, users, settings and tokens",
   scan: "Ask whether text holds a secret value, never see one (roll secrets' pre-receive hook)",
@@ -1657,11 +1773,12 @@ export function describeRule(r: Rule, projectName: (id: string) => string = (id)
   return parts.join(" · ");
 }
 
-/** The strongest action a grant allows anywhere, for its badge. */
-export function reach(g: Pick<Grant, "rules">): "read only" | "can change things" | "can destroy or ship" {
+/** The strongest action a grant allows anywhere, for its badge. Opening what's stored destroys nothing, so it has a word of its own. */
+export function reach(g: Pick<Grant, "rules">): "read only" | "can open what's stored" | "can change things" | "can destroy or ship" {
   const all = g.rules.flatMap((r) => Object.keys(r.actions) as Action[]);
-  if (all.some((a) => a === "delete" || a === "deploy" || a === "admin" || a === "reveal")) return "can destroy or ship";
+  if (all.some((a) => a === "delete" || a === "deploy" || a === "admin")) return "can destroy or ship";
   if (all.some((a) => a === "write")) return "can change things";
+  if (all.includes("reveal")) return "can open what's stored";
   return "read only";
 }
 
@@ -1895,6 +2012,17 @@ export const CLIENT_WHERE: Record<McpClient, string> = {
   other: "Streamable HTTP. OAuth 2.1 with dynamic registration, or Authorization: Bearer with a token.",
 };
 
+/** The same where the config has a token in it: nobody signs in, and the file is a secret. */
+const WHERE_WITH_TOKEN: Record<McpClient, string> = {
+  "claude-code": "Run in a terminal. The token is in the command, so there's nothing to sign in to.",
+  cursor: "~/.cursor/mcp.json. The token is in it, so don't put it in a project's file that others get.",
+  vscode: "~/.copilot/mcp-config.json. The token is in it, so don't put it in a workspace's .mcp.json.",
+  "claude-ai": "Claude.ai and Claude Desktop take no token: they sign in with OAuth, and you approve the connection here.",
+  codex: "~/.codex/config.toml. Codex reads the token from ROLL_TOKEN in your environment.",
+  other: "Streamable HTTP. The token goes in the Authorization header.",
+};
+export const clientWhere = (client: McpClient, token?: string): string => (token ? WHERE_WITH_TOKEN : CLIENT_WHERE)[client];
+
 // ── OAuth consent (the dashboard's /oauth/authorize) ──
 
 export interface AuthorizeRequest {
@@ -1941,6 +2069,17 @@ const NEVER_PRESELECTED = new Set(["full"]);
 export function presetFor(scope: string | undefined, presets: Preset[]): Preset | undefined {
   const asked = (scope ?? "").split(/\s+/).filter((s) => s && !NEVER_PRESELECTED.has(s));
   return presets.find((p) => asked.includes(p.id)) ?? presets.find((p) => p.id === "agent") ?? presets[0];
+}
+
+/**
+ * What `roll login`'s page starts from: the preset it asks for, else "Ask me first". `here`: the
+ * answer goes back to this very computer. A code can be sent to anybody, so with one it never
+ * starts from "Works as you", whatever was asked (the server holds that too).
+ */
+export function cliPreset(scope: string | undefined, presets: Preset[], here: boolean): Preset | undefined {
+  const may = here ? presets : presets.filter((p) => p.id !== "as-you");
+  const known = (scope ?? "").split(/\s+/).some((s) => may.some((p) => p.id === s));
+  return presetFor(known ? scope : "developer", may);
 }
 
 /** An error back to the client (the redirect was registered and the request came from it). */

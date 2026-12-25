@@ -38,8 +38,9 @@ export const servicesApi = {
       after = follows;
     }
   },
-  link: (id: string, kind: LinkKind, ref: string, prefix?: string) =>
-    call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, prefix ? { prefix } : {}),
+  /** `target`: a bucket's id. `access`: a bucket's, where the service says it takes one (`link_access`); left out, a new link reads and one that's there keeps what it has. */
+  link: (id: string, kind: LinkKind, ref: string, prefix?: string, target?: string, access?: "read" | "write") =>
+    call<Link>("PUT", `${svc(id)}/links/${kind}/${enc(ref)}`, { ...(prefix && { prefix }), ...(target && { target }), ...(access && { access }) }),
   usage: (id: string, e: string, days = 30) => call<Usage>("GET", `${env(id, e)}/usage${qs({ days })}`),
   /** A project's month by service and environment (its previews and deleted services as rows of their own). */
   projectUsage: (project: string) => call<ProjectUsage>("GET", `/v1/apps/projects/${enc(project)}/usage`),
@@ -63,14 +64,16 @@ export const deployStatus = (s: DeployStatus) => DEPLOY[s];
 const INSTANCE: Record<InstanceState, string> = {
   none: "Not deployed",
   stopped: "Asleep",
-  suspended: "Suspended",
+  suspended: "Asleep",
   waking: "Waking",
   running: "Running",
   crashed: "Crashed",
   deploying: "Deploying…",
 };
 
-export const instanceStateLabel = (s: InstanceState) => INSTANCE[s];
+/** A cron service between two runs waits for its schedule, it isn't asleep: `cron` is its environment then. */
+export const instanceStateLabel = (s: InstanceState, cron?: { ephemeral?: boolean; scheduled?: false } | false | null) =>
+  cron && (s === "stopped" || s === "suspended") ? (cron.ephemeral || cron.scheduled === false ? "Schedule off" : "Scheduled") : INSTANCE[s];
 
 /** The canvas's state for an instance state: busy ones are `starting` (the accent), asleep is `idle`. */
 export function instanceTone(s: InstanceState): "online" | "starting" | "idle" | "failed" {
@@ -107,7 +110,8 @@ export function sourceLabel(s: Source) {
     case "repo":
       return s.root ? `${s.repo} · ${s.root}` : s.repo;
     case "image":
-      return s.image;
+      // A pinned one by its tag: the digest is sixty letters nobody reads.
+      return s.image.replace(/(:[^/@]+)@sha256:\w+$/, "$1").replace(/(@sha256:\w{8})\w+$/, "$1…");
     case "upload":
       return "roll up";
     case "git":

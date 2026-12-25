@@ -1,0 +1,72 @@
+/* Settings: what neither the shared pieces nor the NoSQL page have. */
+.se-form { display: grid; gap: 10px; margin-top: 12px; padding: 16px; border: 1px solid var(--line-2); border-radius: 10px; animation: ls-in 0.16s ease-out; }
+.ls-setting .se-form > p { max-width: none; color: var(--muted); font-size: 13px; }
+.ls-setting .se-form > p[data-wrong] { color: var(--danger); }
+.se-form > footer { display: flex; gap: 8px; margin-top: 2px; }
+.se-field { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 32px; font-size: 13px; }
+.se-field > span:first-child { flex: none; width: 112px; color: var(--muted); }
+.se-field > span + :not(span) ~ span { color: var(--muted); }
+.se-field > .ls-text { flex: 1; min-width: 160px; }
+.se-field > .ls-text[type="number"] { flex: none; width: 84px; min-width: 0; }
+.se-form .ls-folded > button { height: 34px; font-size: 13px; }
+.se-form .ls-folded > div { display: grid; gap: 10px; padding: 6px 0 2px; }
+.se-tick { display: inline-flex; align-items: center; gap: 8px; margin-right: 8px; font-size: 13px; cursor: pointer; }
+.se-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+.se-two .ls-text { width: 100%; }
+
+.se-once { display: grid; gap: 2px; margin-top: 12px; padding: 14px 16px; border: 1px solid var(--line-2); border-radius: 10px; background: color-mix(in oklab, var(--fg) 2.5%, transparent); animation: ls-in 0.16s ease-out; }
+.se-once > header { margin-bottom: 6px; }
+.se-once > div:not(.se-code) { display: flex; align-items: center; gap: 12px; min-height: 34px; font-size: 13px; }
+.se-once > div:not(.se-code) > span { flex: none; min-width: 72px; color: var(--muted); }
+.se-once > div:not(.se-code) > code { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
+.se-once > footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.se-once > footer > .se-code { flex: 1 0 100%; }
+.se-once > footer svg { width: 14px; height: 14px; }
+.se-code { min-width: 0; border: 1px solid var(--line); border-radius: 8px; }
+.se-code > header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 8px 8px 10px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.se-code > pre { max-height: 240px; overflow: auto; padding: 12px; font: 12px/1.6 var(--font-geist-mono); color: var(--soft); scrollbar-width: thin; }
+
+/* One key of a page, opened under its line. */
+.se-about { display: grid; gap: 12px; padding: 12px 0 16px 25px; border-bottom: 1px solid var(--line); font-size: 13px; animation: ls-in 0.16s ease-out; }
+.se-about > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.se-about > svg { width: 100%; height: 48px; overflow: visible; }
+.se-about path { fill: none; stroke: var(--kind, var(--accent)); stroke-width: 1.5; }
+.se-about > ul { display: grid; gap: 4px; }
+.se-about li { display: flex; justify-content: space-between; gap: 16px; color: var(--muted); }
+.se-about li code { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.se-about li b { flex: none; font-weight: 450; color: var(--fg); font-variant-numeric: tabular-nums; }
+.se-about > dl { display: grid; grid-template-columns: 96px minmax(0, 1fr); align-items: baseline; gap: 6px 12px; }
+.se-about dt { color: var(--muted); }
+.se-about dd code { overflow-wrap: anywhere; font-size: 12px; }
+.se-about .ls-button { height: 26px; }
+
+/* The log. */
+.ls-line > .se-num { font-variant-numeric: tabular-nums; }
+.ls-line > .se-ended { flex: none; font-style: normal; color: var(--muted); }
+
+@container ls (width < 720px) {
+  .se-field > span:first-child { width: 100%; }
+  .se-field > .ls-text[type="number"] { width: 84px; }
+  .se-until { display: none; }
+}
+/* What it watches for is a whole sentence: beside the list of sections it takes its own line. */
+@container ls (width < 960px) {
+  .ls-line:has(.se-alert) { flex-wrap: wrap; gap: 2px 10px; padding: 10px 0 6px; }
+  .ls-line .se-alert { flex: 1 0 100%; white-space: normal; }
+}
+@container ls (width < 560px) {
+  .ls-line:has(.se-sends) { flex-wrap: wrap; gap: 0 10px; padding-block: 6px; }
+  .ls-line .se-sends { flex: 1 0 100%; order: 1; margin-bottom: 6px; white-space: normal; }
+  .se-two { grid-template-columns: minmax(0, 1fr); }
+  .se-about { padding-left: 0; }
+  .ls-setting:has(.ls-control > .ls-pick + .ls-pick) { grid-template-columns: minmax(0, 1fr); row-gap: 10px; }
+}
+@media (pointer: coarse) {
+  .se-about .ls-button { height: 40px; }
+}
+.ls-line .se-sends { white-space: normal; }
+.ls-line .se-state { flex: 0 1 auto; padding-block: 6px; text-align: right; white-space: normal; }
+.ls-line:has(.se-state) > b { flex-shrink: 0; max-width: 45%; }
+.ls-line .se-sent { flex: 1 1 auto; min-width: 0; color: var(--muted); overflow-wrap: anywhere; white-space: normal; }
+.ls-line .se-sent[data-bad] { color: var(--danger); }
+.ls-line .se-bad { overflow: hidden; color: var(--danger); text-overflow: ellipsis; white-space: nowrap; }

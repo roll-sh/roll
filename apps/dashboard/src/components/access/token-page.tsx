@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
-import { accessApi, auditWho, describeRule, productName, proposedRule, RISKY, statusOf, type AgentSees, type Approval, type AuditEvent, type Grant, type Tightened } from "@/lib/access-api";
+import { accessApi, productName, proposedRule, statusOf, type AgentSees, type Approval, type AuditEvent, type Grant, type Tightened } from "@/lib/access-api";
+import { askSaid, EVERYTHING, wholeRule, type Names } from "@/lib/access-words";
+import { toDo } from "@/lib/reauth";
 import { Link } from "../link";
-import { useResourceNames } from "./use-names";
 import { btn, Connecting, EmptyPanel, ErrorNote, Panel, primary } from "../ui";
 import { ClientDiff } from "./client-change";
+import { Saying, Sentence, useNames, usePeople } from "./names";
 import { GrantRow } from "./overview";
 import { TokenLimits } from "./token-limits";
-import { AccessShell, relative } from "./shell";
-import { usePoll } from "./use-access";
+import { AccessShell, relative, Unread } from "./shell";
+import { ifMine, usePoll } from "./use-access";
 
 /**
  * `/dashboard/access/tokens/$id`: one token in one place, as GitHub's and Cloudflare's token pages:
@@ -40,13 +42,15 @@ function ClientChanged({ g, change, approvals }: { g: Grant; change: NonNullable
   );
 }
 
+const NONE: Approval[] = [];
+
 function Token({ id }: { id: string }) {
   const { data: g, error, missing, refresh } = usePoll(() => accessApi.token(id), 10_000);
-  const { data: events } = usePoll(() => accessApi.audit({ grant: id, limit: 30 }), 15_000);
-  const { data: approvals } = usePoll(() => accessApi.approvals(undefined, id), 15_000);
-  const { data: networks } = usePoll(() => accessApi.networks(id), 30_000);
-  const { data: sees } = usePoll(() => accessApi.agentSees(id), 60_000);
-  const { projectName, resourceName } = useResourceNames();
+  const events = usePoll(() => accessApi.audit({ grant: id, limit: 30 }), 15_000);
+  const approvals = usePoll(() => accessApi.approvals(undefined, id), 15_000);
+  const networks = usePoll(() => ifMine(() => accessApi.networks(id)), 30_000);
+  const sees = usePoll(() => ifMine(() => accessApi.agentSees(id)), 60_000);
+  const names = useNames(usePeople(), approvals.data ?? NONE);
 
   return (
     <AccessShell tab="overview">
@@ -54,7 +58,17 @@ function Token({ id }: { id: string }) {
         <Link href="/dashboard/access" className="inline-flex min-h-6 items-center text-[12px] text-muted hover:text-fg">
           ← Tokens and connections
         </Link>
-        {g && error && <ErrorNote error={`Couldn't refresh this token (${error}): what's below may be out of date.`} />}
+        {g && (
+          <Unread
+            reads={[
+              { what: "this token", error, refresh, shown: true },
+              { what: "its requests", ...events, shown: events.data !== null },
+              { what: "its approvals", ...approvals, shown: approvals.data !== null },
+              { what: "where it's used from", ...networks, shown: networks.data !== null },
+              { what: "what an agent sees with it", ...sees, shown: sees.data !== null },
+            ]}
+          />
+        )}
         {!g ? (
           missing ? (
             <EmptyPanel>
@@ -64,7 +78,7 @@ function Token({ id }: { id: string }) {
               <p className="max-w-md text-[13px] text-muted">It may have been revoked and removed, or the link is wrong.</p>
             </EmptyPanel>
           ) : error ? (
-            <ErrorNote error={error} />
+            <Unread reads={[{ what: "this token", error, refresh }]} />
           ) : (
             <Connecting />
           )
@@ -80,25 +94,25 @@ function Token({ id }: { id: string }) {
                 <GrantRow g={g} refresh={refresh} linked={false} />
               </ul>
             </Panel>
-            {g.client_changed && statusOf(g) === "active" && <ClientChanged g={g} change={g.client_changed} approvals={approvals ?? []} />}
+            {g.client_changed && statusOf(g) === "active" && <ClientChanged g={g} change={g.client_changed} approvals={approvals.data ?? []} />}
             <Panel title="What it may do">
               <div className="space-y-1 p-5 text-[13px]">
                 {g.rules.map((r, i) => (
                   <p key={i} className="text-muted">
-                    {describeRule(r, projectName, resourceName)}
+                    {wholeRule(r, names)}
                   </p>
                 ))}
-                <p className="text-[12px] text-subtle">{g.ask_otherwise ? "Anything else waits for your approval." : "Anything else is refused."}</p>
+                {!g.rules.some((r) => wholeRule(r, names) === EVERYTHING) && <p className="text-[12px] text-subtle">{g.ask_otherwise ? "Anything else waits for your approval." : "Anything else is refused."}</p>}
               </div>
             </Panel>
             {statusOf(g) === "active" && <TokenLimits g={g} refresh={refresh} />}
-            {statusOf(g) === "active" && <Proposed g={g} refresh={refresh} projectName={projectName} resourceName={resourceName} />}
-            {statusOf(g) === "active" && <Temporary g={g} refresh={refresh} projectName={projectName} resourceName={resourceName} />}
-            {statusOf(g) === "active" && <Tighten g={g} refresh={refresh} projectName={projectName} resourceName={resourceName} />}
-            {sees && <AgentSeesPanel sees={sees} />}
-            <Approvals list={approvals ?? []} />
-            <Networks list={networks ?? []} />
-            <Requests id={id} events={events} />
+            {statusOf(g) === "active" && <Proposed g={g} refresh={refresh} names={names} />}
+            {statusOf(g) === "active" && <Temporary g={g} refresh={refresh} names={names} />}
+            {statusOf(g) === "active" && <Tighten g={g} refresh={refresh} names={names} />}
+            {sees.data && <AgentSeesPanel sees={sees.data} />}
+            <Approvals list={approvals.data ?? []} names={names} />
+            <Networks list={networks.data ?? []} />
+            {(events.data || !events.error) && <Requests id={id} events={events.data} names={names} />}
           </>
         )}
       </div>
@@ -113,13 +127,11 @@ function Token({ id }: { id: string }) {
 function Tighten({
   g,
   refresh,
-  projectName,
-  resourceName,
+  names,
 }: {
   g: Grant;
   refresh: () => Promise<void>;
-  projectName: (id: string) => string;
-  resourceName: (p: string, id: string) => string;
+  names: Names;
 }) {
   const [t, setT] = useState<Tightened | null>(null);
   const [busy, setBusy] = useState(false);
@@ -168,7 +180,7 @@ function Tighten({
             <div className="space-y-1">
               {t.rules.map((r, i) => (
                 <p key={i} className="text-muted">
-                  {describeRule(r, projectName, resourceName)}
+                  {wholeRule(r, names)}
                 </p>
               ))}
             </div>
@@ -192,13 +204,11 @@ function Tighten({
 function Temporary({
   g,
   refresh,
-  projectName,
-  resourceName,
+  names,
 }: {
   g: Grant;
   refresh: () => Promise<void>;
-  projectName: (id: string) => string;
-  resourceName: (p: string, id: string) => string;
+  names: Names;
 }) {
   const [error, setError] = useState<string | null>(null);
   const live = (g.temporary ?? []).filter((t) => t.until > Date.now());
@@ -217,7 +227,7 @@ function Temporary({
       <ul className="divide-y divide-line">
         {live.map((t, i) => (
           <li key={t.approval ?? i} className="flex flex-wrap items-center gap-3 px-5 py-2.5 text-[12px]">
-            <span className="min-w-0 flex-1 text-muted">{describeRule(t.rule, projectName, resourceName)}</span>
+            <span className="min-w-0 flex-1 text-muted">{wholeRule(t.rule, names)}</span>
             <span className="shrink-0 text-subtle">
               until {relative(t.until)}
               {t.approval && (
@@ -277,7 +287,7 @@ function AgentSeesPanel({ sees }: { sees: AgentSees }) {
             {[...byProduct.entries()].map(([product, tools]) => (
               <li key={product}>
                 <p className="text-[12px] font-medium">{productName(product)}</p>
-                <p className="mt-0.5 font-mono text-[11px] leading-relaxed text-subtle">
+                <p className="mt-0.5 font-mono text-[12px] leading-relaxed text-subtle">
                   {tools.map((t) => (
                     <span key={t.name} className={t.destructive ? "text-accent" : t.read_only ? "" : "text-fg"}>
                       {t.name}{" "}
@@ -289,7 +299,7 @@ function AgentSeesPanel({ sees }: { sees: AgentSees }) {
             {sees.prompts.length > 0 && (
               <li>
                 <p className="text-[12px] font-medium">Prompts</p>
-                <p className="mt-0.5 font-mono text-[11px] text-subtle">{sees.prompts.map((p) => p.name).join(" ")}</p>
+                <p className="mt-0.5 font-mono text-[12px] text-subtle">{sees.prompts.map((p) => p.name).join(" ")}</p>
               </li>
             )}
           </ul>
@@ -306,7 +316,7 @@ function Networks({ list }: { list: { network: string; first_at: number; last_at
       <ul className="divide-y divide-line">
         {list.map((n) => (
           <li key={n.network} className="flex items-center gap-3 px-5 py-2 text-[12px]">
-            <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted">{n.network}</span>
+            <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted">{n.network}</span>
             <span className="shrink-0 text-subtle">
               first {relative(n.first_at)} · last {relative(n.last_at)}
             </span>
@@ -317,18 +327,17 @@ function Networks({ list }: { list: { network: string; first_at: number; last_at
   );
 }
 
-function Approvals({ list }: { list: Approval[] }) {
+function Approvals({ list, names }: { list: Approval[]; names: Names }) {
   if (list.length === 0) return null;
   return (
     <Panel title="Approvals it asked for">
       <ul className="divide-y divide-line">
         {list.slice(0, 20).map((a) => (
-          <li key={a.id} className="flex items-center gap-3 px-5 py-2.5 text-[12px]">
-            <span className={`w-16 shrink-0 ${a.state === "pending" ? "text-accent" : a.state === "denied" ? "text-danger" : "text-subtle"}`}>{a.state}</span>
-            <span className="min-w-0 flex-1 truncate text-muted">
-              <b className={`font-medium ${RISKY.includes(a.action) ? "text-danger" : "text-fg"}`}>{a.action}</b> {productName(a.product)} {a.resource ?? ""}
+          <li key={a.id} className="flex items-baseline gap-3 px-5 py-2 text-[12px]">
+            <span className="min-w-0 flex-1 text-[13px] leading-5 text-muted [overflow-wrap:anywhere]">
+              <Saying {...askSaid(a, names)} />
             </span>
-            <Link href={`/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`} className="shrink-0 text-accent hover:underline">
+            <Link href={`/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`} className={`shrink-0 hover:underline ${a.state === "pending" ? "text-accent" : "text-subtle"}`}>
               {a.state === "pending" ? "Decide" : relative(a.decided_at ?? a.created_at)}
             </Link>
           </li>
@@ -338,10 +347,10 @@ function Approvals({ list }: { list: Approval[] }) {
   );
 }
 
-function Requests({ id, events }: { id: string; events: AuditEvent[] | null }) {
+function Requests({ id, events, names }: { id: string; events: AuditEvent[] | null; names: Names }) {
   return (
     <Panel
-      title="Recent requests"
+      title="What it did"
       aside={
         events?.[0]?.client ? (
           <span className="truncate text-[12px] text-subtle">
@@ -359,21 +368,16 @@ function Requests({ id, events }: { id: string; events: AuditEvent[] | null }) {
       ) : (
         <ul className="divide-y divide-line">
           {events.map((e) => (
-            <li key={e.id} className="flex flex-wrap items-center gap-3 px-5 py-2 font-mono text-[11px]">
-              <span className={`w-12 shrink-0 ${e.decision === "deny" || e.decision === "revoke" ? "text-danger" : e.decision === "ask" ? "text-accent" : "text-subtle"}`}>{e.decision}</span>
-              <span className="min-w-0 flex-1 truncate text-muted">
-                {e.tool ?? `${e.method} ${e.route}`}
-                {e.resource ? ` · ${e.resource}` : ""}
-                {e.source === "access" ? ` · by ${auditWho(e)}` : ""}
+            <li key={e.id} className="flex items-baseline gap-3 px-5 py-2 text-[13px] leading-5 text-muted">
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                <Sentence e={e} names={names} />
               </span>
-              <span className="shrink-0 text-subtle">
-                {e.status} · {relative(e.at)}
-              </span>
+              <span className="shrink-0 text-[12px] text-subtle">{relative(e.at)}</span>
             </li>
           ))}
           <li className="px-5 py-2 text-[12px]">
             <Link href={`/dashboard/access/audit?grant=${encodeURIComponent(id)}`} className="text-accent hover:underline">
-              All of its requests
+              Everything it did
             </Link>
           </li>
         </ul>
@@ -389,13 +393,11 @@ function Requests({ id, events }: { id: string; events: AuditEvent[] | null }) {
 function Proposed({
   g,
   refresh,
-  projectName,
-  resourceName,
+  names,
 }: {
   g: Grant;
   refresh: () => Promise<void>;
-  projectName: (p: string) => string;
-  resourceName: (product: string, r: string) => string;
+  names: Names;
 }) {
   const [search, setSearch] = useState("");
   const [busy, setBusy] = useState(false);
@@ -411,7 +413,7 @@ function Proposed({
     setBusy(true);
     setError(null);
     try {
-      await accessApi.update(g.id, { rules: [...g.rules, proposedRule(search, effect)!] });
+      await toDo(`Change what ${g.name} may do`, () => accessApi.update(g.id, { rules: [...g.rules, proposedRule(search, effect)!] }));
       dismiss();
       await refresh();
     } catch (e) {
@@ -424,7 +426,7 @@ function Proposed({
     <Panel title="Asked for">
       <div className="space-y-3 p-5 text-[13px]">
         <p className="text-muted">A request with this token was refused. Let it do this too?</p>
-        <p>{describeRule(allow, projectName, resourceName)}</p>
+        <p>{wholeRule(allow, names)}</p>
         <div className="flex flex-wrap items-center gap-2">
           <button onClick={() => void add("allow")} disabled={busy} className={primary}>
             Allow

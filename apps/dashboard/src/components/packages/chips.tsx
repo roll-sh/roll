@@ -16,7 +16,7 @@ export function TagChip({ tag, latest = false }: { tag: string; latest?: boolean
   return (
     <span
       title={tag}
-      className={`inline-block max-w-[16rem] truncate rounded-md border px-1.5 py-px align-middle font-mono text-[11.5px] ${latest ? "border-accent/40 bg-accent/10 text-accent" : "border-line bg-panel-2 text-fg"}`}
+      className={`inline-block max-w-[16rem] truncate rounded-md border px-1.5 py-px align-middle font-mono text-[12.5px] ${latest ? "border-accent/40 bg-accent/10 text-accent" : "border-line bg-panel-2 text-fg"}`}
     >
       {tag}
     </span>

@@ -1125,7 +1125,9 @@ function Backups({ service, env, runner }: { service: Service; env: Environment;
   const [restoring, setRestoring] = useState<Backup | null>(null);
   // Whose backups are listed: this environment's, or another's to seed it from.
   const [of, setOf] = useState(env.name);
-  const busy = runner.busy !== null;
+  const work = env.volume_work;
+  const going = work && !work.finished_at ? work.kind : runner.busy;
+  const busy = !!going;
   const load = useCallback(() => {
     appsApi.backups(service.id, of).then(
       (l) => {
@@ -1137,7 +1139,7 @@ function Backups({ service, env, runner }: { service: Service; env: Environment;
   }, [service.id, of]);
   const schedule = service.run.volume?.backups ?? { every_hours: 24, keep: 7 };
   const others = service.environments.filter((e) => e.name !== env.name);
-  useEffect(load, [load]);
+  useEffect(load, [load, work?.finished_at]);
   return (
     <div className="space-y-3 px-5 py-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1161,11 +1163,13 @@ function Backups({ service, env, runner }: { service: Service; env: Environment;
             </select>
           )}
           <button className={btn} disabled={busy} onClick={() => runner.run("backup", () => appsApi.backUp(service.id, env.name)).then(load)}>
-            {runner.busy === "backup" ? <span className="shimmer">Backing up…</span> : "Back up now"}
+            {going === "backup" ? <span className="shimmer">Backing up…</span> : "Back up now"}
           </button>
         </span>
       </div>
       {env.restore_refused && <p className="text-[12px] text-muted">Nothing is restored here: {env.restore_refused}.</p>}
+      {going === "restore" && <p className="text-[12px] text-muted">Restoring. It sleeps until it&apos;s done.</p>}
+      {work?.error && <p className="text-[12px] text-danger">{work.kind === "backup" ? "The last backup failed" : "The last restore failed"}: {work.error}</p>}
       {error ? (
         <p className="text-[12px] text-muted">{error}</p>
       ) : list === null ? null : list.length === 0 ? (

@@ -14,6 +14,7 @@ const FULL = {
     scopes: ["read", "write"],
     status: "reauth",
     error: "Linear refused the token",
+    refused_since: 1_762_000_000_000,
     expires_at: null,
     created_at: 1_762_000_000_000,
     created_by: "acme",

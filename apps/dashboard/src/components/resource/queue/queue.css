@@ -1,0 +1,451 @@
+/* A queue host's own, over what it has in common with a stream (../stream/flow.css) */
+.fl-sum {
+  flex: 1;
+}
+.fl-queues {
+  margin: 8px -10px 0;
+}
+.fl-queues li {
+  position: relative;
+}
+.fl-queues a {
+  display: grid;
+  grid-template-columns: minmax(0, 236px) minmax(0, 1fr) 100px 120px;
+  gap: clamp(14px, 1.8cqw, 28px);
+  align-items: center;
+  height: clamp(46px, 6cqh, 58px);
+  padding: 0 10px;
+  border-radius: 8px;
+  transition: background-color 120ms;
+}
+.fl-queues a:hover {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.fl-queues .fl-end b {
+  color: var(--fg);
+  font-weight: 510;
+}
+/* What's done with its messages stands over the end of its row. */
+.fl-queues li > .rp-button {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  translate: 0 -50%;
+}
+/* How full it is, next to the others */
+.fl-full {
+  position: relative;
+  overflow: hidden;
+  height: 6px;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.fl-full i {
+  position: absolute;
+  inset: 0;
+  background: var(--kind);
+  transform-origin: 0 50%;
+  transition: transform 300ms ease-out;
+}
+.fl-full[data-bad] i {
+  background: var(--danger);
+}
+/* Today isn't over: its dot is only a ring until another day is pointed at. */
+.fl[data-days] .rc-plot:has(.rc-marker[hidden]) .rc-dot {
+  border: 1.5px solid var(--kind);
+  background: var(--canvas);
+}
+.fl-pop-done {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 14px 16px;
+  font-size: 13px;
+}
+.fl-pop-done strong {
+  font-weight: 510;
+}
+.fl-code pre[data-none] {
+  color: var(--muted);
+  font-family: inherit;
+}
+
+@container rb (width < 620px) {
+  .fl-queues a {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .fl-full,
+  .fl-queues a > .fl-end:last-child:not(:nth-child(3)) {
+    display: none;
+  }
+  .fl-queues li:has(> .rp-button) a {
+    padding-right: 140px;
+  }
+}
+
+/* Queues: what narrows the list, and one queue's last five minutes */
+.fl-head:has(.fl-narrow) {
+  flex-wrap: wrap;
+}
+.fl-narrow {
+  display: flex;
+  flex: 1 0 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.fl-narrow > .rp-place {
+  margin-left: -9px;
+}
+.fl-minutes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 16px 32px;
+  margin-top: 10px;
+}
+.fl-minutes figcaption {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.fl-minutes :is(span, small, time) {
+  color: var(--muted);
+}
+.fl-minutes time {
+  margin-left: auto;
+}
+.fl-minutes figcaption > small {
+  font-size: inherit;
+}
+.fl-minutes b {
+  font-weight: 510;
+}
+.fl-minutes b small {
+  margin-right: 5px;
+  font-size: inherit;
+  font-weight: 400;
+}
+.fl-minutes figure > div {
+  position: relative;
+  height: 72px;
+  margin-top: 8px;
+  border-bottom: 1px solid var(--line-2);
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+.fl-minutes svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  color: var(--kind);
+}
+.fl-minutes path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+.fl-minutes path[data-area] {
+  fill: color-mix(in oklab, currentColor 10%, transparent);
+  stroke: none;
+}
+.fl-minutes [data-second] {
+  color: var(--soft);
+}
+.fl-minutes g[data-second] path {
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.fl-minutes i {
+  position: absolute;
+  inset-block: 0;
+  width: 1px;
+  background: var(--line-3);
+  pointer-events: none;
+}
+.fl-minutes i[data-mark] {
+  width: 0;
+  border-left: 1px dashed var(--line-3);
+  background: none;
+  pointer-events: auto;
+}
+/* As high as the chart it stands in for, so what's under it stays where it is. */
+.fl-live {
+  display: flex;
+  min-height: 282px;
+  flex: auto;
+  flex-direction: column;
+  justify-content: center;
+  gap: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.fl-minutes[data-live] {
+  gap: 24px 40px;
+  margin-top: 0;
+}
+.fl-minutes[data-live] b {
+  font-size: 20px;
+  letter-spacing: -0.03em;
+}
+.fl-minutes[data-live] figure > div {
+  height: clamp(96px, 24cqh, 240px);
+}
+.fl-minutes[data-live="early"] figcaption {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+.fl-minutes[data-live="early"] figcaption span {
+  flex: 1 0 100%;
+}
+.fl-minutes[data-live="early"] b {
+  font-size: 48px;
+  line-height: 1.15;
+}
+.fl-minutes[data-live="early"] figure > div {
+  height: 48px;
+}
+.fl-minutes[data-live] :is(b, figure > div) {
+  transition:
+    font-size 300ms ease-out,
+    height 300ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fl-minutes[data-live] :is(b, figure > div) {
+    transition: none;
+  }
+}
+.fl-ago {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  font-size: 11.5px;
+}
+@media (max-width: 700px) {
+  .fl-minutes[data-live=""] figure > div {
+    height: 84px;
+  }
+}
+.fl-live a {
+  color: var(--accent);
+}
+.fl-top .rc-ranges + .rc-ranges {
+  margin-left: -18px;
+}
+.fl-lines .fl-off {
+  flex: none;
+  margin-left: auto;
+  margin-right: -9px;
+}
+.fl-lines span > a:hover {
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.fl-tried {
+  margin-bottom: 8px;
+  color: var(--soft);
+}
+.fl-messages .fl-decide {
+  justify-content: space-between;
+  margin: 8px 0 10px;
+}
+
+/* Small forms */
+.fl-pop {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.fl-fields {
+  display: grid;
+  gap: 14px;
+}
+.fl-pop .ls-folded > button {
+  height: 28px;
+  font-size: 13px;
+}
+.fl-pop .ls-folded > div {
+  padding: 10px 0 0;
+}
+.fl-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.fl-table-name {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+.fl-field small > span {
+  display: block;
+}
+.fl-field .ls-amount {
+  width: 100%;
+}
+.fl-switch .ls-amount {
+  width: 168px;
+}
+.fl-field textarea.fl-short {
+  min-height: 0;
+}
+.fl-field textarea[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.fl-ways {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  width: 100%;
+}
+.fl-ways button {
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  color: var(--soft);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms, color 120ms;
+}
+.fl-ways button:hover {
+  border-color: var(--line-3);
+  color: var(--fg);
+}
+.fl-ways [aria-checked="true"] {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+.fl-move {
+  display: grid;
+  gap: 16px;
+  max-width: 460px;
+  font-size: 13px;
+}
+.fl-move > .rp-button {
+  justify-self: start;
+}
+.fl-two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.fl-files {
+  display: grid;
+  gap: 10px;
+  margin-top: 22px;
+}
+.fl-asks {
+  display: grid;
+  max-width: 460px;
+  gap: 10px;
+  padding: 12px 0;
+  border-block: 1px solid var(--line);
+}
+.fl-skipped {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+  color: var(--muted);
+}
+.fl-skipped b {
+  color: var(--fg);
+  font-weight: 480;
+}
+.ls-line [data-bad] {
+  color: var(--danger);
+}
+
+/* Routes: every key, every queue, and what connects them */
+.fl-try {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 10px;
+}
+.fl-try label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.fl-try .ls-text {
+  width: 200px;
+}
+.fl-try p {
+  color: var(--muted);
+}
+.fl-try p b {
+  color: var(--fg);
+  font-weight: 510;
+}
+.fl-routes {
+  --tall: 34px;
+  display: grid;
+  grid-template-columns: fit-content(38%) minmax(48px, 1fr) fit-content(42%);
+  margin: 14px 0 8px;
+}
+.fl-routes button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: var(--tall);
+  padding: 0 10px;
+  border-radius: 6px;
+  overflow: hidden;
+  cursor: pointer;
+  text-align: left;
+  transition: color 150ms, opacity 150ms;
+}
+.fl-routes button:hover {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.fl-routes button > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fl-routes code {
+  font: 12.5px var(--font-geist-mono);
+}
+.fl-routes > div:first-child {
+  margin-left: -10px;
+}
+.fl-routes svg {
+  width: 100%;
+}
+.fl-routes path {
+  fill: none;
+  stroke: var(--line-3);
+  stroke-width: 1.25;
+  transition: stroke 150ms;
+}
+.fl-routes[data-any] :is(button:not([data-on]), path:not([data-on])) {
+  opacity: 0.4;
+}
+.fl-routes path[data-on] {
+  stroke: var(--kind);
+  stroke-width: 1.75;
+}
+@container rb (width < 620px) {
+  .fl-try label,
+  .fl-try .ls-text {
+    width: 100%;
+  }
+  .fl-try label > span {
+    flex: none;
+  }
+  .fl-routes {
+    font-size: 12.5px;
+  }
+  .fl-lines .fl-off {
+    min-height: 40px;
+  }
+}

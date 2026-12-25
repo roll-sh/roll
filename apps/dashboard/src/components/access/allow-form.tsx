@@ -1,22 +1,25 @@
 import { LoaderCircle } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { EXPIRIES, lifetimeCap, parseRate, presetFor, waitsForAdmin, type Allowed, type Catalog, type Me } from "@/lib/access-api";
-import { tabsFor } from "@/lib/consent";
+import { cliPreset, EXPIRIES, lifetimeCap, parseRate, presetFor, waitsForAdmin, type Allowed, type Catalog, type Me } from "@/lib/access-api";
+import { cliTabs, deploysUnasked, rulesOfChoice, tabsFor, wantsProject, type Choice } from "@/lib/consent";
 import { input } from "../ui";
 import { cardButton, CardError, cardPrimary, Head, Problem, type HeadProps } from "./consent-frame";
-import { HowMuch, Pick, rulesOfChoice, type Choice } from "./how-much";
+import { HowMuch, Pick } from "./how-much";
 
 /**
  * What a person allows a client, the same on the consent screen and for a device: how much (tabs,
  * starting from what its `scope` asks for), where and until when, said in plain words, with the
  * buttons in view. "Choose exactly" opens the whole builder, the connection's name and its limits.
- * `onAllow` throws to show an error.
+ * `onAllow` throws to show an error. `cli`: it's roll's own CLI, with choices of its own; `here` when
+ * the answer goes back to this very computer, so it may start from "Works as you". With a code it
+ * never does (anybody can send one), and that's a click away.
  */
 export function AllowForm({
   me,
   catalog,
   clientName,
   scope,
+  cli,
   head,
   intro,
   notice,
@@ -28,6 +31,7 @@ export function AllowForm({
   catalog: Catalog;
   clientName: string;
   scope?: string | null;
+  cli?: "here" | "there";
   head: Omit<HeadProps, "step" | "wide">;
   /** Above the choices: the app's own words, a device's code. */
   intro?: ReactNode;
@@ -37,10 +41,12 @@ export function AllowForm({
   onAllow: (a: Allowed) => Promise<void>;
   onDeny: () => void | Promise<void>;
 }) {
-  const tabs = tabsFor(scope, catalog.presets);
+  const own = cli ? cliTabs(scope, catalog.presets) : [];
+  const tabs = own.length ? own : tabsFor(scope, catalog.presets);
   const [choice, setChoice] = useState<Choice>(() => {
-    const asked = presetFor(scope ?? undefined, catalog.presets);
-    return { tab: tabs.find((t) => t.id === asked?.id) ?? tabs.find((t) => t.id === "agent") ?? tabs[0] ?? null, project: "", custom: [] };
+    const asked = cli ? cliPreset(scope ?? undefined, catalog.presets, cli === "here") : presetFor(scope ?? undefined, catalog.presets);
+    const usual = tabs.find((t) => t.id === (cli ? "developer" : "agent"));
+    return { tab: tabs.find((t) => t.id === asked?.id) ?? usual ?? tabs[0] ?? null, project: null, one: (scope ?? "").split(/\s+/).includes("project"), custom: [] };
   });
   const [exact, setExact] = useState(false);
   const [name, setName] = useState(clientName);
@@ -69,7 +75,8 @@ export function AllowForm({
       const ms = EXPIRIES[expiry].ms;
       return onAllow({ name: name.trim() || clientName, rules, expires_at: ms === null ? null : Date.now() + ms, rate_per_minute: rate.rate, ask_otherwise: askOtherwise });
     });
-  const oneProject = !choice.project && choice.tab !== null && (scope ?? "").split(/\s+/).includes("project");
+  const asYou = choice.tab?.id === "as-you";
+  const askFirst = tabs.find((t) => t.id === "developer");
 
   return (
     <div>
@@ -114,19 +121,35 @@ export function AllowForm({
           </div>
         }
       />
-      {oneProject && <p className="mt-2 text-[12px] text-muted">{clientName} only asked for one project. Pick which one above.</p>}
+      {choice.one && choice.tab && !choice.project ? (
+        <p className="mt-2 text-[12px] text-muted">{clientName} only asked for one project. Pick which one above.</p>
+      ) : (
+        wantsProject(choice) && !exact && <p className="mt-2 text-[12px] text-muted">Pick the project it works in above.</p>
+      )}
 
-      {/* With the builder open the page is long: the answer stays at hand. */}
-      <div className={exact ? "sticky bottom-0 -mx-5 -mb-5 mt-4 rounded-b-2xl border-t border-line bg-panel px-5 pt-4 pb-5" : "mt-4 border-t border-line pt-4"}>
+      {/* The answer stays in view, with what it's a yes to, while the choices scroll above it. Not on a screen too short for both. */}
+      <div className="z-10 -mx-1 mt-4 -mb-3 border-t border-line bg-panel px-1 pt-4 pb-3 [@media(min-height:34rem)]:sticky [@media(min-height:34rem)]:bottom-0">
         <div className="space-y-2 text-[12.5px] leading-relaxed text-muted">
+          {asYou && !exact && (
+            <p>
+              Anything you run on {cli === "here" ? "this computer" : "that computer"} can use this, coding agents too. They could deploy, and read passwords and secrets that aren&apos;t protected, without asking you.{" "}
+              {askFirst && (
+                <button type="button" onClick={() => setChoice({ ...choice, tab: askFirst })} className="text-accent underline-offset-2 hover:underline">
+                  I use coding agents {cli}
+                </button>
+              )}
+            </p>
+          )}
           {notice}
           {cap && (EXPIRIES[expiry].ms ?? Infinity) > cap.days * 86_400_000 && (
             <p>
               This connection ends in {cap.days} {cap.days === 1 ? "day" : "days"}: {cap.product.endsWith("s") ? `roll ${cap.product}' policy` : `roll ${cap.product}'s policy`}.
             </p>
           )}
-          {rules.some((r) => r.actions.reveal === "allow") && (
-            <p className="text-danger">{clientName} can read passwords and secrets without asking you. Allow it only if you started this yourself.</p>
+          {!asYou && deploysUnasked(rules) && <p className="text-fg">{clientName} can deploy to production without asking you.</p>}
+          {/* The CLI's own choices say it above. */}
+          {!(cli && !exact && choice.tab?.cli_only) && rules.some((r) => r.actions.reveal === "allow") && (
+            <p className="text-danger">{clientName} can open what&apos;s stored and read passwords and secrets without asking you. Allow it only if you started this yourself.</p>
           )}
           {waitsForAdmin(me, rules, askOtherwise) && (
             <p className="text-accent">An admin has to approve this first. {clientName} connects now and works once they do (we&apos;ll email them).</p>
@@ -142,8 +165,8 @@ export function AllowForm({
             <span className="truncate">{busy ? "Connecting…" : `Allow ${clientName}`}</span>
           </button>
         </div>
-        {foot}
       </div>
+      {foot}
     </div>
   );
 }

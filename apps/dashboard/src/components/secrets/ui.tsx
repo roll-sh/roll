@@ -107,7 +107,7 @@ export function ErrorNote({ error, onDismiss, className = "" }: { error: string 
     <div role="alert" className={`fade-in flex items-start gap-2 rounded-lg border border-danger/40 bg-danger/[0.07] px-3 py-2 text-[12px] text-danger ${className}`}>
       <span className="min-w-0 flex-1 break-words">{error}</span>
       {onDismiss && (
-        <button onClick={onDismiss} className="shrink-0 text-danger/70 hover:text-danger" aria-label="Dismiss">
+        <button type="button" onClick={onDismiss} className="shrink-0 text-danger/70 hover:text-danger" aria-label="Dismiss">
           ×
         </button>
       )}
@@ -188,19 +188,19 @@ const MODE_HINT: Record<Link["mode"], string> = {
 };
 
 /** A link as a quiet chip: the resource kind's icon, the resource, the field and the mode. */
-export function LinkChip({ link, name, compact = false }: { link: Link; name?: string; compact?: boolean }) {
+export function LinkChip({ link, name, compact = false, whole = false }: { link: Link; name?: string; compact?: boolean; /** A long name goes on in a second line instead of ending in "…". */ whole?: boolean }) {
   const Icon = KIND_ICON[link.kind as ResourceKind] ?? Link2;
   return (
     <span
       title={`Linked to ${link.kind} ${name ?? link.ref} · ${link.field} · ${link.mode}: ${MODE_HINT[link.mode]}`}
-      className="inline-flex min-w-0 items-center gap-1 rounded-md border border-line-2 bg-panel-2 px-1.5 py-px text-[11px] text-soft"
+      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md border border-line-2 bg-panel-2 px-1.5 py-px text-[11px] text-soft"
     >
       <Icon className="size-3 shrink-0 text-muted" />
       {!compact && (
         <>
-          <span className="truncate">{name ?? link.ref}</span>
+          <span className={whole ? "min-w-0 wrap-anywhere" : "truncate"}>{name ?? link.ref}</span>
           <span className="text-subtle">·</span>
-          <span className="truncate font-mono text-[10.5px]">{link.field}</span>
+          <span className={`font-mono text-[10.5px] ${whole ? "shrink-0" : "truncate"}`}>{link.field}</span>
         </>
       )}
       <span className={`shrink-0 font-mono text-[10px] ${link.mode === "live" ? "text-subtle" : "text-muted"}`}>{link.mode}</span>

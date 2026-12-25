@@ -53,14 +53,17 @@ import { KNOWN_SERVERS, knownServer } from "@/lib/mcp-catalogue";
 import { accountsApi, type SsoConnection } from "@/lib/accounts-api";
 import { ApiError } from "@/lib/roll-api";
 import { Select } from "../agents/ui/select";
+import { confirmAction } from "../confirm-dialog";
+import { askOlderCalls } from "./asks";
 import { btn, Confirm, Connecting, ErrorNote, input, primary } from "../ui";
 import { relative } from "./shell";
+import { useShownOnce } from "../resource/here";
 
 const ACTION_TONE: Record<ToolAction, string> = { read: "text-muted", write: "text-fg", delete: "text-danger" };
 
 /** A tool's action as the gate decides it: read, write or delete. */
 export function ActionChip({ action }: { action: ToolAction }) {
-  return <span className={`shrink-0 rounded border border-line px-1.5 font-mono text-[11px] ${ACTION_TONE[action]}`}>{action}</span>;
+  return <span className={`shrink-0 rounded border border-line px-1.5 font-mono text-[12px] ${ACTION_TONE[action]}`}>{action}</span>;
 }
 
 const said = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -69,9 +72,9 @@ function Field({ label, hint, hintId, named, children }: { label: string; hint?:
   const Box = named ? "div" : "label";
   return (
     <Box className="block min-w-0 space-y-1">
-      <span className="block text-[11px] text-subtle">{label}</span>
+      <span className="block text-[12px] text-subtle">{label}</span>
       {children}
-      {hint && <span id={hintId} className="block text-[11px] text-subtle">{hint}</span>}
+      {hint && <span id={hintId} className="block text-[12px] text-subtle">{hint}</span>}
     </Box>
   );
 }
@@ -84,6 +87,9 @@ export interface UpstreamHome {
 
 const DEPLOYMENT: UpstreamHome = { id: null, name: "The whole deployment" };
 
+/** What a new upstream's form starts with: a server roll knows (`lib/mcp-catalogue.ts`), or a name and an address. */
+export type UpstreamStart = { known?: string; name?: string; url?: string };
+
 /**
  * Registering an upstream (the operator's, or a project admin's in their project): its name, its
  * URL, where it's at home, and whose credential a call carries. A shared credential's value is
@@ -93,11 +99,12 @@ const DEPLOYMENT: UpstreamHome = { id: null, name: "The whole deployment" };
  * editable, nothing is sent before Add, and it's reviewed like any other. In a project, the server
  * may instead be one of its roll apps services, reached privately (no URL; shared alone).
  */
-export function RegisterUpstream({ homes = [DEPLOYMENT], popup = false, onMade, onCancel }: { homes?: UpstreamHome[]; /** In the canvas's popup, which has its own header and close. */ popup?: boolean; onMade: (u: Upstream) => Promise<void>; onCancel: () => void }) {
+export function RegisterUpstream({ homes = [DEPLOYMENT], start, popup = false, onMade, onCancel }: { homes?: UpstreamHome[]; /** What it's filled in with: a server roll knows, or a name and an address. */ start?: UpstreamStart; /** In the canvas's popup, which has its own header and close. */ popup?: boolean; onMade: (u: Upstream) => Promise<void>; onCancel: () => void }) {
   const [home, setHome] = useState<string | null>(homes[0]?.id ?? null);
-  const [name, setName] = useState("");
-  const [url, setUrl] = useState("");
-  const [auth, setAuth] = useState<UpstreamAuth>("shared");
+  const began = knownServer(start?.known ?? "");
+  const [name, setName] = useState(began?.id ?? start?.name ?? "");
+  const [url, setUrl] = useState(began?.url ?? start?.url ?? "");
+  const [auth, setAuth] = useState<UpstreamAuth>(began?.auth ?? "shared");
   const [header, setHeader] = useState("Authorization");
   const [scheme, setScheme] = useState("Bearer");
   const [custom, setCustom] = useState(false);
@@ -106,7 +113,7 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], popup = false, onMade, 
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [scopes, setScopes] = useState("");
-  const [own, setOwn] = useState(false);
+  const [own, setOwn] = useState(began?.client === "operator");
   // Where it is: a URL, or one of the project's roll apps services (reached privately).
   const [source, setSource] = useState<"url" | "service">("url");
   const [service, setService] = useState("");
@@ -136,7 +143,7 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], popup = false, onMade, 
       live = false;
     };
   }, [onService, home]);
-  const [from, setFrom] = useState("");
+  const [from, setFrom] = useState(began?.id ?? "");
   const known = knownServer(from);
   const startFrom = (id: string) => {
     setFrom(id);
@@ -338,7 +345,7 @@ function Choice<T extends string>({ label, name, value, onChange, options }: { l
   const what = options.find(([id]) => id === value)?.[2];
   return (
     <fieldset className="min-w-0">
-      <legend className="mb-1 text-[11.5px] text-subtle">{label}</legend>
+      <legend className="mb-1 text-[12px] text-subtle">{label}</legend>
       <div className="flex rounded-lg border border-line-2 bg-canvas p-0.5">
         {options.map(([id, text]) => (
           <label
@@ -350,7 +357,7 @@ function Choice<T extends string>({ label, name, value, onChange, options }: { l
           </label>
         ))}
       </div>
-      {what && <p className="mt-1 text-[11.5px] text-subtle">{what}</p>}
+      {what && <p className="mt-1 text-[12px] text-subtle">{what}</p>}
     </fieldset>
   );
 }
@@ -558,7 +565,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
             if (of.length === 0) return null;
             return (
               <section key={kind} aria-label={onlyTools ? undefined : heading} className="border-line not-first-of-type:border-t">
-                {!onlyTools && <h4 className="border-b border-line px-3 py-1.5 text-[11px] text-subtle">{heading}</h4>}
+                {!onlyTools && <h4 className="border-b border-line px-3 py-1.5 text-[12px] text-subtle">{heading}</h4>}
                 <ul className="divide-y divide-line">
                   {of.map((r) => (
                     <ToolRow
@@ -688,7 +695,10 @@ function Recordings({ upstream, recording, onChanged }: { upstream: Upstream; re
   const problem = retentionProblem(days);
   const on = () =>
     run(async () => {
-      const up = await gatewayApi.setRecording(upstream.id, Number(days.trim()));
+      const n = Number(days.trim());
+      // The number counts for what's kept already too, also when recording was off in between.
+      if (!(recording && n >= recording.retention_days) && !(await askOlderCalls(upstream.id, n))) return setDays(String(recording?.retention_days ?? RETENTION_DEFAULT));
+      const up = await gatewayApi.setRecording(upstream.id, n);
       onChanged(up.recording ?? null);
       await load();
     });
@@ -778,9 +788,9 @@ function Recordings({ upstream, recording, onChanged }: { upstream: Upstream; re
             {open.cut_bytes > 0 && `; ${bytes(open.cut_bytes)} cut past what a record keeps`}
             {sensitiveCounts(open.sensitive) && `; it carried ${sensitiveCounts(open.sensitive)}`}
           </p>
-          <h5 className="text-[11px] text-subtle">What it sent (credentials taken out)</h5>
+          <h5 className="text-[12px] text-subtle">What it sent (credentials taken out)</h5>
           <pre className="max-h-64 overflow-auto font-mono text-[12px] break-all whitespace-pre-wrap text-fg">{recordedText(open.content.arguments)}</pre>
-          <h5 className="text-[11px] text-subtle">What it answered (the server&apos;s words, from outside roll)</h5>
+          <h5 className="text-[12px] text-subtle">What it answered (the server&apos;s words, from outside roll)</h5>
           <pre className="max-h-96 overflow-auto font-mono text-[12px] break-all whitespace-pre-wrap text-fg">{recordedText(open.content.answer)}</pre>
         </div>
       )}
@@ -836,7 +846,7 @@ function Health({ upstream, limits, stats, onLimited }: { upstream: Upstream; li
           <dl className="grid grid-cols-3 gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-6">
             {tiles.map(([label, value]) => (
               <div key={label} className="min-w-0 bg-panel px-3 py-2">
-                <dt title={label} className="truncate text-[11px] text-subtle">{label}</dt>
+                <dt title={label} className="truncate text-[12px] text-subtle">{label}</dt>
                 <dd title={value} className="mt-0.5 truncate font-mono text-[13px] text-fg tabular-nums">{value}</dd>
               </div>
             ))}
@@ -885,7 +895,7 @@ function Health({ upstream, limits, stats, onLimited }: { upstream: Upstream; li
  */
 function Hook({ upstream, hook, stats, onChanged }: { upstream: Upstream; hook: UpstreamHook | null; stats?: UpstreamStats; onChanged: (h: UpstreamHook | null) => void }) {
   const [url, setUrl] = useState("");
-  const [secret, setSecret] = useState<string | null>(null);
+  const [secret, setSecret] = useShownOnce<string>("the hook's signing secret");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const problem = url.trim() ? hookUrlProblem(url) : null;
@@ -903,16 +913,18 @@ function Hook({ upstream, hook, stats, onChanged }: { upstream: Upstream; hook: 
   const set = () =>
     run(async () => {
       const made = await gatewayApi.setHook(upstream.id, url.trim());
-      setSecret(made.secret);
+      setSecret(made.secret, { name: `${upstream.name}'s hook`, unseen: "its signing secret", end: () => gatewayApi.removeHook(upstream.id).then(() => onChanged(null)) });
       setUrl("");
       onChanged(made.hook);
     });
-  const off = () =>
-    run(async () => {
+  const off = async () => {
+    if (!(await confirmAction("Take the hook off? Calls go through without your check from the next one on, and its secret stops working.", { action: "Take it off", danger: false }))) return;
+    await run(async () => {
       await gatewayApi.removeHook(upstream.id);
-      setSecret(null);
+      setSecret(undefined);
       onChanged(null);
     });
+  };
   const decided = stats && (stats.hook_denied || stats.hook_failed || stats.hook_redacted);
   return (
     <section aria-label={`${upstream.name}'s hook`} className="space-y-2">
@@ -1065,7 +1077,7 @@ function ToolRow({
           <span className="min-w-0 truncate font-mono text-fg">{listedAs}</span>
         </button>
         {r.action && <ActionChip action={r.action} />}
-        {template && <span className="shrink-0 rounded border border-line px-1.5 font-mono text-[11px] text-muted">template</span>}
+        {template && <span className="shrink-0 rounded border border-line px-1.5 font-mono text-[12px] text-muted">template</span>}
         {r.curation?.alias && (
           <span className="text-subtle">
             the server&apos;s <span className="font-mono">{r.name}</span>
@@ -1225,8 +1237,8 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
             <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={4} maxLength={2048} aria-label={`Description for ${r.name}`} className={`${input} w-full resize-y text-[12px] leading-5`} />
           </Field>
           <div className="min-w-0 space-y-1">
-            <span className="block text-[11px] text-subtle">The server&apos;s own description</span>
-            <pre aria-label={`The server's description of ${r.name}`} className="max-h-40 overflow-auto rounded-md border border-line bg-bg px-2 py-1.5 font-mono text-[11px] leading-5 whitespace-pre-wrap break-words text-muted">
+            <span className="block text-[12px] text-subtle">The server&apos;s own description</span>
+            <pre aria-label={`The server's description of ${r.name}`} className="max-h-40 overflow-auto rounded-md border border-line-2 bg-raised px-2 py-1.5 font-mono text-[12px] leading-5 whitespace-pre-wrap break-words text-muted">
               {own ? seen(own) : "It has none."}
             </pre>
           </div>
@@ -1289,7 +1301,7 @@ function Findings({ r, listedAs, acknowledged, onAcknowledge }: { r: ReviewRow; 
 }
 
 function Definition({ r }: { r: ReviewRow }) {
-  const pre = "max-h-96 overflow-auto border-t border-line bg-bg px-3 py-2 font-mono text-[11px] leading-5 whitespace-pre-wrap break-words";
+  const pre = "max-h-96 overflow-auto border-t border-line bg-bg px-3 py-2 font-mono text-[12px] leading-5 whitespace-pre-wrap break-words";
   if (r.state === "skipped") return <p className="border-t border-line px-3 py-2 text-subtle">roll can&apos;t pin it as it&apos;s listed, so it&apos;s never offered.</p>;
   if (r.state === "changed") {
     const lines = diffLines(definitionText(r.pinned, r.kind), definitionText(r.now, r.kind));
@@ -1359,7 +1371,7 @@ function EnterpriseSignIn({
   const name = (id: string) => connections?.find((c) => c.id === id)?.name ?? id;
   return (
     <section aria-label={`${upstream.name}'s enterprise sign-in`} className="space-y-2">
-      <h3 className="text-[11px] text-subtle">Enterprise sign-in</h3>
+      <h3 className="text-[12px] text-subtle">Enterprise sign-in</h3>
       <p className="text-subtle">
         {ema ? (
           <>
@@ -1437,7 +1449,7 @@ function Connected({ upstream }: { upstream: Upstream }) {
   if (!list) return <ErrorNote error={error} />;
   return (
     <div className="space-y-2">
-      <h3 className="text-[11px] text-subtle">Who is connected</h3>
+      <h3 className="text-[12px] text-subtle">Who is connected</h3>
       {list.length === 0 ? (
         <p className="text-subtle">Nobody yet.</p>
       ) : (

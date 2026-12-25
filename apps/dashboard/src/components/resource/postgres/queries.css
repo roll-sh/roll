@@ -1,0 +1,367 @@
+/* Queries: what runs now, and what was slow. */
+.pg-split {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+}
+.pg-queries {
+  container: pgq / inline-size;
+  flex: 1;
+  min-width: 0;
+  padding: 0 calc(var(--pad) - 12px) 28px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.pg-queries section > header {
+  display: flex;
+  align-items: center;
+  height: 52px;
+  gap: 14px;
+  padding: 0 12px;
+}
+.pg-queries section + section > header {
+  margin-top: 14px;
+}
+.pg-queries h2 {
+  margin-right: auto;
+  font-size: 14px;
+  font-weight: 560;
+  letter-spacing: -0.02em;
+}
+.pg-queries header small[data-bad] {
+  color: var(--danger);
+}
+.pg-queries header small {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+/* Its words end where the rows do. */
+.pg-queries header .rp-place {
+  gap: 7px;
+  margin-right: -9px;
+}
+.pg-queries [data-query] {
+  display: grid;
+  align-items: center;
+  width: 100%;
+  height: 42px;
+  gap: 16px;
+  padding: 0 12px;
+  border-radius: 8px;
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.pg-queries [data-query]:is(:hover, [aria-expanded="true"]) {
+  background: color-mix(in srgb, var(--fg) 4.5%, transparent);
+}
+.pg-queries [data-query]:active {
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+.pg-sql {
+  overflow: hidden;
+  color: var(--soft);
+  font: 12.5px/20px var(--font-geist-mono);
+  text-align: left;
+  text-overflow: ellipsis;
+}
+.pg-sql [data-kind="key"] {
+  color: var(--muted);
+}
+.pg-sql [data-kind="name"] {
+  color: var(--fg);
+}
+.pg-sql [data-kind="value"] {
+  color: var(--subtle);
+}
+.pg-liverow {
+  display: grid;
+  grid-template-columns: 7px minmax(0, 1fr) auto 84px;
+  column-gap: 16px;
+  padding: 0 12px;
+}
+.pg-queries .pg-live {
+  grid-area: 1 / 1 / 2 / -1;
+  grid-template-columns: subgrid;
+  width: auto;
+  margin: 0 -12px;
+}
+.pg-live > small {
+  grid-column: -2;
+}
+/* Over the row, which opens the query itself. */
+.pg-heldby {
+  position: relative;
+  grid-area: 1 / 3;
+  align-self: center;
+  color: var(--accent);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.pg-heldby::after {
+  content: "";
+  position: absolute;
+  inset: -8px -6px;
+}
+.pg-heldby:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.pg-live > i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.pg-live[data-tone="waits"] > i {
+  background: none;
+  box-shadow: inset 0 0 0 1.5px var(--muted);
+}
+.pg-live[data-tone="danger"] > i {
+  background: var(--danger);
+}
+.pg-live[data-tone="danger"] > span {
+  color: var(--danger);
+}
+.pg-live > em {
+  overflow: hidden;
+  color: var(--muted);
+  font-style: normal;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+.pg-live > small {
+  font-size: 13px;
+}
+.pg-none {
+  padding: 10px 12px 16px;
+  color: var(--muted);
+}
+.pg-slow {
+  grid-template-columns: minmax(0, 1fr) 76px 88px clamp(120px, 18cqw, 220px);
+}
+.pg-slow > span:last-child {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+.pg-slow > .pg-unread {
+  overflow: hidden;
+  color: var(--muted);
+  font-style: normal;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+.pg-unread > b {
+  color: var(--fg);
+}
+/* Nothing for a moment, since it's mostly there by then. */
+.pg-coming {
+  width: min(46%, 340px);
+  height: 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  animation: pg-late 120ms 250ms both;
+}
+@keyframes pg-late {
+  from {
+    opacity: 0;
+  }
+}
+.pg-slow b {
+  min-width: 48px;
+  font-weight: inherit;
+}
+.pg-slow > span em {
+  flex: 1;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+}
+.pg-slow > span em i {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--kind) 62%, var(--raised));
+  transform-origin: 0 0;
+}
+.pg-queries .pg-slowhead {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 76px 88px clamp(120px, 18cqw, 220px);
+  gap: 16px;
+}
+.pg-slowhead > h2 {
+  margin: 0;
+}
+.pg-slowhead > button {
+  display: flex;
+  grid-row: 1;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-height: 26px;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms;
+}
+.pg-slowhead > button:nth-last-child(3) {
+  grid-column: 3;
+}
+.pg-slowhead > button:nth-last-child(2) {
+  grid-column: 4;
+}
+.pg-slowhead > button:last-child {
+  grid-column: 5;
+}
+.pg-slowhead > button:is(:hover, [aria-pressed="true"]) {
+  color: var(--fg);
+}
+.pg-slowhead svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.5;
+}
+.pg-queries .rp-say {
+  min-height: 300px;
+}
+.pg-again {
+  font-variant-numeric: tabular-nums;
+}
+.pg-again [data-turning] {
+  animation: pg-turn 0.8s linear infinite;
+}
+
+/* One of them, whole */
+.pg-whole {
+  margin: 0 -8px 14px;
+  padding: 12px 14px;
+  overflow: auto;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.pg-whole .pg-sql {
+  overflow: visible;
+}
+.pg-only {
+  color: var(--muted);
+}
+.rp-beside .rp-button + .pg-why {
+  margin-top: 12px;
+}
+.pg-facts {
+  margin-bottom: 18px;
+}
+.pg-facts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 34px;
+  padding: 7px 0;
+}
+.pg-facts > div + div {
+  border-top: 1px solid var(--line);
+}
+.pg-facts dt {
+  flex: none;
+  color: var(--muted);
+}
+.pg-facts dd {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.pg-facts .pg-follow {
+  margin-left: 12px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pg-again [data-turning] {
+    animation: none;
+  }
+}
+@media (pointer: coarse) {
+  .pg-slowhead > button {
+    min-height: 40px;
+  }
+}
+@container pgq (max-width: 620px) {
+  .pg-queries [data-query] {
+    height: auto;
+    min-height: 58px;
+    gap: 2px 12px;
+    padding-block: 9px;
+  }
+  .pg-liverow {
+    grid-template-columns: 7px minmax(0, 1fr) auto;
+    column-gap: 12px;
+  }
+  .pg-queries .pg-live {
+    grid-row: 1 / 3;
+    grid-template-rows: subgrid;
+  }
+  .pg-live > small {
+    grid-row: 2;
+  }
+  .pg-heldby {
+    grid-area: 2 / 2;
+    justify-self: start;
+    align-self: start;
+    padding-bottom: 9px;
+  }
+  .pg-live > :is(code, em) {
+    grid-column: 2 / 4;
+  }
+  .pg-live > span {
+    grid-column: 2;
+    justify-self: start;
+    color: var(--muted);
+  }
+  .pg-slow {
+    grid-template-columns: 1fr auto auto;
+  }
+  .pg-slow > :is(code, .pg-unread, .pg-coming) {
+    grid-column: 1 / 4;
+  }
+  .pg-slow > span {
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .pg-slow > span:nth-child(2) {
+    text-align: left;
+  }
+  .pg-slow > span:nth-child(2)::after {
+    content: " calls";
+  }
+  .pg-slow > span[data-one]::after {
+    content: " call";
+  }
+  .pg-slow > span em {
+    display: none;
+  }
+  .pg-slow > span:last-child {
+    min-width: 66px;
+  }
+  .pg-queries .pg-slowhead {
+    display: flex;
+    gap: 12px;
+  }
+  .pg-slowhead > h2 {
+    margin-right: auto;
+  }
+  .pg-slowhead .pg-search {
+    display: none;
+  }
+}

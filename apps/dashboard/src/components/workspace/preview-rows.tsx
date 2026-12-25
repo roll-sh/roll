@@ -1,10 +1,11 @@
-import { ExternalLink } from "lucide-react";
+import "./previews.css";
+import { ArrowUpRight, Search } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { counts, matches, openNotes, SHOW_LABEL, type PreviewShow } from "@/lib/preview-filter";
-import { checkSummary, openUrl, previewsApi, screenshotUrl, type Preview } from "@/lib/previews-api";
+import { counts, openNotes, SHOW_LABEL, type PreviewShow } from "@/lib/preview-filter";
+import { checkSummary, openUrl, previewsApi, screenshotUrl, type Preview, type PreviewState } from "@/lib/previews-api";
 import { host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
 
-// A preview's row and a list's filter: a project's Previews tab and "Your previews" across projects.
+// A preview's card and a list's filter: a project's Previews tab and "Your previews" across projects.
 
 /** The list's filter shows once a project has this many previews. */
 export const FILTER_FROM = 4;
@@ -14,15 +15,18 @@ export const FILTER_FROM = 4;
 export function ListFilter({ list, text, show, onText, onShow }: { list: Preview[]; text: string; show: PreviewShow; onText: (t: string) => void; onShow: (s: PreviewShow) => void }) {
   const n = counts(list);
   return (
-    <div className="mt-4 flex flex-wrap items-center gap-2">
-      <input
-        value={text}
-        onChange={(e) => onText(e.target.value)}
-        placeholder="Filter by title, branch or #number"
-        aria-label="Filter previews"
-        className="h-7 w-[min(260px,100%)] rounded-md border border-line-2 bg-raised px-2 text-[12px] text-fg placeholder:text-subtle inset-shadow-highlight outline-none focus:border-accent/60"
-      />
-      <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Show">
+    <div className="mt-6 flex flex-wrap items-center gap-2">
+      <label className="flex h-9 w-[min(280px,100%)] items-center gap-2 rounded-lg border border-line-2 bg-raised px-3 text-subtle transition-colors focus-within:border-accent/60">
+        <Search className="size-4 shrink-0" strokeWidth={1.5} />
+        <input
+          value={text}
+          onChange={(e) => onText(e.target.value)}
+          placeholder="Find by title, branch or number"
+          aria-label="Filter previews"
+          className="min-w-0 flex-1 bg-transparent text-[13px] text-fg outline-none placeholder:text-subtle"
+        />
+      </label>
+      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Show">
         {(Object.keys(SHOW_LABEL) as PreviewShow[])
           .filter((s) => s === "all" || n[s] > 0)
           .map((s) => (
@@ -30,15 +34,22 @@ export function ListFilter({ list, text, show, onText, onShow }: { list: Preview
               key={s}
               onClick={() => onShow(s)}
               aria-pressed={show === s}
-              className={`h-7 rounded-md border px-2 text-[11.5px] transition-colors ${show === s ? "border-line-3 bg-fg/[0.07] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
+              className={`flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12.5px] transition-colors ${show === s ? "border-line-3 bg-fg/[0.08] font-medium text-fg" : "border-line-2 text-muted hover:border-line-3 hover:text-fg"}`}
             >
-              {SHOW_LABEL[s]} <span className="font-mono text-subtle">{n[s]}</span>
+              {SHOW_LABEL[s]} <span className="font-normal text-subtle tabular-nums">{n[s]}</span>
             </button>
           ))}
       </div>
     </div>
   );
 }
+
+/** The cards' grid: as many across as fit. */
+export const previewGrid = "mt-5 grid grid-cols-[repeat(auto-fill,minmax(min(280px,100%),1fr))] gap-4";
+
+/** A card's short facts, quiet unless one asks for somebody. */
+const tag = (tone: "plain" | "accent" | "danger" = "plain") =>
+  `inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2.5 text-[12px] tabular-nums ${tone === "accent" ? "bg-accent/12 text-accent" : tone === "danger" ? "bg-danger/12 text-danger" : "bg-fg/[0.06] text-soft"}`;
 
 /** Its pages differ from main's and nobody has accepted them yet (the `roll/visual` review). */
 export const toReview = (p: Preview) => p.visual_review?.state === "changed" && p.desired !== "deleted";
@@ -49,7 +60,7 @@ function NewAgainstMain({ preview: p }: { preview: Preview }) {
   const { added } = checkSummary(p);
   if (!added || !p.base_change) return null;
   return (
-    <span className="shrink-0 rounded border border-danger/40 px-1 text-[10.5px] text-danger" title={`Its first page has ${added} ${added === 1 ? "problem" : "problems"} ${p.base_change.branch}'s doesn't: open it for which`}>
+    <span className={tag("danger")} title={`Its first page has ${added} ${added === 1 ? "problem" : "problems"} ${p.base_change.branch}'s doesn't: open it for which`}>
       {added} new {added === 1 ? "problem" : "problems"}
     </span>
   );
@@ -62,10 +73,10 @@ function OpenNotes({ preview: p }: { preview: Preview }) {
   if (!open) return null;
   return (
     <span
-      className={`shrink-0 rounded border px-1 text-[10.5px] ${unanswered ? "border-accent/40 text-accent" : "border-line-2 text-muted"}`}
+      className={tag(unanswered ? "accent" : "plain")}
       title={`${open} open ${open === 1 ? "note" : "notes"} on its pages${unanswered ? `, ${unanswered} nobody has answered` : ""}: Notes lists them`}
     >
-      <span className="font-mono tabular-nums">{open > 99 ? "99+" : open}</span> {open === 1 ? "note" : "notes"}
+      {open > 99 ? "99+" : open} {open === 1 ? "note" : "notes"}
     </span>
   );
 }
@@ -75,27 +86,26 @@ function OpenNotes({ preview: p }: { preview: Preview }) {
 function WaitingOn({ preview: p }: { preview: Preview }) {
   const w = p.waiting;
   if (!w) return null;
-  const tag = "shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-soft";
   return (
     <>
       {w.sign_off && (
-        <span className={tag} title="Its preview asks you to sign off on it at its latest push">
+        <span className={tag()} title="Its preview asks you to sign off on it at its latest push">
           sign-off asked
         </span>
       )}
       {w.review && (
-        <span className={tag} title="Its change asks you for a review of its latest push">
+        <span className={tag()} title="Its change asks you for a review of its latest push">
           review asked
         </span>
       )}
       {w.assigned > 0 && (
-        <span className={tag} title={`${w.assigned} open ${w.assigned === 1 ? "note is" : "notes are"} assigned to you`}>
-          <span className="font-mono tabular-nums">{w.assigned}</span> assigned
+        <span className={tag()} title={`${w.assigned} open ${w.assigned === 1 ? "note is" : "notes are"} assigned to you`}>
+          {w.assigned} assigned
         </span>
       )}
       {w.mentions > 0 && (
-        <span className={tag} title={`${w.mentions} open ${w.mentions === 1 ? "note mentions" : "notes mention"} you and you haven't answered`}>
-          <span className="font-mono tabular-nums">{w.mentions}</span> {w.mentions === 1 ? "mention" : "mentions"}
+        <span className={tag()} title={`${w.mentions} open ${w.mentions === 1 ? "note mentions" : "notes mention"} you and you haven't answered`}>
+          {w.mentions} {w.mentions === 1 ? "mention" : "mentions"}
         </span>
       )}
     </>
@@ -151,7 +161,7 @@ function RecentErrors({ preview: p }: { preview: Preview }) {
   return (
     <span ref={ref} className="contents">
       {count > 0 && (
-        <span className="shrink-0 rounded border border-danger/40 px-1 font-mono text-[10.5px] text-danger tabular-nums" title={`${count} ${count === 1 ? "error" : "errors"} in its output in the last hour: open it for which`}>
+        <span className={tag("danger")} title={`${count} ${count === 1 ? "error" : "errors"} in its output in the last hour: open it for which`}>
           {count > 999 ? "999+" : count} {count === 1 ? "error" : "errors"}
         </span>
       )}
@@ -159,20 +169,45 @@ function RecentErrors({ preview: p }: { preview: Preview }) {
   );
 }
 
-/** A preview's row in a list: its state, title, what it's of, what waits on it, its services' links
- * and its cost. `project`: the project's name, on a list across projects. */
-export function PreviewRow({ preview: p, open, onOpen, project }: { preview: Preview; open: boolean; onOpen: () => void; project?: string }) {
+/** A preview in a list: its page as it looks, its state and title, what it's of, what waits on it and
+ * its services' links. `project`: the project's name, on a list across projects. */
+export function PreviewCard({ preview: p, open, onOpen, project }: { preview: Preview; open: boolean; onOpen: () => void; project?: string }) {
   const what = previewOf(p);
+  const up = p.state === "ready" || p.state === "sleeping";
   return (
-    <li className={`relative border-t border-line first:border-t-0 transition-colors ${open ? "bg-fg/[0.06] [&_.text-subtle]:text-muted" : "hover:bg-fg/[0.03]"}`}>
-      <button onClick={onOpen} aria-label={`${p.title}: ${STATE_LABEL[p.state]}`} className="absolute inset-0 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-accent" />
-      <div className="pointer-events-none relative px-3 py-2.5">
-        <div className="flex items-center gap-2 text-[13px]">
+    <li
+      data-family="build"
+      className={`group relative flex min-w-0 flex-col overflow-hidden rounded-xl border bg-raised inset-shadow-highlight transition-colors ${open ? "border-[color-mix(in_oklab,var(--family)_60%,transparent)]" : "border-line-2 hover:border-line-3"}`}
+    >
+      <button
+        onClick={onOpen}
+        aria-label={`${p.title}: ${STATE_LABEL[p.state]}`}
+        className="absolute inset-0 z-10 rounded-xl outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-accent"
+      />
+      <Shot preview={p} />
+      <div className="flex flex-1 flex-col p-4">
+        <p className="flex items-center gap-2 text-[12.5px] text-muted" title={up ? `Last used ${new Date(p.last_active_at).toLocaleString()}` : undefined}>
           <StateDot state={p.state} />
-          <span title={p.title} className="min-w-0 truncate font-medium text-soft">{p.title}</span>
-          {what && <span className="shrink-0 font-mono text-[11px] text-muted">{what}</span>}
+          <span>{STATE_LABEL[p.state]}</span>
+          {up && <span className="ml-auto text-subtle">{since(p.last_active_at)}</span>}
+        </p>
+        <p title={p.title} className="mt-2 line-clamp-2 text-[15px] leading-snug font-medium tracking-[-0.015em] text-pretty text-fg">
+          {p.title}
+        </p>
+        <p className="mt-1 flex min-w-0 gap-1.5 text-[12.5px] text-subtle">
+          {what && <span className="max-w-[60%] shrink-0 truncate text-muted">{what}</span>}
+          {project && (
+            <span title={`In ${project}`} className="max-w-[50%] shrink-0 truncate text-muted">
+              {project}
+            </span>
+          )}
+          <span title={p.repo} className="min-w-0 truncate">
+            {p.repo}
+          </span>
+        </p>
+        <div className="mt-3 flex flex-wrap gap-1.5 empty:hidden">
           {toReview(p) && (
-            <span className="shrink-0 rounded border border-accent/40 px-1 text-[10.5px] text-accent" title={`Differs from ${p.visual_review?.branch} by ${Math.max(p.visual_review?.percent ?? 0, 0.1).toFixed(1)}%: waiting for a visual review`}>
+            <span className={tag("accent")} title={`Differs from ${p.visual_review?.branch} by ${Math.max(p.visual_review?.percent ?? 0, 0.1).toFixed(1)}%: waiting for a visual review`}>
               to review
             </span>
           )}
@@ -181,59 +216,63 @@ export function PreviewRow({ preview: p, open, onOpen, project }: { preview: Pre
           <OpenNotes preview={p} />
           <RecentErrors preview={p} />
           {p.reported_by && (
-            <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-muted" title={`${p.reported_by} reports this pull request (its roll/preview status and comment); this preview says nothing there`}>
+            <span className={tag()} title={`${p.reported_by} reports this pull request (its roll/preview status and comment); this preview says nothing there`}>
               quiet
             </span>
           )}
           {p.baseline && (
-            <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-muted" title="roll keeps it to compare the project's pull requests with">
+            <span className={tag()} title="roll keeps it to compare the project's pull requests with">
               baseline
             </span>
           )}
-          {project && <span title={`In ${project}`} className="min-w-0 shrink-0 truncate text-[11px] text-muted max-w-[160px]">{project}</span>}
-          <span title={p.repo} className="min-w-0 truncate font-mono text-[11px] text-subtle max-sm:hidden">{p.repo}</span>
-          <span className="ml-auto shrink-0 text-[11px] text-subtle" title={new Date(p.last_active_at).toLocaleString()}>
-            {p.state === "ready" || p.state === "sleeping" ? `${STATE_LABEL[p.state]} · ${since(p.last_active_at)}` : STATE_LABEL[p.state]}
-          </span>
-          {p.screenshot_at ? <Thumb id={p.id} at={p.screenshot_at} /> : null}
         </div>
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 pl-3.5">
+        <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-4">
           {p.services.map((s) =>
             s.worker ? (
-              <span key={s.name} className="flex min-h-6 min-w-0 items-center gap-1 font-mono text-[11px] text-muted">
-                {s.name}
+              <span key={s.name} className="flex h-7 min-w-0 items-center gap-1.5 px-1 text-[12.5px] text-muted">
+                <span className="truncate">{s.name}</span>
                 <span className="text-subtle">worker</span>
               </span>
             ) : (
-            <a
-              key={s.name}
-              href={openUrl(s)}
-              target="_blank"
-              rel="noreferrer"
-              className="pointer-events-auto flex min-h-6 min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline"
-              aria-label={`Open ${s.name}`}
-            >
-              <span className="text-muted">{s.name}</span>
-              <span className="max-w-[300px] truncate">{host(s.url)}</span>
-              <ExternalLink className="size-3.5 shrink-0" strokeWidth={1.5} />
-            </a>
+              <a
+                key={s.name}
+                href={openUrl(s)}
+                target="_blank"
+                rel="noreferrer"
+                title={host(s.url)}
+                className="relative z-20 flex h-7 max-w-full min-w-0 items-center gap-1 rounded-md border border-line-2 bg-panel-2 pr-1.5 pl-2.5 text-[12.5px] font-medium text-soft transition-colors hover:border-line-3 hover:text-fg"
+                aria-label={`Open ${s.name}`}
+              >
+                <span className="truncate">{s.name}</span>
+                <ArrowUpRight className="size-3.5 shrink-0 text-subtle" strokeWidth={1.75} />
+              </a>
             ),
           )}
-          {!p.services.length && <span className="text-[11px] text-subtle">{p.no_services ? `No services: ${p.no_services.why.replace(/^no services: /, "")}` : "No services"}</span>}
-          <span className="ml-auto font-mono text-[10.5px] text-subtle tabular-nums">
-            {money(p.cost.sleeping_usd_month)}/mo asleep · {money(p.cost.active_usd_hour)}/h active · {money(p.cost.month_to_date_usd)} so far
+          {!p.services.length && <span className="text-[12.5px] text-subtle">{p.no_services ? `No services: ${p.no_services.why.replace(/^no services: /, "")}` : "No services"}</span>}
+          <span className="ml-auto text-[12.5px] text-subtle tabular-nums" title={`${money(p.cost.sleeping_usd_month)} a month asleep, ${money(p.cost.active_usd_hour)} an hour while it runs`}>
+            {money(p.cost.month_to_date_usd)}
           </span>
         </div>
-        {p.error && <p className="mt-1 truncate pl-3.5 text-[11.5px] text-danger">{p.error}</p>}
       </div>
     </li>
   );
 }
 
-/** The first service's page, small, beside the row (the preview's screenshot). */
-function Thumb({ id, at }: { id: string; at: number }) {
+/** What stands where the page isn't: what's happening to it. */
+const NO_SHOT: Partial<Record<PreviewState, string>> = {
+  queued: "Waiting its turn",
+  awaiting_approval: "Someone has to approve this one first",
+  creating: "Making it",
+  updating: "Updating it",
+  deleting: "Deleting it",
+};
+
+/** The first service's page (the preview's screenshot), or a board of dots until there is one. */
+function Shot({ preview: p }: { preview: Preview }) {
   const [src, setSrc] = useState<string | null>(null);
+  const { id, screenshot_at: at } = p;
   useEffect(() => {
+    if (!at) return setSrc(null);
     let url: string | null = null;
     let live = true;
     screenshotUrl(id).then(
@@ -249,6 +288,22 @@ function Thumb({ id, at }: { id: string; at: number }) {
       if (url) URL.revokeObjectURL(url);
     };
   }, [id, at]);
-  if (!src) return null;
-  return <img src={src} alt="" className="h-9 w-14 shrink-0 rounded border border-line-2 object-cover object-top max-sm:hidden" />;
+  const busy = p.state === "creating" || p.state === "updating";
+  return (
+    <div className="preview-shot relative grid aspect-[16/9] place-items-center overflow-hidden border-b border-line bg-canvas" data-busy={busy || undefined} data-failed={p.state === "failed" || undefined} data-page={(src && p.state !== "failed") || undefined}>
+      {src && p.state !== "failed" ? (
+        <img src={src} alt="" className={`absolute inset-0 size-full object-cover object-top transition-opacity duration-300 ${p.state === "sleeping" ? "opacity-55 group-hover:opacity-100" : ""}`} />
+      ) : p.error ? (
+        <p title={p.error} className="relative line-clamp-4 max-w-[34ch] px-5 text-center text-[13px] leading-snug text-pretty text-danger">
+          {p.error}
+        </p>
+      ) : (
+        NO_SHOT[p.state] && (
+          <p className="relative px-6 text-[13px] text-muted">
+            <span className={busy ? "shimmer" : ""}>{NO_SHOT[p.state]}</span>
+          </p>
+        )
+      )}
+    </div>
+  );
 }

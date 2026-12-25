@@ -29,7 +29,7 @@ export function MachineRoleFilter({ data, filter, onChange }: { data: AgentsData
         className={`flex h-7 items-center gap-1 rounded-md px-2 text-[12px] transition-colors duration-150 hover:bg-fg/[0.05] hover:text-fg data-popup-open:bg-fg/[0.07] ${picked ? "text-fg" : "text-subtle"}`}
       >
         <Tags className="size-3.5" strokeWidth={1.75} aria-hidden />
-        <span className="max-sm:sr-only @max-[520px]/views:sr-only">Roles</span>
+        <span className="max-sm:sr-only @max-[840px]/views:sr-only group-data-crowded/views:@max-[1200px]/views:sr-only">Roles</span>
         {picked > 0 && <span className="font-mono text-[10.5px] text-accent tabular-nums">{picked}</span>}
       </MenuTrigger>
       <MenuPopup align="end" sideOffset={6} className="min-w-48">

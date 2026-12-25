@@ -62,21 +62,22 @@ export function useProjectDrift(project: WorkspaceProject, services: Service[] |
   return drift;
 }
 
-/** The project's drift as header pills: each opens its repo's import, applied to this project. */
-export function ProjectDrift({ project, services }: { project: WorkspaceProject; services: Service[] | null }) {
-  const drift = useProjectDrift(project, services);
+export const driftHref = (d: Drift, project: string) => `/dashboard/deploy?repo=${encodeURIComponent(d.repo)}&project=${encodeURIComponent(project)}`;
+
+/** The project's drift, in its header: each opens its repo's import, applied to this project. */
+export function ProjectDrift({ project, drift }: { project: string; drift: readonly Drift[] }) {
   return (
     <>
       {drift.map((d) => (
         <Link
           key={d.repo}
-          href={`/dashboard/deploy?repo=${encodeURIComponent(d.repo)}&project=${encodeURIComponent(project.id)}`}
-          className="flex h-7 items-center gap-1.5 rounded-md border border-accent/40 px-2 text-[12px] text-muted transition-colors hover:text-fg"
-          title={`${d.repo}'s roll.toml declares ${d.missing.join(", ")}, which this project doesn't have yet: review and apply`}
+          href={driftHref(d, project)}
+          className="flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] whitespace-nowrap text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
+          title={`${d.missing.join(", ")}: in ${d.repo}'s roll.toml and not here yet`}
         >
-          <FileText className="size-3.5 text-accent" strokeWidth={1.5} />
-          <span className="max-md:hidden">roll.toml:</span>
-          <span className="font-mono text-[11px] text-accent">{d.missing.length} new</span>
+          <FileText className="size-3.5" strokeWidth={1.5} />
+          {d.missing.length === 1 ? "1 change" : `${d.missing.length} changes`}
+          <span className="-ml-0.5 max-md:hidden">in roll.toml</span>
         </Link>
       ))}
     </>

@@ -1,0 +1,1136 @@
+/* Tasks: what runs, what failed, and what's next. */
+.tk {
+  display: flex;
+  flex-direction: column;
+  max-width: 1710px;
+  min-height: 100%;
+  margin-inline: auto;
+  padding: 0 var(--pad) 40px;
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.tk h2,
+.tk-pop h2 {
+  font-size: 15px;
+  font-weight: 570;
+  letter-spacing: -0.02em;
+}
+.tk h2 small {
+  margin-left: 7px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.tk-quiet {
+  color: var(--muted);
+  font-size: 12.5px;
+  text-wrap: pretty;
+}
+.tk-quiet a[target] {
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 3px;
+}
+.tk-quiet a[target]:hover {
+  text-decoration-color: currentColor;
+}
+.tk-none {
+  margin-top: 14px;
+}
+.tk [data-bad],
+.tk-one [data-bad] {
+  color: var(--danger);
+}
+.tk .rp-button,
+.tk-one .rp-button {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+:is(.tk, .tk-one) .rp-button:not([data-main]) {
+  background: none;
+}
+.tk .rp-place,
+.tk-one .rp-place {
+  font-size: 12.5px;
+}
+.tk .rp-place[aria-pressed="true"],
+.tk-ways .rp-place[aria-pressed="true"],
+.tk-often [aria-pressed="true"],
+.tk-pop .rp-place[aria-pressed="true"] {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.tk-top {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
+  min-height: var(--over);
+}
+.tk-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+}
+.tk-title .rp-place {
+  gap: 3px;
+  margin-right: -9px;
+}
+.tk .rc-chart {
+  flex: 1 0 auto;
+}
+/* Narrower, its numbers stand over it and need the room. */
+@container rb (min-width: 676px) {
+  .tk .rc-chart {
+    max-height: 420px;
+  }
+}
+.tk .tk-sending {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  height: 276px;
+  margin: 24px 0 14px;
+}
+.tk-both {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+  gap: clamp(28px, 3.6cqw, 62px);
+  margin-top: 26px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line-2);
+}
+
+/* Functions and their last runs */
+.tk-rows {
+  margin: 6px -10px 0;
+}
+.tk-rows > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 118px 104px;
+  gap: 18px;
+  align-items: center;
+  min-height: 48px;
+  padding-right: 10px;
+  border-radius: 8px;
+  transition: background-color 120ms;
+}
+.tk-rows > li:hover,
+.tk-next a:hover {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.tk-fn {
+  display: grid;
+  align-content: center;
+  align-self: stretch;
+  min-width: 0;
+  padding: 4px 0 4px 10px;
+  border-radius: 8px;
+}
+.tk-fn > *,
+.tk-next a > span > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tk strong {
+  font-weight: 500;
+}
+.tk-fn span,
+.tk-next a > span > span {
+  min-height: 1.4em;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.tk-rows em,
+.tk-next em {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-style: normal;
+  text-align: right;
+  white-space: nowrap;
+}
+.tk-rows .rp-button {
+  justify-self: end;
+}
+.tk-strip {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 2px;
+  height: 22px;
+}
+.tk-strip i {
+  flex: none;
+  width: 4px;
+  border-radius: 1px;
+  background: var(--kind);
+  opacity: 0.72;
+}
+.tk-strip i[data-is="failed"] {
+  background: var(--danger);
+  opacity: 1;
+}
+.tk-strip i[data-is="canceled"] {
+  background: var(--subtle);
+}
+.tk-strip i:is([data-is="running"], [data-is="queued"], [data-is="waiting"]) {
+  background: color-mix(in oklab, var(--accent) 34%, transparent);
+  opacity: 1;
+}
+.tk-strip i[data-is="running"] {
+  background: var(--accent);
+}
+
+/* What comes next */
+.tk-next {
+  margin: 6px -10px 0;
+}
+.tk-next a {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: center;
+  min-height: 48px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  transition: background-color 120ms;
+}
+.tk-next a > span {
+  display: grid;
+  min-width: 0;
+}
+.tk-next time {
+  color: var(--soft);
+}
+
+/* Nothing here yet */
+.tk-first {
+  display: grid;
+  gap: 10px;
+  width: min(720px, 100%);
+  margin: auto;
+  padding: 32px 0;
+}
+.tk-first h2 {
+  font-size: 22px;
+  letter-spacing: -0.035em;
+}
+.tk-first p a {
+  color: var(--accent);
+}
+.tk-ways {
+  margin: 8px 0;
+}
+.tk-ways > [role="group"] {
+  display: flex;
+  gap: 2px;
+  margin: 0 -9px 10px;
+}
+.tk-code {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 10px 10px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+}
+.tk-code pre {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 0;
+  font: 12.5px / 1.65 var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+@container rb (width < 860px) {
+  .tk-both {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container rb (width < 620px) {
+  .tk .tk-sending {
+    height: auto;
+  }
+  .tk {
+    padding: 0 var(--pad) 32px;
+  }
+  .tk-rows > li {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .tk-rows .tk-strip {
+    display: none;
+  }
+}
+@media (pointer: coarse) {
+  .tk .rp-button,
+  .tk-one .rp-button {
+    height: 40px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tk * {
+    transition: none;
+  }
+}
+
+/* Lists */
+.tk-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.tk-filters:first-child {
+  margin-left: -9px;
+}
+.tk-filters:last-child {
+  gap: 8px;
+}
+.tk-find,
+.tk-chosen,
+.tk-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+.tk-find {
+  width: 200px;
+  cursor: text;
+}
+.tk-find:focus-within {
+  border-color: var(--accent);
+}
+:is(.tk-find, .tk-chosen, .tk-chip) svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--subtle);
+}
+.tk-find input {
+  flex: 1;
+  min-width: 0;
+  outline: none;
+}
+/* On a phone the kinds are one row that goes sideways, and what narrows them down fills the next. */
+@container rb (width < 620px) {
+  .tk-top:has(.tk-filters:first-child) {
+    padding-block: 10px;
+  }
+  .tk-top > .tk-filters:first-child {
+    flex: 1 0 100%;
+    flex-wrap: nowrap;
+    margin-inline: calc(-1 * var(--pad));
+    padding-inline: calc(var(--pad) - 9px);
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  .tk-top > .tk-filters:first-child > * {
+    flex: none;
+  }
+  .tk-top > .tk-filters:not(:first-child):has(.tk-find) {
+    flex: 1;
+    min-width: 0;
+    flex-wrap: nowrap;
+  }
+  .tk-filters .tk-find {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+}
+.tk-chosen,
+.tk-chip {
+  cursor: pointer;
+}
+.tk-chosen > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tk-chosen > svg {
+  margin-left: auto;
+}
+:is(.tk-chosen, .tk-chip):hover {
+  border-color: var(--line-3);
+}
+.tk-choose > div {
+  display: flex;
+  flex-direction: column;
+  width: min(340px, calc(100vw - 24px));
+  max-height: min(380px, 60vh);
+  outline: none;
+  font-size: 13px;
+}
+.tk-choose label {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  height: 40px;
+  padding: 0 13px;
+  border-bottom: 1px solid var(--line);
+}
+.tk-choose label svg,
+.tk-choose button svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--subtle);
+}
+.tk-choose input {
+  flex: 1;
+  min-width: 0;
+  outline: none;
+}
+.tk-choose [role="listbox"] {
+  padding: 5px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.tk-choose button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 34px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  text-align: left;
+  cursor: pointer;
+}
+.tk-choose button[data-cursor="true"] {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+}
+.tk-choose strong {
+  flex: none;
+  max-width: 62%;
+  overflow: hidden;
+  font-weight: 480;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tk-choose button span {
+  flex: 1;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tk-choose p {
+  padding: 14px 9px;
+  color: var(--muted);
+}
+.tk-runs {
+  margin: 0 -10px;
+}
+.tk-run {
+  display: grid;
+  grid-template-columns: 7px minmax(0, 1fr) minmax(0, 1.1fr) 84px 104px;
+  gap: 14px;
+  align-items: center;
+  min-height: 38px;
+  padding: 0 10px;
+  border-radius: 8px;
+  transition: background-color 120ms;
+}
+.tk-run:is(:hover, [aria-current]) {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.tk-run[aria-current] {
+  background: color-mix(in oklab, var(--fg) 7%, transparent);
+}
+.tk-run > :is(strong, span) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tk-run > :is(span, time) {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.tk-run > :is(span + span, time) {
+  text-align: right;
+  white-space: nowrap;
+}
+.tk-run.tk-line {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) 104px;
+}
+/* Who did something: nothing to open but what it names. */
+.tk-run.tk-who {
+  grid-template-columns: 200px minmax(0, 1fr) auto;
+  background: none;
+}
+.tk-mono {
+  font: 480 12.5px / 1.4 var(--font-geist-mono);
+  letter-spacing: -0.03em;
+}
+.tk-end {
+  padding: 16px 0 0;
+}
+/* How it went, as a dot */
+i[data-is]:is(.tk-run > i, .tk-said > i, .tk-steps i, .tk-line > i) {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--fg) 26%, transparent);
+}
+i[data-is="failed"]:is(.tk-run > i, .tk-said > i, .tk-steps i, .tk-line > i) {
+  background: var(--danger);
+}
+i[data-is="running"]:is(.tk-run > i, .tk-said > i, .tk-steps i, .tk-line > i) {
+  background: var(--accent);
+}
+i:is([data-is="waiting"], [data-is="queued"], [data-is="canceled"]):is(.tk-run > i, .tk-said > i, .tk-steps i, .tk-line > i) {
+  border: 1.5px solid color-mix(in oklab, var(--fg) 40%, transparent);
+  background: none;
+}
+i:is([data-is="waiting"], [data-is="queued"]):is(.tk-run > i, .tk-said > i, .tk-steps i, .tk-line > i) {
+  border-color: var(--accent);
+}
+
+/* One of them, next to the page */
+.tk-one {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  color: var(--soft);
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.tk-one h3 {
+  color: var(--fg);
+  font-weight: 540;
+}
+.tk-one a {
+  color: var(--fg);
+}
+.tk-who a {
+  color: var(--fg);
+}
+.tk-one dd a,
+.tk-who a,
+.tk-steps a {
+  text-decoration: underline;
+  text-decoration-color: var(--line-3);
+  text-underline-offset: 3px;
+}
+.tk-one dd a:hover,
+.tk-who a:hover,
+.tk-steps a:hover {
+  text-decoration-color: currentColor;
+}
+.tk-said {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.tk-said strong {
+  color: var(--fg);
+  font-weight: 540;
+}
+.tk-said .rp-place {
+  flex: none;
+  margin: 0 -9px 0 auto;
+}
+.tk-id {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: 28px;
+  margin-left: auto;
+  color: var(--muted);
+  font: 12px var(--font-geist-mono);
+  letter-spacing: -0.03em;
+  cursor: pointer;
+}
+.tk-id span {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tk-id svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+.tk-id:hover {
+  color: var(--fg);
+}
+.tk-steps {
+  position: relative;
+}
+.tk-steps li {
+  position: relative;
+  display: grid;
+  grid-template-columns: 7px minmax(0, auto) minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: baseline;
+  min-height: 36px;
+  padding: 8px 0;
+}
+.tk-steps li > i {
+  align-self: center;
+}
+.tk-steps li + li::before {
+  position: absolute;
+  top: -10px;
+  left: 3px;
+  height: 20px;
+  border-left: 1px solid var(--line-2);
+  content: "";
+}
+.tk-steps strong {
+  color: var(--fg);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.tk-steps :is(span, time) {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.tk-decide {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+.tk-whole {
+  display: grid;
+  gap: 14px;
+  padding: 12px 0;
+}
+.tk-held[data-bad] h3 {
+  color: var(--danger);
+}
+.tk-held pre {
+  max-height: 260px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  color: var(--soft);
+  font: 12px / 1.6 var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  white-space: pre-wrap;
+}
+.tk-facts > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 34px;
+  border-bottom: 1px solid var(--line);
+}
+.tk-facts > div:last-child {
+  border: 0;
+}
+.tk-facts dt {
+  flex: none;
+  color: var(--muted);
+}
+.tk-facts dd {
+  min-width: 0;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+.tk-folds {
+  border-block: 1px solid var(--line);
+}
+.tk-folds .ls-folded + .ls-folded {
+  border-top: 1px solid var(--line);
+}
+.tk-folds .ls-folded > button {
+  height: 42px;
+  font-size: 13px;
+}
+.tk-folds .ls-folded > div {
+  padding-left: 0;
+}
+.tk-calls a {
+  display: grid;
+  grid-template-columns: 1fr 80px auto;
+  gap: 12px;
+  align-items: center;
+  min-height: 32px;
+  color: var(--muted);
+}
+.tk-calls a:hover {
+  color: var(--fg);
+}
+.tk-calls a > :first-child:not([data-bad]) {
+  color: var(--fg);
+}
+@container rb (width < 760px) {
+  .tk-run {
+    grid-template-columns: 7px minmax(0, 1fr) auto;
+    gap: 0 12px;
+    padding-block: 8px;
+  }
+  .tk-run > strong + span {
+    grid-area: 2 / 2;
+  }
+  .tk-run > span + span {
+    grid-area: 2 / 3;
+  }
+  .tk-run > time {
+    grid-area: 1 / 3;
+  }
+}
+@media (pointer: coarse) {
+  .tk-find,
+  .tk-chosen,
+  .tk-chip {
+    height: 40px;
+  }
+  .tk-find input,
+  .tk-choose input {
+    font-size: 16px;
+  }
+}
+
+/* What failed */
+.tk-failed {
+  border-top: 1px solid var(--line);
+}
+.tk-failed > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 260px) 220px;
+  gap: 18px;
+  align-items: center;
+  min-height: 62px;
+  border-bottom: 1px solid var(--line);
+}
+.tk-failed .tk-fn {
+  padding-left: 0;
+}
+/* Why it stopped is read whole. */
+.tk-failed .tk-fn span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tk-failed .tk-fn:hover strong {
+  text-decoration: underline;
+  text-decoration-color: var(--line-3);
+  text-underline-offset: 3px;
+}
+.tk-failed li > span {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.tk-failed li > .rp-button,
+.tk-does {
+  justify-self: end;
+}
+.tk-does {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.tk .rp-button svg,
+.tk-one .rp-button svg,
+.tk-does svg {
+  width: 14px;
+  height: 14px;
+}
+.tk-under {
+  margin: 30px 0 10px;
+}
+.tk-fine {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  margin: auto;
+  color: var(--muted);
+}
+.tk-fine svg {
+  width: 16px;
+  height: 16px;
+}
+@container rb (width < 760px) {
+  .tk-failed > li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 14px;
+    padding-block: 10px;
+  }
+  .tk-failed > li > span:not(.tk-does) {
+    grid-area: 2 / 1;
+  }
+  .tk-failed > li > :is(.rp-button, .tk-does) {
+    grid-area: 1 / 2 / 3 / 3;
+  }
+}
+
+/* Schedules, functions, queues and topics: a line each */
+.tk-table {
+  border-top: 1px solid var(--line);
+}
+.tk-table > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.4fr) minmax(0, 0.9fr) 150px;
+  gap: 18px;
+  align-items: center;
+  min-height: 56px;
+  border-bottom: 1px solid var(--line);
+}
+.tk-table > li[data-here] {
+  position: relative;
+  isolation: isolate;
+}
+.tk-table > li[data-here]::before {
+  position: absolute;
+  inset: 0 -10px;
+  z-index: -1;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+  border-radius: 8px;
+  content: "";
+}
+.tk-table .tk-fn {
+  padding-left: 0;
+}
+.tk-table .tk-fn:hover strong {
+  text-decoration: underline;
+  text-decoration-color: var(--line-3);
+  text-underline-offset: 3px;
+}
+.tk-table > li > span {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tk-table > li[data-off] strong {
+  color: var(--muted);
+}
+.tk-table > li > .tk-does {
+  grid-column: -2;
+  overflow: visible;
+  margin-right: -9px;
+}
+.tk-group {
+  flex: none;
+  padding-bottom: 14px;
+}
+.tk-group .tk-top {
+  min-height: 60px;
+}
+.tk-low {
+  min-height: 48px;
+  padding-bottom: 8px;
+}
+
+/* Forms: in "Run", for a new schedule, and in an opened one */
+.tk-pop > * {
+  width: min(400px, calc(100vw - 24px));
+  max-height: min(640px, 80dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.tk-pop .tk-form {
+  padding: 16px;
+}
+.tk-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  font-size: 13px;
+}
+.tk-form > .rp-button {
+  justify-self: start;
+}
+.tk-form > .ls-choice {
+  justify-self: start;
+}
+.tk-form [data-bad] {
+  color: var(--danger);
+  text-wrap: pretty;
+}
+.tk-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.tk-field > span:first-child {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.tk-field > small {
+  color: var(--muted);
+  font-size: 12px;
+  text-wrap: pretty;
+}
+.tk-field > .ls-choice {
+  justify-self: start;
+}
+.tk-field > :is(.ls-text, .tk-chosen) {
+  width: 100%;
+}
+.tk-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
+  gap: 10px;
+}
+.tk-area {
+  width: 100%;
+  min-height: 84px;
+  padding: 8px 11px;
+  border: 1px solid var(--line-3);
+  border-radius: 8px;
+  outline: none;
+  font: 12.5px / 1.55 var(--font-geist-mono);
+  resize: vertical;
+}
+.tk-area:focus {
+  border-color: var(--accent);
+}
+.tk-often {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: -6px 0 0 -9px;
+}
+.tk-one .tk-edit {
+  align-items: baseline;
+  padding: 7px 0;
+}
+.tk-edit dd {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  justify-items: end;
+  flex: none;
+  width: 174px;
+}
+.tk-edit dd > :is(.ls-field, .tk-chosen),
+.tk-one .tk-edit .ls-text {
+  width: 100%;
+}
+.tk-one > .rp-place {
+  justify-self: start;
+  margin-left: -9px;
+}
+.tk-edit small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.tk-edit .tk-pair {
+  display: flex;
+  width: auto;
+  justify-content: end;
+  gap: 6px;
+}
+.tk-decide.tk-row {
+  display: flex;
+  flex-wrap: wrap;
+}
+.tk-one .rp-button[data-danger] {
+  color: var(--danger);
+}
+.tk-coming li {
+  display: flex;
+  justify-content: space-between;
+  min-height: 28px;
+  align-items: center;
+}
+.tk-coming li > :last-child {
+  color: var(--muted);
+}
+.tk-rules {
+  display: grid;
+  gap: 5px;
+  margin-top: 6px;
+}
+.tk-lately {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.tk-lately .rp-place {
+  margin-right: -9px;
+}
+.tk-once {
+  margin: 10px 0 4px;
+  color: var(--muted);
+}
+.tk-once b {
+  display: block;
+  color: var(--fg);
+  font-weight: 480;
+}
+.tk-once .tk-code {
+  margin-top: 8px;
+}
+.tk-why {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0 14px;
+}
+.tk-why p {
+  flex: 1 0 100%;
+  max-width: none;
+  font-size: 13px;
+}
+/* What a question names one by one. */
+.tk-left {
+  font-size: 13px;
+  color: var(--muted);
+}
+.tk-left ul {
+  margin-top: 8px;
+  max-height: 220px;
+  overflow: auto;
+}
+.tk-left li {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+}
+.tk-left li > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg);
+}
+.tk-left small {
+  flex: none;
+  font-size: 12px;
+}
+/* Something that takes more than one visit, with where it stands. */
+.ls-setting p.tk-other {
+  color: var(--fg);
+}
+.tk-task {
+  margin: 10px 0 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line-3);
+  border-radius: 10px;
+}
+.tk-task > p {
+  color: var(--soft);
+  font-size: 13px;
+  text-wrap: pretty;
+}
+.tk-task ol {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 12px;
+  counter-reset: step;
+}
+.tk-task ol > li {
+  position: relative;
+  padding-left: 30px;
+  font-size: 13px;
+  line-height: 20px;
+  counter-increment: step;
+}
+.tk-task ol > li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--fg) 9%, transparent);
+  font-size: 11.5px;
+  text-align: center;
+}
+.tk-task ol > li[data-done] {
+  color: var(--muted);
+}
+.tk-task ol > li[data-done]::before {
+  content: "\2713" / "Done";
+  color: var(--ok);
+}
+.tk-task ol > li > .ls-button {
+  display: flex;
+  margin-top: 8px;
+}
+.tk-task .ls-lines {
+  margin-top: 10px;
+}
+.tk-task .ls-line > span:not(.ls-gap) {
+  flex: 0 1 auto;
+  padding-block: 8px;
+  white-space: normal;
+}
+.tk-task small {
+  margin-top: 6px;
+  display: block;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+@container rb (width < 760px) {
+  .tk-table > li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 14px;
+    padding-block: 8px;
+  }
+  .tk-table > li > .tk-fn {
+    grid-area: 1 / 1;
+  }
+  .tk-table > li > span:not(.tk-does) {
+    grid-column: 1;
+  }
+  .tk-table > li > span:empty {
+    display: none;
+  }
+  .tk-table > li > .tk-does {
+    grid-area: 1 / 2;
+  }
+}
+@media (pointer: coarse) {
+  .tk-area,
+  .tk-form .ls-text {
+    font-size: 16px;
+  }
+}
+@container rb (width < 760px) {
+  .tk-run.tk-line {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .tk-run.tk-line > span {
+    grid-area: 2 / 1;
+  }
+  .tk-run.tk-line > time {
+    grid-area: 1 / 2;
+  }
+}
+.tk-at {
+  overflow-wrap: anywhere;
+}
+.tk-id svg {
+  width: 13px;
+  height: 13px;
+  color: var(--subtle);
+}

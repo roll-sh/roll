@@ -12,6 +12,8 @@ const DOT: Record<ResourceState, string> = {
   starting: "bg-accent animate-pulse motion-reduce:animate-none",
   missing: "bg-danger",
   failed: "bg-danger",
+  off: "bg-subtle",
+  closed: "bg-subtle",
 };
 
 interface Row {

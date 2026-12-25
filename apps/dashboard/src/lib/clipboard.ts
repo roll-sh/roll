@@ -61,7 +61,13 @@ export async function copySecret(value: string | Promise<string>): Promise<void>
 async function write(value: string | Promise<string>): Promise<string> {
   if (!navigator.clipboard) throw new Error("no clipboard");
   if (typeof value !== "string" && typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
-    await navigator.clipboard.write([new ClipboardItem({ "text/plain": value.then((v) => new Blob([v], { type: "text/plain" })) })]);
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": value.then((v) => new Blob([v], { type: "text/plain" })) })]);
+    } catch (e) {
+      // Safari says "not allowed" of a value that didn't come, too: then its own reason is the one to tell.
+      await value;
+      throw e;
+    }
     return value;
   }
   const v = await value;

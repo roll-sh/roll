@@ -229,6 +229,12 @@ export function firstShownCard(root: ParentNode = document): HTMLElement | null 
   return cards[0] ?? root.querySelector<HTMLElement>("[data-card]:not([data-leaving]):has([data-bot-chat])");
 }
 
+/** The row's classes once it's short of room (the other views in a menu, the filter an icon), then two lines, by the row's own width. */
+const TIGHT = {
+  plain: { line: "sm:@max-[430px]/views:h-auto sm:@max-[430px]/views:min-h-[43px] sm:@max-[430px]/views:flex-wrap sm:@max-[430px]/views:py-1", group: "sm:@max-[430px]/views:flex", small: "sm:@max-[430px]/views:[&>button]:px-1.5", min: "@max-[660px]/views:min-w-0", hidden: "@max-[660px]/views:hidden", block: "@max-[660px]/views:block", flex: "@max-[660px]/views:flex", srOnly: "@max-[660px]/views:sr-only", field: "@max-[660px]/views:w-7 @max-[660px]/views:min-w-7 @max-[660px]/views:focus-within:w-40 @max-[660px]/views:focus-within:min-w-40" },
+  crowded: { line: "sm:@max-[530px]/views:h-auto sm:@max-[530px]/views:min-h-[43px] sm:@max-[530px]/views:flex-wrap sm:@max-[530px]/views:py-1", group: "sm:@max-[530px]/views:flex", small: "sm:@max-[530px]/views:[&>button]:px-1.5", min: "@max-[1040px]/views:min-w-0", hidden: "@max-[1040px]/views:hidden", block: "@max-[1040px]/views:block", flex: "@max-[1040px]/views:flex", srOnly: "@max-[1040px]/views:sr-only", field: "@max-[840px]/views:w-7 @max-[840px]/views:min-w-7 @max-[840px]/views:focus-within:w-40 @max-[840px]/views:focus-within:min-w-40" },
+};
+
 /**
  * The views bar over the canvas: All and the owner's views as tabs (with how many threads and bots each
  * picks), a filter field and the filter editor, and saving what's filtered as a view. Keys (not
@@ -267,6 +273,9 @@ export function ViewsBar({
   const now = Date.now();
   const onAll = v.current.id === ALL;
   const draftActive = onAll && !isEmptyFilter(v.filter);
+  // A project's space or a filter to save takes room in the row: the rest folds sooner.
+  const crowded = !!focused || draftActive;
+  const tight = crowded ? TIGHT.crowded : TIGHT.plain;
 
   const { views, select } = v;
   const currentId = v.current.id;
@@ -352,11 +361,14 @@ export function ViewsBar({
   const move = (id: string, by: number) => v.update((d) => moveView(d, id, d.views.findIndex((x) => x.id === id) + by));
   const filters = filterCount(v.filter);
 
+  // One line while it fits. Two on a phone when more comes in (a project's space, a filter to save), and beside a conversation or
+  // settings that leave the canvas narrow: nothing is cut or out of reach.
   return (
-    <div ref={bar} className="@container/views chrome-in relative z-10 flex h-11 shrink-0 items-center gap-2 border-b border-line px-2" data-nodrag>
+    <div ref={bar} data-crowded={crowded || undefined} className="group/views @container/views chrome-in relative z-10 shrink-0 border-b border-line px-2" data-nodrag>
+      <div className={`flex h-[43px] items-center gap-1 max-sm:h-auto max-sm:min-h-[43px] max-sm:flex-wrap max-sm:py-1 ${tight.line}`}>
       {/* The tabs alone are the tablist (a tablist holds only tabs); the other-views menu and New view
           sit just after it, so they stay in reach however many views scroll. */}
-      <div className="relative flex min-w-36 flex-[1_1_auto] items-center gap-0.5 @max-[520px]/views:min-w-0">
+      <div className={`relative flex min-w-36 flex-[1_1_auto] items-center gap-0.5 sm:mr-1 ${tight.min}`}>
       <div ref={tabs} role="tablist" aria-label="Canvas views" className="relative flex min-w-0 shrink items-center gap-0.5 overflow-x-auto [scrollbar-width:none]">
         {/* The selected tab's raised look slides from tab to tab (it scrolls with them). */}
         <SlidingThumb selector="[data-tab][data-selected]" className="rounded-md border border-line-2 bg-panel-2 shadow-card inset-shadow-highlight" />
@@ -382,7 +394,7 @@ export function ViewsBar({
               key={view.id}
               data-tab
               data-selected={selected || undefined}
-              className={`group/tab relative flex shrink-0 items-center rounded-md border border-transparent transition-colors duration-150 ${selected ? "text-fg" : `text-muted hover:bg-fg/[0.04] hover:text-fg ${waiting && count ? "" : "@max-[520px]/views:hidden"}`} ${dragging === view.id ? "opacity-50" : ""}`}
+              className={`group/tab relative flex shrink-0 items-center rounded-md border border-transparent transition-colors duration-150 ${selected ? "text-fg" : `text-muted hover:bg-fg/[0.04] hover:text-fg ${waiting && count ? (focused && draftActive ? "@max-[560px]/views:hidden" : "@max-[200px]/views:hidden") : tight.hidden}`} ${dragging === view.id ? "opacity-50" : ""}`}
               draggable={view.id !== ALL}
               onDragStart={(e) => {
                 setDragging(view.id);
@@ -411,8 +423,8 @@ export function ViewsBar({
                 {/* A view saved as a list or a board says so. */}
                 {view.display.layout === "list" ? <Rows3 className="size-3 text-subtle" aria-hidden /> : view.display.layout === "board" ? <Columns3 className="size-3 text-subtle" aria-hidden /> : null}
                 {/* Kept beside the shown tab on a narrow strip, a waiting view is its bell and count (its name is the title). */}
-                {!selected && waiting && <BellRing aria-hidden className="hidden size-3.5 text-accent @max-[520px]/views:block" />}
-                <span className={!selected && waiting ? "@max-[520px]/views:sr-only" : undefined}>{view.name}</span>
+                {!selected && waiting && <BellRing aria-hidden className={`hidden size-3.5 text-accent ${tight.block}`} />}
+                <span className={!selected && waiting ? tight.srOnly : undefined}>{view.name}</span>
                 {count > 0 && (
                   <span className={`grid h-4 min-w-4 place-items-center rounded-full px-1 font-mono text-[10px] tabular-nums ${waiting ? "bg-accent/15 text-accent" : "bg-fg/[0.07] text-muted"}`} aria-label={badge?.label}>
                     {count}
@@ -450,38 +462,44 @@ export function ViewsBar({
         {/* Short of room (a phone, a conversation open beside a narrow canvas), only the shown view's
             tab stays, with a waiting view that has threads (what a check-in is for); the others are
             one menu away: tabs cut mid-word read as broken. */}
-        <span className="hidden shrink-0 @max-[520px]/views:flex">
+        <span className={`hidden shrink-0 ${tight.flex}`}>
           <Menu
             label="Other views"
             align="start"
             trigger={<ChevronDown className="size-3.5" />}
-            items={views
-              .filter((x) => x.id !== currentId)
-              .map((x) => {
-                const n = counts.get(x.id)?.count;
-                return { label: n ? `${x.name} · ${n}` : x.name, onSelect: () => select(x.id) };
-              })}
+            items={[
+              ...views
+                .filter((x) => x.id !== currentId)
+                .map((x) => {
+                  const n = counts.get(x.id)?.count;
+                  return { label: n ? `${x.name} · ${n}` : x.name, onSelect: () => select(x.id) };
+                }),
+              // A phone has no room for its button.
+              phone && saved.length < MAX_VIEWS && { label: "New view", icon: <Plus />, onSelect: () => setEditor({ mode: "new" }) },
+            ]}
           />
         </span>
-        {/* Stuck at the strip's end, so it stays in reach however many views scroll under it. */}
-        {saved.length < MAX_VIEWS && (
-          <button onClick={() => setEditor({ mode: "new" })} title="New view (⌥S)" aria-label="New view" className="grid size-7 shrink-0 place-items-center rounded-md bg-canvas text-subtle transition-colors duration-150 hover:bg-panel-2 hover:text-fg">
+        {/* Stuck at the strip's end, so it stays in reach however many views scroll under it. Short of room beside a filter to
+            save, "Save view" is the same. */}
+        {!phone && saved.length < MAX_VIEWS && (
+          <button onClick={() => setEditor({ mode: "new" })} title="New view (⌥S)" aria-label="New view" className={`grid size-7 shrink-0 place-items-center rounded-md bg-canvas text-subtle transition-colors duration-150 hover:bg-panel-2 hover:text-fg ${draftActive ? "@max-[660px]/views:hidden" : ""}`}>
             <Plus className="size-3.5" strokeWidth={1.75} />
           </button>
         )}
       </div>
-      {/* Short of room (a conversation open beside it), the filter gives way before the tabs and their +. */}
-      <div className="flex min-w-0 shrink-[12] items-center gap-1">
+      {/* Short of room (a conversation open beside it), the filter gives way before the tabs and their +; the buttons never
+          leave the row. A group of its own only as the second line; else in the row itself, so it can give way there. */}
+      <div className={`ml-auto flex min-w-0 flex-wrap items-center justify-end gap-0.5 sm:contents ${tight.group} sm:@max-[200px]/views:hidden`}>
         {focused && (
           // Inside a project's space: the way back out, as a breadcrumb.
-          // The project's name never gives way: "All projects" does first.
+          // The project's name never gives way: "All projects" does first (its × does the same).
           <nav aria-label="Where the canvas is" className="fade-in flex h-7 max-w-80 shrink-0 items-center gap-1 rounded-md border border-line-2 bg-panel-2 pr-0.5 pl-1 text-[12px] text-fg inset-shadow-highlight">
-            <button onClick={focused.clear} title="Every project (Esc)" className="flex h-6 min-w-0 items-center gap-1.5 rounded px-1 text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
+            <button onClick={focused.clear} title="Every project (Esc)" className="flex sm:@max-[560px]/views:hidden h-6 min-w-0 items-center gap-1.5 rounded px-1 text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
               <FocusIcon className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden />
-              <span className="truncate">All projects</span>
+              <span className="truncate max-sm:sr-only @max-[840px]/views:sr-only">All projects</span>
             </button>
-            <ChevronRight className="size-3 shrink-0 text-subtle" aria-hidden />
-            <span className="max-w-48 shrink-0 truncate" aria-current="page">
+            <ChevronRight className="size-3 shrink-0 text-subtle sm:@max-[560px]/views:hidden" aria-hidden />
+            <span className="max-w-48 shrink-0 truncate max-sm:max-w-40 sm:@max-[700px]/views:max-w-18 sm:@max-[560px]/views:max-w-16 sm:@max-[560px]/views:pl-1" aria-current="page">
               {focused.name}
             </span>
             <button onClick={focused.clear} title="Show every project (Esc)" aria-label={`Stop focusing ${focused.name}`} className="grid size-6 shrink-0 place-items-center rounded text-subtle hover:bg-fg/[0.06] hover:text-fg">
@@ -491,18 +509,18 @@ export function ViewsBar({
         )}
         {/* Left of the field, so the field stays where it is as they appear. */}
         {draftActive && (
-          <>
-            <button onClick={() => setEditor({ mode: "new" })} title="Save as a view (⌥S)" className="flex h-7 shrink-0 items-center gap-1 rounded-md bg-fg px-2 text-[12px] font-medium whitespace-nowrap text-bg transition hover:opacity-85">
+          <div className="flex items-center gap-0.5 sm:contents">
+            <button onClick={() => setEditor({ mode: "new" })} title="Save as a view (⌥S)" className="flex h-7 shrink-0 items-center gap-1 rounded-md bg-fg px-2 text-[12px] font-medium whitespace-nowrap text-bg transition hover:opacity-85 max-sm:px-1.5">
               <Bookmark className="size-3.5" />
-              <span className="max-sm:sr-only">Save view</span>
+              <span className="max-sm:sr-only @max-[840px]/views:sr-only">Save view</span>
             </button>
             <button onClick={() => v.setFilter({})} title="Clear the filter" aria-label="Clear the filter" className="grid size-7 shrink-0 place-items-center rounded-md text-subtle hover:bg-panel-2 hover:text-fg">
               <X className="size-3.5" />
             </button>
-          </>
+          </div>
         )}
         {!phone && (
-          <label className="flex h-7 w-56 min-w-28 shrink items-center @max-[520px]/views:w-7 @max-[520px]/views:min-w-7 @max-[520px]/views:focus-within:w-40 @max-[520px]/views:focus-within:min-w-40 gap-1.5 rounded-md border border-line bg-fg/[0.03] px-2 text-subtle inset-shadow-highlight transition-colors duration-150 hover:border-line-2 focus-within:border-accent/50 focus-within:text-fg">
+          <label className={`flex h-7 w-56 min-w-28 shrink-[12] items-center ${tight.field} gap-1.5 rounded-md border border-line bg-fg/[0.03] px-2 text-subtle inset-shadow-highlight transition-colors duration-150 hover:border-line-2 focus-within:border-accent/50 focus-within:text-fg`}>
             <Search className="size-3.5 shrink-0" strokeWidth={1.75} />
             <input
               ref={field}
@@ -527,21 +545,25 @@ export function ViewsBar({
             />
           </label>
         )}
-        <LayoutSwitch layout={layoutOf(shownDisplay)} onChange={setLayout} />
-        <ShelfControl data={data} focused={focused?.id ?? null} phone={phone} />
-        <DisplayMenu display={v.current.display} phone={phone} onChange={v.setDisplay} />
-        <MachineRoleFilter data={data} filter={v.filter} onChange={v.setFilter} />
-        <button
-          onClick={() => setEditor((e) => (e ? null : { mode: "edit" }))}
-          aria-expanded={!!editor}
-          aria-label={onAll ? "Filters" : `${v.current.name} filters`}
-          title="Filters"
-          className={`flex h-7 items-center gap-1 rounded-md px-2 text-[12px] transition-colors duration-150 hover:bg-fg/[0.05] hover:text-fg ${filters ? "text-fg" : "text-subtle"} ${editor ? "bg-fg/[0.07]" : ""}`}
-        >
-          <Funnel className="size-3.5" strokeWidth={1.75} />
-          <span className="max-sm:sr-only @max-[520px]/views:sr-only">Filter</span>
-          {filters > 0 && <span className="font-mono text-[10.5px] text-accent tabular-nums">{filters}</span>}
-        </button>
+        {/* A phone's second line takes them together, never one alone. */}
+        <div className={`flex items-center gap-0.5 sm:contents max-sm:[&>button]:px-1.5 ${tight.group} ${tight.small}`}>
+          <LayoutSwitch layout={layoutOf(shownDisplay)} onChange={setLayout} />
+          <ShelfControl data={data} focused={focused?.id ?? null} phone={phone} />
+          <DisplayMenu display={v.current.display} phone={phone} onChange={v.setDisplay} />
+          <MachineRoleFilter data={data} filter={v.filter} onChange={v.setFilter} />
+          <button
+            onClick={() => setEditor((e) => (e ? null : { mode: "edit" }))}
+            aria-expanded={!!editor}
+            aria-label={onAll ? "Filters" : `${v.current.name} filters`}
+            title="Filters"
+            className={`flex h-7 items-center gap-1 rounded-md px-2 text-[12px] transition-colors duration-150 hover:bg-fg/[0.05] hover:text-fg ${filters ? "text-fg" : "text-subtle"} ${editor ? "bg-fg/[0.07]" : ""}`}
+          >
+            <Funnel className="size-3.5" strokeWidth={1.75} />
+            <span className="max-sm:sr-only @max-[840px]/views:sr-only group-data-crowded/views:@max-[1200px]/views:sr-only">Filter</span>
+            {filters > 0 && <span className="font-mono text-[10.5px] text-accent tabular-nums">{filters}</span>}
+          </button>
+        </div>
+      </div>
       </div>
       {/* The editor pops in and out (it was gone in a frame) and stays put across tabs: only what's
           inside starts over for another view (it replayed its pop on every tab). */}
@@ -599,7 +621,7 @@ function DisplayMenu({ display, phone, onChange }: { display: Display; phone: bo
         }
       >
         <SlidersHorizontal className="size-3.5" strokeWidth={1.75} />
-        <span className="max-sm:sr-only @max-[520px]/views:sr-only">Display</span>
+        <span className="max-sm:sr-only @max-[840px]/views:sr-only group-data-crowded/views:@max-[1200px]/views:sr-only">Display</span>
       </PopoverTrigger>
       <PopoverPopup side="bottom" align="end" sideOffset={6} aria-label="Display options" className="w-[300px] flex-col gap-3 p-3 text-[12.5px]">
         {layoutOf(display) !== "canvas" ? (
@@ -948,7 +970,7 @@ function FilterShell({ bar, label, onClose, children }: { bar: React.RefObject<H
       data-state={present ? "open" : "closing"}
       inert={!present}
       aria-hidden={!present || undefined}
-      className="absolute top-full right-2 z-30 mt-1.5 w-[min(380px,calc(100vw-1rem))] rounded-xl border border-line bg-panel p-3 text-[12.5px] shadow-[0_16px_40px_-16px_rgb(0_0_0/0.55)]"
+      className="absolute top-full right-2 z-30 mt-1.5 w-[min(380px,calc(100%-1rem))] rounded-xl border border-line bg-panel p-3 text-[12.5px] shadow-[0_16px_40px_-16px_rgb(0_0_0/0.55)]"
       style={{ opacity, scale, y, transformOrigin: "top right" }}
     >
       {children}

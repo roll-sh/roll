@@ -304,7 +304,7 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
             {tab === "logs" ? "See the logs" : tab === "metrics" ? "See the metrics" : tab === "deployments" ? "See its build log" : "See its events"}
           </button>
           {!a.acked && (
-            <button type="button" className={btn} disabled={runner.busy !== null} title="Stops its escalation; it stays open until it clears" onClick={() => void runner.run("ack", () => appsApi.ackAlert(service.project, a.id)).then((r) => r && (setAcked((n) => n + 1), void refreshNeedsYou()))}>
+            <button type="button" className={btn} disabled={runner.busy !== null} title="Stops its escalation; it stays open until it clears" onClick={() => void runner.run("ack", () => appsApi.ackAlert(a, service.project)).then((r) => r && (setAcked((n) => n + 1), void refreshNeedsYou()))}>
               Acknowledge
             </button>
           )}

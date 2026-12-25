@@ -30,5 +30,7 @@ describe("esReason", () => {
     expect(esReason(wrapped, 400)).toBe("x_content_parse_exception: [1:2] [query_rule] failed to parse field [criteria]: Input [x] is not valid for CriteriaType [gte]");
     const said = { error: { type: "mapper_parsing_exception", reason: "Failed to parse mapping: analyzer [a] is bad", caused_by: { type: "mapper_exception", reason: "analyzer [a] is bad" } } };
     expect(esReason(said, 400)).toBe("mapper_parsing_exception: Failed to parse mapping: analyzer [a] is bad");
+    const shards = { error: { type: "search_phase_execution_exception", reason: "all shards failed", root_cause: [{ type: "parsing_exception", reason: "line 1:9: mismatched input" }] } };
+    expect(esReason(shards, 400)).toBe("parsing_exception: line 1:9: mismatched input");
   });
 });

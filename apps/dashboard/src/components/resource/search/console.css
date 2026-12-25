@@ -1,0 +1,201 @@
+/* The console. The editor and what's under it are nosql/cql.css. */
+.ns-editor [data-aside] {
+  opacity: 0.42;
+}
+.se-begin,
+.se-begin section {
+  grid-template-columns: minmax(0, 1fr);
+}
+.se-begin {
+  align-content: start;
+  gap: 22px;
+  justify-items: stretch;
+}
+.se-begin section {
+  display: grid;
+  min-width: 0;
+  justify-items: start;
+}
+.se-begin button {
+  max-width: 100%;
+  margin-right: 0;
+  text-align: left;
+}
+.se-begin b {
+  flex: none;
+  min-width: 190px;
+  color: var(--fg);
+  font: 450 13px var(--font-geist-sans);
+}
+.se-begin b + span {
+  color: var(--subtle);
+}
+.se-ends {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  overflow: visible;
+}
+.ns-foot > .se-ends:not(.ns-kept ~ *) {
+  margin-left: auto;
+}
+.se-profile {
+  flex: 1;
+  min-width: 0;
+  padding: 16px var(--pad) 40px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.se-profile section + section {
+  margin-top: 30px;
+}
+.se-profile h3 {
+  overflow: hidden;
+  color: var(--subtle);
+  font: 12px var(--font-geist-mono);
+  text-overflow: ellipsis;
+}
+.se-profile [role="table"] {
+  margin-top: 14px;
+}
+.se-profile p {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(50px, 12cqw, 150px) 76px;
+  align-items: center;
+  min-height: 34px;
+  gap: 18px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.se-profile p:first-child {
+  grid-template-columns: minmax(0, 1fr) 76px;
+  border: 0;
+}
+.se-profile p > :last-child {
+  text-align: right;
+}
+.se-profile p > span:first-child {
+  overflow: hidden;
+  font: 12px var(--font-geist-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-profile p b {
+  color: var(--fg);
+  font-weight: 500;
+}
+.se-profile p > i {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+}
+.se-profile p > i i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: color-mix(in oklab, var(--kind) 70%, var(--raised));
+  transform-origin: 0 50%;
+}
+@container rb (max-width: 675px) {
+  .se-begin b {
+    flex: 1;
+    min-width: 0;
+  }
+  .se-begin b + span {
+    display: none;
+  }
+  .se-ends {
+    margin-left: auto;
+  }
+}
+
+/* What's asked before something is taken away. */
+.se-asks {
+  display: grid;
+  gap: 18px;
+}
+.se-asks section {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+}
+.se-asks h3 {
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.se-asks p {
+  color: var(--fg);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.se-asks h3 + p {
+  color: var(--muted);
+}
+.se-asks ul {
+  width: 100%;
+  max-height: 240px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.se-asks li {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  gap: 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+}
+.se-asks li span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font: 12px var(--font-geist-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-asks li small {
+  color: var(--subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.se-all {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.se-all:hover {
+  color: var(--fg);
+}
+.se-asks label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.se-asks code {
+  color: var(--fg);
+  font-family: var(--font-geist-mono);
+  overflow-wrap: anywhere;
+}
+.se-asks input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  outline: none;
+  background: var(--raised);
+  color: var(--fg);
+  font: 12.5px var(--font-geist-mono);
+}
+.se-asks input:focus {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+}

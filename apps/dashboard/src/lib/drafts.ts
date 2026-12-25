@@ -26,6 +26,9 @@ export function useDraft<T>(key: string, initial: () => T): [T, Dispatch<SetStat
   return [value, set];
 }
 
+/** Put there by somebody else before its form is drawn: what a link asked for. */
+export const putDraft = (key: string, value: unknown) => void drafts.set(key, value);
+
 /** Drop every draft under `prefix`: what was typed has been saved, and a fresh form starts empty. */
 export function forgetDrafts(prefix: string) {
   for (const k of [...drafts.keys()]) if (k.startsWith(prefix)) drafts.delete(k);
@@ -39,4 +42,16 @@ export function useLeaveGuard(dirty: boolean) {
     window.addEventListener("beforeunload", ask);
     return () => window.removeEventListener("beforeunload", ask);
   }, [dirty]);
+}
+
+const unsaved = new Set<string>();
+const ask = (e: BeforeUnloadEvent) => e.preventDefault();
+/** The same for a draft that outlives its page: closing the tab asks from any page, until what's under `key` is saved. */
+export function useUnsaved(key: string, dirty: boolean) {
+  useEffect(() => {
+    if (dirty) unsaved.add(key);
+    else unsaved.delete(key);
+    if (unsaved.size) window.addEventListener("beforeunload", ask);
+    else window.removeEventListener("beforeunload", ask);
+  }, [key, dirty]);
 }

@@ -64,7 +64,7 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
     <button
       onClick={() => setOnly(value)}
       aria-pressed={only === value}
-      className={`h-7 rounded-md border px-2 text-[11.5px] transition-colors ${only === value ? "border-line-3 bg-fg/[0.07] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
+      className={`h-7 rounded-md border px-2 text-[13px] transition-colors ${only === value ? "border-line-3 bg-fg/[0.07] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
     >
       {label}
     </button>
@@ -79,7 +79,7 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
         <Picker
           name="Filter by priority"
           label={priority ? `Priority: ${PRIORITY_LABEL[priority].toLowerCase()}` : "Any priority"}
-          className={`h-7 rounded-md border px-2 text-[11.5px] transition-colors ${priority ? "border-line-3 bg-fg/[0.07] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
+          className={`h-7 rounded-md border px-2 text-[13px] transition-colors ${priority ? "border-line-3 bg-fg/[0.07] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
         >
           {(close) =>
             [undefined, ...NOTE_PRIORITIES].map((p) => (
@@ -97,14 +97,14 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
           }
         </Picker>
       </div>
-      {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">Notes didn't load: {error}</p>}
+      {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">Notes didn't load: {error}</p>}
       {!notes && !error && (
-        <div className="mt-6 text-[12.5px] text-subtle">
+        <div className="mt-6 text-[13.5px] text-subtle">
           <Connecting shape="lines" rows={2} label="Loading…" />
         </div>
       )}
       {notes && notes.length === 0 && (
-        <p className="mt-4 text-[12.5px] text-subtle">
+        <p className="mt-4 text-[13.5px] text-subtle">
           {priority
             ? `No open note here has priority ${PRIORITY_LABEL[priority].toLowerCase()}.`
             : only === "unanswered"
@@ -125,7 +125,7 @@ export function ProjectNotes({ projectId, stamp, open, onOpen }: { projectId: st
         <button
           onClick={() => void loadMore()}
           disabled={more}
-          className="mt-3 h-7 rounded-md border border-line-2 bg-raised px-2.5 text-[12px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50"
+          className="mt-3 h-7 rounded-md border border-line-2 bg-raised px-2.5 text-[13px] font-medium inset-shadow-highlight transition-colors hover:border-line-3 disabled:opacity-50"
         >
           {more ? "Loading…" : "Show older notes"}
         </button>
@@ -151,30 +151,30 @@ function NoteRow({ note: n, project, open, onOpen }: { note: ProjectNote; projec
             <MentionText text={first} project={project} by={n.outside ? n.by : undefined} />
           </span>
           {n.unanswered && (
-            <span className="shrink-0 rounded border border-accent/40 px-1 text-[10.5px] text-accent" title="Nobody but its author has said anything under it yet">
+            <span className="shrink-0 rounded border border-accent/40 px-1 text-[12px] text-accent" title="Nobody but its author has said anything under it yet">
               unanswered
             </span>
           )}
           {n.outside && (
-            <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-muted" title="Written by someone outside the team (a share link's guest, or left on a fork's preview): its words are shown as text only">
+            <span className="shrink-0 rounded border border-line-2 px-1 text-[12px] text-muted" title="Written by someone outside the team (a share link's guest, or left on a fork's preview): its words are shown as text only">
               outside the team
             </span>
           )}
           <AssignmentTags assignee={n.assignee} priority={n.priority} />
           {n.work && (
-            <span className="shrink-0 rounded border border-line-2 px-1 font-mono text-[10.5px] text-muted tabular-nums" title="An issue was made of it">
+            <span className="shrink-0 rounded border border-line-2 px-1 font-mono text-[12px] text-muted tabular-nums" title="An issue was made of it">
               #{n.work.number}
             </span>
           )}
-          <span className="ml-auto shrink-0 text-[11px] text-subtle" title={new Date(n.at).toLocaleString()}>
+          <span className="ml-auto shrink-0 text-[12.5px] text-subtle" title={new Date(n.at).toLocaleString()}>
             {since(n.at)}
           </span>
         </div>
-        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted">
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] text-muted">
           <span className="shrink-0">{n.by}</span>
-          <span title={n.path} className="max-w-[260px] truncate font-mono text-[11px] text-subtle">{n.path}</span>
+          <span title={n.path} className="max-w-[260px] truncate font-mono text-[12.5px] text-subtle">{n.path}</span>
           <span title={n.title} className="min-w-0 truncate">{n.title}</span>
-          <span className="shrink-0 font-mono text-[11px] text-subtle">{previewOf({ github_pr: n.github_pr, number: n.number, branch: n.branch })}</span>
+          <span className="shrink-0 font-mono text-[12.5px] text-subtle">{previewOf({ github_pr: n.github_pr, number: n.number, branch: n.branch })}</span>
           {answers > 0 && (
             <span className="shrink-0 text-subtle">
               <span className="font-mono tabular-nums">{answers}</span> {answers === 1 ? "reply" : "replies"}

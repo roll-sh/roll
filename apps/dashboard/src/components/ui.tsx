@@ -2,6 +2,7 @@ import { copyOrSay } from "@/lib/notice";
 import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff, RefreshCw } from "lucide-react";
 import { useCallback, useState, type KeyboardEvent, type ReactNode } from "react";
+import { inWords } from "@/lib/error-text";
 import { ROLL_API } from "@/lib/roll-api";
 import { ago as since } from "@/lib/time";
 
@@ -14,14 +15,14 @@ import { useLeaveGuard } from "@/lib/drafts";
 /** Shared building blocks of the dashboard pages (Postgres, Redis). */
 
 export const btn =
-  "inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-[12px] text-muted transition hover:border-line-2 hover:text-fg disabled:opacity-40";
+  "inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-raised px-2.5 py-1.5 text-[12.5px] font-medium text-soft transition-colors hover:border-line-3 hover:text-fg disabled:opacity-40";
 export const primary =
   "inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-fg px-3 py-1.5 text-[13px] font-medium text-bg transition hover:opacity-85 disabled:opacity-50";
 export const danger =
   "inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-danger-fill px-3 py-1.5 text-[13px] font-medium text-white transition hover:opacity-85 disabled:opacity-40";
 export const input =
-  "rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[13px] outline-none transition placeholder:text-subtle focus:border-line-2";
-export const panel = "min-w-0 rounded-xl border border-line bg-panel";
+  "rounded-lg border border-line-2 bg-canvas px-2.5 py-1.5 text-[13px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60";
+export const panel = "min-w-0 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
 
 export function ago(ts: number) {
   return since(ts, Date.now() / 1000);
@@ -57,8 +58,8 @@ export function Panel({
 }) {
   return (
     <section className={`${panel} flex flex-col ${className}`}>
-      <div className="flex min-h-14 items-center justify-between gap-3 border-b border-line px-5 py-3">
-        <h2 className="text-[15px] font-medium">{title}</h2>
+      <div className="flex min-h-13 items-center justify-between gap-3 border-b border-line px-5 py-2.5">
+        <h2 className="text-[15px] font-semibold tracking-[-0.02em]">{title}</h2>
         {aside}
       </div>
       {children}
@@ -82,9 +83,9 @@ export function SecretField({
 }) {
   const [reveal, setReveal] = useState(false);
   return (
-    <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
+    <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-raised px-2.5 py-2">
       {/* Cut to its row; the whole of what it shows on hover (masked until revealed). */}
-      <code title={reveal ? value : masked} className="min-w-0 flex-1 truncate font-mono text-[11px]">
+      <code title={reveal ? value : masked} className="min-w-0 flex-1 truncate font-mono text-[12px]">
         {reveal ? value : masked}
       </code>
       {masked !== value && (
@@ -164,7 +165,7 @@ export function ErrorNote({ error }: { error: string | null }) {
   return (
     // An alert, as LoadError is: a failed action is said to a screen reader too, not only shown.
     <p role="alert" className="rise mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[13px] text-danger">
-      {error}
+      {inWords(error)}
     </p>
   );
 }
@@ -178,7 +179,7 @@ export function LoadError({ what, error, onRetry, className = "px-5 py-4" }: { w
     <div role="alert" className={`flex flex-wrap items-center justify-between gap-3 ${className}`}>
       <p className="min-w-0 break-words text-[13px] text-danger">
         {what && <>Couldn&apos;t load {what}: </>}
-        {error}
+        {inWords(error)}
       </p>
       <button type="button" onClick={onRetry} className={btn}>
         <RefreshCw className="size-3.5" strokeWidth={1.5} /> Retry
@@ -190,9 +191,9 @@ export function LoadError({ what, error, onRetry, className = "px-5 py-4" }: { w
 /** A quiet hero panel over the dot field, for empty and offline states. */
 export function EmptyPanel({ children }: { children: ReactNode }) {
   return (
-    <section className="arrive relative isolate mt-6 overflow-hidden rounded-xl border border-line bg-panel">
+    <section className="arrive relative isolate mt-6 overflow-hidden rounded-xl border border-line-2 bg-sheet inset-shadow-highlight">
       <DotField spacing={18} radius={90} className="-z-10 text-fg" />
-      <div className="flex flex-col items-start gap-3 p-8">{children}</div>
+      <div className="flex min-h-64 flex-col items-center justify-center gap-3 px-6 py-12 text-center [&_h2]:text-[19px] [&_h2]:font-semibold [&_h2]:tracking-[-0.035em] [&_p]:text-[14px] [&_p]:leading-relaxed [&_p]:text-pretty">{children}</div>
     </section>
   );
 }
@@ -216,7 +217,7 @@ export function Offline({ what = "roll", api = ROLL_API, children }: { what?: st
       {import.meta.env.DEV && (
         <div className="space-y-2 border-t border-line pt-3 text-[12px] text-subtle">
           <p>Developing? Start rolld from the repo root (needs Docker):</p>
-          <pre className="rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[12px] text-fg">cargo run -p rolld</pre>
+          <pre className="rounded-lg border border-line-2 bg-raised px-3 py-2 font-mono text-[12px] text-fg">cargo run -p rolld</pre>
           {children}
         </div>
       )}
@@ -260,38 +261,25 @@ export function AdminsOnly({ what }: { what: string }) {
   );
 }
 
-/** Stat tiles in a hairline grid. Numbers are Geist Mono. */
-/** A figure that's a word ("scaled to zero", "active"), not a number or an id: set in the UI face. */
-const isWord = (v: ReactNode) => typeof v === "string" && /\p{L}{3}/u.test(v) && !/\d/.test(v);
-/** An address ("127.0.0.1:48211", "*.search.roll.sh"): smaller on a phone, so its port isn't broken onto a line of its own. */
+/** An address ("127.0.0.1:48211", "*.search.roll.sh"): too long for a figure's size. */
 const isAddress = (v: ReactNode) => typeof v === "string" && /[:/*]/.test(v) && v.length > 10;
 
-export function Stats({
-  items,
-}: {
-  items: { label: string; value: ReactNode; hint?: ReactNode; tone?: "ok" | "muted" }[];
-}) {
+/** A page's figures, read at a glance: the value, what it is, and one thing more about it. */
+export function Stats({ items }: { items: { label: string; value: ReactNode; hint?: ReactNode; tone?: "ok" | "muted" }[] }) {
   return (
-    <div
-      className={`grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line ${
-        items.length >= 4 ? "lg:grid-cols-4" : "lg:grid-cols-3"
-      }`}
-    >
+    <dl className={`grid grid-cols-2 gap-x-6 gap-y-6 ${items.length >= 4 ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}>
       {items.map((s) => (
-        <div key={s.label} className="min-w-0 bg-panel p-4 sm:p-5">
-          <p className="text-[12px] text-subtle">{s.label}</p>
-          {/* On a phone two figures share a row: a word value ("scaled to zero") and the sub-line wrap
-              rather than cut off. */}
-          <p
-            title={typeof s.value === "string" ? s.value : undefined}
-            className={`mt-2 leading-tight font-semibold tracking-[-0.03em] break-words sm:truncate sm:text-xl ${isAddress(s.value) ? "text-[13px] break-all" : "text-lg"} ${isWord(s.value) ? "" : "font-mono tabular-nums"}`}
-          >
+        <div key={s.label} className="flex min-w-0 flex-col-reverse justify-end">
+          <dt className="mt-1.5 text-[13px] leading-snug text-muted">
+            {s.label}
+            <span className={`mt-px block text-[12.5px] ${s.tone === "ok" ? "text-ok" : "text-subtle"}`}>{s.hint ?? " "}</span>
+          </dt>
+          <dd title={typeof s.value === "string" ? s.value : undefined} className={`leading-[34px] font-semibold tabular-nums ${isAddress(s.value) ? "truncate text-[16px] tracking-[-0.02em]" : "truncate text-[28px] tracking-[-0.045em] first-letter:uppercase"}`}>
             {s.value}
-          </p>
-          <div className={`mt-1 text-[12px] leading-snug sm:truncate ${s.tone === "ok" ? "text-ok" : "text-muted"}`}>{s.hint ?? " "}</div>
+          </dd>
         </div>
       ))}
-    </div>
+    </dl>
   );
 }
 
@@ -390,7 +378,7 @@ export function Confirm({
     >
       <div className="text-[13px] text-muted">{children}</div>
       <label className="block space-y-1">
-        <span className="block text-[11px] text-subtle">
+        <span className="block text-[12px] text-subtle">
           Type <span className="font-mono text-fg">{word}</span> to confirm
         </span>
         <input

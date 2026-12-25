@@ -192,6 +192,9 @@ importers:
 
   apps/dashboard:
     dependencies:
+      '@babel/parser':
+        specifier: ^7.29.0
+        version: 7.29.13
       '@base-ui/react':
         specifier: 1.9.0
         version: 1.9.0(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)

@@ -15,12 +15,18 @@ function fakeRolld() {
   // projects: the projects it reads never have it, and the head after it is `c8`.
   let headAfterProjects = false;
   const placed: { kind: string; ref: string; x: number; y: number }[] = [];
+  // Whether moving a card is refused.
+  let refuses = false;
   const redis: { id: string; name: string }[] = [];
   // A read of the projects can be held, to overlap a write; so can Redis's list.
   let gate: Promise<void> | null = null;
   let redisGate: Promise<void> | null = null;
   // What Redis's list answers: the databases, or a refusal (a member who isn't an admin) or a failure.
   let redisAnswer: 200 | 403 | 500 = 200;
+  /** A database of somebody else's: nobody here sees it, and its name is gone. */
+  let unseen = "";
+  /** The next create is done and its answer lost. */
+  let loses = false;
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const fetch = vi.fn(async (input: string, init?: RequestInit) => {
     const { pathname: path } = new URL(input);
@@ -54,9 +60,20 @@ function fakeRolld() {
       placed.push({ kind: put[1], ref: decodeURIComponent(put[2]), ...body });
       return json({ kind: put[1], ref: decodeURIComponent(put[2]), ...body, added_at: 2 });
     }
+    if (path === "/v1/workspace/projects/prj_a/canvas" && method === "PATCH") {
+      if (refuses) return json({ error: "You may only look at this project", code: "forbidden" }, 403);
+      const to = Object.entries(body.positions as Record<string, { x: number; y: number }>).map(([key, spot]) => ({ card: placed.find((r) => `${r.kind}:${r.ref}` === key), key, spot }));
+      for (const { card, spot } of to) if (card) Object.assign(card, spot);
+      return json({ moved: to.filter((t) => t.card).length, missing: to.filter((t) => !t.card).map((t) => t.key) });
+    }
     if (path === "/v1/redis/databases" && method === "POST") {
+      if (redis.some((d) => d.name === body.name) || body.name === unseen) return json({ error: `a database named ${body.name} already exists` }, 409);
       const db = { id: `rdb_${redis.length + 1}`, name: body.name };
       redis.push(db);
+      if (loses) {
+        loses = false;
+        throw new TypeError("Failed to fetch");
+      }
       return json(db, 201);
     }
     if (path === "/v1/redis/databases") await redisGate;
@@ -82,7 +99,7 @@ function fakeRolld() {
       release();
     };
   };
-  return { fetch, placed, redis, hold, holdRedis, answer: (s: 200 | 403 | 500) => (redisAnswer = s), feed };
+  return { fetch, placed, redis, hold, holdRedis, taken: (name: string) => (unseen = name), lose: () => (loses = true), answer: (s: 200 | 403 | 500) => (redisAnswer = s), refuse: (on: boolean) => (refuses = on), feed };
 }
 
 const redisDb = (d: { id: string; name: string }) => ({
@@ -114,7 +131,15 @@ afterEach(() => {
 describe("a project's Deploy", () => {
   it("makes each staged resource in its product and places it where its card was; a failure stays staged with the reason", async () => {
     const rolld = fakeRolld();
-    vi.stubGlobal("fetch", rolld.fetch);
+    // What its card says while its product's list is read again.
+    const said = new Set<string | undefined>();
+    // The card that waits knows which one it became before that one is on the canvas: never two of it.
+    const became = new Set<string | undefined>();
+    vi.stubGlobal("fetch", (...a: Parameters<typeof rolld.fetch>) => {
+      if (/\/(canvas|resources\/redis\/.+)$/.test(String(a[0]))) became.add(workspaceState().staged.prj_a.find((s) => s.kind === "redis")?.ref);
+      if (rolld.placed.length && String(a[0]).endsWith("/v1/redis/databases")) said.add(workspaceState().inventory.get("redis:rdb_1")?.stateLabel);
+      return rolld.fetch(...a);
+    });
     const { loadWorkspace, workspace, workspaceState } = await import("./workspace-store");
     await loadWorkspace();
 
@@ -127,7 +152,71 @@ describe("a project's Deploy", () => {
     const s = workspaceState();
     expect(s.projects[0].resources.map((r) => r.ref)).toEqual(["rdb_1"]);
     expect(s.inventory.get("redis:rdb_1")?.name).toBe("shop-cache");
+    expect([...said]).toEqual(["Creating"]);
+    expect([...became]).toEqual(["rdb_1"]);
     expect(s.staged.prj_a).toEqual([expect.objectContaining({ id: files.id, phase: "failed", error: "a bucket named shop-files exists" })]);
+  });
+});
+
+describe("making something on a canvas", () => {
+  it("takes the next name when somebody unseen has the one roll came up with", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    const { loadWorkspace, workspace, workspaceState } = await import("./workspace-store");
+    await loadWorkspace();
+    rolld.taken("shop-cache");
+    const { id } = workspace.stage("prj_a", "redis", "shop-cache");
+    expect((await workspace.deploy("prj_a")).made.get(id)).toBe("rdb_1");
+    expect(rolld.redis.map((d) => d.name)).toEqual(["shop-cache-2"]);
+    expect(workspaceState().staged.prj_a).toEqual([]);
+  });
+
+  it("finds what was made when the answer is lost, and makes no second one", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    const { loadWorkspace, workspace, workspaceState } = await import("./workspace-store");
+    await loadWorkspace();
+    rolld.lose();
+    const { x, y } = workspace.stage("prj_a", "redis", "shop-cache");
+    await workspace.deploy("prj_a");
+    expect(rolld.redis).toHaveLength(1);
+    expect(rolld.placed).toEqual([{ kind: "redis", ref: "rdb_1", x, y }]);
+    expect(workspaceState().staged.prj_a).toEqual([]);
+  });
+});
+
+describe("what's made in a project", () => {
+  it("names the project to its product, whichever it is, so the project's people get in", async () => {
+    const told: [string, string | null][] = [];
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      told.push([new URL(input).pathname, new Headers(init?.headers).get("x-roll-project")]);
+      return new Response(JSON.stringify({ id: "new_1", name: "x" }), { status: 201, headers: { "content-type": "application/json" } });
+    });
+    const { CREATABLE, createResource } = await import("./workspace-resources");
+    // An app says it in its body.
+    const kinds = CREATABLE.filter((k) => k !== "service");
+    for (const kind of kinds) await createResource(kind, "x", "prj_a");
+    expect(told).toHaveLength(kinds.length);
+    expect(told.filter(([, project]) => project !== "prj_a")).toEqual([]);
+  });
+});
+
+describe("moving cards", () => {
+  it("moves several in one write, and every one of them goes back when it's refused", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    rolld.placed.push({ kind: "redis", ref: "rdb_1", x: 10, y: 10 }, { kind: "redis", ref: "rdb_2", x: 500, y: 10 });
+    const { loadWorkspace, workspace, workspaceState } = await import("./workspace-store");
+    await loadWorkspace();
+    const at = () => workspaceState().projects[0].resources.map((r) => [r.ref, r.x]);
+    const moving = workspace.arrange("prj_a", { "redis:rdb_1": { x: 40, y: 10 }, "redis:rdb_2": { x: 600, y: 10 } });
+    expect(at()).toEqual([["rdb_1", 40], ["rdb_2", 600]]);
+    await moving;
+    expect(rolld.fetch.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+    rolld.refuse(true);
+    await expect(workspace.arrange("prj_a", { "redis:rdb_1": { x: 90, y: 10 }, "redis:rdb_2": { x: 900, y: 10 }, secrets: { x: 5, y: 5 } })).rejects.toThrow("only look");
+    expect(at()).toEqual([["rdb_1", 40], ["rdb_2", 600]]);
+    expect(workspaceState().projects[0].secrets_at ?? null).toBeNull();
   });
 });
 
@@ -211,7 +300,7 @@ describe("a list that doesn't answer", () => {
     const { missing } = await import("./workspace-resources");
     const card = () => {
       const s = workspaceState();
-      return s.inventory.get("redis:rdb_1") ?? missing({ kind: "redis", ref: "rdb_1" }, s.refused, s.unread);
+      return s.inventory.get("redis:rdb_1") ?? missing({ kind: "redis", ref: "rdb_1" }, s);
     };
     await loadWorkspace();
     expect(card().name).toBe("sessions");
@@ -222,6 +311,6 @@ describe("a list that doesn't answer", () => {
     // Refused: not the person's to see, never "missing".
     rolld.answer(403);
     await keepUp();
-    expect([card().stateLabel, card().state]).toEqual(["Admins only", "idle"]);
+    expect([card().stateLabel, card().state]).toEqual(["Admins only", "closed"]);
   });
 });

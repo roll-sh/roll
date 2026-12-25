@@ -3,34 +3,45 @@ import { useNarrow } from "@/lib/use-narrow";
 import { useModal } from "../use-modal";
 import { Suspense, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Link } from "@/components/link";
-import { KIND_LABEL, metered, monthOf, projectMonth, tenantKey, usd, type ResourceView } from "@/lib/workspace-resources";
+import { KIND_LABEL, metered, monthOf, resourceKey, usd, type ResourceView } from "@/lib/workspace-resources";
+import { call } from "@/lib/roll-api";
+import type { ApiKey } from "@/lib/tasks-api";
 import { onDemand } from "../on-demand";
 import { KindTile } from "./kind";
 import { copyPlain } from "@/lib/clipboard";
 import { Label, Rows } from "./sheet-rows";
 
+/** How big it is: as what it shows, but a preview's goes down to the foot. */
+const SHAPE = {
+  wide: "max-h-[calc(100%-1rem)] min-h-[min(460px,calc(100%-1rem))] w-[760px]",
+  peek: "bottom-2 w-[522px]",
+  summary: "max-h-[calc(100%-1rem)] min-h-24 w-[340px]",
+};
+
 /**
  * The sheet that slides in over the canvas's right side for the selected card, as tall as what it
- * shows: a resource's
- * address, figures and facts, its spend this month, the way to its product's page; or (`wide`) the
- * project's secrets, edited there. What isn't made yet is made in a popup (`make-popup.tsx`).
+ * shows: a resource's address and figures, a preview (`peek`), or (`wide`) the project's secrets,
+ * edited there. What isn't made yet is made in a popup (`make-popup.tsx`).
  */
 export function Inspector({
   open,
   wide = false,
+  peek = false,
   onClose,
   children,
 }: {
   open: boolean;
   /** Room for an editor (the project's secrets), not a summary. */
   wide?: boolean;
+  /** Room to look inside a preview. */
+  peek?: boolean;
   onClose: () => void;
   children: ReactNode;
 }) {
   const el = useRef<HTMLElement>(null);
   // While it slides away it keeps the shape it had: what it showed is gone by then.
-  const shape = useRef(wide);
-  if (open) shape.current = wide;
+  const shape = useRef<keyof typeof SHAPE>("summary");
+  if (open) shape.current = wide ? "wide" : peek ? "peek" : "summary";
   const close = useRef(onClose);
   close.current = onClose;
   // Escape closes it from wherever the keyboard is: the card that opened it keeps the focus, not the panel.
@@ -56,7 +67,7 @@ export function Inspector({
       aria-hidden={!open}
       tabIndex={-1}
       {...(narrow && open ? { role: "dialog", "aria-modal": true } : {})}
-      className={`absolute top-2 right-2 z-20 flex max-w-[calc(100%-1rem)] flex-col max-sm:left-2 max-sm:w-auto overflow-hidden max-h-[calc(100%-1rem)] ${shape.current ? "min-h-[min(460px,calc(100%-1rem))] w-[760px]" : "min-h-24 w-[340px]"} rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-[translate,width] duration-300 ease-drawer motion-reduce:transition-none ${
+      className={`absolute top-2 right-2 z-20 flex max-w-[calc(100%-1rem)] flex-col max-sm:left-2 max-sm:w-auto overflow-hidden outline-none ${SHAPE[shape.current]} rounded-xl border border-line-2 bg-sheet shadow-sheet inset-shadow-highlight transition-[translate,width] duration-300 ease-drawer motion-reduce:transition-none ${
         open ? "translate-x-0" : "pointer-events-none translate-x-[calc(100%+1rem)]"
       }`}
     >
@@ -72,17 +83,17 @@ function ModalKeys({ panel, onClose }: { panel: RefObject<HTMLElement | null>; o
   return null;
 }
 
-export function Head({ tile, title, sub, actions, onClose }: { tile: ReactNode; title: string; sub: ReactNode; actions?: ReactNode; onClose: () => void }) {
+export function Head({ tile, title, sub, actions, small, onClose }: { tile: ReactNode; title: string; sub: ReactNode; actions?: ReactNode; small?: boolean; onClose: () => void }) {
   return (
-    <div className="flex items-center gap-2.5 px-3 pt-3 pb-2.5">
+    <div className={`flex items-center ${small ? "gap-2.5 px-3 pt-3 pb-2.5" : "gap-3 px-5 pt-5 pb-4"}`}>
       {tile}
       <div className="min-w-0 flex-1 leading-tight">
-        <div title={title} className="truncate text-[14px] font-semibold tracking-[-0.025em]">{title}</div>
-        <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] text-muted">{sub}</div>
+        <div title={title} className={`truncate font-semibold ${small ? "text-[14px] tracking-[-0.025em]" : "text-[17px] tracking-[-0.035em]"}`}>{title}</div>
+        <div className={`flex items-center gap-1.5 truncate text-muted ${small ? "mt-0.5 text-[11px]" : "mt-1 text-[13px]"}`}>{sub}</div>
       </div>
       {actions}
-      <button onClick={onClose} aria-label="Close" className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
-        <X className="size-3.5" />
+      <button onClick={onClose} aria-label="Close" className={`grid shrink-0 place-items-center text-muted hover:bg-fg/[0.06] hover:text-fg ${small ? "size-6 rounded-md" : "size-8 rounded-lg"}`}>
+        <X className={small ? "size-3.5" : "size-4"} />
       </button>
     </div>
   );
@@ -90,16 +101,16 @@ export function Head({ tile, title, sub, actions, onClose }: { tile: ReactNode; 
 
 export function Tabs<T extends string>({ tabs, value, onChange }: { tabs: readonly T[]; value: T; onChange: (t: T) => void }) {
   return (
-    <div className="flex gap-1 border-b border-line px-2">
+    <div className="scroll-fade-x flex shrink-0 gap-0.5 overflow-x-auto border-b border-line-2 px-3 [scrollbar-width:none]">
       {tabs.map((t) => (
         <button
           key={t}
           onClick={() => onChange(t)}
-          className={`relative px-1.5 pt-1 pb-2 text-[12px] transition-colors ${value === t ? "text-fg" : "text-muted hover:text-fg"}`}
+          className={`relative h-9 shrink-0 px-2 text-[13px] transition-colors ${value === t ? "font-medium text-fg" : "text-muted hover:text-fg"}`}
         >
           {t}
           <span
-            className={`absolute inset-x-1 -bottom-px h-[1.5px] rounded-full bg-fg transition-opacity duration-150 ${value === t ? "opacity-100" : "opacity-0"}`}
+            className={`absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-fg transition-opacity duration-150 ${value === t ? "opacity-100" : "opacity-0"}`}
           />
         </button>
       ))}
@@ -112,10 +123,10 @@ export function Tabs<T extends string>({ tabs, value, onChange }: { tabs: readon
 export { Label, Rows };
 
 /**
- * A tasks tenant the dashboard can't show (its API takes only its own keys, never a person's
- * session): a key for it, made here and shown once, wrapped whole (never in a tooltip).
+ * A Tasks server the old page doesn't show, which is the default one's: a key for its API, made here
+ * and shown once, wrapped whole (never in a tooltip).
  */
-function TenantKey({ tenant }: { tenant: string }) {
+function ServerKey({ path }: { path: string }) {
   const [token, setToken] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -123,7 +134,7 @@ function TenantKey({ tenant }: { tenant: string }) {
   const make = () => {
     setBusy(true);
     setError(null);
-    tenantKey(tenant).then(
+    call<ApiKey & { token: string }>("POST", `${path}/api-keys`, { name: `dashboard ${new Date().toISOString().slice(0, 10)}` }).then(
       (k) => (setToken(k.token), setBusy(false)),
       (e) => (setError(e instanceof Error ? e.message : String(e)), setBusy(false)),
     );
@@ -133,7 +144,7 @@ function TenantKey({ tenant }: { tenant: string }) {
       {token ? (
         <>
           <p className="text-[11.5px] text-muted">
-            Shown once: copy it now. Requests to <code className="font-mono">/t/{tenant}/v1/tasks</code> send it as <code className="font-mono">Authorization: Bearer</code>.
+            Shown once: copy it now. Requests to <code className="font-mono">{path}</code> send it as <code className="font-mono">Authorization: Bearer</code>.
           </p>
           <div className="mt-2 flex items-start gap-2">
             <code className="min-w-0 flex-1 break-all font-mono text-[11.5px]">{token}</code>
@@ -148,7 +159,7 @@ function TenantKey({ tenant }: { tenant: string }) {
         </>
       ) : (
         <div className="flex items-center gap-3">
-          <p className="min-w-0 flex-1 text-[11.5px] text-muted">The tasks page is the default tenant's. This one's API takes its own keys.</p>
+          <p className="min-w-0 flex-1 text-[11.5px] text-muted">The Tasks page is the default server's. Your code reaches this one with a key of its own.</p>
           <button
             onClick={make}
             disabled={busy}
@@ -187,10 +198,12 @@ export function CopyField({ shown, value }: { shown: string; value: string }) {
   );
 }
 
+/** What a card says when it's opened: how to reach it, its figures, the month so far and what it's joined to. Nothing stored in it. */
 export function ResourceSheet({
   view,
   spent,
   links = [],
+  admin,
   onOpen,
   onClose,
   onRemove,
@@ -199,6 +212,8 @@ export function ResourceSheet({
   spent: number | null | undefined;
   /** The cards it's joined to on the canvas (a service and its databases). */
   links?: ResourceView[];
+  /** They may make a key that signs in to it. */
+  admin?: boolean;
   /** Opens one of them. */
   onOpen?: (v: ResourceView) => void;
   onClose: () => void;
@@ -207,16 +222,19 @@ export function ResourceSheet({
   const month = monthOf(new Date());
   // What the figures already say isn't said again under them.
   const facts = view.facts.filter(([k]) => !view.stats.some(([s]) => s === k));
-  const dot = (v: ResourceView) => (v.state === "online" ? "bg-ok" : v.state === "missing" || v.state === "failed" ? "bg-danger" : v.state === "starting" ? "bg-accent" : "bg-subtle");
+  // What it asks, and what asks it. The code an app is made from is something it uses.
+  const uses = links.filter((l) => view.uses?.includes(resourceKey(l)) || `repo:${view.builds}` === resourceKey(l));
+  const dot = (v: ResourceView) => (v.look && v.look.tone !== "good" ? { bad: "bg-danger", busy: "bg-accent", quiet: "bg-subtle" }[v.look.tone] : v.state === "online" ? "bg-ok" : (v.state === "missing" && v.over) || v.state === "failed" ? "bg-danger" : v.state === "starting" ? "bg-accent" : "bg-subtle");
   return (
     <>
       <Head
+        small
         tile={<KindTile kind={view.kind} size={30} />}
         title={view.name}
         sub={
           <>
             <i className={`size-1.5 shrink-0 rounded-full ${dot(view)}`} />
-            {view.stateLabel} · {KIND_LABEL[view.kind]}
+            <span className="truncate">{view.stateLabel}</span> <span className="shrink-0">· {KIND_LABEL[view.kind]}</span>
           </>
         }
         actions={
@@ -232,8 +250,8 @@ export function ResourceSheet({
             {/* The same button, inert, for the moment before the menu's code is here. */}
             <Suspense
               fallback={
-                <span aria-hidden className="grid size-6 place-items-center rounded-md text-muted">
-                  <MoreHorizontal className="size-3.5" />
+                <span aria-hidden className="grid size-7 place-items-center rounded-md text-muted">
+                  <MoreHorizontal className="size-4" />
                 </span>
               }
             >
@@ -246,8 +264,10 @@ export function ResourceSheet({
       <div className="rise min-h-0 flex-1 overflow-y-auto border-t border-line p-3 [scrollbar-width:none]">
         {view.state === "missing" ? (
           <p className="text-[12px] leading-relaxed text-muted">
-            {KIND_LABEL[view.kind]} <span className="font-mono text-fg">{view.ref}</span> isn't there any more. It was deleted outside this project.
+            {view.over ? "It was deleted, so its card stands for nothing any more." : "It was deleted, or you can't see it."} Here it was <span className="font-mono text-fg">{view.ref}</span>.{view.over && onRemove && " Take its card off with the menu above."}
           </p>
+        ) : view.state === "off" ? (
+          <p className="text-[12px] leading-relaxed text-muted">{view.sub}, so nothing about it can be shown.</p>
         ) : (
           <>
             {view.kind === "service" && view.href && (view.state === "starting" || view.deployFailed) && (
@@ -256,7 +276,7 @@ export function ResourceSheet({
                 className="mb-3 flex items-center gap-2 rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[12px] inset-shadow-highlight transition-colors hover:border-line-3"
               >
                 <i className={`size-1.5 shrink-0 rounded-full ${view.state === "starting" ? "pulse-dot bg-accent" : "bg-danger"}`} />
-                <span className="min-w-0 flex-1 truncate">{view.state === "starting" ? `${view.stateLabel} this card follows it` : view.deployFailed === "live" ? "The last deploy failed; the one before keeps serving" : "The deploy failed: its log says why"}</span>
+                <span className="min-w-0 flex-1 truncate">{view.state === "starting" ? `${view.stateLabel} This card follows it.` : view.deployFailed === "live" ? "The last deploy failed. The one before it is still serving." : "The deploy failed. Its log says why."}</span>
                 <span className="shrink-0 text-accent">{view.state === "starting" ? "Follow the build" : "Open the log"}</span>
               </Link>
             )}
@@ -273,19 +293,16 @@ export function ResourceSheet({
               </div>
             )}
             {metered(view.kind) && (
-              <div className="mt-2 rounded-lg border border-line-2 bg-raised px-2.5 pt-2 pb-2.5 inset-shadow-highlight" title={spent === null ? undefined : "The projection carries this month's rate to its end. Idle time costs nothing: it scales to zero."}>
+              <div className="mt-2 rounded-lg border border-line-2 bg-raised px-2.5 pt-2 pb-2.5 inset-shadow-highlight" title={spent === null ? undefined : "Idle time costs nothing: it scales to zero."}>
                 <div className="flex items-baseline gap-2">
                   <span className="text-[10.5px] text-subtle">{month.label}</span>
                   {spent == null ? (
                     <span className="ml-auto text-[11px] text-subtle">{spent === null ? "couldn't be read just now" : "—"}</span>
                   ) : (
-                    <>
-                      <span className="font-mono text-[12.5px] font-semibold tracking-[-0.01em]">{usd(spent)}</span>
-                      <span className="ml-auto font-mono text-[11px] text-muted">≈ {usd(projectMonth(spent, month))} by {month.end}</span>
-                    </>
+                    <span className="ml-auto font-mono text-[12.5px] font-semibold tracking-[-0.01em]">{usd(spent)}</span>
                   )}
                 </div>
-                {/* How far the month is: what the projection is carried over. */}
+                {/* How far the month is. */}
                 <div className="mt-2 h-[3px] overflow-hidden rounded-full bg-fg/[0.08]" role="img" aria-label={`Day ${month.elapsed} of ${month.days}`}>
                   <div className="h-full rounded-full bg-fg/50" style={{ width: `${Math.min(100, (month.elapsed / month.days) * 100)}%` }} />
                 </div>
@@ -301,23 +318,26 @@ export function ResourceSheet({
                 ))}
               </dl>
             )}
-            {view.kind === "tasks" && !view.href && <TenantKey tenant={view.ref} />}
-            {links.length > 0 && (
-              <>
-                <Label>{view.kind === "service" ? "Uses" : "Used by"}</Label>
-                <div className="-mx-1 flex flex-col">
-                  {links.map((l) => (
-                    <button key={`${l.kind}:${l.ref}`} type="button" onClick={() => onOpen?.(l)} className="flex items-center gap-2 rounded-md px-1 py-1 text-left transition-colors hover:bg-fg/[0.05]">
-                      <KindTile kind={l.kind} size={22} />
-                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{l.name}</span>
-                      <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted">
-                        <i className={`size-1.5 rounded-full ${dot(l)}`} />
-                        {l.stateLabel}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </>
+            {view.kind === "tasks" && !view.href && admin && <ServerKey path={view.sub} />}
+            {([["Uses", uses], ["Used by", links.filter((l) => !uses.includes(l))]] as const).map(
+              ([label, all]) =>
+                all.length > 0 && (
+                  <section key={label} aria-label={label}>
+                    <h3 className="mt-3 mb-1.5 text-[11px] font-medium text-subtle">{label}</h3>
+                    <div className="-mx-1 flex flex-col">
+                      {all.map((l) => (
+                        <button key={`${l.kind}:${l.ref}`} type="button" onClick={() => onOpen?.(l)} className="flex items-center gap-2 rounded-md px-1 py-1 text-left transition-colors hover:bg-fg/[0.05]">
+                          <KindTile kind={l.kind} size={22} />
+                          <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{l.name}</span>
+                          <span className="flex min-w-0 max-w-[60%] items-center gap-1.5 text-[11px] text-muted">
+                            <i className={`size-1.5 shrink-0 rounded-full ${dot(l)}`} />
+                            <span className="truncate">{l.stateLabel}</span>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                ),
             )}
           </>
         )}
@@ -328,10 +348,10 @@ export function ResourceSheet({
 
 export function Stat({ label, value, note }: { label: string; value: string; note: string }) {
   return (
-    <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 inset-shadow-highlight">
-      <div className="text-[11px] text-subtle">{label}</div>
-      <div className="mt-0.5 font-mono text-[15px] font-semibold tracking-[-0.03em]">{value}</div>
-      <div className="font-mono text-[10px] text-subtle">{note}</div>
+    <div className="rounded-lg border border-line-2 bg-raised px-3.5 py-3 inset-shadow-highlight">
+      <div className="text-[19px] leading-tight font-semibold tracking-[-0.04em] tabular-nums">{value}</div>
+      <div className="mt-1 text-[12.5px] text-muted">{label}</div>
+      <div className="text-[12.5px] text-subtle">{note}</div>
     </div>
   );
 }

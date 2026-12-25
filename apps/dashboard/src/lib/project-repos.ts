@@ -37,9 +37,6 @@ export function pickKey(p: RepoPick): string {
   }
 }
 
-/** Whether making it real needs an owner to make it under (anything roll code doesn't have yet). */
-export const needsOwner = (p: RepoPick) => p.type === "new" || p.type === "git" || (p.type === "github" && !p.repo.connected_repo);
-
 /** What roll calls the repository it makes for a pick, unless the person names it. */
 export function pickName(p: RepoPick): string {
   switch (p.type) {

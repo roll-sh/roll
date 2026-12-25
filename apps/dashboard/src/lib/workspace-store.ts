@@ -8,21 +8,33 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { LinkKind } from "./apps-api";
 import { servicesApi } from "./apps-services";
+import type { FileAccess } from "./linkable";
 import { operatorHeaders } from "./code-token";
-import { ROLL_API } from "./roll-api";
+import { inWords } from "./error-text";
+import { listed, NoAnswer } from "./in-time";
+import { ApiError, ROLL_API } from "./roll-api";
+import { monthIn } from "./spend-days";
 import { streamSse } from "./sse";
-import { LIVE_FEED, workspaceApi, type LiveEvent, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
+import { LIVE_FEED, workspaceApi, type LiveEvent, type PlacedResource, type ResourceKind, type SpendDays, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
 import { setCards } from "./workspace-cards";
 import { applyLive } from "./workspace-live";
 import {
   createResource,
+  askedAlone,
   freeSpot,
+  KIND_BLURB,
+  KIND_PRODUCT,
   loadInventory,
   loadKinds,
   monthOf,
+  nextName,
   resourceKey,
   spentThisMonth,
+  spotNear,
+  type Spent,
+  type Like,
   type ResourceView,
+  withProvisioning,
 } from "./workspace-resources";
 
 export interface Staged {
@@ -35,14 +47,28 @@ export interface Staged {
   error?: string;
   /** Made in its product but not placed yet: a retry places this one instead of making another. */
   ref?: string;
+  /** It was asked for and no answer came: it may have been made, so its product is asked first. */
+  lost?: boolean;
   /** Asked for from a service's card: linked to it as soon as it's made (the canvas joins them meanwhile). */
-  link?: { service: string; kind: LinkKind };
+  link?: { service: string; kind: LinkKind; /** What the app may do with a bucket's files. */ access?: FileAccess };
+  like?: Like;
+}
+
+/** A project this tab had and that isn't there any more. */
+export interface Ended {
+  project: WorkspaceProject;
+  /** Who deleted it, and when (ms), where the live feed said so. Without them it was deleted, or this person isn't in it any more. */
+  by?: string;
+  at?: number;
 }
 
 export interface WorkspaceState {
   status: "loading" | "ready" | "error";
   error?: string;
   projects: WorkspaceProject[];
+  /** The one that was linked to, while everything else is still being read (`readEarly`). */
+  early?: WorkspaceProject;
+  ended?: ReadonlyMap<string, Ended>;
   inventory: Map<string, ResourceView>;
   /** The kinds whose product this rolld runs (what Add offers). */
   kinds: Set<ResourceKind>;
@@ -50,8 +76,16 @@ export interface WorkspaceState {
   refused?: Set<ResourceKind>;
   /** The kinds whose list failed otherwise: their cards aren't missing, only not read. */
   unread?: Set<ResourceKind>;
+  /** The kinds whose product is off here. */
+  off?: Set<ResourceKind>;
   /** USD this month per `kind:ref`; absent while loading, null when the product couldn't say. */
   spend: Map<string, number | null>;
+  /** What the server says that comes to by the end of the month, of the products that say it: null until there's a full day to go by. */
+  forecast?: ReadonlyMap<string, number | null>;
+  /** What everything cost by day, which `spend` is then of too; null on a server without it (`spend` is each product's own month), absent while loading. */
+  days?: SpendDays | null;
+  /** The last try to read it failed. */
+  daysFailed?: boolean;
   staged: Record<string, Staged[]>;
   /** Projects and resources (`kind:ref`) the live feed just brought: shown arriving (`.rise`). */
   fresh?: ReadonlySet<string>;
@@ -66,8 +100,8 @@ function savedStaged(): Record<string, Staged[]> {
   try {
     const raw = typeof localStorage === "undefined" ? null : localStorage.getItem(STAGED_KEY);
     const saved = raw ? (JSON.parse(raw) as Record<string, Staged[]>) : {};
-    // One that was being made when the page went away is staged again (Deploy says if it exists).
-    return Object.fromEntries(Object.entries(saved).map(([p, list]) => [p, list.map((s) => ({ ...s, phase: s.phase === "creating" ? "staged" : s.phase }))]));
+    // One that was being made when the page went away may be there by now.
+    return Object.fromEntries(Object.entries(saved).map(([p, list]) => [p, list.map((s) => (s.phase === "creating" ? { ...s, phase: "staged", lost: true } : s))]));
   } catch {
     return {};
   }
@@ -93,16 +127,19 @@ let writes = 0;
 /** This tab's writes in flight per resource (`kind:ref`): the live feed's older events about one
  * don't move its card back meanwhile (the write's answer settles it). */
 const touching = new Map<string, number>();
-async function writing<T>(f: () => Promise<T>, key?: string): Promise<T> {
+type Spot = { x: number; y: number };
+/** Where what's being moved is kept, as the server last had it. */
+const kept = new Map<string, Spot | null>();
+async function writing<T>(f: () => Promise<T>, ...keys: string[]): Promise<T> {
   pending++;
   writes++;
-  if (key) touching.set(key, (touching.get(key) ?? 0) + 1);
+  for (const key of keys) touching.set(key, (touching.get(key) ?? 0) + 1);
   try {
     return await f();
   } finally {
     pending--;
     writes++;
-    if (key) {
+    for (const key of keys) {
       const n = (touching.get(key) ?? 1) - 1;
       if (n) touching.set(key, n);
       else touching.delete(key);
@@ -116,17 +153,59 @@ function set(next: Partial<WorkspaceState>) {
   state = { ...state, ...next };
   if (moved) setCards(state.projects);
   for (const l of listeners) l();
+  if (moved || next.inventory) soon();
 }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** A resource its product made that couldn't be placed on the canvas: `ref` exists. */
+/** A resource its product made that couldn't be put in the project: `ref` exists. */
 export class PlaceError extends Error {
   constructor(
     readonly ref: string,
     cause: unknown,
+    /** What it's called, when that isn't what was asked for. */
+    readonly called?: string,
   ) {
-    super(`made, but not placed on the canvas: ${errorText(cause)}`);
+    super(errorText(cause));
+  }
+}
+
+/** Any other try at making it goes on where this one was. */
+type Told = (now: Pick<Partial<Staged>, "name" | "lost" | "ref">) => void;
+
+/**
+ * Makes it in its product once. A name somebody else took, or has where this person can't see it, becomes
+ * the next one. When the answer doesn't come its product is asked, never for a second one.
+ */
+async function makeOnce(projectId: string, kind: ResourceKind, name: string, like?: Like, lost?: boolean, tell?: Told): Promise<{ ref: string; name: string; outside?: string }> {
+  const look = async () => {
+    tell?.({ lost: true });
+    const all = await listed(async () => {
+      const { read, views } = await loadKinds([kind]);
+      if (!read.has(kind)) throw new Error();
+      return views;
+    });
+    const ref = all.find((v) => v.name === name)?.ref;
+    return ref && { ref, name };
+  };
+  const before = lost && (await look());
+  if (before) return before;
+  if (lost) tell?.({ lost: false });
+  for (let tries = 1; ; tries++) {
+    try {
+      return { name, ...(await createResource(kind, name, projectId, like)) };
+    } catch (e) {
+      const taken = (e as { status?: number }).status === 409 && /already exists|isn't free/.test(errorText(e));
+      if (!(e instanceof NoAnswer) && !taken) throw e;
+      const there = (!taken || lost) && (await look());
+      if (there) return there;
+      if (!taken) throw new Error("It wasn't made: roll didn't answer.");
+      if (tries === 5) throw e;
+      // A second one taken: more may be, and none of them is this person's to see.
+      const names = new Set([name, ...[...state.inventory.values()].flatMap((v) => (v.kind === kind ? [v.name] : [])), ...Object.values(state.staged).flatMap((all) => all.flatMap((s) => (s.kind === kind ? [s.name] : [])))]);
+      name = tries === 1 ? nextName(name, names) : `${name.replace(/-[^-]*$/, "")}-${Math.random().toString(36).slice(2, 6)}`;
+      tell?.({ name });
+    }
   }
 }
 
@@ -136,22 +215,57 @@ function withProject(id: string, f: (p: WorkspaceProject) => WorkspaceProject) {
 
 // Each placed resource's spend arrives on its own, often milliseconds apart: they're shown together,
 // those within 50 ms in one update, so a project of eight resources isn't eight renders of Home.
-const arrivedSpend = new Map<string, number | null>();
+const arrivedSpend = new Map<string, Spent | null>();
 let spendFlush: ReturnType<typeof setTimeout> | null = null;
 function flushSpend() {
   if (spendFlush) clearTimeout(spendFlush);
   spendFlush = null;
   if (!arrivedSpend.size) return;
-  const spend = new Map(state.spend);
-  for (const [k, v] of arrivedSpend) spend.set(k, v);
+  const [spend, forecast] = [new Map(state.spend), new Map(state.forecast)];
+  for (const [k, v] of arrivedSpend) {
+    spend.set(k, v && v.usd);
+    if (v?.ends === undefined) forecast.delete(k);
+    else forecast.set(k, v.ends);
+  }
   arrivedSpend.clear();
-  set({ spend });
+  set({ spend, forecast });
+}
+
+let askingDays: Promise<void> | undefined;
+/** What everything cost in one answer. Null on a server without it, which isn't asked again. */
+function loadDays(): Promise<void> {
+  askingDays ??= workspaceApi
+    .spend()
+    .then(
+      (days) => {
+        const from = monthIn(days);
+        const cost = new Map<string, number>();
+        for (const r of days.rows) if (r.ref) cost.set(`${r.product}:${r.ref}`, (cost.get(`${r.product}:${r.ref}`) ?? 0) + r.usd.slice(from).reduce((a, b) => a + b, 0));
+        const alone = askedAlone(days);
+        const month = (r: PlacedResource) => cost.get(`${KIND_PRODUCT[r.kind]}:${r.ref}`) ?? (days.unread.includes(KIND_PRODUCT[r.kind]) ? null : 0);
+        // What it's without and is asked for alone keeps what was read of it until that's here.
+        const placed = state.projects.flatMap((p) => p.resources).filter((r) => !alone(r.kind) || state.spend.has(resourceKey(r)));
+        set({ days, daysFailed: false, spend: new Map(placed.map((r) => [resourceKey(r), alone(r.kind) ? state.spend.get(resourceKey(r))! : month(r)])) });
+      },
+      (e) => {
+        const none = e instanceof ApiError && [403, 404].includes(e.status);
+        set(none ? { days: null, daysFailed: false } : { daysFailed: true });
+      },
+    )
+    .finally(() => (askingDays = undefined));
+  return askingDays;
 }
 
 /** `again`: every placed resource's, not only those not read yet (the month goes on). */
-async function loadSpend(again = false) {
+export async function loadSpend(again = false) {
+  if (state.days !== null) {
+    if (!again && state.days && state.projects.every((p) => p.resources.every((r) => state.spend.has(resourceKey(r))))) return;
+    await loadDays();
+    if (state.days === undefined) return;
+  }
   const month = monthOf(new Date());
-  const placed = state.projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r))));
+  const alone = askedAlone(state.days);
+  const placed = state.projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => alone(r.kind) && !state.off?.has(r.kind) && !state.refused?.has(r.kind) && (again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)))));
   await Promise.all(
     placed.map(async (r) => {
       const v = await spentThisMonth(r.kind, r.ref, month, r.project).catch(() => null);
@@ -160,6 +274,24 @@ async function loadSpend(again = false) {
     }),
   );
   flushSpend();
+}
+
+let askedEarly = "";
+/** One project beside all the rest, so the page of one of its cards doesn't wait for every product's list. */
+export function readEarly(id: string) {
+  if (state.status !== "loading" || askedEarly === id) return;
+  askedEarly = id;
+  workspaceApi.project(id).then(
+    (early) => state.status === "loading" && set({ early }),
+    // The whole read says what's wrong.
+    () => {},
+  );
+}
+/** The same, from whoever has it already. */
+export function knowEarly(early: WorkspaceProject) {
+  if (state.status !== "loading") return;
+  askedEarly = early.id;
+  set({ early });
 }
 
 export function loadWorkspace(): Promise<void> {
@@ -177,7 +309,8 @@ export function loadWorkspace(): Promise<void> {
       if (head !== null && cursor === null) cursor = head;
       const ids = new Set(projects.map((p) => p.id));
       const staged = Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
-      set({ status: "ready", error: undefined, projects, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set(), staged });
+      set({ status: "ready", error: undefined, projects, early: undefined, ended: undefined, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set(), off: inv.off, staged });
+      for (const [id, list] of Object.entries(staged)) for (const s of list) if (s.lost && s.phase === "staged" && [...inv.views.values()].some((v) => v.kind === s.kind && v.name === s.name)) void workspace.deploy(id, s.id);
       void loadSpend();
       if (listeners.size) follow();
     } catch (e) {
@@ -220,12 +353,15 @@ export async function keepUp(): Promise<void> {
     const inv = keepUnread(read);
     const ids = new Set(projects.map((p) => p.id));
     const staged = Object.keys(state.staged).every((id) => ids.has(id)) ? state.staged : Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
+    const lost = state.projects.filter((p) => !ids.has(p.id));
     set({
       projects: same(state.projects, projects) ? state.projects : projects,
+      ...(lost.length && { ended: new Map([...(state.ended ?? []), ...lost.map((project) => [project.id, { project }] as const)]) }),
       inventory: sameViews(state.inventory, inv.views) ? state.inventory : inv.views,
       kinds: same([...state.kinds], [...inv.kinds]) ? state.kinds : inv.kinds,
       refused: same([...(state.refused ?? [])], [...(inv.refused ?? [])]) ? state.refused : (inv.refused ?? new Set()),
       unread: same([...(state.unread ?? [])], [...(inv.unread ?? [])]) ? state.unread : (inv.unread ?? new Set()),
+      off: same([...(state.off ?? [])], [...(inv.off ?? [])]) ? state.off : inv.off,
       staged,
     });
     // The month's spend moves slowly and is a read per resource: every few minutes.
@@ -239,7 +375,10 @@ export async function keepUp(): Promise<void> {
 }
 
 const tick = () => {
-  if (document.visibilityState === "visible" && Date.now() - lastRead >= (liveOpen ? RESYNC_MS : KEEP_UP_MS)) void keepUp();
+  if (document.visibilityState !== "visible") return;
+  if (Date.now() - lastRead >= (liveOpen ? RESYNC_MS : KEEP_UP_MS)) void keepUp();
+  // What falls asleep or wakes says so nowhere but in its product's list.
+  else void readPlaced(state.projects.flatMap((p) => p.resources));
 };
 let hiddenTimer: ReturnType<typeof setTimeout> | undefined;
 const back = () => {
@@ -251,6 +390,46 @@ const back = () => {
   follow();
   if (Date.now() - lastRead >= BACK_MS) void keepUp();
 };
+
+// ── what's starting ──
+// No event says that a database is up: while one on a canvas starts, its product's list is read
+// again, soon at first and then less and less often.
+const SOON_MS = 2_000;
+const LATER_MS = 15_000;
+let soonTimer: ReturnType<typeof setTimeout> | undefined;
+let soonFor = new Set<string>();
+let wait = SOON_MS;
+
+/** Their products' lists, read again. */
+async function readPlaced(all: readonly PlacedResource[]) {
+  const kinds = all.map((r) => r.kind).filter((k) => state.kinds.has(k) && !state.refused?.has(k));
+  if (!kinds.length || state.status !== "ready") return;
+  const seq = writes;
+  const read = await loadKinds(kinds).catch(() => null);
+  if (!read || pending || writes !== seq) return;
+  const inventory = readAgain(read);
+  if (!sameViews(state.inventory, inventory)) set({ inventory });
+}
+
+function soon() {
+  const all = listeners.size && state.status === "ready" ? state.projects.flatMap((p) => p.resources).filter((r) => withProvisioning(state.inventory.get(resourceKey(r)), r)?.state === "starting") : [];
+  const keys = new Set(all.map(resourceKey));
+  const another = [...keys].some((k) => !soonFor.has(k));
+  soonFor = keys;
+  if (soonTimer && !another && keys.size) return;
+  clearTimeout(soonTimer);
+  soonTimer = undefined;
+  if (!keys.size) return;
+  if (another) wait = SOON_MS;
+  const mine = setTimeout(async () => {
+    if (document.visibilityState === "visible") await readPlaced(all);
+    // Another one started meanwhile: that has its own.
+    if (soonTimer === mine) soonTimer = undefined;
+    wait = Math.min(wait * 1.5, LATER_MS);
+    soon();
+  }, wait);
+  soonTimer = mine;
+}
 
 // ── the live feed ──
 
@@ -319,6 +498,13 @@ export function flushLive(): Promise<void> {
   return flushed;
 }
 
+/** What's known, with these kinds' lists as they are now. */
+function readAgain({ read, views }: Awaited<ReturnType<typeof loadKinds>>) {
+  const inventory = new Map([...state.inventory].filter(([, v]) => !read.has(v.kind)));
+  for (const v of views) inventory.set(resourceKey(v), { ...v, parent: v.parent ?? state.inventory.get(resourceKey(v))?.parent });
+  return inventory;
+}
+
 async function applyEvents(events: LiveEvent[]): Promise<void> {
   if (!events.length || state.status !== "ready") return;
   const first = applyLive(state.projects, events, (k) => state.inventory.has(k), (k) => touching.has(k));
@@ -338,15 +524,16 @@ async function applyEvents(events: LiveEvent[]): Promise<void> {
   for (const id of a.gone) fresh.delete(id);
   let inventory = state.inventory;
   if (read || a.forget.size) {
-    inventory = new Map(inventory);
-    for (const k of a.forget) inventory.delete(k);
-    if (read) {
-      for (const [k, v] of state.inventory) if (read.read.has(v.kind)) inventory.delete(k);
-      for (const v of read.views) inventory.set(resourceKey(v), { ...v, parent: v.parent ?? state.inventory.get(resourceKey(v))?.parent });
-    }
+    inventory = new Map(read ? readAgain(read) : inventory);
+    for (const k of a.forget) if (!read?.views.some((v) => resourceKey(v) === k)) inventory.delete(k);
   }
   const staged = a.gone.size ? Object.fromEntries(Object.entries(state.staged).filter(([id]) => !a.gone.has(id))) : state.staged;
-  set({ projects, inventory, staged, ...(fresh.size ? { fresh } : {}) });
+  const ended = new Map(state.ended);
+  for (const e of events) {
+    const project = e.kind === "project.deleted" && (state.projects.find((p) => p.id === e.project) ?? ended.get(e.project)?.project);
+    if (project) ended.set(e.project, { project, by: e.data.actor, at: e.at });
+  }
+  set({ projects, inventory, staged, ended, ...(fresh.size ? { fresh } : {}) });
   if (fresh.size) {
     clearTimeout(freshTimer);
     freshTimer = setTimeout(() => set({ fresh: undefined }), 1000);
@@ -389,8 +576,12 @@ function keepUnread(inv: Awaited<ReturnType<typeof loadInventory>>) {
 
 export async function refreshInventory() {
   const inv = keepUnread(await loadInventory());
-  set({ inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set() });
+  set({ inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set(), off: inv.off });
 }
+
+/** The id of the bucket a deleted one's card is placed for. */
+export const newer = async (card?: PlacedResource) =>
+  card?.deleted ? (await (await import("./storage-api")).storageApi.bucket(card.ref)).id : undefined;
 
 export const workspace = {
   /** `org` (`org_…`): in the org's namespace (docs/orgs.md). */
@@ -410,24 +601,61 @@ export const workspace = {
     set({ projects: state.projects.filter((p) => p.id !== id), staged });
   },
 
-  /** Moves a card (or adds a resource), at once on screen; the server's answer settles it. */
+  /**
+   * Moves cards that are here, and the secrets' (`secrets`), for everybody and in one write: at once on
+   * screen, and back to where they're kept when it fails. `missing`: those that aren't here any more.
+   */
+  async arrange(projectId: string, to: Readonly<Record<string, Spot>>): Promise<string[]> {
+    const own = (key: string) => (key === "secrets" ? `${projectId}:secrets` : key);
+    const keys = Object.keys(to);
+    const put = (spots: Readonly<Record<string, Spot | null>>) =>
+      withProject(projectId, (p) => ({
+        ...p,
+        ...("secrets" in spots && { secrets_at: spots.secrets }),
+        resources: p.resources.map((r) => {
+          const at = spots[resourceKey(r)];
+          return at ? { ...r, x: at.x, y: at.y } : r;
+        }),
+      }));
+    const here = state.projects.find((p) => p.id === projectId);
+    for (const key of keys) {
+      if (touching.has(own(key))) continue;
+      const at = key === "secrets" ? here?.secrets_at : here?.resources.find((r) => resourceKey(r) === key);
+      kept.set(own(key), at ? { x: at.x, y: at.y } : null);
+    }
+    put(to);
+    try {
+      const { missing } = await writing(() => workspaceApi.arrange(projectId, to), ...keys.map(own));
+      for (const key of keys) kept.set(own(key), to[key]);
+      return missing;
+    } catch (e) {
+      // Moved again meanwhile: that one's answer says where it stays.
+      put(Object.fromEntries(keys.filter((key) => !touching.has(own(key))).map((key) => [key, kept.get(own(key)) ?? null])));
+      throw e;
+    }
+  },
+
+  /** Adds a resource, at once on screen; the server's answer settles it. */
   async place(projectId: string, kind: ResourceKind, ref: string, x: number, y: number) {
     const k = resourceKey({ kind, ref });
-    const before = state.projects;
-    const now = Date.now();
-    set({
-      projects: state.projects.map((p) => {
-        const rest = p.resources.filter((r) => resourceKey(r) !== k);
-        if (p.id !== projectId) return rest.length === p.resources.length ? p : { ...p, resources: rest };
-        const old = p.resources.find((r) => resourceKey(r) === k);
-        return { ...p, resources: [...rest, { kind, ref, x, y, added_at: old?.added_at ?? now }] };
-      }),
-    });
+    const on = state.projects.find((p) => p.resources.some((r) => resourceKey(r) === k));
+    const was = on?.resources.find((r) => resourceKey(r) === k);
+    /** On that project's canvas and no other's; nothing else changes. */
+    const put = (id?: string, r?: PlacedResource) =>
+      set({
+        projects: state.projects.map((p) => {
+          const rest = p.resources.filter((o) => resourceKey(o) !== k);
+          if (r && p.id === id) return { ...p, resources: [...rest, r] };
+          return rest.length === p.resources.length ? p : { ...p, resources: rest };
+        }),
+      });
+    put(projectId, { ...was, deleted: undefined, kind, ref, x, y, added_at: on?.id === projectId ? was!.added_at : Date.now() });
     try {
-      await writing(() => workspaceApi.place(projectId, kind, ref, x, y), k);
+      const target = await newer(was);
+      await writing(() => workspaceApi.place(projectId, kind, ref, x, y, target), k);
       if (!state.spend.has(k)) void loadSpend();
     } catch (e) {
-      set({ projects: before });
+      put(on?.id, was);
       throw e;
     }
   },
@@ -470,49 +698,72 @@ export const workspace = {
   },
 
   /** A new resource on the canvas, made only on Deploy; `at`: where it was asked for (else the next free spot). */
-  stage(projectId: string, kind: ResourceKind, name: string, at?: { x: number; y: number }, link?: Staged["link"]): Staged {
+  stage(projectId: string, kind: ResourceKind, name: string, at?: { x: number; y: number }, link?: Staged["link"], like?: Like): Staged {
     const p = state.projects.find((q) => q.id === projectId);
     const taken = [...(p?.resources ?? []), ...(state.staged[projectId] ?? [])];
-    const s: Staged = { id: `stg_${Math.random().toString(36).slice(2, 10)}`, kind, name, ...(at ?? freeSpot(taken)), phase: "staged", ...(link ? { link } : {}) };
+    const s: Staged = { id: `stg_${Math.random().toString(36).slice(2, 10)}`, kind, name, ...(at ?? freeSpot(taken)), phase: "staged", ...(link ? { link } : {}), ...(like ? { like } : {}) };
     set({ staged: { ...state.staged, [projectId]: [...(state.staged[projectId] ?? []), s] } });
     return s;
   },
   updateStaged(projectId: string, id: string, patch: Partial<Staged>) {
     set({ staged: { ...state.staged, [projectId]: (state.staged[projectId] ?? []).map((s) => (s.id === id ? { ...s, ...patch } : s)) } });
   },
+  /** What was made and isn't in its project yet keeps a card there that says so, and puts it in. */
+  unplaced(projectId: string, kind: ResourceKind, name: string, at: { x: number; y: number }, { ref, called, message: error }: PlaceError) {
+    workspace.updateStaged(projectId, workspace.stage(projectId, kind, called ?? name, at).id, { phase: "failed", ref, error });
+  },
   unstage(projectId: string, id?: string) {
     set({ staged: { ...state.staged, [projectId]: (state.staged[projectId] ?? []).filter((s) => id !== undefined && s.id !== id) } });
   },
 
-  /** Creates a resource in its product (unless `made` names one already) and places it on the project's canvas at `at`; its ref. A failed placing throws a {@link PlaceError} with the ref. */
-  async make(projectId: string, kind: ResourceKind, name: string, at: { x: number; y: number }, made?: string) {
-    const ref = made ?? (await createResource(kind, name, projectId));
+  /**
+   * Creates a resource in its product (unless `made` names one already) and places it on the project's canvas, at `at`
+   * or the free spot beside it; its ref. A failed placing throws a {@link PlaceError} with the ref.
+   */
+  async make(projectId: string, kind: ResourceKind, asked: string, at: Spot | (() => Spot), { made, like, lost, tell }: { made?: string; like?: Like; lost?: boolean; tell?: Told } = {}) {
+    const { ref, name, outside } = made ? { ref: made, name: asked } : await makeOnce(projectId, kind, asked, like, lost, tell);
+    // Its card takes the place of the one that waited for it, and another try places this one.
+    if (!made) tell?.({ ref });
     const k = resourceKey({ kind, ref });
+    const on = state.projects.find((p) => p.id === projectId);
+    const { x, y } = spotNear([...(on?.resources.filter((r) => resourceKey(r) !== k) ?? []), ...(on?.secrets_at ? [on.secrets_at] : [])], typeof at === "function" ? at() : at);
     try {
-      await writing(() => workspaceApi.place(projectId, kind, ref, at.x, at.y), k);
+      // A product that puts what's made on the canvas itself leaves only its spot to say, which more people may.
+      const target = await newer(state.projects.flatMap((p) => p.resources).find((r) => resourceKey(r) === k));
+      const { missing } = target ? { missing: [k] } : await writing(() => workspaceApi.arrange(projectId, { [k]: { x, y } }), k);
+      if (missing.length) await writing(() => workspaceApi.place(projectId, kind, ref, x, y, target), k);
     } catch (e) {
-      throw new PlaceError(ref, e);
+      // rolld tried it first, and its reason is the first one.
+      throw new PlaceError(ref, outside ? new Error(outside) : e, name);
     }
+    // Known as being made until its product's list is read again, never as missing.
+    if (!state.inventory.has(k)) set({ inventory: new Map(state.inventory).set(k, { kind, ref, name, sub: KIND_BLURB[kind], state: "starting", stateLabel: "Creating", meta: "", stats: [], facts: [] }) });
     // The live feed may have brought it already.
-    withProject(projectId, (p) => ({ ...p, resources: [...p.resources.filter((r) => resourceKey(r) !== k), { kind, ref, x: at.x, y: at.y, added_at: Date.now() }] }));
+    withProject(projectId, (p) => ({ ...p, resources: [...p.resources.filter((r) => resourceKey(r) !== k), { kind, ref, x, y, added_at: Date.now() }] }));
     return ref;
   },
 
   /**
    * Creates every staged resource (or just `only`) in its product and places it where its card is.
    * Failures stay staged, with the reason. One made but not linked to the service it was asked
-   * for from is on the canvas all the same: what went wrong comes back, to be said.
+   * for from is on the canvas all the same: what went wrong comes back, to be said, with the refs
+   * of what was `made` by the ids they were staged under.
    */
-  async deploy(projectId: string, only?: string): Promise<string[]> {
+  async deploy(projectId: string, only?: string): Promise<{ made: ReadonlyMap<string, string>; unlinked: string[] }> {
     const todo = (state.staged[projectId] ?? []).filter((s) => s.phase !== "creating" && (only === undefined || s.id === only));
     const unlinked: string[] = [];
+    const made = new Map<string, string>();
     for (const s of todo) workspace.updateStaged(projectId, s.id, { phase: "creating", error: undefined });
     await Promise.all(
       todo.map(async (s) => {
+        // It may have been moved, or joined to an app, while it was being made.
+        const now = () => state.staged[projectId]?.find((now) => now.id === s.id) ?? s;
         try {
-          const ref = await workspace.make(projectId, s.kind, s.name, s, s.ref);
+          const ref = await workspace.make(projectId, s.kind, s.name, now, { made: s.ref, like: s.like, lost: s.lost, tell: (is) => workspace.updateStaged(projectId, s.id, is) });
+          const { link, name } = now();
+          made.set(s.id, ref);
           workspace.unstage(projectId, s.id);
-          if (s.link) await servicesApi.link(s.link.service, s.link.kind, ref).catch((e: unknown) => unlinked.push(`${s.name} was made, but not linked: ${errorText(e)}`));
+          if (link) await servicesApi.link(link.service, link.kind, ref, undefined, undefined, link.access).catch((e: unknown) => unlinked.push(`${name} was made, but not linked: ${inWords(errorText(e))}`));
         } catch (e) {
           workspace.updateStaged(projectId, s.id, { phase: "failed", error: errorText(e), ...(e instanceof PlaceError ? { ref: e.ref } : {}) });
         }
@@ -520,7 +771,7 @@ export const workspace = {
     );
     await refreshInventory().catch(() => {});
     void loadSpend();
-    return unlinked;
+    return { made, unlinked };
   },
 };
 
@@ -533,6 +784,7 @@ const subscribe = (l: () => void) => {
     timer = setInterval(tick, KEEP_UP_MS);
     document.addEventListener("visibilitychange", back);
     follow();
+    soon();
   }
   return () => {
     listeners.delete(l);
@@ -541,6 +793,7 @@ const subscribe = (l: () => void) => {
       clearTimeout(hiddenTimer);
       document.removeEventListener("visibilitychange", back);
       unfollow();
+      soon();
     }
   };
 };

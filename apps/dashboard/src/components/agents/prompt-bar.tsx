@@ -1,5 +1,5 @@
 import { ArrowUp, Bot, FolderPlus, Workflow, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
 import { reachable } from "@/lib/agents-api";
 import { openPalette } from "@/lib/agents-palette";
 import { onGoal } from "@/lib/agents-compose";
@@ -20,6 +20,34 @@ const OWN_POPUPS = "[data-base-ui-portal], [data-model-picker], [data-option-men
  * as jumping open and its radius as changing at once (the user's complaint; filmed in shots/motion2).
  */
 const EASE = "duration-[240ms] ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none";
+/** The bar beside the zoom bar is at least this wide; with less room it goes above it, across the canvas. */
+const BESIDE_MIN = 384;
+/** Without a zoom bar (the list, the board): the room the usual one takes, so the bar stays put between views. */
+const ZOOM_BAR = 240;
+
+/**
+ * What the bar, centred, leaves free in all to clear the zoom bar on its right by 12 px, or null when
+ * there's no room beside it. Measured: the zoom bar grows with what's waiting and what's arranged.
+ */
+function useBeside(dock: RefObject<HTMLElement | null>, zoomBar: HTMLElement | null | undefined): number | null {
+  const [free, setFree] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const el = dock.current;
+    if (!el) return;
+    const measure = () => {
+      // Its own 12 px from the edge is the dock's padding; 12 more between the two.
+      const both = 2 * ((zoomBar?.offsetWidth || ZOOM_BAR) + 12);
+      setFree(el.clientWidth - 24 - both >= BESIDE_MIN ? both : null);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    if (zoomBar) ro.observe(zoomBar);
+    return () => ro.disconnect();
+  }, [dock, zoomBar]);
+  return free;
+}
+
 const KINDS = [
   ["orchestrate", "Orchestrate", Workflow, "An orchestrator plans it and spins up agents"],
   ["agent", "One agent", Bot, "One agent with this as its prompt"],
@@ -34,12 +62,12 @@ const KINDS = [
  * conversation that opens on Enter, a reload, and the phone's panels.
  *
  * A quiet pill until it's focused or holds something; then T3's composer shape: the text, a line
- * for what went wrong, and a toolbar. Centred over the canvas when it's wide; across it, above the
- * zoom controls, when it's narrow (a side panel open, a small window, a phone), with `above`
+ * for what went wrong, and a toolbar. Centred over the canvas when there's room beside the
+ * zoom controls (`zoomBar`, measured); across it, above them, when there isn't (a side panel open, a small window, a phone), with `above`
  * (the phone's "Waiting for you", which sends the zoom controls to the top) stacked over it. `ref` is the whole dock, for the canvas to keep
  * its cards clear of. An on-screen keyboard (iOS covers what's at the bottom) lifts the dock over it.
  */
-export function PromptBar({ ref, above }: { ref?: Ref<HTMLDivElement>; above?: ReactNode }) {
+export function PromptBar({ ref, zoomBar, above }: { ref?: Ref<HTMLDivElement>; zoomBar?: HTMLElement | null; above?: ReactNode }) {
   const { client, owner } = useAgents();
   // Its own subscription: what it shows can't hang on whoever renders it.
   const data = useAgentsSnapshot(client)?.data ?? client.data;
@@ -54,6 +82,9 @@ export function PromptBar({ ref, above }: { ref?: Ref<HTMLDivElement>; above?: R
   const [error, setError] = useState<string | null>(null);
   const area = useRef<HTMLTextAreaElement>(null);
   const box = useRef<HTMLFormElement>(null);
+  const dock = useRef<HTMLDivElement>(null);
+  useImperativeHandle(ref, () => dock.current!, []);
+  const free = useBeside(dock, zoomBar);
   // The start being waited on; Cancel stops waiting for it (it may still start: the draft keeps its id).
   const waiting = useRef(0);
 
@@ -192,7 +223,7 @@ export function PromptBar({ ref, above }: { ref?: Ref<HTMLDivElement>; above?: R
   const offline = !!target && !reachable(target.machine);
 
   return (
-    <div ref={ref} className="@container/bar pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2 px-3" style={keyboard.inset ? { bottom: keyboard.inset } : undefined} data-nodrag data-prompt-bar>
+    <div ref={dock} className="@container/bar pointer-events-none absolute inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2 px-3" style={keyboard.inset ? { bottom: keyboard.inset } : undefined} data-nodrag data-prompt-bar>
       {above && <div className="pointer-events-auto w-full">{above}</div>}
       <form
         ref={box}
@@ -213,7 +244,8 @@ export function PromptBar({ ref, above }: { ref?: Ref<HTMLDivElement>; above?: R
           e.preventDefault();
           area.current?.focus();
         }}
-        className={`palette-glass pointer-events-auto w-full ${above ? "mb-[max(0.75rem,env(safe-area-inset-bottom))]" : "mb-[max(3.5rem,calc(env(safe-area-inset-bottom)+3rem))]"} cursor-text overflow-hidden transition-[border-radius] ${EASE} @min-[55rem]/bar:mb-4 @min-[55rem]/bar:w-[min(640px,calc(100%-31rem))] ${open ? "rounded-2xl" : "rounded-[22px]"}`}
+        style={free === null ? undefined : { width: `min(640px, calc(100% - ${free}px))` }}
+        className={`palette-glass pointer-events-auto w-full ${free !== null ? "mb-4" : above ? "mb-[max(0.75rem,env(safe-area-inset-bottom))]" : "mb-[max(3.5rem,calc(env(safe-area-inset-bottom)+3rem))]"} cursor-text overflow-hidden transition-[border-radius] ${EASE} ${open ? "rounded-2xl" : "rounded-[22px]"}`}
       >
         {/* The same line open or closed: the text and caret never move. */}
         <div className="flex items-start gap-2.5 pr-3 pl-4">
@@ -242,7 +274,7 @@ export function PromptBar({ ref, above }: { ref?: Ref<HTMLDivElement>; above?: R
             }}
             placeholder={draft.kind === "orchestrate" ? "What should the agents get done?" : "What should a new agent do?"}
             aria-label={draft.kind === "orchestrate" ? "A goal for agents" : "A prompt for a new agent"}
-            className="min-w-0 flex-1 resize-none bg-transparent py-[11px] text-[13.5px] leading-5 text-fg outline-none placeholder:text-subtle"
+            className="min-w-0 flex-1 resize-none bg-transparent py-[11px] text-[13.5px] leading-5 text-fg outline-none placeholder-shown:text-ellipsis placeholder-shown:overflow-hidden placeholder:truncate placeholder:text-subtle"
           />
           <kbd
             className={`mt-[11px] shrink-0 rounded bg-fg/[0.08] px-1.5 py-0.5 font-sans text-[11px] text-muted transition-opacity duration-150 motion-reduce:transition-none max-sm:hidden ${open ? "opacity-0" : "opacity-100"}`}

@@ -8,6 +8,7 @@
 
 import { getToken, requestSignIn } from "./code-token";
 import { ApiError, codeCall } from "./code-call";
+import { withReauth } from "./reauth";
 import { ROLL_API } from "./roll-api";
 import type { WorkPerson } from "./bots-api";
 import { streamSse } from "./sse";
@@ -642,10 +643,13 @@ export interface Collaborator {
   name: string;
   display_name: string | null;
   permission: "read" | "write";
-  state: "invited" | "accepted";
+  /** `paused`: only a project let them in, and their role there gives them nothing now. */
+  state: "invited" | "accepted" | "paused";
   invited_by: string | null;
   created_at: number;
   accepted_at: number | null;
+  /** The projects that let them in. `name`: null for one the viewer can't see. */
+  through?: { project: string; name: string | null; permission: "read" | "write"; paused?: true }[];
 }
 
 /** An invitation waiting for the signed-in person's answer. */
@@ -2188,6 +2192,8 @@ export type GithubMe =
       avatar_url: string | null;
       /** Unix seconds when it lapses unless used (the refresh token's expiry); null: never. */
       expires_at: number | null;
+      /** Unix seconds since when GitHub refuses to renew it, once that's a day. Missing on an older server. */
+      refused_since?: number | null;
     };
 
 /** An installation of roll's GitHub App bound to a roll owner: its one GitHub connection. */
@@ -2297,9 +2303,9 @@ export interface CodeEvents {
   /** A comment on a change or an issue (roll bots): its subject is `{kind, id, repo}`. */
   comment: { action: "created" | "edited" | "deleted"; comment: { id: string }; subject: { kind: "change" | "work"; id: string; repo: string } };
   /** A bot's session in the repo moved (roll bots: `SessionSummary` and `Turn` of `bots-api.ts`; a chat's words are empty). */
-  bot: { action: string; bot: { id: string; owner: string; handle: string }; session: { id: string; subject: { kind: string; id: string } }; turn: unknown };
+  bot: { action: string; bot: { id: string; owner: string; handle: string; via?: string }; session: { id: string; subject: { kind: string; id: string } }; turn: unknown };
   /** One of a bot session's requests opened or moved on. */
-  bot_request: { action: "opened" | "answered" | "expired" | "withdrawn"; bot: { id: string; owner: string; handle: string }; session: { id: string; subject: { kind: string; id: string } }; request: { id: string } };
+  bot_request: { action: "opened" | "answered" | "expired" | "withdrawn"; bot: { id: string; owner: string; handle: string; via?: string }; session: { id: string; subject: { kind: string; id: string } }; request: { id: string } };
   /** A release published, a draft saved, edited or deleted (Releases). */
   release: { action: "published" | "created" | "edited" | "deleted"; release: Release };
 }
@@ -2695,7 +2701,11 @@ export function createCodeApi(
     postStatus: (repo: string, rev: string, body: { state: StatusState; context?: string; target_url?: string; description?: string }) =>
       call<{ changeset: string; git_commit: string | null; status: Status; changes: string[] }>("POST", `${rp(repo)}/statuses/${enc(rev)}`, body),
     statuses: (repo: string, rev: string) => call<CombinedStatus>("GET", `${rp(repo)}/statuses/${enc(rev)}`),
-    createToken: (owner: string, name: string) => call<OwnerToken>("POST", `/v1/code/owners/${enc(owner)}/tokens`, { name }),
+    /** A token works until it's revoked, so it takes sudo mode: on `reauth_required` the person confirms it's them, then it's made. */
+    createToken: (owner: string, name: string) => {
+      const path = `/v1/code/owners/${enc(owner)}/tokens`;
+      return withReauth(() => call<OwnerToken>("POST", path, { name }), `POST ${path}`);
+    },
     tokens: (owner: string) => call<OwnerTokenInfo[]>("GET", `/v1/code/owners/${enc(owner)}/tokens`),
     revokeToken: (owner: string, id: string) => call<void>("DELETE", `/v1/code/owners/${enc(owner)}/tokens/${enc(id)}`),
 

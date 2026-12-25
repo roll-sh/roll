@@ -10,7 +10,7 @@ import {
   type Message,
   type MessageDetail,
   type MsgState,
-} from "@/lib/tasks-api";
+} from "./was";
 import {
   btn,
   Chip,

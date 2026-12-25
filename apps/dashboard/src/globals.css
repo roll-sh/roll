@@ -112,6 +112,106 @@
   --font-mono: var(--font-geist-mono);
 }
 
+/* A native checkbox in the dashboard, drawn as roll's. */
+[data-agents] input[type="checkbox"]:not([role="switch"]) {
+  appearance: none;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--line-3);
+  border-radius: 5px;
+  background: var(--canvas) center / 12px no-repeat;
+  cursor: pointer;
+  vertical-align: -3px;
+  transition: background-color 0.12s ease-out, border-color 0.12s ease-out;
+}
+[data-agents] input[type="checkbox"]:not([role="switch"]):hover {
+  border-color: var(--subtle);
+}
+[data-agents] input[type="checkbox"]:not([role="switch"]):is(:checked, :indeterminate) {
+  border-color: var(--accent);
+  background-color: var(--accent);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
+}
+[data-agents] input[type="checkbox"]:not([role="switch"]):disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+/*
+ * A native select in the dashboard (and what it portals), drawn as roll's: a chevron of its own,
+ * and where the browser can (Chrome, Edge, the desktop app) a list that looks like every other
+ * menu instead of the system's. Elsewhere the system's list opens. Unlayered: it wins over a
+ * field's own padding.
+ */
+[data-agents] select:not([multiple], [size]) {
+  appearance: none;
+  padding-right: 1.75rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23858a93' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.5rem center;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+@supports (appearance: base-select) {
+  [data-agents] select:not([multiple], [size]) {
+    &,
+    &::picker(select) {
+      appearance: base-select;
+    }
+    align-items: center;
+    overflow: hidden;
+    white-space: nowrap;
+    &::picker-icon {
+      display: none;
+    }
+    &::picker(select) {
+      margin-block: 4px;
+      max-height: min(20rem, 60vh);
+      min-width: max(anchor-size(self-inline), 9rem);
+      padding: 4px;
+      border: 1px solid var(--pop-line);
+      border-radius: 10px;
+      background: var(--popover);
+      box-shadow: var(--highlight), var(--pop-shadow);
+      color: var(--fg);
+      font-size: 13px;
+      scrollbar-width: thin;
+    }
+    & option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1.25rem;
+      min-height: 30px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      color: var(--soft);
+      outline: none;
+    }
+    & option:is(:hover, :focus-visible) {
+      background: color-mix(in oklab, var(--fg) 7%, transparent);
+      color: var(--fg);
+    }
+    & option:checked {
+      color: var(--fg);
+    }
+    & option:disabled {
+      opacity: 0.5;
+    }
+    & option::checkmark {
+      order: 1;
+      margin: 0;
+      font-size: 11px;
+    }
+    & optgroup legend,
+    & optgroup {
+      font-size: 12px;
+      color: var(--subtle);
+    }
+  }
+}
+
 /*
  * The agents surface (/dashboard/agents, the desktop Agents window): roll's design system
  * for it, docs/code/agents-design.md. Linear's "inverted L": the chrome (header, threads sidebar)
@@ -289,6 +389,36 @@
   :root {
     --lang-l: 0.56;
   }
+}
+
+/*
+ * What each kind of resource looks like (components/resource/face.tsx): its card's ground, edge and
+ * drawing, its page's charts, and a step stronger in its mark (`-mark`). An app has its own logo's
+ * colours, so an app and an MCP server are close to grey.
+ */
+:root {
+  --kind-service: oklch(var(--lang-l) 0.025 255);
+  --kind-service-mark: var(--kind-service);
+  --kind-mcp_upstream: oklch(var(--lang-l) 0.025 255);
+  --kind-mcp_upstream-mark: var(--kind-mcp_upstream);
+  --kind-postgres: oklch(var(--lang-l) 0.12 266);
+  --kind-redis: oklch(var(--lang-l) 0.13 18);
+  --kind-bucket: oklch(var(--lang-l) 0.13 150);
+  --kind-bucket-mark: oklch(var(--lang-l) 0.16 150);
+  --kind-queue: oklch(var(--lang-l) 0.13 300);
+  --kind-queue-mark: oklch(var(--lang-l) 0.16 300);
+  --kind-stream: oklch(var(--lang-l) 0.13 345);
+  --kind-stream-mark: oklch(var(--lang-l) 0.17 345);
+  --kind-search: oklch(calc(var(--lang-l) + 0.06) 0.12 95);
+  --kind-search-mark: oklch(calc(var(--lang-l) + 0.09) 0.15 95);
+  --kind-nosql: oklch(var(--lang-l) 0.1 188);
+  --kind-nosql-mark: oklch(var(--lang-l) 0.12 188);
+  --kind-secrets: oklch(var(--lang-l) 0.11 228);
+  --kind-secrets-mark: oklch(var(--lang-l) 0.13 228);
+  --kind-tasks: oklch(var(--lang-l) 0.13 322);
+  --kind-tasks-mark: oklch(var(--lang-l) 0.16 322);
+  --kind-repo: oklch(calc(var(--lang-l) + 0.04) 0.13 122);
+  --kind-repo-mark: oklch(calc(var(--lang-l) + 0.04) 0.17 122);
 }
 
 /*

@@ -67,7 +67,7 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
     }
   };
   return (
-    <div className="mt-2 space-y-2 rounded-md border border-line-2 p-2.5 text-[12px]">
+    <div className="mt-2 space-y-2 rounded-md border border-line-2 p-2.5 text-[13px]">
       <span className="flex flex-wrap items-center gap-2">
         <label className={`${btn} inline-flex cursor-pointer items-center`}>
           Pick a .spec.ts
@@ -81,7 +81,7 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
             }}
           />
         </label>
-        <span className="text-[11px] text-subtle">{file ? <span className="font-mono">{file}</span> : "or paste it below"}</span>
+        <span className="text-[12.5px] text-subtle">{file ? <span className="font-mono">{file}</span> : "or paste it below"}</span>
         <button type="button" className={`${btn} ml-auto`} onClick={onClose}>
           Cancel
         </button>
@@ -93,13 +93,13 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
         placeholder={'test("checkout", async ({ page }) => {\n  await page.goto("/checkout");\n  …\n});'}
         spellCheck={false}
         rows={source ? 4 : 6}
-        className={`${field} block w-full py-1.5 font-mono text-[11.5px]`}
+        className={`${field} block w-full py-1.5 font-mono text-[13px]`}
       />
-      {source.trim() && !flow && <span className="block text-[11px] text-danger">No test(…) in it: roll makes a flow of each test.</span>}
+      {source.trim() && !flow && <span className="block text-[12.5px] text-danger">No test(…) in it: roll makes a flow of each test.</span>}
       {flow && (
         <>
           {tests.length > 1 && (
-            <select value={which} onChange={(e) => (setWhich(Number(e.target.value)), setName(null), setValues({}))} aria-label="Which test" className={`${field} h-7 text-[12px]`}>
+            <select value={which} onChange={(e) => (setWhich(Number(e.target.value)), setName(null), setValues({}))} aria-label="Which test" className={`${field} h-7 text-[13px]`}>
               {tests.map((t, i) => (
                 <option key={i} value={i}>
                   {t.title || `test ${i + 1}`}
@@ -108,7 +108,7 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
             </select>
           )}
           <div>
-            <span className="block text-[11px] text-muted">
+            <span className="block text-[12.5px] text-muted">
               Understood: <span className="font-mono">{flow.page}</span>, then {plural(flow.steps.length, "step")}
             </span>
             <ol className="mt-1 space-y-1">
@@ -116,8 +116,8 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
                 const g = flow.given.find((x) => x.step === i + 1);
                 return (
                   <li key={i} className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="w-5 shrink-0 text-right font-mono text-[11px] text-subtle">{i + 1}</span>
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{g ? `type ${g.selector}` : stepWords(s)}</span>
+                    <span className="w-5 shrink-0 text-right font-mono text-[12.5px] text-subtle">{i + 1}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-[13px]">{g ? `type ${g.selector}` : stepWords(s)}</span>
                     {g && (
                       <input
                         value={values[g.step] ?? givenDefault(g)}
@@ -125,7 +125,7 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
                         placeholder="give it later"
                         aria-label={`Value typed into ${g.selector}`}
                         title={g.variable ? `$${g.variable} types the preview's variable ${g.variable}; or type a value that isn't a secret` : "a value that isn't a secret"}
-                        className={`${field} h-7 w-48 font-mono text-[12px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:basis-full`}
+                        className={`${field} h-7 w-48 font-mono text-[13px] max-sm:w-auto max-sm:min-w-0 max-sm:flex-1 max-sm:basis-full`}
                       />
                     )}
                     {g?.fallback && (values[g.step] ?? givenDefault(g)) !== g.fallback && (
@@ -133,7 +133,7 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
                         type="button"
                         onClick={() => setValues((v) => ({ ...v, [g.step]: g.fallback ?? "" }))}
                         title={`What the test types without ${g.variable}`}
-                        className="max-w-40 truncate font-mono text-[11px] text-muted hover:text-fg"
+                        className="max-w-40 truncate font-mono text-[12.5px] text-muted hover:text-fg"
                       >
                         or {JSON.stringify(g.fallback)}
                       </button>
@@ -142,15 +142,15 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
                 );
               })}
             </ol>
-            {flow.given.some((g) => g.variable) && <span className="mt-1 block text-[11px] text-subtle">$NAME types the preview&apos;s own variable at each run; a value of your own is kept sealed. Empty: give it later in the flow&apos;s editor.</span>}
+            {flow.given.some((g) => g.variable) && <span className="mt-1 block text-[12.5px] text-subtle">$NAME types the preview&apos;s own variable at each run; a value of your own is kept sealed. Empty: give it later in the flow&apos;s editor.</span>}
           </div>
-          {flow.said.length > 0 && <span className="block text-[11px] text-subtle">{flow.said.join("; ")}.</span>}
+          {flow.said.length > 0 && <span className="block text-[12.5px] text-subtle">{flow.said.join("; ")}.</span>}
           {flow.skipped.length > 0 && (
             <div>
-              <span className="block text-[11px] text-muted">Not imported ({flow.skipped.length})</span>
+              <span className="block text-[12.5px] text-muted">Not imported ({flow.skipped.length})</span>
               <ul className="mt-1 space-y-0.5">
                 {flow.skipped.map((x, i) => (
-                  <li key={i} className="text-[11px]">
+                  <li key={i} className="text-[12.5px]">
                     <span className="font-mono text-subtle">line {x.line}: </span>
                     <span className="font-mono">{x.source}</span>
                     <span className="block text-subtle">{x.why}</span>
@@ -160,8 +160,8 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
             </div>
           )}
           <span className="flex flex-wrap items-center gap-2">
-            <input value={flowName} onChange={(e) => setName(e.target.value)} aria-label="Flow name" className={`${field} h-7 w-48 font-mono text-[12px]`} spellCheck={false} />
-            <select value={where} onChange={(e) => setWhere(e.target.value)} aria-label="Runs on" className={`${field} h-7 text-[12px]`}>
+            <input value={flowName} onChange={(e) => setName(e.target.value)} aria-label="Flow name" className={`${field} h-7 w-48 font-mono text-[13px]`} spellCheck={false} />
+            <select value={where} onChange={(e) => setWhere(e.target.value)} aria-label="Runs on" className={`${field} h-7 text-[13px]`}>
               <option value="">{services === null ? "Reading the services…" : services.length ? "Runs on…" : "No preview to run it on yet"}</option>
               {services?.map((s) => (
                 <option key={`${s.repo}\u0000${s.service}`} value={`${s.repo}\u0000${s.service}`}>
@@ -172,11 +172,11 @@ export function ImportFlow({ projectId, others, onMade, onClose }: { projectId: 
             <button type="button" disabled={busy || !at || !NAME.test(flowName) || over} className={btn} onClick={() => void make()}>
               {busy ? "Importing…" : "Import"}
             </button>
-            {over && <span className="text-[11px] text-subtle">The project&apos;s flows take {MAX_CHECKPOINTS} checkpoints in all, and they have {others}.</span>}
+            {over && <span className="text-[12.5px] text-subtle">The project&apos;s flows take {MAX_CHECKPOINTS} checkpoints in all, and they have {others}.</span>}
           </span>
         </>
       )}
-      {error && <span role="alert" className="block text-[11px] text-danger">{error}</span>}
+      {error && <span role="alert" className="block text-[12.5px] text-danger">{error}</span>}
     </div>
   );
 }

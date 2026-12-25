@@ -1,0 +1,636 @@
+/* The Postgres page. The chart, the spend and the top row are the frame's. */
+.pg-overview {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 1710px;
+  min-height: 100%;
+  margin-inline: auto;
+  padding: 0 var(--pad) clamp(20px, 3cqh, 40px);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.pg-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  height: var(--over);
+}
+.pg-controls .rc-ranges {
+  margin-left: auto;
+  margin-right: 6px;
+}
+/* Its height doesn't depend on what's in it, so nothing above it moves. */
+.pg-bottom {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1.94fr) minmax(0, 1fr);
+  grid-template-rows: clamp(276px, 34.2cqh, 420px);
+  gap: clamp(34px, 4.7cqw, 82px);
+  margin-top: clamp(18px, 3.6cqh, 60px);
+  padding-top: clamp(18px, 3.4cqh, 54px);
+  border-top: 1px solid var(--line-2);
+}
+
+/* Which branch */
+:is(.pg-name, .pg-branch, .pg-pick, .pg-one) em {
+  color: var(--muted);
+  font-style: normal;
+  font-weight: 400;
+}
+.ls-control > .pg-branch {
+  margin: 0 -9px 0 0;
+}
+.ls-control > .pg-does {
+  margin: 0;
+}
+.pg-restart {
+  height: 24px;
+  margin-left: 10px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.pg-restart:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.pg-size {
+  font-size: 15px;
+  font-weight: 560;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.pg-one {
+  font-size: 15px;
+  font-weight: 580;
+  letter-spacing: -0.025em;
+}
+.rp-place.pg-branch {
+  min-width: 0;
+  margin-left: -9px;
+  gap: 8px;
+  color: var(--fg);
+  font-size: 15px;
+  font-weight: 580;
+  letter-spacing: -0.025em;
+}
+.pg-branch span {
+  overflow: hidden;
+  max-width: 24ch;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pg-branch svg:last-child {
+  width: 14px;
+  color: var(--muted);
+}
+.pg-pick {
+  width: 264px;
+  max-height: min(380px, var(--available-height));
+  padding: 5px;
+  font-size: 13px;
+}
+.pg-pick > div {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  outline: none;
+}
+.pg-pick label {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 34px;
+  gap: 9px;
+  margin-bottom: 5px;
+  padding: 0 9px 4px;
+  border-bottom: 1px solid var(--line-2);
+  color: var(--muted);
+}
+.pg-pick input {
+  min-width: 0;
+  flex: 1;
+  color: var(--fg);
+  outline: none;
+}
+.pg-pick [role="listbox"] {
+  overflow: auto;
+  scrollbar-width: none;
+}
+.pg-pick button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  height: 32px;
+  gap: 9px;
+  padding: 0 9px;
+  border-radius: 6px;
+  color: var(--soft);
+  text-align: left;
+  cursor: pointer;
+}
+.pg-pick button[data-cursor="true"] {
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.pg-pick svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--muted);
+  stroke-width: 1.5;
+}
+.pg-pick button span {
+  overflow: hidden;
+  flex: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pg-pick small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.pg-pick p {
+  padding: 8px 9px;
+  color: var(--muted);
+}
+
+/* Branches: when each was made, from which, and when it ran. */
+.pg-branches {
+  --money: 72px;
+  --load: 84px;
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+.pg-branches > header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  height: 30px;
+}
+.pg-branches h2 {
+  font-size: 15px;
+  font-weight: 555;
+  letter-spacing: -0.025em;
+}
+.pg-branches h2 span {
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.pg-new {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line-3);
+  border-radius: 7px;
+  color: var(--soft);
+  font-size: 12.5px;
+  font-weight: 470;
+  cursor: pointer;
+  transition:
+    color 120ms,
+    background-color 120ms,
+    transform 120ms;
+}
+.pg-new:hover {
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.pg-new:active {
+  transform: scale(0.97);
+}
+.pg-new svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.5;
+}
+/* A server that keeps no numbers: the branches are all there is. */
+.pg-bottom[data-alone] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto;
+  margin-top: 0;
+  padding-top: 8px;
+  border-top: 0;
+}
+.pg-lanes {
+  flex: 1;
+  min-height: 0;
+  margin: 10px -8px 0;
+  padding: 0 8px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.pg-timeline {
+  position: relative;
+}
+.pg-traces {
+  position: absolute;
+  inset: 0 calc(var(--money) + var(--load)) 0 0;
+  pointer-events: none;
+}
+.pg-traces svg {
+  position: absolute;
+  z-index: 1;
+  overflow: visible;
+}
+.pg-stem {
+  fill: none;
+  stroke: color-mix(in oklab, var(--kind) 45%, var(--raised));
+}
+.pg-fill {
+  fill: color-mix(in oklab, var(--kind) 24%, var(--raised));
+}
+.pg-line {
+  fill: none;
+  stroke: color-mix(in oklab, var(--kind) 62%, var(--raised));
+  stroke-width: 1.5;
+}
+.pg-line[data-asleep] {
+  stroke-dasharray: 1.5 3.5;
+}
+.pg-line[data-unknown] {
+  stroke: var(--line-3);
+  stroke-width: 1;
+}
+g[data-active="true"] > .pg-line:not([data-unknown]) {
+  stroke: var(--kind);
+}
+g[data-active="true"] > .pg-fill {
+  fill: color-mix(in oklab, var(--kind) 42%, var(--raised));
+}
+g[data-gone="true"] {
+  filter: grayscale(1) opacity(0.4);
+}
+.pg-marker {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-left: 1px solid var(--muted);
+}
+.pg-lane {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--load) var(--money);
+  align-items: center;
+}
+.pg-lane > span {
+  grid-row: 1;
+  grid-column: 2;
+  text-align: right;
+  pointer-events: none;
+}
+.pg-lane > .pg-money {
+  grid-column: 3;
+}
+.pg-lane [data-load][data-bad] {
+  color: var(--danger);
+}
+.pg-lane [data-load] {
+  color: var(--muted);
+  font-size: 12px;
+}
+.pg-hit {
+  position: absolute;
+  inset: 0 -8px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.pg-lane:hover > .pg-hit,
+.pg-lane[data-selected="true"] > .pg-hit {
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+}
+.pg-hit:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.pg-name {
+  position: absolute;
+  z-index: 3;
+  bottom: 22px;
+  left: 0;
+  display: flex;
+  align-items: center;
+  height: 20px;
+  gap: 10px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.pg-name :is(button, input) {
+  pointer-events: auto;
+}
+[data-dense="true"] .pg-name {
+  bottom: 15px;
+}
+.pg-name strong {
+  overflow: hidden;
+  max-width: 24ch;
+  font-weight: 525;
+  letter-spacing: -0.01em;
+  text-overflow: ellipsis;
+}
+.pg-name > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.pg-name > span[data-bad] {
+  color: var(--danger);
+}
+/* What to do about it is never what's cut off. */
+.pg-name > span > span {
+  overflow: hidden;
+  max-width: 44ch;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+}
+.pg-lane[data-busy] .pg-name > span {
+  animation: rp-pulse 1.6s ease-in-out infinite;
+}
+.pg-small {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition:
+    color 120ms,
+    background-color 120ms,
+    opacity 120ms;
+}
+.pg-small:is(:hover, [data-popup-open]) {
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.pg-small:disabled {
+  opacity: 0.4;
+  pointer-events: none;
+}
+.pg-small svg {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.5;
+}
+.pg-name [role="status"] .pg-small {
+  color: var(--accent);
+}
+.pg-name .pg-more {
+  position: absolute;
+  left: calc(100% + 3px);
+}
+.pg-more:not([data-popup-open], :focus-visible) {
+  opacity: 0;
+}
+.pg-lane:hover .pg-more {
+  opacity: 1;
+}
+@media (hover: none) {
+  .pg-lane .pg-more {
+    opacity: 1;
+  }
+}
+.pg-naming .pg-name {
+  gap: 6px;
+}
+.pg-naming input {
+  width: 178px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--fg);
+  font-size: 13px;
+  outline: none;
+}
+.pg-naming input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.pg-naming .pg-small[type="submit"] {
+  color: var(--accent);
+}
+.pg-fold {
+  position: absolute;
+  left: -6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 8px 0 4px;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 120ms;
+}
+.pg-fold:hover {
+  color: var(--fg);
+}
+.pg-fold svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.5;
+  transition: transform 160ms ease-out;
+}
+.pg-fold[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.pg-under {
+  position: relative;
+  flex: none;
+  height: 16px;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  transition: transform 0.26s var(--ease-out-soft);
+}
+.pg-hours {
+  position: relative;
+}
+.pg-gone {
+  position: absolute;
+  top: 0;
+  right: 0;
+  text-align: right;
+}
+.pg-gone .pg-money {
+  display: inline-block;
+  width: var(--money);
+}
+.pg-hours span {
+  position: absolute;
+  transform: translateX(-50%);
+}
+.pg-hours span:last-child {
+  transform: translateX(-100%);
+}
+
+/* Connecting */
+.pg-connect {
+  flex: 1;
+  width: min(560px, calc(100vw - 16px));
+  min-width: 0;
+  padding: 14px;
+  overflow: auto;
+  font-size: 13px;
+}
+.pg-connect > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.pg-connect h2 {
+  margin-right: auto;
+  padding-left: 2px;
+  font-size: 15px;
+  font-weight: 555;
+  letter-spacing: -0.025em;
+}
+.pg-connect .pg-branch,
+.pg-connect .pg-one {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 520;
+  letter-spacing: 0;
+}
+.pg-connect .rp-place[aria-label="Close"] {
+  width: 30px;
+  padding: 0;
+}
+.pg-tools {
+  display: flex;
+  gap: 2px;
+  margin: 0 -2px 10px;
+  overflow: auto hidden;
+  scrollbar-width: none;
+}
+.pg-tools .rp-place {
+  flex: none;
+  min-height: 28px;
+  font-size: 12.5px;
+}
+.pg-tools .rp-place[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+.pg-code {
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+.pg-code pre {
+  min-height: 74px;
+  max-height: 260px;
+  padding: 12px 14px;
+  overflow: auto;
+  color: var(--soft);
+  font: 12.5px/20px var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.pg-code > div {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--line);
+}
+.pg-code p {
+  margin-right: auto;
+  padding: 4px 6px;
+  color: var(--muted);
+}
+.pg-code p[role="alert"] {
+  color: var(--danger);
+}
+.pg-code .rp-place {
+  gap: 6px;
+  font-size: 12.5px;
+}
+.pg-first {
+  width: min(680px, 100%);
+  margin: auto;
+  padding: 24px 0 60px;
+}
+.pg-first h2 {
+  margin-bottom: 8px;
+  font-size: 20px;
+  font-weight: 580;
+  letter-spacing: -0.03em;
+}
+.pg-first h3 {
+  margin: 34px 0 -10px;
+  font-size: 14px;
+  font-weight: 560;
+  letter-spacing: -0.02em;
+}
+.pg-first .rp-users {
+  font-size: inherit;
+}
+.pg-first .pg-tools {
+  margin-top: 22px;
+}
+.pg-longest {
+  min-height: 184px;
+}
+.pg-first .pg-code pre {
+  min-height: 0;
+}
+.pg-first > p {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--muted);
+}
+.pg-first > p i {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: rp-pulse 1.8s ease-in-out infinite;
+}
+
+@container rb (max-width: 819px) {
+  .pg-bottom {
+    grid-template-rows: auto;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pg-bottom .rc-spend {
+    min-height: 236px;
+    padding-top: 22px;
+    border-top: 1px solid var(--line);
+  }
+}
+@container rb (max-width: 675px) {
+  .pg-controls {
+    gap: 7px;
+  }
+}

@@ -3,12 +3,15 @@ import { policyEdit, type Policy } from "@/lib/access-api";
 import { useKept } from "../agents/ui/kept";
 import { ShellDialog as Dialog } from "../lazy-dialogs";
 import { btn, ErrorNote } from "../ui";
+import { useNames, usePeople } from "./names";
 import { SimulationResult, useSimulation } from "./what-would-change";
 
 /** A policy edit waiting for its review: the policy as it is, the one proposed, and who's told. */
 export interface PendingEdit {
   before: Policy;
   after: Policy;
+  /** Somebody saved the policy while this was reviewed: it's shown again, on top of what's there now. */
+  moved?: boolean;
   /** Saved (true), or left as it was (false). */
   done: (saved: boolean) => void;
 }
@@ -18,15 +21,17 @@ export interface PendingEdit {
  * what-if before every policy save"): what it changes, in words, and the what-if of the settings
  * that decide requests (guardrails, agents' asks, the flow guard, unusual behaviour) replayed
  * against the last week's requests. Save waits for that answer: no edit is applied without it.
+ * `save` answers whether it was saved: not when the policy moved meanwhile, which is a review again.
  */
-export function PolicyReview({ pending, save }: { pending: PendingEdit | null; save: (p: Policy) => Promise<void> }) {
+export function PolicyReview({ pending, save }: { pending: PendingEdit | null; save: (e: PendingEdit) => Promise<boolean> }) {
   const kept = useKept(pending);
   const shown = kept.value;
   return shown ? <Review key={kept.key} open={kept.open} edit={shown} save={save} onExited={kept.onExited} /> : null;
 }
 
-function Review({ open, edit, save, onExited }: { open: boolean; edit: PendingEdit; save: (p: Policy) => Promise<void>; onExited: () => void }) {
-  const { lines, replay } = useMemo(() => policyEdit(edit.before, edit.after), [edit]);
+function Review({ open, edit, save, onExited }: { open: boolean; edit: PendingEdit; save: (e: PendingEdit) => Promise<boolean>; onExited: () => void }) {
+  const names = useNames(usePeople());
+  const { lines, replay } = useMemo(() => policyEdit(edit.before, edit.after, names), [edit, names]);
   const { sim, busy, error, look } = useSimulation(replay, true);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -35,8 +40,9 @@ function Review({ open, edit, save, onExited }: { open: boolean; edit: PendingEd
     setSaving(true);
     setSaveError(null);
     try {
-      await save(edit.after);
-      edit.done(true);
+      if (await save(edit)) edit.done(true);
+      // The same what-if, against the policy as it is now.
+      else void look();
     } catch (e) {
       setSaveError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -69,6 +75,11 @@ function Review({ open, edit, save, onExited }: { open: boolean; edit: PendingEd
       }
     >
       <div className="space-y-3 text-[12.5px]">
+        {edit.moved && (
+          <p role="status" className="rounded-lg border border-line bg-fg/[0.03] px-3 py-2 text-fg">
+            Somebody changed the policy while this was open, so nothing is saved yet. This is your change to the policy as it is now.
+          </p>
+        )}
         <ul className="space-y-1.5">
           {lines.map((l) => (
             <li key={l.setting}>
@@ -80,10 +91,10 @@ function Review({ open, edit, save, onExited }: { open: boolean; edit: PendingEd
               ) : (
                 <ul className="mt-0.5 space-y-0.5 text-muted">
                   {l.added?.map((x) => (
-                    <li key={`+${x}`}>adds {x}</li>
+                    <li key={`+${x}`}>added: {x}</li>
                   ))}
                   {l.removed?.map((x) => (
-                    <li key={`-${x}`}>removes {x}</li>
+                    <li key={`-${x}`}>taken out: {x}</li>
                   ))}
                 </ul>
               )}
@@ -91,14 +102,14 @@ function Review({ open, edit, save, onExited }: { open: boolean; edit: PendingEd
           ))}
         </ul>
         {replay === null ? (
-          <p className="text-subtle">Nothing to replay: the what-if replays guardrails, agents&apos; asks, the flow guard and unusual behaviour, and this change is to none of them.</p>
+          <p className="text-subtle">It changes nothing about requests that were made, so there&apos;s nothing to compare.</p>
         ) : sim ? (
           <SimulationResult sim={sim} />
         ) : busy ? (
           <p className="shimmer text-muted">Replaying the last week…</p>
         ) : error ? (
           <div className="space-y-2">
-            <ErrorNote error={`The what-if didn't answer, so this can't be saved yet: ${error}`} />
+            <ErrorNote error={`This can't be saved yet: ${error}`} />
             <button type="button" onClick={() => void look()} className={btn}>
               Try again
             </button>
