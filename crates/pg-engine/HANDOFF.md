@@ -48849,7 +48849,7 @@ and logical apply all go through it; `perms::check` asserts it (shipped: 40001 f
 bound under its lock as rows are routed (`dml::lock_leaf`; the planned leaves are private). Inheritance children
 are the ones found under the parent's lock (`members_left`). A volatile routine's every command has its own
 snapshot; a cursor's, COPY's and EXPLAIN's is from before its children's locks. FK checks lock the table they
-read. tests/ddl_scenarios/bound.txt: 20 kinds of statement x 10 changes x 3, and 13 more, recorded from 18.6.
+read. tests/ddl_scenarios/bound.txt: 21 kinds of statement x 10 changes x 3, and 13 more, recorded from 18.6.
 Open: a transaction that ran DDL keeps its catalog, so its writes to a table changed since are 40001 and its
 reads miss new columns (-51c); a snapshot older than another's TRUNCATE or rewrite still reads the old rows
 (18.6: none); EXPLAIN ANALYZE never has the "Trigger ...: calls=" lines.

@@ -3,7 +3,7 @@ s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 11) RETURNING *; SELECT count(
   s5 <- t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 11); END IF; END$$; SELECT pl(false)
   s8 <- 
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 11) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 11) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s1: BEGIN; CREATE UNIQUE INDEX ie0 ON t(a); CREATE UNIQUE INDEX ie1 ON pt0(a); CREATE UNIQUE INDEX ie2 ON pt1(a); CREATE UNIQUE INDEX ie3 ON chi(a)
   s1 <- ok
@@ -23,43 +23,46 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 11) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 11)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 11)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 11) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 11) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 11)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 11) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 11) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 21 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 11) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,11
+s16: UPDATE pt SET id = 15, a = 21 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 11, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,11
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 11 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 11 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 11, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 40 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 40 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 11 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 11 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 40 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 40 + 1) RETURNING par.*
+  s20 waits
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s1: COMMIT
   s1 <- ok
   s10 <- ERR 23505 duplicate key value violates unique constraint "ie0"
   s11 <- ERR 23505 duplicate key value violates unique constraint "ie0"
-  s12 <- ok
-  s13 <- 4|14|w|4
-  s14 <- ERR 23505 duplicate key value violates unique constraint "ie1"
-  s15 <- ERR 23505 duplicate key value violates unique constraint "ie2"
-  s16 <- ERR 23505 duplicate key value violates unique constraint "ie1"
-  s17 <- 2|11|NULL|2
-  s18 <- ERR 23505 duplicate key value violates unique constraint "ie1"
-  s19 <- 3|40|z|3 ; 8|41|NULL|NULL
+  s12 <- ERR 23505 duplicate key value violates unique constraint "ie0"
+  s13 <- ok
+  s14 <- 4|14|w|4
+  s15 <- ERR 23505 duplicate key value violates unique constraint "ie1"
+  s16 <- ERR 23505 duplicate key value violates unique constraint "ie2"
+  s17 <- ERR 23505 duplicate key value violates unique constraint "ie1"
+  s18 <- 2|11|NULL|2
+  s19 <- ERR 23505 duplicate key value violates unique constraint "ie1"
   s2 <- ERR 23505 duplicate key value violates unique constraint "ie0"
+  s20 <- 3|40|z|3 ; 8|41|NULL|NULL
   s3 <- ERR 23505 duplicate key value violates unique constraint "ie0"
   s4 <- ERR 23505 duplicate key value violates unique constraint "ie0"
   s5 <- ERR 23505 duplicate key value violates unique constraint "ie0"
@@ -91,7 +94,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; SELECT count(*) > 0 FROM r
   s8 <- t
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 11) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 11) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; SELECT count(*) > 0 FROM r
   s9 <- t
@@ -119,6 +122,8 @@ s20: BEGIN; SELECT count(*) > 0 FROM r
   s20 <- t
 s21: BEGIN; SELECT count(*) > 0 FROM r
   s21 <- t
+s22: BEGIN; SELECT count(*) > 0 FROM r
+  s22 <- t
 s1: BEGIN; CREATE UNIQUE INDEX ie0 ON t(a); CREATE UNIQUE INDEX ie1 ON pt0(a); CREATE UNIQUE INDEX ie2 ON pt1(a); CREATE UNIQUE INDEX ie3 ON chi(a)
   s1 <- ok
 s2: INSERT INTO t(id, a) VALUES (20, 11) RETURNING *
@@ -137,43 +142,46 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 11) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 11)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 11)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 11) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 11) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 11)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 11) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 11) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 21 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 11) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,11
+s16: UPDATE pt SET id = 15, a = 21 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 11, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,11
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 11 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 11 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 11, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 40 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 40 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 11 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 11 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 40 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 40 + 1) RETURNING par.*
+  s20 waits
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s1: COMMIT
   s1 <- ok
   s10 <- ERR 23505 duplicate key value violates unique constraint "ie0"
   s11 <- ERR 23505 duplicate key value violates unique constraint "ie0"
-  s12 <- ok
-  s13 <- 4|14|w|4
-  s14 <- ERR 23505 duplicate key value violates unique constraint "ie1"
-  s15 <- ERR 23505 duplicate key value violates unique constraint "ie2"
-  s16 <- ERR 23505 duplicate key value violates unique constraint "ie1"
-  s17 <- 2|11|NULL|2
-  s18 <- ERR 23505 duplicate key value violates unique constraint "ie1"
-  s19 <- 3|40|z|3 ; 8|41|NULL|NULL
+  s12 <- ERR 23505 duplicate key value violates unique constraint "ie0"
+  s13 <- ok
+  s14 <- 4|14|w|4
+  s15 <- ERR 23505 duplicate key value violates unique constraint "ie1"
+  s16 <- ERR 23505 duplicate key value violates unique constraint "ie2"
+  s17 <- ERR 23505 duplicate key value violates unique constraint "ie1"
+  s18 <- 2|11|NULL|2
+  s19 <- ERR 23505 duplicate key value violates unique constraint "ie1"
   s2 <- ERR 23505 duplicate key value violates unique constraint "ie0"
+  s20 <- 3|40|z|3 ; 8|41|NULL|NULL
   s3 <- ERR 23505 duplicate key value violates unique constraint "ie0"
   s4 <- ERR 23505 duplicate key value violates unique constraint "ie0"
   s5 <- ERR 23505 duplicate key value violates unique constraint "ie0"
@@ -221,6 +229,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F1
 F2
 F3
@@ -245,7 +255,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; CREATE TABLE o8(i int)
   s8 <- ok
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 11) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 11) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; CREATE TABLE o9(i int)
   s9 <- ok
@@ -273,6 +283,8 @@ s20: BEGIN; CREATE TABLE o20(i int)
   s20 <- ok
 s21: BEGIN; CREATE TABLE o21(i int)
   s21 <- ok
+s22: BEGIN; CREATE TABLE o22(i int)
+  s22 <- ok
 s1: BEGIN; CREATE UNIQUE INDEX ie0 ON t(a); CREATE UNIQUE INDEX ie1 ON pt0(a); CREATE UNIQUE INDEX ie2 ON pt1(a); CREATE UNIQUE INDEX ie3 ON chi(a)
   s1 <- ok
 s1: COMMIT
@@ -293,30 +305,32 @@ s8: SELECT pl(true)
   s8 <- ERR 23505 duplicate key value violates unique constraint "ie0"
 s9: SELECT sq()
   s9 <- ERR 23505 duplicate key value violates unique constraint "ie0"
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 11) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 11)
   s10 <- ERR 23505 duplicate key value violates unique constraint "ie0"
-s11: INSERT INTO vw(id, a) VALUES (28, 11)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 11) RETURNING *) SELECT * FROM w
   s11 <- ERR 23505 duplicate key value violates unique constraint "ie0"
-s12: INSERT INTO t(id, a) VALUES (29, 11) ON CONFLICT DO NOTHING RETURNING *
-  s12 <- ok
-s13: DELETE FROM t WHERE id = 4 RETURNING *
-  s13 <- 4|14|w|4
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 11) RETURNING *
-  s14 <- ERR 23505 duplicate key value violates unique constraint "ie1"
-s15: UPDATE pt SET id = 15, a = 21 WHERE id = 1 RETURNING *
-  s15 <- ERR 23505 duplicate key value violates unique constraint "ie2"
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,11
-  s16 <- ERR 23505 duplicate key value violates unique constraint "ie1"
-s17: UPDATE par SET a = 11, b = NULL WHERE id = 2 RETURNING *
-  s17 <- 2|11|NULL|2
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 11 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 11 + 1) RETURNING pt.*
-  s18 <- ERR 23505 duplicate key value violates unique constraint "ie1"
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 40 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 40 + 1) RETURNING par.*
-  s19 <- 3|40|z|3 ; 8|41|NULL|NULL
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s12: INSERT INTO vw(id, a) VALUES (28, 11)
+  s12 <- ERR 23505 duplicate key value violates unique constraint "ie0"
+s13: INSERT INTO t(id, a) VALUES (29, 11) ON CONFLICT DO NOTHING RETURNING *
+  s13 <- ok
+s14: DELETE FROM t WHERE id = 4 RETURNING *
+  s14 <- 4|14|w|4
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 11) RETURNING *
+  s15 <- ERR 23505 duplicate key value violates unique constraint "ie1"
+s16: UPDATE pt SET id = 15, a = 21 WHERE id = 1 RETURNING *
+  s16 <- ERR 23505 duplicate key value violates unique constraint "ie2"
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,11
+  s17 <- ERR 23505 duplicate key value violates unique constraint "ie1"
+s18: UPDATE par SET a = 11, b = NULL WHERE id = 2 RETURNING *
+  s18 <- 2|11|NULL|2
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 11 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 11 + 1) RETURNING pt.*
+  s19 <- ERR 23505 duplicate key value violates unique constraint "ie1"
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 40 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 40 + 1) RETURNING par.*
+  s20 <- 3|40|z|3 ; 8|41|NULL|NULL
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -357,6 +371,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F1
 F2
 F3
@@ -367,7 +383,7 @@ s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 99) RETURNING *; SELECT count(
   s5 <- t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 99); END IF; END$$; SELECT pl(false)
   s8 <- 
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s1: BEGIN; ALTER TABLE t ADD CONSTRAINT kx CHECK (a < 50); ALTER TABLE pt0 ADD CONSTRAINT kx CHECK (a < 50); ALTER TABLE pt1 ADD CONSTRAINT kx CHECK (a < 50); ALTER TABLE chi ADD CONSTRAINT kx CHECK (a < 50)
   s1 <- ok
@@ -387,45 +403,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 99)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 99)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 99)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
+s16: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
   s10 <- ERR 23514 new row for relation "t" violates check constraint "kx"
   s11 <- ERR 23514 new row for relation "t" violates check constraint "kx"
   s12 <- ERR 23514 new row for relation "t" violates check constraint "kx"
-  s13 <- 4|14|w|4
-  s14 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
-  s15 <- ERR 23514 new row for relation "pt1" violates check constraint "kx"
-  s16 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
-  s17 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
-  s18 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
-  s19 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
+  s13 <- ERR 23514 new row for relation "t" violates check constraint "kx"
+  s14 <- 4|14|w|4
+  s15 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
+  s16 <- ERR 23514 new row for relation "pt1" violates check constraint "kx"
+  s17 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
+  s18 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
+  s19 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
   s2 <- ERR 23514 new row for relation "t" violates check constraint "kx"
-  s20 <- 1|11|x|1
+  s20 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
   s21 <- 1|11|x|1
+  s22 <- 1|11|x|1
   s3 <- ERR 23514 new row for relation "t" violates check constraint "kx"
   s4 <- ERR 23514 new row for relation "t" violates check constraint "kx"
   s5 <- ERR 23514 new row for relation "t" violates check constraint "kx"
@@ -457,7 +476,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; SELECT count(*) > 0 FROM r
   s8 <- t
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; SELECT count(*) > 0 FROM r
   s9 <- t
@@ -485,6 +504,8 @@ s20: BEGIN; SELECT count(*) > 0 FROM r
   s20 <- t
 s21: BEGIN; SELECT count(*) > 0 FROM r
   s21 <- t
+s22: BEGIN; SELECT count(*) > 0 FROM r
+  s22 <- t
 s1: BEGIN; ALTER TABLE t ADD CONSTRAINT kx CHECK (a < 50); ALTER TABLE pt0 ADD CONSTRAINT kx CHECK (a < 50); ALTER TABLE pt1 ADD CONSTRAINT kx CHECK (a < 50); ALTER TABLE chi ADD CONSTRAINT kx CHECK (a < 50)
   s1 <- ok
 s2: INSERT INTO t(id, a) VALUES (20, 99) RETURNING *
@@ -503,45 +524,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 99)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 99)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 99)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
+s16: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
   s10 <- ERR 23514 new row for relation "t" violates check constraint "kx"
   s11 <- ERR 23514 new row for relation "t" violates check constraint "kx"
   s12 <- ERR 23514 new row for relation "t" violates check constraint "kx"
-  s13 <- 4|14|w|4
-  s14 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
-  s15 <- ERR 23514 new row for relation "pt1" violates check constraint "kx"
-  s16 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
-  s17 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
-  s18 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
-  s19 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
+  s13 <- ERR 23514 new row for relation "t" violates check constraint "kx"
+  s14 <- 4|14|w|4
+  s15 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
+  s16 <- ERR 23514 new row for relation "pt1" violates check constraint "kx"
+  s17 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
+  s18 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
+  s19 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
   s2 <- ERR 23514 new row for relation "t" violates check constraint "kx"
-  s20 <- 1|11|x|1
+  s20 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
   s21 <- 1|11|x|1
+  s22 <- 1|11|x|1
   s3 <- ERR 23514 new row for relation "t" violates check constraint "kx"
   s4 <- ERR 23514 new row for relation "t" violates check constraint "kx"
   s5 <- ERR 23514 new row for relation "t" violates check constraint "kx"
@@ -589,6 +613,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F1
 F2
 F1
@@ -613,7 +639,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; CREATE TABLE o8(i int)
   s8 <- ok
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; CREATE TABLE o9(i int)
   s9 <- ok
@@ -641,6 +667,8 @@ s20: BEGIN; CREATE TABLE o20(i int)
   s20 <- ok
 s21: BEGIN; CREATE TABLE o21(i int)
   s21 <- ok
+s22: BEGIN; CREATE TABLE o22(i int)
+  s22 <- ok
 s1: BEGIN; ALTER TABLE t ADD CONSTRAINT kx CHECK (a < 50); ALTER TABLE pt0 ADD CONSTRAINT kx CHECK (a < 50); ALTER TABLE pt1 ADD CONSTRAINT kx CHECK (a < 50); ALTER TABLE chi ADD CONSTRAINT kx CHECK (a < 50)
   s1 <- ok
 s1: COMMIT
@@ -661,30 +689,32 @@ s8: SELECT pl(true)
   s8 <- ERR 23514 new row for relation "t" violates check constraint "kx"
 s9: SELECT sq()
   s9 <- ERR 23514 new row for relation "t" violates check constraint "kx"
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 99)
   s10 <- ERR 23514 new row for relation "t" violates check constraint "kx"
-s11: INSERT INTO vw(id, a) VALUES (28, 99)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
   s11 <- ERR 23514 new row for relation "t" violates check constraint "kx"
-s12: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 99)
   s12 <- ERR 23514 new row for relation "t" violates check constraint "kx"
-s13: DELETE FROM t WHERE id = 4 RETURNING *
-  s13 <- 4|14|w|4
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
-  s14 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
-s15: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
-  s15 <- ERR 23514 new row for relation "pt1" violates check constraint "kx"
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
-  s16 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
-s17: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
-  s17 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
-  s18 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
-  s19 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s13: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
+  s13 <- ERR 23514 new row for relation "t" violates check constraint "kx"
+s14: DELETE FROM t WHERE id = 4 RETURNING *
+  s14 <- 4|14|w|4
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
+  s15 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
+s16: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
+  s16 <- ERR 23514 new row for relation "pt1" violates check constraint "kx"
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
+  s17 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
+s18: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
+  s18 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
+  s19 <- ERR 23514 new row for relation "pt0" violates check constraint "kx"
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
+  s20 <- ERR 23514 new row for relation "chi" violates check constraint "kx"
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -725,6 +755,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F1
 F2
 F1
@@ -735,7 +767,7 @@ s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 30) RETURNING *; SELECT count(
   s5 <- t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 30); END IF; END$$; SELECT pl(false)
   s8 <- 
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s1: BEGIN; ALTER TABLE t ALTER b SET NOT NULL; ALTER TABLE pt0 ALTER b SET NOT NULL; ALTER TABLE pt1 ALTER b SET NOT NULL; ALTER TABLE chi ALTER b SET NOT NULL; ALTER TABLE t ALTER e SET NOT NULL, ALTER e ADD GENERATED ALWAYS AS IDENTITY
   s1 <- ok
@@ -755,45 +787,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
   s10 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
   s11 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
   s12 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
-  s13 <- 4|14|w|4
-  s14 <- ERR 23502 null value in column "b" of relation "pt1" violates not-null constraint
-  s15 <- 15|30|x|1
-  s16 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
-  s17 <- ERR 23502 null value in column "b" of relation "chi" violates not-null constraint
-  s18 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
-  s19 <- 3|30|z|3 ; 8|31|NULL|NULL
+  s13 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
+  s14 <- 4|14|w|4
+  s15 <- ERR 23502 null value in column "b" of relation "pt1" violates not-null constraint
+  s16 <- 15|30|x|1
+  s17 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
+  s18 <- ERR 23502 null value in column "b" of relation "chi" violates not-null constraint
+  s19 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
   s2 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
-  s20 <- 1|11|x|1
+  s20 <- 3|30|z|3 ; 8|31|NULL|NULL
   s21 <- 1|11|x|1
+  s22 <- 1|11|x|1
   s3 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
   s4 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
   s5 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
@@ -825,7 +860,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; SELECT count(*) > 0 FROM r
   s8 <- t
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; SELECT count(*) > 0 FROM r
   s9 <- t
@@ -853,6 +888,8 @@ s20: BEGIN; SELECT count(*) > 0 FROM r
   s20 <- t
 s21: BEGIN; SELECT count(*) > 0 FROM r
   s21 <- t
+s22: BEGIN; SELECT count(*) > 0 FROM r
+  s22 <- t
 s1: BEGIN; ALTER TABLE t ALTER b SET NOT NULL; ALTER TABLE pt0 ALTER b SET NOT NULL; ALTER TABLE pt1 ALTER b SET NOT NULL; ALTER TABLE chi ALTER b SET NOT NULL; ALTER TABLE t ALTER e SET NOT NULL, ALTER e ADD GENERATED ALWAYS AS IDENTITY
   s1 <- ok
 s2: INSERT INTO t(id, a) VALUES (20, 30) RETURNING *
@@ -871,45 +908,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
   s10 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
   s11 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
   s12 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
-  s13 <- 4|14|w|4
-  s14 <- ERR 23502 null value in column "b" of relation "pt1" violates not-null constraint
-  s15 <- 15|30|x|1
-  s16 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
-  s17 <- ERR 23502 null value in column "b" of relation "chi" violates not-null constraint
-  s18 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
-  s19 <- 3|30|z|3 ; 8|31|NULL|NULL
+  s13 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
+  s14 <- 4|14|w|4
+  s15 <- ERR 23502 null value in column "b" of relation "pt1" violates not-null constraint
+  s16 <- 15|30|x|1
+  s17 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
+  s18 <- ERR 23502 null value in column "b" of relation "chi" violates not-null constraint
+  s19 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
   s2 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
-  s20 <- 1|11|x|1
+  s20 <- 3|30|z|3 ; 8|31|NULL|NULL
   s21 <- 1|11|x|1
+  s22 <- 1|11|x|1
   s3 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
   s4 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
   s5 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
@@ -957,6 +997,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F1
 F8
 F9
@@ -981,7 +1023,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; CREATE TABLE o8(i int)
   s8 <- ok
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; CREATE TABLE o9(i int)
   s9 <- ok
@@ -1009,6 +1051,8 @@ s20: BEGIN; CREATE TABLE o20(i int)
   s20 <- ok
 s21: BEGIN; CREATE TABLE o21(i int)
   s21 <- ok
+s22: BEGIN; CREATE TABLE o22(i int)
+  s22 <- ok
 s1: BEGIN; ALTER TABLE t ALTER b SET NOT NULL; ALTER TABLE pt0 ALTER b SET NOT NULL; ALTER TABLE pt1 ALTER b SET NOT NULL; ALTER TABLE chi ALTER b SET NOT NULL; ALTER TABLE t ALTER e SET NOT NULL, ALTER e ADD GENERATED ALWAYS AS IDENTITY
   s1 <- ok
 s1: COMMIT
@@ -1029,30 +1073,32 @@ s8: SELECT pl(true)
   s8 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
 s9: SELECT sq()
   s9 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
-s13: DELETE FROM t WHERE id = 4 RETURNING *
-  s13 <- 4|14|w|4
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
-  s14 <- ERR 23502 null value in column "b" of relation "pt1" violates not-null constraint
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
-  s15 <- 15|30|x|1
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
-  s16 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
-  s17 <- ERR 23502 null value in column "b" of relation "chi" violates not-null constraint
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
-  s18 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
-  s19 <- 3|30|z|3 ; 8|31|NULL|NULL
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+  s13 <- ERR 23502 null value in column "b" of relation "t" violates not-null constraint
+s14: DELETE FROM t WHERE id = 4 RETURNING *
+  s14 <- 4|14|w|4
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+  s15 <- ERR 23502 null value in column "b" of relation "pt1" violates not-null constraint
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+  s16 <- 15|30|x|1
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+  s17 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+  s18 <- ERR 23502 null value in column "b" of relation "chi" violates not-null constraint
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+  s19 <- ERR 23502 null value in column "b" of relation "pt0" violates not-null constraint
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+  s20 <- 3|30|z|3 ; 8|31|NULL|NULL
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -1093,6 +1139,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F1
 F8
 F9
@@ -1103,7 +1151,7 @@ s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 30) RETURNING *; SELECT count(
   s5 <- t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 30); END IF; END$$; SELECT pl(false)
   s8 <- 
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s1: BEGIN; ALTER TABLE t ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7; ALTER TABLE pt0 ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7; ALTER TABLE pt1 ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7; ALTER TABLE chi ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7
   s1 <- ok
@@ -1123,45 +1171,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|dd|7
-  s11 <- ok
-  s12 <- 29|30|dd|7
-  s13 <- 4|14|w|4
-  s14 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
-  s15 <- 15|30|x|1
-  s16 <- ok
-  s17 <- 2|30|NULL|2
-  s18 <- 2|30|y|2 ; 7|31|NULL|NULL
-  s19 <- 3|30|z|3 ; 8|31|NULL|NULL
+  s10 <- 30
+  s11 <- 27|30|dd|7
+  s12 <- ok
+  s13 <- 29|30|dd|7
+  s14 <- 4|14|w|4
+  s15 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
+  s16 <- 15|30|x|1
+  s17 <- ok
+  s18 <- 2|30|NULL|2
+  s19 <- 2|30|y|2 ; 7|31|NULL|NULL
   s2 <- 20|30|dd|7
-  s20 <- 1|11|x|1
+  s20 <- 3|30|z|3 ; 8|31|NULL|NULL
   s21 <- 1|11|x|1
+  s22 <- 1|11|x|1
   s3 <- 2|30|NULL|2
   s4 <- 3|30|z|3 ; 21|31|dd|7
   s5 <- 22|30|dd|7
@@ -1169,10 +1220,10 @@ s1: COMMIT
   s7 <- ok
   s8 <- 
   s9 <- 30
-F11= (1,11,x,1) (2,30,,2) (3,30,z,3) (20,30,dd,7) (21,31,dd,7) (22,30,dd,7) (23,30,dd,7) (24,30,dd,7) (25,30,dd,7) (26,30,dd,7) (27,30,dd,7) (28,30,dd,7) (29,30,dd,7)
+F11= (1,11,x,1) (2,30,,2) (3,30,z,3) (20,30,dd,7) (21,31,dd,7) (22,30,dd,7) (23,30,dd,7) (24,30,dd,7) (25,30,dd,7) (26,30,dd,7) (27,30,dd,7) (28,30,dd,7) (29,30,dd,7) (30,30,dd,7)
 F12= (2,30,y,2) (5,30,,) (6,30,,) (7,31,,) (11,21,z,3) (12,40,,) (15,30,x,1)
 F13= (1,11,x,1) (2,30,,2) (3,30,z,3) (8,31,,)
-F14= 11 30 30 30 30 30 30 30 30 30 30 30 31|30 30 30 31|21 30 40|30 30
+F14= 11 30 30 30 30 30 30 30 30 30 30 30 30 31|30 30 30 31|21 30 40|30 30
 F5
 == default | in a transaction
 s2: BEGIN; SELECT count(*) > 0 FROM r
@@ -1193,7 +1244,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; SELECT count(*) > 0 FROM r
   s8 <- t
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; SELECT count(*) > 0 FROM r
   s9 <- t
@@ -1221,6 +1272,8 @@ s20: BEGIN; SELECT count(*) > 0 FROM r
   s20 <- t
 s21: BEGIN; SELECT count(*) > 0 FROM r
   s21 <- t
+s22: BEGIN; SELECT count(*) > 0 FROM r
+  s22 <- t
 s1: BEGIN; ALTER TABLE t ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7; ALTER TABLE pt0 ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7; ALTER TABLE pt1 ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7; ALTER TABLE chi ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7
   s1 <- ok
 s2: INSERT INTO t(id, a) VALUES (20, 30) RETURNING *
@@ -1239,45 +1292,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|dd|7
-  s11 <- ok
-  s12 <- 29|30|dd|7
-  s13 <- 4|14|w|4
-  s14 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
-  s15 <- 15|30|x|1
-  s16 <- ok
-  s17 <- 2|30|NULL|2
-  s18 <- 2|30|y|2 ; 7|31|NULL|NULL
-  s19 <- 3|30|z|3 ; 8|31|NULL|NULL
+  s10 <- 30
+  s11 <- 27|30|dd|7
+  s12 <- ok
+  s13 <- 29|30|dd|7
+  s14 <- 4|14|w|4
+  s15 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
+  s16 <- 15|30|x|1
+  s17 <- ok
+  s18 <- 2|30|NULL|2
+  s19 <- 2|30|y|2 ; 7|31|NULL|NULL
   s2 <- 20|30|dd|7
-  s20 <- 1|11|x|1
+  s20 <- 3|30|z|3 ; 8|31|NULL|NULL
   s21 <- 1|11|x|1
+  s22 <- 1|11|x|1
   s3 <- 2|30|NULL|2
   s4 <- 3|30|z|3 ; 21|31|dd|7
   s5 <- 22|30|dd|7
@@ -1325,6 +1381,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F11
 F12
 F13
@@ -1349,7 +1407,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; CREATE TABLE o8(i int)
   s8 <- ok
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; CREATE TABLE o9(i int)
   s9 <- ok
@@ -1377,6 +1435,8 @@ s20: BEGIN; CREATE TABLE o20(i int)
   s20 <- ok
 s21: BEGIN; CREATE TABLE o21(i int)
   s21 <- ok
+s22: BEGIN; CREATE TABLE o22(i int)
+  s22 <- ok
 s1: BEGIN; ALTER TABLE t ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7; ALTER TABLE pt0 ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7; ALTER TABLE pt1 ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7; ALTER TABLE chi ALTER b SET DEFAULT 'dd', ALTER e SET DEFAULT 7
   s1 <- ok
 s1: COMMIT
@@ -1397,30 +1457,32 @@ s8: SELECT pl(true)
   s8 <- 
 s9: SELECT sq()
   s9 <- 30
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
-  s10 <- 27|30|dd|7
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
-  s11 <- ok
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
-  s12 <- 29|30|dd|7
-s13: DELETE FROM t WHERE id = 4 RETURNING *
-  s13 <- 4|14|w|4
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
-  s14 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
-  s15 <- 15|30|x|1
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
-  s16 <- ok
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
-  s17 <- 2|30|NULL|2
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
-  s18 <- 2|30|y|2 ; 7|31|NULL|NULL
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
-  s19 <- 3|30|z|3 ; 8|31|NULL|NULL
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s10: SELECT sa(30, 30)
+  s10 <- 30
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+  s11 <- 27|30|dd|7
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
+  s12 <- ok
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+  s13 <- 29|30|dd|7
+s14: DELETE FROM t WHERE id = 4 RETURNING *
+  s14 <- 4|14|w|4
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+  s15 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+  s16 <- 15|30|x|1
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+  s17 <- ok
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+  s18 <- 2|30|NULL|2
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+  s19 <- 2|30|y|2 ; 7|31|NULL|NULL
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+  s20 <- 3|30|z|3 ; 8|31|NULL|NULL
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -1461,6 +1523,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F11
 F12
 F13
@@ -1471,7 +1535,7 @@ s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 30) RETURNING *; SELECT count(
   s5 <- t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 30); END IF; END$$; SELECT pl(false)
   s8 <- 
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s1: BEGIN; ALTER TABLE t ADD g int GENERATED ALWAYS AS (a * 2) STORED; ALTER TABLE pt ADD g int GENERATED ALWAYS AS (a * 2) STORED; ALTER TABLE par ADD g int GENERATED ALWAYS AS (a * 2) STORED
   s1 <- ok
@@ -1491,45 +1555,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|NULL|NULL|60
-  s11 <- ok
-  s12 <- 29|30|NULL|NULL|60
-  s13 <- 4|14|w|4|28
-  s14 <- 12|40|NULL|NULL|80 ; 5|30|NULL|NULL|60
-  s15 <- 15|30|x|1|60
-  s16 <- ok
-  s17 <- 2|30|NULL|2|60
-  s18 <- 2|30|y|2|60 ; 7|31|NULL|NULL|62
-  s19 <- 3|30|z|3|60 ; 8|31|NULL|NULL|62
+  s10 <- 30
+  s11 <- 27|30|NULL|NULL|60
+  s12 <- ok
+  s13 <- 29|30|NULL|NULL|60
+  s14 <- 4|14|w|4|28
+  s15 <- 12|40|NULL|NULL|80 ; 5|30|NULL|NULL|60
+  s16 <- 15|30|x|1|60
+  s17 <- ok
+  s18 <- 2|30|NULL|2|60
+  s19 <- 2|30|y|2|60 ; 7|31|NULL|NULL|62
   s2 <- 20|30|NULL|NULL|60
-  s20 <- 1|11|x|1|22
+  s20 <- 3|30|z|3|60 ; 8|31|NULL|NULL|62
   s21 <- 1|11|x|1|22
+  s22 <- 1|11|x|1|22
   s3 <- 2|30|NULL|2|60
   s4 <- 3|30|z|3|60 ; 21|31|NULL|NULL|62
   s5 <- ERR 0A000 cached plan must not change result type
@@ -1537,10 +1604,10 @@ s1: COMMIT
   s7 <- ok
   s8 <- 
   s9 <- 30
-F15= (1,11,x,1,22) (2,30,,2,60) (3,30,z,3,60) (20,30,,,60) (21,31,,,62) (23,30,,,60) (24,30,,,60) (25,30,,,60) (26,30,,,60) (27,30,,,60) (28,30,,,60) (29,30,,,60)
+F15= (1,11,x,1,22) (2,30,,2,60) (3,30,z,3,60) (20,30,,,60) (21,31,,,62) (23,30,,,60) (24,30,,,60) (25,30,,,60) (26,30,,,60) (27,30,,,60) (28,30,,,60) (29,30,,,60) (30,30,,,60)
 F16= (2,30,y,2,60) (5,30,,,60) (6,30,,,60) (7,31,,,62) (11,21,z,3,42) (12,40,,,80) (15,30,x,1,60)
 F17= (1,11,x,1,22) (2,30,,2,60) (3,30,z,3,60) (8,31,,,62)
-F18= 11 30 30 30 30 30 30 30 30 30 30 31|30 30 30 31|21 30 40|30 30
+F18= 11 30 30 30 30 30 30 30 30 30 30 30 31|30 30 30 31|21 30 40|30 30
 F5
 == generated | in a transaction
 s2: BEGIN; SELECT count(*) > 0 FROM r
@@ -1561,7 +1628,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; SELECT count(*) > 0 FROM r
   s8 <- t
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; SELECT count(*) > 0 FROM r
   s9 <- t
@@ -1589,6 +1656,8 @@ s20: BEGIN; SELECT count(*) > 0 FROM r
   s20 <- t
 s21: BEGIN; SELECT count(*) > 0 FROM r
   s21 <- t
+s22: BEGIN; SELECT count(*) > 0 FROM r
+  s22 <- t
 s1: BEGIN; ALTER TABLE t ADD g int GENERATED ALWAYS AS (a * 2) STORED; ALTER TABLE pt ADD g int GENERATED ALWAYS AS (a * 2) STORED; ALTER TABLE par ADD g int GENERATED ALWAYS AS (a * 2) STORED
   s1 <- ok
 s2: INSERT INTO t(id, a) VALUES (20, 30) RETURNING *
@@ -1607,45 +1676,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|NULL|NULL|60
-  s11 <- ok
-  s12 <- 29|30|NULL|NULL|60
-  s13 <- 4|14|w|4|28
-  s14 <- 12|40|NULL|NULL|80 ; 5|30|NULL|NULL|60
-  s15 <- 15|30|x|1|60
-  s16 <- ok
-  s17 <- 2|30|NULL|2|60
-  s18 <- 2|30|y|2|60 ; 7|31|NULL|NULL|62
-  s19 <- 3|30|z|3|60 ; 8|31|NULL|NULL|62
+  s10 <- 30
+  s11 <- 27|30|NULL|NULL|60
+  s12 <- ok
+  s13 <- 29|30|NULL|NULL|60
+  s14 <- 4|14|w|4|28
+  s15 <- 12|40|NULL|NULL|80 ; 5|30|NULL|NULL|60
+  s16 <- 15|30|x|1|60
+  s17 <- ok
+  s18 <- 2|30|NULL|2|60
+  s19 <- 2|30|y|2|60 ; 7|31|NULL|NULL|62
   s2 <- 20|30|NULL|NULL|60
-  s20 <- 1|11|x|1|22
+  s20 <- 3|30|z|3|60 ; 8|31|NULL|NULL|62
   s21 <- 1|11|x|1|22
+  s22 <- 1|11|x|1|22
   s3 <- 2|30|NULL|2|60
   s4 <- 3|30|z|3|60 ; 21|31|NULL|NULL|62
   s5 <- ERR 0A000 cached plan must not change result type
@@ -1693,6 +1765,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F15
 F16
 F17
@@ -1717,7 +1791,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; CREATE TABLE o8(i int)
   s8 <- ok
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; CREATE TABLE o9(i int)
   s9 <- ok
@@ -1741,6 +1815,8 @@ s18: BEGIN; CREATE TABLE o18(i int)
   s18 <- ok
 s19: BEGIN; CREATE TABLE o19(i int)
   s19 <- ok
+s20: BEGIN; CREATE TABLE o20(i int)
+  s20 <- ok
 s1: BEGIN; ALTER TABLE t ADD g int GENERATED ALWAYS AS (a * 2) STORED; ALTER TABLE pt ADD g int GENERATED ALWAYS AS (a * 2) STORED; ALTER TABLE par ADD g int GENERATED ALWAYS AS (a * 2) STORED
   s1 <- ok
 s1: COMMIT
@@ -1761,26 +1837,28 @@ s8: SELECT pl(true)
   s8 <- 
 s9: SELECT sq()
   s9 <- 30
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
-  s10 <- 27|30|NULL|NULL|60
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
-  s11 <- ok
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
-  s12 <- 29|30|NULL|NULL|60
-s13: DELETE FROM t WHERE id = 4 RETURNING *
-  s13 <- 4|14|w|4|28
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
-  s14 <- 12|40|NULL|NULL|80 ; 5|30|NULL|NULL|60
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
-  s15 <- 15|30|x|1|60
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
-  s16 <- ok
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
-  s17 <- 2|30|NULL|2|60
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
-  s18 <- 2|30|y|2|60 ; 7|31|NULL|NULL|62
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
-  s19 <- 3|30|z|3|60 ; 8|31|NULL|NULL|62
+s10: SELECT sa(30, 30)
+  s10 <- 30
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+  s11 <- 27|30|NULL|NULL|60
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
+  s12 <- ok
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+  s13 <- 29|30|NULL|NULL|60
+s14: DELETE FROM t WHERE id = 4 RETURNING *
+  s14 <- 4|14|w|4|28
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+  s15 <- 12|40|NULL|NULL|80 ; 5|30|NULL|NULL|60
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+  s16 <- 15|30|x|1|60
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+  s17 <- ok
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+  s18 <- 2|30|NULL|2|60
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+  s19 <- 2|30|y|2|60 ; 7|31|NULL|NULL|62
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+  s20 <- 3|30|z|3|60 ; 8|31|NULL|NULL|62
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -1817,6 +1895,8 @@ s18: COMMIT
   s18 <- ok
 s19: COMMIT
   s19 <- ok
+s20: COMMIT
+  s20 <- ok
 F15
 F16
 F17
@@ -1827,7 +1907,7 @@ s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 30) RETURNING *; SELECT count(
   s5 <- t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 30); END IF; END$$; SELECT pl(false)
   s8 <- 
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s1: BEGIN; CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON pt0 FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON pt1 FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON chi FOR EACH ROW EXECUTE FUNCTION trg()
   s1 <- ok
@@ -1847,43 +1927,46 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+  s20 waits
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|-!|NULL
-  s11 <- ok
-  s12 <- 29|30|-!|NULL
-  s13 <- 4|14|w|4
-  s14 <- 12|40|-!|NULL ; 5|30|-!|NULL
-  s15 <- 15|30|x!!|1
-  s16 <- ok
-  s17 <- 2|30|-!|2
-  s18 <- 2|30|y!|2 ; 7|31|-!|NULL
-  s19 <- 3|30|z!|3 ; 8|31|NULL|NULL
+  s10 <- 30
+  s11 <- 27|30|-!|NULL
+  s12 <- ok
+  s13 <- 29|30|-!|NULL
+  s14 <- 4|14|w|4
+  s15 <- 12|40|-!|NULL ; 5|30|-!|NULL
+  s16 <- 15|30|x!!|1
+  s17 <- ok
+  s18 <- 2|30|-!|2
+  s19 <- 2|30|y!|2 ; 7|31|-!|NULL
   s2 <- 20|30|-!|NULL
+  s20 <- 3|30|z!|3 ; 8|31|NULL|NULL
   s3 <- 2|30|-!|2
   s4 <- 3|30|z!|3 ; 21|31|-!|NULL
   s5 <- 22|30|-!|NULL
@@ -1891,7 +1974,7 @@ s1: COMMIT
   s7 <- ok
   s8 <- 
   s9 <- 30
-F19= (1,11,x,1) (2,30,-!,2) (3,30,z!,3) (20,30,-!,) (21,31,-!,) (22,30,-!,) (23,30,-!,) (24,30,-!,) (25,30,-!,) (26,30,-!,) (27,30,-!,) (28,30,-!,) (29,30,-!,)
+F19= (1,11,x,1) (2,30,-!,2) (3,30,z!,3) (20,30,-!,) (21,31,-!,) (22,30,-!,) (23,30,-!,) (24,30,-!,) (25,30,-!,) (26,30,-!,) (27,30,-!,) (28,30,-!,) (29,30,-!,) (30,30,-!,)
 F20= (2,30,y!,2) (5,30,-!,) (6,30,-!,) (7,31,-!,) (11,21,z,3) (12,40,-!,) (15,30,x!!,1)
 F21= (1,11,x,1) (2,30,-!,2) (3,30,z!,3) (8,31,,)
 F14
@@ -1915,7 +1998,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; SELECT count(*) > 0 FROM r
   s8 <- t
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; SELECT count(*) > 0 FROM r
   s9 <- t
@@ -1943,6 +2026,8 @@ s20: BEGIN; SELECT count(*) > 0 FROM r
   s20 <- t
 s21: BEGIN; SELECT count(*) > 0 FROM r
   s21 <- t
+s22: BEGIN; SELECT count(*) > 0 FROM r
+  s22 <- t
 s1: BEGIN; CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON pt0 FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON pt1 FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON chi FOR EACH ROW EXECUTE FUNCTION trg()
   s1 <- ok
 s2: INSERT INTO t(id, a) VALUES (20, 30) RETURNING *
@@ -1961,43 +2046,46 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+  s20 waits
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|-!|NULL
-  s11 <- ok
-  s12 <- 29|30|-!|NULL
-  s13 <- 4|14|w|4
-  s14 <- 12|40|-!|NULL ; 5|30|-!|NULL
-  s15 <- 15|30|x!!|1
-  s16 <- ok
-  s17 <- 2|30|-!|2
-  s18 <- 2|30|y!|2 ; 7|31|-!|NULL
-  s19 <- 3|30|z!|3 ; 8|31|NULL|NULL
+  s10 <- 30
+  s11 <- 27|30|-!|NULL
+  s12 <- ok
+  s13 <- 29|30|-!|NULL
+  s14 <- 4|14|w|4
+  s15 <- 12|40|-!|NULL ; 5|30|-!|NULL
+  s16 <- 15|30|x!!|1
+  s17 <- ok
+  s18 <- 2|30|-!|2
+  s19 <- 2|30|y!|2 ; 7|31|-!|NULL
   s2 <- 20|30|-!|NULL
+  s20 <- 3|30|z!|3 ; 8|31|NULL|NULL
   s3 <- 2|30|-!|2
   s4 <- 3|30|z!|3 ; 21|31|-!|NULL
   s5 <- 22|30|-!|NULL
@@ -2045,6 +2133,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F19
 F20
 F21
@@ -2069,7 +2159,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; CREATE TABLE o8(i int)
   s8 <- ok
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; CREATE TABLE o9(i int)
   s9 <- ok
@@ -2097,6 +2187,8 @@ s20: BEGIN; CREATE TABLE o20(i int)
   s20 <- ok
 s21: BEGIN; CREATE TABLE o21(i int)
   s21 <- ok
+s22: BEGIN; CREATE TABLE o22(i int)
+  s22 <- ok
 s1: BEGIN; CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON pt0 FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON pt1 FOR EACH ROW EXECUTE FUNCTION trg(); CREATE TRIGGER tw BEFORE INSERT OR UPDATE ON chi FOR EACH ROW EXECUTE FUNCTION trg()
   s1 <- ok
 s1: COMMIT
@@ -2117,30 +2209,32 @@ s8: SELECT pl(true)
   s8 <- 
 s9: SELECT sq()
   s9 <- 30
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
-  s10 <- 27|30|-!|NULL
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
-  s11 <- ok
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
-  s12 <- 29|30|-!|NULL
-s13: DELETE FROM t WHERE id = 4 RETURNING *
-  s13 <- 4|14|w|4
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
-  s14 <- 12|40|-!|NULL ; 5|30|-!|NULL
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
-  s15 <- 15|30|x!!|1
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
-  s16 <- ok
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
-  s17 <- 2|30|-!|2
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
-  s18 <- 2|30|y!|2 ; 7|31|-!|NULL
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
-  s19 <- 3|30|z!|3 ; 8|31|NULL|NULL
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s10: SELECT sa(30, 30)
+  s10 <- 30
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+  s11 <- 27|30|-!|NULL
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
+  s12 <- ok
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+  s13 <- 29|30|-!|NULL
+s14: DELETE FROM t WHERE id = 4 RETURNING *
+  s14 <- 4|14|w|4
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+  s15 <- 12|40|-!|NULL ; 5|30|-!|NULL
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+  s16 <- 15|30|x!!|1
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+  s17 <- ok
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+  s18 <- 2|30|-!|2
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+  s19 <- 2|30|y!|2 ; 7|31|-!|NULL
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+  s20 <- 3|30|z!|3 ; 8|31|NULL|NULL
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -2181,6 +2275,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F19
 F20
 F21
@@ -2191,7 +2287,7 @@ s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 99) RETURNING *; SELECT count(
   s5 <- t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 99); END IF; END$$; SELECT pl(false)
   s8 <- 
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s1: BEGIN; ALTER TABLE t ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r; ALTER TABLE pt0 ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r; ALTER TABLE pt1 ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r; ALTER TABLE chi ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r
   s1 <- ok
@@ -2211,43 +2307,46 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 99)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 99)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 99)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
+s16: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
+  s20 waits
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s1: COMMIT
   s1 <- ok
   s10 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
   s11 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
   s12 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
-  s13 <- 4|14|w|4
-  s14 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
-  s15 <- ERR 23503 insert or update on table "pt1" violates foreign key constraint "kf"
-  s16 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
-  s17 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
-  s18 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
-  s19 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
+  s13 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
+  s14 <- 4|14|w|4
+  s15 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
+  s16 <- ERR 23503 insert or update on table "pt1" violates foreign key constraint "kf"
+  s17 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
+  s18 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
+  s19 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
   s2 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
+  s20 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
   s3 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
   s4 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
   s5 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
@@ -2279,7 +2378,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; SELECT count(*) > 0 FROM r
   s8 <- t
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; SELECT count(*) > 0 FROM r
   s9 <- t
@@ -2307,6 +2406,8 @@ s20: BEGIN; SELECT count(*) > 0 FROM r
   s20 <- t
 s21: BEGIN; SELECT count(*) > 0 FROM r
   s21 <- t
+s22: BEGIN; SELECT count(*) > 0 FROM r
+  s22 <- t
 s1: BEGIN; ALTER TABLE t ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r; ALTER TABLE pt0 ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r; ALTER TABLE pt1 ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r; ALTER TABLE chi ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r
   s1 <- ok
 s2: INSERT INTO t(id, a) VALUES (20, 99) RETURNING *
@@ -2325,43 +2426,46 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 99)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 99)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 99)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
+s16: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
+  s20 waits
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s1: COMMIT
   s1 <- ok
   s10 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
   s11 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
   s12 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
-  s13 <- 4|14|w|4
-  s14 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
-  s15 <- ERR 23503 insert or update on table "pt1" violates foreign key constraint "kf"
-  s16 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
-  s17 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
-  s18 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
-  s19 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
+  s13 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
+  s14 <- 4|14|w|4
+  s15 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
+  s16 <- ERR 23503 insert or update on table "pt1" violates foreign key constraint "kf"
+  s17 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
+  s18 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
+  s19 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
   s2 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
+  s20 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
   s3 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
   s4 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
   s5 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
@@ -2409,6 +2513,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F1
 F2
 F1
@@ -2433,7 +2539,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; CREATE TABLE o8(i int)
   s8 <- ok
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 99) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; CREATE TABLE o9(i int)
   s9 <- ok
@@ -2461,6 +2567,8 @@ s20: BEGIN; CREATE TABLE o20(i int)
   s20 <- ok
 s21: BEGIN; CREATE TABLE o21(i int)
   s21 <- ok
+s22: BEGIN; CREATE TABLE o22(i int)
+  s22 <- ok
 s1: BEGIN; ALTER TABLE t ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r; ALTER TABLE pt0 ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r; ALTER TABLE pt1 ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r; ALTER TABLE chi ADD CONSTRAINT kf FOREIGN KEY (a) REFERENCES r
   s1 <- ok
 s1: COMMIT
@@ -2481,30 +2589,32 @@ s8: SELECT pl(true)
   s8 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
 s9: SELECT sq()
   s9 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 99)
   s10 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
-s11: INSERT INTO vw(id, a) VALUES (28, 99)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 99) RETURNING *) SELECT * FROM w
   s11 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
-s12: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 99)
   s12 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
-s13: DELETE FROM t WHERE id = 4 RETURNING *
-  s13 <- 4|14|w|4
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
-  s14 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
-s15: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
-  s15 <- ERR 23503 insert or update on table "pt1" violates foreign key constraint "kf"
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
-  s16 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
-s17: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
-  s17 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
-  s18 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
-  s19 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|11|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s13: INSERT INTO t(id, a) VALUES (29, 99) ON CONFLICT DO NOTHING RETURNING *
+  s13 <- ERR 23503 insert or update on table "t" violates foreign key constraint "kf"
+s14: DELETE FROM t WHERE id = 4 RETURNING *
+  s14 <- 4|14|w|4
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 99) RETURNING *
+  s15 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
+s16: UPDATE pt SET id = 15, a = 99 WHERE id = 1 RETURNING *
+  s16 <- ERR 23503 insert or update on table "pt1" violates foreign key constraint "kf"
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,99
+  s17 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
+s18: UPDATE par SET a = 99, b = NULL WHERE id = 2 RETURNING *
+  s18 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING pt.*
+  s19 <- ERR 23503 insert or update on table "pt0" violates foreign key constraint "kf"
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 99 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 99 + 1) RETURNING par.*
+  s20 <- ERR 23503 insert or update on table "chi" violates foreign key constraint "kf"
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|11|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|11|x|1
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -2545,6 +2655,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F1
 F2
 F1
@@ -2555,7 +2667,7 @@ s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 30) RETURNING *; SELECT count(
   s5 <- t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 30); END IF; END$$; SELECT pl(false)
   s8 <- 
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s1: BEGIN; ALTER TABLE t DROP b CASCADE, ADD b text DEFAULT 'new'; ALTER TABLE pt DROP b CASCADE, ADD b text DEFAULT 'new'; ALTER TABLE par DROP b CASCADE, ADD b text DEFAULT 'new'
   s1 <- ok
@@ -2575,45 +2687,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|NULL|new
-  s11 <- ok
-  s12 <- 29|30|NULL|new
-  s13 <- 4|14|4|new
-  s14 <- 12|40|NULL|new ; 5|30|NULL|new
-  s15 <- 15|30|1|new
-  s16 <- ok
-  s17 <- 2|30|2|NULL
-  s18 <- 2|30|2|new ; 7|31|NULL|new
-  s19 <- 3|30|3|new ; 8|31|NULL|new
+  s10 <- 30
+  s11 <- 27|30|NULL|new
+  s12 <- ok
+  s13 <- 29|30|NULL|new
+  s14 <- 4|14|4|new
+  s15 <- 12|40|NULL|new ; 5|30|NULL|new
+  s16 <- 15|30|1|new
+  s17 <- ok
+  s18 <- 2|30|2|NULL
+  s19 <- 2|30|2|new ; 7|31|NULL|new
   s2 <- 20|30|NULL|new
-  s20 <- 1|11|1|new
+  s20 <- 3|30|3|new ; 8|31|NULL|new
   s21 <- 1|11|1|new
+  s22 <- 1|11|1|new
   s3 <- 2|30|2|NULL
   s4 <- 3|30|3|new ; 21|31|NULL|new
   s5 <- ERR 0A000 cached plan must not change result type
@@ -2621,7 +2736,7 @@ s1: COMMIT
   s7 <- ok
   s8 <- 
   s9 <- 30
-F23= (1,11,1,new) (2,30,2,) (3,30,3,new) (20,30,,new) (21,31,,new) (23,30,,new) (24,30,,new) (25,30,,new) (26,30,,new) (27,30,,new) (28,30,,new) (29,30,,new)
+F23= (1,11,1,new) (2,30,2,) (3,30,3,new) (20,30,,new) (21,31,,new) (23,30,,new) (24,30,,new) (25,30,,new) (26,30,,new) (27,30,,new) (28,30,,new) (29,30,,new) (30,30,,new)
 F24= (2,30,2,new) (5,30,,new) (6,30,,new) (7,31,,new) (11,21,3,new) (12,40,,new) (15,30,1,new)
 F25= (1,11,1,new) (2,30,2,) (3,30,3,new) (8,31,,new)
 F18
@@ -2645,7 +2760,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; SELECT count(*) > 0 FROM r
   s8 <- t
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; SELECT count(*) > 0 FROM r
   s9 <- t
@@ -2673,6 +2788,8 @@ s20: BEGIN; SELECT count(*) > 0 FROM r
   s20 <- t
 s21: BEGIN; SELECT count(*) > 0 FROM r
   s21 <- t
+s22: BEGIN; SELECT count(*) > 0 FROM r
+  s22 <- t
 s1: BEGIN; ALTER TABLE t DROP b CASCADE, ADD b text DEFAULT 'new'; ALTER TABLE pt DROP b CASCADE, ADD b text DEFAULT 'new'; ALTER TABLE par DROP b CASCADE, ADD b text DEFAULT 'new'
   s1 <- ok
 s2: INSERT INTO t(id, a) VALUES (20, 30) RETURNING *
@@ -2691,45 +2808,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|NULL|new
-  s11 <- ok
-  s12 <- 29|30|NULL|new
-  s13 <- 4|14|4|new
-  s14 <- 12|40|NULL|new ; 5|30|NULL|new
-  s15 <- 15|30|1|new
-  s16 <- ok
-  s17 <- 2|30|2|NULL
-  s18 <- 2|30|2|new ; 7|31|NULL|new
-  s19 <- 3|30|3|new ; 8|31|NULL|new
+  s10 <- 30
+  s11 <- 27|30|NULL|new
+  s12 <- ok
+  s13 <- 29|30|NULL|new
+  s14 <- 4|14|4|new
+  s15 <- 12|40|NULL|new ; 5|30|NULL|new
+  s16 <- 15|30|1|new
+  s17 <- ok
+  s18 <- 2|30|2|NULL
+  s19 <- 2|30|2|new ; 7|31|NULL|new
   s2 <- 20|30|NULL|new
-  s20 <- 1|11|1|new
+  s20 <- 3|30|3|new ; 8|31|NULL|new
   s21 <- 1|11|1|new
+  s22 <- 1|11|1|new
   s3 <- 2|30|2|NULL
   s4 <- 3|30|3|new ; 21|31|NULL|new
   s5 <- ERR 0A000 cached plan must not change result type
@@ -2777,6 +2897,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F23
 F24
 F25
@@ -2801,7 +2923,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; CREATE TABLE o8(i int)
   s8 <- ok
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; CREATE TABLE o9(i int)
   s9 <- ok
@@ -2825,6 +2947,8 @@ s18: BEGIN; CREATE TABLE o18(i int)
   s18 <- ok
 s19: BEGIN; CREATE TABLE o19(i int)
   s19 <- ok
+s20: BEGIN; CREATE TABLE o20(i int)
+  s20 <- ok
 s1: BEGIN; ALTER TABLE t DROP b CASCADE, ADD b text DEFAULT 'new'; ALTER TABLE pt DROP b CASCADE, ADD b text DEFAULT 'new'; ALTER TABLE par DROP b CASCADE, ADD b text DEFAULT 'new'
   s1 <- ok
 s1: COMMIT
@@ -2845,26 +2969,28 @@ s8: SELECT pl(true)
   s8 <- 
 s9: SELECT sq()
   s9 <- 30
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
-  s10 <- 27|30|NULL|new
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
-  s11 <- ok
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
-  s12 <- 29|30|NULL|new
-s13: DELETE FROM t WHERE id = 4 RETURNING *
-  s13 <- 4|14|4|new
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
-  s14 <- 12|40|NULL|new ; 5|30|NULL|new
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
-  s15 <- 15|30|1|new
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
-  s16 <- ok
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
-  s17 <- 2|30|2|NULL
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
-  s18 <- 2|30|2|new ; 7|31|NULL|new
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
-  s19 <- 3|30|3|new ; 8|31|NULL|new
+s10: SELECT sa(30, 30)
+  s10 <- 30
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+  s11 <- 27|30|NULL|new
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
+  s12 <- ok
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+  s13 <- 29|30|NULL|new
+s14: DELETE FROM t WHERE id = 4 RETURNING *
+  s14 <- 4|14|4|new
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+  s15 <- 12|40|NULL|new ; 5|30|NULL|new
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+  s16 <- 15|30|1|new
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+  s17 <- ok
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+  s18 <- 2|30|2|NULL
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+  s19 <- 2|30|2|new ; 7|31|NULL|new
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+  s20 <- 3|30|3|new ; 8|31|NULL|new
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -2901,6 +3027,8 @@ s18: COMMIT
   s18 <- ok
 s19: COMMIT
   s19 <- ok
+s20: COMMIT
+  s20 <- ok
 F23
 F24
 F25
@@ -2911,7 +3039,7 @@ s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 30) RETURNING *; SELECT count(
   s5 <- t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 30); END IF; END$$; SELECT pl(false)
   s8 <- 
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s1: BEGIN; ALTER TABLE t ALTER e TYPE text USING 'e' || e; ALTER TABLE pt ALTER e TYPE text USING 'e' || e; ALTER TABLE par ALTER e TYPE text USING 'e' || e
   s1 <- ok
@@ -2931,45 +3059,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|NULL|NULL
-  s11 <- ok
-  s12 <- 29|30|NULL|NULL
-  s13 <- 4|14|w|e4
-  s14 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
-  s15 <- 15|30|x|e1
-  s16 <- ok
-  s17 <- 2|30|NULL|e2
-  s18 <- 2|30|y|e2 ; 7|31|NULL|NULL
-  s19 <- 3|30|z|e3 ; 8|31|NULL|NULL
+  s10 <- 30
+  s11 <- 27|30|NULL|NULL
+  s12 <- ok
+  s13 <- 29|30|NULL|NULL
+  s14 <- 4|14|w|e4
+  s15 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
+  s16 <- 15|30|x|e1
+  s17 <- ok
+  s18 <- 2|30|NULL|e2
+  s19 <- 2|30|y|e2 ; 7|31|NULL|NULL
   s2 <- 20|30|NULL|NULL
-  s20 <- 1|11|x|e1
+  s20 <- 3|30|z|e3 ; 8|31|NULL|NULL
   s21 <- 1|11|x|e1
+  s22 <- 1|11|x|e1
   s3 <- 2|30|NULL|e2
   s4 <- 3|30|z|e3 ; 21|31|NULL|NULL
   s5 <- ERR 0A000 cached plan must not change result type
@@ -2977,7 +3108,7 @@ s1: COMMIT
   s7 <- ok
   s8 <- 
   s9 <- 30
-F26= (1,11,x,e1) (2,30,,e2) (3,30,z,e3) (20,30,,) (21,31,,) (23,30,,) (24,30,,) (25,30,,) (26,30,,) (27,30,,) (28,30,,) (29,30,,)
+F26= (1,11,x,e1) (2,30,,e2) (3,30,z,e3) (20,30,,) (21,31,,) (23,30,,) (24,30,,) (25,30,,) (26,30,,) (27,30,,) (28,30,,) (29,30,,) (30,30,,)
 F27= (2,30,y,e2) (5,30,,) (6,30,,) (7,31,,) (11,21,z,e3) (12,40,,) (15,30,x,e1)
 F28= (1,11,x,e1) (2,30,,e2) (3,30,z,e3) (8,31,,)
 F18
@@ -3001,7 +3132,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; SELECT count(*) > 0 FROM r
   s8 <- t
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; SELECT count(*) > 0 FROM r
   s9 <- t
@@ -3029,6 +3160,8 @@ s20: BEGIN; SELECT count(*) > 0 FROM r
   s20 <- t
 s21: BEGIN; SELECT count(*) > 0 FROM r
   s21 <- t
+s22: BEGIN; SELECT count(*) > 0 FROM r
+  s22 <- t
 s1: BEGIN; ALTER TABLE t ALTER e TYPE text USING 'e' || e; ALTER TABLE pt ALTER e TYPE text USING 'e' || e; ALTER TABLE par ALTER e TYPE text USING 'e' || e
   s1 <- ok
 s2: INSERT INTO t(id, a) VALUES (20, 30) RETURNING *
@@ -3047,45 +3180,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|NULL|NULL
-  s11 <- ok
-  s12 <- 29|30|NULL|NULL
-  s13 <- 4|14|w|e4
-  s14 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
-  s15 <- 15|30|x|e1
-  s16 <- ok
-  s17 <- 2|30|NULL|e2
-  s18 <- 2|30|y|e2 ; 7|31|NULL|NULL
-  s19 <- 3|30|z|e3 ; 8|31|NULL|NULL
+  s10 <- 30
+  s11 <- 27|30|NULL|NULL
+  s12 <- ok
+  s13 <- 29|30|NULL|NULL
+  s14 <- 4|14|w|e4
+  s15 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
+  s16 <- 15|30|x|e1
+  s17 <- ok
+  s18 <- 2|30|NULL|e2
+  s19 <- 2|30|y|e2 ; 7|31|NULL|NULL
   s2 <- 20|30|NULL|NULL
-  s20 <- 1|11|x|e1
+  s20 <- 3|30|z|e3 ; 8|31|NULL|NULL
   s21 <- 1|11|x|e1
+  s22 <- 1|11|x|e1
   s3 <- 2|30|NULL|e2
   s4 <- 3|30|z|e3 ; 21|31|NULL|NULL
   s5 <- ERR 0A000 cached plan must not change result type
@@ -3133,6 +3269,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F26
 F27
 F28
@@ -3157,7 +3295,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; CREATE TABLE o8(i int)
   s8 <- ok
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; CREATE TABLE o9(i int)
   s9 <- ok
@@ -3181,6 +3319,8 @@ s18: BEGIN; CREATE TABLE o18(i int)
   s18 <- ok
 s19: BEGIN; CREATE TABLE o19(i int)
   s19 <- ok
+s20: BEGIN; CREATE TABLE o20(i int)
+  s20 <- ok
 s1: BEGIN; ALTER TABLE t ALTER e TYPE text USING 'e' || e; ALTER TABLE pt ALTER e TYPE text USING 'e' || e; ALTER TABLE par ALTER e TYPE text USING 'e' || e
   s1 <- ok
 s1: COMMIT
@@ -3201,26 +3341,28 @@ s8: SELECT pl(true)
   s8 <- 
 s9: SELECT sq()
   s9 <- 30
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
-  s10 <- 27|30|NULL|NULL
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
-  s11 <- ok
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
-  s12 <- 29|30|NULL|NULL
-s13: DELETE FROM t WHERE id = 4 RETURNING *
-  s13 <- 4|14|w|e4
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
-  s14 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
-  s15 <- 15|30|x|e1
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
-  s16 <- ok
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
-  s17 <- 2|30|NULL|e2
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
-  s18 <- 2|30|y|e2 ; 7|31|NULL|NULL
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
-  s19 <- 3|30|z|e3 ; 8|31|NULL|NULL
+s10: SELECT sa(30, 30)
+  s10 <- 30
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+  s11 <- 27|30|NULL|NULL
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
+  s12 <- ok
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+  s13 <- 29|30|NULL|NULL
+s14: DELETE FROM t WHERE id = 4 RETURNING *
+  s14 <- 4|14|w|e4
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+  s15 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+  s16 <- 15|30|x|e1
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+  s17 <- ok
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+  s18 <- 2|30|NULL|e2
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+  s19 <- 2|30|y|e2 ; 7|31|NULL|NULL
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+  s20 <- 3|30|z|e3 ; 8|31|NULL|NULL
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -3257,6 +3399,8 @@ s18: COMMIT
   s18 <- ok
 s19: COMMIT
   s19 <- ok
+s20: COMMIT
+  s20 <- ok
 F26
 F27
 F28
@@ -3267,7 +3411,7 @@ s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 30) RETURNING *; SELECT count(
   s5 <- t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 30); END IF; END$$; SELECT pl(false)
   s8 <- 
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s1: BEGIN; LOCK TABLE t; UPDATE t SET a = a + 10 WHERE id IN (1, 2, 11); LOCK TABLE pt0; UPDATE pt0 SET a = a + 10 WHERE id IN (1, 2, 11); LOCK TABLE pt1; UPDATE pt1 SET a = a + 10 WHERE id IN (1, 2, 11); LOCK TABLE chi; UPDATE chi SET a = a + 10 WHERE id IN (1, 2, 11)
   s1 <- ok
@@ -3287,45 +3431,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|NULL|NULL
-  s11 <- ok
-  s12 <- 29|30|NULL|NULL
-  s13 <- 4|14|w|4
-  s14 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
-  s15 <- 15|30|x|1
-  s16 <- ok
-  s17 <- 2|30|NULL|2
-  s18 <- 2|30|y|2 ; 7|31|NULL|NULL
-  s19 <- 3|30|z|3 ; 8|31|NULL|NULL
+  s10 <- 30
+  s11 <- 27|30|NULL|NULL
+  s12 <- ok
+  s13 <- 29|30|NULL|NULL
+  s14 <- 4|14|w|4
+  s15 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
+  s16 <- 15|30|x|1
+  s17 <- ok
+  s18 <- 2|30|NULL|2
+  s19 <- 2|30|y|2 ; 7|31|NULL|NULL
   s2 <- 20|30|NULL|NULL
-  s20 <- 1|21|x|1
+  s20 <- 3|30|z|3 ; 8|31|NULL|NULL
   s21 <- 1|21|x|1
+  s22 <- 1|21|x|1
   s3 <- 2|30|NULL|2
   s4 <- 3|30|z|3 ; 21|31|NULL|NULL
   s5 <- 22|30|NULL|NULL
@@ -3333,10 +3480,10 @@ s1: COMMIT
   s7 <- ok
   s8 <- 
   s9 <- 30
-F29= (1,21,x,1) (2,30,,2) (3,30,z,3) (20,30,,) (21,31,,) (22,30,,) (23,30,,) (24,30,,) (25,30,,) (26,30,,) (27,30,,) (28,30,,) (29,30,,)
+F29= (1,21,x,1) (2,30,,2) (3,30,z,3) (20,30,,) (21,31,,) (22,30,,) (23,30,,) (24,30,,) (25,30,,) (26,30,,) (27,30,,) (28,30,,) (29,30,,) (30,30,,)
 F30= (2,30,y,2) (5,30,,) (6,30,,) (7,31,,) (11,31,z,3) (12,40,,) (15,30,x,1)
 F13
-F31= 21 30 30 30 30 30 30 30 30 30 30 30 31|30 30 30 31|30 31 40|30 30
+F31= 21 30 30 30 30 30 30 30 30 30 30 30 30 31|30 30 30 31|30 31 40|30 30
 F5
 == rows | in a transaction
 s2: BEGIN; SELECT count(*) > 0 FROM r
@@ -3357,7 +3504,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; SELECT count(*) > 0 FROM r
   s8 <- t
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; SELECT count(*) > 0 FROM r
   s9 <- t
@@ -3385,6 +3532,8 @@ s20: BEGIN; SELECT count(*) > 0 FROM r
   s20 <- t
 s21: BEGIN; SELECT count(*) > 0 FROM r
   s21 <- t
+s22: BEGIN; SELECT count(*) > 0 FROM r
+  s22 <- t
 s1: BEGIN; LOCK TABLE t; UPDATE t SET a = a + 10 WHERE id IN (1, 2, 11); LOCK TABLE pt0; UPDATE pt0 SET a = a + 10 WHERE id IN (1, 2, 11); LOCK TABLE pt1; UPDATE pt1 SET a = a + 10 WHERE id IN (1, 2, 11); LOCK TABLE chi; UPDATE chi SET a = a + 10 WHERE id IN (1, 2, 11)
   s1 <- ok
 s2: INSERT INTO t(id, a) VALUES (20, 30) RETURNING *
@@ -3403,45 +3552,48 @@ s8: SELECT pl(true)
   s8 waits
 s9: SELECT sq()
   s9 waits
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+s10: SELECT sa(30, 30)
   s10 waits
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
   s11 waits
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
   s12 waits
-s13: DELETE FROM t WHERE id = 4 RETURNING *
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
   s13 waits
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+s14: DELETE FROM t WHERE id = 4 RETURNING *
   s14 waits
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
   s15 waits
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
   s16 waits
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
   s17 waits
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
   s18 waits
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
   s19 waits
-s20: SELECT * FROM t WHERE id = 1
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
   s20 waits
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s21: SELECT * FROM t WHERE id = 1
   s21 waits
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 waits
 s1: COMMIT
   s1 <- ok
-  s10 <- 27|30|NULL|NULL
-  s11 <- ok
-  s12 <- 29|30|NULL|NULL
-  s13 <- 4|14|w|4
-  s14 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
-  s15 <- 15|30|x|1
-  s16 <- ok
-  s17 <- 2|30|NULL|2
-  s18 <- 2|30|y|2 ; 7|31|NULL|NULL
-  s19 <- 3|30|z|3 ; 8|31|NULL|NULL
+  s10 <- 30
+  s11 <- 27|30|NULL|NULL
+  s12 <- ok
+  s13 <- 29|30|NULL|NULL
+  s14 <- 4|14|w|4
+  s15 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
+  s16 <- 15|30|x|1
+  s17 <- ok
+  s18 <- 2|30|NULL|2
+  s19 <- 2|30|y|2 ; 7|31|NULL|NULL
   s2 <- 20|30|NULL|NULL
-  s20 <- 1|21|x|1
+  s20 <- 3|30|z|3 ; 8|31|NULL|NULL
   s21 <- 1|21|x|1
+  s22 <- 1|21|x|1
   s3 <- 2|30|NULL|2
   s4 <- 3|30|z|3 ; 21|31|NULL|NULL
   s5 <- 22|30|NULL|NULL
@@ -3489,6 +3641,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F29
 F30
 F13
@@ -3513,7 +3667,7 @@ s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go T
   s8 <- 
 s8: BEGIN; CREATE TABLE o8(i int)
   s8 <- ok
-s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'
+s9: CREATE FUNCTION sq() RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (26, 30) RETURNING a'; CREATE FUNCTION sa(i int, v int) RETURNS int LANGUAGE sql AS 'INSERT INTO t(id, a) VALUES (i, v) RETURNING a'
   s9 <- ok
 s9: BEGIN; CREATE TABLE o9(i int)
   s9 <- ok
@@ -3541,6 +3695,8 @@ s20: BEGIN; CREATE TABLE o20(i int)
   s20 <- ok
 s21: BEGIN; CREATE TABLE o21(i int)
   s21 <- ok
+s22: BEGIN; CREATE TABLE o22(i int)
+  s22 <- ok
 s1: BEGIN; LOCK TABLE t; UPDATE t SET a = a + 10 WHERE id IN (1, 2, 11); LOCK TABLE pt0; UPDATE pt0 SET a = a + 10 WHERE id IN (1, 2, 11); LOCK TABLE pt1; UPDATE pt1 SET a = a + 10 WHERE id IN (1, 2, 11); LOCK TABLE chi; UPDATE chi SET a = a + 10 WHERE id IN (1, 2, 11)
   s1 <- ok
 s1: COMMIT
@@ -3561,30 +3717,32 @@ s8: SELECT pl(true)
   s8 <- 
 s9: SELECT sq()
   s9 <- 30
-s10: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
-  s10 <- 27|30|NULL|NULL
-s11: INSERT INTO vw(id, a) VALUES (28, 30)
-  s11 <- ok
-s12: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
-  s12 <- 29|30|NULL|NULL
-s13: DELETE FROM t WHERE id = 4 RETURNING *
-  s13 <- 4|14|w|4
-s14: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
-  s14 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
-s15: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
-  s15 <- 15|30|x|1
-s16: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
-  s16 <- ok
-s17: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
-  s17 <- 2|30|NULL|2
-s18: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
-  s18 <- 2|30|y|2 ; 7|31|NULL|NULL
-s19: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
-  s19 <- 3|30|z|3 ; 8|31|NULL|NULL
-s20: SELECT * FROM t WHERE id = 1
-  s20 <- 1|21|x|1
-s21: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+s10: SELECT sa(30, 30)
+  s10 <- 30
+s11: WITH w AS (INSERT INTO t(id, a) VALUES (27, 30) RETURNING *) SELECT * FROM w
+  s11 <- 27|30|NULL|NULL
+s12: INSERT INTO vw(id, a) VALUES (28, 30)
+  s12 <- ok
+s13: INSERT INTO t(id, a) VALUES (29, 30) ON CONFLICT DO NOTHING RETURNING *
+  s13 <- 29|30|NULL|NULL
+s14: DELETE FROM t WHERE id = 4 RETURNING *
+  s14 <- 4|14|w|4
+s15: INSERT INTO pt(id, a) VALUES (12, 40), (5, 30) RETURNING *
+  s15 <- 12|40|NULL|NULL ; 5|30|NULL|NULL
+s16: UPDATE pt SET id = 15, a = 30 WHERE id = 1 RETURNING *
+  s16 <- 15|30|x|1
+s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
+  s17 <- ok
+s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
+  s18 <- 2|30|NULL|2
+s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
+  s19 <- 2|30|y|2 ; 7|31|NULL|NULL
+s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+  s20 <- 3|30|z|3 ; 8|31|NULL|NULL
+s21: SELECT * FROM t WHERE id = 1
   s21 <- 1|21|x|1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
+  s22 <- 1|21|x|1
 s2: COMMIT
   s2 <- ok
 s3: COMMIT
@@ -3625,6 +3783,8 @@ s20: COMMIT
   s20 <- ok
 s21: COMMIT
   s21 <- ok
+s22: COMMIT
+  s22 <- ok
 F29
 F30
 F13
@@ -3710,7 +3870,7 @@ F34
 F39= c.c_p_check c.c_p_fkey d.d_p_fkey p.p_pkey r.r_pkey
 F40= (2)|(2,2,5)|1|0
 == rows truncated and moved while a partition, a cursor and a routine's later statement wait
-s1: CREATE TABLE n(i int); INSERT INTO n VALUES (1); CREATE TABLE k(id int PRIMARY KEY, v int); INSERT INTO k VALUES (1, 1); CREATE FUNCTION vol() RETURNS text LANGUAGE plpgsql AS 'DECLARE x text; y text; BEGIN SELECT string_agg(i::text, '','') INTO x FROM n; SELECT string_agg(a::text, '','' ORDER BY id) INTO y FROM t; RETURN concat_ws(''/'', x, y, (SELECT string_agg(i::text, '','') FROM n)); END'; CREATE FUNCTION stab() RETURNS text LANGUAGE plpgsql STABLE AS 'DECLARE x text; y text; BEGIN SELECT string_agg(i::text, '','') INTO x FROM n; SELECT string_agg(a::text, '','' ORDER BY id) INTO y FROM t; RETURN concat_ws(''/'', x, y, (SELECT string_agg(i::text, '','') FROM n)); END'
+s1: CREATE PROCEDURE more(x int) LANGUAGE sql AS 'UPDATE t SET e = a + x WHERE id = 3 AND a = 23'; CREATE TABLE n(i int); INSERT INTO n VALUES (1); CREATE TABLE k(id int PRIMARY KEY, v int); INSERT INTO k VALUES (1, 1); CREATE FUNCTION vol() RETURNS text LANGUAGE plpgsql AS 'DECLARE x text; y text; BEGIN SELECT string_agg(i::text, '','') INTO x FROM n; SELECT string_agg(a::text, '','' ORDER BY id) INTO y FROM t; RETURN concat_ws(''/'', x, y, (SELECT string_agg(i::text, '','') FROM n)); END'; CREATE FUNCTION stab() RETURNS text LANGUAGE plpgsql STABLE AS 'DECLARE x text; y text; BEGIN SELECT string_agg(i::text, '','') INTO x FROM n; SELECT string_agg(a::text, '','' ORDER BY id) INTO y FROM t; RETURN concat_ws(''/'', x, y, (SELECT string_agg(i::text, '','') FROM n)); END'
   s1 <- ok
 s1: BEGIN; LOCK TABLE t; UPDATE t SET a = a + 10; UPDATE n SET i = 2; UPDATE k SET v = 2; TRUNCATE pt0; TRUNCATE chi
   s1 <- ok
@@ -3728,8 +3888,11 @@ s8: SELECT vol(), (SELECT i FROM n)
   s8 waits
 s9: UPDATE k SET v = v + length(vol()) WHERE vol() <> '' RETURNING *
   s9 waits
+s10: CALL more(1)
+  s10 waits
 s1: COMMIT
   s1 <- ok
+  s10 <- ok
   s2 <- 1/21,22,23,24/2
   s3 <- 1/11,12,13,14/1
   s4 <- 11|21|z|3
@@ -3737,7 +3900,7 @@ s1: COMMIT
   s7 <- 1|1
   s8 <- 1/21,22,23,24/2|1
   s9 <- 1|17
-F41= (1,21,x,1) (2,22,y,2) (3,23,z,3) (4,24,w,4)
+F41= (1,21,x,1) (2,22,y,2) (3,23,z,24) (4,24,w,4)
 F42= (11,21,z,3)
 F35
 F43= 21 22 23 24|NULL|21|NULL

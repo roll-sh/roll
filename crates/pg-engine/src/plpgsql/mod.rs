@@ -994,9 +994,10 @@ fn sql_fn_args(ctx: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> Result<Vec<V
     (0..c.arg_types.len()).map(|i| ctx.outer_value(1, i)).collect()
 }
 
-/// Statement `c` of a call bound again: its relations changed since the calling statement was.
-pub(crate) fn sql_fn_again(ctx: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> Result<(Arc<Plan>, crate::sql::binder::perms::Perms)> {
-    let (plan, _, perms) = crate::sql::binder::Binder::custom_sql_fn(ctx, c, &sql_fn_args(ctx, c)?)?;
+/// Statement `c` of a call bound again: its relations changed since the calling statement was. (In
+/// `ctx`; the arguments are the call's, whose row is `call`'s.)
+pub(crate) fn sql_fn_again(ctx: &ExecCtx, call: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> Result<(Arc<Plan>, crate::sql::binder::perms::Perms)> {
+    let (plan, _, perms) = crate::sql::binder::Binder::custom_sql_fn(ctx, c, &sql_fn_args(call, c)?)?;
     Ok((Arc::new(plan), perms))
 }
 
@@ -1282,7 +1283,7 @@ fn sql_fn_call(
             ..f.clone()
         };
         let (plan, cols, _) = body_locked(ctx, |b| crate::sql::scs::quietly(|| b.bind_user_body(&one, consts)))?;
-        let rows = ctx.with_outer(Rc::new(args.to_vec()), || collect(&plan, ctx, None))?;
+        let rows = ctx.routine_command(|| ctx.with_outer(Rc::new(args.to_vec()), || collect(&plan, ctx, None)))?;
         (
             rows.into_iter().next().unwrap_or_default(),
             cols.into_iter().map(|c| c.ty).collect(),
@@ -1434,7 +1435,7 @@ fn call_procedure_in(
             })
             .collect();
         let started = std::time::Instant::now();
-        let rows = ctx.with_outer(Rc::new(values), || collect(&plan, ctx, None))?;
+        let rows = ctx.routine_command(|| ctx.with_outer(Rc::new(values), || collect(&plan, ctx, None)))?;
         sql_fn_pgss(ctx, f, f.body.trim().trim_end_matches(';').trim_end(), rows.len() as u64, started);
         if f.out_cols.is_empty() {
             return Ok(None);

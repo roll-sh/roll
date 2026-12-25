@@ -535,9 +535,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     };
                     let plan = match own {
                         Some(own) => {
-                            let made = crate::sql::binder::perms::locked(ctx, (plan, own), |m| &m.1, |ctx| match custom {
+                            let made = crate::sql::binder::perms::locked(ctx, (plan, own), |m| &m.1, |now| match custom {
                                 Some(c) => {
-                                    let (p, o) = crate::plpgsql::sql_fn_again(ctx, c)?;
+                                    let (p, o) = crate::plpgsql::sql_fn_again(now, ctx, c)?;
                                     // (The calling statement is planned for the columns there were: more
                                     // after those are left out, others can't be read.)
                                     let types = crate::sql::paths::analyzejoins::col_types;
