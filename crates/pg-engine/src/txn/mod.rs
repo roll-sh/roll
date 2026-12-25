@@ -2233,30 +2233,22 @@ impl TxnState {
         }
     }
 
-    /// The catalog that says whom a session may act as: the latest, whatever the statement or the
-    /// transaction has read, with what this transaction changed. (After its own DDL a transaction goes on
-    /// with a catalog of its own, which misses a role taken away by another session since.)
+    /// The catalog that says whom a session may act as: the latest, with what this transaction changed.
+    /// (A statement goes on with the one it began with until its next lock, and `set_config` in it asks
+    /// who may now.)
     pub fn rights_catalog(&self) -> Arc<Catalog> {
-        use crate::catalog::shared::SharedCatalog;
         let now = self.db.catalog();
-        let (Some(own), Some(base)) = (&self.catalog, &self.catalog_base_cat) else {
-            return now;
-        };
-        if base.shared_stamp == now.shared_stamp {
-            return own.clone();
-        }
-        // (Comments on databases, which need their oids, decide nothing.)
-        let none = Default::default();
-        let [b, o, n] = [base, own, &now].map(|c| SharedCatalog::extract(c, &none));
-        match SharedCatalog::merge(&b, &o, &n) {
-            Some(merged) => {
-                let mut c = (**own).clone();
-                merged.apply(&mut c, &none, now.shared_stamp.0);
-                c.bump();
-                Arc::new(c)
-            }
-            // (Both changed the same: what is committed. This transaction can't commit.)
-            None => now,
+        match (&self.catalog, self.catalog_base, &self.catalog_base_cat) {
+            (Some(own), Some(at), Some(base)) if at != now.version => match catmerge::advance(base, own, &now) {
+                Ok(mut c) => {
+                    c.bump();
+                    Arc::new(c)
+                }
+                // (Both changed the same: what is committed. This transaction can't commit.)
+                Err(_) => now,
+            },
+            (Some(own), ..) => own.clone(),
+            _ => now,
         }
     }
 
