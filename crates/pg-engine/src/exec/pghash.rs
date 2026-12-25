@@ -906,7 +906,7 @@ pub fn setop_order(
             }),
         }
     }
-    crate::sql::explain::setop_order(setop, ctx)
+    kept(Asked::SetOpOrder, setop, setop, || crate::sql::explain::setop_order(setop, ctx))
 }
 
 /// A grouping and the node above it whose plan decides its form (`note_order_grouping`).
@@ -1078,6 +1078,77 @@ impl GroupOrder {
         self.lookups.clear();
         self.seen = 0;
     }
+}
+
+/// What a node asks of its own plan each time it is opened (`kept`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Asked {
+    DistinctOrder,
+    DistinctSort,
+    SortIsUnique,
+    SetOpShape(bool),
+    SetOpOrder,
+}
+
+type Answers = std::collections::HashMap<(Asked, usize, usize), ([std::sync::Weak<crate::sql::plan::Plan>; 2], std::rc::Rc<dyn std::any::Any>)>;
+
+thread_local! {
+    /// `kept`'s answers (the nodes held weakly, as in `PRESORTED`).
+    static KEPT: std::cell::RefCell<Answers> = std::cell::RefCell::new(Answers::new());
+}
+
+/// The answer of `make`, an estimate of plan nodes `a` and `b` (one, twice), made once for them:
+/// a sub-select run for each row of a query built an EXPLAIN tree of its DISTINCT each time.
+fn kept<T: Clone + 'static>(asked: Asked, a: &std::sync::Arc<crate::sql::plan::Plan>, b: &std::sync::Arc<crate::sql::plan::Plan>, make: impl FnOnce() -> T) -> T {
+    use std::sync::Arc;
+    let key = (asked, Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+    if let Some(v) = KEPT.with_borrow(|m| m.get(&key).and_then(|e| e.1.downcast_ref::<T>().cloned())) {
+        return v;
+    }
+    let v = make();
+    KEPT.with_borrow_mut(|m| {
+        if m.len() >= PRESORTED_MAX {
+            m.retain(|_, (w, _)| w.iter().all(|w| w.strong_count() > 0));
+            if m.len() >= PRESORTED_MAX {
+                m.clear();
+            }
+        }
+        m.insert(key, ([Arc::downgrade(a), Arc::downgrade(b)], std::rc::Rc::new(v.clone())));
+    });
+    v
+}
+
+/// `explain::distinct_order` of the DISTINCT `plan`.
+pub fn distinct_order(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> Option<Vec<usize>> {
+    kept(Asked::DistinctOrder, plan, plan, || crate::sql::explain::distinct_order(plan, ctx))
+}
+
+/// The sort EXPLAIN shows below the DISTINCT `plan`'s Unique: None when it shows none, else
+/// the keys an Incremental Sort has presorted (0: a Sort).
+pub fn distinct_sort(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> Option<usize> {
+    kept(Asked::DistinctSort, plan, plan, || {
+        let e = crate::sql::explain::estimate(plan, ctx);
+        match e.input_type {
+            "Sort" => Some(0),
+            "Incremental Sort" => Some(e.input_presorted),
+            _ => None,
+        }
+    })
+}
+
+/// `explain::sort_is_unique` of the Sort `plan`.
+pub fn sort_is_unique(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> bool {
+    kept(Asked::SortIsUnique, plan, plan, || crate::sql::explain::sort_is_unique(plan, ctx))
+}
+
+/// `explain::setop_shape` of a set operation's inputs.
+pub fn setop_shape(
+    left: &std::sync::Arc<crate::sql::plan::Plan>,
+    right: &std::sync::Arc<crate::sql::plan::Plan>,
+    intersect: bool,
+    ctx: &super::ExecCtx,
+) -> (bool, f64) {
+    kept(Asked::SetOpShape(intersect), left, right, || crate::sql::explain::setop_shape(left, right, intersect, ctx))
 }
 
 /// How many leading keys of Sort node `plan` its input is already sorted on, when the
