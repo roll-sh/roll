@@ -22,7 +22,7 @@ use roll_crypto::hmac::{Hmac, Mac};
 use mq_core::auth::Access;
 use mq_core::broker::Broker;
 use mq_core::meta::{self, kind};
-use mq_core::queue::{ChannelId, ConsumerSink, ConsumerSpec, Delivery, Outcome, QueueRef};
+use mq_core::queue::{ChannelId, ConsumerSink, ConsumerSpec, Delivery, Outcome, QueueRef, QueueType};
 use mq_core::value::FieldTable;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -88,10 +88,13 @@ pub struct Spec {
 }
 
 impl Spec {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, allow_private: bool) -> Result<(), String> {
         let url = reqwest::Url::parse(&self.url).map_err(|e| format!("invalid url: {e}"))?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err("url must be http or https".into());
+        }
+        if !allow_private && roll_net::literal_private_host(&url) {
+            return Err("url must be a public address".into());
         }
         if self.queue.is_empty() || self.queue.len() > 255 {
             return Err("queue names are 1-255 bytes".into());
@@ -149,6 +152,11 @@ struct Stats {
 pub struct Runner {
     stored: Stored,
     stats: Stats,
+    /// How many deliveries may be out: `max_in_flight`, none while its URL leads nowhere it may go,
+    /// then one, to see.
+    may: AtomicU32,
+    /// How many redirects in a row it got: the wait grows with them.
+    redirected: AtomicU32,
     stop: watch::Sender<bool>,
 }
 
@@ -190,13 +198,20 @@ fn key(vhost: &str, name: &str) -> String {
 }
 
 fn start(api: &HttpApi, stored: Stored) -> Arc<Runner> {
-    let runner = Arc::new(Runner { stored, stats: Stats::default(), stop: watch::channel(false).0 });
+    let runner = Arc::new(Runner { stored, stats: Stats::default(), may: AtomicU32::new(0), redirected: AtomicU32::new(0), stop: watch::channel(false).0 });
     runner.set_state("starting");
     let k = key(&runner.stored.vhost, &runner.stored.name);
     if let Some(old) = api.webhooks.lock().insert(k, runner.clone()) {
         old.stop.send_replace(true);
     }
-    let ctx = Ctx { broker: api.broker.clone(), http: api.http.clone(), runner: runner.clone(), api_stop: api.stop_rx(), stop: runner.stop.subscribe() };
+    let ctx = Ctx {
+        broker: api.broker.clone(),
+        http: api.http.clone(),
+        allow_private: api.config.webhooks_allow_private,
+        runner: runner.clone(),
+        api_stop: api.stop_rx(),
+        stop: runner.stop.subscribe(),
+    };
     // A webhook moves messages with no client connected: the broker stays out of quiet mode.
     let awake = api.broker.awake_guard();
     tokio::spawn(async move {
@@ -269,6 +284,7 @@ pub async fn sync_all(api: &HttpApi) {
 struct Ctx {
     broker: Arc<Broker>,
     http: reqwest::Client,
+    allow_private: bool,
     runner: Arc<Runner>,
     api_stop: watch::Receiver<bool>,
     stop: watch::Receiver<bool>,
@@ -303,7 +319,7 @@ struct HookSink {
 
 impl ConsumerSink for HookSink {
     fn has_credit(&self) -> bool {
-        !self.closed.load(Ordering::Acquire) && self.runner.stats.in_flight.load(Ordering::Acquire) < self.runner.stored.spec.max_in_flight
+        !self.closed.load(Ordering::Acquire) && self.runner.stats.in_flight.load(Ordering::Acquire) < self.runner.may.load(Ordering::Acquire)
     }
 
     fn deliver(&self, d: Delivery) {
@@ -316,8 +332,57 @@ impl ConsumerSink for HookSink {
     }
 }
 
+/// What a webhook to a private address says; its state is `refused`.
+const NOT_PUBLIC: &str = "the url isn't a public address";
+/// How long a webhook waits before it tries again a URL that leads nowhere it may go.
+const REFUSED_PAUSE: Duration = Duration::from_secs(60);
+
+/// How long it waits after `n` redirects in a row and one more, up to an hour. Its receiver may do the
+/// work before it redirects, so the same message comes ever more rarely.
+fn redirect_pause(n: u32) -> Duration {
+    (REFUSED_PAUSE * (1 << n.min(6))).min(REFUSED_PAUSE * 60)
+}
+
+fn away(r: &Runner, state: &'static str, why: String) {
+    r.set_state(state);
+    *r.stats.last_error.lock() = Some((why, mq_core::now_ms()));
+}
+
+/// What a webhook says whose URL answers with a redirect; its state is `redirects`. Only the scheme
+/// and the host: the rest can hold a key. A 303 isn't one: it says the message was taken, and where
+/// the result is.
+fn redirects(resp: &reqwest::Response) -> Option<String> {
+    let code = resp.status().as_u16();
+    if !matches!(code, 301 | 302 | 307 | 308) {
+        return None;
+    }
+    let to = resp.headers().get("location").and_then(|l| resp.url().join(l.to_str().ok()?).ok()).filter(|u| matches!(u.scheme(), "http" | "https"));
+    Some(match to {
+        Some(u) => format!("the url redirects to {} (HTTP {code})", u.origin().ascii_serialization()),
+        None => format!("the url redirects without saying where to (HTTP {code})"),
+    })
+}
+
+/// Whether the client's resolver refused the name ([`roll_net::PublicOnly`]).
+fn led_to_private(e: &reqwest::Error) -> bool {
+    let mut src = std::error::Error::source(e);
+    while let Some(c) = src {
+        if c.downcast_ref::<roll_net::PrivateAddress>().is_some() {
+            return true;
+        }
+        src = c.source();
+    }
+    false
+}
+
 async fn run(mut ctx: Ctx) {
     let r = ctx.runner.clone();
+    // One kept from before private addresses were refused: it takes nothing from its queue. An
+    // address written out never reaches the client's resolver, so it's asked here.
+    if !ctx.allow_private && reqwest::Url::parse(&r.stored.spec.url).map_or(true, |u| roll_net::literal_private_host(&u)) {
+        away(&r, "refused", NOT_PUBLIC.into());
+        ctx.until_stopped().await;
+    }
     let (vhost, queue) = (r.stored.vhost.clone(), r.stored.spec.queue.clone());
     while !ctx.stopped() {
         let Some(vh) = ctx.broker.open_vhost(&vhost).await else {
@@ -344,6 +409,9 @@ async fn run(mut ctx: Ctx) {
         };
         let channel = ctx.broker.next_id();
         let (tx, mut rx) = mpsc::unbounded_channel();
+        // While it's redirected still one at a time, also when its queue came back.
+        let one = r.redirected.load(Ordering::Acquire) > 0;
+        r.may.store(if one { 1 } else { r.stored.spec.max_in_flight }, Ordering::Release);
         let sink = Arc::new(HookSink { tx, runner: r.clone(), closed: AtomicBool::new(false) });
         let spec = ConsumerSpec {
             tag: Arc::from(format!("webhook.{}", r.stored.name).as_str()),
@@ -416,7 +484,8 @@ async fn deliver(mut ctx: Ctx, q: QueueRef, channel: ChannelId, d: Delivery) {
     let message_id = d.msg.props.message_id.clone().unwrap_or_else(|| format!("{}:{}", q.meta.name, d.seq));
     let secret = spec.secret.clone().unwrap_or_default();
     let mut outcome = Outcome::Reject;
-    for attempt in 1..=spec.retry.max_attempts {
+    let (mut attempt, mut waited) = (1, 0);
+    loop {
         if ctx.stopped() {
             // Left unsettled: closing the consumer returns it to the queue.
             return;
@@ -434,8 +503,46 @@ async fn deliver(mut ctx: Ctx, q: QueueRef, channel: ChannelId, d: Delivery) {
         for (k, v) in &spec.headers {
             req = req.header(k, v);
         }
-        let err = match req.body(body.clone()).send().await {
-            Ok(resp) if resp.status().is_success() => {
+        let answer = req.body(body.clone()).send().await;
+        // Not the message's fault: no attempt counts, and it stays in the queue until the URL leads
+        // somewhere it may go or the webhook changes.
+        let nowhere = match &answer {
+            Ok(resp) => redirects(resp).map(|why| ("redirects", why)),
+            Err(e) => led_to_private(e).then(|| ("refused", NOT_PUBLIC.to_string())),
+        };
+        if let Some((state, why)) = nowhere {
+            away(&r, state, why);
+            if q.kind == QueueType::Stream {
+                // A stream takes nothing back: it waits here.
+                let wait = if state == "redirects" { redirect_pause(waited) } else { REFUSED_PAUSE };
+                waited += 1;
+                if ctx.pause(wait).await {
+                    return;
+                }
+                continue;
+            }
+            // Given back rather than held, which would count as a delivery at every restart. None
+            // comes again before the pause is over, and then one.
+            let first = r.may.swap(0, Ordering::AcqRel) != 0;
+            let wait = if state == "redirects" && first { redirect_pause(r.redirected.fetch_add(1, Ordering::AcqRel)) } else { REFUSED_PAUSE };
+            q.release(channel, vec![d.seq]).await;
+            r.stats.in_flight.fetch_sub(1, Ordering::AcqRel);
+            if first && !ctx.pause(wait).await {
+                let _ = r.may.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+                q.wake();
+            }
+            return;
+        }
+        if answer.is_ok() {
+            // It was reached, whatever it answered.
+            r.set_state("running");
+            r.redirected.store(0, Ordering::Release);
+            if r.may.swap(spec.max_in_flight, Ordering::AcqRel) < spec.max_in_flight {
+                q.wake();
+            }
+        }
+        let err = match answer {
+            Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 303 => {
                 outcome = Outcome::Ack;
                 break;
             }
@@ -451,6 +558,7 @@ async fn deliver(mut ctx: Ctx, q: QueueRef, channel: ChannelId, d: Delivery) {
         if ctx.pause(backoff(&spec.retry, attempt)).await {
             return;
         }
+        attempt += 1;
     }
     match outcome {
         Outcome::Ack => {
@@ -488,7 +596,7 @@ pub async fn put(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, name)): 
     if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
         return Err(ApiError::bad_request("webhook names are 1-255 printable characters"));
     }
-    spec.validate().map_err(ApiError::bad_request)?;
+    spec.validate(api.config.webhooks_allow_private).map_err(ApiError::bad_request)?;
     authorize(&api, &auth, &vhost, &spec.queue).await?;
     let k = key(&vhost, &name);
     let previous: Option<Stored> = api.broker.meta.get(kind::WEBHOOK, &k).await?.and_then(|v| serde_json::from_value(v).ok());
@@ -570,12 +678,20 @@ mod tests {
         let ok: Spec = serde_json::from_value(json!({"queue": "q", "url": "https://example.com/hook"})).unwrap();
         assert_eq!(ok.max_in_flight, 10);
         assert_eq!(ok.retry.max_attempts, 5);
-        assert!(ok.validate().is_ok());
-        let bad = |v: Value| serde_json::from_value::<Spec>(v).map_err(|e| e.to_string()).and_then(|s| s.validate());
+        assert!(ok.validate(false).is_ok());
+        let bad = |v: Value| serde_json::from_value::<Spec>(v).map_err(|e| e.to_string()).and_then(|s| s.validate(false));
         assert!(bad(json!({"queue": "q", "url": "ftp://x"})).is_err());
         assert!(bad(json!({"queue": "q", "url": "https://x", "max_in_flight": 0})).is_err());
         assert!(bad(json!({"queue": "q", "url": "https://x", "headers": {"Roll-Signature": "x"}})).is_err());
         assert!(bad(json!({"queue": "q", "url": "https://x", "retry": {"backoff_ms": 10, "max_backoff_ms": 5}})).is_err());
         assert!(bad(json!({"queue": "q", "url": "https://x", "unknown": 1})).is_err());
+        let private: Spec = serde_json::from_value(json!({"queue": "q", "url": "http://10.0.0.8/"})).unwrap();
+        assert!(private.validate(false).is_err() && private.validate(true).is_ok());
+    }
+
+    #[test]
+    fn a_redirected_message_comes_ever_more_rarely() {
+        let waits: Vec<u32> = [0, 1, 2, 5, 6, 40].map(|n| (redirect_pause(n).as_millis() / REFUSED_PAUSE.as_millis()) as u32).into();
+        assert_eq!(waits, [1, 2, 4, 32, 60, 60], "in minutes");
     }
 }

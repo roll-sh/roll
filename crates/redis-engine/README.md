@@ -129,6 +129,8 @@ it does). `mem()` must be O(1).
 - Valkey's modules (JSON, Bloom filters, search) aren't part of this engine.
 - A number a script stores with `SET` is `embstr` in Valkey, `int` here (`OBJECT ENCODING`).
 - `MEMORY USAGE` and `MEMORY STATS` report roll's own memory.
+- On a cluster or behind the edge, `MIGRATE`, `REPLICAOF` and `FAILOVER` connect to public addresses
+  only (`Config::refused_addr`; rolld's `ROLL_REDIS_ALLOW_PRIVATE` allows the others).
 - Unordered listings (`KEYS`, `SMEMBERS` of a hash table) come in another order.
 
 A feature comes from Valkey's documentation, source or behaviour. Don't read or port the source of

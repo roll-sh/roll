@@ -14,7 +14,7 @@ use crate::ids::now_ms;
 use crate::{partitioner, records};
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -312,8 +312,9 @@ fn parse_body(content_type: &str, body: &Bytes, q: &ProduceQuery) -> ApiResult<V
     Ok(vec![defaults(Incoming { partition: None, record: NewRecord { key: None, value: Some(body.clone()), headers: vec![], timestamp: None } })])
 }
 
-async fn produce(State(api): S, Path((s, t)): Path<(String, String)>, Query(q): Query<ProduceQuery>, headers: Caller, body: Bytes) -> ApiResult<Response> {
+async fn produce(State(api): S, Path((s, t)): Path<(String, String)>, Query(q): Query<ProduceQuery>, headers: Caller, req: Request) -> ApiResult<Response> {
     let stream = data_stream(&api, &headers, &s)?;
+    let body = super::body(req).await?;
     let acks = Acks::parse(q.acks.as_deref())?;
     let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let recs = parse_body(ct, &body, &q)?;
@@ -807,8 +808,9 @@ struct CommitBody {
     offsets: Vec<CommitOffset>,
 }
 
-async fn commit(State(api): S, Path((s, g)): Path<(String, String)>, headers: Caller, Json(body): Json<CommitBody>) -> ApiResult<Json<Value>> {
+async fn commit(State(api): S, Path((s, g)): Path<(String, String)>, headers: Caller, req: Request) -> ApiResult<Json<Value>> {
     let stream = data_stream(&api, &headers, &s)?;
+    let body: CommitBody = serde_json::from_slice(&super::body(req).await?).map_err(|e| ApiError::bad(e.to_string()))?;
     if api.b.groups.is_active(&stream.id, &g) {
         return Err(ApiError::conflict(format!("group {g} has Kafka members; commit through the Kafka protocol")));
     }

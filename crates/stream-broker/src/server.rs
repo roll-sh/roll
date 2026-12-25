@@ -7,11 +7,15 @@
 //! it runs: here under the stream's lease, or spliced to the owner with what was read so far.
 //! When the stream moves the connection closes (after a moment, on a handoff) and the client
 //! reconnects to the same hostname, which reaches the new owner.
+//!
+//! Until a connection has its stream it may name only small requests ([`sign_in::MAX_FRAME`]) and
+//! has a limited time; how many may be at that point is limited too (`sign_in.rs`).
 
 use crate::auth;
 use crate::broker::{Broker, Stream};
 use crate::fleet::{Hop, Io, Lease, Routed};
 use crate::handlers::{self, Handled, Reply};
+use crate::sign_in::{self, SigningIn};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
 use kafka_protocol::messages::{ApiKey, RequestHeader, ResponseHeader, ResponseKind};
@@ -19,7 +23,7 @@ use kafka_protocol::protocol::{Decodable, Encodable};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -62,6 +66,16 @@ enum Body {
     Later(JoinHandle<ResponseKind>),
 }
 
+/// How far a connection is when its requests start.
+enum Entry {
+    /// Nobody signs in on this listener: its default stream.
+    Open(Arc<Stream>),
+    /// Signed in on the node that spliced it here.
+    Spliced(Arc<Stream>),
+    /// Has to sign in.
+    New(SigningIn),
+}
+
 pub async fn serve(broker: Arc<Broker>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(broker.config.listen).await?;
     serve_on(broker, listener).await
@@ -87,10 +101,17 @@ pub async fn serve_on(broker: Arc<Broker>, listener: TcpListener) -> anyhow::Res
         let tls = tls.clone();
         tokio::spawn(async move {
             match tls {
-                Some(acceptor) => match acceptor.accept(sock).await {
-                    Ok(s) => serve_connection(b, s, peer, true, None).await,
-                    Err(e) => debug!(%peer, error = %e, "TLS handshake failed"),
-                },
+                Some(acceptor) => {
+                    let signing_in = b.sign_ins.enter(&b.config, peer.ip(), b.config.sign_in_timeout);
+                    match signing_in.during(acceptor.accept(sock)).await {
+                        Some(Ok(s)) => {
+                            let entry = default_stream(&b).map_or(Entry::New(signing_in), Entry::Open);
+                            run(b, s, Bytes::new(), peer, true, None, entry).await
+                        }
+                        Some(Err(e)) => debug!(%peer, error = %e, "TLS handshake failed"),
+                        None => debug!(%peer, "no TLS handshake in time"),
+                    }
+                }
                 None => serve_connection(b, sock, peer, false, None).await,
             }
         });
@@ -100,7 +121,21 @@ pub async fn serve_on(broker: Arc<Broker>, listener: TcpListener) -> anyhow::Res
 /// Serve one connection whose transport is already set up (a TLS stream from the edge, a
 /// socket). `advertised`: the broker address to give the client instead of the config's.
 pub async fn serve_connection<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertised: Option<(String, u16)>) {
-    run(b, io, Bytes::new(), peer, tls, advertised, None).await
+    let entry = match default_stream(&b) {
+        Some(stream) => Entry::Open(stream),
+        None => {
+            // Whoever did the TLS handshake gave it a time of its own: a third of the whole.
+            let time = b.config.sign_in_timeout;
+            let time = if tls { time * 2 / 3 } else { time };
+            Entry::New(b.sign_ins.enter(&b.config, peer.ip(), time))
+        }
+    };
+    run(b, io, Bytes::new(), peer, tls, advertised, entry).await
+}
+
+/// The stream of connections that don't sign in, on a listener that has one.
+fn default_stream(b: &Broker) -> Option<Arc<Stream>> {
+    b.config.default_stream.as_deref().and_then(|s| b.find_stream(s))
 }
 
 /// Serve a connection another node accepted and spliced here (the fleet): it authenticated as
@@ -110,17 +145,46 @@ pub async fn serve_spliced<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: Soc
         debug!(%peer, stream, "a spliced connection for a stream that doesn't exist");
         return;
     };
-    run(b, io, first, peer, true, advertised, Some(stream)).await
+    run(b, io, first, peer, true, advertised, Entry::Spliced(stream)).await
 }
 
-async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: bool, advertised: Option<(String, u16)>, spliced: Option<Arc<Stream>>) {
+/// `f`'s answer, or `None` once a connection that's signing in is out of time or lost its place.
+async fn in_time<F: Future>(signing_in: &Option<SigningIn>, f: F) -> Option<F::Output> {
+    match signing_in {
+        Some(s) => s.during(f).await,
+        None => Some(f.await),
+    }
+}
+
+/// The next `len` bytes. The peer named that length, so memory is taken as they arrive: what's
+/// here already, once more, up to `len` in the end.
+async fn read_frame(r: &mut (impl AsyncRead + Unpin), len: usize) -> std::io::Result<Bytes> {
+    let mut r = r.take(len as u64);
+    let mut buf = Vec::with_capacity(len.min(FIRST_READ));
+    while buf.len() < len {
+        if buf.len() == buf.capacity() {
+            buf.reserve_exact(buf.len().min(len - buf.len()));
+        }
+        if r.read_buf(&mut buf).await? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(buf.into())
+}
+
+const FIRST_READ: usize = 64 * 1024;
+
+async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: bool, advertised: Option<(String, u16)>, entry: Entry) {
     let advertised = Arc::new(advertised.unwrap_or_else(|| (b.config.advertised_host.clone(), b.config.advertised_port)));
     let (r, w) = tokio::io::split(io);
     let mut reader = BufReader::with_capacity(64 * 1024, std::io::Cursor::new(first).chain(r));
     let (tx, rx) = mpsc::channel::<Out>(b.config.max_in_flight.max(1));
-    let writer = tokio::spawn(write_loop(BufWriter::with_capacity(64 * 1024, w), rx));
-    let was_spliced = spliced.is_some();
-    let stream = spliced.or_else(|| b.config.default_stream.as_deref().and_then(|s| b.find_stream(s)));
+    let mut writer = tokio::spawn(write_loop(BufWriter::with_capacity(64 * 1024, w), rx));
+    let was_spliced = matches!(entry, Entry::Spliced(_));
+    let (stream, mut signing_in) = match entry {
+        Entry::Open(s) | Entry::Spliced(s) => (Some(s), None),
+        Entry::New(s) => (None, Some(s)),
+    };
     let mut session = Session {
         peer,
         client_id: String::new(),
@@ -136,14 +200,20 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
     };
     // Resolves when the stream moves off this node: the connection then closes.
     let mut leaving: BoxFuture<'static, ()> = Box::pin(std::future::pending());
-    let max = b.config.max_request_bytes;
     loop {
+        let max = match session.stream {
+            Some(_) => {
+                signing_in = None;
+                b.config.max_request_bytes
+            }
+            None => b.config.max_request_bytes.min(sign_in::MAX_FRAME),
+        };
         let len = tokio::select! {
             biased;
             _ = &mut leaving => break,
-            r = reader.read_u32() => match r {
-                Ok(len) => len as usize,
-                Err(_) => break,
+            r = in_time(&signing_in, reader.read_u32()) => match r {
+                Some(Ok(len)) => len as usize,
+                _ => break,
             },
         };
         // Raw SASL tokens can be short; Kafka request headers are at least 8 bytes.
@@ -151,17 +221,13 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
             debug!(%peer, len, "rejecting frame size");
             break;
         }
-        let mut buf = BytesMut::zeroed(len);
-        if reader.read_exact(&mut buf).await.is_err() {
-            break;
-        }
-        let raw = buf.freeze();
+        let Some(Ok(raw)) = in_time(&signing_in, read_frame(&mut reader, len)).await else { break };
         let mut frame = raw.clone();
 
         if session.raw_sasl {
             match handlers::sasl::raw_token(&b, &mut session, &frame) {
                 Some(resp) => {
-                    if tx.send(Out::Raw(resp)).await.is_err() {
+                    if !matches!(in_time(&signing_in, tx.send(Out::Raw(resp))).await, Some(Ok(()))) {
                         break;
                     }
                     continue;
@@ -193,7 +259,10 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
             if api == ApiKey::ApiVersions {
                 // Answer at v0 with what we support so the client can pick a version.
                 let resp = handlers::api_versions_unsupported();
-                let _ = tx.send(Out::Response { correlation_id, api, version: 0, body: Body::Now(resp) }).await;
+                let out = Out::Response { correlation_id, api, version: 0, body: Body::Now(resp) };
+                if !matches!(in_time(&signing_in, tx.send(out)).await, Some(Ok(()))) {
+                    break;
+                }
                 continue;
             }
             debug!(%peer, ?api, version, "unsupported version; closing");
@@ -249,7 +318,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
             Reply::Close => Out::Close,
         };
         let close = matches!(out, Out::Close);
-        if tx.send(out).await.is_err() || close {
+        if !matches!(in_time(&signing_in, tx.send(out)).await, Some(Ok(()))) || close {
             break;
         }
         if throttle_ms > 0 {
@@ -258,7 +327,11 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
         }
     }
     drop(tx);
-    let _ = writer.await;
+    // What was answered still goes out, but nobody who never signed in is waited for past their
+    // time.
+    if in_time(&signing_in, &mut writer).await.is_none() {
+        writer.abort();
+    }
     // Requests in flight are answered before the lease's guard goes (a handoff waits for it).
     drop(session);
 }

@@ -4947,9 +4947,24 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     let (s, rotated) = d.call(OPERATOR, Method::POST, &format!("/v1/access/enterprise/apps/{client_id}/rotate"), Some(json!({ "keep_old_for_s": 3600 }))).await;
     let secret2 = rotated["client_secret"].as_str().unwrap_or_else(|| panic!("{s} {rotated}")).to_string();
     assert!(rotated["old_until"].as_i64().is_some(), "{rotated}");
-    assert_eq!(sign_in(idjag(claims("j20", "alice@acme.test", &api, &client_id)), secret.clone()).await.0, StatusCode::OK, "the old secret, kept");
     let (_, fresh) = sign_in(idjag(claims("j21", "alice@acme.test", &api, &client_id)), secret2.clone()).await;
     let token3 = fresh["access_token"].as_str().unwrap_or_else(|| panic!("{fresh}")).to_string();
+    // What the old one opens meanwhile ends with it, and nothing the new one does: on a connection
+    // from before the rotation, on one made since, and whichever of the two made that one.
+    d.people.add("usr_dora", "dora");
+    d.people.add("usr_emil", "emil");
+    let ends = |token: &str| {
+        let g = d.access.store.by_secret(token).unwrap().unwrap();
+        let with = roll_auth::TokenSecret { hash: roll_access::hash(token).into(), access: g.access };
+        let (now, end) = d.access.store.opened_with(&g.id, Some(&with)).unwrap().expect("still held");
+        end.filter(|end| Some(*end) != now.expires_at)
+    };
+    for (n, (who, with, old)) in [("alice", &secret, true), ("dora", &secret, true), ("dora", &secret2, false), ("emil", &secret2, false), ("emil", &secret, true), ("emil", &secret2, false)].into_iter().enumerate() {
+        let (s, got) = sign_in(idjag(claims(&format!("j7{n}"), &format!("{who}@acme.test"), &api, &client_id)), with.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{n}: {got}");
+        assert_eq!(ends(got["access_token"].as_str().unwrap()), rotated["old_until"].as_i64().filter(|_| old), "{n} {who}");
+    }
+    assert_eq!(ends(&token3), None);
     // Leaked (found by a scan, or GitHub's): the secret, the kept one and every token go at once,
     // and what they opened, though the connections stay.
     let opened = roll_auth::TokenSecret { hash: roll_access::hash(&token3).into(), access: d.access.store.by_secret(&token3).unwrap().unwrap().access };
@@ -4980,9 +4995,9 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     let token4 = back["access_token"].as_str().unwrap_or_else(|| panic!("{back}")).to_string();
     assert_eq!(d.call(&token4, Method::GET, "/v1/access", None).await.1["grant"]["id"], me["grant"]["id"], "the same connection");
     let token2 = token4;
-    // Removing the app ends its people's tokens (alice's, her own sign-in of the client and
-    // root's; bob's was revoked already).
-    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/enterprise/apps/{client_id}"), None).await.1["revoked"], 3);
+    // Removing the app ends its people's tokens (alice's, her own sign-in of the client, root's,
+    // dora's and emil's; bob's was revoked already).
+    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/enterprise/apps/{client_id}"), None).await.1["revoked"], 5);
     assert_eq!(d.call(&token2, Method::GET, "/v1/access", None).await.0, StatusCode::UNAUTHORIZED);
 }
 

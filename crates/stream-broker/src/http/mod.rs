@@ -17,7 +17,7 @@ use crate::broker::{Broker, Stream, Topic};
 use crate::error::KafkaError;
 use crate::ids::now;
 use crate::store::{Credential, Settings};
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -317,6 +317,12 @@ pub fn data_stream(api: &Api, headers: &Caller, key: &str) -> ApiResult<Arc<Stre
     }
     stream.usage.requests.fetch_add(1, Ordering::Relaxed);
     Ok(stream)
+}
+
+/// A large body, taken in only once the caller's key was checked (`data_stream`): extracted by the
+/// handler it would be read before that.
+async fn body(req: Request) -> ApiResult<bytes::Bytes> {
+    bytes::Bytes::from_request(req, &()).await.map_err(|e| ApiError::new(e.status(), "invalid_request", e.body_text()))
 }
 
 fn stream_of(api: &Api, key: &str) -> ApiResult<Arc<Stream>> {

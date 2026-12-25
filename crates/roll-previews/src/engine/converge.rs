@@ -865,10 +865,12 @@ impl Engine {
         let access_token = access.as_ref().and_then(|a| a.link_token().map(str::to_string));
         let signed_in = access.as_ref().is_some_and(|a| a.mode == crate::settings::Access::Team);
         // Its maker asked about again, as at every use: a backend that checks the header against
-        // its own copy of the hash (roll apps) isn't handed one whose maker may no longer.
+        // its own copy of the hash (roll apps) isn't handed one whose maker may no longer. Where
+        // that couldn't be read it's handed on as it was: every pass asks again
+        // ([`Engine::tend_bypasses`]), and a no then takes it from there too.
         let recheck = crate::runtime::RuntimeConfig::default().visitor_recheck;
         let bypass = match access.filter(|a| a.bypass.is_some() && (access_token.is_some() || signed_in)) {
-            Some(a) if crate::visit::bypass_visit(&self.store, Some(self), &r.project_id, a.bypass_maker.as_deref(), a.bypass_checked, recheck).await => a.bypass,
+            Some(a) if crate::visit::bypass_visit(&self.store, Some(self), &r.project_id, a.bypass_maker.as_deref(), a.bypass_checked, recheck).await.unwrap_or(true) => a.bypass,
             _ => None,
         };
         // CI's issuers (`bypass_issuers`), for a backend whose own gate serves the service (roll

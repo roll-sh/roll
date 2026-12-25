@@ -409,7 +409,7 @@ pub async fn token(a: Arc<Access>, headers: &axum::http::HeaderMap, f: &HashMap<
     };
     let asked_resource = get("resource");
     let a2 = a.clone();
-    let checked: (App, Idp, Who, String, (bool, bool)) = tokio::task::spawn_blocking(move || {
+    let checked: (App, Option<String>, Idp, Who, String, (bool, bool)) = tokio::task::spawn_blocking(move || {
         let e = a2.enterprise()?;
         let app = e.apps.iter().find(|x| x.client_id == client_id || x.metadata.contains(&client_id)).ok_or_else(unknown)?;
         let by_document = app.metadata.contains(&client_id);
@@ -527,11 +527,15 @@ pub async fn token(a: Arc<Access>, headers: &axum::http::HeaderMap, f: &HashMap<
             }
             Matching::AudSub => Who::Id(jwt.str("aud_sub").filter(|s| s.starts_with("usr_")).ok_or_else(|| refused("the assertion names no roll account (aud_sub)"))?.to_string()),
         };
-        Ok((app.clone(), idp.clone(), who, sub, (read_only, mcp_only)))
+        let secret = match &credential {
+            Credential::Secret(s) => Some(hash(s)),
+            Credential::Assertion(_) | Credential::None => None,
+        };
+        Ok((app.clone(), secret, idp.clone(), who, sub, (read_only, mcp_only)))
     })
     .await
     .map_err(|e| Error::Internal(e.to_string()))??;
-    let (app, idp, who, sub, (read_only, mcp_only)) = checked;
+    let (app, secret, idp, who, sub, (read_only, mcp_only)) = checked;
     // The person, as their account is now (never cached).
     let people = a.people.get().ok_or_else(|| Error::OAuth("access_denied", "roll has no accounts here".into()))?.clone();
     if let Who::Email(email) = &who {
@@ -564,7 +568,7 @@ pub async fn token(a: Arc<Access>, headers: &axum::http::HeaderMap, f: &HashMap<
         if !a.sign_ins.allow(&app.client_id, SIGN_INS_PER_MINUTE) {
             return Err(Error::TooMany(format!("at most {SIGN_INS_PER_MINUTE} sign-ins a minute for one enterprise app")));
         }
-        let (grant, access) = connect(&a, &app, &idp, &person.user, read_only, mcp_only)?;
+        let (grant, access) = connect(&a, &app, secret.as_deref(), &idp, &person.user, read_only, mcp_only)?;
         // Which person at which provider, never the assertion or their email.
         audit_sign_in(&a, &grant, &app.client_id, json!({ "by": app.client_id, "credential": "id-jag", "issuer": idp.issuer, "subject": sub, "read_only": read_only, "mcp_only": mcp_only }), ip);
         Ok((grant, access, read_only))
@@ -710,7 +714,7 @@ const MADE_HERE: &str = " AND COALESCE(consented, 0) = 0";
 /// hour's access token on it (`read_only`: narrowed to reads, as the assertion asked). One waiting
 /// for an admin is `access_denied` until approved; one revoked or denied stays so (the provider
 /// can't hand it back); one that lapsed (expired, or idle past roll's policy) is replaced.
-fn connect(a: &Access, app: &App, idp: &Idp, user: &str, read_only: bool, mcp_only: bool) -> Result<(Grant, String), Error> {
+fn connect(a: &Access, app: &App, secret: Option<&str>, idp: &Idp, user: &str, read_only: bool, mcp_only: bool) -> Result<(Grant, String), Error> {
     let audience = mcp_only.then_some(crate::store::AUDIENCE_MCP);
     // Still registered (it may have been removed since the configuration was read).
     if !a.enterprise()?.apps.iter().any(|x| x.client_id == app.client_id) {
@@ -754,7 +758,7 @@ fn connect(a: &Access, app: &App, idp: &Idp, user: &str, read_only: bool, mcp_on
             }
             c.execute("DELETE FROM grant_secrets WHERE grant_id = ? AND kind = 'access' AND expires_at < ?", params![id, now])?;
             c.execute("INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at, read_only, audience) VALUES (?, ?, 'access', ?, ?, ?, ?)", params![hash(&access), id, now + crate::store::ACCESS_TTL_MS, now, read_only, audience])?;
-            Ok::<_, Error>(())
+            signed_in_with(c, app, secret, &id, &hash(&access), now)
         })?;
         return Ok((a.store.get(&id)?, access));
     }
@@ -770,11 +774,33 @@ fn connect(a: &Access, app: &App, idp: &Idp, user: &str, read_only: bool, mcp_on
     if grant.pending {
         return Err(waits());
     }
-    if read_only || mcp_only {
-        let h = hash(&access);
-        a.store.db.write(|c| c.execute("UPDATE grant_secrets SET read_only = ?, audience = ? WHERE hash = ?", params![read_only, audience, h]))?;
-    }
+    let h = hash(&access);
+    a.store.db.write(|c| {
+        if read_only || mcp_only {
+            c.execute("UPDATE grant_secrets SET read_only = ?, audience = ? WHERE hash = ?", params![read_only, audience, h])?;
+        }
+        signed_in_with(c, app, secret, &grant.id, &h, now)
+    })?;
     Ok((grant, access))
+}
+
+/// The app signed in with a credential it still has, asked inside the write that gives out the
+/// access token `access` (its hash) on connection `grant`: a rotation while the sign-in was being
+/// checked leaves it with nothing. `secret`: the hash of the one it came with, none for a key. The
+/// one from before a rotation still signs in for a while, and what its token opens ends with it
+/// ([`crate::store::with_the_old_credential`]).
+fn signed_in_with(c: &code_sql::Conn<'_>, app: &App, secret: Option<&str>, grant: &str, access: &str, now: i64) -> Result<(), Error> {
+    let gone = || Error::OAuth("invalid_client", "the client's credentials didn't check out".into());
+    let e = read_enterprise(c)?;
+    let is = e.apps.iter().find(|x| x.client_id == app.client_id).ok_or_else(gone)?;
+    let Some(secret) = secret else { return if is.jwk == app.jwk { Ok(()) } else { Err(gone()) } };
+    if is.secret_hash.as_deref() == Some(secret) {
+        return Ok(());
+    }
+    let until = is.old_until.filter(|u| *u > now && is.old_secret_hash.as_deref() == Some(secret)).ok_or_else(gone)?;
+    // A connection made since the rotation doesn't know yet how long the old one works.
+    c.execute("UPDATE grants SET old_until = ? WHERE id = ?", params![until, grant])?;
+    crate::store::with_the_old_credential(c, access, now)
 }
 
 /// What the operator sees of an app: never its secret.

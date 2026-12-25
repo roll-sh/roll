@@ -1060,26 +1060,30 @@ pub struct Shares {
 }
 
 impl Shares {
-    async fn visit(&self, service: &str, env: &str, token: &str) -> Option<(Arc<roll_previews::Engine>, String, roll_previews::store::LiveShare)> {
-        let engine = self.engine.upgrade()?;
-        let preview = preview_on(&engine, &self.apps, service, env).await?;
+    async fn visit(&self, service: &str, env: &str, token: &str) -> anyhow::Result<Option<(Arc<roll_previews::Engine>, String, roll_previews::store::LiveShare)>> {
+        let engine = self.engine.upgrade().ok_or_else(|| anyhow::anyhow!("roll previews is stopping"))?;
+        let Some(preview) = preview_on(&engine, &self.apps, service, env).await else { return Ok(None) };
         let live = engine.share_visit(&preview, token, roll_previews::runtime::RuntimeConfig::default().visitor_recheck).await?;
-        Some((engine, preview, live))
+        Ok(live.map(|live| (engine, preview, live)))
     }
 }
 
 #[async_trait]
 impl apps_control::integrations::PreviewShares for Shares {
-    async fn live(&self, service: &str, env: &str, token: &str, followed: bool) -> Option<apps_control::integrations::Share> {
-        let (engine, preview, live) = self.visit(service, env, token).await?;
+    async fn live(&self, service: &str, env: &str, token: &str, followed: bool) -> anyhow::Result<Option<apps_control::integrations::Share>> {
+        let Some((engine, preview, live)) = self.visit(service, env, token).await? else { return Ok(None) };
         if followed {
             engine.share_followed(&preview, token);
         }
-        Some(apps_control::integrations::Share { ends_ms: live.ends, notes: live.notes })
+        Ok(Some(apps_control::integrations::Share { ends_ms: live.ends, notes: live.notes }))
     }
 
     async fn note(&self, service: &str, env: &str, token: &str, body: &[u8]) -> Result<String, (u16, String)> {
-        let Some((engine, preview, live)) = self.visit(service, env, token).await else { return Err((401, "this share link has ended".into())) };
+        let (engine, preview, live) = match self.visit(service, env, token).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return Err((401, "this share link has ended".into())),
+            Err(_) => return Err((503, "whether this share link still works couldn't be checked: try again in a moment".into())),
+        };
         let Ok(note) = serde_json::from_slice::<roll_previews::notes::GuestNote>(body) else { return Err((400, "expected {name, path, selector?, note, …}".into())) };
         engine.guest_note(&preview, &live, &note).await.map_err(|e| {
             let status = match &e {
@@ -1093,7 +1097,7 @@ impl apps_control::integrations::PreviewShares for Shares {
     }
 
     async fn notes(&self, service: &str, env: &str, token: &str, path: &str) -> Vec<apps_control::integrations::Note> {
-        let Some((engine, preview, live)) = self.visit(service, env, token).await else { return Vec::new() };
+        let Ok(Some((engine, preview, live))) = self.visit(service, env, token).await else { return Vec::new() };
         engine
             .guest_notes_of(&preview, &live.id, path)
             .await

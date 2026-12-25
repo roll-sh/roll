@@ -48,6 +48,12 @@ impl Conn {
         let _ = self.io.flush().await;
     }
 
+    /// Bytes as they are, framed by nobody.
+    pub async fn send_raw(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.io.write_all(bytes).await?;
+        self.io.flush().await
+    }
+
     /// The next frame, or `None` if the broker closed the connection.
     pub async fn recv_frame(&mut self) -> Option<Bytes> {
         let len = match tokio::time::timeout(TIMEOUT, self.io.read_u32()).await.expect("response timed out") {

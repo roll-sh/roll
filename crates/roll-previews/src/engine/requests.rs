@@ -1125,10 +1125,18 @@ impl Engine {
     /// save: `coalesced`). Anything but a live hook is the same 404. `from`: the caller's address,
     /// for each preview's activity. What a person made acts only at their rights now: a hook
     /// whose maker may no longer open the project's previews is deleted at its next call (the same
-    /// 404), whoever calls it. It reads roll's accounts: call it off the async workers.
+    /// 404), whoever calls it. A lookup that failed is a 503 that deletes and rebuilds nothing. It
+    /// reads roll's accounts: call it off the async workers.
     pub fn run_hook(&self, secret: &str, from: Option<&str>) -> Result<(Vec<String>, bool)> {
         let Some(hook) = self.store.hook_by_secret(secret)? else { return Err(Error::NotFound("no such hook".into())) };
-        if hook.maker.as_deref().is_some_and(|maker| !self.maker_reaches(maker, &hook.project)) {
+        let reaches = match hook.maker.as_deref() {
+            Some(maker) => self.maker_reaches(maker, &hook.project).map_err(|e| {
+                tracing::warn!(project = %hook.project, hook = %hook.id, error = %format!("{e:#}"), "previews: whether a deploy hook's maker may still open the project's previews couldn't be read");
+                Error::Unavailable("whether this hook still works couldn't be checked: try again in a moment".into())
+            })?,
+            None => true,
+        };
+        if !reaches {
             self.store.delete_hook(&hook.project, &hook.id)?;
             tracing::warn!(project = %hook.project, hook = %hook.id, by = %hook.made_by, "previews: a deploy hook ended: its maker may no longer open the project's previews");
             return Err(Error::NotFound("no such hook".into()));
