@@ -593,3 +593,57 @@ s1: REVOKE rvh FROM rvw
 s1: SELECT pg_advisory_unlock(8)
 s3@rvw: ROLLBACK
 s1: REVOKE ALL ON SCHEMA public FROM rvw; DROP ROLE rvh, rvw
+== a composite type changes while a table becomes one of its
+s1: CREATE TYPE ct AS (x int); CREATE TABLE pl(x int)
+s2: BEGIN; CREATE TABLE z(i int)
+s3: BEGIN; CREATE TABLE z3(i int)
+s1: BEGIN; ALTER TYPE ct ADD ATTRIBUTE w int CASCADE
+s2: CREATE TABLE typed OF ct
+s3: ALTER TABLE pl OF ct
+s1: COMMIT
+s2: COMMIT
+s3: COMMIT
+F: SELECT string_agg(attrelid::regclass || '.' || attname, ' ' ORDER BY attrelid::regclass::text, attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid IN ('typed'::regclass, 'pl'::regclass)
+== rights taken away: a composite type given away while a change of it waits
+s1: CREATE TYPE ct AS (x int, y int); ALTER TYPE ct OWNER TO rvo
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; ALTER TYPE ct ADD ATTRIBUTE w int; ALTER TYPE ct OWNER TO rvp
+s2@rvo: ALTER TYPE ct DROP ATTRIBUTE y
+s3@rvo: ALTER TYPE ct RENAME ATTRIBUTE y TO yy
+s1: COMMIT
+s2@rvo: ROLLBACK
+F: SELECT string_agg(attname, ' ' ORDER BY attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid = 'ct'::regclass
+== one name made by two
+s2: BEGIN; CREATE TABLE z(i int)
+s3: BEGIN; CREATE TABLE z3(i int)
+s4: BEGIN; CREATE TABLE z4(i int)
+s1: BEGIN; CREATE SCHEMA nm; CREATE TABLE nn(a int); CREATE TYPE no AS (a int)
+s2: CREATE SCHEMA nm
+s3: CREATE TYPE nn AS (a int)
+s4: CREATE TABLE no(b int)
+s5: CREATE SCHEMA nm
+s1: COMMIT
+s2: COMMIT
+s3: COMMIT
+s4: COMMIT
+F: SELECT (SELECT count(*) FROM pg_namespace WHERE nspname = 'nm'), (SELECT string_agg(typname, ' ' ORDER BY typname) FROM pg_type WHERE typname IN ('nn', 'no'))
+== what a command refers to is dropped while it waits
+s1: CREATE TYPE ty AS ENUM ('a'); CREATE TABLE has(i int)
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; DROP TYPE ty
+s2: CREATE TABLE uses(a ty)
+s3: ALTER TABLE has ADD a ty
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(attrelid::regclass || '.' || attname, ' ') FROM pg_attribute WHERE attnum > 0 AND attrelid IN (to_regclass('uses'), to_regclass('has'))
+== a partition whose detach is pending
+s1: CREATE TABLE pt(id int) PARTITION BY RANGE (id); CREATE TABLE p0 PARTITION OF pt FOR VALUES FROM (0) TO (10); CREATE TABLE p1 PARTITION OF pt FOR VALUES FROM (10) TO (20); INSERT INTO pt VALUES (1), (11)
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; SELECT count(*) FROM pt
+s3: ALTER TABLE pt DETACH PARTITION p0 CONCURRENTLY
+s2: SELECT count(*) FROM pt
+s2: SAVEPOINT p; INSERT INTO pt VALUES (2)
+s2: ROLLBACK TO p; INSERT INTO pt VALUES (12)
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(id::text, ' ' ORDER BY id) FROM pt

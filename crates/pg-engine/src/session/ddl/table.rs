@@ -368,8 +368,16 @@ impl Ddl<'_, '_> {
     // ── CREATE TABLE ──
 
     /// The stand-alone composite type of CREATE TABLE ... OF / ALTER TABLE ... OF.
-    fn typed_table_type(&self, tn: &pb::TypeName) -> Result<Arc<crate::catalog::CompositeType>> {
-        let (ty, _) = resolve_type_name(&self.cat, self.search_path(), tn)?;
+    fn typed_table_type(&mut self, tn: &pb::TypeName) -> Result<Arc<crate::catalog::CompositeType>> {
+        let (mut ty, _) = resolve_type_name(&self.cat, self.search_path(), tn)?;
+        // (check_of_type: the type's relation is locked, against a change that wouldn't reach the table.)
+        if let DataType::Row(rt) = &ty
+            && let Some(relid) = self.cat.composites.get(&rt.oid).map(|c| c.relid)
+        {
+            self.note_lock(relid, lockmode::ACCESS_SHARE)?;
+            self.refresh_catalog()?;
+            ty = resolve_type_name(&self.cat, self.search_path(), tn)?.0;
+        }
         let comp = match &ty {
             DataType::Row(rt) => self.cat.composites.get(&rt.oid).cloned(),
             _ => None,

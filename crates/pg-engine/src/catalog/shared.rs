@@ -5,6 +5,7 @@
 
 use super::acl::{AuthMember, ObjAcl};
 use super::{Catalog, Role, RoleSetting};
+use crate::error::{Error, Result, code};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,9 +185,48 @@ impl SharedCatalog {
         c.shared_stamp = (version, self.hash());
     }
 
+    /// What `mine` changed since `base`, applied to `theirs`, a newer version that others committed:
+    /// every check of two transactions' changes of the cluster-wide catalogs. A commit makes them, and a
+    /// transaction whose catalog moves on (`catmerge`): its commit then finds nothing new and asks nobody.
+    pub fn merged(base: &SharedCatalog, mine: &SharedCatalog, theirs: &SharedCatalog) -> Result<SharedCatalog> {
+        let m = Self::merge(base, mine, theirs)
+            .filter(|m| !m.dangling(mine, theirs))
+            .ok_or_else(|| Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"))?;
+        let twice = |index: &str, key: String| {
+            Err(Error::new(code::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{index}\""))
+                .detail(format!("Key {key} already exists.")))
+        };
+        let mut seen = BTreeSet::new();
+        if let Some(r) = m.roles.values().find(|r| !seen.insert(&r.name)) {
+            return twice("pg_authid_rolname_index", format!("(rolname)=({})", r.name));
+        }
+        let mut seen = BTreeSet::new();
+        if let Some(t) = m.tablespaces.values().find(|t| !seen.insert(&t.name)) {
+            return twice("pg_tablespace_spcname_index", format!("(spcname)=({})", t.name));
+        }
+        let mut seen = BTreeSet::new();
+        if let Some(s) = m.subscriptions.values().find(|s| !seen.insert((s.dbid, &s.name))) {
+            return twice("pg_subscription_subname_index", format!("(subdbid, subname)=({}, {})", s.dbid, s.name));
+        }
+        Ok(m)
+    }
+
+    /// Whether something is left to a role, an owner's or a grantee's, that one side dropped while the
+    /// other began to refer to it.
+    fn dangling(&self, mine: &SharedCatalog, theirs: &SharedCatalog) -> bool {
+        let gone = |r: u32| !self.roles.contains_key(&r) && (mine.roles.contains_key(&r) || theirs.roles.contains_key(&r));
+        (self.databases.values().filter_map(|d| d.owner))
+            .chain(self.tablespaces.values().map(|t| t.owner))
+            .chain(self.subscriptions.values().map(|s| s.owner))
+            .chain(self.members.iter().flat_map(|m| [m.role, m.member, m.grantor]))
+            .chain(self.role_settings.iter().map(|s| s.role))
+            .chain(self.acls.iter().flat_map(|a| a.acl.iter().flat_map(|i| [i.grantee, i.grantor])))
+            .any(gone)
+    }
+
     /// Three-way merge: what `mine` changed since `base`, applied to `theirs` (a newer version
     /// another transaction committed). None when both changed the same thing.
-    pub fn merge(
+    fn merge(
         base: &SharedCatalog,
         mine: &SharedCatalog,
         theirs: &SharedCatalog,
@@ -248,12 +288,7 @@ impl SharedCatalog {
             if base.databases.contains_key(&oid) && !theirs.databases.contains_key(&oid) {
                 continue;
             }
-            let d = DatabaseAttrs::merge(&of(base), &of(mine), &of(theirs))?;
-            // (A new owner one side gave it and the other dropped.)
-            if d.owner.is_some_and(|o| !roles.contains_key(&o) && (mine.roles.contains_key(&o) || theirs.roles.contains_key(&o))) {
-                return None;
-            }
-            databases.insert(oid, d);
+            databases.insert(oid, DatabaseAttrs::merge(&of(base), &of(mine), &of(theirs))?);
         }
         Some(SharedCatalog {
             databases,

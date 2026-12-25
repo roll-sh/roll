@@ -2665,15 +2665,6 @@ impl Engine {
     }
 }
 
-/// A role name two roles have (after merging concurrent changes).
-fn duplicate_role(s: &SharedCatalog) -> Option<String> {
-    let mut seen = std::collections::HashSet::new();
-    s.roles
-        .values()
-        .find(|r| !seen.insert(r.name.as_str()))
-        .map(|r| r.name.clone())
-}
-
 /// Replace the registry; with `sync`, durably (fsynced, renamed, its directory fsynced): it
 /// holds the databases and the cluster-wide catalogs, which a change acknowledged to its
 /// client must not lose.
@@ -3183,20 +3174,11 @@ impl Cluster for Engine {
                         let b = txn.catalog_base().filter(|b| b.shared_stamp == cat.shared_stamp)?;
                         Some(Arc::new(SharedCatalog::extract(&b, &dbs)))
                     });
-                let Some(merged) = base.and_then(|b| SharedCatalog::merge(&b, &mine, &shared))
-                else {
-                    txn.refused();
-                    return Err(Error::new(
-                        code::SERIALIZATION_FAILURE,
-                        "could not serialize access due to concurrent update",
-                    ));
+                let merged = match base {
+                    Some(b) => SharedCatalog::merged(&b, &mine, &shared),
+                    None => Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")),
                 };
-                if let Some(dup) = duplicate_role(&merged) {
-                    txn.refused();
-                    return Err(Error::new(code::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_authid_rolname_index\"")
-                        .detail(format!("Key (rolname)=({dup}) already exists.")));
-                }
-                mine = merged;
+                mine = merged.inspect_err(|_| txn.refused())?;
             } else {
                 let mut c: Catalog = (*cat).clone();
                 shared.apply(&mut c, &dbs, version);

@@ -49222,8 +49222,11 @@ ones, called replaced functions, and DDL behind a wait was refused. Its own cata
 18.6 accepts invalidations: at each new lock, and at each statement's start (`TxnState::follow`; 18.6
 has only the locks there, so a statement that locks nothing may see a function's old version longer).
 `catmerge::advance(base, own, cur)` puts the others' changes since `base` into it (the cost follows
-theirs, not its own), then `cur` is its base: the commit's merge is unchanged. What can't go together
-is 40001 at once, and both catalogs stay (objects without locks yet: a364-51b). A savepoint keeps the
+theirs, not its own), then `cur` is its base: the commit's merge is unchanged. **So every check that merge makes of
+others' changes has to be made in `advance` too: the commit doesn't see them again** (two roles of one name both
+committed, and a database was left to a dropped role). Those of the cluster-wide catalogs are one function,
+`SharedCatalog::merged`; tests/ddl_merge.rs `two_changes_of_the_clusters_catalogs_..`. What can't go together
+is 40001 (a name twice 23505) at once, and both catalogs stay (objects without locks yet: a364-51b). A savepoint keeps the
 catalog and its base; ROLLBACK TO restores both and moves on. `Ddl::synced` is what the command's
 edits are against; it moves at a lock (`refresh_catalog`). A context's names (reg* input, constants) are those
 of the catalog its last binding was over (`ExecCtx::follow_names`, in `Binder::new`). Under
@@ -49239,7 +49242,8 @@ the transaction took in, DDL of its own functions included). Without DDL a state
 more instructions; each of 1,000 CREATE TABLEs in one transaction beside another session's DDL takes about
 100 us more (830, not 720), and the COMMIT less (52, not 108 ms).
 ALTER TYPE .. ATTRIBUTE locks the composite type, then its typed tables, and asks for each table's owner then
-(`composite_to_alter`): it changed the table of whoever had been given it meanwhile.
+(`composite_to_alter`): it changed the table of whoever had been given it meanwhile. CREATE and ALTER TABLE .. OF lock
+the type too. ADD COLUMN and ALTER COLUMN TYPE lock the column's type as CREATE TABLE does (`lock_references`).
 OPEN: a snapshot older than another's TRUNCATE or rewrite still reads the rows (18.6: none); pg_attribute
 is read as of the catalog, not the snapshot; an INSERT with too many values for the old table fails
 before it waits for the lock.
