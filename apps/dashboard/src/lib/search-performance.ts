@@ -4,19 +4,8 @@
  */
 
 export type MetricsRange = "1h" | "24h" | "14d";
-export const METRICS_RANGES: { value: MetricsRange; label: string }[] = [
-  { value: "1h", label: "hour" },
-  { value: "24h", label: "day" },
-  { value: "14d", label: "14 days" },
-];
 
 export type RequestKind = "all" | "search" | "index" | "other";
-export const REQUEST_KINDS: { value: RequestKind; label: string }[] = [
-  { value: "all", label: "all" },
-  { value: "search", label: "search" },
-  { value: "index", label: "index" },
-  { value: "other", label: "other" },
-];
 
 /** One kind's requests over a point's step (or the whole range, in `totals`). */
 export interface KindSummary {
@@ -82,37 +71,6 @@ export function series(m: SearchMetrics, kind: RequestKind): Series {
   return out;
 }
 
-/** An SVG path through `values` on `x`/`y`, broken at nulls. */
-export function linePath(values: (number | null)[], x: (i: number) => number, y: (v: number) => number): string {
-  let d = "";
-  let pen = false;
-  values.forEach((v, i) => {
-    if (v == null) {
-      pen = false;
-      return;
-    }
-    d += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
-    pen = true;
-  });
-  return d;
-}
-
-export function formatRate(r: number): string {
-  if (r === 0) return "0";
-  if (r < 0.01) return "<0.01";
-  if (r < 10) return r.toFixed(2);
-  if (r < 1000) return r.toFixed(0);
-  return `${(r / 1000).toFixed(1)}k`;
-}
-
-export function formatLatency(ms: number | null | undefined): string {
-  if (ms == null) return "—";
-  if (ms < 1) return `${Math.round(ms * 1000)} µs`;
-  if (ms < 100) return `${ms.toFixed(1)} ms`;
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  return `${(ms / 1000).toFixed(2)} s`;
-}
-
 /** A slow log line as the API returns it: Elasticsearch's JSON slow log fields. */
 export type SlowLogLine = Record<string, unknown>;
 
@@ -160,36 +118,4 @@ export function slowEntry(l: SlowLogLine): SlowEntry {
     totalHits: str(l["elasticsearch.slowlog.total_hits"]),
     routing: str(l["elasticsearch.slowlog.routing"]),
   };
-}
-
-/** Whether an entry's source was cut at its limit (it no longer parses as JSON). */
-export function sourceCut(e: SlowEntry): boolean {
-  if (!e.source) return false;
-  try {
-    JSON.parse(e.source);
-    return false;
-  } catch {
-    return true;
-  }
-}
-
-/** The source indented when it parses, else as kept. */
-export function prettySource(source: string): string {
-  try {
-    return JSON.stringify(JSON.parse(source), null, 2);
-  } catch {
-    return source;
-  }
-}
-
-/** The request the entry came from, for the console: a search of its index with its body, or
- * the document it indexed. */
-export function consoleText(e: SlowEntry): string {
-  const index = encodeURIComponent(e.index);
-  const body = e.source ? `\n${prettySource(e.source)}` : "";
-  if (e.phase === "index") {
-    const route = e.routing ? `?routing=${encodeURIComponent(e.routing)}` : "";
-    return e.id ? `PUT /${index}/_doc/${encodeURIComponent(e.id)}${route}${body}` : `POST /${index}/_doc${route}${body}`;
-  }
-  return `GET /${index}/_search${body}`;
 }

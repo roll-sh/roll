@@ -4,7 +4,8 @@
  */
 
 import { withSession } from "./code-token";
-import { startEarly, viaEarly } from "./prefetch";
+import { forRead } from "./in-time";
+import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
 import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
 
@@ -17,12 +18,12 @@ export type Ms = number;
 export type MsgState = "pending" | "active" | "delivered" | "failed" | "canceled";
 
 export type Target =
-  | { type: "http"; url: string; method: string; headers?: [string, string][] }
+  | { type: "http"; url: string; method: string }
   | { type: "pull" }
   | { type: "tick"; schedule_id: string; at: Ms }
   | { type: "run"; run_id: string }
   | { type: "timer"; run_id: string; step_id: string; kind: string }
-  | { type: "flush"; function_id: string; key: string };
+  | { type: "flush"; function_id: string };
 
 export interface Backoff {
   strategy: "exponential" | "linear" | "fixed";
@@ -37,7 +38,6 @@ export interface Rate {
 }
 
 export interface Flow {
-  key: string;
   parallelism?: number;
   rate?: Rate;
 }
@@ -46,8 +46,10 @@ export interface Outcome {
   at: Ms;
   status?: number;
   error?: string;
-  body?: string;
+  /** How long the answer was; only `…/contents` opens it. */
+  body_bytes?: number;
   duration_ms: number;
+  redirected_to?: string;
 }
 
 export interface Message {
@@ -60,14 +62,18 @@ export interface Message {
   created_at: Ms;
   updated_at: Ms;
   attempts: number;
+  /** The tries (by number) roll cut short, moving to another server. */
+  cut?: number[];
+  /** It waits behind a call roll cut short, at least until that one is sent again. Only on one message or one run's. */
+  held_until?: Ms;
   retries: number;
   backoff: Backoff;
   timeout_ms: number;
   callback?: string;
   failure_callback?: string;
-  dedup_id?: string;
-  group?: string;
   flows?: Flow[];
+  /** It waits for the others of its group. */
+  grouped?: boolean;
   topic?: string;
   schedule_id?: string;
   run_id?: string;
@@ -88,14 +94,32 @@ export interface Attempt {
   duration_ms: number;
   status?: number;
   error?: string;
-  response?: string;
+  response_bytes?: number;
+  /** Where redirects led in the end, its scheme and host, when that isn't where it was sent. */
+  redirected_to?: string;
   next_at?: Ms;
+  /** roll moved to another server during the call. It didn't fail. */
+  cut?: boolean;
 }
 
 export interface MessageDetail extends Message {
   attempts_log: Attempt[];
+}
+
+/** What a message sends and what it was answered. */
+export interface MessageContents {
+  id: string;
+  url?: string;
+  headers?: [string, string][];
+  callback?: string;
+  failure_callback?: string;
+  reason?: string;
+  dedup_id?: string;
+  group?: string;
+  flows?: (Flow & { key: string })[];
   body?: string;
   body_base64?: string;
+  attempts: { n: number; error?: string; response?: string }[];
 }
 
 export interface QueueStats {
@@ -107,6 +131,8 @@ export interface QueueStats {
 
 export interface Queue {
   name: string;
+  /** The service whose key made it, or used it first. */
+  by?: string;
   parallelism?: number;
   rate?: Rate;
   paused: boolean;
@@ -119,6 +145,9 @@ export interface Queue {
 }
 
 export interface TopicEndpoint {
+  /** For removing it. An older node leaves it out, and takes its whole address. */
+  id?: string;
+  /** Its scheme and host: any of the rest can be a key. */
   url: string;
   name?: string;
 }
@@ -130,13 +159,21 @@ export interface Topic {
   updated_at: Ms;
 }
 
+/** Without what it sends: that's in {@link ScheduleContents}. */
 export type ScheduleTarget =
-  | { type: "publish"; request: PublishRequest }
-  | { type: "event"; name: string; data?: unknown }
+  | { type: "publish"; request: Omit<PublishRequest, "headers" | "body" | "body_base64"> & { body_bytes?: number } }
+  | { type: "event"; name: string; data_bytes?: number }
   | { type: "function"; function_id: string };
+
+export interface ScheduleContents {
+  id: string;
+  target: { type: "publish"; request: PublishRequest } | { type: "event"; name: string; data?: unknown } | { type: "function"; function_id: string };
+}
 
 export interface Schedule {
   id: string;
+  /** The service whose key made it (`svc_…`). */
+  by?: string;
   cron: string;
   tz?: string;
   target: ScheduleTarget;
@@ -185,6 +222,8 @@ export interface FunctionDef {
   app_id?: string;
   url?: string;
   stats?: QueueStats;
+  /** The last run that completed, or failed with nothing in its place. */
+  last?: { id: string; status: "completed" | "failed"; at: Ms; stopped?: Stopped };
 }
 
 export interface App {
@@ -203,26 +242,28 @@ export interface PendingOp {
   op: string;
   until?: Ms;
   target?: string;
-  key?: string;
   child_run?: string;
 }
 
-export interface TaskEventShape {
-  id?: string;
-  name?: string;
-  data?: unknown;
-  user?: unknown;
-  ts?: Ms;
-}
+/** Where a failed run stopped: a step, its app (no answer it could use), or the code between steps. */
+export type Stopped = { at: "step"; id: string; name?: string; tries: number } | { at: "app"; status?: number; tries: number } | { at: "code"; after: number };
 
 export interface Run {
   id: string;
   function_id: string;
   app_id: string;
   status: RunStatus;
-  events: TaskEventShape[];
-  output?: unknown;
-  error?: unknown;
+  events: { id?: string; name?: string; ts?: Ms }[];
+  /** How long it is as JSON; only `…/contents` opens it. */
+  output_bytes?: number;
+  error?: { name: string };
+  /** Why it was canceled. */
+  reason?: string;
+  stopped?: Stopped;
+  /** The run this one goes on from, or starts over. */
+  retry_of?: string;
+  /** The run that took this one's place. */
+  replaced_by?: string;
   created_at: Ms;
   started_at?: Ms;
   ended_at?: Ms;
@@ -241,10 +282,21 @@ export interface Step {
   id: string;
   name?: string;
   op: string;
-  data?: unknown;
-  error?: unknown;
+  data_bytes?: number;
+  error?: { name: string };
   at: Ms;
   attempts: number;
+  /** Done in the run this one goes on from. */
+  kept?: boolean;
+}
+
+/** What a run was given and gave back. */
+export interface RunContents {
+  id: string;
+  events: { id?: string; name?: string; data?: unknown; user?: unknown; ts?: Ms }[];
+  output: unknown;
+  error: unknown;
+  steps: { id: string; name?: string | null; op: string; data: unknown; error: unknown }[];
 }
 
 export interface RunDetail extends Run {
@@ -256,15 +308,25 @@ export interface RunDetail extends Run {
 export interface TaskEvent {
   id: string;
   name: string;
-  dedup_id?: string;
-  data: unknown;
-  user?: unknown;
+  data_bytes?: number;
+  /** On roll's own `roll/function.…` events: whose run it was. */
+  function_id?: string;
+  run_id?: string;
   ts: Ms;
   runs?: string[];
   expires_at?: Ms;
 }
 
-/** The 409 of an app that's at another address and wasn't said to move. */
+export interface EventContents {
+  id: string;
+  name: string;
+  data: unknown;
+  user?: unknown;
+  /** The id its sender chose. */
+  dedup_id?: string;
+}
+
+/** The 409 of an app that's at another address and wasn't said to move: where it is, and what the new one lacks. */
 export interface AppElsewhere {
   code: "app_elsewhere";
   id: string;
@@ -286,6 +348,10 @@ export interface ApiKey {
   name: string;
   hash: string;
   prefix: string;
+  /** `service`: made by connecting a service. It does what the service's code needs, and opens and changes nothing else. */
+  kind: "full" | "service";
+  /** The service it was made for: a full one when the service was connected before that kind was there. */
+  service?: string;
   created_at: Ms;
   last_used_at?: Ms;
 }
@@ -342,6 +408,8 @@ export interface Stats {
   queues: { name: string; paused: boolean; stats: QueueStats }[];
   dlq: number;
   dlq_more: boolean;
+  /** When the signing keys it has were made, when they were last changed, and whether they're to be changed once more. An older node leaves it out. */
+  signing?: { made_at?: Ms; changed_at: Ms | null; again: boolean };
   schedules: number;
   functions: number;
 }
@@ -349,8 +417,9 @@ export interface Stats {
 export interface TasksHealth {
   ok: boolean;
   version: string;
-  store: string;
-  node: string;
+  /** The operator's own server only. */
+  store?: string;
+  node?: string;
   auth: boolean;
 }
 
@@ -460,13 +529,9 @@ function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   return viaEarly(method, `${TASKS_API}${path}`, () => send<T>(method, path, body));
 }
 
-/** Start the GETs the tasks page will make (its route's `loader`: on hover, and as its navigation starts). */
-export function prefetchTasks(...paths: string[]) {
-  for (const path of paths) startEarly(`${TASKS_API}${path}`, () => send("GET", path, undefined, true));
-}
-
 // `quiet`: started early, so it never asks for sign-in itself.
-async function send<T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> {
+const send = <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => forRead(method, (signal) => sendOnce<T>(method, path, body, quiet, signal));
+async function sendOnce<T>(method: string, path: string, body: unknown, quiet: boolean, signal?: AbortSignal): Promise<T> {
   const res = await reaching(fetch(
     `${TASKS_API}${path}`,
     withSession({
@@ -474,6 +539,7 @@ async function send<T>(method: string, path: string, body?: unknown, quiet = fal
       headers: apiHeaders(body),
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
+      signal,
     }),
   ));
   if (!quiet) onApiStatus(res.status);
@@ -504,6 +570,7 @@ export const tasks = {
   publish: (req: PublishRequest) => call<Published>("POST", "/publish", req),
   messages: (f: MessageFilter = {}) => call<Page<Message>>("GET", `/messages${qs(f)}`),
   message: (id: string) => call<MessageDetail>("GET", `/messages/${enc(id)}`),
+  messageContents: (id: string) => call<MessageContents>("GET", `/messages/${enc(id)}/contents`),
   cancelMessage: (id: string) => call<Message>("DELETE", `/messages/${enc(id)}`),
   purgeMessage: (id: string) => call<null>("DELETE", `/messages/${enc(id)}?purge=true`),
   retryMessage: (id: string) => call<Message>("POST", `/messages/${enc(id)}/retry`),
@@ -526,15 +593,16 @@ export const tasks = {
 
   // topics
   topics: () => call<Topic[]>("GET", "/topics"),
-  putTopic: (name: string, endpoints: (string | TopicEndpoint)[]) =>
+  putTopic: (name: string, endpoints: (string | Omit<TopicEndpoint, "id">)[]) =>
     call<Topic>("PUT", `/topics/${enc(name)}`, { endpoints }),
-  addEndpoints: (name: string, endpoints: (string | TopicEndpoint)[]) =>
+  addEndpoints: (name: string, endpoints: (string | Omit<TopicEndpoint, "id">)[]) =>
     call<Topic>("POST", `/topics/${enc(name)}/endpoints`, { endpoints }),
-  removeEndpoints: (name: string, urls: string[]) => call<Topic>("DELETE", `/topics/${enc(name)}/endpoints`, { urls }),
+  removeEndpoints: (name: string, ids: string[]) => call<Topic>("DELETE", `/topics/${enc(name)}/endpoints`, { urls: ids }),
   deleteTopic: (name: string) => call<null>("DELETE", `/topics/${enc(name)}`),
 
   // schedules
   schedules: () => call<Schedule[]>("GET", "/schedules"),
+  scheduleContents: (id: string) => call<ScheduleContents>("GET", `/schedules/${enc(id)}/contents`),
   createSchedule: (req: ScheduleRequest) => call<Schedule>("POST", "/schedules", req),
   /** What's left out stays; `tz` or `label` null clears it. */
   updateSchedule: (id: string, u: ScheduleUpdate) => call<Schedule>("PATCH", `/schedules/${enc(id)}`, u),
@@ -546,12 +614,12 @@ export const tasks = {
   // events
   events: (f: { name?: string; cursor?: string; limit?: number } = {}) => call<Page<TaskEvent>>("GET", `/events${qs(f)}`),
   event: (id: string) => call<TaskEvent>("GET", `/events/${enc(id)}`),
+  eventContents: (id: string) => call<EventContents>("GET", `/events/${enc(id)}/contents`),
   sendEvent: (name: string, data: unknown, id?: string) => call<{ ids: string[] }>("POST", "/events", { name, data, id }),
 
   // apps, functions, runs
   apps: () => call<App[]>("GET", "/apps"),
-  /** `move: false`: an app that's at another address stays there, and the 409 (`AppElsewhere`) says what would go. */
-  syncApp: (url: string, move = false) => call<App>("POST", "/apps", { url, move }),
+  syncApp: (app: { url: string; move?: boolean } | { id: string }) => call<App>("POST", "/apps", app),
   deleteApp: (id: string) => call<null>("DELETE", `/apps/${enc(id)}`),
   functions: () => call<FunctionDef[]>("GET", "/functions"),
   fn: (id: string) => call<FunctionDef>("GET", `/functions/${enc(id)}`),
@@ -561,6 +629,9 @@ export const tasks = {
   runs: (f: { function?: string; status?: RunStatus | "all"; cursor?: string; limit?: number } = {}) =>
     call<Page<Run>>("GET", `/runs${qs(f)}`),
   run: (id: string) => call<RunDetail>("GET", `/runs/${enc(id)}`),
+  runContents: (id: string) => call<RunContents>("GET", `/runs/${enc(id)}/contents`),
+  /** Goes on from the step it stopped at. */
+  retryRun: (id: string) => call<Run>("POST", `/runs/${enc(id)}/retry`),
   cancelRun: (id: string) => call<Run>("POST", `/runs/${enc(id)}/cancel`),
   rerun: (id: string) => call<Run>("POST", `/runs/${enc(id)}/rerun`),
 
@@ -599,55 +670,10 @@ export function formatTime(ms: Ms | null | undefined) {
   });
 }
 
-/** 1500 → "1.5s", 90000 → "1.5m". */
-export function formatDuration(ms: number | null | undefined) {
-  if (ms == null) return "—";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const s = ms / 1000;
-  if (s < 60) return `${+s.toFixed(s < 10 ? 2 : 1)}s`;
-  if (s < 3600) return `${+(s / 60).toFixed(1)}m`;
-  if (s < 86400) return `${+(s / 3600).toFixed(1)}h`;
-  return `${+(s / 86400).toFixed(1)}d`;
-}
-
-const PERIODS: [number, string][] = [
-  [86_400_000, "d"],
-  [3_600_000, "h"],
-  [60_000, "m"],
-  [1000, "s"],
-];
-
-/** {limit: 10, period_ms: 1000} → "10/s"; {limit: 100, period_ms: 120000} → "100/2m". */
-export function formatRate(r: Rate | null | undefined) {
-  if (!r) return "—";
-  for (const [ms, unit] of PERIODS) {
-    if (r.period_ms % ms === 0) {
-      const n = r.period_ms / ms;
-      return `${r.limit}/${n === 1 ? "" : n}${unit}`;
-    }
-  }
-  return `${r.limit}/${r.period_ms}ms`;
-}
-
 export function formatCount(n: number) {
   if (n < 1000) return String(n);
   if (n < 1_000_000) return `${+(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
   return `${+(n / 1_000_000).toFixed(1)}M`;
-}
-
-/** Parse a string as JSON and pretty-print it; otherwise return it unchanged. */
-export function prettyBody(s: string | undefined | null): { text: string; json: boolean } {
-  if (s == null || s === "") return { text: "", json: false };
-  try {
-    return { text: JSON.stringify(JSON.parse(s), null, 2), json: true };
-  } catch {
-    return { text: s, json: false };
-  }
-}
-
-export function prettyJson(v: unknown) {
-  if (v === undefined) return "";
-  return typeof v === "string" ? v : JSON.stringify(v, null, 2);
 }
 
 /** Where a message goes, in one line. */

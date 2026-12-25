@@ -2,13 +2,18 @@ import { Check, ChevronRight, LoaderCircle, Plus } from "lucide-react";
 import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { forgetDrafts, useDraft } from "@/lib/drafts";
 import { appsApi, parseEnv, SERVICE_NAME, type Plan, type Quote, type RootCandidate, type Service, type ServiceType, type Source } from "@/lib/apps-api";
+import { costSaid } from "@/lib/app-cost";
+import { useOnFree } from "@/lib/billing-summary";
 import { codeApi, type Repo } from "@/lib/code-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, KIND_LABEL, resourceKey, suggestName, type ResourceView } from "@/lib/workspace-resources";
 import { PlaceError, refreshInventory, useWorkspace, workspace } from "@/lib/workspace-store";
 import { ImportPane } from "./import";
-import { LINKABLE } from "@/lib/linkable";
+import { useKnown } from "@/lib/known";
+import { LINKABLE, useAccessKnown } from "@/lib/linkable";
+import { AccessPick, useMayGive } from "../resource/link-access";
 import { CopyField, Label } from "../workspace/inspector";
+import { useMay } from "../workspace/may";
 import { MakeButton, MakeHead, useStepFocus } from "../workspace/pick-row";
 import { PlanBody } from "./plan-details";
 import { RepoMark } from "../code/host-mark";
@@ -46,13 +51,26 @@ export function nameFrom(s: string) {
   return last.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32).replace(/-+$/, "");
 }
 
+/** What it may do in a bucket that's ticked. */
+function InBucket({ project, bucket, writes, set }: { project: WorkspaceProject; bucket: ResourceView; writes: boolean; set: (writes: boolean) => void }) {
+  const { write } = useMayGive(project, bucket.ref);
+  return (
+    <div className="mt-2.5">
+      <p className="mb-1.5 text-[12px] text-subtle">In {bucket.name} it can</p>
+      <AccessPick value={writes && write ? "write" : "read"} set={(to) => set(to === "write")} may={write} project={project} />
+    </div>
+  );
+}
+
 /** What New service was asked for with. */
 export interface ServicePreset {
-  /** From a repository's card: the source step is done. */
+  /** Where the code is, already known (a repository's card, or what was typed into Add): the source step is done. */
   repo?: string;
+  git?: string;
+  image?: string;
   /** From a resource's card: what it starts linked to (`kind:ref`). */
   links?: string[];
-  /** One of the other ways to deploy (the Add menu's Template). */
+  /** One of the other ways to deploy. */
   way?: Exclude<Way, "image">;
 }
 
@@ -82,17 +100,18 @@ export function NewServiceSheet({
 }) {
   // What's typed is kept for the tab's life (closing the sheet by accident loses nothing), per
   // project and per card it was asked from; a made service forgets it. A registry password never.
-  const draftAt = `new-service:${project.id}:${preset?.repo ?? ""}:${(preset?.links ?? []).join(",")}:${preset?.way ?? ""}:`;
+  const starting = preset?.repo ?? preset?.git ?? preset?.image ?? "";
+  const draftAt = `new-service:${project.id}:${starting}:${(preset?.links ?? []).join(",")}:${preset?.way ?? ""}:`;
   const draft = (k: string) => draftAt + k;
   const errId = useId();
-  const [view, setView] = useDraft<View>(draft("view"), () => (preset?.repo ? "set" : (preset?.way ?? "pick")));
-  const [from, setFrom] = useDraft<From>(draft("from"), () => "repo");
+  const [view, setView] = useDraft<View>(draft("view"), () => (starting ? "set" : (preset?.way ?? "pick")));
+  const [from, setFrom] = useDraft<From>(draft("from"), () => (preset?.git ? "git" : preset?.image ? "image" : "repo"));
   const install = useInstallLine();
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [reposError, setReposError] = useState<string | null>(null);
   const [repo, setRepo] = useDraft(draft("repo"), () => preset?.repo ?? "");
   // Any Git URL instead (GitHub, GitLab…): no app to install, no mirror.
-  const [gitUrl, setGitUrl] = useDraft(draft("gitUrl"), () => "");
+  const [gitUrl, setGitUrl] = useDraft(draft("gitUrl"), () => preset?.git ?? "");
   const [gitBranch, setGitBranch] = useDraft(draft("gitBranch"), () => "");
   // A roll code repo's branch to follow (Vercel's, Render's import): its default when empty.
   const [repoBranch, setRepoBranch] = useDraft(draft("repoBranch"), () => "");
@@ -100,7 +119,7 @@ export function NewServiceSheet({
   const [root, setRoot] = useDraft(draft("root"), () => "");
   // A monorepo's folders picked at once (Railway's monorepo import): one service each.
   const [pickedRoots, setPickedRoots] = useDraft<string[]>(draft("pickedRoots"), () => []);
-  const [image, setImage] = useDraft(draft("image"), () => "");
+  const [image, setImage] = useDraft(draft("image"), () => preset?.image ?? "");
   const [regUser, setRegUser] = useDraft(draft("regUser"), () => "");
   const [regPassword, setRegPassword] = useState("");
   // Bumped at each edit of the token, so a new one asks for the plan again (never the token itself in a key).
@@ -112,6 +131,8 @@ export function NewServiceSheet({
   const [kind, setKind] = useDraft<ServiceType>(draft("kind"), () => "web");
   // What it costs at most with roll's defaults, said before it's made.
   const [quote, setQuote] = useState<Quote | null>(null);
+  const free = useOnFree(project);
+  const cost = quote && costSaid(quote, free);
   useEffect(() => {
     if (kind === "cron") return setQuote(null);
     let live = true;
@@ -136,18 +157,22 @@ export function NewServiceSheet({
     });
   // The project's databases and storage, linked before the first deploy (their variables are in it).
   const ws = useWorkspace();
+  const may = useMay(project);
   const linkable = useMemo(
-    () => project.resources.filter((r) => LINKABLE[r.kind]).map((r) => ws.inventory.get(resourceKey(r))).filter((v): v is ResourceView => !!v && v.state !== "missing"),
-    [project.resources, ws.inventory],
+    () => project.resources.filter((r) => LINKABLE[r.kind] && may.lends(resourceKey(r))).map((r) => ws.inventory.get(resourceKey(r))).filter((v): v is ResourceView => !!v && v.state !== "missing" && v.state !== "off"),
+    [project.resources, ws.inventory, may],
   );
   const [links, setLinks] = useDraft<Set<string>>(draft("links"), () => new Set(preset?.links));
   // Asked for from a database's card: said before the code is picked.
+  /** The buckets it may add and delete files in, where the server keeps that apart from reading them. */
+  const [writes, setWrites] = useDraft<Set<string>>(draft("writes"), () => new Set());
+  const apart = useAccessKnown(useKnown<Service[]>("the apps of " + project.id, { every: 60_000, read: () => appsApi.services(project.id) }).value);
   const starts = (preset?.links ?? []).map((k) => ws.inventory.get(k)?.name).filter(Boolean).join(", ");
   // New databases, made just before the service; those already made (a retry links them).
   const [make, setMake] = useState<Set<Store>>(new Set());
   const [made, setMade] = useState<{ kind: Store; ref: string }[]>([]);
   const [touched, setTouched] = useState(false);
-  const makeable = STORES.filter((k) => ws.kinds.has(k));
+  const makeable = STORES.filter((k) => ws.kinds.has(k) && may.joins(k));
   const [step, setStep] = useState("");
   const [plan, setPlan] = useState<{ key: string; plan?: Plan; error?: string } | null>(null);
   // A monorepo's folders that build on their own, offered as roots (per repo or URL).
@@ -256,12 +281,12 @@ export function NewServiceSheet({
       if ([...link].some((l) => l.startsWith(`${k}:`))) continue;
       const have = linkable.filter((v) => v.kind === k);
       if (have.length === 1) link.add(resourceKey(have[0]!));
-      else if (have.length === 0 && ws.kinds.has(k)) fresh.add(k);
+      else if (have.length === 0 && ws.kinds.has(k) && may.joins(k) && !project.resources.some((r) => r.kind === k)) fresh.add(k);
     }
     setLinks(link);
     setMake(fresh);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the preset is the sheet's own (it's keyed by it)
-  }, [uses, touched, linkable, ws.kinds]);
+  }, [uses, touched, linkable, ws.kinds, may]);
   const toggle = <T,>(set: (f: (s: Set<T>) => Set<T>) => void, v: T) => {
     setTouched(true);
     set((s) => {
@@ -314,10 +339,12 @@ export function NewServiceSheet({
         const names = new Set([...ws.inventory.values()].map((v) => v.name));
         const at = freeSpot(taken);
         taken.push(at);
-        // Made but not placed: it exists, so it's linked (and a retry doesn't make another).
-        const ref = await workspace.make(project.id, k, suggestName(k, project.name, names), at).catch((e: unknown) => {
-          if (e instanceof PlaceError) return e.ref;
-          throw e;
+        const called = suggestName(k, project.name, names);
+        // Made but not placed: it exists, so it's linked (and a retry doesn't make another), and its card says what's left.
+        const ref = await workspace.make(project.id, k, called, at).catch((e: unknown) => {
+          if (!(e instanceof PlaceError)) throw e;
+          workspace.unplaced(project.id, k, called, at, e);
+          return e.ref;
         });
         fresh.push({ kind: k, ref });
         setMade([...fresh]);
@@ -333,7 +360,7 @@ export function NewServiceSheet({
       const freshKeys = new Set(fresh.map(resourceKey));
       const chosen = [
         ...fresh.map((r) => ({ kind: LINKABLE[r.kind]!, ref: r.ref })),
-        ...linkable.filter((v) => links.has(resourceKey(v)) && !freshKeys.has(resourceKey(v))).map((v) => ({ kind: LINKABLE[v.kind]!, ref: v.ref })),
+        ...linkable.filter((v) => links.has(resourceKey(v)) && !freshKeys.has(resourceKey(v))).map((v) => ({ kind: LINKABLE[v.kind]!, ref: v.ref, ...(apart && v.kind === "bucket" && { access: writes.has(resourceKey(v)) ? ("write" as const) : ("read" as const) }) })),
       ];
       const picked = source.kind === "git" ? gitBranch.trim() : source.kind === "repo" ? repoBranch.trim() : "";
       const branch = picked ? { branch: picked } : {};
@@ -427,7 +454,7 @@ export function NewServiceSheet({
               <FolderDeploy env="production" make={(name) => appsApi.create({ project: project.id, name, source: { kind: "upload" }, ...spot })} onDeployed={(_, s) => s && (forgetDrafts(draftAt), onCreated(s))} />
               <Label>Or from the app&apos;s directory, in a terminal</Label>
               <CopyField shown={`roll up --project ${shellQuote(project.name)}`} value={`roll up --project ${shellQuote(project.name)}`} />
-              <p className="mt-2 text-[11.5px] leading-relaxed text-muted">
+              <p className="mt-2 text-[12.5px] leading-relaxed text-muted">
                 Makes a service named after the directory in {project.name}, uploads the tree and follows the build. Its card shows up here; run it again to deploy what changed.
               </p>
               <Label>No CLI yet? Install it, then sign it in</Label>
@@ -473,7 +500,7 @@ export function NewServiceSheet({
                 <>
                   <Label>Image</Label>
                   <input value={image} onChange={(e) => setImage(e.target.value)} placeholder="docker.io/library/nginx:1.27" className={field} spellCheck={false} autoFocus={!image} aria-label="Image" />
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">Each deploy pins its digest, so a moving tag never changes what&apos;s running.</p>
+                  <p className="mt-1.5 text-[12px] leading-relaxed text-subtle">Each deploy pins its digest, so a moving tag never changes what&apos;s running.</p>
                 </>
               )}
               {from === "git" && (
@@ -482,7 +509,7 @@ export function NewServiceSheet({
                     Git URL <span className="font-normal">any host, no app to install</span>
                   </Label>
                   <input value={gitUrl} onChange={(e) => setGitUrl(e.target.value)} placeholder="https://github.com/owner/name" className={`${field} ${gitOk ? "" : "border-danger/60"}`} spellCheck={false} aria-invalid={!gitOk} aria-describedby={gitOk ? undefined : `${errId}-git`} aria-label="Git URL" />
-                  {!gitOk && <p id={`${errId}-git`} className="mt-1.5 text-[11px] text-danger">An https:// URL of a repository, without a login in it.</p>}
+                  {!gitOk && <p id={`${errId}-git`} className="mt-1.5 text-[12px] text-danger">An https:// URL of a repository, without a login in it.</p>}
                 </>
               )}
               {code && gitOk && (
@@ -492,7 +519,7 @@ export function NewServiceSheet({
                   </Label>
                   <Detected state={read ?? {}} />
                   {suggest?.pre_deploy && kind === "web" && !many && (
-                    <label className="mt-2 flex items-start gap-2 text-[11.5px] text-muted">
+                    <label className="mt-2 flex items-start gap-2 text-[12.5px] text-muted">
                       <input type="checkbox" checked={migrate} onChange={(e) => setMigrate(e.target.checked)} className="mt-0.5" />
                       <span>
                         Run its migrations before each deploy: <code className="font-mono text-fg">{suggest.pre_deploy}</code>
@@ -519,7 +546,7 @@ export function NewServiceSheet({
                             setRoot(next[0] ?? "");
                           }}
                           aria-pressed={on}
-                          className={`h-7 rounded-md border px-2 font-mono text-[11.5px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line text-muted hover:text-fg"}`}
+                          className={`h-7 rounded-md border px-2 font-mono text-[12.5px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line text-muted hover:text-fg"}`}
                           title={`${c.framework ?? c.provider} builds there`}
                         >
                           {c.root}
@@ -528,7 +555,7 @@ export function NewServiceSheet({
                     })}
                   </div>
                   {many && (
-                    <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
+                    <p className="mt-1.5 text-[12px] leading-relaxed text-subtle">
                       {pickedRoots.length} services, one per folder: each named after its folder and deployed only by changes in it (Settings → Watch paths adds a shared one).
                     </p>
                   )}
@@ -550,13 +577,13 @@ export function NewServiceSheet({
                       className={`${field} ${name && !SERVICE_NAME.test(name) ? "border-danger/60" : ""}`}
                       spellCheck={false}
                     />
-                    {name && !SERVICE_NAME.test(name) && <p id={`${errId}-name`} className="mt-1.5 text-[11.5px] text-danger">1–32 characters of a-z, 0-9 and -, not starting or ending with -.</p>}
+                    {name && !SERVICE_NAME.test(name) && <p id={`${errId}-name`} className="mt-1.5 text-[12.5px] text-danger">1–32 characters of a-z, 0-9 and -, not starting or ending with -.</p>}
                   </div>
                 )}
                 {code && (
                   <div>
                     <Label>
-                      Branch <span className="font-normal">production follows it</span>
+                      Branch <span className="font-normal">for production</span>
                     </Label>
                     {from === "repo" ? (
                       <input value={repoBranch} onChange={(e) => setRepoBranch(e.target.value)} placeholder="its default branch" aria-label="Repository branch" className={field} spellCheck={false} />
@@ -566,11 +593,11 @@ export function NewServiceSheet({
                   </div>
                 )}
               </div>
-              {from === "git" && <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">Each new commit on it deploys (checked every 5 minutes, or at once with its push webhook).</p>}
+              {from === "git" && <p className="mt-1.5 text-[12px] leading-relaxed text-subtle">Each new commit on it deploys (checked every 5 minutes, or at once with its push webhook).</p>}
               {(linkable.length > 0 || makeable.length > 0) && (
                 <>
                   <Label>
-                    Databases <span className="font-normal">DATABASE_URL… set in the first deploy</span>
+                    Uses <span className="font-normal">DATABASE_URL… set in the first deploy</span>
                   </Label>
                   <div className="flex flex-wrap gap-1.5">
                     {linkable.map((v) => {
@@ -604,22 +631,34 @@ export function NewServiceSheet({
                       );
                     })}
                   </div>
+                  {apart &&
+                    linkable
+                      .filter((v) => v.kind === "bucket" && links.has(resourceKey(v)))
+                      .map((v) => (
+                        <InBucket
+                          key={v.ref}
+                          project={project}
+                          bucket={v}
+                          writes={writes.has(resourceKey(v))}
+                          set={(on) => setWrites((s) => new Set(on ? [...s, resourceKey(v)] : [...s].filter((k) => k !== resourceKey(v))))}
+                        />
+                      ))}
                   {!touched && uses && uses.length > 0 && (
-                    <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
+                    <p className="mt-1.5 text-[12px] leading-relaxed text-subtle">
                       The code uses {uses.map((k) => KIND_LABEL[k]).join(" and ")}, so {uses.length > 1 ? "they're" : "it's"} ticked.
                     </p>
                   )}
                 </>
               )}
               {unset.length > 0 && (
-                <div className="mt-3 flex items-center gap-2 rounded-lg border border-line-2 px-2.5 py-2 text-[11.5px] text-muted">
+                <div className="mt-3 flex items-center gap-2 rounded-lg border border-line-2 px-2.5 py-2 text-[12.5px] text-muted">
                   <span className="min-w-0 flex-1 leading-relaxed">
                     Its example file expects <span className="font-mono text-fg">{unset.slice(0, 8).join(", ")}</span>
                     {unset.length > 8 ? ` and ${unset.length - 8} more` : ""}: without them the first deploy may crash.
                   </span>
                   <button
                     type="button"
-                    className="shrink-0 rounded-md px-2 py-1 text-[11.5px] text-accent hover:bg-fg/[0.05]"
+                    className="shrink-0 rounded-md px-2 py-1 text-[12.5px] text-accent hover:bg-fg/[0.05]"
                     onClick={() => {
                       setEnv((e) => [e.trimEnd(), ...unset.map((n) => `${n}=`)].filter(Boolean).join("\n"));
                       fold("variables", true);
@@ -640,13 +679,13 @@ export function NewServiceSheet({
                         role="radio"
                         aria-checked={kind === k}
                         onClick={() => setKind(k)}
-                        className={`rounded-md px-2 py-1 text-[11.5px] transition-colors duration-150 ${kind === k ? "bg-fg/[0.08] text-fg" : "text-muted hover:text-fg"}`}
+                        className={`rounded-md px-2 py-1 text-[12.5px] transition-colors duration-150 ${kind === k ? "bg-fg/[0.08] text-fg" : "text-muted hover:text-fg"}`}
                       >
                         {k === "web" ? "Web" : k === "worker" ? "Worker" : "Cron"}
                       </button>
                     ))}
                   </div>
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
+                  <p className="mt-1.5 text-[12px] leading-relaxed text-subtle">
                     {kind === "web" ? "Answers HTTP; sleeps when idle and wakes on the first request." : kind === "worker" ? "Runs all the time, with no public URL." : "Runs on a schedule, to its exit."}
                   </p>
                   {kind === "web" && (
@@ -663,7 +702,7 @@ export function NewServiceSheet({
                         </Label>
                         <input value={health} onChange={(e) => setHealth(e.target.value)} placeholder={suggest?.health_path ?? "/healthz"} spellCheck={false} aria-label="Health check path" className={`${field} ${healthOk ? "" : "border-danger/60"}`} />
                       </div>
-                      <p className="col-span-2 -mt-0.5 text-[11px] leading-relaxed text-subtle">With no health path, a deploy is live once its port accepts connections.</p>
+                      <p className="col-span-2 -mt-0.5 text-[12px] leading-relaxed text-subtle">With no health path, a deploy is live once its port accepts connections.</p>
                     </div>
                   )}
                   {kind === "cron" && (
@@ -710,8 +749,8 @@ export function NewServiceSheet({
                     aria-describedby={parsed.errors.length > 0 ? "new-service-vars-error" : undefined}
                     className={`${field} h-auto resize-y py-1.5 ${parsed.errors.length ? "border-danger/60" : ""}`}
                   />
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">KEY=value lines, a .env pasted as is. They&apos;re in the first deploy.</p>
-                  {parsed.errors.length > 0 && <p id="new-service-vars-error" className="mt-1 text-[11px] text-danger">Line {parsed.errors.join(", ")} isn&apos;t KEY=value, or opens a quote that never closes.</p>}
+                  <p className="mt-1.5 text-[12px] leading-relaxed text-subtle">KEY=value lines, a .env pasted as is. They&apos;re in the first deploy.</p>
+                  {parsed.errors.length > 0 && <p id="new-service-vars-error" className="mt-1 text-[12px] text-danger">Line {parsed.errors.join(", ")} isn&apos;t KEY=value, or opens a quote that never closes.</p>}
                 </Fold>
                 {from !== "repo" && (
                   <Fold
@@ -735,13 +774,13 @@ export function NewServiceSheet({
                         autoComplete="new-password"
                       />
                     </div>
-                    <p className="mt-1.5 text-[11px] leading-relaxed text-subtle">
+                    <p className="mt-1.5 text-[12px] leading-relaxed text-subtle">
                       {from === "git" ? "A deploy token, app password or access token: sealed, sent only to this repository's host, never shown again." : "Sealed, sent only to the image's own registry, never shown again."}
                     </p>
                   </Fold>
                 )}
               </div>
-              {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[11.5px] text-danger">{error}</p>}
+              {error && <p className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-2.5 py-2 text-[12.5px] text-danger">{error}</p>}
             </div>
           </>
         )}
@@ -749,10 +788,8 @@ export function NewServiceSheet({
       {view === "set" && (
         <div className="flex shrink-0 items-center gap-3 border-t border-line py-2.5 pr-3 pl-4">
           <span className="mr-auto min-w-0 text-[12px] leading-snug text-muted">
-            {quote ? (
-              <span title={quote.note}>
-                {quote.scales_to_zero ? "Free while asleep" : `$${quote.idle_hour.toFixed(3)}/h idle`}, at most ${quote.month.most.toFixed(2)}/mo
-              </span>
+            {cost ? (
+              <span title={cost.more ?? quote.note}>{cost.parts.join(", ")}</span>
             ) : (
               "Deploys to production"
             )}
@@ -773,7 +810,7 @@ function Fold({ title, summary, open, onToggle, children }: { title: string; sum
       <button type="button" onClick={onToggle} aria-expanded={open} className="flex w-full items-center gap-1.5 px-2.5 py-2 text-left text-[12px] text-fg">
         <ChevronRight className={`size-3.5 shrink-0 text-muted transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
         <span className="shrink-0 font-medium">{title}</span>
-        <span title={summary} className="ml-auto min-w-0 truncate pl-3 text-[11px] text-subtle">{summary}</span>
+        <span title={summary} className="ml-auto min-w-0 truncate pl-3 text-[12px] text-subtle">{summary}</span>
       </button>
       <div className={`grid transition-[grid-template-rows] duration-200 ease-out-soft motion-reduce:transition-none ${open ? "grid-rows-[1fr]" : "grid-rows-[0fr]"}`}>
         <div className="overflow-hidden" inert={!open}>
@@ -795,13 +832,13 @@ function Detected({ state }: { state: { plan?: Plan; error?: string } }) {
     return (
       <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 inset-shadow-highlight">
         <div className="text-[12px] font-medium">roll couldn&apos;t read how it builds</div>
-        <div className="mt-0.5 text-[11.5px] leading-relaxed text-muted">{error}</div>
+        <div className="mt-0.5 text-[12.5px] leading-relaxed text-muted">{error}</div>
       </div>
     );
   if (!plan)
     return (
       <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2.5 inset-shadow-highlight" role="status">
-        <span className="shimmer text-[11.5px] text-subtle">Reading the tree…</span>
+        <span className="shimmer text-[12.5px] text-subtle">Reading the tree…</span>
       </div>
     );
   const runtime = plan.provider + (plan.language_version ? ` ${plan.language_version}` : "");
@@ -813,9 +850,9 @@ function Detected({ state }: { state: { plan?: Plan; error?: string } }) {
         </span>
         <span className="min-w-0 flex-1 leading-tight">
           <span className="block truncate text-[12.5px] font-medium">{plan.framework ? `${plan.framework} · ${runtime}` : runtime}</span>
-          <span className="block truncate font-mono text-[11px] text-subtle">{plan.start ?? "the image's command"}</span>
+          <span className="block truncate font-mono text-[12px] text-subtle">{plan.start ?? "the image's command"}</span>
         </span>
-        <span className="shrink-0 font-mono text-[11px] text-muted">port {plan.port}</span>
+        <span className="shrink-0 font-mono text-[12px] text-muted">port {plan.port}</span>
         <ChevronRight className={`size-3.5 shrink-0 text-muted transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`} />
       </button>
       <div className={`grid transition-[grid-template-rows] duration-200 ease-out-soft motion-reduce:transition-none ${open ? "grid-rows-[1fr]" : "grid-rows-[0fr]"}`}>

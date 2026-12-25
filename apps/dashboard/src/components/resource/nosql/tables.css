@@ -1,0 +1,691 @@
+/* Tables and CQL: a row of controls, and what's under it has all the room. */
+.ns-place {
+  --pad: clamp(24px, 3.35cqw, 60px);
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.ns-place .gr {
+  --edge: var(--pad);
+}
+.ns-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-height: 60px;
+  padding: 0 calc(var(--pad) - 9px) 0 var(--pad);
+}
+.ns-bar .rp-place {
+  gap: 6px;
+  white-space: nowrap;
+}
+.ns-bar .ns-branch {
+  gap: 8px;
+}
+.ns-slash {
+  color: var(--subtle);
+}
+.ns-bar .rp-place.ns-table {
+  flex: 0 1 auto;
+  margin: 0;
+  font-size: 13px;
+  letter-spacing: 0;
+}
+.ns-bar .ns-end {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+/* One of two */
+.ns-two {
+  display: flex;
+  flex: none;
+  gap: 1px;
+  margin-left: 10px;
+  padding: 2px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+}
+.ns-bar > .ns-two:first-child {
+  margin-left: 0;
+}
+.ns-two button {
+  min-width: 24px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition:
+    color 120ms,
+    background-color 120ms;
+}
+.ns-two button:hover {
+  color: var(--fg);
+}
+.ns-two button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--fg) 9%, var(--canvas));
+  color: var(--fg);
+}
+
+/* Something to find it by */
+.ns-find {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+}
+.ns-find svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  stroke-width: 1.5;
+}
+.ns-find input {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+  outline: none;
+}
+.ns-find input::placeholder {
+  color: var(--subtle);
+}
+
+/* What a branch holds */
+.ns-tables {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.ns-tables > .ns-find {
+  flex: none;
+  height: 42px;
+  padding: 0 var(--pad);
+  border-block: 1px solid var(--line);
+}
+.ns-tables > .ns-all {
+  flex: 1;
+  min-height: 0;
+  padding: 6px calc(var(--pad) - 12px) 24px;
+  overflow: hidden auto;
+  outline: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.ns-tables [role="option"] {
+  display: grid;
+  grid-template-columns: 15px minmax(150px, 0.8fr) minmax(0, 1.5fr) 148px clamp(60px, 9cqw, 130px) 66px 14px;
+  align-items: center;
+  width: 100%;
+  height: 42px;
+  gap: 14px;
+  padding: 0 12px;
+  border-radius: 8px;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+.ns-tables [role="option"][data-cursor="true"] {
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+.ns-tables [role="option"] > span {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-tables [role="option"] > span i {
+  color: var(--muted);
+  font-style: normal;
+}
+.ns-tables svg {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+  stroke-width: 1.5;
+}
+.ns-tables [role="option"] > svg:last-child {
+  width: 14px;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+.ns-tables [data-cursor="true"] > svg:last-child {
+  opacity: 1;
+}
+.ns-tables small {
+  overflow: hidden;
+  color: var(--soft);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-tables .ns-columns {
+  color: var(--subtle);
+  text-align: left;
+}
+.ns-tables em {
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+}
+.ns-tables em i {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--kind) 62%, var(--raised));
+  transform-origin: 0 0;
+}
+.ns-tables p {
+  padding: 18px 12px;
+  color: var(--muted);
+}
+.ns-pick-table {
+  width: 320px;
+}
+
+/* A table's rows */
+.ns-looked {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  padding: 0 var(--pad) 12px;
+  overflow: auto hidden;
+  scrollbar-width: none;
+}
+.ns-looked button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  max-width: 320px;
+  height: 26px;
+  padding: 0 7px 0 10px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--soft);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ns-looked b {
+  overflow: hidden;
+  color: var(--fg);
+  font-weight: 500;
+  text-overflow: ellipsis;
+}
+.ns-looked svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--muted);
+  stroke-width: 1.5;
+}
+.ns-looked button:hover svg {
+  color: var(--fg);
+}
+.ns-rowsof {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+}
+.ns-rowsof .gr {
+  transition: opacity 160ms 200ms;
+}
+.ns-rowsof[data-asking] .gr {
+  opacity: 0.55;
+}
+.ns-norows {
+  position: sticky;
+  left: 0;
+  display: flex;
+  gap: 12px;
+  width: 100cqw;
+  padding: 22px var(--pad);
+  color: var(--muted);
+}
+.ns-norows button {
+  color: var(--accent);
+  cursor: pointer;
+}
+.ns-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 18px;
+  height: 42px;
+  padding: 0 calc(var(--pad) - 6px) 0 var(--pad);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ns-foot > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ns-foot > [data-bad] {
+  color: var(--danger);
+}
+.ns-foot > .ns-kept {
+  flex: none;
+  margin-left: auto;
+  color: var(--subtle);
+}
+.ns-foot [data-turning] {
+  animation: ns-turn 0.8s linear infinite;
+}
+@keyframes ns-turn {
+  to {
+    transform: rotate(1turn);
+  }
+}
+.ns-coming {
+  display: grid;
+  flex: 1;
+  align-content: start;
+  gap: 24px 26px;
+  padding: 46px var(--pad);
+  overflow: hidden;
+}
+.ns-coming i {
+  height: 9px;
+  border-radius: 5px;
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  opacity: 0;
+  animation: ns-coming 0.2s 0.22s ease-out forwards;
+}
+@keyframes ns-coming {
+  to {
+    opacity: 1;
+  }
+}
+.ns-lookup {
+  width: 280px;
+  padding: 12px;
+}
+.ns-lookup form {
+  display: grid;
+  flex: 1;
+  gap: 12px;
+}
+.ns-lookup label {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+}
+.ns-lookup small {
+  margin-left: 4px;
+  color: var(--subtle);
+  font: 11.5px var(--font-geist-mono);
+}
+.ns-lookup input {
+  height: 34px;
+  min-width: 0;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background-color: var(--canvas);
+  color: var(--fg);
+  font: 12.5px var(--font-geist-mono);
+  outline: none;
+}
+.ns-lookup input:focus {
+  border-color: var(--accent);
+}
+.ns-lookup input[aria-invalid] {
+  border-color: var(--danger);
+}
+.ns-lookup em {
+  color: var(--danger);
+  font-size: 12px;
+  font-style: normal;
+}
+.ns-lookup .rp-button {
+  justify-content: center;
+}
+
+/* One row, whole */
+.ns-row > div {
+  position: relative;
+  padding: 8px 0;
+}
+.ns-row .rp-more {
+  position: absolute;
+  top: 4px;
+  right: -8px;
+  background: var(--canvas);
+  opacity: 0;
+}
+.ns-row > div:is(:hover, :focus-within) .rp-more {
+  opacity: 1;
+}
+.ns-row dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.ns-row dt small {
+  margin-left: 5px;
+  color: var(--subtle);
+  font: 11.5px var(--font-geist-mono);
+}
+.ns-row dd {
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.ns-row dd > i {
+  color: var(--subtle);
+  font: 400 12px var(--font-geist-mono);
+}
+.ns-row dd[data-code] {
+  font: 12px/19px var(--font-geist-mono);
+}
+.ns-follow {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  color: var(--accent);
+  text-align: left;
+  cursor: pointer;
+}
+.ns-under {
+  margin-top: 12px;
+}
+.ns-follow svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  stroke-width: 1.5;
+}
+:is(.ns-made, .ns-others) h3 {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* What a table is made of */
+.ns-made {
+  flex: 1;
+  min-height: 0;
+  padding: 4px var(--pad) 40px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  scrollbar-width: thin;
+}
+.ns-made {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 300px);
+  align-content: start;
+  gap: 0 clamp(28px, 4.5cqw, 72px);
+}
+.ns-made > div {
+  max-width: 900px;
+}
+.ns-made > aside {
+  padding-top: 6px;
+}
+.ns-made dl > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 34px;
+  border-bottom: 1px solid var(--line);
+}
+.ns-made dt {
+  flex: none;
+  color: var(--muted);
+}
+.ns-made dd {
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.ns-made .ls-folded {
+  margin-top: 12px;
+}
+.ns-made .ns-code pre {
+  max-height: 340px;
+  font-size: 12px;
+}
+.ns-comment {
+  padding: 12px 0 4px;
+  color: var(--soft);
+}
+.ns-why {
+  margin-top: 18px;
+  color: var(--muted);
+}
+.ns-space {
+  flex: none;
+  padding: 0 var(--pad) 14px;
+  color: var(--muted);
+}
+.ns-others {
+  padding: 18px 12px 0;
+}
+.ns-others h3 {
+  padding-bottom: 8px;
+}
+.ns-others > div {
+  display: grid;
+  grid-template-columns: minmax(150px, 0.8fr) minmax(0, 2fr) auto;
+  align-items: center;
+  gap: 14px;
+  min-height: 36px;
+  border-top: 1px solid var(--line);
+}
+.ns-others code {
+  overflow: hidden;
+  color: var(--soft);
+  font: 12px var(--font-geist-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-made table {
+  width: 100%;
+  text-align: left;
+}
+.ns-made th {
+  height: 38px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 450;
+}
+.ns-made td {
+  height: 36px;
+  padding-right: 20px;
+  border-top: 1px solid var(--line);
+}
+.ns-made td:first-child {
+  width: 27%;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.ns-made td:nth-child(2) {
+  width: 22%;
+}
+.ns-made td:last-child {
+  padding: 0;
+}
+.ns-made td:last-child > * {
+  display: inline-block;
+  overflow: hidden;
+  max-width: 34ch;
+  margin-right: 18px;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.ns-made code {
+  color: var(--soft);
+  font: 12px/18px var(--font-geist-mono);
+  overflow-wrap: anywhere;
+}
+.ns-made section {
+  margin-top: 30px;
+}
+.ns-made section p {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  gap: 18px;
+  border-top: 1px solid var(--line);
+}
+.ns-made section h3 {
+  padding-bottom: 9px;
+}
+.ns-made section p > :first-child {
+  flex: 0 0 calc(27% - 18px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ns-made section code {
+  flex: 1;
+  min-width: 0;
+}
+.ns-made section small {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+@media (pointer: coarse) {
+  .ns-two button {
+    height: 36px;
+    padding: 0 13px;
+  }
+  .ns-looked button {
+    height: 36px;
+  }
+  .ns-lookup input {
+    height: 40px;
+    font-size: 16px;
+  }
+  .ns-follow {
+    min-height: 40px;
+  }
+}
+@container rb (max-width: 675px) {
+  .ns-place {
+    --pad: 18px;
+  }
+  .ns-bar {
+    flex-wrap: wrap;
+    padding-block: 8px;
+  }
+  .ns-two {
+    margin-left: -2px;
+  }
+  .ns-table ~ .ns-end .rp-place span {
+    display: none;
+  }
+  .ns-tables [role="option"] {
+    grid-template-columns: 15px minmax(0, 1fr) auto 66px;
+    height: 48px;
+  }
+  .ns-tables :is(.ns-columns, em, [role="option"] > svg:last-child) {
+    display: none;
+  }
+  .ns-others > div {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding-block: 7px;
+  }
+  .ns-others code {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  .ns-foot:has(.ns-kept:not(:empty)) {
+    flex-wrap: wrap;
+    height: auto;
+    gap: 0 14px;
+    padding-block: 8px;
+  }
+  .ns-foot > .ns-kept:not(:empty) {
+    flex: 1 0 100%;
+    order: 1;
+    margin: 2px 0 0;
+  }
+  .ns-made td:first-child {
+    width: 40%;
+  }
+  .ns-made td:nth-child(2) {
+    width: 30%;
+  }
+  .ns-made td:last-child > * {
+    display: block;
+    max-width: 40cqw;
+    margin: 0;
+  }
+  .ns-made section p {
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    padding-block: 8px;
+  }
+  .ns-made section p > :first-child {
+    flex-basis: 100%;
+  }
+}
+@container rb (max-width: 819px) {
+  .ns-made {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ns-made > aside {
+    margin-top: 26px;
+    border-top: 1px solid var(--line);
+  }
+}
+@media (hover: none) {
+  .ns-row .rp-more {
+    opacity: 1;
+  }
+}
+
+/* The same list in a menu */
+.ns-tablepick {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: inherit;
+}
+.ns-tablepick .ns-find {
+  flex: none;
+  height: 36px;
+  padding: 0 9px;
+}
+.ns-tablepick .ns-all {
+  max-height: min(360px, 50vh);
+  overflow: auto;
+  scrollbar-width: none;
+}
+.ns-tablepick .ns-all > p button {
+  display: inline;
+  width: auto;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.ns-tablepick i {
+  color: var(--muted);
+  font-style: normal;
+}

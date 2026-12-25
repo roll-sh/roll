@@ -1,10 +1,35 @@
 /** Ported from T3 Code's `components/ui/popover.tsx` (MIT), in roll's colours. */
 
+import { useContext, useEffect, useRef } from "react";
 import { Popover as PopoverPrimitive } from "@base-ui/react/popover";
+import { Looking } from "@/lib/known";
 import { cn, mergeClass, glass, popupMotion } from "./cn";
 import { useLayer } from "./layer";
 
-export const Popover = PopoverPrimitive.Root;
+/** Of a question that lies over it (a dialog's `over`): answering it isn't a press outside. */
+const answers = (t: EventTarget | null) => t instanceof Element && !!t.closest("[data-over]");
+export function Popover<Payload>({ onOpenChange, ...props }: PopoverPrimitive.Root.Props<Payload>) {
+  const actions = useRef<PopoverPrimitive.Root.Actions>(null);
+  const shown = useRef(!!props.defaultOpen);
+  // A page somebody left is kept as it was: what was open over it isn't when they come back.
+  const look = useContext(Looking);
+  useEffect(() => look.subscribe(() => !look.now && shown.current && actions.current?.close()), [look]);
+  useEffect(() => {
+    if (props.open !== undefined) shown.current = props.open;
+  }, [props.open]);
+  return (
+    <PopoverPrimitive.Root
+      actionsRef={actions}
+      {...props}
+      onOpenChange={(open, details) => {
+        const { event } = details;
+        if (!open && (answers(event.target) || (event instanceof FocusEvent && answers(event.relatedTarget)))) return details.cancel();
+        shown.current = open;
+        onOpenChange?.(open, details);
+      }}
+    />
+  );
+}
 export const PopoverTrigger = PopoverPrimitive.Trigger;
 export const PopoverClose = PopoverPrimitive.Close;
 export const PopoverTitle = PopoverPrimitive.Title;

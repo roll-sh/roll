@@ -52,7 +52,11 @@ export interface StorageInfo {
   buckets: number;
   objects: number;
   bytes: number;
-  scrub: { last_at: number | null; missing: number; mismatched: number };
+  /**
+   * The last check of whether each file's contents are there, and as long as they should be. `every` is how often it runs
+   * (ms; `null`: never by itself), `files` how many files that are there now it found wrong, `more` when it stopped counting.
+   */
+  scrub: { last_at: number | null; missing: number; mismatched: number; every?: number | null; files?: number; more?: boolean };
   /** The deployment's canonical owner id (64 hex chars) and 12-digit account id, as in ACLs and ARNs. */
   owner_id: string;
   account_id: string;
@@ -112,6 +116,8 @@ export interface LifecycleNoncurrentTransition {
 export interface LifecycleRule {
   id: string;
   prefix: string;
+  /** It's for a private folder whose name this caller may not see (`prefix` is `null` then). */
+  prefix_hidden?: boolean;
   enabled: boolean;
   /** Expire current versions this many days after they were written. */
   expire_days: number | null;
@@ -156,6 +162,8 @@ export interface NotificationConfig {
   destination: string;
   events: string[];
   prefix: string | null;
+  /** As a lifecycle rule's. */
+  prefix_hidden?: boolean;
   suffix: string | null;
 }
 
@@ -194,6 +202,8 @@ export interface ReplicationRule {
   enabled: boolean;
   /** `""`: every key. */
   prefix: string;
+  /** As a lifecycle rule's. */
+  prefix_hidden?: boolean;
   tags: Record<string, string>;
   delete_markers: boolean;
   existing_objects: boolean;
@@ -230,20 +240,37 @@ export interface PublicAccessBlock {
   restrict_public_buckets: boolean;
 }
 
+/** A named way in to a bucket, with the Object Lambda ones built on it. */
+export type AccessPoint = { name: string; object_lambda: string[] };
+
 export interface Bucket {
   id: string;
   name: string;
+  account_id?: string;
   region: string;
   public: boolean;
+  /** Folders with a rule of their own (`"avatars/": "public"`); the longest one decides. `null`: the server
+   *  can't read them, and nobody gets in from outside until they're replaced (`"": null` in the PATCH). */
+  folders: Record<string, FolderAccess> | null;
+  /** Only for who may not see private names: how many more folders have a rule, all private. */
+  private_folders?: number;
+  /** For the same people: the policy names something private, so it isn't shown. */
+  policy_hidden?: boolean;
+  /** When every address signed for it was last ended (Unix ms). `null`: never; missing: an older server, which can't. */
+  signed_until?: number | null;
   recover_days: number;
   created_at: number;
   parent: { id: string; name: string; at: number } | null;
   branches: string[];
+  /** Of its own account: they keep it from being deleted. Not in a list of buckets, nor for an IAM user. */
+  access_points?: AccessPoint[];
   objects: number;
   bytes: number;
   trash_bytes: number;
   versioning: Versioning;
   object_lock: ObjectLockConfig | null;
+  /** Something in it is held by Object Lock now, so it can't be deleted. `null`: roll didn't look at all of it. An older server doesn't say. */
+  locked?: boolean | null;
   /** Own noncurrent versions (delete markers included) and their bytes, billed as storage. */
   versions: number;
   version_bytes: number;
@@ -275,14 +302,23 @@ export interface Bucket {
   policy_public: boolean;
   /** The bucket's own block (`null`: none); the deployment's applies on top. */
   public_access_block: PublicAccessBlock | null;
+  /** Whoever runs this roll keeps every bucket private (`ROLL_S3_BLOCK_PUBLIC_ACCESS`), whatever is set here. */
+  public_access_blocked?: boolean;
   /** Largest object, in bytes (`null`: no limit). Enforced on every write path. */
   file_size_limit: number | null;
   /** Media types objects may have (`image/png`, `image/*`); `null`: any. */
   allowed_mime_types: string[] | null;
+  /** Files whose contents the last check found missing or cut; only there when there are any. */
+  damaged?: number;
 }
+
+/** Whether anyone may open a folder's files, whatever its bucket says. */
+export type FolderAccess = "public" | "private";
 
 export interface BucketPatch {
   public?: boolean;
+  /** Merged: what's left out stays, `null` follows the bucket again. */
+  folders?: Record<string, FolderAccess | null>;
   recover_days?: number;
   cors?: CorsRule[];
   lifecycle?: LifecycleRule[];
@@ -302,6 +338,8 @@ export interface BucketPatch {
   file_size_limit?: number | string | null;
   /** `null` removes the list (any type). */
   allowed_mime_types?: string[] | null;
+  /** `null` turns it off. */
+  cdn?: { enabled: boolean; mode: "mutable" | "immutable" } | null;
 }
 
 /** A bucket's upload limits, as written. */
@@ -371,6 +409,8 @@ export interface ObjectSummary {
   etag: string;
   content_type: string | null;
   last_modified: number;
+  /** Anyone may open it, as the S3 API decides it (`null`: the S3 API isn't running). */
+  public: boolean | null;
 }
 
 export interface ObjectInfo extends ObjectSummary {
@@ -407,8 +447,32 @@ export interface ObjectVersion {
   last_modified: number;
 }
 
+/** What a page left out: private files (and folders) whose names the caller may not see. */
+export interface Hidden {
+  objects: number;
+  prefixes: number;
+}
+
+export interface DamagedFile {
+  key: string;
+  size: number;
+  modified_at: number;
+  is: "missing" | "wrong_size";
+  where: "now" | "older" | "trash";
+  /** An older version's. */
+  version_id: string | null;
+  deleted_at: number | null;
+}
+export interface DamagedList {
+  files: DamagedFile[];
+  /** Those whose names aren't this person's to see. */
+  hidden: Hidden;
+  more: boolean;
+}
+
 export interface VersionList {
   versions: ObjectVersion[];
+  hidden: Hidden;
   next_cursor: string | null;
 }
 
@@ -419,9 +483,55 @@ export interface DeletedObject {
   delete_marker?: boolean;
 }
 
+/** What a folder holds, all the way down. */
+export interface FolderSize {
+  objects: number;
+  bytes: number;
+  /** When a file was last put in it (Unix ms), whether it's still there or not. */
+  last_put_at?: number | null;
+}
+
 export interface ObjectList {
   objects: ObjectSummary[];
   prefixes: string[];
+  /** The `prefixes` whose new files anyone could open. */
+  public_prefixes: string[];
+  /** What the listed folder (`""` is the bucket) and the ones in `prefixes` hold, private files
+   *  included. A folder that isn't there has no count yet (`counting`), or is more than 16 deep.
+   *  A server that doesn't count folders yet sends neither. */
+  sizes?: Record<string, FolderSize>;
+  /** How far the first count of a bucket from before is; `null` once it's done. */
+  counting?: { done: number; of: number } | null;
+  hidden: Hidden;
+  next_cursor: string | null;
+}
+
+export type FindSort = "name" | "size" | "modified";
+/** What sort of file one is, as the server tells them apart (`s3-store/src/kinds.rs`). */
+export type FileKind = "picture" | "video" | "sound" | "document" | "data" | "archive" | "other";
+/** Only files like this, and no folders: sizes in bytes, both included; times from and before (Unix ms). */
+export type FindOnly = { kind?: FileKind; min_size?: number; max_size?: number; since?: number; before?: number };
+
+/** What one look (about a second) found. By name going up, pages follow each other. In any other
+ *  order each look has the best of its own part: merge them and keep the best until `next_cursor`
+ *  is `null`. */
+export interface FindPage {
+  objects: ObjectSummary[];
+  prefixes: string[];
+  public_prefixes: string[];
+  sizes?: Record<string, FolderSize>;
+  /** Names read by this look. */
+  looked: number;
+  /** This look had more than `limit`. */
+  more: boolean;
+  /** Private files weren't looked at. How many would have matched is never said. */
+  without_private: boolean;
+  next_cursor: string | null;
+}
+
+export interface TrashList {
+  objects: TrashEntry[];
+  hidden: Hidden;
   next_cursor: string | null;
 }
 
@@ -433,6 +543,49 @@ export interface TrashEntry {
   expires_at: number;
   /** The version it was (`"null"` outside versioned buckets). */
   version_id: string;
+  /** Another file has its name now. */
+  replaced: boolean;
+}
+
+export interface Restored {
+  restored: number;
+  /** Deleted then too, but another file has the name now: that one stays. */
+  taken: number;
+  next_cursor: string | null;
+}
+
+/** Who made a link, or ended it. */
+export interface LinkMaker {
+  kind: "operator" | "person" | "token" | "user";
+  id: string;
+  name: string;
+  /** The person whose token it was. */
+  person: string | null;
+}
+
+/** A link to one file, as whoever may see it does: never its URL. */
+export interface FileLink {
+  id: string;
+  key: string;
+  version_id: string | null;
+  method: "GET" | "PUT";
+  by: LinkMaker;
+  made_at: number;
+  expires_at: number;
+  works: boolean;
+  opened: number;
+  last_opened_at: number | null;
+  /** `null`: it works, or it ran out. `token` and `maker`: whoever made it can't open the file now. */
+  ended: { at: number; why: "ended" | "token" | "maker" | "key"; by: LinkMaker | null } | null;
+}
+
+export interface LinkList {
+  links: FileLink[];
+  /** How many work now, in the whole bucket. */
+  live: number;
+  /** How many of those this caller may not see. */
+  hidden: number;
+  next_cursor: string | null;
 }
 
 export type Permission = "read" | "write" | "admin";
@@ -445,10 +598,112 @@ export interface AccessKey {
   buckets: string[] | null;
   created_at: number;
   last_used_at: number | null;
+  /** Who made it; `null`: not known. It goes on working after they've left. */
+  by?: { kind: string; id: string; name: string; /** The person whose token it was. */ person: string | null } | null;
+}
+
+/** How many of the account's keys, roles and policies name a bucket: answered when one is made or deleted. */
+export interface NamedBy {
+  keys: number;
+  roles: number;
+  policies: number;
 }
 
 export interface CreatedKey extends AccessKey {
   secret_access_key: string;
+}
+
+/** The S3 keys that open one bucket and nothing else. */
+export interface BucketKeys {
+  keys: AccessKey[];
+  /** How many keys for several buckets open it too. Whose those are isn't the bucket's to say. */
+  others: number;
+  /** roll's roles for this bucket alone, and how many for several open it too. Not said by an older server, as the rest. */
+  roles?: { name: string; permission: Permission; updated_at: number }[];
+  other_roles?: number;
+  /** IAM policies that name it. */
+  policies?: number;
+  /** How many of `others` and `other_roles` open every bucket. */
+  every?: { keys: number; roles: number };
+}
+
+/** A folder (its name ends in `/`) or a file, and its new name. */
+export interface MoveAsk {
+  from: string;
+  to: string;
+  copy?: boolean;
+  /** What happens where the new name is taken: `skip` leaves both files where they are. */
+  on_taken?: "skip" | "replace";
+  /** Files nobody could open without access may be anyone's at their new name. */
+  public?: boolean;
+}
+
+/** What a move would do. */
+export interface MovePlan {
+  /** `null`: not counted yet. */
+  files: number | null;
+  bytes: number | null;
+  /** A folder of that name has something in it: the two become one. */
+  joins: boolean;
+  /** Names that are taken there, and whether there may be more. */
+  taken: number;
+  taken_more: boolean;
+  undo: boolean;
+  /** Anyone could open files there who can't now; `null`: roll can't tell. */
+  opens: boolean | null;
+  /** Folder rules that go along, and the private ones that stay at the old name too. */
+  rules: { goes: Record<string, FolderAccess>; stays: string[] };
+  /** Links that work now and stop with it. */
+  links: number;
+}
+
+export type MoveLeft = "taken" | "newer" | "locked" | "too_long" | "refused" | "changed";
+
+export interface FileMove {
+  id: string;
+  /** `null` where `hidden`: this person doesn't see private files. */
+  from: string | null;
+  to: string | null;
+  hidden: boolean;
+  copy: boolean;
+  on_taken: "skip" | "replace";
+  by: LinkMaker;
+  made_at: number;
+  state: "running" | "done" | "stopped" | "failed";
+  done: number;
+  of: number | null;
+  /** What stayed, and the first hundred by name. */
+  left: { count: Partial<Record<MoveLeft, number>>; named: { key: string; why: MoveLeft }[] };
+  ended_at: number | null;
+  error: string | null;
+  /** The move this one undoes, and the one that undid this. */
+  undoes: string | null;
+  undone_by: string | null;
+  /** `null`: it can't be undone. */
+  undo_until: number | null;
+}
+
+/** Who opened, shared or was refused a private file (docs/permissions.md, "Opened contents"). */
+export interface OpenedRow {
+  id: string;
+  /** The last time, and the first. */
+  at: number;
+  first_at: number;
+  count: number;
+  /** `preview`, `download`, `link`, `upload_link`, `link_ended`; `many`: past a day's named rows. */
+  how: string;
+  item: string | null;
+  items: number | null;
+  refused: boolean;
+  by: { kind: "person" | "token" | "user" | "operator" | "anyone"; id: string; name: string; person?: string };
+}
+export interface OpenedPage {
+  rows: OpenedRow[];
+  next: string | null;
+  /** How far back the record goes. */
+  since: number;
+  /** Which files isn't said to this caller. */
+  items_hidden: boolean;
 }
 
 export interface OidcProvider {
@@ -562,7 +817,7 @@ export interface StorageUsage {
   gb_months: number;
   storage_bytes: number;
   objects: number;
-  daily: { day: string; class_a: number; class_b: number; egress_bytes: number; egress_cached_bytes: number; storage_bytes: number; usd: number }[];
+  daily: { day: string; class_a: number; class_b: number; bytes_in: number; egress_bytes: number; egress_cached_bytes: number; storage_bytes: number; usd: number }[];
   cost: StorageCost;
 }
 
@@ -582,24 +837,44 @@ const q = (params: Record<string, string | number | undefined | null>) => {
   return out ? `?${out}` : "";
 };
 
+/** A server from before private folders leaves nothing out, and says nothing of it. */
+const filled = <T extends { hidden: Hidden }>(p: T): T => (p.hidden ? p : { ...p, hidden: { objects: 0, prefixes: 0 } });
+
 export const storageApi = {
   info: () => call<StorageInfo>("GET", "/v1/storage"),
 
   ...bucketsApi,
-  bucket: (name: string) => call<Bucket>("GET", bucket(name)),
+  /** `locked`: with whether something in it is locked, which takes a look at all of it. */
+  bucket: (name: string, locked = false) => call<Bucket>("GET", bucket(name) + q({ locked: locked ? "true" : undefined })),
   updateBucket: (name: string, patch: BucketPatch) => call<Bucket>("PATCH", bucket(name), patch),
-  deleteBucket: (name: string, force = false) =>
-    call<{ deleted: string }>("DELETE", `${bucket(name)}${force ? "?force=true" : ""}`),
-  branch: (name: string, branch: string) => call<Bucket>("POST", `${bucket(name)}/branches`, { name: branch }),
+  /** Access points of its own account keep it, except the ones in `points`: they go with it. */
+  deleteBucket: (name: string, force = false, points: readonly AccessPoint[] = []) =>
+    call<{ deleted: string; named_by: NamedBy }>("DELETE", `${bucket(name)}${q({ force: force ? "true" : undefined, access_points: points.map((p) => p.name).join(), object_lambda: points.flatMap((p) => p.object_lambda).join() })}`),
+  branch: (name: string, branch: string) => call<Bucket & { /** Kinds of settings the branch didn't get, since whoever made it may not set them there: `public`, `policy`, `acl`, `logging`, `inventory`, `replication`. */ left_out?: string[] }>("POST", `${bucket(name)}/branches`, { name: branch }),
 
   objects: (name: string, opts: { prefix?: string; delimiter?: string; cursor?: string | null; limit?: number } = {}) =>
     call<ObjectList>(
       "GET",
       `${bucket(name)}/objects${q({ prefix: opts.prefix, delimiter: opts.delimiter, cursor: opts.cursor, limit: opts.limit })}`,
+    ).then((p) => filled({ ...p, public_prefixes: p.public_prefixes ?? [] })),
+  /** Files and folders with `name` in their name, all the way down from `prefix`; without it, what's
+   *  directly in `prefix`, or with `deep` every file under it. Aborting `signal` ends the look. */
+  find: (
+    name: string,
+    opts: { prefix?: string; name?: string; deep?: boolean; only?: FindOnly; sort?: FindSort; order?: "asc" | "desc"; limit?: number; cursor?: string | null } = {},
+    signal?: AbortSignal,
+  ) =>
+    call<FindPage>(
+      "GET",
+      `${bucket(name)}/find${q({ prefix: opts.prefix, q: opts.name, deep: opts.deep ? "true" : undefined, ...opts.only, sort: opts.sort, order: opts.order, limit: opts.limit, cursor: opts.cursor })}`,
+      undefined,
+      { signal },
     ),
   /** Versions (newest first within a key, delete markers included), a page at a time. */
+  /** What the last check found missing or cut, as it is now: one that was replaced since isn't in it. */
+  damaged: (name: string) => call<DamagedList>("GET", `${bucket(name)}/damaged`),
   versions: (name: string, opts: { prefix?: string; cursor?: string | null; limit?: number } = {}) =>
-    call<VersionList>("GET", `${bucket(name)}/versions${q({ prefix: opts.prefix, cursor: opts.cursor, limit: opts.limit })}`),
+    call<VersionList>("GET", `${bucket(name)}/versions${q({ prefix: opts.prefix, cursor: opts.cursor, limit: opts.limit })}`).then(filled),
   /** The current version, or `versionId`'s. */
   object: (name: string, key: string, versionId?: string | null) =>
     call<ObjectInfo>("GET", `${bucket(name)}/object${q({ key, version_id: versionId })}`),
@@ -610,23 +885,65 @@ export const storageApi = {
   deleteObject: (name: string, key: string, versionId?: string | null) =>
     call<DeletedObject>("DELETE", `${bucket(name)}/object${q({ key, version_id: versionId })}`),
   deleteMany: (name: string, sel: { keys?: string[]; prefix?: string }) =>
-    call<{ deleted: number }>("POST", `${bucket(name)}/delete`, sel),
+    call<{
+      deleted: number;
+      since: number;
+      until: number;
+      /** Only for a signed-in IAM user whose policies keep some: how many stayed, and up to 1,000 of their names. */
+      kept_count?: number;
+      kept?: string[];
+      /** They may not list the bucket, so whether anything stayed isn't said. */
+      kept_unknown?: boolean;
+    }>("POST", `${bucket(name)}/delete`, sel),
   /** Direct link to the bytes (served with `Content-Disposition: attachment`). */
   downloadUrl: (name: string, key: string, versionId?: string | null) =>
     `${ROLL_API}${bucket(name)}/download${q({ key, version_id: versionId, ...accountQuery() })}`,
   /** A small rendition of an image (WebP when the browser takes it), for previews. */
   thumbnailUrl: (name: string, key: string, width = 200, versionId?: string | null) =>
     `${ROLL_API}${bucket(name)}/thumbnail${q({ key, width, version_id: versionId, ...accountQuery() })}`,
-  presign: (name: string, key: string, method: "GET" | "PUT" = "GET", expires_s = 3600) =>
-    call<{ url: string; method: string; expires_at: number }>("POST", `${bucket(name)}/presign`, { key, method, expires_s }),
+  /** A link to one file (or version). Its URL is answered this once; `id` lists and ends it. */
+  presign: (name: string, key: string, method: "GET" | "PUT" = "GET", expires_s = 3600, versionId?: string | null) =>
+    call<{ id: string; url: string; method: string; expires_at: number }>("POST", `${bucket(name)}/presign`, { key, method, expires_s, version_id: versionId ?? undefined }),
+  /** The bucket's links (or one file's), newest first. */
+  links: (name: string, opts: { key?: string; ended?: boolean; cursor?: string | null; limit?: number } = {}) =>
+    call<LinkList>("GET", `${bucket(name)}/links${q({ key: opts.key, ended: opts.ended ? "true" : undefined, cursor: opts.cursor, limit: opts.limit })}`),
+  /** Stop a link at once: its maker, or who manages the bucket. */
+  endLink: (name: string, id: string) =>
+    call<{ id: string; works: false; ended: FileLink["ended"] }>("DELETE", `${bucket(name)}/links/${encodeURIComponent(id)}`),
+  /** Stop every link of the bucket, or of one file. */
+  endLinks: (name: string, key?: string) => call<{ ended: number }>("DELETE", `${bucket(name)}/links${q({ key })}`),
+
+  /** What moving, renaming or copying a folder or a file would do. Nothing moves yet. */
+  planMove: (name: string, ask: MoveAsk) => call<MovePlan>("POST", `${bucket(name)}/moves`, { ...ask, dry_run: true }),
+  /** Starts it; it goes on by itself. One at a time in a bucket. */
+  startMove: (name: string, ask: MoveAsk) => call<FileMove>("POST", `${bucket(name)}/moves`, ask),
+  /** The last week's, newest first. */
+  moves: (name: string) => call<{ moves: FileMove[] }>("GET", `${bucket(name)}/moves`),
+  /** What moved stays moved. */
+  stopMove: (name: string, id: string) => call<FileMove>("POST", `${bucket(name)}/moves/${encodeURIComponent(id)}/stop`),
+  /** Moves it back, which is a move of its own. */
+  undoMove: (name: string, id: string, open?: boolean) => call<FileMove>("POST", `${bucket(name)}/moves/${encodeURIComponent(id)}/undo`, open ? { public: true } : {}),
+
+  /** The bucket's own keys. The account's are `keys`, which only its operator reaches. */
+  bucketKeys: (name: string) => call<BucketKeys>("GET", `${bucket(name)}/keys`),
+  /** The secret is answered this once. */
+  createBucketKey: (name: string, key: string, permission: "read" | "write") => call<CreatedKey>("POST", `${bucket(name)}/keys`, { name: key, permission }),
+  /** Every address signed for the bucket until now stops working. Its branches' go on. */
+  endSigned: (name: string) => call<{ signed_until: number }>("POST", `${bucket(name)}/signed-urls/end`),
+  endBucketKey: (name: string, id: string) => call<{ deleted: string }>("DELETE", `${bucket(name)}/keys/${encodeURIComponent(id)}`),
+  /** Who opened its private files, newest first. A page can be short and still have a next one. */
+  opened: (name: string, opts: { cursor?: string | null; limit?: number } = {}) => call<OpenedPage>("GET", `${bucket(name)}/opened${q({ cursor: opts.cursor, limit: opts.limit })}`),
 
   trash: (name: string, opts: { prefix?: string; cursor?: string | null; limit?: number } = {}) =>
-    call<{ objects: TrashEntry[]; next_cursor: string | null }>(
+    call<TrashList>(
       "GET",
       `${bucket(name)}/trash${q({ prefix: opts.prefix, cursor: opts.cursor, limit: opts.limit })}`,
-    ),
+    ).then(filled),
   restore: (name: string, key: string, deleted_at: number) =>
     call<ObjectInfo>("POST", `${bucket(name)}/trash/restore`, { key, deleted_at }),
+  /** Everything deleted from `since` to `until` (as `deleteMany` answered them), a thousand files at a time. */
+  restoreMany: (name: string, sel: { prefix?: string; keys?: string[]; since: number; until?: number; cursor?: string | null }) =>
+    call<Restored>("POST", `${bucket(name)}/trash/restore`, sel),
 
   usageAll: (days = 30) => call<StorageUsageAll>("GET", `/v1/storage/usage?days=${days}`),
 
@@ -811,15 +1128,15 @@ export function bucketTagsError(tags: [string, string][]): string | null {
     if (keyLen === 0) return "Every tag needs a key.";
     if (keyLen > 128) return "Tag keys are at most 128 characters.";
     if ([...v].length > 256) return `Tag values are at most 256 characters (${k}).`;
-    if (k.toLowerCase().startsWith("aws:")) return "Keys starting with aws: are reserved.";
-    if (seen.has(k)) return `Duplicate key ${k}.`;
+    if (k.toLowerCase().startsWith("aws:")) return "Names that begin with aws: are AWS's own.";
+    if (seen.has(k)) return `There's a tag called ${k} already.`;
     seen.add(k);
   }
   return null;
 }
 
 /** A lifecycle rule with every optional field at the server's default, for comparing drafts. */
-export function normalizeLifecycleRule(r: LifecycleRule): Required<LifecycleRule> {
+export function normalizeLifecycleRule(r: LifecycleRule): Required<Omit<LifecycleRule, "prefix_hidden">> {
   return {
     ...r,
     tags: r.tags ?? {},

@@ -233,7 +233,7 @@ impl Secrets {
     /// seeing decoys). The operator and roll's admin accounts aren't elevated; anyone else's
     /// session, or a token of theirs, is checked against their roles alone.
     pub(crate) fn standing_allows(&self, caller: &Caller, action: Action, at: &Scope<'_>) -> Result<bool> {
-        Ok(caller.allows(action, at) && self.standing_caller(caller)?.allows(action, at))
+        Ok(caller.allows(action, at) && self.standing_caller(caller, at.project)?.allows(action, at))
     }
 
     /// The approval whose end ends what `caller` is issued at `at` (docs/members-v1-1.md, "Ending"),
@@ -265,8 +265,9 @@ impl Secrets {
 
     /// `caller` with its person's standing rules only (D16): a person's session as their roles
     /// alone, a token of theirs within those. Anyone else (the operator, an admin account, a
-    /// token with no person, a runtime) as it is.
-    pub(crate) fn standing_caller(&self, caller: &Caller) -> Result<Caller> {
+    /// token with no person, a runtime) as it is. Ready to be asked about `project` inside a read
+    /// or a write ([`crate::access::Grants::know`]).
+    pub(crate) fn standing_caller(&self, caller: &Caller, project: &str) -> Result<Caller> {
         let mut standing = caller.clone();
         if crate::access::is_person(&caller.principal) {
             if !self.person(&caller.principal)?.is_some_and(|p| p.admin) {
@@ -279,6 +280,7 @@ impl Secrets {
                 None => Arc::new(self.no_session(id)),
             };
         }
+        standing.grants.know(project);
         Ok(standing)
     }
 

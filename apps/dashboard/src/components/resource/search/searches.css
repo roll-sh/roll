@@ -1,0 +1,186 @@
+/* What people search for. The place is nosql/activity.css. */
+.ns-acts .se-figures {
+  grid-template-columns: repeat(auto-fit, minmax(110px, 170px));
+  margin: 20px 0 14px;
+}
+.se-over > [role="img"] {
+  display: flex;
+  gap: 1px;
+  height: 72px;
+}
+.se-over span[data-at] i:not([data-none]),
+.se-over > [role="img"] > span:hover i:not([data-none]) {
+  background: var(--kind);
+}
+.se-over > [role="img"] > span {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+.se-over i {
+  position: absolute;
+  inset: 0;
+  border-radius: 2px 2px 0 0;
+  background: color-mix(in oklab, var(--kind) 38%, var(--raised));
+  transform-origin: 0 100%;
+  transition: background-color 120ms;
+}
+.se-over i[data-none] {
+  background: color-mix(in oklab, var(--fg) 62%, var(--raised));
+}
+.se-over > p {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 6px;
+  color: var(--subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.se-over b {
+  color: var(--fg);
+  font-weight: 540;
+}
+.se-word,
+.ns-acts .se-wordhead {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 72px 72px;
+  align-items: center;
+  gap: 16px;
+}
+.se-word[data-picked],
+.ns-acts .se-wordhead:has(small:nth-of-type(3)) {
+  grid-template-columns: minmax(0, 1fr) 72px 72px 72px;
+}
+.se-wordhead small {
+  text-align: right;
+  white-space: nowrap;
+}
+.se-word {
+  width: calc(100% + 24px);
+  height: 38px;
+  margin: 0 -12px;
+  padding: 0 12px;
+  border-radius: 8px;
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+  transition: background-color 120ms;
+}
+button.se-word {
+  cursor: pointer;
+}
+button.se-word:is(:hover, [aria-expanded="true"]) {
+  background: color-mix(in srgb, var(--fg) 4.5%, transparent);
+}
+button.se-word:active {
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+button.se-word:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.se-word strong {
+  overflow: hidden;
+  color: var(--fg);
+  font-weight: 520;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+/* One that's there and isn't shown. */
+.se-word s {
+  display: inline-block;
+  width: var(--w);
+  height: 9px;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--fg) 13%, transparent);
+}
+.ns-acts section > p.se-under-words {
+  padding-top: 12px;
+  font-size: 12.5px;
+}
+.ns-acts section > p.se-under-words:empty {
+  display: none;
+}
+.ns-acts section > p .ns-follow {
+  display: inline;
+  min-height: 0;
+}
+
+/* What it means */
+.se-means {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 10px;
+  margin: 0 -2px 18px;
+  padding: 13px 14px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+}
+.se-means label {
+  display: grid;
+  gap: 7px;
+  width: 100%;
+  font-weight: 520;
+}
+.se-means .ls-text {
+  width: 100%;
+  font-weight: 400;
+}
+.se-means :is(small, span) {
+  color: var(--muted);
+  font-size: 12.5px;
+  text-wrap: pretty;
+}
+.se-means .rp-button span {
+  color: inherit;
+}
+.se-means b {
+  color: var(--fg);
+  font-weight: 540;
+}
+.se-means p[role="alert"] {
+  color: var(--danger);
+  font-size: 12.5px;
+}
+.se-gap {
+  gap: 6px;
+}
+@container rb (max-width: 675px) {
+  .se-over > [role="img"] {
+    height: 60px;
+  }
+  .ns-acts .se-figures {
+    grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+    gap: 14px 12px;
+  }
+  .se-long {
+    display: none;
+  }
+  .se-word,
+  .se-word[data-picked],
+  .ns-acts .se-wordhead,
+  .ns-acts .se-wordhead:has(small:nth-of-type(3)) {
+    grid-template-columns: minmax(0, 1fr) 52px 58px;
+    gap: 10px;
+  }
+  .se-word[data-picked] > :nth-child(4),
+  .se-wordhead small:nth-of-type(3) {
+    display: none;
+  }
+  .se-word {
+    height: 44px;
+  }
+}
+@media (pointer: coarse) {
+  .se-means .ls-text {
+    height: 40px;
+    font-size: 16px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .se-over i {
+    transition: none;
+  }
+}

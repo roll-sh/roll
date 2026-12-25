@@ -53,6 +53,10 @@ pub struct QueuesArgs {
     /// HTTP messaging API (publish, receive, SSE, WebSocket, webhooks).
     #[arg(long = "queues-http", env = "ROLL_QUEUES_HTTP", default_value = "127.0.0.1:55680")]
     pub http: SocketAddr,
+    /// Let webhooks reach private addresses: a self-hosted broker whose own network they're for.
+    /// Never where people you don't trust have a login: a webhook's URL is theirs to choose.
+    #[arg(long = "queues-webhooks-allow-private", env = "ROLL_QUEUES_WEBHOOKS_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
+    pub webhooks_allow_private: bool,
     /// Default user created on first start.
     #[arg(long = "queues-user", env = "ROLL_QUEUES_USER", default_value = "guest")]
     pub user: String,
@@ -258,7 +262,7 @@ impl Queues {
         let stomp = mq_stomp::Config { listen: a.stomp, ws_listen: Some(a.web_stomp), ..mq_stomp::Config::default() };
         let stream_listener = bind(a.stream).await?;
         let mqtt = mq_mqtt::Config { listen: a.mqtt, ws_listen: Some(a.web_mqtt), ..mq_mqtt::Config::default() };
-        let http = mq_http::Config { listen: a.http, public_url: Some(format!("http://{}", a.http)), ..mq_http::Config::default() };
+        let http = mq_http::Config { listen: a.http, public_url: Some(format!("http://{}", a.http)), webhooks_allow_private: a.webhooks_allow_private, ..mq_http::Config::default() };
         let (amqp_listener, stomp_listener, web_stomp_listener) = (bind(a.amqp).await?, bind(a.stomp).await?, bind(a.web_stomp).await?);
         let (mqtt_listener, web_mqtt_listener, http_listener) = (bind(a.mqtt).await?, bind(a.web_mqtt).await?, bind(a.http).await?);
 

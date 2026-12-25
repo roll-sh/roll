@@ -1,13 +1,15 @@
 import { HorizonMark } from "@roll/brand";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { accessApi, catalogFor, waitsForAdmin, type Me, expiriesUnder, ipProblems, parseRate, type Catalog, type Grant, type Policy } from "@/lib/access-api";
-import { tabsFor } from "@/lib/consent";
+import { accessApi, catalogFor, waitsForAdmin, type Me, expiriesUnder, ipProblems, parseRate, rulesMissing, type Catalog, type Grant, type Policy } from "@/lib/access-api";
+import { rulesOfChoice, tabsFor, type Choice } from "@/lib/consent";
+import { toDo } from "@/lib/reauth";
 import { Collapse } from "../agents/animated-height";
 import { Link } from "../link";
 import { btn, Connecting, CopyButton, ErrorNote, input, primary, useCopy } from "../ui";
-import { Fold, HowMuch, Pick, rulesOfChoice, type Choice } from "./how-much";
+import { Fold, HowMuch, Pick } from "./how-much";
 import { ConnectPanel } from "./overview";
 import { AccessShell } from "./shell";
+import { useShownOnce } from "../resource/here";
 
 /** `/dashboard/access/new`: a name, how much it can do and until when, then the token, shown once.
  *  The whole builder and the rarer limits open in place. */
@@ -21,7 +23,7 @@ export function NewToken() {
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
-  const [choice, setChoice] = useState<Choice>({ tab: null, project: "", custom: [] });
+  const [choice, setChoice] = useState<Choice>({ tab: null, project: null, custom: [] });
   const [exact, setExact] = useState(false);
   const [limits, setLimits] = useState(false);
   // The lifetime picked; one the token policy doesn't allow falls to its longest.
@@ -38,7 +40,7 @@ export function NewToken() {
   const [askOtherwise, setAskOtherwise] = useState(false);
   const [decoy, setDecoy] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [made, setMade] = useState<{ grant: Grant; token: string } | null>(null);
+  const [made, setMade] = useShownOnce<{ grant: Grant; token: string }>("the new token");
 
   useEffect(() => {
     accessApi
@@ -49,13 +51,13 @@ export function NewToken() {
         c = catalogFor(c, me);
         setCatalog(c);
         // The least first.
-        setChoice({ tab: c.presets.find((p) => p.id === "read-only") ?? c.presets[0] ?? null, project: "", custom: [] });
+        setChoice({ tab: c.presets.find((p) => p.id === "read-only") ?? c.presets[0] ?? null, project: null, custom: [] });
       })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)));
   }, []);
 
   const rules = rulesOfChoice(choice);
-  const tabs = tabsFor("full", catalog?.presets ?? []);
+  const tabs = tabsFor(null, catalog?.presets ?? []);
   const ipList = ips.split(/[\s,]+/).filter(Boolean);
   const rate = parseRate(rateText);
   const rateCap = policy?.max_rate_per_minute ?? null;
@@ -63,13 +65,15 @@ export function NewToken() {
   const picked = expiries.findIndex((x) => x.ms === expiryMs);
   const expiry = picked >= 0 ? picked : expiries.length - 1;
   const startMs = starts ? new Date(starts).getTime() : null;
+  const missing = rulesMissing(rules, choice.tab?.id ?? choice.from, catalog?.presets ?? []);
+  // As the page goes, top to bottom: the first is what's said beside the button.
   const problems = [
-    ...(startMs !== null && !(startMs > Date.now()) ? ["The start has to be later than now"] : []),
     ...(name.trim() ? [] : ["Name the token"]),
-    ...(rules.length ? [] : ["Allow at least one action"]),
+    ...(missing ? [missing] : []),
     ...ipProblems(ipList),
     ...(rate.problem ? [rate.problem] : []),
     ...(rateCap !== null && rate.rate !== null && rate.rate > rateCap ? [`The token policy allows at most ${rateCap} requests a minute`] : []),
+    ...(startMs !== null && !(startMs > Date.now()) ? ["The start has to be later than now"] : []),
   ];
 
   const create = async () => {
@@ -77,7 +81,8 @@ export function NewToken() {
     setError(null);
     try {
       const ms = expiries[expiry].ms;
-      setMade(await accessApi.create({ name: name.trim(), rules, not_before: startMs, expires_at: ms === null ? null : (startMs ?? Date.now()) + ms, ip_allow: ipList, rate_per_minute: rate.rate ?? rateCap, ask_otherwise: askOtherwise, decoy }));
+      const made = await toDo(`Make the token ${name.trim()}`, () => accessApi.create({ name: name.trim(), rules, not_before: startMs, expires_at: ms === null ? null : (startMs ?? Date.now()) + ms, ip_allow: ipList, rate_per_minute: rate.rate ?? rateCap, ask_otherwise: askOtherwise, decoy }));
+      setMade(made, { name: `The token ${made.grant.name}`, end: () => accessApi.revoke(made.grant.id) });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -158,15 +163,15 @@ export function NewToken() {
               </div>
             </Collapse>
             <div className="mt-4 border-t border-line pt-4">
-              {rules.some((r) => r.actions.reveal === "allow") && <p className="mb-3 text-[12.5px] leading-relaxed text-danger">It can read passwords and secrets without asking you.</p>}
+              {rules.some((r) => r.actions.reveal === "allow") && <p className="mb-3 text-[12.5px] leading-relaxed text-danger">It can open what&apos;s stored and read passwords and secrets without asking you.</p>}
               {waitsForAdmin(me, rules, askOtherwise) && <p className="mb-3 text-[12.5px] leading-relaxed text-accent">An admin has to approve this first. It works once they do (we&apos;ll email them).</p>}
               <ErrorNote error={error} />
               <div className="flex items-center justify-end gap-2.5">
                 {problems.length > 0 && <span className="mr-auto min-w-0 text-[12px] text-subtle">{problems[0]}</span>}
-                <Link href="/dashboard/access" className={btn}>
+                <Link href="/dashboard/access" className={`${btn} max-sm:min-h-10`}>
                   Cancel
                 </Link>
-                <button type="submit" form="new-token" disabled={busy || problems.length > 0} className={primary}>
+                <button type="submit" form="new-token" disabled={busy || problems.length > 0} className={`${primary} max-sm:min-h-10`}>
                   {busy ? <span className="shimmer">Creating…</span> : "Create token"}
                 </button>
               </div>
@@ -221,7 +226,7 @@ function Made({ made }: { made: { grant: Grant; token: string } }) {
                 Copy it now: it isn&apos;t shown again. roll keeps only its hash.
               </p>
             </div>
-            <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
+            <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-raised px-3 py-2">
               <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{made.token}</code>
               <CopyButton id="token" text={made.token} copied={copied} onCopy={copy} />
             </div>

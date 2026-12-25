@@ -8,23 +8,26 @@ export const AZURE = "https://vstoken.dev.azure.com/";
 /** The audience of every Azure Pipelines token: Azure's own, not this server's. */
 export const AZURE_AUDIENCE = "api://AzureADTokenExchange";
 
-/** The action's reference, as sdk/github-action's README gives it. */
-const ACTION = "roll-sh/roll/sdk/github-action@main";
+/** The action's reference. At a commit it stays as it was read; `main` takes every change as it lands. */
+const action = (commit?: string | null) => `roll-sh/roll/sdk/github-action@${isCommit(commit) ? commit : "main"}`;
+/** Whether it's a whole commit id, as `GET /v1/info` has on a deployed roll (none elsewhere). */
+export const isCommit = (commit?: string | null): commit is string => /^[0-9a-f]{40}$/.test(commit ?? "");
 
 export type CiSnippet = { title: string; text: string };
 
 /**
  * The CI lines that log a fresh runner in as `i` and read `env` (none for an issuer roll has no
- * snippet for). `api` is the API as the runner reaches it; `install` the CLI's install line.
+ * snippet for). `api` is the API as the runner reaches it; `install` the CLI's install line;
+ * `commit` the one this roll runs, which the action is then used at.
  */
-export function ciSnippets(i: Pick<Identity, "id" | "issuer" | "audience">, { api, env, install }: { api: string; env: string; install: string }): CiSnippet[] {
+export function ciSnippets(i: Pick<Identity, "id" | "issuer" | "audience">, { api, env, install, commit }: { api: string; env: string; install: string; commit?: string | null }): CiSnippet[] {
   if (i.issuer === GITHUB) {
     // Both ask GitHub for a token with the API's URL as its audience unless told otherwise.
     const ownAudience = i.audience !== api;
-    const action = [
+    const uses = [
       "permissions: { id-token: write, contents: read }",
       "steps:",
-      `  - uses: ${ACTION}`,
+      `  - uses: ${action(commit)}`,
       "    with:",
       `      api-url: ${api}`,
       `      identity: ${i.id}`,
@@ -43,7 +46,7 @@ export function ciSnippets(i: Pick<Identity, "id" | "issuer" | "audience">, { ap
       `  - run: roll run --env ${env} -- ./deploy.sh`,
     ];
     return [
-      { title: "With the action (no CLI to install)", text: action.join("\n") },
+      { title: "With the action (no CLI to install)", text: uses.join("\n") },
       { title: "Or with roll run", text: cli.join("\n") },
     ];
   }

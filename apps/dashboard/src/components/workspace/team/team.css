@@ -1,0 +1,358 @@
+/* The team in a project: what stands in its header, and what floats from there. */
+.tw-here { display: flex; align-items: center; flex: none; height: 28px; padding: 0 4px; border-radius: 7px; color: var(--muted); font-size: 12px; cursor: pointer; transition: background-color 0.12s; }
+.tw-here:is(:hover, [aria-expanded="true"]) { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
+.tw-here [data-portrait] { background: var(--raised); border-color: var(--line-3); box-shadow: 0 0 0 2px var(--canvas, var(--bg)); }
+.tw-here > * + * { margin-left: -5px; }
+.tw-here > span:not([data-portrait]) { margin: 0 3px; }
+
+.tw-over { position: fixed; inset: 0; z-index: 65; color: var(--fg); font-size: 13px; line-height: 1.4; font-variant-numeric: tabular-nums; -webkit-app-region: no-drag; }
+.tw-back { position: absolute; inset: 0; }
+.tw-pop { position: absolute; max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); overflow: hidden auto; scrollbar-width: thin; border-radius: 12px; outline: none; animation: pop-in 0.16s ease-out; }
+.tw-pop:not([data-at]) { left: 50%; top: 17vh; max-height: calc(83dvh - 12px); translate: -50% 0; }
+.tw-pop button { cursor: pointer; }
+.tw-pop button:disabled { cursor: default; }
+.tw-pop input { background: none; outline: none; color: var(--fg); min-width: 0; }
+.tw-pop input::placeholder { color: var(--subtle); }
+
+.tw-small { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line-3); color: var(--soft); font-size: 12px; font-weight: 480; white-space: nowrap; transition: background-color 0.12s, transform 0.12s; }
+.tw-small:hover { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
+.tw-small.tw-solid { background: var(--fg); border-color: transparent; color: var(--bg); font-weight: 550; }
+.tw-small.tw-solid:hover { background: var(--soft); }
+.tw-small.tw-red { background: var(--danger-fill); border-color: transparent; color: white; font-weight: 550; }
+.tw-small.tw-red:hover { opacity: 0.85; }
+.tw-small.tw-red:disabled { opacity: 0.45; }
+.tw-main { display: inline-flex; align-items: center; justify-content: center; height: 32px; padding: 0 13px; border-radius: 7px; background: var(--fg); color: var(--bg); font-weight: 550; white-space: nowrap; transition: background-color 0.12s, transform 0.12s; }
+.tw-main:hover { background: var(--soft); }
+.tw-main.tw-second { background: none; color: var(--soft); font-weight: 480; box-shadow: inset 0 0 0 1px var(--line-3); }
+.tw-main.tw-second:hover { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
+:is(.tw-small, .tw-main):active { transform: scale(0.97); }
+:is(.tw-small, .tw-main):disabled { opacity: 0.45; }
+
+.tw-people { padding: 7px 0; }
+.tw-people > li[data-open]:not(:first-child), .tw-people > li[data-open] + li { border-top: 1px solid var(--line); }
+.tw-row { display: flex; align-items: center; gap: 11px; min-height: 50px; padding: 5px 10px 5px 14px; }
+.tw-row > span:not([data-portrait]) { flex: 1; min-width: 0; }
+.tw-row strong { display: block; font-weight: 520; overflow-wrap: anywhere; }
+.tw-row strong small { display: inline; font-weight: 400; }
+.tw-row > span > small { display: block; }
+.tw-row small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.tw-row em { padding-right: 8px; font-style: normal; color: var(--muted); font-size: 12.5px; }
+.tw-letter { display: grid; place-items: center; width: 28px; height: 28px; flex: none; border-radius: 50%; border: 1px dashed var(--faint); color: var(--muted); font-size: 12px; font-style: normal; font-weight: 450; letter-spacing: 0; }
+.tw-role { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 7px 0 8px; border-radius: 6px; color: var(--soft); font-size: 12.5px; }
+.tw-role:is(:hover, [aria-expanded="true"]) { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
+.tw-role svg { color: var(--subtle); transition: rotate 0.15s; }
+.tw-role[aria-expanded="true"] svg { rotate: 180deg; }
+.tw-find { padding: 2px 14px 6px; }
+.tw-find input { width: 100%; height: 30px; padding: 0 10px; border-radius: 7px; background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.tw-edit { padding: 0 10px 12px 40px; animation: tw-in 0.15s ease-out; }
+.tw-roles { display: grid; }
+.tw-roles button { display: grid; grid-template-columns: 16px 66px 1fr; align-items: baseline; gap: 9px; min-height: 34px; padding: 7px 9px; border-radius: 7px; color: var(--soft); text-align: left; }
+.tw-roles button:hover { background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.tw-roles strong { font-weight: 480; }
+.tw-roles [aria-pressed="true"] strong { color: var(--fg); font-weight: 560; }
+.tw-roles small { color: var(--muted); font-size: 12px; }
+.tw-roles i { align-self: center; width: 14px; height: 14px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--faint); }
+.tw-roles [aria-pressed="true"] i { box-shadow: inset 0 0 0 4px var(--accent); }
+.tw-envs { margin-top: 5px; padding: 10px 9px 6px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.tw-envs > span:last-child { display: flex; flex-wrap: wrap; gap: 5px; margin: 7px 0 0 -1px; }
+.tw-envs button { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid var(--line-2); color: var(--muted); }
+.tw-envs button:enabled:hover { border-color: var(--line-3); color: var(--fg); }
+.tw-envs button[aria-pressed="true"] { border-color: var(--line-3); background: color-mix(in oklab, var(--fg) 7%, transparent); color: var(--fg); }
+.tw-envs button svg { color: var(--accent); margin-left: -2px; }
+.tw-envs > p { padding: 9px 0 2px; }
+.tw-fine { padding: 4px 9px 0; color: var(--muted); font-size: 12px; }
+.tw-envs + .tw-fine, .tw-roles + .tw-fine { margin-top: 5px; padding-top: 9px; border-top: 1px solid var(--line); }
+.tw-open { margin-top: 5px; padding: 5px 0 1px; border-top: 1px solid var(--line); }
+.tw-open li { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; min-height: 40px; padding: 3px 0 3px 9px; }
+.tw-open li > span { flex: 1; min-width: 0; }
+.tw-open strong { font-weight: 480; overflow-wrap: anywhere; }
+.tw-open small { display: block; color: var(--muted); font-size: 12px; }
+.tw-open li[data-asking] { display: block; padding-block: 8px 10px; }
+.tw-open .tw-wrong { width: 100%; padding: 2px 0 4px; }
+.tw-sure.tw-protect { margin: 3px 0 0; padding: 0; border: 0; animation: tw-in 0.15s ease-out; }
+/* What protecting something costs: here and in its own settings (resource/protecting.tsx). */
+.tw-cost { width: 100%; color: var(--soft); font-size: 12.5px; line-height: 1.5; }
+.tw-cost .tw-link { min-height: 0; }
+.tw-cost a { color: var(--fg); font-weight: 520; text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 3px; }
+.tw-cost a:hover { text-decoration-color: currentColor; }
+.rs-protect { display: grid; gap: 12px; }
+.rs-protect .tw-cost { font-size: 13px; }
+.tw-away { min-height: 24px; margin: 9px 0 0 9px; color: var(--danger); font-size: 12.5px; }
+.tw-away:hover { text-decoration: underline; text-underline-offset: 3px; }
+.tw-sure { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin: 11px 0 0 9px; padding-top: 10px; border-top: 1px solid var(--line); }
+.tw-sure p { width: 100%; color: var(--soft); font-size: 12.5px; }
+.tw-sure p.tw-fine { padding: 0; color: var(--muted); font-size: 12px; }
+.tw-sure .tw-unseen { width: 100%; padding: 0; border: 0; }
+.tw-leaving h2 { margin-bottom: 0; }
+.tw-leaving .tw-sure { margin: 7px 0 0 2px; padding: 0; border: 0; }
+.tw-leaving .tw-wrong { padding: 9px 2px 0; }
+.tw-sure > button { margin-top: 4px; }
+.tw-knows { padding: 13px 14px; border-bottom: 1px solid var(--line); color: var(--soft); font-size: 12.5px; animation: tw-in 0.15s ease-out; }
+.tw-knows > button { margin-top: 9px; }
+.tw-changes { margin-top: 5px; }
+.tw-change { display: flex; align-items: center; gap: 12px; min-height: 38px; }
+.tw-change label { display: flex; align-items: center; flex: 1; gap: 10px; min-width: 0; min-height: 32px; cursor: pointer; }
+.tw-change input { flex: none; width: 15px; height: 15px; accent-color: var(--ok); }
+.tw-change label > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); transition: color 0.15s; }
+.tw-change small { display: block; color: var(--muted); font-size: 12px; white-space: normal; }
+.tw-change[data-done] label > span { color: var(--muted); }
+.tw-made { width: 100%; max-height: 40dvh; padding: 0; overflow: hidden auto; scrollbar-width: thin; }
+.tw-made legend { padding: 0 0 5px; color: var(--soft); font-size: 12.5px; }
+.tw-made :is(label, div) { display: flex; align-items: center; gap: 9px; min-height: 32px; padding: 4px 6px; border-radius: 6px; }
+.tw-made label { cursor: pointer; }
+.tw-made.tw-code { max-height: none; margin-top: 5px; padding: 5px 0 1px 3px; border-top: 1px solid var(--line); }
+.tw-code > button { min-height: 32px; margin-left: 30px; }
+.tw-made.tw-code label { flex-wrap: wrap; row-gap: 1px; }
+.tw-made.tw-code span { max-width: calc(100% - 24px); }
+.tw-made.tw-code small { flex: 1 0 100%; padding-left: 24px; }
+.tw-made.tw-code small:empty { display: none; }
+.tw-made label:hover { background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.tw-made input { flex: none; width: 15px; height: 15px; accent-color: var(--accent); }
+.tw-made span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tw-made small { flex: 1; min-width: 40%; color: var(--muted); font-size: 12px; }
+.tw-wrong { padding: 8px 9px 0; color: var(--danger); font-size: 12.5px; }
+.tw-then { display: grid; gap: 7px; padding: 12px 16px 13px; border-top: 1px solid var(--line); }
+.tw-then > p { color: var(--soft); font-size: 12.5px; }
+.tw-then > ul { max-height: 40dvh; overflow: hidden auto; scrollbar-width: thin; }
+.tw-then li { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-height: 40px; }
+.tw-then li > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tw-then li small { display: block; color: var(--muted); font-size: 12px; }
+.tw-then .tw-wrong { width: 100%; padding: 0 0 6px; }
+.tw-unseen { padding: 10px 14px 11px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.tw-add { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 12px 8px 21px; border-top: 1px solid var(--line-2); background: var(--popover); }
+.tw-add > svg { flex: none; color: var(--muted); }
+.tw-add input { flex: 1; height: 30px; }
+.tw-add small { width: 100%; padding: 0 0 3px 27px; color: var(--danger); font-size: 12px; }
+.tw-offer { display: grid; width: 100%; padding-left: 19px; }
+.tw-offer button { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 8px; border-radius: 7px; color: var(--soft); }
+.tw-offer button:is(:hover, :focus-visible) { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
+.tw-foot { display: flex; align-items: center; justify-content: space-between; width: 100%; height: 44px; padding: 0 14px 0 16px; border-top: 1px solid var(--line); color: var(--muted); }
+.tw-foot:hover { color: var(--fg); }
+
+.tw-invite { padding: 15px 14px 14px; }
+.tw-invite h2 { display: flex; align-items: center; gap: 10px; margin: 0 0 11px 2px; font-size: 14px; font-weight: 580; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+.tw-invite h2 small { color: var(--muted); font-size: 12px; font-weight: 420; letter-spacing: 0; }
+.tw-invite > p:not([class]) { margin: 0 2px 11px; color: var(--soft); }
+.tw-invite footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 15px; }
+.tw-invite footer span { margin: 0 auto 0 2px; color: var(--ok); font-size: 12px; }
+.tw-copy { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 38px; padding: 8px 12px; border-radius: 8px; background: color-mix(in oklab, var(--fg) 5%, transparent); text-align: left; }
+.tw-copy:hover { background: color-mix(in oklab, var(--fg) 8%, transparent); }
+.tw-copy code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-geist-mono); font-size: 12px; }
+.tw-copy svg { flex: none; color: var(--muted); }
+.tw-copy .tw-good { color: var(--ok); }
+
+.tw-say { padding: 14px 16px; color: var(--soft); }
+.tw-say .tw-small { margin-top: 10px; }
+.tw-wait { display: grid; gap: 14px; min-height: 150px; padding: 16px; align-content: start; }
+.tw-wait i { height: 28px; border-radius: 7px; background: color-mix(in oklab, var(--fg) 5%, transparent); }
+@keyframes tw-in { from { opacity: 0; } }
+
+@media (width < 640px) {
+  .tw-pop, .tw-pop:not([data-at]) { inset: auto 0 0; width: auto !important; max-width: none; max-height: 86dvh; translate: none; border-radius: 14px 14px 0 0; border-inline: 0; border-bottom: 0; padding-bottom: env(safe-area-inset-bottom); }
+  .tw-back { background: rgb(0 0 0 / 45%); animation: tw-in 0.16s ease-out; }
+  .tw-pop input { font-size: 16px; }
+  .tw-edit { padding-left: 14px; }
+  .tw-small, .tw-role { height: 36px; }
+  .tw-roles button, .tw-offer button, .tw-made label { min-height: 44px; align-items: center; }
+  .tw-envs button { height: 36px; }
+  .tw-change label { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tw-over, .tw-over *, .tw-column { animation: none !important; transition: none !important; }
+}
+
+/* what happened */
+.tw-column { display: flex; flex-direction: column; min-height: 0; height: 100%; overflow: hidden auto; scrollbar-width: thin; color: var(--fg); font-size: 13px; line-height: 1.4; font-variant-numeric: tabular-nums; animation: tw-in 0.16s ease-out; }
+.tw-column > * { flex: none; }
+.tw-column input { background: none; outline: none; color: var(--fg); min-width: 0; }
+.tw-column input::placeholder { color: var(--subtle); }
+.tw-column :is(.tw-filter, .tw-add) { background: var(--canvas); }
+.tw-column button { cursor: pointer; }
+.tw-mark { display: block; }
+.tw-mark [data-portrait] { background: var(--raised); border-color: var(--accent); }
+.tw-mark i { display: block; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--canvas); }
+.tw-new { display: flex; align-items: center; flex: none; gap: 7px; height: 28px; padding: 0 8px; border-radius: 6px; color: var(--muted); font-size: 12.5px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color 0.12s; }
+.tw-new:is(:hover, [aria-expanded="true"]) { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
+.tw-new span { margin-left: -4px; }
+.tw-halt span { margin-left: -1px; }
+.tw-haltline { display: none; align-items: center; gap: 8px; width: 100%; min-height: 40px; padding: 0 16px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 13px; font-weight: 500; text-align: left; }
+.tw-haltline span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* it only says so: blue is for what waits for somebody's yes, red for what's broken */
+.tw-new i { width: 6px; height: 6px; border-radius: 50%; background: var(--subtle); }
+.tw-head { display: flex; align-items: center; gap: 6px; min-height: 46px; padding: 0 16px; font-size: 14px; font-weight: 580; letter-spacing: -0.02em; }
+.tw-head button { display: grid; place-items: center; width: 28px; height: 28px; margin: 0 -2px 0 -7px; border-radius: 6px; color: var(--muted); }
+.tw-head .tw-shut { margin: 0 -7px 0 auto; }
+.tw-head .tw-share { margin: 0 0 0 auto; }
+.tw-head .tw-share + .tw-shut { margin-left: 0; }
+.tw-head .tw-share[data-copied] { color: var(--ok); }
+.tw-head button:hover { background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--fg); }
+:is(.tw-pop, .tw-column) time { flex: none; margin-left: auto; color: var(--muted); font-size: 12px; font-weight: 420; white-space: nowrap; }
+.tw-changed { padding: 6px 16px 12px; border-top: 1px solid var(--line); }
+.tw-of { display: flex; align-items: center; gap: 10px; min-height: 32px; }
+.tw-of strong { font-weight: 560; overflow-wrap: anywhere; }
+a.tw-of:hover strong { text-decoration: underline; text-underline-offset: 3px; }
+.tw-changed > div:last-child { padding-left: 30px; }
+.tw-changed p { display: flex; gap: 14px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.tw-said { display: block; min-width: 0; color: var(--soft); overflow-wrap: anywhere; }
+.tw-said small { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.tw-said small i { font-style: normal; }
+/* The dot stays with what's before it, so no line begins with one. */
+.tw-said small i:not(:last-child)::after { content: "·"; margin-left: 6px; color: var(--subtle); }
+.tw-bad { color: var(--danger); }
+.tw-good { color: var(--ok); }
+.tw-link { min-height: 24px; color: var(--accent); font-size: 12px; }
+.tw-changed .tw-link { margin-top: 5px; }
+.tw-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.tw-filter { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 0 12px 8px 17px; background: var(--popover); }
+.tw-filter svg { flex: none; color: var(--muted); }
+.tw-filter input { flex: 1; min-width: 170px; height: 30px; margin: 0 6px 0 9px; }
+.tw-filter button { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; }
+.tw-filter > span { display: flex; align-items: center; gap: 2px; }
+.tw-filter .tw-wrongs { width: auto; margin-right: 4px; padding: 0 10px; border-radius: 14px; color: var(--soft); font-size: 12.5px; box-shadow: inset 0 0 0 1px var(--line-2); }
+.tw-filter button[aria-pressed="true"] { background: color-mix(in oklab, var(--fg) 7%, transparent); color: var(--fg); box-shadow: inset 0 0 0 1px var(--line-3); }
+.tw-log:not([data-empty]) { min-height: 180px; }
+.tw-log h3 { padding: 9px 17px 5px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; font-weight: 480; }
+.tw-log section > * + a, .tw-log section > * + div, .tw-log h3 + * { display: flex; gap: 14px; padding: 6px 17px 7px; }
+.tw-may { width: 100%; color: var(--soft); font-size: 12.5px; }
+.tw-may li { position: relative; padding: 2px 0 2px 13px; }
+.tw-may li::before { content: "·"; position: absolute; left: 3px; color: var(--muted); }
+.tw-rest { margin: 4px 0; color: var(--soft); font-size: 12.5px; animation: tw-in 0.15s ease-out; }
+.tw-rest li { padding: 2.5px 0; overflow-wrap: anywhere; }
+.tw-rest small { display: block; color: var(--muted); font-size: 12px; }
+.tw-log .tw-rest { margin: -3px 17px 5px; }
+.tw-log section > .tw-link { display: block; min-height: 28px; margin: -5px 0 3px 17px; }
+.tw-log a:hover { background: color-mix(in oklab, var(--fg) 5%, transparent); }
+@media (width < 640px) {
+  .tw-new span, .tw-here [data-portrait]:nth-of-type(n + 2) { display: none; }
+}
+/* as far as the header is a phone's (project-header.tsx, `md`) */
+@media (width < 768px) {
+  .tw-haltline { display: flex; }
+  :root:has(.tw-haltline) .tw-halt { display: none; }
+}
+
+/* what's wrong with an app, and who's on it */
+.tw-take { display: inline-flex; align-items: center; gap: 6px; }
+.tw-head > svg:first-child, .tw-head > [data-face] { flex: none; }
+.tw-wrongs { padding: 0 16px 14px; }
+.tw-wrongs p + p { margin-top: 9px; }
+.tw-wrongs strong { display: block; color: var(--danger); font-size: 15px; font-weight: 560; letter-spacing: -0.015em; overflow-wrap: anywhere; }
+.tw-wrongs [data-over] strong { color: var(--soft); }
+.tw-wrongs small { color: var(--muted); font-size: 12.5px; }
+.tw-wrongs [data-over] small { color: var(--ok); }
+.tw-now { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 42px; padding: 6px 14px 6px 17px; border-block: 1px solid var(--line); color: var(--soft); text-align: left; }
+.tw-now:hover { background: color-mix(in oklab, var(--fg) 5%, transparent); color: var(--fg); }
+.tw-now + .tw-now { border-top: 0; }
+.tw-now + .tw-wrongs { padding-top: 14px; }
+.tw-now i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+.tw-now span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tw-now svg { flex: none; color: var(--muted); }
+.tw-somebody { flex: none; margin: 0 2px; color: var(--muted); }
+.tw-joined { display: grid; justify-items: center; gap: 4px; max-width: 420px; padding: 0 16px; color: var(--muted); font-size: 13px; line-height: 1.5; text-align: center; text-wrap: pretty; }
+.tw-joined h2 { margin-top: 8px; color: var(--fg); font-size: 16px; font-weight: 560; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+/* Over the box that adds: one line of it, as wide as the box. */
+.tw-joined[data-adds] { grid-template-columns: auto minmax(0, 1fr); justify-items: start; gap: 0 12px; width: 100%; max-width: 600px; padding: 0 2px; text-align: left; }
+.tw-joined[data-adds] > :first-child { grid-row: span 2; align-self: center; }
+.tw-joined[data-adds] h2 { margin-top: 0; }
+.tw-fix { display: flex; flex-wrap: wrap; align-items: center; gap: 9px 12px; padding: 0 14px 14px 16px; color: var(--soft); font-size: 13px; line-height: 1.45; text-wrap: pretty; }
+.tw-fix span { flex: 1 1 150px; }
+.tw-taker { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; min-height: 50px; padding: 8px 14px 8px 16px; border-top: 1px solid var(--line); }
+.tw-taker > i { width: 22px; height: 22px; border: 1px dashed var(--faint); border-radius: 50%; }
+.tw-taker > span:not([data-portrait]) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tw-taker > .tw-wrong { width: 100%; padding: 6px 0 2px; }
+.tw-story { padding: 5px 0 9px; border-top: 1px solid var(--line); }
+.tw-story > li { position: relative; display: flex; gap: 14px; padding: 7px 16px 7px 35px; }
+.tw-story > li::before { content: ""; position: absolute; left: 17px; top: 13px; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
+.tw-story > li::after { content: ""; position: absolute; left: 20px; top: 26px; bottom: -7px; width: 1px; background: var(--line-2); }
+.tw-story > li:last-child::after { content: none; }
+.tw-story [data-began]::before { background: var(--danger); }
+.tw-story .tw-none { color: var(--muted); }
+.tw-story time { text-align: right; }
+.tw-story time small { display: block; color: var(--soft); font-size: 12px; }
+
+/* who can put something live */
+.tw-deploys > section { padding: 13px 16px; border-top: 1px solid var(--line); }
+.tw-deploys p { color: var(--soft); overflow-wrap: anywhere; }
+.tw-deploys strong { font-weight: 560; }
+.tw-doors { display: grid; grid-template-columns: 92px 1fr; gap: 9px 0; padding: 3px 16px 14px; }
+.tw-stopped ~ .tw-doors, .tw-late ~ .tw-doors { padding-top: 13px; border-top: 1px solid var(--line); }
+.tw-doors dt { color: var(--muted); }
+.tw-doors dd { min-width: 0; color: var(--soft); }
+.tw-doors dd p { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 14px; }
+.tw-doors dd p + p { margin-top: 5px; }
+.tw-doors small { color: var(--muted); font-size: 12px; }
+.tw-doors dd > small { display: block; margin-top: 5px; }
+.tw-doors dd > .tw-never { color: var(--danger); }
+.tw-faces { display: flex; flex-wrap: wrap; gap: 5px 12px; }
+.tw-faces > span, .tw-by { display: inline-flex; align-items: center; gap: 6px; }
+.tw-by { color: var(--muted); font-size: 12px; }
+.tw-by time { margin: 0 !important; }
+.tw-by time::before { content: "·"; margin-right: 6px; color: var(--subtle); }
+.tw-stopped, .tw-late { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 14px; }
+.tw-deploys > .tw-stopped:first-child { padding-top: 6px; border-top: 0; }
+.tw-late { align-items: center; }
+:is(.tw-stopped, .tw-late) > div { flex: 1; min-width: 0; }
+.tw-stopped strong { display: block; font-size: 15px; letter-spacing: -0.015em; }
+.tw-stopped p { margin-top: 2px; }
+.tw-stopped .tw-by { margin-top: 6px; }
+.tw-late > .tw-wrong { width: 100%; padding: 0; }
+.tw-choice { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
+.tw-choice > div { min-width: 0; }
+.tw-choice p { margin-top: 3px; color: var(--muted); font-size: 12px; }
+.tw-set { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 12px; margin-top: 7px; color: var(--muted) !important; font-size: 12px; }
+.tw-off { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin-top: 4px; animation: tw-in 0.15s ease-out; }
+.tw-off p { width: 100%; }
+.tw-deploys .tw-wrong { padding: 8px 0 0; color: var(--danger); }
+.tw-deploys > .tw-wrong { padding: 0 16px 13px; }
+.tw-until { display: grid; gap: 9px; animation: tw-in 0.15s ease-out; }
+.tw-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.tw-chips button { min-height: 28px; max-width: 100%; padding: 4px 10px; overflow-wrap: anywhere; border-radius: 7px; border: 1px solid var(--line-2); color: var(--soft); font-size: 12.5px; }
+.tw-chips button:hover { border-color: var(--line-3); color: var(--fg); }
+.tw-chips button[aria-pressed="true"] { border-color: var(--accent); color: var(--fg); }
+.tw-until input { width: 100%; height: 32px; padding: 0 10px; border-radius: 7px; background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.tw-when { display: flex; align-items: center; gap: 12px; }
+.tw-when input { width: auto; flex: none; }
+.tw-when span { color: var(--fg); }
+.tw-until p { color: var(--muted); font-size: 12px; }
+.tw-until footer { display: flex; justify-content: flex-end; gap: 7px; margin-top: 3px; }
+@media (width < 640px) {
+  .tw-chips button { min-height: 36px; }
+}
+
+/* a role for a while */
+.tw-asks { display: flex; align-items: center; gap: 11px; width: 100%; min-height: 50px; padding: 7px 14px; text-align: left; }
+.tw-asks:hover { background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.tw-asks > span:not([data-portrait]) { flex: 1; min-width: 0; }
+.tw-asks strong { display: block; font-weight: 520; overflow-wrap: anywhere; }
+.tw-asks small { display: block; overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.tw-asks svg { flex: none; color: var(--muted); }
+.tw-waiting { padding: 5px 0; }
+.tw-waiting + * { border-top: 1px solid var(--line); }
+.tw-row .tw-link { min-height: 24px; text-align: left; }
+.tw-ask { display: flex; gap: 11px; padding: 2px 16px 15px; }
+.tw-ask > div { min-width: 0; padding-top: 4px; }
+.tw-ask strong { font-size: 15px; font-weight: 560; letter-spacing: -0.015em; overflow-wrap: anywhere; }
+.tw-ask p { margin-top: 3px; color: var(--soft); overflow-wrap: anywhere; }
+.tw-ask + .tw-doors { padding-top: 13px; border-top: 1px solid var(--line); }
+.tw-doors dd time { margin-left: 4px !important; }
+.tw-low { padding: 0 16px 12px; }
+.tw-answer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 11px 14px; border-top: 1px solid var(--line); }
+.tw-answer input { flex: 1; height: 32px; padding: 0 10px; border-radius: 7px; background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.tw-wish { display: grid; gap: 11px; padding: 12px 16px 14px; }
+.tw-wish > input { height: 34px; padding: 0 10px; border-radius: 7px; background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.tw-wish .tw-roles { margin: 0 -9px; }
+.tw-wish .tw-doors { padding: 2px 0 0; }
+.tw-wish .tw-wrong { padding: 0; }
+.tw-wish footer { display: flex; justify-content: flex-end; gap: 8px; }
+.tw-say .tw-none { margin-top: 0; }
+.tw-rules { padding: 13px 0 3px; border-top: 1px solid var(--line); }
+.tw-head + .tw-rules { padding-top: 5px; border-top: 0; }
+.tw-rules .tw-choice { align-items: center; padding: 0 16px 13px; }
+.tw-rules strong { font-weight: 560; }
+.tw-rules .tw-wrong { padding: 0 16px 12px; }
+.tw-rules .tw-doors { align-items: baseline; gap: 13px 0; }
+.tw-chips button:disabled { cursor: default; }
+@media (width < 640px) {
+  .tw-main { height: 40px; }
+  .tw-asks { min-height: 56px; }
+}

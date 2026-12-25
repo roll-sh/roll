@@ -1,13 +1,12 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { NosqlDatabase } from "@/components/nosql/database";
+import { OldLink } from "@/components/resource/nosql/old-link";
 import { pageHead } from "@/lib/head";
-import { prefetch } from "@/lib/roll-api";
 
+/** A NoSQL database's address before it was a card's page: roll's servers still hand it out, and links have a tab behind the `#`. */
 export const Route = createFileRoute("/dashboard/nosql/$id")({
   head: () => pageHead({ title: "NoSQL" }),
-  loader: () => prefetch("/v1/nosql", "/v1/nosql/databases"),
-  component: function NosqlDatabasePage() {
+  component: function NosqlDatabaseRoute() {
     const { id } = Route.useParams();
-    return <NosqlDatabase key={id} id={id} />;
+    return <OldLink key={id} id={id} />;
   },
 });

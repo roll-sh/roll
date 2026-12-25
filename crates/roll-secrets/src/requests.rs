@@ -903,7 +903,7 @@ impl Secrets {
         let me = self.approver_of(caller);
         // A review decides for others: its admin is the reviewer's standing role, never a
         // time-boxed elevation (D16).
-        let standing = self.standing_caller(caller)?;
+        let standing = self.standing_caller(caller, project)?;
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let r = load(c, &env, id)?;
@@ -1546,7 +1546,7 @@ impl Secrets {
     /// `waiting_on_you`) on their standing role, as `review_request` decides.
     fn standing_for(&self, project: &str, slug: &str, caller: &Caller) -> Result<Standing> {
         let mut st = self.standing(project, slug, None);
-        st.viewer = Some(self.standing_caller(caller)?);
+        st.viewer = Some(self.standing_caller(caller, project)?);
         Ok(st)
     }
 

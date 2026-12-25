@@ -952,6 +952,8 @@ export class DemoOwner implements AgentsTransport {
     private fleetAgents = false,
     /** `&machines=100`: how many sandboxes. */
     fleetSize = FLEET_NAMES.length,
+    /** `?demo=fleet&churn`: agents running commands on them all the time, and sandboxes that sleep, restart and are replaced. */
+    private churning = false,
   ) {
     this.fleetNames = Array.from({ length: fleetSize }, (_, i) => FLEET_NAMES[i % FLEET_NAMES.length]! + (i < FLEET_NAMES.length ? "" : `-${Math.floor(i / FLEET_NAMES.length) + 1}`));
   }
@@ -1764,6 +1766,7 @@ export class DemoOwner implements AgentsTransport {
     });
 
     this.measure();
+    if (this.fleet && this.churning) this.churn();
     if (this.keepAlive) this.idle();
     if (this.still) {
       // Frozen (`&still`): the three busy threads stay running where they are, nothing steps.
@@ -1835,6 +1838,66 @@ export class DemoOwner implements AgentsTransport {
       }
       return mid;
     });
+  }
+
+  /**
+   * `?demo=fleet&churn`: what an agent renting sandboxes does to a canvas, faster than life. Every
+   * few hundred ms a command starts or ends somewhere; every few seconds a sandbox sleeps, wakes,
+   * restarts, is replaced by one of the same name, or is thrown away while another is rented.
+   */
+  private churn(turn = 0) {
+    const names = this.fleetNames.map((_, i) => `mch_fleet_${i}`);
+    const pick = (n: number) => names[(turn * 7 + n * 5) % names.length]!;
+    const on = pick(0);
+    if (this.machines.get(on)?.online) {
+      const tid = `trm_churn_${turn}`;
+      const code = turn % 4 === 1 ? 101 : 0;
+      const term: Terminal = { id: tid, project: null, thread: null, cwd: "/home/roll", title: `bash -c 'cargo test -p crate-${turn % 9}'`, status: "running", exit_code: null, cols: 100, rows: 26, created_at: now() };
+      this.put("terminal", term, on);
+      this.after(60, () => this.emit({ type: "delta", machine: on, delta: { type: "terminal", terminal: tid, data: b64(`   Compiling crate-${turn % 9} v0.1.0\r\n`) } }));
+      this.after(300 + (turn % 5) * 700, () => this.records.has(`terminal:${tid}`) && this.put("terminal", { ...term, status: "exited", exit_code: code }, on));
+      this.after(6000 + (turn % 3) * 3000, () => this.records.has(`terminal:${tid}`) && this.remove("terminal", tid, null));
+    }
+    const box = (mid: string) => [...this.sandboxes.values()].find((s) => s.machine === mid);
+    if (turn % 5 === 0) {
+      const mid = pick(1);
+      const s = box(mid);
+      if (s?.status === "stopped") {
+        this.setSandbox(s.id, { status: "starting", desired: "running", stopped_reason: null });
+        this.after(900, () => this.setSandbox(s.id, { status: "running" }, { online: true, last_seen: now() }));
+      } else if (s) this.setSandbox(s.id, { status: "stopped", desired: "running", stopped_reason: "idle" }, { online: false });
+    }
+    if (turn % 11 === 3) {
+      // Restarted: gone for a moment, then back.
+      const m = this.machines.get(pick(2));
+      if (m?.online) {
+        this.emit({ type: "machine", cursor: ++this.cursor, machine: { ...m, online: false } });
+        this.after(700, () => this.machines.get(m.id)?.online && this.emit({ type: "machine", cursor: ++this.cursor, machine: this.machines.get(m.id)! }));
+      }
+    }
+    if (turn % 17 === 8) {
+      // Replaced: deleted, and one with its name (or, every other time, a new one) a moment later.
+      const mid = pick(3);
+      const m = this.machines.get(mid);
+      const s = box(mid);
+      if (m && s) {
+        for (const r of [...this.records.values()]) if (r.machine === mid) this.records.delete(`${r.entity.kind}:${(r.entity as { id: string }).id}`);
+        this.machines.delete(mid);
+        this.sandboxes.delete(s.id);
+        this.emit({ type: "machine_removed", cursor: ++this.cursor, machine: mid });
+        const i = names.indexOf(mid);
+        const name = turn % 2 ? `job-${turn}` : m.name;
+        this.after(1200, () => {
+          const id = `${mid}_${turn}`;
+          this.fleetNames[i] = name;
+          this.sandboxes.set(`sbx_${id}`, { ...s, id: `sbx_${id}`, name, machine: id, status: "creating", desired: "running", stopped_reason: null });
+          this.machines.set(id, { ...m, id, name, online: false, created_at: now() });
+          this.setSandbox(`sbx_${id}`, {});
+          this.after(1500, () => this.setSandbox(`sbx_${id}`, { status: "running" }, { online: true, last_seen: now() }));
+        });
+      }
+    }
+    this.after(450, () => this.churn(turn + 1));
   }
 
   /** When fewer than two threads are working, give an idle one something to do. */

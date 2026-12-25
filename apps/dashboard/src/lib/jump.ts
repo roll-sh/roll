@@ -2,7 +2,12 @@ import type { Avatar, Bot, DisplayState } from "./bots-api";
 import { STATES } from "./bot-state";
 import type { ResourceKind, WorkspaceProject } from "./workspace-api";
 import type { KnownEnv } from "./known-envs";
-import { KIND_LABEL, type ResourceView } from "./workspace-resources";
+import { KIND_LABEL, resourceKey, type ResourceState, type ResourceView } from "./workspace-resources";
+import { KIND_HOME } from "./home-overview";
+import type { Opened } from "./opened";
+import { cardHref, type Asked } from "../components/resource/address";
+import { canOf, opensPage } from "../components/resource/page";
+import { placesOf } from "../components/resource/places";
 
 /**
  * ⌘K goes places and does things (docs/dashboard-polish.md, "Keys"): type part of a name and Enter
@@ -15,12 +20,20 @@ interface JumpRow {
   label: string;
   /** What it is, on the right: "Project", "Redis · shop", "Action". */
   hint: string;
-  /** Other words it's found by, not shown ("tokens" finds MCP and access). */
+  /** Other words it's found by, not shown ("tokens" finds Connections). */
   also?: string;
+  /** What it's a part of. A search that names only that finds that first, and its parts after everything else. */
+  of?: string;
 }
 /** A place: Enter opens `href`. */
 export interface Place extends JumpRow {
   href: string;
+  /** How it stands, where the list says so (`kindJumps`). */
+  state?: ResourceState;
+}
+/** All of one kind: Enter lists them in ⌘K itself. */
+export interface KindJump extends JumpRow {
+  kind: ResourceKind;
 }
 /** What the shell does on Enter: the palette carries it out (app-shell.tsx). */
 export type JumpAction = "new-project" | "new-bot" | "agent-settings" | "sign-out";
@@ -39,7 +52,15 @@ export interface BotJump extends JumpRow {
 export interface ScopeJump extends JumpRow {
   scope: "personal" | `org_${string}`;
 }
-export type Jump = Place | Act | BotJump | ScopeJump;
+/** What the open page or the project offers (lib/opened.ts): one of its places, or something it does. */
+export interface Offered extends JumpRow {
+  run: () => void;
+}
+export type Jump = Place | KindJump | Act | BotJump | ScopeJump | Offered;
+
+/** What's open has its own places and actions, which come before everywhere else. */
+export const offeredJumps = ({ name, offers }: Opened): Offered[] =>
+  offers.filter((o) => !o.here).map((o) => ({ id: `here:${name}:${o.id}`, label: o.name, hint: name, also: `${name} ${o.also ?? ""}`, run: o.run }));
 
 /** An organisation's places in ⌘K (its page, settings, members, billing) and switching to it; and back to your own. */
 export function orgJumps(orgs: readonly { id: string; name: string; display_name?: string | null }[], scope: string): Jump[] {
@@ -72,65 +93,77 @@ export function botJumps(bots: BotJump["bot"][], waiting: number): Jump[] {
   return out;
 }
 
-const ACTIONS: { action: JumpAction; label: string }[] = [
+const ACTIONS: { action: JumpAction; label: string; agents?: true }[] = [
   { action: "new-project", label: "New project" },
-  { action: "agent-settings", label: "Agent settings" },
+  { action: "agent-settings", label: "Agent settings", agents: true },
   { action: "sign-out", label: "Sign out" },
 ];
 
-/** A project's own pages, after its canvas and secrets (project-tabs.tsx; settings is a sheet on the canvas). */
-const PROJECT_PAGES: { label: string; path: string; also?: string }[] = [
-  { label: "Previews", path: "/previews", also: "flows rules notes sessions" },
-  { label: "Logs", path: "/logs" },
-  { label: "Metrics", path: "/metrics" },
+/** A project's own pages, after its canvas and secrets (project-tabs.tsx; settings is a page over the canvas). One with
+ *  `kind` is listed only where that product runs, one with `apps` only for a project that has an app. */
+const PROJECT_PAGES: { label: string; path: string; kind?: ResourceKind; apps?: true; also?: string }[] = [
+  { label: "Previews", path: "/previews", kind: "repo", also: "flows rules notes sessions" },
+  { label: "Logs", path: "/logs", apps: true },
+  { label: "Metrics", path: "/metrics", apps: true },
   { label: "Members", path: "/members", also: "people invite roles" },
-  { label: "Settings", path: "?settings=general" },
-  { label: "Notifications", path: "?settings=services", also: "alerts webhooks spend limits drains" },
+  { label: "Settings", path: "?place=settings", also: "rename icon delete" },
+  { label: "Notifications", path: "?place=settings&item=notifications", apps: true, also: "alerts email slack webhooks" },
+  { label: "Spending", path: "?place=settings&item=spending", apps: true, also: "limit budget cost bill" },
+  { label: "Send logs elsewhere", path: "?place=settings&item=logs", apps: true, also: "drains datadog syslog opentelemetry" },
+  { label: "Status page", path: "?place=settings&item=status", apps: true, also: "incidents maintenance" },
 ];
 
 /** The dashboard's own pages ⌘K opens; `conventions.test.ts` checks every app route is one, or
- *  says why not. A page with `kind` is listed only where that product runs. */
-export const PAGES: { label: string; href: string; kind?: ResourceKind; also?: string }[] = [
+ *  says why not. A page with `kind` is listed only where that product runs, one with `agents` only
+ *  where there are agents. */
+export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?: true; /** Only for whoever runs this roll. */ runs?: true; also?: string }[] = [
   { label: "Home", href: "/dashboard" },
   { label: "Repositories", href: "/dashboard/code", kind: "repo" },
   { label: "Inbox", href: "/dashboard/inbox", kind: "repo", also: "notifications mentions replies assigned" },
-  { label: "Your previews", href: "/dashboard/previews", also: "deployments my changes pull requests" },
-  { label: "MCP and access", href: "/dashboard/access", also: "tokens keys oauth connections" },
+  { label: "Your previews", href: "/dashboard/previews", kind: "repo", also: "deployments my changes pull requests" },
+  { label: "Connections", href: "/dashboard/access", also: "mcp access tokens keys oauth" },
   { label: "New token", href: "/dashboard/access/new", also: "api key" },
   { label: "Connect a site", href: "/dashboard/access/site", also: "oauth app authorization login with roll client id" },
   { label: "Approvals", href: "/dashboard/access/approvals" },
   { label: "Audit log", href: "/dashboard/access/audit" },
-  { label: "Agents", href: "/dashboard/agents" },
+  { label: "Token policy", href: "/dashboard/access/policy", runs: true, also: "who can access guardrails lifetime sso scim" },
+  { label: "Agents", href: "/dashboard/agents", agents: true },
   { label: "Account", href: "/dashboard/account", also: "profile passkeys sessions two-factor 2fa security email" },
   { label: "Billing", href: "/dashboard/settings/billing", also: "plan spend cap invoices payment subscription" },
   { label: "Your profile", href: "/dashboard/settings/profile", also: "preferences notes what my bots remember forget secrets" },
   { label: "Invites", href: "/dashboard/invites", also: "invitations join" },
   { label: "New organisation", href: "/dashboard/orgs/new", also: "org team create" },
   { label: "People", href: "/dashboard/people", also: "users accounts invite admins" },
-  { label: "Chat identities", href: "/dashboard/chat-link", also: "slack discord chat" },
-  { label: "Connect a machine", href: "/dashboard/agents/connect", also: "computer agent up" },
-  { label: "Shared threads", href: "/dashboard/agents/shares", also: "agents shares" },
-  { label: "Services", href: "/dashboard/apps", kind: "service" },
+  { label: "Chat identities", href: "/dashboard/chat-link", agents: true, also: "slack discord chat" },
+  { label: "Connect a machine", href: "/dashboard/agents/connect", agents: true, also: "computer agent up" },
+  { label: "Shared threads", href: "/dashboard/agents/shares", agents: true, also: "agents shares" },
   { label: "Databases", href: "/dashboard/databases", kind: "postgres" },
-  { label: "Redis", href: "/dashboard/redis", kind: "redis" },
-  { label: "NoSQL", href: "/dashboard/nosql", kind: "nosql" },
-  { label: "Search", href: "/dashboard/search", kind: "search" },
-  { label: "Streams", href: "/dashboard/streams", kind: "stream" },
-  { label: "Storage", href: "/dashboard/storage", kind: "bucket" },
-  { label: "Storage IAM", href: "/dashboard/storage/-/iam", kind: "bucket", also: "users policies roles" },
-  { label: "Storage accounts", href: "/dashboard/storage/-/accounts", kind: "bucket" },
+  { label: "All of storage", href: "/dashboard/storage/-/all", kind: "bucket", runs: true, also: "buckets size cost growth public keys" },
+  { label: "Storage IAM", href: "/dashboard/storage/-/iam", kind: "bucket", also: "users policies" },
+  { label: "Storage roles", href: "/dashboard/storage/-/roles", kind: "bucket", also: "iam sts trust" },
+  { label: "Storage accounts", href: "/dashboard/storage/-/accounts", kind: "bucket", runs: true },
   { label: "Storage API", href: "/dashboard/storage/-/api", kind: "bucket", also: "keys endpoint s3" },
-  { label: "Queues", href: "/dashboard/queues", kind: "queue" },
-  { label: "Queue list", href: "/dashboard/queues/queues", kind: "queue" },
-  { label: "Queues exchanges", href: "/dashboard/queues/exchanges", kind: "queue" },
-  { label: "Queues connections", href: "/dashboard/queues/connections", kind: "queue" },
-  { label: "Queues vhosts", href: "/dashboard/queues/vhosts", kind: "queue" },
-  { label: "Queues users", href: "/dashboard/queues/users", kind: "queue" },
-  { label: "Queues policies", href: "/dashboard/queues/policies", kind: "queue" },
-  { label: "Queues usage", href: "/dashboard/queues/usage", kind: "queue" },
-  { label: "Migrate to roll queues", href: "/dashboard/queues/migrate", kind: "queue", also: "rabbitmq import" },
-  { label: "Tasks", href: "/dashboard/tasks", kind: "tasks" },
 ];
+
+/** What people call a kind besides its name. */
+const KIND_WORDS: Partial<Record<ResourceKind, string>> = { postgres: "databases sql", redis: "caches valkey databases", nosql: "databases cassandra scylla", search: "elasticsearch opensearch", stream: "streams kafka topics", bucket: "buckets storage s3 files", queue: "rabbitmq", tasks: "crons jobs", repo: "repositories code git", service: "services apps" };
+
+const holding = (projects: readonly WorkspaceProject[]) => new Map(projects.flatMap((p) => p.resources.map((r) => [resourceKey(r), p] as const)));
+/** Every one of a kind, by name, what's down before the rest: ⌘K when that kind is chosen. */
+export function kindJumps(kind: ResourceKind, projects: readonly WorkspaceProject[], inventory: ReadonlyMap<string, ResourceView>): Place[] {
+  const home = holding(projects);
+  const down = (v: ResourceView) => v.state === "failed" || v.state === "missing";
+  return [...inventory]
+    .filter(([, v]) => v.kind === kind)
+    .sort(([, a], [, b]) => Number(down(b)) - Number(down(a)) || a.name.localeCompare(b.name))
+    .flatMap(([key, v]) => {
+      const project = home.get(key);
+      const href = opensPage(kind) ? cardHref(project?.id ?? "", key) : v.href;
+      const of = v.parent && inventory.get(resourceKey({ kind, ref: v.parent }))?.name;
+      const where = project?.name ?? (of ? `Copy of ${of}` : "Not in a project");
+      return href ? [{ id: `resource:${key}`, label: v.name, hint: down(v) ? `${v.stateLabel} · ${where}` : where, href, state: v.state }] : [];
+    });
+}
 
 /**
  * Every place ⌘K can open and every action, in the order a tie shows them: actions ("new" is New
@@ -143,23 +176,35 @@ export function jumpTargets(
   kinds: Set<ResourceKind>,
   /** Each project's environments as last seen (lib/known-envs.ts): "shop production". */
   envs: Readonly<Record<string, readonly KnownEnv[]>> = {},
+  /** Whether this roll has agents (they come with roll code). */
+  agents = true,
+  /** Whether who asks runs this roll (lib/runs-roll.ts). */
+  runs = false,
 ): Jump[] {
-  const out: Jump[] = ACTIONS.map((a) => ({ id: `action:${a.action}`, label: a.label, hint: "Action", action: a.action }));
-  out.push(...PAGES.filter((p) => !p.kind || kinds.has(p.kind)).map((p) => ({ id: `page:${p.href}`, label: p.label, hint: "Page", href: p.href, also: p.also })));
-  const home = new Map<string, string>();
+  const out: Jump[] = ACTIONS.filter((a) => agents || !a.agents).map((a) => ({ id: `action:${a.action}`, label: a.label, hint: "Action", action: a.action }));
+  out.push(...PAGES.filter((p) => (!p.kind || kinds.has(p.kind)) && (agents || !p.agents) && (runs || !p.runs)).map((p) => ({ id: `page:${p.href}`, label: p.label, hint: "Page", href: p.href, also: p.also })));
+  // Where a kind has no page with all of them any more, ⌘K is that page.
+  const many = new Map<ResourceKind, number>();
+  for (const v of inventory.values()) many.set(v.kind, (many.get(v.kind) ?? 0) + 1);
+  for (const [kind, n] of many) if (n > 1 && opensPage(kind) && !PAGES.some((p) => p.href === KIND_HOME[kind])) out.push({ id: `kind:${kind}`, label: KIND_LABEL[kind], hint: `All ${n}`, also: KIND_WORDS[kind], kind });
+  const home = holding(projects);
   const views: Jump[] = [];
   for (const p of projects) {
     out.push({ id: `project:${p.id}`, label: p.name, hint: "Project", href: `/dashboard/projects/${p.id}` });
     out.push({ id: `secrets:${p.id}`, label: `${p.name} secrets`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets` });
     for (const e of envs[p.id] ?? [])
-      views.push({ id: `env:${p.id}:${e.slug}`, label: `${p.name} ${e.name}`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets?env=${encodeURIComponent(e.slug)}` });
-    for (const v of PROJECT_PAGES)
-      views.push({ id: `project${v.path}:${p.id}`, label: `${p.name} ${v.label.toLowerCase()}`, hint: `Project · ${v.label}`, href: `/dashboard/projects/${p.id}${v.path}`, also: v.also });
-    for (const r of p.resources) home.set(`${r.kind}:${r.ref}`, p.name);
+      views.push({ id: `env:${p.id}:${e.slug}`, label: `${p.name} ${e.name}`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets?env=${encodeURIComponent(e.slug)}`, of: p.name });
+    const apps = kinds.has("service") && p.resources.some((r) => r.kind === "service");
+    for (const v of PROJECT_PAGES.filter((v) => (!v.kind || kinds.has(v.kind)) && (!v.apps || apps)))
+      views.push({ id: `project${v.path}:${p.id}`, label: `${p.name} ${v.label.toLowerCase()}`, hint: `Project · ${v.label}`, href: `/dashboard/projects/${p.id}${v.path}`, also: v.also, of: p.name });
   }
   for (const [key, v] of inventory) {
     const project = home.get(key);
-    if (v.href) out.push({ id: `resource:${key}`, label: v.name, hint: project ? `${KIND_LABEL[v.kind]} · ${project}` : KIND_LABEL[v.kind], href: v.href });
+    const hint = project ? `${KIND_LABEL[v.kind]} · ${project.name}` : KIND_LABEL[v.kind];
+    const page = (asked?: Asked) => cardHref(project?.id ?? "", key, asked);
+    const href = opensPage(v.kind) ? page() : v.href;
+    if (href) out.push({ id: `resource:${key}`, label: v.name, hint, href });
+    if (project && opensPage(v.kind)) for (const p of placesOf(v.kind, canOf(v.kind, project.role)).slice(1)) views.push({ id: `resource:${key}:${p.id}`, label: `${v.name} ${p.name}`, hint, href: p.href?.(v.ref) ?? page({ place: p.id }), also: p.also, of: `${v.name} ${hint}` });
   }
   out.push(...views);
   return out;
@@ -174,7 +219,8 @@ function wordStart(text: string, token: string): number {
 
 /**
  * The places whose name (or kind) has a word starting with each word typed: "shop sec" finds
- * "shop secrets", "cache" finds "shop-cache". A name that starts with the query comes first.
+ * "shop secrets", "cache" finds "shop-cache". A name that starts with the query comes first, and
+ * what only belongs to something of that name comes last ("cache" isn't shop-cache's metrics).
  */
 export function findJumps(targets: Jump[], query: string, max = 6): Jump[] {
   const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -187,7 +233,8 @@ export function findJumps(targets: Jump[], query: string, max = 6): Jump[] {
     const hay = "bot" in j ? `${j.label} ${j.bot.display_name} ${j.hint}` : `${j.label} ${j.hint} ${j.also ?? ""}`;
     if (!tokens.every((t) => wordStart(hay, t) !== -1)) return;
     const label = j.label.toLowerCase();
-    const score = label.startsWith(q) ? 0 : tokens.every((t) => wordStart(j.label, t) !== -1) ? 1 : 2;
+    const part = j.of && tokens.every((t) => wordStart(j.of!, t) !== -1);
+    const score = part ? 3 : label.startsWith(q) ? 0 : tokens.every((t) => wordStart(j.label, t) !== -1) ? 1 : 2;
     scored.push({ j, score, at });
   });
   return scored

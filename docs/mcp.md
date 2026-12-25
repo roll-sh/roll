@@ -101,11 +101,11 @@ admin's approval on the specific card. See [the tool list](code/mcp.md).
 ## Connect
 
 Use the API's address: `https://api.roll.sh/v1/mcp` on roll cloud, or `http://127.0.0.1:7070/v1/mcp`
-for a local daemon. The dashboard's **MCP & access** page (`/dashboard/access`) shows each client's
-config with your address filled in.
+for a local daemon. The dashboard's **Connections** page (`/dashboard/access`) shows each client's
+config with your address filled in, under "Set it up by hand".
 
-Home's **Connect an agent** (`/dashboard`, the top bar) is the one-step way: it makes a scoped token
-with the preset and lifetime you pick and copies a setup prompt to paste into a coding agent
+**Connect an agent** (Home's and Connections' top bar) is the one-step way: it makes a scoped token
+with what it may do (full access unless you pick less) and the lifetime you pick and copies a setup prompt to paste into a coding agent
 (Claude Code, Codex, Cursor, anything with a terminal). The agent then installs the CLI, keeps
 `ROLL_API_URL` and `ROLL_TOKEN` in `~/.config/roll/agent.env` (0600) for its roll commands, adds this
 server to itself with the token as a bearer header, and checks both, with no browser sign-in. The
@@ -1147,8 +1147,8 @@ person's, in their session.
 ### With OAuth (Claude Code, Claude.ai, Cursor, VS Code, …)
 
 Add the server by its URL. The client finds roll's authorization server, registers itself, and
-opens the browser on roll's consent screen. There you see the client, choose what it may do (a
-preset, then any narrowing), and approve. The client gets a one-hour access token and a refresh
+opens the browser on roll's consent screen. There you see the client and what it gets, and approve: full access for
+an app on your computer, "Ask first" for a website, or whichever you pick. The client gets a one-hour access token and a refresh
 token. Rules that could `reveal` or `admin` anything (an `ask` too) are given only by a session
 that signed in or confirmed it's you in the last two hours: otherwise "Confirm it's you" first
 (docs/permissions.md, "Step-up").
@@ -1791,7 +1791,7 @@ What was decided, and why (2026-12-03):
    ([lockdown](#lockdown)); this is at review time, before anything is offered.
 
 Its tests: each kind with a near miss in `scan.rs`; `a_poisoned_tool_is_pinned_only_with_its_findings_acknowledged` in
-`crates/roll-mcp/tests/gateway.rs`; the dashboard's in `mcp-servers.test.tsx`.
+`crates/roll-mcp/tests/gateway.rs`; the dashboard's in `components/resource/mcp_upstream/allow.test.tsx`.
 
 ### What a call is
 
@@ -2738,8 +2738,8 @@ Decided 2026-12-03, each the safest choice:
   `last_hook_failure` in the upstream's `stats` ([Limits and health](#limits-and-health)), since
   this node started. A call a hook refused before it was sent isn't in `calls`.
 
-In the dashboard, an upstream's "Settings" tab has a "hook" row: its origin, when and by whom it was set,
-what it decided lately, and a field to set or replace it (the secret shown once) or take it off.
+In the dashboard it's "Your own check" under Settings on the server's page: its origin, when and by whom it was
+set, what it decided lately, and a field to set or replace it (the secret shown once) or stop asking it.
 From the CLI: `roll mcp upstream hook <id|name> --url https://… | --off`.
 
 Its tests: `crates/roll-mcp/tests/gateway.rs`
@@ -2833,9 +2833,9 @@ Decided 2026-12-03, each the safest choice:
 - **It never decides a call.** A record is kept after the call was answered (it was already sent);
   one that can't be kept is logged and the call answers all the same.
 
-In the dashboard, an upstream's admin panel has a "Recordings" tab: the toggle and how long records
-are kept, the list (each row marked with what it carried, "card ×1, email ×20"), and a record read
-with its content as escaped text. From the CLI: `roll mcp
+In the dashboard, the server's page has the calls under Calls, each with what it carried ("card ×1,
+email ×20"), and what one sent and answered as escaped text once somebody asks for it. "Keep calls"
+under Settings turns recording on (for 30 days to begin with) and off. From the CLI: `roll mcp
 upstream recordings <id|name> [--show REC] [--on [--retention-days N] | --off]`.
 
 Its tests: `crates/roll-mcp/tests/gateway.rs`
@@ -2847,7 +2847,7 @@ content, a revealing one reading it, sealed, and audited;
 `a_recorded_calls_sensitive_kinds_and_counts_list_without_a_reveal`: a card in an answer listed
 as `{"card": 2}` to a reading token that can't open the record, `{}` for none, and no field on an
 older record), the CLI's
-`crates/roll-cli/tests/mcp_upstream.rs`, and the dashboard's `mcp-servers.test.tsx`.
+`crates/roll-cli/tests/mcp_upstream.rs`, and the dashboard's `mcp_upstream/allow.test.tsx`.
 
 ### Sensitive data in the gateway
 
@@ -2915,8 +2915,8 @@ Decided 2026-12-03, each the safest choice:
   project's admin in their own session; never a token, even one with `admin` on it (403): a token
   turning masking off would be a way to read what was masked.
 
-In the dashboard, an upstream's "Settings" tab has a "masking" row: a box for each kind and what it reads
-as once masked. From the CLI: `roll mcp upstream mask <id|name> --kinds card,iban | --off`. As
+In the dashboard it's "Hide in answers" under Settings on the server's page: a switch for each kind and what
+it reads as once masked. From the CLI: `roll mcp upstream mask <id|name> --kinds card,iban | --off`. As
 code: `"mask": [...]` in `roll mcp export|plan|apply`'s file, and Terraform's
 `roll_mcp_upstream_mask`.
 
@@ -2928,7 +2928,7 @@ and an IBAN that went out, without either value;
 `masking_writes_sensitive_values_as_rolls_words_before_the_hook_and_the_recording`: off, the
 answer untouched and the hook still reading roll's words; a token refused; on, the caller, the
 hook and the record reading `[card ••••1111]`; off again, untouched), and the dashboard's
-`mcp-servers.test.tsx`.
+`mcp_upstream/allow.test.tsx`.
 
 ### Known servers
 
@@ -2948,75 +2948,78 @@ client ID and secret.
 
 ### In the dashboard
 
-"MCP servers" on `/dashboard/access` (`apps/dashboard/src/components/access/mcp-servers.tsx`,
-through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
+A server has a page of its own, `/dashboard/open/mcp_upstream/<id>`, and on its project's canvas its card
+opens the same page. "MCP servers" on `/dashboard/access` is the list of them. Both read
+`lib/mcp-gateway-api.ts`.
 
-- **Everyone signed in** sees the upstreams they reach, each with its origin, how many tools
-  were pinned for it and, opened, those tools as an agent lists them with their action. One that
-  takes a sign-in has Connect (the browser goes to `authorize_url`, only if it's a web address),
-  Reconnect with why, and Disconnect. The way back (`?mcp_connect=`) is said once, in one line,
-  and taken out of the address; a person with nothing to connect to sees no panel. A server of a
-  project names it (a link to the project), and says its calls carry the project's credential
-  rather than the operator's. On the project's canvas it's a card of its own kind, MCP server,
-  whose Open goes to it here (`?mcp=<id>`).
-- **A project's admin** registers a server in the project from its canvas: Add, then MCP server,
-  opens this register form in a popup with the project filled in, and registering goes on to its
-  review here. On this page their "Add a server" offers the projects they're an admin of (the
-  operator's also the whole deployment), and they review, curate, limit and remove their
-  projects' servers as an admin does below.
-- **An admin** also registers an upstream (a shared credential's value is typed once and never
-  shown again; "Start from" fills the form in from a [known server](#known-servers), and nothing
-  is sent before Add) and reviews it: every tool it lists now against what was pinned (offered; held:
-  changed, gone or unreachable; new; or why it can't be pinned), ticked or not, and pinned with
-  the hashes that `GET` answered. A changed tool shows what moved, line by line. A 409 `moved`
-  pins nothing and reads the upstream again. Below it, on an `oauth` upstream: "Enterprise sign-in"
-  (turn it on through a single sign-on connection whose own toggle is on, switch connection, or turn
-  it off; how many sign-ins it refused lately: [Through a person's enterprise
-  sign-in](#through-a-persons-enterprise-sign-in)); who is connected (through enterprise sign-in or
-  not), with Drop; and removing the upstream (its name typed to confirm). Single sign-on's own
-  setting is "Sign its people in to MCP servers too" on the account page.
-- **Prompts and resources are reviewed beside the tools** ([Prompts and resources](#prompts-and-resources)):
-  an upstream that lists them shows "Tools", "Prompts" and "Resources", each ticked and pinned
-  with the hashes `GET` answered, a template marked as one; a pinned one takes an alias and
-  Hidden. A person sees an upstream's prompts and resources by name under its tools.
-- **An admin curates a pinned tool where they review it** ([Curating](#curating)): opened, a
-  pinned tool has its alias (after `<upstream>__`), a description of the admin's beside the
-  server's own, Hidden, and "Decided as": the action it was pinned as, or one of the stricter
-  ones (a looser one isn't offered; a tool pinned as `delete` has none), and "A call is about":
-  the tool alone, or one of its string arguments ([A tool's resource](#a-tools-resource)).
-  Saving sends only what moved, asks nothing of the server and unpins nothing; the row then
-  shows the name agents list, the server's own name beside it, the action a call is decided as
-  with what its annotations say when that's less, "by repo" for a resource argument, and
-  "hidden".
-- **The token builder takes values for such a tool.** Under "MCP servers", a tool with a
-  resource argument has a field beside the upstream's tools: each value typed (`acme/site`, or
-  `acme/*`) is one `create_issue:<value>` selector, and ticking the tool itself is every value.
-- **An upstream's settings have a tab of their own.** Its admin panel is three tabs: "Review"
-  (its tools, prompts and resources: pinning, findings, curation and argument constraints, each
-  with its tool), "Recordings", and "Settings" (its limits and health, its hook and its masking),
-  so what's offered isn't pushed down by what's set once.
-- **An admin sets an upstream's limits and sees its health on its "Settings" tab**
-  ([Limits and health](#limits-and-health)): a row of calls, tool errors, unreachable, limited,
-  p50 and p95 over the last 15 minutes on the node that answered, when it last failed and why,
-  and the two limits to edit (empty is none). Saving sends only the limit that moved and asks
-  nothing of the server.
-- **An admin masks sensitive data in an upstream's answers** on its "Settings" tab
-  ([Sensitive data in the gateway](#sensitive-data-in-the-gateway)): a box for each kind, with what
-  a masked value reads as, saved together.
-- **An admin reads an upstream's recorded calls** on its "Recordings" tab
-  ([Recording an upstream's calls](#recording-an-upstreams-calls)): turn recording on with how many
-  days records are kept, or off, the records newest first (when, what, who, how it went, how long,
-  its size and what was cut, and the kinds of sensitive data it carried with how many of each,
-  `card ×1, email ×20`, without a reveal), and one read with what it sent and answered, as escaped text.
+**The list** (`apps/dashboard/src/components/access/mcp-servers.tsx`):
+
+- **Everyone signed in** sees the upstreams they reach, each with its origin, how many tools were
+  pinned for it, and its project (a link to it). Its name leads to its page. One that takes a
+  sign-in has Connect (the browser goes to `authorize_url`, only if it's a web address), Reconnect
+  with why, and Disconnect. The way back (`?mcp_connect=`) is said once, in one line, and taken out
+  of the address. A person with nothing to connect to sees no panel.
+- **An admin adds one**: the operator for the whole deployment, a project's admin in the projects
+  they manage, here or from the project's canvas with Add, where one roll knows and can sign in to is
+  registered at once. A shared credential's value is typed once and never shown again. "Start from"
+  fills the form in from a [known server](#known-servers), and nothing is sent before Add, which
+  goes on to the new server's page.
+
+**Its page** (`apps/dashboard/src/components/resource/mcp_upstream/`):
+
+- **The first time**, an admin signs in there (on an `oauth` upstream) and is asked "What may agents
+  do at …?": everything it lists, by what it does, and nothing on. They turn on one, or a whole
+  group at once: that something only reads is the server's own word, so it's never on by itself.
+  Allow pins what's on with the hashes that `GET` answered. A tool with [findings](#scanned-before-pinning) is never among them: it's
+  read by itself afterwards. Everyone else is told that an admin decides first.
+- **Overview** has the tools by what they do (read, write, delete) with a switch each for an admin,
+  the last calls, whose sign-in or key the calls carry, and what stands in the way with the button
+  that helps: a sign-in that's missing, stopped working or needs more access, a server that doesn't
+  answer, tools that changed.
+- **Tools** has everything it lists, prompts and resources too ([Prompts and
+  resources](#prompts-and-resources)), what changed first. What can't be pinned says why.
+- **A tool opens beside the list**: what agents are told about it, what it takes, its action, and
+  its whole definition. One that changed shows what it said, what it says now and every line that
+  moved, and isn't offered until an admin allows the new version or turns it off. One with findings
+  shows them above "I've read it, allow it", which acknowledges exactly those; one with hidden
+  characters can't be allowed. A 409 `moved` pins nothing: the page reads the upstream again and
+  says it changed meanwhile, and allowing takes another press.
+- **"How agents see it"** on a pinned tool is its [curation](#curating): its name for agents, a
+  description of the admin's, "Counts as" (the action it was pinned as, or a stricter one), "What a
+  call is about" (one of its string arguments: [A tool's resource](#a-tools-resource)) and named
+  limits on its arguments. A prompt or a resource has the name alone. Turning something off hides it
+  and keeps its pin.
+- **Calls** has who called what and how it went: the [recorded](#recording-an-upstreams-calls) ones
+  while they're kept (everybody's for an admin, their own for anyone else), otherwise a person's own
+  from the audit log. What a call sent and answered is read only when an admin asks for that call,
+  since that's audited.
+- **People** (an admin's) has the project's members with what their role may call and, on an `oauth`
+  upstream, who is signed in, since when and how, with Sign out.
+- **Settings** has the two [limits](#limits-and-health) and how the last 15 minutes went on the node
+  that answered, "Keep calls" (off until it's turned on, then for 30 days unless somebody says
+  otherwise), "Hide in answers"
+  ([Sensitive data in the gateway](#sensitive-data-in-the-gateway)), "Your own check" (the
+  [hook](#hooks)), for the operator on an `oauth` upstream "Company sign-in" ([Through a person's
+  enterprise sign-in](#through-a-persons-enterprise-sign-in)), where it is and who added it, and
+  Remove (its name typed to confirm). Single sign-on's own setting is "Sign its people in to MCP
+  servers too" on the account page. Everyone else sees where it is and who added it.
 - **A definition is only ever text.** It's the upstream's own words and, once pinned, a model's
   instructions: never HTML, never a link, and characters a reader can't see (controls,
   zero-width and bidirectional marks, Unicode's tag block) are written out as their code points.
-  A last error in the server's own words is shown the same way.
+  A last error in the server's own words is shown the same way, once an admin asks for it.
 
-Its tests are `apps/dashboard/src/components/access/mcp-servers.test.tsx`: a person's landing,
-Connect and Disconnect; a project admin's server registered in their project, going on to its
-review; a known server filling the form, sent only on Add; an admin's review pinning the hashes it was shown, a tool curated by its
-own name and held at a stricter action, a limit saved beside its health, and a 409 read again; a tool's findings shown as escaped text and pinned only acknowledged; the kinds an admin ticks masked, and none once unticked.
+**The token builder takes values for a tool with a resource argument.** Under "MCP servers", it has a
+field beside the upstream's tools: each value typed (`acme/site`, or `acme/*`) is one
+`create_issue:<value>` selector, and ticking the tool itself is every value.
+
+The list's tests are `apps/dashboard/src/components/access/mcp-servers.test.tsx` (a person's landing,
+Connect and Disconnect; a server registered in a project, by its address or as one of the project's
+services, going on to its page; a known server filling the form, sent only on Add). The page's are
+`apps/dashboard/src/components/resource/mcp_upstream/allow.test.tsx`: a tool allowed with the hash it
+was read with, and a 409 read again; findings shown as escaped text and allowed only acknowledged; a
+hook's secret shown once; what a call sent and answered read only when asked for; nothing on before
+an admin turns it on the first time; one more kind of data hidden beside those already hidden, and
+only the one turned off shown again; calls kept only once that's turned on, for 30 days.
 
 ### From the CLI
 
@@ -3503,8 +3506,9 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
   false`. `roll login`'s tokens are always bound.
 - Codes are good for one minute, once. Access tokens (`rlo_`) last an hour. Refresh tokens (`rlf_`)
   rotate on every use, and a used one fails; a connection expires 30 days after its last refresh.
-- `scope` (`read-only`, `agent`, `project`, `development`, `previews`, `full`) picks the preset the
-  consent screen starts from. The user decides what's granted, and the consent screen is the only
+- `scope` (`read-only`, `agent`, `project`, `development`, `previews`, `full`) is what the
+  consent screen starts from when it names something narrower than full access (docs/permissions.md,
+  "Presets", has the rule). The user decides what's granted, and the consent screen is the only
   place a connection's rules come from: a client can't widen them. A consent or a step-up whose
   rules `reveal` or `admin` on any product (or reach roll secrets' step-up environments) needs a
   fresh session, 403 `reauth_required` otherwise (`Access::needs_step_up`).
@@ -3591,7 +3595,7 @@ project, is theirs to make).
 ### Connect your site
 
 A website lets its people connect roll with no app to make, nothing to register and no secret. The
-dashboard's **MCP & access → Connect a site** (`/dashboard/access/site`) shows what they'll see and
+dashboard's **Connections → Connect a website** (`/dashboard/access/site`) shows what they'll see and
 gives the one file that does it; it saves nothing.
 
 - **The `client_id` is the site's address**: `https://acme.com`, with or without the slash (http on
@@ -4087,7 +4091,7 @@ previews and packages are listed once those products are on.
 | `workspace_get_project` | A workspace project and its resources. | `GET /v1/workspace/projects/{id}` |
 | `workspace_create_project` | A new workspace project to group resources. | `POST /v1/workspace/projects` |
 | `workspace_update_project` | Rename a project, or change its description or icon (a monogram, an emoji or a small image, with a colour; `clear: ["icon"]` goes back to the default). | `PATCH /v1/workspace/projects/{id}` |
-| `workspace_delete_project` | Delete a workspace project. Its resources stay. A project that holds secrets needs a secrets admin's confirmation in the dashboard. | `DELETE /v1/workspace/projects/{id}` |
+| `workspace_delete_project` | Delete a workspace project. One that's still home to something is refused with what that is: delete it, or move it to another project, first. A project that holds secrets needs a secrets admin's confirmation in the dashboard. | `DELETE /v1/workspace/projects/{id}` |
 | `workspace_list_roles` | The roles a project member can have, the rules each grants, the products they cover, and the environments a developer reaches when none are named. | `GET /v1/workspace/roles` |
 | `workspace_place_resource` | Put a resource on a project's canvas (or move it), at x, y. | `PUT /v1/workspace/projects/{id}/resources/{kind}/{ref}` |
 | `workspace_remove_resource` | Take a resource off a project's canvas (the resource itself stays). | `DELETE /v1/workspace/projects/{id}/resources/{kind}/{ref}` |

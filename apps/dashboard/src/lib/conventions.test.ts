@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -240,9 +240,18 @@ it("a field marked invalid names what says why (aria-describedby)", () => {
 const NOT_IN_PALETTE: Record<string, string> = {
   "/dashboard/apps/alerts": "an alert message's Acknowledge link: it needs ?project=&alert=",
   "/dashboard/apps/visit": "a gated environment's sign-in, opened from its URL",
+  "/dashboard/queues/queues": "a queue host's old address, which only leads on",
   "/dashboard/previews/note": "a note's popup, opened from a preview",
   "/dashboard/previews/visit": "a team member's visit to a preview, opened from its link",
+  "/dashboard/streams": "a stream's old address, which only leads on",
+  "/dashboard/search": "a list's old address, which only leads on",
+  "/dashboard/nosql": "a list's old address, which only leads on",
+  "/dashboard/redis": "a list's old address, which only leads on",
+  "/dashboard/queues": "a list's old address, which only leads on",
+  "/dashboard/apps": "a list's old address, which only leads on",
+  "/dashboard/tasks": "Tasks' old address, which only leads on",
   "/dashboard/deploy": "a Deploy to roll button's landing: it needs the repository it deploys",
+  "/dashboard/storage": "an IAM user's buckets, after their sign-in: everybody else is led on",
   "/dashboard/storage/-/signin": "an IAM user's sign-in form, from Storage",
   "/dashboard/bots/inbox": "the bots' own places (`botJumps`)",
   "/dashboard/bots/new": "the bots' own action (`botJumps`)",
@@ -506,6 +515,21 @@ it("the project canvas's first load has no Base UI", () => {
   expect(found, "Load the menu or dialog when it's first opened (`onDemand`, components/lazy-dialogs.tsx).").toEqual([]);
 });
 
+it("an effect never returns a scroll: browsers answer it with a promise, and React takes the page down", () => {
+  const found: string[] = [];
+  for (const f of files) {
+    if (!f.src.includes("scroll")) continue;
+    const s = ast(f);
+    walk(s, (n) => {
+      if (!ts.isCallExpression(n) || !/^use(Layout)?Effect$/.test(n.expression.getText())) return;
+      const run = n.arguments[0];
+      const back = run && ts.isArrowFunction(run) && ts.isCallExpression(run.body) ? run.body.expression : undefined;
+      if (back && ts.isPropertyAccessExpression(back) && /^scroll(IntoView|To|By)?$/.test(back.name.text)) found.push(`${f.rel}:${line(s, n)}`);
+    });
+  }
+  expect(found, "Put `void` before the call, or braces round it: an effect returns its end or nothing.").toEqual([]);
+}, 30_000);
+
 it("a native select says what it picks (a label, or aria-label where none shows)", () => {
   const found: string[] = [];
   for (const f of files) {
@@ -525,6 +549,54 @@ it("a native select says what it picks (a label, or aria-label where none shows)
     });
   }
   expect(found, "A `<select>` with no name reads as \"combo box\" to a screen reader (axe `select-name`, critical): wrap it in a `<label>` with its words, or give it `aria-label` when its row says it already.").toEqual([]);
+}, 30_000);
+
+it("a button in a form that does something else doesn't send the form too", () => {
+  type Parts = { s: ts.SourceFile; made: Map<string, ts.Node>; from: Map<string, [string, string]> };
+  const read = new Map<string, Parts>();
+  /** What a file makes, and what it takes from where. */
+  const parts = (path: string): Parts => {
+    const known = read.get(path);
+    if (known) return known;
+    const s = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const it: Parts = { s, made: new Map(), from: new Map() };
+    read.set(path, it);
+    for (const st of s.statements) {
+      if (ts.isFunctionDeclaration(st) && st.name) it.made.set(st.name.text, st);
+      if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations) it.made.set(d.name.getText(s), d);
+      const named = ts.isImportDeclaration(st) && st.importClause?.namedBindings;
+      if (!named || !ts.isNamedImports(named)) continue;
+      const at = (st.moduleSpecifier as ts.StringLiteral).text;
+      const base = at.startsWith("@/") ? join(srcRoot, at.slice(2)) : at.startsWith(".") ? join(dirname(path), at) : null;
+      const to = base && [`${base}.tsx`, join(base, "index.tsx")].find((p) => existsSync(p));
+      if (to) for (const e of named.elements) it.from.set(e.name.text, [to, (e.propertyName ?? e.name).text]);
+    }
+    return it;
+  };
+  const found = new Set<string>();
+  const been = new Set<string>();
+  /** The buttons in `n`, and in the parts it's made of. */
+  const look = (path: string, n: ts.Node) => {
+    const { s, made, from } = parts(path);
+    walk(n, (n) => {
+      if (!ts.isJsxOpeningElement(n) && !ts.isJsxSelfClosingElement(n)) return;
+      const tag = n.tagName.getText(s);
+      const has = (name: string) => n.attributes.properties.some((a) => ts.isJsxAttribute(a) && a.name.getText(s) === name);
+      if (tag === "button" && has("onClick") && !has("type")) found.add(`${relative(root, path)}:${line(s, n)}`);
+      const [where, name] = made.has(tag) ? [path, tag] : (from.get(tag) ?? []);
+      const part = where && name && !been.has(where + name) && parts(where).made.get(name);
+      if (!part) return;
+      been.add(where + name);
+      look(where, part);
+    });
+  };
+  for (const f of files) {
+    if (!f.src.includes("<form")) continue;
+    const path = join(root, f.rel);
+    const { s } = parts(path);
+    walk(s, (n) => void (ts.isJsxElement(n) && n.openingElement.tagName.getText(s) === "form" && n.children.forEach((c) => look(path, c))));
+  }
+  expect([...found], "A `<button>` in a form sends it unless it says otherwise: add `type=\"button\"` to one with an `onClick` of its own.").toEqual([]);
 }, 30_000);
 
 it("an address on this install says this install's name, not roll.sh", () => {

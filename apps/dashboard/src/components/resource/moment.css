@@ -1,0 +1,92 @@
+/* The moment to go back to: said, or typed where it's said. */
+.rc-when {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.rc-when > button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 40px;
+  margin: 0 -10px;
+  padding: 0 10px;
+  border-radius: 9px;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.rc-when > button:hover {
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+}
+.rc-when strong {
+  color: var(--fg);
+  font-size: 27px;
+  font-weight: 560;
+  letter-spacing: -0.04em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.rc-when > button svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.5;
+}
+/* As high as what it stands in for, so nothing under it moves. */
+.rc-when > input {
+  height: 40px;
+  margin: 0 0 0 -11px;
+  padding: 0 10px;
+  border: 1px solid var(--accent);
+  border-radius: 9px;
+  outline: none;
+  color: var(--fg);
+  color-scheme: light dark;
+  font: 500 19px var(--font-geist-sans);
+  letter-spacing: -0.02em;
+}
+.rc-when > input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.rc-when > small {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.rc-when > .rc-ranges {
+  margin-left: auto;
+}
+small.rc-not {
+  color: var(--danger);
+  font-size: 13px;
+  white-space: normal;
+}
+.rc-not button {
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--faint);
+  text-underline-offset: 3px;
+  cursor: pointer;
+  transition: text-decoration-color 120ms;
+}
+.rc-not button:hover {
+  text-decoration-color: currentColor;
+}
+@container rb (max-width: 675px) {
+  .rc-when {
+    flex-wrap: wrap;
+    gap: 4px 12px;
+  }
+  .rc-when strong {
+    font-size: 23px;
+  }
+  .rc-when > input {
+    width: calc(100% + 22px);
+    margin-right: -11px;
+  }
+  .rc-when > .rc-ranges {
+    width: 100%;
+    margin: 4px -9px 0;
+  }
+}

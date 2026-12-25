@@ -1,0 +1,61 @@
+.se-tools {
+  display: grid;
+  gap: 36px;
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 40px 24px 64px;
+}
+.se-tools h2 {
+  margin-bottom: 6px;
+  color: var(--subtle);
+  font-size: 13px;
+  font-weight: 500;
+}
+.se-tools button {
+  display: grid;
+  grid-template-columns: 130px minmax(0, 1fr) 14px;
+  gap: 16px;
+  align-items: center;
+  width: calc(100% + 24px);
+  margin: 0 -12px;
+  padding: 12px;
+  border-radius: 8px;
+  font-size: 14px;
+  text-align: left;
+  transition: background-color 150ms;
+}
+.se-tools button:hover {
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.se-begins button {
+  grid-template-columns: 260px minmax(0, 1fr) 14px;
+  cursor: pointer;
+}
+.se-tools strong {
+  font-weight: 540;
+}
+.se-tools span {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.se-tools svg {
+  width: 14px;
+  color: var(--subtle);
+}
+@media (max-width: 700px) {
+  .se-tools {
+    padding: 24px 16px 48px;
+  }
+  .se-tools button {
+    grid-template-columns: minmax(0, 1fr) 14px;
+    gap: 2px 16px;
+  }
+  .se-tools span {
+    grid-row: 2;
+  }
+  .se-tools svg {
+    grid-area: 1 / 2 / span 2;
+  }
+}

@@ -27,7 +27,7 @@ export function DigestChip({ digest, marked = false }: { digest: Digest; marked?
 export function Command({ command, label = "Copy the command" }: { command: string; label?: string }) {
   const { copied, copy } = useCopy();
   return (
-    <div className="flex items-center gap-2 rounded-lg border border-line bg-bg py-1 pr-1 pl-3">
+    <div className="flex items-center gap-2 rounded-lg border border-line-2 bg-raised py-1 pr-1 pl-3">
       <span aria-hidden className="font-mono text-[12.5px] text-subtle select-none">
         $
       </span>

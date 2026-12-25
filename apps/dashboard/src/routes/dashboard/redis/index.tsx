@@ -1,10 +1,8 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { RedisDatabases } from "@/components/redis/databases";
-import { pageHead } from "@/lib/head";
-import { prefetch } from "@/lib/roll-api";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
+/** The address of a list that Home and ⌘K have now. */
 export const Route = createFileRoute("/dashboard/redis/")({
-  head: () => pageHead({ title: "Redis" }),
-  loader: () => prefetch("/v1/redis", "/v1/redis/databases"),
-  component: RedisDatabases,
+  beforeLoad: () => {
+    throw redirect({ href: "/dashboard", replace: true });
+  },
 });

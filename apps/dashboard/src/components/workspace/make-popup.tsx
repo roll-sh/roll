@@ -4,6 +4,7 @@ import type { Repo } from "@/lib/code-api";
 import type { Upstream } from "@/lib/mcp-gateway-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import type { Staged } from "@/lib/workspace-store";
+import type { UpstreamStart } from "../access/mcp-upstream-admin";
 import type { ServicePreset } from "../apps/new-service";
 import { MakeDialog, MakeLoading } from "./make-dialog";
 import { NewMcpServerSheet, NewRepoSheet, NewServiceSheet } from "./make-sheets";
@@ -14,8 +15,8 @@ type Spot = { x: number; y: number };
 /** What's being made on the canvas, and where its card goes. */
 export type Making =
   | { what: "repo"; at: Spot }
-  | { what: "service"; at: Spot; /** What it was asked for with, from a card or the Add menu. */ preset?: ServicePreset }
-  | { what: "mcp"; at: Spot }
+  | { what: "service"; at: Spot; /** What it was asked for with, from a card or Add. */ preset?: ServicePreset }
+  | { what: "mcp"; at: Spot; /** What was typed or picked in Add. */ start?: UpstreamStart }
   /** A resource whose card is there already: its name, before it's made. */
   | { what: "staged"; staged: Staged; /** The service it's linked to once made. */ linked?: string };
 
@@ -28,6 +29,7 @@ export function MakePopup({
   open,
   onClose,
   onExited,
+  finalFocus,
   onRepo,
   onMcp,
   onService,
@@ -41,6 +43,8 @@ export function MakePopup({
   open: boolean;
   onClose: () => void;
   onExited: () => void;
+  /** What has the keyboard once it has closed. */
+  finalFocus?: () => HTMLElement | null;
   onRepo: (r: Repo) => void;
   onMcp: (u: Upstream, at: Spot) => Promise<void>;
   onService: (s: Service, at: Spot) => void;
@@ -51,14 +55,14 @@ export function MakePopup({
   onCreate: (id: string) => void;
 }) {
   return (
-    <MakeDialog open={open} label={LABEL[making.what]} width={making.what === "staged" ? 400 : 480} onClose={onClose} onExited={onExited}>
+    <MakeDialog open={open} label={LABEL[making.what]} width={making.what === "staged" ? 400 : 480} onClose={onClose} onExited={onExited} finalFocus={finalFocus}>
       <Suspense fallback={<MakeLoading title={LABEL[making.what]} onClose={onClose} />}>
         {making.what === "repo" ? (
           <NewRepoSheet project={project} spot={making.at} onClose={onClose} onAdded={onRepo} />
         ) : making.what === "service" ? (
           <NewServiceSheet project={project} spot={making.at} preset={making.preset} onClose={onClose} onImported={onImported} onCreated={(s) => onService(s, making.at)} />
         ) : making.what === "mcp" ? (
-          <NewMcpServerSheet project={project} onClose={onClose} onMade={(u) => onMcp(u, making.at)} />
+          <NewMcpServerSheet project={project} start={making.start} onClose={onClose} onMade={(u) => onMcp(u, making.at)} />
         ) : (
           <StagedSheet
             staged={making.staged}

@@ -3,8 +3,9 @@
  * the Upstash-compatible HTTP data API every database serves (crates/redis-server/src/http.rs).
  */
 
+import { unheard } from "./in-time";
 import { redisDatabasesApi, redisDb as db } from "./redis-databases";
-import { call } from "./roll-api";
+import { call, callQuiet } from "./roll-api";
 
 export { redisDatabasesApi } from "./redis-databases";
 
@@ -95,7 +96,7 @@ export interface RedisDb extends RedisConnection, RedisSettings {
   parent_id: string | null;
   parent_at: number | null;
   created_at: number;
-  /** Changed, and its password read, only by its workspace project's admins (docs/members.md); a developer reaches it while it's false. A branch never is. */
+  /** Changed, and its password read, only by its workspace project's admins (docs/members.md); a developer reaches it while it's false. A branch starts open. */
   protected: boolean;
   status: RedisStatus;
   replicas: RedisReplica[];
@@ -123,14 +124,80 @@ export interface RedisUsage {
   };
 }
 
+/** Part of a database's memory: a type of value, or the keys whose names start the same. */
+export interface RedisPart {
+  name: string;
+  keys: number;
+  bytes: number;
+  /** How many of them expire some time. */
+  expiring: number;
+}
+/** What fills its memory. A big one is worked out from the part of its keys that was looked at. */
+export type RedisGroups =
+  | { asleep: true }
+  | {
+      asleep?: undefined;
+      keys: number;
+      looked_at: number;
+      expire_within_hour: number;
+      types: RedisPart[];
+      /** Only for who may open values: the start of a name can say whose it is. */
+      groups?: RedisPart[];
+      other?: RedisPart;
+      names_hidden: boolean;
+    };
+export interface RedisKey {
+  key: string;
+  /** Its name isn't text, so it can't be asked for by what's written here. */
+  binary?: true;
+  type: string;
+  /** Null where it never expires. */
+  ttl_ms: number | null;
+  bytes: number;
+}
+export interface RedisKeys {
+  /** Asks for the next page; null after the last. */
+  cursor: string | null;
+  keys: RedisKey[];
+}
+export type RedisSlow =
+  | { asleep: true }
+  | {
+      asleep?: undefined;
+      /** What counts as slow. Null where somebody turned the log off. */
+      over_ms: number | null;
+      /** The newest first, since it woke. */
+      entries: { /** Unix seconds. */ at: number; ms: number; command: string; client: string; text?: string[] }[];
+      text_hidden: boolean;
+    };
+/** What it held before a restore, until its history is past that. */
+export interface RedisArchive {
+  /** As `branch` takes it. */
+  archive: string;
+  /** Unix seconds. */
+  until: number;
+}
+/** An answer to a command in JSON: a number, text, nothing, or a list of them. */
+export type RedisReply = string | number | boolean | null | RedisReply[];
+
+/** Commands a page looks with. */
+const READS = /^(PING|TYPE|P?TTL|MEMORY|INFO|DBSIZE|EXISTS|SCAN|GET|GETRANGE|STRLEN|[HSZ]SCAN|HGETALL|HLEN|LRANGE|LLEN|SMEMBERS|SCARD|ZRANGE|ZCARD|XRANGE|XREVRANGE|XLEN)$/i;
 
 export const redisApi = {
   info: () => call<RedisInfo>("GET", "/v1/redis"),
   ...redisDatabasesApi,
   get: (id: string) => call<RedisDb>("GET", db(id)),
-  update: (id: string, settings: Partial<RedisSettings> & { name?: string }) => call<RedisDb>("PATCH", db(id), settings),
+  update: (id: string, settings: Partial<RedisSettings> & { name?: string; protected?: boolean }) => call<RedisDb>("PATCH", db(id), settings),
   remove: (id: string) => call<{ deleted: string }>("DELETE", db(id)),
-  branch: (id: string, name: string, at?: number) => call<RedisDb>("POST", `${db(id)}/branches`, { name, at }),
+  branch: (id: string, name: string, at?: number, archive?: string) => call<RedisDb>("POST", `${db(id)}/branches`, { name, at, archive }),
+  archives: (id: string) => callQuiet<RedisArchive[]>(`${db(id)}/archives`),
+  /** Never wakes it. */
+  groups: (id: string, names: boolean) => callQuiet<RedisGroups>(`${db(id)}/groups?names=${names}`),
+  /** Never wakes it. */
+  slow: (id: string, text: boolean) => callQuiet<RedisSlow>(`${db(id)}/slow?text=${text}`),
+  /** Wakes it, as a command does. */
+  keys: (id: string, { match = "", type = "", cursor = "0" }: { match?: string; type?: string; cursor?: string }) => call<RedisKeys>("GET", `${db(id)}/keys?${new URLSearchParams({ cursor, ...(match && { match }), ...(type && { type }) })}`),
+  command: (id: string, command: readonly string[]) => call<{ result: RedisReply; error?: undefined } | { error: string }>("POST", `${db(id)}/command`, { command }).catch((e) => Promise.reject(unheard(e, READS.test(command[0] ?? "")))),
   restore: (id: string, at: number) =>
     call<{ restored_to: number; previous_state: string }>("POST", `${db(id)}/restore`, { at }),
   rotatePassword: (id: string) => call<RedisDb>("POST", `${db(id)}/password`, {}),
@@ -185,24 +252,7 @@ export function formatDuration(s: number) {
   return `${s}s`;
 }
 
-/** Elapsed seconds, e.g. `47s`, `1m 47s`, `2h 5m`. */
-export function formatElapsed(s: number) {
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-}
-
 export { formatCount } from "./format-count";
-
-/** Hide the password in a `redis://` URL. */
-export function maskRedisUrl(url: string) {
-  return url.replace(/^(rediss?:\/\/[^:]*:)[^@]+@/, "$1••••••••@");
-}
-
-export function maskToken(token: string) {
-  const i = token.indexOf("_", token.indexOf("_") + 1);
-  return i > 0 ? `${token.slice(0, i + 1)}••••••••` : "••••••••";
-}
 
 // ---------------------------------------------------------------------------------------------
 // Data API (Upstash REST protocol). Replies are requested as raw RESP2 so the console can show
@@ -363,7 +413,9 @@ export function dataApi(conn: Pick<RedisConnection, "rest_url" | "rest_token">) 
   };
 }
 
-/** Split a command line like redis-cli: whitespace, "double quotes" with escapes, 'single quotes'. */
+/** Split a command line like redis-cli: whitespace, "double quotes" with escapes, 'single quotes'. A
+ *  command is sent as text, so bytes written as `\xc3\xa9` are the text they spell, and ones that spell
+ *  none are refused rather than sent as something else. */
 export function splitArgs(line: string): string[] {
   const out: string[] = [];
   let i = 0;
@@ -379,9 +431,10 @@ export function splitArgs(line: string): string[] {
         while (i < line.length && line[i] !== q) {
           if (q === '"' && line[i] === "\\" && i + 1 < line.length) {
             const n = line[i + 1];
-            if (n === "x" && /^[0-9a-fA-F]{2}$/.test(line.slice(i + 2, i + 4))) {
-              cur += String.fromCharCode(parseInt(line.slice(i + 2, i + 4), 16));
-              i += 4;
+            const bytes = /^(\\x[0-9a-fA-F]{2})+/.exec(line.slice(i))?.[0];
+            if (bytes) {
+              cur += spelled(bytes);
+              i += bytes.length;
               continue;
             }
             cur += ({ n: "\n", r: "\r", t: "\t", b: "\b", a: "\x07" } as Record<string, string>)[n] ?? n;
@@ -395,7 +448,7 @@ export function splitArgs(line: string): string[] {
           }
           cur += line[i++];
         }
-        if (i >= line.length) throw new Error("unbalanced quotes");
+        if (i >= line.length) throw new Error("A quote is open. Close it and send it again.");
         i++;
       } else {
         cur += c;
@@ -405,6 +458,16 @@ export function splitArgs(line: string): string[] {
     out.push(cur);
   }
   return out;
+}
+
+/** The text a run of `\xNN` spells. */
+function spelled(run: string) {
+  const bytes = Uint8Array.from(run.split("\\x").slice(1), (h) => parseInt(h, 16));
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error("Bytes that aren't text, like \\xff, can't be sent from here, so nothing was sent. Use redis-cli for them.");
+  }
 }
 
 /** Quote a value like redis-cli does for bulk strings. */

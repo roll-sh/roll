@@ -139,3 +139,10 @@ export async function oneTimeKey(): Promise<{ public: string; open: (context: st
     },
   };
 }
+
+/** A pair for somebody to keep, as `roll secrets keygen --p256` makes one: what's sealed to `public` opens only with `secret`, which is never sent. */
+export async function sealPair(): Promise<{ public: string; secret: string }> {
+  const { p256 } = await noble();
+  const secret = p256.utils.randomSecretKey();
+  return { public: b64url(p256.getPublicKey(secret, false)), secret: b64url(secret) };
+}

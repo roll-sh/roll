@@ -1,0 +1,21 @@
+/* What an app may do in a bucket, on the canvas, in a service and in the bucket itself: it looks the same on all three. */
+.la-pick { display: grid; gap: 8px; min-width: 0; font-size: 13px; }
+.la-pick > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.la-pick button[role="radio"] { display: inline-flex; align-items: center; height: 28px; padding: 0 11px; border: 1px solid var(--line-3); border-radius: 8px; font-size: 12.5px; color: var(--soft); white-space: nowrap; cursor: pointer; transition: color 0.12s, border-color 0.12s, background-color 0.12s; }
+.la-pick button[role="radio"]:hover { color: var(--fg); background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.la-pick button[aria-checked="true"] { border-color: var(--accent); color: var(--fg); }
+.la-pick button[role="radio"]:disabled { border-style: dashed; color: var(--subtle); background: none; cursor: default; }
+.la-pick p { margin: 0; font-size: 12.5px; color: var(--muted); text-wrap: pretty; }
+.la-of { display: inline-flex; align-items: center; gap: 6px; height: 28px; margin-right: -8px; padding: 0 8px; border-radius: 7px; font-size: 13px; color: var(--muted); white-space: nowrap; cursor: pointer; transition: color 0.12s, background-color 0.12s; }
+.la-of:is(:hover, [data-popup-open]) { color: var(--fg); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.la-of:disabled { opacity: 0.5; cursor: default; }
+.la-of svg { width: 13px; height: 13px; color: var(--subtle); }
+.la-why { max-width: 270px; padding: 6px 8px 5px; font-size: 12px; line-height: 1.45; color: var(--muted); text-wrap: pretty; }
+.la-ask { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.la-ask button { height: 32px; padding: 0 12px; border-radius: 6px; font-size: 12.5px; color: var(--muted); white-space: nowrap; transition: color 0.12s, background-color 0.12s, opacity 0.12s; }
+.la-ask button:hover { color: var(--fg); background: color-mix(in oklab, var(--fg) 5%, transparent); }
+.la-ask .la-yes { margin-left: 4px; font-weight: 500; color: var(--bg); background: var(--fg); }
+.la-ask .la-yes:hover { color: var(--bg); background: var(--fg); opacity: 0.9; }
+@media (max-width: 640px), (pointer: coarse) {
+  .la-pick button[role="radio"], .la-of, .la-ask button { height: 40px; }
+}

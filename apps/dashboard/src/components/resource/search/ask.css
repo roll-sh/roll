@@ -1,0 +1,466 @@
+/* Questions to an index */
+.se-how {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 42px;
+  padding: 0 calc(var(--pad) - 9px);
+  border-top: 1px solid var(--line);
+}
+.se-how .ls-pick {
+  flex: 0 1 auto;
+  overflow: hidden;
+  min-width: 0;
+  margin: 0;
+  white-space: nowrap;
+}
+.se-how .ls-pick:first-child {
+  flex: none;
+  color: var(--fg);
+  font-weight: 520;
+}
+.se-how > span {
+  flex: 1;
+}
+.se-how .rp-place {
+  gap: 6px;
+  white-space: nowrap;
+}
+.se-how .rp-place[aria-expanded="true"]:not(.rp-more) {
+  color: var(--accent);
+}
+.se-tell {
+  width: 340px;
+  padding: 12px;
+  font-size: 13px;
+}
+.se-tell > div > div {
+  display: grid;
+  gap: 10px;
+  width: 100%;
+}
+.se-tell label,
+.se-apps label {
+  display: grid;
+  gap: 7px;
+  width: 100%;
+}
+.se-tell textarea.ls-text {
+  width: 100%;
+  height: auto;
+  padding: 8px 11px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.se-tell p {
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.se-talk {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.se-talk > p {
+  padding: 12px var(--pad);
+  color: var(--muted);
+}
+.se-talk > .se-own {
+  border-top: 0;
+}
+.se-talk > .se-own > p {
+  padding: 8px var(--pad);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+}
+.se-talk > div:not(.se-own) {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.se-talk > div:not(.se-own) > p {
+  align-self: end;
+  padding: 0 24px 22px;
+  font-size: 20px;
+  font-weight: 540;
+  letter-spacing: -0.03em;
+  text-align: center;
+  text-wrap: balance;
+}
+/* Nothing asked yet: the question stands in the upper third, and goes down once there's an answer. */
+.se-talk[data-new] > div:not(.se-own) {
+  flex: 0 1 26%;
+}
+.se-talk[data-new] > form {
+  margin-bottom: 14px;
+}
+.se-questions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 0 24px 20px;
+}
+.se-questions button {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+  transition:
+    color 120ms,
+    border-color 120ms;
+}
+.se-questions button:hover {
+  border-color: var(--line-3);
+  color: var(--fg);
+}
+.se-talk > div > ol {
+  align-content: start;
+  display: grid;
+  gap: 44px;
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 36px 24px 28px;
+}
+.se-talk > div > ol > li {
+  display: grid;
+  justify-items: start;
+  gap: 12px;
+  min-width: 0;
+  animation: se-asked 200ms var(--ease-out-soft);
+}
+@keyframes se-asked {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+.se-talk h3 {
+  font-size: 17px;
+  font-weight: 560;
+  letter-spacing: -0.02em;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.se-talk ol > li > p {
+  max-width: 100%;
+  color: var(--soft);
+  font-size: 15px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.se-talk ol > li > p > button {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  margin: 0 2px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: color-mix(in oklab, var(--kind) 20%, transparent);
+  color: var(--fg);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  vertical-align: 1px;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.se-talk ol > li > p > button:hover {
+  background: color-mix(in oklab, var(--kind) 38%, transparent);
+}
+.se-talk ol > li > p[data-note] {
+  color: var(--muted);
+  font-size: 13.5px;
+}
+.se-talk ol > li > p[role="alert"] {
+  color: var(--danger);
+  font-size: 13.5px;
+}
+.se-talk ol > li > small {
+  color: var(--subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.se-talk ol ul {
+  width: calc(100% + 20px);
+  margin: 4px -10px 0;
+}
+.se-talk ol ul > li {
+  border-radius: 8px;
+  opacity: 0.6;
+  transition: opacity 200ms;
+}
+.se-talk ol ul > li:is([data-cited], :hover, :focus-within) {
+  opacity: 1;
+}
+.se-talk ol ul > li > button {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 190px) minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.se-talk ol ul > li > button:hover {
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+.se-talk ol ul i {
+  color: var(--subtle);
+  font-size: 12px;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+.se-talk ol ul strong {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-talk ol ul > li > button > span {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-talk ol ul > li > button[aria-expanded="true"] > span {
+  visibility: hidden;
+}
+.se-talk ol ul > li > div {
+  display: grid;
+  gap: 10px;
+  padding: 2px 12px 14px 38px;
+  color: var(--soft);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  animation: rp-beside 160ms var(--ease-out-soft);
+}
+.se-talk ol ul > li > div > p:last-child {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  color: var(--subtle);
+  font-size: 12px;
+}
+.se-talk ol ul a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent);
+}
+.se-talk ol ul a svg {
+  width: 12px;
+}
+.se-talk > form {
+  position: relative;
+  flex: none;
+  width: calc(100% - 48px);
+  max-width: 712px;
+  margin: 0 auto 20px;
+}
+.se-talk > form textarea {
+  display: block;
+  field-sizing: content;
+  width: 100%;
+  min-height: 48px;
+  max-height: 200px;
+  padding: 13px 52px 12px 16px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  outline: none;
+  background: var(--raised);
+  color: var(--fg);
+  font-size: 14px;
+  line-height: 1.5;
+  resize: none;
+  scrollbar-width: thin;
+  transition: border-color 150ms;
+}
+.se-talk > form textarea::placeholder {
+  color: var(--subtle);
+}
+.se-talk > form textarea:focus {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+}
+.se-talk > form > button {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--line-2);
+  color: var(--fg);
+  cursor: pointer;
+  transition:
+    background-color 150ms,
+    color 150ms;
+}
+.se-talk > form > button[data-main]:not(:disabled) {
+  background: var(--fg);
+  color: var(--canvas);
+}
+.se-talk > form > button:disabled {
+  color: var(--subtle);
+  cursor: default;
+}
+.se-talk > form svg {
+  width: 16px;
+}
+.se-talk > form > button:not([data-main]) svg {
+  width: 11px;
+  fill: currentColor;
+}
+
+/* What apps ask for */
+.se-apps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.se-apps .ls-text {
+  width: 100%;
+}
+.se-apps p {
+  color: var(--muted);
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.se-apps p[role="alert"] {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.se-apps > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+/* What folds away in a form is as wide as the form. */
+.se-apps > div.ls-folded {
+  display: block;
+}
+.se-apps section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 18px;
+}
+.se-apps section > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.se-apps section .rp-place {
+  gap: 6px;
+}
+.se-apps pre {
+  max-height: 420px;
+  padding: 12px 14px;
+  overflow: hidden auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--soft);
+  font: 11.5px/18px var(--font-geist-mono);
+  scrollbar-width: thin;
+}
+/* Code needs more room than what else stands beside a page. */
+@container rb (width >= 760px) {
+  .se-talk + .rp-beside:has(pre) {
+    width: clamp(320px, 46cqw, 660px);
+  }
+}
+.se-apps h3 {
+  color: var(--subtle);
+  font-weight: 500;
+}
+.se-apps ul {
+  margin: 0 -10px;
+}
+.se-apps li {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+}
+.se-apps li:is(:hover, [aria-current]) {
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+.se-apps li > button:first-child {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  text-align: left;
+  cursor: pointer;
+}
+.se-apps li :is(span, small) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-apps li small {
+  color: var(--muted);
+  font-size: 12px;
+}
+@container rb (width < 760px) {
+  /* All of it in sight: what doesn't fit goes on a second line. */
+  .se-how {
+    flex-wrap: wrap;
+    height: auto;
+    padding-block: 3px;
+  }
+  .se-how .rp-place:not(.rp-more) {
+    padding: 0 9px;
+  }
+  .se-how .se-long {
+    display: inline;
+  }
+  .se-how .rp-more {
+    margin-left: auto;
+  }
+  .se-talk ol ul > li > button {
+    grid-template-columns: 18px minmax(0, 1fr);
+  }
+  .se-talk ol ul > li > button > span {
+    display: none;
+  }
+}
+@media (pointer: coarse) {
+  .se-talk > form textarea,
+  .se-apps .ls-text {
+    font-size: 16px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .se-talk *,
+  .se-apps * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

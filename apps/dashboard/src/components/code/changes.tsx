@@ -1,3 +1,4 @@
+import { openHref } from "@/components/resource/address";
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft, Database, ExternalLink, GitMergeConflict, ListOrdered, MemoryStick, MessageSquare, Trash2, X } from "lucide-react";
 import { usePollLoop } from "@/lib/use-poll-loop";
@@ -1180,7 +1181,7 @@ function PreviewPart({ change, busy, run, writer }: { change: Change; busy: stri
                       : "border border-line-2"
               }`}
             />
-            {p.state === "sleeping" ? "scaled to zero" : p.state}
+            {p.state === "sleeping" ? "asleep" : p.state}
           </span>
         )
       }
@@ -1212,7 +1213,7 @@ function PreviewPart({ change, busy, run, writer }: { change: Change; busy: stri
               {p.redis && (
                 <li className="flex items-center gap-2">
                   <MemoryStick className="size-3.5 text-subtle" />
-                  <Link href={`/dashboard/redis/${p.redis.db_id}`} className="font-mono hover:text-fg">
+                  <Link href={openHref(`redis:${p.redis.db_id}`)} className="font-mono hover:text-fg">
                     {p.redis.db_id}
                   </Link>
                   <span className="text-subtle">Redis branch</span>
@@ -1231,7 +1232,7 @@ function PreviewPart({ change, busy, run, writer }: { change: Change; busy: stri
         <div className="space-y-3">
           <p className="text-[12px] text-subtle">
             A preview runs this pull request from <span className="font-mono">roll.toml</span> with its own branch of the
-            repo&apos;s Postgres and Redis, and scales to zero when idle.
+            repo&apos;s Postgres and Redis, and goes to sleep when nobody uses it.
           </p>
           {open && writer && (
             <button onClick={() => run("preview", () => codeApi.createPreview(change.id))} disabled={busy !== null} className={btn}>

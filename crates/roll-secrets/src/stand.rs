@@ -23,8 +23,9 @@ impl Stand {
     /// Which environments are protected (a protection policy), for rules that leave them out.
     pub(crate) fn protected(&self) -> crate::access::Protected {
         let db = self.db.clone();
-        crate::access::Protected::of(move |project, env| {
-            db.read(|c| c.query_row("SELECT protected FROM environments WHERE project_id = ? AND slug = ?", [project, env], |r| r.get::<_, i64>(0)).optional()).ok().flatten().map(|p| p != 0)
+        crate::access::Protected::of(move |project| {
+            let envs = db.query("SELECT slug, protected FROM environments WHERE project_id = ?", [project], |r| Ok((r.get(0)?, Some(r.get::<_, i64>(1)? != 0)))).ok()?;
+            Some(envs.into_iter().collect())
         })
     }
 

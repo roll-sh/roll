@@ -1,0 +1,112 @@
+/* Import: what came from where, and the form beside it. */
+.ns-imports > button > svg:first-child {
+  color: var(--soft);
+}
+.ns-state[data-busy]::before {
+  background: var(--accent);
+}
+.ns-state[data-bad]::before {
+  background: var(--danger);
+}
+.ns-imports > button {
+  grid-template-columns: 15px minmax(0, 1fr) minmax(0, 220px) 132px 14px;
+}
+.ns-imports > p button,
+.ns-sources button {
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.ns-part {
+  display: block;
+  width: min(260px, 100%);
+  height: 4px;
+  margin: 7px 0 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+}
+.ns-part i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transform-origin: 0 0;
+  transition: transform 300ms ease-out;
+}
+.ns-runs .ns-part {
+  width: 100%;
+}
+.ns-sources {
+  max-width: 62ch;
+  padding: 14px 12px;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.ns-sources dl {
+  margin-top: 18px;
+}
+.ns-sources dt {
+  margin-top: 14px;
+  color: var(--fg);
+  font-weight: 520;
+}
+.ns-sources .rp-button {
+  margin-top: 24px;
+  color: var(--bg);
+  text-decoration: none;
+}
+.ns-imports .ns-sources .rp-button[data-main] svg {
+  color: inherit;
+  opacity: 1;
+}
+.ns-import .ls-choice {
+  justify-self: start;
+}
+.ns-new .ns-both {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: end;
+  gap: 10px;
+}
+.ns-both label {
+  display: grid;
+  min-width: 0;
+  gap: 7px;
+}
+.ns-import > .ls-folded {
+  display: block;
+  min-height: 0;
+}
+.ns-import .ls-folded > button {
+  height: 32px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ns-import .ls-folded > div {
+  padding: 8px 0 4px;
+}
+.ns-import .ls-folded .ns-code pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ns-facts code {
+  font: 12px/19px var(--font-geist-mono);
+  overflow-wrap: anywhere;
+}
+@container rb (max-width: 1100px) {
+  .ns-imports[data-narrow] > button {
+    grid-template-columns: 15px minmax(0, 1fr) 132px 14px;
+  }
+}
+@container rb (max-width: 675px) {
+  .ns-imports > button {
+    grid-template-columns: 15px minmax(0, 1fr) auto 14px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ns-part i {
+    transition: none;
+  }
+}

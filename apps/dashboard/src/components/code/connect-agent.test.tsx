@@ -102,7 +102,7 @@ describe("ConnectAgent and AccessTokens: a new token is shown once", () => {
     render(<OwnerTokens />);
     await screen.findByText("ci");
     const u = userEvent.setup();
-    await u.click(screen.getByRole("checkbox", { name: /Lockdown/ }));
+    await u.click(screen.getByRole("checkbox", { name: /what strangers wrote/ }));
     expect(snippet()).toHaveTextContent(/roll '\S+\/v1\/code\/mcp\?lockdown=1'/);
     await u.click(screen.getByRole("radio", { name: "JSON" }));
     expect(snippet()).toHaveTextContent(/"url": "\S+\/v1\/code\/mcp\?lockdown=1"/);

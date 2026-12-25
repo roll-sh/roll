@@ -50,6 +50,7 @@ impl Redis {
             rcfg.domain = Some(args.edge.hostnames().product_domain("redis"));
             rcfg.region = args.edge.region.clone();
         }
+        rcfg.public_only = (clustered || args.edge.enabled) && !args.redis_allow_private;
         let tls = match (&args.redis_tls_cert, &args.redis_tls_key) {
             (Some(c), Some(k)) => Some(redis_server::net::tls_acceptor(&std::fs::read(c)?, &std::fs::read(k)?)?),
             _ => None,

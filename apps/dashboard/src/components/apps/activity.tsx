@@ -1,47 +1,10 @@
-import { useEffect, useState } from "react";
-import { appsApi, type AppEvent, type AuditChange } from "@/lib/apps-api";
-import { Connecting, LoadError, Panel } from "../ui";
-import { clock, message } from "./shared";
+import { type AppEvent } from "@/lib/apps-api";
 
 /** A setting's value as one short line: none for null, a string as it is, the rest as JSON. */
 export function shownValue(v: unknown): string {
   if (v === null || v === undefined) return "none";
   if (typeof v === "string") return v === "" ? '""' : v;
   return JSON.stringify(v);
-}
-
-/** What an entry's `data.changes` says, a line each: a plain setting's before → after, the rest
- *  (a secret, a long value) by its key only. */
-export function auditChanges(e: AppEvent): { key: string; before?: string; after?: string }[] {
-  const changes = e.data?.changes;
-  if (!Array.isArray(changes)) return [];
-  return (changes as AuditChange[])
-    .filter((c) => c && typeof c.key === "string")
-    .map((c) => ("before" in c || "after" in c ? { key: c.key, before: shownValue(c.before), after: shownValue(c.after) } : { key: c.key }));
-}
-
-/** An audit entry's settings, a line each: before → after, or "changed" for one shown by key. */
-export function ChangeLines({ event }: { event: AppEvent }) {
-  const changes = auditChanges(event);
-  if (changes.length === 0) return null;
-  return (
-    <ul className="mt-1 space-y-0.5 font-mono text-[11.5px]">
-      {changes.map((c) => (
-        <li key={c.key} className="flex min-w-0 gap-2">
-          <span className="shrink-0 text-subtle">{c.key}</span>
-          {c.before === undefined ? (
-            <span className="text-subtle">changed</span>
-          ) : (
-            <span className="min-w-0 truncate" title={`${c.before} → ${c.after}`}>
-              <span className="text-muted">{c.before}</span>
-              <span className="px-1.5 text-subtle">→</span>
-              <span className="text-fg">{c.after}</span>
-            </span>
-          )}
-        </li>
-      ))}
-    </ul>
-  );
 }
 
 /** Names shown in a sentence before "and N more" (the whole list is the sentence's title). */
@@ -136,7 +99,7 @@ export function describe(e: AppEvent, all = false): string {
     case "scale.in":
       return `scaled ${e.kind === "scale.out" ? "out" : "in"} from ${String(d.from ?? "")} to ${String(d.to ?? "")} instances${where} (${String(d.reason ?? "")})`;
     case "cron.failed":
-      return `saw a scheduled run fail${where}${d.exit_code != null ? ` (exit ${String(d.exit_code)})` : ""}`;
+      return `saw ${d.schedule ? String(d.schedule) : "a scheduled run"} fail${where}${d.exit_code != null ? ` (exit ${String(d.exit_code)})` : ""}`;
     case "job.failed":
       return `saw a job fail${where}${d.exit_code != null ? ` (exit ${String(d.exit_code)})` : ""}`;
     case "alert.metric":
@@ -157,6 +120,7 @@ export function describe(e: AppEvent, all = false): string {
     case "alert.latency":
     case "alert.capacity":
     case "alert.log": {
+      if (d.share !== undefined) return `alerted: ${String(d.share)}% of ${String(d.requests ?? "")} requests took longer than ${String(d.seconds ?? "")} s (the alert is at ${String(d.threshold ?? "")}%)${where}`;
       // Each alert's unit: a share of the memory limit, of requests, milliseconds, or lines.
       const unit = e.kind === "alert.latency" ? " ms" : e.kind === "alert.log" ? " lines" : "%";
       const what = { "alert.memory": "memory", "alert.cpu": "CPU", "alert.errors": "5xx answers", "alert.latency": "p95 latency", "alert.capacity": "requests over capacity", "alert.log": `lines matching ${String(d.pattern ?? "")}` }[e.kind];
@@ -174,7 +138,10 @@ export function describe(e: AppEvent, all = false): string {
       return `built a deployment that waits to go live${where}`;
     case "error.new":
       return `saw a new error${where}: ${String(d.name ?? "an error")}`;
+    case "audit.schedule.run":
+      return `ran ${String(d.schedule ?? "a schedule")}${where}, before it was due`;
     case "alert.resolved":
+      if (d.alert === "cron.failed") return d.removed ? `stopped watching ${String(d.schedule ?? "its schedule")}, which doesn't run any more${where}` : `saw ${String(d.schedule ?? "its schedule")} work again${where}`;
       if (d.alert === "alert.route") return `cleared the ${d.method ? `${String(d.method)} ` : ""}${String(d.route ?? "")} ${d.kind === "latency" ? "latency" : "5xx"} alert${where}`;
       return `cleared the ${String(d.alert ?? "alert.").slice(6)} alert${where}`;
     case "domain.active":
@@ -205,125 +172,4 @@ export function describe(e: AppEvent, all = false): string {
     default:
       return e.kind.replace(/^audit\./, "");
   }
-}
-
-/** A service's audit log: who changed what (variables by name, never their values), the people's
- *  part of its events (the Events tab has the rest). */
-export function ActivityPanel({ service }: { service: string }) {
-  const [events, setEvents] = useState<AppEvent[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const load = () =>
-    appsApi.activity(service).then(
-      (e) => {
-        setEvents(e);
-        setError(null);
-      },
-      (e: unknown) => setError(message(e)),
-    );
-  useEffect(() => {
-    void load();
-  }, [service]);
-  return (
-    <Panel title="Audit log">
-      {events === null && error ? (
-        <LoadError what="its audit log" error={error} onRetry={() => void load()} />
-      ) : events === null ? (
-        <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
-      ) : events.length === 0 ? (
-        <p className="px-5 py-4 text-[13px] text-muted">Nothing changed yet. Who changed settings, variables, environments, domains and links shows here (90 days); the Events tab has deploys, alerts and the rest.</p>
-      ) : (
-        <ul className="max-h-80 divide-y divide-line overflow-auto">
-          {events.map((e) => {
-            const who = typeof e.data?.actor === "string" ? (e.data.actor as string) : null;
-            return (
-              <li key={e.seq} className="flex gap-3 px-5 py-2 text-[12.5px] max-sm:flex-wrap max-sm:gap-y-0.5">
-                <span className="shrink-0 font-mono text-[11.5px] text-subtle tabular-nums max-sm:basis-full">{clock(e.at, true)}</span>
-                <span className="min-w-0 flex-1">
-                  <span className="text-fg">{who ?? "the operator"}</span> <Sentence event={e} />
-                  <ChangeLines event={e} />
-                </span>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </Panel>
-  );
-}
-
-/**
- * A service's timeline (Render's Events): what roll did and saw (deploys, failures, crash loops,
- * alerts, domains) and what people changed, newest first, refreshed as it changes.
- */
-export function EventsTab({ service, changed }: { service: string; changed: string }) {
-  const [events, setEvents] = useState<AppEvent[] | null>(null);
-  // Older pages read so far, and whether there may be more (a page comes back full).
-  const [older, setOlder] = useState<AppEvent[]>([]);
-  const [more, setMore] = useState(false);
-  useEffect(() => {
-    appsApi.activity(service, true).then(
-      (e) => {
-        setEvents(e);
-        setOlder([]);
-        setMore(e.length >= PAGE);
-      },
-      () => setEvents([]),
-    );
-  }, [service, changed]);
-  const all = [...(events ?? []), ...older];
-  const back = () => {
-    const last = all[all.length - 1];
-    if (!last) return;
-    appsApi.activity(service, true, last.seq).then((e) => {
-      setOlder((o) => [...o, ...e]);
-      setMore(e.length >= PAGE);
-    });
-  };
-  return (
-    <Panel title="Events">
-      {events === null ? (
-        <div className="px-5 py-4 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
-      ) : events.length === 0 ? (
-        <p className="px-5 py-4 text-[13px] text-muted">Nothing yet. Deploys, failures, crash loops, alerts, domains and changes people make show here.</p>
-      ) : (
-        <ul className="divide-y divide-line">
-          {all.map((e) => {
-            const bad = /failed|crash_loop|alert\.|expired|spend\.limit/.test(e.kind);
-            const who = e.kind.startsWith("audit.") ? (typeof e.data?.actor === "string" ? (e.data.actor as string) : "the operator") : "roll";
-            return (
-              // On a phone its time is a row above it (beside, it took a third of the width).
-              <li key={e.seq} className="flex gap-3 px-5 py-2.5 text-[12.5px] max-sm:flex-wrap max-sm:gap-y-0.5">
-                <span className="shrink-0 font-mono text-[11.5px] text-subtle tabular-nums max-sm:basis-full">{clock(e.at, true)}</span>
-                <i className={`mt-1.5 size-1.5 shrink-0 rounded-full ${bad ? "bg-danger" : who === "roll" ? "bg-subtle" : "bg-accent"}`} />
-                <span className="min-w-0 flex-1 break-words">
-                  <span className="text-fg">{who}</span> <Sentence event={e} />
-                </span>
-              </li>
-            );
-          })}
-          {more && (
-            <li className="px-5 py-2.5">
-              <button type="button" className="text-[12px] text-muted hover:text-fg" onClick={back}>
-                Older events
-              </button>
-            </li>
-          )}
-        </ul>
-      )}
-    </Panel>
-  );
-}
-
-/** A page of the timeline (the API's). */
-const PAGE = 200;
-
-/** An event's sentence; one that names fewer than it changed has all of them as its title. */
-export function Sentence({ event }: { event: AppEvent }) {
-  const short = describe(event);
-  const full = describe(event, true);
-  return (
-    <span className="text-muted" title={full !== short ? full : undefined}>
-      {short}
-    </span>
-  );
 }

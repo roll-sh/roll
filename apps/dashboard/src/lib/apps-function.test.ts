@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { functionProblem, importsOf, MAX_FILE_BYTES, MAX_FILES, parseHeaders, shownBody, STARTER, withImports } from "./apps-function";
+import { functionProblem, importsOf, MAX_FILE_BYTES, MAX_FILES, parseHeaders, STARTER, withImports } from "./apps-function";
 
 describe("a function's files", () => {
   it("are refused before upload where rolld would refuse them", () => {
@@ -57,9 +57,4 @@ describe("a request's headers", () => {
     expect(parseHeaders("bad name: x")).toMatch(/isn't/);
   });
 
-  it("show a JSON answer indented, and anything else, or a cut one, as it came", () => {
-    expect(shownBody({ "content-type": "application/json; charset=utf-8" }, '{"a":1}', false)).toBe('{\n  "a": 1\n}');
-    expect(shownBody({ "content-type": "application/json" }, '{"a":', true)).toBe('{"a":');
-    expect(shownBody({ "content-type": "text/plain" }, '{"a":1}', false)).toBe('{"a":1}');
-  });
 });

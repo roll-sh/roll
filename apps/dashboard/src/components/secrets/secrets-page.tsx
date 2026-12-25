@@ -85,7 +85,7 @@ export function SecretsPage({ id, search }: { id: string; search: Search }) {
   const project = ws.projects.find((p) => p.id === id);
   // Its tab names the project, as a project's other tabs do ("Members · shop").
   useTitle(project ? `Secrets · ${project.name}` : null);
-  if (!project) return <MissingProject crumb="Secrets" to={(p) => secretsHref(p)} />;
+  if (!project) return <MissingProject id={id} crumb="Secrets" to={(p) => secretsHref(p)} />;
   return <Surface key={project.id} project={project} search={search} />;
 }
 
@@ -320,7 +320,6 @@ function ViewsBar({ env, view, loading, onShortcuts }: { env: string | null; vie
             ))}
           </optgroup>
         </select>
-        <ChevronDown aria-hidden className="pointer-events-none absolute right-2 size-3.5 text-muted" />
       </label>
     </div>
     <nav className="flex h-11 shrink-0 items-center gap-1 overflow-x-auto scroll-fade-x border-b border-line px-2 [scrollbar-width:none] max-md:hidden" aria-label="Secrets views">

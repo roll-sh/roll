@@ -1131,16 +1131,17 @@ function SecretRow({
         </div>
       </div>
       {rotating && (
-        <div className="fade-in mx-2 mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-line-2 bg-panel px-3 py-2 text-[12px] inset-shadow-highlight" role="alertdialog" aria-label={`Rotate ${s.key}`}>
+        <div className="fade-in mx-2 mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-line-2 bg-panel px-3 py-2 text-[12px] inset-shadow-highlight" role="alertdialog" aria-label={`Rotate ${s.key}`} onKeyDown={(e) => e.repeat && e.preventDefault()}>
           <RotateCw className="size-3.5 shrink-0 text-muted" />
           <span className="min-w-0 flex-1 text-muted">
             {credential.length > 1 ? `Rotates ${credential.join(" and ")}: they share one credential.` : `Rotates ${s.key}.`}{" "}
             {s.link?.mode === "managed" ? `The old credential keeps working for ${grace} minutes, so running services can read the new one.` : "The resource's old password stops working now."}
           </span>
-          <button onClick={() => setRotating(false)} className={ghost}>
+          {/* Enter twice from the menu changes nothing, and a held one never answers. */}
+          <button autoFocus onClick={() => setRotating(false)} className={ghost}>
             Keep
           </button>
-          <button autoFocus onClick={rotate} className={dangerButton}>
+          <button onClick={rotate} className={dangerButton}>
             Rotate
           </button>
         </div>

@@ -5,9 +5,13 @@
  * the same rate carried to its end.
  */
 
+import { openHref } from "@/components/resource/address";
+import { appLogo } from "./app-logo";
+import type { Logo } from "./logos";
+import type { Look } from "./look";
 import { resourceKey } from "./resource-key";
 import type { Upstream } from "./mcp-gateway-api";
-import { upstreamsApi } from "./mcp-upstreams";
+import { standingOf, upstreamsApi } from "./mcp-upstreams";
 import type { ProjectUsage, Service, TrafficEdge } from "./apps-api";
 import { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import type { Repo } from "./code-api";
@@ -16,29 +20,40 @@ import { hostLabel, hostName } from "./hosts";
 import type { NosqlDb } from "./nosql-api";
 import { DIALECT_LABEL, nosqlDatabasesApi } from "./nosql-databases";
 import type { RedisDb } from "./redis-api";
-import { redisDatabasesApi } from "./redis-databases";
+import { redisDatabasesApi, redisLook } from "./redis-databases";
 import type { SearchCluster } from "./search-api";
-import { clustersApi, formatCount } from "./search-clusters";
-import { ApiError, api, call, callQuiet, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
+import { clustersApi, formatCount, searchLook } from "./search-clusters";
+import { ApiError, api, callQuiet, formatBytes, maskUri, streams, type Product, type Project as PgProject, type StreamInfo } from "./roll-api";
+import { unlessClosed } from "./not-open";
 import { qapi, type VHost } from "./queues-api";
 import type { Bucket } from "./storage-api";
+import { tasksServersApi, type TasksServer } from "./tasks-servers";
+import { productName } from "./access-approvals";
 import { groupDigits } from "./digits";
-import { bucketsApi } from "./storage-buckets";
-import { RESOURCE_KINDS, type PlacedResource, type ResourceKind } from "./workspace-api";
+import type { NotMetered, Spend } from "./numbers-api";
+import { bucketLook, bucketsApi, keeps } from "./storage-buckets";
+import { RESOURCE_KINDS, type PlacedResource, type ResourceKind, type SpendDays } from "./workspace-api";
 
-export type ResourceState = "online" | "idle" | "starting" | "failed" | "missing";
+/** `closed`: there, and only roll's own admins get an answer about it for now. */
+export type ResourceState = "online" | "idle" | "starting" | "failed" | "missing" | "off" | "closed";
 
 /** A resource as a canvas card and the inspector show it. */
 export interface ResourceView {
   kind: ResourceKind;
   ref: string;
   name: string;
+  /** The logo of what runs there, where it isn't its kind's: an app's framework, its image. */
+  logo?: Logo;
   /** A branch's parent (its `ref`, of the same kind): a preview's copy, a dev branch. */
   parent?: string;
+  /** The project its product says it's in (an app, an MCP server), also while no canvas shows it. */
+  project?: string;
   /** The line under the name: an address, an engine. */
   sub: string;
   state: ResourceState;
   stateLabel: string;
+  /** How it stands as its page says it, where that's more than `state`: its list says so, or the canvas asked (`components/workspace/looks.ts`). */
+  look?: Look;
   /** A small mono note after the state on the card ("$0.00/h" for a service asleep). */
   note?: string;
   /** Small mono figure on the card's right (memory, size, topics). */
@@ -47,6 +62,16 @@ export interface ResourceView {
   attached?: string;
   /** The card's figures, at most three: what a glance should answer for this kind. */
   stats: [string, string][];
+  /** What a card draws of it: what it holds right now. A branch's `from` is its place in the list of the one it was made from. */
+  holds?: { branches: { name: string; from: number | null }[] } | { used: number | null; of: number };
+  /** An app: when what's live there was deployed (unix ms), and what it was made from. */
+  live?: { at: number; revision?: string };
+  /** An app: the repository of roll's it's built from, by its full name. */
+  builds?: string;
+  /** An app: what it's linked to, as `kind:ref`. */
+  uses?: string[];
+  /** What's stored in it, in bytes, while its product says. */
+  bytes?: number | null;
   /** How to reach it, secrets masked. */
   connect?: string;
   /** What Copy puts on the clipboard: `connect` with its secret. */
@@ -59,6 +84,12 @@ export interface ResourceView {
   toDeploy?: string[];
   /** A service's newest deploy failed: `first` with nothing serving, `live` while an older one keeps serving. */
   deployFailed?: "first" | "live";
+  /** An app its project's spend limit stopped: it costs next to nothing until next month. */
+  capped?: true;
+  /** A repository that's another owner's now: its card stays under the name it had here. */
+  moved?: true;
+  /** `missing`, and there's no doubt: whoever looks would see it if it were there. `false`: roll can't tell whether what has its name is what was put here. */
+  over?: boolean;
 }
 
 export const KIND_LABEL: Record<ResourceKind, string> = {
@@ -76,7 +107,7 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
 };
 
 /** The product whose routes a kind's resources are: `mcp` (the MCP gateway) is on wherever roll's access is. */
-const KIND_PRODUCT: Record<ResourceKind, Product | "mcp"> = {
+export const KIND_PRODUCT: Record<ResourceKind, Product | "mcp"> = {
   postgres: "postgres",
   redis: "redis",
   stream: "streams",
@@ -101,19 +132,23 @@ function pg(p: PgProject): ResourceView {
   // Where the superuser doesn't sign in from outside, the branch's own role's (once it has one).
   const uri = p.tenant_superuser === false ? main?.app_connection_uri : main?.connection_uri;
   const state: ResourceState = !ep ? "idle" : ep.state === "running" ? "online" : ep.state === "starting" ? "starting" : "idle";
+  // Main first, then as they were made.
+  const branches = [...p.branches].sort((a, b) => Number(!!a.parent_id) - Number(!!b.parent_id) || a.created_at - b.created_at);
   return {
     kind: "postgres",
     ref: p.id,
     name: p.name,
     sub: `Postgres ${p.pg_version} · ${p.branches.length} ${p.branches.length === 1 ? "branch" : "branches"}`,
     state,
-    stateLabel: state === "online" ? "Running" : state === "starting" ? "Starting" : "Scaled to zero",
+    stateLabel: state === "online" ? "Running" : state === "starting" ? "Starting" : "Asleep",
     meta: ep ? `${ep.min_cu}–${ep.max_cu} CU` : "",
     stats: [
       ["compute", ep ? `${ep.min_cu}–${ep.max_cu} CU` : "—"],
       ["connections", ep ? String(ep.connections) : "0"],
       ["storage", main ? formatBytes(main.storage_bytes) : "—"],
     ],
+    bytes: main?.storage_bytes,
+    holds: { branches: branches.map((b) => ({ name: b.name, from: b.parent_id ? Math.max(0, branches.findIndex((o) => o.id === b.parent_id)) : null })) },
     connect: uri ? maskUri(uri) : undefined,
     copy: uri ?? undefined,
     // The page opens the project in its address, as roll MCP's links do.
@@ -129,24 +164,27 @@ function pg(p: PgProject): ResourceView {
 }
 
 function redis(d: RedisDb): ResourceView {
-  const active = d.status.state === "active";
+  const look = redisLook(d);
   return {
     kind: "redis",
     ref: d.id,
     name: d.name,
     parent: d.parent_id ?? undefined,
     sub: `${d.host}:${d.port}`,
-    state: active ? "online" : "idle",
-    stateLabel: active ? "Active" : "Scaled to zero",
+    state: look.tone === "bad" ? "failed" : d.status.state === "active" ? "online" : "idle",
+    stateLabel: look.says,
+    look,
     meta: d.status.used_memory != null ? formatBytes(d.status.used_memory) : `${d.max_memory_mb} MB max`,
     stats: [
       ["memory", d.status.used_memory != null ? formatBytes(d.status.used_memory) : "—"],
       ["keys", d.status.keys != null ? formatCount(d.status.keys) : "—"],
       ["limit", `${d.max_memory_mb} MB`],
     ],
+    bytes: d.status.used_memory,
+    holds: { used: d.status.used_memory ?? null, of: d.max_memory_mb * 1024 ** 2 },
     connect: maskRedis(d.redis_url),
     copy: d.redis_url,
-    href: `/dashboard/redis/${encodeURIComponent(d.id)}`,
+    href: openHref(`redis:${d.id}`),
     facts: [
       ["region", d.region],
       ["memory", `${d.max_memory_mb} MB max`],
@@ -172,7 +210,7 @@ function stream(s: StreamInfo): ResourceView {
       ["in", formatBytes(s.throughput.total_in_bytes)],
     ],
     connect: s.bootstrap,
-    href: `/dashboard/streams?stream=${encodeURIComponent(s.id)}`,
+    href: openHref(`stream:${s.id}`),
     facts: [
       ["region", s.region],
       ["topics", String(s.topics)],
@@ -191,19 +229,21 @@ function bucket(b: Bucket): ResourceView {
     parent: b.parent?.name,
     sub: b.endpoint,
     state: "online",
-    stateLabel: b.public ? "Public" : "Private",
-    meta: formatBytes(b.bytes),
+    stateLabel: bucketLook(b).says,
+    look: bucketLook(b),
+    meta: formatBytes(keeps(b)),
+    bytes: keeps(b),
     stats: [
       ["objects", formatCount(b.objects)],
-      ["size", formatBytes(b.bytes)],
+      ["size", formatBytes(keeps(b))],
       ["trash", `${b.recover_days} d`],
     ],
     connect: b.endpoint,
-    href: `/dashboard/storage/${encodeURIComponent(b.name)}`,
+    href: openHref(`bucket:${b.name}`),
     facts: [
       ["region", b.region],
       ["objects", groupDigits(b.objects)],
-      ["size", formatBytes(b.bytes)],
+      ["size", formatBytes(keeps(b))],
       // S3 reports a bucket that never had versioning as no status at all: that's "off", not "null".
       ["versioning", b.versioning ? String(b.versioning).toLowerCase() : "off"],
       ["trash", `${b.recover_days} days`],
@@ -219,16 +259,17 @@ function nosql(d: NosqlDb): ResourceView {
     name: d.name,
     parent: d.parent_id ?? undefined,
     sub: `${DIALECT_LABEL[d.dialect]} · ${d.endpoints.cql}`,
-    state: running ? "online" : "idle",
-    stateLabel: running ? "Running" : "Scaled to zero",
+    state: running ? "online" : d.state === "closed" ? "failed" : "idle",
+    stateLabel: running ? "Running" : d.state === "closed" ? "Closed" : "Asleep",
     meta: formatBytes(d.storage_bytes),
+    bytes: d.storage_bytes,
     stats: [
       ["storage", formatBytes(d.storage_bytes)],
       ["connections", String(d.connections)],
       ["datacenter", d.datacenter],
     ],
     connect: d.endpoints.cql,
-    href: `/dashboard/nosql/${encodeURIComponent(d.id)}`,
+    href: openHref(`nosql:${d.id}`),
     facts: [
       ["engine", DIALECT_LABEL[d.dialect]],
       ["datacenter", d.datacenter],
@@ -239,7 +280,7 @@ function nosql(d: NosqlDb): ResourceView {
 }
 
 function search(c: SearchCluster): ResourceView {
-  const loaded = c.status.state === "loaded";
+  const look = searchLook(c);
   const engine = c.flavor === "opensearch" ? "OpenSearch" : "Elasticsearch";
   return {
     kind: "search",
@@ -247,16 +288,18 @@ function search(c: SearchCluster): ResourceView {
     name: c.name,
     parent: c.parent_id ?? undefined,
     sub: `${engine} · ${c.host}:${c.port}`,
-    state: loaded ? "online" : "idle",
-    stateLabel: loaded ? "Loaded" : "Scaled to zero",
+    state: look.tone === "bad" ? "failed" : c.status.state === "loaded" ? "online" : "idle",
+    stateLabel: look.says,
+    look,
     meta: formatBytes(c.stored_bytes),
+    bytes: c.stored_bytes,
     stats: [
       ["indices", String(c.indices)],
       ["documents", formatCount(c.docs)],
       ["stored", formatBytes(c.stored_bytes)],
     ],
     connect: c.url,
-    href: `/dashboard/search/${encodeURIComponent(c.id)}`,
+    href: openHref(`search:${c.id}`),
     facts: [
       ["engine", engine],
       ["user", c.username],
@@ -304,20 +347,21 @@ function vhost(v: VHost): ResourceView {
   const asleep = v.state === "sleeping" || v.sleeping;
   return {
     kind: "queue",
-    ref: v.name,
+    ref: v.ref ?? v.name,
     // RabbitMQ's default vhost is named "/": alone, on a card or in a list, that reads as nothing.
     name: v.name === "/" ? "/ (default vhost)" : v.name,
     sub: maskUri(v.amqp_url),
     state: asleep ? "idle" : "online",
-    stateLabel: asleep ? "Scaled to zero" : "Running",
+    stateLabel: asleep ? "Asleep" : "Running",
     meta: formatBytes(v.stored_bytes),
+    bytes: v.stored_bytes,
     stats: [
       ["queues", String(v.queues)],
       ["messages", formatCount(v.messages_ready + v.messages_unacked)],
       ["connections", String(v.connections)],
     ],
     connect: maskUri(v.amqp_url),
-    href: `/dashboard/queues/queues?vhost=${encodeURIComponent(v.name)}`,
+    href: openHref(`queue:${v.name}`),
     facts: [
       ["queues", String(v.queues)],
       ["messages", String(v.messages_ready + v.messages_unacked)],
@@ -338,29 +382,36 @@ export function service(s: Service): ResourceView {
   const failedFirst = failed && !env?.active;
   const failedLive = failed && !!env?.active;
   // What wants its owner's eye, over the instances' state: crashing reads failed even between
-  // restarts, a capped project paused, maintenance said.
+  // restarts, a capped project paused, maintenance said. Nothing runs while its files are restored.
   const attention = env?.attention ?? [];
-  const flagged = attention.includes("crash_loop") ? ({ state: "failed", label: "Crashing" } as const) : attention.includes("capped") ? ({ state: "idle", label: "Paused (spend limit)" } as const) : attention.includes("paused") ? ({ state: "idle", label: "Paused" } as const) : attention.includes("maintenance") ? ({ state: "idle", label: "In maintenance" } as const) : null;
+  const flagged = attention.includes("restoring") ? ({ state: "starting", label: "Restoring" } as const) : attention.includes("crash_loop") ? ({ state: "failed", label: "Crashing" } as const) : attention.includes("capped") ? ({ state: "idle", label: "Paused (spend limit)" } as const) : attention.includes("paused") ? ({ state: "idle", label: "Paused" } as const) : attention.includes("maintenance") ? ({ state: "idle", label: "In maintenance" } as const) : null;
   const instances = s.run.min_instances === s.run.max_instances ? `${s.run.min_instances}` : `${s.run.min_instances}–${s.run.max_instances}`;
   return {
     kind: "service",
     ref: s.id,
     name: s.name,
+    logo: appLogo(s),
+    project: s.project,
+    ...(s.source.kind === "repo" && { builds: s.source.repo }),
+    uses: (s.links ?? []).map((l) => `${l.kind}:${l.ref}`),
     sub: hostOf(env?.url) || sourceLabel(s.source),
     // A deploy on its way is busy whatever the instances are doing.
     state: pending ? "starting" : failedFirst ? "failed" : (flagged?.state ?? instanceTone(st)),
-    stateLabel: pending ? `${latest.label}…` : failedFirst ? "Deploy failed" : `${flagged?.label ?? instanceStateLabel(st)}${failedLive ? " · last deploy failed" : ""}`,
+    stateLabel: pending ? `${latest.label}…` : failedFirst ? "Deploy failed" : `${flagged?.label ?? instanceStateLabel(st, s.run.type === "cron" && env)}${failedLive ? " · last deploy failed" : ""}`,
     ...(failedFirst ? { deployFailed: "first" as const } : failedLive ? { deployFailed: "live" as const } : {}),
+    ...(attention.includes("capped") && { capped: true as const }),
     // Asleep or frozen meters nothing: say so where the state is.
     note: !pending && (st === "stopped" || st === "suspended") ? "$0.00/h" : undefined,
-    meta: latest && !pending ? latest.label : `${instances} ${instances === "1" ? "instance" : "instances"}`,
+    // "Active" beside "Running" says nothing more.
+    meta: latest && !pending && env?.latest?.status !== "active" ? latest.label : "",
     stats: [
       ["instances", instances],
-      ["cpu", `${s.run.cpu} vCPU`],
-      ["memory", `${s.run.memory_mb} MB`],
+      ["CPU", `${s.run.cpu} vCPU`],
+      ["memory", s.run.memory_mb % 1024 ? `${s.run.memory_mb} MB` : `${s.run.memory_mb / 1024} GB`],
     ],
+    ...(env?.active ? { live: { at: env.active.created_at, ...(env.active.revision ? { revision: env.active.revision } : {}) } } : {}),
     connect: env?.url ?? undefined,
-    href: `/dashboard/apps/${encodeURIComponent(s.id)}`,
+    href: openHref(`service:${s.id}`),
     toDeploy: s.environments.filter((e) => e.needs_deploy && e.active && !e.ephemeral).map((e) => e.name),
     facts: [
       ["source", sourceLabel(s.source)],
@@ -372,22 +423,22 @@ export function service(s: Service): ResourceView {
 
 /** An upstream MCP server roll's gateway fronts, at home in a project: whose credential its calls carry and what's pinned. */
 export function mcpUpstream(u: Upstream): ResourceView {
-  const reviewed = u.reviewed_at !== null;
+  const is = standingOf(u);
   const auth = u.auth === "oauth" ? "each person's sign-in" : "the project's credential";
   return {
     kind: "mcp_upstream",
     ref: u.id,
     name: u.name,
+    project: u.project ?? undefined,
     sub: u.origin.replace(/^https?:\/\//, ""),
-    state: reviewed ? "online" : "idle",
-    stateLabel: reviewed ? "Reviewed" : "Not reviewed",
+    state: { good: "online", quiet: "idle", bad: "failed" }[is.tone] as ResourceState,
+    stateLabel: is.says,
     meta: `${u.tools.length} ${u.tools.length === 1 ? "tool" : "tools"}`,
     stats: [
       ["tools", String(u.tools.length)],
       ["calls carry", u.auth === "oauth" ? "each sign-in" : "project key"],
     ],
-    // Opened in MCP & access: its review for the project's admins, its tools for its members.
-    href: `/dashboard/access?mcp=${encodeURIComponent(u.id)}`,
+    href: openHref(`mcp_upstream:${u.id}`),
     facts: [
       ["origin", u.origin],
       ["calls carry", auth],
@@ -396,48 +447,56 @@ export function mcpUpstream(u: Upstream): ResourceView {
   };
 }
 
-function tenant(id: string): ResourceView {
-  // The tasks page is the `default` tenant's (`/v1/tasks`); another tenant's API takes its own key.
-  const own = id === "default";
+export function tasksServer({ id, name, path, parent }: TasksServer): ResourceView {
   return {
     kind: "tasks",
     ref: id,
-    name: id,
-    sub: `/t/${id}/v1/tasks`,
+    name,
+    parent,
+    sub: path,
     state: "online",
-    stateLabel: "Tenant",
+    stateLabel: "Ready",
     meta: "",
     stats: [],
-    href: own ? "/dashboard/tasks" : undefined,
-    facts: [["api", `/t/${id}/v1/tasks`]],
+    href: openHref(`tasks:${id}`),
+    facts: [["api", path]],
   };
 }
 
-/** A placed resource its product no longer has (deleted elsewhere), or, for a kind whose list the
- *  person was refused (`refused`) or that didn't answer (`unread`), one they can't see from here:
- *  never shown as deleted, so nobody tidies away a card everyone else still uses. */
-export function missing(p: { kind: ResourceKind; ref: string }, refused?: Set<ResourceKind>, unread?: Set<ResourceKind>): ResourceView {
+/** A placed resource its product no longer has (deleted elsewhere), or one that can't be seen from
+ *  here: its list was refused, didn't answer, or its product is off. Those are never shown as
+ *  deleted, so nobody tidies away a card everyone else still uses. A list has what its reader may
+ *  see: only roll's admins, and who's in the project it's at home in, know from it that it's gone.
+ *  Who may see a repository is said in the repository itself. */
+export function missing(p: { kind: ResourceKind; ref: string; home?: PlacedResource["home"] }, { refused, unread, off, coming }: { [k in "refused" | "unread" | "off" | "coming"]?: ReadonlySet<ResourceKind> }, last?: string, admin?: boolean): ResourceView {
+  // Most products call theirs by an id, and nobody knows one by that.
+  const name = last ?? ((p.kind === "queue" ? /^vh_[0-9a-f]{20}$/ : p.kind === "nosql" ? /^n[0-9a-z]{11}$/ : p.kind === "tasks" ? /^(default$|[a-z]{2,5}_)/ : /^[a-z]{2,5}_/).test(p.ref) && !["bucket", "repo"].includes(p.kind) ? KIND_LABEL[p.kind] : (p.ref.split("/").pop() ?? p.ref));
+  if (off?.has(p.kind)) return { kind: p.kind, ref: p.ref, name, sub: `This roll doesn't run ${productName(KIND_PRODUCT[p.kind])}`, state: "off", stateLabel: "Switched off", meta: "", stats: [], facts: [] };
+  // Its product hasn't answered yet, so it says nothing. The line under its name keeps its place.
+  if (coming?.has(p.kind)) return { kind: p.kind, ref: p.ref, name, sub: "\u00a0", state: "idle", stateLabel: "", meta: "", stats: [], facts: [] };
   if (refused?.has(p.kind) || unread?.has(p.kind)) {
     const admins = refused?.has(p.kind);
     return {
       kind: p.kind,
       ref: p.ref,
-      name: p.ref.split("/").pop() ?? p.ref,
+      name,
       sub: admins ? "for roll's admins for now" : "didn't answer just now",
-      state: "idle",
+      state: admins ? "closed" : "idle",
       stateLabel: admins ? "Admins only" : "Not read",
       meta: "",
       stats: [],
       facts: [],
     };
   }
+  const over = p.kind !== "repo" && (admin || p.home === "here");
   return {
     kind: p.kind,
     ref: p.ref,
-    name: p.ref.split("/").pop() ?? p.ref,
-    sub: "not found",
+    name,
+    sub: over ? "Not found any more" : "",
     state: "missing",
-    stateLabel: "Missing",
+    stateLabel: over ? "Missing" : "Can't be opened",
+    ...(over && { over }),
     meta: "",
     stats: [],
     href: "/dashboard",
@@ -454,10 +513,15 @@ export interface Inventory {
   refused?: Set<ResourceKind>;
   /** The kinds whose list failed otherwise (a 500, a timeout): not known, so not missing either. */
   unread?: Set<ResourceKind>;
+  /** The kinds whose product is off here (`/v1/info` doesn't name it, or its list is a 404): nothing of theirs is missing. */
+  off?: Set<ResourceKind>;
+  /** The kinds whose list isn't here yet (they're in `unread` too), while there's anything to wait for. */
+  coming?: Set<ResourceKind>;
 }
 
-/** One kind's resources, from its product's own list. */
-function listOf(k: ResourceKind): Promise<ResourceView[]> {
+/** One kind's resources, from its product's own list. One that isn't open to this person is asked once. */
+const listOf = (k: ResourceKind) => unlessClosed(KIND_PRODUCT[k], () => readList(k));
+function readList(k: ResourceKind): Promise<ResourceView[]> {
   switch (k) {
     case "postgres":
       return api.projects().then((l) => l.map(pg));
@@ -474,7 +538,7 @@ function listOf(k: ResourceKind): Promise<ResourceView[]> {
     case "queue":
       return qapi.vhosts().then((l) => l.map(vhost));
     case "tasks":
-      return callQuiet<{ tenants: string[] }>("/_roll/tenants").then((t) => t.tenants.map(tenant));
+      return tasksServersApi.list().then((l) => l.map(tasksServer));
     case "repo":
       return codeShell.repos().then((l) => l.map(repo));
     case "service":
@@ -484,10 +548,6 @@ function listOf(k: ResourceKind): Promise<ResourceView[]> {
       return upstreamsApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream));
   }
 }
-
-/** Kinds whose list failing says nothing: only the operator (or an admin's session) lists tasks'
- * tenants, and the MCP gateway's upstreams are on wherever roll's access is. */
-const QUIET = new Set<ResourceKind>(["tasks", "mcp_upstream"]);
 
 /** Some kinds' resources read again (the live feed named one this tab hasn't seen, or one whose
  * state flipped): `views` only of the kinds that were read. */
@@ -511,6 +571,9 @@ export async function loadKinds(kinds: Iterable<ResourceKind>): Promise<{ read: 
  * yet gets a card from the placement.
  */
 export function withProvisioning(view: ResourceView | undefined, r: PlacedResource): ResourceView | undefined {
+  // Whatever has its old name now isn't what was put here.
+  if (r.moved_at) return { kind: r.kind, ref: r.ref, name: r.ref.split("/").pop() ?? r.ref, sub: r.ref, state: "missing", stateLabel: "Moved to another owner", look: { says: "Moved to another owner", short: "Moved away", tone: "quiet" }, meta: "", stats: [], facts: [], moved: true, over: true };
+  if (r.deleted) return { kind: r.kind, ref: r.ref, name: r.ref, sub: r.ref, state: "missing", stateLabel: "Deleted", look: { says: "Deleted", short: "Deleted", tone: "quiet" }, meta: "", stats: [], facts: [], over: true };
   const p = r.provisioning;
   if (!p) return view;
   // Its product's own word wins over a `creating` that may be stale (a tell lost to a crash, until
@@ -520,34 +583,62 @@ export function withProvisioning(view: ResourceView | undefined, r: PlacedResour
   return p.state === "creating" ? { ...base, state: "starting", stateLabel: "Creating" } : { ...base, state: "failed", stateLabel: "Failed", attached: p.error ?? base.attached };
 }
 
-/** Every resource of every product this rolld runs. Off products are skipped. */
-export async function loadInventory(): Promise<Inventory> {
-  const products = await api.info().then(
-    (i) => new Set(i.products),
-    () => null,
+/** The kinds whose product this rolld doesn't run. None while it doesn't say. */
+const kindsOff = () =>
+  api.info().then(
+    (i) => {
+      const on = new Set<string>(i.products).add("mcp");
+      return new Set(RESOURCE_KINDS.filter((k) => !on.has(KIND_PRODUCT[k])));
+    },
+    () => new Set<ResourceKind>(),
   );
-  const on = (k: ResourceKind) => !products || KIND_PRODUCT[k] === "mcp" || products.has(KIND_PRODUCT[k] as Product);
+
+/** Every resource of every product this rolld runs. Off products are skipped. `tell` hears before the first list and with each one: what it's given says what's here by then. */
+export async function loadInventory(tell?: (soFar: () => Inventory) => void): Promise<Inventory> {
+  const off = new Set(await kindsOff());
+  const on = (k: ResourceKind) => !off.has(k);
   // An MCP server is registered with its own form (the Add list's, for a project's admins), never
   // staged on a canvas: it counts as a kind only where a project has one.
   const kinds = new Set(RESOURCE_KINDS.filter((k) => on(k) && k !== "mcp_upstream"));
   const refused = new Set<ResourceKind>();
   const unread = new Set<ResourceKind>();
   // A product answers a signed-in person who isn't an admin 403 (`operator_only`; roll apps, the
-  // data products): none for them, not none at all. Any other failure is not knowing.
+  // data products): none for them, not none at all. A 404 is a product that's off. Any other
+  // failure is not knowing.
   const failed = (k: ResourceKind) => (e: unknown) => {
-    if ((e as { status?: unknown } | null)?.status === 403) refused.add(k);
-    else unread.add(k);
+    const status = (e as { status?: unknown } | null)?.status;
+    (status === 403 ? refused : status === 404 ? off : unread).add(k);
     return [];
   };
-  const lists = await Promise.all(RESOURCE_KINDS.map((k) => (k === "mcp_upstream" || on(k) ? listOf(k).catch(QUIET.has(k) ? () => [] : failed(k)) : [])));
-  const views = lists.flat();
+  // Asked beside the lists.
+  const previews = on("repo") && callQuiet<{ id: string; resources?: { kind: string; parent: string; ref: string | null }[] }[]>("/v1/previews").catch(() => null);
+  const lists = new Map<ResourceKind, ResourceView[]>();
+  const all = () => RESOURCE_KINDS.flatMap((k) => lists.get(k) ?? []);
+  const soFar = (): Inventory => {
+    const coming = new Set(RESOURCE_KINDS.filter((k) => !lists.has(k)));
+    return {
+      views: new Map(all().map((v) => [resourceKey(v), v])),
+      // What this person may make: a kind they're refused, or that's off, isn't offered (Add, the canvas's bar, a new project).
+      kinds: new Set([...kinds].filter((k) => !refused.has(k) && !off.has(k))),
+      refused: new Set(refused),
+      unread: new Set([...unread, ...coming]),
+      off: new Set(off),
+      coming,
+    };
+  };
+  tell?.(soFar);
+  await Promise.all(
+    RESOURCE_KINDS.map(async (k) => {
+      lists.set(k, on(k) ? await listOf(k).catch(failed(k)) : []);
+      tell?.(soFar);
+    }),
+  );
   // Previews' own copies of a project's resources, of every kind: a preview lists its copies with
   // their parents, and an earlier push's copy carries the preview's name (`pv-<id>-<revision>`).
   // Only the previews the caller reads; a list refused or off says nothing.
-  if (on("repo")) await callQuiet<{ id: string; resources?: { kind: string; parent: string; ref: string | null }[] }[]>("/v1/previews").then((list) => copiesOf(views, list), () => {});
-  // What this person may make: a kind they're refused isn't offered (Add, the canvas's bar, a new project).
-  for (const k of refused) kinds.delete(k);
-  return { views: new Map(views.map((v) => [resourceKey(v), v])), kinds, refused, unread };
+  const copies = await previews;
+  if (copies) copiesOf(all(), copies);
+  return { ...soFar(), coming: undefined };
 }
 
 /** Sets `parent` on the views that are a preview's copies, from the previews list (see `loadInventory`). */
@@ -579,11 +670,11 @@ export function resourcesByProduct(inv: Inventory): Record<string, { id: string;
   return out;
 }
 
-/** What can be made from the canvas (a repository and a service have their own sheets). */
-export const CREATABLE: ResourceKind[] = ["service", "postgres", "redis", "nosql", "search", "stream", "bucket"];
+/** What a new project can start with, in Add's order; `service` is the person's own code, which Add asks for. */
+export const CREATABLE: ResourceKind[] = ["service", "postgres", "redis", "bucket", "queue", "stream", "search", "nosql", "tasks"];
 
 export const KIND_BLURB: Record<ResourceKind, string> = {
-  postgres: "Branches, scales to zero",
+  postgres: "A database you can branch",
   redis: "Cache, queues, pub/sub",
   nosql: "ScyllaDB / Cassandra",
   search: "Elasticsearch-compatible",
@@ -592,45 +683,53 @@ export const KIND_BLURB: Record<ResourceKind, string> = {
   queue: "RabbitMQ-compatible, run by roll",
   tasks: "Messages, schedules, workflows",
   repo: "From GitHub, or new on roll",
-  service: "Your code, scales to zero",
+  service: "Your code, on a URL",
   mcp_upstream: "An MCP server roll fronts",
 };
 
 /** What a new resource of `kind` would be called in `project` (unique among `taken`). */
 export function suggestName(kind: ResourceKind, project: string, taken: Set<string>) {
   const base = `${project}-${{ postgres: "db", redis: "cache", nosql: "nosql", search: "search", stream: "events", bucket: "files", queue: "jobs", tasks: "tasks", repo: "repo", service: "web", mcp_upstream: "mcp" }[kind]}`;
-  let name = base;
-  for (let i = 2; taken.has(name); i++) name = `${base}-${i}`;
-  return name;
+  return taken.has(base) ? nextName(base, taken) : base;
+}
+/** The next one like it that's free: `shop-cache-3` after `shop-cache-2`. */
+export function nextName(name: string, taken: ReadonlySet<string>) {
+  const base = name.replace(/-\d+$/, "").slice(0, 29);
+  for (let i = 2; ; i++) if (!taken.has(`${base}-${i}`)) return `${base}-${i}`;
 }
 
-/** Creates the resource in its product and returns its ref. `projectId`: the project it's made
- * from, for a product whose creates a member's role there decides (Postgres, Redis, search). */
-/** A new API key for a tasks tenant other than `default` (with the node's admin token): its
- * `token` is shown once. Such a tenant's API takes only its own keys. */
-export const tenantKey = (tenant: string) =>
-  call<{ id: string; name: string; token: string }>("POST", `/_roll/tenants/${encodeURIComponent(tenant)}/keys`, { name: `dashboard ${new Date().toISOString().slice(0, 10)}` });
+/** What a new one is asked to be, beside its name, that can't be changed once it's made. What's left out is roll's own choice. */
+export type Like = { pg_version?: number; dialect?: NosqlDb["dialect"]; datacenter?: string; rack?: string; cluster_name?: string; queue_type?: string };
 
-export async function createResource(kind: ResourceKind, name: string, projectId?: string): Promise<string> {
+/** What a create answers when the thing was made and couldn't be put in its project: why, in a sentence. */
+export const outsideWhy = (answer: object) => (answer as { workspace_error?: string }).workspace_error?.replace(/^(created|restored), but not put in the workspace project: /, "");
+
+/** Creates the resource in its product: its ref, and why it isn't in the project where rolld says so. `projectId`: the
+ * project it's made in, which every product is told: a member's role there decides, and its people get in. */
+export async function createResource(kind: ResourceKind, name: string, projectId?: string, { pg_version, queue_type, ...nosql }: Like = {}): Promise<{ ref: string; outside?: string }> {
+  const is = (ref: string, answer: object) => ({ ref, outside: outsideWhy(answer) });
+  const id = <T extends { id: string }>(made: T) => is(made.id, made);
   switch (kind) {
     case "postgres":
-      return (await api.createProject(name, undefined, projectId)).id;
+      return id(await api.createProject(name, pg_version, projectId));
     case "redis":
-      return (await redisDatabasesApi.create(name, {}, projectId)).id;
+      return id(await redisDatabasesApi.create(name, {}, projectId));
     case "stream":
-      return (await streams.create(name)).id;
-    case "bucket":
-      return (await bucketsApi.createBucket(name)).name;
+      return id(await streams.create(name, projectId));
+    case "bucket": {
+      const made = await bucketsApi.createBucket(name, {}, projectId);
+      return is(made.name, made);
+    }
     case "nosql":
-      return (await nosqlDatabasesApi.create({ name })).id;
+      return id(await nosqlDatabasesApi.create({ name, ...nosql }, projectId));
     case "search":
-      return (await clustersApi.create(name, {}, projectId)).id;
-    case "queue":
-      await qapi.createVhost({ name });
-      return name;
+      return id(await clustersApi.create(name, {}, projectId));
+    case "queue": {
+      const made = await qapi.createVhost({ name, default_queue_type: queue_type }, projectId);
+      return is(made.ref ?? made.name, made);
+    }
     case "tasks":
-      await call("POST", "/_roll/tenants", { id: name });
-      return name;
+      return id(await tasksServersApi.create(name, projectId));
     case "repo":
       throw new Error("A repository is added with its own sheet: Add, then Repository.");
     case "service":
@@ -642,8 +741,8 @@ export async function createResource(kind: ResourceKind, name: string, projectId
 
 // ── this month's spend ──
 
-/** Dollars as a bill shows them: cents, and whole dollars from $1,000. */
-export const usd = (n: number) => (n >= 1000 ? `$${groupDigits(Math.round(n))}` : `$${n.toFixed(2)}`);
+/** Dollars as a bill shows them: cents, and whole dollars from $1,000. Less than a cent is still something. */
+export const usd = (n: number) => (n > 0 && n < 0.005 ? "less than $0.01" : n >= 1000 ? `$${groupDigits(Math.round(n))}` : `$${n.toFixed(2)}`);
 
 export interface Month {
   /** Days of the month so far, today included. */
@@ -657,23 +756,32 @@ export interface Month {
 // its name from a list (it was `toLocaleString` with options: a date formatter built every call,
 // and the first one loads the locale's data, about 30 ms of every page's start).
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-let lastMonth: { day: string; month: Month } | null = null;
+let lastMonth: { day: number; month: Month } | null = null;
 
+/** The month everything is billed by: UTC's, wherever somebody looks from. */
 export function monthOf(now: Date): Month {
-  const day = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  const day = Math.floor(now.getTime() / 86_400_000);
   if (lastMonth?.day === day) return lastMonth.month;
-  const days = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  const label = MONTHS[now.getMonth()];
-  const month = { elapsed: now.getDate(), days, label, end: `${label.slice(0, 3)} ${days}` };
+  const days = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
+  const label = MONTHS[now.getUTCMonth()];
+  const month = { elapsed: now.getUTCDate(), days, label, end: `${label.slice(0, 3)} ${days}` };
   lastMonth = { day, month };
   return month;
 }
 
 /** The month's total at the rate so far. */
 export const projectMonth = (spent: number, m: Month) => (m.elapsed ? (spent / m.elapsed) * m.days : spent);
+/** What the month comes to by its end. `said` is the server's own word, which is null until it has a full day to go by. Without one it's the rate so far, and the month's first day is too short for that. */
+export const monthEnds = (spent: number, m: Month, said?: number | null) => (said !== undefined ? said : m.elapsed > 1 ? projectMonth(spent, m) : null);
 
 /** Whether a kind has a bill of its own (the rest are counted in what they use). */
 export const metered = (kind: ResourceKind) => kind !== "queue" && kind !== "tasks" && kind !== "repo" && kind !== "mcp_upstream";
+
+/**
+ * The kinds whose month is asked for one by one (`spentThisMonth`): all of them on a server without the one answer (`days`),
+ * and with it those it's without for now (`unread`) whose own page says this month's, so the card goes on saying the same.
+ */
+export const askedAlone = (days: SpendDays | null) => (kind: ResourceKind) => !days || (["postgres", "bucket", "service"].includes(kind) && days.unread.includes(KIND_PRODUCT[kind]));
 
 // A project's month is one read for all its services (each placed service asked for it).
 const projectMonths = new Map<string, { at: number; usage: Promise<ProjectUsage> }>();
@@ -686,35 +794,56 @@ function usageOfProject(project: string) {
   return usage;
 }
 
-/** This month's spend so far on one resource, in USD (0 for kinds without a bill). A service's is
+/** This month so far in USD. `ends` is the server's own word on the month's end (`monthEnds`), from the products that have one. */
+export interface Spent {
+  usd: number;
+  ends?: number | null;
+}
+
+/**
+ * What a thing's own page says it cost this month (docs/numbers.md, "Spend"), so its card says the same. A server without that
+ * answer has it in its `usage`, asked for at the same time where that's likely (`older`).
+ */
+async function billed(of: string, usage: () => Promise<number>, older?: boolean): Promise<Spent> {
+  const used = older ? usage() : undefined;
+  used?.catch(() => {});
+  const spend = await callQuiet<Spend<string> | NotMetered>(`${of}/spend`).catch((e: unknown) => {
+    // Without the route a signed-in person hears 403, only an admin 404.
+    if (!(e instanceof ApiError && [403, 404].includes(e.status))) throw e;
+  });
+  if (!spend) return { usd: await (used ?? usage()) };
+  return spend.metered ? { usd: spend.total_usd, ends: spend.projected_usd } : { usd: 0, ends: 0 };
+}
+
+/** This month's spend so far on one resource (0 for kinds without a bill). A service's is
  *  every environment's and its previews' (what its bill counts), read from its project's month;
- *  without the project, its production's. */
-export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, project?: string): Promise<number> {
+ *  without the project, its production's. `older`: the server has no answer for everything at once. */
+export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, project?: string, older?: boolean): Promise<Spent> {
   const days = m.elapsed;
   switch (kind) {
     case "postgres":
-      return (await api.usage(ref, days)).total_usd;
+      return billed(`/v1/projects/${encodeURIComponent(ref)}`, async () => (await api.usage(ref, days)).total_usd, older);
     case "redis":
-      return (await redisDatabasesApi.usage(ref, days)).cost.total_usd;
+      return { usd: (await redisDatabasesApi.usage(ref, days)).cost.total_usd };
     case "nosql":
-      return (await nosqlDatabasesApi.usage(ref, days)).cost.total_usd;
+      return { usd: (await nosqlDatabasesApi.usage(ref, days)).cost.total_usd };
     case "search":
-      return (await clustersApi.usage(ref, days)).cost.total_usd;
+      return { usd: (await clustersApi.usage(ref, days)).month_usd };
     case "bucket":
-      return (await bucketsApi.usage(ref, days)).cost.total_usd;
+      return billed(`/v1/storage/buckets/${encodeURIComponent(ref)}`, async () => (await bucketsApi.usage(ref, days)).cost.total_usd, older);
     case "stream": {
       // Streams estimate a month from recent traffic; the part of it this month has used.
       const u = await streams.usage(ref, days * 24);
-      return (u.estimate.monthly_usd.total * m.elapsed) / m.days;
+      return { usd: (u.estimate.monthly_usd.total * m.elapsed) / m.days };
     }
     case "queue":
     case "tasks":
     case "repo":
     case "mcp_upstream":
-      return 0;
+      return { usd: 0 };
     case "service":
-      if (project) return (await usageOfProject(project)).rows.filter((r) => r.service === ref).reduce((sum, r) => sum + r.usd, 0);
-      return (await servicesApi.usage(ref, PRODUCTION, days)).total_usd;
+      if (project) return { usd: (await usageOfProject(project)).rows.filter((r) => r.service === ref).reduce((sum, r) => sum + r.usd, 0) };
+      return { usd: (await servicesApi.usage(ref, PRODUCTION, days)).total_usd };
   }
 }
 
@@ -745,20 +874,34 @@ export function freeSpot(taken: Spot[], cols = 3): Spot {
 /** Where a card asked for at `at` (a right-click, a double-click) goes: there, its corner under the
  *  pointer, or the nearest clear spot below when a card is in the way. */
 export function spotAt(taken: Spot[], at: Spot): Spot {
-  const x = Math.max(0, Math.round(at.x));
-  let y = Math.max(0, Math.round(at.y));
+  const x = Math.round(at.x);
+  let y = Math.round(at.y);
   for (let i = 0; i < 50 && !clearOf(taken, x, y); i++) y += CARD_H + GAP_Y;
   return { x, y };
+}
+
+/**
+ * A clear spot among the cards that are there, so one more doesn't make the canvas larger and everything
+ * on it smaller: in one of their columns, over or under a card, the rightmost first. None where they
+ * leave no such gap.
+ */
+export function spotWithin(taken: readonly Spot[]): Spot | undefined {
+  const step = CARD_H + GAP_Y / 2;
+  const [top, bottom] = [Math.min(...taken.map((t) => t.y)), Math.max(...taken.map((t) => t.y))];
+  return taken
+    .flatMap((t) => [{ x: t.x, y: t.y + step }, { x: t.x, y: t.y - step }])
+    .filter((s) => s.y >= top && s.y <= bottom && taken.every((t) => Math.abs(t.x - s.x) >= CARD_W + GAP_X / 2 || Math.abs(t.y - s.y) >= step))
+    .sort((a, b) => b.x - a.x || b.y - a.y)[0];
 }
 
 /**
  * Where each card is drawn: where it's kept, unless that covers a card before it (`spots` in the
  * order they were added), then the next free cell of the grid. A resource added through the API,
  * the CLI or an agent has no spot of its own (0, 0), and ten of them were one card on the canvas.
- * Cards that share a spot exactly all go to the grid, the first too, so they line up. What's drawn
- * here isn't saved: dragging a card keeps its spot.
+ * Cards that share a spot exactly all go to the grid, the first too, so they line up. The canvas keeps
+ * them there a moment later (project-page.tsx). `fixed` stand where they are whatever comes.
  */
-export function untangle(spots: readonly Spot[]): Spot[] {
+export function untangle(spots: readonly Spot[], fixed: readonly Spot[] = []): Spot[] {
   const key = (s: Spot) => `${s.x},${s.y}`;
   const uses = new Map<string, number>();
   for (const s of spots) uses.set(key(s), (uses.get(key(s)) ?? 0) + 1);
@@ -766,7 +909,7 @@ export function untangle(spots: readonly Spot[]): Spot[] {
   // First the cards that keep their spot: placed by someone (no other card on exactly that spot,
   // which nothing chooses) and clear of every kept card before them.
   const drawn: (Spot | undefined)[] = [];
-  const kept: Spot[] = [];
+  const kept = [...fixed];
   spots.forEach((s, i) => {
     if (uses.get(key(s)) === 1 && !kept.some((k) => covers(k, s))) kept.push((drawn[i] = { x: s.x, y: s.y }));
   });
@@ -783,7 +926,8 @@ export function untangle(spots: readonly Spot[]): Spot[] {
  * so what's added lands in view and in the grid the others keep.
  */
 export function spotNear(taken: Spot[], at: Spot): Spot {
-  const want = { x: Math.max(0, Math.round(at.x)), y: Math.max(0, Math.round(at.y)) };
+  // To a tenth, as a dragged card's.
+  const want = { x: Math.round(at.x * 10) / 10, y: Math.round(at.y * 10) / 10 };
   if (clearOf(taken, want.x, want.y)) return want;
   const [dx, dy] = [CARD_W + GAP_X, CARD_H + GAP_Y];
   let best: Spot | undefined;
@@ -795,7 +939,7 @@ export function spotNear(taken: Spot[], at: Spot): Spot {
       { x: t.x, y: t.y + dy },
       { x: t.x, y: t.y - dy },
     ]) {
-      if (s.x < 0 || s.y < 0 || !clearOf(taken, s.x, s.y)) continue;
+      if (!clearOf(taken, s.x, s.y)) continue;
       const far = Math.hypot(s.x - want.x, s.y - want.y);
       if (far < near) [best, near] = [s, far];
     }

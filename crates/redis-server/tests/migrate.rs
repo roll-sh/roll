@@ -68,3 +68,24 @@ async fn migrate_like_valkey() {
     // Keys moved out replicate as DEL; COPY doesn't touch the source.
     assert_eq!(cmd(&mut ca, "COMMAND GETKEYS MIGRATE h 1 \"\" 0 1 COPY KEYS a b").await, Reply::Array(vec![Reply::bulk(b"a"), Reply::bulk(b"b")]));
 }
+
+/// On a server that only lets commands reach public addresses, MIGRATE connects to no other, however
+/// the host is written and from a script too, and a name says nothing about what it resolves to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migrate_to_public_addresses_only() {
+    let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let port = target.local_addr().unwrap().port();
+    let cfg = Config { refused_addr: Some(roll_net::private_ip), ..Config::default() };
+    let a = start_single(Database::new("a", cfg, 1), None).await.unwrap();
+    let mut c = RespClient::connect(a).await.unwrap();
+    cmd(&mut c, "SET k v").await;
+    let refused = "IOERR error or timeout connecting to the client: its host has to be a public address";
+    for host in ["127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1", "0.0.0.0", "10.0.0.1", "169.254.169.254", "fd00:ec2::254", "nosuchhost.invalid"] {
+        assert_eq!(cmd(&mut c, &format!("MIGRATE {host} {port} k 0 300")).await, Reply::Error(refused.into()), "{host}");
+    }
+    let script = format!("EVAL \"return redis.pcall('MIGRATE', '127.0.0.1', '{port}', KEYS[1], 0, 300)\" 1 k");
+    assert!(matches!(cmd(&mut c, &script).await, Reply::Error(e) if e.contains("its host has to be a public address")));
+    assert_eq!(cmd(&mut c, "EXISTS k").await, Reply::Int(1));
+    assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "something connected");
+}

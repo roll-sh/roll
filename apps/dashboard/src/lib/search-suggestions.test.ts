@@ -2,7 +2,7 @@
 // and which indices can have suggestions (vitest).
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { blockUpdate, completionOptions, completionRequest, normalizeQuery, relative, span, suggestionIndices, unblockUpdate } from "./search-suggestions";
+import { blockUpdate, completionOptions, completionRequest, normalizeQuery, relative, span, unblockUpdate } from "./search-suggestions";
 
 test("blocking a term adds it as analytics keep queries, once; unblocking the last resets the setting", () => {
   assert.equal(normalizeQuery("  Red   SHOES "), "red shoes");
@@ -23,19 +23,6 @@ test("a prefix is tried with the completion suggester, as clients' autocomplete 
     { text: "short", weight: 3 },
   ]);
   assert.deepEqual(completionOptions({}), []);
-});
-
-test("only indices with analytics on are offered, never a suggestions index itself", () => {
-  const s = {
-    products: { settings: { "index.roll.analytics.enabled": "true", "index.roll.suggestions.enabled": "true" } },
-    blog: { settings: { "index.roll.analytics.enabled": "true" } },
-    logs: { settings: {} },
-    "products-suggestions-1": { settings: { "index.roll.analytics.enabled": "true", "index.roll.suggestions.source": "products" } },
-  };
-  assert.deepEqual(suggestionIndices(s), [
-    { index: "blog", suggestions: false },
-    { index: "products", suggestions: true },
-  ]);
 });
 
 test("times read as spans and relative to now", () => {

@@ -51,7 +51,7 @@ export function ComparePlans({
     <span className="flex items-center gap-1.5 text-[13.5px] font-semibold tracking-[-0.02em]">
       {p.name}
       {current(p) && (
-        <span className="flex items-center gap-1 text-[11px] font-medium text-accent">
+        <span className="flex items-center gap-1 text-[12px] font-medium text-accent">
           <i aria-hidden className="size-1.5 rounded-full bg-accent" />
           Current
         </span>
@@ -100,7 +100,7 @@ export function ComparePlans({
           <table className="w-full min-w-[720px] border-collapse text-[12.5px]">
             <thead>
               <tr>
-                <th className="sticky left-0 z-10 w-40 bg-panel px-4 py-3 text-left align-bottom text-[11px] font-medium text-subtle">Plan</th>
+                <th className="sticky left-0 z-10 w-40 bg-panel px-4 py-3 text-left align-bottom text-[12px] font-medium text-subtle">Plan</th>
                 {plans.map((p) => (
                   <th key={p.id} scope="col" className={`px-3 py-3 text-left align-bottom ${cell(p)}`}>
                     {name(p)}
@@ -133,7 +133,7 @@ export function ComparePlans({
           </table>
         </div>
       )}
-      <p className="px-4 py-3 text-[11.5px] leading-relaxed text-subtle">
+      <p className="px-4 py-3 text-[12.5px] leading-relaxed text-subtle">
         A plan&apos;s price comes back as included usage on any roll product. Past it, usage is list price up to your spend cap. A machine
         that&apos;s asleep or stopped uses only its disk, and that&apos;s free up to the amount above. Past it, disk is list price. Paid plans start through Stripe Checkout; changing or
         cancelling one is in Stripe&apos;s billing portal. A machine&apos;s disk also depends on its memory: up to 64 GB with 4 GB of memory or less, 128 GB with 8 GB, and 256 GB with 16 GB or more.

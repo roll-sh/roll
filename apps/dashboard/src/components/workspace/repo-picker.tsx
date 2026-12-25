@@ -333,14 +333,15 @@ export function ConnectFlow({
  * on roll. A name that's typed is only made by `ensure`, when the repository is.
  */
 /** `inProject`: the project's owner (`usr_…`, `org_…`): an org's project makes its repos under
- * the org when the person manages it. */
-export function useRepoOwner(inProject?: string) {
+ * the org when the person manages it. `on`: whether repositories can be made here, nothing is asked otherwise. */
+export function useRepoOwner(inProject?: string, on = true) {
   const [owners, setOwners] = useState<Owner[] | null>(null);
   const [owner, setOwner] = useState("");
   // A new organisation instead of one of `owners`.
   const [org, setOrg] = useState(false);
   const [typed, setTyped] = useState("");
   useEffect(() => {
+    if (!on) return;
     let live = true;
     Promise.all([codeApi.owners().catch(() => [] as Owner[]), shownOwner(), codeApi.info().catch(() => null), orgsApi.list().catch(() => [] as Org[])]).then(([all, shown, info, orgs]) => {
       if (!live) return;
@@ -357,7 +358,7 @@ export function useRepoOwner(inProject?: string) {
     return () => {
       live = false;
     };
-  }, []);
+  }, [on]);
   /** Nobody to make it under yet: a name is claimed first. */
   const first = owners?.length === 0;
   const fresh = first || org;

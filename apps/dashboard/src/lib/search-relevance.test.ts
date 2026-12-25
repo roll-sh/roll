@@ -2,19 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import {
-  draftToRule,
-  linesToRules,
-  matchedActions,
-  moveRule,
-  reloadSummary,
-  ruleProblem,
-  ruleSentence,
-  ruleTestRequest,
-  ruleToDraft,
-  rulesToLines,
-  sentenceText,
-  synonymSetBody,
-  type QueryRule,
+  draftToRule, linesToRules, matchedActions, moveRule, ruleProblem, ruleToDraft, rulesToLines, synonymSetBody, type QueryRule,
 } from "./search-relevance";
 
 test("synonym rules go to lines and back, keeping the ids of the rules kept", () => {
@@ -37,20 +25,6 @@ test("synonym rules go to lines and back, keeping the ids of the rules kept", ()
   assert.equal(ruleProblem("a\\, b, c"), null);
 });
 
-test("a synonyms update's reload report reads as a sentence", () => {
-  const s = reloadSummary("products", {
-    result: "updated",
-    reload_analyzers_details: {
-      _shards: { total: 2, successful: 1, failed: 0 },
-      reload_details: [{ index: "shop", reloaded_analyzers: ["shop_search"], reloaded_node_ids: ["n1"] }],
-    },
-  });
-  assert.deepEqual(s.indices, [{ index: "shop", analyzers: ["shop_search"] }]);
-  assert.equal(s.text, "Saved products and reloaded the analyzer using it: shop_search in shop. Searches use the new rules now.");
-  const none = reloadSummary("products", { result: "created", reload_analyzers_details: { _shards: { total: 0, successful: 0, failed: 0 }, reload_details: [] } });
-  assert.equal(none.text, "Created products. No index's analyzers use it yet, so there was nothing to reload.");
-});
-
 const pin: QueryRule = {
   rule_id: "iphone",
   type: "pinned",
@@ -59,7 +33,6 @@ const pin: QueryRule = {
 };
 
 test("a query rule reads as a sentence and round-trips through the editor", () => {
-  assert.equal(sentenceText(ruleSentence(pin)), "When query_string is exactly 'iphone' or 'iphone 15', pin doc-1, doc-7");
   const hide: QueryRule = {
     rule_id: "cheap",
     type: "exclude",
@@ -70,8 +43,6 @@ test("a query rule reads as a sentence and round-trips through the editor", () =
     actions: { docs: [{ _index: "shop", _id: "d9" }] },
     priority: 3,
   };
-  assert.equal(sentenceText(ruleSentence(hide)), "When price is less than 10 and query_string starts with 'case', hide shop/d9");
-  assert.equal(sentenceText(ruleSentence({ ...pin, criteria: [{ type: "always" }] })), "Always pin doc-1, doc-7");
   assert.deepEqual(draftToRule(ruleToDraft(pin)), pin);
   assert.deepEqual(draftToRule(ruleToDraft(hide)), hide);
   assert.throws(() => draftToRule({ ...ruleToDraft(pin), priority: "-1" }), /whole number/);
@@ -86,21 +57,6 @@ test("moving a rule renumbers priorities in the new order", () => {
 });
 
 test("a rule test runs a rule retriever over a plain query and marks the matched rules' pins", () => {
-  const t = { index: "shop", ruleset: "promos", query: "iphone", criteria: [{ key: "query_string", value: "iphone" }, { key: " ", value: "x" }] };
-  assert.deepEqual(ruleTestRequest(t), {
-    path: "/shop/_search",
-    body: {
-      size: 10,
-      retriever: {
-        rule: {
-          ruleset_ids: ["promos"],
-          match_criteria: { query_string: "iphone" },
-          retriever: { standard: { query: { simple_query_string: { query: "iphone" } } } },
-        },
-      },
-    },
-  });
-  assert.deepEqual((ruleTestRequest({ ...t, query: " " }).body as { retriever: { rule: { retriever: unknown } } }).retriever.rule.retriever, { standard: { query: { match_all: {} } } });
   const hide: QueryRule = { rule_id: "h", type: "exclude", criteria: [{ type: "always" }], actions: { ids: ["doc-7"] } };
   assert.deepEqual(matchedActions([pin, hide], ["iphone", "h"]), { pinned: [{ id: "doc-1" }], hidden: [{ id: "doc-7" }] });
   assert.deepEqual(matchedActions([pin, hide], []), { pinned: [], hidden: [] });

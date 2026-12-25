@@ -1,13 +1,12 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { SearchClusterPage } from "@/components/search/cluster";
+import { OldLink } from "@/components/resource/search/old-link";
 import { pageHead } from "@/lib/head";
-import { prefetch } from "@/lib/roll-api";
 
+/** A search's address before it was a card's page: roll's servers still hand it out, and links have a tab behind the `#`. */
 export const Route = createFileRoute("/dashboard/search/$id")({
   head: () => pageHead({ title: "Search" }),
-  loader: () => prefetch("/v1/search", "/v1/search/clusters"),
   component: function SearchClusterRoute() {
     const { id } = Route.useParams();
-    return <SearchClusterPage key={id} id={id} />;
+    return <OldLink key={id} id={id} />;
   },
 });

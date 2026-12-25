@@ -166,7 +166,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     - compaction: `tests/compaction.rs`
     - the fleet (ownership, takeover, handoff, fencing): `tests/cluster.rs`
   - Set `ROLL_E2E_S3_BUCKET` (plus `ROLL_E2E_S3_ENDPOINT` and AWS credentials) to run the broker tests against S3.
-  - `roll stream …` in `crates/roll-cli` and `/dashboard/streams` both use the HTTP API.
+  - `roll stream …` in `crates/roll-cli` and a stream's page in the dashboard both use the HTTP API.
 - **Code (source control, "keep the code rolling"):**
   - `crates/code-store` is storage. It holds Bonsai-style changesets (the files changed relative to
     the first parent), the per-ref lander with 3-way merges, git derivation, and blobs in

@@ -1,4 +1,3 @@
-import { ChevronDown } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { Link } from "@/components/link";
 
@@ -41,7 +40,7 @@ export function ProjectTabs({ project, current }: { project: string; current: Pr
         <select
           value={current === "secrets" ? "" : current}
           onChange={(e) => void navigate({ href: href(e.target.value as ProjectView) })}
-          className="h-full appearance-none rounded-md border border-line-2 bg-canvas pr-6 pl-2 text-[12px] font-medium text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+          className="h-full rounded-md border border-line-2 bg-canvas pl-2 text-[12px] font-medium text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
         >
           {current === "secrets" && <option value="" disabled>Secrets</option>}
           {VIEWS.map(({ view, label }) => (
@@ -50,7 +49,6 @@ export function ProjectTabs({ project, current }: { project: string; current: Pr
             </option>
           ))}
         </select>
-        <ChevronDown aria-hidden className="pointer-events-none absolute right-1.5 size-3.5 text-muted" />
       </label>
     </>
   );

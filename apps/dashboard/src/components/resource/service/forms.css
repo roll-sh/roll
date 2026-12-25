@@ -1,0 +1,66 @@
+/* What people sent through a site's forms. */
+.fo-sent {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+}
+.fo-sent[aria-busy] {
+  min-height: 120px;
+}
+.fo-sent > .ap-none button {
+  margin-left: 7px;
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 3px;
+}
+.fo-sent article {
+  width: 100%;
+  max-width: 760px;
+  padding: 13px 16px 15px;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.fo-sent header {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.fo-sent header button {
+  color: var(--muted);
+}
+.fo-sent header button:hover {
+  color: var(--danger);
+}
+.fo-sent dl {
+  display: grid;
+  gap: 7px;
+  margin-top: 9px;
+}
+.fo-sent dl > div {
+  display: grid;
+  grid-template-columns: minmax(80px, 150px) minmax(0, 1fr);
+  gap: 14px;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.fo-sent dt {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.fo-sent dd {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.fo-sent dd a {
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 3px;
+}
+@container rb (max-width: 560px) {
+  .fo-sent dl > div {
+    grid-template-columns: 1fr;
+    gap: 1px;
+  }
+}

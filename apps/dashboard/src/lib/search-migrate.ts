@@ -17,20 +17,6 @@ export function isSaas(kind: SourceKind | undefined): boolean {
   return kind === "algolia" || kind === "typesense" || kind === "meilisearch";
 }
 
-/** What the source picker offers, and what each source's form asks for. */
-export const SOURCES: { value: SourceKind; label: string; placeholder: string; keyHint: string }[] = [
-  {
-    value: "elasticsearch",
-    label: "Elasticsearch",
-    placeholder: "https://my-deployment.es.us-east-1.aws.elastic.cloud",
-    keyHint: "Its encoded value. It needs the monitor cluster privilege, and read and view_index_metadata on the indices to copy.",
-  },
-  { value: "opensearch", label: "OpenSearch", placeholder: "https://search-my-domain.us-east-1.es.amazonaws.com", keyHint: "Its encoded value, if the cluster takes API keys." },
-  { value: "algolia", label: "Algolia", placeholder: "", keyHint: "The Admin API key, or a key with the listIndexes, browse and settings ACLs (Settings → API Keys)." },
-  { value: "typesense", label: "Typesense", placeholder: "https://xyz.a1.typesense.net", keyHint: "An admin key, or one allowed collections:get, documents:export, synonyms:get and overrides:get." },
-  { value: "meilisearch", label: "Meilisearch", placeholder: "https://ms-1234.meilisearch.io", keyHint: "The master key, or a key with indexes.get, documents.get, settings.get and stats.get. Leave it empty for a server without one." },
-];
-
 /** The remote and how to log in to it. */
 export interface MigrateSource {
   kind?: SourceKind;
@@ -229,13 +215,6 @@ export function plainHttpWarning(f: SourceForm): string | null {
   return /^http:\/\//i.test(f.host.trim()) ? "This URL is plain http: the API key crosses the network unencrypted. Use https:// if the server has it." : null;
 }
 
-/** What the panel says when roll refuses a review or a start: both need `admin` on the
- * cluster (they add the source to the cluster and start copies as its own user). */
-export function migrateRefusal(status: number | undefined, message: string): string {
-  if (status === 403) return "Reviewing and starting a migration need admin on this cluster: they create indices and start copies as the cluster's own user. Ask someone with admin, or sign in with a token that has it.";
-  return message;
-}
-
 /** The URL roll will call, as the server normalizes it (a scheme and a port), for display. */
 export function displayHost(host: string): string {
   const h = host.trim().replace(/\/+$/, "");
@@ -257,15 +236,6 @@ export function defaultDest(index: string, taken: Set<string>): string {
     const name = i === 1 ? `${index}-migrated` : `${index}-migrated-${i}`;
     if (!taken.has(name)) return name;
   }
-}
-
-/** Why `dest` can't be the copy's name: an invalid index name, one roll has, or one picked twice. */
-export function destProblem(dest: string, existing: Set<string>, others: string[]): string | null {
-  const p = indexNameProblem(dest);
-  if (p) return p;
-  if (existing.has(dest)) return "An index by this name exists on roll.";
-  if (others.includes(dest)) return "Two copies can't have the same name.";
-  return null;
 }
 
 /** A reindex task as `GET _tasks/<id>` answers (the parts the flow reads). */
@@ -345,11 +315,6 @@ export function taskPoll(status: number, body: string): TaskPoll {
 /** A task `_tasks` lost: its copy holds what was written before. */
 export const LOST: TaskProgress = { state: "lost", copied: 0, total: 0, fraction: null, error: "Stopped: the cluster restarted or moved while the copy ran, so the copy is partial.", failures: 0 };
 
-/** Whether a copy in `state` holds a partial index someone may want to delete. */
-export function partial(state: TaskState): boolean {
-  return state === "failed" || state === "cancelled" || state === "lost";
-}
-
 /**
  * The alias the flow offers once a copy is done, so clients that used the remote's index name keep
  * working against roll: the source index's name, when the copy got another name and nothing on
@@ -404,18 +369,6 @@ export function queueRetryDelay(failures: number): number {
  * index and copy name); the others as they were. */
 export function mergeStarted(rows: MigrateStarted[], results: MigrateStarted[]): MigrateStarted[] {
   return rows.map((r) => (r.queued ? (results.find((x) => x.index === r.index && x.dest === r.dest) ?? r) : r));
-}
-
-/** What didn't map, grouped by kind in a fixed order (settings, fields, replicas, synonyms,
- * rules), for the summary shown before a copy starts and on its row. */
-export function notMappedGroups(plan: SaasPlan): { kind: NotMapped["kind"]; items: NotMapped[] }[] {
-  const order: NotMapped["kind"][] = ["setting", "field", "replica", "synonym", "rule"];
-  return order.map((kind) => ({ kind, items: plan.not_mapped.filter((n) => n.kind === kind) })).filter((g) => g.items.length > 0);
-}
-
-/** How many things didn't map, the ones past the listed ones included. */
-export function notMappedCount(plan: SaasPlan): number {
-  return plan.not_mapped.length + plan.not_mapped_more;
 }
 
 /** What an Algolia, Typesense or Meilisearch copy's row offers next: resume a copy that

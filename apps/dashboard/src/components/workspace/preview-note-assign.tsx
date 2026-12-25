@@ -15,12 +15,12 @@ export function AssignmentTags({ assignee, priority }: { assignee?: string | nul
   return (
     <>
       {priority && (
-        <span className={`shrink-0 rounded border border-line-2 px-1 text-[10.5px] ${priority === "urgent" || priority === "high" ? "text-fg" : "text-muted"}`} title={`Priority: ${PRIORITY_LABEL[priority].toLowerCase()}`}>
+        <span className={`shrink-0 rounded border border-line-2 px-1 text-[12px] ${priority === "urgent" || priority === "high" ? "text-fg" : "text-muted"}`} title={`Priority: ${PRIORITY_LABEL[priority].toLowerCase()}`}>
           {PRIORITY_LABEL[priority].toLowerCase()}
         </span>
       )}
       {assignee && (
-        <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-soft" title={`Assigned to ${assignee}`}>
+        <span className="shrink-0 rounded border border-line-2 px-1 text-[12px] text-soft" title={`Assigned to ${assignee}`}>
           @{assignee}
         </span>
       )}
@@ -28,7 +28,7 @@ export function AssignmentTags({ assignee, priority }: { assignee?: string | nul
   );
 }
 
-const TRIGGER = "h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40";
+const TRIGGER = "h-6 rounded-md border border-line-2 px-2 text-[13px] text-fg hover:bg-fg/[0.05] disabled:opacity-40";
 
 /** A button and the list that drops from it (`pop`): one pick closes it. `className`: the
  * button's, where it isn't a note's. */
@@ -55,9 +55,9 @@ export function Picker({ label, name, disabled = false, className = TRIGGER, chi
 export function Option({ picked, onPick, children, hint }: { picked: boolean; onPick: () => void; children: ReactNode; hint?: string }) {
   return (
     <li role="option" aria-selected={picked}>
-      <button type="button" onClick={onPick} className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[12px] text-soft hover:bg-fg/[0.06] hover:text-fg">
+      <button type="button" onClick={onPick} className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[13px] text-soft hover:bg-fg/[0.06] hover:text-fg">
         <span className="min-w-0 flex-1 truncate">{children}</span>
-        {hint && <span className="shrink-0 text-[11px] text-subtle">{hint}</span>}
+        {hint && <span className="shrink-0 text-[12.5px] text-subtle">{hint}</span>}
         {picked && <Check className="size-3.5 shrink-0 text-muted" strokeWidth={1.5} />}
       </button>
     </li>
@@ -107,7 +107,7 @@ export function NoteAssign({ previewId, note, project, value, onChange }: { prev
                   @{m.handle}
                 </Option>
               ))}
-              {members.length === 0 && <li className="px-2 py-1 text-[12px] text-subtle">No members who can open previews.</li>}
+              {members.length === 0 && <li className="px-2 py-1 text-[13px] text-subtle">No members who can open previews.</li>}
               {value.assignee && (
                 <Option
                   picked={false}
@@ -152,7 +152,7 @@ export function NoteAssign({ previewId, note, project, value, onChange }: { prev
           )}
         </Picker>
       </div>
-      {error && <p className="mt-1 text-[11.5px] text-danger">{error}</p>}
+      {error && <p className="mt-1 text-[13px] text-danger">{error}</p>}
     </div>
   );
 }

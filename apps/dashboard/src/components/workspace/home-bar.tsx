@@ -16,7 +16,8 @@ export function HomeCrumb() {
 
 /**
  * Home's buttons, at the bar's right: connect an agent (first, and the filled one, until something
- * is connected), then a new project.
+ * is connected), then a new project. `connected`: an agent is, or there's something to do before that,
+ * as with no project yet.
  */
 export function HomeActions({ connected }: { connected: boolean }) {
   return (

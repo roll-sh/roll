@@ -8,6 +8,7 @@ import {
   githubStep,
   KEEP_OLD,
   presetRules,
+  rulesMissing,
   publicJwk,
   statusOf,
   trustedLabel,
@@ -16,6 +17,7 @@ import {
   type MadeMachineClient,
   type Rule,
 } from "@/lib/access-api";
+import { toDo } from "@/lib/reauth";
 import { btn, CopyButton, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { onDemand } from "../on-demand";
 
@@ -23,6 +25,7 @@ import { onDemand } from "../on-demand";
 const Builder = onDemand(() => import("./builder").then((m) => m.Builder));
 import { GrantRow } from "./overview";
 import { relative } from "./shell";
+import { useShownOnce } from "../resource/here";
 
 /**
  * Machine clients (docs/permissions.md, "Machine clients"): automation with no person (CI, a
@@ -32,11 +35,11 @@ import { relative } from "./shell";
  */
 export function MachineClients({ clients, refresh }: { clients: MachineClient[]; refresh: () => Promise<void> }) {
   const [making, setMaking] = useState(false);
-  const [made, setMade] = useState<MadeMachineClient | null>(null);
+  const [made, setMade] = useShownOnce<MadeMachineClient>("the new machine client's secret");
   const live = clients.filter((c) => statusOf(c.grant) === "active");
   const done = async (m: MadeMachineClient) => {
     setMaking(false);
-    setMade(m);
+    setMade(m, { name: `The machine client ${m.grant.name}`, unseen: m.client_secret ? "its secret" : "how it signs in", end: () => accessApi.revoke(m.grant.id).then(refresh) });
     await refresh();
   };
   return (
@@ -46,7 +49,7 @@ export function MachineClients({ clients, refresh }: { clients: MachineClient[];
         <span className="flex items-center gap-3">
           {live.length > 0 && <span className="font-mono text-[12px] text-subtle">{live.length} live</span>}
           {!making && (
-            <button onClick={() => (setMade(null), setMaking(true))} className={btn}>
+            <button onClick={() => (setMade(undefined), setMaking(true))} className={btn}>
               New machine client
             </button>
           )}
@@ -98,7 +101,7 @@ function RotateClient({ client, refresh }: { client: MachineClient; refresh: () 
   const [key, setKey] = useState("");
   const [repo, setRepo] = useState("");
   const [ref, setRef] = useState("refs/heads/main");
-  const [secret, setSecret] = useState<string | null>(null);
+  const [secret, setSecret] = useShownOnce<string>("the new secret");
   const [error, setError] = useState<string | null>(null);
   const { copied, copy } = useCopy();
   const parsed = to === "key" && key.trim() ? publicJwk(key) : null;
@@ -107,12 +110,12 @@ function RotateClient({ client, refresh }: { client: MachineClient; refresh: () 
   const rotate = async () => {
     setError(null);
     try {
-      const r = await accessApi.rotateMachineClient(client.client_id, {
+      const r = await toDo(`Make a new secret for ${client.grant.name}`, () => accessApi.rotateMachineClient(client.client_id, {
         public_jwk: parsed && "jwk" in parsed ? parsed.jwk : null,
         oidc: github && "identity" in github ? github.identity : null,
         keep_old_for_s: KEEP_OLD[keep].s,
-      });
-      setSecret(r.client_secret ?? null);
+      }));
+      setSecret(r.client_secret ?? undefined);
       setOpen(false);
       setKey("");
       await refresh();
@@ -183,6 +186,7 @@ function NewClient({ onMade, onCancel }: { onMade: (m: MadeMachineClient) => Pro
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [name, setName] = useState("");
   const [rules, setRules] = useState<Rule[]>([]);
+  const [preset, setPreset] = useState<string | null>("read-only");
   const [expiry, setExpiry] = useState(1);
   const [key, setKey] = useState("");
   const [how, setHow] = useState<"github" | "key">("github");
@@ -204,9 +208,10 @@ function NewClient({ onMade, onCancel }: { onMade: (m: MadeMachineClient) => Pro
   }, []);
   const parsed = how === "key" && key.trim() ? publicJwk(key) : null;
   const github = how === "github" ? githubIdentity(repo, ref, environment) : null;
+  const missing = rulesMissing(rules, preset, catalog?.presets ?? []);
   const problems = [
+    ...(missing ? [missing] : []),
     ...(name.trim() ? [] : ["Name the client"]),
-    ...(rules.length ? [] : ["Allow at least one action"]),
     ...(parsed && "problem" in parsed ? [parsed.problem] : []),
     ...(github && "problem" in github ? [github.problem] : []),
   ];
@@ -217,7 +222,7 @@ function NewClient({ onMade, onCancel }: { onMade: (m: MadeMachineClient) => Pro
       const ms = EXPIRIES[expiry].ms;
       const public_jwk = parsed && "jwk" in parsed ? parsed.jwk : null;
       const oidc = github && "identity" in github ? github.identity : null;
-      const made = await accessApi.createMachineClient({ name: name.trim(), rules, expires_at: ms === null ? null : Date.now() + ms, public_jwk, oidc });
+      const made = await toDo(`Add ${name.trim()}`, () => accessApi.createMachineClient({ name: name.trim(), rules, expires_at: ms === null ? null : Date.now() + ms, public_jwk, oidc }));
       await onMade({ ...made, github: !!oidc });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -229,7 +234,7 @@ function NewClient({ onMade, onCancel }: { onMade: (m: MadeMachineClient) => Pro
   return (
     <div className="rise space-y-4 border-b border-line p-5">
       <Suspense fallback={null}>
-        <Builder catalog={catalog} rules={rules} onChange={setRules} />
+        <Builder catalog={catalog} rules={rules} onChange={(r, p) => (setRules(r), setPreset(p))} start="read-only" />
       </Suspense>
       {/* Enter in a field creates the client, as the button does; the rules builder's fields don't. */}
       <div className="grid gap-4 sm:grid-cols-2" onKeyDown={enterSubmits(!busy && problems.length === 0, () => void create())}>
@@ -322,7 +327,7 @@ function Made({ made }: { made: MadeMachineClient }) {
   const field = (label: string, id: string, text: string) => (
     <div className="space-y-1">
       <span className="block text-[12px] text-subtle">{label}</span>
-      <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
+      <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-raised px-3 py-2">
         <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{text}</code>
         <CopyButton id={id} text={text} copied={copied} onCopy={copy} />
       </div>
@@ -344,7 +349,7 @@ function Made({ made }: { made: MadeMachineClient }) {
           : "Sign a JWT with its private key (iss and sub the client id, aud the token endpoint, a new jti, at most 5 minutes to live), then trade it:"}
       </p>
       <div className="relative">
-        <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-lg border border-line bg-bg py-2 pl-3 pr-10 font-mono text-[12px]">{curl}</pre>
+        <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-lg border border-line-2 bg-raised py-2 pl-3 pr-10 font-mono text-[12px]">{curl}</pre>
         <span className="absolute right-2 top-2">
           <CopyButton id="trade" text={curl} copied={copied} onCopy={copy} />
         </span>

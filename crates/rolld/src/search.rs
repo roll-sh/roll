@@ -580,7 +580,7 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
 pub type Leads = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Search clusters and workspace projects (docs/members.md): a cluster at home in a project is the
-/// project's, never a person's, and a project still home to clusters isn't deleted from under them.
+/// project's, never a person's.
 /// - Canvases and homes keep a cluster by its id (`Owners::canonical`), never a name a later
 ///   cluster could take.
 /// - A cluster homed now (`Homed::Set`: its owner, an admin, the operator, a create's placement,
@@ -597,8 +597,8 @@ pub type Leads = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 ///   [`fix_links`]), and both again every few minutes ([`passes`]: a hand-over that failed is
 ///   owed, not forgotten); on a fleet only where `leads` says. Until it's settled, a home whose
 ///   cluster is still a person's grants the project nothing (`Workspace::trusts`).
-/// - Deleting a project at home to live clusters is refused (409), and answered 503 when that
-///   can't be read: they'd be no one's.
+/// - Deleting a project home to live clusters is refused, as it is for everything else at home there
+///   ([`crate::homes`]); a cluster that came alive meanwhile refuses it here, inside the delete.
 pub fn members(control: &std::sync::Arc<search_control::Control>, workspace: &std::sync::Arc<roll_workspace::Workspace>) {
     let kind = roll_workspace::Kind::Search;
     // The workspace holds its hooks: they hold it weakly.
@@ -661,41 +661,21 @@ pub fn members(control: &std::sync::Arc<search_control::Control>, workspace: &st
             Err(e) => tracing::warn!(cluster = id, error = %e, "dropping a revived search cluster's kept homes failed"),
         }
     }));
-    let (c, weak) = (control.clone(), std::sync::Arc::downgrade(workspace));
-    // And again inside the delete's transaction: a cluster at home there that came alive since (a
-    // restore meanwhile) refuses it.
+    // Asked again inside the delete's transaction ([`crate::homes`] asks before it): a cluster at
+    // home there that came alive since (a restore meanwhile) refuses it.
     let c2 = control.clone();
     workspace.in_delete(Box::new(move |project, homes| {
         for (k, r) in homes {
             if k != kind.as_str() {
                 continue;
             }
-            match c2.store.id_of(r) {
-                Ok(None) => {}
-                Ok(Some(_)) => return Err(roll_workspace::Refusal { status: 409, code: "search_clusters".into(), message: format!("project {project} is home to search cluster {r}: delete it first") }),
+            match c2.store.is_live(r) {
+                Ok(false) => {}
+                Ok(true) => return Err(roll_workspace::Refusal { status: 409, code: "search_clusters".into(), message: format!("project {project} is home to search cluster {r}: delete it first") }),
                 Err(e) => return Err(roll_workspace::Refusal { status: 503, code: "unavailable".into(), message: format!("can't tell whether project {project} is home to search clusters ({e}): try again") }),
             }
         }
         Ok(())
-    }));
-    workspace.before_delete(Box::new(move |d| {
-        let Some(ws) = weak.upgrade() else { return Ok(()) };
-        let unreadable = |what: String| roll_workspace::Refusal { status: 503, code: "unavailable".into(), message: format!("can't tell whether project {} is home to search clusters ({what}): try again", d.project.name) };
-        let homed = ws.homes_in(&d.project.id, kind).map_err(|e| unreadable(e.to_string()))?;
-        let mut live = Vec::new();
-        for r in homed {
-            if c.store.id_of(&r).map_err(|e| unreadable(e.to_string()))?.is_some() {
-                live.push(r);
-            }
-        }
-        if live.is_empty() {
-            return Ok(());
-        }
-        Err(roll_workspace::Refusal {
-            status: 409,
-            code: "search_clusters".into(),
-            message: format!("project {} is home to {} search cluster(s) ({}): delete them first", d.project.name, live.len(), live.join(", ")),
-        })
     }));
 }
 
@@ -723,24 +703,6 @@ pub fn passes(control: &std::sync::Arc<search_control::Control>, workspace: &std
 
 /// How often the homes and links passes run while the node does ([`fix_homes`], [`fix_links`]).
 const HOMES_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// A node without roll search: it can't tell a cluster's id from a name (`Owners::canonical`
-/// refuses, so nothing places or homes one here) nor whether a project's clusters are live, so a
-/// project at home to any is deleted only where search runs (503).
-pub fn members_off(workspace: &std::sync::Arc<roll_workspace::Workspace>) {
-    let weak = std::sync::Arc::downgrade(workspace);
-    workspace.before_delete(Box::new(move |d| {
-        let Some(ws) = weak.upgrade() else { return Ok(()) };
-        match ws.homes_in(&d.project.id, roll_workspace::Kind::Search) {
-            Ok(h) if h.is_empty() => Ok(()),
-            _ => Err(roll_workspace::Refusal {
-                status: 503,
-                code: "unavailable".into(),
-                message: format!("project {} may be home to search clusters, which this node can't check: delete it on a node that runs roll search", d.project.name),
-            }),
-        }
-    }));
-}
 
 /// One home of a cluster that has an owner, as nobody decided it now (kept from before, back with
 /// its project's restore, or a hand-over that failed): handed to the project when its hand-over

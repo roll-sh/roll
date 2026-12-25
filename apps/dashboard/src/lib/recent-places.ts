@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { askedOf, searchOf } from "../components/resource/address";
 import type { Jump } from "./jump";
 
 /**
@@ -23,8 +24,16 @@ function read(): readonly string[] {
   return recent;
 }
 
+/** A card's page is one place, whichever of its own places, ranges or items it's on. */
+function placeOf(href: string) {
+  const [path, search = ""] = href.split("?");
+  const { card } = askedOf(search);
+  return card ? path + searchOf({ card }) : href;
+}
+
 /** A page just opened: its path and query (`/dashboard/streams?stream=…`). */
-export function rememberPlace(href: string) {
+export function rememberPlace(at: string) {
+  const href = placeOf(at);
   const now = read();
   if (now[0] === href) return;
   recent = [href, ...now.filter((h) => h !== href)].slice(0, KEEP);
@@ -53,8 +62,10 @@ export function recentJumps(targets: readonly Jump[], places: readonly string[],
   for (const t of targets) if ("href" in t && !byHref.has(t.href)) byHref.set(t.href, t);
   const out: Jump[] = [];
   const seen = new Set<string>();
-  for (const h of places) {
-    if (h === here) continue;
+  const open = placeOf(here);
+  for (const p of places) {
+    const h = placeOf(p);
+    if (h === open) continue;
     const j = byHref.get(h) ?? byHref.get(h.split("?")[0]);
     if (!j || seen.has(j.id)) continue;
     seen.add(j.id);

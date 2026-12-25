@@ -17,7 +17,7 @@ export function LastingAsks({ page, asks }: { page: string; asks: RevealAsk[] })
   if (!asks.length) return null;
   return (
     <div role="status" className="space-y-2 rounded-lg border border-line-2 px-3 py-2.5">
-      <p className="flex items-center gap-2 text-[12.5px]">
+      <p className="flex items-center gap-2 text-[13.5px]">
         <Eye className="size-3.5 shrink-0 text-muted" strokeWidth={1.5} />
         {asks.length === 1 ? "A rule waits" : `${asks.length} rules wait`} on a lasting approval in roll secrets. Trusted previews resolve as untrusted until one is approved and the rules are saved again.
       </p>
@@ -50,41 +50,41 @@ function LastingAsk({ page, ask }: { page: string; ask: RevealAsk }) {
     }
   };
   return (
-    <div className="space-y-1.5 border-t border-line pt-2 text-[12px]">
+    <div className="space-y-1.5 border-t border-line pt-2 text-[13px]">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="min-w-0 flex-1 break-words font-mono text-[11.5px]" title={`In project ${ask.project}`}>
+        <span className="min-w-0 flex-1 break-words font-mono text-[13px]" title={`In project ${ask.project}`}>
           {lastingLine(lasting)}
         </span>
         {asked ? (
           <span className="text-accent">Asked: save the rules again once it's approved</span>
         ) : (
-          <button type="button" onClick={() => setAsking((x) => !x)} className="h-7 rounded-lg border border-line-2 px-2.5 text-[12px] hover:bg-fg/[0.05]">
+          <button type="button" onClick={() => setAsking((x) => !x)} className="h-7 rounded-lg border border-line-2 px-2.5 text-[13px] hover:bg-fg/[0.05]">
             Ask
           </button>
         )}
       </div>
-      <p className="text-[11.5px] text-muted">
+      <p className="text-[13px] text-muted">
         In project <span className="font-mono">{ask.project}</span>, environment <span className="font-mono">{ask.env}</span>
       </p>
       {ask.project !== page && (
-        <p className="flex items-center gap-1.5 text-[11.5px] text-danger">
+        <p className="flex items-center gap-1.5 text-[13px] text-danger">
           <AlertTriangle className="size-3.5 shrink-0" strokeWidth={1.5} />
           This names project {ask.project}, not this page's ({page}): ask only if that's the one you meant.
         </p>
       )}
       {asking && (
         <div className="flex flex-wrap items-end gap-2">
-          <label className="min-w-48 flex-1 text-[11.5px] text-muted">
+          <label className="min-w-48 flex-1 text-[13px] text-muted">
             Why
             <input className={`${field} block h-8 w-full`} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="For whoever approves it" />
           </label>
-          <button type="button" disabled={busy || !reason.trim()} onClick={() => void open()} className="h-8 rounded-lg bg-fg px-3 text-[12.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
+          <button type="button" disabled={busy || !reason.trim()} onClick={() => void open()} className="h-8 rounded-lg bg-fg px-3 text-[13.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
             Ask
           </button>
         </div>
       )}
       {error && (
-        <span role="alert" className="block text-[11.5px] text-danger">
+        <span role="alert" className="block text-[13px] text-danger">
           {error}
         </span>
       )}

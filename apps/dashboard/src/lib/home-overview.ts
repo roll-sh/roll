@@ -7,27 +7,17 @@ import type { ResourceKind, WorkspaceProject } from "./workspace-api";
 import { CARD_H, CARD_W, resourceKey, type ResourceState, type ResourceView } from "./workspace-resources";
 
 type Inventory = ReadonlyMap<string, ResourceView>;
-type Spend = ReadonlyMap<string, number | null>;
 
-/** Where a kind's own page is (the list of every one of them). */
-export const KIND_HOME: Record<ResourceKind, string> = {
-  service: "/dashboard/apps",
+/** The page with every one of a kind, until its resources open pages of their own: its line goes with that page. */
+export const KIND_HOME: Partial<Record<ResourceKind, string>> = {
   postgres: "/dashboard/databases",
-  redis: "/dashboard/redis",
-  nosql: "/dashboard/nosql",
-  search: "/dashboard/search",
-  stream: "/dashboard/streams",
-  bucket: "/dashboard/storage",
-  queue: "/dashboard/queues",
-  tasks: "/dashboard/tasks",
   repo: "/dashboard/code",
-  mcp_upstream: "/dashboard/access",
 };
 
 /** The order Home lists kinds in: what runs your code, then data, then messaging, then source, then the MCP servers agents reach. */
 export const KIND_ORDER: ResourceKind[] = ["service", "postgres", "redis", "nosql", "search", "stream", "queue", "tasks", "bucket", "repo", "mcp_upstream"];
 
-/** How many resources are up, asleep (scaled to zero) and failing. */
+/** How many resources are up, asleep (scaled to zero) and failing. A repository is there and runs nothing: it's in the total alone, until something is wrong with it. */
 export interface Tally {
   total: number;
   running: number;
@@ -41,13 +31,16 @@ const BUCKET: Record<ResourceState, keyof Omit<Tally, "total">> = {
   idle: "asleep",
   failed: "failing",
   missing: "failing",
+  off: "asleep",
+  closed: "asleep",
 };
 
 export function tally(views: Iterable<ResourceView>): Tally {
   const t: Tally = { total: 0, running: 0, asleep: 0, failing: 0 };
   for (const v of views) {
     t.total++;
-    t[BUCKET[v.state]]++;
+    const is = BUCKET[v.state];
+    if (v.kind !== "repo" || is === "failing") t[is]++;
   }
   return t;
 }
@@ -62,37 +55,27 @@ export function fleet(inventory: Inventory, kinds: ReadonlySet<ResourceKind>): {
 /** A project's resources as its product has them now (one the product no longer has is left out). */
 export const viewsOf = (p: WorkspaceProject, inventory: Inventory) => p.resources.flatMap((r) => inventory.get(resourceKey(r)) ?? []);
 
-/** This month's spend on the placed resources, by kind, largest first; kinds with nothing placed are left out. */
-export function spendByKind(projects: WorkspaceProject[], spend: Spend): { kind: ResourceKind; usd: number }[] {
-  const by = new Map<ResourceKind, number>();
-  for (const r of projects.flatMap((p) => p.resources)) by.set(r.kind, (by.get(r.kind) ?? 0) + (spend.get(resourceKey(r)) ?? 0));
-  return [...by].map(([kind, usd]) => ({ kind, usd })).sort((a, b) => b.usd - a.usd || KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind));
-}
-
 /** Something that wants its owner: said once at the top of Home, and it goes where it's fixed. */
 export interface Attention {
   key: string;
-  tone: "danger" | "accent";
+  /** Red is what's broken, the accent what waits for somebody's yes, and the rest is plain. */
+  tone: "danger" | "accent" | "plain";
   text: string;
   href: string;
+  /** How many things it says, one when it's left out: Home's headline is what its lines add up to. */
+  n?: number;
+  /** There may be more than it says, so no number is made of it. */
+  more?: boolean;
 }
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
-/** What's failing and what waits for a redeploy, project by project (failures first). */
-export function attention(projects: WorkspaceProject[], inventory: Inventory): Attention[] {
-  const failing: Attention[] = [];
-  const changes: Attention[] = [];
-  for (const p of projects) {
-    const views = viewsOf(p, inventory);
-    const href = `/dashboard/projects/${p.id}`;
-    const failed = views.filter((v) => v.state === "failed");
-    if (failed.length) failing.push({ key: `failing:${p.id}`, tone: "danger", text: failed.length === 1 ? `${failed[0].name} in ${p.name}: ${failed[0].stateLabel.toLowerCase()}` : `${failed.length} failing in ${p.name}`, href });
-    const staged = views.reduce((n, v) => n + (v.toDeploy?.length ?? 0), 0);
-    if (staged) changes.push({ key: `changes:${p.id}`, tone: "accent", text: `${plural(staged, "change", "changes")} to deploy in ${p.name}`, href });
-  }
-  return [...failing, ...changes];
-}
+/** What waits for a deploy, project by project. What's broken is components/workspace/to-fix.ts. */
+export const changePills = (projects: WorkspaceProject[], inventory: Inventory): Attention[] =>
+  projects.flatMap((p) => {
+    const n = viewsOf(p, inventory).reduce((n, v) => n + (v.toDeploy?.length ?? 0), 0);
+    return n ? [{ key: `changes:${p.id}`, tone: "plain" as const, text: `${plural(n, "change", "changes")} to deploy in ${p.name}`, href: `/dashboard/projects/${p.id}` }] : [];
+  });
 
 // ── a project's canvas, small ──
 
@@ -115,7 +98,7 @@ export function mapBox(cards: { x: number; y: number }[]): { x: number; y: numbe
 // ── what to do next ──
 
 export interface Step {
-  key: "project" | "resource" | "repo" | "agent";
+  key: "project" | "repo" | "agent";
   title: string;
   detail: string;
   done: boolean;
@@ -123,15 +106,17 @@ export interface Step {
 
 /**
  * The first things a workspace does, each ticked from what exists (never from a click): Home shows
- * them until they're all done. `agents`: whether a machine is connected or an agent ever ran
- * (null while that isn't known, which counts as not yet).
+ * them until they're all done. `agents`: whether a machine is connected or an agent ever ran. Code
+ * is there with a repository, and with an app, which has its own from somewhere. A project somebody
+ * may only look at is another's: neither it nor what's in it is a step of theirs.
  */
-export function nextSteps(projects: WorkspaceProject[], inventory: Inventory, agents: boolean | null): Step[] {
-  const repos = [...inventory.values()].some((v) => v.kind === "repo");
+export function nextSteps(all: WorkspaceProject[], inventory: Inventory, agents: boolean, /** This roll runs apps. */ apps = true): Step[] {
+  const projects = all.filter((p) => p.role !== "viewer");
+  const others = new Set(all.flatMap((p) => (p.role === "viewer" ? p.resources.map(resourceKey) : [])));
+  const code = [...inventory].some(([key, v]) => (v.kind === "repo" || v.kind === "service") && !others.has(key));
   return [
     { key: "project", title: "Make a project", detail: "A canvas for one app and everything it needs.", done: projects.length > 0 },
-    { key: "resource", title: "Add what it runs", detail: "A service from your code, a database, a cache or a bucket. Idle ones cost nothing.", done: projects.some((p) => p.resources.length > 0) },
-    { key: "repo", title: "Bring your code", detail: "Connect a repository from GitHub, or start one on roll, in its project.", done: repos },
-    { key: "agent", title: "Put an agent to work", detail: "Connect a computer with `roll agent up`, then say what to get done.", done: agents === true },
+    { key: "repo", title: "Bring your code", detail: apps ? "A repository from GitHub, a link or a folder. roll runs it, with the database it needs." : "Connect a repository from GitHub, or start one on roll.", done: code },
+    { key: "agent", title: "Put an agent to work", detail: "Connect your computer, then say what to get done.", done: agents },
   ];
 }

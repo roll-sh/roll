@@ -13,19 +13,38 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 /// Fails any single allocation over 1 GiB, as Linux does, so a buffer sized from a peer's count
-/// aborts the tests on every platform (macOS would hand it out lazily).
+/// aborts the tests on every platform (macOS would hand it out lazily). It also counts what's
+/// taken for a request of [`NAMED`] bytes.
 struct Capped;
+
+/// A length only the tests that ask about it name.
+pub const NAMED: usize = 77_777_777;
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+
+/// How often memory for a request of [`NAMED`] bytes was taken so far.
+pub fn taken() -> u32 {
+    TAKEN.load(Ordering::Relaxed)
+}
+
+fn count(size: usize) {
+    if (NAMED..NAMED + 64).contains(&size) {
+        TAKEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 const MAX_ALLOC: usize = 1 << 30;
 
 unsafe impl GlobalAlloc for Capped {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size());
         if layout.size() > MAX_ALLOC { std::ptr::null_mut() } else { unsafe { System.alloc(layout) } }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(layout.size());
         if layout.size() > MAX_ALLOC { std::ptr::null_mut() } else { unsafe { System.alloc_zeroed(layout) } }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count(new_size);
         if new_size > MAX_ALLOC { std::ptr::null_mut() } else { unsafe { System.realloc(ptr, layout, new_size) } }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {

@@ -6,7 +6,10 @@ import type { SshInfo } from "@/lib/apps-api";
 import { sshInfo } from "@/lib/apps-services";
 import type { NoteMail } from "@/lib/previews-api";
 import { myMail, setMyMail, type MyMail } from "@/lib/previews-mail";
-import { creationOptions, credentialJSON, passkeyProblem, passkeysSupported } from "@/lib/webauthn";
+import { onlyMine } from "@/lib/only-mine";
+import { toDo } from "@/lib/reauth";
+import { addPasskeyHere, browserName } from "@/lib/passkey-here";
+import { passkeyProblem, passkeysSupported } from "@/lib/webauthn";
 import { Link } from "./link";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { onDemand } from "./on-demand";
@@ -477,10 +480,7 @@ function Passkeys() {
     setBusy(true);
     setError(null);
     try {
-      const o = await accountsApi.passkeyOptions();
-      const made = (await navigator.credentials.create({ publicKey: creationOptions(o.publicKey) })) as PublicKeyCredential | null;
-      if (!made) throw new Error("No passkey was made.");
-      await accountsApi.addPasskey(o.id, browser(navigator.userAgent), credentialJSON(made));
+      await addPasskeyHere();
       await load();
     } catch (e) {
       setError(passkeyProblem(e));
@@ -825,11 +825,12 @@ function EveryoneSecondFactor() {
 }
 
 /** Admins: allowed networks (docs/accounts.md): people's sessions work only from the company's networks. */
-function Networks() {
+export function Networks() {
   const [policy, setPolicy] = useState<NetworkPolicy | null>(null);
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
+  /** The list before the save, and after it: for Undo. */
+  const [saved, setSaved] = useState<{ was: string[]; is: string[] } | null>(null);
   useEffect(() => {
     accountsApi.networkPolicy().then(
       (p) => {
@@ -840,36 +841,62 @@ function Networks() {
     );
   }, []);
   if (!policy) return null;
-  const save = (on: boolean) =>
-    accountsApi.setNetworkPolicy({ on, networks: text.split(/[\s,]+/).filter(Boolean) }).then(
-      (p) => {
-        setPolicy(p);
-        setText(p.networks.join("\n"));
-        setError(null);
-        setSaved(true);
-      },
-      (e) => setError(errorText(e)),
-    );
+  const typed = text.split(/[\s,]+/).filter(Boolean);
+  const unsaved = typed.join() !== policy.networks.join();
+  /** The policy is saved whole, so it's read right before: the switch leaves the list as it is now, and a list only gets what I changed. */
+  const put = async (change: (now: NetworkPolicy) => NetworkPolicy) => {
+    setError(null);
+    try {
+      const now = await accountsApi.networkPolicy();
+      const is = await accountsApi.setNetworkPolicy(change(now));
+      setPolicy(is);
+      return { was: now.networks, is: is.networks };
+    } catch (e) {
+      setError(errorText(e));
+      return null;
+    }
+  };
+  const list = async (was: string[], mine: string[]) => {
+    const done = await put((now) => ({ ...now, networks: onlyMine(was, mine, now.networks) }));
+    if (done) setText(done.is.join("\n"));
+    return done;
+  };
+  const turn = async (on: boolean) => {
+    if (on && !policy.networks.length) return setError(unsaved ? "Save the list first" : "Add a network first");
+    if (on && !(await confirmAction("Let people in only from these networks? Whoever is signed in from anywhere else is out at once.", { action: "Turn it on", danger: false }))) return;
+    setSaved(null);
+    const done = await put((now) => ({ ...now, on }));
+    // What's typed and not saved yet stays typed.
+    if (done && !unsaved) setText(done.is.join("\n"));
+  };
   return (
     <Section id="networks" title="Allowed networks" lead="People's sessions work only from these networks (your offices, your VPN). The operator's token and roll tokens keep their own lists.">
       <div className={`${card} space-y-3 p-4`}>
         <label className="flex items-center gap-2 text-[12.5px]">
-          <input type="checkbox" checked={policy.on} onChange={(e) => void save(e.target.checked)} />
+          <input type="checkbox" checked={policy.on} onChange={(e) => void turn(e.target.checked)} />
           Only from these networks
         </label>
         <textarea
           value={text}
-          onChange={(e) => (setText(e.target.value), setSaved(false))}
+          onChange={(e) => (setText(e.target.value), setSaved(null))}
           rows={4}
           spellCheck={false}
           placeholder={"203.0.113.0/24\n2001:db8::/32"}
           className="w-full rounded-lg border border-line-2 bg-canvas px-2.5 py-1.5 font-mono text-[12px] outline-none focus:border-accent/60"
         />
         <div className="flex items-center gap-3">
-          <button onClick={() => void save(policy.on)} className={btn}>
+          <button onClick={async () => setSaved(await list(policy.networks, typed))} className={btn}>
             Save the list
           </button>
-          {saved && !error && <span className="text-[11.5px] text-subtle">Saved.</span>}
+          {saved && !error && (
+            <span className="flex items-center gap-2 text-[11.5px] text-subtle">
+              Saved.
+              <button type="button" className="font-medium text-accent hover:underline" onClick={async () => (await list(saved.is, saved.was)) && setSaved(null)}>
+                Undo
+              </button>
+            </span>
+          )}
+          {unsaved && !error && <span className="text-[11.5px] text-subtle">Not saved yet</span>}
           {error && <span className="text-[12px] text-danger">{error}</span>}
         </div>
       </div>
@@ -903,7 +930,7 @@ function Sessions() {
             <div key={s.id} className="flex items-center gap-3 border-t border-line px-4 py-2.5 first:border-t-0">
               <Monitor className="size-4 text-muted" />
               <span className="min-w-0 flex-1 leading-tight">
-                <span className="block truncate text-[12.5px]">{browser(s.user_agent)}</span>
+                <span className="block truncate text-[12.5px]">{browserName(s.user_agent)}</span>
                 <span className="block text-[11px] text-subtle">
                   Signed in {sessionMethod(s) ? `with ${sessionMethod(s)} ` : ""}
                   {when(s.created_at)} · last seen {when(s.seen_at)}
@@ -913,7 +940,7 @@ function Sessions() {
               {s.current ? (
                 <span className="text-[11px] text-accent">This browser</span>
               ) : (
-                <button onClick={() => accountsApi.revokeSession(s.id).then(load, (e) => noticeFailed("Couldn't sign that session out", e))} className={btn} aria-label={`Sign out of ${browser(s.user_agent)}, last seen ${when(s.seen_at)}`}>
+                <button onClick={() => accountsApi.revokeSession(s.id).then(load, (e) => noticeFailed("Couldn't sign that session out", e))} className={btn} aria-label={`Sign out of ${browserName(s.user_agent)}, last seen ${when(s.seen_at)}`}>
                   Sign out
                 </button>
               )}
@@ -929,7 +956,7 @@ function Sessions() {
           <span className="text-[11.5px] text-subtle">
             Tokens and app connections keep working: check them on{" "}
             <Link href="/dashboard/access" className="text-accent hover:underline">
-              MCP &amp; access
+              Connections
             </Link>
             .
           </span>
@@ -938,12 +965,6 @@ function Sessions() {
     </Section>
   );
 }
-
-const browser = (ua: string) => {
-  const name = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "A browser";
-  const os = /Mac OS X/.test(ua) ? "macOS" : /Windows/.test(ua) ? "Windows" : /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iOS" : /Linux/.test(ua) ? "Linux" : "";
-  return os ? `${name} on ${os}` : name;
-};
 
 const NOTE_MAIL: { value: NoteMail; label: string; note: string }[] = [
   { value: "all", label: "All", note: "New notes on your previews, replies in threads you're in, and mentions." },
@@ -1054,7 +1075,7 @@ function PersonLog({ user }: { user: User }) {
         {sessions && sessions.length === 0 && <p className="text-subtle">{who} isn&apos;t signed in anywhere.</p>}
         {(sessions ?? []).map((s) => (
           <div key={s.id} className="flex items-center gap-3 py-1">
-            <span className="min-w-0 flex-1 truncate">{browser(s.user_agent)}</span>
+            <span className="min-w-0 flex-1 truncate">{browserName(s.user_agent)}</span>
             <span className="shrink-0 text-[11px] text-subtle">since {when(s.created_at)} · last {when(s.seen_at)}</span>
             <button onClick={() => accountsApi.endUserSession(user.id, s.id).then(load, (e) => setError(errorText(e)))} className={btn}>
               End
@@ -1068,7 +1089,7 @@ function PersonLog({ user }: { user: User }) {
         {(events ?? []).slice(0, 20).map((e, i) => (
           <div key={`${e.at}-${i}`} className="flex items-baseline gap-3 py-0.5">
             <span className={`min-w-0 flex-1 ${e.ok ? "" : "text-danger"}`}>{activityText(e, user.id)}</span>
-            <span className="hidden truncate font-mono text-[11px] text-subtle sm:inline">{[e.ip, e.user_agent ? browser(e.user_agent) : null].filter(Boolean).join(" · ")}</span>
+            <span className="hidden truncate font-mono text-[11px] text-subtle sm:inline">{[e.ip, e.user_agent ? browserName(e.user_agent) : null].filter(Boolean).join(" · ")}</span>
             <span className="shrink-0 text-[11px] text-subtle">{when(e.at)}</span>
           </div>
         ))}
@@ -1107,7 +1128,7 @@ function RecentActivity({ me }: { me: string }) {
           {list.map((e, i) => (
             <div key={`${e.at}-${i}`} className="flex items-baseline gap-3 border-t border-line px-4 py-2.5 first:border-t-0 text-[12.5px]">
               <span className={`min-w-0 flex-1 ${e.ok ? "" : "text-danger"}`}>{activityText(e, me)}</span>
-              <span className="hidden truncate font-mono text-[11px] text-subtle sm:inline">{[e.ip, e.user_agent ? browser(e.user_agent) : null].filter(Boolean).join(" · ")}</span>
+              <span className="hidden truncate font-mono text-[11px] text-subtle sm:inline">{[e.ip, e.user_agent ? browserName(e.user_agent) : null].filter(Boolean).join(" · ")}</span>
               <span className="shrink-0 text-[11px] text-subtle">{when(e.at)}</span>
             </div>
           ))}
@@ -1144,7 +1165,7 @@ function Resets({ me }: { me: string }) {
               <span className="mt-0.5 block text-[11px] text-subtle">
                 Asked {when(r.created_at)}
                 {r.ip ? ` from ${r.ip}` : ""}
-                {r.user_agent ? ` · ${browser(r.user_agent)}` : ""}
+                {r.user_agent ? ` · ${browserName(r.user_agent)}` : ""}
                 {r.state !== "pending" && r.decided_at ? ` · ${r.state} ${when(r.decided_at)}` : ""}
               </span>
             </span>
@@ -1226,7 +1247,7 @@ function Users({ me }: { me: string }) {
                   setOffering(false);
                   // One at a time: each is an admin's change (sudo mode asks once, then holds).
                   const them = (list ?? []).filter((u) => dormant(u) && u.id !== me);
-                  void them.reduce((p, u) => p.then(() => accountsApi.updateUser(u.id, { disabled: true })), Promise.resolve() as Promise<unknown>).then(load, (e) => setError(errorText(e)));
+                  void them.reduce((p, u) => p.then(() => toDo(`Turn ${u.name || u.handle} off`, () => accountsApi.updateUser(u.id, { disabled: true }))), Promise.resolve() as Promise<unknown>).then(load, (e) => setError(errorText(e)));
                 }}
                 className="font-medium text-danger hover:underline"
               >
@@ -1289,7 +1310,7 @@ function Users({ me }: { me: string }) {
                 <button
                   onClick={async () => {
                     if (u.admin || (await confirmAction(`Make ${u.name || u.handle} an admin? They manage roll: people, tokens and every product.`, { action: "Make admin" })))
-                      act(accountsApi.updateUser(u.id, { admin: !u.admin }));
+                      act(toDo(u.admin ? `Make ${u.name || u.handle} no admin any more` : `Make ${u.name || u.handle} an admin`, () => accountsApi.updateUser(u.id, { admin: !u.admin })));
                   }}
                   className={btn}
                 >
@@ -1301,7 +1322,7 @@ function Users({ me }: { me: string }) {
                 <button
                   onClick={async () => {
                     if (u.disabled || (await confirmAction(`Turn off ${u.name || u.handle}? They're signed out everywhere and their roll code tokens are revoked; turning them on again gives none of those back.`, { action: "Turn off", word: u.handle })))
-                      act(accountsApi.updateUser(u.id, { disabled: !u.disabled }));
+                      act(toDo(u.disabled ? `Turn ${u.name || u.handle} on again` : `Turn ${u.name || u.handle} off`, () => accountsApi.updateUser(u.id, { disabled: !u.disabled })));
                   }}
                   className={`${btn} ${u.disabled ? "" : "text-danger"}`}
                 >

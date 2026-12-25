@@ -15,6 +15,7 @@ import { cn } from "./ui";
 import { useAgents } from "./use-agents";
 import { useEscapeLayer } from "./escape-layers";
 import { copyPlain } from "@/lib/clipboard";
+import { momentMs } from "@/lib/time";
 
 const S = {
   connect: {
@@ -26,6 +27,7 @@ const S = {
   },
   workspace: { id: "linear.workspace", title: "Workspace", section: "Linear", terms: ["linear", "connected", "organization"] },
   reauth: { id: "linear.reauth", title: "Connect again", section: "Linear", terms: ["linear", "reconnect", "token", "expired"] },
+  away: { id: "linear.away", title: "Not reachable", section: "Linear", terms: ["linear", "error", "retry"] },
   webhook: { id: "linear.webhook", title: "Webhook", section: "Linear", terms: ["linear", "deliveries", "events", "url"] },
   secret: { id: "linear.secret", title: "Signing secret", section: "Linear", terms: ["linear", "webhook", "secret", "signature"] },
   repos: {
@@ -269,6 +271,25 @@ function Connected({
         >
           {!oauth && <SecretForm label="New Linear API key" placeholder="lin_api_…" submit="Reconnect" disabled={busy} onSubmit={onKey} />}
         </SettingRow>
+      )}
+      {c.status === "ok" && c.error && (
+        <SettingRow
+          s={{
+            ...S.away,
+            title: c.refused_since ? "Sign-in refused" : S.away.title,
+            description: c.refused_since
+              ? `Linear hasn't accepted roll's sign-in since ${momentMs(c.refused_since)}. Connect again if it stays like this.`
+              : `${c.error}. It stays connected and tries again by itself.`,
+          }}
+          note={<span className="size-1.5 rounded-full bg-danger" aria-hidden />}
+          control={
+            c.refused_since && status.app.oauth ? (
+              <button type="button" disabled={busy} onClick={onReconnect} className={secondary}>
+                Connect again
+              </button>
+            ) : undefined
+          }
+        />
       )}
       <SettingRow
         s={S.webhook}

@@ -2,6 +2,7 @@ use crate::topic_config::Defaults;
 use pg_storage::StorageConfig;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -31,6 +32,10 @@ pub struct Config {
     pub max_request_bytes: usize,
     /// Pipelined requests per connection.
     pub max_in_flight: usize,
+    /// How long a connection has to sign in, its TLS handshake included (`sign_in.rs`).
+    pub sign_in_timeout: Duration,
+    /// How many connections may be signing in at once.
+    pub sign_in_places: usize,
     /// Partitions idle this long are closed.
     pub idle_unload_ms: i64,
     /// Closing a partition also drops its local copies of data object storage has, so idle
@@ -168,6 +173,8 @@ impl Config {
             },
             max_request_bytes: 100 << 20,
             max_in_flight: 64,
+            sign_in_timeout: Duration::from_secs(30),
+            sign_in_places: 1_000,
             idle_unload_ms: 600_000,
             evict_on_unload: true,
             local_disk_bytes: 0,

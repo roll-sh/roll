@@ -1,3 +1,4 @@
+import { openHref } from "@/components/resource/address";
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, formatMs, isOperatorOnly, PRODUCTION, type Metrics, type Service } from "@/lib/apps-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -150,33 +151,42 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
           <table className="w-full text-[12.5px]">
             <thead>
               <tr className="border-b border-line text-left text-[11.5px] text-subtle">
-                <th className="px-4 py-2 font-normal">Service</th>
-                <th className="px-3 py-2 text-right font-normal">Requests</th>
+                <th className="px-4 py-2 font-normal max-sm:hidden">Service</th>
+                <th className="px-3 py-2 text-right font-normal max-sm:pl-4 max-sm:text-left">Requests</th>
                 <th className="px-3 py-2 text-right font-normal">5xx</th>
                 <th className="px-3 py-2 text-right font-normal">Worst p95</th>
                 <th className="px-3 py-2 text-right font-normal">Open errors</th>
                 <th className="px-4 py-2 font-normal">Requests over time</th>
               </tr>
             </thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={r.id} className="border-b border-line last:border-0">
-                  <td className="px-4 py-2">
-                    <Link href={`/dashboard/apps/${encodeURIComponent(r.id)}?env=${encodeURIComponent(envName)}&tab=metrics`} className="font-medium hover:text-accent">
-                      {r.name}
-                    </Link>
-                    {r.failed && <span className="ml-2 text-[11.5px] text-danger">{r.failed}</span>}
-                  </td>
-                  <td className="px-3 py-2 text-right font-mono">{r.requests.toLocaleString()}</td>
-                  <td className={`px-3 py-2 text-right font-mono ${r.errorPct >= 1 ? "text-danger" : "text-muted"}`}>{r.requests ? `${r.errorPct.toFixed(r.errorPct < 10 ? 1 : 0)}%` : "–"}</td>
-                  <td className="px-3 py-2 text-right font-mono text-muted">{r.p95 === null ? "–" : formatMs(r.p95)}</td>
-                  <td className={`px-3 py-2 text-right font-mono ${r.openErrors ? "text-fg" : "text-subtle"}`}>{r.openErrors || "–"}</td>
-                  <td className="px-4 py-2">
-                    <Spark values={r.series} />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
+            {rows.map((r) => {
+              const name = (
+                <>
+                  <Link href={openHref(`service:${r.id}`, { place: "numbers", env: envName })} className="font-medium break-words hover:text-accent">
+                    {r.name}
+                  </Link>
+                  {r.failed && <span className="ml-2 text-[11.5px] text-danger">{r.failed}</span>}
+                </>
+              );
+              return (
+                <tbody key={r.id} className="border-b border-line last:border-0">
+                  {/* On a phone the name has a line of its own above its numbers. */}
+                  <tr className="sm:hidden">
+                    <td colSpan={5} className="px-4 pt-2.5">{name}</td>
+                  </tr>
+                  <tr>
+                    <td className="px-4 py-2 max-sm:hidden">{name}</td>
+                    <td className="px-3 py-2 text-right font-mono max-sm:pl-4 max-sm:text-left">{r.requests.toLocaleString()}</td>
+                    <td className={`px-3 py-2 text-right font-mono ${r.errorPct >= 1 ? "text-danger" : "text-muted"}`}>{r.requests ? `${r.errorPct.toFixed(r.errorPct < 10 ? 1 : 0)}%` : "–"}</td>
+                    <td className="px-3 py-2 text-right font-mono text-muted">{r.p95 === null ? "–" : formatMs(r.p95)}</td>
+                    <td className={`px-3 py-2 text-right font-mono ${r.openErrors ? "text-fg" : "text-subtle"}`}>{r.openErrors || "–"}</td>
+                    <td className="px-4 py-2">
+                      <Spark values={r.series} />
+                    </td>
+                  </tr>
+                </tbody>
+              );
+            })}
           </table>
           </div>
         )}
@@ -187,7 +197,7 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
 
 /** A small line of a series (no axes: its row says the numbers). */
 function Spark({ values }: { values: number[] }) {
-  if (values.length < 2) return <span className="text-subtle">–</span>;
+  if (values.length < 2 || !values.some((v) => v > 0)) return <span className="text-subtle">–</span>;
   const max = Math.max(1, ...values);
   const w = 120;
   const pts = values.map((v, i) => `${((i / (values.length - 1)) * w).toFixed(1)},${(18 - (v / max) * 16).toFixed(1)}`).join(" ");

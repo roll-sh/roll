@@ -6,6 +6,7 @@ import {
   idpFromForm,
   KEEP_OLD,
   presetRules,
+  rulesMissing,
   publicJwk,
   type Catalog,
   type Enterprise,
@@ -13,11 +14,16 @@ import {
   type EnterpriseIdp,
   type Rule,
 } from "@/lib/access-api";
+import { changeIdps, sameIdp, withIdp } from "@/lib/access-idps";
 import { accountsApi, type SsoConnection } from "@/lib/accounts-api";
+import { errorText } from "@/lib/error-text";
+import { toDo } from "@/lib/reauth";
 import { btn, Confirm, CopyButton, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Builder } from "./builder";
-import { relative } from "./shell";
+import { relative, Unread } from "./shell";
+import { hidesFrom } from "./use-access";
 import { confirmAction } from "@/components/confirm-dialog";
+import { useShownOnce } from "../resource/here";
 
 /**
  * Enterprise sign-in (docs/permissions.md, "Enterprise identity providers"): the identity
@@ -30,26 +36,30 @@ const CLAUDE_CLIENT = "https://claude.ai/oauth/mcp-oauth-client-metadata";
 
 export function EnterprisePanel() {
   const [e, setE] = useState<Enterprise | null>(null);
+  const [unread, setUnread] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const load = async () => {
     try {
       setE(await accessApi.enterprise());
-    } catch {
+      setUnread(null);
+    } catch (err) {
       setE(null);
+      setUnread(hidesFrom(err) ? null : errorText(err));
     }
   };
   useEffect(() => {
     void load();
   }, []);
-  if (!e) return null;
-  const saveIdps = async (idps: EnterpriseIdp[]) => {
+  if (!e) return <Unread reads={[{ what: "enterprise sign-in", error: unread, refresh: load }]} />;
+  const saveIdps = async (change: (now: EnterpriseIdp[]) => EnterpriseIdp[]) => {
     setError(null);
     try {
-      const r = await accessApi.setIdps(idps);
-      setE({ ...e, idps: r.idps });
+      setE(await changeIdps(change));
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      // What's there now, which may be why.
+      void load();
       return false;
     }
   };
@@ -71,7 +81,7 @@ export function EnterprisePanel() {
   );
 }
 
-function Providers({ idps, audience, save }: { idps: EnterpriseIdp[]; audience: string; save: (idps: EnterpriseIdp[]) => Promise<boolean> }) {
+function Providers({ idps, audience, save }: { idps: EnterpriseIdp[]; audience: string; save: (change: (now: EnterpriseIdp[]) => EnterpriseIdp[]) => Promise<boolean> }) {
   const [adding, setAdding] = useState(false);
   const { copied, copy } = useCopy();
   return (
@@ -93,7 +103,7 @@ function Providers({ idps, audience, save }: { idps: EnterpriseIdp[]; audience: 
         <NewIdp
           onCancel={() => setAdding(false)}
           onAdd={async (idp) => {
-            const ok = await save([...idps.filter((i) => i.issuer !== idp.issuer || (i.tenant ?? "") !== (idp.tenant ?? "")), idp]);
+            const ok = await save((now) => withIdp(now, idp, idps));
             if (ok) setAdding(false);
             return ok;
           }}
@@ -120,7 +130,7 @@ function Providers({ idps, audience, save }: { idps: EnterpriseIdp[]; audience: 
               <span className="flex-1" />
               <button
                 onClick={async () => {
-                  if (await confirmAction(`Stop trusting ${i.name ?? i.issuer.replace(/^https:\/\//, "")}? Its people can't sign in through it any more.`, { action: "Stop trusting" })) void save(idps.filter((x) => x !== i));
+                  if (await confirmAction(`Stop trusting ${i.name ?? i.issuer.replace(/^https:\/\//, "")}? Its people can't sign in through it any more.`, { action: "Stop trusting" })) void save((now) => now.filter((x) => !sameIdp(x, i)));
                 }}
                 className="text-muted hover:text-danger"
               >
@@ -224,7 +234,7 @@ function NewIdp({ onAdd, onCancel }: { onAdd: (idp: EnterpriseIdp) => Promise<bo
 
 function Apps({ apps, tokenEndpoint, refresh, hasIdp, idps }: { apps: EnterpriseApp[]; tokenEndpoint: string; refresh: () => Promise<void>; hasIdp: boolean; idps: EnterpriseIdp[] }) {
   const [making, setMaking] = useState(false);
-  const [made, setMade] = useState<(EnterpriseApp & { client_secret?: string }) | null>(null);
+  const [made, setMade] = useShownOnce<EnterpriseApp & { client_secret?: string }>("the new app's secret");
   // One app's action open at a time: its rules, a new credential, or removing it.
   const [open, setOpen] = useState<{ id: string; what: "rules" | "rotate" | "remove" } | null>(null);
   const removing = open?.what === "remove" ? open.id : null;
@@ -239,7 +249,7 @@ function Apps({ apps, tokenEndpoint, refresh, hasIdp, idps }: { apps: Enterprise
       const r = await accessApi.removeEnterpriseApp(id);
       setNote(r.revoked ? `Removed; ${r.revoked} ${r.revoked === 1 ? "connection" : "connections"} revoked.` : "Removed.");
       setRemoving(null);
-      if (made?.client_id === id) setMade(null);
+      if (made?.client_id === id) setMade(undefined);
       await refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -254,7 +264,7 @@ function Apps({ apps, tokenEndpoint, refresh, hasIdp, idps }: { apps: Enterprise
         {note && <span className="text-subtle">{note}</span>}
         <span className="flex-1" />
         {!making && (
-          <button onClick={() => (setMade(null), setNote(null), setMaking(true))} className={btn}>
+          <button onClick={() => (setMade(undefined), setNote(null), setMaking(true))} className={btn}>
             Register an app
           </button>
         )}
@@ -266,7 +276,7 @@ function Apps({ apps, tokenEndpoint, refresh, hasIdp, idps }: { apps: Enterprise
           onCancel={() => setMaking(false)}
           onMade={async (m) => {
             setMaking(false);
-            setMade(m);
+            setMade(m, { name: `The app ${m.name}`, unseen: m.client_secret ? "its secret" : "how it signs in", end: () => accessApi.removeEnterpriseApp(m.client_id).then(refresh) });
             await refresh();
           }}
         />
@@ -356,7 +366,7 @@ function EditRules({ app, onDone, onCancel }: { app: EnterpriseApp; onDone: () =
     setBusy(true);
     setError(null);
     try {
-      await accessApi.updateEnterpriseApp(app.client_id, { rules });
+      await toDo(`Change what ${app.name} may do`, () => accessApi.updateEnterpriseApp(app.client_id, { rules }));
       await onDone();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -386,7 +396,7 @@ function EditRules({ app, onDone, onCancel }: { app: EnterpriseApp; onDone: () =
 function RotateApp({ app, refresh, onClose }: { app: EnterpriseApp; refresh: () => Promise<void>; onClose: () => void }) {
   const [key, setKey] = useState("");
   const [keep, setKeep] = useState(0);
-  const [secret, setSecret] = useState<string | null>(null);
+  const [secret, setSecret] = useShownOnce<string>("the new secret");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { copied, copy } = useCopy();
@@ -398,10 +408,10 @@ function RotateApp({ app, refresh, onClose }: { app: EnterpriseApp; refresh: () 
     setBusy(true);
     setError(null);
     try {
-      const r = await accessApi.rotateEnterpriseApp(app.client_id, {
+      const r = await toDo(`Make a new secret for ${app.name}`, () => accessApi.rotateEnterpriseApp(app.client_id, {
         public_jwk: parsed && "jwk" in parsed ? parsed.jwk : null,
         keep_old_for_s: canKeep ? KEEP_OLD[keep].s : 0,
-      });
+      }));
       await refresh();
       if (r.client_secret) setSecret(r.client_secret);
       else onClose();
@@ -415,7 +425,7 @@ function RotateApp({ app, refresh, onClose }: { app: EnterpriseApp; refresh: () 
     return (
       <div className="rise space-y-2 pt-3">
         <span className="block text-subtle">New client secret: copy it now, it isn&apos;t shown again</span>
-        <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
+        <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-raised px-3 py-2">
           <code className="min-w-0 flex-1 break-all font-mono">{secret}</code>
           <CopyButton id={`rotated-${app.client_id}`} text={secret} copied={copied} onCopy={copy} />
         </div>
@@ -476,6 +486,7 @@ function NewApp({ onMade, onCancel, idps }: { onMade: (m: EnterpriseApp & { clie
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [name, setName] = useState("");
   const [rules, setRules] = useState<Rule[]>([]);
+  const [preset, setPreset] = useState<string | null>("read-only");
   const [key, setKey] = useState("");
   const [claude, setClaude] = useState(false);
   // Providers besides Claude's own issuer that may vouch for it (an identity provider running
@@ -496,14 +507,15 @@ function NewApp({ onMade, onCancel, idps }: { onMade: (m: EnterpriseApp & { clie
       .catch((e) => setError(e instanceof Error ? e.message : String(e)));
   }, []);
   const parsed = key.trim() && !claude ? publicJwk(key) : null;
-  const problems = [...(name.trim() ? [] : ["Name the app"]), ...(rules.length ? [] : ["Allow at least one action"]), ...(parsed && "problem" in parsed ? [parsed.problem] : [])];
+  const missing = rulesMissing(rules, preset, catalog?.presets ?? []);
+  const problems = [...(missing ? [missing] : []), ...(name.trim() ? [] : ["Name the app"]), ...(parsed && "problem" in parsed ? [parsed.problem] : [])];
   const create = async () => {
     setBusy(true);
     setError(null);
     try {
       const public_jwk = parsed && "jwk" in parsed ? parsed.jwk : null;
       const metadata = claude ? [CLAUDE_CLIENT, `${CLAUDE_CLIENT}/confidential_client`] : [];
-      await onMade(await accessApi.addEnterpriseApp({ name: name.trim(), rules, ...(public_jwk ? { public_jwk } : {}), ...(metadata.length ? { metadata, issuers } : {}) }));
+      await onMade(await toDo(`Add ${name.trim()}`, () => accessApi.addEnterpriseApp({ name: name.trim(), rules, ...(public_jwk ? { public_jwk } : {}), ...(metadata.length ? { metadata, issuers } : {}) })));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -514,7 +526,7 @@ function NewApp({ onMade, onCancel, idps }: { onMade: (m: EnterpriseApp & { clie
   return (
     <div className="rise space-y-4 p-5">
       <p className="text-[12px] text-muted">The most it may do for a person: never more than that person&apos;s own account reaches.</p>
-      <Builder catalog={catalog} rules={rules} onChange={setRules} />
+      <Builder catalog={catalog} rules={rules} onChange={(r, p) => (setRules(r), setPreset(p))} start="read-only" />
       {/* Enter in the name creates it, as the button does; the rules builder's fields don't. */}
       <label className="block space-y-1.5" onKeyDown={enterSubmits(!busy && problems.length === 0, () => void create())}>
         <span className="block text-[12px] text-subtle">Name</span>
@@ -589,7 +601,7 @@ function Made({ made, tokenEndpoint }: { made: EnterpriseApp & { client_secret?:
   const field = (label: string, id: string, text: string) => (
     <div className="space-y-1">
       <span className="block text-[12px] text-subtle">{label}</span>
-      <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-3 py-2">
+      <div className="flex items-center gap-1 rounded-lg border border-line-2 bg-raised px-3 py-2">
         <code className="min-w-0 flex-1 break-all font-mono text-[12px]">{text}</code>
         <CopyButton id={id} text={text} copied={copied} onCopy={copy} />
       </div>

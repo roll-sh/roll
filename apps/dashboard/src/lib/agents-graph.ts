@@ -62,6 +62,8 @@ export interface GraphOptions {
   maxSubagents?: number;
   /** Terminals not to draw: a sign-in's, which its card drives (`components/agents/sign-in.tsx`). */
   hidden?: ReadonlySet<string>;
+  /** Keep a machine's commands that finished cleanly too: its card says what ran last (`foldCommands`). */
+  finished?: boolean;
 }
 
 export const keyOf = {
@@ -190,7 +192,7 @@ export function deriveGraph(data: AgentsData, opts: GraphOptions = {}): Graph {
     const t = r.value;
     if (t.thread && t.thread === opts.docked) continue;
     if (opts.hidden?.has(t.id)) continue;
-    if (!t.thread && !t.project && t.status === "exited" && t.exit_code === 0) continue;
+    if (!opts.finished && !t.thread && !t.project && t.status === "exited" && t.exit_code === 0) continue;
     const parent = [t.thread && keyOf.thread(t.thread), t.project && keyOf.project(t.project), keyOf.machine(r.machine)].find(
       (k): k is string => !!k && nodes.has(k),
     );
@@ -321,6 +323,33 @@ export function absorbChildren(graph: Graph): Absorbed {
   const edges = sharedProjectEdges(graph);
   for (const n of nodes.values()) if (n.parent && nodes.has(n.parent)) edges.push({ from: n.parent, to: n.key, busy: n.busy, dashed: false, tint: n.tint });
   return { graph: { roots: graph.roots.filter((r) => nodes.has(r)), nodes, edges }, inside, host };
+}
+
+/**
+ * The commands running on a machine shown on its card (a row; a click lists them), not as cards of
+ * their own. An agent runs several a minute on each sandbox: as cards that came, changed and went,
+ * they moved everything on the canvas each time.
+ */
+export interface FoldedCommands {
+  graph: Graph;
+  /** Per machine's key, its terminals (ids, oldest first). */
+  commands: ReadonlyMap<string, readonly string[]>;
+  /** Per terminal's key, the machine it shows on. */
+  host: ReadonlyMap<string, string>;
+}
+
+export function foldCommands(graph: Graph): FoldedCommands {
+  const commands = new Map<string, string[]>();
+  const host = new Map<string, string>();
+  for (const n of graph.nodes.values()) {
+    if (n.kind !== "terminal" || graph.nodes.get(n.parent ?? "")?.kind !== "machine") continue;
+    host.set(n.key, n.parent!);
+    commands.set(n.parent!, [...(commands.get(n.parent!) ?? []), n.id]);
+  }
+  if (!host.size) return { graph, commands, host };
+  const nodes = new Map<string, GraphNode>();
+  for (const n of graph.nodes.values()) if (!host.has(n.key)) nodes.set(n.key, commands.has(n.key) ? { ...n, children: n.children.filter((c) => !host.has(c)) } : n);
+  return { graph: { roots: graph.roots, nodes, edges: graph.edges.filter((e) => !host.has(e.to)) }, commands, host };
 }
 
 /** Settled, or snoozed (the daemon wakes it): off the canvas, on the sidebar's shelves. */

@@ -2,6 +2,7 @@ import { useNavigate, useLocation } from "@tanstack/react-router";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { agentsSurface } from "@/lib/agents-surface";
+import { useOffered, useOpened } from "@/lib/opened";
 import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
 
 /**
@@ -14,7 +15,7 @@ const PLACES: { key: string; label: string; href: (project: string | null) => st
   { key: "h", label: "Home", href: () => "/dashboard" },
   { key: "c", label: "Repositories", href: () => "/dashboard/code" },
   { key: "n", label: "Inbox", href: () => "/dashboard/inbox" },
-  { key: "a", label: "MCP and access", href: () => "/dashboard/access" },
+  { key: "a", label: "Connections", href: () => "/dashboard/access" },
   { key: "p", label: "The project's canvas", href: (p) => p && `/dashboard/projects/${p}` },
   { key: "s", label: "The project's secrets", href: (p) => p && `/dashboard/projects/${p}/secrets` },
   { key: "v", label: "Previews", href: (p) => (p ? `/dashboard/projects/${p}/previews` : "/dashboard/previews") },
@@ -37,6 +38,8 @@ export function GoKeys() {
   const [help, setHelp] = useState(false);
   const armed = useRef(0);
   const project = projectOf(pathname);
+  const page = useOpened();
+  const offered = useOffered();
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -76,6 +79,21 @@ export function GoKeys() {
         </button>
       </div>
       <ul className="mt-3 space-y-1.5 text-[12.5px]">
+        {offered.flatMap(({ name, offers }) => offers.map((o) => ({ ...o, id: name + o.id }))).map(
+          (o) =>
+            o.letter && (
+              <li key={o.id} className="flex items-center justify-between gap-3">
+                <span className="text-muted">{o.name}</span>
+                <Key>{o.letter.toUpperCase()}</Key>
+              </li>
+            ),
+        )}
+        {page && (
+          <li className="flex items-center justify-between gap-3 border-b border-line pb-2.5 mb-2.5">
+            <span className="text-muted">Back to the canvas</span>
+            <Key>Esc</Key>
+          </li>
+        )}
         {PLACES.filter((p) => p.href(project)).map((p) => (
           <li key={p.key} className="flex items-center justify-between gap-3">
             <span className="text-muted">{p.label}</span>

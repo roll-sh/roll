@@ -11,7 +11,6 @@ import { parseConsole } from "./search-console";
 import type { Flavor } from "./search-api";
 
 export type Mode = "keyword" | "semantic" | "hybrid" | "raw";
-export const MODES: Mode[] = ["keyword", "semantic", "hybrid", "raw"];
 
 /** Where a semantic search looks: a `semantic_text` field, or a `dense_vector` field embedded
  * through an inference endpoint. */
@@ -214,26 +213,6 @@ export function explainQueries(cfg: Config, q: Inputs): { label: string | null; 
   return [keyword, semantic()];
 }
 
-function hasKey(v: unknown, key: string): boolean {
-  if (!v || typeof v !== "object") return false;
-  if (Array.isArray(v)) return v.some((x) => hasKey(x, key));
-  return Object.entries(v).some(([k, x]) => k === key || hasKey(x, key));
-}
-
-/**
- * The request that explains how `query` scores document `id` of `index` (a hit's concrete
- * index): `_explain`, or, for a query with a `semantic` part (which needs the search's rewrite to
- * embed the query, so `_explain` refuses it), a `_search` with `explain` limited to that id.
- */
-export function explainRequest(index: string, id: string, query: unknown): PlaygroundRequest {
-  const ix = encodeURIComponent(index);
-  if (hasKey(query, "semantic")) {
-    const body = { size: 1, explain: true, _source: false, query: { bool: { must: [query], filter: [{ ids: { values: [id] } }] } } };
-    return { method: "POST", path: `/${ix}/_search`, body: JSON.stringify(body) };
-  }
-  return { method: "POST", path: `/${ix}/_explain/${encodeURIComponent(id)}`, body: JSON.stringify({ query }) };
-}
-
 /** The explanation in either answer [`explainRequest`] gets; null when the document doesn't match. */
 export function explanationOf(answer: unknown): Explanation | null {
   const a = answer as { matched?: boolean; explanation?: Explanation; hits?: { hits?: { _explanation?: Explanation }[] } } | null;
@@ -297,21 +276,6 @@ export function rankMovement(a: string[], b: string[]): { a: Map<string, Movemen
   const inA = new Map<string, Movement>();
   for (const k of a) if (!rankB.has(k)) inA.set(k, { kind: "gone" });
   return { a: inA, b: inB };
-}
-
-export function movementLabel(m: Movement): string {
-  switch (m.kind) {
-    case "up":
-      return `↑${m.by}`;
-    case "down":
-      return `↓${m.by}`;
-    case "same":
-      return "=";
-    case "new":
-      return "new";
-    case "gone":
-      return "gone";
-  }
 }
 
 // --- Highlights ---------------------------------------------------------------------------------

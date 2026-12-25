@@ -62,7 +62,7 @@ export function ConnectAgent({
         </p>
         <label className="flex items-center gap-2 text-[12px] text-muted">
           <input type="checkbox" checked={lockdown} onChange={(e) => setLockdown(e.target.checked)} className="accent-accent" />
-          Lockdown: what people who can't push to a repo wrote (issues anyone opened, pull requests from forks, their comments) never reaches the agent
+          Leave out what strangers wrote: issues anyone opened, pull requests from forks and their comments, which could carry instructions for the agent
         </label>
         <div className="relative rounded-lg border border-line bg-bg">
           <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] px-3 py-2 pr-9 font-mono text-[11px] leading-5">{snippet}</pre>

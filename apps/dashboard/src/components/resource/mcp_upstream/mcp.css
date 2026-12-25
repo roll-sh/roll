@@ -1,0 +1,823 @@
+/* An MCP server: what agents may do with it, who calls it and with whose sign-in. */
+.mu {
+  display: flex;
+  flex-direction: column;
+  max-width: 1710px;
+  min-height: 100%;
+  margin-inline: auto;
+  padding: 0 var(--pad) 40px;
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.mu h2,
+.mu-connect h2 {
+  font-size: 15px;
+  font-weight: 570;
+  letter-spacing: -0.02em;
+}
+.mu h2 small {
+  margin-left: 4px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+.mu-quiet {
+  color: var(--muted);
+  font-size: 12.5px;
+  text-wrap: pretty;
+}
+.mu-none {
+  margin-top: 14px;
+}
+.mu-mono {
+  font-family: var(--font-geist-mono);
+  letter-spacing: -0.03em;
+}
+.mu [data-bad],
+.mu-tool [data-bad] {
+  color: var(--danger);
+}
+.mu .rp-button,
+.mu-tool .rp-button {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+.mu .rp-place {
+  font-size: 12.5px;
+}
+.mu .rp-place[aria-pressed="true"],
+.mu-connect .rp-place[aria-pressed="true"] {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.mu-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+}
+.mu-title .rp-place {
+  gap: 3px;
+  margin-right: -9px;
+}
+.mu-top {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
+  min-height: var(--over);
+}
+
+/* What stands in the way */
+.mu-note {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  min-height: 48px;
+  margin-top: 20px;
+  padding: 8px 9px 8px 14px;
+  border-radius: 9px;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.mu-note + .mu-note {
+  margin-top: 8px;
+}
+.mu-note[data-bad] {
+  background: color-mix(in oklab, var(--danger) 11%, transparent);
+  color: var(--fg);
+}
+.mu-note > svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--danger);
+}
+.mu-note strong {
+  font-weight: 560;
+}
+.mu-note > span {
+  flex: 1;
+  min-width: 0;
+  color: var(--soft);
+}
+.mu-note code {
+  color: var(--fg);
+  font-size: 12px;
+}
+.mu-note .rp-button {
+  background: none;
+}
+
+/* What agents may do: three columns, by how much it can change */
+.mu-may {
+  padding: 26px 0 32px;
+}
+.mu-columns {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(28px, 3.6cqw, 62px);
+  margin-top: 14px;
+}
+.mu-columns h3,
+.mu-group h3 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  min-height: 28px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line-2);
+  font-size: 13px;
+  font-weight: 540;
+}
+.mu-columns h3 span,
+.mu-group h3 span {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+.mu-columns ul,
+.mu-list {
+  margin: 5px -10px 0;
+}
+.mu-columns li,
+.mu-list li {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 50px;
+  padding-right: 10px;
+  border-radius: 8px;
+  transition: background-color 120ms;
+}
+.mu-columns li:hover,
+.mu-list li:hover,
+.mu li:has(.mu-name[aria-current]) {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.mu-columns .mu-quiet {
+  margin-top: 14px;
+}
+.mu-name {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  align-self: stretch;
+  min-width: 0;
+  padding: 5px 0 5px 10px;
+  border-radius: 8px;
+}
+.mu-name strong,
+.mu-call strong {
+  overflow: hidden;
+  font: 500 12.5px / 1.45 var(--font-geist-mono);
+  letter-spacing: -0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mu-name span {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mu-name em {
+  color: var(--danger);
+  font-size: 12.5px;
+  font-style: normal;
+}
+[data-off] > .mu-name strong {
+  color: var(--muted);
+}
+[data-off] > .mu-name span {
+  color: var(--subtle);
+}
+.mu-mark {
+  flex: none;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+button.mu-mark {
+  min-height: 28px;
+  margin-right: -9px;
+  padding: 0 9px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+button.mu-mark:hover {
+  background: color-mix(in oklab, var(--danger) 11%, transparent);
+}
+/* What a finger or a pointer can hit is larger than what's drawn. */
+.mu-switch {
+  position: relative;
+}
+.mu-switch::after {
+  position: absolute;
+  inset: -12px -8px;
+  content: "";
+}
+.mu-more {
+  margin: 4px 0 0 -9px;
+}
+
+.mu-both {
+  display: grid;
+  grid-template-columns: minmax(0, 1.9fr) minmax(0, 1fr);
+  gap: clamp(28px, 3.6cqw, 62px);
+  padding-top: 24px;
+  border-top: 1px solid var(--line-2);
+}
+.mu-calls {
+  margin: 6px -10px 0;
+}
+.mu-call {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1.2fr) minmax(0, 0.7fr) minmax(0, 1fr) 72px 104px;
+  gap: 12px;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 12.5px;
+  transition: background-color 120ms;
+}
+.mu-call[data-slim] {
+  grid-template-columns: 20px minmax(0, 1.2fr) minmax(0, 0.7fr) minmax(0, 1fr) 96px;
+}
+.mu-call:is(:hover, [aria-current]) {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.mu-call strong {
+  color: var(--fg);
+}
+.mu-call > :is(span, em) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mu-call em,
+.mu-facts [data-how] {
+  font-style: normal;
+}
+.mu-call [data-how="failed"],
+.mu-facts [data-how="failed"] {
+  color: var(--danger);
+}
+.mu-call time,
+.mu-call time + span,
+.mu-call em + span {
+  text-align: right;
+}
+.mu-call time {
+  white-space: nowrap;
+}
+.mu-who {
+  margin-top: 6px;
+}
+.mu-who li {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-height: 40px;
+}
+.mu-who strong {
+  overflow: hidden;
+  font-weight: 480;
+  text-overflow: ellipsis;
+}
+.mu-who li > span:last-child {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.mu-who li > span[data-bad] {
+  color: var(--danger);
+}
+
+/* Everything it has */
+.mu-group {
+  margin-bottom: 30px;
+}
+.mu-group h3 {
+  align-items: center;
+}
+.mu-group h3 .rp-place {
+  min-height: 26px;
+  margin: -4px -9px -4px 0;
+}
+.mu-list code {
+  color: var(--soft);
+  font-size: 12px;
+}
+.mu-list .mu-quiet {
+  flex: none;
+}
+.mu-find {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 240px;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  cursor: text;
+}
+.mu-find:focus-within {
+  border-color: var(--accent);
+}
+.mu-find svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--subtle);
+}
+.mu-find input {
+  flex: 1;
+  min-width: 0;
+  outline: none;
+}
+.mu-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+  margin-top: auto;
+  padding-top: 20px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.mu-foot .rp-place {
+  gap: 7px;
+  margin-right: -9px;
+}
+.mu-foot svg {
+  width: 14px;
+  height: 14px;
+}
+.mu-filters {
+  display: flex;
+  gap: 4px;
+}
+.mu-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  margin-right: 6px;
+  padding: 0 8px 0 11px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.mu-chip:hover {
+  border-color: var(--line-3);
+}
+.mu-chip svg {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+.mu-start {
+  width: min(560px, 100%);
+  margin: auto;
+}
+.mu-start .rp-say {
+  min-height: 0;
+  padding: 24px 0;
+}
+.mu-people {
+  border-top: 1px solid var(--line);
+}
+.mu-people li {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1.4fr) minmax(0, 1fr) 160px 110px;
+  gap: 14px;
+  align-items: center;
+  min-height: 62px;
+  border-bottom: 1px solid var(--line);
+}
+.mu-people strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 520;
+}
+.mu-people div {
+  min-width: 0;
+  color: var(--soft);
+}
+.mu-people div[data-bad] {
+  color: var(--danger);
+}
+.mu-people div span {
+  display: block;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.mu-people li > .rp-place {
+  justify-self: end;
+}
+.mu-people .rp-button {
+  justify-self: end;
+  background: none;
+}
+
+/* One of them, next to the page */
+.mu-tool {
+  display: grid;
+  gap: 14px;
+  color: var(--soft);
+  line-height: 1.5;
+}
+.mu-tool p {
+  text-wrap: pretty;
+}
+.mu-says {
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.mu-tool h3 {
+  margin: 6px 0 -6px;
+  color: var(--fg);
+  font-weight: 540;
+}
+.mu-args {
+  display: grid;
+}
+.mu-args > div {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+.mu-args > div:last-child {
+  border: 0;
+}
+.mu-args dt {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--fg);
+  font: 12.5px / 1.5 var(--font-geist-mono);
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+.mu-args i {
+  color: var(--muted);
+  font: 12px / 1.6 var(--font-geist-sans);
+  letter-spacing: 0;
+}
+.mu-args [data-is] :is(dt, i) {
+  color: var(--danger);
+}
+.mu-args [data-is="gone"] :is(dt, dd) {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.mu-says ins {
+  padding: 1px 0;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--danger) 22%, transparent);
+  text-decoration: none;
+}
+.mu-args dd {
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.mu-decide {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.mu-on {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 48px;
+  padding: 0 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  color: var(--fg);
+  font-weight: 480;
+  cursor: pointer;
+}
+.mu-found {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--danger) 9%, transparent);
+  color: var(--fg);
+}
+.mu-found h3 {
+  margin: 0;
+}
+.mu-found ul {
+  display: grid;
+  gap: 8px;
+}
+.mu-found q {
+  display: block;
+  color: var(--soft);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.mu-leads {
+  justify-self: start;
+  margin: -4px 0 -4px -9px;
+}
+.mu-diff,
+.mu-folds pre,
+.mu-held {
+  max-height: 340px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  color: var(--soft);
+  font: 12px / 1.6 var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  white-space: pre-wrap;
+}
+.mu-diff span {
+  display: flex;
+  gap: 8px;
+  margin: 0 -12px;
+  padding: 0 12px;
+}
+.mu-diff i {
+  flex: none;
+  width: 1ch;
+  font-style: normal;
+}
+.mu-diff [data-is="was"] {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.mu-diff [data-is="was"] i {
+  text-decoration: none;
+}
+.mu-diff [data-is="now"] {
+  background: color-mix(in oklab, var(--danger) 13%, transparent);
+  color: var(--fg);
+}
+.mu-diff hr {
+  margin: 6px 0;
+  border-color: var(--line);
+}
+.mu-folds {
+  border-block: 1px solid var(--line);
+}
+.mu-folds .ls-folded + .ls-folded {
+  border-top: 1px solid var(--line);
+}
+.mu-folds .ls-folded > button {
+  height: 42px;
+  font-size: 13px;
+}
+.mu-folds .ls-folded > div {
+  padding-left: 0;
+}
+.mu-folds .ls-setting {
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 8px;
+}
+.mu-folds .ls-setting strong {
+  font-size: 13px;
+}
+.mu-folds .ls-setting p {
+  font-size: 12.5px;
+}
+.mu-folds .ls-more {
+  margin-top: 0;
+}
+.mu-folds :is(.ls-control, .ls-field, .ls-text) {
+  width: 100%;
+}
+.mu-folds .ls-pick {
+  flex: 1;
+}
+.mu-folds .ls-pick > svg {
+  margin-left: auto;
+}
+.mu-json {
+  display: block;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--line-3);
+  border-radius: 8px;
+  outline: none;
+  color: var(--fg);
+  font: 12px / 1.6 var(--font-geist-mono);
+  resize: vertical;
+}
+.mu-json:focus {
+  border-color: var(--accent);
+}
+.mu-json[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.mu-json::placeholder {
+  color: var(--subtle);
+}
+.mu-facts > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 36px;
+  border-bottom: 1px solid var(--line);
+}
+.mu-facts > div:last-child {
+  border: 0;
+}
+.mu-facts dt {
+  color: var(--muted);
+}
+.mu-facts dd {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--fg);
+}
+
+.mu-facts dd > code {
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mu-facts dd > .rp-place {
+  margin-right: -9px;
+  color: var(--fg);
+}
+
+/* How to connect */
+.mu-connect > div {
+  width: min(500px, calc(100vw - 24px));
+  padding: 12px 18px 18px;
+  font-size: 13px;
+}
+.mu-connect header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.mu-ways {
+  display: flex;
+  flex-wrap: wrap;
+  margin: 8px -9px 10px;
+}
+.mu-ways .rp-place {
+  font-size: 12.5px;
+}
+.mu-code {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 10px 10px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+}
+.mu-code pre {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 0;
+  font: 12.5px / 1.65 var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.mu-code ~ .mu-quiet {
+  margin-top: 10px;
+}
+
+/* In settings */
+.mu-said {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--muted);
+}
+/* What the outside server said: stands inside a sentence, on lines of its own. */
+.mu-theirs {
+  display: block;
+  flex: 1 0 100%;
+  margin-top: 8px;
+  white-space: pre-wrap;
+}
+.mu-once {
+  margin: 10px 0 4px;
+  color: var(--muted);
+}
+.mu-once b {
+  display: block;
+  color: var(--fg);
+  font-weight: 480;
+}
+.mu-once .mu-code {
+  margin-top: 8px;
+}
+
+@container rb (width < 980px) {
+  .mu-columns {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mu-both {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container rb (width < 620px) {
+  .mu {
+    padding: 0 var(--pad) 32px;
+  }
+  .mu-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mu-top {
+    padding: 14px 0 8px;
+  }
+  .mu-find {
+    width: 100%;
+  }
+  .mu-note {
+    flex-wrap: wrap;
+    padding: 12px 14px;
+  }
+  .mu-note > strong {
+    flex: 1;
+  }
+  .mu-note > span {
+    flex-basis: 100%;
+  }
+  .mu-call,
+  .mu-call[data-slim] {
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    gap: 0 12px;
+    padding-block: 9px;
+  }
+  .mu-call > :first-child {
+    grid-row: 1 / 3;
+  }
+  .mu-call > strong + span {
+    grid-area: 2 / 2;
+  }
+  .mu-call > em {
+    grid-area: 2 / 3;
+    text-align: right;
+  }
+  .mu-call > em + span {
+    display: none;
+  }
+  .mu-call > time {
+    grid-area: 1 / 3;
+  }
+  .mu-top + .mu-group,
+  .mu-find + .mu-group {
+    margin-top: 18px;
+  }
+  .mu-people li {
+    grid-template-columns: 26px minmax(0, 1fr) auto;
+    gap: 2px 14px;
+    padding-block: 12px;
+  }
+  .mu-people li > :nth-child(3) {
+    grid-area: 2 / 2 / 3 / 4;
+  }
+  .mu-people li > :nth-child(4) {
+    display: none;
+  }
+  .mu-people li > :nth-child(5) {
+    grid-area: 1 / 3;
+  }
+}
+@media (pointer: coarse) {
+  .mu .rp-button,
+  .mu-tool .rp-button,
+  .mu-find,
+  .mu-chip {
+    height: 40px;
+  }
+  .mu-find input,
+  .mu-json {
+    font-size: 16px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mu * {
+    transition: none;
+  }
+}

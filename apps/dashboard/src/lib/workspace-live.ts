@@ -29,7 +29,7 @@ const placedOf = (e: LiveEvent): PlacedResource | null => {
   const d = e.data;
   if (!isKind(d.kind) || typeof d.ref !== "string" || typeof d.x !== "number" || typeof d.y !== "number") return null;
   const p = d.provisioning as Provisioning | null | undefined;
-  return { kind: d.kind, ref: d.ref, x: d.x, y: d.y, added_at: typeof d.added_at === "number" ? d.added_at : e.at, ...(p ? { provisioning: p } : {}) };
+  return { kind: d.kind, ref: d.ref, x: d.x, y: d.y, added_at: typeof d.added_at === "number" ? d.added_at : e.at, ...(p ? { provisioning: p } : {}), ...(typeof d.moved_at === "number" && { moved_at: d.moved_at }), ...(d.deleted === true && { deleted: true }) };
 };
 
 /**
@@ -68,8 +68,9 @@ export function applyLive(projects: WorkspaceProject[], events: LiveEvent[], kno
         withProject(e.project, (p) => {
           const old = p.resources.find((x) => resourceKey(x) === k);
           if (!old) out.arrived.add(k);
-          if (old && old.x === r.x && old.y === r.y && old.added_at === r.added_at && JSON.stringify(old.provisioning) === JSON.stringify(r.provisioning)) return p;
-          return { ...p, resources: [...p.resources.filter((x) => resourceKey(x) !== k), r] };
+          if (old && old.x === r.x && old.y === r.y && old.added_at === r.added_at && old.moved_at === r.moved_at && old.deleted === r.deleted && JSON.stringify(old.provisioning) === JSON.stringify(r.provisioning)) return p;
+          // The event doesn't say whose it is.
+          return { ...p, resources: [...p.resources.filter((x) => resourceKey(x) !== k), { ...r, ...(old?.home && { home: old.home }), ...(old?.shared !== undefined && { shared: old.shared }) }] };
         });
         if (!known(k)) out.kinds.add(r.kind);
         break;
@@ -108,6 +109,27 @@ export function applyLive(projects: WorkspaceProject[], events: LiveEvent[], kno
         // A part of it moved (a search cluster's connector syncing, lagging, failed): its
         // product's status is the truth, read again for the card.
         if (isKind(e.data.kind)) out.kinds.add(e.data.kind);
+        break;
+      }
+      case "resource.owner_changed": {
+        const d = e.data;
+        if (!isKind(d.kind) || typeof d.ref !== "string") break;
+        const k = resourceKey({ kind: d.kind, ref: d.ref });
+        const moved_at = typeof d.moved_at === "number" ? d.moved_at : undefined;
+        withProject(e.project, (p) => ({ ...p, resources: p.resources.map((x) => (resourceKey(x) === k ? { ...x, moved_at } : x)) }));
+        out.kinds.add(d.kind);
+        break;
+      }
+      case "resource.renamed": {
+        const d = e.data;
+        if (!isKind(d.kind) || typeof d.ref !== "string" || typeof d.to !== "string") break;
+        const [from, to] = [resourceKey({ kind: d.kind, ref: d.ref }), resourceKey({ kind: d.kind, ref: d.to })];
+        const ref = d.to;
+        withProject(e.project, (p) => ({
+          ...p,
+          resources: p.resources.filter((x) => from === to || resourceKey(x) !== to).map((x) => (resourceKey(x) === from ? { ...x, ref, moved_at: undefined } : x)),
+        }));
+        out.kinds.add(d.kind);
         break;
       }
       case "member.removed":

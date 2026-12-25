@@ -556,10 +556,20 @@ ws.onopen = () => ws.send(JSON.stringify({ type: 'publish', ref: 1, body: { orde
 
 A webhook consumes a queue and POSTs each message to your URL.
 
-- A `2xx` response acknowledges the message.
+- A `2xx` response acknowledges the message, and so does a `303 See Other`: it says the message was
+  taken and where the result is. roll doesn't follow it.
 - Anything else, or a timeout, is retried with exponential backoff and jitter.
 - After the last attempt the message is rejected. It is dead-lettered if the queue has a
   dead-letter exchange, and dropped otherwise.
+- Any other redirect (`301`, `302`, `307`, `308`) isn't followed, and nothing is sent to where it
+  leads. The messages stay in the queue, no attempt counts, and the webhook says `redirects` and to
+  which host. Set the address it leads to, or answer with `200` when the work is done. Until then
+  one message is tried after a minute, then after two, up to once an hour. Saving the webhook
+  tries at once. In a cluster each node tries on its own.
+- A URL at a private address (loopback, `10.0.0.0/8`, link-local…) is a `400`, and nothing is sent
+  to a name that leads to one. Its messages stay in the queue. A self-hosted broker whose webhooks
+  are for its own network allows them with `--queues-webhooks-allow-private`
+  (`ROLL_QUEUES_WEBHOOKS_ALLOW_PRIVATE=1`).
 
 Webhooks are stored in the metadata store and restart with the broker. In a cluster, every node
 runs every webhook as competing consumers, and a webhook created, changed or deleted through any
@@ -573,7 +583,7 @@ by the node that answers the request.
 | field                  | default   |                                                   |
 | ---------------------- | --------- | ------------------------------------------------- |
 | `queue`                |           | the queue to consume (it may be declared later)   |
-| `url`                  |           | `http` or `https`                                 |
+| `url`                  |           | `http` or `https`, at a public address            |
 | `secret`               | generated | the signing key (`whsec_…`). Updating a webhook keeps its secret unless you send a new one. |
 | `max_in_flight`        | 10        | concurrent deliveries (1–1000)                    |
 | `timeout_ms`           | 10000     | per-attempt timeout (100–300000)                  |
@@ -606,7 +616,9 @@ curl -u guest:guest -X PUT $ROLL/v1/vhosts/%2F/webhooks/orders-to-billing -d '{
 `status` has these fields:
 
 - `state`: `running`, `waiting_for_queue`, `waiting_for_vhost`, `unauthorized` (the owner
-  lost read permission on the queue), `starting` or `stopped`.
+  lost read permission on the queue), `refused` (the URL isn't a public address),
+  `redirects` (the URL answers with a redirect; `last_error` says to which host), `starting` or
+  `stopped`.
 - `delivered`, `failed` (rejected after the last attempt) and `retries`.
 - `in_flight`.
 - `last_success_at_ms`, `last_error` and `last_error_at_ms`.

@@ -33,6 +33,7 @@ POST /v1/apps/services/{id}/environments/{env}/template/query format            
 GET /v1/secrets/projects/{project}/audit format                                    a CSV export for people; the tool answers JSON rows
 GET /v1/secrets/projects/{project}/environments/{env}/values format                a file to write (dotenv, docker, kubernetes…); the tool answers JSON (roll secrets export writes files)
 GET /v1/secrets/projects/{project}/environments/{env}/values name                  only with format=kubernetes (above)
+GET /v1/secrets/projects/{project}/grid all                                         every folder in one answer, for the dashboard; the tool reads one folder at a time, a smaller answer of one shape
 GET /v1/secrets/projects/{project}/environments/{env}/values namespace             only with format=kubernetes (above)
 GET /v1/secrets/projects/{project}/environments/{env}/values digest                a cache validator for SDKs polling a folder, not a question an agent asks
 GET /v1/secrets/projects/{project}/environments/{env}/values codes                 TOTP codes beside their keys: secrets_totp answers one, audited as itself

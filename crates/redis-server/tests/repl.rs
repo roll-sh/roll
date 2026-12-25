@@ -233,3 +233,62 @@ async fn replication_offset_starts_with_the_backlog() {
     run(&db, &mut c, "SET d 4");
     assert_eq!(db.repl_offset(), grown);
 }
+
+/// A server whose commands reach public addresses only (`rule`), or any, and a client of it.
+async fn linking(rule: bool) -> (Arc<Database>, SocketAddr, RespClient) {
+    let cfg = Config { refused_addr: rule.then_some(roll_net::private_ip as fn(std::net::IpAddr) -> bool), ..Config::default() };
+    let db = Database::new("links", cfg, 1);
+    db.start_cron();
+    let addr = redis_server::start_single(db.clone(), None).await.unwrap();
+    (db, addr, RespClient::connect(addr).await.unwrap())
+}
+
+/// Whether anything connects to `l` within `ms`.
+async fn connected(l: &tokio::net::TcpListener, ms: u64) -> bool {
+    tokio::time::timeout(Duration::from_millis(ms), l.accept()).await.is_ok()
+}
+
+/// REPLICAOF: an address is refused at once, a name when its link looks it up, on every reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_to_public_addresses_only() {
+    let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = primary.local_addr().unwrap().port().to_string();
+
+    let (db, _, mut c) = linking(true).await;
+    for host in ["127.0.0.1", "::ffff:10.0.0.1", "169.254.169.254"] {
+        assert_eq!(c.cmd(["REPLICAOF", host, &port]).await.unwrap(), Reply::Error("ERR the primary's host has to be a public address".into()), "{host}");
+    }
+    assert!(db.upstream.lock().is_none());
+    assert_eq!(c.cmd(["REPLICAOF", "localhost", &port]).await.unwrap(), Reply::Ok);
+    // It tries again every second.
+    assert!(!connected(&primary, 2500).await);
+    let Reply::Bulk(info) = c.cmd(["INFO", "replication"]).await.unwrap() else { panic!("no INFO") };
+    assert!(String::from_utf8_lossy(&info).contains("master_link_status:down"));
+    assert_eq!(c.cmd(["REPLICAOF", "NO", "ONE"]).await.unwrap(), Reply::Ok);
+    assert_eq!(c.cmd(["SET", "k", "v"]).await.unwrap(), Reply::Ok);
+
+    let (_, _, mut c) = linking(false).await;
+    assert_eq!(c.cmd(["REPLICAOF", "localhost", &port]).await.unwrap(), Reply::Ok);
+    assert!(connected(&primary, 5000).await);
+}
+
+/// FAILOVER: a replica says itself where it is. Handed over to one that isn't at a public address,
+/// the server connects nowhere and is the primary again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failover_to_public_addresses_only() {
+    for rule in [true, false] {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port().to_string();
+        let (db, addr, mut c) = linking(rule).await;
+        let mut replica = RespClient::connect(addr).await.unwrap();
+        assert_eq!(replica.cmd(["REPLCONF", "ip-address", "127.0.0.1", "listening-port", &port]).await.unwrap(), Reply::Ok);
+        assert!(matches!(replica.cmd(["PSYNC", "?", "-1"]).await.unwrap(), Reply::Status(s) if s.starts_with("FULLRESYNC")));
+        eventually(|| redis_server::repl::psync::redis_replica_count(&db) == 1).await;
+        assert_eq!(c.cmd(["FAILOVER", "TO", "127.0.0.1", &port, "FORCE", "TIMEOUT", "50"]).await.unwrap(), Reply::Ok);
+        assert_eq!(connected(&target, if rule { 2500 } else { 10_000 }).await, !rule);
+        if rule {
+            assert!(db.failover.lock().is_none() && db.upstream.lock().is_none());
+            assert_eq!(c.cmd(["SET", "k", "v"]).await.unwrap(), Reply::Ok);
+        }
+    }
+}

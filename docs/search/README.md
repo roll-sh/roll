@@ -861,7 +861,7 @@ one flavor (Elasticsearch and OpenSearch clusters don't link to each other, as o
 `a_remote_on_another_node_is_searched_through_the_signed_forward` and
 `a_scroll_over_clusters_on_two_nodes_pages_through_either_front` cover it. The dashboard lists a
 cluster's remotes in its Settings (alias, cluster, `skip_unavailable`, state), and links or
-unlinks one of the person's own clusters (`components/search/remotes.tsx`).
+unlinks one of the person's own clusters (`components/resource/search/settings-others.tsx`).
 
 **Migrating into roll** (Elastic Cloud's restore from another deployment, AWS OpenSearch
 Service's migration assistant; `search-control` `migrate.rs`, `search-es` `api/remote.rs`). The
@@ -1953,9 +1953,8 @@ API, the node and an Elasticsearch client over HTTP, and `cluster.rs` two nodes 
 migrations across nodes; the fleet of real `rolld` processes is `rolld/tests/fleet_e2e.rs`;
 `crates/roll-cli/tests/search.rs` runs the real `roll` binary against an in-process control
 plane), the dashboard's console completion and document helpers
-(`apps/dashboard/src/lib/search-*.test.ts`, vitest; the connectors tab, migration wizard and
-other component flows are `components/search/*.test.tsx`, Testing Library, run by `pnpm --filter
-dashboard test`), then the YAML REST suites against
+(`apps/dashboard/src/lib/search-*.test.ts`, vitest; the cluster's page has its own in
+`components/resource/search/*.test.ts(x)`, run by `pnpm --filter dashboard test`), then the YAML REST suites against
 `search-dev` for both dialects. A suite passes when its pass count is at least the minimum in
 [compatibility.md](compatibility.md), written as
 
@@ -3136,8 +3135,8 @@ deterministic (#396).
    (the copy as parent, copies of copies). Landed (#1149, #1311); since gap 3 any cluster, not
    only a branch, resets in place, from a copy or to a moment (`at`, [Backups and history](#backups-and-history)).
 33. **A Discover screen** (Kibana's and OpenSearch Dashboards' first screen for logs). Slice 1
-   landed in #1133: the cluster page's `discover` tab
-   (`components/search/discover.tsx`, its requests in `lib/search-discover.ts`). A view is an
+   landed in #1133: the cluster page's Discover
+   (`components/resource/search/discover-place.tsx`, its requests in `lib/search-discover.ts`). A view is an
    index, alias, data stream or pattern (the cluster's own offered from `_resolve/index`), its time
    field from `_field_caps` (`@timestamp`, `timestamp`, else the one the user picks). The query is
    KQL or ES|QL on Elasticsearch-flavor clusters, DQL or PPL on OpenSearch ones:
@@ -3161,7 +3160,7 @@ deterministic (#396).
    - Saved searches (Kibana's saved searches, OpenSearch Dashboards' saved queries): the view,
      time field, mode, query, filters, range, columns and sort under a name. They're opened, saved
      as new or over the one opened (a dot on the button while it differs), renamed and deleted
-     from the bar's Saved panel (`components/search/discover-saved.tsx`), and `#discover?saved=<id>`
+     from the bar's Saved panel (`components/resource/search/saved.tsx`), and `#discover?saved=<id>`
      opens one (the hash keeps `saved` beside the view, so an edited one reloads edited). They
      live in roll's catalogue per cluster (`search_saved_searches`,
      `crates/search-control/src/saved.rs`; at most 200 a cluster, every part bounded), not in
@@ -3183,7 +3182,7 @@ deterministic (#396).
      of one time and one `_doc` number on different shards can skip the second (Kibana has the
      same tie at the anchor).
    - A field's chart from the sidebar's Visualize, over the whole query and range in one request
-     (`components/search/discover-chart.tsx`): a keyword's top 10 values (+ and −), a number's
+     (`components/resource/search/discover-fields.tsx`): a keyword's top 10 values (+ and −), a number's
      spread (`variable_width_histogram`) or a date over time (a bar narrows the range). Beside it,
      the range's documents, the share with a value (`missing`), distinct values (`cardinality`,
      an estimate past 3,000), `min`/`max`, and numbers' `avg`.
@@ -3197,7 +3196,7 @@ deterministic (#396).
    Slice 3, in review (#1821, the product review's gap 9):
    - Live (the bar's Live, or `live=1` in the hash): a KQL or DQL view with a time field and a
      range up to now, followed as documents arrive, new ones rising in at the top
-     (`components/search/discover-live.tsx`, its polls in `lib/search-tail.ts`). A poll searches
+     (`components/resource/search/discover-place.tsx`, its polls in `lib/search-tail.ts`). A poll searches
      through the table's own route: the view's query, pills and range, newest first, 100 at a
      time, from 10 s before the newest row shown (once 500 rows are kept, nothing older than the
      oldest of them) up to `now+5s` on the cluster's clock. The ahead bound stays under the
@@ -3241,7 +3240,7 @@ deterministic (#396).
      only when Live's state changes. Under reduced motion rows appear without rising.
    - Export (the bar's Export): the view's documents as CSV (with a UTF-8 byte order mark, for
      Excel) or NDJSON, the time field (UTC, ISO 8601) and the visible columns (the whole document
-     when none is chosen), at most 100,000 rows (`components/search/discover-export.tsx`,
+     when none is chosen), at most 100,000 rows (`components/resource/search/discover-place.tsx`,
      `lib/search-export.ts`). Pages of 500 go through the same per-index search route as the
      table, so the caller's read access to the view decides (the console's point in time is the
      cluster admin's). The range is pinned on the cluster's clock: the first page reads the view's

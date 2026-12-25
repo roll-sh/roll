@@ -2127,8 +2127,10 @@ impl Runtime {
             Ok(a) => a,
             Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response(),
         };
-        if !self.automation(preview, access.as_ref(), req.headers()).await {
-            return (StatusCode::UNAUTHORIZED, "send the project's bypass secret in x-roll-preview-bypass, or CI's OIDC token in x-roll-preview-oidc").into_response();
+        match self.automation(preview, access.as_ref(), req.headers()).await {
+            Ok(true) => {}
+            Ok(false) => return (StatusCode::UNAUTHORIZED, "send the project's bypass secret in x-roll-preview-bypass, or CI's OIDC token in x-roll-preview-oidc").into_response(),
+            Err(e) => return unasked(preview, &e),
         }
         let query = req.uri().query().unwrap_or("").to_string();
         let param = |k: &str| query.split('&').filter_map(|kv| kv.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| percent_decode(v));
@@ -2159,19 +2161,20 @@ impl Runtime {
     /// Whether a request is the project's automation: the bypass secret in [`BYPASS_HEADER`], a
     /// `roll.toml` check's key for this preview there ([`Store::check_key`]: roll runs the repo's
     /// own tests on it), or CI's OIDC token in [`OIDC_HEADER`] that one of `bypass_issuers`
-    /// takes. Never on a fork's preview.
-    async fn automation(&self, preview: &str, access: Option<&crate::store::Access>, headers: &axum::http::HeaderMap) -> bool {
+    /// takes. Never on a fork's preview. An error: it's the bypass secret, and whether its maker
+    /// still may couldn't be read.
+    async fn automation(&self, preview: &str, access: Option<&crate::store::Access>, headers: &axum::http::HeaderMap) -> anyhow::Result<bool> {
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
         if header(BYPASS_HEADER).is_some_and(|k| self.store.check_key_opens(preview, k)) {
-            return true;
+            return Ok(true);
         }
-        if self.bypassed(access, header(BYPASS_HEADER)).await {
-            return true;
+        if self.bypassed(access, header(BYPASS_HEADER)).await? {
+            return Ok(true);
         }
-        match (access, header(OIDC_HEADER)) {
+        Ok(match (access, header(OIDC_HEADER)) {
             (Some(access), Some(token)) => self.oidc_bypassed(preview, &access.project, token).await,
             _ => false,
-        }
+        })
     }
 
     /// Whether `token` verifies through roll-oidc for one of `project`'s `bypass_issuers`, on
@@ -2211,10 +2214,10 @@ impl Runtime {
 
     /// Whether `given` is the project's bypass secret (never a fork's preview's: `access` has
     /// none) and its maker may still open the project's previews ([`crate::visit::bypass_visit`]).
-    async fn bypassed(&self, access: Option<&crate::store::Access>, given: Option<&str>) -> bool {
-        let (Some(access), Some(given)) = (access, given) else { return false };
+    async fn bypassed(&self, access: Option<&crate::store::Access>, given: Option<&str>) -> anyhow::Result<bool> {
+        let (Some(access), Some(given)) = (access, given) else { return Ok(false) };
         if !access.bypass.as_ref().is_some_and(|want| same(&crate::store::bypass_hash(given), want)) {
-            return false;
+            return Ok(false);
         }
         crate::visit::bypass_visit(&self.store, self.engine().ok().as_deref(), &access.project, access.bypass_maker.as_deref(), access.bypass_checked, self.cfg.visitor_recheck).await
     }
@@ -2246,8 +2249,10 @@ impl Runtime {
         }
         // Automation (end-to-end tests in CI): the project's bypass secret, or CI's own OIDC
         // token, in a header, for every request (no cookie, no redirect).
-        if self.automation(preview, Some(&access), req.headers()).await {
-            return None;
+        match self.automation(preview, Some(&access), req.headers()).await {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(e) => return Some(unasked(preview, &e)),
         }
         // One of the preview's own services calling another (a page rendered on the server asking
         // its API): the preview's key in a header, for every request (no cookie, no redirect).
@@ -2282,7 +2287,10 @@ impl Runtime {
         // A webhook URL (Stripe's, GitHub's): its token in the query, for its one path only, at
         // every request (no cookie, no redirect); the service gets the request without it.
         if let Some(t) = given("roll_hook").map(str::to_string)
-            && let Some(hook) = crate::visit::webhook_visit(&self.store, self.engine().ok().as_ref(), preview, &t, service, req.uri().path(), self.cfg.visitor_recheck).await
+            && let Some(hook) = match crate::visit::webhook_visit(&self.store, self.engine().ok().as_ref(), preview, &t, service, req.uri().path(), self.cfg.visitor_recheck).await {
+                Ok(hook) => hook,
+                Err(e) => return Some(unasked(preview, &e)),
+            }
         {
             let rest: Vec<&str> = query.split('&').filter(|kv| !kv.starts_with("roll_hook=") && !kv.is_empty()).collect();
             let path = req.uri().path().to_string();
@@ -2347,7 +2355,10 @@ impl Runtime {
         // so a revoked or ended one stops at once.
         let share_cookie = self.host_only(format!("roll_share_{preview}"));
         if let Some(t) = cookie_value(req, &share_cookie).map(str::to_string)
-            && let Some(live) = self.share_live(preview, &t).await
+            && let Some(live) = match self.share_live(preview, &t).await {
+                Ok(live) => live,
+                Err(e) => return Some(unasked(preview, &e)),
+            }
         {
             if let Some(r) = self.by_cookie(preview, req) {
                 return Some(r);
@@ -2368,7 +2379,10 @@ impl Runtime {
             return Some(self.enter(req, "roll_access", &cookie, &token, 2_592_000));
         }
         if let Some(t) = given("roll_share").map(str::to_string)
-            && let Some(crate::store::LiveShare { ends, .. }) = self.share_live(preview, &t).await
+            && let Some(crate::store::LiveShare { ends, .. }) = match self.share_live(preview, &t).await {
+                Ok(live) => live,
+                Err(e) => return Some(unasked(preview, &e)),
+            }
         {
             let t = t.as_str();
             crate::visit::share_followed(&self.store, preview, t);
@@ -2634,7 +2648,10 @@ impl Runtime {
         let came = if let Some(t) = param("roll_access").filter(|t| access.link_token().is_some_and(|token| same(t, token))) {
             Some((self.host_only(format!("roll_access_{preview}")), t.clone(), Came::Link(t), 2_592_000))
         } else if let Some(t) = param("roll_share")
-            && let Some(live) = self.share_live(preview, &t).await
+            && let Some(live) = match self.share_live(preview, &t).await {
+                Ok(live) => live,
+                Err(e) => return unasked(preview, &e),
+            }
         {
             crate::visit::share_followed(&self.store, preview, &t);
             Some((self.host_only(format!("roll_share_{preview}")), t.clone(), Came::Share(t), ((live.ends - now) / 1000).max(1)))
@@ -2724,7 +2741,7 @@ impl Runtime {
     }
 
     /// Share link `token` of `preview`, if it's live ([`Engine::share_visit`]).
-    async fn share_live(&self, preview: &str, token: &str) -> Option<crate::store::LiveShare> {
+    async fn share_live(&self, preview: &str, token: &str) -> anyhow::Result<Option<crate::store::LiveShare>> {
         crate::visit::share_visit(&self.store, self.engine().ok().as_ref(), preview, token, self.cfg.visitor_recheck).await
     }
 
@@ -3757,6 +3774,13 @@ fn escape(s: &str) -> String {
 /// per visit, and a page of the preview's that has the button has one.
 fn no_visit() -> Response {
     (StatusCode::FORBIDDEN, "sent from a page of the preview's own: load the page again").into_response()
+}
+
+/// Whether what someone came in by (a share link, a webhook URL, the bypass secret) still works
+/// couldn't be read, its maker's rights included: nobody gets in and nothing ends.
+fn unasked(preview: &str, e: &anyhow::Error) -> Response {
+    tracing::warn!(preview = %preview, error = %format!("{e:#}"), "previews: whether a way into a preview still works couldn't be read");
+    (StatusCode::SERVICE_UNAVAILABLE, [(header::CACHE_CONTROL, "no-store"), (header::RETRY_AFTER, "5")], "try again").into_response()
 }
 
 /// A way in asked by something other than a browser's own navigation ([`Runtime::top_navigation`]):

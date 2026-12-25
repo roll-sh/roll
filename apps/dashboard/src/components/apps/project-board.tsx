@@ -1,6 +1,7 @@
 import { Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { appsApi, BOARD_METRICS, PRODUCTION, type BoardPanel, type Service } from "@/lib/apps-api";
+import { onlyMine } from "@/lib/only-mine";
 import { btn, input, LoadError, panel, primary } from "../ui";
 import { message } from "./shared";
 import { appPanelSeries, BoardChart, panelSeries } from "./metrics";
@@ -27,6 +28,20 @@ export const panelTitle = (p: BoardPanel, services: Pick<Service, "id" | "name">
   const what = p.metric.startsWith("app:") ? p.metric.slice(4) : LABELS[p.metric as keyof typeof LABELS];
   const env = p.environment && p.environment !== PRODUCTION ? ` (${p.environment})` : "";
   return `${name}${env} · ${what}`;
+};
+
+/** Each chart in words, to compare boards by. The same chart twice is two. */
+const inWords = (panels: BoardPanel[]) => {
+  const seen: Record<string, number> = {};
+  return panels.map((p) => {
+    const chart = [p.service, p.environment ?? PRODUCTION, p.metric, p.title ?? null];
+    const n = (seen[chart.join("\n")] = (seen[chart.join("\n")] ?? 0) + 1);
+    return JSON.stringify([...chart, n]);
+  });
+};
+const fromWords = (words: string): BoardPanel => {
+  const [service, environment, metric, title] = JSON.parse(words);
+  return { service, environment, metric, ...(title && { title }) };
 };
 
 /** One panel, read through its service's own Metrics route (as its tab reads it). */
@@ -85,7 +100,10 @@ export function ProjectBoard({ project, services, minutes }: { project: string; 
   const save = async (next: BoardPanel[]) => {
     setError(null);
     try {
-      setPanels((await appsApi.putBoard(project, next)).panels);
+      // Sent whole. A chart somebody else added or took off meanwhile stays that way.
+      const now = (await appsApi.board(project)).panels;
+      const all = onlyMine(inWords(panels), inWords(next), inWords(now)).map(fromWords);
+      setPanels((await appsApi.putBoard(project, all)).panels);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }

@@ -110,7 +110,8 @@ stream data (docs/previews.md).
 - Exactly-once consume-transform-produce.
 - Classic consumer groups, including static membership.
 - Byte-rate quotas with KIP-219 throttling.
-- SASL SCRAM-SHA-256/512 and PLAIN, plus TLS.
+- SASL SCRAM-SHA-256/512 and PLAIN, plus TLS. A connection has 30 seconds to sign in, its TLS
+  handshake included, and its requests are at most 512 KiB until then.
 
 Every stream is its own isolated cluster with its own topics, groups, transactions, keys and quotas.
 
@@ -404,6 +405,7 @@ These are planned work, not design limits:
 | `src/branch.rs` | copy-on-write branches of a stream |
 | `src/groups.rs`, `src/txn.rs` | group and transaction coordinators |
 | `src/auth.rs`, `src/tls.rs` | SASL and per-stream keys, TLS |
+| `src/sign_in.rs` | connections that haven't signed in yet: their time and their number |
 | `src/records.rs` | record decoding for the few places that need it (compaction, timestamps, HTTP, key checks) |
 | `src/store.rs` | the catalog (`code-sql`: SQLite or the system database), fenced writes |
 | `src/fleet.rs` | the fleet: ownership, routing and splicing, takeover, handoff, the write-ahead log |
@@ -417,7 +419,8 @@ These are planned work, not design limits:
 last green run. The librdkafka tests build librdkafka from source, which needs `cmake` and, on Linux,
 the curl and SASL headers (`apt-get install cmake libcurl4-openssl-dev libsasl2-dev`).
 
-- `tests/protocol.rs`: every API at every version, malformed frames, SASL, tenancy, quotas.
+- `tests/protocol.rs`: every API at every version, malformed frames, SASL, what a connection may do
+  before it signs in, tenancy, quotas.
 - `tests/rdkafka.rs`: librdkafka produce and consume, codecs, idempotence, groups, transactions, admin.
 - `tests/java.rs`: the Kafka 4.1 CLI tools, perf tools, verifiable clients and Kafka Streams with
   exactly-once, all in Docker.

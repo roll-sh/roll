@@ -10,11 +10,12 @@ API, once, in front of every route, so no surface can do more than another.
   `crates/roll-access` (the store, the catalogue, the evaluator, `/v1/access`, OAuth), wired in by
   `crates/rolld/src/access.rs`. The MCP server is `crates/roll-mcp` ([mcp.md](mcp.md)).
 - Client: `apps/dashboard/src/lib/access-api.ts`. Change it and the [HTTP API](#http-api) together.
-- Dashboard: `/dashboard/access` ("MCP & access"), the consent screen at `/oauth/authorize`, and
+- Dashboard: `/dashboard/access` ("Connections"), the consent screen at `/oauth/authorize`, and
   `/oauth/device`, where a code a device shows is entered.
-  Each token has a page, `/dashboard/access/tokens/<id>`: what it may do in words (resources by
-  name), what approvals allow it for a while and until when, the approvals it asked for, its recent
-  requests, and edit, rotate and revoke.
+  Each connection has a page, `/dashboard/access/tokens/<id>`: how much it may do (full access, ask
+  first, read only, or rules of its own), what it did lately, its limits, and under "Details" its
+  exact rules, its approvals, and edit and rotate. An agent connects itself from
+  `/SKILL.md` (`apps/dashboard/public/SKILL.md`), in one yes.
 - CLI: `roll access …` (one home: [One CLI home](#one-cli-home)), `roll token …` and `roll mcp …`.
 - Guides: [access/](access/README.md) (getting started, steps only; this page has the rules).
 - Tests: `crates/roll-access/tests/access.rs` (scoped tokens, ask, tokens making tokens, OAuth end
@@ -86,8 +87,9 @@ Infisical's and 1Password's CLIs do, rather than a token pasted into a shell pro
   `roll_cli_client_id`; it's built in, never registered, so no registration or metadata document
   can be it), with a loopback redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC
   8252: its only redirects, with `[::1]`, on any port; never `localhost`, §8.3) or a device code, and opens the consent screen with PKCE
-  (S256), a fresh `state`, and `--scope` (default `developer`) as the preset the screen starts
-  from. The person chooses what it may do there, as for any MCP client; a person's login waits for
+  (S256), a fresh `state`, and `--scope` (default `developer`) as what it asks for. The screen
+  starts from full access when the answer comes back to this computer, and from `developer` with a
+  code ([Presets](#presets)). The person chooses what it may do there, as for any MCP client; a person's login waits for
   an admin the same way (`approve_people`). The screen says when the rules reveal without asking.
   Against a roll that names no such client it registers itself as before (RFC 7591).
 - The consent screen loads the person's session itself (`GET /v1/accounts/session`, for the CSRF
@@ -510,7 +512,7 @@ type Hours = {
 
 type Selector =
   | { project: string }             // a workspace project: every resource in it, as it is now
-  | { id: string; index?: string }; // one resource, by its product's id; search, secrets and mcp: only some indices, encryption keys and CAs (`ca:<id>`) or tools
+  | { id: string; index?: string }; // one resource, by its product's id; search, secrets and mcp: only some indices, encryption keys and CAs (`ca:<id>`) or tools; workspace: only the project's `canvas`, where its cards stand
 // A selector has exactly these fields: any other is refused, never dropped.
 
 type Product = "workspace" | "postgres" | "redis" | "storage" | "streams" | "nosql" | "queues"
@@ -1419,14 +1421,23 @@ them; `project` means the workspace project the user picks).
 | preset | rules |
 | --- | --- |
 | Read only | every product, `*`: `read` |
-| Agent, asks before destructive (the consent screen's default) | every product, `*`: `read` `write`; `delete` `reveal` `deploy` ask |
+| Agent, asks before destructive ("Ask first") | every product, `*`: `read` `write`; `delete` `reveal` `deploy` ask |
 | This project only | every product, the project: `read` `write`; `delete` `reveal` `deploy` ask |
 | Dev environment only | every product, the project, environments `development`: `read` `write` `delete`; `reveal` ask |
 | Developer's CLI (`roll login`'s only) | every product, the project: `read`; `write` `delete` `reveal` `deploy` ask. And where the environment isn't protected (`unprotected`, never `production`): `read` `write` `reveal`; `delete` ask |
 | Previews only | every product, `*`, environments `preview`: `read` `write` `delete`; `reveal` ask |
 | Full access | every product, `*`: every action (expiry still applies) |
 
-Presets ask before they reveal (#354), with one exception: `developer`, roll's CLI's only. It's
+**What the consent screen starts from** (`startOf`, `apps/dashboard/src/lib/consent.ts`; the user's
+request, so connecting an agent is one yes): full access when the answer stays on the computer the
+browser is on (a loopback or an app's own redirect, `roll login` too). A website, and any device
+code, start from "Ask first" whatever they ask for, because anybody can send either. A client that
+asks for one narrower preset starts from it; one that asks for every preset there is asks for none.
+Where the policy would make full access wait for an admin, it starts from "Ask first" too. Full
+access, "Ask first" and read only are the screen's tabs, so any other is one click. "Connect an
+agent" (Home's and Connections' top bar) offers the same three and starts from full access too.
+
+Presets ask before they reveal (#354), with two exceptions: `full`, and `developer`, roll's CLI's only. It's
 offered on `roll-cli`'s consent and device pages alone and isn't in `scopes_supported`, and a
 consent or a device's approval refuses its rules (any rule limited to `unprotected` environments)
 for every other client. A client's name is its own claim (RFC 7591 §5): one registered as "roll

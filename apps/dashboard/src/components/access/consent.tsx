@@ -8,6 +8,7 @@ import {
   parseAuthorize,
   presetRules,
   redirectRegistered,
+  rulesMissing,
   stepUpId,
   type AuthorizeRequest,
   type Me,
@@ -17,6 +18,7 @@ import {
 } from "@/lib/access-api";
 import { accountsApi, useSession } from "@/lib/accounts-api";
 import { leavesForSite, madeBy, returnsTo, siteRedirectOk } from "@/lib/consent";
+import { toDo } from "@/lib/reauth";
 import { takeReturn } from "@/lib/return-to";
 import { Collapse } from "../agents/animated-height";
 import { useMarkState } from "../mark-state";
@@ -58,6 +60,7 @@ function ExpressSetup({ req }: { req: AuthorizeRequest }) {
   const loaded = useSignedInLoad(() => Promise.resolve(null), []);
   const [domains, setDomains] = useState("");
   const [rules, setRules] = useState<Rule[] | null>(null);
+  const [preset, setPreset] = useState<string | null>("read-only");
   // The domains a DNS record proved for roll's SSO connections, to start from (the admin changes them).
   useEffect(() => {
     accountsApi.ssoConnections().then(
@@ -90,21 +93,23 @@ function ExpressSetup({ req }: { req: AuthorizeRequest }) {
     .split(/[\s,]+/)
     .map((d) => d.trim().replace(/^@/, "").toLowerCase())
     .filter(Boolean);
-  const problems = [...(list.length ? [] : ["Name at least one email domain"]), ...(rules?.length ? [] : ["Allow at least one action"])];
+  const problems = [...(list.length ? [] : ["Name at least one email domain"]), ...[rulesMissing(rules ?? [], preset, loaded.catalog.presets)].filter((x) => x !== null)];
   const allow = async () => {
     setBusy(true);
     setError(null);
     try {
-      const { redirect } = await accessApi.authorize({
-        rules: rules ?? [],
-        ema_domains: list,
-        client_id: req.client_id,
-        redirect_uri: req.redirect_uri,
-        code_challenge: req.code_challenge,
-        code_challenge_method: req.code_challenge_method,
-        state: req.state,
-        resource: req.resource,
-      });
+      const { redirect } = await toDo("Let Claude in for everyone in those domains", () =>
+        accessApi.authorize({
+          rules: rules ?? [],
+          ema_domains: list,
+          client_id: req.client_id,
+          redirect_uri: req.redirect_uri,
+          code_challenge: req.code_challenge,
+          code_challenge_method: req.code_challenge_method,
+          state: req.state,
+          resource: req.resource,
+        }),
+      );
       window.location.assign(redirect);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -117,7 +122,7 @@ function ExpressSetup({ req }: { req: AuthorizeRequest }) {
       <p className="text-[13px] leading-relaxed text-muted">
         Approving lets Claude register your Claude organization&apos;s issuer with roll. From then on, its members connect to roll without a
         consent screen, each as their own roll account (found by their Claude account&apos;s email), and only in the domains below. You can
-        remove it any time under MCP &amp; access, Enterprise sign-in.
+        remove it any time under Connections, Rules for your team.
       </p>
       <label className="block space-y-1.5">
         <span className="block text-[12px] text-subtle">Email domains it vouches for (your company&apos;s, never a public one)</span>
@@ -125,7 +130,7 @@ function ExpressSetup({ req }: { req: AuthorizeRequest }) {
       </label>
       <div className="space-y-1.5">
         <p className="text-[12px] text-subtle">The most Claude may do for a person (never more than their own account reaches)</p>
-        {rules && <Builder catalog={loaded.catalog} rules={rules} onChange={setRules} />}
+        {rules && <Builder catalog={loaded.catalog} rules={rules} onChange={(r, p) => (setRules(r), setPreset(p))} start="read-only" />}
       </div>
       <CardError error={error} />
       {problems.length > 0 && <p className="text-[12px] text-subtle">{problems[0]}</p>}
@@ -164,7 +169,9 @@ function Ask({ req }: { req: AuthorizeRequest }) {
     me,
     value: [client, proposal],
   } = loaded;
-  const catalog = client.first_party ? loaded.cli : loaded.catalog;
+  // roll's own CLI, by its id (never by the name a client gave itself), and only where the answer stays on this computer.
+  const cli = client.first_party && LOOPBACK.has(new URL(req.redirect_uri).hostname);
+  const catalog = cli ? loaded.cli : loaded.catalog;
   if (client.site) {
     if (!siteRedirectOk(client.id, req.redirect_uri))
       return <Problem text={`${client.name} has to send you back to its own site, to a page with roll and callback in its address and no query, like ${client.id}/api/roll/callback.`} next="" />;
@@ -192,7 +199,7 @@ function Ask({ req }: { req: AuthorizeRequest }) {
         clientName={client.name}
         asking={asking}
         proposal={proposal}
-        onAdd={async () => leave((await accessApi.authorize({ rules: [], step_up: proposal.id, ...request })).redirect)}
+        onAdd={async () => leave((await toDo(`Let ${client.name} do more`, () => accessApi.authorize({ rules: [], step_up: proposal.id, ...request }))).redirect)}
         onDeny={deny}
         onFresh={() => setFresh(true)}
       />
@@ -204,20 +211,29 @@ function Ask({ req }: { req: AuthorizeRequest }) {
       catalog={catalog}
       clientName={client.name}
       scope={req.scope}
+      here={!leavesForSite(req.redirect_uri)}
+      cli={cli}
       head={{ title: `Connect ${client.name} to roll`, sub: `It will act as ${actsAs}, and only do what you allow.`, asking }}
       notice={<NotRolls client={client} />}
       foot={<About client={client} redirect={req.redirect_uri} />}
-      onAllow={async (a) => leave((await accessApi.authorize({ ...a, ...request })).redirect)}
+      onAllow={async (a) => leave((await toDo(`Let ${client.name} in`, () => accessApi.authorize({ ...a, ...request }))).redirect)}
       onDeny={deny}
     />
   );
 }
 
+/** Where an answer never leaves the computer the browser is on. */
+const LOOPBACK = new Set(["127.0.0.1", "[::1]", "localhost"]);
+
 export const askingOf = (c: OAuthClient): Asking => ({ name: c.name, logo: c.logo, roll: c.first_party });
 
 /** Whose this is, said on every consent but roll's own CLI's: its name and picture are its maker's. */
 export function NotRolls({ client }: { client: Pick<OAuthClient, "id" | "name" | "first_party"> }) {
-  if (client.first_party) return <p>This is roll&apos;s own command line. Allow it only if you just ran roll login yourself.</p>;
+  if (client.first_party) return (
+      <p>
+        This is roll&apos;s own command line. Allow it only if you just ran <span className="font-mono text-[12px] text-fg">roll login</span> yourself.
+      </p>
+    );
   return (
     <p>
       <b className="font-medium text-fg">Not affiliated with roll.</b> {client.name} {madeBy(client)}, and we haven&apos;t reviewed it. Only allow it if you started this
@@ -238,6 +254,7 @@ export function About({ client, redirect }: { client: OAuthClient; redirect: str
           {open ? "Hide details" : "Details"}
         </button>
       </p>
+      <p className="mt-1 text-center">Never paste this page&apos;s address anywhere, or send it to anybody.</p>
       <Collapse open={open}>
         <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 rounded-lg border border-line bg-bg px-3 py-2.5">
           {rows.map(([k, v]) => (
@@ -263,7 +280,7 @@ function Connected({ client, asking, redirect }: { client: OAuthClient; asking: 
   return (
     <div>
       <Head title={`${client.name} is connected`} sub={site ? `Taking you back to ${returnsTo(redirect)}…` : `Go back to ${client.name}. You can close this tab.`} step="done" asking={asking} />
-      <p className="text-[13px] leading-relaxed text-muted">See what it does, change what it can do or remove it any time in MCP &amp; access.</p>
+      <p className="text-[13px] leading-relaxed text-muted">See what it does, or change or remove it, under Connections.</p>
       {stuck && (
         <a href={redirect} className={`arrive ${cardButton} mt-4 w-full`}>
           <ExternalLink className="size-4" /> Nothing happened? Open {client.name}

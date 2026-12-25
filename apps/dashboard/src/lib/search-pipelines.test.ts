@@ -1,14 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  optionValue,
-  PROCESSOR_FORMS,
-  pipelineFromJson,
-  pipelineToJson,
-  pipelineUsers,
-  processorProblem,
-  sampleDocs,
-  simulateResults,
-  taggedForSimulate,
+  optionValue, PROCESSOR_FORMS, pipelineFromJson, pipelineToJson, processorProblem, sampleDocs, simulateResults, taggedForSimulate,
 } from "./search-pipelines";
 
 describe("the processor form", () => {
@@ -76,17 +68,5 @@ describe("simulate", () => {
     ]);
     expect(res[0].output).toEqual({ a: "x", b: 1, err: "e" });
     expect(res[1].output).toBeNull();
-  });
-});
-
-describe("indices' pipelines", () => {
-  it("lists the indices that run each pipeline", () => {
-    expect(pipelineUsers({ b: { settings: { index: { default_pipeline: "web" } } }, a: { settings: { index: { default_pipeline: "web", final_pipeline: "audit" } } }, c: { settings: { index: { default_pipeline: "_none" } } } })).toEqual({
-      web: [
-        { index: "a", as: "default" },
-        { index: "b", as: "default" },
-      ],
-      audit: [{ index: "a", as: "final" }],
-    });
   });
 });

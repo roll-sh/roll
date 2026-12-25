@@ -5,6 +5,7 @@
  */
 
 import { nosqlDatabasesApi, nosqlDb as db } from "./nosql-databases";
+import { unheard } from "./in-time";
 import { call } from "./roll-api";
 
 export { DIALECT_LABEL, nosqlDatabasesApi } from "./nosql-databases";
@@ -97,18 +98,26 @@ export interface NosqlDb {
   /** Point-in-time restore window, seconds. */
   history_retention: number;
   read_only: boolean;
+  /** Only admins change it and get its password. A server that doesn't let a project's members in yet says nothing. */
+  protected?: boolean;
+  /** How many databases on the other side of `protected` open with this one's password. Only one asked for by itself says it. */
+  logins_shared?: number;
   /** `"ks.table.column": "mask_inner(1, 1)"`. */
   masking: Record<string, string>;
+  /** Moves with every change of `masking`. Not there on a server from before it. */
+  masking_version?: number;
   /** Unix seconds. */
   expires_at: number | null;
   parent_id: string | null;
   parent_at: number | null;
   schema_only: boolean;
+  /** Since when a branch opens with none of its parent's logins; null while it shares them. A server that can't give it its own says nothing. */
+  own_logins_at?: number | null;
   created_at: number;
-  /** Loaded ("running"), scaled to zero ("idle"), or open to nobody ("closed"). */
+  /** Loaded ("running"), scaled to zero ("idle"), or open to nobody until something is done again ("closed"). */
   state: "running" | "idle" | "closed";
-  /** Why nobody can open it, and what to do about it. */
-  closed: string | null;
+  /** Why nobody can open it, and what to do about it. A server from before it says nothing. */
+  closed?: string | null;
   endpoints: NosqlEndpoints;
   tls: boolean;
   /** SNI name when hosted with TLS. */
@@ -150,8 +159,12 @@ export interface PatchNosqlReq {
   durability?: "async" | "sync";
   history_retention?: number;
   masking?: Record<string, string>;
+  /** The version `masking` was made from: 409 when it has moved since. */
+  masking_version?: number;
   read_only?: boolean;
   expires_at?: number | null;
+  /** An admin's. A branch that's opened while it shares its logins with a protected one gets its own first. */
+  protected?: boolean;
 }
 
 export interface BranchReq {
@@ -161,6 +174,8 @@ export interface BranchReq {
   schema_only?: boolean;
   expires_at?: number;
   read_only?: boolean;
+  /** A new password, and none of the parent's logins opens it. */
+  own_logins?: boolean;
 }
 
 export interface NosqlDiff {
@@ -345,6 +360,10 @@ export interface NosqlActivity {
   /** ScyllaDB's `system_traces.node_slow_log`. */
   slow_queries: Record<string, unknown>[];
   warnings: unknown[];
+  /** The statements' text was left out: it takes `reveal` (only admins and developers see it). */
+  text_hidden?: boolean;
+  /** Where clients connect from was left out, for the same reason. */
+  clients_hidden?: boolean;
 }
 
 
@@ -363,7 +382,9 @@ export const nosqlApi = {
   imports: (id: string) => call<NosqlImport[]>("GET", `${db(id)}/imports`),
   startImport: (id: string, req: ImportReq) => call<NosqlImport>("POST", `${db(id)}/imports`, req),
   rotatePassword: (id: string) => call<NosqlDb>("POST", `${db(id)}/password`, {}),
-  cql: (id: string, req: CqlReq) => call<CqlResult>("POST", `${db(id)}/cql`, req),
+  /** A branch's: a new password, and none of its parent's logins opens it any more. */
+  ownLogins: (id: string) => call<NosqlDb>("POST", `${db(id)}/password`, { own_logins: true }),
+  cql: (id: string, req: CqlReq) => call<CqlResult>("POST", `${db(id)}/cql`, req).catch((e) => Promise.reject(unheard(e, /^\s*(select|list|desc(ribe)?)\b/i.test(req.query)))),
   /** Loads the database (wakes it) to read its schema. */
   schema: (id: string) => call<NosqlSchema>("GET", `${db(id)}/schema`),
   activity: (id: string) => call<NosqlActivity>("GET", `${db(id)}/activity`),
@@ -391,13 +412,6 @@ export const RETENTION_OPTIONS = [
   { label: "24 hours", value: 86_400 },
   { label: "7 days", value: 7 * 86_400 },
   { label: "35 days", value: 35 * 86_400 },
-];
-
-export const EXPIRY_PRESETS = [
-  { label: "24h", s: 86_400 },
-  { label: "72h", s: 3 * 86_400 },
-  { label: "7d", s: 7 * 86_400 },
-  { label: "30d", s: 30 * 86_400 },
 ];
 
 export const EVERY_OPTIONS = [
@@ -438,20 +452,9 @@ export function formatSpan(s: number) {
   return `${s}s`;
 }
 
-/** Long durations, e.g. connection time: `42s`, `12.5 min`, `3.2 h`. */
-export function formatSeconds(s: number) {
-  if (s < 60) return `${Math.round(s)}s`;
-  if (s < 3600) return `${(s / 60).toFixed(1)} min`;
-  return `${(s / 3600).toFixed(1)} h`;
-}
-
 /** Hide the password in a `cql://user:pass@host` URL. */
 export function maskCqlUrl(url: string) {
   return url.replace(/^(cqls?:\/\/[^:/@]*:)[^@]+@/, "$1••••••••@");
-}
-
-export function maskSecret(s: string) {
-  return s.length > 8 ? `${s.slice(0, 4)}••••••••` : "••••••••";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -477,15 +480,6 @@ export function cqlUrl(d: Pick<NosqlDb, "endpoints" | "credentials" | "tls">) {
 
 export const DRIVERS = ["java", "python", "go", "rust", "node", "cqlsh"] as const;
 export type Driver = (typeof DRIVERS)[number];
-
-export const DRIVER_LABEL: Record<Driver, string> = {
-  java: "Java",
-  python: "Python",
-  go: "Go",
-  rust: "Rust",
-  node: "Node.js",
-  cqlsh: "cqlsh",
-};
 
 type SnippetDb = Pick<NosqlDb, "name" | "endpoints" | "credentials" | "tls" | "server_name" | "datacenter">;
 

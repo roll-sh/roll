@@ -1,0 +1,19 @@
+/* On a touch screen everything that's pressed on the access pages is as high as a finger needs. A switch keeps its shape, and a link inside a sentence its line. */
+@media (pointer: coarse) {
+  .access :is(button:not([role="switch"]), select, input:not([type="checkbox"], [type="radio"]), nav a, a:is(.inline-flex, .flex, .block)) { min-height: 44px; }
+  .access label:has(> input:is([type="checkbox"], [type="radio"])) { min-height: 44px; }
+  .access .ls-amount { height: 44px; }
+  .access .ls-amount input { min-height: 42px; }
+  /* A link alone on its line is pressed above and below its words too, and moves nothing. */
+  .access .reach { padding-block: 13px; margin-block: -13px; }
+  /* A mark on a lane keeps its size and is pressed around it. */
+  .access button.bead { min-height: 0; }
+  .access button.bead::after { content: ""; position: absolute; inset: -10px -4px; }
+  /* Under 16px a phone zooms in on what's typed into. */
+  .access :is(select, input, textarea) { font-size: 16px; }
+}
+
+/* What the connections did is drawn from the window's start to now. */
+.lane-in { animation: lane-in 0.7s var(--ease-out-soft) backwards; }
+@keyframes lane-in { from { clip-path: inset(-20px 100% -20px -20px); } to { clip-path: inset(-20px -20px -20px -20px); } }
+@media (prefers-reduced-motion: reduce) { .lane-in { animation: none; } }

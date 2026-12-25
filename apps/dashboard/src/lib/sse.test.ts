@@ -45,4 +45,15 @@ describe("streamSse", () => {
     stop();
     expect(opens.slice(0, 4)).toEqual([false, true, false, true]);
   });
+
+  it("tries once more when it's refused, then stops and says why", async () => {
+    const answers = [401, 200, 401, 401, 200];
+    const fetchFn = vi.fn(async () => {
+      const status = answers.shift()!;
+      return status === 200 ? new Response(new ReadableStream({ start: (c) => c.close() })) : new Response(null, { status });
+    }) as unknown as typeof fetch;
+    const why = await new Promise<number>((onStopped) => streamSse("http://x/events", { fetch: fetchFn, backoff: [1], onEvent: () => {}, onStopped }));
+    expect(why).toBe(401);
+    expect(fetchFn).toHaveBeenCalledTimes(4);
+  });
 });

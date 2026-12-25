@@ -164,6 +164,34 @@ export function SettingsTab({
   );
 }
 
+/** The projects that let somebody in, by the names the viewer may know. */
+function through({ through: ways = [] }: Collaborator): string | undefined {
+  const names = ways.flatMap((w) => (w.name ? [w.name] : []));
+  const rest = ways.length - names.length;
+  if (rest) names.push(names.length ? (rest === 1 ? "another project" : `${rest} other projects`) : rest === 1 ? "a project you can't see" : `${rest} projects you can't see`);
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
+}
+
+/** The day of a time in Unix seconds, with its year when that isn't this one: "Dec 3". */
+function day(ts: number): string {
+  const d = new Date(ts * 1000);
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(d.getFullYear() !== new Date().getFullYear() && { year: "numeric" }) });
+}
+
+/** Where somebody stands. A state this page doesn't know is never shown as access. */
+function standing(c: Collaborator): string {
+  switch (c.state) {
+    case "invited":
+      return `invited${c.invited_by ? ` by ${c.invited_by}` : ""} ${ago(c.created_at)}`;
+    case "accepted":
+      return `since ${day(c.accepted_at ?? c.created_at)}${c.through?.length ? `, through ${through(c)}` : ""}`;
+    case "paused":
+      return `Paused: their role in ${through(c) ?? "its project"} gives nothing here. A higher one would.`;
+    default:
+      return "Access unknown. Reload the page to check.";
+  }
+}
+
 /** A repo's collaborators (docs/code/collaborators.md): people outside its owner given read or
  *  write once they accept, and the invitations waiting. Its admins invite by name, change a level
  *  and take someone off; read once the section opens. */
@@ -197,8 +225,17 @@ export function CollaboratorsPanel({ repo }: { repo: string }) {
     }
   };
   const remove = async (c: Collaborator) => {
-    const what = c.state === "invited" ? `Withdraw ${c.name}'s invitation?` : `Remove ${c.name}? They lose access to ${repo} at once.`;
-    if (await confirmAction(what, { action: c.state === "invited" ? "Withdraw" : "Remove", danger: true })) await act(`remove:${c.name}`, () => codeApi.removeCollaborator(repo, c.name));
+    const what = c.state === "invited" ? `Withdraw ${c.name}'s invitation?` : c.state === "paused" ? `Remove ${c.name}? They have no access to ${repo} now, and a higher role in ${through(c) ?? "its project"} won't bring it back.` : `Remove ${c.name}? They lose access to ${repo} at once.`;
+    if (await confirmAction(what, { action: c.state === "invited" ? "Withdraw" : "Remove", danger: true })) 
+      await act(`remove:${c.name}`, () =>
+        codeApi.removeCollaborator(repo, c.name).catch(async (e) => {
+          // Not in just now: taken out by somebody else, or let in by a project's invite this minute and not written down yet.
+          if ((e as { status?: number }).status !== 404) throw e;
+          // Read first: a list that loads clears the message.
+          await load();
+          throw new Error(`${c.name} isn't in the list right now. If they've just accepted an invite, try again in a minute.`);
+        }),
+      );
   };
   if (!list && !error) return <Connecting shape="lines" rows={3} label="Loading collaborators…" />;
   return (
@@ -234,28 +271,35 @@ export function CollaboratorsPanel({ repo }: { repo: string }) {
         <p className="px-5 py-8 text-center text-[13px] text-subtle">No collaborators yet.</p>
       ) : (
         <ul className="mt-3 divide-y divide-line border-t border-line">
-          {(list ?? []).map((c) => (
-            <li key={c.name} className="flex min-w-0 items-center gap-3 px-5 py-2.5 text-[13px]">
-              <Portrait name={c.name} size={24} />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-fg">{c.display_name || c.name}</p>
-                <p className="truncate text-[12px] text-subtle">
-                  <span className="font-mono">{c.name}</span> · {c.state === "invited" ? `invited${c.invited_by ? ` by ${c.invited_by}` : ""} ${ago(c.created_at)}` : `since ${ago(c.accepted_at ?? c.created_at)}`}
-                </p>
-              </div>
-              <Segmented
-                value={c.permission}
-                onChange={(v) => void act(`level:${c.name}`, () => codeApi.inviteCollaborator(repo, c.name, v as "read" | "write"))}
-                options={[
-                  { value: "write", label: "Write" },
-                  { value: "read", label: "Read" },
-                ]}
-              />
-              <button type="button" disabled={busy !== null} onClick={() => void remove(c)} className={`${btn} min-h-6 hover:text-danger`}>
-                {c.state === "invited" ? "Withdraw" : "Remove"}
-              </button>
-            </li>
-          ))}
+          {(list ?? []).map((c) => {
+            // Their handle only when it says more than their name.
+            const named = !!c.display_name && c.display_name !== c.name;
+            return (
+              <li key={c.name} className="flex min-w-0 flex-wrap items-center gap-3 px-5 py-2.5 text-[13px]">
+                <Portrait name={c.name} size={24} />
+                <div className="min-w-0 flex-1 max-sm:basis-[calc(100%-36px)]">
+                  <p className="truncate text-fg">{c.display_name || c.name}</p>
+                  <p className={`text-[12px] text-subtle ${named ? "" : "first-letter:uppercase"} ${c.state === "invited" || c.state === "accepted" ? "truncate" : ""}`}>
+                    {named && <><span className="font-mono">{c.name}</span> · </>}
+                    {standing(c)}
+                  </p>
+                </div>
+                <div className="flex items-center gap-3 max-sm:ml-9">
+                  <Segmented
+                    value={c.permission}
+                    onChange={(v) => void act(`level:${c.name}`, () => codeApi.inviteCollaborator(repo, c.name, v as "read" | "write"))}
+                    options={[
+                      { value: "write", label: "Write" },
+                      { value: "read", label: "Read" },
+                    ]}
+                  />
+                  <button type="button" disabled={busy !== null} onClick={() => void remove(c)} className={`${btn} min-h-6 hover:text-danger`}>
+                    {c.state === "invited" ? "Withdraw" : "Remove"}
+                  </button>
+                </div>
+              </li>
+            );
+          })}
         </ul>
       )}
     </Sheet>

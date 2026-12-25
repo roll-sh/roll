@@ -1,3 +1,4 @@
+import { openHref } from "@/components/resource/address";
 import { Eye, EyeOff, KeyRound, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { Link } from "@/components/link";
@@ -660,7 +661,7 @@ function RulesPanel({ view }: { view: StorageApiView }) {
             {applied && (
               <p className="rise text-[13px] text-ok">
                 Applied to <span className="font-mono">{applied}</span>.{" "}
-                <Link href={`/dashboard/storage/${encodeURIComponent(applied)}#settings`} className="text-accent hover:underline">
+                <Link href={openHref(`bucket:${applied}`, { place: "settings" })} className="text-accent hover:underline">
                   View its policy
                 </Link>
               </p>

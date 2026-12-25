@@ -12,7 +12,8 @@ export const nosqlDb = (id: string) => `/v1/nosql/databases/${encodeURIComponent
 
 export const nosqlDatabasesApi = {
   list: () => call<NosqlDb[]>("GET", "/v1/nosql/databases"),
-  create: (req: CreateNosqlReq) => call<NosqlDb>("POST", "/v1/nosql/databases", req),
+  /** With `projectId`, made in that workspace project (`X-Roll-Project`), as Redis' is. */
+  create: (req: CreateNosqlReq, projectId?: string) => call<NosqlDb>("POST", "/v1/nosql/databases", req, projectId ? { "x-roll-project": projectId } : undefined),
   usage: (id: string, days = 30) => call<NosqlUsage>("GET", `${nosqlDb(id)}/usage?days=${days}`),
 };
 

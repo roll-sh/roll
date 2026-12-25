@@ -7,6 +7,7 @@
 
 import { withSession } from "./code-token";
 import { noteRefusal } from "./elevation-offer";
+import { forRead } from "./in-time";
 import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
 import { noteRevealAsk } from "./reveal-ask";
@@ -58,7 +59,8 @@ const inflight = new Map<string, Promise<unknown>>();
 export const earlyKey = (path: string) => `${ROLL_API}${path}|${JSON.stringify(apiHeaders())}`;
 
 // `quiet`: started early, so it never asks for sign-in itself.
-export async function send<T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> {
+export const send = <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => forRead(method, (signal) => sendOnce<T>(method, path, body, quiet, signal));
+async function sendOnce<T>(method: string, path: string, body: unknown, quiet: boolean, signal?: AbortSignal): Promise<T> {
   const res = await reaching(fetch(
     apiUrl(path),
     withSession({
@@ -66,6 +68,7 @@ export async function send<T>(method: string, path: string, body?: unknown, quie
       headers: withMinSeq(path, apiHeaders(body)),
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
+      signal,
     }),
   ));
   sawSeq(path, res.headers);

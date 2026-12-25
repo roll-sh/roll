@@ -123,13 +123,13 @@ export const orgsApi = {
   leave: (o: string) => call<null>("DELETE", `${org(o)}/members/me`),
   /** Whether the caller's own membership shows on the org's page to everyone. */
   setPublic: (o: string, shown: boolean) => call<OrgMember>("PATCH", `${org(o)}/members/me`, { public: shown }),
-  /** By handle or email; the link (with its token) is in the answer once. */
+  /** By handle or email; the link (with its token) is in the answer once. `mailed`: whether roll mailed it, only for an email (never said for a handle, nor by an older server). */
   invite: (o: string, who: { handle: string } | { email: string }, role: OrgRole) =>
-    call<OrgInvite & { url: string }>("POST", `${org(o)}/invites`, { ...who, role }),
+    call<OrgInvite & { url: string; mailed?: boolean }>("POST", `${org(o)}/invites`, { ...who, role }),
   invites: (o: string) => call<OrgInvite[]>("GET", `${org(o)}/invites`),
   revokeInvite: (o: string, invite: string) => call<null>("DELETE", `${org(o)}/invites/${encodeURIComponent(invite)}`),
   /** A fresh link for a pending invite, mailed again: the old link stops working. In the answer once. */
-  resendInvite: (o: string, invite: string) => call<OrgInvite & { url: string }>("POST", `${org(o)}/invites/${encodeURIComponent(invite)}/resend`),
+  resendInvite: (o: string, invite: string) => call<OrgInvite & { url: string; mailed?: boolean }>("POST", `${org(o)}/invites/${encodeURIComponent(invite)}/resend`),
   /** The SCIM groups linked to the org (its owners and admins). */
   groups: (o: string) => call<OrgGroup[]>("GET", `${org(o)}/groups`),
   /** Link a SCIM group, or change its role: an owner's, and only a group they're in (roll's operator: any). Its people are members at once. */

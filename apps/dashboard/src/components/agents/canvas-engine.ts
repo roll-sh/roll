@@ -217,9 +217,11 @@ export class CanvasEngine {
         // Off screen its contents are skipped and it measures as the placeholder: keep its real
         // size (taken, the layout moved cards on and off screen and never settled).
         if (el.hasAttribute("data-off") && this.size.has(key)) continue;
+        // Said the first time too when it's what the layout guessed: the canvas waits for every card's.
+        const first = !this.measured.has(key);
         if (!el.hasAttribute("data-off")) this.measured.add(key);
         const prev = this.size.get(key);
-        if (prev && prev.w === s.w && prev.h === s.h) continue;
+        if (!first && prev && prev.w === s.w && prev.h === s.h) continue;
         this.size.set(key, s);
         this.pendingSizes.set(key, s);
       }

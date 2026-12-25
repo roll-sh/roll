@@ -237,6 +237,7 @@ fn rule(r: &Rule) -> String {
             .map(|s| match s {
                 Selector::Project { project } => format!("project {}", lit(project)),
                 Selector::Id { id, index: None } => lit(id),
+                Selector::Id { id, index: Some(_) } if r.product == "workspace" => format!("{}'s canvas (only where its cards stand)", lit(id)),
                 Selector::Id { id, index: Some(ix) } => format!("{}'s indices {} (only through their index routes)", lit(id), lit(ix)),
             })
             .collect::<Vec<_>>()

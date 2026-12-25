@@ -163,7 +163,10 @@ export function sandboxLabel(info: SandboxInfo): string {
  * (`controls`) it has labelled Start, Stop and Delete too; on the canvas those are the card's ⋯
  * (machine-actions.tsx).
  */
-/** `tiled`: on a canvas of many machines it's one line, and nothing for one that's only asleep (its header says so). */
+/**
+ * `tiled`: on a canvas of many machines it's one line, whatever the sandbox is doing (its header says
+ * that), so its card keeps its size as it sleeps, wakes and restarts. Only a problem adds a line.
+ */
 export function SandboxPanel({ machine, controls = false, botHome = false, tiled = false }: { machine: Machine; controls?: boolean; botHome?: boolean; tiled?: boolean }) {
   const { owner, services, sandboxes } = useAgents();
   const sb = sandboxes?.byMachine.get(machine.id);
@@ -213,11 +216,30 @@ export function SandboxPanel({ machine, controls = false, botHome = false, tiled
       : status === "stopped"
         ? `Stopped, only its disk is billed. Running: ${formatHourly(hourly)}`
         : `Running. Asleep, ${asleepCost} for its disk`;
-  if (tiled && asleep && !busy && !updateStatus && !sb?.plan_limit && !sb?.error) return null;
+  const what = size ? `${size.tier === "vm" ? "Dedicated · " : ""}${size.cpu} vCPU · ${size.memory_gb} GB` : info.size;
+  const note = sb?.plan_limit && planLimitText(sb.plan_limit);
+  if (tiled) {
+    const trouble = !!sb?.error && !moving;
+    return (
+      <div className="space-y-1" data-nodrag role="group" aria-label="Sandbox">
+        <div className="flex items-center gap-2 text-[12px]">
+          <span data-line className={`min-w-0 truncate font-mono text-[11px] ${status === "running" ? "text-muted" : "text-subtle"}`} title={[used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`, status === "creating" && "Booting. It isn't billed until it connects", note, sb?.error].filter(Boolean).join(" · ") || undefined}>
+            {what}
+            {updateStatus && !sb?.image_failed && <span className="font-sans text-subtle"> · {updateStatus}</span>}
+          </span>
+          <span className="ml-auto shrink-0 font-mono text-[11px] text-muted" title={rateTitle || undefined}>
+            {rate}
+          </span>
+        </div>
+        {sb?.image_failed && <p data-line className="text-[11.5px] text-danger">{updateStatus}</p>}
+        {sb?.plan_limit && !planLimitTransient(sb.plan_limit) ? <PlanLimitNote limit={sb.plan_limit} /> : trouble && <p data-line className="text-[11.5px] text-danger">{sb.error}</p>}
+      </div>
+    );
+  }
   return (
-    <div className={botHome || tiled ? "space-y-1" : "space-y-1 rounded-lg border border-line bg-bg px-2.5 py-2"} data-nodrag role="group" aria-label="Sandbox">
+    <div className={botHome ? "space-y-1" : "space-y-1 rounded-lg border border-line bg-bg px-2.5 py-2"} data-nodrag role="group" aria-label="Sandbox">
       <div className="flex items-center gap-2 text-[12px]">
-        {!botHome && !tiled && <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />}
+        {!botHome && <span className={`size-1.5 shrink-0 rounded-full ${moving ? "bg-accent" : status === "running" ? "bg-ok" : status === "failed" ? "bg-danger" : "bg-subtle"}`} aria-hidden />}
         {/* Running is the machine's "online": then the line is what's rented. */}
         <span data-line className={`min-w-0 truncate ${moving || busy ? "shimmer" : ""} ${status === "running" && !busy ? "font-mono text-[11px] text-muted" : ""}`} title={[size && [`${size.name}: ${size.cpu} vCPU`, `${size.memory_gb} GB`, `${size.disk_gb} GB disk`, tierNote(size.tier)].filter(Boolean).join(", "), used && `${used.running_hours.toFixed(1)} h this month, ${formatUsd(used.price_usd)}`].filter(Boolean).join(" · ") || undefined}>
           {busy === "start"
@@ -227,9 +249,7 @@ export function SandboxPanel({ machine, controls = false, botHome = false, tiled
               : busy === "delete"
                 ? "Deleting…"
                 : status === "running"
-                  ? size
-                    ? `${size.tier === "vm" ? "Dedicated · " : ""}${size.cpu} vCPU · ${size.memory_gb} GB`
-                    : info.size
+                  ? what
                   : botHome && status === "stopped"
                     ? asleepCost ? "Disk only" : "No running charges"
                     : sandboxLabel(info)}

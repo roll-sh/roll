@@ -208,7 +208,7 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
   const change = p.number && p.repo ? `/${p.repo}/changes/${p.number}` : null;
   if (posted)
     return (
-      <p className="rounded-lg border border-line bg-panel px-3 py-2 text-[12px] text-soft">
+      <p className="rounded-lg border border-line bg-panel px-3 py-2 text-[13px] text-soft">
         Posted on the {p.change ? "pull request" : "preview"}
         {screenLost && ` without your screen's picture (${screenLost})`}
         {p.change && change && (
@@ -253,11 +253,11 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
         }
       }}
     >
-      <div className="flex items-center gap-2 text-[12px] text-soft">
+      <div className="flex items-center gap-2 text-[13px] text-soft">
         <MessageSquare className="size-3.5 text-muted" strokeWidth={1.5} />
         {f.session ? "A note on this moment of the session" : "Feedback from the preview"}
       </div>
-      <p className="truncate font-mono text-[11px] text-subtle" title={[f.path, f.selector].filter(Boolean).join(" · ")}>
+      <p className="truncate font-mono text-[12.5px] text-subtle" title={[f.path, f.selector].filter(Boolean).join(" · ")}>
         {[f.path, f.selector].filter(Boolean).join(" · ")}
       </p>
       <MentionTextarea
@@ -266,15 +266,15 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
         onValue={setNote}
         aria-label="Feedback"
         maxLength={4000}
-        className="min-h-20 w-full rounded-md border border-line-2 bg-canvas px-2 py-1.5 text-[12.5px] outline-none transition-colors focus:border-accent/60"
+        className="min-h-20 w-full rounded-md border border-line-2 bg-canvas px-2 py-1.5 text-[13.5px] outline-none transition-colors focus:border-accent/60"
       />
       {summary && (
-        <div className="space-y-1 text-[11.5px]">
+        <div className="space-y-1 text-[13px]">
           <label className="flex items-center gap-2 text-soft">
             <input type="checkbox" checked={withContext} onChange={(e) => setWithContext(e.target.checked)} className="accent-accent" />
             Include what happened on the page ({summary})
           </label>
-          <ul className={`ml-5 space-y-0.5 font-mono text-[10.5px] break-words ${withContext ? "text-subtle" : "text-subtle/50 line-through"}`}>
+          <ul className={`ml-5 space-y-0.5 font-mono text-[12px] break-words ${withContext ? "text-subtle" : "text-subtle/50 line-through"}`}>
             {[...(f.steps ?? []), ...(f.errors ?? []), ...(f.requests ?? [])].map((x) => (
               <li key={x}>{x}</li>
             ))}
@@ -282,26 +282,26 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
         </div>
       )}
       {f.screen && (
-        <label className="flex items-center gap-2 text-[11.5px] text-soft">
+        <label className="flex items-center gap-2 text-[13px] text-soft">
           <input type="checkbox" checked={withScreen} onChange={(e) => setWithScreen(e.target.checked)} className="accent-accent" />
           Attach the picture you took of your screen
         </label>
       )}
       {f.through && (
-        <label className="flex items-center gap-2 text-[11.5px] text-soft">
+        <label className="flex items-center gap-2 text-[13px] text-soft">
           <input type="checkbox" checked={withThrough} onChange={(e) => setWithThrough(e.target.checked)} className="accent-accent" />
           Attach your requests through roll (the two minutes before the note)
         </label>
       )}
       {f.recording && (
-        <label className="flex items-center gap-2 text-[11.5px] text-soft">
+        <label className="flex items-center gap-2 text-[13px] text-soft">
           <input type="checkbox" checked={withRecording} onChange={(e) => setWithRecording(e.target.checked)} className="accent-accent" />
           Attach the replay of your last minute on the page (nothing you typed is in it)
         </label>
       )}
       <div className="flex items-center justify-end gap-2">
-        {error && <span className="mr-auto text-[11.5px] text-danger">{error}</span>}
-        <button type="submit" disabled={busy || !note.trim()} className="h-7 rounded-md bg-accent px-2.5 text-[12px] font-medium text-white disabled:opacity-40">
+        {error && <span className="mr-auto text-[13px] text-danger">{error}</span>}
+        <button type="submit" disabled={busy || !note.trim()} className="h-7 rounded-md bg-accent px-2.5 text-[13px] font-medium text-white disabled:opacity-40">
           {busy ? "Posting…" : "Post on the pull request"}
         </button>
       </div>
@@ -334,13 +334,13 @@ export function NotePopup({ preview, query, close = () => window.close() }: { pr
         <span className="truncate">{p ? `Note on ${p.title || p.slug}` : "Note"}</span>
       </div>
       {gone ? (
-        <p className="text-[12.5px] text-muted">This note isn't waiting any more: it was posted already, or its half hour ended. The page still has what you wrote, so send it again from there.</p>
+        <p className="text-[13.5px] text-muted">This note isn't waiting any more: it was posted already, or its half hour ended. The page still has what you wrote, so send it again from there.</p>
       ) : error ? (
-        <p className="text-[12.5px] text-danger">{error}</p>
+        <p className="text-[13.5px] text-danger">{error}</p>
       ) : !preview || (!f && !loading) ? (
-        <p className="text-[12.5px] text-muted">This link doesn't carry a note.</p>
+        <p className="text-[13.5px] text-muted">This link doesn't carry a note.</p>
       ) : !p || !f ? (
-        <p className="shimmer text-[12.5px] text-muted">Opening the preview…</p>
+        <p className="shimmer text-[13.5px] text-muted">Opening the preview…</p>
       ) : (
         <FeedbackForm preview={p} feedback={f} onPosted={() => setTimeout(close, 900)} />
       )}

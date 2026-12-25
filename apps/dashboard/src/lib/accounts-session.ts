@@ -143,3 +143,8 @@ export function useSession(): Loaded {
   }, []);
   return s;
 }
+/** Somebody signed in who doesn't run this roll: some routes answer them otherwise than its own admins. */
+export const usePerson = () => {
+  const s = useSession();
+  return s.status === "signed_in" && !s.user.admin;
+};

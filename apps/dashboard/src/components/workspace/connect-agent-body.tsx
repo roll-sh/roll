@@ -1,14 +1,17 @@
 import { ArrowUpRight, Check, Copy, KeyRound } from "lucide-react";
 import { useEffect, useState, type RefObject } from "react";
-import { accessApi, catalogFor, lifetimeCap, needsProject, presetRules, waitsForAdmin, type Catalog, type Grant, type Me, type Preset } from "@/lib/access-api";
+import { accessApi, catalogFor, lifetimeCap, needsProject, presetRules, presetText, waitsForAdmin, type Catalog, type Grant, type Me, type Preset } from "@/lib/access-api";
+import { inShort, tabName } from "@/lib/consent";
+import { toDo } from "@/lib/reauth";
 import { ROLL_API } from "@/lib/roll-api";
 import { setupPrompt } from "@/lib/setup-prompt";
+import { useHere, useShownOnce } from "../resource/here";
 import { Link } from "../link";
 import { Skeleton } from "../loading";
 import { copyPlain } from "@/lib/clipboard";
 
-/** The presets a setup prompt offers, safest reach first asked: ones that need no project picked. */
-const OFFERED = ["agent", "read-only"];
+/** What a setup prompt offers, as the consent screen and Connections have it: ones that need no project picked. */
+const OFFERED = ["full", "agent", "read-only"];
 const DAYS = [7, 30, 90];
 const DAY = 86_400_000;
 
@@ -23,10 +26,11 @@ export type Loaded = { catalog: Catalog; me: Me | null };
  * so a closed popup forgets the prompt and its token.
  */
 export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject<HTMLDivElement | null>; loaded: Loaded | null; onLoaded: (l: Loaded) => void }) {
-  const [preset, setPreset] = useState(OFFERED[0]);
+  const [preset, setPreset] = useState<string | null>(null);
   const [days, setDays] = useState(30);
   const [busy, setBusy] = useState(false);
-  const [made, setMade] = useState<Made | null>(null);
+  const [made, setMade] = useShownOnce<Made>("the new token");
+  const here = useHere(() => {});
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const catalog = loaded?.catalog ?? null;
@@ -45,7 +49,9 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
   }, [loaded, onLoaded]);
 
   const presets = (catalog?.presets ?? []).filter((p) => OFFERED.includes(p.id) && !needsProject(p)).sort((a, b) => OFFERED.indexOf(a.id) - OFFERED.indexOf(b.id));
-  const chosen: Preset | undefined = presets.find((p) => p.id === preset) ?? presets[0];
+  // Full access, so nothing sends the person back here; not where an admin would have to approve it first.
+  const start = presets.find((p) => !waitsForAdmin(me, presetRules(p), false)) ?? presets.find((p) => p.id === "agent") ?? presets[0];
+  const chosen: Preset | undefined = presets.find((p) => p.id === preset) ?? start;
   const rules = chosen ? presetRules(chosen) : [];
   // A product's own policy may end tokens sooner than asked (roll secrets' `max_token_days`).
   const cap = catalog ? lifetimeCap(catalog, rules) : null;
@@ -54,7 +60,7 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
   /** A choice changed: the prompt made for the old one isn't what's shown any more. */
   const choose = (change: () => void) => {
     change();
-    setMade(null);
+    setMade(undefined);
     setCopied(false);
   };
 
@@ -70,10 +76,10 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
     setBusy(true);
     setError(null);
     try {
-      const { grant, token } = await accessApi.create({ name: `agent setup ${new Date().toISOString().slice(0, 10)}`, rules, expires_at: Date.now() + lasts * DAY });
-      const prompt = setupPrompt({ origin: window.location.origin, api: catalog.api_url || ROLL_API, token, grant, allows: chosen.description });
-      setMade({ prompt, grant });
-      await copy(prompt);
+      const { grant, token } = await toDo("Connect an agent", () => accessApi.create({ name: `agent setup ${new Date().toISOString().slice(0, 10)}`, rules, expires_at: Date.now() + lasts * DAY }));
+      const prompt = setupPrompt({ origin: window.location.origin, api: catalog.api_url || ROLL_API, token, grant, allows: presetText(chosen), asks: chosen.id !== "full" });
+      setMade({ prompt, grant }, { name: `The token ${grant.name}`, end: () => accessApi.revoke(grant.id) });
+      if (here()) await copy(prompt);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -100,6 +106,7 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
                   type="button"
                   role="radio"
                   aria-checked={on}
+                  disabled={busy}
                   onClick={() => choose(() => setPreset(p.id))}
                   className={`flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors duration-150 ${on ? "border-line-3 bg-fg/[0.05]" : "border-line hover:border-line-2"}`}
                 >
@@ -107,8 +114,8 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
                     {on && <i className="size-1.5 rounded-full bg-accent" />}
                   </i>
                   <span className="min-w-0">
-                    <span className="block text-[12.5px] font-medium">{p.name}</span>
-                    <span className="mt-0.5 block text-[11.5px] leading-[1.45] text-muted">{p.description}</span>
+                    <span className="block text-[12.5px] font-medium">{tabName(p)}</span>
+                    <span className="mt-0.5 block text-[12px] leading-snug text-muted">{inShort(p)}</span>
                   </span>
                 </button>
               );
@@ -124,6 +131,7 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
                 type="button"
                 role="radio"
                 aria-checked={d === days}
+                disabled={busy}
                 onClick={() => choose(() => setDays(d))}
                 className={`min-h-6 rounded-md px-2 py-0.5 font-mono text-[11px] tabular-nums transition-colors duration-150 ${d === days ? "bg-fg/[0.1] text-fg" : "text-muted hover:text-fg"}`}
               >
@@ -160,7 +168,7 @@ export function ConnectAgentBody({ popup, loaded, onLoaded }: { popup: RefObject
               <span className="ml-auto shrink-0">{made.grant.pending ? "waits for an admin" : made.grant.expires_at ? `until ${until(made.grant.expires_at)}` : "no expiry"}</span>
               <ArrowUpRight className="size-3.5 shrink-0 text-subtle transition-colors group-hover:text-fg" />
             </Link>
-            <p className="mt-2.5 text-[11px] leading-[1.5] text-subtle">The token is only in the prompt, and gone from here when this closes. Revoke it on its page whenever you like.</p>
+            <p className="mt-2.5 text-[11px] leading-[1.5] text-subtle">The token is only in the prompt, and gone from here when this closes. Remove it under Connections whenever you like.</p>
           </>
         ) : (
           <>

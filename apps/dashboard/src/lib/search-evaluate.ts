@@ -63,14 +63,10 @@ export interface JudgmentList {
   queries?: number;
   ratings?: number;
   built_at?: number;
-}
-
-/** What a judgment list's index starts with (`search_control::judgments::PREFIX`). */
-export const LIST_PREFIX = "roll-judgments-";
-
-/** Whether `name` can name a list: 1 to 64 of a-z, 0-9, _ and -, starting with a letter or digit. */
-export function validListName(name: string): boolean {
-  return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(name);
+  /** Of a list made from clicks: the index they were in. */
+  clicks?: { index?: string };
+  /** Made from clicks, and past its days: it can't be read any more and goes by itself. */
+  expired?: boolean;
 }
 
 /** The route's limits (`search_control::evaluate`). */
@@ -98,13 +94,15 @@ export function parseJudgments(text: string): Judgment[] {
     return list as Judgment[];
   }
   const lines = t.split(/\r?\n/).filter((l) => l.trim());
-  const head = lines[0].split(",").map((h) => h.trim().toLowerCase());
+  // A spreadsheet puts what has a comma in quotes, and a quote in it twice.
+  const cells = (line: string) => [...("," + line).matchAll(/,\s*(?:"((?:[^"]|"")*)"|([^,]*))\s*(?=,|$)/g)].map((m) => (m[1]?.replaceAll('""', '"') ?? m[2]).trim());
+  const head = cells(lines[0]).map((h) => h.toLowerCase());
   const col = (...names: string[]) => head.findIndex((h) => names.includes(h));
   const [q, d, r, ix] = [col("query"), col("_id", "doc_id", "docid"), col("rating", "grade"), col("_index", "index")];
   if (q < 0 || d < 0 || r < 0) throw new Error("The CSV's header names query, _id (or doc_id) and rating.");
   const out = new Map<string, Rating[]>();
   lines.slice(1).forEach((line, n) => {
-    const f = line.split(",").map((x) => x.trim());
+    const f = cells(line);
     const rating = Number(f[r]);
     if (f[q] === undefined || f[d] === undefined || !Number.isInteger(rating)) throw new Error(`Line ${n + 2} needs a query, a document id and a whole-number rating.`);
     const doc: Rating = { _id: f[d], rating };
@@ -114,11 +112,6 @@ export function parseJudgments(text: string): Judgment[] {
     out.set(f[q], list);
   });
   return [...out].map(([query, ratings]) => ({ query, ratings }));
-}
-
-/** A starting configuration: a `match` on one field, with `{{query}}` where each query goes. */
-export function matchConfiguration(name: string, field: string): EvalConfiguration {
-  return { name, request: { query: { match: { [field]: "{{query}}" } } } };
 }
 
 /** A configuration from its editor's text (the name kept apart). Throws with what's wrong. */
@@ -134,16 +127,4 @@ export function parseConfiguration(name: string, text: string): EvalConfiguratio
   // A bare search body is the common paste: take it as the request.
   if (!("request" in o) && !("template" in o) && !("application" in o)) return { name, request: o };
   return { ...(o as Omit<EvalConfiguration, "name">), name };
-}
-
-/** A score to four places; "—" when a configuration scored nothing. */
-export function scoreText(v: number | null | undefined): string {
-  return v == null ? "—" : v.toFixed(4);
-}
-
-/** A change in score with its sign: "+0.1250", "−0.0400". */
-export function changeText(v: number | null | undefined): string {
-  if (v == null) return "—";
-  if (v === 0) return "0.0000";
-  return `${v > 0 ? "+" : "−"}${Math.abs(v).toFixed(4)}`;
 }

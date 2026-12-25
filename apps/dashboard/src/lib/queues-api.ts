@@ -1,7 +1,8 @@
 /** Client for the roll queues API (`/v1/queues`, crates/mq-control). See docs/queues/contracts.md. */
 
 import { withSession } from "./code-token";
-import { startEarly, viaEarly } from "./prefetch";
+import { forRead, Unanswered } from "./in-time";
+import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
 import { ago as since } from "./time";
 import { apiHeaders, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
@@ -59,7 +60,12 @@ export interface Rates {
 }
 
 export interface VHost {
+  /** What names it on a card, in a rule and in a link: its id, or the name of one from before hosts had ids. Missing from an older server, where that's its name. */
+  ref?: string;
+  id?: string;
   name: string;
+  /** Only the project's admins open its messages or change it. */
+  protected?: boolean;
   description: string;
   default_queue_type: string;
   state: "running" | "sleeping";
@@ -81,6 +87,8 @@ export interface VHost {
 export interface VHostCredentials {
   user: string;
   password: string;
+  /** What signed in with the old password was disconnected. Missing from a server that can't. */
+  disconnected?: boolean;
   urls: Partial<Record<"amqp" | "amqps" | "stream" | "stomp" | "mqtt" | "http" | "management", string | null>>;
 }
 
@@ -317,38 +325,37 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly code?: string,
   ) {
     super(message);
   }
 }
 
 /** rolld could not be reached at all (not running, wrong port, or CORS). */
-export class OfflineError extends Error {}
+export class OfflineError extends TypeError {}
 
 /** Through `viaEarly` (lib/prefetch.ts): a GET a route started early is taken, a write drops those. */
-function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  return viaEarly(method, `${ROLL_API}${path}`, () => send<T>(method, path, body));
-}
-
-/** Start the GETs a queues page will make (a route's `loader`: on hover, and as its navigation starts). */
-export function prefetchQueues(...paths: string[]) {
-  for (const path of paths) startEarly(`${ROLL_API}${path}`, () => send("GET", path, undefined, true));
+function call<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
+  return viaEarly(method, `${ROLL_API}${path}`, () => send<T>(method, path, body, false, headers));
 }
 
 // `quiet`: started early, so it never asks for sign-in itself.
-async function send<T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> {
+const send = <T>(method: string, path: string, body?: unknown, quiet = false, headers?: Record<string, string>): Promise<T> => forRead(method, (signal) => sendOnce<T>(method, path, body, quiet, headers, signal));
+async function sendOnce<T>(method: string, path: string, body: unknown, quiet: boolean, headers?: Record<string, string>, signal?: AbortSignal): Promise<T> {
   let res: Response;
   try {
     res = await reaching(fetch(
       apiUrl(path),
       withSession({
         method,
-        headers: apiHeaders(body),
+        headers: { ...apiHeaders(body), ...headers },
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
+        signal,
       }),
     ));
-  } catch {
+  } catch (e) {
+    if (e instanceof Unanswered) throw e;
     throw new OfflineError(`Can't reach roll's API at ${ROLL_API.replace(/^https?:\/\//, "")}`);
   }
   if (!quiet) onApiStatus(res.status);
@@ -368,13 +375,25 @@ async function send<T>(method: string, path: string, body?: unknown, quiet = fal
         : typeof data === "string" && data.length < 300 && data.trim()
           ? data.trim()
           : `${res.status} ${res.statusText}`;
-    throw new ApiError(msg, res.status);
+    const code = data && typeof data === "object" ? (data as { code?: unknown }).code : undefined;
+    throw new ApiError(msg, res.status, typeof code === "string" ? code : undefined);
   }
   return data as T;
 }
 
 const e = encodeURIComponent;
 const vh = (vhost: string) => `/v1/queues/vhosts/${e(vhost)}`;
+
+/** What a replay sent and what stayed in the queue. */
+export type Replayed = {
+  replayed: number;
+  skipped: number;
+  /** The first 100 that stayed. `unconfirmed` may have arrived: sent again it can arrive twice. */
+  left: { seq: number; why: "no_origin" | "unroutable" | "no_exchange" | "refused" | "unconfirmed"; exchange: string | null }[];
+  left_more: boolean;
+  /** Why it ended before the rest: a message nobody confirmed, a queue that went away, or 10,000 that can't go back. */
+  stopped: "unconfirmed" | "unreachable" | "too_many" | null;
+};
 
 export const qapi = {
   health: () => call<QueuesHealth>("GET", "/v1/queues/health"),
@@ -383,8 +402,9 @@ export const qapi = {
   usage: (days = 30) => call<Usage>("GET", `/v1/queues/usage?days=${days}`),
 
   vhosts: () => call<VHost[]>("GET", "/v1/queues/vhosts"),
-  createVhost: (body: { name: string; description?: string; default_queue_type?: string; credentials?: boolean }) =>
-    call<VHost>("POST", "/v1/queues/vhosts", body),
+  /** With `projectId`, made in that workspace project (`X-Roll-Project`): a member's role there decides, and it's at home there. */
+  createVhost: (body: { name: string; description?: string; default_queue_type?: string; credentials?: boolean }, projectId?: string) =>
+    call<VHost>("POST", "/v1/queues/vhosts", body, projectId ? { "x-roll-project": projectId } : undefined),
   /** Issues (or rotates) the vhost's own user. */
   vhostCredentials: (vhost: string) => call<VHostCredentials>("POST", `${vh(vhost)}/credentials`, {}),
   deleteVhost: (vhost: string) => call<null>("DELETE", vh(vhost)),
@@ -408,8 +428,8 @@ export const qapi = {
   replay: (
     vhost: string,
     name: string,
-    body: { count?: number; target_exchange?: string; target_routing_key?: string },
-  ) => call<{ replayed: number; skipped?: number }>("POST", `${vh(vhost)}/queues/${e(name)}/replay`, body),
+    body: { count?: number; target_exchange?: string; target_routing_key?: string; seqs?: number[] },
+  ) => call<Replayed>("POST", `${vh(vhost)}/queues/${e(name)}/replay`, body),
 
   exchanges: (vhost: string) => call<Exchange[]>("GET", `${vh(vhost)}/exchanges`),
   declareExchange: (
@@ -456,49 +476,6 @@ export const qapi = {
   stopMigration: () => call<{ stopped: string[] }>("DELETE", "/v1/queues/migrate"),
 };
 
-/* ---------- formatting ---------- */
-
-/** 1234 → "1,234"; large numbers compact ("1.2M"). */
-export function formatNum(n: number | null | undefined) {
-  if (n == null || !Number.isFinite(n)) return "—";
-  const a = Math.abs(n);
-  if (a >= 1e9) return `${(n / 1e9).toFixed(a >= 1e10 ? 0 : 1)}B`;
-  if (a >= 1e6) return `${(n / 1e6).toFixed(a >= 1e7 ? 0 : 1)}M`;
-  if (a >= 1e5) return `${Math.round(n / 1e3)}k`;
-  if (Number.isInteger(n)) return n.toLocaleString("en-US");
-  return n.toFixed(a < 10 ? 2 : 1);
-}
-
-/** Messages per second. */
-export function formatRate(n: number | null | undefined) {
-  if (n == null || !Number.isFinite(n)) return "—";
-  if (n === 0) return "0/s";
-  if (n < 0.1) return `${n.toFixed(2)}/s`;
-  if (n < 10) return `${n.toFixed(1)}/s`;
-  return `${formatNum(Math.round(n))}/s`;
-}
-
-export function formatDuration(s: number) {
-  if (s < 60) return `${Math.floor(s)}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
-}
-
 export function ago(unixS: number) {
   return since(unixS, Date.now() / 1000);
-}
-
-/** Display name for an exchange; the default exchange has the empty name. */
-export function exchangeLabel(name: string) {
-  return name === "" ? "(AMQP default)" : name;
-}
-
-/** Dashboard URL of a queue's detail page. */
-export function queueHref(vhost: string, name: string) {
-  return `/dashboard/queues/queues/${e(vhost)}/${e(name)}`;
-}
-
-export function errorMessage(err: unknown) {
-  return err instanceof Error ? err.message : String(err);
 }

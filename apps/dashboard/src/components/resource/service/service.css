@@ -1,0 +1,3416 @@
+/* A service's page. The top row, the buttons and the settings are the frame's. */
+.ap-page {
+  --pad: clamp(24px, 3.35cqw, 60px);
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 1710px;
+  min-height: 100%;
+  margin-inline: auto;
+  padding: 0 var(--pad) clamp(20px, 3cqh, 40px);
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+/* Under the line with its name, the edge is that line's. */
+.rp-at .ap-page {
+  --pad: inherit;
+  padding-top: 8px;
+}
+.ap-page > .rp-outline {
+  width: 100%;
+  padding-inline: 0;
+}
+.ap-page h2 {
+  font-size: 15px;
+  font-weight: 555;
+  letter-spacing: -0.025em;
+}
+.ap-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: var(--over);
+}
+.ap-end {
+  margin-left: auto;
+}
+.ap-shares {
+  min-width: 0;
+  padding-left: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.ap-shares button {
+  margin-left: 8px;
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 3px;
+}
+.ap-shares button:hover {
+  text-decoration-color: currentcolor;
+}
+.ap-env {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  font-weight: 555;
+}
+button.ap-env {
+  margin-left: -9px;
+  padding: 0 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+button.ap-env:is(:hover, [data-popup-open]) {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+}
+.ap-env svg {
+  width: 14px;
+  height: 14px;
+  color: var(--subtle);
+  stroke-width: 1.5;
+}
+.ap-visit {
+  min-width: 0;
+}
+.ap-visit span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ap-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--subtle);
+}
+.ap-dot[data-tone="online"] {
+  background: var(--ok);
+}
+.ap-dot[data-tone="failed"] {
+  background: var(--danger);
+}
+.ap-dot[data-tone="starting"] {
+  background: var(--accent);
+  animation: rp-pulse 1.6s ease-in-out infinite;
+}
+.ap-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 10px;
+  min-width: 0;
+  color: var(--muted);
+}
+.ap-line code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.ap-by {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--soft);
+}
+.ap-by svg {
+  width: 13px;
+  height: 13px;
+  color: var(--subtle);
+  stroke-width: 1.5;
+}
+
+/* What wants somebody */
+.ap-needs {
+  position: relative;
+  flex: none;
+  margin-bottom: clamp(16px, 3cqh, 34px);
+  border: 1px solid var(--line-2);
+  border-radius: 11px;
+}
+.ap-needs:has(> [data-bad]) {
+  border-color: color-mix(in oklab, var(--danger) 34%, var(--line-2));
+  background: color-mix(in oklab, var(--danger) 4%, transparent);
+}
+.ap-needs article {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 13px 14px 13px 17px;
+}
+.ap-needs article + article {
+  border-top: 1px solid var(--line);
+}
+.ap-needs article > i {
+  align-self: flex-start;
+  width: 7px;
+  height: 7px;
+  margin: 6px 5px 0 0;
+  border-radius: 50%;
+  background: var(--subtle);
+}
+.ap-needs [data-bad] > i {
+  background: var(--danger);
+}
+.ap-needs article > div {
+  flex: 1 1 300px;
+  min-width: 0;
+}
+.ap-needs strong {
+  font-size: 14px;
+  font-weight: 560;
+  letter-spacing: -0.015em;
+}
+.ap-needs p {
+  max-width: 78ch;
+  color: var(--muted);
+}
+.ap-needs > button {
+  width: 100%;
+  height: 34px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 120ms;
+}
+.ap-needs > button:hover {
+  color: var(--fg);
+}
+
+.ap-needs .ap-taker {
+  cursor: pointer;
+}
+.ap-needs .ap-taker:hover {
+  color: var(--fg);
+}
+/* It has its own head on the canvas; here the column has it. */
+.ap-problem {
+  height: auto;
+  margin: 0 -16px;
+  overflow: visible;
+}
+
+/* What's live */
+.ap-now {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 22px clamp(30px, 5cqw, 84px);
+  min-height: 74px;
+  padding: clamp(4px, 1.4cqh, 18px) 0 clamp(22px, 4.6cqh, 58px);
+}
+.ap-now > div {
+  display: grid;
+  flex: 1 1 320px;
+  justify-items: start;
+  gap: 8px;
+  min-width: 0;
+}
+.ap-now h2 {
+  font-size: clamp(21px, 1.9cqw, 28px);
+  font-weight: 580;
+  letter-spacing: -0.035em;
+  line-height: 1.22;
+  text-wrap: balance;
+}
+.ap-now p {
+  color: var(--muted);
+  font-size: 14px;
+}
+.ap-bottom {
+  display: grid;
+  flex: auto;
+  grid-template-columns: minmax(0, 1.94fr) minmax(0, 1fr);
+  gap: clamp(34px, 4.7cqw, 82px);
+  padding-top: clamp(16px, 2.8cqh, 40px);
+  border-top: 1px solid var(--line-2);
+}
+.ap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 30px;
+  margin-bottom: 6px;
+}
+.ap-head button {
+  height: 28px;
+  margin-right: -9px;
+  padding: 0 9px;
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.ap-head button:hover {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.ap-none {
+  padding: 10px 0;
+  color: var(--muted);
+}
+
+/* Three beside each other where there's room: what went live, what it uses, what it cost. */
+.ap-bottom[data-three] {
+  grid-template-columns: minmax(0, 1.62fr) minmax(170px, 0.62fr) minmax(0, 1fr);
+  margin-top: clamp(14px, 2.6cqh, 40px);
+}
+.ap-bottom[data-three]:not(:has(> .rc-spend)) {
+  grid-template-columns: minmax(0, 1.94fr) minmax(0, 1fr);
+}
+.ap-bottom > .rc-spend {
+  height: 292px;
+}
+/* The chart, and under its numbers the way to what's behind them. */
+.ap-figure {
+  position: relative;
+  display: flex;
+  flex: auto;
+  flex-direction: column;
+}
+/* Under the chart's times, beside the way to all numbers. */
+.ap-blind {
+  margin: 10px 0 0 247px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-dig {
+  position: absolute;
+  bottom: 0;
+  left: -9px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms;
+}
+.ap-dig:hover {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.ap-dig svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 1.5;
+}
+@container rb (max-width: 675px) {
+  .ap-blind {
+    margin-left: 0;
+  }
+  .ap-dig {
+    position: static;
+    align-self: flex-start;
+    height: 40px;
+    margin: 4px 0 0 -9px;
+  }
+}
+.ap-bar .rc-ranges {
+  margin-left: auto;
+}
+.ap-bar .rc-ranges ~ .ap-end {
+  margin-left: 10px;
+}
+.ap-soon {
+  margin-left: 10px;
+  color: var(--muted);
+}
+/* What the live one did to it */
+.ap-deploys > li > div:first-child > .ap-did {
+  grid-area: 3 / 2 / auto / -1;
+  padding-top: 1px;
+  color: var(--soft);
+  font-size: 12.5px;
+}
+.ap-deploys > li > div:first-child > .ap-did[data-bad] {
+  color: var(--danger);
+}
+
+/* Deployments, a line each */
+.ap-deploys > li {
+  border-top: 1px solid var(--line);
+}
+.ap-deploys > li:first-child {
+  border-top: 0;
+}
+/* Nothing to press on any of them, for somebody who only looks. */
+.ap-deploys:not(:has(.ap-do > *)) > li > div:first-child {
+  grid-template-columns: 6px minmax(0, 1fr) auto;
+}
+.ap-deploys:not(:has(.ap-do > *)) .ap-do {
+  display: none;
+}
+.ap-deploys > li > div:first-child {
+  position: relative;
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1fr) auto 96px;
+  align-items: center;
+  gap: 2px 12px;
+  min-height: 57px;
+  padding: 8px 0;
+}
+.ap-deploys > li > div:first-child::before {
+  position: absolute;
+  inset: 0 -10px;
+  border-radius: 8px;
+  content: "";
+  transition: background-color 120ms;
+}
+.ap-deploys > li > div:first-child:hover::before {
+  background: color-mix(in oklab, var(--fg) 3.5%, transparent);
+}
+.ap-deploys > li > div:first-child > :not(u) {
+  position: relative;
+}
+.ap-deploys .ap-dot {
+  grid-row: 1 / 3;
+}
+.ap-deploys > li > div:first-child > .ap-what {
+  position: static;
+  overflow: hidden;
+  outline: none;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ap-what::after {
+  position: absolute;
+  z-index: 1;
+  inset: 0 -10px;
+  border-radius: 8px;
+  content: "";
+}
+.ap-what:focus-visible::after {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.ap-what strong {
+  position: relative;
+  font-size: 13.5px;
+  font-weight: 520;
+  letter-spacing: -0.01em;
+}
+.ap-deploys > li > div:first-child > .ap-line {
+  grid-area: 2 / 2;
+  font-size: 12.5px;
+}
+.ap-went {
+  display: grid;
+  grid-area: 1 / 3 / 3;
+  justify-items: end;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: right;
+}
+.ap-went b {
+  color: var(--soft);
+  font-size: 13px;
+  font-weight: 480;
+}
+[data-tone="bad"] > div > .ap-went b {
+  color: var(--danger);
+}
+.ap-deploys .ap-do {
+  z-index: 2;
+  display: flex;
+  grid-area: 1 / 4 / 3;
+  justify-content: flex-end;
+}
+.ap-do .rp-button {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12.5px;
+}
+.ap-do .rp-button svg {
+  width: 13px;
+  height: 13px;
+}
+/* How far one is, by what the others took. */
+.ap-deploys > li > div > u {
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: 1px;
+  background: var(--accent);
+  text-decoration: none;
+  transform-origin: 0;
+  transition: transform 1s linear;
+}
+
+/* Another environment that has newer ones, over them */
+.ap-ahead .ap-dot {
+  box-shadow: inset 0 0 0 1.5px var(--muted);
+  background: none;
+}
+.ap-ahead + .ap-deploys > li:first-child {
+  border-top: 1px solid var(--line);
+}
+.ap-ahead .ap-line {
+  flex-wrap: nowrap;
+}
+.ap-newest {
+  overflow: hidden;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* What it works with */
+.ap-uses {
+  margin-bottom: 26px;
+}
+.ap-uses button {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: calc(100% + 20px);
+  min-height: 40px;
+  margin: 0 -10px;
+  padding: 0 10px;
+  border-radius: 8px;
+  text-align: left;
+  transition: background-color 120ms;
+}
+.ap-uses button:enabled {
+  cursor: pointer;
+}
+.ap-uses button:enabled:hover {
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.ap-uses .ap-gone {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-height: 40px;
+}
+.ap-uses .ap-gone button {
+  flex: none;
+  width: auto;
+  min-height: 0;
+  margin: 0 0 0 auto;
+}
+.ap-uses strong {
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-uses div {
+  display: grid;
+  min-width: 0;
+  padding: 5px 0;
+  line-height: 1.4;
+}
+.ap-uses div > span {
+  overflow-wrap: anywhere;
+}
+.ap-uses span,
+.ap-uses em {
+  flex: none;
+  color: var(--muted);
+  font-style: normal;
+}
+.ap-uses em {
+  margin-left: auto;
+}
+.ap-uses em:is([data-tone="failed"], [data-tone="missing"]) {
+  color: var(--danger);
+}
+.ap-uses .ap-gone em {
+  margin-left: 0;
+}
+
+/* A question that belongs to its button */
+.ap-ask {
+  display: grid;
+  gap: 9px;
+  width: 304px;
+  padding: 15px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.ap-ask form {
+  display: grid;
+  gap: 9px;
+}
+.ap-ask > span {
+  color: var(--muted);
+}
+.ap-ask strong {
+  font-size: 14.5px;
+  font-weight: 560;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+}
+.ap-ask p {
+  color: var(--muted);
+}
+.ap-ask .rp-button {
+  margin-top: 4px;
+}
+.ap-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  color: var(--soft);
+  cursor: pointer;
+}
+.ap-check input[type="checkbox"] {
+  flex: none;
+  width: 14px;
+  min-width: 0;
+  height: 14px;
+  padding: 0;
+  accent-color: var(--accent);
+}
+.ap-options > button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.ap-options > button:hover {
+  color: var(--fg);
+}
+.ap-options > button svg {
+  width: 13px;
+  height: 13px;
+  stroke-width: 1.5;
+}
+.ap-options > button[aria-expanded="true"] svg {
+  rotate: 180deg;
+}
+.ap-options > div {
+  display: grid;
+  gap: 7px;
+  padding: 5px 0 2px;
+}
+.ap-options input:not([type="checkbox"]) {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg);
+}
+.ap-options input::placeholder {
+  color: var(--subtle);
+}
+.ap-command {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms;
+}
+.ap-command:hover {
+  border-color: var(--line-3);
+}
+.ap-command code {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+.ap-command svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--subtle);
+  stroke-width: 1.5;
+}
+.ap-command[data-copied] svg {
+  color: var(--ok);
+}
+
+@media (pointer: coarse) {
+  /* What stands in an empty box fits it, as "Any 2xx or 3xx". */
+  .ap-page .ls-amount input::placeholder {
+    font-size: 14px;
+  }
+  .ap-do .rp-button,
+  .ap-command,
+  .ap-check,
+  .ap-options > button,
+  .ap-options input:not([type="checkbox"]) {
+    min-height: 40px;
+  }
+  .ap-options input:not([type="checkbox"]) {
+    font-size: 16px;
+  }
+}
+/* On a laptop too: what it uses needs little room. */
+@container rb (max-width: 1120px) {
+  .ap-bottom[data-three]:has(> .rc-spend) {
+    grid-template-columns: minmax(0, 1.68fr) 148px minmax(0, 1fr);
+    gap: 32px;
+  }
+}
+/* Then what it cost stands over what it uses, and still beside its deployments. */
+@container rb (max-width: 940px) {
+  .ap-bottom[data-three]:has(> .rc-spend) {
+    grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    row-gap: 24px;
+  }
+  .ap-bottom[data-three]:has(> .rc-spend) > :first-child {
+    grid-row: 1 / 3;
+  }
+  .ap-bottom[data-three] > .rc-spend {
+    grid-area: 1 / 2;
+  }
+}
+@container rb (max-width: 819px) {
+  .ap-bottom,
+  .ap-bottom[data-three]:not(:has(> .rc-spend)),
+  .ap-bottom[data-three]:has(> .rc-spend) {
+    grid-template-rows: none;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+  }
+  .ap-bottom[data-three] > :is(:first-child, .rc-spend) {
+    grid-area: auto;
+  }
+}
+@container rb (max-width: 675px) {
+  .ap-page {
+    --pad: 18px;
+  }
+  .ap-bar:has(> .ap-shares) {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 14px 0 18px;
+  }
+  /* How long the chart is stands right above it, and the way to it keeps its name. */
+  .ap-bar:has(> .rc-ranges):has(> :nth-child(3)) {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 12px 0 14px;
+  }
+  .ap-bar:has(> .rc-ranges):has(> :nth-child(3)) > .rc-ranges {
+    display: flex;
+    order: 2;
+    flex: 1 0 100%;
+    margin: 2px 0 0;
+  }
+  .ap-bar:has(> .rc-ranges):has(> :nth-child(3)) > .rc-ranges > * {
+    flex: 1;
+  }
+  .ap-bar .rc-ranges ~ .ap-end {
+    margin-left: auto;
+  }
+  /* Beside another button it gives way, and shows as much of its name as fits. */
+  .ap-bar .rc-ranges ~ .ap-visit {
+    flex: 1 1 112px;
+    max-width: max-content;
+  }
+  .ap-bar > .ap-soon,
+  .ap-bar:has(> .rc-ranges) > .ap-command {
+    margin-left: auto;
+  }
+  .ap-shares {
+    order: 1;
+    flex: 1 0 100%;
+    padding: 0;
+  }
+  .ap-now {
+    padding-bottom: 24px;
+  }
+  .ap-needs article {
+    padding: 14px;
+  }
+  .ap-needs article > div {
+    flex-basis: calc(100% - 24px);
+  }
+  .ap-needs .rp-button {
+    flex: 1;
+  }
+  .ap-deploys > li > div:first-child {
+    grid-template-columns: 6px minmax(0, 1fr) auto;
+    padding: 11px 0;
+  }
+  .ap-went {
+    grid-area: 3 / 2;
+    display: flex;
+    gap: 7px;
+    justify-self: start;
+    text-align: left;
+  }
+  .ap-deploys .ap-dot {
+    grid-row: 1;
+  }
+  .ap-deploys .ap-do {
+    grid-area: 1 / 3 / 4;
+  }
+  .ap-deploys > li > div:first-child > .ap-did {
+    grid-row: 4;
+  }
+}
+
+/* What it prints, what it's asked, how it was built */
+.ap-logs {
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  padding-bottom: 0;
+}
+.ap-logs > .ap-bar {
+  height: clamp(58px, 7.6cqh, 78px);
+}
+/* A copy of the lines that went somewhere, and doesn't any more */
+.rp-note.ap-stopped {
+  gap: 6px 14px;
+  margin-bottom: 12px;
+  padding: 7px 8px 7px 13px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  text-wrap: pretty;
+}
+.ap-stopped > span {
+  flex: 1;
+}
+.rp-note.ap-stopped > .rp-button {
+  flex: none;
+  width: auto;
+  height: 28px;
+  padding: 0 10px;
+  color: var(--fg);
+}
+.ap-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 9px 0 11px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms, border-color 120ms;
+}
+.ap-pick:is(:hover, [data-popup-open]) {
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.ap-pick[data-on] {
+  border-color: color-mix(in oklab, var(--accent) 55%, var(--line-2));
+}
+.ap-pick > span {
+  overflow: hidden;
+  max-width: 34ch;
+  text-overflow: ellipsis;
+}
+.ap-pick code,
+.ap-list code {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.ap-pick svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--subtle);
+  stroke-width: 1.5;
+}
+.ap-deploy-menu {
+  max-width: min(400px, calc(100vw - 24px));
+  max-height: min(460px, 70vh);
+  overflow-y: auto;
+}
+.ap-menu-line {
+  display: grid;
+  min-width: 0;
+  line-height: 1.35;
+}
+.ap-menu-line > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-menu-line small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.ap-tools {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  padding-bottom: 12px;
+}
+.ap-tools form,
+.ap-find {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 5px 0 11px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  transition: border-color 120ms;
+}
+.ap-tools form:focus-within,
+.ap-find:focus-within {
+  border-color: var(--accent);
+}
+:is(.ap-tools form, .ap-find) svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--subtle);
+  stroke-width: 1.5;
+}
+:is(.ap-tools, .ap-find) input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  background: transparent;
+  outline: none;
+}
+:is(.ap-tools, .ap-find) input::placeholder {
+  color: var(--subtle);
+}
+:is(.ap-tools form, .ap-find) button {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+:is(.ap-tools form, .ap-find) button:hover {
+  background: color-mix(in oklab, var(--fg) 7%, transparent);
+}
+.ap-ended {
+  margin-bottom: 12px;
+}
+.ap-said {
+  padding-bottom: 11px;
+  color: var(--muted);
+}
+:is(.ap-said, .ap-foot) button {
+  margin-left: 6px;
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--line-3);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+:is(.ap-said, .ap-foot) button:hover {
+  text-decoration-color: currentColor;
+}
+.ap-spread {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 38px;
+  margin-bottom: 14px;
+}
+.ap-spread i {
+  flex: 1;
+  border-radius: 1.5px;
+  background: color-mix(in oklab, var(--fg) 24%, transparent);
+}
+.ap-spread i[data-bad] {
+  background: var(--danger);
+}
+.ap-list {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 240px;
+  margin: 0 calc(var(--pad) * -1);
+  padding: 10px var(--pad) 18px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  border-top: 1px solid var(--line-2);
+  outline: none;
+}
+.ap-list:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.ap-live {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  height: 0;
+  text-align: right;
+}
+/* Why nothing comes any more stays there, so it has a line of its own. */
+.ap-live:has([role="status"]) {
+  height: auto;
+  padding-bottom: 8px;
+  background: var(--canvas);
+}
+.ap-live > * {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px 0 8px;
+  border-radius: 7px;
+  background: color-mix(in oklab, var(--fg) 7%, var(--canvas));
+  color: var(--soft);
+  font-size: 12.5px;
+}
+.ap-live button {
+  cursor: pointer;
+}
+.ap-live button:hover {
+  color: var(--fg);
+}
+.ap-live svg {
+  width: 12px;
+  height: 12px;
+  stroke-width: 1.75;
+}
+.ap-list h3 {
+  padding: 15px 0 5px;
+  color: var(--soft);
+  font-size: 12.5px;
+  font-weight: 520;
+}
+.ap-list li:first-child > h3 {
+  padding-top: 3px;
+}
+.ap-list > ul:not(:has(.ap-error)) > li > div:not(.ap-request) {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  margin: 0 -9px;
+  padding: 2px 9px;
+  border-radius: 5px;
+  font: 12.5px/1.55 var(--font-mono);
+}
+.ap-list > ul:not(:has(.ap-error)) > li > div:not(.ap-request):hover {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.ap-list li > div > :is(time, i) {
+  flex: none;
+  color: var(--subtle);
+  font-style: normal;
+  user-select: none;
+}
+.ap-list li > div > button {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  text-align: left;
+  cursor: pointer;
+  user-select: text;
+}
+.ap-list li > div > button svg,
+.ap-error > svg {
+  flex: none;
+  align-self: center;
+  width: 13px;
+  height: 13px;
+  color: var(--subtle);
+  stroke-width: 1.5;
+  transition: rotate 150ms;
+}
+.ap-list li > div > button svg {
+  margin-left: auto;
+}
+.ap-list li > div > .ap-around {
+  flex: none;
+  align-self: stretch;
+  align-items: center;
+  margin: -2px -9px -2px auto;
+  padding: 0 9px;
+  opacity: 0;
+}
+.ap-list li > div:hover > .ap-around,
+.ap-list li > div > .ap-around:focus-visible {
+  opacity: 1;
+}
+.ap-around:hover svg {
+  color: var(--fg);
+}
+@media (hover: none) {
+  .ap-list li > div > .ap-around {
+    opacity: 1;
+  }
+}
+.ap-list [aria-expanded="true"] > svg {
+  rotate: 90deg;
+}
+.ap-list small {
+  flex: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+.ap-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.ap-list li[data-tone="bad"] :is(.ap-text, .ap-asked b) {
+  color: var(--danger);
+}
+.ap-warns {
+  flex: none;
+  color: var(--muted);
+  font-style: normal;
+}
+.ap-list li[data-tone="roll"] .ap-text {
+  color: var(--muted);
+}
+.ap-list li[data-ended] > div {
+  background: color-mix(in oklab, var(--danger) 9%, transparent);
+}
+.ap-list li[data-ended] .ap-text {
+  font-weight: 560;
+}
+.ap-list pre {
+  margin: 1px 0 6px;
+  padding: 0 0 0 86px;
+  overflow-x: auto;
+  color: var(--muted);
+  font: 12.5px/1.55 var(--font-mono);
+}
+.ap-asked {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 32px 52px minmax(0, 1fr) 70px;
+  gap: 10px;
+  min-width: 0;
+}
+.ap-asked b {
+  font-weight: 500;
+}
+.ap-asked span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-asked span:nth-child(2) {
+  color: var(--muted);
+}
+.ap-asked small {
+  text-align: right;
+}
+.ap-request,
+.ap-sample {
+  display: grid;
+  gap: 12px;
+  margin: 4px 0 12px;
+  padding: 13px 15px;
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+}
+.ap-request dl {
+  display: grid;
+  gap: 4px;
+}
+.ap-request dl > div {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+}
+.ap-request dt {
+  color: var(--muted);
+}
+.ap-request dd {
+  overflow-wrap: anywhere;
+}
+.ap-earlier {
+  padding: 14px 0 4px;
+}
+.ap-new {
+  position: absolute;
+  z-index: 3;
+  bottom: 24px;
+  left: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 14px 0 11px;
+  border-radius: 16px;
+  background: var(--fg);
+  color: var(--bg);
+  font-weight: 520;
+  translate: -50%;
+  cursor: pointer;
+}
+.ap-new svg {
+  width: 14px;
+  height: 14px;
+}
+.ap-foot {
+  flex: none;
+  padding: 11px 0;
+  margin: 0 calc(var(--pad) * -1);
+  padding-inline: var(--pad);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+}
+.ap-errors li {
+  border-top: 1px solid var(--line);
+}
+.ap-errors li:first-child {
+  border-top: 0;
+}
+.ap-errors h2 {
+  padding: 30px 0 8px;
+}
+.ap-error {
+  display: grid;
+  grid-template-columns: 13px minmax(0, 1fr) auto 72px;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 46px;
+  color: var(--muted);
+  text-align: left;
+  cursor: pointer;
+}
+.ap-error strong {
+  overflow: hidden;
+  color: var(--fg);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-error > :last-child {
+  text-align: right;
+}
+.ap-sample pre {
+  max-height: 320px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  color: var(--soft);
+}
+.ap-more {
+  height: 40px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.ap-more:hover {
+  color: var(--fg);
+}
+.ap-when {
+  display: grid;
+  width: 284px;
+  padding: 5px;
+  font-size: 13px;
+}
+.ap-when > button {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  text-align: left;
+  cursor: pointer;
+}
+.ap-when > button:hover {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+}
+.ap-when form {
+  display: flex;
+  gap: 6px;
+  margin-top: 5px;
+  padding: 8px 5px 4px;
+  border-top: 1px solid var(--line);
+}
+.ap-when input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: transparent;
+  color-scheme: inherit;
+  font-size: 12px;
+}
+
+@container rb (max-width: 675px) {
+  .ap-logs > .ap-bar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 13px 0 10px;
+  }
+  .rp-note.ap-stopped {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 10px 12px;
+  }
+  .rp-note.ap-stopped > .rp-button {
+    align-self: start;
+    height: 36px;
+  }
+  .ap-logs .ap-end {
+    width: 100%;
+    margin: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .ap-logs .ls-choice button {
+    flex: 1;
+  }
+  .ap-logs > .ap-bar > .ap-pick {
+    flex: 1 1 0;
+  }
+  .ap-bar > .ap-pick > svg {
+    margin-left: auto;
+  }
+  /* The line has the width, and how many more there are stands under it. */
+  .ap-list li > div > button:has(> .ap-text) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 13px;
+    gap: 0 10px;
+  }
+  .ap-list li > div > button > .ap-text ~ svg {
+    grid-area: 1 / 2 / 3;
+  }
+  .ap-tools {
+    flex-wrap: wrap;
+  }
+  .ap-tools form {
+    flex-basis: 60%;
+  }
+  /* What's done with the lines stands beside the search, and what's left of them under it. */
+  .ap-tools > .ap-pick:not(:last-child) {
+    order: 1;
+  }
+  /* Lines are as wide as the phone, so what's said over them would cover the newest. */
+  .ap-live {
+    height: auto;
+    padding-bottom: 6px;
+    background: var(--canvas);
+  }
+  .ap-list pre {
+    padding-left: 0;
+  }
+  .ap-list > ul:not(:has(.ap-error)) > li > div:not(.ap-request) {
+    gap: 9px;
+    padding-block: 4px;
+    font-size: 12px;
+  }
+  .ap-asked {
+    grid-template-columns: 26px 36px minmax(0, 1fr) auto;
+    gap: 7px;
+  }
+  .ap-error {
+    grid-template-columns: 13px minmax(0, 1fr) auto;
+    padding: 8px 0;
+  }
+  .ap-error > :last-child {
+    grid-column: 2;
+    text-align: left;
+  }
+}
+@media (pointer: coarse) {
+  .ap-pick,
+  .ap-tools form,
+  .ap-find,
+  .ap-when > button,
+  .ap-new {
+    height: 40px;
+  }
+  .ap-tools input,
+  .ap-find input,
+  .ap-when input {
+    font-size: 16px;
+  }
+  .ap-list > ul:not(:has(.ap-error)) > li > div:not(.ap-request):has(> button) {
+    min-height: 36px;
+    align-items: center;
+  }
+}
+
+/* Deployments, and one of them opened */
+.ap-find {
+  max-width: 340px;
+}
+.ap-over {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ap-over > .ap-find {
+  flex-basis: 260px;
+}
+/* A folder from somebody's computer: chosen or dropped, then what of it goes, then it's sent. */
+.ap-folder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 64px;
+  padding: 0 14px;
+  border: 1px dashed var(--line-3);
+  border-radius: 9px;
+  color: var(--soft);
+  cursor: pointer;
+  transition: border-color 120ms, background-color 120ms, color 120ms;
+}
+.ap-folder:not(:disabled):hover {
+  border-color: var(--subtle);
+  color: var(--fg);
+}
+.ap-folder[data-over] {
+  border-color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 7%, transparent);
+  color: var(--fg);
+}
+.ap-folder svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+  stroke-width: 1.5;
+}
+.ap-folder u {
+  text-decoration-color: var(--line-3);
+  text-underline-offset: 3px;
+}
+.ap-folder[data-wide] {
+  min-height: 46px;
+  margin-bottom: 18px;
+}
+.ap-touch {
+  display: none;
+}
+.ap-sends {
+  display: grid;
+  gap: 12px;
+  animation: ap-sends 180ms ease-out;
+}
+@keyframes ap-sends {
+  from {
+    opacity: 0;
+    translate: 0 4px;
+  }
+}
+.ap-sends > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.ap-sends strong {
+  overflow: hidden;
+  font-size: 14.5px;
+  font-weight: 560;
+  letter-spacing: -0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-sends p {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.ap-sends :is(p, .ap-odd) button:not(.rp-button) {
+  color: var(--soft);
+  text-decoration: underline;
+  text-decoration-color: var(--line-3);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.ap-sends :is(p, .ap-odd) button:not(.rp-button, :disabled):hover {
+  color: var(--fg);
+}
+.ap-count {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 4px;
+  color: var(--soft);
+  cursor: pointer;
+}
+.ap-count:hover {
+  color: var(--fg);
+}
+.ap-count svg {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  stroke-width: 1.5;
+  transition: rotate 150ms ease-out;
+}
+.ap-count[aria-expanded="true"] svg {
+  rotate: 180deg;
+}
+.ap-odd {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.ap-odd p {
+  color: var(--fg);
+}
+.ap-odd > button {
+  justify-self: start;
+}
+.ap-odd li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  align-items: center;
+  gap: 14px;
+  min-height: 26px;
+}
+.ap-odd li:not([data-goes]) > code {
+  color: var(--muted);
+}
+.ap-odd code {
+  overflow: hidden;
+  font: 12.5px var(--font-geist-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* What goes and what stays, by name. */
+.ap-holds {
+  max-height: 320px;
+  overflow: auto;
+  padding: 4px 12px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overscroll-behavior: contain;
+  animation: ap-sends 180ms ease-out;
+}
+.ap-holds h4 {
+  padding: 8px 0 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.ap-holds ul ul {
+  padding-left: 18px;
+}
+.ap-holds li:not(:has(> button)),
+.ap-holds li > button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 26px;
+}
+.ap-holds li > button {
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ap-holds li:not(:has(> button)) {
+  padding-left: 18px;
+}
+.ap-holds li > button:hover {
+  color: var(--fg);
+}
+.ap-holds li > button svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--subtle);
+  stroke-width: 1.5;
+  transition: rotate 120ms ease-out;
+}
+.ap-holds li > button[aria-expanded="true"] svg {
+  rotate: 90deg;
+}
+.ap-holds li span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-holds li small {
+  flex: none;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.ap-holds [data-stays] span {
+  color: var(--muted);
+}
+.ap-sends > input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg);
+}
+.ap-sends > input::placeholder {
+  color: var(--subtle);
+}
+.ap-sends > footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ap-sends [data-main] {
+  font-variant-numeric: tabular-nums;
+}
+.ap-sends[data-wide] {
+  grid-template-columns: minmax(0, 340px) minmax(0, 1fr);
+  margin-bottom: 18px;
+  padding: 14px 16px;
+  border: 1px solid var(--line-2);
+  border-radius: 9px;
+}
+.ap-sends[data-wide] > div {
+  grid-column: 1 / -1;
+}
+.ap-sends[data-wide] > footer {
+  grid-column: -2;
+}
+.ap-sends[data-wide]:not(:has(> input)) > footer {
+  grid-column: 1 / -1;
+}
+.ap-first {
+  display: grid;
+  gap: 10px;
+  width: min(100%, 340px);
+  margin-top: 14px;
+}
+.ap-deployments {
+  position: relative;
+}
+.ap-deployments::after {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  opacity: 0;
+  content: "";
+  transition: opacity 120ms;
+  pointer-events: none;
+}
+.ap-deployments[data-over]::after {
+  opacity: 1;
+}
+@media (pointer: coarse) {
+  .ap-mouse {
+    display: none;
+  }
+  .ap-touch {
+    display: inline;
+  }
+  .ap-sends > input {
+    height: 40px;
+    font-size: 16px;
+  }
+  .ap-count,
+  .ap-sends :is(p, .ap-odd) button:not(.rp-button),
+  .ap-holds li > button,
+  .ap-holds li:not(:has(> button)) {
+    min-height: 40px;
+  }
+}
+@container rb (max-width: 675px) {
+  .ap-sends[data-wide] {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .ap-sends[data-wide] > footer {
+    grid-column: auto;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ap-sends,
+  .ap-holds {
+    animation: none;
+  }
+  .ap-count svg,
+  .ap-holds svg {
+    transition: none;
+  }
+}
+.ap-history {
+  padding-bottom: 30px;
+}
+.ap-history > .rp-button {
+  margin-top: 16px;
+}
+.ap-deploys > li {
+  scroll-margin: 12px 0;
+}
+.ap-one {
+  display: grid;
+  gap: 20px;
+  padding: 6px 0 26px 18px;
+}
+.ap-one > * {
+  min-width: 0;
+}
+.ap-one h3 {
+  margin-bottom: 7px;
+  color: var(--soft);
+  font-weight: 520;
+}
+.ap-one pre {
+  max-height: 340px;
+  overflow: auto;
+  color: var(--soft);
+  font: 12.5px/1.55 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ap-one code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.ap-body {
+  max-width: 76ch;
+  color: var(--muted);
+  white-space: pre-line;
+}
+.ap-why {
+  display: grid;
+  justify-items: start;
+  gap: 9px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in oklab, var(--danger) 34%, var(--line-2));
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--danger) 4%, transparent);
+}
+.ap-why strong {
+  font-size: 13.5px;
+  font-weight: 560;
+}
+.ap-why :is(p, small) {
+  max-width: 76ch;
+  color: var(--muted);
+}
+.ap-why ol {
+  padding-left: 18px;
+  list-style: decimal;
+}
+.ap-why .ap-line {
+  margin-top: 4px;
+}
+/* How long each step took, by its width. */
+.ap-steps {
+  display: flex;
+  gap: 3px;
+  max-width: 760px;
+}
+.ap-steps li {
+  display: grid;
+  flex: 1 1 74px;
+  grid-template-columns: auto;
+  min-width: 0;
+}
+.ap-steps li[hidden] {
+  display: none;
+}
+.ap-steps i {
+  height: 5px;
+  margin-bottom: 7px;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--fg) 26%, transparent);
+}
+.ap-steps[data-tone="busy"] li:last-child i {
+  background: var(--accent);
+  animation: rp-pulse 1.6s ease-in-out infinite;
+}
+.ap-steps[data-tone="bad"] li:nth-last-child(2) i {
+  background: var(--danger);
+}
+.ap-steps :is(span, small) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-steps small {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-facts {
+  display: grid;
+  gap: 5px;
+}
+.ap-facts > div {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+}
+.ap-facts dt {
+  color: var(--muted);
+}
+.ap-facts dd {
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.ap-commits li {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 4px 0;
+}
+.ap-commits :is(code, small) {
+  color: var(--muted);
+}
+.ap-commits span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-folds {
+  border-top: 1px solid var(--line);
+}
+.ap-folds .ls-folded {
+  border-bottom: 1px solid var(--line);
+}
+.ap-folds .ls-folded > button {
+  height: 42px;
+  font-size: 13px;
+}
+.ap-folds .ls-folded > div {
+  display: grid;
+  gap: 12px;
+}
+.ap-folds .ls-folded > div > p {
+  color: var(--muted);
+}
+.ap-folds .ls-folded .rp-button {
+  justify-self: start;
+}
+.ap-built li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(40px, 130px) 58px;
+  align-items: center;
+  gap: 14px;
+  padding: 3px 0;
+}
+.ap-built code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-built [data-tone="quiet"] :is(code, small) {
+  color: var(--subtle);
+}
+.ap-built [data-tone="bad"] :is(code, small) {
+  color: var(--danger);
+}
+.ap-built i {
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--fg) 40%, transparent);
+  transform-origin: 0;
+}
+.ap-built small {
+  color: var(--muted);
+  text-align: right;
+}
+.ap-holes {
+  max-height: 330px;
+  overflow: auto;
+}
+.ap-holes:empty {
+  display: none;
+}
+.ap-holes li {
+  display: grid;
+  grid-template-columns: 66px minmax(0, 1fr) minmax(0, 0.7fr) 150px;
+  gap: 12px;
+  padding: 4px 0;
+}
+.ap-holes :is(span:nth-of-type(2), code) {
+  color: var(--muted);
+}
+.ap-holes b {
+  font-weight: 500;
+}
+.ap-holes [data-tone="bad"] b {
+  color: var(--danger);
+}
+.ap-files {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(0, 2.2fr);
+  gap: 18px;
+}
+.ap-files ul {
+  max-height: 340px;
+  overflow: auto;
+}
+.ap-files button {
+  width: 100%;
+  padding: 3px 8px;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font: 12px var(--font-mono);
+  text-align: left;
+  cursor: pointer;
+}
+.ap-files button:is(:hover, [aria-pressed="true"]) {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.ap-functions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 0;
+  color: var(--muted);
+}
+.ap-critical {
+  color: var(--danger);
+  font-weight: 500;
+}
+.ap-kept li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+}
+.ap-kept span {
+  flex: 1;
+  min-width: 0;
+}
+.ap-kept small {
+  display: block;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-back [data-loses] {
+  color: var(--fg);
+}
+.ap-back {
+  display: grid;
+  gap: 3px;
+  padding-left: 22px;
+  color: var(--muted);
+}
+.ap-back b {
+  color: var(--fg);
+  font-weight: 500;
+}
+.ap-check[data-off] {
+  color: var(--subtle);
+}
+.ap-note {
+  max-width: 262px;
+  padding: 6px 10px 7px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.ap-events h3 {
+  padding: 18px 0 6px;
+  color: var(--soft);
+  font-weight: 520;
+}
+.ap-events li:first-child h3 {
+  padding-top: 0;
+}
+.ap-events li > div {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 5px 0;
+}
+.ap-events time {
+  flex: none;
+  width: 42px;
+  color: var(--subtle);
+}
+.ap-events .ap-by {
+  flex: none;
+  align-self: center;
+}
+.ap-events li > div > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ap-events li > ul {
+  padding: 0 0 5px 54px;
+}
+.ap-events [data-tone="bad"] > div > span:last-child {
+  color: var(--danger);
+}
+
+@container rb (max-width: 675px) {
+  .ap-over {
+    flex-wrap: wrap;
+  }
+  .ap-over > .ap-find {
+    flex-basis: 100%;
+    order: 1;
+    max-width: none;
+  }
+  .ap-over > .ls-choice {
+    flex: 1;
+  }
+  .ap-over .ls-choice button {
+    flex: 1;
+  }
+  .ap-one {
+    padding-left: 0;
+  }
+  .ap-steps {
+    flex-wrap: wrap;
+    row-gap: 12px;
+  }
+  .ap-facts > div {
+    grid-template-columns: 96px minmax(0, 1fr);
+  }
+  .ap-holes li {
+    grid-template-columns: 66px minmax(0, 1fr);
+  }
+  .ap-holes li > :nth-child(n + 3) {
+    grid-column: 2;
+  }
+  .ap-files {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ap-commits li {
+    grid-template-columns: 58px minmax(0, 1fr);
+  }
+  .ap-commits small {
+    display: none;
+  }
+  .ap-built li {
+    grid-template-columns: minmax(0, 1fr) 58px;
+  }
+  .ap-built i {
+    display: none;
+  }
+}
+/* variables: the list is the Secrets page's too (values-list.css) */
+.ap-two {
+  --pad: clamp(24px, 3.35cqw, 60px);
+  display: grid;
+  grid-template: 100cqh / minmax(0, 1fr) clamp(304px, 26.5cqw, 430px);
+  gap: clamp(28px, 3.4cqw, 76px);
+  width: 100%;
+  max-width: 1710px;
+  margin-inline: auto;
+  padding: 0 var(--pad);
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.ap-two svg { stroke-width: 1.5; }
+.ap-aside { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.ap-aside h2 { font-size: 15px; font-weight: 555; letter-spacing: -0.02em; }
+.ap-aside h2 small { margin-left: 5px; color: var(--muted); font-size: 13px; font-weight: 400; letter-spacing: 0; }
+.ap-rest { display: flex; flex-direction: column; gap: clamp(28px, 4.4cqh, 48px); padding: clamp(24px, 3cqh, 34px) 0 32px; overflow: hidden auto; scrollbar-width: none; }
+.ap-rest h2 { margin-bottom: 9px; }
+.ap-fix, .ap-offer { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; }
+.ap-offer { align-items: center; min-height: 46px; }
+.ap-fix > i { flex: none; width: 6px; height: 6px; margin-top: 6px; border-radius: 50%; background: var(--subtle); }
+.ap-fix > div, .ap-offer > div { flex: 1; min-width: 0; }
+.ap-fix code { display: block; overflow: hidden; font-size: 12.5px; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.ap-fix > div > button { display: block; max-width: 100%; cursor: pointer; }
+.ap-fix > div > button:hover code { text-decoration: underline; text-decoration-color: var(--subtle); text-underline-offset: 3px; }
+.ap-fix p, .ap-offer p { margin-top: 2px; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; text-wrap: pretty; }
+.ap-offer b { font-weight: 520; }
+.ap-offer p { overflow: hidden; font: 12px var(--font-geist-mono); text-overflow: ellipsis; white-space: nowrap; }
+.ap-offer .sk-icon { opacity: 0; }
+.ap-offer:is(:hover, :focus-within) .sk-icon { opacity: 1; }
+.ap-vars .sk-table { --cols: minmax(190px, 1.9fr) repeat(var(--envs), minmax(96px, 1fr)); }
+.ap-vars .sk-columns button { min-width: 0; height: 26px; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.ap-vars .sk-columns button:hover { color: var(--fg); }
+.ap-vars .sk-folder .sk-name { flex: 1; }
+/* every value of one environment, each under its name */
+.ap-vars .sk-row:has(> .ap-opened) { height: auto; padding-block: 5px 9px; contain-intrinsic-height: 66px; }
+.ap-opened { grid-column: 1 / -1; display: -webkit-box; overflow: hidden; color: var(--soft); font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; white-space: pre-wrap; -webkit-box-orient: vertical; -webkit-line-clamp: 3; cursor: text; user-select: all; }
+.ap-vars .rp-say { min-height: 0; padding: 44px 0; }
+.ap-vars .sk-find { flex-shrink: 1; min-width: 84px; }
+.ap-vars .sk-find:focus-within { box-shadow: inset 0 0 0 1.5px var(--accent); }
+/* what the last deploy failed without: a row to fill in for each, over the list */
+.ap-wants { display: grid; gap: 4px; margin: 0 0 26px; padding: 16px 18px 16px; border-radius: 12px; background: color-mix(in oklab, var(--fg) 4%, transparent); }
+.ap-wants h2 { display: flex; align-items: baseline; gap: 8px; font-size: 14px; font-weight: 555; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.ap-wants h2 i { flex: none; align-self: center; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+.ap-wants p { color: var(--muted); text-wrap: pretty; }
+.ap-wants ul { display: grid; gap: 8px; margin: 12px 0 4px; }
+.ap-wants li { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); align-items: start; gap: 14px; }
+.ap-wants li > code { overflow: hidden; font-size: 12.5px; line-height: 36px; text-overflow: ellipsis; white-space: nowrap; }
+.ap-wants li > span { color: var(--muted); line-height: 36px; }
+.ap-wants li > .sk-icon { position: absolute; top: 4px; right: 4px; min-height: 28px; }
+.ap-wants .sk-typed textarea:placeholder-shown { padding-right: 36px; }
+.ap-wants-end { display: flex; align-items: center; justify-content: flex-end; gap: 14px; margin-top: 8px; color: var(--muted); font-size: 12.5px; }
+.ap-wants-end > span { flex: 1; min-width: 0; text-wrap: pretty; }
+.ap-wants[data-done] { grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 18px; }
+.ap-wants[data-done] > :is(h2, p) { grid-column: 1; }
+.ap-wants[data-done] > .ap-wants-end { grid-area: 1 / 2 / span 2; margin: 0; }
+.ap-wants[data-done] > .ap-command { grid-column: 1 / -1; margin-top: 8px; }
+.sk-name > .ap-unsaved, .ap-unsaved.ap-unsaved { color: var(--accent); }
+.ap-template { display: block; margin-top: 3px; overflow: hidden; color: var(--soft); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.ap-value { display: flex; flex-direction: column; }
+.ap-value .sk-button.ap-point { align-self: flex-end; min-height: 26px; margin: 5px -9px 0 0; font-size: 12.5px; }
+.ap-point svg { width: 13px; height: 13px; }
+.ap-offered { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.ap-offered button { display: flex; align-items: center; gap: 7px; height: 26px; padding: 0 9px; border-radius: 6px; background: color-mix(in oklab, var(--fg) 6%, transparent); color: var(--soft); font: 12px var(--font-geist-mono); cursor: pointer; }
+.ap-offered button:hover { color: var(--fg); }
+.ap-offered kbd { color: var(--subtle); font: 11px var(--font-geist-sans); }
+.ap-points { flex-direction: column; width: 288px; padding: 6px; font-size: 13px; }
+.ap-points input { height: 34px; padding: 0 9px; border-bottom: 1px solid var(--line-2); outline: none; background: transparent; }
+.ap-points input::placeholder { color: var(--subtle); }
+.ap-points ul { max-height: 280px; padding-top: 4px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.ap-points h4 { padding: 8px 9px 3px; color: var(--muted); font-size: 12px; font-weight: 450; }
+.ap-points li button { width: 100%; height: 30px; padding: 0 9px; overflow: hidden; border-radius: 6px; font: 12.5px var(--font-geist-mono); text-align: left; text-overflow: ellipsis; cursor: pointer; }
+.ap-points li button:is(:hover, :focus-visible) { background: color-mix(in oklab, var(--fg) 7%, transparent); }
+.ap-points .ap-none { padding: 14px 9px; }
+.ap-value + .sk-check { margin-top: 8px; }
+.ap-wants > .sk-check { margin-top: 10px; }
+.sk-pasted li:has(> .ap-seals) { flex-wrap: nowrap; }
+.sk-pasted li:has(> .ap-seals) > label { flex: 1; }
+.ap-seals.ap-seals { flex: none; margin: 0 -7px 0 -6px; color: var(--subtle); }
+.ap-seals.ap-seals[aria-pressed="true"] { color: var(--fg); }
+.ap-says { display: block; min-height: 18px; margin-top: 5px; color: var(--muted); font-size: 12.5px; }
+.ap-says code { color: var(--fg); font-size: 12px; }
+.ap-last { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+.ap-part { display: flex; align-items: center; gap: 10px; }
+.ap-part small { font-size: 12.5px; }
+.ap-seen { color: var(--fg); text-decoration: underline; text-decoration-color: var(--subtle); text-underline-offset: 3px; cursor: pointer; }
+.ap-goto { display: inline-flex; align-items: center; gap: 2px; color: var(--fg); cursor: pointer; }
+.ap-goto:hover { text-decoration: underline; text-decoration-color: var(--subtle); text-underline-offset: 3px; }
+.ap-goto svg { width: 13px; height: 13px; color: var(--subtle); }
+.ap-env-text { display: block; flex: 1; width: 100%; min-height: 240px; padding: 12px 14px; resize: none; outline: none; border-radius: 9px; background: color-mix(in oklab, var(--fg) 4%, transparent); box-shadow: inset 0 0 0 1px var(--line-2); font: 12.5px/1.75 var(--font-geist-mono); white-space: pre; }
+.ap-env-text:focus { box-shadow: inset 0 0 0 1.5px var(--accent); }
+.sk-takes[data-bad] { color: var(--danger); }
+.ap-go { margin: 8px 0 0; }
+.ap-offer .ap-shown.sk-icon { opacity: 1; }
+.ap-offer .ap-hover { opacity: 0; }
+.ap-offer:is(:hover, :focus-within) .ap-hover { opacity: 1; }
+.ap-offer p.ap-plain { font: inherit; font-size: 12.5px; }
+.ap-offer .ap-stops { display: block; margin-top: 2px; color: var(--danger); font-size: 12.5px; text-wrap: pretty; }
+.sk-bar b[data-lost] { color: var(--danger); }
+.ap-offer:has(.ap-does) { align-items: flex-start; }
+.ap-offer:has(.ap-does) > :not(div) { margin-top: 7px; }
+.ap-does { margin-top: 2px; color: var(--muted); font-size: 12.5px; }
+.ap-does .la-of { height: 24px; margin: 0 0 0 -7px; padding: 0 7px; font-size: 12.5px; }
+.ap-prefix .la-pick + p { margin-top: 12px; }
+.ap-means { margin: -6px 0 8px 32px; color: var(--muted); font-size: 12.5px; text-wrap: pretty; }
+.ap-key { display: grid; place-items: center; width: 22px; color: var(--muted); }
+.ap-key svg { width: 16px; height: 16px; }
+.ap-prefix { margin: 2px 0 10px; }
+.ap-prefix .sk-typed i { align-self: center; padding-right: 9px; color: var(--subtle); font: 12.5px var(--font-geist-mono); }
+@container rb (max-width: 1080px) {
+  .ap-two { grid-template-columns: minmax(0, 1fr) 296px; gap: 28px; }
+}
+/* No room beside it: what needs somebody first, then the list, then the rest. What's opened is all there is until it's closed. */
+@container rb (max-width: 820px) {
+  .ap-two { --pad: 16px; display: flex; flex-direction: column; gap: 0; }
+  .ap-two[data-beside="rest"] :is(.ap-aside, .ap-rest) { display: contents; }
+  .ap-two:not([data-beside="rest"]) { min-height: 100cqh; }
+  .ap-two:not([data-beside="rest"]) .sk-list { display: none; }
+  .ap-rest section { padding: 22px 0 14px; }
+  .ap-rest .ap-urgent { order: -1; padding: 18px 0 4px; }
+  .ap-offer .sk-icon { opacity: 1; }
+  .ap-vars .sk-table { --cols: repeat(var(--envs), minmax(84px, 1fr)); }
+  .ap-vars .sk-columns > span:last-child:not(:first-child) { display: flex; }
+  .ap-vars .sk-row > .sk-cell { padding-right: 0; }
+  .ap-vars .sk-row:has(> .ap-opened) { padding-block: 11px; }
+  .ap-vars .sk-tools { flex-wrap: wrap; height: auto; padding: 12px 0 6px; }
+  .ap-vars .sk-find { flex: 1 1 120px; min-width: 0; }
+  .ap-vars .sk-end { display: none; }
+  .ap-vars .ap-gaps { order: 1; margin-left: -9px; }
+  .ap-wants { margin: 8px 0 18px; padding: 14px; }
+  .ap-wants li { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .ap-wants li > .sk-icon { top: auto; bottom: 4px; }
+  .ap-offer .ap-hover { opacity: 1; }
+  .ap-points input, .ap-env-text { font-size: 16px; }
+  .ap-points li button { height: 40px; }
+  .ap-env-text { min-height: 50cqh; }
+}
+
+/* domains */
+.ap-add-host { display: grid; gap: 8px; max-width: 820px; margin-bottom: 22px; }
+.ap-add-host > * { max-width: 520px; }
+.ap-add-host > .ap-claim { max-width: none; }
+.ap-add-host > label:first-child { font-weight: 520; }
+.ap-add-host > div:nth-child(2) { display: flex; gap: 8px; }
+.ap-add-host > div:nth-child(2) input { flex: 1; min-width: 0; height: 36px; padding: 0 12px; border-radius: 9px; background: color-mix(in oklab, var(--fg) 4%, transparent); box-shadow: inset 0 0 0 1px var(--line-2); outline: none; font: 13px var(--font-geist-mono); }
+.ap-add-host input:focus { box-shadow: inset 0 0 0 1.5px var(--accent); }
+.ap-add-host input[aria-invalid] { box-shadow: inset 0 0 0 1.5px var(--danger); }
+.ap-add-host input::placeholder { color: var(--subtle); }
+.ap-add-host .rp-button { height: 36px; }
+.ap-add-host > p { color: var(--muted); font-size: 12.5px; }
+.ap-add-host > p:empty { display: none; }
+.ap-add-host > p[data-bad], .ap-host-wrong { color: var(--danger); font-size: 12.5px; }
+.ap-claim { display: grid; justify-items: start; gap: 12px; }
+.ap-claim > .ap-records { width: 100%; }
+.ap-claim p { max-width: 520px; color: var(--muted); }
+.ap-hosts > li { border-top: 1px solid var(--line); }
+.ap-host { position: relative; display: grid; grid-template-columns: 6px minmax(0, 1.1fr) minmax(0, 1fr) 92px; align-items: center; gap: 0 12px; min-height: 54px; }
+.ap-host::before { position: absolute; inset: 0 -10px; border-radius: 8px; content: ""; transition: background-color 120ms; }
+.ap-host:has(.ap-what):hover::before { background: color-mix(in oklab, var(--fg) 3.5%, transparent); }
+.ap-host > * { position: relative; }
+.ap-host > .ap-what { position: static; min-width: 0; outline: none; text-align: left; cursor: pointer; }
+.ap-host > strong, .ap-host .ap-what strong { display: block; overflow: hidden; font-size: 13.5px; font-weight: 520; letter-spacing: -0.01em; text-overflow: ellipsis; white-space: nowrap; }
+.ap-host > span:not(.ap-host-do) { color: var(--muted); }
+.ap-host > span[data-tone="failed"] { color: var(--danger); }
+.ap-host-do { z-index: 2; display: flex; justify-content: flex-end; }
+.ap-host-more { display: grid; gap: 14px; max-width: 820px; padding: 2px 0 26px 18px; }
+.ap-host-more > p { max-width: 640px; color: var(--muted); text-wrap: pretty; }
+.ap-host-more > p.ap-host-wrong { color: var(--danger); }
+.ap-host-more > .ap-quiet { color: var(--muted); font-size: 12.5px; }
+.ap-host-more > .sk-fact { max-width: 460px; }
+.ap-records { border-radius: 10px; background: color-mix(in oklab, var(--fg) 4%, transparent); }
+.ap-records > div { display: grid; grid-template-columns: 14px 50px minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 0 12px; padding: 11px 8px 11px 14px; }
+.ap-records > div + div { border-top: 1px solid var(--line); }
+.ap-records b { font: 500 12.5px var(--font-geist-mono); }
+.ap-records small { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
+.ap-records > div > span:not(.ap-record-state) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.ap-records code { overflow-wrap: anywhere; font: 12.5px/1.5 var(--font-geist-mono); }
+.ap-records p { grid-column: 3 / -1; margin-top: 5px; color: var(--muted); font-size: 12.5px; }
+.ap-records [data-state="wrong"] p { color: var(--danger); }
+.ap-record-state { display: grid; place-items: center; }
+.ap-record-state svg { width: 14px; height: 14px; color: var(--ok); }
+.ap-record-state i { width: 6px; height: 6px; border-radius: 50%; background: var(--subtle); }
+[data-state="missing"] .ap-record-state i { background: var(--accent); }
+[data-state="wrong"] .ap-record-state i { background: var(--danger); }
+.ap-looks { display: flex; align-items: center; gap: 12px; min-height: 30px; color: var(--muted); }
+.ap-looks > span { font-variant-numeric: tabular-nums; }
+.ap-provider { display: grid; justify-items: start; gap: 12px; padding-bottom: 6px; }
+.ap-provider > p { max-width: 560px; color: var(--muted); font-size: 12.5px; text-wrap: pretty; }
+.ap-provider > p.ap-host-wrong { color: var(--danger); }
+.ap-provider > label { display: grid; grid-template-columns: 116px minmax(0, 1fr); align-items: center; width: 100%; max-width: 560px; }
+.ap-provider > label span { color: var(--muted); }
+.ap-provider > label input { height: 34px; padding: 0 11px; border-radius: 8px; background: color-mix(in oklab, var(--fg) 4%, transparent); box-shadow: inset 0 0 0 1px var(--line-2); outline: none; font: 12.5px var(--font-geist-mono); }
+.ap-provider > label input:focus { box-shadow: inset 0 0 0 1.5px var(--accent); }
+.ap-provider > label input::placeholder { color: var(--subtle); }
+.ap-provider > .ap-offered { margin: 0 0 0 116px; }
+.ap-provider > div:last-child { display: flex; flex-wrap: wrap; gap: 8px; }
+.ap-rename { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 0 18px 18px; }
+.ap-rename > span { display: flex; flex: 0 1 420px; align-items: center; height: 34px; padding-right: 11px; border-radius: 8px; background: color-mix(in oklab, var(--fg) 4%, transparent); box-shadow: inset 0 0 0 1px var(--line-2); font: 12.5px var(--font-geist-mono); }
+.ap-rename > span:focus-within { box-shadow: inset 0 0 0 1.5px var(--accent); }
+.ap-rename input { flex: 1; min-width: 0; padding-left: 11px; outline: none; background: transparent; }
+.ap-rename i { color: var(--muted); font-style: normal; }
+.ap-rename p { width: 100%; }
+@container rb (max-width: 675px) {
+  .ap-add-host input, .ap-provider > label input, .ap-rename > span { font-size: 16px; }
+  .ap-host { grid-template-columns: 6px minmax(0, 1fr) auto; min-height: 64px; padding: 8px 0; }
+  .ap-host > .ap-dot { grid-row: 1 / 3; }
+  .ap-host > span:not(.ap-host-do) { grid-area: 2 / 2; }
+  .ap-host-do { grid-area: 1 / 3 / 3; }
+  .ap-host-more { padding-left: 0; }
+  .ap-records > div { grid-template-columns: 14px minmax(0, 1fr); gap: 8px 10px; }
+  .ap-records > div > span:not(.ap-record-state), .ap-records p { grid-column: 2; }
+  .ap-provider > label { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+  .ap-provider > .ap-offered { margin-left: 0; }
+  .ap-provider .ls-choice { max-width: 100%; overflow-x: auto; }
+  .ap-rename { padding-left: 0; }
+  .ap-rename > span { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ap-two *, .ap-two *::before { transition: none !important; animation: none !important; }
+}
+
+/* Settings: the shared column, under the line with its name. */
+.ap-settings {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  container: ap-settings / inline-size;
+}
+/* How a stream's records go stands under its line: the topic and the path need the room. */
+.ap-settings .ls-line:has(> .ap-delivered) {
+  flex-wrap: wrap;
+  padding: 6px 0 12px;
+}
+.ap-settings .ls-line > .ap-delivered {
+  order: 1;
+  flex: 1 0 100%;
+  white-space: normal;
+}
+@container ap-settings (width < 800px) {
+  .ap-settings .ls-line:has(> [data-wrong]) {
+    flex-wrap: wrap;
+    padding: 6px 0 12px;
+  }
+  .ap-settings .ls-line > [data-wrong] {
+    order: 1;
+    flex: 1 0 100%;
+    white-space: normal;
+  }
+}
+/* It stands in the line with the name, outside what's under it. */
+@container rb (width < 800px) {
+  .ap-waits {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .ap-waits span {
+    display: none;
+  }
+  .ap-waits[data-felt] span {
+    display: block;
+    order: 1;
+    width: 100%;
+    white-space: normal;
+  }
+  .ap-waits .ls-button {
+    margin-left: auto;
+  }
+}
+.ap-waits {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ap-waits strong {
+  flex: none;
+  color: var(--fg);
+  font-weight: 480;
+}
+.ap-waits span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-waits[data-felt] span {
+  color: var(--soft);
+}
+.ap-waits .ls-button {
+  flex: none;
+}
+button.ap-waits {
+  cursor: pointer;
+}
+button.ap-waits:hover {
+  color: var(--fg);
+}
+.ap-only {
+  margin: 2px 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ap-is {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--soft);
+  font-size: 13px;
+}
+.ap-is[data-code] {
+  font: 12.5px var(--font-geist-mono);
+}
+.ap-goes:hover {
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.ap-size {
+  font-weight: 520;
+  font-variant-numeric: tabular-nums;
+}
+.ls-typing small {
+  flex: 1 0 100%;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-form input:not([type="checkbox"]) {
+  min-width: 140px;
+}
+.ap-form input:is([type="time"], [type="number"]) {
+  flex: none;
+  width: auto;
+  min-width: 0;
+}
+.ap-form input[data-wide] {
+  min-width: 240px;
+}
+.ap-form > span {
+  color: var(--muted);
+}
+/* Never one of them alone on a line. */
+.ap-form > div:has(> [type="submit"]) {
+  display: flex;
+  gap: inherit;
+}
+.ap-form > .ap-check {
+  flex: 1 0 100%;
+}
+.ap-form textarea {
+  flex: 1 0 100%;
+}
+.ap-form > .ap-offered {
+  flex: 1 0 100%;
+  margin: 0 0 0 128px;
+}
+.ap-named {
+  display: grid;
+  flex: 1 0 100%;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 8px;
+}
+.ap-named > span {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 34px;
+}
+/* The first thing in its line stands where the others start. */
+.ap-settings .ls-line > .ls-copy:first-child {
+  margin-left: -8px;
+}
+.ap-wrong {
+  color: var(--danger);
+  font-size: 13px;
+}
+@container rb (max-width: 675px) {
+  .ap-form > .ap-offered {
+    margin-left: 0;
+  }
+  .ap-named,
+  .ap-tells > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
+.ap-rules {
+  display: grid;
+  gap: 8px;
+}
+.ap-away {
+  display: grid;
+  justify-items: start;
+  gap: 14px;
+  outline: none;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ap-away > :is(.ap-tells, .ls-lines, form) {
+  width: 100%;
+}
+.ap-tells {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+}
+.ap-tells > div {
+  display: grid;
+  grid-template-columns: 128px minmax(0, 1fr);
+  gap: 12px;
+}
+.ap-tells dt {
+  color: var(--muted);
+}
+.ap-tells dd {
+  color: var(--soft);
+  text-wrap: pretty;
+}
+.ap-tells b {
+  color: var(--fg);
+  font-weight: 520;
+}
+.ap-tells [data-wrong] :is(dt, dd) {
+  color: var(--danger);
+}
+.ap-tells .ap-goes {
+  margin-left: 4px;
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.ap-held {
+  color: var(--soft);
+}
+:is(.ap-rules, .ap-form) textarea,
+pre.ap-rules {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line-3);
+  border-radius: 8px;
+  outline: none;
+  font: 12.5px/1.6 var(--font-geist-mono);
+  resize: vertical;
+}
+:is(.ap-rules, .ap-form) textarea:focus {
+  border-color: var(--accent);
+}
+.ap-rules textarea[aria-invalid] {
+  border-color: var(--danger);
+}
+.ap-rules > div {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.ap-rules p {
+  flex: 1;
+  color: var(--danger);
+  font-size: 12.5px;
+}
+.ls-line > [data-wrong] {
+  color: var(--danger);
+}
+/* A value stands under its name when it's asked for. */
+.ap-kept {
+  flex-wrap: wrap;
+}
+.ap-kept > :is(.sk-icon, .ls-button) {
+  margin-block: 7px;
+}
+.ap-kept > .sk-icon + .ls-button {
+  margin-left: 2px;
+}
+.ap-kept > .sk-shown {
+  flex: 1 0 100%;
+  margin: 0 0 12px;
+  white-space: normal;
+}
+.ap-settings .ls-refused + .ls-lines {
+  margin-top: 12px;
+}
+.ap-inline {
+  padding: 4px 0 14px;
+  border-bottom: 1px solid var(--line);
+}
+.ap-inline code {
+  flex: 1 0 100%;
+  color: var(--soft);
+  font-size: 12px;
+}
+.ap-once {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  padding: 12px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+}
+.ap-once .ls-copy {
+  max-width: 100%;
+  height: auto;
+  overflow-wrap: anywhere;
+  text-align: left;
+  white-space: normal;
+}
+.ap-once p {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+/* As in Settings, which has a container of its own for it: on a phone the box goes under its name. */
+@container rb (max-width: 675px) {
+  .ap-page .ls-setting:has(.ls-text) {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 8px;
+  }
+  .ap-page :is(.ls-control:has(.ls-text), .ls-field, .ls-text) {
+    width: 100%;
+  }
+}
+/* What an app names stands over the apps that do. */
+.ls-setting .ls-copy + .ls-lines {
+  margin-top: 6px;
+}
+.ls-setting .ls-under.ap-ends {
+  max-width: 520px;
+  margin: 0 0 14px;
+  text-wrap: pretty;
+}
+/* A rule is read whole: what doesn't fit goes under it. */
+.ls-line > .ap-rule {
+  display: flex;
+  flex: 1 1 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  min-width: 0;
+  max-width: none;
+  padding: 8px 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.ap-badge {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.ap-badge img {
+  height: 20px;
+}
+.ap-badge .ls-copy {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* What runs besides it: a field to run something, then what ran and what comes back */
+.ap-jobs {
+  gap: 26px;
+}
+.ap-jobs .ap-head {
+  margin-bottom: 4px;
+}
+.ap-jobs .rp-say {
+  min-height: 260px;
+}
+.ap-stands {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  color: var(--muted);
+}
+.ap-ask-run {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.ap-typed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 7px 0 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--fg) 2.5%, transparent);
+  transition: border-color 120ms;
+}
+.ap-typed:focus-within {
+  border-color: var(--accent);
+}
+.ap-typed > input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  background: transparent;
+  outline: none;
+  font: 13px var(--font-mono);
+  text-overflow: ellipsis;
+}
+.ap-typed > input::placeholder {
+  color: var(--subtle);
+  font-family: var(--font-sans);
+}
+.ap-often {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+.ap-often > svg {
+  width: 14px;
+  height: 14px;
+  color: var(--subtle);
+  stroke-width: 1.5;
+}
+.ap-bits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  padding: 2px 0 4px 14px;
+}
+.ap-bits > p {
+  flex: 1 0 100%;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-ask-run .ls-folded {
+  padding-left: 6px;
+}
+.ap-ask-run .ls-folded > div > p {
+  padding-left: 14px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-ask-run > .ap-none {
+  padding: 0 0 0 14px;
+  font-size: 12.5px;
+}
+.ap-ask-run > .ap-wrong {
+  padding-left: 14px;
+}
+.ap-ask-run > .ls-refused {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding-left: 14px;
+}
+.ap-bit {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+}
+.ap-bit > span {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-bit > input {
+  width: 168px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  outline: none;
+  font: 12.5px var(--font-mono);
+  transition: border-color 120ms;
+}
+.ap-bit > input:focus {
+  border-color: var(--accent);
+}
+.ap-bit > input::placeholder {
+  color: var(--subtle);
+}
+.ap-cron {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding-bottom: 14px;
+}
+.ap-cron > div {
+  display: grid;
+  flex: 1;
+  gap: 2px;
+  min-width: 0;
+}
+.ap-cron p {
+  color: var(--muted);
+}
+.ap-ran > li {
+  border-top: 1px solid var(--line);
+  scroll-margin: 12px 0;
+}
+.ap-ran > li:first-child {
+  border-top: 0;
+}
+.ap-ran > li > div:first-child {
+  position: relative;
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1fr) auto 78px;
+  align-items: center;
+  gap: 2px 14px;
+  min-height: 46px;
+  padding: 7px 0;
+}
+/* A schedule says more of itself than a run does. */
+.ap-ran > li:has(> div > .ap-times) > div:first-child {
+  grid-template-columns: 6px minmax(0, 1.5fr) minmax(0, 1fr) 190px 158px 78px;
+  min-height: 61px;
+}
+.ap-ran > li > div:first-child::before {
+  position: absolute;
+  inset: 0 -10px;
+  border-radius: 8px;
+  content: "";
+  transition: background-color 120ms;
+}
+.ap-ran > li > div:first-child:hover::before {
+  background: color-mix(in oklab, var(--fg) 3.5%, transparent);
+}
+.ap-ran > li > div > * {
+  position: relative;
+}
+.ap-ran .ap-what {
+  position: static;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  outline: none;
+  text-align: left;
+  cursor: pointer;
+}
+.ap-ran > li:has(> div > .ap-times) > div > .ap-what {
+  display: grid;
+  gap: 2px;
+}
+.ap-ran .ap-what > * {
+  position: relative;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-ran .ap-what code {
+  font: 12.5px var(--font-mono);
+}
+.ap-ran .ap-what :is(small, strong + code) {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-times {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.ap-times > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-times b {
+  font-weight: 450;
+}
+.ap-times span {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-ran .ap-went {
+  grid-area: auto;
+  gap: 2px;
+}
+.ap-ran > li:not(:has(> div > .ap-times)) .ap-went {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.ap-ran .ap-do {
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+.ap-ran .ap-do > span {
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.ap-sure {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0 14px;
+}
+.ap-sure > p {
+  margin-right: 8px;
+}
+.ap-ran .ap-sure {
+  padding-left: 20px;
+}
+.ap-ran .ap-do > svg {
+  width: 14px;
+  height: 14px;
+  color: var(--subtle);
+  stroke-width: 1.5;
+}
+.ap-ran .ap-do:has(> svg) {
+  z-index: 0;
+}
+.ap-ran + .rp-button {
+  margin-top: 12px;
+}
+.ap-bars {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 2px;
+  width: 190px;
+  height: 26px;
+}
+.ap-bars i {
+  z-index: 2;
+  flex: none;
+  width: 5px;
+  border-radius: 1.5px;
+  background: color-mix(in oklab, var(--fg) 26%, transparent);
+}
+.ap-bars i[data-bad] {
+  background: var(--danger);
+}
+.ap-bars i[data-off] {
+  background: color-mix(in oklab, var(--fg) 12%, transparent);
+}
+.ap-within {
+  display: grid;
+  gap: 14px;
+  padding: 4px 0 22px 20px;
+}
+.ap-within > * {
+  min-width: 0;
+}
+.ap-within .ap-within {
+  padding-bottom: 14px;
+}
+.ap-within h3 {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-within .ap-line button:not(.rp-button) {
+  color: var(--soft);
+  text-decoration: underline;
+  text-decoration-color: var(--line-3);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.ap-within .ls-folded {
+  max-width: 720px;
+}
+.ap-printed {
+  position: relative;
+}
+.ap-output {
+  max-height: min(440px, 56vh);
+  min-height: 58px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--fg) 2%, transparent);
+  color: var(--soft);
+  font: 12.5px/1.6 var(--font-mono);
+}
+.ap-output:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.ap-output p {
+  min-height: 1.6em;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.ap-output [data-tone="roll"] {
+  color: var(--subtle);
+}
+.ap-output [data-tone="bad"] {
+  color: var(--danger);
+}
+.ap-output button {
+  margin-bottom: 6px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.ap-output button:hover {
+  color: var(--fg);
+}
+.ap-copy {
+  position: absolute;
+  top: 7px;
+  right: 10px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12.5px;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 120ms, color 120ms;
+}
+.ap-copy:is(:hover, :focus-visible) {
+  color: var(--fg);
+}
+.ap-printed:is(:hover, :focus-within) .ap-copy {
+  opacity: 1;
+}
+@media (hover: none) {
+  .ap-copy {
+    opacity: 1;
+  }
+}
+@container rb (max-width: 940px) {
+  .ap-ran > li:has(> div > .ap-times) > div:first-child {
+    grid-template-columns: 6px minmax(0, 1.3fr) minmax(0, 1fr) 158px 78px;
+  }
+  .ap-ran .ap-bars,
+  .ap-ran .ap-bars + span:empty {
+    display: none;
+  }
+}
+@container rb (max-width: 675px) {
+  .ap-ran > li:has(> div > .ap-times) > div:first-child {
+    grid-template-columns: 6px minmax(0, 1fr) auto;
+    padding: 11px 0;
+  }
+  .ap-ran > li > div > .ap-times {
+    grid-area: 2 / 2;
+  }
+  .ap-ran > li:has(> div > .ap-times) > div > .ap-went {
+    display: flex;
+    flex-wrap: wrap;
+    grid-area: 3 / 2 / 4 / 4;
+    gap: 0 8px;
+  }
+  .ap-ran > li:has(> div > .ap-times) > div > .ap-do {
+    grid-area: 1 / 3 / 3;
+  }
+  .ap-ran > li:not(:has(> div > .ap-times)) > div:first-child {
+    grid-template-columns: 6px minmax(0, 1fr) auto;
+    padding: 9px 0;
+  }
+  .ap-ran > li:not(:has(> div > .ap-times)) > div > .ap-went {
+    grid-area: 2 / 2;
+    justify-content: flex-start;
+  }
+  .ap-ran > li:not(:has(> div > .ap-times)) > div > .ap-do {
+    grid-area: 1 / 3 / 3;
+  }
+  .ap-cron {
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .ap-cron .ap-bars {
+    display: none;
+  }
+  .ap-typed {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 0 7px 7px 7px;
+  }
+  .ap-typed > input {
+    flex: 1 0 100%;
+    height: 42px;
+    padding: 0 7px;
+  }
+  .ap-typed > .rp-button {
+    margin-left: auto;
+  }
+  .ap-often {
+    padding-left: 7px;
+  }
+  .ap-bits {
+    padding-left: 0;
+  }
+  .ap-bit > input {
+    width: 148px;
+  }
+  .ap-within {
+    padding-left: 0;
+  }
+  .ap-stands {
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+}
+.ap-ask .ap-stopped {
+  margin-bottom: 8px;
+  color: var(--fg);
+}
+.ap-within > .rp-button {
+  justify-self: start;
+}
+.ap-strip {
+  display: grid;
+  gap: 8px;
+  padding: 6px 0 12px;
+}
+.ap-strip .ap-bars {
+  justify-content: stretch;
+  gap: 3px;
+  width: 100%;
+  height: 132px;
+}
+.ap-strip .ap-bars i {
+  flex: 1;
+  width: auto;
+  max-width: 28px;
+  border-radius: 2px;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.ap-strip .ap-bars i:not([data-bad]):hover {
+  background: color-mix(in oklab, var(--fg) 44%, transparent);
+}
+.ap-strip p {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--subtle);
+  font-size: 12.5px;
+}
+.ap-strip p > :nth-child(2) {
+  color: var(--muted);
+  text-align: center;
+}
+.ap-ask-run .ap-terminal > .ap-command {
+  max-width: 100%;
+}
+.ap-ask-run .ap-terminal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 10px 0 0 14px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+/* Inside it: one box that's first a button and then the shell */
+.ap-inside {
+  gap: 30px;
+}
+.ap-inside > .rp-say {
+  min-height: 300px;
+  margin-block: 0;
+}
+.ap-box {
+  display: grid;
+  flex: none;
+  justify-items: center;
+  align-content: center;
+  gap: 6px;
+  min-height: clamp(256px, 38cqh, 360px);
+  padding: 28px 24px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--fg) 2%, var(--canvas));
+  text-align: center;
+}
+.ap-box > svg {
+  width: 20px;
+  height: 20px;
+  margin-bottom: 6px;
+  color: var(--muted);
+  stroke-width: 1.5;
+}
+.ap-box > p {
+  max-width: 460px;
+  color: var(--muted);
+  text-wrap: balance;
+}
+.ap-box > small {
+  max-width: 460px;
+  margin-top: 14px;
+  color: var(--subtle);
+  font-size: 12.5px;
+  text-wrap: balance;
+}
+.ap-box > .rp-button {
+  margin-top: 12px;
+}
+.ap-box .ls-refused {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 560px;
+  margin-top: 10px;
+  text-align: left;
+}
+.ap-box .ls-folded > button {
+  gap: 8px;
+  width: auto;
+  height: 36px;
+  margin-inline: auto;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ap-box .ls-folded > button span {
+  margin-left: 0;
+  color: var(--subtle);
+}
+.ap-box .ls-folded > div {
+  padding: 4px 0 0;
+  text-align: left;
+}
+.ap-box .ap-bits {
+  padding: 0;
+}
+.ap-way {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+  margin-top: 14px;
+}
+.ap-way > .ls-pick {
+  min-width: 0;
+  max-width: 100%;
+}
+.ap-way > input {
+  width: 224px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-3);
+  border-radius: 8px;
+  background: transparent;
+  outline: none;
+  font: 12.5px var(--font-mono);
+  transition: border-color 120ms;
+}
+.ap-way > input:focus {
+  border-color: var(--accent);
+}
+.ap-way > input::placeholder {
+  color: var(--subtle);
+  font-family: var(--font-sans);
+}
+.ap-box[data-open] {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  height: clamp(340px, 100cqh - 150px, 1100px);
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  text-align: left;
+}
+.ap-box[data-open]:focus-within {
+  border-color: var(--line-3);
+}
+.ap-box > header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  align-self: stretch;
+  height: 44px;
+  padding: 0 7px 0 15px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.ap-box > header strong {
+  font-weight: 555;
+}
+.ap-box > header span {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+}
+.ap-box > header [data-bad] {
+  color: var(--fg);
+}
+.ap-box > header small {
+  margin-left: auto;
+  color: var(--subtle);
+  font-size: 12.5px;
+}
+.ap-box > header .rp-button {
+  flex: none;
+}
+.ap-box > header :not(small) + .rp-button {
+  margin-left: auto;
+}
+.ap-screen {
+  flex: 1;
+  align-self: stretch;
+  min-height: 0;
+  padding: 10px 6px 8px 15px;
+  background: color-mix(in oklab, var(--fg) 2%, var(--canvas));
+}
+.ap-keys {
+  display: none;
+}
+@media (pointer: coarse) {
+  .ap-keys {
+    display: flex;
+    flex: none;
+    align-self: stretch;
+    gap: 6px;
+    padding: 7px;
+    overflow-x: auto;
+    border-top: 1px solid var(--line);
+    scrollbar-width: none;
+  }
+  .ap-keys button {
+    flex: 1 0 auto;
+    min-width: 38px;
+    height: 38px;
+    padding: 0 10px;
+    border-radius: 8px;
+    background: color-mix(in oklab, var(--fg) 7%, transparent);
+    font-size: 13px;
+  }
+  .ap-keys button:active {
+    background: color-mix(in oklab, var(--fg) 14%, transparent);
+  }
+  .ap-box > header small {
+    display: none;
+  }
+  .ap-box > header small + .rp-button {
+    margin-left: auto;
+  }
+}
+.ap-inout > div {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 20px;
+}
+.ap-inout :is(form, div) > p,
+.ap-inout .ls-refused {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 20px;
+  margin-top: 7px;
+  padding-left: 14px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ap-inout > .ap-none {
+  padding: 8px 0 0 14px;
+  font-size: 12.5px;
+}
+.ap-inout [data-over] {
+  border-color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 8%, transparent);
+}
+.ap-inside .ap-head + .ap-none {
+  padding: 0 0 6px;
+}
+.ap-box + .ls-folded {
+  margin-top: -18px;
+}
+.ap-commands {
+  display: grid;
+  gap: 10px;
+}
+.ap-commands > div {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 14px;
+}
+.ap-commands dt {
+  color: var(--muted);
+}
+.ap-commands dd {
+  display: flex;
+  min-width: 0;
+}
+.ap-commands .ap-command {
+  max-width: 100%;
+}
+.ap-ins > li {
+  display: grid;
+  grid-template-columns: minmax(96px, 150px) minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 2px 18px;
+  min-height: 38px;
+  border-top: 1px solid var(--line);
+}
+.ap-ins > li:first-child {
+  border-top: 0;
+}
+.ap-ins span,
+.ap-ins small {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-ins small,
+.ap-ins code {
+  font: 12px var(--font-mono);
+}
+.ap-ins .ap-by {
+  color: var(--fg);
+}
+.ap-apart + .ap-form {
+  max-width: 560px;
+  margin-top: 10px;
+}
+.ap-apart > li {
+  border-top: 1px solid var(--line);
+}
+.ap-apart > li:first-child {
+  border-top: 0;
+}
+.ap-apart > li > div:first-child {
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1.2fr) auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 2px 18px;
+  min-height: 46px;
+}
+.ap-apart > li > div:first-child > span {
+  color: var(--muted);
+}
+.ap-apart code {
+  overflow: hidden;
+  font: 12.5px var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-apart .ap-do {
+  display: flex;
+  gap: 6px;
+}
+@container rb (max-width: 675px) {
+  .ap-inside {
+    gap: 24px;
+  }
+  .ap-box {
+    padding: 26px 16px;
+  }
+  .ap-way > :is(input, .ls-pick, .rp-button) {
+    flex: 1 1 100%;
+    justify-content: center;
+    height: 38px;
+  }
+  .ap-way > .ls-pick {
+    justify-content: space-between;
+  }
+  .ap-box > header {
+    gap: 9px;
+  }
+  .ap-box > header strong + span {
+    display: none;
+  }
+  .ap-inout > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ap-inout .ap-typed {
+    flex-wrap: nowrap;
+    padding: 0 7px 0 14px;
+  }
+  .ap-inout .ap-typed > input {
+    flex: 1;
+    padding: 0;
+  }
+  .ap-commands > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ap-ins > li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: 9px 0;
+  }
+  .ap-ins small {
+    display: none;
+  }
+  .ap-ins > li > :nth-child(2) {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  .ap-apart > li > div:first-child {
+    grid-template-columns: 6px minmax(0, 1fr);
+    padding: 11px 0;
+  }
+  .ap-apart > li > div:first-child > :nth-child(n + 3) {
+    grid-column: 2;
+  }
+  .ap-apart > li > div:first-child > span:empty {
+    display: none;
+  }
+}

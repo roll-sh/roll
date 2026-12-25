@@ -46,7 +46,7 @@ export function SimulationResult({ sim }: { sim: Simulation }) {
     <div className="space-y-1.5 rounded-lg border border-line p-3">
       <p className="text-muted">{simulationSummary(sim)}</p>
       {sim.rows.length > 0 && (
-        <ul className="space-y-1 font-mono text-[11px]">
+        <ul className="space-y-1 font-mono text-[12px]">
           {sim.rows.slice(0, SHOWN).map((r) => (
             <li key={r.audit_id} className="flex flex-wrap gap-x-2 text-muted">
               <span className="text-subtle">{relative(r.at)}</span>

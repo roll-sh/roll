@@ -100,8 +100,8 @@ export function Logs({ preview: p }: { preview: Preview }) {
   }, [lines]);
   const filter = logFilter(q);
   const shown = (lines ?? []).map(({ text, stderr }) => ({ line: text, stderr, level: logLevel(text) })).filter((l) => (filter ? filter(l.line) : true) && (!problems || isProblem(l.level)) && (!stderrOnly || l.stderr));
-  if (!p.services.length) return <p className="text-[11.5px] text-subtle">No services, so no logs.</p>;
-  const field = "h-7 min-w-0 rounded-md border border-line-2 bg-canvas px-2 font-mono text-[11.5px] outline-none focus:border-accent/60";
+  if (!p.services.length) return <p className="text-[13px] text-subtle">No services, so no logs.</p>;
+  const field = "h-7 min-w-0 rounded-md border border-line-2 bg-canvas px-2 font-mono text-[13px] outline-none focus:border-accent/60";
   const shownKept = "kept" in source ? source.kept : undefined;
   return (
     <>
@@ -138,7 +138,7 @@ export function Logs({ preview: p }: { preview: Preview }) {
         </button>
       </div>
       {shownKept && (
-        <p className="mb-1.5 font-mono text-[10.5px] text-subtle">
+        <p className="mb-1.5 font-mono text-[12px] text-subtle">
           Kept {since(shownKept.at)}
           {shownKept.cut ? ": its last 1 MiB" : ""}, masked as its logs are.
         </p>
@@ -149,29 +149,29 @@ export function Logs({ preview: p }: { preview: Preview }) {
           onChange={(e) => setQ(e.target.value)}
           placeholder="Filter (text or /regex/)"
           aria-label="Filter the log"
-          className={`h-7 min-w-0 flex-1 rounded-md border bg-canvas px-2 font-mono text-[11.5px] outline-none focus:border-accent/60 ${filter ? "border-line-2" : "border-danger/60"}`}
+          className={`h-7 min-w-0 flex-1 rounded-md border bg-canvas px-2 font-mono text-[13px] outline-none focus:border-accent/60 ${filter ? "border-line-2" : "border-danger/60"}`}
         />
-        <label className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-soft">
+        <label className="flex shrink-0 items-center gap-1.5 text-[13px] text-soft">
           <input type="checkbox" checked={problems} onChange={(e) => setProblems(e.target.checked)} className="accent-[var(--color-accent)]" />
           Problems only
         </label>
         {running && (
-          <label className="flex shrink-0 items-center gap-1.5 text-[11.5px] text-soft">
+          <label className="flex shrink-0 items-center gap-1.5 text-[13px] text-soft">
             <input type="checkbox" checked={stderrOnly} onChange={(e) => setStderrOnly(e.target.checked)} className="accent-[var(--color-accent)]" />
             stderr
           </label>
         )}
       </div>
       {error ? (
-        <p className="text-[11.5px] text-danger">{error}</p>
+        <p className="text-[13px] text-danger">{error}</p>
       ) : !lines ? (
-        <div className="text-[11.5px] text-subtle">
+        <div className="text-[13px] text-subtle">
           <Connecting shape="lines" rows={2} label="Loading…" />
         </div>
       ) : (
         <>
           {(q.trim() || problems || stderrOnly) && lines.length > 0 && (
-            <p className="mb-1.5 font-mono text-[10.5px] text-subtle">{filter ? `${shown.length} of ${lines.length} lines` : "That regex doesn't read: fix it to filter."}</p>
+            <p className="mb-1.5 font-mono text-[12px] text-subtle">{filter ? `${shown.length} of ${lines.length} lines` : "That regex doesn't read: fix it to filter."}</p>
           )}
           <pre
             ref={box}
@@ -179,7 +179,7 @@ export function Logs({ preview: p }: { preview: Preview }) {
               const el = e.currentTarget;
               stuck.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
             }}
-            className="max-h-[60vh] overflow-auto rounded-lg border border-line-2 bg-canvas p-2.5 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap text-soft [scrollbar-width:thin]">
+            className="max-h-[60vh] overflow-auto rounded-lg border border-line-2 bg-canvas p-2.5 font-mono text-[12px] leading-relaxed whitespace-pre-wrap text-soft [scrollbar-width:thin]">
             {!lines.length
               ? "No output yet."
               : !shown.length

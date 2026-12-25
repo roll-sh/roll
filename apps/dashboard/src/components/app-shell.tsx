@@ -1,14 +1,13 @@
-import { LucideProvider, Menu, X } from "lucide-react";
-import { useLocation, useNavigate } from "@tanstack/react-router";
-import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { LucideProvider, Menu } from "lucide-react";
+import { useLocation } from "@tanstack/react-router";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { WaitingApprovals } from "./access/waiting";
 import { AgentsControl } from "./agents/agents-control";
-import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
 import { useModal } from "./use-modal";
 import { InShell, ShellMenu } from "./shell-context";
 import { ContentBoundary } from "./error-page";
 import { GoKeys } from "./go-keys";
-import { NavProgress } from "./loading";
+import { NavProgress } from "./nav-progress";
 import { MarkLogo } from "./mark-state";
 import { ReauthDialog } from "./reauth-dialog";
 import { Link } from "@/components/link";
@@ -22,23 +21,18 @@ import { useFocusRescue } from "./agents/focus-rescue";
 import { NoticeHost } from "./notice-host";
 import { NewProjectHost } from "./workspace/new-project-open";
 import { NewBotHost } from "./bots/new-bot-open";
-import { onDemand, useWarm } from "./on-demand";
+import { openPalette, PaletteHost } from "./palette";
 import { Sidebar } from "./workspace/sidebar";
 
 /**
  * Every dashboard page's frame, Linear's inverted L on the agents surface's ladder
  * (docs/code/agents-design.md): the sidebar (projects, the month's spend) flush on the base, the
  * page an inset panel with its top bar (the crumb, the page's buttons, the agents, sign-in), and
- * the ⌘K "Ask roll" palette. `bleed` gives the page the whole panel under the top bar (the
+ * the ⌘K "Ask roll" palette (palette.tsx). `bleed` gives the page the whole panel under the top bar (the
  * project canvas) instead of the centred column; `wide` gives the column the room a page of
  * side-by-side panels needs (Home); `full` gives it the panel's whole width, gutters kept
  * (repositories: file lists, READMEs and diffs read better with the room).
  */
-/** The ⌘K palette's contents (bots, places, asking roll): loaded when it first opens, or once the
- *  page is idle, not with every dashboard page. */
-const PaletteAsk = onDemand(() => import("./palette-ask").then((m) => m.PaletteAsk));
-const PALETTE = [PaletteAsk];
-
 export function AppShell({
   crumb,
   actions,
@@ -60,20 +54,10 @@ export function AppShell({
   crumbOnPhone?: boolean;
   children: ReactNode;
 }) {
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  // Its code warms once the page is idle, so ⌘K opens at once.
-  useWarm(PALETTE, true);
-  // What opened ⌘K, so closing it gives focus back there (its field takes focus before Base UI
-  // notes what had it, which then lands on the page's body).
-  const opener = useRef<HTMLElement | null>(null);
   // A row deleted from the keyboard (its Remove asked first, then the row went): focus goes to its
   // neighbour, never to the page's body (the agents page's rule, for every page).
   const content = useRef<HTMLDivElement>(null);
   useFocusRescue(content);
-  const notePaletteOpener = (from?: HTMLElement | null) => {
-    const el = from ?? document.activeElement;
-    opener.current = el instanceof HTMLElement && el !== document.body ? el : null;
-  };
   const [drawer, setDrawer] = useState(false);
   const pathname = useLocation({ select: (l) => l.pathname });
   // ⌘K's Recent (lib/recent-places.ts): every page opened, with its query.
@@ -93,21 +77,6 @@ export function AppShell({
     if (docked) setDrawer(false);
   }, [docked]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // The agents take ⌘K for their own palette while they're showing (they call preventDefault).
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !e.defaultPrevented) {
-        e.preventDefault();
-        setPaletteOpen((o) => {
-          if (!o) notePaletteOpener();
-          return !o;
-        });
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-
   const menu = (
     <button
       onClick={() => setDrawer(true)}
@@ -117,14 +86,7 @@ export function AppShell({
       <Menu className="size-4" />
     </button>
   );
-  const sidebar = (
-    <Sidebar
-      onSearch={(from) => {
-        notePaletteOpener(from);
-        setPaletteOpen(true);
-      }}
-    />
-  );
+  const sidebar = <Sidebar onSearch={(from) => openPalette(from ?? undefined)} />;
 
   return (
     <InShell.Provider value={true}>
@@ -201,23 +163,7 @@ export function AppShell({
         <ReauthDialog />
         <GoKeys />
 
-        {/* A dialog like the others (agents/ui/dialog.tsx): focus stays inside and goes back after,
-            Escape and a press outside close it. */}
-        <DialogSheet
-          open={paletteOpen}
-          onClose={() => setPaletteOpen(false)}
-          label="Ask roll"
-          finalFocus={() => (opener.current?.isConnected ? opener.current : null)}
-          viewportClassName="fixed inset-0 z-[125] flex items-start justify-center overflow-y-auto px-4 pt-[18vh]"
-          className="relative w-full max-w-xl"
-        >
-          <button onClick={() => setPaletteOpen(false)} aria-label="Close" className="absolute -top-9 right-0 text-subtle hover:text-fg">
-            <X className="size-5" />
-          </button>
-          <Suspense fallback={<div aria-busy="true" className="h-12 rounded-xl border border-line-2 bg-panel" />}>
-            <PaletteAsk onClose={() => setPaletteOpen(false)} />
-          </Suspense>
-        </DialogSheet>
+        <PaletteHost />
       </div>
       </PanelLinks.Provider>
     </LucideProvider>

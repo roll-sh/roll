@@ -374,7 +374,7 @@ impl Secrets {
                     unused_after_days: e.unused_after_days,
                     max_age_days: e.max_age_days,
                     folders,
-                    folder_policies: self.db.read(|c| crate::folder_policy::all(c, &e.id))?.into_iter().map(|p| ArchivedFolderPolicy(p.path, p.approvals, p.approvers, Some(p.approval_ttl_days))).collect(),
+                    folder_policies: crate::folder_policy::all(c, &e.id)?.into_iter().map(|p| ArchivedFolderPolicy(p.path, p.approvals, p.approvers, Some(p.approval_ttl_days))).collect(),
                     imports,
                     secrets: out,
                 });

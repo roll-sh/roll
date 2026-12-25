@@ -120,7 +120,7 @@ function VersionRow({ pkg, v, now, open, onToggle, onChange }: { pkg: Package; v
           <p className="ml-auto flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-muted">
             {platforms.length === 0 && <span className="max-md:hidden md:w-28" />}
             {platforms.length > 0 && (
-              <span className="font-mono text-[11.5px] max-md:hidden md:w-28 md:text-right" title={platforms.map(platformName).join(", ")}>
+              <span className="font-mono text-[12.5px] max-md:hidden md:w-28 md:text-right" title={platforms.map(platformName).join(", ")}>
                 {platforms.length === 1 ? platformName(platforms[0]) : `${platforms.length} platforms`}
               </span>
             )}
@@ -146,7 +146,7 @@ function VersionRow({ pkg, v, now, open, onToggle, onChange }: { pkg: Package; v
   );
 }
 
-const th = "pb-1.5 text-left text-[11px] font-medium tracking-[0.04em] text-subtle uppercase";
+const th = "pb-1.5 text-left text-[12px] font-medium tracking-[0.04em] text-subtle uppercase";
 
 /** What a version is made of, read when its row opens. */
 function Detail({ pkg, v, onChange }: { pkg: Package; v: Version; onChange: () => void }) {

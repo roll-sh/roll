@@ -6,7 +6,10 @@
 import { operatorHeaders, withSession } from "./code-token";
 import { readDotenv } from "./dotenv";
 import { deployStatus, enc, env, PRODUCTION, qs, servicesApi, sshInfo, svc } from "./apps-services";
-import { ApiError, apiHeaders, call, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
+import { madeAnyway } from "./in-time";
+import { noRoute } from "./not-open";
+import { withReauth } from "./reauth";
+import { ApiError, apiHeaders, call, onApiStatus, apiUrl, ROLL_API, Unreachable } from "./roll-api";
 
 export { deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, servicesApi, sourceLabel } from "./apps-services";
 import { followScreen, streamSse, type ScreenHandlers } from "./sse";
@@ -101,6 +104,8 @@ export interface Region {
   name: string;
   default: boolean;
   available: boolean;
+  /** As {@link Service}'s, for a project that has no app yet to say it. */
+  link_access?: LinkKind[];
 }
 
 /**
@@ -315,7 +320,7 @@ export interface Run {
   volume?: { mount: string; size_gb: number; /** Every instance mounts it: many instances, overlapping deploys. */ shared?: boolean; backups?: { every_hours: number; keep: number } };
   /** Metric alerts (`alert.*` events), over five minutes; each 0 is off. */
   /** log_match: text its output holds log_count times in five minutes (alert.log). */
-  alerts?: { memory_pct: number; error_pct: number; p95_ms: number; capacity_pct?: number; log_match?: string; log_count?: number; cpu_pct?: number; metrics?: MetricAlert[]; /** The last hour against the same hour of the week over four weeks: alert.anomaly. */ anomaly?: boolean; /** One route's 5xx share or p95 over five minutes: alert.route. */ routes?: RouteAlert[] };
+  alerts?: { memory_pct: number; error_pct: number; /** Set, it's judged instead of `slow_pct`. */ p95_ms: number; /** That share of ten minutes' requests, of at least 50, took longer than `slow_ms` to begin their answer (0 off). Not there: the server can't tell. */ slow_pct?: number; slow_ms?: number; capacity_pct?: number; log_match?: string; log_count?: number; cpu_pct?: number; metrics?: MetricAlert[]; /** The last hour against the same hour of the week over four weeks: alert.anomaly. */ anomaly?: boolean; /** One route's 5xx share or p95 over five minutes: alert.route. */ routes?: RouteAlert[] };
   /** Its service level objective: `objective`% of requests not 5xx (and of minutes under `latency_ms` at p95) over `window_days`; `alert.slo` when its budget burns fast. */
   slo?: Slo;
   /** Its own Prometheus endpoint, scraped every 15 s on each running instance (port: the app's own by default). */
@@ -396,6 +401,9 @@ export interface Scheduled {
   path?: string;
   timezone?: string;
   timeout_s?: number;
+  /** A command's run at its own size (0.25–8, 256–16384); absent, the service's. */
+  cpu?: number;
+  memory_mb?: number;
   /** `oidc`: a path's call carries roll's OIDC token for the service instead of `CRON_SECRET`. */
   auth?: "oidc";
 }
@@ -419,13 +427,17 @@ export interface EnvironmentSummary {
   active: { id: string; revision: string | null; created_at: number } | null;
   latest: { id: string; status: DeployStatus } | null;
   /** What wants its owner's eye: a crash loop, the project capped by its spend limit, paused, maintenance, its latest deploy failed. */
-  attention?: ("crash_loop" | "capped" | "paused" | "held" | "maintenance" | "deploy_failed")[];
+  attention?: ("crash_loop" | "capped" | "paused" | "held" | "maintenance" | "restoring" | "deploy_failed")[];
   /** Settings, variables, links or the project's secrets changed since the live deployment: a redeploy applies them. */
   needs_deploy: boolean;
   /** A preview's (made for a branch or a pull request). */
   ephemeral: boolean;
+  /** false: its schedules don't run. A service's list of environments leaves it out. */
+  scheduled?: false;
   /** Where it runs: its own `run.region`, else its service's, else the deployment's default (an older node leaves it out). */
   region?: string;
+  /** Its deploy freeze is on now: automatic deploys build to ready, a person's deploy needs the `X-Roll-Override: 1` header (admin). `until`: absent until somebody lifts it. */
+  frozen?: { until?: number; reason?: string };
 }
 
 /** A deleted service, kept stopped for a restore until `purge_at` (ms), then deleted for good. */
@@ -486,9 +498,15 @@ export interface Service {
   /** Connected to roll's GitHub App: fetches use its installation's tokens, deploys post statuses. */
   github: { installation: number; repo: string } | null;
   /** What it links (the canvas draws them). */
-  links?: { kind: LinkKind; ref: string }[];
+  links?: { kind: LinkKind; ref: string; access?: Link["access"] }[];
+  /** The kinds whose links take `access: "read" | "write"` here. A server from before says nothing. */
+  link_access?: LinkKind[];
   created_at: number;
   environments: EnvironmentSummary[];
+  /** Its project may not read its repository any more: what's live keeps running, and nothing new is built until another is chosen or somebody who reads it sends the same `source` again. */
+  source_unreadable?: true;
+  /** Only in the answer that made it or brought it back: it runs, but it couldn't be put on its project's canvas, and why. */
+  workspace_error?: string;
 }
 
 /** A project in one file (`POST /v1/apps/import`): a roll.toml's `[apps]` and `[databases]`, or a Compose file as them. */
@@ -519,7 +537,8 @@ export interface ProjectImport {
       environments?: Record<string, { branch: string | null; run: Partial<Record<EnvRunField, number>>; variables: Record<string, string> }>;
     }
   >;
-  databases: Record<string, { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" }>;
+  /** `access`: what the apps that link a bucket may do there, where the file says so. */
+  databases: Record<string, { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search"; access?: "read" | "write" }>;
 }
 
 /** A database or broker roll runs as a service (docs/apps/README.md, "MySQL", "MongoDB" and "RabbitMQ"). */
@@ -542,7 +561,7 @@ export interface NewService {
   /** A Git URL source's private repository login, before its branch is checked. */
   git_login?: { username: string; password: string };
   /** Resources to link before the first deploy (their variables are in it). */
-  links?: { kind: LinkKind; ref: string; prefix?: string }[];
+  links?: ({ kind: LinkKind; ref: string; prefix?: string } & Pick<Link, "indices" | "access">)[];
   /** A repo source: production follows it (default: the repo's default branch). */
   branch?: string;
   /** The site whose functions it runs ("Run its functions"): its edge paths go to this service, kept by id. */
@@ -652,20 +671,12 @@ export interface IpRule {
 export interface Pending {
   variables: { added: string[]; removed: string[]; changed: string[] } | null;
   run: string[];
+  /** What the live one runs with of each in `run`, null for none. A server that doesn't say leaves it out. */
+  was?: Record<string, unknown>;
   /** The project's secrets changed since the live deployment (roll secrets' digest); null: nothing to compare. */
   secrets?: boolean | null;
-}
-
-/** The changes as a line ("MODE changed, ADDED added, memory_mb"), or null when there are none to name. */
-export function describePending(p: Pending): string | null {
-  const parts = [
-    ...(p.variables?.changed ?? []).map((n) => `${n} changed`),
-    ...(p.variables?.added ?? []).map((n) => `${n} added`),
-    ...(p.variables?.removed ?? []).map((n) => `${n} removed`),
-    ...p.run.map((f) => `${f.replaceAll("_", " ")} set`),
-    ...(p.secrets ? ["the project's secrets changed"] : []),
-  ];
-  return parts.length ? parts.join(", ") : null;
+  /** The deployment whose code a redeploy asked for now runs: one on its way live, else the live one. Null while nothing is live; a server that doesn't say leaves it out. */
+  code?: { deployment: string; revision: string | null; status: DeployStatus } | null;
 }
 
 export interface FirewallRule {
@@ -827,14 +838,6 @@ export function parseRoutes(text: string): RouteRule[] {
     });
 }
 
-export function formatRoutes(rules: RouteRule[]): string {
-  return rules.map((r) => `${r.path} ${r.service}`).join("\n");
-}
-
-export function formatHeaders(rules: HeaderRule[]): string {
-  return rules.flatMap((r) => Object.entries(r.set).map(([k, v]) => `${r.replace ? "!" : ""}${r.path ? `${r.path} ` : ""}${k}: ${v}`)).join("\n");
-}
-
 export { parseAllowList } from "./allow-list";
 
 /** How an environment differs from another (`GET …/diff?from=`): never a value. */
@@ -879,9 +882,12 @@ export interface EnvironmentPut {
   /** `signed_in`: people signed in to roll who can open the project get in (alone, or with a token). */
   /** Who gets in: a link's token, people signed in to roll, or a password visitors type (8–200; replaces the whole of access). */
   /** `key_sha256`, `untrusted`: roll previews' own on its pv- environments (the operator's only). */
-  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean; bypass_issuers?: BypassIssuer[] | null } | null;
-  /** Creating it: start with this environment's variables. */
+  /** `keep`: the ways in that stay as they are, as roll has no copy of a link, a password or a bypass secret to send again (409 for one it doesn't have). */
+  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; keep?: ("token" | "password" | "bypass_sha256")[]; key_sha256?: string | null; untrusted?: boolean; bypass_issuers?: BypassIssuer[] | null } | null;
+  /** Creating it: start with this environment's variables. The answer's `not_copied` names what it didn't get. */
   variables_from?: string;
+  /** With data of its own made now: the protected Redis and search clusters to copy with what they hold, `redis:<id>`. Each asks `reveal` on it; without this they start empty. */
+  copies?: string[];
   wait_for_ci?: boolean;
   /** Deploy when the image's tag moves (an image service with a tag). */
   follow_tag?: boolean;
@@ -1021,12 +1027,17 @@ export interface Environment extends EnvironmentSummary {
   udp?: string;
   /** Its hostnames answer only visitors with its access token (a preview). */
   private: boolean;
+  /** While it's private: whether a link lets visitors in (`access.token`), and an automation's secret (`access.bypass_sha256`). A server from before says neither, and doesn't know `access.keep`. */
+  link?: boolean;
+  bypass?: boolean;
   /** A cron service's next scheduled run, once deployed. */
   next_run_at: number | null;
   /** How full its volume was when last measured (hourly), when it has one. */
   volume_used?: { bytes: number; at: number };
-  /** Its schedules as they stand: when each is next due, and the job it last started. */
-  schedules?: { name: string; next_run_at: number | null; last: { job: string; status: Job["status"]; started_at: number } | null; last_call?: { at: number; status?: number; ms: number; error?: string } }[];
+  /** The backup or restore of its volume that goes on now, else the last one and how it ended. */
+  volume_work?: VolumeWork;
+  /** Its schedules as the live deployment runs them: when each is next due, and the job it last started. `calling`: a path's call isn't answered yet. `failing_since`: its first failure since it last worked. An older server says neither, nor `schedule`. */
+  schedules?: { name: string; schedule?: string; timezone?: string; calling?: boolean; failing_since?: number; next_run_at: number | null; last: { job: string; status: Job["status"]; started_at: number } | null; last_call?: { at: number; status?: number; ms: number; error?: string } }[];
   /** Its instances keep crashing: three or more in the last ten minutes. */
   crash_loop: { crashes: number; last_at: number; last_error: string } | null;
   /** Its last cold start on the node serving it: the container up, then the app until it answered. */
@@ -1086,8 +1097,10 @@ export interface Environment extends EnvironmentSummary {
   callers?: string[];
   /** A preview's: CI's issuers whose OIDC tokens open it (`x-roll-preview-oidc`; roll previews sets them). */
   bypass_issuers?: BypassIssuer[];
-  /** What to act on: its own environment's `roll://` references kept before roll apps bound them
-   *  to who chose them, `VAR (roll://…): re-save this reference to keep it working…`. */
+  /** What to act on. First of the project's secrets: when none of them reach the service, why
+   *  (`VariablesStore.withheld`), or of one that takes the place of a link's variable, "DATABASE_URL
+   *  comes from the project's secrets, not from the linked database main". Then its own environment's `roll://` references kept before roll
+   *  apps bound them to who chose them, `VAR (roll://…): re-save this reference to keep it working…`. */
   notices?: string[];
   /** Visitors may type its password (`access.password`, never returned). */
   password?: boolean;
@@ -1108,18 +1121,20 @@ export interface Environment extends EnvironmentSummary {
       name?: string;
       /** Known to be masked under its resource's rules now; false: a copy of production's data in the clear, which keeps the environment an admin's. */
       masked: boolean;
+      /** It started empty: its Redis or search cluster is protected, and nobody who may open it said to copy it (`copies`). */
+      empty?: true;
     }[];
     /** Links the project's previews leave out: no copy of them here, never production's. */
     left_out: { kind: LinkKind; ref: string; why: string }[];
     /** Links whose branch failed (a mask failing or refusing), in roll previews' words: no copy of them here until a deploy makes one, and a deploy fails with this until then. */
     failed: { kind: LinkKind; ref: string; error: string }[];
   };
+  /** The answer to making it only: variables it didn't start with although the one it starts from has them. */
+  not_copied?: { name: string; why: string }[];
   /** Its links reach production's own data (no data of its own, on a service that links some): what it runs writes production's database. */
   shares_production_data?: true;
   /** With `shares_production_data`: what it links, none of which can have its own yet (a tasks tenant), so it keeps sharing. */
   cannot_branch?: string[];
-  /** false: its schedules don't run. */
-  scheduled?: false;
   /** A closed environment's interception (roll secrets' placeholders): requests filtered, placeholders swapped, the latest refusals. */
   intercepted?: { requests: number; swapped: number; refused?: string[] };
   /** A push deploys only once its commit's checks pass. */
@@ -1184,8 +1199,6 @@ export interface Environment extends EnvironmentSummary {
   /** When its config's token was last rotated: the address before it reads until a deploy made after it is live. */
   config_rotated_at?: number;
   freeze?: Freeze;
-  /** Its freeze is on now: automatic deploys build to ready, a person's deploy needs the `X-Roll-Override: 1` header (admin). */
-  frozen?: boolean;
   /** Its split test: a share of its visitors, kept by their bucket cookie, served by another environment. */
   split?: { environment: string; percent: number };
   /** Only in the answer to the PUT that added them: each new heartbeat's ping URL (shown once). */
@@ -1325,6 +1338,8 @@ export interface Deployment {
   trigger: DeployTrigger;
   /** Who asked: a push's commit author, the calling token ("operator" for the operator's); null when roll did it on its own. */
   actor: string | null;
+  /** The person behind it (`usr_…`), when one asked: with `roll login` or a token of theirs, `actor` names that. */
+  person?: string;
   revision: string | null;
   message: string;
   image: string | null;
@@ -1343,6 +1358,8 @@ export interface Deployment {
   pinned_at?: number;
   /** What the app or the build printed when it failed (the step, its last line): only shown here, never sent in a commit status or a notification. */
   error_detail?: string;
+  /** A failed one: asking why ([`explain`]) would be answered. */
+  explainable?: true;
   /** How to fix a failure roll knows (a private image's login, more memory, a lockfile): the setting and its command. */
   fix?: string;
   /** Pruned (older than its environment keeps): history only, its image gone, so it can't be rolled back to. */
@@ -1483,17 +1500,26 @@ export type LinkKind = "postgres" | "redis" | "bucket" | "stream" | "queue" | "n
 
 export interface Link {
   kind: LinkKind;
+  /** The resource's id (a bucket's and a queue's is its name). */
   ref: string;
+  /** What it's called now, where its product says; once it's `deleted`, what it was called when the project last had it. */
+  name?: string;
   prefix: string;
   vars: string[];
   /** A search link's key: only these indices (names or patterns). */
   indices?: string[];
-  /** A search link's key: read, or append (create documents on exact names); none: read and write. */
-  access?: "read" | "append";
+  /** A bucket link's key: read, or write (delete too). A search link's: read, or append (create documents on exact names); none: read and write. */
+  access?: "read" | "write" | "append";
   /** A credential of its own, which {@link appsApi.rotateLink} replaces. */
   rotates?: true;
   /** Its earlier credentials (a rotation's) still waiting to be revoked: how many. */
   revoking?: number;
+  /** A bucket link that only reads now: an earlier key that writes may still work, ending it failed and is tried again. */
+  old_key_works?: true;
+  /** Only in the answer that took writing away: the environments whose running app is without the bucket until its next deploy. */
+  cut_off?: string[];
+  /** It points to nothing the service's project has. No deploy goes live with it, and what starts again goes without its variables. */
+  deleted?: true;
 }
 
 /** A link's rotation: the redeploys it made, and the environments that keep the old credential until their next deploy. */
@@ -1525,6 +1551,8 @@ export interface TemplateTable {
   kind: "table" | "view" | "collection" | "queue" | "materialized_view" | "foreign_table" | (string & {});
   /** An estimate (a queue's messages); none for a view. */
   rows: number | null;
+  /** On its disk with its indexes (a queue's messages'); null where the server doesn't say. Absent from servers before it. */
+  bytes?: number | null;
 }
 
 export interface TemplateTables {
@@ -1683,6 +1711,8 @@ export interface VariablesStore {
   state: "apps" | "requested" | "moved" | "folder";
   available: boolean;
   request: string | null;
+  /** The project has secrets in this environment and none reach the service: why, never a name or a value. */
+  withheld?: string;
 }
 
 /** A deploy's or redeploy's answer: with `variables_move` when moving the environment's variables into roll secrets did something on the way. */
@@ -2013,8 +2043,9 @@ export interface Metrics {
   p50_ms: number[];
   p95_ms: number[];
   p99_ms: number[];
-  cpu: number[];
-  memory_bytes: number[];
+  /** Null, as `memory_bytes`: instances ran and nothing could measure them (Fargate). They're billed by their size. */
+  cpu: (number | null)[];
+  memory_bytes: (number | null)[];
   instances: number[];
   cold_starts: number[];
   cold_start_ms: number[];
@@ -2117,6 +2148,10 @@ export interface OpenAlert {
   closed_at?: number;
   acked: { by: string; at: number } | null;
   escalated_at: number | null;
+  /** A crash loop's last crash: it stays open after it until the app has shown it stays up. */
+  last_at?: number;
+  /** The deployment it's about; a crash loop's: the one that crashed last. */
+  deployment?: string;
 }
 
 export type NotifyEvent =
@@ -2168,6 +2203,8 @@ export type NotifyEvent =
   | "deploy.vulnerable"
   | "alert.slo"
   | "alert.csp"
+  /** Somebody sent a static site's form. */
+  | "form.submitted"
   /** A rotated link's old credential still not revoked after an hour of tries. */
   | "link.revoke_failed"
   /** The addresses services connect out from changed (data: project, ips, was). */
@@ -2202,10 +2239,15 @@ export type CopyFollow = {
   said: string | null;
 };
 
+export type CutoverLeft = { name: string; place: "environment" | "service_folder" | "project_secrets" | "link" };
 /** A cutover's answer: each step's outcome, in order, up to the first that failed. */
 export type CopyCutover = {
   id: string;
   ok: boolean;
+  /** Variables it took out, which led to the old database: also where a later step failed. The same name can stand in two places. */
+  removed?: CutoverLeft[];
+  /** Variables that still lead to the old database; null when they couldn't be read. */
+  still_old?: CutoverLeft[] | null;
   steps: { step: "maintenance" | "caught_up" | "sequences" | "source_quiet" | "ended" | "redeployed" | "serving" | "put_back"; ok: boolean; said: string }[];
 };
 
@@ -2258,6 +2300,10 @@ export interface DrainSettings {
   headers?: Record<string, string>;
 }
 
+/** At home in another project, said only to who sees that one (anyone else, and where it's at home
+ *  in none: `not_ours`), not on this project's canvas any more, or nothing has its id or name any more. */
+export type DrainStop = "elsewhere" | "not_ours" | "off_canvas" | "gone";
+
 export interface LogDrain {
   id: string;
   project: string;
@@ -2285,6 +2331,12 @@ export interface LogDrain {
   cluster?: string;
   /** A search drain's only: its logs data stream (`logs-roll.apps-<namespace>`). */
   stream?: string;
+  /** A search drain's only: for how many days its streams keep what they get (absent: it was made before roll wrote that down). */
+  retention_days?: number;
+  /** Why it's sent nothing, where the server says so. */
+  stopped?: DrainStop;
+  /** Lines it never got since it was made, and when the last were counted (unix ms): ones that didn't go after three tries, and the oldest past what it holds. */
+  dropped?: { lines: number; at: number };
   /** Only in the answer that made it. */
   secret?: string;
 }
@@ -2346,6 +2398,25 @@ export interface Backup {
   at: number;
   size: number;
 }
+/** A backup or a restore of a volume: it goes on by itself, one at a time (`Environment.volume_work`). */
+export interface VolumeWork {
+  id: string;
+  kind: "backup" | "restore";
+  /** Who asked for it; null for its own schedule's. */
+  actor: string | null;
+  /** The one it made (null until then), or the one it restores. */
+  backup: string | null;
+  /** The environment a restore's backup is of, when it's another. */
+  from?: string;
+  /** The backup a restore made of what was there. */
+  before?: string;
+  started_at: number;
+  /** Null while it goes on. */
+  finished_at: number | null;
+  /** A restore whose files can't be put in place yet: nothing runs until they are, and roll keeps trying. */
+  stuck?: { since: number; why: string };
+  error?: string;
+}
 
 /** An environment's private network into the customer's own (docs/apps/http-api.md, `…/private-network`). */
 export interface PrivateNetwork {
@@ -2395,6 +2466,10 @@ export interface Job {
   retries?: number;
   /** Tasks running at once. */
   parallelism?: number;
+  /** Who started it, as a deployment's: none for roll's own. */
+  actor?: string;
+  /** The schedule it's a run of, when it was due or run by hand. */
+  schedule?: string;
   status: RunStatus;
   exit_code: number | null;
   started_at: number;
@@ -2454,11 +2529,36 @@ function refusal(res: Response, data: { error?: string; code?: unknown } | null)
   return new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined);
 }
 
+/** `fetch` that says how much of `body` is there: only this older way of asking does. Closing the tab asks first. */
+const post = (to: string, init: RequestInit, body: Blob, sent: (share: number) => void) => {
+  const stay = (e: BeforeUnloadEvent) => e.preventDefault();
+  window.addEventListener("beforeunload", stay);
+  return new Promise<Response>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", to);
+    xhr.withCredentials = init.credentials === "include";
+    new Headers(init.headers).forEach((v, k) => xhr.setRequestHeader(k, v));
+    xhr.upload.onprogress = (e) => sent(e.total ? e.loaded / e.total : 0);
+    xhr.onload = () => resolve(new Response(xhr.responseText || null, { status: xhr.status, statusText: xhr.statusText }));
+    // Cloudflare turns away a body over 100 MB, in an answer a page can't read. `roll up` goes the same way.
+    xhr.onerror = () => reject(body.size > 100e6 ? new Error(`it's ${Math.round(body.size / 1e6)} MB packed, and 100 MB is the most that goes at once. Connect a repository in Settings to deploy it from there.`) : new Unreachable());
+    xhr.send(body);
+  }).finally(() => window.removeEventListener("beforeunload", stay));
+};
+
 export interface LogQuery {
   tail?: number;
   /** Runtime logs only: unix ms. */
   since?: number;
 }
+
+/** Goes past a deploy freeze. */
+const PAST = { "x-roll-override": "1" };
+
+/** An older server has an alert under its project, and lets it be taken only: not over from somebody, nor given back. */
+let onlyTaken = false;
+export const canPassAlerts = () => !onlyTaken;
+const older = (e: unknown) => noRoute(e) && (onlyTaken = true);
 
 export const appsApi = {
   ...servicesApi,
@@ -2500,16 +2600,17 @@ export const appsApi = {
   /** A roll.toml or Compose file read as a project (nothing made). */
   importProject: (file: ImportFile | { repo: string; revision?: string } | { git: string; branch?: string }) => call<ProjectImport>("POST", "/v1/apps/import", file),
 
-  /** Makes the service and places its card; a repo or an image source deploys to production at once. */
-  create: (body: NewService) => call<Service>("POST", "/v1/apps/services", body),
+  /** Makes the service and places its card; a repo or an image source deploys to production at once. In its project's address, because `/v1/apps/services` takes one only from roll's own admins. */
+  create: (body: NewService) =>
+    call<Service>("POST", `/v1/apps/projects/${enc(body.project)}/services`, body).catch((e: unknown) => madeAnyway(e, () => servicesApi.services(body.project), (s) => s.name === body.name)),
   service: (id: string) => call<Service>("GET", svc(id)),
   update: (id: string, patch: ServicePatch) => call<Service>("PATCH", svc(id), patch),
   /** Deletes it until it's restored (48 hours); a deleted service's delete deletes it for good. */
   /** 204 (null) for a delete; a deleted service's is for good, and says what became of its roll secrets folders when it had any. */
   remove: (id: string) =>
     call<{ secrets: { deleted: string[]; kept: { environment: string; kept: string }[] } } | null>("DELETE", svc(id)),
-  /** Move it to another project of the same owner (refused, naming them, while it's tied to its own). */
-  move: (id: string, project: string) => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[]; left_out?: string[] }>("POST", `${svc(id)}/move`, { project }),
+  /** Move it to another project of the same owner (refused, naming them, while it's tied to its own). `switch`: it runs with that project's secrets from then on, which it's refused without while it gets any (`secrets_switch`). */
+  move: (id: string, project: string, secrets?: "switch") => call<{ id: string; project: string; redeployed: { environment: string; deployment: string }[]; failed: { environment: string; error: string }[]; left_out?: string[] }>("POST", `${svc(id)}/move`, { project, secrets }),
   /** Offer it to a project of another owner, whose admin accepts it within 7 days. */
   offerTransfer: (id: string, project: string) => call<Transfer>("POST", `${svc(id)}/transfer`, { project }),
   serviceTransfers: (id: string) => call<Transfer[]>("GET", `${svc(id)}/transfers`),
@@ -2540,6 +2641,8 @@ export const appsApi = {
   /** Its sources, filters and headers (given ones replace; `headers` replaces them all); its URL and secret stay.
    *  `metrics`: a search drain's minutes on or off (on, for one without a metrics data stream, makes it). */
   updateDrain: (project: string, id: string, body: DrainSettings & { metrics?: boolean }) => call<LogDrain>("PATCH", `/v1/apps/projects/${enc(project)}/drains/${enc(id)}`, body),
+  /** One that's `stopped` goes into another cluster or bucket of the same kind, everything else kept (409 if it isn't stopped). */
+  moveDrain: (project: string, id: string, into: { search: string } | { bucket: string }) => call<LogDrain>("PATCH", `/v1/apps/projects/${enc(project)}/drains/${enc(id)}`, into),
   testDrain: (project: string, id: string) => call<{ ok: boolean; code: number | null; error: string | null }>("POST", `/v1/apps/projects/${enc(project)}/drains/${enc(id)}/test`),
   /** A static site's forms with submissions kept. */
   forms: (id: string, e: string) => call<SiteForm[]>("GET", `${env(id, e)}/forms`),
@@ -2570,7 +2673,22 @@ export const appsApi = {
    *  most `limit` (100) opened before the alert whose `seq` is `before`. */
   alerts: (project: string, q: { state?: "open" | "closed" | "all"; before?: number; limit?: number } = {}) => call<OpenAlert[]>("GET", `/v1/apps/projects/${enc(project)}/alerts${qs(q)}`),
   alert: (project: string, id: string) => call<OpenAlert>("GET", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}`),
-  ackAlert: (project: string, id: string) => call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(id)}/ack`),
+  /** Who took it first keeps it, unless `over` names them: 409 `stale` when somebody else has it by now. */
+  ackAlert: async (a: Pick<OpenAlert, "id" | "service" | "environment">, project: string, over?: string) => {
+    if (!onlyTaken)
+      try {
+        return await call<OpenAlert>("POST", `${env(a.service, a.environment)}/alerts/${enc(a.id)}/ack`, over ? { over } : undefined);
+      } catch (e) {
+        if (!older(e) || over) throw e;
+      }
+    return call<OpenAlert>("POST", `/v1/apps/projects/${enc(project)}/alerts/${enc(a.id)}/ack`);
+  },
+  /** Nobody has it any more, and its escalation starts again. */
+  unackAlert: (a: Pick<OpenAlert, "id" | "service" | "environment">) =>
+    call<OpenAlert>("DELETE", `${env(a.service, a.environment)}/alerts/${enc(a.id)}/ack`).catch((e: unknown) => {
+      older(e);
+      throw e;
+    }),
   /** The signed-in person's own email from the project (400 for the operator: no person). */
   myNotifications: (project: string) => call<MyNotifications>("GET", `/v1/apps/projects/${enc(project)}/notifications/me`),
   /** Replaces it: `{}` is everything again. */
@@ -2593,7 +2711,8 @@ export const appsApi = {
   visit: (id: string, e: string, to: string, state: string) => call<{ url: string }>("POST", `${env(id, e)}/visit`, { to, state }),
   removeEnvironment: (id: string, e: string) => call<null>("DELETE", env(id, e)),
 
-  deploy: (id: string, e: string, body: NewDeploy = {}) => call<DeployAnswer>("POST", `${env(id, e)}/deploys`, body),
+  /** `past`: also while its deploys are stopped (admin; the audit log keeps it). */
+  deploy: (id: string, e: string, body: NewDeploy = {}, past = false) => call<DeployAnswer>("POST", `${env(id, e)}/deploys`, body, past ? PAST : undefined),
   /** Newest first, 100 at most; `before` (the last one's `created_at`): the page after it. */
   /** An environment's deploys, newest first, narrowed by state, who made them, or their message or commit (`q`). */
   deploys: (id: string, e: string, before?: number, f: DeployFilter = {}) => call<Deployment[]>("GET", `${env(id, e)}/deploys${qs({ before, ...f })}`),
@@ -2623,7 +2742,7 @@ export const appsApi = {
   /** A static build's files as served, or one of them (`path`). */
   output: (id: string, e: string, d: string, path?: string) => call<{ files?: { path: string; bytes: number }[]; truncated?: boolean; path?: string; bytes?: number; text?: string }>("GET", `${dep(id, e, d)}/output${qs({ path })}`),
   pin: (id: string, e: string, d: string, on: boolean) => call<Deployment>(on ? "POST" : "DELETE", `${dep(id, e, d)}/pin`),
-  rollback: (id: string, e: string, d: string, keepVariables = false) => call<Deployment>("POST", `${dep(id, e, d)}/rollback`, keepVariables ? { keep_variables: true } : undefined),
+  rollback: (id: string, e: string, d: string, keepVariables = false, past = false) => call<Deployment>("POST", `${dep(id, e, d)}/rollback`, keepVariables ? { keep_variables: true } : undefined, past ? PAST : undefined),
   /** What a rollback to `d` with its data would rewind (`dry_run`): each database, the time it goes back to, whether the caller may. */
   rollbackPlan: (id: string, e: string, d: string) => call<DataRollbackPlan>("POST", `${dep(id, e, d)}/rollback`, { data: true, dry_run: true }),
   /** A rollback to `d` with its data: maintenance, each database rewound as the caller, the image, out of maintenance (it goes on in the background). */
@@ -2636,7 +2755,7 @@ export const appsApi = {
   /** A person's approval of a deployment waiting at ready; the last one needed puts it live. */
   approve: (id: string, e: string, d: string) => call<{ deployment: string; approved_by: string[]; needed: number; live: string | null; waiting?: string }>("POST", `${dep(id, e, d)}/approve`),
   /** The live image again with the current variables and settings: no build, same revision. */
-  redeploy: (id: string, e: string, body: { message?: string } = {}) => call<DeployAnswer>("POST", `${env(id, e)}/redeploy`, body),
+  redeploy: (id: string, e: string, body: { message?: string } = {}, past = false) => call<DeployAnswer>("POST", `${env(id, e)}/redeploy`, body, past ? PAST : undefined),
   pushStates: (id: string, e: string) => call<PushState[]>("GET", `${env(id, e)}/push`),
   /** A new `ROLL_CONFIG_URL` token (a leaked address): the old one reads until a deploy made after it is live. */
   rotateConfig: (id: string, e: string) => call<Environment>("POST", `${env(id, e)}/config/rotate`),
@@ -2685,10 +2804,11 @@ export const appsApi = {
   /** A new deploy hook (the old one stops working): its URL, shown once. */
   createHook: async (id: string, e: string) => `${ROLL_API}${(await call<{ path: string }>("POST", `${env(id, e)}/hook`)).path}`,
   removeHook: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/hook`),
-  backUp: (id: string, e: string) => call<Backup>("POST", `${env(id, e)}/volume/backups`),
+  /** Answered once it's started, as `restore` is: the environment's `volume_work` says how it ended. */
+  backUp: (id: string, e: string) => call<VolumeWork>("POST", `${env(id, e)}/volume/backups`),
   /** `from`: a backup of another environment of the service (seeding staging from production). */
   /** `b`: a backup's id, or `latest` (a preview's database seeded from its base's newest). */
-  restore: (id: string, e: string, b: string, from?: string) => call<Backup>("POST", `${env(id, e)}/volume/backups/${encodeURIComponent(b)}/restore`, from ? { from } : undefined),
+  restore: (id: string, e: string, b: string, from?: string) => call<VolumeWork>("POST", `${env(id, e)}/volume/backups/${encodeURIComponent(b)}/restore`, from ? { from } : undefined),
   cancel: (id: string, e: string, d: string) => call<Deployment>("POST", `${dep(id, e, d)}/cancel`),
   /** What a person says to a manual rollout waiting for them. */
   /** `share`: the step the caller saw it held at; a 409 once it's at another. */
@@ -2766,14 +2886,19 @@ export const appsApi = {
   /** Drops kept answers (`POST …/cache/purge`): some paths (a trailing `*` a prefix), some tags, or (neither) all of them. */
   purgeCache: (id: string, e: string, body: { paths?: string[]; tags?: string[] }) => call<{ purged: number }>("POST", `${env(id, e)}/cache/purge`, body),
   /** A folder's bundle (`lib/bundle.ts`, what `roll up` sends) deployed to an upload service. */
-  uploadDeploy: async (id: string, e: string, body: Blob, message?: string): Promise<Deployment> => {
-    const headers: Record<string, string> = { ...apiHeaders(), "content-type": "application/gzip" };
-    if (message) headers["x-roll-message"] = encodeURIComponent(message);
-    const res = await fetch(apiUrl(`${env(id, e)}/deploys`), withSession({ method: "POST", headers, body }));
-    onApiStatus(res.status);
-    const data = await res.json().catch(() => null);
-    if (!res.ok) throw refusal(res, data);
-    return data as Deployment;
+  uploadDeploy: async (id: string, e: string, body: Blob, message?: string, past = false, /** How much of it is there, 0 to 1. */ sent?: (share: number) => void): Promise<Deployment> => {
+    // Production asks for a recent sign-in: files are code from outside the service's source.
+    return withReauth(async () => {
+      const headers: Record<string, string> = { ...apiHeaders(), "content-type": "application/gzip", ...(past && PAST) };
+      if (message) headers["x-roll-message"] = encodeURIComponent(message);
+      const to = apiUrl(`${env(id, e)}/deploys`);
+      const init = withSession({ method: "POST", headers, body });
+      const res = await (sent ? post(to, init, body, sent) : fetch(to, init));
+      onApiStatus(res.status);
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw refusal(res, data);
+      return data as Deployment;
+    });
   },
   metrics: (id: string, e: string, minutes = 60) => call<Metrics>("GET", `${env(id, e)}/metrics${qs({ minutes })}`),
   /** Who's signed in to a gated environment now, newest first. */
@@ -2799,7 +2924,9 @@ export const appsApi = {
   run: (id: string, e: string, r: string) => call<CronRun>("GET", `${env(id, e)}/runs/${encodeURIComponent(r)}`),
   cancelRun: (id: string, e: string, r: string) => call<CronRun>("POST", `${env(id, e)}/runs/${encodeURIComponent(r)}/cancel`),
   jobs: (id: string, e: string) => call<Job[]>("GET", `${env(id, e)}/jobs`),
-  startJob: (id: string, e: string, body: { command: string; timeout_s?: number; tasks?: number; retries?: number; parallelism?: number }) => call<Job>("POST", `${env(id, e)}/jobs`, body),
+  startJob: (id: string, e: string, body: { command: string; timeout_s?: number; tasks?: number; retries?: number; parallelism?: number; cpu?: number; memory_mb?: number }) => call<Job>("POST", `${env(id, e)}/jobs`, body),
+  /** Runs a schedule now, as the live deployment has it: its command as a job (`last`), or its path called (`calling`). */
+  runSchedule: (id: string, e: string, name: string) => call<NonNullable<Environment["schedules"]>[number]>("POST", `${env(id, e)}/schedules/${enc(name)}/run`),
   job: (id: string, e: string, j: string) => call<Job>("GET", `${env(id, e)}/jobs/${encodeURIComponent(j)}`),
   cancelJob: (id: string, e: string, j: string) => call<Job>("POST", `${env(id, e)}/jobs/${encodeURIComponent(j)}/cancel`),
   /** A preview's failed, cancelled or skipped seed run again: now, or after the next deploy goes live (`now`). */
@@ -2823,7 +2950,7 @@ export const appsApi = {
 
   /** A shell in a running instance over HTTP (a browser can't send the token on a WebSocket). */
   /** `instance`: that one (default: one that's running, or a woken one). */
-  openShell: (id: string, e: string, body: { cols: number; rows: number; instance?: string; console?: boolean; command?: string; cpu?: number; memory_mb?: number }) => call<{ id: string }>("POST", `${env(id, e)}/shell/sessions`, body),
+  openShell: (id: string, e: string, body: { cols: number; rows: number; instance?: string; console?: boolean; command?: string; cpu?: number; memory_mb?: number; /** With `console`: another kept deployment's image and settings. */ deployment?: string }) => call<{ id: string }>("POST", `${env(id, e)}/shell/sessions`, body),
   /** The environment's last finished minute as Prometheus text, for a scraper with a token that may read it. */
   prometheusUrl: (id: string, e: string) => `${ROLL_API}${env(id, e)}/metrics?format=prometheus`,
   shellKeys: (id: string, e: string, sh: string, data: string) => call<null>("POST", `${env(id, e)}/shell/sessions/${encodeURIComponent(sh)}/keys`, { data }),
@@ -2890,6 +3017,10 @@ export function followChanges(service: string, opts: ChangeFollower): () => void
         shared.open = open;
         for (const f of [...followers]) f.onOpen?.(open);
       },
+      // The next one who follows it asks afresh.
+      onStopped: () => {
+        if (changeStreams.get(service)?.followers === followers) changeStreams.delete(service);
+      },
       onEvent: (e) => {
         if (e.event === "changed") for (const f of [...followers]) f.onChange();
       },
@@ -2916,7 +3047,7 @@ export function followLog(
     | { build: { service: string; env: string; deployment: string } }
     | { job: { service: string; env: string; job: string } }
     | { run: { service: string; env: string; run: string } },
-  opts: { tail?: number; onLine: (l: LogLine) => void; onReset: () => void; onOpen?: (open: boolean) => void; onEnd?: () => void },
+  opts: { tail?: number; onLine: (l: LogLine) => void; onReset: () => void; onOpen?: (open: boolean) => void; onEnd?: () => void; /** Refused twice: nothing more comes, and it isn't asked again. */ onStopped?: (status: number) => void },
 ): () => void {
   const path =
     "runtime" in kind
@@ -2936,6 +3067,7 @@ export function followLog(
       if (open) opts.onReset();
       opts.onOpen?.(open);
     },
+    onStopped: opts.onStopped,
     onEvent: (e) => {
       // A build's, a job's or a run's log ended: nothing more comes, so no reconnect (one would
       // read it all again).
@@ -2958,57 +3090,24 @@ export function followLog(
 
 export type Tone = "busy" | "ok" | "error" | "muted";
 
-/** A deployment's own URL (`<id>--<slug>`), from its environment's: a web service's built deployment runs there, whatever is live. */
-export function deploymentUrl(envUrl: string | null | undefined, deployment: string): string | null {
-  if (!envUrl) return null;
-  try {
-    const u = new URL(envUrl);
-    u.hostname = `${deployment.replace(/^dep_/, "")}--${u.hostname}`;
-    return u.toString().replace(/\/$/, "");
-  } catch {
-    return null;
-  }
-}
-
 const STEP_LABEL: Record<string, string> = { build: "Build", release_wait: "Waiting for release", pre_deploy: "Pre-deploy", rollout: "Rollout", live: "Live", failed: "Failed" };
 
-/** A deployment's steps as label and duration: queued until the first, each until the next; the last (live, failed) has none. `now` closes a step still running. */
-export function stepDurations(d: Pick<Deployment, "created_at" | "steps">, now = Date.now()): { label: string; ms: number | null }[] {
+/** A deployment's steps as label and duration: queued until the first, each until the next; the last (live, failed) has none. `now` closes a step still running. One that was ready and went live later, as after somebody's approval, has the time between as "Ready". */
+export function stepDurations(d: Pick<Deployment, "created_at" | "steps"> & { finished_at?: number | null }, now = Date.now()): { label: string; ms: number | null }[] {
   const steps = d.steps ?? [];
   if (!steps.length) return [];
   const out: { label: string; ms: number | null }[] = [{ label: "Queued", ms: steps[0].at - d.created_at }];
   steps.forEach((s, i) => {
     const end = steps[i + 1]?.at ?? (s.step === "live" || s.step === "failed" ? null : now);
-    out.push({ label: STEP_LABEL[s.step] ?? (s.step.startsWith("canary_") ? `${s.step.slice(7)}% of requests` : s.step), ms: end === null ? null : end - s.at });
+    const ready = d.finished_at && end && d.finished_at > s.at && d.finished_at < end ? d.finished_at : undefined;
+    out.push({ label: STEP_LABEL[s.step] ?? (s.step.startsWith("canary_") ? `${s.step.slice(7)}% of requests` : s.step), ms: end === null ? null : (ready ?? end) - s.at });
+    if (ready) out.push({ label: "Ready", ms: end! - ready });
   });
   return out;
 }
 
-const RUN: Record<RunStatus, { label: string; tone: Tone }> = {
-  running: { label: "Running", tone: "busy" },
-  succeeded: { label: "Succeeded", tone: "ok" },
-  failed: { label: "Failed", tone: "error" },
-  timed_out: { label: "Timed out", tone: "error" },
-  canceled: { label: "Canceled", tone: "muted" },
-  skipped: { label: "Skipped", tone: "muted" },
-};
-
-export const runStatus = (s: RunStatus) => RUN[s];
-
 /** Still on its way: queued, building or rolling out. */
 export const isPending = (s: DeployStatus) => deployStatus(s).tone === "busy";
-
-export const TRIGGER_LABEL: Record<DeployTrigger, string> = {
-  push: "Push",
-  manual: "Manual",
-  rollback: "Rollback",
-  upload: "roll up",
-  api: "API",
-  settings: "Redeploy",
-  promote: "Promote",
-};
-
-export const shortSha = (sha: string | null | undefined) => (sha ? sha.slice(0, 7) : "");
 
 /** A build's signed provenance as the API answers it: a DSSE envelope, its in-toto statement base64 in `payload`. */
 export interface ProvenanceEnvelope {

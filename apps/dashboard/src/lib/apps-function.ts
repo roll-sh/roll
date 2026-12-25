@@ -135,19 +135,19 @@ export async function functionBundle(files: FunctionFile[]): Promise<Blob> {
 }
 
 /** Save: the files (a package.json written for their imports: {@link withImports}) uploaded to `env` and deployed; refused first when they aren't a function. The files as sent. */
-export async function deployFunction(service: string, env: string, files: FunctionFile[], message = "Saved in the editor"): Promise<{ deployment: Deployment; files: FunctionFile[] }> {
+export async function deployFunction(service: string, env: string, files: FunctionFile[], message = "Saved in the editor", past = false): Promise<{ deployment: Deployment; files: FunctionFile[] }> {
   const sent = withImports(files);
   const bad = functionProblem(sent);
   if (bad) throw new Error(bad);
-  return { deployment: await appsApi.uploadDeploy(service, env, await functionBundle(sent), message), files: sent };
+  return { deployment: await appsApi.uploadDeploy(service, env, await functionBundle(sent), message, past), files: sent };
 }
 
-/** New → Function: an upload service built by the functions builder, its first files deployed to production; with `schedule` (five cron fields) a cron service whose runs call it once. */
-export async function makeFunction(project: string, name: string, files: FunctionFile[], spot?: { x: number; y: number }, schedule?: string): Promise<{ service: Service; deployment: Deployment }> {
+/** New → Function: an upload service built by the functions builder, its first files deployed to production, joined to `links` from its first start; with `schedule` (five cron fields) a cron service whose runs call it once. */
+export async function makeFunction(project: string, name: string, files: FunctionFile[], spot?: { x: number; y: number }, schedule?: string, links?: Service["links"]): Promise<{ service: Service; deployment: Deployment }> {
   const bad = functionProblem(files);
   if (bad) throw new Error(bad);
   const run = schedule ? { type: "cron" as const, schedule } : { port: 8080 };
-  const service = await appsApi.create({ project, name, source: { kind: "upload", function: true }, build: { builder: "functions" }, run, ...spot });
+  const service = await appsApi.create({ project, name, source: { kind: "upload", function: true }, build: { builder: "functions" }, run, ...(links?.length && { links }), ...spot });
   return { service, deployment: (await deployFunction(service.id, "production", files, "Made in the dashboard")).deployment };
 }
 
@@ -162,14 +162,4 @@ export function parseHeaders(text: string): Record<string, string> | string {
     out[name] = line.slice(at + 1).trim();
   }
   return out;
-}
-
-/** An answer's body as the panel shows it: JSON indented when it says it's JSON and came whole, else as it came. */
-export function shownBody(headers: Record<string, string>, body: string, truncated: boolean): string {
-  if (truncated || !/\bjson\b/i.test(headers["content-type"] ?? "")) return body;
-  try {
-    return JSON.stringify(JSON.parse(body), null, 2);
-  } catch {
-    return body;
-  }
 }

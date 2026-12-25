@@ -102,6 +102,11 @@ pub trait Grants: Send + Sync + std::fmt::Debug {
     fn offers(&self, action: Action, at: &Scope<'_>) -> bool {
         self.allows(action, at)
     }
+    /// Looks up now what its rules ask about `project` ([`Protected::know`]), for a caller who is
+    /// first asked inside a read or a write.
+    fn know(&self, project: &str) {
+        let _ = project;
+    }
     /// The one project the caller is limited to, if any (`whoami`, and the CLI's default).
     fn project(&self) -> Option<&str> {
         None
@@ -197,33 +202,53 @@ pub fn owns_repo(code_owner: Option<&str>, repo: &str) -> bool {
 
 /// Which of a project's environments are protected, as roll secrets has them now: what a rule
 /// limited to unprotected environments (`roll_auth::scope::Rule::unprotected`, a developer's
-/// default) reaches. Asked once per environment for one request's checks, never kept past it.
+/// default) reaches. Looked up once per project for one request's checks, never kept past it.
 #[derive(Clone, Default)]
 pub struct Protected {
     lookup: Option<Lookup>,
     seen: std::sync::Arc<std::sync::Mutex<Seen>>,
 }
 
-/// Whether `(project, env)` is protected (`None`: not known).
-type Lookup = std::sync::Arc<dyn Fn(&str, &str) -> Option<bool> + Send + Sync>;
-/// What one request asked already, by `(project, env)`.
-type Seen = std::collections::HashMap<(String, String), Option<bool>>;
+/// A project's environments, and whether each is protected (`None`: couldn't be read).
+type Lookup = std::sync::Arc<dyn Fn(&str) -> Option<Envs> + Send + Sync>;
+/// By slug (`None`: not known, there's none of that name).
+type Envs = std::collections::HashMap<String, Option<bool>>;
+/// What one request looked up already, by project.
+type Seen = std::collections::HashMap<String, Option<Envs>>;
 
 impl Protected {
-    pub fn of(f: impl Fn(&str, &str) -> Option<bool> + Send + Sync + 'static) -> Protected {
+    pub fn of(f: impl Fn(&str) -> Option<Envs> + Send + Sync + 'static) -> Protected {
         Protected { lookup: Some(std::sync::Arc::new(f)), seen: Default::default() }
+    }
+
+    /// Look `project`'s environments up, unless this request did. The first question about a
+    /// project does it, and a route asks one before it reads anything: a caller asked inside a
+    /// read (each row's environment) then needs no second connection, which that read would hold
+    /// the first one for (on Postgres, enough of them at once wait until they give up).
+    pub fn know(&self, project: &str) {
+        let Some(f) = &self.lookup else { return };
+        if !self.seen.lock().expect("protected").contains_key(project) {
+            let envs = f(project);
+            self.seen.lock().expect("protected").entry(project.to_string()).or_insert(envs);
+        }
     }
 
     /// Whether `project`'s environment `env` is protected (`None`: not known).
     pub fn get(&self, project: &str, env: &str) -> Option<bool> {
-        let f = self.lookup.as_ref()?;
-        let key = (project.to_string(), env.to_string());
-        if let Some(v) = self.seen.lock().expect("protected").get(&key) {
-            return *v;
+        self.know(project);
+        let known = |seen: &Seen| match seen.get(project) {
+            Some(Some(envs)) => envs.get(env).copied(),
+            _ => Some(None),
+        };
+        if let Some(p) = known(&self.seen.lock().expect("protected")) {
+            return p;
         }
-        let v = f(project, env);
-        self.seen.lock().expect("protected").insert(key, v);
-        v
+        // Made since, maybe by this request.
+        let p = self.lookup.as_ref()?(project).and_then(|now| now.get(env).copied().flatten());
+        if let Some(Some(envs)) = self.seen.lock().expect("protected").get_mut(project) {
+            envs.insert(env.to_string(), p);
+        }
+        p
     }
 }
 
@@ -280,6 +305,10 @@ impl Grants for Within {
     }
     fn offers(&self, action: Action, at: &Scope<'_>) -> bool {
         self.1.offers(action, at) && self.0.offers(action, at)
+    }
+    fn know(&self, project: &str) {
+        self.0.know(project);
+        self.1.know(project);
     }
     fn project(&self) -> Option<&str> {
         self.0.project().or_else(|| self.1.project())
@@ -360,6 +389,9 @@ struct Narrowed(std::sync::Arc<dyn Grants>, Except);
 impl Grants for Narrowed {
     fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
         self.1.allows(action, at) && self.0.allows(action, at)
+    }
+    fn know(&self, project: &str) {
+        self.0.know(project);
     }
     fn project(&self) -> Option<&str> {
         self.0.project()
@@ -643,6 +675,11 @@ pub struct Minted {
 pub struct GrantGrants(pub roll_auth::Grant, pub Protected);
 
 impl GrantGrants {
+    /// Whether one of its rules leaves protected environments out.
+    fn asks_protected(&self) -> bool {
+        self.0.scope.0.iter().any(|r| r.unprotected)
+    }
+
     /// What `action` at `at` is on, as rolld's gate saw it: the project is also its id, so a rule
     /// naming it by id (`{id: "prj_…"}`, as the builder and Tighten write it) reaches it as one
     /// naming the project does.
@@ -654,12 +691,21 @@ impl GrantGrants {
         // One about the project as a whole (`Scope::whole`) needs a rule over all of it.
         // A scanner's check (`scan`) matches per environment and folder the same way.
         let filtered = at.env.is_none() && matches!(action, scope::Action::Read | scope::Action::Scan) && !at.whole;
-        let protected = at.env.and_then(|e| self.1.get(at.project, e));
+        // Only a rule that leaves protected environments out asks which they are, and from the
+        // first question about the project on ([`Protected::know`]).
+        self.know(at.project);
+        let protected = self.asks_protected().then_some(at.env).flatten().and_then(|e| self.1.get(at.project, e));
         scope::Resource { product: "secrets".into(), id: Some(at.project.into()), project: Some(at.project.into()), environment: at.env.map(Into::into), protected, path: at.path.map(Into::into), filters_itself: filtered, key: at.key.map(Into::into), filters_keys: at.by_key, ..Default::default() }
     }
 }
 
 impl Grants for GrantGrants {
+    fn know(&self, project: &str) {
+        if self.asks_protected() {
+            self.1.know(project);
+        }
+    }
+
     fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
         let action = scope_action(action);
         // `ask` pauses a whole request at the gate; inside the product it's a no.

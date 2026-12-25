@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attention, fleet, mapBox, nextSteps, spendByKind, tally } from "./home-overview";
+import { changePills, fleet, mapBox, nextSteps, tally } from "./home-overview";
 import type { ResourceKind, WorkspaceProject } from "./workspace-api";
 import { CARD_H, CARD_W, type ResourceState, type ResourceView } from "./workspace-resources";
 
@@ -27,13 +27,10 @@ const project = (id: string, ...resources: [ResourceKind, string][]): WorkspaceP
 });
 
 describe("Home's overview", () => {
-  it("says what's failing before what waits for a deploy, each in its project", () => {
+  it("says what waits for a deploy in each project, and how many run", () => {
     const inv = inventory(view("service", "web", "failed"), view("service", "api", "online", { toDeploy: ["production", "staging"] }), view("redis", "cache", "idle"));
-    const wants = attention([project("shop", ["service", "api"], ["redis", "cache"]), project("blog", ["service", "web"])], inv);
-    expect(wants.map((w) => [w.tone, w.text, w.href])).toEqual([
-      ["danger", "web in blog: crashing", "/dashboard/projects/blog"],
-      ["accent", "2 changes to deploy in shop", "/dashboard/projects/shop"],
-    ]);
+    const wants = changePills([project("shop", ["service", "api"], ["redis", "cache"]), project("blog", ["service", "web"])], inv);
+    expect(wants.map((w) => [w.tone, w.text, w.href])).toEqual([["plain", "2 changes to deploy in shop", "/dashboard/projects/shop"]]);
     expect(tally(inv.values())).toEqual({ total: 3, running: 1, asleep: 1, failing: 1 });
   });
 
@@ -46,26 +43,16 @@ describe("Home's overview", () => {
     ]);
   });
 
-  it("adds the month's spend up by product, only for what's in a project", () => {
-    const spend = new Map<string, number | null>([
-      ["redis:a", 2],
-      ["redis:b", 3.5],
-      ["bucket:files", 9],
-      ["nosql:loose", 100],
-      ["stream:s", null],
-    ]);
-    expect(spendByKind([project("shop", ["redis", "a"], ["bucket", "files"], ["stream", "s"]), project("blog", ["redis", "b"])], spend)).toEqual([
-      { kind: "bucket", usd: 9 },
-      { kind: "redis", usd: 5.5 },
-      { kind: "stream", usd: 0 },
-    ]);
-  });
-
   it("ticks a setup step from what exists", () => {
     const done = (steps: ReturnType<typeof nextSteps>) => steps.filter((s) => s.done).map((s) => s.key);
-    expect(done(nextSteps([], new Map(), null))).toEqual([]);
+    expect(done(nextSteps([], new Map(), false))).toEqual([]);
     expect(done(nextSteps([project("shop")], new Map(), false))).toEqual(["project"]);
-    expect(done(nextSteps([project("shop", ["repo", "me/shop"])], inventory(view("repo", "me/shop")), true))).toEqual(["project", "resource", "repo", "agent"]);
+    expect(done(nextSteps([project("shop", ["repo", "me/shop"])], inventory(view("repo", "me/shop")), true))).toEqual(["project", "repo", "agent"]);
+    // An app has its code from somewhere.
+    const shop = project("shop", ["service", "svc_a"]);
+    expect(done(nextSteps([shop], inventory(view("service", "svc_a")), false))).toEqual(["project", "repo"]);
+    // Only looking at somebody's project is no start of one's own.
+    expect(done(nextSteps([{ ...shop, role: "viewer" }], inventory(view("service", "svc_a")), false))).toEqual([]);
   });
 
   it("keeps every card inside a project's small map", () => {

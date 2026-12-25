@@ -1,7 +1,7 @@
 // Tests of the dashboard's migration from Elasticsearch or OpenSearch (vitest).
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { aliasOffer, defaultDest, destProblem, displayHost, droppedByReason, mergeStarted, migrateRefusal, nextSteps, notMappedCount, replaceRow, sinceProblem, notMappedGroups, partial, plainHttpWarning, queuedPicks, queueRetryDelay, retryableStart, shouldStartQueued, sourceFrom, sourceProblem, taskPoll, taskProgress, type MigrateStarted, type SaasPlan, type SourceForm } from "./search-migrate";
+import { aliasOffer, defaultDest, displayHost, droppedByReason, mergeStarted, nextSteps, replaceRow, sinceProblem, plainHttpWarning, queuedPicks, queueRetryDelay, retryableStart, shouldStartQueued, sourceFrom, sourceProblem, taskPoll, taskProgress, type MigrateStarted, type SaasPlan, type SourceForm } from "./search-migrate";
 
 const form = (f: Partial<SourceForm>): SourceForm => ({ host: "https://es.example:9243", auth: "api_key", apiKey: "", username: "", password: "", ...f });
 
@@ -21,10 +21,6 @@ test("copies get free, valid names", () => {
   const taken = new Set(["logs", "logs-migrated"]);
   assert.equal(defaultDest("products", taken), "products");
   assert.equal(defaultDest("logs", taken), "logs-migrated-2");
-  assert.match(destProblem("Logs", taken, []) ?? "", /lowercase/);
-  assert.match(destProblem("logs", taken, []) ?? "", /exists/);
-  assert.match(destProblem("a", taken, ["a"]) ?? "", /same name/);
-  assert.equal(destProblem("fresh", taken, ["other"]), null);
 });
 
 test("a task's progress, end and failure", () => {
@@ -62,15 +58,13 @@ test("an alias is offered under the remote's name when the copy got another one"
   );
 });
 
-test("a task _tasks no longer knows is lost, and its partial copy can go", () => {
+test("a task _tasks no longer knows is lost", () => {
   assert.deepEqual(taskPoll(404, '{"error":{"type":"resource_not_found_exception"}}'), { kind: "lost" });
   assert.deepEqual(taskPoll(502, "bad gateway"), { kind: "retry" });
   assert.deepEqual(taskPoll(200, "not json"), { kind: "retry" });
   const p = taskPoll(200, '{"completed":false,"task":{"status":{"total":10,"created":4}}}');
   assert.equal(p.kind, "task");
   if (p.kind === "task") assert.equal(taskProgress(p.body).copied, 4);
-  assert.ok(partial("lost") && partial("failed") && partial("cancelled"));
-  assert.ok(!partial("done") && !partial("running"));
 });
 
 test("copies past the free task slots wait, and start as earlier ones end", () => {
@@ -110,16 +104,10 @@ test("Algolia, Typesense and Meilisearch send their own fields, and only those",
   assert.equal(sourceProblem(form({ kind: "meilisearch", host: "http://ms.example:7700" })), null);
   assert.deepEqual(sourceFrom(form({ kind: "opensearch", apiKey: "k" })), { kind: "opensearch", host: "https://es.example:9243", api_key: "k" });
 
-  const plan = { not_mapped: [{ kind: "rule", name: "r1", reason: "x" }, { kind: "setting", name: "ranking", reason: "y" }], not_mapped_more: 3 } as SaasPlan;
-  assert.deepEqual(notMappedGroups(plan).map((g) => g.kind), ["setting", "rule"]);
-  assert.equal(notMappedCount(plan), 5);
-
   // A key sent over plain http is said to be readable; https and Algolia say nothing.
   assert.match(plainHttpWarning(form({ kind: "meilisearch", host: "http://ms.example:7700" })) ?? "", /unencrypted/);
   assert.equal(plainHttpWarning(form({ kind: "typesense", host: "https://x.a1.typesense.net" })), null);
   assert.equal(plainHttpWarning(form({ kind: "elasticsearch", host: "http://es.example" })), null);
-  assert.match(migrateRefusal(403, "forbidden"), /admin/);
-  assert.equal(migrateRefusal(400, "bad"), "bad");
 });
 
 test("a copy's row offers resume when it stopped, and catch up and cutover once done", () => {

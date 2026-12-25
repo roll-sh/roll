@@ -2,7 +2,7 @@ import { createRootRoute, HeadContent, isNotFound, Outlet, Scripts, useRouter } 
 import { lazy, Suspense, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import geistMono from "@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2?url";
 import geistSans from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
-import { RouteBusy } from "@/components/loading";
+import { RouteBusy } from "@/components/nav-progress";
 import { MarkStateProvider } from "@/components/mark-state";
 import { shellPresence } from "@/lib/bots-panel";
 import { NotFound } from "@/components/not-found";

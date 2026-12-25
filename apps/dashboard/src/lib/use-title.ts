@@ -11,7 +11,8 @@ import { titled } from "./head";
 export function useTitle(title: string | null | undefined) {
   useEffect(() => {
     if (!title) return;
-    const want = titled(title);
+    // As the browser gives it back. A name with two spaces in it would never be the same, and be written forever.
+    const want = titled(title).replace(/\s+/g, " ").trim();
     const keep = () => {
       if (document.title !== want) document.title = want;
     };

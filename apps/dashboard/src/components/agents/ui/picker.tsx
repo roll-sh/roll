@@ -87,6 +87,9 @@ interface Common {
   className?: string;
   /** Show ids in mono (a value that's an id, not a name). */
   mono?: boolean;
+  /** One value only: short of room the trigger is just this picture, and says the name to a screen reader. The caller's
+   *  classes say when: `only` leaves the picture alone, `hidden` hides it while the name shows. */
+  face?: { picture: ReactNode; only: string; hidden: string };
 }
 
 export type PickerProps = Common &
@@ -214,7 +217,7 @@ type Row =
   | { kind: "variable"; key: string; variable: PickerVariable };
 
 export function Picker(props: PickerProps) {
-  const { label, placeholder, searchPlaceholder, options, source, extras = [], extrasGroup, custom, onCreate, noun, variables, recents, disabled, error, className, mono } = props;
+  const { label, placeholder, searchPlaceholder, options, source, extras = [], extrasGroup, custom, onCreate, noun, variables, recents, disabled, error, className, mono, face } = props;
   const values: readonly string[] = props.multiple ? props.value : props.value ? [props.value] : [];
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -389,9 +392,10 @@ export function Picker(props: PickerProps) {
         ) : (
           <PopoverPrimitive.Trigger
             disabled={disabled}
-            aria-label={label}
-            className={cn(field, "flex min-h-8 w-full cursor-pointer items-center gap-2 pe-7 text-left outline-none data-disabled:opacity-60", error && "border-danger/50", props.clearable && props.value && "pe-12")}
+            aria-label={face && props.value ? `${label}: ${optionFor(props.value)?.label ?? props.value}` : label}
+            className={cn(field, "flex min-h-8 w-full cursor-pointer items-center gap-2 pe-7 text-left outline-none data-disabled:opacity-60", error && "border-danger/50", props.clearable && props.value && "pe-12", face?.only)}
           >
+            {face && <span className={face.hidden}>{face.picture}</span>}
             {props.value ? <OneValue value={props.value} option={optionFor(props.value)} pending={resolved.pending(props.value)} mono={mono} /> : <span className="truncate text-subtle">{placeholder ?? `Pick ${label.toLowerCase()}`}</span>}
             <ChevronDown aria-hidden className="pointer-events-none absolute end-2.5 size-3.5 text-subtle" />
           </PopoverPrimitive.Trigger>
@@ -636,8 +640,8 @@ function OneValue({ value, option, pending, mono }: { value: string; option: Pic
   return (
     <span className="flex min-w-0 flex-1 items-center gap-2">
       <Lead option={option} />
-      {/* The name keeps its room; the hint gets what's left. */}
-      <span className="min-w-0 max-w-full shrink-0 truncate">{option.label}</span>
+      {/* The name keeps its room (the hint starts from none and gets what's left), and ends before the arrow. */}
+      <span className="min-w-0 truncate">{option.label}</span>
       {option.hint && <span className="min-w-0 flex-1 truncate text-[11.5px] text-subtle">{option.hint}</span>}
     </span>
   );

@@ -46,7 +46,7 @@ export function SignOff({ p, onChange }: { p: Preview; onChange: (p: Preview) =>
     }
   };
   return (
-    <div className="mb-3 text-[11.5px]" data-section="sign-off">
+    <div className="mb-3 text-[13px]" data-section="sign-off">
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-medium text-fg">Sign-off</span>
         <span className="text-muted">{said(s)}</span>

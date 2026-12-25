@@ -113,7 +113,8 @@ pub struct Row {
     /// too: some of its tools (`{"id": "mcpu_1", "index": "search,get_*"}`).
     pub index: Option<&'static str>,
     /// What goes before [`Row::index`]'s value to make the index's name (search's judgment
-    /// lists: `{name}` is index `roll-judgments-<name>`).
+    /// lists: `{name}` is index `roll-judgments-<name>`). Without a [`Row::index`] it's the whole
+    /// name: a route about one part that's always called the same ([`Row::part`]).
     pub index_prefix: &'static str,
     /// The product answers only what the caller's grant reaches per environment and path (secrets'
     /// health and leak scan): rules limited to some environments or paths match it too.
@@ -740,6 +741,11 @@ impl Row {
         self.index_prefix = prefix;
         self
     }
+    /// See [`Row::index_prefix`].
+    const fn part(mut self, name: &'static str) -> Row {
+        self.index_prefix = name;
+        self
+    }
     const fn copies_from(mut self, from: CopyFrom) -> Row {
         self.copies_from = Some(from);
         self
@@ -804,6 +810,11 @@ pub fn workspace_kind(product: &str) -> Option<&'static str> {
         "mcp" => "mcp_upstream",
         _ => return None,
     })
+}
+
+/// The row that makes one of `product`'s resources in a project, for the products a canvas has.
+pub(crate) fn creates(product: &str) -> Option<&'static Row> {
+    ROWS.iter().find(|r| r.product == product && r.method == "POST" && matches!(r.target, Tgt::Create { .. }))
 }
 
 /// roll's MCP tools a bot's turn calls before its turn is lowered (docs/code/bots.md, "Its own
@@ -1983,6 +1994,11 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/workspace/projects/{id}", "workspace", D, one(&["id"], "project")),
     row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")),
     row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")),
+    // Only where cards already here stand: a developer's too, by their rule for this one part.
+    row("PATCH", "/v1/workspace/projects/{id}/canvas", "workspace", W, one(&["id"], "project")).part(roll_auth::scope::CANVAS),
+    // What the caller may do on each card, for a page to know which buttons to show
+    // ([`crate::can`]).
+    row("GET", "/v1/workspace/projects/{id}/can", "workspace", R, one(&["id"], "project")),
     // Members (docs/members.md): seeing who's in a project is a read; managing them is the
     // project's admin (and a role is given only when the caller's rules cover it). Leaving is any
     // member's own. A home changes which project stands for a resource: admin on the project, and
@@ -2005,6 +2021,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/workspace/projects/{id}/invites", "workspace", ADMIN, one(&["id"], "project")),
     row("POST", "/v1/workspace/projects/{id}/invites", "workspace", ADMIN, one(&["id"], "project")),
     row("DELETE", "/v1/workspace/projects/{id}/invites/{invite}", "workspace", ADMIN, one(&["id"], "project")),
+    // What stands in the way of deleting it: the workspace answers only who may delete the project.
+    row("GET", "/v1/workspace/projects/{id}/homes", "workspace", R, one(&["id"], "project")),
     row("PUT", "/v1/workspace/projects/{id}/homes/{kind}/{ref}", "workspace", ADMIN, one(&["id"], "project")),
     // Groups' roles (docs/members-v1-1.md): seeing which groups hold a role is a read; giving or
     // taking one away is the project's admin (covered by the caller's own rules, and only by one

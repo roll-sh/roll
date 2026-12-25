@@ -37,6 +37,13 @@ it("keeps a project's branches out of the strays", () => {
   expect(mine.branches).toBe(2);
 });
 
+it("counts what a project's app is built from as that project's, card or no card", () => {
+  const all = [{ ...project("prj_shop", "usr_grace", []), resources: [{ kind: "service", ref: "svc_web", x: 0, y: 0, added_at: 0 }] } as WorkspaceProject];
+  const repo = (ref: string) => [`repo:${ref}`, { kind: "repo", ref, name: ref } as ResourceView] as const;
+  const inventory = new Map([["service:svc_web", { kind: "service", ref: "svc_web", name: "web", builds: "grace/shop" } as ResourceView] as const, repo("grace/shop"), repo("grace/notes")]);
+  expect(inContext(all, inventory, "personal").loose.map((v) => v.ref)).toEqual(["grace/notes"]);
+});
+
 it("lists every repository in the person's own view, and an org's alone in the org's", () => {
   const orgs = [{ id: "org_1", name: "acme" }];
   const list = (scope: "personal" | "org_1") => ["ana", "acme"].filter((owner) => repoInScope({ owner }, scope, orgs));

@@ -1,0 +1,1573 @@
+/* Files: folders on the left, what's in one of them in the middle, one thing beside it. */
+.bx {
+  --hover: color-mix(in oklab, var(--fg) 4.5%, transparent);
+  --on: color-mix(in oklab, var(--accent) 14%, transparent);
+  position: relative;
+  display: flex;
+  height: 100%;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.bx svg {
+  flex: none;
+  stroke-width: 1.5;
+}
+.bx mark {
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--accent) 30%, transparent);
+  color: var(--fg);
+}
+.bx-lock.bx-lock {
+  width: 12px;
+  height: 12px;
+  color: var(--subtle);
+}
+.bx [data-danger]:hover {
+  color: var(--danger);
+}
+/* The yes to something that can't be undone, as every other question has it. */
+.rp-button.bx-yes[data-danger] {
+  border-color: transparent;
+  background: var(--danger-fill);
+  color: #fff;
+}
+.rp-button.bx-yes[data-danger]:hover {
+  opacity: 0.9;
+}
+
+/* The folders */
+.bx-tree {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  border-right: 1px solid var(--line-2);
+}
+.bx-tree-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 8px;
+  overflow: hidden auto;
+  scrollbar-width: thin;
+}
+.bx-branch {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 30px;
+  border-radius: 7px;
+  color: var(--soft);
+  content-visibility: auto;
+}
+.bx-branch:hover {
+  background: var(--hover);
+}
+.bx-branch[aria-selected="true"] {
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+:is(.bx-branch, .bx-row, .bx-tile)[data-over] {
+  background: var(--on);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.bx-fold {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 21px;
+  height: 100%;
+  color: var(--subtle);
+  cursor: pointer;
+}
+.bx-fold:hover {
+  color: var(--fg);
+}
+.bx-fold svg {
+  width: 13px;
+  height: 13px;
+  transition: rotate 150ms var(--ease-out-soft);
+}
+.bx-fold[data-open] svg {
+  rotate: 90deg;
+}
+.bx-fold[data-none] {
+  visibility: hidden;
+}
+.bx-branch-name {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+  gap: 7px;
+  padding-right: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+.bx-branch-name > svg:first-child {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+}
+.bx-branch[aria-selected="true"] .bx-branch-name > svg:first-child {
+  color: var(--kind);
+}
+.bx-branch-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bx-branch-name small {
+  margin-left: auto;
+  padding-left: 6px;
+  color: var(--subtle);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.bx-unnamed {
+  gap: 7px;
+  padding-right: 8px;
+  color: var(--subtle);
+  white-space: nowrap;
+}
+.bx-unnamed svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  margin: 0 1px;
+}
+.bx-unnamed small {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+.bx-further {
+  color: var(--accent);
+  cursor: pointer;
+}
+.bx-trash {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  margin: 8px;
+  padding: 0 8px 0 21px;
+  border-radius: 7px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.bx-trash:is(:hover, [aria-pressed="true"]) {
+  background: var(--hover);
+  color: var(--fg);
+}
+.bx-trash svg {
+  width: 15px;
+  height: 15px;
+}
+.bx-trash small {
+  margin-left: auto;
+  color: var(--subtle);
+  font-size: 11.5px;
+}
+.bx-grip {
+  position: absolute;
+  z-index: 4;
+  top: 0;
+  right: -4px;
+  bottom: 0;
+  width: 7px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.bx-grip::after {
+  position: absolute;
+  inset: 0 3px;
+  content: "";
+  transition: background-color 120ms;
+}
+.bx-grip:is(:hover, :active)::after {
+  background: var(--accent);
+}
+
+/* Where one is, and finding */
+.bx-middle {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  container: bx / inline-size;
+}
+.bx-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 56px;
+  padding: 0 16px 0 18px;
+}
+.bx-bar .bu-branch {
+  flex: none;
+  margin-right: 6px;
+  font-size: 13px;
+}
+.bx-path {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  height: 32px;
+}
+.bx-path > div {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin-left: -7px;
+  overflow: hidden;
+}
+.bx-path span {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+/* All of it as wide as it is, to see whether it fits. */
+.bx-path [data-measure] :is(span, button) {
+  flex: none;
+}
+.bx-path > div:not([data-folded]) .bx-between,
+.bx-path [data-folded] [data-mid] {
+  display: none;
+}
+.bx-path [data-folded] .bx-between {
+  flex: none;
+}
+.bx-path button {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 14px;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 120ms,
+    background-color 120ms;
+}
+.bx-path button:is(:hover, [data-popup-open]) {
+  background: var(--hover);
+  color: var(--fg);
+}
+.bx-path [data-folded] + .bx-type {
+  display: none;
+}
+.bx-path span:has(> [aria-current]) {
+  flex-shrink: 0.3;
+}
+.bx-path [aria-current] {
+  color: var(--fg);
+  font-weight: 560;
+}
+.bx-path button.bx-next {
+  flex: none;
+  padding: 0 2px;
+  color: var(--subtle);
+}
+.bx-path svg {
+  width: 14px;
+  height: 14px;
+}
+.bx-still {
+  flex: none;
+  margin: 0 2px;
+  color: var(--subtle);
+}
+.bx-path button.bx-type {
+  flex: none;
+  margin-left: 4px;
+  opacity: 0;
+}
+.bx-path:hover .bx-type,
+.bx-path button.bx-type:focus-visible {
+  opacity: 1;
+}
+.bx-path .bx-type svg {
+  width: 13px;
+}
+.bx-typing {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+.bx-typing small {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  color: var(--danger);
+  font-size: 11.5px;
+}
+.bx-typed {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  margin-left: -8px;
+  padding: 0 8px;
+  border-radius: 7px;
+  outline: 1px solid var(--accent);
+  color: var(--fg);
+  font: 12.5px var(--font-geist-mono);
+}
+.bx-typed[aria-invalid="true"] {
+  outline-color: var(--danger);
+}
+.bx-search {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  width: clamp(180px, 31cqw, 340px);
+  height: 32px;
+  margin: 0 4px 0 10px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  color: var(--subtle);
+  cursor: text;
+  transition: border-color 120ms;
+}
+.bx-search:focus-within {
+  border-color: var(--accent);
+}
+.bx-search input {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+  outline: none;
+  user-select: text;
+}
+.bx-search svg {
+  width: 14px;
+  height: 14px;
+}
+.bx-search kbd {
+  padding-right: 7px;
+  font: 11px var(--font-geist-mono);
+}
+.bx-search button {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.bx-search button:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.bx-sub {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 40px;
+  padding: 0 16px 8px 18px;
+  overflow: auto hidden;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+.bx-sub > * {
+  flex: none;
+}
+.bx-sub > i {
+  flex: 1 0 8px;
+}
+.bx-sub .rp-place {
+  gap: 6px;
+  min-height: 28px;
+  font-size: 12.5px;
+}
+.bx-sub .rp-place[aria-pressed="true"] {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.bx-sub .rp-place:last-child {
+  margin-right: -8px;
+}
+.bx-sub > span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+  color: var(--muted);
+}
+.bx-sub > span svg {
+  width: 13px;
+  height: 13px;
+}
+.bx-sub b {
+  font-weight: 550;
+}
+.bx-chips {
+  display: flex;
+  gap: 2px;
+}
+.bx-chips .rp-place {
+  gap: 3px;
+}
+.bx-chips svg {
+  width: 12px;
+  height: 12px;
+  color: var(--subtle);
+}
+.bx-swap {
+  display: flex;
+  margin-left: -2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.bx-swap button {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition:
+    color 120ms,
+    background-color 120ms;
+}
+.bx-swap button:hover {
+  color: var(--fg);
+}
+.bx-swap [aria-pressed="true"] {
+  background: color-mix(in oklab, var(--fg) 9%, var(--canvas));
+  color: var(--fg);
+}
+.bx-sub .bx-totrash {
+  display: none;
+}
+.bx-hint {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  padding: 0 18px 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.bx-hint:first-child {
+  padding-top: 4px;
+}
+.bx-hint svg {
+  width: 13px;
+  height: 13px;
+}
+.bx-wrong.bx-wrong {
+  color: var(--danger);
+}
+
+.bx-do {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.bx-do small {
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+/* The list */
+.bx-list {
+  --box: 30px;
+  --cols: 30px minmax(0, 1fr) 110px 128px 100px 32px;
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  border-top: 1px solid var(--line);
+  outline: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+/* The row the keys are on shows where that is. */
+.bx-list:focus-visible:not(:has([data-at])) {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.bx-list[data-far] {
+  --cols: 30px minmax(0, 1.25fr) minmax(0, 1fr) 90px 128px 100px 32px;
+}
+:is(.bx-columns, .bx-row) {
+  display: grid;
+  grid-template-columns: var(--cols);
+  align-items: center;
+  padding: 0 12px 0 10px;
+}
+.bx-columns {
+  position: sticky;
+  z-index: 3;
+  top: 0;
+  height: 32px;
+  border-bottom: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 12px;
+}
+.bx-columns button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  font-size: 12px;
+  cursor: pointer;
+}
+.bx-columns button:is(:hover, [aria-pressed="true"]) {
+  color: var(--fg);
+}
+.bx-columns svg {
+  width: 12px;
+  height: 12px;
+}
+.bx-columns :is(.bx-size, .bx-changed) {
+  justify-content: flex-end;
+}
+/* Folders have no time. */
+.bx-list[data-timeless] .bx-changed {
+  visibility: hidden;
+}
+.bx-rows {
+  position: relative;
+}
+.bx-row {
+  position: absolute;
+  right: 0;
+  left: 0;
+  height: 34px;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+.bx-row:hover {
+  background: var(--hover);
+}
+.bx-row[aria-selected="true"] {
+  background: var(--on);
+}
+.bx-row[data-at] {
+  box-shadow: inset 2px 0 var(--accent);
+}
+.bx-check {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 34px;
+  cursor: pointer;
+}
+/* The whole left end of a row is the box's. */
+.bx-check::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 -10px;
+}
+.bx-check i {
+  color: #fff;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px var(--faint);
+}
+.bx-check:hover i {
+  box-shadow: inset 0 0 0 1px var(--muted);
+}
+.bx-check:is([aria-checked="true"], [aria-checked="mixed"]) i {
+  background: var(--accent);
+  box-shadow: none;
+}
+.bx-columns .bx-check {
+  display: grid;
+  height: 32px;
+}
+.bx-columns .bx-check:focus-visible {
+  outline: none;
+}
+.bx-columns .bx-check:focus-visible i {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.bx-tile > .bx-check {
+  position: absolute;
+  z-index: 1;
+  top: 6px;
+  left: 6px;
+  width: 34px;
+}
+.bx-tile > .bx-check::before {
+  inset: 0;
+}
+/* Over a picture of any colour. */
+.bx-tile > .bx-check[aria-checked="false"] i {
+  background: color-mix(in oklab, var(--canvas) 72%, transparent);
+}
+.bx-check svg {
+  width: 11px;
+  height: 11px;
+  stroke-width: 2.6;
+}
+.bx-row .bx-name,
+.bx-tile .bx-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding-right: 16px;
+  color: var(--fg);
+  font-size: 13px;
+}
+.bx-name > :is(.bx-cut, button) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bx-name button {
+  cursor: pointer;
+}
+.bx-name button:hover {
+  text-decoration: underline;
+  text-decoration-color: var(--faint);
+  text-underline-offset: 3px;
+}
+.bx-sign {
+  width: 15px;
+  height: 15px;
+  color: var(--subtle);
+}
+.bx-sign[data-dir] {
+  color: var(--kind);
+  fill: color-mix(in oklab, var(--kind) 18%, transparent);
+}
+.bx-thumb {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: 0 -4px 0 -5px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.bx-thumb:has(> svg) {
+  display: grid;
+  place-items: center;
+}
+:is(.bx-thumb, .bx-face) img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.bx-row .bx-place {
+  min-width: 0;
+  padding-right: 16px;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+.bx-row button.bx-place {
+  cursor: pointer;
+}
+/* The end of a path says more than its start. */
+.bx-row button.bx-place span {
+  display: block;
+  overflow: hidden;
+  direction: rtl;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+.bx-row button.bx-place:hover {
+  color: var(--fg);
+}
+.bx-cut {
+  display: flex;
+}
+.bx-cut > span {
+  white-space: pre;
+}
+.bx-cut > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bx-cut > span:last-child {
+  flex: none;
+}
+.bx-row :is(.bx-size, .bx-changed, .bx-until) {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 9px;
+}
+.bx-row .bx-size {
+  color: var(--soft);
+}
+.bx-row em {
+  flex: none;
+  width: 34px;
+  height: 3px;
+  margin-right: auto;
+  margin-left: 16px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--fg) 8%, transparent);
+}
+.bx-row em[data-going] {
+  width: 80px;
+  margin-right: 0;
+}
+:is(.bx-row, .bx-face) em i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: color-mix(in oklab, var(--kind) 80%, transparent);
+  transform-origin: left;
+}
+.bx em[data-going] i,
+.bx-face em i {
+  background: var(--accent);
+  transition: transform 200ms linear;
+}
+.bx-more {
+  display: grid;
+  place-items: center;
+  justify-self: end;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  opacity: 0;
+  cursor: pointer;
+}
+.bx-more svg {
+  width: 15px;
+  height: 15px;
+}
+.bx-more:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+.bx-row:hover .bx-more {
+  opacity: 1;
+}
+.bx-after {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 46px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.bx-after .rp-place {
+  color: var(--accent);
+}
+.bx-marquee {
+  position: absolute;
+  z-index: 2;
+  display: none;
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--accent) 12%, transparent);
+  pointer-events: none;
+}
+.bx-tile {
+  position: absolute;
+  height: 176px;
+  padding: 6px;
+  border-radius: 9px;
+}
+.bx-tile:hover {
+  background: var(--hover);
+}
+.bx-tile[aria-selected="true"] {
+  background: var(--on);
+}
+.bx-face {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 118px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
+}
+.bx-face .bx-sign {
+  width: 24px;
+  height: 24px;
+  stroke-width: 1.3;
+}
+.bx-face em {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  left: 10px;
+  height: 3px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--fg) 14%, transparent);
+}
+.bx-tile .bx-name {
+  gap: 6px;
+  margin-top: 7px;
+  padding: 0 2px;
+  font-size: 12.5px;
+}
+.bx-tile small {
+  padding: 0 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.bx-row.bx-gone {
+  --cols: 24px minmax(0, 1.2fr) minmax(0, 1fr) 80px 124px 100px 116px;
+  position: relative;
+  padding-left: 18px;
+}
+.bx-gone[data-inside] {
+  padding-left: 42px;
+}
+.bx-row.bx-gone:has(> .bx-rest) {
+  grid-template-rows: 34px auto;
+  height: auto;
+}
+.bx-gone > .bx-rest {
+  grid-column: 2 / -1;
+  margin: -6px 0 8px;
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: normal;
+}
+.bx-gone button.bx-name {
+  text-align: left;
+  cursor: pointer;
+}
+.bx-gone .bx-name small {
+  flex: none;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.bx-gone .bx-name > svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+  transition: transform 160ms ease-out;
+}
+.bx-gone [aria-expanded="true"] > svg {
+  transform: rotate(90deg);
+}
+.bx-hint .rp-place {
+  gap: 6px;
+  min-height: 24px;
+  margin-block: -4px;
+  margin-left: auto;
+}
+.bx-gone .rp-place {
+  justify-self: end;
+  gap: 6px;
+  min-height: 28px;
+  font-size: 12.5px;
+}
+
+.bx-gone > svg {
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+  stroke-width: 1.5;
+}
+.bx-undone {
+  justify-self: end;
+  padding-right: 10px;
+  color: var(--muted);
+}
+.bx-kindof {
+  padding: 14px 18px 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+/* One thing, beside the list */
+.bx .rp-beside {
+  user-select: text;
+}
+.bx-look {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 11px;
+  height: 160px;
+  margin-bottom: 18px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--fg) 3.5%, transparent);
+  color: var(--muted);
+}
+.bx-look small {
+  font-size: 12px;
+}
+.bx-look .bx-sign {
+  width: 26px;
+  height: 26px;
+  stroke-width: 1.3;
+}
+.bx-look[data-seen] {
+  height: 250px;
+}
+.bx-look[data-seen]:has(img) {
+  place-content: stretch;
+  justify-items: stretch;
+}
+.bx-look img {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+.rp-beside dl {
+  display: grid;
+  gap: 9px 16px;
+}
+.bx .rp-beside > div > dl {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.bx dt {
+  color: var(--muted);
+}
+.bx dd {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  overflow: hidden;
+  text-align: right;
+}
+.bx dd svg {
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+}
+.bx-address {
+  display: flex;
+  align-items: center;
+  height: 34px;
+  margin-top: 18px;
+  padding: 0 2px 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+.bx-address code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--soft);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rp-place.bu-copy {
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+.bx-acts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 10px;
+}
+.bx-deleters {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+/* An odd one out has the row to itself. */
+.bx-acts > :last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+.bx-part {
+  margin-top: 22px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.bx-part > header {
+  display: flex;
+  align-items: center;
+  height: 30px;
+}
+.bx-part h3 {
+  margin-right: auto;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 540;
+}
+.bx-part > header .rp-place {
+  margin-right: -9px;
+}
+.bx-part summary {
+  width: fit-content;
+  cursor: pointer;
+}
+.bx-part summary:hover {
+  color: var(--fg);
+}
+.bx-part dl {
+  margin: 10px 0 14px;
+}
+.bx-part dl > div {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 12px;
+}
+.bx-part dl dd {
+  display: block;
+  color: var(--fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bx-part .bx-address {
+  margin-top: 8px;
+}
+.bx-inline {
+  color: var(--accent);
+  cursor: pointer;
+}
+.bx-inline:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.bx-link {
+  display: flex;
+  align-items: center;
+  min-height: 42px;
+  margin-right: -9px;
+}
+.bx-link span {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+}
+.bx-link small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.bx-most {
+  margin: 0 -8px;
+}
+.bx-most button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 36px;
+  padding: 0 8px 4px;
+  border-radius: 7px;
+  color: var(--fg);
+  font-size: 13px;
+  cursor: pointer;
+}
+.bx-most button:hover {
+  background: var(--hover);
+}
+.bx-most span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bx-most small {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.bx-most i {
+  position: absolute;
+  right: 8px;
+  bottom: 3px;
+  left: 32px;
+  height: 2px;
+  border-radius: 1px;
+  background: color-mix(in oklab, var(--kind) 70%, transparent);
+  transform-origin: left;
+}
+
+/* What floats */
+:is(.bx-toast, .bx-naming) {
+  position: absolute;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--pop-line);
+  border-radius: 9px;
+  background: var(--popover);
+  box-shadow: var(--shadow-pop, none);
+  animation: bx-in 180ms var(--ease-out-soft);
+}
+.bx-toast {
+  bottom: 20px;
+  left: 50%;
+  width: max-content;
+  min-height: 40px;
+  max-width: 84%;
+  gap: 6px;
+  padding: 4px 6px 4px 14px;
+  translate: -50% 0;
+}
+.bx-toast span {
+  padding-right: 8px;
+}
+.bx-toast[data-bad] span {
+  color: var(--danger);
+}
+.bx-toast .rp-place:not(.rp-more) {
+  flex: none;
+  white-space: nowrap;
+  color: var(--accent);
+}
+.bx-naming {
+  top: 50px;
+  right: 16px;
+  flex-direction: column;
+  align-items: stretch;
+  width: 280px;
+  gap: 7px;
+  padding: 10px 12px;
+}
+.bx-naming input {
+  height: 30px;
+  outline: none;
+  font-size: 13.5px;
+}
+.bx-naming small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.bx-tray {
+  flex: none;
+  border-top: 1px solid var(--line-2);
+}
+.bx-tray > div {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 46px;
+  padding: 0 12px 0 18px;
+}
+.bx-tray span {
+  display: flex;
+  flex: 1;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.bx-tray small {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.bx-tray [data-bad] span {
+  color: var(--danger);
+}
+.bx-tray i {
+  position: absolute;
+  top: -1px;
+  right: 0;
+  left: 0;
+  height: 1px;
+  background: var(--accent);
+  transform-origin: left;
+  transition: transform 200ms linear;
+}
+.bx-ask {
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.bx-ask pre {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  margin-top: 12px;
+  padding: 11px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  color: var(--fg);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.bx-ask [data-wrong] {
+  margin-top: 10px;
+  color: var(--danger);
+}
+/* Another name or place. It's in a dialog, so nothing here hangs on the page. */
+.bm {
+  display: grid;
+  gap: 14px;
+  justify-items: start;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.bm > :not(.ls-choice) {
+  width: 100%;
+}
+.bm-field {
+  position: relative;
+  display: grid;
+  gap: 6px;
+}
+.bm-field > span {
+  color: var(--muted);
+}
+.bm-field input {
+  width: 100%;
+  height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--line-3);
+  border-radius: 9px;
+  outline: none;
+  color: var(--fg);
+  font-size: 13.5px;
+}
+.bm-field input:focus {
+  border-color: var(--accent);
+}
+.bm-field small {
+  position: absolute;
+  right: 11px;
+  bottom: 9px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.bm :is(small, .bm-folders) svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  stroke-width: 1.5;
+}
+.bm-folders {
+  height: 172px;
+  margin-top: 6px;
+  padding: 4px;
+  overflow: hidden auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.bm-folders button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+.bm-folders button:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+}
+.bm-folders button:disabled {
+  color: var(--subtle);
+  cursor: default;
+}
+.bm-folders button svg {
+  color: var(--muted);
+}
+.bm-folders button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bm-folders button svg:last-child:not(:first-child) {
+  width: 12px;
+}
+.bm-folders p {
+  padding: 6px 8px;
+  color: var(--muted);
+}
+/* As tall as it mostly gets, so the buttons stay where they are while it's asked. */
+.bm-says {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  min-height: 88px;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.bm-says code {
+  color: var(--fg);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.bm-says [data-bad] {
+  color: var(--danger);
+}
+.bm-taken {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+@media (pointer: coarse) {
+  .bx-list {
+    --box: 38px;
+    --cols: 38px minmax(0, 1fr) 110px 128px 100px 40px;
+  }
+  .bx-list[data-far] {
+    --cols: 38px minmax(0, 1.25fr) minmax(0, 1fr) 90px 128px 100px 40px;
+  }
+  .bx-row:not(.bx-gone) {
+    height: 44px;
+  }
+  .bx-columns .bx-check {
+    width: 34px;
+  }
+  .bx-row > .bx-check {
+    width: 34px;
+    height: 44px;
+  }
+  .bx-tile > .bx-check {
+    width: 44px;
+    height: 44px;
+  }
+  .bx-more {
+    width: 40px;
+    height: 40px;
+    opacity: 1;
+  }
+  .bm-field input {
+    height: 42px;
+    font-size: 16px;
+  }
+  .bm-folders button {
+    height: 40px;
+  }
+}
+@keyframes bx-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Less room */
+@container bx (width < 760px) {
+  .bx-list {
+    --cols: var(--box) minmax(0, 1fr) 128px 90px 40px;
+  }
+  .bx-list[data-far] {
+    --cols: var(--box) minmax(0, 1.25fr) minmax(0, 1fr) 128px 40px;
+  }
+  :is(.bx-kind, [data-far] .bx-changed) {
+    display: none !important;
+  }
+  .bx-row.bx-gone {
+    --cols: 24px minmax(0, 1fr) 80px 124px 116px;
+  }
+  .bx-gone :is(.bx-place, .bx-until) {
+    display: none;
+  }
+}
+/* The box over the list selects all as well. */
+@container bx (width < 680px) {
+  .bx-sub > b ~ .rp-place {
+    display: none;
+  }
+}
+@container bx (width < 560px) {
+  .bx-sub > b + span {
+    display: none;
+  }
+}
+@container bx (width < 480px) {
+  .bx-list {
+    --cols: var(--box) minmax(0, 1fr) 82px 40px;
+  }
+  .bx-changed {
+    display: none !important;
+  }
+}
+/* The list, the folders and what's opened don't fit next to each other: the path is the folders for as long as that's open. */
+@container rb (width < 1040px) {
+  .bx:has(> .rp-beside) > .bx-tree {
+    display: none;
+  }
+}
+/* On a phone the path is the folders. */
+@container rb (width < 760px) {
+  .bx-tree {
+    display: none;
+  }
+  .bx-bar {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 8px 12px;
+  }
+  .bx-path {
+    flex: 1 1 120px;
+  }
+  /* Its name stays for who can't see the arrow. */
+  .bx-bar > .rp-button {
+    justify-content: center;
+    width: 38px;
+    padding: 0;
+  }
+  .bx-bar > .rp-button span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  /* On a line of its own: what's typed has to fit. */
+  .bx-search {
+    flex: 1 0 100%;
+    order: 1;
+    width: auto;
+    height: 38px;
+    margin: 0;
+  }
+  .bx-search kbd {
+    display: none;
+  }
+  .bx-sub {
+    gap: 2px;
+    padding-inline: 14px;
+  }
+  .bx-sub > i {
+    flex-basis: 0;
+  }
+  /* What can be done with them isn't on this line here. */
+  .bx-sub > b + span {
+    display: flex;
+  }
+  .bx-sub > b ~ .rp-place {
+    display: inline-flex;
+  }
+  .bx-sub > .rp-more {
+    width: 36px;
+    min-width: 36px;
+  }
+  /* The lock says it's private, and the overview how much it is. */
+  .bx-sub > span span span,
+  .bx-sub > span > svg + span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .bx-sub .bx-totrash {
+    display: inline-flex;
+  }
+  .bx-sub .bx-pics {
+    justify-content: center;
+    min-width: 36px;
+    margin-right: 0;
+  }
+  .bx-sub .bx-pics span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  /* What can be done with what's selected is under the thumb. */
+  .bx-do {
+    position: absolute;
+    z-index: 4;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    justify-content: space-around;
+    min-height: 56px;
+    padding: 0 6px env(safe-area-inset-bottom);
+    border-top: 1px solid var(--line);
+    background: var(--canvas);
+  }
+  .bx-do .rp-place {
+    min-height: 44px;
+  }
+  .bx-sub:has(.bx-do) ~ .bx-list {
+    padding-bottom: 64px;
+  }
+  .bx-row.bx-gone {
+    --cols: 24px minmax(0, 1fr) 116px;
+  }
+  .bx-gone .bx-size {
+    display: none;
+  }
+  /* Until when it can be brought back is under its name. */
+  .bx-gone .bx-until {
+    display: block;
+    grid-area: 2 / 2;
+    margin: -8px 0 8px;
+    font-size: 12px;
+  }
+  .bx-gone .bx-until:empty {
+    display: none;
+  }
+  .bx-row.bx-gone {
+    grid-template-rows: 34px auto;
+    height: auto;
+  }
+  .bx-list,
+  .bx-list[data-far] {
+    --cols: var(--box) minmax(0, 1fr) 76px 40px;
+  }
+  :is(.bx-changed, .bx-gone .bx-place, .bx-columns .bx-place, .bx-row em:not([data-going])) {
+    display: none !important;
+  }
+  /* The folder it's in is under its name. A finger means the row. */
+  [data-far] .bx-row:not(.bx-gone) {
+    grid-template-rows: 1fr 1fr;
+    line-height: 16px;
+  }
+  [data-far] .bx-row > :is(.bx-check, .bx-size, .bx-more) {
+    grid-row: 1 / 3;
+  }
+  [data-far] .bx-row > .bx-name {
+    grid-area: 1 / 2;
+    align-self: end;
+  }
+  [data-far] .bx-row > .bx-name > :is(svg, .bx-thumb) {
+    transform: translateY(8px);
+  }
+  [data-far] .bx-row > .bx-place {
+    grid-area: 2 / 2;
+    align-self: start;
+    padding-left: 24px;
+    font-size: 12px;
+    pointer-events: none;
+  }
+  .bx-more {
+    opacity: 1;
+  }
+}

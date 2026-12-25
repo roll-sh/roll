@@ -404,8 +404,9 @@ impl Access {
             (Tgt::Create { .. }, r) => Target::Create { product: product.clone(), project: r.and_then(|r| r.strip_prefix("new in ").map(str::to_string)), environment: fixed.map(str::to_string), unprotected: crow.makes_unprotected },
             (Tgt::List { .. }, None) => Target::List { product: product.clone() },
             (Tgt::Param(..), Some(res)) | (Tgt::List { .. }, Some(res)) => {
-                // A resource's indices are named after it (`cl_1/logs-a`, a tool's `up_1/tool:value`).
-                let split = !second && (crow.index.is_some() || pinned);
+                // A resource's indices are named after it (`cl_1/logs-a`, a tool's `up_1/tool:value`,
+                // `prj_1/canvas`).
+                let split = !second && (crow.index.is_some() || !crow.index_prefix.is_empty() || pinned);
                 let (id, index) = match res.split_once('/') {
                     Some((id, ix)) if split => (id.to_string(), Some(ix.to_string())),
                     _ => (res, None),

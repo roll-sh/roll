@@ -4,11 +4,11 @@ import { AgentsLayer } from "../agents/ui/layer";
 import { onDemand } from "../on-demand";
 
 /**
- * "Connect an agent", in Home's top bar. Its popup (connect-agent-popover.tsx) brings Base UI's
+ * "Connect an agent", in Home's and Connections' top bar. Its popup (connect-agent-popover.tsx) brings Base UI's
  * popover and the floating layer under it, most of what Home loaded for it: until that's here
  * (once the page is idle, or the button is hovered, focused or pressed) this is the same button,
  * and a press opens the popup as soon as it arrives. `prominent`: nothing is connected yet, so
- * this is the bar's first button.
+ * this is the bar's first button. `footer`: the way to Connections, for anywhere but there.
  */
 const Popup = onDemand(() => import("./connect-agent-popover").then((m) => m.ConnectAgentPopover));
 
@@ -26,7 +26,7 @@ export function TriggerContent({ prominent }: { prominent: boolean }) {
   );
 }
 
-export function ConnectAgent({ prominent }: { prominent: boolean }) {
+export function ConnectAgent({ prominent, footer = true }: { prominent: boolean; footer?: boolean }) {
   const [wanted, setWanted] = useState(false);
   const [openAtOnce, setOpenAtOnce] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -61,7 +61,7 @@ export function ConnectAgent({ prominent }: { prominent: boolean }) {
   if (!wanted) return button;
   return (
     <Suspense fallback={button}>
-      <Popup prominent={prominent} openAtOnce={openAtOnce} focusAtOnce={focused} />
+      <Popup prominent={prominent} footer={footer} openAtOnce={openAtOnce} focusAtOnce={focused} />
     </Suspense>
   );
 }

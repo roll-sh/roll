@@ -1213,27 +1213,79 @@ async fn rolld_eval_starts_a_loopback_trial_and_a_second_start_reuses_its_key_an
     stop(child);
 }
 
-/// rolld wires roll secrets into the workspace's deletes: a project holding secrets is refused
+/// rolld wires the products into the workspace's deletes: a project still home to something is
+/// refused, naming it, before anybody is asked about its secrets. One holding secrets is refused
 /// until a secrets admin confirms, then its secrets wait out the operator's window, unreadable,
 /// and come back with the workspace project.
 #[tokio::test]
 async fn a_workspace_delete_asks_roll_secrets_first_and_keeps_the_secrets_for_its_window() {
     const KEY: &str = "fake-deployment-key-for-the-delete-window-test-0000";
-    let r = Rolld::start_in(Arc::new(tempfile::tempdir().unwrap()), "search", false, &[("ROLL_SECRET_KEY", KEY), ("ROLL_SECRETS_DELETE_WINDOW_DAYS", "3")], "/v1/info").await;
+    let r = Rolld::start_in(Arc::new(tempfile::tempdir().unwrap()), "apps,search", false, &[("ROLL_SECRET_KEY", KEY), ("ROLL_SECRETS_DELETE_WINDOW_DAYS", "3")], "/v1/info").await;
     let p = Project::new(&r).await;
     r.call(reqwest::Method::PUT, &format!("/v1/secrets/projects/{}/environments/production/secrets/API_KEY", p.id), Some(json!({ "value": "kept-through-the-window" }))).await;
     let send = |method: reqwest::Method, path: String| r.http.request(method, format!("{}{path}", r.api)).bearer_auth(TOKEN).send();
+    // An app has no home row, only roll apps' own; a cluster has one. A home whose thing is gone
+    // keeps nobody.
+    let app = r.post("/v1/apps/services", json!({ "project": p.id, "name": "web", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
+    let cluster = r.post("/v1/search/clusters", json!({ "name": "catalog" })).await["id"].as_str().unwrap().to_string();
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/homes/search/{cluster}", p.id), None).await;
+    let a = send(reqwest::Method::DELETE, format!("/v1/workspace/projects/{}?confirm=shop", p.id)).await.unwrap();
+    assert_eq!(a.status(), 409);
+    let said = a.json::<Value>().await.unwrap();
+    assert!(said["code"] == "not_empty" && said["error"].as_str().unwrap().contains("still home to app web, search cluster catalog:"), "{said}");
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{app}"), None).await;
+    r.call(reqwest::Method::DELETE, &format!("/v1/search/clusters/{cluster}"), None).await;
     let a = send(reqwest::Method::DELETE, format!("/v1/workspace/projects/{}", p.id)).await.unwrap();
     assert_eq!(a.status(), 409);
     assert_eq!(a.json::<Value>().await.unwrap()["code"], "project_holds_secrets");
     let a = send(reqwest::Method::DELETE, format!("/v1/workspace/projects/{}?confirm=shop", p.id)).await.unwrap();
     assert_eq!(a.status(), 204);
+    // The deleted app didn't stop it, and isn't restored into a project that's gone.
+    assert_eq!(send(reqwest::Method::POST, format!("/v1/apps/services/{app}/restore")).await.unwrap().status(), 400);
     let a = send(reqwest::Method::GET, format!("/v1/secrets/projects/{}/environments/production/values?path=/", p.id)).await.unwrap();
     assert_eq!(a.status(), 404, "read by nobody in the window");
     let deleted = r.get("/v1/secrets/deleted").await;
     assert_eq!(deleted[0]["purge_at"].as_i64().unwrap() - deleted[0]["deleted_at"].as_i64().unwrap(), 3 * 86_400_000, "{deleted}");
     r.post(&format!("/v1/secrets/projects/{}/recover", p.id), json!({})).await;
     assert_eq!(p.value("API_KEY").await, "kept-through-the-window");
+}
+
+/// A database that's only on a project's canvas, with no home anywhere, keeps the project from being
+/// deleted, and so do a Tasks server there, by its name, and an MCP server registered in it.
+#[tokio::test]
+async fn a_database_only_on_the_canvas_keeps_its_project() {
+    let r = Rolld::start_in(Arc::new(tempfile::tempdir().unwrap()), "nosql,search,tasks", false, &[("ROLL_MCP_GATEWAY_ALLOW_PRIVATE", "1")], "/v1/info").await;
+    let p = Project::new(&r).await;
+    let delete = || async {
+        let a = r.http.delete(format!("{}/v1/workspace/projects/{}", r.api, p.id)).bearer_auth(TOKEN).send().await.unwrap();
+        (a.status().as_u16(), a.text().await.unwrap())
+    };
+    let db = r.post("/v1/nosql/databases", json!({ "name": "feed" })).await["id"].as_str().unwrap().to_string();
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/nosql/{db}", p.id), Some(json!({ "x": 0, "y": 0 }))).await;
+    let (status, said) = delete().await;
+    assert!(said.contains("take it off the canvas"), "it has no home: {said}");
+    assert!(status == 409 && said.contains("still home to NoSQL database feed:"), "{status} {said}");
+    let homes = format!("/v1/workspace/projects/{}/homes", p.id);
+    assert_eq!(r.get(&homes).await, json!([{ "kind": "nosql", "ref": db, "name": "feed" }]));
+    r.call(reqwest::Method::DELETE, &format!("/v1/nosql/databases/{db}"), None).await;
+    // The deployment's own Tasks server is nobody's to delete, on whatever canvas it is.
+    let jobs = r.post("/v1/tasks/servers", json!({ "name": "jobs" })).await["id"].as_str().unwrap().to_string();
+    for server in [jobs.as_str(), "default"] {
+        r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/tasks/{server}", p.id), Some(json!({ "x": 0, "y": 0 }))).await;
+    }
+    let (status, said) = delete().await;
+    assert!(status == 409 && said.contains("still home to Tasks server jobs:"), "{status} {said}");
+    assert_eq!(r.get(&homes).await, json!([{ "kind": "tasks", "ref": jobs, "name": "jobs" }]));
+    r.call(reqwest::Method::DELETE, &format!("/v1/tasks/servers/{jobs}"), None).await;
+    let server = r.post("/v1/mcp/upstreams", json!({ "name": "docs", "url": "http://127.0.0.1:9/mcp", "project": p.id })).await["id"].as_str().unwrap().to_string();
+    let (status, said) = delete().await;
+    assert!(status == 409 && said.contains("still home to MCP server docs:"), "{status} {said}");
+    assert_eq!(r.get(&homes).await, json!([{ "kind": "mcp_upstream", "ref": server, "name": "docs" }]));
+    r.call(reqwest::Method::DELETE, &format!("/v1/mcp/upstreams/{server}"), None).await;
+    // A card can say anything: it's asked for as what it says, never as another route.
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{}/resources/nosql/a%2F..%3Fb", p.id), Some(json!({ "x": 0, "y": 0 }))).await;
+    assert_eq!(r.get(&homes).await, json!([]));
+    assert_eq!(delete().await.0, 204);
 }
 
 /// A search cluster a person owns links only from the project it's at home in, while they're in

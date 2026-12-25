@@ -30,7 +30,7 @@ vi.mock("@tanstack/react-router", async (original) => ({
   Link: ({ href, to, search, children, preload: _p, replace: _r, resetScroll: _s, activeProps: _a, ...rest }: LinkProps) =>
     createElement("a", { href: href ?? `${to && to !== "." ? to : ""}${search ? stringifySearch(search) || "?" : ""}`, ...rest }, children),
   useNavigate: () => vi.fn(),
-  useRouter: () => ({ invalidate: vi.fn() }),
+  useRouter: () => ({ invalidate: vi.fn(), history: { get location() { return { pathname: window.location.pathname, search: window.location.search }; }, subscribe: () => () => {} }, _scroll: { n: true } }),
   useRouterState: <T,>(opts?: { select?: (s: { status: "idle"; isLoading: false }) => T }) => {
     const s = { status: "idle", isLoading: false } as const;
     return opts?.select ? opts.select(s) : s;

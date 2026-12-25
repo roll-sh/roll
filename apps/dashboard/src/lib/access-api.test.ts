@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { auditDays, namedId, sponsorOf, describeAlert, describeAskRule, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, describeApprovalRule, gateProgress, rememberable, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, tokenSearch, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetFor, presetRules, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
+import { auditDays, namedId, sponsorOf, describeAlert, redirectRegistered, stepUpId, broadRule, installLink, accessRequest, approversText, parseApprovers, deciderName, gateProgress, rememberable, rememberChoices, rememberCovers, proposedRule, approvableTogether, byConcern, catalogFor, denyRedirect, draftOf, expiringSoon, tokenSearch, mcpConfig, parseAuthorize, githubIdentity, githubStep, presetRules, rulesMissing, publicJwk, rulesOf, trustedLabel, statusOf, toolsetCost, pickArea, waitsForAdmin, withToolsets, type Approval, type Preset, type Rule, idpFromForm, tieForAgents, untieForAgents } from "./access-api";
 
 const presets: Preset[] = [
   { id: "read-only", name: "Read only", description: "", rules: [{ product: "*", resources: "*", actions: { read: "allow" } }] },
   { id: "agent", name: "Agent", description: "", rules: [{ product: "*", resources: "*", actions: { read: "allow", delete: "ask" } }] },
-  { id: "project", name: "Project", description: "", rules: [{ product: "*", resources: "project", actions: { write: "allow" } }] },
+  { id: "project", name: "Project", description: "", needs_project: true, rules: [{ product: "*", resources: "project", actions: { write: "allow" } }] },
 ];
 
 describe("access", () => {
@@ -36,15 +36,17 @@ describe("access", () => {
     expect(JSON.parse(mcpConfig("vscode", url, "rlt_x").text).mcpServers.roll).toEqual({ type: "http", url, headers: { Authorization: "Bearer rlt_x" } });
   });
 
-  it("reads the consent request, starts from the asked preset, and fills in the project", () => {
+  it("reads the consent request, and fills in the project", () => {
     const ok = parseAuthorize({ client_id: "cli_1", redirect_uri: "http://127.0.0.1:5000/cb", code_challenge: "x".repeat(43), response_type: "code", scope: "read-only" });
     expect("error" in ok).toBe(false);
     expect(parseAuthorize({ client_id: "c", redirect_uri: "r", response_type: "code", code_challenge: "x", code_challenge_method: "plain" })).toHaveProperty("error");
-    expect(presetFor("read-only", presets)?.id).toBe("read-only");
-    expect(presetFor(undefined, presets)?.id).toBe("agent");
-    expect(presetFor("full", [...presets, { id: "full", name: "Full", description: "", rules: [] }])?.id).toBe("agent");
     expect(presetRules(presets[2], "prj_a")[0].resources).toEqual([{ project: "prj_a" }]);
-    expect(presetRules(presets[2])[0].resources).toBe("*");
+    // Nobody picked a project: no rules yet, never every resource. Every project is said out loud.
+    expect(presetRules(presets[2])).toEqual([]);
+    expect(presetRules({ ...presets[2], needs_project: undefined })).toEqual([]);
+    expect(presetRules({ ...presets[2], needs_project: undefined, cli_only: true })[0].resources).toBe("*");
+    expect([rulesMissing([], "project", presets), rulesMissing([], null, presets), rulesMissing(presetRules(presets[1]), "agent", presets)]).toEqual(["Pick a project", "Choose what it may do", null]);
+    expect(presetRules(presets[2], "*")[0].resources).toBe("*");
     expect(denyRedirect("http://127.0.0.1:5000/cb?x=1", "s")).toBe("http://127.0.0.1:5000/cb?x=1&error=access_denied&error_description=The+user+denied+the+request&state=s");
     expect(new URL(denyRedirect("https://claude.ai/api/mcp/auth_callback", "s", "https://api.roll.example/")).searchParams.get("iss")).toBe("https://api.roll.example");
     expect(statusOf({ revoked_at: null, expires_at: 1 }, 2)).toBe("expired");
@@ -85,6 +87,15 @@ describe("the builder", () => {
     const cli = { ...c, presets: [...c.presets, { id: "developer", name: "", description: "", rules: [], cli_only: true }] };
     expect(catalogFor(cli, null).presets.map((p) => p.id)).not.toContain("developer");
     expect(catalogFor(cli, null, true).presets.map((p) => p.id)).toContain("developer");
+  });
+
+  it("speaks only of what runs in the ready-made choices", () => {
+    const agent = { id: "agent", name: "Agent", description: "Works on apps and secrets in development.", asks: "running SQL, seeing a password, deleting a whole database, bucket or service, landing code, deploying to production", cannot: "reach databases, storage and queues", rules: [] };
+    const c = { products: ["redis", "storage", "code"], actions: [], presets: [agent, { id: "previews", name: "", description: "", rules: [] }], routes: [], operator_only: [], api_url: "" };
+    expect(catalogFor(c, null).presets).toEqual([
+      { ...agent, description: "Works on secrets in development.", asks: "seeing a password, deleting a whole database or bucket, landing code", cannot: "reach databases and storage" },
+    ]);
+    expect(catalogFor({ ...c, products: ["postgres", "storage", "apps", "code", "queues", "previews"] }, null).presets[0]).toEqual(agent);
   });
 
   it("keeps a product narrowed to some resources, next to the others' place", () => {
@@ -232,6 +243,42 @@ describe("two-person approvals", () => {
     expect(accessRequest({ method: "DELETE" })).toBeNull();
     expect(rememberable(asked)).toBe(false);
   });
+  it("says what a remembered yes lets through beyond the request that asked", () => {
+    const push = { product: "code", action: "deploy", resource: "acme/shop", grant_name: "roll CLI", environment: null, scope_path: null } as const;
+    expect(rememberCovers(push, "once")).toBeNull();
+    // What the flow guard asked: this call, or the same call again for an hour, whatever it's about.
+    const flow = { ...push, flow: "it read outside text", resource: null };
+    expect([rememberable(flow), rememberable({ ...flow, gates: [{ approvals: 2, approved: 0 }] }), rememberable({ ...push, unusual: "its first deploy" })]).toEqual([true, false, false]);
+    expect(rememberChoices(flow).map((r) => r.value)).toEqual(["once", "1h"]);
+    expect(rememberCovers(flow, "1h")).toBe("Lets roll CLI make this same call again, with the same arguments, for an hour.");
+    expect([rememberable(push), rememberable({ ...push, grant_name: "bot @rev · btn_1" }), rememberable({ ...flow, grant_name: "bot @rev · btn_1" })]).toEqual([true, false, false]);
+    expect(rememberCovers(push, "30d")).toBe("Covers every push and landing to acme/shop by roll CLI, for 30 days, not only this request.");
+    expect(rememberCovers({ ...push, product: "postgres", action: "delete", resource: "prj_a" }, "always")).toBe("Covers every delete on prj_a by roll CLI, until someone takes it back, not only this request.");
+    // A bucket's file: a yes for an hour is for all of its files. One that opens the bucket to others is for once.
+    const file = { ...push, product: "storage", action: "reveal", resource: "photos", route: "/v1/storage/buckets/{name}/download" } as const;
+    expect(rememberCovers(file, "1h")).toBe("Covers opening any file in photos by roll CLI, for an hour, not only this request.");
+    expect([rememberable(file), rememberable({ ...file, route: "/v1/storage/buckets/{name}" })]).toEqual([true, false]);
+    expect(rememberable({ ...file, action: "admin", route: "/v1/storage/buckets/{name}", also: { product: "storage", resources: [{ id: "photos" }], actions: { reveal: "allow" } } })).toBe(false);
+    // Never for good; a link's yes says that it hands out links and keys.
+    expect(rememberChoices({ ...file, also: null }).map((r) => r.value)).not.toContain("always");
+    const link = { ...file, route: "/v1/storage/buckets/{name}/presign", also: null };
+    expect(rememberChoices(link).map((r) => r.value)).toContain("always");
+    expect(rememberCovers(link, "1h")).toBe("Covers opening any file in photos, and handing out links and keys to them, by roll CLI, for an hour, not only this request.");
+  });
+  it("says that a yes to reveal for a while shows the password too", () => {
+    const db = { product: "postgres", action: "reveal", resource: "prj_a", grant_name: "roll CLI", environment: null, scope_path: null } as const;
+    expect(rememberCovers(db, "1h")).toBe("Covers every reveal on prj_a by roll CLI, for an hour, not only this request. Also shows its connection string and password. What it has seen can keep working after that, until it's changed or deleted.");
+    expect(rememberCovers({ ...db, action: "read" }, "1h")).not.toContain("password");
+    // Secrets are what such a yes is about, and it says so already.
+    expect(rememberCovers({ ...db, product: "secrets" }, "1h")).not.toContain("Also shows");
+    // A stream's keys are only in the answers that make them.
+    expect(rememberCovers({ ...db, product: "streams" }, "1h")).toContain("Also shows any key it makes there.");
+    const deploy = { ...db, product: "apps", action: "deploy", resource: "svc_web", also: { product: "redis", resources: [{ id: "rdb_a" }], actions: { reveal: "allow" } } } as const;
+    expect(rememberCovers(deploy as never, "8h")).toContain("Also shows Redis: its password and REST token.");
+    // A bucket another request needs besides; its own request says it in its line.
+    expect(rememberCovers({ ...deploy, also: { ...deploy.also, product: "storage" } } as never, "8h")).toContain("Also shows Storage: links and keys to its files.");
+    expect(rememberCovers({ ...db, product: "storage", resource: "photos" }, "1h")).not.toContain("Also shows");
+  });
   it("reads chat approvers with the accounts some are linked to", () => {
     expect(parseApprovers("U1=usr_ana, @U2 U1")).toEqual({ approvers: ["U1", "U2"], people: { U1: "usr_ana" } });
     expect(approversText({ approvers: ["U1", "U2"], people: { U1: "usr_ana" } })).toBe("U1=usr_ana, U2");
@@ -241,14 +288,18 @@ describe("two-person approvals", () => {
     expect(deciderName({ kind: "operator", user: { id: "usr_bob", handle: "bob" }, locked: true })).toBe("usr_bob");
     expect(deciderName(null)).toBeNull();
   });
-  it("names a rule as the policy panel lists it, and a gated approval isn't remembered", () => {
-    expect(describeApprovalRule({ product: "secrets", actions: ["reveal"], environments: ["production"], approvals: 2 })).toBe("Secrets · reveal · production: 2 approvals");
+  it("doesn't remember a gated approval, nor a lend of a whole environment", () => {
     expect(rememberable({ resource: "prj_a", gates: [{ approvals: 2, approved: 1 }] })).toBe(false);
     expect(rememberable({ resource: "prj_a" })).toBe(true);
     // A lend of a whole environment's secrets to another product's route is approved once.
     expect(rememberable({ resource: "prj_a", product: "secrets", scope_path: "/", route: "/v1/apps/services/{id}/environments/{env}/domains/{domain}/configure" })).toBe(false);
     expect(rememberable({ resource: "prj_a", product: "secrets", scope_path: "/dns", route: "/v1/apps/services/{id}/environments/{env}/domains/{domain}/configure" })).toBe(true);
     expect(rememberable({ resource: "prj_a", product: "secrets", scope_path: "/", route: "/v1/secrets/projects/{project}/environments/{env}/values" })).toBe(true);
+    // A folder put into production, whose code reads its variables: for a while where they're in a folder of their own.
+    const reads = (path: string) => ({ product: "secrets", resources: [{ id: "prj_a" }], environments: ["production"], paths: [path], actions: { reveal: "allow" } }) satisfies Rule;
+    const up = { resource: "svc_web", product: "apps", action: "deploy", grant_name: "roll CLI", environment: "production", scope_path: null, route: "/v1/apps/services/{id}/environments/{env}/deploys" } as const;
+    expect([rememberable({ ...up, also: reads("/") }), rememberable({ ...up, also: reads("/web") })]).toEqual([false, true]);
+    expect(rememberCovers({ ...up, also: reads("/web") }, "8h")).toBe("Covers every deploy on svc_web (production), and what it also needs, by roll CLI, for 8 hours, not only this request.");
     // One naming its key is remembered for that key (8 hours at most at the root).
     expect(rememberable({ resource: "prj_a", product: "secrets", scope_path: "/", scope_key: "CF_TOKEN", route: "/v1/apps/services/{id}/environments/{env}/domains/{domain}/configure" })).toBe(true);
   });
@@ -310,13 +361,6 @@ describe("step-up", () => {
   });
 });
 
-describe("agents ask", () => {
-  it("says an agents_ask rule in words", () => {
-    expect(describeAskRule({ product: "apps", actions: ["deploy"], environments: ["production"] })).toBe("apps deploy in production");
-    expect(describeAskRule({ product: "*" })).toBe("anything any action");
-  });
-});
-
 describe("redirectRegistered", () => {
   it("takes a loopback redirect on any port, as roll-access does", () => {
     const uris = ["http://127.0.0.1:43111/cb", "https://app.example.com/cb"];
@@ -348,8 +392,8 @@ describe("describeAlert", () => {
 
 describe("sponsors", () => {
   it("names who answers for a grant no person owns, and asks for one when nobody does", () => {
-    expect(sponsorOf({ sponsor: "usr_sam", user: null, kind: "token" })).toBe("sponsored by usr_sam");
-    expect(sponsorOf({ sponsor: null, user: null, kind: "oauth" })).toBe("no sponsor");
+    expect(sponsorOf({ sponsor: "usr_sam", user: null, kind: "token" })).toBe("usr_sam answers for it");
+    expect(sponsorOf({ sponsor: null, user: null, kind: "oauth" })).toBe("nobody answers for it");
     // A person's own, a workload's and a decoy need none.
     expect(sponsorOf({ user: "usr_ada", kind: "token" })).toBeNull();
     expect(sponsorOf({ kind: "workload" })).toBeNull();

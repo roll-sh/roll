@@ -1,0 +1,129 @@
+/* Search's own under a branch's past: its daily copies. */
+.se-kept {
+  margin-top: 26px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ns-held .se-kept {
+  margin: 0 0 8px;
+}
+.ns-back > .rp-say {
+  min-height: 260px;
+}
+.ns-ways .se-waits {
+  margin: 12px 0 0;
+  color: var(--fg);
+}
+.ns-held > div > .rp-place,
+.se-copies li .rp-place {
+  flex: none;
+  gap: 6px;
+}
+.se-copies header span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.se-copies header .rp-button {
+  margin-left: auto;
+}
+.se-daily {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+.ns-held > .se-daily {
+  gap: 12px 24px;
+  margin: 0 0 8px;
+}
+.se-daily p {
+  flex: 1 1 280px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.se-copies .ns-hold {
+  grid-template-columns: 15px minmax(0, 1fr) auto;
+}
+.se-copies .ns-hold > svg {
+  transition: rotate 150ms ease-out;
+}
+.se-copies .ns-hold[aria-expanded="true"] > svg {
+  rotate: 90deg;
+}
+.se-copies .ns-notdone {
+  color: var(--danger);
+}
+.se-copies ul {
+  margin: 0 0 8px 29px;
+  animation: se-opens 180ms ease-out;
+}
+@keyframes se-opens {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+.se-copies li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 38px;
+}
+.se-copies li > svg {
+  flex: none;
+  width: 14px;
+  color: var(--muted);
+  stroke-width: 1.5;
+}
+.se-copies li > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.se-copies li > :is(small, em) {
+  flex: none;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+.se-copies li > .ls-text {
+  width: min(280px, 100%);
+}
+.se-copies li[data-why] {
+  min-height: 0;
+  margin: -4px 0 8px 26px;
+  font-size: 13px;
+}
+@container rb (max-width: 675px) {
+  .se-copies li:not([data-why]) {
+    flex-wrap: wrap;
+    padding-block: 6px;
+  }
+  .se-was > div {
+    flex-wrap: wrap;
+  }
+  .se-was > div > .ns-hold {
+    flex: 1 1 100%;
+  }
+  .se-was > div > .ns-hold + .rp-place {
+    margin-left: 29px;
+  }
+  .se-copies header .rp-button {
+    width: 100%;
+    margin: 8px 0 0;
+  }
+  .se-copies ul {
+    margin-left: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .se-copies .ns-hold > svg {
+    transition: none;
+  }
+  .se-copies ul {
+    animation: none;
+  }
+}

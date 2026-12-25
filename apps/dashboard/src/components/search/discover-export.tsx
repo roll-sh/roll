@@ -1,9 +1,6 @@
-import { Download, X } from "lucide-react";
 import { useSyncExternalStore } from "react";
-import { formatCount } from "@/lib/search-api";
-import { piped, type DiscoverState } from "@/lib/search-discover";
+import { type DiscoverState } from "@/lib/search-discover";
 import { EXPORT_FROM_MAX, EXPORT_MAX_ROWS, exportColumns, exportHeader, exportLine, exportName, exportPages, type ExportFormat, type ExportPage } from "@/lib/search-export";
-import { btn } from "../ui";
 
 /** The most a file put together in the browser may hold (no save picker). */
 export const EXPORT_MEMORY_BYTES = 200 * 1024 * 1024;
@@ -107,7 +104,7 @@ export const useExportJob = () => useSyncExternalStore(subscribe, () => job, () 
 
 /** Writes the view's documents as `format`: the save picker or the in-browser file, the pages
  * through `search`, until the end, the cap, Cancel or the in-browser limit. */
-async function runExport(state: DiscoverState, cluster: ExportCluster, format: ExportFormat, search: (body: Record<string, unknown> | string) => Promise<ExportPage>) {
+export async function startExport(state: DiscoverState, cluster: ExportCluster, format: ExportFormat, search: (body: Record<string, unknown> | string) => Promise<ExportPage>) {
   if (job?.state === "running") return;
   // The view as it is now: later edits don't change a running export.
   const view = { ...state, columns: [...state.columns] };
@@ -152,84 +149,5 @@ async function runExport(state: DiscoverState, cluster: ExportCluster, format: E
   }
 }
 
-/**
- * The bar's Export panel: the view's documents (its query, filters and range as they are when it
- * starts) as CSV or NDJSON, the time field and the visible columns, at most [`EXPORT_MAX_ROWS`].
- * Pages are read with `search_after` through Discover's own search (lib/search-export.ts). The
- * export runs outside the panel ([`runExport`]): closing it doesn't stop one.
- */
-export function ExportPanel({
-  state,
-  cluster,
-  total,
-  search,
-}: {
-  state: DiscoverState;
-  cluster: ExportCluster;
-  total?: { value: number; relation: string };
-  search: (body: Record<string, unknown> | string) => Promise<ExportPage>;
-}) {
-  const job = useExportJob();
-  // Another cluster's export isn't this panel's to show or cancel (the bar says it runs).
-  const current = job && job.cluster.id === cluster.id ? job : null;
-  const running = current?.state === "running";
-  const busyElsewhere = job?.state === "running" && !current;
-  const columns = exportColumns(state);
-  const memoryOnly = typeof window !== "undefined" && !("showSaveFilePicker" in window);
-  const cap = state.timeField ? EXPORT_MAX_ROWS : EXPORT_FROM_MAX;
-  const exportable = !!state.view && !piped(state.mode) && state.timeField !== undefined;
-  const count = total ? `${total.relation === "gte" ? "≥ " : ""}${formatCount(total.value)}` : null;
-  return (
-    <section aria-label="Export" className="rise space-y-2 rounded-lg border border-line bg-panel px-4 py-3 text-[12px] text-muted">
-      {running ? (
-        <p>
-          Exporting <span className="font-mono text-fg">{current.view}</span>: <span className="font-mono text-fg">{current.columns.join(", ")}</span>, as it was when it started. Closing this panel doesn't stop it.
-        </p>
-      ) : busyElsewhere ? (
-        <p>An export is running on {job.cluster.name}: one at a time.</p>
-      ) : exportable ? (
-        <p>
-          {count ? `The ${count} matching documents` : "The matching documents"} of this range, newest first{state.sort ? ` by ${state.sort.column}` : ""}: <span className="font-mono text-fg">{columns.join(", ")}</span>
-          {state.timeField ? " (times in UTC)" : ""}. At most {cap.toLocaleString("en-US")} rows, read {state.timeField ? "a page at a time" : "by offset"} with your access to the view
-          {memoryOnly ? "; this browser has no save picker, so the file is put together here, up to 200 MB (Chromium saves the whole file as it's read)" : ""}. Closing this panel doesn't stop an export.
-        </p>
-      ) : (
-        <p>Export reads KQL and DQL views.</p>
-      )}
-      <div className="flex flex-wrap items-center gap-2">
-        {exportable &&
-          (["csv", "ndjson"] as const).map((f) => (
-            <button key={f} type="button" disabled={running || busyElsewhere} onClick={() => void runExport(state, cluster, f, search)} className={btn}>
-              <Download className="size-3.5" strokeWidth={1.5} /> {f === "csv" ? "CSV" : "NDJSON"}
-            </button>
-          ))}
-        {running && (
-          <button
-            type="button"
-            onClick={() => {
-              stopping = true;
-            }}
-            className={btn}
-          >
-            <X className="size-3.5" strokeWidth={1.5} /> Cancel
-          </button>
-        )}
-        {current && (
-          <span role="status" className={`font-mono tabular-nums ${current.state === "failed" ? "text-danger" : ""}`}>
-            {current.state === "running" ? (
-              <span className="shimmer">
-                {current.name}: {formatCount(current.rows)} rows…
-              </span>
-            ) : current.state === "done" ? (
-              `${current.name}: ${formatCount(current.rows)} rows${current.full ? " (the first 200 MB: the most this browser holds)" : current.rows >= current.cap ? ` (the first ${current.cap.toLocaleString("en-US")})` : ""}`
-            ) : current.state === "cancelled" ? (
-              `Cancelled after ${formatCount(current.rows)} rows; nothing saved`
-            ) : (
-              `Stopped after ${formatCount(current.rows)} rows: ${current.error}`
-            )}
-          </span>
-        )}
-      </div>
-    </section>
-  );
-}
+/** Ends the one under way, with nothing saved. */
+export const stopExport = () => void (stopping = true);

@@ -1,0 +1,92 @@
+/* Watcher: the lists are models.css, one of them is connectors.css */
+.se-watches > div > .ls-text {
+  width: 100%;
+  max-width: 340px;
+}
+.se-watches .se-stopped {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.se-watches .se-stopped .rp-button {
+  flex: none;
+}
+.se-does {
+  display: flex;
+  gap: 8px;
+}
+.se-feed section.se-looks li {
+  grid-template-columns: 104px minmax(0, 1fr) auto;
+}
+.se-feed section.se-looks li small:nth-child(3) {
+  display: block;
+}
+.se-feed .ns-follow {
+  justify-self: start;
+}
+.se-apps input.se-count {
+  width: 104px;
+}
+/* When it looks and whom it tells can be long. */
+.se-watches li > button {
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.3fr) minmax(0, 0.85fr) 14px;
+}
+.se-models.se-watches li > button > span:nth-child(2) {
+  white-space: normal;
+}
+/* How a watch is doing matters more on a phone than where it tells. */
+@container rb (width < 760px) {
+  .se-watches li > button {
+    grid-template-columns: minmax(0, 1fr) 14px;
+  }
+  .se-models.se-watches li > button > span:nth-child(3) {
+    grid-column: 1;
+    font-size: 12.5px;
+  }
+  .se-models.se-watches li > button > svg {
+    grid-row: 1 / span 3;
+  }
+}
+.se-names {
+  position: relative;
+  display: block;
+}
+.se-names > .pop {
+  position: absolute;
+  z-index: 3;
+  top: calc(100% + 4px);
+  left: 0;
+  display: block;
+  width: 100%;
+  max-height: 220px;
+  padding: 4px;
+  overflow: hidden auto;
+  border-radius: 10px;
+}
+.se-names [role="option"] {
+  display: block;
+  padding: 6px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 6px;
+  color: var(--soft);
+  cursor: pointer;
+}
+.se-names [data-cursor="true"] {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+@media (pointer: coarse) {
+  .se-names [role="option"] {
+    padding: 10px 8px;
+  }
+}
+/* With a list there's no line beside it. */
+.se-watches header > .rp-button {
+  margin-left: auto;
+}

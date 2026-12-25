@@ -6,6 +6,7 @@ import { ROLES, workspaceApi, type Invite, type Member, type Role, type RoleRule
 import { secretsApi } from "@/lib/secrets-api";
 import { controlsFor, describeEnvironments, developerReach, grantable, manages, parseEnvironments, toggleEnvironment, type ReachedEnvironment } from "@/lib/workspace-members";
 import { showNotice } from "@/lib/notice";
+import { useShownOnce } from "../resource/here";
 import { btn, Connecting, danger, ErrorNote, input, panel, primary, useCopy } from "../ui";
 import { FIND_FROM, found } from "@/lib/find";
 import { ProjectElevation } from "./elevation";
@@ -37,7 +38,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
   const [inviting, setInviting] = useState(false);
   // The project's environments, for the invite sheet to say what a developer will reach.
   const [envs, setEnvs] = useState<ReachedEnvironment[] | null>(null);
-  const [link, setLink] = useState<{ email: string; url: string } | null>(null);
+  const [link, setLink] = useShownOnce<{ email: string; url: string }>("the link");
   const { copied, copy } = useCopy();
   // Bumped by every change made here, so the history reads it.
   const [changed, setChanged] = useState(0);
@@ -103,7 +104,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
             setError(null);
             try {
               const inv = await workspaceApi.invite(project.id, email, role, envs);
-              setLink({ email: inv.email, url: inv.url });
+              setLink({ email: inv.email, url: inv.url }, { name: `The invite for ${inv.email}`, unseen: "its link", end: () => workspaceApi.revokeInvite(project.id, inv.id).then(load) });
               setInviting(false);
               load();
               setChanged((n) => n + 1);
@@ -123,7 +124,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
           <button className={btn} onClick={() => copy("link", link.url)} aria-label="Copy the invite link">
             {copied === "link" ? <Check className="size-3.5" strokeWidth={1.5} /> : <Copy className="size-3.5" strokeWidth={1.5} />}
           </button>
-          <button className={btn} onClick={() => setLink(null)} aria-label="Dismiss">
+          <button className={btn} onClick={() => setLink(undefined)} aria-label="Dismiss">
             <X className="size-3.5" strokeWidth={1.5} />
           </button>
         </div>

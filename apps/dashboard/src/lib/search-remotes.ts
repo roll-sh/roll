@@ -71,19 +71,6 @@ export function remoteRows(links: RemoteLink[], info: Record<string, RemoteInfo>
   return rows.sort((a, b) => a.alias.localeCompare(b.alias));
 }
 
-export function stateLabel(s: RemoteState): string {
-  switch (s) {
-    case "connected":
-      return "Connected";
-    case "no-credentials":
-      return "No credentials";
-    case "unreachable":
-      return "Unreachable";
-    case "unknown":
-      return "Linked";
-  }
-}
-
 /** The clusters `self` may link to: the person's other clusters of its flavor. */
 export function linkTargets(clusters: SearchCluster[], self: SearchCluster): SearchCluster[] {
   return clusters.filter((c) => c.id !== self.id && c.flavor === self.flavor && (c.owner ?? null) === (self.owner ?? null)).sort((a, b) => a.name.localeCompare(b.name));
@@ -94,14 +81,6 @@ export function suggestAlias(target: string, taken: string[]): string {
   let alias = target.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 64);
   for (let n = 2; taken.includes(alias); n++) alias = `${target.slice(0, 60)}-${n}`;
   return alias;
-}
-
-/** Index patterns, comma- or space-separated (empty: every index). */
-export function parsePatterns(text: string): string[] {
-  return text
-    .split(/[\s,]+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
 }
 
 /** The body of `PUT …/remotes/{alias}` (roll makes the target's key with `access`). */

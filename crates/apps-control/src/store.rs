@@ -1732,6 +1732,26 @@ pub fn branch_masked(kept: &str, now: Option<&str>) -> bool {
     m["fields"].as_u64().is_some_and(|n| n > 0) && m["rules"].as_str().is_some_and(|r| !r.is_empty() && Some(r) == now)
 }
 
+/// A link's branch as an environment's record has it: its kind, its resource, what was kept.
+type Branched = (String, String, String);
+
+/// An environment as [`Store::environments_seen`] answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentSeen {
+    pub name: String,
+    /// A preview's own.
+    pub preview: bool,
+    pub protected: bool,
+}
+
+/// Whether an environment with data of its own still holds production's rows in the clear: a link
+/// whose kind branches, neither left out there nor branched masked ([`Store::env_protected`]).
+fn in_the_clear(links: &[(LinkKind, String)], left_out: &[NoCopy], made: &[Branched], digest: &dyn Fn(LinkKind, &str) -> Option<String>) -> bool {
+    links.iter().filter(|(k, _)| k.branches()).any(|(k, r)| {
+        !left_out.iter().any(|n| !n.failed && n.kind == *k && n.r#ref == *r) && !made.iter().any(|(mk, mr, kept)| mk == k.as_str() && mr == r && branch_masked(kept, digest(*k, r).as_deref()))
+    })
+}
+
 /// A branch nothing will record, for the minute's retry to delete.
 fn orphan_branch(c: &code_sql::Conn<'_>, kind: &str, r#ref: &str, kept: &str, now: i64) -> Result<()> {
     c.execute("INSERT INTO orphan_branches (kind, ref, kept, at) VALUES (?, ?, ?, ?) ON CONFLICT (kind, ref, kept) DO NOTHING", params![kind, r#ref, kept, now])?;
@@ -8082,11 +8102,53 @@ impl Store {
         if !self.env_data(service, env)? {
             return Ok(true);
         }
-        let made: Vec<(String, String, String)> = self.db.query("SELECT kind, ref, kept FROM env_branches WHERE service = ? AND env = ?", [service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let made: Vec<Branched> = self.db.query("SELECT kind, ref, kept FROM env_branches WHERE service = ? AND env = ?", [service, env], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let left_out = self.env_left_out(service, env)?;
-        Ok(links.iter().filter(|(k, ..)| k.branches()).any(|(k, r, _)| {
-            !left_out.iter().any(|n| !n.failed && n.kind == *k && n.r#ref == *r) && !made.iter().any(|(mk, mr, kept)| mk == k.as_str() && mr == r && branch_masked(kept, digest(&svc.project, *k, r).as_deref()))
-        }))
+        let linked: Vec<(LinkKind, String)> = links.into_iter().map(|(k, r, _)| (k, r)).collect();
+        Ok(in_the_clear(&linked, &left_out, &made, &|k, r| digest(&svc.project, k, r)))
+    }
+
+    /// Every environment of each of `services`, with what [`Store::env_protected`] says of it, in
+    /// one read of each table whatever their number (a project's page asks about all of its
+    /// services at once). A service that isn't there is left out.
+    pub fn environments_seen(&self, services: &[String], digest: &dyn Fn(&str, LinkKind, &str) -> Option<String>) -> Result<HashMap<String, Vec<EnvironmentSeen>>> {
+        if services.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let these = vec!["?"; services.len()].join(", ");
+        let of = |table: &str, cols: &str| format!("SELECT service, {cols} FROM {table} WHERE service IN ({these})");
+        let (projects, envs, links, own, made, left) = self.db.read(|c| {
+            let projects: HashMap<String, String> = c.query(&format!("SELECT id, project FROM services WHERE id IN ({these})"), services, |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect();
+            let envs: Vec<(String, String, bool)> = c.query(&format!("{} ORDER BY created_at, name", of("environments", "name, ephemeral")), services, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut links: HashMap<String, Vec<(LinkKind, String)>> = HashMap::new();
+            for (s, k, r) in c.query(&of("links", "kind, ref"), services, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+                links.entry(s).or_default().push((LinkKind::parse(&k)?, r));
+            }
+            let own: HashSet<(String, String)> = c.query(&of("env_data", "env"), services, |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect();
+            let mut made: HashMap<(String, String), Vec<Branched>> = HashMap::new();
+            for (s, e, b) in c.query(&of("env_branches", "env, kind, ref, kept"), services, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, (r.get(2)?, r.get(3)?, r.get(4)?))))? {
+                made.entry((s, e)).or_default().push(b);
+            }
+            let mut left: HashMap<(String, String), Vec<NoCopy>> = HashMap::new();
+            for (s, e, k, r, why, failed) in c.query(&of("env_left_out", "env, kind, ref, why, failed"), services, |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?))
+            })? {
+                left.entry((s, e)).or_default().push(NoCopy { kind: LinkKind::parse(&k)?, r#ref: r, why, failed });
+            }
+            Ok::<_, Error>((projects, envs, links, own, made, left))
+        })?;
+        let mut out: HashMap<String, Vec<EnvironmentSeen>> = projects.keys().map(|s| (s.clone(), Vec::new())).collect();
+        for (service, env, ephemeral) in envs {
+            let Some(project) = projects.get(&service) else { continue };
+            let linked = links.get(&service).map_or(&[][..], Vec::as_slice);
+            let at = (service.clone(), env.clone());
+            let protected = env == crate::model::PRODUCTION
+                || (!ephemeral
+                    && linked.iter().any(|(k, _)| *k != LinkKind::Service)
+                    && (!own.contains(&at) || in_the_clear(linked, left.get(&at).map_or(&[][..], Vec::as_slice), made.get(&at).map_or(&[][..], Vec::as_slice), &|k, r| digest(project, k, r))));
+            out.entry(service).or_default().push(EnvironmentSeen { name: env, preview: ephemeral, protected });
+        }
+        Ok(out)
     }
 
     /// Whether the environment has data of its own (`data: "branch"`).

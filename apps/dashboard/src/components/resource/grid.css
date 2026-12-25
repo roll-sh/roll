@@ -1,0 +1,233 @@
+/* Rows with columns: a table's, a query's answer. */
+.gr {
+  /* Where the first column starts: in line with what's over it. */
+  --edge: 27px;
+  --hover: color-mix(in srgb, var(--fg) 4%, var(--canvas));
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--line-3) transparent;
+  scrollbar-width: thin;
+}
+.gr table {
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  font-size: 13px;
+  line-height: 18px;
+  text-align: left;
+}
+.gr :is(th, td) {
+  position: relative;
+  padding: 0 13px;
+  white-space: nowrap;
+}
+.gr tbody tr[aria-rowindex] td {
+  height: 34px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--line);
+  background: var(--canvas);
+  color: var(--soft);
+  text-overflow: ellipsis;
+}
+.gr tr > :first-child {
+  position: sticky;
+  z-index: 1;
+  left: 0;
+  padding-left: var(--edge);
+}
+.gr [data-side="right"]:not(:first-child) {
+  text-align: right;
+}
+.gr th {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  height: 34px;
+  padding: 0;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 450;
+}
+.gr thead tr > :first-child {
+  z-index: 3;
+  padding-left: calc(var(--edge) - 13px);
+}
+.gr th > :is(button, div) {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  gap: 5px;
+  padding: 0 13px;
+}
+.gr th > button {
+  cursor: pointer;
+  transition: color 120ms;
+}
+.gr th[data-side="right"]:not(:first-child) > :is(button, div) {
+  justify-content: flex-end;
+}
+.gr th span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gr th:is([aria-sort], :has(> button:hover)) {
+  color: var(--fg);
+}
+.gr svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  stroke-width: 1.5;
+}
+/* The arrow of the order stands past the name, so it takes no letter from it. */
+.gr th > button > svg:last-child {
+  margin-right: -7px;
+}
+/* Which of several it is: at the arrow's tip, past the name too. */
+.gr th > button > b {
+  margin: 0 -11px 0 -7px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+}
+.gr th small {
+  color: var(--subtle);
+  font-size: 11px;
+}
+.gr th [aria-label="Key"] {
+  color: var(--subtle);
+}
+.gr th i {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  right: -4px;
+  bottom: 0;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.gr th i::after {
+  position: absolute;
+  inset: 7px 3px;
+  background: var(--accent);
+  content: "";
+  opacity: 0;
+  transition: opacity 120ms;
+}
+.gr th i:is(:hover, :active)::after {
+  opacity: 1;
+}
+.gr tbody tr:hover td {
+  background: var(--hover);
+}
+.gr tbody tr[data-here] td {
+  background: color-mix(in srgb, var(--accent) 10%, var(--canvas));
+}
+.gr td:focus {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1.5px;
+}
+
+.gr td:is([data-look="id"], [data-look="data"]) {
+  color: var(--muted);
+  font: 12px/18px var(--font-geist-mono);
+}
+.gr td[data-look="number"] {
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+.gr td[data-look="time"] {
+  font-variant-numeric: tabular-nums;
+}
+.gr td[data-look="time"] i {
+  margin-right: 7px;
+  color: var(--muted);
+  font-style: normal;
+}
+.gr-null {
+  color: var(--subtle);
+  font: 400 12px/18px var(--font-geist-mono);
+}
+.gr-word::before {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--line-3);
+  content: "";
+  vertical-align: 1.5px;
+}
+.gr-word[data-tone="good"]::before {
+  background: var(--ok);
+}
+.gr-word[data-tone="bad"]::before {
+  background: var(--danger);
+}
+.gr-word[data-tone="warn"]::before {
+  background: var(--muted);
+}
+.gr-check {
+  display: inline-grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  border: 1px solid var(--line-3);
+  border-radius: 4px;
+  vertical-align: middle;
+}
+.gr-check[data-on] {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--fg) 13%, transparent);
+  color: var(--fg);
+}
+.gr-check svg {
+  width: 11px;
+  stroke-width: 2.2;
+}
+.gr-open {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-height: 24px;
+  gap: 4px;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: color 120ms;
+}
+.gr-open > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gr-open > svg {
+  margin-right: -18px;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+.gr td[data-side="right"]:not(:first-child) .gr-open > svg {
+  order: -1;
+  margin: 0 0 0 -18px;
+}
+.gr tr:hover .gr-open > svg,
+.gr td:focus .gr-open > svg {
+  opacity: 0.75;
+}
+.gr-open:hover {
+  color: var(--accent);
+}
+
+@media (pointer: coarse) {
+  .gr th {
+    height: 40px;
+  }
+}

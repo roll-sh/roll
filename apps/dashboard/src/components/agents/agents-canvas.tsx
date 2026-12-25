@@ -24,9 +24,11 @@ import {
   nearCurve,
   dropIndex,
   FLEET,
+  FLEET_STAYS,
   fitPlan,
   fitTo,
   fitView,
+  keepWraps,
   layoutCanvas,
   loadOrder,
   nextCard,
@@ -55,6 +57,7 @@ import {
   type View,
   type Wraps,
 } from "@/lib/agents-layout";
+import { dueAt, hold, readingOrder, seatTiles, stillFramed, swapSeats, type Held, type Seats } from "@/lib/agents-steady";
 import { CanvasEngine, type SceneEdge, type SceneLink, type SceneMeta } from "./canvas-engine";
 
 /**
@@ -125,6 +128,8 @@ export const AgentsCanvas = memo(forwardRef<
     highlighted?: readonly string[];
     /** Threads Fit frames when everything is too small to read (running, waiting on you, failed). */
     matters?: (key: string) => boolean;
+    /** A machine's name: one made again under the same name gets its place back. */
+    nameOf?: (key: string) => string | undefined;
     /**
      * A card's launch handle (`data-launch="p:…"`, `m:…`, `t:…`) dragged out and dropped on empty
      * canvas, with where (client coordinates). A plain click on the handle stays a click.
@@ -135,6 +140,8 @@ export const AgentsCanvas = memo(forwardRef<
      * cards above its top edge, wherever it is at that moment.
      */
     keepClear?: React.RefObject<HTMLElement | null>;
+    /** Gets the zoom bar: the prompt bar leaves it room (prompt-bar.tsx). */
+    zoomBar?: React.Ref<HTMLDivElement>;
     /** Keys shown inside another card (a fork or subagent on its thread's card, `absorbChildren`): that card is what's revealed, focused and marked. */
     host?: ReadonlyMap<string, string>;
     /** Machines' connections to the access cards (`kind: "access"`, laid out in a column of their own). */
@@ -146,7 +153,7 @@ export const AgentsCanvas = memo(forwardRef<
     /** More of the canvas's own controls, first in its toolbar (+ Add). */
     tools?: ReactNode;
   }
->(function AgentsCanvas({ graph, storageKey, order: shownOrder, onOrder, fitKey, direction = "horizontal", onDirection, density, wrap = true, onOpen, render, defaultSize, onEscape, overlay, active = true, selected: selectedKey, highlighted, matters, onLaunch, keepClear, host, links: allLinks = NO_LINKS, onConnect, onDisconnect, tools }, ref) {
+>(function AgentsCanvas({ graph, storageKey, order: shownOrder, onOrder, fitKey, direction = "horizontal", onDirection, density, wrap = true, onOpen, render, defaultSize, onEscape, overlay, active = true, selected: selectedKey, highlighted, matters, nameOf, onLaunch, keepClear, zoomBar, host, links: allLinks = NO_LINKS, onConnect, onDisconnect, tools }, ref) {
   // A card shown inside another stands for that one.
   const selected = selectedKey && (host?.get(selectedKey) ?? selectedKey);
   const reduced = useReducedMotion();
@@ -158,7 +165,8 @@ export const AgentsCanvas = memo(forwardRef<
   const [ownOrder, setOwnOrder] = useState<Order>({});
   const order = shownOrder ?? ownOrder;
   // While a card is dragged: its siblings in the order it would drop into.
-  const [preview, setPreview] = useState<{ parent: string; list: string[] } | null>(null);
+  // A fleet's tile trades seats with the one it's over (`swap`: the two of them).
+  const [preview, setPreview] = useState<{ parent: string; list: string[]; swap?: readonly [string, string] } | null>(null);
   // The zoom bar's "60%", written as the view moves: as state, every step of a zoom rendered the
   // whole canvas (200 cards) again.
   const zoomText = useRef<HTMLSpanElement>(null);
@@ -240,8 +248,11 @@ export const AgentsCanvas = memo(forwardRef<
   );
 
   // Many machines (docs/code/agents.md, "A fleet"): they wrap into columns, the ones with no
-  // projects as short tiles (`data-fleet`, `data-spare`) with their terminals folded under them.
-  const fleet = useMemo(() => graph.roots.filter((k) => graph.nodes.get(k)?.kind === "machine").length > FLEET, [graph]);
+  // projects as short tiles (`data-fleet`, `data-spare`).
+  const wasFleet = useRef(false);
+  const machineCount = useMemo(() => graph.roots.filter((k) => graph.nodes.get(k)?.kind === "machine").length, [graph]);
+  const fleet = machineCount > FLEET || (wasFleet.current && machineCount >= FLEET_STAYS);
+  useEffect(() => void (wasFleet.current = fleet), [fleet]);
   // Its machines with a few projects at most are tiles, everything on them stacked in one narrow
   // column: as a tree each took a row three cards wide. One that shares a project with another
   // keeps its tree, which the line between them needs.
@@ -274,21 +285,23 @@ export const AgentsCanvas = memo(forwardRef<
     },
     [graph, tiles],
   );
-  const arranged = useMemo(() => workFirst(arrange(graph, preview ? withOrder(order, preview.parent, preview.list) : order), level), [graph, order, preview, level]);
+  const arranged = useMemo(() => workFirst(arrange(graph, preview && !preview.swap ? withOrder(order, preview.parent, preview.list) : order), level), [graph, order, preview, level]);
   // A drilled project's status groups are sections: a header row over their cards.
   const isSection = useCallback((k: string) => graph.nodes.get(k)?.kind === "group", [graph]);
   // The screen the layout is planned for (`planWraps`) and fitted to (`roomFor`), coarse.
   const [screen, setScreen] = useState<Size>({ w: 1440, h: 760 });
   // A phone's access cards sit under everything, with no lines up to them: a machine's card names what it goes through.
   // A fleet's would fan out over everything: only the ones of the card last pointed at (kept past
-  // its edge, so a line's Disconnect can be reached), and the ones with something to say (joining, failed).
+  // its edge, so a line's Disconnect can be reached). Joining or failed, the machine's own mark says so.
   const [pointed, setPointed] = useState<string | null>(null);
   const links = useMemo(() => {
     if (screen.w < 640) return NO_LINKS;
-    return fleet ? allLinks.filter((l) => l.state !== "on" || l.from === pointed) : allLinks;
+    return fleet ? allLinks.filter((l) => l.from === pointed) : allLinks;
   }, [allLinks, fleet, pointed, screen.w]);
   // Fit pressed again when the first didn't show everything: laid out and framed for all of it.
   const [overview, setOverview] = useState(false);
+  const nameRef = useRef(nameOf);
+  nameRef.current = nameOf;
   const mattersRef = useRef(matters);
   mattersRef.current = matters;
   const selectedRef = useRef(selected);
@@ -301,17 +314,43 @@ export const AgentsCanvas = memo(forwardRef<
     },
     [graph],
   );
-  const planned = useRef<{ sig: string; wraps: Wraps } | null>(null);
+  /**
+   * What the layout holds on to, so the canvas stays put while its machines work (`agents-steady.ts`):
+   * how it wraps (planned afresh only when `asked` changes: the screen, the view, Fit pressed), who
+   * sits where among a fleet's tiles, and the room a machine's card had. `settled`: every card was
+   * measured once; until then each measurement plans again.
+   */
+  const planned = useRef<{ sig: string; asked: string; settled: boolean; wraps: Wraps } | null>(null);
+  const seated = useRef<{ seats: Seats; gap: number; order: string; saving?: string; tidied: number; filter?: string } | null>(null);
+  const rooms = useRef<ReadonlyMap<string, Held>>(new Map());
+  // Fit pressed: gaps close and it's planned again.
+  const [tidied, tidyUp] = useReducer((n: number) => n + 1, 0);
+  // Something held is due to go.
+  const [released, release] = useReducer((n: number) => n + 1, 0);
+  const swap = preview?.swap;
   // What matters, as a value: `important` reads refs (the page's `matters`, the open card), so the
   // layout re-plans when it changes, not at whatever render comes next (a zoom step re-laid it out).
   const mattering = [...graph.nodes.keys()].filter(important).join(",");
   /** The layout: the cards' measured sizes, wrapped the way that shows them best on this screen (`planWraps`). */
   const shown = useMemo((): Placement & { size: (k: string) => Size; wraps: Wraps; shape: CanvasShape } => {
+    const now = Date.now();
+    const settled = !!planned.current?.settled;
+    // A tile not measured yet is as tall as the others are.
+    const tall = [...tiles].flatMap((k) => sizes.get(k)?.h ?? []).sort((a, b) => a - b);
+    const typical = tall[tall.length >> 1] ?? 120;
+    const held = new Map<string, Held>();
     const size = (k: string): Size => {
       const n = graph.nodes.get(k);
       if (!n) return ZERO;
       // A section's header is a fixed row (drawn as wide as its cards, `--section-w`): measured, it would grow with them.
-      return n.kind === "group" ? SECTION_HEAD : sizeOf(k);
+      if (n.kind === "group") return SECTION_HEAD;
+      const s = sizeOf(k);
+      if (inTiles.tiled.has(k)) return sizes.has(k) || n.kind === "pin" ? s : { w: TILE, h: n.kind === "machine" ? typical : n.kind === "terminal" ? 58 : s.h };
+      // A machine that went to sleep says less: what's under it waits a while before it moves up.
+      if (n.kind !== "machine" || !settled || !sizes.has(k)) return s;
+      const h = held.get(k) ?? hold(rooms.current.get(k), s.h, now);
+      held.set(k, h);
+      return { w: s.w, h: h.v };
     };
     const spacing = density === "compact" ? COMPACT_SPACING : SPACING;
     // A phone is one list of cards as wide as each other: no indents (the trunk runs beside them).
@@ -319,7 +358,7 @@ export const AgentsCanvas = memo(forwardRef<
     // (`placeAccess`): not in the tree, but in what's planned for.
     const access = arranged.roots.filter((k) => graph.nodes.get(k)?.kind === "access");
     const shared = sharedProjectEdges(graph);
-    const shape: CanvasShape = { shared, fleet, tile: (k) => tiles.has(k), direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing, access: { cards: access, near: (card) => allLinks.filter((l) => l.to === card).map((l) => l.from), under: screen.w < 640 } };
+    const shape: CanvasShape = { shared, fleet, tile: (k) => tiles.has(k), direction, level, section: isSection, spacing: screen.w < 640 ? { horizontal: spacing.horizontal, vertical: { ...spacing.vertical, indent: 0 } } : spacing, access: { cards: access, near: (card) => (fleet ? [] : allLinks.filter((l) => l.to === card).map((l) => l.from)), under: screen.w < 640 } };
     // Planning lays the canvas out many ways (~100 ms at 1000 threads): only again when something it
     // reads changed (the tree, a card's size, what matters, the room), not for every streamed record.
     const tree = access.length ? { roots: arranged.roots.filter((k) => !access.includes(k)), nodes: arranged.nodes } : arranged;
@@ -331,12 +370,36 @@ export const AgentsCanvas = memo(forwardRef<
         parts.push(`${k} ${s.w}x${s.h}${important(k) ? "!" : ""}>${n.children.join(",")}`);
       }
       const sig = parts.join("|");
-      wraps = planned.current?.sig === sig ? planned.current.wraps : planWraps(tree, size, shape, { ...roomFor(screen.w, screen.h), overview }, important);
-      planned.current = { sig, wraps };
+      const asked = [direction, density ?? "", screen.w, overview, fleet, access.length > 0, shared.length > 0, fitKey ?? "", tidied].join("|");
+      const was = planned.current;
+      const room = { ...roomFor(screen.w, screen.h), overview };
+      const same = was?.asked === asked;
+      if (was && same && was.sig === sig) wraps = was.wraps;
+      else wraps = was && same && was.settled ? keepWraps(was.wraps, tree, size, shape, room, important) : planWraps(tree, size, shape, room, important);
+      const all = [...tree.nodes.keys(), ...access].every((k) => sizes.has(k) || graph.nodes.get(k)?.kind === "group");
+      planned.current = { sig, asked, settled: (same && !!was?.settled) || (tree.nodes.size > 0 && all), wraps };
     }
-    const laid = layoutCanvas(tree, size, shape, wraps);
+    const sorted = (order[ROOTS] ?? []).join();
+    const seat: CanvasShape["seat"] = (list, tops, gap) => {
+      const was = seated.current;
+      // From the start for another filter, an order from somewhere else (the default one, another
+      // device's), and until everything was measured.
+      const keep = was && settled && was.filter === fitKey && (was.order === sorted || was.saving === sorted);
+      const seats = seatTiles(keep ? was.seats : null, list.map((t) => ({ ...t, name: nameRef.current?.(t.key) ?? t.key })), tops, gap, now, was?.tidied !== tidied);
+      seated.current = { seats, gap, order: sorted, saving: was?.saving === sorted ? undefined : was?.saving, tidied, filter: fitKey };
+      return swap ? swapSeats(seats, ...swap) : seats;
+    };
+    const laid = layoutCanvas(tree, size, { ...shape, seat }, wraps);
+    rooms.current = held;
     return { ...laid, size, wraps, shape };
-  }, [graph, sizeOf, direction, density, level, isSection, wrap, arranged, screen, overview, important, mattering, allLinks, fleet, tiles]);
+  }, [graph, sizeOf, sizes, direction, density, level, isSection, wrap, arranged, screen, overview, important, mattering, allLinks, fleet, tiles, inTiles, order, swap, fitKey, tidied, released]);
+  // What's held goes once nothing has claimed it for a while.
+  useEffect(() => {
+    const due = dueAt(rooms.current.values(), fleet ? (seated.current?.seats ?? null) : null);
+    if (due === null) return;
+    const t = setTimeout(release, Math.max(100, due - Date.now() + 50));
+    return () => clearTimeout(t);
+  }, [shown, fleet]);
   const { positions } = shown;
   const shownSize = shown.size;
   const across = useCallback((parent: string) => shown.across.get(parent) ?? false, [shown]);
@@ -436,27 +499,43 @@ export const AgentsCanvas = memo(forwardRef<
    * the cards read (`READABLE`): then from the top (a phone: its first machine or status column).
    * `all` (the Fit button, `1`) frames what matters at a readable zoom; again from there, everything.
    */
+  const framing = useCallback((): { v: View & { all: boolean }; w: number; h: number } | null => {
+    const e = engine.current;
+    if (!e) return null;
+    const { w } = e.viewport;
+    const h = e.viewport.h - coveredBelow();
+    if (!w || h <= 0) return null;
+    // A phone's waiting request puts the zoom bar at the top (`data-waiting`): frame below it.
+    const top = w < 640 && container.current?.closest("[data-waiting]") ? PHONE_TOP_BAR : 0;
+    // Everything if that reads, else framed from the top, keeping what matters in view (`fitTo`);
+    // bigger than the screen, clear of the minimap's corner on the right.
+    const v = fitTo(positions, shownSize, { ...roomFor(w, h - top), overview }, important);
+    return { v: { ...v, y: v.y + top }, w, h };
+  }, [positions, shownSize, coveredBelow, overview, important]);
   const fit = useCallback(
     (animate = true) => {
-      const e = engine.current;
-      if (!e) return;
-      const { w } = e.viewport;
-      const h = e.viewport.h - coveredBelow();
-      if (!w || h <= 0) return;
-      const phone = w < 640;
-      // A phone's waiting request puts the zoom bar at the top (`data-waiting`): frame below it.
-      const top = phone && container.current?.closest("[data-waiting]") ? PHONE_TOP_BAR : 0;
-      // Everything if that reads, else framed from the top, keeping what matters in view (`fitTo`);
-      // bigger than the screen, clear of the minimap's corner on the right.
-      const v = fitTo(positions, shownSize, { ...roomFor(w, h - top), overview }, important);
-      e.setView({ x: v.x, y: v.y + top, k: v.k }, animate);
+      const to = framing();
+      if (to) engine.current?.setView({ x: to.v.x, y: to.v.y, k: to.v.k }, animate);
     },
-    [positions, shownSize, coveredBelow, overview, important],
+    [framing],
   );
+  // Following work moves the view only when it has to: something came to sit outside it, or
+  // everything would read a good deal bigger.
+  const framedStill = useRef<() => boolean>(() => false);
+  useLayoutEffect(() => {
+    framedStill.current = () => {
+      const to = framing();
+      const r = bounds(positions, shownSize);
+      return !!to && !!r && !!engine.current && stillFramed(engine.current.goal, to.v, r, to.w, to.h);
+    };
+  });
 
   // Fit once, when the first layout with measured cards is in; then keep everything in view as
   // work appears, until the user moves the view themselves.
   const following = useRef(true);
+  // When it was last asked to frame afresh (Fit, another filter): what changes just after is framed
+  // again however well the view still shows it.
+  const refit = useRef(-Infinity);
   // Another canvas view: frame it as it was left on this device (or fit it), easing there.
   const framedKey = useRef(viewKey);
   const easeIn = useRef(false);
@@ -474,6 +553,7 @@ export const AgentsCanvas = memo(forwardRef<
     if (fitFor.current === fitKey) return;
     fitFor.current = fitKey;
     following.current = true;
+    refit.current = performance.now();
     setOverview(false);
   }, [fitKey]);
   // The tree turned: everything moves, so frame it again (the cards ease there with the view).
@@ -557,7 +637,12 @@ export const AgentsCanvas = memo(forwardRef<
       return;
     }
     if (!following.current) return;
-    const t = setTimeout(() => following.current && frameRef.current(true), 250);
+    const t = setTimeout(() => {
+      if (!following.current) return;
+      const force = performance.now() - refit.current < 1000 || !planned.current?.settled;
+      if (force || !framedStill.current()) frameRef.current(true);
+      else if (selected && positions.has(selected)) reveal(selected);
+    }, 250);
     return () => clearTimeout(t);
     // `fit` changes with every layout; the extent is what matters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -654,6 +739,8 @@ export const AgentsCanvas = memo(forwardRef<
    */
   const pressFit = useCallback(() => {
     following.current = true;
+    refit.current = performance.now();
+    tidyUp();
     const e = engine.current;
     const r = bounds(positions, shownSize);
     if (!e || !r) return;
@@ -721,13 +808,30 @@ export const AgentsCanvas = memo(forwardRef<
     };
   });
 
-  // A card's siblings in the order shown.
+  // A card's siblings in the order shown. A fleet's tile moves among the tiles, in the order they
+  // read in; `others`: the rest of the roots, which it doesn't.
   const siblingsOf = useCallback(
-    (key: string) => {
+    (key: string): { parent: string; list: string[]; others: string[] } => {
       const parent = graph.nodes.get(key)?.parent ?? ROOTS;
-      return { parent, list: [...(parent === ROOTS ? arranged.roots : (arranged.nodes.get(parent)?.children ?? []))] };
+      if (parent !== ROOTS) return { parent, list: [...(arranged.nodes.get(parent)?.children ?? [])], others: [] };
+      const reading = fleet && seated.current ? readingOrder(seated.current.seats, seated.current.gap) : [];
+      const tile = new Set(reading);
+      const rest = arranged.roots.filter((k) => !tile.has(k));
+      return tile.has(key) ? { parent, list: reading, others: rest } : { parent, list: rest, others: reading };
     },
-    [graph, arranged],
+    [graph, arranged, fleet, shown],
+  );
+  /** A tile and the one whose seat it takes trade places; the order that reads as that is the view's. */
+  const trade = useCallback(
+    (key: string, other: string) => {
+      const was = seated.current;
+      if (!was) return;
+      const seats = swapSeats(was.seats, key, other);
+      const next = withOrder(order, ROOTS, [...siblingsOf(key).others, ...readingOrder(seats, was.gap)]);
+      seated.current = { ...was, seats, saving: next[ROOTS].join() };
+      setOrder(next);
+    },
+    [order, setOrder, siblingsOf],
   );
 
   // Dragging a card by its handle ([data-drag]) moves it among its siblings: they make room as it
@@ -741,6 +845,7 @@ export const AgentsCanvas = memo(forwardRef<
     el: HTMLElement;
     parent: string;
     list: string[];
+    others: string[];
     rects: Map<string, Rect>;
     /** The siblings sit side by side (measured on x), else one under another (on y), or fill a grid. */
     across: boolean | "grid";
@@ -792,10 +897,10 @@ export const AgentsCanvas = memo(forwardRef<
     const from = key && e.positionOf(key);
     if (!key || !from) return;
     const r = container.current!.getBoundingClientRect();
-    const { parent, list } = siblingsOf(key);
+    const { parent, list, others } = siblingsOf(key);
     // Where the siblings are as the drag starts: the gap moves, what it's measured against doesn't.
     const rects = new Map(list.map((k) => [k, { ...(positions.get(k) ?? { x: 0, y: 0 }), ...shownSize(k) }]));
-    drag.current = { key, id: ev.pointerId, start: toWorld(e.view, ev.clientX - r.left, ev.clientY - r.top), from, moved: false, el: card!, parent, list, rects, across: across(parent) };
+    drag.current = { key, id: ev.pointerId, start: toWorld(e.view, ev.clientX - r.left, ev.clientY - r.top), from, moved: false, el: card!, parent, list, others, rects, across: across(parent) };
   };
   const onPointerMove = (ev: React.PointerEvent) => {
     const w = wire.current;
@@ -847,7 +952,9 @@ export const AgentsCanvas = memo(forwardRef<
     e.setDrag(d.key, at);
     if (d.list.length < 2) return;
     const s = shownSize(d.key);
-    const list = moveTo(d.list, d.key, dropIndex(d.list, d.key, { x: at.x + s.w / 2, y: at.y + s.h / 2 }, d.rects, d.across));
+    const to = dropIndex(d.list, d.key, { x: at.x + s.w / 2, y: at.y + s.h / 2 }, d.rects, d.across);
+    if (tiles.has(d.key)) return setPreview((cur) => (d.list[to] === d.key ? null : cur?.swap?.[1] === d.list[to] ? cur : { parent: d.parent, list: d.list, swap: [d.key, d.list[to]] }));
+    const list = moveTo(d.list, d.key, to);
     setPreview((cur) => (cur && cur.parent === d.parent && cur.list.join() === list.join() ? cur : { parent: d.parent, list }));
   };
   const onPointerUp = (ev: React.PointerEvent) => {
@@ -878,7 +985,8 @@ export const AgentsCanvas = memo(forwardRef<
     drag.current = null;
     if (!d.moved) return;
     e.setDrag(d.key, null);
-    if (preview && preview.list.join() !== d.list.join()) setOrder(withOrder(order, preview.parent, preview.list));
+    if (preview?.swap) trade(...preview.swap);
+    else if (preview && preview.list.join() !== d.list.join()) setOrder(withOrder(order, preview.parent, [...preview.list, ...d.others]));
     setPreview(null);
     // The drag ends in a click on the card; swallow it.
     const swallow = (c: MouseEvent) => {
@@ -892,12 +1000,13 @@ export const AgentsCanvas = memo(forwardRef<
   /** ⌥↑ / ⌥↓ (⌥← / ⌥→ for siblings side by side) on a focused card. */
   const nudge = useCallback(
     (key: string, by: number) => {
-      const { parent, list } = siblingsOf(key);
+      const { parent, list, others } = siblingsOf(key);
       const i = list.indexOf(key);
       if (i < 0 || i + by < 0 || i + by >= list.length) return;
-      setOrder(withOrder(order, parent, moveTo(list, key, i + by)));
+      if (tiles.has(key)) return trade(key, list[i + by]);
+      setOrder(withOrder(order, parent, [...moveTo(list, key, i + by), ...others]));
     },
-    [siblingsOf, order, setOrder],
+    [siblingsOf, order, setOrder, tiles, trade],
   );
 
   const tidy = () => setOrder({});
@@ -1242,7 +1351,9 @@ export const AgentsCanvas = memo(forwardRef<
       {wireGhost && <WireGhost {...wireGhost} />}
       <Minimap ref={minimap} positions={positions} sizeOf={shownSize} nodes={graph.nodes} engine={engine} framed={following} />
       {/* At the top while a phone's waiting request sits at the bottom (`data-waiting` above), so both can be reached. */}
-      <div data-zoom-bar className="chrome-in absolute right-3 bottom-3 flex items-center gap-0.5 rounded-[10px] border border-pop p-0.5 text-muted shadow-pop inset-shadow-highlight glass [[data-waiting]_&]:top-3 [[data-waiting]_&]:bottom-auto">
+      {/* Beside open settings the canvas can be narrower than its bar: the percentage goes, then the word "Add", by the canvas's own width. */}
+      <div className="@container/zoom pointer-events-none absolute inset-x-3 bottom-3 flex justify-end [[data-waiting]_&]:top-3 [[data-waiting]_&]:bottom-auto">
+      <div ref={zoomBar} data-zoom-bar className="chrome-in pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-[10px] border border-pop p-0.5 text-muted shadow-pop inset-shadow-highlight glass">
         {tools && (
           <>
             {tools}
@@ -1254,7 +1365,7 @@ export const AgentsCanvas = memo(forwardRef<
         </ToolButton>
         <button
           onClick={() => engine.current?.zoomBy(1 / (engine.current?.view.k ?? 1))}
-          className="h-7 w-12 rounded-md text-center font-mono text-[11px] tabular-nums transition-colors duration-150 hover:bg-panel-2 hover:text-fg"
+          className="h-7 w-12 rounded-md text-center font-mono text-[11px] tabular-nums @max-[300px]/zoom:hidden transition-colors duration-150 hover:bg-panel-2 hover:text-fg"
           title="Zoom to 100% (0)"
         >
           <span ref={zoomText} />
@@ -1291,10 +1402,13 @@ export const AgentsCanvas = memo(forwardRef<
           </ToolButton>
         )}
       </div>
+      </div>
     </div>
   );
 }));
 
+/** How wide a fleet's tile is. */
+const TILE = 272;
 /** A machine with more projects than this keeps its tree in a fleet: stacked, it'd be a column of its own. */
 const TILE_PROJECTS = 3;
 
@@ -1413,10 +1527,10 @@ function LinkTools({ at, k, asking, detail, onAsk, onKeep, onDisconnect }: { at:
       {asking ? (
         <>
           <span className="px-1.5 text-muted">{asking}</span>
-          <button type="button" autoFocus onClick={onDisconnect} className="h-6 rounded-md bg-danger/10 px-2 font-medium text-danger transition-colors hover:bg-danger/20">
+          <button type="button" onClick={onDisconnect} className="h-6 rounded-md bg-danger/10 px-2 font-medium text-danger transition-colors hover:bg-danger/20">
             Disconnect
           </button>
-          <button type="button" onClick={onKeep} className="h-6 rounded-md px-2 text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
+          <button type="button" autoFocus onClick={onKeep} className="h-6 rounded-md px-2 text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg">
             Keep
           </button>
         </>

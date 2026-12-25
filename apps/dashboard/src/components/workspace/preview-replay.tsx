@@ -86,7 +86,7 @@ export function SessionReplay({ previewId, session, onNote, at, link }: { previe
   }, [previewId, session]);
   const picture = useCallback((n: number) => sessionPicture(previewId, session, n), [previewId, session]);
   const font = useCallback((n: number) => sessionFont(previewId, session, n), [previewId, session]);
-  if (error) return <p className="mt-1 text-[11.5px] text-subtle">{error}</p>;
+  if (error) return <p className="mt-1 text-[13px] text-subtle">{error}</p>;
   if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the session…" /></div>;
   return <Player data={data} picture={picture} font={font} ends="Ends a few seconds after what went wrong." onNote={onNote} at={at} link={link} />;
 }
@@ -114,7 +114,7 @@ export function FlowReplay({ projectId, flow }: { projectId: string; flow: strin
     };
   }, [projectId, flow]);
   const stop = useMemo(() => (data ? failedStep(data.recording) : null), [data]);
-  if (error) return <p className="mt-1 text-[11.5px] text-subtle">{error}</p>;
+  if (error) return <p className="mt-1 text-[13px] text-subtle">{error}</p>;
   if (!data) return <div className="mt-1 text-muted"><Connecting shape="lines" rows={2} label="Reading the run…" /></div>;
   return <Player data={data} picture={NONE} font={NONE} ends={stop ? `Ends where the flow stopped, at step ${stop.n}.` : "Ends where the flow stopped."} at={stop?.t} mark={stop ? { t: stop.t, label: `Step ${stop.n}, where it failed` } : undefined} />;
 }
@@ -344,7 +344,7 @@ function Player({ data, picture, font, ends, onNote, at: opening, link, mark }: 
               </button>
             )}
             </span>
-            <span className="shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">
+            <span className="shrink-0 font-mono text-[12px] text-subtle tabular-nums">
               {clock(time)} / {clock(length)}
             </span>
             {onNote && (
@@ -352,7 +352,7 @@ function Player({ data, picture, font, ends, onNote, at: opening, link, mark }: 
                 type="button"
                 disabled={!view || empty}
                 onClick={() => stage.current && onNote(stage.current.start + at.current)}
-                className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-40"
+                className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-2 px-2 text-[12.5px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-40"
               >
                 <MessageSquarePlus className="size-3.5" strokeWidth={1.5} />
                 Note this moment
@@ -360,7 +360,7 @@ function Player({ data, picture, font, ends, onNote, at: opening, link, mark }: 
             )}
             {link && <CopyLink disabled={!view || empty} make={() => (stage.current ? sessionLink(link, stage.current.start + at.current, window.location.origin) : null)} />}
           </div>
-          <p className="mt-1 text-[10.5px] text-subtle">
+          <p className="mt-1 text-[12px] text-subtle">
             {empty ? "This replay holds nothing to show." : `${ends} Nothing they typed is in it, and nothing in it runs or loads from anywhere but the preview.`}
             {data.outside && " Its page's words are from outside the team."}
             {!empty && fallbacks > 0 && ` ${fallbacks === 1 ? "One of its fonts wasn't" : `${fallbacks} of its fonts weren't`} kept (another site's that didn't let the page read it, or past the replay's budget): that text shows in a fallback font.`}
@@ -401,7 +401,7 @@ function CopyLink({ make, disabled }: { make: () => string | null; disabled: boo
         const url = make();
         if (url) void copyPlain(url).then(() => setCopied(true), () => {});
       }}
-      className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-2 px-2 text-[11px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-40"
+      className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-2 px-2 text-[12.5px] text-soft transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-40"
     >
       {copied ? <Check className="size-3.5" strokeWidth={1.5} /> : <Link2 className="size-3.5" strokeWidth={1.5} />}
       {copied ? "Copied" : "Copy link"}
@@ -450,15 +450,15 @@ function Timeline({ lines, at, from, to, onSeek }: { lines: TimelineEntry[]; at:
             role="tab"
             aria-selected={tab === t.key}
             onClick={() => setTab(t.key)}
-            className={`flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] transition-colors ${tab === t.key ? "bg-fg/[0.07] text-fg" : "text-subtle hover:text-soft"}`}
+            className={`flex h-6 items-center gap-1.5 rounded-md px-2 text-[12.5px] transition-colors ${tab === t.key ? "bg-fg/[0.07] text-fg" : "text-subtle hover:text-soft"}`}
           >
             {t.label}
-            <span className="font-mono text-[10.5px] tabular-nums text-subtle">{t.count}</span>
+            <span className="font-mono text-[12px] tabular-nums text-subtle">{t.count}</span>
           </button>
         ))}
       </div>
       <ol role="tabpanel" aria-label={tab === "console" ? "Console" : "Network"} className="max-h-72 space-y-px overflow-y-auto rounded-md border border-line-2 p-1">
-        {shown.length === 0 && <li className="px-1.5 py-1 text-[11.5px] text-subtle">{tab === "console" ? "Nothing said." : "No requests in it."}</li>}
+        {shown.length === 0 && <li className="px-1.5 py-1 text-[13px] text-subtle">{tab === "console" ? "Nothing said." : "No requests in it."}</li>}
         {shown.map((l, i) => {
           const words = l.kind === "error" || l.kind === "console" ? l.text : l.kind === "page" ? l.path : l.kind === "step" ? `Step ${l.n}${l.why ? `: ${l.why}` : ""}` : requestWords(l);
           const what = l.kind === "error" ? "Error" : l.kind === "console" ? (l.level === "error" ? "Console error" : "Console warning") : l.kind === "page" ? "Page" : l.kind === "step" ? "Step" : "Request";
@@ -469,13 +469,13 @@ function Timeline({ lines, at, from, to, onSeek }: { lines: TimelineEntry[]; at:
               aria-current={i === current || undefined}
               aria-label={`${clock(l.t - from)} ${what}: ${words}`}
               title={l.kind === "request" ? undefined : words}
-              className={`flex w-full items-start gap-1.5 rounded px-1.5 py-1 text-left text-[11.5px] transition-colors hover:bg-fg/[0.05] ${i === current ? "bg-fg/[0.06]" : ""} ${l.t <= at ? "text-soft" : "text-subtle"}`}
+              className={`flex w-full items-start gap-1.5 rounded px-1.5 py-1 text-left text-[13px] transition-colors hover:bg-fg/[0.05] ${i === current ? "bg-fg/[0.06]" : ""} ${l.t <= at ? "text-soft" : "text-subtle"}`}
             >
-              <span className="w-8 shrink-0 font-mono text-[10.5px] text-subtle tabular-nums">{clock(l.t - from)}</span>
+              <span className="w-8 shrink-0 font-mono text-[12px] text-subtle tabular-nums">{clock(l.t - from)}</span>
               <LineIcon line={l} />
               {l.kind === "request" ? (
                 <span className="min-w-0 flex-1">
-                  <span className="block break-words font-mono text-[11px]">
+                  <span className="block break-words font-mono text-[12.5px]">
                     {l.method && `${l.method} `}
                     {(l.service || l.host) && <span className="text-subtle">{l.service ? `${l.service} ` : l.host}</span>}
                     {requestRest(l)}
@@ -492,7 +492,7 @@ function Timeline({ lines, at, from, to, onSeek }: { lines: TimelineEntry[]; at:
                   </span>
                 </span>
               ) : (
-                <span className={`min-w-0 flex-1 break-words ${l.kind === "page" ? "font-mono text-[11px]" : ""} ${l.kind === "step" && l.why ? "text-danger" : ""}`}>{words}</span>
+                <span className={`min-w-0 flex-1 break-words ${l.kind === "page" ? "font-mono text-[12.5px]" : ""} ${l.kind === "step" && l.why ? "text-danger" : ""}`}>{words}</span>
               )}
             </button>
           );
@@ -547,8 +547,8 @@ const PHASE_COLORS: Record<Phase, string> = {
 function RequestCard({ r }: { r: RequestLine }) {
   const phases = r.phases?.filter((p) => p.ms > 0) ?? null;
   return (
-    <div className="space-y-2 text-[12px]">
-      <p className="break-all font-mono text-[11.5px] text-fg">{requestWords(r)}</p>
+    <div className="space-y-2 text-[13px]">
+      <p className="break-all font-mono text-[13px] text-fg">{requestWords(r)}</p>
       {phases && phases.length > 0 ? (
         <dl className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2 gap-y-1">
           {phases.map((p) => (

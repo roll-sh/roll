@@ -1,0 +1,206 @@
+/* A project's settings: the page over the canvas, and what's only on it. The rest is `resource/settings.css`. */
+.ps-page { z-index: 26; animation: ps-in 0.16s ease-out; }
+.ps-page[data-leaving] { opacity: 0; pointer-events: none; transition: opacity 0.12s ease-out; }
+@keyframes ps-in { from { opacity: 0; } }
+@container rp (width < 760px) {
+  /* No row of places under the name. */
+  .ps-page > * { --head: 56px; }
+  .ps-page .rp-head { padding-bottom: 6px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ps-page { animation: none; }
+  .ps-page[data-leaving] { transition: none; }
+}
+
+.ps-icon { display: grid; place-items: center; width: 44px; height: 44px; margin-right: -6px; border-radius: 13px; cursor: pointer; transition: background-color 0.12s; }
+.ps-icon:is(:hover, [data-popup-open]) { background: color-mix(in oklab, var(--fg) 7%, transparent); }
+.ps-icon:not(button) { cursor: default; }
+
+.ps-text { display: block; width: 100%; min-height: 60px; padding: 9px 11px; border: 1px solid var(--line-3); border-radius: 8px; outline: none; font-size: 13px; line-height: 1.5; resize: none; field-sizing: content; transition: border-color 0.12s; }
+.ps-text:hover { border-color: var(--faint); }
+.ps-text:focus { border-color: var(--accent); }
+.ps-text::placeholder { color: var(--subtle); }
+.ps-theirs { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
+.ps-theirs > :is(p, blockquote) { width: 100%; margin: 0; max-width: none; }
+.ps-theirs > blockquote { padding-left: 12px; border-left: 1px solid var(--line-3); color: var(--soft); white-space: pre-line; overflow-wrap: anywhere; }
+
+.ps-copy { display: inline-flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; margin-right: -8px; padding: 5px 8px; border-radius: 7px; font: 12.5px var(--font-geist-mono); color: var(--soft); text-align: left; overflow-wrap: anywhere; cursor: pointer; transition: color 0.12s, background-color 0.12s; }
+.ps-copy:hover { color: var(--fg); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.ps-copy svg { flex: none; width: 14px; height: 14px; color: var(--subtle); }
+.ls-control > .ps-copy { max-width: 360px; }
+.ls-setting:has(> .ls-control > .ps-copy) { grid-template-columns: minmax(190px, 1fr) minmax(0, auto); }
+.ls-control:has(> .ps-copy) { min-width: 0; }
+.ls-control > .ps-copy ~ * { flex: none; }
+.ps-copy[data-copied] svg { color: var(--ok); }
+
+/* What was deleted: one on a line, with who did it and until when under its name. */
+.ps-gone { white-space: normal; padding-block: 10px; }
+.ps-gone > :is(div, form) { flex: 1 1 0; min-width: 0; white-space: normal; }
+.ps-gone > form { flex-basis: 100%; }
+.ps-gone b { display: block; overflow-wrap: anywhere; font-size: 13.5px; }
+.ps-gone p { max-width: none; margin-top: 1px; }
+.ps-gone:has(> form) { flex-wrap: wrap; }
+.ps-gone > button:not([data-danger]) { color: var(--fg); }
+.ps-stays { color: var(--soft); }
+.ps-behind { white-space: normal; }
+
+/* What to know, and what it's about. */
+.ps-tells { display: grid; gap: 8px; color: var(--soft); font-size: 13px; }
+.ps-tells > div { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 12px; }
+.ps-tells dt { color: var(--muted); }
+.ps-tells dd { text-wrap: pretty; }
+.ps-tells b { font-weight: 520; color: var(--fg); }
+.ps-tells + .ls-lines { margin-top: 14px; }
+.ps-asks { display: grid; gap: 14px; outline: none; font-size: 13px; }
+.ps-asks > .ps-tells { padding: 14px 16px; border: 1px solid var(--line-2); border-radius: 10px; }
+.ps-asks > div:last-child { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ps-check { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; }
+.ps-check input { flex: none; margin-top: 4px; accent-color: var(--accent); }
+@container rb (width < 560px) {
+  .ps-tells > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .ps-gone { flex-wrap: wrap; }
+  .ps-gone > div { flex-basis: 100%; }
+}
+@media (pointer: coarse) {
+  .ps-text { font-size: 16px; }
+  .ps-copy { min-height: 40px; }
+}
+
+/* Everything that goes with the project, and how far it is. */
+.ps-going { display: flex; flex-direction: column; gap: 14px; outline: none; font-size: 13px; }
+.ps-going .ls-line { scroll-margin: 60px 0 60px; }
+/* What it comes down to stays in sight under a long list. */
+.ps-foot { position: sticky; bottom: 0; margin-top: -14px; padding: 14px 0; background: var(--canvas); border-top: 1px solid var(--line); }
+.ps-foot > .ps-say + .ps-does { margin-top: 12px; }
+.ps-foot > .ls-refused.ls-refused { margin-top: 0; }
+.ps-face { display: grid; place-items: center; width: 20px; }
+.ps-thing { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; min-width: 0; margin-right: auto; }
+.ls-line > .ps-thing { flex: 0 1 auto; padding-block: 8px; white-space: normal; }
+.ps-thing b { overflow-wrap: anywhere; }
+.ps-thing small { font-size: 12.5px; color: var(--muted); }
+.ps-thing > .ps-note { flex-basis: 100%; }
+.ps-tick { display: inline-flex; align-items: center; gap: 7px; min-height: 28px; color: var(--soft); cursor: pointer; }
+@media (pointer: coarse) { .ps-tick { min-height: 44px; } }
+:is(.ps-face, .ps-thing)[data-gone] { opacity: 0.5; }
+.ps-gone-now { display: inline-flex; align-items: center; gap: 6px; }
+.ps-gone-now svg { width: 14px; height: 14px; }
+.ps-not { color: var(--danger); }
+.ps-say { max-width: 62ch; overflow-wrap: anywhere; color: var(--soft); text-wrap: pretty; }
+.ps-say b { font-weight: 520; color: var(--fg); }
+.ps-does { display: flex; flex-wrap: wrap; gap: 8px; }
+.ps-foot > .ls-typing { padding-top: 0; }
+/* The project's whole name stands in the box and on its button. */
+.ps-foot > .ls-typing input { flex-basis: 240px; min-width: 0; text-overflow: ellipsis; }
+.ps-foot .ls-button { height: auto; min-height: 34px; max-width: 100%; padding-block: 6px; line-height: 20px; white-space: normal; overflow-wrap: anywhere; }
+.ls-line > .ps-size { color: var(--muted); }
+.ls-line > .ps-fate { min-width: 108px; color: var(--soft); text-align: right; }
+.ls-line > .ps-fate[data-stays] { flex-shrink: 1; color: var(--muted); white-space: normal; text-wrap: balance; }
+
+/* Narrow, what becomes of it stands under its name. */
+@container rb (width < 560px) {
+  .ps-going .ls-line { flex-wrap: wrap; gap: 2px 10px; padding-block: 10px; }
+  .ps-going .ps-face { align-self: start; }
+  .ps-going .ls-line > .ps-thing { flex: 1 1 calc(100% - 30px); padding-block: 0; }
+  .ps-going .ls-line > .ps-thing + :not(.ps-fate) { margin-left: 30px; }
+  .ps-going .ls-line > .ps-fate { min-width: 0; margin-left: auto; }
+}
+
+/* The apps an environment is in. */
+.ls-line > .ps-in { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 6px; min-width: 0; min-height: 32px; overflow: hidden; }
+.ps-in > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* Beside a long name they'd say nothing: then they go under it. */
+.ls-line:has(> .ps-in) { flex-wrap: wrap; row-gap: 0; padding-block: 5px; }
+
+/* Everywhere the project's news goes: what's set for one stands under it. */
+.ps-places { border-block: 1px solid var(--line); margin-bottom: 6px; }
+.ps-places > .ls-folded + .ls-folded { border-top: 1px solid var(--line); }
+/* A name is read whole, as two can differ in their last letters only. What it says has the room that leaves: the rest is in it. */
+.ps-places > .ls-folded > button { display: grid; grid-template-columns: auto fit-content(60%) minmax(0, 1fr); height: auto; min-height: 48px; padding-block: 6px; font-size: 13.5px; line-height: 20px; color: var(--fg); text-align: left; overflow-wrap: anywhere; }
+.ps-places > .ls-folded > button > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ps-stop { margin-top: 10px; }
+/* Nor does one in a button push anything out. */
+.ps-places :is(.ps-stop, .ls-control > :is(.ls-button, .ls-pick:not([data-plain]))) { height: auto; min-height: 32px; max-width: 100%; padding-block: 5px; line-height: 20px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.ps-places .ls-control > .ls-pick:not([data-plain]) { max-width: 320px; }
+.ps-places .ap-is { text-align: right; white-space: normal; overflow-wrap: anywhere; }
+.ps-to { display: flex; flex-wrap: wrap; gap: 8px; }
+.ps-to svg { width: 14px; height: 14px; stroke-width: 1.5; color: var(--muted); }
+.ps-places .ls-more > .ls-button[data-quiet] { margin: 4px 0 0 -12px; }
+.ps-went { margin: -4px 0 10px !important; color: var(--soft) !important; }
+.ps-went[data-wrong] { color: var(--danger) !important; }
+.ps-again:not([data-shown]) { opacity: 0; transition: opacity 0.12s; }
+.ls-line:is(:hover, :focus-within) > .ps-again { opacity: 1; }
+.ps-once { display: grid; gap: 10px; margin: 12px 0; padding: 14px 16px; border: 1px solid var(--line-2); border-radius: 10px; font-size: 13px; }
+.ps-once p { margin: 0; color: var(--soft); }
+.ps-once b { font-weight: 520; color: var(--fg); }
+.ps-once code { overflow-wrap: anywhere; font: 12.5px/1.5 var(--font-geist-mono); color: var(--fg); }
+.ps-once > div { display: flex; gap: 8px; }
+.ps-once svg { width: 14px; height: 14px; }
+@media (pointer: coarse) {
+  .ps-again:not([data-shown]) { opacity: 1; }
+  .ps-places :is(.ps-stop, .ls-control > :is(.ls-button, .ls-pick:not([data-plain]))), .ps-foot .ls-button { min-height: 40px; }
+}
+@container rb (width < 560px) {
+  /* Why it didn't arrive is read whole, under what it was. */
+  .ps-places .ls-line:has(> [data-wrong]) { flex-wrap: wrap; row-gap: 0; }
+  .ps-places .ls-line > [data-wrong] { flex: 1 0 100%; order: 1; padding-bottom: 10px; white-space: normal; }
+}
+
+/* What the project's apps cost, a month at a time, and where that has to end. */
+.ps-month { display: inline-flex; align-items: center; min-height: 26px; }
+.ps-month button { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; color: var(--muted); cursor: pointer; transition: color 0.12s, background-color 0.12s; }
+.ps-month button:first-of-type { margin-left: 6px; }
+.ps-month button:hover { color: var(--fg); background: color-mix(in oklab, var(--fg) 6%, transparent); }
+.ps-month button:disabled { opacity: 0.3; pointer-events: none; }
+.ps-month svg { width: 14px; height: 14px; }
+.ps-sum { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.ps-sum b { font-weight: 520; font-size: 20px; letter-spacing: -0.03em; color: var(--fg); }
+:is(.ps-sum, .ps-costs) { transition: opacity 0.15s; }
+:is(.ps-sum, .ps-costs)[data-old] { opacity: 0.4; }
+.ps-costs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; justify-items: start; }
+.ps-costs > :is(.ls-meter, .ls-lines) { width: 100%; }
+.ps-costs .ls-line { font-variant-numeric: tabular-nums; }
+/* What each environment cost is said nowhere else, so all of it is here: beside the name, or under it where that's narrow. */
+.ps-costs .ls-line > [data-wide] { padding-block: 11px; line-height: 20px; white-space: normal; overflow-wrap: anywhere; }
+@container rb (width < 560px) {
+  .ps-costs .ls-line { flex-wrap: wrap; row-gap: 0; }
+  .ps-costs .ls-line > :is(.ps-goes, b) { padding: 11px 0 2px; line-height: 20px; }
+  .ps-costs .ls-line > [data-wide] { order: 1; flex: 1 0 100%; padding: 0 0 11px 25px; }
+}
+.ps-costs > .ls-button { margin: -8px 0 0 -12px; }
+.ps-goes { color: var(--fg); cursor: pointer; }
+.ps-goes:hover { text-decoration: underline; text-decoration-color: var(--line-3); text-underline-offset: 3px; }
+.ps-none { width: 18px; }
+/* Dollars stand before the number. */
+.ps-dollars .ls-amount > span { order: -1; margin-right: 6px; }
+.ls-setting .ps-wrong { margin: 0; color: var(--danger); }
+.ps-stopped { display: flex; align-items: flex-start; gap: 9px; margin: 14px 0 4px; text-wrap: pretty; }
+.ps-stopped svg { width: 15px; height: 15px; margin-top: 3px; color: var(--danger); }
+
+/* The status page: its link, and what it tells of. */
+.ps-dns { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 12px; }
+.ps-dns p { margin: 0; color: var(--soft); overflow-wrap: anywhere; }
+.ps-dns p[data-wrong] { color: var(--danger); }
+.ps-dns > .ap-records { width: 100%; }
+.ps-dns > div:last-child:not(.ap-records) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--muted); font-size: 13px; }
+.ps-open svg { width: 14px; height: 14px; }
+.ps-adds { display: flex; flex-wrap: wrap; gap: 0 18px; }
+.ps-more { margin: 2px 0 0 -12px; }
+/* After the buttons, wherever it is among the fields. */
+.ls-typing > .ps-under { order: 1; }
+.ps-keys { display: flex; flex: 1 0 100%; flex-wrap: wrap; gap: 8px; }
+.ps-full { margin-top: 10px; }
+.ap-form textarea.ps-says { font: 13px/1.5 var(--font-geist-sans); }
+.ps-during { margin: 0 0 12px !important; color: var(--fg) !important; }
+.ps-when { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.ps-news { display: grid; gap: 12px; margin-bottom: 14px; font-size: 13px; }
+.ps-news b { font-weight: 520; color: var(--fg); }
+.ps-news time { margin-left: 8px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ps-news p { margin: 0; max-width: 62ch; color: var(--soft); white-space: pre-line; overflow-wrap: anywhere; }
+@media (pointer: coarse) { .ap-form textarea.ps-says { font-size: 16px; } }
+@container rb (width < 560px) {
+  .ls-setting:has(> .ls-control > .ps-copy) { grid-template-columns: minmax(0, 1fr); row-gap: 6px; }
+  .ls-control > .ps-copy { max-width: none; margin: 0 auto 0 -8px; }
+  .ps-places .ls-control > .ls-pick:not([data-plain]) { max-width: 222px; }
+  .ps-places .ls-control > .ap-is { max-width: 190px; }
+  .ps-when { display: grid; }
+}

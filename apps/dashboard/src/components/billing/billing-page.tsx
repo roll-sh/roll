@@ -32,7 +32,7 @@ export const leave = { to: (url: string) => window.location.assign(url) };
 type Loaded =
   | { status: "loading" }
   | { status: "off" }
-  | { status: "missing"; what: string }
+  | { status: "missing" }
   | { status: "error"; error: string }
   | { status: "ready"; plans: PlansAndPrices; summary: BillingSummary; org: Org | null; manages: boolean };
 
@@ -55,7 +55,7 @@ export function BillingPage({ owner }: { owner: BillingOwner }) {
       setState({ status: "ready", plans, summary, org, manages: owner === "me" || managesOrg(org?.role) });
     } catch (e) {
       if (e instanceof ApiError && (e.code === "billing_off" || e.status === 503)) setState({ status: "off" });
-      else if (e instanceof ApiError && e.status === 404) setState({ status: "missing", what: owner === "me" ? "your account" : owner.org });
+      else if (e instanceof ApiError && e.status === 404) setState({ status: "missing" });
       else setState({ status: "error", error: e instanceof Error ? e.message : String(e) });
     }
     // `key` names the owner; the object itself is new on every render.
@@ -82,7 +82,7 @@ export function BillingPage({ owner }: { owner: BillingOwner }) {
   }
   if (state.status === "loading") return <Frame title="Billing">{<Connecting shape="detail" label="Loading billing…" />}</Frame>;
   if (state.status === "off") return <Frame title="Billing">{<NotSetUp />}</Frame>;
-  if (state.status === "missing") return <Frame title="Billing">{<EmptyPanel>There&apos;s no {state.what} here, or it isn&apos;t yours to see.</EmptyPanel>}</Frame>;
+  if (state.status === "missing") return <Frame title="Billing">{<EmptyPanel>This account isn&apos;t yours to see, or it&apos;s gone.</EmptyPanel>}</Frame>;
   if (state.status === "error")
     return (
       <Frame title="Billing">

@@ -1492,11 +1492,13 @@ impl Secrets {
         let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.certificate, &ca_key).map_err(|e| Error::Internal(format!("the CA's certificate: {e}")))?;
         let counted = !matches!(subject, Subject::Device(_, DeviceVia::Inventory(_)));
         let live: i64 = if counted {
+            // The database's clock is a read of its own: asked before this one.
+            let now = self.db.now_ms()?;
             self.db.read(|c| {
                 c.query_row(
                     "SELECT COUNT(*) FROM ca_certs k WHERE k.ca_id = ? AND k.source IN ('csr', 'acme', 'est') AND k.not_after >= ? AND k.revoked_at IS NULL
                      AND NOT EXISTS (SELECT 1 FROM acme_certs a WHERE a.ca_id = k.ca_id AND a.serial = k.serial AND a.device IS NOT NULL)",
-                    params![id, self.db.now_ms()?],
+                    params![id, now],
                     |r| r.get(0),
                 )
             })?

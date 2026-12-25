@@ -97,6 +97,8 @@ export interface OptionSpec {
   required?: boolean;
   choices?: string[];
   placeholder?: string;
+  /** Of a `bool` Elasticsearch takes as true when it's left out: ticked, it's sent as false. */
+  inverse?: true;
 }
 
 const field = (required = true): OptionSpec => ({ key: "field", kind: "text", required, placeholder: "message" });
@@ -108,10 +110,10 @@ const missing: OptionSpec = { key: "ignore_missing", label: "Ignore missing", ki
  * Another type's options are edited as JSON; either way, options the form doesn't list are kept.
  */
 export const PROCESSOR_FORMS: Record<string, OptionSpec[]> = {
-  set: [field(), { key: "value", kind: "json", placeholder: '"a value" or {{other_field}}' }, { key: "copy_from", kind: "text" }, { key: "override", kind: "bool" }],
+  set: [field(), { key: "value", kind: "json", placeholder: '"a value" or {{other_field}}' }, { key: "copy_from", kind: "text" }, { key: "override", label: "Keep a value it already has", kind: "bool", inverse: true }],
   remove: [{ key: "field", kind: "list", required: true }, missing],
   rename: [field(), { ...target, required: true, placeholder: "new name" }, missing],
-  append: [field(), { key: "value", kind: "list", required: true }, { key: "allow_duplicates", kind: "bool" }],
+  append: [field(), { key: "value", kind: "list", required: true }, { key: "allow_duplicates", label: "Leave out what it already has", kind: "bool", inverse: true }],
   convert: [field(), { key: "type", kind: "select", required: true, choices: ["integer", "long", "float", "double", "boolean", "string", "ip", "auto"] }, target, missing],
   date: [field(), { key: "formats", kind: "list", required: true, placeholder: "ISO8601" }, { ...target, placeholder: "@timestamp" }, { key: "timezone", kind: "text", placeholder: "UTC" }],
   grok: [field(), { key: "patterns", kind: "list", required: true, placeholder: "%{IP:client.ip} %{WORD:http.method}" }, { key: "pattern_definitions", kind: "json" }, missing],
@@ -138,7 +140,7 @@ export const PROCESSOR_FORMS: Record<string, OptionSpec[]> = {
 
 /** A value as its option's form field shows it. */
 export function optionText(spec: OptionSpec, v: unknown): string | boolean {
-  if (spec.kind === "bool") return v === true;
+  if (spec.kind === "bool") return spec.inverse ? v === false : v === true;
   if (v === undefined) return "";
   if (spec.kind === "list") return Array.isArray(v) ? v.map(String).join("\n") : String(v);
   if (spec.kind === "json") return typeof v === "string" ? JSON.stringify(v) : JSON.stringify(v, null, 2);
@@ -150,7 +152,7 @@ export function optionText(spec: OptionSpec, v: unknown): string | boolean {
  * JSON is taken as a string (`hello` and `"hello"` are both the string).
  */
 export function optionValue(spec: OptionSpec, text: string | boolean): unknown {
-  if (spec.kind === "bool") return text === true ? true : undefined;
+  if (spec.kind === "bool") return text === true ? !spec.inverse : undefined;
   const t = String(text);
   if (!t.trim()) return undefined;
   if (spec.kind === "list") {
@@ -328,26 +330,4 @@ export function simulateResults(docs: Record<string, unknown>[], r: { docs?: { p
     if (!error && last?.status === "error") error = last.error;
     return { input, steps, output: error ? undefined : output, error };
   });
-}
-
-// --- Indices' pipelines ------------------------------------------------------------------------
-
-/** Each pipeline's indices, from every index's `index.default_pipeline` and `index.final_pipeline`. */
-export function pipelineUsers(settings: Record<string, { settings?: { index?: { default_pipeline?: string; final_pipeline?: string } } }>): Record<string, { index: string; as: "default" | "final" }[]> {
-  const out: Record<string, { index: string; as: "default" | "final" }[]> = {};
-  for (const [index, s] of Object.entries(settings)) {
-    const i = s.settings?.index;
-    if (i?.default_pipeline && i.default_pipeline !== "_none") (out[i.default_pipeline] ??= []).push({ index, as: "default" });
-    if (i?.final_pipeline && i.final_pipeline !== "_none") (out[i.final_pipeline] ??= []).push({ index, as: "final" });
-  }
-  for (const list of Object.values(out)) list.sort((a, b) => a.index.localeCompare(b.index));
-  return out;
-}
-
-/** Same rule as Elasticsearch's pipeline ids: anything but blank or whitespace. */
-export function pipelineIdProblem(id: string, existing: string[]): string | null {
-  if (!id.trim()) return "Name the pipeline.";
-  if (/\s/.test(id)) return "A pipeline's name has no spaces.";
-  if (existing.includes(id)) return `${id} exists already.`;
-  return null;
 }

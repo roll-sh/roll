@@ -1,10 +1,10 @@
 /**
  * What Home's numbers are made of: an owner's agent runs and tokens a day (30 days) and what the
- * viewer landed (a year), from the owners' profiles, what was spent a day, from billing, and each
- * bot's days. Only what roll counted: an owner whose usage the viewer can't read adds nothing.
+ * viewer landed (a year), from the owners' profiles, and each bot's days. Only what roll counted: an
+ * owner whose usage the viewer can't read adds nothing. Money is in `home-money.ts`.
  */
 import { useEffect, useRef, useState } from "react";
-import { billingApi, type BillingDays } from "./billing-api";
+import { useKnown, type Heard } from "./known";
 import type { BotsDays } from "./bots-api";
 import type { TeamRow } from "./bots-team";
 import type { OwnerProfile } from "./code-api";
@@ -71,73 +71,29 @@ export function weekChange(days: readonly number[]): number | null {
   return before > 0 ? Math.round(((of(-8, -1) - before) / before) * 100) : null;
 }
 
-/** An axis for values up to `max`: whole, round steps, at most four, the last at or over it. */
-export function axis(max: number): number[] {
-  const raw = Math.max(1, max) / 3;
-  const unit = 10 ** Math.floor(Math.log10(raw));
-  const step = Math.max(1, [1, 2, 2.5, 5, 10].map((k) => k * unit).find((s) => s >= raw && Number.isInteger(s)) ?? Math.ceil(raw));
-  return Array.from({ length: Math.ceil(Math.max(1, max) / step) + 1 }, (_, i) => i * step);
+export const EVERY_MS = 5 * 60_000;
+/** Every owner's answer. Null when this roll has none of it for anybody here; one that failed is null in it, unless they all did. */
+export async function ofEach<T>(owners: readonly string[], ask: (owner: string) => Promise<T>): Promise<(T | null)[] | null> {
+  const got = await Promise.all(owners.map((o) => ask(o).then((value) => ({ value }), (error: unknown) => ({ error }))));
+  const failed = got.flatMap((g) => ("error" in g ? [g.error] : []));
+  if (failed.length < got.length) return got.map((g) => ("value" in g ? g.value : null));
+  // roll code's client has an error of its own, so by what it says and not by its class.
+  const why = failed.map((e) => e as { status?: number; code?: string }).find((e) => ![403, 404].includes(e.status ?? 0) && e.code !== "billing_off");
+  if (why) throw why;
+  return null;
 }
+const today = () => Math.floor(Date.now() / 86_400_000);
 
-/** An axis in dollars, in steps of whole cents. */
-export const dollarAxis = (max: number) => axis(Math.ceil(max * 100)).map((c) => c / 100);
-
-export interface Spend {
-  /** Who paid for something, the most first; dollars a day, `SPAN` of them. */
-  payers: { key: string; label: string; days: number[] }[];
-  /** An account couldn't be read, so it's at least this. */
-  partial: boolean;
-}
-
-/** The accounts' days as one set; `null` is one that couldn't be read. */
-export function spendOfDays(accounts: readonly { label: string; days: BillingDays | null }[], today: number): Spend {
-  return {
-    payers: accounts
-      .flatMap(({ label, days: d }) => (d ? [{ key: d.account, label, days: Array.from({ length: SPAN }, (_, i) => Number(d.usd[today - SPAN + 1 + i - d.start] ?? 0)) }] : []))
-      .filter((p) => sum(p.days) > 0)
-      .sort((a, b) => sum(b.days) - sum(a.days)),
-    partial: accounts.some((a) => !a.days),
-  };
-}
-
-/** What `owners` spent a day; `undefined` while it's read, `null` where billing is off (`on` false). */
-export function useSpend(owners: readonly string[], me: string | null, on: boolean | undefined): Spend | null | undefined {
-  const [got, setGot] = useState<{ key: string; spend: Spend }>();
-  const key = `${owners.join()}|${me ?? ""}`;
-  useEffect(() => {
-    if (!owners.length || !on) return;
-    let live = true;
-    void Promise.all(
-      owners.map(async (o) => ({ label: o === me ? "You" : o, days: await billingApi.days(o === me ? "me" : { org: o }).catch(() => null) })),
-    ).then((read) => live && setGot({ key, spend: spendOfDays(read, Math.floor(Date.now() / 86_400_000)) }));
-    return () => {
-      live = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, on]);
-  return on === false ? null : got?.key === key ? got.spend : undefined;
-}
-
-/** `undefined` while it's read. An owner that can't be read is left out; `null` when none could be. */
-export function useNumbers(owners: readonly string[], me: string | null): Numbers | null | undefined {
-  const [got, setGot] = useState<{ key: string; numbers: Numbers | null }>();
-  const key = `${owners.join()}|${me ?? ""}`;
-  useEffect(() => {
-    if (!owners.length) return;
-    let live = true;
-    void (async () => {
+/** What `owners` got done. One that can't be read is left out; `null` when none has any here. */
+export function useNumbers(owners: readonly string[], me: string | null): Heard<Numbers | null> {
+  return useKnown<Numbers | null>(owners.length ? `home/numbers ${owners.join()}|${me ?? ""}` : null, {
+    every: EVERY_MS,
+    read: async () => {
       const { codeApi } = await import("./code-api");
-      const read = await Promise.all(owners.map((o) => codeApi.ownerProfile(o).catch(() => null)));
-      if (!live) return;
-      const ok = read.filter((p) => p !== null);
-      setGot({ key, numbers: ok.length ? numbersOf(ok, read[owners.indexOf(me ?? "")] ?? null, Math.floor(Date.now() / 86_400_000)) : null });
-    })().catch(() => live && setGot({ key, numbers: null }));
-    return () => {
-      live = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
-  return got?.key === key ? got.numbers : undefined;
+      const read = await ofEach(owners, (o) => codeApi.ownerProfile(o));
+      return read && numbersOf(read.filter((p) => p !== null), read[owners.indexOf(me ?? "")] ?? null, today());
+    },
+  });
 }
 
 export interface BotDays {

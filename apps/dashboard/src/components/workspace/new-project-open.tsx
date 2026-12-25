@@ -2,7 +2,7 @@ import { Suspense, useEffect, useState, useSyncExternalStore } from "react";
 import { onDemand, useWarm } from "../on-demand";
 
 // Whether "New project" is open, from anywhere (the sidebar's +, Home, an empty sidebar). It's kept
-// apart from the dialog, whose code (the repository picker, roll code's names) every page would
+// apart from the dialog, whose code (roll code's names, the owner select) every page would
 // otherwise download: that loads when the dialog first opens, or once the page is idle.
 let open = false;
 const listeners = new Set<() => void>();
@@ -18,17 +18,6 @@ export const useNewProjectOpen = () =>
     () => false,
   );
 
-/** `?new=project`: back from connecting GitHub (the repository list sent the person there). */
-export const RESUME = "new";
-let resume = false;
-/** Whether the dialog opens where it was left (its draft, the repository list); asked once. */
-export const resuming = () => resume;
-export const resumed = () => {
-  const was = resume;
-  resume = false;
-  return was;
-};
-
 const NewProject = onDemand(() => import("./new-project").then((m) => m.NewProjectDialog));
 const WARM = [NewProject];
 
@@ -36,14 +25,6 @@ const WARM = [NewProject];
 export function NewProjectHost() {
   const shown = useNewProjectOpen();
   const [opened, setOpened] = useState(false);
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    if (url.searchParams.get(RESUME) !== "project") return;
-    url.searchParams.delete(RESUME);
-    window.history.replaceState(window.history.state, "", url);
-    resume = true;
-    setNewProjectOpen(true);
-  }, []);
   useEffect(() => {
     if (shown) setOpened(true);
   }, [shown]);

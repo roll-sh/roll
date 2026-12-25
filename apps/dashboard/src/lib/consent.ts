@@ -1,26 +1,26 @@
-import { ACTIONS, productName, type Action, type OAuthClient, type Preset, type Rule } from "./access-api";
+import { ACTIONS, needsProject, productName, type Action, type OAuthClient, type Preset, type Rule } from "./access-api";
 
-/** What the consent screen says, in a person's words (docs/mcp.md, "Authorization"). */
+/** What the consent screen says, in a person's words (docs/mcp.md, "Authorization"). Reading sees what's there; opening what's in it is `reveal` (docs/permissions.md, "Actions"). */
 
 const CAN: Record<Action, string> = {
-  read: "See your projects, databases, logs and code",
+  read: "See what you have, with its settings, logs and code",
   write: "Create and change things",
   delete: "Delete things",
-  reveal: "Read passwords, keys and secret values",
+  reveal: "Open rows, files and messages, and read passwords and secrets",
   deploy: "Ship to production",
   admin: "Manage people, tokens and settings",
   scan: "Check text for leaked secrets",
 };
 const DOING: Record<Action, string> = {
-  read: "reading anything",
+  read: "looking at anything",
   write: "changing things",
   delete: "deleting things",
-  reveal: "reading secrets",
+  reveal: "opening rows, files or messages, reading secrets",
   deploy: "shipping to production",
   admin: "managing people and tokens",
   scan: "checking text for secrets",
 };
-const CANT: Partial<Record<Action, string>> = { write: "change things", delete: "delete things", reveal: "read secrets", deploy: "ship to production", admin: "manage people and tokens" };
+const CANT: Partial<Record<Action, string>> = { write: "change things", delete: "delete things", reveal: "open rows, files or messages, read secrets", deploy: "ship to production", admin: "manage people and tokens" };
 
 const list = (words: string[]) => (words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} or ${words[words.length - 1]}`);
 
@@ -55,19 +55,84 @@ export function plainRules(rules: Rule[], askOtherwise = false): PlainRules {
 }
 
 /** The consent screen's short names for the presets it offers as tabs. */
-const TAB: Record<string, string> = { "read-only": "Read only", agent: "Read and write", development: "Development only", previews: "Previews only", developer: "Developer", full: "Full access" };
+const TAB: Record<string, string> = { "read-only": "Read only", agent: "Ask first", development: "Development only", previews: "Previews only", developer: "Ask first", full: "Full access" };
 export const tabName = (p: Preset) => TAB[p.id] ?? p.name;
 
 /**
- * The tabs a consent offers: read only and read and write, and whatever else the client asked for.
- * One project is a place, not a kind of access: it's read and write with the project picked below.
+ * The presets a client's `scope` names. One that names every preset roll advertises (some clients
+ * ask for whatever they find) asks for none of them. One project is a place, not a kind of access.
  */
-export function tabsFor(scope: string | null | undefined, presets: Preset[]): Preset[] {
-  const asked = (scope ?? "").split(/\s+/);
-  const ids = ["read-only", "agent", ...presets.map((p) => p.id).filter((id) => asked.includes(id) && id !== "project")];
+function askedFor(scope: string | null | undefined, presets: Preset[]): Preset[] {
+  const words = (scope ?? "").split(/\s+/);
+  const open = presets.filter((p) => !p.cli_only);
+  const asked = presets.filter((p) => words.includes(p.id));
+  return open.length > 1 && open.every((p) => asked.includes(p)) ? [] : asked.filter((p) => p.id !== "project");
+}
+
+/** The tabs a consent offers: full access, ask first (roll's own CLI has its own) and read only, and whatever else the client asked for. */
+export function tabsFor(scope: string | null | undefined, presets: Preset[], cli = false): Preset[] {
+  const ids = ["full", cli ? "developer" : "agent", "read-only", ...askedFor(scope, presets).map((p) => p.id)];
   const tabs = [...new Set(ids)].flatMap((id) => presets.find((p) => p.id === id) ?? []);
   return tabs.length ? tabs : presets.slice(0, 1);
 }
+
+/**
+ * What a consent starts from. An app whose answer stays on this very computer (`here`) works as its
+ * person from the first yes: full access, unless it asked for something narrower. A site, and a code
+ * anybody can send, start from asking first, whatever they ask for: full access is a click there.
+ * `waits`: whether rules would wait for an admin; full access never starts there when it would.
+ */
+export function startOf(scope: string | null | undefined, presets: Preset[], from: { here: boolean; cli?: boolean }, waits: (rules: Rule[]) => boolean = () => false): Preset | null {
+  const tabs = tabsFor(scope, presets, from.cli);
+  const full = tabs.find((p) => p.id === "full");
+  const first = tabs.find((p) => p.id === (from.cli ? "developer" : "agent"));
+  const narrower = askedFor(scope, presets).find((p) => p !== full && p !== first);
+  if (narrower) return narrower;
+  return (from.here && full && !waits(rulesIn(full, "")) ? full : first) ?? tabs[0] ?? null;
+}
+
+/** What a preset means in one line, where its lines one by one would say less, or too much. */
+const IN_SHORT: Record<string, string> = {
+  full: "Works as you. It can make, change, deploy and delete things, read secrets and manage people, without asking again.",
+  agent: "Makes and changes things. Asks you before it deletes, deploys or opens secrets.",
+  developer: "Opens and changes what isn't protected. Asks you before it pushes, deploys, deletes or changes production.",
+  "read-only": "Looks at what you have, and changes nothing.",
+};
+export const inShort = (p: Preset) => IN_SHORT[p.id] ?? p.description;
+
+/** What roll's CLI asks about first: its rules, line by line, would say less than they do. */
+export const CLI_WORDS: Record<string, Pick<PlainRules, "can" | "asks">> = {
+  developer: {
+    can: ["Opens and changes what isn't protected"],
+    asks: "Asks you in the browser before a push, a deploy, a delete or a change to production, whether you typed it or an agent did",
+  },
+};
+
+/** Whether these rules let a client deploy to production with nobody asked. */
+export function deploysUnasked(rules: Rule[]): boolean {
+  return rules.some(
+    (r) =>
+      r.actions.deploy === "allow" &&
+      (r.product === "*" || r.product === "apps") &&
+      !r.unprotected &&
+      (!r.environments || r.environments.some((e) => e === "production" || (e.endsWith("*") && "production".startsWith(e.slice(0, -1))))),
+  );
+}
+
+/** How much someone gives: one of the tabs, maybe in one project, or rules of their own (`tab` null). */
+export interface Choice {
+  tab: Preset | null;
+  /** The project picked, "" for all of them, null until something is picked. */
+  project: string | null;
+  /** The client asked for one project: nothing is allowed until one is picked, or all of them. */
+  one?: boolean;
+  custom: Rule[];
+  /** The preset `custom` came from in the builder, until it's changed there. */
+  from?: string | null;
+}
+/** Whether it still has to be said where it works: never everywhere by leaving it out. */
+export const wantsProject = (c: Choice) => c.project === null && c.tab !== null && (Boolean(c.one) || needsProject(c.tab));
+export const rulesOfChoice = (c: Choice): Rule[] => (!c.tab ? c.custom : wantsProject(c) ? [] : rulesIn(c.tab, c.project ?? ""));
 
 /** A preset's rules, in one project or everywhere. */
 export function rulesIn(p: Preset, project: string): Rule[] {
@@ -86,7 +151,7 @@ export function returnsTo(uri: string): string {
   }
 }
 
-/** Whether the browser leaves for a site; an app on the computer takes over and this tab stays. */
+/** Whether the browser leaves for a site, so the answer leaves this computer; an app on the computer takes over and this tab stays. */
 export const leavesForSite = (uri: string) => uri.startsWith("https://");
 
 /** Whose a client is, for the "not affiliated" line: the address that publishes it (whoever controls it does), or nobody roll can name. */

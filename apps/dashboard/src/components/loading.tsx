@@ -1,12 +1,13 @@
-import { useRouterState } from "@tanstack/react-router";
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useState, type CSSProperties, type ReactNode } from "react";
 import { useMarkBusy } from "./mark-state";
+
+export { NavProgress } from "./nav-progress";
 
 /**
  * The dashboard's one loading system (docs/dashboard-polish.md, "Loading"):
  *
  * - A navigation keeps the page on screen; after 150 ms the header's bottom edge carries a calm
- *   accent sweep and every Horizon mark thinks ({@link NavProgress}, {@link RouteBusy}).
+ *   accent sweep and every Horizon mark thinks (`nav-progress.tsx`).
  * - A page's data: {@link Loaded} holds the place with a skeleton shaped like what's coming, faded
  *   in only after 150 ms (a fast load shows nothing), then the content arrives with `.arrive`
  *   (200 ms fade and 4 px rise). Content that was already there when the page opened (a cached
@@ -117,19 +118,19 @@ export function SkeletonHeading({ className = "" }: { className?: string }) {
   );
 }
 
-/** `ui.tsx`'s `Stats`, empty: the same grid, cells and line heights (label, value, hint). */
+/** `ui.tsx`'s `Stats`, empty: the same grid and line heights (value, label, hint). */
 export function SkeletonStats({ count = 4 }: { count?: number }) {
   return (
-    <div className={`grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line ${count >= 4 ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}>
+    <div className={`grid grid-cols-2 gap-6 ${count >= 4 ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}>
       {Array.from({ length: count }, (_, i) => (
-        <div key={i} className="min-w-0 bg-panel p-5">
+        <div key={i} className="min-w-0">
+          <span className="flex h-[34px] items-center">
+            <Skeleton className="h-6" style={{ width: `${WIDTHS[i % WIDTHS.length]}%` }} />
+          </span>
+          <span className="mt-1.5 flex h-[18px] items-center">
+            <Skeleton className="h-2.5 w-20" />
+          </span>
           <span className="flex h-[18px] items-center">
-            <Skeleton className="h-2.5 w-16" />
-          </span>
-          <span className="mt-2 flex h-7 items-center">
-            <Skeleton className="h-5" style={{ width: `${WIDTHS[i % WIDTHS.length]}%` }} />
-          </span>
-          <span className="mt-1 flex h-[18px] items-center">
             <Skeleton className="h-2 w-28 max-w-full opacity-70" />
           </span>
         </div>
@@ -142,8 +143,8 @@ export function SkeletonStats({ count = 4 }: { count?: number }) {
  *  under it, a 15 px title over a rule). */
 export function SkeletonPanel({ rows = 3, className = "" }: { rows?: number; className?: string }) {
   return (
-    <section className={`min-w-0 rounded-xl border border-line bg-panel ${className}`}>
-      <div className="flex items-center justify-between border-b border-line px-5 py-4">
+    <section className={`min-w-0 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight ${className}`}>
+      <div className="flex min-h-13 items-center justify-between border-b border-line px-5">
         <span className="flex h-[22.5px] items-center">
           <Skeleton className="h-3 w-24" />
         </span>
@@ -174,24 +175,21 @@ export function SkeletonPage({ shape }: { shape: "list" | "detail" }) {
   if (shape === "list")
     return (
       <div>
-        {/* The product's line under the heading (version, region, storage), then the figures. */}
-        <span className="flex h-7 items-start">
-          <Skeleton className="mt-1 h-2 w-80 max-w-full opacity-70" />
-        </span>
         <SkeletonStats />
-        <SkeletonPanel className="mt-4" />
+        <SkeletonCards className="mt-8" />
       </div>
     );
   return (
     <div>
-      {/* The name, its state line, then the tabs over their rule. */}
-      <span className="flex h-[30px] items-center">
-        <Skeleton className="h-5 w-40" />
-      </span>
-      <span className="mt-1 flex h-5 items-center">
-        <Skeleton className="h-2.5 w-56 max-w-full opacity-70" />
-      </span>
-      <div className="mt-4 flex h-[38px] items-center gap-6 border-b border-line px-3">
+      {/* The tile, the name and its state line, then the tabs over their rule (components/product.tsx). */}
+      <div className="flex items-center gap-4 pt-1 pb-7">
+        <Skeleton className="size-13 rounded-[14px]" />
+        <span className="flex flex-col gap-2.5">
+          <Skeleton className="h-5 w-40" />
+          <Skeleton className="h-2.5 w-56 max-w-full opacity-70" />
+        </span>
+      </div>
+      <div className="flex h-10 items-center gap-6 border-b border-line-2 px-3">
         {[56, 40, 64, 48, 52].map((w) => (
           <Skeleton key={w} className="h-2.5" style={{ width: w }} />
         ))}
@@ -199,7 +197,7 @@ export function SkeletonPage({ shape }: { shape: "list" | "detail" }) {
       <div className="mt-6">
         <SkeletonStats />
       </div>
-      <div className="mt-4 grid gap-4 md:grid-cols-2">
+      <div className="mt-8 grid gap-4 md:grid-cols-2">
         <SkeletonPanel rows={3} />
         <SkeletonPanel rows={2} />
       </div>
@@ -233,38 +231,6 @@ export function SkeletonCrumb() {
       <Skeleton className="h-2.5 w-24" />
     </span>
   );
-}
-
-/** Pending for longer than 150 ms: what the navigation indicators show. */
-function useSlowNavigation() {
-  const pending = useRouterState({ select: (s) => s.status === "pending" });
-  const [slow, setSlow] = useState(false);
-  useEffect(() => {
-    if (!pending) {
-      setSlow(false);
-      return;
-    }
-    const t = setTimeout(() => setSlow(true), 150);
-    return () => clearTimeout(t);
-  }, [pending]);
-  return slow;
-}
-
-/** The header's bottom edge while a navigation is slow: an accent sweep along the real border. */
-export function NavProgress() {
-  const slow = useSlowNavigation();
-  return (
-    <span aria-hidden data-shown={slow || undefined} className="nav-progress pointer-events-none absolute inset-x-0 -bottom-px h-px overflow-hidden">
-      <i />
-    </span>
-  );
-}
-
-/** Mounted once at the root: the marks think while a navigation is pending. */
-export function RouteBusy() {
-  const pending = useRouterState({ select: (s) => s.status === "pending" });
-  useMarkBusy(pending, 150);
-  return null;
 }
 
 /**

@@ -78,6 +78,7 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
   const uploads = useUploads(bucket.name);
   const [deleting, setDeleting] = useState<{ keys?: string[]; prefix?: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [stayed, setStayed] = useState("");
   const [newFolder, setNewFolder] = useState<string | null>(null);
   // Versions mode: every version and delete marker under the prefix, instead of the listing.
   const [showVersions, setShowVersions] = useState(false);
@@ -143,9 +144,14 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
   const remove = async () => {
     if (!deleting) return;
     setBusy(true);
+    setStayed("");
     try {
       if (deleting.keys?.length === 1 && !deleting.prefix) await storageApi.deleteObject(bucket.name, deleting.keys[0]);
-      else await storageApi.deleteMany(bucket.name, deleting);
+      else {
+        const { deleted, kept_count: n = 0, kept_unknown } = await storageApi.deleteMany(bucket.name, deleting);
+        if (n) setStayed(`${deleted.toLocaleString("en-US")} deleted. ${n === 1 ? "One file stays" : `${n.toLocaleString("en-US")} files stay`}, since you aren't allowed to delete ${n === 1 ? "it" : "them"}.`);
+        else if (kept_unknown) setStayed(`${deleted.toLocaleString("en-US")} deleted. Files you aren't allowed to delete stay.`);
+      }
       setDeleting(null);
       if (detail && deleting.keys?.includes(detail)) setDetail(null);
       reload();
@@ -173,6 +179,11 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
   return (
     <div className="space-y-4">
       <ErrorNote error={error} />
+      {stayed && (
+        <p role="status" className="text-[13px] text-muted">
+          {stayed}
+        </p>
+      )}
 
       <section
         className={`${panel} relative`}

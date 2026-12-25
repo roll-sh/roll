@@ -1,7 +1,7 @@
 // Tests of the index browser's document helpers (vitest).
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { cellText, columnsOf, deleteRequest, flatten, formatJson, hitSortTexts, hitSources, jsonSpans, mappingNotes, mappingRows, newIndexBody, newIndexProblem, timeBuckets, timeFieldOf, timeFilter, parseDocument, sourceCells, tableColumns, writeRequest } from "./search-docs";
+import { cellText, columnsOf, deleteRequest, flatten, formatJson, hitSources, jsonSpans, mappingNotes, mappingRows, newIndexBody, newIndexProblem, timeBuckets, timeFieldOf, timeFilter, parseDocument, sourceCells, tableColumns, writeRequest } from "./search-docs";
 
 test("flatten", () => {
   assert.deepEqual([...flatten({ a: 1, u: { name: "x", geo: { lat: 1 } }, tags: ["a", "b"], e: {}, n: null })], [
@@ -91,8 +91,6 @@ test("hit sources are cut from the response text", () => {
   assert.deepEqual(hitSources('{"hits":{"hits":[]}}'), []);
   assert.deepEqual(hitSources("not json"), []);
   assert.deepEqual(hitSources('{"error":{}}'), []);
-  // Sort values as written: a date_nanos value past 2^53 stays exact.
-  assert.deepEqual(hitSortTexts('{"hits":{"hits":[{"sort":[1764158400123456789,7]},{}]}}'), ["[1764158400123456789,7]", undefined]);
 });
 
 test("source cells are lossless", () => {
@@ -106,6 +104,9 @@ test("source cells are lossless", () => {
     ["tags", "[1,2.50]"],
     ["z", "null"],
   ]);
+  // A list is passed over by its brackets, whatever its texts hold.
+  assert.deepEqual([...sourceCells('{"l":["]\\"[", [ {"a, b":"c ]"} ], "x\\\\"],"after":1}')], [["l", '["]\\"[",[{"a, b":"c ]"}],"x\\\\"]'], ["after", "1"]]);
+  assert.deepEqual([...sourceCells('{"l":[1,2')], []);
   assert.deepEqual([...sourceCells(undefined)], []);
   assert.deepEqual([...sourceCells("{bad")], []);
   // Same paths as flatten() for what JSON.parse represents exactly.

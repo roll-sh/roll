@@ -1,0 +1,519 @@
+/* The NoSQL page. The chart, the spend and the top row are the frame's. */
+.ns-overview {
+  --pad: clamp(24px, 3.35cqw, 60px);
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 1710px;
+  min-height: 100%;
+  margin-inline: auto;
+  padding: 0 var(--pad) clamp(20px, 3cqh, 40px);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.ns-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  height: clamp(70px, 10.4cqh, 122px);
+}
+.ns-controls .rc-ranges {
+  margin-left: auto;
+  margin-right: 6px;
+}
+/* Its height doesn't depend on what's in it, so nothing above it moves. */
+.ns-bottom {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1.94fr) minmax(0, 1fr);
+  grid-template-rows: clamp(276px, 34.2cqh, 420px);
+  gap: clamp(34px, 4.7cqw, 82px);
+  margin-top: clamp(18px, 3.6cqh, 60px);
+  padding-top: clamp(18px, 3.4cqh, 54px);
+  border-top: 1px solid var(--line-2);
+}
+
+/* Which branch */
+:is(.ns-branch, .ns-pick, .ns-one, .ns-name) em {
+  color: var(--muted);
+  font-style: normal;
+  font-weight: 400;
+}
+.ns-one {
+  font-size: 15px;
+  font-weight: 580;
+  letter-spacing: -0.025em;
+}
+.rp-place.ns-branch {
+  min-width: 0;
+  margin-left: -9px;
+  gap: 8px;
+  color: var(--fg);
+  font-size: 15px;
+  font-weight: 580;
+  letter-spacing: -0.025em;
+}
+.ns-branch span {
+  overflow: hidden;
+  max-width: 24ch;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-branch svg:last-child {
+  width: 14px;
+  color: var(--muted);
+}
+.ns-pick {
+  width: 264px;
+  max-height: min(380px, var(--available-height));
+  padding: 5px;
+  font-size: 13px;
+}
+.ns-pick > div {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  outline: none;
+}
+.ns-pick label {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 34px;
+  gap: 9px;
+  margin-bottom: 5px;
+  padding: 0 9px 4px;
+  border-bottom: 1px solid var(--line-2);
+  color: var(--muted);
+}
+.ns-pick input {
+  min-width: 0;
+  flex: 1;
+  color: var(--fg);
+  outline: none;
+}
+.ns-pick [role="listbox"] {
+  overflow: auto;
+  scrollbar-width: none;
+}
+.ns-pick button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  height: 32px;
+  gap: 9px;
+  padding: 0 9px;
+  border-radius: 6px;
+  color: var(--soft);
+  text-align: left;
+  cursor: pointer;
+}
+.ns-pick button[data-cursor="true"] {
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.ns-pick svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--muted);
+  stroke-width: 1.5;
+}
+.ns-pick button span {
+  overflow: hidden;
+  flex: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-pick small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.ns-pick p {
+  padding: 8px 9px;
+  color: var(--muted);
+}
+
+/* Connecting */
+.ns-connect {
+  flex: 1;
+  width: min(560px, calc(100vw - 16px));
+  min-width: 0;
+  padding: 14px;
+  overflow: auto;
+  font-size: 13px;
+}
+.ns-connect > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.ns-connect h2 {
+  padding-left: 2px;
+  font-size: 15px;
+  font-weight: 555;
+  letter-spacing: -0.025em;
+}
+.ns-connect .ns-branch,
+.ns-connect .ns-one {
+  margin: 0 0 0 -4px;
+  font-size: 15px;
+}
+.ns-connect .rp-place[aria-label="Close"] {
+  width: 30px;
+  margin-left: auto;
+  padding: 0;
+}
+.ns-tools {
+  display: flex;
+  gap: 2px;
+  margin: 0 -2px 10px;
+  overflow: auto hidden;
+  scrollbar-width: none;
+}
+.ns-tools .rp-place {
+  flex: none;
+  min-height: 28px;
+  font-size: 12.5px;
+}
+.ns-tools .rp-place[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--fg);
+}
+.ns-code {
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+.ns-code pre {
+  min-height: 74px;
+  max-height: 260px;
+  padding: 12px 14px;
+  overflow: auto;
+  color: var(--soft);
+  font: 12.5px/20px var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.ns-code > div {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--line);
+}
+.ns-code p {
+  margin-right: auto;
+  padding-left: 6px;
+  color: var(--danger);
+}
+.ns-code p[data-calm] {
+  color: var(--muted);
+}
+.ns-code .rp-place {
+  gap: 6px;
+  font-size: 12.5px;
+}
+.ns-first {
+  width: min(680px, 100%);
+  margin: auto;
+  padding: 24px 0 60px;
+}
+.ns-first h2 {
+  margin-bottom: 14px;
+  font-size: 20px;
+  font-weight: 580;
+  letter-spacing: -0.03em;
+}
+.ns-first .ns-code pre {
+  min-height: 134px;
+}
+.ns-first > p {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 16px;
+  color: var(--muted);
+}
+.ns-first > p i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: rp-pulse 1.8s ease-in-out infinite;
+}
+
+/* What isn't as usual about it */
+.ns-says {
+  color: var(--muted);
+}
+.ns-says[data-bad] {
+  color: var(--danger);
+}
+.ns-says button {
+  color: var(--fg);
+  cursor: pointer;
+}
+.ns-says button:hover {
+  text-decoration: underline;
+}
+
+/* A server that keeps no numbers over time */
+.ns-figures {
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 14px 32px;
+  margin-top: 18px;
+}
+:is(.ns-figures, .ns-month) dt {
+  color: var(--muted);
+}
+.ns-figures dd {
+  margin-top: 3px;
+  font-size: 19px;
+  font-weight: 540;
+  letter-spacing: -0.035em;
+  font-variant-numeric: tabular-nums;
+}
+.ns-month h2 {
+  height: 30px;
+  font-size: 15px;
+  font-weight: 555;
+  letter-spacing: -0.025em;
+  line-height: 30px;
+}
+.ns-month > strong {
+  display: block;
+  margin: 10px 0 14px;
+  font-size: 27px;
+  font-weight: 580;
+  letter-spacing: -0.045em;
+  font-variant-numeric: tabular-nums;
+}
+.ns-month dl > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 34px;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.ns-month button {
+  color: var(--fg);
+  cursor: pointer;
+}
+
+/* Its largest tables */
+.ns-list {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+.ns-list > header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  height: 30px;
+}
+.ns-list > header .rp-place {
+  margin-right: -9px;
+}
+.ns-list .rp-place {
+  gap: 4px;
+}
+.ns-list h2 {
+  font-size: 15px;
+  font-weight: 555;
+  letter-spacing: -0.025em;
+}
+.ns-list h2 span {
+  margin-left: 4px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.ns-rows {
+  display: grid;
+  flex: 1;
+  grid-auto-rows: minmax(38px, 54px);
+  align-content: space-between;
+  min-height: 0;
+  margin: 6px -9px 0;
+  overflow: hidden auto;
+  scrollbar-width: none;
+}
+.ns-rows > button {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 112px 64px;
+  align-items: center;
+  gap: 0 12px;
+  padding: 0 9px 7px;
+  border-radius: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.ns-rows > button:hover {
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+}
+.ns-rows > button:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.ns-rows > button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-rows strong {
+  font-weight: 525;
+  letter-spacing: -0.01em;
+}
+.ns-rows strong i {
+  color: var(--muted);
+  font-style: normal;
+  font-weight: 400;
+}
+.ns-rows small {
+  margin-left: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.ns-rows :is(em, b) {
+  color: var(--muted);
+  font-style: normal;
+  font-weight: 400;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ns-rows b {
+  color: var(--fg);
+  font-weight: 520;
+}
+.ns-rows u {
+  position: absolute;
+  right: 209px;
+  bottom: 5px;
+  left: 9px;
+  height: 3px;
+  border-radius: 2px;
+  background: linear-gradient(color-mix(in oklab, var(--kind) 66%, var(--raised)) 0 0) no-repeat 0 / max(3px, calc(var(--part) * 100%)) 100% color-mix(in oklab, var(--fg) 6%, transparent);
+}
+.ns-list > footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 30px;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.ns-list > footer b {
+  margin-left: 4px;
+  color: var(--fg);
+  font-weight: 520;
+  font-variant-numeric: tabular-nums;
+}
+.ns-list > footer .rp-place {
+  margin-right: -9px;
+  font-size: 12.5px;
+}
+.ns-quiet {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  justify-items: center;
+  gap: 14px;
+  min-height: 150px;
+  color: var(--muted);
+  text-align: center;
+  text-wrap: balance;
+}
+.ns-quiet p {
+  max-width: 44ch;
+}
+
+/* Each address by itself */
+.ns-addresses {
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+.ns-addresses dl {
+  padding: 5px 5px 5px 14px;
+}
+.ns-addresses dl > div {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr) 30px;
+  align-items: center;
+  min-height: 32px;
+}
+.ns-addresses dt {
+  color: var(--muted);
+}
+.ns-addresses dd {
+  overflow: hidden;
+  font: 12.5px var(--font-geist-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ns-addresses .rp-place {
+  width: 30px;
+  padding: 0;
+}
+.ns-addresses > p {
+  padding: 4px 14px 12px;
+  color: var(--danger);
+}
+
+@container rb (max-width: 819px) {
+  .ns-bottom {
+    grid-template-rows: auto;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ns-bottom .rc-spend {
+    min-height: 236px;
+    padding-top: 22px;
+    border-top: 1px solid var(--line);
+  }
+}
+@container rb (max-width: 675px) {
+  .ns-overview {
+    --pad: 18px;
+  }
+  .ns-controls {
+    height: auto;
+    min-height: 60px;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+  .ns-controls .ns-says {
+    order: 1;
+    width: 100%;
+    padding-bottom: 10px;
+  }
+  .ns-addresses dl > div {
+    grid-template-columns: 116px minmax(0, 1fr) 30px;
+  }
+}
+@media (pointer: coarse) {
+  /* Under 16px a phone zooms in on what's typed. */
+  .ns-pick input {
+    font-size: 16px;
+  }
+}
+/* A second choice beside the branch: a plain one is pulled left for a column's edge, and here there is none. */
+.rp-of > .ns-branch + .ls-pick[data-plain] {
+  margin-left: 0;
+}

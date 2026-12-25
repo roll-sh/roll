@@ -7,6 +7,7 @@ import type { Finding } from "@roll/secrets/types";
  */
 export const ISSUE_TITLE: Record<Finding["issue"], string> = {
   leaked: "Leaked",
+  resource_leaked: "Password leaked",
   decoy_used: "Decoy used",
   production_unprotected: "Production isn't protected",
   backup_left: "Backups that left",
@@ -34,9 +35,14 @@ export const ISSUE_TITLE: Record<Finding["issue"], string> = {
   identity_any_ref: "Identities that take any branch",
   ca_public_domain: "CAs for public domains",
   ca_key_unopened: "CA keys that don't open",
+  renewal_ending: "Renewals ending",
+  renewal_ended: "Renewals ended",
   expiring: "Expiring",
   certificate_expiring: "Certificates ending",
   stale: "Stale",
   unread: "Unread",
   unreferenced: "Not in the code",
 };
+
+/** Where a database's own password is made new, on its page: a stream has logins instead of one password. */
+export const resetAt = ({ kind, branch }: NonNullable<Finding["resource"]>) => ({ place: "settings", item: kind === "stream" ? "keys" : "who", branch: branch ?? null });

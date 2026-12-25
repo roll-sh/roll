@@ -573,7 +573,7 @@ function Changes({ files, subject, kind }: { files: ReturnType<typeof changedFil
 
 function Terminal({ steps }: { steps: LiveStep[] }) {
   const end = useRef<HTMLDivElement>(null);
-  useEffect(() => end.current?.scrollIntoView({ block: "nearest" }), [steps.length]);
+  useEffect(() => void end.current?.scrollIntoView({ block: "nearest" }), [steps.length]);
   if (!steps.length) return <p className="px-4 py-6 text-center text-[12.5px] text-muted">No commands yet.</p>;
   return (
     <div className="bg-bg/50 px-3 py-2.5 font-mono text-[11.5px] leading-relaxed">

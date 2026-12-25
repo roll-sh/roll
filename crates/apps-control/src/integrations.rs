@@ -624,8 +624,9 @@ pub struct RequestLines {
 #[async_trait]
 pub trait PreviewShares: Send + Sync {
     /// Link `token` to `env` (`pv-<id>`)'s preview, if it's live. `followed`: the link itself was
-    /// followed (previews counts that once a day).
-    async fn live(&self, service: &str, env: &str, token: &str, followed: bool) -> Option<Share>;
+    /// followed (previews counts that once a day). An error: whether it's live couldn't be read
+    /// (its maker's rights included), so nobody gets in and the link stays as it was.
+    async fn live(&self, service: &str, env: &str, token: &str, followed: bool) -> anyhow::Result<Option<Share>>;
     /// A guest's note from the page's button (its JSON body) through link `token`: the note's id,
     /// or why not (an HTTP status and a line).
     async fn note(&self, service: &str, env: &str, token: &str, body: &[u8]) -> Result<String, (u16, String)>;

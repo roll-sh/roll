@@ -10,9 +10,10 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { Repo } from "./code-api";
+import { forgetKnown } from "./known";
 import { orgsApi, type Org } from "./orgs-api";
 import type { WorkspaceProject } from "./workspace-api";
-import { resourceKey } from "./resource-key";
+import { placedIn, resourceKey } from "./resource-key";
 import type { ResourceView } from "./workspace-resources";
 
 /** `personal`, or an org's id (`org_…`). */
@@ -71,6 +72,7 @@ export function setScope(scope: Scope) {
   } catch {
     // No storage (a private window): the context lasts until the page closes.
   }
+  forgetKnown();
   set({ scope });
 }
 
@@ -165,8 +167,8 @@ export function repoInScope(r: Pick<Repo, "owner">, scope: Scope, orgs: Pick<Org
 export function inContext(all: WorkspaceProject[], inventory: Map<string, ResourceView>, scope: Scope) {
   const personal = scope === "personal";
   const projects = all.filter((p) => projectInScope(p, scope));
-  const placed = new Set(all.flatMap((p) => p.resources.map(resourceKey)));
-  const ours = new Set(projects.flatMap((p) => p.resources.map(resourceKey)));
+  const placed = placedIn(all);
+  const ours = placedIn(projects);
   const known = new Set(all.map((p) => p.id));
   const scoped = new Set(projects.map((p) => p.id));
   // A branch whose parent (or its parent's parent) a project holds is that resource's (a preview's
@@ -180,11 +182,13 @@ export function inContext(all: WorkspaceProject[], inventory: Map<string, Resour
     }
     return false;
   };
+  // What an app in a project is built from is that project's too, whether it has a card or not.
+  const built = new Set([...placed].flatMap((key) => inventory.get(key)?.builds ?? []));
   const unplaced = personal ? [...inventory.values()].filter((v) => !placed.has(resourceKey(v))) : [];
   return {
     projects,
     inventory: new Map([...inventory].filter(([k]) => ours.has(k) || (personal && !placed.has(k)))),
-    loose: unplaced.filter((v) => !underPlaced(v)),
+    loose: unplaced.filter((v) => !underPlaced(v) && !(v.kind === "repo" && built.has(v.ref))),
     /** How many resources are branches of a project's resource (counted in `inventory`, not listed). */
     branches: unplaced.filter(underPlaced).length,
     shows: (project: string) => scoped.has(project) || (personal && !known.has(project)),

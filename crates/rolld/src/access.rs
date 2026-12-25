@@ -6,6 +6,7 @@
 //! scoped tokens by one catalogue; the resolvers here tell it what a path doesn't (the repo a
 //! change is in, the project an endpoint belongs to, a database's id from its name).
 
+use roll_access::can::EnvSeen;
 use roll_access::{Access, Resolvers, WorkspaceResolver};
 use serde_json::Value;
 use std::sync::Arc;
@@ -54,6 +55,18 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     let mut r = Resolvers { workspace: Some(Arc::new(WorkspaceResolver(workspace))), ..Default::default() };
     let slot = p.secrets.0.clone();
     r.environment_read_fn("secrets", move |project, env| Ok(secrets_env(&slot, project, env)?.filter(|e| e.kind == roll_secrets::EnvironmentKind::Ephemeral).map(|_| "preview".to_string())));
+    // A project's page asks about every environment at once (`roll_access::can`).
+    let slot = p.secrets.0.clone();
+    r.environments_of_fn("secrets", move |projects: &[String]| {
+        let Some(secrets) = slot.get() else { return Default::default() };
+        let seen = |e: roll_secrets::Environment| EnvSeen { ruled: if e.kind == roll_secrets::EnvironmentKind::Ephemeral { "preview".into() } else { e.slug.clone() }, name: e.slug, protected: Some(e.protected) };
+        let of = |p: &String| match secrets.environments(p, &roll_secrets::Caller::operator()) {
+            Ok(all) => Some(Ok(all.into_iter().map(seen).collect())),
+            Err(e @ (roll_secrets::Error::Db(_) | roll_secrets::Error::Internal(_))) => Some(Err(e.to_string())),
+            Err(_) => None,
+        };
+        projects.iter().filter_map(|p| Some((p.clone(), of(p)?))).collect()
+    });
     // A gateway (its link's route names only it) is in its project: a project admin's gateway
     // token is theirs and acts within their session, whose rules are on projects.
     let gw = p.secrets.0.clone();
@@ -210,6 +223,14 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // Whether a change to an environment only stops its deploys: that's never held as one.
         let a = apps.clone();
         r.stops_fn("apps", move |id: &str, env: &str, put: &serde_json::Value| a.only_stops(id, env, put));
+        let a = apps.clone();
+        r.environments_of_fn("apps", move |services: &[String]| {
+            let seen = |e: apps_control::store::EnvironmentSeen| EnvSeen { ruled: if e.preview { "preview".into() } else { e.name.clone() }, name: e.name, protected: Some(e.protected) };
+            match a.environments_seen(services) {
+                Ok(all) => all.into_iter().map(|(id, envs)| (id, Ok(envs.into_iter().map(seen).collect()))).collect(),
+                Err(e) => services.iter().map(|id| (id.clone(), Err(e.to_string()))).collect(),
+            }
+        });
         let a = apps.clone();
         r.protected_whole("apps", move |id: &str| a.service_protected(id));
         // A transfer's accept is about the project it's offered to (admin there); its cancel

@@ -6,6 +6,7 @@ import { codeShell } from "@/lib/code-shell";
 import { signOut, useSession } from "@/lib/accounts-session";
 import { getToken, setToken, useOperatorToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
+import { useSigninHref } from "@/lib/signin-href";
 import { seedColor } from "@/lib/agents-identity";
 import { showAgents } from "@/lib/agents-surface";
 import { tint } from "../agents/identity";
@@ -22,7 +23,7 @@ export function PersonAvatar({ name, size = 22 }: { name: string; size?: number 
   return (
     <span
       aria-hidden
-      style={{ ...tint(seedColor(name)), width: size, height: size, fontSize: Math.round(size * 0.45) }}
+      style={{ ...tint(seedColor(name)), width: size, height: size, fontSize: Math.max(10, Math.round(size * 0.45)) }}
       className="grid shrink-0 place-items-center rounded-full bg-(--tint)/20 font-semibold text-(--tint) uppercase"
     >
       {name[0]}
@@ -32,7 +33,7 @@ export function PersonAvatar({ name, size = 22 }: { name: string; size?: number 
 
 /**
  * Who's signed in, at the foot of the sidebar (Linear's account row): a menu that opens upward
- * with the owner to work as (admins can be any), MCP and access (tokens, approvals, the audit log;
+ * with the owner to work as (admins can be any), Connections (tokens, approvals, the audit log;
  * Home's "Connect an agent" makes a new one), the agents' settings and signing out.
  */
 /** Signing out: the token this browser kept and the session, both (the account menu and ⌘K). */
@@ -53,6 +54,7 @@ export function AccountMenu() {
   const [q, setQ] = useState("");
   const ref = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const signin = useSigninHref();
   useDismiss(open, useCallback(() => setOpen(false), []), ref, trigger);
   // Up or Down on the closed menu's button opens it; then the arrows walk its items.
   const keys = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -72,7 +74,7 @@ export function AccountMenu() {
   if (shown === undefined && !user) return <div className="h-9" />;
   if (!shown?.owner && !user)
     return (
-      <Link href="/signin" className={`${item} mt-1 text-muted hover:text-fg`}>
+      <Link href={signin} className={`${item} mt-1 text-muted hover:text-fg`}>
         <LogOut className="size-3.5 rotate-180" />
         Sign in
       </Link>
@@ -152,7 +154,7 @@ export function AccountMenu() {
           {billing.status === "ready" && <span className="ml-auto font-mono text-[11px] text-subtle tabular-nums">{formatUsd(billing.summary.usage_usd)}</span>}
         </Link>
         <Link href="/dashboard/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
-          <KeyRound className="size-3.5" /> MCP &amp; access
+          <KeyRound className="size-3.5" /> Connections
         </Link>
         <button
           onClick={() => {

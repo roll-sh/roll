@@ -2,6 +2,7 @@ import { LoaderCircle, RotateCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, codeApi, type GithubRepo, type GithubRepoList, type OwnerGithub } from "@/lib/code-api";
 import { githubReturn, leaveFor, tidyGithubReturn, type GithubReturn } from "@/lib/github-trip";
+import { momentMs } from "@/lib/time";
 import { GitHubMark } from "../code/shared";
 
 /** A GitHub repository as the picker lists it, whoever's access found it. */
@@ -26,7 +27,8 @@ export type Hub =
   /** Connecting the owner's GitHub found several installations: one is picked. */
   | { at: "pick"; pending: OwnerGithub["pending"] }
   /** GitHub didn't answer (its rate limit, or down). */
-  | { at: "failed"; problem: string }
+  /** `refusedSince`: GitHub refuses to renew the person's sign-in, for a day or more. */
+  | { at: "failed"; problem: string; refusedSince?: number | null }
   | {
       at: "listed";
       /** Connected as: the owner's connection's account(s), or the person's own login; null: the operator's listing. */
@@ -45,7 +47,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export function useGithub(owner: string, q: string): { hub: Hub; reload: () => void } {
   const [hub, setHub] = useState<Hub>({ at: "loading" });
   // Whose list is asked again as the search changes: the owner's connection, or the person's own.
-  const [source, setSource] = useState<{ kind: "owner" | "person"; login: string; manageUrl: string | null } | null>(null);
+  const [source, setSource] = useState<{ kind: "owner" | "person"; login: string; manageUrl: string | null; refusedSince?: number | null } | null>(null);
   const [n, setN] = useState(0);
   useEffect(() => {
     let live = true;
@@ -67,7 +69,7 @@ export function useGithub(owner: string, q: string): { hub: Hub; reload: () => v
         const me = own && !own.can_manage ? null : await codeApi.githubMe(owner).catch((e: unknown) => (own ? null : { failed: message(e) }));
         if (!live) return;
         if (me && "failed" in me) return setHub({ at: "failed", problem: me.failed });
-        if (me?.connected) return setSource({ kind: "person", login: me.login, manageUrl: null });
+        if (me?.connected) return setSource({ kind: "person", login: me.login, manageUrl: null, refusedSince: me.refused_since });
         return setHub({ at: "disconnected", expired: false, bind: !!own?.connect, canManage: own ? own.can_manage : true });
       }
       // Every installation's repositories: the operator's to list (403 for anyone else).
@@ -101,7 +103,7 @@ export function useGithub(owner: string, q: string): { hub: Hub; reload: () => v
               const body = e.body as { reconnect?: boolean } | null;
               return setHub({ at: "disconnected", expired: !!body?.reconnect });
             }
-            setHub({ at: "failed", problem: message(e) });
+            setHub({ at: "failed", problem: message(e), refusedSince: source.refusedSince });
           },
         ),
       q ? 250 : 0,
@@ -211,10 +213,12 @@ export function GithubLead({
             note: null,
           }
         : hub.at === "failed"
-          ? { title: "GitHub didn't answer", sub: hub.problem, act: "Try again", onClick: onRetry, disabled: false, note: null }
+          ? hub.refusedSince
+            ? { title: "Connect GitHub again", sub: `GitHub hasn't accepted roll's sign-in since ${momentMs(hub.refusedSince * 1000)}. Connect again if it stays like this.`, act: "Continue with GitHub", onClick: onConnect, disabled: false, note: null }
+            : { title: "GitHub didn't answer", sub: hub.problem, act: "Try again", onClick: onRetry, disabled: false, note: null }
           : null;
   if (!lead) return null;
-  const retry = hub.at === "failed";
+  const retry = hub.at === "failed" && !hub.refusedSince;
   return (
     <section aria-label="GitHub" className="rise @container mx-1.5 mt-1 mb-2 rounded-xl border border-line-2 bg-raised p-3 inset-shadow-highlight">
       <div className="flex items-center gap-3 @max-[24rem]:flex-wrap">

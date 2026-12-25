@@ -7,10 +7,23 @@
  */
 
 import { groupDigits } from "./digits";
+import type { Look } from "./look";
 import { call } from "./roll-api";
 import type { SearchCluster, SearchSettings, SearchUsage } from "./search-api";
 
 export const clusterPath = (id: string) => `/v1/search/clusters/${encodeURIComponent(id)}`;
+
+/** One that reached what it may cost this month answers nobody until its limit is raised. */
+export const searchLook = (c: Pick<SearchCluster, "status" | "spend_capped_at">): Look =>
+  c.spend_capped_at ? { says: "Stopped", tone: "bad" } : c.status.state === "loaded" ? { says: "Running", tone: "good" } : { says: "Asleep", tone: "quiet" };
+
+/** Why one somebody deleted is in the list again, for its first week there. */
+export function stoppedDelete(c: Pick<SearchCluster, "delete_stopped">, now = Date.now() / 1000) {
+  const d = c.delete_stopped;
+  if (!d || now - d.shown_at > 7 * 86_400) return null;
+  return `deletion didn't finish${d.began_at ? ` on ${dayOf.format(d.began_at * 1000)}` : ""}. Delete it again if you don't need it.`;
+}
+const dayOf = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 
 export const clustersApi = {
   list: () => call<SearchCluster[]>("GET", "/v1/search/clusters"),

@@ -1,29 +1,12 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { ServicePage } from "@/components/apps/service-page";
-import { viewFromSearch } from "@/lib/apps-browse";
-import { pageHead } from "@/lib/head";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
-/** How long a navigation waits for the service's name before its tab says "Service". */
-const NAME_WAIT_MS = 400;
-
+/** Where each of its tabs is now. */
+const PLACES: Partial<Record<string, string>> = { code: "code", data: "data", deployments: "deployments", domains: "domains", jobs: "jobs", logs: "logs", metrics: "numbers", settings: "settings", shell: "shell", variables: "variables" };
+/** A service's address before it was a card's page: mails, chats and bookmarks still have it. */
 export const Route = createFileRoute("/dashboard/apps/$id")({
-  // The service's name for its tab, read in the browser (rolld answers the signed-in token, never
-  // the server) and never holding the navigation long; the page names the tab itself once it
-  // reads the service (a first load, which the server rendered).
-  loader: async ({ params }) => {
-    if (typeof window === "undefined") return { name: null };
-    const { appsApi } = await import("@/lib/apps-api");
-    const name = appsApi.service(params.id).then(
-      (s) => s.name,
-      () => null,
-    );
-    return { name: await Promise.race([name, new Promise<null>((done) => setTimeout(() => done(null), NAME_WAIT_MS))]) };
-  },
-  head: ({ loaderData }) => pageHead({ title: loaderData?.name ?? "Service" }),
-  component: function ServiceRoute() {
-    const { id } = Route.useParams();
-    const search = Route.useSearch();
-    const { env, tab, q, back } = search;
-    return <ServicePage key={id} id={id} env={env} tab={tab} logQuery={q} logBack={back} dataView={tab === "data" ? viewFromSearch(search) : null} />;
+  beforeLoad: async ({ params, search: { env, tab, q, db, table } }) => {
+    const place = PLACES[tab ?? ""];
+    const inside = { find: place === "logs" ? q : undefined, table: place === "data" && db && table ? `${db}/${table}` : undefined };
+    throw redirect({ href: (await import("@/components/resource/address")).openHref(`service:${params.id}`, { env, place, ...inside }), replace: true });
   },
 });

@@ -707,6 +707,12 @@ fn from_internal(mut req: Request) -> Request {
 /// the text's colour; a test keeps the copy equal to it.
 pub(crate) const HORIZON: &str = include_str!("../assets/horizon.svg");
 
+/// Whether a preview's share link still works couldn't be read
+/// ([`crate::integrations::PreviewShares::live`]): nobody gets in by it, and it stays as it was.
+pub(crate) fn share_unasked() -> Response {
+    page(StatusCode::SERVICE_UNAVAILABLE, "Unavailable", "Whether this share link still works couldn't be checked. Try again in a few seconds.")
+}
+
 /// What a visitor sees when roll answers instead of the app: the mark, a title and a line, dark
 /// or light as their system is. A 503 (waking, restarting, busy) looks again by itself.
 pub(crate) fn page(status: StatusCode, title: &str, text: &str) -> Response {
@@ -1153,7 +1159,10 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
     {
         let name = host_only(apps, format!("roll_share_{env}"));
         if let Some(t) = take_cookie(req, &name)
-            && let Some(s) = shares.live(service, env, &t, false).await
+            && let Some(s) = match shares.live(service, env, &t, false).await {
+                Ok(live) => live,
+                Err(_) => return Some(share_unasked()),
+            }
         {
             take_cookie(req, &host_only(apps, format!("roll_access_{env}")));
             if let Some(r) = crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Share(t.clone(), s.ends_ms))).await {
@@ -1165,7 +1174,10 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
         if let Some(t) = query_value(req, "roll_share")
             && let Some(s) = match not_navigated(apps, req.headers()) {
                 Some(r) => return Some(r),
-                None => shares.live(service, env, &t, true).await,
+                None => match shares.live(service, env, &t, true).await {
+                    Ok(live) => live,
+                    Err(_) => return Some(share_unasked()),
+                },
             }
         {
             let left = ((s.ends_ms - code_sql::now_ms()) / 1000).max(1);

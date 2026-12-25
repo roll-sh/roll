@@ -5,13 +5,13 @@
  */
 
 import { shellWord } from "./shell-word";
-import { WEBHOOK_EVENTS, type Check, type OwnerTokenInfo, type Status, type Webhook, type WebhookEvent, type WebhookInput } from "./code-api";
+import { hearsAll, WEBHOOK_EVENTS, type Check, type OwnerTokenInfo, type Status, type Webhook, type WebhookEvent, type WebhookInput } from "./code-api";
 
 // ── webhooks ──
 
 export interface WebhookForm {
   url: string;
-  /** Every event, now and later (`["*"]`). */
+  /** Every event there is (`["*"]`). */
   all: boolean;
   events: WebhookEvent[];
   /** Empty: roll generates one and shows it once. */
@@ -31,6 +31,9 @@ export const WEBHOOK_EVENT_HINT: Record<WebhookEvent, string> = {
   push: "a branch is pushed over git (accepted or not)",
   budget: "the project's previews pass 80% or 100% of their monthly budget",
   masking: "the project's previews mask a column that looks like people's data and no rule names",
+  comment: "a comment is written, edited or deleted",
+  bot: "a bot's session in the repository starts, works or ends",
+  bot_request: "a bot asks somebody something, or gets its answer",
   release: "a release published, a draft saved, edited or deleted",
 };
 
@@ -38,7 +41,7 @@ export const emptyWebhookForm = (): WebhookForm => ({ url: "", all: false, event
 
 /** The form for an existing webhook (the secret is never sent back, so it stays empty). */
 export function webhookForm(w: Pick<Webhook, "url" | "events" | "active">): WebhookForm {
-  const all = w.events.includes("*");
+  const all = hearsAll(w.events);
   return {
     url: w.url,
     all,
@@ -73,7 +76,7 @@ export function webhookBody(f: WebhookForm, prev?: Pick<Webhook, "url" | "events
   const body: WebhookInput = {};
   const url = f.url.trim();
   if (!prev || url !== prev.url) body.url = url;
-  if (!prev || events.join(",") !== [...prev.events].join(",")) body.events = events;
+  if (!prev || (f.all ? !hearsAll(prev.events) : events.join(",") !== prev.events.join(","))) body.events = events;
   if (!prev || f.active !== prev.active) body.active = f.active;
   if (f.secret.trim()) body.secret = f.secret.trim();
   return body;
@@ -81,7 +84,7 @@ export function webhookBody(f: WebhookForm, prev?: Pick<Webhook, "url" | "events
 
 /** "all events" or "landed, push": for a webhook's row. */
 export function eventsLabel(events: string[]) {
-  return events.includes("*") ? "all events" : events.length ? events.join(", ") : "no events";
+  return hearsAll(events) ? "all events" : events.length ? events.join(", ") : "no events";
 }
 
 // ── commit statuses from external CI ──

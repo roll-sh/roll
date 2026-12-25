@@ -128,10 +128,10 @@ export function MentionTextarea({
                 pick(m);
               }}
               onMouseEnter={() => setActive(i)}
-              className={`flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-[12px] ${i === active ? "bg-fg/[0.06] text-fg" : "text-soft"}`}
+              className={`flex cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-[13px] ${i === active ? "bg-fg/[0.06] text-fg" : "text-soft"}`}
             >
               <span className="truncate">@{m.handle}</span>
-              <span className="text-[11px] text-subtle">{m.role}</span>
+              <span className="text-[12.5px] text-subtle">{m.role}</span>
             </li>
           ))}
         </ul>

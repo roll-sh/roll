@@ -412,7 +412,10 @@ pub(crate) fn target(access: &Access, row: &Row, path: &str, params: &[(String, 
                 }
                 EnvFrom::None => {}
             }
-            r.index = row.index.and_then(param).map(|v| format!("{}{v}", row.index_prefix));
+            r.index = match row.index {
+                Some(name) => param(name).map(|v| format!("{}{v}", row.index_prefix)),
+                None => Some(row.index_prefix.to_string()).filter(|part| !part.is_empty()),
+            };
             r.filters_itself = row.filters_itself;
             r.filters_index = row.filters_index;
             // Only a path under `…/secrets/{key}`: another route's `{key}` (an encryption key, a
@@ -957,7 +960,8 @@ fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, n
         (Some(p), _) => {
             // What would: the weakest role that may, and who changes roles (no token's rules can).
             use roll_auth::roles::Role;
-            let would = match roll_auth::roles::weakest_allowed(about, action) {
+            let canvas = about == "workspace" && matches!(target, Target::One(r) if r.index.is_some());
+            let would = match canvas.then_some(Role::Developer).or_else(|| roll_auth::roles::weakest_allowed(about, action)) {
                 Some(Role::Owner) => ": only its owner may".to_string(),
                 Some(Role::Developer) if about != "workspace" => ": a developer may, in the environments their role reaches; a project admin changes members' roles".to_string(),
                 Some(r) => format!(": {} {} may; a project admin changes members' roles", if r == Role::Admin { "an" } else { "a" }, r.as_str()),

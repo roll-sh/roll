@@ -7,7 +7,7 @@ import { Link } from "@/components/link";
 import { isBusy, reachable, type Thread } from "@/lib/agents-api";
 import { POP_IN, POP_OUT } from "@/lib/agents-motion";
 import { setActiveClient, type AgentsClient } from "@/lib/agents-client";
-import { absorbChildren, deriveGraph, foldQuiet, groupByStatus, newestRuns, rolling, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
+import { absorbChildren, deriveGraph, foldCommands, foldQuiet, groupByStatus, newestRuns, rolling, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
 import { emptyData, runsOf, waitingOnYou, type AgentsData } from "@/lib/agents-store";
 import type { Direction, Size } from "@/lib/agents-layout";
 import { closePalette, noteThreadOpen, openPalette, togglePalette } from "@/lib/agents-palette";
@@ -53,6 +53,7 @@ import { Conversation, IconButton } from "./session";
 import { closeTopLayer } from "./escape-layers";
 import { openSettings } from "./provider-setup";
 import { useFocusRescue } from "./focus-rescue";
+import { showCommand } from "./commands";
 import { CloseTerminal, FoldTerminal, showTerminal, TerminalNode } from "./terminal";
 import { threadDone } from "./thread-status";
 import { SidebarToggle, ThreadsSidebar, useSidebarOpen } from "./threads-sidebar";
@@ -228,6 +229,8 @@ export function AgentsSurface({
   const canvas = useRef<CanvasHandle>(null);
   // The prompt bar's dock: the canvas keeps cards clear of it.
   const dock = useRef<HTMLDivElement>(null);
+  // And the canvas's zoom bar: the prompt bar keeps clear of that.
+  const [zoomBar, setZoomBar] = useState<HTMLDivElement | null>(null);
   const views = useCanvasViews(services.canvas, client.owner, data.canvas?.revision ?? 0);
   const root = useRef<HTMLDivElement | null>(null);
   useFocusRescue(root);
@@ -347,11 +350,15 @@ export function AgentsSurface({
   const focus = useCallback(
     (key: string) => {
       if (key.startsWith("t:")) return openThread(key.slice(2));
-      if (key.startsWith("x:")) showTerminal(key.slice(2));
+      if (key.startsWith("x:")) {
+        showTerminal(key.slice(2));
+        showCommand(key.slice(2));
+      }
       pendingFocus.current = key;
       setAgentsView({ kind: "canvas" });
-      // Again once the canvas has the node (and has measured it).
-      for (const ms of [80, 420]) setTimeout(() => canvas.current?.focus(key), ms);
+      // Again once the canvas has the node (and has measured it). A command opens on its machine's
+      // card: that only has to be in view.
+      for (const ms of [80, 420]) setTimeout(() => (key.startsWith("x:") ? canvas.current?.reveal(key) : canvas.current?.focus(key)), ms);
     },
     [openThread],
   );
@@ -591,15 +598,15 @@ export function AgentsSurface({
     <>
       <button
         onClick={() => startNew()}
-        className="ml-1 inline-flex h-7 items-center gap-1.5 rounded-md bg-fg pr-2.5 pl-2 text-[12.5px] font-medium tracking-[-0.01em] text-bg shadow-card inset-shadow-[0_1px_0_rgb(255_255_255/0.25)] transition-[opacity,scale] duration-150 hover:opacity-90 active:scale-[0.97]"
+        className="ml-1 inline-flex h-7 items-center gap-1.5 rounded-md bg-fg pr-2.5 pl-2 @max-[640px]/agents-header:ml-0.5 @max-[640px]/agents-header:w-7 @max-[640px]/agents-header:justify-center @max-[640px]/agents-header:px-0 text-[12.5px] font-medium tracking-[-0.01em] text-bg shadow-card inset-shadow-[0_1px_0_rgb(255_255_255/0.25)] transition-[opacity,scale] duration-150 hover:opacity-90 active:scale-[0.97]"
         title={`New agent (${hint})`}
       >
         <Plus className="size-3.5" strokeWidth={2} />
-        <span className="max-sm:sr-only">New agent</span>
+        <span className="@max-[640px]/agents-header:sr-only">New agent</span>
       </button>
       {onClose && (
         <>
-          <span className="mx-1 h-4 w-px bg-line-2" aria-hidden />
+          <span className="mx-1 h-4 w-px bg-line-2 max-sm:hidden" aria-hidden />
           <IconButton label="Close (Esc)" onClick={onClose}>
             <X className="size-4" strokeWidth={1.75} />
           </IconButton>
@@ -615,19 +622,22 @@ export function AgentsSurface({
         {chrome === "window" && <MarkDriver client={client} />}
         <div className="flex min-h-0 flex-1 flex-col">
           <header className="@container/agents-header chrome-in relative z-10 flex h-12 shrink-0 items-center gap-3 pr-2 pl-2 max-sm:gap-2 max-sm:pr-1 max-sm:pl-1" data-drag-region data-titlebar>
-            <span className="flex shrink-0 items-center gap-2.5">
+            <span className="flex shrink-0 items-center gap-2.5 max-sm:gap-1.5">
               {menu}
               <SidebarToggle open={sidebar} onToggle={() => setSidebar(!sidebar)} />
-              {chrome === "window" ? <WindowHome /> : <HeaderMark />}
+              {chrome === "window" ? <WindowHome /> : <HeaderMark className={admin ? "@max-[23rem]/agents-header:hidden" : undefined} />}
               <h2 className="text-[14px] font-[590] tracking-[-0.02em]">Agents</h2>
               {admin && (
                 <span data-nodrag>
-                  <OwnerSwitcher owner={client.owner} className="w-36 max-sm:w-28" />
+                  <OwnerSwitcher owner={client.owner} className="w-36 @max-[1010px]/agents-header:w-auto" />
                 </span>
               )}
             </span>
             <span className="h-4 w-px shrink-0 bg-line-2 max-sm:hidden" aria-hidden />
-            <span className="flex min-w-0 items-center gap-2 text-[12.5px] text-muted">
+            {/* What gives way as the header itself narrows (a docked panel does it in a wide window too), so nothing covers
+                anything: the search shortens (1100), the owner is their picture (1010), what waits is its number (910), the
+                search is its icon (820), the words show only whole (715: else on a second line, clipped), New agent is its + (640). */}
+            <span className="flex min-w-0 items-center gap-2 text-[12.5px] text-muted @max-[715px]/agents-header:h-[22px] @max-[715px]/agents-header:flex-1 @max-[715px]/agents-header:flex-wrap @max-[715px]/agents-header:overflow-y-clip">
               {(() => {
                 // "All idle" only when it's true: not beside something waiting, not with every machine offline.
                 const anyOnline = [...data.machines.values()].some((r) => reachable(r.value));
@@ -643,8 +653,10 @@ export function AgentsSurface({
                 const [dot, label] = status();
                 return (
                   <>
-                    <span className={`size-1.5 shrink-0 rounded-full ${dot}`} aria-hidden />
-                    <span className="truncate">{label}</span>
+                    <span className="flex h-[22px] shrink-0 items-center" title={label}>
+                      <span className={`size-1.5 rounded-full ${dot}`} aria-hidden />
+                    </span>
+                    <span className="truncate @max-[715px]/agents-header:order-1">{label}</span>
                   </>
                 );
               })()}
@@ -652,26 +664,26 @@ export function AgentsSurface({
                 <button
                   onClick={() => openThread(requests[0].thread)}
                   aria-label={`${requests.length} waiting for you`}
-                  className="inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-full border border-accent/30 bg-accent/10 pr-2 pl-1 text-[11.5px] max-sm:pr-1 font-medium text-accent transition-colors duration-150 hover:bg-accent/20"
+                  className="inline-flex h-[22px] shrink-0 items-center gap-1.5 rounded-full border border-accent/30 bg-accent/10 pr-2 pl-1 text-[11.5px] @max-[910px]/agents-header:pr-1 font-medium text-accent transition-colors duration-150 hover:bg-accent/20"
                   data-nodrag
                 >
                   <span className="grid h-4 min-w-4 place-items-center rounded-full bg-accent px-1 font-mono text-[10px] font-semibold text-white tabular-nums">{requests.length}</span>
-                  <span className="max-sm:hidden">waiting for you</span>
+                  <span className="@max-[910px]/agents-header:hidden">waiting for you</span>
                 </button>
               )}
-              {demo && <span className="shrink-0 rounded-[5px] max-sm:hidden border border-line-2 px-1.5 text-[10px] leading-[18px] font-medium tracking-[0.06em] text-subtle uppercase">Demo</span>}
+              {demo && <span className="shrink-0 rounded-[5px] @max-[715px]/agents-header:hidden border border-line-2 px-1.5 text-[10px] leading-[18px] font-medium tracking-[0.06em] text-subtle uppercase">Demo</span>}
             </span>
             <span className="ml-auto flex shrink-0 items-center gap-0.5 text-muted" data-nodrag>
               {/* A docked chat can leave the canvas narrow even in a wide window. */}
               <button
                 onClick={() => openPalette()}
-                className="mr-2 flex h-7 w-60 items-center gap-2 rounded-md border border-line bg-fg/[0.03] pr-1 pl-2.5 text-[12.5px] text-subtle inset-shadow-highlight transition-colors duration-150 hover:border-line-2 hover:bg-fg/[0.05] hover:text-muted @max-[960px]/agents-header:w-44 @max-[780px]/agents-header:w-7 @max-[780px]/agents-header:justify-center @max-[780px]/agents-header:border-0 @max-[780px]/agents-header:bg-transparent @max-[780px]/agents-header:px-0"
+                className="mr-2 max-sm:mr-0 flex h-7 w-60 items-center gap-2 rounded-md border border-line bg-fg/[0.03] pr-1 pl-2.5 text-[12.5px] text-subtle inset-shadow-highlight transition-colors duration-150 hover:border-line-2 hover:bg-fg/[0.05] hover:text-muted @max-[1100px]/agents-header:w-44 @max-[820px]/agents-header:w-7 @max-[820px]/agents-header:justify-center @max-[820px]/agents-header:border-0 @max-[820px]/agents-header:bg-transparent @max-[820px]/agents-header:px-0"
                 title="Search, run an action, or say what to do (⌘K)"
                 aria-label="Command palette"
               >
                 <Search className="size-3.5 shrink-0" strokeWidth={1.75} />
-                <span className="min-w-0 flex-1 truncate text-left @max-[780px]/agents-header:hidden">Search or ask agents…</span>
-                <kbd className="rounded-[4px] border border-line-2 bg-fg/[0.04] px-1 font-sans text-[10.5px] leading-[16px] text-subtle @max-[780px]/agents-header:hidden">⌘K</kbd>
+                <span className="min-w-0 flex-1 truncate text-left @max-[820px]/agents-header:hidden">Search or ask agents…</span>
+                <kbd className="rounded-[4px] border border-line-2 bg-fg/[0.04] px-1 font-sans text-[10.5px] leading-[16px] text-subtle @max-[820px]/agents-header:hidden">⌘K</kbd>
               </button>
               {/* On a phone these are under More; the bar keeps its room for what is live. */}
               <span className="flex max-sm:hidden">
@@ -735,6 +747,7 @@ export function AgentsSurface({
                       phone={phone}
                       onLaunch={onLaunch}
                       keepClear={dock}
+                      zoomBar={setZoomBar}
                       bulk={bulk}
                       onAddMachine={snap.loaded !== false && data.machines.size === 0 && snap.conn !== "connecting" ? openAddMachine : undefined}
                       onAdd={setAdding}
@@ -748,7 +761,7 @@ export function AgentsSurface({
               <AnimatePresence initial={false}>{launchError && <LaunchError key={launchError} text={launchError} />}</AnimatePresence>
               {/* Beside an open conversation too (the canvas narrows; the draft stays); on a phone, under what's waiting. */}
               {/* A phone's "Waiting for you" rides over the canvas; a list or board has them under Needs you (it covered 40% of them). */}
-              {data.machines.size > 0 && <PromptBar ref={dock} above={phone && shown.kind === "canvas" && layoutOf(display) === "canvas" && requests.length > 0 && <PhoneWaiting client={client} />} />}
+              {data.machines.size > 0 && <PromptBar ref={dock} zoomBar={zoomBar} above={phone && shown.kind === "canvas" && layoutOf(display) === "canvas" && requests.length > 0 && <PhoneWaiting client={client} />} />}
             </div>
             <RightDock
               phone={phone}
@@ -866,10 +879,10 @@ function LaunchError({ text }: { text: string }) {
 }
 
 /** The dashboard surface's logo: the Horizon mark, following the shared state. */
-function HeaderMark() {
+function HeaderMark({ className = "" }: { className?: string }) {
   const state = useMarkStateValue();
   return (
-    <span className="flex items-center" aria-hidden>
+    <span className={`flex items-center ${className}`} aria-hidden>
       <HorizonMark state={state} size={22} label="" />
     </span>
   );
@@ -902,6 +915,8 @@ interface CardInputs {
   folded: CanvasFolds["folded"];
   /** Forks and subagents on their thread's card (`absorbChildren`). */
   inside: ReadonlyMap<string, InsideRow[]>;
+  /** The commands on each machine's card (`foldCommands`); `null`: the view hides terminals. */
+  commands: ReadonlyMap<string, readonly string[]> | null;
 }
 
 /** The newest `CardInputs`, and who to tell when they change. */
@@ -926,7 +941,7 @@ function cardDeps(i: CardInputs, n: GraphNode): readonly unknown[] {
   const machine = data.machines.get(n.machine)?.value;
   switch (n.kind) {
     case "machine":
-      return [data.machines.get(n.id)?.value, data.projects, i.bots.get(n.id)];
+      return [data.machines.get(n.id)?.value, data.projects, i.bots.get(n.id), !i.commands, i.toggle, ...(i.commands?.get(n.key) ?? []).map((t) => data.terminals.get(t)?.value)];
     case "project":
       // Its stats count its threads and their runs; its providers are its machine's.
       return [data.projects.get(n.id)?.value, machine, data.threads, data.runs];
@@ -968,7 +983,10 @@ const CanvasCard = memo(function CanvasCard({ node: n, store }: { node: GraphNod
   switch (n.kind) {
     case "machine": {
       const m = data.machines.get(n.id)?.value;
-      return m ? <MachineNode machine={m} bots={store.current.bots.get(n.id)} /> : null;
+      if (!m) return null;
+      const { commands } = store.current;
+      const terminals = (commands?.get(n.key) ?? []).flatMap((t) => data.terminals.get(t)?.value ?? []);
+      return <MachineNode machine={m} bots={store.current.bots.get(n.id)} commands={commands ? { terminals, onPin: (t) => toggle("terminal", t) } : undefined} />;
     }
     case "project": {
       const p = data.projects.get(n.id)?.value;
@@ -1051,6 +1069,7 @@ function CanvasViewBody({
   phone,
   onLaunch,
   keepClear,
+  zoomBar,
   bulk,
   onAddMachine,
   onAdd,
@@ -1073,6 +1092,7 @@ function CanvasViewBody({
   phone: boolean;
   onLaunch?: (source: string, at: { x: number; y: number }) => void;
   keepClear?: React.RefObject<HTMLElement | null>;
+  zoomBar?: React.Ref<HTMLDivElement>;
   bulk: Bulk;
   /** No machines yet: the canvas shows its one way to add the first. */
   onAddMachine?: () => void;
@@ -1125,7 +1145,7 @@ function CanvasViewBody({
   const graphData = canvasShown ? data : EMPTY_DATA;
   // A sign-in's terminal is driven from its card: on the canvas only once asked for ("Show terminal").
   const hidden = useSignInTerminals();
-  const whole = useMemo(() => deriveGraph(graphData, { showArchived, expanded, docked, hidden }), [graphData, showArchived, expanded, docked, hidden]);
+  const whole = useMemo(() => deriveGraph(graphData, { showArchived, expanded, docked, hidden, finished: true }), [graphData, showArchived, expanded, docked, hidden]);
   const display = view.display;
   const visibleBots = useMemo(() => botsInView({ machines: data.machines }, bots, filter, display, Date.now()).byMachine, [data.machines, bots, filter, display]);
   // An explicit reveal (a deep link, ⌘K) can show a project hidden by Display
@@ -1225,7 +1245,10 @@ function CanvasViewBody({
   // them (`components/agents/access.tsx`). Not inside one project's space.
   const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
   const access = useAccess(machines, (k) => canvasRef.current?.reveal(k));
-  const withCards = useMemo(() => (focused || !canvasShown ? absorbed.graph : withAccess(absorbed.graph, access.cards)), [absorbed.graph, access.cards, focused, canvasShown]);
+  // The commands on a machine show on its card too, not as cards that come and go.
+  const folding = useMemo(() => foldCommands(absorbed.graph), [absorbed.graph]);
+  const host = useSameMap(useMemo(() => new Map([...absorbed.host, ...folding.host]), [absorbed.host, folding.host]));
+  const withCards = useMemo(() => (focused || !canvasShown ? folding.graph : withAccess(folding.graph, access.cards)), [folding.graph, access.cards, focused, canvasShown]);
   const graph = useMemo(() => (shaped.current = sameGraph(shaped.current, withCards)), [withCards]);
   const links = useMemo(() => access.links.filter((l) => graph.nodes.has(l.from) && graph.nodes.has(l.to)), [access.links, graph]);
   const inside = useMemo(() => insideRows(data, absorbed.inside), [data, absorbed.inside]);
@@ -1299,7 +1322,7 @@ function CanvasViewBody({
   useEffect(() => {
     const k = pendingFocus.current;
     if (!k || !visible) return;
-    if (!graph.nodes.has(k)) {
+    if (!graph.nodes.has(host.get(k) ?? k)) {
       // A project hidden by Display still opens when asked for explicitly.
       if (k.startsWith("p:") && display.hide?.includes("emptyProjects") && whole.nodes.has(k) && revealedProject !== k.slice(2)) {
         revealProject(k.slice(2));
@@ -1315,7 +1338,7 @@ function CanvasViewBody({
       return;
     }
     pendingFocus.current = null;
-    for (const ms of [60, 420]) setTimeout(() => canvasRef.current?.focus(k), ms);
+    for (const ms of [60, 420]) setTimeout(() => (host.has(k) ? canvasRef.current?.reveal(k) : canvasRef.current?.focus(k)), ms);
   });
   const { togglePin } = views;
   const toggle = useCallback(
@@ -1327,10 +1350,13 @@ function CanvasViewBody({
   // record renders its own card, and the canvas renders again only when the graph's shape changed:
   // rendering every card's slot on each batch was ~1,700 components (tasks of 20–40 ms at 1000 threads).
   const { resize } = views;
-  const inputs = useMemo<CardInputs>(() => ({ data, bots: visibleBots, facts, view, toggle, resize, folded: folds.folded, inside }), [data, visibleBots, facts, view, toggle, resize, folds.folded, inside]);
+  const commands = display.hide?.includes("terminals") ? null : folding.commands;
+  const inputs = useMemo<CardInputs>(() => ({ data, bots: visibleBots, facts, view, toggle, resize, folded: folds.folded, inside, commands }), [data, visibleBots, facts, view, toggle, resize, folds.folded, inside, commands]);
+
   const [cardStore] = useState(() => new CardStore(inputs));
   // Set while rendering, so cards rendering in this pass read it; the others hear of it below.
   cardStore.current = inputs;
+  const nameOf = useCallback((key: string) => cardStore.current.data.machines.get(key.slice(2))?.value.name, [cardStore]);
   useLayoutEffect(() => cardStore.notify(), [cardStore, inputs]);
   const render = useCallback((n: GraphNode) => <CanvasCard node={n} store={cardStore} />, [cardStore]);
   const sizeOf = useCallback(
@@ -1376,9 +1402,11 @@ function CanvasViewBody({
             selected={selected}
             highlighted={highlighted}
             matters={matters}
+            nameOf={nameOf}
             onLaunch={onLaunch}
             keepClear={keepClear}
-            host={absorbed.host}
+            zoomBar={zoomBar}
+            host={host}
             links={links}
             onConnect={access.ctx.editable ? (m, card) => access.ctx.connect(m, card) : undefined}
             onDisconnect={access.ctx.editable ? access.onDisconnect : undefined}
@@ -1393,6 +1421,13 @@ function CanvasViewBody({
       </div>
     </div>
   );
+}
+
+/** `next`, or the one before while it says the same: the canvas renders again for another map. */
+function useSameMap(next: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+  const kept = useRef(next);
+  if (kept.current !== next && (kept.current.size !== next.size || [...next].some(([k, v]) => kept.current.get(k) !== v))) kept.current = next;
+  return kept.current;
 }
 
 const EMPTY_DATA = emptyData();

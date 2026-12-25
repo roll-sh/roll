@@ -40,6 +40,17 @@ export function isRoot(path: string | null | undefined): boolean {
   return !path || path.replace(/\/+$/, "") === "";
 }
 
+/** Where a request is read and answered: a role for a while in its project, for whoever can open that one (`opens`), else on the approvals page. */
+export const answerHref = (a: Pick<Approval, "id" | "method" | "resource">, opens: (project: string) => boolean) =>
+  a.method === "ELEVATE" && a.resource && opens(a.resource) ? `/dashboard/projects/${encodeURIComponent(a.resource)}?team=ask/${encodeURIComponent(a.id)}` : `/dashboard/access/approvals?id=${encodeURIComponent(a.id)}`;
+
+/** What a role's ask says after its person's name: "asks to be an admin in Production of shop". Null for any other request. `project`: its name, when it's known. */
+export function asksToBe(a: Pick<Approval, "action" | "environment" | "method">, project?: string): string | null {
+  if (a.method !== "ELEVATE") return null;
+  const env = a.environment ? a.environment[0].toUpperCase() + a.environment.slice(1) : "every environment";
+  return `asks to be ${(a.action as string) === "admin" ? "an admin" : "a developer"} in ${env}${project ? ` of ${project}` : ""}`;
+}
+
 /** Where in its resource an approval is (what remembering it keeps to): "production · folder /db". */
 export function approvalWhere(a: Pick<Approval, "environment" | "scope_path"> & { scope_key?: string | null }): string {
   return [a.environment, !isRoot(a.scope_path) ? `folder ${a.scope_path}` : null, a.scope_key ? `key ${a.scope_key}` : null].filter(Boolean).join(" · ");
@@ -80,6 +91,7 @@ export const PRODUCT_NAMES: Record<string, string> = {
   apps: "Apps",
   previews: "Previews",
   search: "Search",
+  packages: "Packages",
   observability: "Logs & metrics",
   access: "Tokens & access",
   mcp: "MCP servers",
@@ -99,6 +111,7 @@ const ASKED_BECAUSE: Record<AskKind, string> = {
   access_request: "the token asks for one more rule for a while",
   client_changed: "the connection's client changed since it was consented to",
   elevation: "a person asks for a role for a while",
+  approval_rule: "roll's policy names who approves this",
 };
 
 /** "Asked because …", in the fixed words roll's mail uses, for the header's waiting list and the approvals page. */

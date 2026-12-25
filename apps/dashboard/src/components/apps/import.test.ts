@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Link, ProjectImport, Service } from "@/lib/apps-api";
-import { planImport, sealedFor, stepLine, variablesFor } from "./import";
+import { planImport, sealedFor, stepLine, variablesFor } from "./import-run";
 
 const svc = (name: string, source: Service["source"], run: Partial<Service["run"]> = {}): Service =>
   ({ id: `svc_${name}`, project: "prj_a", name, source, build: { builder: "auto" }, run: { type: "web", min_instances: 0, max_instances: 3, concurrency: 50, cpu: 0.5, memory_mb: 512, ...run }, registry: null, created_at: 1, environments: [] }) as unknown as Service;
@@ -33,7 +33,7 @@ describe("importing a project's file", () => {
       "↑ deploy web",
       "+ service jobs (from jobs): roll up --all uploads its code",
       "~ link jobs to cache",
-      "! api has an image source; the file makes it a repo one: rename one of them",
+      "! api is already here and runs an image. Rename it in the file, or leave it out",
     ]);
     // A new service's variables: what's made for it, and what reads as a secret, is sealed from
     // the start; a reference isn't.
@@ -43,4 +43,31 @@ describe("importing a project's file", () => {
     expect(sealedFor(app, { ...vars, API_TOKEN: "${{ api.TOKEN }}" })).toEqual(["SESSION_SECRET", "STRIPE_KEY"]);
   });
 
+  it("lets an app write in a bucket the import makes for it, and only read in one that's here", () => {
+    const app = (name: string) => ({ source: { kind: "image" as const, image: "x" }, branch: null, run: {}, links: [{ kind: "bucket" as const, name }], variables: {}, generate: [], ask: [] });
+    const imp = (access?: "read" | "write"): ProjectImport => ({ roll_toml: "", notes: [], databases: { made: { kind: "bucket", access }, here: { kind: "bucket", access } }, apps: { one: app("made"), two: app("here") } });
+    const said = (i: ProjectImport, newBucket?: "read" | "write") =>
+      planImport(i, { services: new Map(), dbs: new Map([["bucket:here", "here"]]), newBucket }).flatMap((s) => (s.op === "link" ? [stepLine(s).text] : []));
+    expect(said(imp(), "write")).toEqual(["link one to made (reads, adds and deletes files)", "link two to here (reads files)"]);
+    expect(said(imp(), "read")).toEqual(["link one to made (reads files)", "link two to here (reads files)"]);
+    // Who may not let it write reads who can, about the one made for it alone.
+    const notes = (i: ProjectImport, newBucket?: "read" | "write") => planImport(i, { services: new Map(), dbs: new Map([["bucket:here", "here"]]), newBucket }).filter((s) => s.op === "note").map((s) => stepLine(s).text);
+    expect(notes(imp(), "read")).toEqual(["one: only reads files in made. An admin of this project can let it add and delete them"]);
+    expect([notes(imp(), "write"), notes(imp("read"), "read"), notes(imp())]).toEqual([[], [], []]);
+    expect(said(imp("read"), "write")).toEqual(["link one to made (reads files)", "link two to here (reads files)"]);
+    // Where the server doesn't ask what an app may do, it isn't told.
+    expect(said(imp())).toEqual(["link one to made", "link two to here"]);
+  });
+
+  it("says that a running app is without a bucket the file lets it only read", () => {
+    const imp = (access?: "read" | "write"): ProjectImport => ({ roll_toml: "", notes: [], databases: { files: { kind: "bucket", access } }, apps: { web: { source: { kind: "image", image: "x" }, branch: null, run: {}, links: [{ kind: "bucket", name: "files" }], variables: {}, generate: [], ask: [] } } });
+    const plan = (i: ProjectImport, access?: "read" | "write", active: object | null = { id: "dep_1" }) => {
+      const service = { ...svc("web", { kind: "image", image: "x" }), environments: [{ name: "production", active, latest: null, ephemeral: false }] } as unknown as Service;
+      return planImport(i, { services: new Map([["web", { service, links: [{ kind: "bucket", ref: "files", access } as Link] }]]), dbs: new Map([["bucket:files", "files"]]) }).slice(2).map((s) => stepLine(s).text);
+    };
+    expect(plan(imp("read"), "write")).toEqual(["link web to files (reads files)", "web: the running app is without the bucket files until its next deploy"]);
+    expect(plan(imp("read"), "write", null)).toEqual(["link web to files (reads files)"]);
+    // Nothing changes, more is given, the file doesn't say, or the server doesn't keep the two apart.
+    expect([plan(imp("read"), "read"), plan(imp("write"), "read"), plan(imp(), "write"), plan(imp("read"))]).toEqual([[], ["link web to files (reads, adds and deletes files)"], [], []]);
+  });
 });

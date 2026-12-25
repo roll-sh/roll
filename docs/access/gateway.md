@@ -5,7 +5,7 @@ then holds one connection, and roll's tokens, approvals, rate limits and audit l
 other servers' tools too. Each server behind roll is an **upstream**. Its tools are listed as
 `<upstream>__<tool>`, such as `linear__create_issue`. Rules: [mcp.md, "Gateway"](../mcp.md#gateway).
 
-In the dashboard: **MCP & access** → **Connect & tokens** → **MCP servers**.
+In the dashboard: **Connections** → **MCP servers and machines**.
 
 ## 1. Register it
 

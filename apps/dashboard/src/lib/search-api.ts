@@ -6,6 +6,7 @@
  * everything else through the request console.
  */
 
+import { unheard } from "./in-time";
 import { ApiError, apiHeaders, call, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
 import { withSession } from "./code-token";
 import { clusterPath as cl, clustersApi } from "./search-clusters";
@@ -68,6 +69,8 @@ export interface SearchInfo {
   history_max_s: number;
   /** Days the daily backup policy of a new cluster keeps (0: new clusters get none). */
   backup_days: number;
+  /** A cluster that has none can be given that policy (`PATCH {"backups": true}`). */
+  backups_on_update?: boolean;
   /** How long a deleted cluster can be restored (`--search-deleted-retention-days`; 0: never). */
   deleted_retention_s: number;
   defaults: SearchDefaults;
@@ -253,6 +256,9 @@ export interface SearchCluster extends SearchSettings {
   parent_id: string | null;
   parent_name: string | null;
   parent_at: number | null;
+  /** A branch's: the cluster its line began with, also once those between are gone for good. Left
+   * out by an older server, and for whoever may not see that cluster. */
+  root_id?: string | null;
   created_at: number;
   /** When it was last restored after a delete: its history starts again there. */
   restored_at?: number | null;
@@ -276,6 +282,8 @@ export interface SearchCluster extends SearchSettings {
   own_bytes: number;
   /** The signed-in person (`usr_…`) whose cluster it is; null for the operator's and admins'. */
   owner?: string | null;
+  /** Who made it (`usr_…`), where it's a project's and nobody's own. */
+  made_by?: string | null;
   /** Only these networks reach its endpoint ([]: anyone). The dashboard and API aren't filtered. */
   ip_allowlist: IpRule[];
   /** Which web pages may call it from a browser (null: CORS off). */
@@ -286,6 +294,9 @@ export interface SearchCluster extends SearchSettings {
   spend_cap_usd?: number | null;
   /** When this month's cost reached the cap (Unix seconds): its endpoint answers 429. */
   spend_capped_at?: number | null;
+  /** Its deletion broke off, so roll shows it again (Unix seconds; `began_at` null: nobody knows
+   * when). Null once somebody deletes it again. */
+  delete_stopped?: { began_at: number | null; shown_at: number } | null;
   url: string;
   host: string;
   port: number;
@@ -339,6 +350,50 @@ async function resetCluster(id: string, to: { at: number } | { from: string }): 
   }
 }
 
+/** One of the copies roll keeps of a cluster (`GET …/backups`). Listing them wakes nothing. */
+export interface SearchBackup {
+  name: string;
+  /** `SUCCESS`, or `PARTIAL` when some of it isn't in it. */
+  state: string;
+  /** Unix seconds. */
+  taken_at: number;
+  took_ms: number;
+  /** Everything it refers to, most of it shared with the cluster and the other copies (null: taken before sizes were kept). */
+  bytes: number | null;
+  /** Of `bytes`, what no earlier copy had. */
+  added_bytes: number | null;
+  /** What can be brought back, by name; none of the engine's own. */
+  holds: {
+    name: string;
+    stream: boolean;
+    indices: number;
+    bytes: number | null;
+    /** The one of that name that's there now is deleted by itself, after this long ("30d", "" when not by age). Left out where it isn't. */
+    deletes_after?: string;
+    /** The lifecycle policy that does it. Left out where it's the stream's own setting. */
+    policy?: string;
+  }[];
+}
+
+/** One index or data stream on its way back out of a copy, or back (`GET …/backups/restores`, the last 7 days). */
+export interface SearchRestore {
+  id: string;
+  state: "running" | "done" | "failed";
+  /** Unix seconds. */
+  started_at: number;
+  finished_at: number | null;
+  /** Why it failed. */
+  error: string | null;
+  backup: string;
+  index: string;
+  /** The name it comes back under. */
+  as: string;
+  /** What's there because of it, once it's done. */
+  indices: string[];
+  /** Its aliases that didn't come back with it. */
+  aliases_left: string[];
+}
+
 /** A deleted cluster kept for restoring (`GET /v1/search/clusters?deleted=true`). */
 export interface DeletedSearchCluster extends SearchSettings {
   id: string;
@@ -346,6 +401,7 @@ export interface DeletedSearchCluster extends SearchSettings {
   name: string;
   region: string;
   parent_id: string | null;
+  root_id?: string | null;
   created_at: number;
   indices: number;
   docs: number;
@@ -443,7 +499,9 @@ export interface SearchUsageAll {
 /** What an API key may do: `data` is an app's role (every index, templates, pipelines and
  * lifecycle policies, no security); `admin` is everything the cluster's own user may do. */
 /** `otel`: an OpenTelemetry Collector's key for the OTLP intake (OTel's data streams, write only). */
-export type KeyAccess = "data" | "admin" | "otel";
+/** `read`: searches and reads its indexes. `append`: adds documents to the indexes it names, and
+ * can't read them (not on an OpenSearch-flavor cluster, nor is `otel`). */
+export type KeyAccess = "data" | "admin" | "otel" | "read" | "append";
 
 /** A new API key (`POST …/keys`), shown once: `api_key` for `Authorization: ApiKey …`, or on an
  * OpenSearch-flavor cluster an internal user's `username` and `password`. */
@@ -465,6 +523,32 @@ export interface SearchKeyInfo {
   expiration?: number;
   invalidated: boolean;
   role_descriptors?: Record<string, unknown>;
+}
+
+/** One key of `GET …/keys`: what it may do and whom it's for, never its secret. */
+export interface SearchLogin {
+  id: string;
+  name: string;
+  /** `limited`: a role somebody wrote themselves. */
+  access: KeyAccess | "limited";
+  /** Names or patterns; null: every index. Left out: nobody could say. */
+  indices?: string[] | null;
+  created_at: number | null;
+  expires_at: number | null;
+  /** What roll made it for: a linked app, a project's logs, roll secrets, another search's link. Null: somebody made it. */
+  made_for: "app" | "logs" | "secrets" | "search" | null;
+  /** The app's service, where the key says it. */
+  service: string | null;
+}
+/** `GET /v1/search/clusters/{id}/keys`: what signs in to it besides its own user. */
+export interface SearchSignsIn {
+  keys: SearchLogin[];
+  /** Those with a password in the cluster itself. Null: this server can't say. */
+  users: { name: string; roles: string[] }[] | null;
+  /** The keys of pages. Left out: they're asked for by themselves. */
+  browser_keys?: BrowserKey[];
+  /** What else lets somebody in. */
+  others?: { kind: "service_token" | "realm"; name: string }[];
 }
 
 /** `POST …/connectors/roll-stream`'s body (docs/search/README.md, the roll API's table). */
@@ -675,9 +759,6 @@ export interface SearchExports {
   max_targets: number;
 }
 
-/** A cluster's default target, the one a call naming none acts on. */
-export const DEFAULT_EXPORT_TARGET = "default";
-
 /** Why a target name won't do (the API's rule: 1 to 32 of a-z, 0-9 and -, not starting with -), or null. */
 export function exportTargetNameError(name: string): string | null {
   return /^[a-z0-9][a-z0-9-]{0,31}$/.test(name) ? null : "A name is 1 to 32 of a-z, 0-9 and -, not starting with -.";
@@ -717,11 +798,17 @@ export const searchApi = {
   ...clustersApi,
   info: () => call<SearchInfo>("GET", "/v1/search"),
   get: (id: string) => call<SearchCluster>("GET", cl(id)),
-  update: (id: string, settings: SearchClusterPatch) => call<SearchCluster>("PATCH", cl(id), settings),
+  /** `backups`: the daily backup policy, for one that has none (409: it has one). */
+  update: (id: string, settings: SearchClusterPatch & { backups?: true }) => call<SearchCluster>("PATCH", cl(id), settings),
   remove: (id: string) => call<{ deleted: string; name: string }>("DELETE", cl(id)),
   deleted: () => call<DeletedSearchCluster[]>("GET", "/v1/search/clusters?deleted=true"),
   /** Without `name` it comes back under its own (409 when another cluster took it). */
   restore: (id: string, name?: string) => call<SearchCluster>("POST", `${cl(id)}/restore`, name ? { name } : {}),
+  /** The daily copies and what each holds, from the cluster's stored state: a sleeping one sleeps on. */
+  backups: (id: string) => call<{ backups: SearchBackup[] }>("GET", `${cl(id)}/backups`).then((r) => r.backups),
+  /** One index or data stream back beside what's there, never over it (409 when `as` is taken). Answered at once, and the same again while it runs; `restores` says how it went. */
+  bringBack: (id: string, backup: string, index: string, as: string) => call<SearchRestore>("POST", `${cl(id)}/backups/${encodeURIComponent(backup)}/restore`, { index, as }),
+  restores: (id: string) => call<{ restores: SearchRestore[] }>("GET", `${cl(id)}/backups/restores`).then((r) => r.restores),
   reset: resetCluster,
   branch: (id: string, name: string, at?: number) => call<SearchCluster>("POST", `${cl(id)}/branches`, { name, at }),
   rotatePassword: (id: string) => call<SearchCluster>("POST", `${cl(id)}/password`, {}),
@@ -729,7 +816,7 @@ export const searchApi = {
   indices: (id: string) => call<SearchIndex[]>("GET", `${cl(id)}/indices`),
   /** A string body is sent as is (the control plane passes it through byte for byte). */
   request: (id: string, method: string, path: string, body?: unknown) =>
-    call<ConsoleResponse>("POST", `${cl(id)}/request`, { method, path, body }),
+    call<ConsoleResponse>("POST", `${cl(id)}/request`, { method, path, body }).catch((e) => Promise.reject(unheard(e, method === "GET" || method === "HEAD" || READS.test(path)))),
   /** Usage summed over every cluster the caller reaches, with each cluster's own. */
   usageAll: (days = 30) => call<SearchUsageAll>("GET", `/v1/search/usage?days=${days}`),
   metrics: (id: string, range: MetricsRange) => call<SearchMetrics>("GET", `${cl(id)}/metrics?range=${range}`),
@@ -774,8 +861,11 @@ export const searchApi = {
   createPresetIndex: (id: string, index: string, preset: "app") =>
     call<{ preset: string; index: string; application: string; search: string }>("POST", `${cl(id)}/indices/${encodeURIComponent(index)}/preset`, { preset }),
   rebuildSuggestions: (id: string, index: string) => call<SuggestionsStatus>("POST", `${cl(id)}/indices/${encodeURIComponent(index)}/suggestions/rebuild`, {}),
-  createKey: (id: string, name: string, access: KeyAccess, expiresInS?: number) =>
-    call<NewSearchKey>("POST", `${cl(id)}/keys`, { name, access, expires_in_s: expiresInS }),
+  /** `indices`: names or patterns it reaches (every index without them; not with `admin` or `otel`). */
+  createKey: (id: string, name: string, access: KeyAccess, expiresInS?: number, indices?: string[]) =>
+    call<NewSearchKey>("POST", `${cl(id)}/keys`, { name, access, expires_in_s: expiresInS, indices }),
+  /** What signs in to it with a login of its own, never a secret, and without waking it. A server before it answers 404 or 405. */
+  signsIn: (id: string) => call<SearchSignsIn>("GET", `${cl(id)}/keys`),
   revokeKey: (id: string, key: string) => call<null>("DELETE", `${cl(id)}/keys/${encodeURIComponent(key)}`),
   browserKeys: (id: string) => call<{ keys: BrowserKey[] }>("GET", `${cl(id)}/browser-keys`),
   createBrowserKey: (id: string, k: BrowserKeyRequest) => call<NewBrowserKey>("POST", `${cl(id)}/browser-keys`, k),
@@ -864,7 +954,10 @@ export function esReason(body: unknown, status: number): string {
   if (typeof e === "string") return e;
   if (e && typeof e === "object") {
     type Cause = { type?: string; reason?: string; caused_by?: Cause };
-    const o = e as Cause & { root_cause?: { reason?: string }[] };
+    const o = e as Cause & { root_cause?: Cause[] };
+    // "all shards failed" says nothing of what was wrong. What the first shard said does.
+    const first = o.root_cause?.[0];
+    if (o.reason === "all shards failed" && first?.reason && first.reason !== o.reason) return esReason({ error: { ...first, caused_by: first.caused_by ?? o.caused_by } }, status);
     const reason = o.reason ?? o.root_cause?.[0]?.reason;
     let inner: Cause | undefined = o.caused_by;
     for (let i = 0; inner?.caused_by && i < 16; i++) inner = inner.caused_by;
@@ -1005,7 +1098,6 @@ export const indexPath = (index: string) => `/${encodeURIComponent(index)}`;
 
 /** Same rule as the control plane: a DNS label (it is the Basic auth user and the host label). */
 export const NAME_RE = /^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-export const NAME_HINT = "1–63 lowercase letters, digits or -, starting with a letter.";
 
 export const IDLE_OPTIONS = [
   { label: "1 min", value: 60 },
@@ -1015,32 +1107,7 @@ export const IDLE_OPTIONS = [
   { label: "Always loaded", value: 0 },
 ];
 
-export const IN_FLIGHT_STEPS = [4, 8, 16, 32, 64, 128, 256, 512];
-export const BODY_MB_STEPS = [1, 10, 50, 100, 200, 500, 1024];
-
+/** What only answers, though it's asked with a POST. */
+const READS = /\/_(m?search|count|mget|field_caps|analyze|explain|validate|rank_eval|m?termvectors|render|search_shards|terms_enum|sql|query|eql)\b/;
 export const METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD"] as const;
 export type Method = (typeof METHODS)[number];
-
-export function formatDuration(s: number) {
-  if (s === 0) return "0s";
-  if (s % 86_400 === 0) return `${s / 86_400}d`;
-  if (s % 3600 === 0) return `${s / 3600}h`;
-  if (s % 60 === 0) return `${s / 60}m`;
-  return `${s}s`;
-}
-
-/** A window such as the deleted-cluster retention: whole days in words ("7 days"). */
-export function formatWindow(s: number) {
-  if (s > 0 && s % 86_400 === 0) {
-    const d = s / 86_400;
-    return `${d} day${d === 1 ? "" : "s"}`;
-  }
-  return formatDuration(s);
-}
-
-/** The URL with credentials embedded (`http://user:password@host:port`). */
-export function urlWithPassword(url: string, user: string, password: string) {
-  const i = url.indexOf("://");
-  if (i < 0) return url;
-  return `${url.slice(0, i + 3)}${encodeURIComponent(user)}:${encodeURIComponent(password)}@${url.slice(i + 3)}`;
-}

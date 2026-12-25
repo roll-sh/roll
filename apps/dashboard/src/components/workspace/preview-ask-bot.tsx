@@ -6,7 +6,7 @@ import { useDismiss } from "../menu-keys";
 import { previewsApi, type Askable, type BotAsked } from "@/lib/previews-api";
 import { errorText } from "./previews-common";
 
-const TRIGGER = "h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] whitespace-nowrap text-fg hover:bg-fg/[0.05] disabled:opacity-40";
+const TRIGGER = "h-6 shrink-0 rounded-md border border-line-2 px-2 text-[13px] whitespace-nowrap text-fg hover:bg-fg/[0.05] disabled:opacity-40";
 
 /** What roll adds to the person's words, said before they ask. */
 function carries(note: string | undefined, outside: boolean): string {
@@ -78,8 +78,8 @@ export function AskBot({ previewId, note, outside = false, onAsked }: { previewI
               <Connecting shape="lines" rows={2} label="Reading who you can ask…" />
             </div>
           )}
-          {list?.why && <p className="px-2 py-1.5 text-[12px] text-muted">Nobody to ask here: {list.why}.</p>}
-          {list && !list.why && list.bots.length === 0 && <p className="px-2 py-1.5 text-[12px] text-muted">No bot you can ask on this change.</p>}
+          {list?.why && <p className="px-2 py-1.5 text-[13px] text-muted">Nobody to ask here: {list.why}.</p>}
+          {list && !list.why && list.bots.length === 0 && <p className="px-2 py-1.5 text-[13px] text-muted">No bot you can ask on this change.</p>}
           {list && list.bots.length > 0 && (
             <>
               <ul role="listbox" aria-label="Which bot" className="max-h-56 overflow-y-auto">
@@ -94,12 +94,12 @@ export function AskBot({ previewId, note, outside = false, onAsked }: { previewI
                       <span className="min-w-0 flex-1">
                         <span className="flex min-w-0 items-center gap-1.5">
                           <span className="truncate text-[13px] text-fg">{b.display_name || b.name}</span>
-                          <span className="truncate font-mono text-[11.5px] text-muted">@{b.name}</span>
+                          <span className="truncate font-mono text-[13px] text-muted">@{b.name}</span>
                           <BotChip />
                         </span>
-                        {(b.hold || b.role) && <span className="block truncate text-[11.5px] text-subtle">{b.hold ? `on hold: ${b.hold}` : b.role}</span>}
+                        {(b.hold || b.role) && <span className="block truncate text-[13px] text-subtle">{b.hold ? `on hold: ${b.hold}` : b.role}</span>}
                       </span>
-                      {!b.hold && <span className="shrink-0 font-mono text-[11px] text-subtle tabular-nums">{b.busy ? `${b.busy} running` : "free"}</span>}
+                      {!b.hold && <span className="shrink-0 font-mono text-[12.5px] text-subtle tabular-nums">{b.busy ? `${b.busy} running` : "free"}</span>}
                     </button>
                   </li>
                 ))}
@@ -111,17 +111,17 @@ export function AskBot({ previewId, note, outside = false, onAsked }: { previewI
                 maxLength={2000}
                 rows={2}
                 placeholder={outside ? "Say what you're asking…" : "What should it do? (optional)"}
-                className="mt-1.5 w-full rounded-md border border-line-2 bg-canvas px-2 py-1.5 text-[11.5px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60"
+                className="mt-1.5 w-full rounded-md border border-line-2 bg-canvas px-2 py-1.5 text-[13px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60"
               />
               <div className="mt-1 flex items-start gap-2 px-0.5 pb-0.5">
-                <p className="min-w-0 flex-1 text-[11px] leading-snug text-subtle">{carries(note, outside)}</p>
-                <button type="button" disabled={busy || !picked || (outside && !text.trim())} onClick={() => void send()} className="h-6 shrink-0 rounded-md bg-fg px-2.5 text-[11.5px] font-medium text-canvas disabled:opacity-60">
+                <p className="min-w-0 flex-1 text-[12.5px] leading-snug text-subtle">{carries(note, outside)}</p>
+                <button type="button" disabled={busy || !picked || (outside && !text.trim())} onClick={() => void send()} className="h-6 shrink-0 rounded-md bg-fg px-2.5 text-[13px] font-medium text-canvas disabled:opacity-60">
                   {busy ? "Asking…" : "Ask"}
                 </button>
               </div>
             </>
           )}
-          {error && <p className="px-2 py-1 text-[11.5px] break-words text-danger">{error}</p>}
+          {error && <p className="px-2 py-1 text-[13px] break-words text-danger">{error}</p>}
         </div>
       )}
     </div>

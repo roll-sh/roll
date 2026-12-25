@@ -67,7 +67,10 @@ export interface LinearConnection {
   scopes: string[];
   /** `reauth`: Linear stopped taking the token; connect again. */
   status: "ok" | "reauth";
+  /** Beside `ok`: roll can't refresh its token right now, and tries again by itself. */
   error: string | null;
+  /** Since when Linear refuses that, once it's a day: connecting again may help. Missing on an older server. */
+  refused_since?: Millis | null;
   expires_at: Millis | null;
   created_at: Millis;
   created_by: string;
@@ -140,6 +143,7 @@ export const linearConnectionD = obj<LinearConnection>({
   scopes: strs,
   status: withDefault(literal("ok", "reauth"), () => "ok" as const),
   error: nullable(str),
+  refused_since: nullable(int),
   expires_at: nullable(int),
   created_at: int,
   created_by: withDefault(str, () => ""),

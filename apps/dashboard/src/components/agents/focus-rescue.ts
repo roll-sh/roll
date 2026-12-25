@@ -4,6 +4,7 @@
  * Focus moves to what took the removed thing's place: the next thing after it, else the one before,
  * else the nearest thing around it that takes focus. Only after a key (`lib/input-modality.ts`): a
  * click leaves focus where the browser put it (Safari doesn't focus a clicked button anyway).
+ * What's off while it works loses the focus too, and has it back once it's on again.
  * Dialogs give focus back themselves; this is for everything else in `root`.
  */
 
@@ -38,6 +39,13 @@ export function rescueTarget(parent: Node, prev: Node | null, next: Node | null,
   return null;
 }
 
+/** Runs `go` once nothing has the focus: at once, or when a question that was asked over the page has closed. */
+export function onceFree(go: () => void) {
+  const free = () => !document.activeElement || document.activeElement === document.body || !document.activeElement.isConnected;
+  if (free()) go();
+  else if (document.activeElement!.closest("[role=dialog], [role=alertdialog]")) setTimeout(() => free() && go(), 300);
+}
+
 export function useFocusRescue(root: RefObject<HTMLElement | null>) {
   useEffect(() => {
     const el = root.current;
@@ -49,20 +57,21 @@ export function useFocusRescue(root: RefObject<HTMLElement | null>) {
     document.addEventListener("focusin", onIn);
     const mo = new MutationObserver((records) => {
       const lost = held;
-      if (!lost || lost.isConnected) return;
-      const active = document.activeElement;
-      if (active && active !== document.body && active.isConnected) return;
-      if (!lastInputWasKeyboard()) return;
+      if (!lost || !lastInputWasKeyboard()) return;
+      if (lost.isConnected) {
+        if (!lost.matches(":disabled") && records.some((r) => r.type === "attributes" && r.target.contains(lost))) onceFree(() => lost.focus({ preventScroll: true }));
+        return;
+      }
       for (const r of records) {
         if (![...r.removedNodes].some((n) => n === lost || n.contains(lost))) continue;
         held = null;
         // A whole panel closing (settings, a conversation): the page gives focus back to what opened it.
         if (lost.closest("[data-panel]")) return;
-        rescueTarget(r.target, r.previousSibling, r.nextSibling, el)?.focus();
+        onceFree(() => rescueTarget(r.target, r.previousSibling, r.nextSibling, el)?.focus());
         return;
       }
     });
-    mo.observe(el, { childList: true, subtree: true });
+    mo.observe(el, { childList: true, subtree: true, attributeFilter: ["disabled"] });
     return () => {
       document.removeEventListener("focusin", onIn);
       mo.disconnect();

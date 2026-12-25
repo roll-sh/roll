@@ -1,0 +1,842 @@
+/* A page's numbers, their chart and its month's spend. Sizes follow the page (`rb`), not the window. */
+.rc-chart {
+  --low: clamp(63px, 9cqh, 116px);
+  --split: clamp(24px, 3.8cqh, 50px);
+  display: grid;
+  flex: auto;
+  grid-template-columns: clamp(204px, 17.2cqw, 258px) minmax(0, 1fr);
+  gap: clamp(30px, 3.6cqw, 66px);
+  min-height: 282px;
+  padding: 10px 52px 31px 0;
+  font-variant-numeric: tabular-nums;
+}
+.rc-chart[data-empty] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  padding-right: 0;
+}
+.rc-chart[data-waiting] .rc-lane,
+.rc-chart[data-waiting] .rc-band {
+  opacity: 0.45;
+}
+.rc-chart[data-empty] .rp-wait {
+  padding: 0;
+}
+.rc-shape {
+  display: grid;
+  align-content: space-between;
+  height: 100%;
+}
+.rc-shape i {
+  height: 1px;
+  border-radius: 0;
+}
+
+.rc-readings {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--split);
+  min-width: 0;
+}
+.rc-readings:has(.rc-size) {
+  grid-template-rows: 1fr var(--low);
+}
+.rc-tiles {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: -8px -10px;
+}
+/* Five fill the chart's height; fewer keep to the top. */
+.rc-tiles:has(> :nth-child(5)) {
+  justify-content: space-between;
+  gap: 0;
+}
+.rc-tiles button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 19%;
+  min-height: 31px;
+  max-height: 48px;
+  padding: 0 10px;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 430;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms,
+    transform 120ms;
+}
+.rc-tiles button:hover {
+  background: color-mix(in oklab, var(--fg) 5%, transparent);
+}
+.rc-tiles button:active {
+  transform: scale(0.98);
+}
+.rc-tiles button[aria-pressed="true"] {
+  background: color-mix(in oklab, var(--accent) 10%, transparent);
+  color: var(--fg);
+}
+.rc-tiles span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rc-tiles em {
+  margin: 0 auto 0 7px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.rc-tiles i {
+  font-style: normal;
+}
+/* What's wrong now, and not some time in the window. */
+.rc-tiles em[data-now] {
+  color: var(--danger);
+}
+.rc-tiles b {
+  color: var(--fg);
+  font-size: 16px;
+  font-weight: 520;
+  letter-spacing: -0.02em;
+}
+.rc-tiles small,
+.rc-size small {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  white-space: pre;
+}
+.rc-size small {
+  white-space: normal;
+}
+.rc-tiles [data-hot] :is(b, small) {
+  color: var(--danger);
+}
+/* The last there is, from a while ago. */
+.rc-tiles [data-old] :is(b, small) {
+  color: var(--muted);
+}
+.rc-size {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  border-top: 1px solid var(--line-2);
+  color: var(--muted);
+  font-size: 13px;
+}
+.rc-size > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 11px;
+}
+.rc-size strong {
+  color: var(--fg);
+  font-size: 22px;
+  font-weight: 520;
+  letter-spacing: -0.035em;
+}
+
+.rc-plot {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  gap: var(--split);
+  min-width: 0;
+  cursor: crosshair;
+  touch-action: pan-y;
+  user-select: none;
+}
+.rc-plot[data-two] {
+  grid-template-rows: 1fr var(--low);
+}
+.rc-plot > [role="slider"] {
+  position: absolute;
+  inset: 0;
+  border-radius: 4px;
+  outline-offset: 6px;
+}
+.rc-lane {
+  position: relative;
+  color: var(--kind);
+  pointer-events: none;
+}
+.rc-lane ~ .rc-lane {
+  color: color-mix(in oklab, var(--kind) 76%, var(--muted));
+}
+.rc-lane svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.rc-line {
+  position: absolute;
+  width: 100%;
+  border-top: 1px solid var(--line);
+}
+.rc-line span,
+.rc-tick {
+  position: absolute;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.rc-line span {
+  left: calc(100% + 12px);
+  transform: translateY(-55%);
+}
+.rc-tick {
+  top: calc(100% + 12px);
+  transform: translateX(-50%);
+  transition: opacity 120ms;
+}
+.rc-tick[data-last] {
+  right: 0;
+  transform: none;
+}
+.rc-plot:has(.rc-marker:not([hidden])) .rc-tick {
+  opacity: 0.4;
+}
+.rc-dot {
+  position: absolute;
+  z-index: 3;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 2px var(--canvas);
+  transform: translate(-50%, -50%);
+}
+/* A day that isn't over: a ring, and what it is so far beside it. */
+.rc-dot[data-today] {
+  background: var(--canvas);
+  box-shadow:
+    inset 0 0 0 1.5px currentColor,
+    0 0 0 2px var(--canvas);
+}
+.rc-today {
+  position: absolute;
+  z-index: 3;
+  right: calc(100% - var(--x) + 9px);
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--canvas) 82%, transparent);
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  transform: translateY(calc(var(--lift, 0px) - 50%));
+}
+.rc-today[data-right] {
+  right: auto;
+  left: calc(var(--x) + 9px);
+}
+.rc-dot2 {
+  position: absolute;
+  z-index: 2;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: color-mix(in srgb, currentColor 55%, var(--canvas));
+  box-shadow: 0 0 0 2px var(--canvas);
+  transform: translate(-50%, -50%);
+}
+.rc-ill {
+  position: absolute;
+  bottom: -1px;
+  min-width: 2px;
+  height: 3px;
+  border-radius: 1px;
+  background: var(--danger);
+}
+.rc-marker {
+  position: absolute;
+  z-index: 4;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--muted);
+  pointer-events: none;
+}
+.rc-marker span,
+.rc-mark span {
+  position: absolute;
+  border: 1px solid var(--pop-line);
+  border-radius: 6px;
+  background: var(--popover);
+  box-shadow: var(--pop-shadow);
+  color: var(--fg);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.rc-marker span {
+  top: calc(100% + 6px);
+  padding: 4px 9px;
+}
+
+/* Asleep is hatched and says for how long. Not recorded is an empty place with a dashed edge. */
+.rc-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  overflow: hidden;
+  place-content: flex-start center;
+  border-inline: 1px solid var(--line);
+  pointer-events: none;
+}
+/* As high as the band, so a word that's wider than it goes to the next line, which is out of sight. */
+.rc-band::after {
+  order: -1;
+  height: 100%;
+  content: "";
+}
+.rc-band[data-why="asleep"]::before {
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(130deg, var(--line) 0 1px, transparent 1px 5px);
+  content: "";
+  opacity: 0.72;
+}
+.rc-band[data-bad] {
+  border-color: color-mix(in oklab, var(--danger) 55%, transparent);
+}
+.rc-band[data-bad]::before {
+  background: repeating-linear-gradient(130deg, color-mix(in oklab, var(--danger) 26%, transparent) 0 1px, transparent 1px 5px);
+}
+.rc-band[data-bad] span {
+  color: var(--danger);
+}
+.rc-band[data-why="unknown"] {
+  border-inline: 1px dashed var(--line-3);
+  background: color-mix(in oklab, var(--canvas) 86%, transparent);
+}
+.rc-band > div {
+  position: relative;
+  display: flex;
+  align-self: center;
+  /* The room it needs around it, or it's out of sight. */
+  margin-inline: 12px;
+  white-space: nowrap;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  border-radius: 3px;
+  color: var(--soft);
+  font-size: 12px;
+}
+/* What's under it is known. */
+.rc-band[data-upper] {
+  bottom: calc(var(--low) + var(--split));
+}
+/* The chart's lines don't run through its words. */
+.rc-band[data-why="before"] > div {
+  background: var(--canvas);
+  box-shadow: 0 0 0 4px var(--canvas);
+}
+.rc-band[data-why="unknown"] > div {
+  color: var(--muted);
+}
+.rc-band svg {
+  margin-bottom: 3px;
+  stroke-width: 1.5;
+}
+.rc-band small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.rc-plot:has(.rc-marker:not([hidden])) .rc-band > div {
+  background: var(--canvas);
+  box-shadow: 0 0 0 4px var(--canvas);
+}
+.rc-band[data-beside] {
+  container: rc-band / inline-size;
+  overflow: visible;
+}
+/* "Down" and "12h 30m" with their room. */
+@container rc-band (width < 70px) {
+  .rc-band[data-beside] > div {
+    position: absolute;
+    /* Over the upper chart, not over the gap between the two. */
+    top: calc(50% - 16px);
+    left: 100%;
+    background: var(--canvas);
+    box-shadow: 0 0 0 4px var(--canvas);
+    translate: 0 -50%;
+  }
+  .rc-band[data-beside="left"] > div {
+    right: 100%;
+    left: auto;
+  }
+}
+.rc-late {
+  position: absolute;
+  z-index: 6;
+  top: 8px;
+  left: 0;
+  display: flex;
+  gap: 8px;
+  padding: 2px 8px 2px 0;
+  background: var(--canvas);
+  color: var(--muted);
+  font-size: 12px;
+}
+.rc-late button {
+  color: var(--accent);
+  cursor: pointer;
+}
+.rc-none {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+  pointer-events: none;
+}
+.rc-none b {
+  color: var(--fg);
+  font-weight: 520;
+}
+
+/* A deploy: a thin line with a head to point at, 24 px wide for the pointer. */
+.rc-mark {
+  position: absolute;
+  z-index: 5;
+  top: -14px;
+  width: 24px;
+  height: 28px;
+  margin-left: -12px;
+  outline: none;
+  cursor: pointer;
+}
+.rc-mark::before {
+  position: absolute;
+  top: 10px;
+  left: 8.5px;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--canvas);
+  border-radius: 1.5px;
+  background: var(--soft);
+  transform: rotate(45deg);
+  transition: scale 120ms;
+  content: "";
+}
+.rc-mark[data-bad]::before {
+  background: var(--danger);
+}
+.rc-mark:is(:hover, :focus-visible)::before {
+  background: var(--accent);
+  scale: 1.25;
+}
+.rc-mark[data-bad]:is(:hover, :focus-visible)::before {
+  background: var(--danger);
+}
+.rc-mark span {
+  top: 4px;
+  left: 26px;
+  display: grid;
+  gap: 1px;
+  width: max-content;
+  max-width: min(320px, 56cqw);
+  padding: 6px 10px 7px;
+  line-height: 1.45;
+  text-align: left;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 90ms;
+}
+.rc-mark span[data-side="left"] {
+  right: 26px;
+  left: auto;
+}
+.rc-mark:is(:hover, :focus) span {
+  visibility: visible;
+  opacity: 1;
+}
+.rc-mark span b {
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 480;
+  text-overflow: ellipsis;
+}
+.rc-mark span small {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.rc-ranges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.rc-ranges button {
+  min-height: 27px;
+  padding: 0 11px;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 470;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 120ms,
+    background-color 120ms,
+    transform 120ms;
+}
+.rc-ranges button:hover {
+  color: var(--fg);
+}
+.rc-ranges button:active {
+  transform: scale(0.97);
+}
+.rc-ranges button[aria-pressed="true"] {
+  background: var(--panel-3);
+  color: var(--fg);
+}
+.rc-ranges .rc-back b {
+  margin-left: 8px;
+  color: var(--accent);
+  font-weight: 470;
+}
+
+/* Spend */
+.rc-spend {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.rc-spend header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 30px;
+}
+.rc-spend h2 {
+  font-size: 15px;
+  font-weight: 555;
+  letter-spacing: -0.025em;
+}
+.rc-spend header > button:not([data-whose]) {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    color 120ms,
+    background-color 120ms;
+}
+.rc-spend header > h2 + button {
+  margin-left: 6px;
+}
+.rc-spend header > button:not([data-whose]):hover {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+  color: var(--fg);
+}
+.rc-spend header > button:disabled {
+  opacity: 0.3;
+  pointer-events: none;
+}
+.rc-spend header svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.5;
+}
+.rc-spend [data-whose] {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  height: 26px;
+  margin: 0 -8px 0 auto;
+  padding: 0 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.rc-spend [data-whose]:hover {
+  background: color-mix(in oklab, var(--fg) 6%, transparent);
+}
+.rc-spend [data-whose] svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--subtle);
+}
+.rc-spend [data-whose]:hover [data-day] {
+  color: var(--fg);
+}
+.rc-spend [data-day] {
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rc-costs {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  gap: 13px;
+  margin: clamp(8px, 1.6cqh, 24px) 0 clamp(10px, 1.7cqh, 22px);
+}
+.rc-costs strong {
+  font-size: 26px;
+  font-weight: 530;
+  letter-spacing: -0.04em;
+  line-height: 1.3;
+}
+.rc-costs > span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+}
+.rc-costs svg {
+  stroke-width: 1.5;
+}
+.rc-costs p {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 33.8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.rc-costs p button {
+  color: var(--accent);
+  cursor: pointer;
+}
+.rc-spend[data-came] :is(.rc-costs, .rc-parts, [data-day]) {
+  animation: rc-came 200ms ease-out;
+}
+.rc-spend[data-came] .rc-days {
+  transform-origin: bottom;
+  animation: rc-grew 280ms var(--ease-out-soft);
+}
+@keyframes rc-came {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes rc-grew {
+  from {
+    opacity: 0;
+    transform: scaleY(0.6);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rc-spend[data-came] :is(.rc-costs, .rc-parts, [data-day], .rc-days) {
+    animation: none;
+  }
+}
+.rc-days {
+  display: flex;
+  flex: auto;
+  min-height: 48px;
+}
+.rc-days > div {
+  display: flex;
+  flex: 1;
+  align-items: end;
+  justify-content: center;
+}
+.rc-days i {
+  width: 72%;
+  border-radius: 2px 2px 0 0;
+  background: color-mix(in oklab, var(--kind) 70%, transparent);
+  transition: height 0.24s var(--ease-out-soft);
+}
+.rc-days [data-ahead] i {
+  border-top: 1px solid var(--faint);
+  background: repeating-linear-gradient(135deg, var(--faint) 0 1px, transparent 1px 3px);
+}
+.rc-days [data-current] i {
+  background: var(--kind);
+}
+.rc-spend footer {
+  position: relative;
+  flex: none;
+  height: 20px;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.rc-spend footer span {
+  position: absolute;
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+.rc-spend footer span:first-child {
+  transform: none;
+}
+.rc-spend footer span:last-child {
+  transform: translateX(-100%);
+}
+.rc-parts {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 16px;
+  margin-top: clamp(8px, 1.7cqh, 26px);
+  color: var(--muted);
+}
+.rc-parts b {
+  margin-left: 5px;
+  color: var(--soft);
+  font-size: 13px;
+  font-weight: 480;
+}
+
+@container rb (min-width: 1400px) {
+  .rc-tiles button,
+  .rc-size {
+    font-size: 14px;
+  }
+  .rc-tiles button {
+    max-height: 58px;
+  }
+  .rc-tiles b {
+    font-size: 19px;
+  }
+  .rc-line span,
+  .rc-tick,
+  .rc-spend footer {
+    font-size: 12.5px;
+  }
+}
+@container rb (max-width: 675px) {
+  .rc-chart {
+    --low: 55px;
+    --split: 20px;
+    grid-template-rows: auto minmax(230px, 31cqh);
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+    padding: 0 0 26px;
+  }
+  .rc-chart[data-empty] {
+    grid-template-rows: minmax(300px, 40cqh);
+  }
+  .rc-readings,
+  .rc-readings:has(.rc-size) {
+    grid-template-rows: auto;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px 3px;
+    margin: 0 -6px;
+  }
+  .rc-tiles {
+    display: contents;
+  }
+  .rc-tiles button,
+  .rc-size {
+    height: auto;
+    max-height: none;
+    min-height: 48px;
+    flex-direction: column;
+    align-items: start;
+    justify-content: start;
+    gap: 3px;
+    padding: 6px 7px;
+    border: 0;
+    font-size: 11.5px;
+    line-height: 1.35;
+    white-space: nowrap;
+  }
+  .rc-tiles button {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: baseline;
+    align-content: start;
+    justify-items: start;
+  }
+  .rc-tiles span {
+    grid-column: 1 / -1;
+  }
+  .rc-tiles em {
+    grid-column: 2;
+    overflow: hidden;
+    max-width: 100%;
+    margin: 0;
+    font-size: 11px;
+    text-overflow: ellipsis;
+  }
+  /* "today" says it where there's no room for "so far today". */
+  .rc-tiles i:has(+ :not(:empty)) {
+    display: none;
+  }
+  /* What went wrong gets a line of its own: cut off it says nothing. */
+  .rc-tiles em:not(:has(> i:first-child:empty)):has(> i:last-child:empty) {
+    grid-column: 1 / -1;
+  }
+  /* Without a number it stands where that would. */
+  .rc-tiles button:has(b:empty) em {
+    grid-column: 1 / -1;
+  }
+  .rc-tiles strong {
+    grid-row: 2;
+  }
+  .rc-size strong {
+    font-size: 16px;
+  }
+  .rc-size > div {
+    gap: 5px;
+  }
+  .rc-tiles small,
+  .rc-size small {
+    font-size: 11px;
+  }
+  .rc-plot {
+    margin-right: 41px;
+  }
+  .rc-line span {
+    left: calc(100% + 7px);
+  }
+  .rc-tick:nth-of-type(even):not([data-last]) {
+    visibility: hidden;
+  }
+  .rc-tick[data-late] {
+    visibility: hidden;
+  }
+  .rc-band > div {
+    gap: 1px;
+    font-size: 10px;
+  }
+  .rc-band small {
+    font-size: 9.5px;
+  }
+  .rc-ranges {
+    gap: 0;
+  }
+  .rc-ranges button {
+    padding: 0 7px;
+  }
+}
+@media (pointer: coarse) {
+  .rc-ranges button {
+    min-width: 40px;
+    min-height: 40px;
+  }
+  .rc-spend header > button:not([data-whose]) {
+    width: 40px;
+    height: 40px;
+  }
+}

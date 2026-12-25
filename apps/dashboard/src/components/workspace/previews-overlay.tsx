@@ -1,7 +1,7 @@
 import { Link } from "@/components/link";
 import { resourceId, type Preview } from "@/lib/previews-api";
 import type { PlacedResource } from "@/lib/workspace-api";
-import { cardBox, resourceKey } from "@/lib/workspace-resources";
+import { resourceKey } from "@/lib/workspace-resources";
 import { previewOf, STATE_LABEL, StateDot, usePreviewMark, usePreviews } from "./previews-common";
 import { formatBytes } from "@/lib/roll-api";
 
@@ -38,10 +38,10 @@ export function branchesByCard(previews: Preview[], placed: PlacedResource[]) {
 
 /**
  * The canvas's "Previews" overlay: each preview's branches as small chips pinned over their
- * parent's card by a hairline, in card coordinates (a child of `<Board>`). They don't drag; a
+ * parent's card by a hairline, where the canvas has the card (`box`). They don't drag; a
  * press opens the preview in the Previews tab.
  */
-export function PreviewsOverlay({ projectId, placed }: { projectId: string; placed: PlacedResource[] }) {
+export function PreviewsOverlay({ projectId, placed, box: boxOf }: { projectId: string; placed: PlacedResource[]; box: (key: string) => { x: number; y: number; w: number; h: number } | undefined }) {
   const { list } = usePreviews(projectId);
   usePreviewMark(list);
   if (!list) return null;
@@ -52,14 +52,15 @@ export function PreviewsOverlay({ projectId, placed }: { projectId: string; plac
       {placed.map((r) => {
         const chips = by.get(resourceKey(r));
         if (!chips?.length) return null;
-        const box = cardBox(r);
+        const box = boxOf(resourceKey(r));
+        if (!box) return null;
         const shown = chips.length > SHOWN ? chips.slice(0, SHOWN - 1) : chips;
         const more = chips.length - shown.length;
         return (
           <div
             key={resourceKey(r)}
-            className="rise pointer-events-none absolute flex items-end gap-1"
-            style={{ left: box.x + 12, top: Math.max(0, box.y - CHIP_H - STEM), width: box.w - 24, height: CHIP_H + STEM }}
+            className="pc-chips rise pointer-events-none absolute z-[2] flex items-end gap-1"
+            style={{ left: box.x + 12, top: box.y - CHIP_H - STEM, width: box.w - 24, height: CHIP_H + STEM }}
             aria-label={`Preview branches of ${r.ref}`}
           >
             {shown.map((c) => (

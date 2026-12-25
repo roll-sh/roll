@@ -73,7 +73,7 @@ export type NewEnvironment = {
 export type Deletion = { window_days: number; holds: string | null };
 /** What a leaked managed key does (docs/secrets.md, "When a value leaks"): `managed` rotates it at once, `off` only reports it. */
 export type LeakRotate = "managed" | "off";
-export type Overview = { project: string; environments: Environment[]; previews: number; history_days: number | null; validity_checks: "on" | "off"; leaks: { rotate: LeakRotate }; breakglass: string[]; deletion: Deletion };
+export type Overview = { project: string; environments: Environment[]; previews: number; history_days: number | null; validity_checks: "on" | "off"; leaks: { rotate: LeakRotate }; breakglass: string[]; deletion: Deletion; /** How many names the caller may read in the standard environments, one a folder. */ names: number };
 /** A credential to check: a found value and, for an AWS access key id, the secret access key next to it. */
 export type ValidityProbe = { value: string; pair?: string | null };
 /** What a credential's provider said: never its value. `invalid` is revoked, deleted or never real. */
@@ -189,10 +189,13 @@ export type HeldValues = { digest?: string; basis?: string; stamps?: Record<stri
 export type ValuesDelta = Values & { delta: boolean; digest: string; basis?: string; removed: string[]; stamps: Record<string, string> };
 export type CellSource = "own" | "import" | "base";
 /** `misfit`: the typed-key rule the stored value breaks (shown only to whoever may reveal it). */
-export type Cell = { fp: string; version: number; updated_at: number; link: Link | null; reference: boolean; source: CellSource; comment: boolean; personal: boolean; misfit?: string; expires_at?: number };
-export type RowStatus = "same" | "different" | "missing";
-export type GridRow = { key: string; cells: Record<string, Cell | null>; status: RowStatus };
+export type Cell = { fp: string; version: number; updated_at: number; /** Not for a value another project shares. */ updated_by?: string; link: Link | null; reference: boolean; source: CellSource; comment: boolean; personal: boolean; misfit?: string; expires_at?: number };
+/** `hidden`: set everywhere, and the caller may not see enough of the values to be told whether they're the same. */
+export type RowStatus = "same" | "different" | "missing" | "hidden";
+export type GridRow = { key: string; cells: Record<string, Cell | null>; status: RowStatus; /** The project requires it in every standard environment ("Required keys"). */ required: boolean };
 export type Grid = { path: string; environments: string[]; rows: GridRow[]; folders: string[]; previews: number };
+/** `GET …/grid?all=true`: every folder at once; `truncated`: there are more. */
+export type Grids = { grids: Grid[]; truncated: boolean };
 /** `hidden`: in both, but the caller can't compare them (it may not reveal one, or one is sensitive). */
 export type CompareStatus = "same" | "different" | "only_from" | "only_to" | "hidden";
 export type CompareRow = { key: string; status: CompareStatus; from: number | null; to: number | null };
@@ -237,6 +240,8 @@ export type Reach = {
   people: { user: string; handle: string; role: string; actions: Action[]; admin?: boolean }[];
   /** How many accounts are the operator's admins (null: nothing tells). */
   admins: number | null;
+  /** Who they are to whoever reads this: roll's own people on roll.sh, else the people who run this server. */
+  admins_are: "roll" | "server";
   /** Live OAuth connections (`rlo_…`: a person's MCP client or app) that reach it, by person (`created_by`). A cut-off's `tokens` revokes them too. */
   clients: Holder[];
   /** roll apps services that read it: `through` the folder they deploy with (`env:/path`) or a `roll://` variable. */
@@ -254,12 +259,16 @@ export type Reach = {
   placeholders?: { id: string; key: string; consumer: string; maker: string | null; through: string; expires_at: number }[];
   /** Open one-time shares made from its keys, as their makers said (`from`). */
   shares: { id: string; note: string; key: string; created_by: string; expires_at: number }[];
-  /** Open shares of the project that don't say where their value came from. */
+  /** Shares made from its keys that were opened since `since`: whoever opened one has the value. */
+  opened_shares: { key: string; created_by: string; opened_at: number; opens: number }[];
+  /** Shares of the project, open or opened since `since`, that don't say where their value came from. */
   unattributed_shares: number;
   projects: string[];
   imported_by: string[];
   truncated: boolean;
   readers: { actor: string; last_at: number; reads: number }[];
+  /** How far back `readers`, `knew` and `opened_shares` look (ms). */
+  since: number;
   uncounted: string;
   frozen: Freeze | null;
 };
@@ -547,9 +556,12 @@ export type AuditLegacy = { signer: "issuer key"; digests: number; through: numb
 export type AuditPulled = { kid: string; pulled_at: number; digests: number; first: number; last: number; countersigned: number | null };
 /** `by`: who approved it, in order (more than one when a policy asks for two people). */
 export type Approval = { id: string; by?: string[]; until?: number };
-/** `since`: rows at or after this time (ms); `before`: rows older than this id. */
+/** `action`: the start of one (`secrets.`), or several with commas; `since`: rows at or after this time (ms); `before`: rows older than this id. */
 export type AuditFilter = { env?: string; key?: string; actor?: string; action?: string; before?: number; since?: number; limit?: number; digests?: boolean };
 export type AuditFormat = "csv" | "jsonl";
+/** `GET …/backup/schedule`: the project sealed to `recipient` and put in one of its buckets, by itself. `paused_at`: a cut-off stopped it until it's set up again. */
+export type BackupSchedule = { bucket: string; recipient: string; every_hours: number; keep: number; next_at: number; last_at: number | null; last_key: string | null; last_error: string | null; created_by: string; registrations: boolean; paused_at: number | null; paused_why: string | null };
+export type NewBackupSchedule = { bucket: string; recipient: string; every_hours?: number; keep?: number };
 /** What a project's events feed says happened (docs/secrets.md, "Events"); a family is `request.*`. */
 export type SecretsEventKind =
   | "secret.changed"
@@ -678,7 +690,9 @@ export type DismissReason = "revoked" | "false_positive" | "used_in_tests" | "wo
 export type Dismissal = { reason: DismissReason; comment?: string; by: string; at: number };
 /** A finding as Health lists it: what `…/health/dismiss` and `…/health/reopen` name. */
 export type FindingRef = { issue: Finding["issue"]; environment: string; path: string; key: string };
-export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "backup_failing" | "sink_failing" | "expired" | "rotation_failing" | "link_lapsed" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "sync_holds_sensitive" | "syncs_faked" | "stored_cloud_key" | "identity_by_name" | "identity_any_ref" | "ca_public_domain" | "ca_key_unopened" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal; /** The key's version when the finding was made: a fix sends it as `if_version`. */ version?: number; /** An `operator_made` registration a standing admin may adopt (`POST …/adopt {kind: adopt, id: key}`). */ adopt?: string };
+export type Finding = { issue: "leaked" | "resource_leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "identity_refused" | "backup_failing" | "sink_failing" | "expired" | "rotation_failing" | "link_lapsed" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "sync_stopped" | "sync_holds_sensitive" | "syncs_faked" | "stored_cloud_key" | "identity_by_name" | "identity_any_ref" | "ca_public_domain" | "ca_key_unopened" | "renewal_ending" | "renewal_ended" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal; /** The key's version when the finding was made: a fix sends it as `if_version`. */ version?: number; /** An `operator_made` registration a standing admin may adopt (`POST …/adopt {kind: adopt, id: key}`). */ adopt?: string; /** A `resource_leaked` finding's resource, whose password is to be reset: `branch` when it's not the main one's, `public` when anybody may read where it was found. */ resource?: { kind: string; ref: string; name: string; branch?: string; public?: boolean } };
+/** What stops once a resource moves to another project (`GET /v1/secrets/moves/{kind}/{ref}`): `more` keys the caller may not see. */
+export type MoveStops = { project: string; stops: { environment: string; path: string; key: string; mode: "managed" | "live" | "dynamic" }[]; more: number };
 /** roll secrets' policy (`GET`/`PUT /v1/secrets/policy`, the operator's or an admin account's): floors every project may only tighten; `null` is no floor. */
 export type Guardrails = { production_approvals: number | null; leaks_rotate: "managed" | null; sync_kinds: string[] | null; no_stored_cloud_keys: boolean; max_token_days: number | null; no_breakglass: boolean; step_up_protected: boolean; updated_at: number | null; updated_by: string | null };
 /** One project's findings (`GET /v1/secrets/findings`). */

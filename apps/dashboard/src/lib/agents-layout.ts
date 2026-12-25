@@ -7,6 +7,8 @@
  */
 
 
+import { seatTiles, type Seats } from "./agents-steady";
+
 export interface Point {
   x: number;
   y: number;
@@ -106,6 +108,12 @@ export interface CanvasShape {
   fleet?: boolean;
   /** A fleet's machine that's a tile: its card with all it holds stacked close under it, in a frame (`Placement.frames`). */
   tile?: (key: string) => boolean;
+  /**
+   * Seats the fleet's tiles (`agents-steady.ts`), given where each column can start and the gap
+   * between them, so they stay where they are as others come and go. Without it they fill the
+   * columns afresh (planning).
+   */
+  seat?: (tiles: readonly { key: string; h: number }[], tops: readonly number[], gap: number) => Seats;
   /** Additional machine → project edges. Each project still occupies just one lane. */
   shared?: readonly { from: string; to: string }[];
 }
@@ -147,6 +155,8 @@ export interface Wraps {
 
 /** More machines than this are a fleet (`CanvasShape.fleet`). */
 export const FLEET = 5;
+/** A canvas that was a fleet stays one down to this many: one sandbox coming and going at the edge doesn't turn it over each time. */
+export const FLEET_STAYS = 4;
 /** A fleet's tile is at most this wide (a machine's card, a phone's). */
 const TILE_W = 320;
 /** Between the cards of a tile: close, so they read as one. */
@@ -636,15 +646,21 @@ export function layoutCanvas(tree: TreeLike, size: (key: string) => Size, shape:
   if (tiles.length) {
     const w = Math.max(...tiles.map((b) => b.w));
     const step = w + g.cellX;
-    const n = Math.max(1, Math.min(tiles.length, Math.floor(((wraps.tiles ?? 0) + g.cellX) / step)));
+    const n = Math.max(1, Math.floor(((wraps.tiles ?? 0) + g.cellX) / step));
     const ends = Array.from({ length: n }, (_, c) => Math.max(0, ...placed.filter((r) => r.x < c * step + w + g.cellX && r.x + r.w + g.cellX > c * step).map((r) => r.y + r.h + g.root)));
     // Columns that would start a few px apart start together, on the lowest of them.
     for (let c = 0; c < n; c++) ends[c] = Math.max(...ends.filter((y) => y >= ends[c] && y - ends[c] < g.root));
-    for (const b of tiles) {
-      const c = ends.indexOf(Math.min(...ends));
-      add(all, b, c * step, ends[c]);
-      ends[c] += b.h + g.cellY;
-    }
+    const byKey = new Map(tiles.map((b) => [b.at[0][0], b]));
+    const list = tiles.map((b) => ({ key: b.at[0][0], h: b.h }));
+    const seats = shape.seat?.(list, ends, g.cellY) ?? seatTiles(null, list.map((t) => ({ ...t, name: t.key })), ends, g.cellY, 0);
+    seats.columns.forEach((col, c) => {
+      let y = seats.tops[c].v;
+      for (const s of col) {
+        const b = s.left === undefined ? byKey.get(s.key) : undefined;
+        if (b) add(all, b, c * step, y);
+        y += s.h.v + g.cellY;
+      }
+    });
   }
   for (const [k, p] of all.at) out.positions.set(k, p);
   for (const [k, pts] of all.routes) out.routes.set(k, pts);
@@ -931,6 +947,17 @@ export function planWraps(tree: TreeLike, size: (key: string) => Size, shape: Ca
         }
   }
   return best;
+}
+
+/**
+ * The wraps the canvas is laid out with now, unless another way shows it much better (`planWraps`):
+ * something's cut off at the right, two constraints fewer are broken, or it reads a quarter bigger.
+ * Planned afresh, a card more or a request less could turn the whole canvas over.
+ */
+export function keepWraps(was: Wraps, tree: TreeLike, size: (key: string) => Size, shape: CanvasShape, room: Room, important?: (key: string) => boolean): Wraps {
+  const next = planWraps(tree, size, shape, room, important);
+  const [a, b] = [was, next].map((w) => judge(tree, shape, layoutCanvas(tree, size, shape, w).positions, size, room, important));
+  return b.bad <= a.bad - 2 || (b.bad <= a.bad && b.score > a.score * 1.25) ? next : was;
 }
 
 /**

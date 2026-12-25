@@ -2,19 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import {
-  answerParts,
-  buildPrompt,
-  chatCode,
-  chatEvents,
-  citations,
-  FRAME,
-  profileBody,
-  profileCode,
-  profileName,
-  sourcesOf,
-  sseReader,
-  type ChatHit,
-  type ChatPlan,
+  answerParts, buildPrompt, chatCode, chatEvents, citations, FRAME, profileCode, profileName, sourcesOf, sseReader, type ChatHit, type ChatPlan,
 } from "./search-chat";
 
 const BOUNDARY = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
@@ -149,9 +137,9 @@ test("view code composes the search and the streamed chat completion", () => {
   assert.ok(py.includes('question = "reset it"'));
   assert.ok(py.includes('"query": question'));
   assert.ok(py.includes('"query_vector": vector'));
-  assert.ok(py.includes('vector = requests.post(URL + "/_inference/text_embedding/e5", headers=HEADERS, json={"input": question})'));
-  assert.ok(py.includes('requests.post(URL + "/help/_search"'));
-  assert.ok(py.includes('requests.post(URL + "/_inference/chat_completion/gpt/_stream"'));
+  assert.ok(py.includes('vector = post("/_inference/text_embedding/e5", {"input": question})'));
+  assert.ok(py.includes('post("/help/_search"'));
+  assert.ok(py.includes('post("/_inference/chat_completion/gpt/_stream"'));
   assert.ok(py.includes('os.environ["ELASTICSEARCH_API_KEY"]'));
   assert.ok(py.includes(`FRAME = ${JSON.stringify(FRAME)}`));
   assert.ok(py.includes('INSTRUCTIONS = "Be brief."'));
@@ -160,7 +148,7 @@ test("view code composes the search and the streamed chat completion", () => {
   const js = chatCode("javascript", plan, target);
   assert.ok(js.includes('const URL = "https://c.search.roll.sh";'));
   assert.ok(js.includes("query: question") && js.includes("query_vector: vector"));
-  assert.ok(js.includes('fetch(URL + "/_inference/chat_completion/gpt/_stream"'));
+  assert.ok(js.includes('post("/_inference/chat_completion/gpt/_stream"'));
   assert.ok(js.includes("process.env.ELASTICSEARCH_API_KEY"));
 
   // curl sends the last turn's messages as they were.
@@ -174,13 +162,6 @@ test("view code composes the search and the streamed chat completion", () => {
 
 test("a saved profile's code calls its _answer route and the OpenAI SDK against the cluster", () => {
   assert.equal(profileName("Help-Center_2026"), "help-center_2026");
-  assert.deepEqual(profileBody("help", "gpt", " Be brief. ", { title: "title", text: ["body"] }), {
-    index: "help",
-    inference_id: "gpt",
-    instructions: "Be brief.",
-    context: { fields: ["title"], max_sources: 5, max_context_tokens: 6000 },
-    max_output_tokens: 1024,
-  });
   const js = profileCode("answer", "help", "reset it", target);
   assert.ok(js.includes('fetch(URL + "/_roll/chat/help/_answer"') && js.includes('question: "reset it", messages: [], stream: true'));
   const py = profileCode("openai", "help", "reset it", target);

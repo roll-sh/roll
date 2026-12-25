@@ -61,8 +61,8 @@ export function Suggestions({ onLinked }: { onLinked: () => void }) {
             // room, then its actions: always on the row's right, however many keys there are. On a
             // phone what it would give is a line of its own under the resource and its actions.
             <div key={id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 md:flex-nowrap">
-              <span className="min-w-0 shrink-0">
-                <LinkChip link={{ kind: s.kind, ref: s.ref, field: s.links[0]?.field ?? "", mode: s.links[0]?.mode ?? "live" }} name={s.name ?? s.ref} />
+              <span className="flex min-w-0 max-w-full shrink-0 md:max-w-1/2">
+                <LinkChip link={{ kind: s.kind, ref: s.ref, field: s.links[0]?.field ?? "", mode: s.links[0]?.mode ?? "live" }} name={s.name ?? s.ref} whole />
               </span>
               <span className="min-w-0 flex-1 max-md:order-last max-md:basis-full">
                 <span className="flex flex-wrap gap-1">

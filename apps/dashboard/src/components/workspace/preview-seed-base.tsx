@@ -55,8 +55,8 @@ export function SeedBase({ seed, onChange, said, name }: { seed: PreviewJob | nu
     <div className="grid gap-2">
       <label className={`flex items-start gap-3 ${seed ? "cursor-pointer" : ""}`}>
         <span className="min-w-0 flex-1">
-          <span className="block text-[12.5px] font-medium">Seed once, branch many</span>
-          <span className="block text-[11px] text-subtle">
+          <span className="block text-[13.5px] font-medium">Seed once, branch many</span>
+          <span className="block text-[12.5px] text-subtle">
             {seed
               ? "The seed runs once, at the default branch's head, into a seeded base. A preview whose data is all fresh branches from it and runs no seed. Leave it off for a seed that writes a preview's own URL into its rows."
               : "Give the seed its image and command first: this runs that seed once for every preview."}
@@ -66,7 +66,7 @@ export function SeedBase({ seed, onChange, said, name }: { seed: PreviewJob | nu
       </label>
       {seed && on && (
         <label className="block">
-          <span className="mb-1 block text-[12px] font-medium">Seed inputs</span>
+          <span className="mb-1 block text-[13px] font-medium">Seed inputs</span>
           <textarea
             aria-label="Seed inputs"
             value={lines}
@@ -76,10 +76,10 @@ export function SeedBase({ seed, onChange, said, name }: { seed: PreviewJob | nu
             }}
             rows={2}
             placeholder="seed/data.sql"
-            className="w-full rounded-lg border border-line-2 bg-canvas px-2.5 py-1.5 font-mono text-[12px] outline-none transition-colors focus:border-accent/60"
+            className="w-full rounded-lg border border-line-2 bg-canvas px-2.5 py-1.5 font-mono text-[13px] outline-none transition-colors focus:border-accent/60"
             spellCheck={false}
           />
-          <span className="mt-1 block text-[11px] text-subtle">
+          <span className="mt-1 block text-[12.5px] text-subtle">
             The files the seed reads, one path a line (32 at most). A new one on the default branch makes a new base, and a pull request that changes one runs its own seed. Empty: roll.toml's [preview] section.
           </span>
         </label>
@@ -99,7 +99,7 @@ function Said({ said, name }: { said: SeedBaseSaid; name: (resource: string) => 
   const { check } = said;
   const lead = said.saved ? "Saved. " : "";
   return (
-    <div ref={box} role="status" className="space-y-1.5 rounded-lg border border-line-2 bg-canvas px-2.5 py-2 text-[11.5px] text-soft">
+    <div ref={box} role="status" className="space-y-1.5 rounded-lg border border-line-2 bg-canvas px-2.5 py-2 text-[13px] text-soft">
       {check ? (
         <>
           <p className="font-medium text-fg">

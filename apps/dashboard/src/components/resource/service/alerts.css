@@ -1,0 +1,226 @@
+/* What went wrong with it, who hears of it, and what counts as wrong. */
+.ap-page .al-now h2 {
+  font-size: 27px;
+  font-weight: 560;
+  letter-spacing: -0.04em;
+  line-height: 1.2;
+}
+.al-now > p {
+  margin-top: 5px;
+  color: var(--muted);
+}
+.al-now > p a {
+  margin-left: 7px;
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 3px;
+}
+.al-now > p a:hover {
+  text-decoration-color: currentcolor;
+}
+.al-now .ap-needs {
+  margin: 20px 0 0;
+}
+
+.al-month {
+  margin-top: clamp(26px, 4.6cqh, 46px);
+}
+.al-days {
+  display: flex;
+  gap: 3px;
+  height: 56px;
+}
+.al-days > * {
+  position: relative;
+  flex: 1 1 0;
+  max-width: 60px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: color-mix(in oklab, var(--fg) 9%, transparent);
+}
+.al-days > button {
+  cursor: pointer;
+  transition: opacity 140ms, background-color 140ms;
+}
+.al-days > button:hover {
+  background: color-mix(in oklab, var(--fg) 18%, transparent);
+}
+.al-days > button > i {
+  position: absolute;
+  inset: auto 0 0;
+  background: var(--danger);
+}
+.al-days:has([aria-pressed="true"]) > :not([aria-pressed="true"]) {
+  opacity: 0.4;
+}
+.al-month .ap-head {
+  margin: 12px 0 0;
+}
+.al-past {
+  margin-top: 8px;
+}
+.al-past li {
+  border-top: 1px solid var(--line);
+}
+.al-past li:first-child {
+  border-top: 0;
+}
+.al-past button {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 120px;
+  align-items: baseline;
+  gap: 2px 20px;
+  width: 100%;
+  padding: 11px 0;
+  text-align: left;
+  cursor: pointer;
+}
+.al-past button::before {
+  position: absolute;
+  inset: 0 -10px;
+  border-radius: 8px;
+  content: "";
+  transition: background-color 120ms;
+}
+.al-past button:hover::before {
+  background: color-mix(in oklab, var(--fg) 3.5%, transparent);
+}
+.al-past button > * {
+  position: relative;
+}
+.al-past :is(small, time) {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.al-past time {
+  grid-column: 3;
+  text-align: right;
+}
+.al-past + .rp-button {
+  margin-top: 8px;
+}
+
+.al-two {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  gap: clamp(40px, 6cqw, 110px);
+  margin-top: clamp(30px, 5cqh, 52px);
+  padding-top: clamp(24px, 4cqh, 40px);
+  border-top: 1px solid var(--line-2);
+}
+/* Where it has nothing to check, the numbers have the whole of it. */
+.al-two:has(> div:first-child:empty) {
+  grid-template-columns: minmax(0, 720px);
+}
+.al-two > div:empty {
+  display: none;
+}
+.al-part {
+  scroll-margin: 20px 0;
+}
+.al-part + .al-part {
+  margin-top: 44px;
+}
+.al-part > p:not(.ap-none) {
+  max-width: 56ch;
+  margin-top: 4px;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.al-part .ls-add {
+  margin-top: 6px;
+}
+.al-part .ls-setting {
+  padding: 13px 0;
+}
+.al-part > .ap-none {
+  border-top: 1px solid var(--line);
+  padding-top: 13px;
+}
+.al-part .ls-lines {
+  border-top: 0;
+}
+.al .ap-ran > li > div:first-child {
+  grid-template-columns: 6px minmax(0, 1fr) auto 14px;
+  min-height: 58px;
+}
+.al .ap-ran .ap-what {
+  display: grid;
+  gap: 1px;
+}
+.al .ap-within {
+  gap: 10px;
+  padding-bottom: 14px;
+}
+.al-why {
+  max-width: 70ch;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.al-shot {
+  display: grid;
+  gap: 10px;
+}
+.al-shot img {
+  width: 100%;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+}
+.al-shot figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+}
+.al-shot figcaption > span {
+  margin-right: auto;
+}
+.al-also {
+  display: grid;
+  gap: 3px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.al-address {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  color: var(--muted);
+}
+.al-address .ap-command {
+  max-width: 100%;
+}
+
+@container rb (max-width: 940px) {
+  .al-two,
+  .al-two:has(> div:first-child:empty) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 44px;
+  }
+}
+@container rb (max-width: 675px) {
+  .ap-page .al-now h2 {
+    font-size: 23px;
+  }
+  .al-days {
+    gap: 2px;
+  }
+  .al-past button {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .al-past button > span {
+    grid-column: 1 / -1;
+  }
+  .al-past time {
+    grid-column: 2;
+  }
+  .al .ap-ran > li > div:first-child {
+    grid-template-columns: 6px minmax(0, 1fr) auto 14px;
+  }
+  .al .ap-ran > li > div > .ap-went {
+    grid-area: auto;
+  }
+}

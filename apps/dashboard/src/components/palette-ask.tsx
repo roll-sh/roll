@@ -1,22 +1,31 @@
 import { useShownOwner } from "./agents/use-connection";
 import { composeGoal } from "@/lib/agents-compose";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type RefObject } from "react";
 import { useSession } from "@/lib/accounts-session";
 import { showAgents } from "@/lib/agents-surface";
 import { askBot, usePaletteBots } from "@/lib/bots-palette";
 import { openTeammate, panelViewOf } from "@/lib/bots-panel";
 import { useInbox } from "@/lib/bots-inbox";
-import { botJumps, findJumps, jumpTargets, orgJumps, type BotJump, type JumpAction } from "@/lib/jump";
-import { setScope, useOrgs } from "@/lib/org-scope";
+import { botJumps, findJumps, jumpTargets, kindJumps, offeredJumps, orgJumps, type BotJump, type JumpAction } from "@/lib/jump";
+import { useOffered, useOpened } from "@/lib/opened";
+import { inContext, setScope, useOrgs } from "@/lib/org-scope";
 import { useKnownEnvs } from "@/lib/known-envs";
 import { recentJumps, useRecentPlaces } from "@/lib/recent-places";
+import type { ResourceKind } from "@/lib/workspace-api";
+import { KIND_LABEL, type ResourceState } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
 import { AskPanel, type AskTo } from "./ask";
+import { goToOne } from "./ask-line";
+import type { Typed } from "./palette";
 import { BotAvatar } from "./bots/bot-avatar";
+import { Face } from "./resource/face";
 import { signOutHere } from "./workspace/account";
 import { openNewProject } from "./workspace/new-project-open";
+import { useRunsRoll } from "@/lib/runs-roll";
 import { openNewBot } from "./bots/new-bot-open";
+
+const DOT: Record<ResourceState, string> = { online: "bg-ok", starting: "bg-accent", idle: "bg-subtle", off: "bg-subtle", closed: "bg-subtle", failed: "bg-danger", missing: "bg-danger" };
 
 /**
  * ⌘K: go to a page, a project's page or a resource by name, or do one of the shell's actions
@@ -24,19 +33,27 @@ import { openNewBot } from "./bots/new-bot-open";
  * name lists the viewer's bots with their faces and states; picking one turns the line into an ask
  * to it, and Enter starts a chat with it and opens that chat in the teammate panel beside the page.
  */
-export function PaletteAsk({ onClose }: { onClose: () => void }) {
+export function PaletteAsk({ kind, onClose, typed, onHere }: { /** Opened with every one of these. */ kind?: ResourceKind; onClose: () => void; /** What the shell's field was given before this was here. */ typed?: RefObject<Typed>; onHere?: () => void }) {
   const ws = useWorkspace();
   const session = useSession();
+  const runs = useRunsRoll();
   const navigate = useNavigate();
   const envs = useKnownEnvs();
   const bots = usePaletteBots(true);
   const inbox = useInbox(session.status === "signed_in");
   const waiting = inbox.items.length;
   const orgs = useOrgs();
+  const page = useOpened();
+  const offered = useOffered();
+  // A roll without roll code has no agents: ⌘K only goes places there.
+  const agents = !ws.off?.has("repo");
   const targets = useMemo(() => {
-    const all = [...jumpTargets(ws.projects, ws.inventory, ws.kinds, envs), ...orgJumps(orgs.orgs, orgs.scope)];
+    const all = [...offered.flatMap(offeredJumps), ...jumpTargets(ws.projects, ws.inventory, ws.kinds, envs, agents, runs), ...orgJumps(orgs.orgs, orgs.scope)];
     return bots.status === "ready" ? [...all, ...botJumps(bots.bots, waiting)] : all;
-  }, [ws.projects, ws.inventory, ws.kinds, envs, bots, waiting, orgs.orgs, orgs.scope]);
+  }, [offered, ws.projects, ws.inventory, ws.kinds, envs, agents, runs, bots, waiting, orgs.orgs, orgs.scope]);
+  const [chosen, choose] = useState(kind);
+  // Of the context that's open, as Home counts them.
+  const all = useMemo(() => (chosen ? kindJumps(chosen, ws.projects, orgs.scope === "personal" ? ws.inventory : inContext(ws.projects, ws.inventory, orgs.scope).inventory) : []), [chosen, ws.projects, ws.inventory, orgs.scope]);
   const places = useRecentPlaces();
   const here = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   const owner = useShownOwner()?.owner ?? null;
@@ -78,28 +95,57 @@ export function PaletteAsk({ onClose }: { onClose: () => void }) {
   return (
     <AskPanel
       autoFocus
+      typed={typed}
+      onHere={onHere}
+      settled={(q) => ws.status !== "loading" && !(q.trimStart().startsWith("@") && bots.status === "loading")}
+      heading={offered[0]?.name}
+      kept={
+        chosen
+          ? {
+              ...goToOne(chosen),
+              chip: (
+                <>
+                  <Face kind={chosen} size={16} />
+                  <span className="font-medium">{KIND_LABEL[chosen]}</span>
+                </>
+              ),
+              clear: () => choose(undefined),
+              chosen: chosen !== kind,
+            }
+          : null
+      }
       jumps={(q) => {
         query.current = q;
+        if (chosen) return q.trim() ? findJumps(all, q, Infinity) : all;
         const to = addressed(q);
         if (to) return [to.jump];
-        return q.trim() ? findJumps(targets, q) : recentJumps(targets, places, here);
+        if (q.trim()) return findJumps(targets, q);
+        // The first ones stand under their own name.
+        const now = offered.flatMap((o, i) => offeredJumps(o).map((j) => (i ? j : { ...j, hint: "" })));
+        return page ? now : [...now, ...recentJumps(targets, places, here)];
       }}
       onEscape={onClose}
       // A question goes to the agents as a goal in the prompt bar, where the project and the model show before anything starts.
-      onAsk={(goal) => {
-        onClose();
-        if (!owner) return showAgents({ kind: "new" });
-        composeGoal(owner, goal);
-        showAgents({ kind: "canvas" });
-      }}
-      icon={(j) => ("bot" in j ? <BotAvatar owner={j.bot.owner} handle={j.bot.handle} avatar={j.bot.avatar} size={16} state={j.bot.display === "done" ? undefined : j.bot.display} asleep={j.bot.estop || j.bot.state !== "active"} /> : null)}
+      onAsk={
+        agents
+          ? (goal) => {
+              onClose();
+              if (!owner) return showAgents({ kind: "new" });
+              composeGoal(owner, goal);
+              showAgents({ kind: "canvas" });
+            }
+          : null
+      }
+      icon={(j) => ("bot" in j ? <BotAvatar owner={j.bot.owner} handle={j.bot.handle} avatar={j.bot.avatar} size={16} state={j.bot.display === "done" ? undefined : j.bot.display} asleep={j.bot.estop || j.bot.state !== "active"} /> : "state" in j && j.state ? <i className={`size-1.5 rounded-full ${DOT[j.state]}`} /> : null)}
       to={to}
       onJump={(j) => {
         if ("bot" in j) {
           setDraft(addressed(query.current)?.words ?? "");
           return setAsking(j.bot);
         }
+        if ("kind" in j) return choose(j.kind);
         onClose();
+        if ("run" in j) return j.run();
         if ("scope" in j) return setScope(j.scope);
         // Needs you (and anything else the teammate panel shows) opens beside the page.
         const panel = "href" in j ? panelViewOf(j.href) : null;

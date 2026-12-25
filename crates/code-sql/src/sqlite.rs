@@ -3,7 +3,7 @@
 
 use crate::durable::WalSync;
 use crate::{Error, Result, Row, RowRef, SqliteOptions, ValueRef};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::Connection;
 use rusqlite::types::{ToSqlOutput, ValueRef as SqRef};
 use std::collections::HashMap;
@@ -16,8 +16,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const WRITER_CHECKPOINT_PAGES: u32 = 8192;
 
 pub(crate) struct Sqlite {
-    writer: Mutex<Connection>,
-    readers: Vec<Mutex<Connection>>,
+    // Reentrant: a closure that comes back here (a read inside a read, or with no readers one
+    // inside a write) gets the connection its thread holds instead of waiting for itself.
+    writer: ReentrantMutex<Connection>,
+    readers: Vec<ReentrantMutex<Connection>>,
     pub(crate) wal: WalSync,
     /// In-process wake-ups ([`crate::Db::listen`], [`crate::Db::notify_after_commit`]).
     listeners: Arc<Channels>,
@@ -70,10 +72,10 @@ impl Sqlite {
             .map(|_| {
                 let r = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
                 r.execute_batch("PRAGMA busy_timeout=5000; PRAGMA cache_size=-16384;")?;
-                Ok(Mutex::new(r))
+                Ok(ReentrantMutex::new(r))
             })
             .collect::<Result<_>>()?;
-        let db = Arc::new(Sqlite { writer: Mutex::new(conn), readers, wal: WalSync::new(path), listeners: listeners(path) });
+        let db = Arc::new(Sqlite { writer: ReentrantMutex::new(conn), readers, wal: WalSync::new(path), listeners: listeners(path) });
         crate::durable::spawn_checkpointer(path, Arc::downgrade(&db))?;
         Ok(db)
     }
@@ -103,7 +105,7 @@ impl Sqlite {
         }
     }
 
-    fn reader(&self) -> MutexGuard<'_, Connection> {
+    fn reader(&self) -> ReentrantMutexGuard<'_, Connection> {
         for r in &self.readers {
             if let Some(g) = r.try_lock() {
                 return g;
@@ -112,7 +114,8 @@ impl Sqlite {
         if self.readers.is_empty() {
             return self.writer.lock();
         }
-        // All busy: wait on this thread's own reader, so threads spread over them.
+        // All busy, and none of them this thread's: wait on the one it's assigned, so threads
+        // spread over them.
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         thread_local! { static SLOT: usize = NEXT.fetch_add(1, Ordering::Relaxed); }
         self.readers[SLOT.with(|s| *s) % self.readers.len()].lock()
@@ -122,11 +125,20 @@ impl Sqlite {
         f(&self.reader())
     }
 
+    /// The writer, for one transaction. A write inside a write can't have one of its own.
+    fn writer(&self) -> Result<ReentrantMutexGuard<'_, Connection>> {
+        let conn = self.writer.lock();
+        if !conn.is_autocommit() {
+            return Err(Error::Other("a write inside a write".into()));
+        }
+        Ok(conn)
+    }
+
     /// `f` in one transaction on the writer with `secure_delete` on (what it frees is zeroed), then
     /// the WAL checkpointed into the file and truncated: nothing it overwrote stays readable in
     /// the database's free pages or its `-wal`.
     pub(crate) fn write_erasing<T, E: From<Error>>(&self, f: impl FnOnce(&Connection) -> Result<T, E>) -> Result<T, E> {
-        let conn = self.writer.lock();
+        let conn = self.writer()?;
         conn.execute_batch("PRAGMA secure_delete = ON").map_err(Error::from)?;
         let out = (|| {
             conn.execute_batch("BEGIN IMMEDIATE").map_err(Error::from)?;
@@ -144,7 +156,7 @@ impl Sqlite {
     /// One transaction on the writer; then, if `sync`, wait for the WAL to be durable past it.
     pub(crate) fn write<T, E: From<Error>>(&self, sync: bool, f: impl FnOnce(&Connection) -> Result<T, E>) -> Result<T, E> {
         let out = {
-            let conn = self.writer.lock();
+            let conn = self.writer()?;
             conn.execute_batch("BEGIN IMMEDIATE").map_err(Error::from)?;
             // Rolls back if `f` fails, panics or the commit fails, so the next writer doesn't
             // find a transaction open.
@@ -276,6 +288,72 @@ fn empty_wal(conn: &Connection, within: std::time::Duration) -> Result<()> {
             return Err(Error::Other(format!("the WAL couldn't be emptied after an erasing write ({copied} of {log} frames copied): a reader held an older snapshot")));
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod nested_tests {
+    use crate::{Db, Error, SqliteOptions};
+    use std::time::Duration;
+
+    /// `f` on its own thread: a deadlock fails the test instead of hanging it.
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(Duration::from_secs(30)).expect("still waiting for a connection")
+    }
+
+    fn open(readers: usize) -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sqlite(&dir.path().join("n.db"), SqliteOptions { readers, ..Default::default() }).unwrap();
+        db.ensure_schema("CREATE TABLE t (n INTEGER NOT NULL)").unwrap();
+        db.execute("INSERT INTO t (n) VALUES (?)", [1]).unwrap();
+        (dir, db)
+    }
+
+    fn sum(db: &Db) -> i64 {
+        db.query_row("SELECT SUM(n) FROM t", (), |r| r.get(0)).unwrap()
+    }
+
+    /// More threads than readers, each reading inside a read: whoever holds a reader goes on.
+    #[test]
+    fn a_read_inside_a_read_never_waits_for_itself() {
+        for readers in [0, 1, 4] {
+            let (_dir, db) = open(readers);
+            within(move || {
+                let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+                let threads: Vec<_> = (0..8).map(|_| (db.clone(), start.clone())).map(|(db, start)| {
+                    std::thread::spawn(move || {
+                        start.wait();
+                        for _ in 0..200 {
+                            let got = db.read(|c| {
+                                let outer: i64 = c.query_row("SELECT SUM(n) FROM t", (), |r| r.get(0))?;
+                                std::thread::yield_now();
+                                Ok::<_, Error>((outer, sum(&db)))
+                            });
+                            assert_eq!(got.unwrap(), (1, 1));
+                        }
+                    })
+                }).collect();
+                threads.into_iter().for_each(|t| t.join().unwrap());
+            });
+        }
+    }
+
+    /// Without readers a read inside a write is the writer's, and sees what it wrote. A write
+    /// inside a write is an error, and the outer one is untouched by it.
+    #[test]
+    fn a_write_answers_what_is_asked_inside_it() {
+        let (_dir, db) = open(0);
+        within(move || {
+            let seen = db.write(|c| {
+                c.execute("INSERT INTO t (n) VALUES (?)", [10])?;
+                assert!(db.execute("INSERT INTO t (n) VALUES (?)", [100]).is_err());
+                assert!(db.write_erasing(|c| c.execute("DELETE FROM t", ())).is_err());
+                Ok::<_, Error>(sum(&db))
+            });
+            assert_eq!((seen.unwrap(), sum(&db)), (11, 11));
+        });
     }
 }
 

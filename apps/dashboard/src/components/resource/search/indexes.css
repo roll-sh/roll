@@ -1,0 +1,445 @@
+/* Indexes and their documents. The list, the bar and the table of fields are nosql/tables.css. */
+.se-made td:first-child {
+  width: 34%;
+}
+.se-made td:last-child > * {
+  max-width: 62ch;
+  padding: 6px 0;
+  text-wrap: pretty;
+  white-space: normal;
+}
+.se-made tr[data-other] td:first-child {
+  color: var(--muted);
+  font-weight: 400;
+}
+.se-made dd {
+  padding-block: 7px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.se-made .ls-text.se-which-field {
+  width: 100%;
+  max-width: 320px;
+  margin: 12px 0 6px;
+}
+.se-health {
+  max-width: 640px;
+  margin: 14px 0 10px;
+  color: var(--soft);
+  line-height: 1.5;
+}
+.se-health strong {
+  color: var(--fg);
+  font-weight: 540;
+}
+.se-health[data-bad] strong,
+.se-health [role="alert"] {
+  color: var(--danger);
+}
+.se-health .rp-button {
+  margin-top: 10px;
+}
+.se-keeps {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.se-keeps label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.se-keeps small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+:is(.se-keeps, .se-stream, .se-edit) > p[role="alert"],
+.rp-beside .se-refused {
+  margin-top: 8px;
+  color: var(--danger);
+  font-size: 12.5px;
+}
+.se-stream {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 12px;
+}
+.se-stream small {
+  flex-basis: 100%;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-wrap: pretty;
+}
+.se-under {
+  padding: 8px 12px 0;
+}
+.se-under .ls-folded > button {
+  font-size: 13px;
+}
+.se-templates {
+  padding: 0;
+}
+.se-templates.ns-others > div {
+  grid-template-columns: minmax(130px, 0.7fr) minmax(0, 1.4fr) minmax(90px, auto);
+}
+.se-under .se-templates p,
+.se-under p {
+  padding: 8px 0;
+}
+.se-templates > .ns-follow {
+  min-height: 36px;
+}
+.se-again {
+  color: var(--accent);
+  cursor: pointer;
+}
+.se-starts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* Those that belong together, as one */
+[role="option"] > svg[data-family] {
+  transition: transform 160ms var(--ease-out-soft);
+}
+[role="option"] > svg[data-family="open"] {
+  transform: rotate(90deg);
+}
+.ns-all [role="option"]:has(> svg[data-under]) {
+  padding-left: 34px;
+}
+
+/* Documents */
+.se-find.ns-find {
+  flex: none;
+  gap: 4px;
+  height: 42px;
+  padding: 0 calc(var(--pad) - 9px) 0 var(--pad);
+  border-top: 1px solid var(--line);
+}
+.se-find > input {
+  margin-left: 4px;
+}
+.se-find .rp-place {
+  gap: 6px;
+  white-space: nowrap;
+}
+.se-times {
+  flex: none;
+  padding: 10px var(--pad) 8px;
+  border-top: 1px solid var(--line);
+}
+.se-times .ns-looked {
+  padding: 0 0 10px;
+}
+.se-times > [role="group"] {
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
+  height: 34px;
+}
+.se-times > [role="group"] button {
+  display: flex;
+  flex: 1;
+  align-items: flex-end;
+  min-width: 0;
+  cursor: pointer;
+}
+.se-times > [role="group"] button:disabled {
+  cursor: default;
+}
+.se-times i {
+  width: 100%;
+  height: 100%;
+  border-radius: 2px 2px 0 0;
+  background: color-mix(in oklab, var(--kind) 38%, var(--raised));
+  transform-origin: 0 100%;
+  transition:
+    transform 220ms var(--ease-out-soft),
+    background-color 120ms;
+}
+.se-times button[data-part] i {
+  background: color-mix(in oklab, var(--kind) 16%, var(--raised));
+}
+.se-times button:is(:hover, :focus-visible) i {
+  background: var(--kind);
+}
+.se-times > p {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 5px;
+  color: var(--subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.rp-beside .ns-row + .ns-code {
+  margin-top: 16px;
+}
+.se-usual {
+  margin: 4px 9px;
+}
+.se-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+}
+.se-edit label {
+  display: grid;
+  gap: 7px;
+}
+.se-edit .ls-text {
+  width: 100%;
+}
+.se-edit textarea {
+  flex: 1;
+  min-height: 180px;
+  padding: 11px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font: 12.5px/20px var(--font-geist-mono);
+  overflow-wrap: anywhere;
+  resize: none;
+  transition: border-color 120ms;
+}
+.se-edit textarea:focus {
+  border-color: var(--accent);
+}
+.se-edit textarea[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.se-edit > p[role="alert"] {
+  margin: 0;
+}
+.se-edit > .rp-button {
+  flex: none;
+  height: 36px;
+  justify-content: center;
+}
+
+/* Somebody else was first */
+.se-clash {
+  flex: none;
+  max-height: 45%;
+  padding: 11px 12px 12px;
+  overflow: auto;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--fg) 3%, transparent);
+  color: var(--soft);
+  font-size: 12.5px;
+  line-height: 1.5;
+  scrollbar-width: thin;
+}
+.se-clash ul:not(:empty) {
+  margin: 9px 0 0;
+}
+.se-clash li {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1fr);
+  gap: 0 12px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.se-clash li b {
+  color: var(--fg);
+  font-weight: 500;
+}
+.se-clash li small {
+  grid-column: 2;
+  color: var(--muted);
+  font-size: 12px;
+}
+.se-clash i {
+  color: var(--subtle);
+  font-style: normal;
+}
+.se-clash .rp-button {
+  margin-top: 8px;
+}
+
+/* Making one */
+.se-here {
+  padding: 0 9px;
+  font-weight: 520;
+}
+.se-making {
+  flex: 1;
+  min-height: 0;
+  padding: 18px var(--pad) 48px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  scrollbar-width: thin;
+}
+.se-new {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  max-width: 560px;
+  margin: 0 auto;
+}
+.se-new h2 {
+  font-size: 18px;
+  font-weight: 580;
+  letter-spacing: -0.03em;
+}
+.se-new > label {
+  display: grid;
+  gap: 7px;
+}
+.se-new > label .ls-text {
+  width: 100%;
+  height: 36px;
+}
+.se-new > div:not(.ls-folded, .ns-code) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.se-new > p {
+  color: var(--muted);
+  line-height: 1.5;
+}
+.se-new > p[data-bad] {
+  color: var(--danger);
+}
+.se-new > ul {
+  display: grid;
+}
+.se-new li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 170px 28px;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+}
+.se-new li > .ls-text {
+  width: 100%;
+}
+.se-new li > .ls-pick {
+  justify-content: space-between;
+  width: 100%;
+}
+.se-new li > div {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 18px;
+  padding-left: 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.se-new li label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+.se-new li label input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+}
+.se-new li label .ls-text {
+  width: 84px;
+}
+.se-new > .rp-button {
+  height: 36px;
+  justify-content: center;
+}
+.se-new > .ls-add {
+  justify-self: start;
+}
+
+@container rb (max-width: 675px) {
+  .se-find.ns-find {
+    flex-wrap: wrap;
+    height: auto;
+    padding-block: 9px;
+  }
+  .se-find > input {
+    flex: 1 0 calc(100% - 40px);
+    height: 28px;
+  }
+  .se-find > input + * {
+    margin-left: -9px;
+  }
+  /* What there is to say about a field goes under it. */
+  .se-made tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: center;
+    border-top: 1px solid var(--line);
+  }
+  .se-made thead tr {
+    border: 0;
+  }
+  .se-made.se-made thead th:last-child {
+    position: absolute;
+  }
+  .se-made.se-made tr > :is(td, th) {
+    width: auto;
+    height: auto;
+    padding-block: 9px;
+    border: 0;
+  }
+  .se-made.se-made tr > td:last-child {
+    grid-column: 1 / -1;
+    margin-top: -5px;
+    padding: 0 0 9px;
+  }
+  .se-made tr > td:has(> span:empty, > button > span:first-child:empty) {
+    display: none;
+  }
+  .se-made td:last-child > * {
+    max-width: none;
+    white-space: normal;
+  }
+  .se-new li {
+    grid-template-columns: minmax(0, 1fr) 150px 28px;
+  }
+  .se-new .ls-choice {
+    flex-direction: column;
+    width: 100%;
+  }
+  .se-new .ls-choice button {
+    text-align: left;
+  }
+  :is(.se-find, .se-looking) ~ .ns-foot {
+    flex-wrap: wrap;
+    gap: 2px 14px;
+    height: auto;
+    padding-block: 7px;
+  }
+  :is(.se-find, .se-looking) ~ .ns-foot > .ns-kept {
+    flex: 1;
+    overflow: visible;
+    white-space: normal;
+  }
+}
+@media (pointer: coarse) {
+  .se-find > input,
+  .se-edit textarea {
+    font-size: 16px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .se-times i,
+  [role="option"] > svg[data-family] {
+    transition: none;
+  }
+}
