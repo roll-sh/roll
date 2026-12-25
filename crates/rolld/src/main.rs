@@ -141,7 +141,7 @@ struct Args {
     #[arg(long, env = "ROLL_KAFKA_ADVERTISED_PORT")]
     kafka_advertised_port: Option<u16>,
     /// Stream for Kafka connections that don't authenticate; created if missing. Empty to
-    /// require SASL on every connection.
+    /// require SASL on every connection, as it always is behind the edge.
     #[arg(long, env = "ROLL_DEFAULT_STREAM", default_value = "default")]
     default_stream: String,
     /// Serve the Kafka listener over TLS with this PEM certificate chain and key.
