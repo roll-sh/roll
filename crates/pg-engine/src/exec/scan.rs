@@ -8991,7 +8991,9 @@ impl Node for ScanNode {
             .iter()
             .map_while(|c| match c.key {
                 // (A backward scan: each key the other way.)
-                IndexKey::Column(i) if c.opclass == 0 && c.collation.is_none() => Some((i, c.desc != p.reverse, c.nulls_first != p.reverse)),
+                IndexKey::Column(i) if c.opclass == 0 && c.collation.is_none() && p.table.columns.get(i).is_some_and(|c| c.ty.keyed_in_order()) => {
+                    Some((i, c.desc != p.reverse, c.nulls_first != p.reverse))
+                }
                 _ => None,
             })
             .collect();

@@ -49247,3 +49247,17 @@ the type too. ADD COLUMN and ALTER COLUMN TYPE lock the column's type as CREATE 
 OPEN: a snapshot older than another's TRUNCATE or rewrite still reads the rows (18.6: none); pg_attribute
 is read as of the catalog, not the snapshot; an INSERT with too many values for the old table fails
 before it waits for the lock.
+
+**An index's order is a path's only where its entries are in the type's order** (a370-4, 2026-12-25; F170, F358). An enum is keyed
+by its label's text and jsonb by its text, but an index on one was taken for sorted: INTERSECT and EXCEPT [ALL] merged it with
+a sorted input and lost or kept rows (133,333 of 400,000 under default settings), an ORDER BY or DISTINCT of jsonb came in the text's
+order, an incremental sort kept an enum's first key as it came. The question is on the type now (`DataType::keyed_in_order`: enum and
+jsonb, bare or inside another type), asked in the places that give an order from an index: `paths::index_pathkeys`,
+`paths::index_order_collated`, `ScanNode::key_order`. No node asks it. Index key format 5 (a370-1b) keys both in the type's order: then
+the question goes, or answers yes.
+Checked builds have `nodes::in_order` over every input a sorted INTERSECT / EXCEPT or an incremental sort takes as sorted already:
+only a merged UNION's arms were checked before, so F170 passed there.
+Until format 5 such an index gives no merge join or grouping its order either (they were right, equal values being together): a hash
+or a sort instead. 1,239 queries over plain, partitioned and inherited tables in seven settings equal 18.6 (63 differed), but for ORDER BY of an
+array of enums (14; format 5's). Golden a370_index_order. Found beside it, open: a probe with an enum first through a partitioned
+table's index reads the whole partition (258 probes 2.9 s, with int 8 ms).
