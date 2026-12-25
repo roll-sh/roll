@@ -163,6 +163,49 @@ fn native_apply() {
     wait_for(&mut x.p, "SELECT stream_txns > 0 FROM pg_stat_replication_slots", &["[Bool(true)]".to_string()]);
 }
 
+/// A change that waits for its table while a session of the subscriber alters it is applied to what the
+/// table is then: the new index has its entries, the new column its default, the new trigger is fired.
+#[test]
+fn a_change_waits_for_ddl_on_the_subscriber() {
+    let mut x = pair();
+    x.both("CREATE TABLE a (id int PRIMARY KEY, v int, b text)");
+    rows(&mut x.p, "CREATE TABLE q (id int PRIMARY KEY, v int, b text)");
+    rows(&mut x.s, "CREATE TABLE q (id int PRIMARY KEY, v int, b text) PARTITION BY RANGE (id)");
+    rows(&mut x.s, "CREATE TABLE q0 PARTITION OF q FOR VALUES FROM (0) TO (100)");
+    rows(&mut x.s, "CREATE FUNCTION mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.b || '!'; RETURN NEW; END $$");
+    rows(&mut x.p, "INSERT INTO a VALUES (1, 1, 'x'), (2, 2, 'y')");
+    rows(&mut x.p, "INSERT INTO q VALUES (1, 1, 'x')");
+    rows(&mut x.p, "CREATE PUBLICATION p FOR TABLE a, q");
+    x.subscribe("s", "p", "copy_data = true");
+    x.same("SELECT * FROM a ORDER BY id");
+    x.same("SELECT * FROM q ORDER BY id");
+    // (The worker has them open.)
+    rows(&mut x.p, "UPDATE a SET v = 3 WHERE id = 1");
+    rows(&mut x.p, "UPDATE q SET v = 3 WHERE id = 1");
+    x.same("SELECT * FROM a ORDER BY id");
+    x.same("SELECT * FROM q ORDER BY id");
+    let mut other = x._sub_engine.connect(2, "postgres", "postgres", "t").unwrap();
+    for (alters, t, change) in [("a", "a", "INSERT INTO a VALUES (3, 30, 'n')"), ("q0", "q", "INSERT INTO q VALUES (5, 50, 'n')")] {
+        rows(&mut other, "BEGIN");
+        rows(&mut other, &format!("CREATE INDEX {alters}_v ON {alters} (v)"));
+        rows(&mut other, &format!("CREATE TRIGGER t BEFORE INSERT ON {alters} FOR EACH ROW EXECUTE FUNCTION mark()"));
+        rows(&mut other, &format!("ALTER TABLE {alters} ENABLE ALWAYS TRIGGER t"));
+        if t == "a" {
+            rows(&mut other, "ALTER TABLE a ADD z int DEFAULT 7");
+        }
+        rows(&mut x.p, change);
+        wait_for(&mut x.s, "SELECT count(*) FROM pg_locks WHERE NOT granted", &["[Int8(1)]".to_string()]);
+        rows(&mut other, "COMMIT");
+        wait_for(&mut x.s, &format!("SELECT b FROM {t} WHERE id IN (3, 5)"), &["[Text(\"n!\")]".to_string()]);
+    }
+    assert_eq!(rows(&mut x.s, "SELECT z FROM a WHERE id = 3"), ["[Int4(7)]"]);
+    rows(&mut x.s, "SET enable_seqscan = off");
+    rows(&mut x.s, "SET enable_bitmapscan = off");
+    for (t, v) in [("a", 30), ("q0", 50)] {
+        assert_eq!(rows(&mut x.s, &format!("SELECT v FROM {t} WHERE v = {v}")), [format!("[Int4({v})]")], "{t}");
+    }
+}
+
 #[test]
 fn conflicts_and_disable_on_error() {
     let mut x = pair();

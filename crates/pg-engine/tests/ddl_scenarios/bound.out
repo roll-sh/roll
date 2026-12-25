@@ -4409,3 +4409,49 @@ F1
 F34
 F44
 F68= (2,8) (4,4) (5,5) (6,6) (7,7) (8,80) (9,9) (30,3)
+== an EXECUTE that writes reads what was committed while it waited, one that reads doesn't
+s2: PREPARE wu AS UPDATE t SET a = a + 1 WHERE id > 20 RETURNING *; PREPARE wi AS INSERT INTO r SELECT id + 100 FROM t WHERE id > 20 RETURNING *
+  s2 <- ok
+s3: PREPARE ws AS SELECT * FROM t WHERE id > 20
+  s3 <- ok
+s1: BEGIN; LOCK TABLE t; INSERT INTO t VALUES (21, 50)
+  s1 <- ok
+s2: EXECUTE wu
+  s2 waits
+s3: EXECUTE ws
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 21|51|NULL|NULL
+  s3 <- ok
+s1: BEGIN; LOCK TABLE t; INSERT INTO t VALUES (22, 60)
+  s1 <- ok
+s2: EXECUTE wi
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 121 ; 122
+F69= (1,11,x,1) (2,12,y,2) (3,13,z,3) (4,14,w,4) (21,51,,) (22,60,,)
+F2
+F1
+F70= 11 12 13 14 51 60|11 12|21|12 13
+F5
+== a COPY's partition changes while it is waited for: a column left out is NULL, whatever its domain says
+s1: CREATE DOMAIN nnd AS int NOT NULL; CREATE TABLE cd(id int, x nnd, y int GENERATED ALWAYS AS (id * 2) STORED) PARTITION BY RANGE (id); CREATE TABLE cd0 PARTITION OF cd FOR VALUES FROM (0) TO (10)
+  s1 <- ok
+s1: BEGIN; ALTER TABLE cd0 ADD CHECK (id < 5)
+  s1 <- ok
+s2: COPY cd(id) FROM STDIN <- 3
+  s2 waits
+s3: COPY cd(id) FROM STDIN <- 7
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+  s3 <- ERR 23514 new row for relation "cd0" violates check constraint "cd0_id_check"
+F32
+F2
+F1
+F34
+F71= cd0.cd0_id_check r.r_pkey
+F72= 3|NULL|6
