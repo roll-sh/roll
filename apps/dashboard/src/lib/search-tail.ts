@@ -7,10 +7,10 @@
  * cluster's clock. The ahead bound stays under the overlap, so a host whose clock runs fast can't
  * lift the cursor past everyone else's lines.
  *
- * Every page leaves out the rows already shown, by index and id (a `must_not` clause per index:
- * `_index` and `ids`, so another index's document of the same id still shows; at most 500 ids
- * plus the 300 read earlier in the poll, about 20 KB), so each page is simply "the newest lines
- * not shown yet":
+ * Every page leaves out the rows already shown, by index, id and routing (a `must_not` clause per
+ * index and routing: `_index`, `_routing` and `ids`, so another document of the same id still
+ * shows; at most 500 ids plus the 300 read earlier in the poll, about 20 KB without routings), so
+ * each page is simply "the newest lines not shown yet":
  * new lines above the cursor and late ones below it alike, with no cursor to page by (no
  * `search_after`, no `_doc`, whose numbers are per shard and change when segments merge). A drain's
  * batch lands after its lines' own times, and nothing a search can sort by follows arrival, so
@@ -57,10 +57,14 @@ export const GAP_COUNT_MAX = 10_000;
 export interface TailHit {
   _index: string;
   _id: string;
+  _routing?: string;
   fields?: Record<string, unknown[]>;
 }
 
-export const hitKey = (h: TailHit) => `${h._index}/${h._id}`;
+/** What makes a document: an index may hold one id once under each routing. */
+type Which = Pick<TailHit, "_index" | "_id" | "_routing">;
+
+export const hitKey = (h: Which) => JSON.stringify([h._index, h._id, h._routing]);
 
 /** A hit's time in epoch milliseconds (`-Infinity` without one: it sorts last). */
 export function hitTime(h: TailHit, tf: string): number {
@@ -75,17 +79,18 @@ const ms = (t: number) => Math.floor(t);
 /**
  * The body of one page of a poll: the view's own query and range, up to [`LIVE_AHEAD`], from
  * `floor` on when something was shown (the first poll reads the range's newest), the documents in
- * `exclude` left out (one clause per index: an id repeated in another of the view's indices is
- * another document), newest first. `nanos`: the time field is `date_nanos` in some of the view's
+ * `exclude` left out (one clause per index and routing: an id repeated in another of the view's
+ * indices, or under another routing, is another document; one shown without a routing hides those
+ * of its id that have one), newest first. `nanos`: the time field is `date_nanos` in some of the view's
  * indices. roll bounds an `ids` query's values by the index's `max_result_window` (10,000 unless
  * lowered): Live sends at most 800.
  */
-export function tailBody(s: Filters, tf: string, floor: number | null, nanos = false, exclude: Pick<TailHit, "_index" | "_id">[] = []): Record<string, unknown> {
+export function tailBody(s: Filters, tf: string, floor: number | null, nanos = false, exclude: Which[] = []): Record<string, unknown> {
   const from = floor !== null && Number.isFinite(floor) ? [{ range: { [tf]: { gte: ms(floor), format: "epoch_millis" } } }] : [];
   const view = viewQuery({ ...s, timeField: tf }, [{ range: { [tf]: { lte: LIVE_AHEAD } } }, ...from]);
-  const byIndex = new Map<string, string[]>();
-  for (const h of exclude) byIndex.set(h._index, [...(byIndex.get(h._index) ?? []), h._id]);
-  const notShown = [...byIndex].map(([index, ids]) => ({ bool: { filter: [{ term: { _index: index } }, { ids: { values: ids } }] } }));
+  const notShown = [...Map.groupBy(exclude, (h) => JSON.stringify([h._index, h._routing])).values()].map((hs) => ({
+    bool: { filter: [{ term: { _index: hs[0]._index } }, ...(hs[0]._routing === undefined ? [] : [{ term: { _routing: hs[0]._routing } }]), { ids: { values: hs.map((h) => h._id) } }] },
+  }));
   return {
     query: notShown.length ? { bool: { filter: [view], must_not: notShown } } : view,
     size: LIVE_BATCH,
@@ -138,7 +143,7 @@ export async function pollTail<H extends TailHit>(
   const oldestKept = shown.reduce((n, h) => Math.min(n, hitTime(h, tf)), Infinity);
   const floor = shown.length >= LIVE_ROWS ? Math.max(newest - LIVE_OVERLAP_MS, oldestKept + 1) : newest - LIVE_OVERLAP_MS;
   const known = new Set(shown.map(hitKey));
-  const exclude: Pick<TailHit, "_index" | "_id">[] = shown.filter((h) => hitTime(h, tf) >= floor);
+  const exclude: Which[] = shown.filter((h) => hitTime(h, tf) >= floor);
   const hits: H[] = [];
   for (let pages = 1; pages <= LIVE_PAGES; pages++) {
     const page = await search(tailBody(s, tf, floor, nanos, exclude));
@@ -183,7 +188,7 @@ export async function recountGaps<H extends TailHit>(gaps: ShownGap[], rows: H[]
 }
 
 /**
- * A poll's answer merged into the rows: the ones not already there (by `_index/_id`) are `fresh`,
+ * A poll's answer merged into the rows: the ones not already there (by [`hitKey`]) are `fresh`,
  * and the rows stay newest first (a late arrival goes where its time puts it), at most `max`.
  */
 export function mergeTail<H extends TailHit>(rows: H[], got: H[], tf: string, max = LIVE_ROWS): { rows: H[]; fresh: H[] } {

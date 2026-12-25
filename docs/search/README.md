@@ -3201,10 +3201,10 @@ deterministic (#396).
      time, from 10 s before the newest row shown (once 500 rows are kept, nothing older than the
      oldest of them) up to `now+5s` on the cluster's clock. The ahead bound stays under the
      overlap, so a host whose clock runs fast can't lift the cursor past everyone else's lines.
-     - Every page leaves out the rows already shown, by index and id (a `must_not` clause per
-       index, `_index` and `ids`, so another index's document of the same id still shows: at most
-       500 ids plus the 300 the poll has read, about 20 KB), so each page is "the newest lines not
-       shown yet", new and late alike. There's no cursor to page by: no `search_after`, and no
+     - Every page leaves out the rows already shown, by index, id and routing (a `must_not` clause
+       per index and routing, `_index`, `_routing` and `ids`, so another document of the same id
+       still shows: at most 500 ids plus the 300 the poll has read, about 20 KB without routings),
+       so each page is "the newest lines not shown yet", new and late alike. There's no cursor to page by: no `search_after`, and no
        `_doc`, whose numbers are per shard and change when segments merge. roll bounds an `ids`
        query by the index's `max_result_window` (10,000 by default): Live needs it at 1,000 or
        more on the view's indices.

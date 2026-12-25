@@ -206,7 +206,7 @@ export function ReauthBox({ pending, onGone }: { pending: Asked; onGone: () => v
   const signInAgain = () =>
     step(async () => {
       const here = window.location.pathname + window.location.search;
-      await signOutHere(`/signin?return_to=${encodeURIComponent(here)}`);
+      await signOutHere(`/signin?return_to=${encodeURIComponent(here)}`, setError); // The page's own notice is behind this box.
     });
 
   const ways = Array.isArray(methods) ? methods : [];

@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { SignInAnswer } from "./accounts-api";
 import { acceptSignIn, signOut } from "./accounts-session";
 import { useDraft } from "./drafts";
-import { unfinished } from "./whose-tab";
+import { useNotice } from "./notice";
+import { signOutHere } from "@/components/sign-out-here";
+import { isLeaving, unfinished } from "./whose-tab";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -38,6 +40,49 @@ it("keeps what was typed for the same person, until they sign out or somebody el
   type("COLOR=green");
   await signOut();
   expect(typed()).toBe("");
+});
+
+it("says so and keeps everything where roll can't be reached, and signs out so that closing the tab doesn't stop it", async () => {
+  signIn("ada");
+  pageGoes(); // The one that was somebody else's.
+  signIn("ada");
+  type("COLOR=blue");
+  let settle: { ok: (r: Response) => void; no: (e: Error) => void };
+  const sent = vi.fn((_url: string, _init?: RequestInit) => new Promise<Response>((ok, no) => (settle = { ok, no })));
+  vi.stubGlobal("fetch", sent);
+  vi.stubGlobal("alert", vi.fn());
+  vi.stubGlobal("confirm", () => true);
+  const { result } = renderHook(() => useNotice()?.text);
+  const press = () => {
+    let gone!: Promise<boolean>;
+    act(() => void (gone = signOutHere("/signin")));
+    return gone;
+  };
+  const first = press();
+  expect(result.current).toBe("Signing out…");
+  expect(await press()).toBe(false); // Pressed twice: asked once.
+  expect(sent.mock.calls).toEqual([[expect.stringMatching(/\/v1\/accounts\/signout$/), expect.objectContaining({ method: "POST", keepalive: true })]]);
+  await act(async () => (settle.no(new TypeError("Failed to fetch")), void expect(await first).toBe(false)));
+  expect(window.alert).toHaveBeenCalledWith("Couldn't sign you out: roll can't be reached. You may still be signed in.");
+  expect([result.current, typed(), isLeaving()]).toEqual([undefined, "COLOR=blue", false]);
+  /** Roll's answer to the `nth` request. */
+  const answer = async (nth: number, status: number, body?: unknown) => {
+    await waitFor(() => expect(sent).toHaveBeenCalledTimes(nth));
+    await act(async () => settle.ok(new Response(body ? JSON.stringify(body) : null, { status })));
+  };
+  const session = (handle: string) => ({ status: "signed_in", csrf: "another", user: { id: `usr_${handle}`, handle } });
+  // Signed in anew in another tab, so this one's token is an old one. Somebody else there stays signed in.
+  const theirs = press();
+  await answer(2, 403, { error: "no", code: "csrf" });
+  await answer(3, 200, session("bea"));
+  expect([await theirs, sent.mock.calls.length, typed()]).toEqual([false, 3, "COLOR=blue"]);
+  const again = press();
+  await answer(4, 403, { error: "no", code: "csrf" });
+  await answer(5, 200, session("ada"));
+  await answer(6, 204);
+  expect(await again).toBe(true);
+  expect(sent.mock.calls[5]).toEqual([expect.stringMatching(/\/signout$/), expect.objectContaining({ headers: { "x-roll-csrf": "another" }, keepalive: true })]);
+  expect([result.current, typed(), isLeaving()]).toEqual(["Signing out…", "", true]);
 });
 
 /** Whatever its name: a page that keeps something new needs no line anywhere for it. */

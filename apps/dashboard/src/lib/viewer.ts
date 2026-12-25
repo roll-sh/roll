@@ -13,7 +13,7 @@ import type { User } from "./accounts-api";
 import type { CodeInfo, Repo } from "./code-api";
 import { codeCall } from "./code-call";
 import { getToken, subscribeToken } from "./code-token";
-import { signedInHint } from "./public-pages";
+import { drawnSignedIn } from "./public-pages";
 import { canWrite, isAdmin } from "./code-perms";
 import { ROLL_API } from "./roll-api";
 import { hintIn } from "./signed-in-hint";
@@ -84,7 +84,7 @@ export function useViewer(): Viewer {
   const session = useSession();
   const token = useSyncExternalStore(subscribeToken, () => getToken() ?? null, () => null);
   // On the server and while hydrating, the request's hint; then this browser's cookie.
-  const hinted = useSyncExternalStore(noop, () => hintIn(document.cookie), signedInHint);
+  const hinted = useSyncExternalStore(noop, () => hintIn(document.cookie), drawnSignedIn);
   const known = useSyncExternalStore(subscribe, () => info, () => undefined);
   const someone = session.status === "signed_in" || Boolean(token);
   useEffect(() => {

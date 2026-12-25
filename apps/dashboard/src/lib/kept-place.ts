@@ -37,7 +37,7 @@ function keep(part: string, place: Place) {
   }
 }
 
-/** What a part was `of` the last time in this browser: undefined where it wasn't there yet or isn't known, empty where it had nothing to show. */
+/** What a part was `of` the last time in this browser: undefined where it wasn't there yet or isn't known. */
 export const lastOf = (part: string): string | undefined => kept()[part]?.of;
 
 /** Each of them where it stands: what has stood for a second isn't pushed aside by what comes in later, which is put behind it. */
@@ -64,7 +64,7 @@ export function usePlace<E extends HTMLElement = HTMLElement>(part: string, is: 
   const stood = useRef<{ part: string; w: number; h: number; /** Without the place kept for it. */ own: number }>(undefined);
   useLayoutEffect(() => {
     const at = el.current;
-    if (is === "none") keep(part, { of: "", w: 0, h: 0 });
+    if (is === "none") keep(part, { of, w: 0, h: 0 });
     if (!at || is === "none") return;
     let most = { w: 0, h: 0 };
     const lay = () => {

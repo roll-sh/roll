@@ -1,8 +1,11 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { beforeAll, expect, it, vi } from "vitest";
 import { accountsApi } from "@/lib/accounts-api";
 import { toDo, withReauth } from "@/lib/reauth";
 import { ReauthDialog } from "./reauth-dialog";
+
+// The box loads when it's first asked for, which on a busy machine takes longer than a test waits for it.
+beforeAll(async () => void (await import("./reauth-box")), 60_000);
 
 it("a change that needs a fresh proof asks for it, runs again once confirmed, and stands refused when closed", async () => {
   vi.spyOn(accountsApi, "reauthInfo").mockResolvedValue({ fresh_until: 0, methods: ["totp"] });

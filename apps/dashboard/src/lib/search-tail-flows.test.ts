@@ -17,8 +17,8 @@ function cluster(shards = 1) {
   let bytes = 0;
   // Newest first, as the searches read them (sorted again only after an add).
   let sorted: Doc[] | null = null;
-  const add = (id: string, t: number, at: number, shard = 0, index = "logs-a") => {
-    docs.push({ _index: index, _id: id, t, doc: next[shard]++, shard, at, fields: { [TF]: [String(t)] } });
+  const add = (id: string, t: number, at: number, shard = 0, index = "logs-a", routing?: string) => {
+    docs.push({ _index: index, _id: id, _routing: routing, t, doc: next[shard]++, shard, at, fields: { [TF]: [String(t)] } });
     sorted = null;
   };
   /** The body's bounds, read once a request: numeric `gte`/`lte`, the ahead bound, the view's now-15m. */
@@ -35,13 +35,15 @@ function cluster(shards = 1) {
     searches++;
     const text = typeof body === "string" ? body : JSON.stringify(body);
     bytes = Math.max(bytes, text.length);
-    // `must_not`: per index, its `_index` and `ids`; an `ids` clause of its own matches every index.
-    const out = new Set<string>([...text.matchAll(/\{"term":\{"_index":"([^"]+)"\}\},\{"ids":\{"values":(\[[^\]]*\])\}\}/g)].flatMap((m) => (JSON.parse(m[2]) as string[]).map((id) => `${m[1]}/${id}`)));
+    // `must_not`: per index and routing, its `_index`, `_routing` and `ids`. Without a routing it's every
+    // document of those ids; an `ids` clause of its own matches every index.
+    const out = new Set<string>([...text.matchAll(/\{"term":\{"_index":"([^"]+)"\}\},(?:\{"term":\{"_routing":"([^"]+)"\}\},)?\{"ids":\{"values":(\[[^\]]*\])\}\}/g)].flatMap((m) => (JSON.parse(m[3]) as string[]).map((id) => `${m[1]}/${m[2] ?? "*"}/${id}`)));
+    const isOut = (d: Doc) => out.has(`${d._index}/*/${d._id}`) || out.has(`${d._index}/${d._routing}/${d._id}`);
     const anyIndex = new Set<string>([...text.matchAll(/"must_not":\[\{"ids":\{"values":(\[[^\]]*\])\}\}\]/g)].flatMap((m) => JSON.parse(m[1]) as string[]));
     const ok = bounds(text);
     sorted ??= [...docs].sort((a, b) => b.t - a.t || b.doc - a.doc || a.shard - b.shard);
     const hs: Doc[] = [];
-    for (const d of sorted) if (ok(d) && !out.has(hitKey(d)) && !anyIndex.has(d._id) && hs.push(d) >= LIVE_BATCH) break;
+    for (const d of sorted) if (ok(d) && !isOut(d) && !anyIndex.has(d._id) && hs.push(d) >= LIVE_BATCH) break;
     return hs;
   };
   const count = async (body: Record<string, unknown>) => {
@@ -92,7 +94,7 @@ async function follow(c: ReturnType<typeof cluster>, polls: number[], hooks: { b
   // Shown gaps at the end: claimed vs really missing.
   const shownGaps = gaps.map((g) => ({ claimed: g.count, missing: c.docs.filter((d) => d.t >= g.from && d.t <= g.to && d.at <= last && !ever.has(hitKey(d))).length }));
   const avg = (xs: number[]) => (xs.length ? +(xs.reduce((s, x) => s + x, 0) / xs.length).toFixed(1) : 0);
-  return { lost, showableLost: showable.length, gapsMade: allGaps.length, maxShown, shownGaps, dupRows, reqPerPoll: avg(cost.slice(2)), ...c.stats() };
+  return { rows, lost, showableLost: showable.length, gapsMade: allGaps.length, maxShown, shownGaps, dupRows, reqPerPoll: avg(cost.slice(2)), ...c.stats() };
 }
 const polls = (n: number, first = 1_500) => Array.from({ length: n }, (_, i) => first + i * 1_500);
 
@@ -183,4 +185,14 @@ it("an id that repeats in another of the view's indices is another line: both sh
   }
   const r = await follow(c, polls(8));
   expect({ lost: r.lost.length, gaps: r.gapsMade }).toEqual({ lost: 0, gaps: 0 });
+});
+
+it("an id that repeats under another routing is another line: both show", async () => {
+  const c = cluster();
+  for (let i = 0; i < 200; i++) for (const [n, r] of ["north", "south"].entries()) c.add(String(i), 1_000 + i * 50 + n * 25, 1_000 + i * 50 + n * 2_000, n, "orders", r);
+  const r = await follow(c, polls(10));
+  // Told apart by hand: that's what's under test.
+  const seen = new Set(r.rows.map((d) => `${d._id} ${d._routing}`));
+  expect(c.docs.filter((d) => !seen.has(`${d._id} ${d._routing}`))).toEqual([]);
+  expect({ gaps: r.gapsMade, dupRows: r.dupRows }).toEqual({ gaps: 0, dupRows: 0 });
 });

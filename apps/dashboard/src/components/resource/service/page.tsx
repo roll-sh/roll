@@ -55,6 +55,9 @@ function Page({ card, project, can }: PageProps) {
   const isDatabase = app.service.value ? !!app.service.value.template : asked.place === "data";
   const queries = app.service.value ? !isDatabase && linkedTo(desk).length > 0 : asked.place === "queries";
   const disk = app.service.value ? !!app.service.value.run.volume : asked.place === "backups";
+  // The state speaks of the newest deployment while that's on its way: a press opens its log.
+  const newest = app.service.value?.environments.find((e) => e.name === app.name)?.latest;
+  const building = newest && (newest.status === "building" || newest.status === "deploying") ? newest : undefined;
   const forms = !!app.forms.value?.length || (asked.place === "forms" && (app.site || !app.deploys.value));
 
   const actions = useMemo(() => {
@@ -98,7 +101,7 @@ function Page({ card, project, can }: PageProps) {
       // Before its first deploy the overview has the button, beside what it's for. In Code it's the place's own.
       main={!!app.deploys.value?.length && !(isCode && asked.place === "code") && <DeployButton desk={desk} />}
       notice={!app.there && <Lost clear={() => go({ env: null }, true)}>{`This service has no ${asked.env} environment.`}</Lost>}
-      onState={desk.needs[0]?.id === "crash" ? () => desk.press(desk.needs[0].buttons.find((b) => b.do === "logs")!) : undefined}
+      onState={desk.needs[0]?.id === "crash" ? () => desk.press(desk.needs[0].buttons.find((b) => b.do === "logs")!) : building && (() => desk.visit("logs", { show: "build", item: building.id }))}
       places={{ overview: at(<Overview desk={desk} />), data: isDatabase ? at(<Data desk={desk} />) : undefined, queries: queries ? at(<Queries desk={desk} />) : undefined, logs: at(<Logs desk={desk} />), variables: at(<Variables desk={desk} find={find} />), deployments: at(<Deployments desk={desk} />), numbers: at(<Numbers desk={desk} />), alerts: at(<Alerts desk={desk} />), code: isCode ? at(<Code desk={desk} />) : undefined, jobs: at(<Jobs desk={desk} />), shell: at(<Shell desk={desk} />), backups: disk ? at(<Backups desk={desk} />) : undefined, forms: forms ? at(<Forms desk={desk} />) : undefined, domains: at(<Domains desk={desk} />), settings: at(<Settings desk={desk} />) }}
       environment={placeOf(env)}
       beside={

@@ -2,8 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Search, X } from "lucide-react";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/agents/ui/menu";
 import { describe } from "@/components/apps/activity";
+import { ofAudit } from "@/components/workspace/team/did";
+import { said } from "@/components/workspace/team/said";
 import { appsApi, type AppEvent, type DeployStatus } from "@/lib/apps-api";
+import { noticeFailed } from "@/lib/notice";
 import { ApiError } from "@/lib/roll-api";
+import { useWorkspace } from "@/lib/workspace-store";
 import { PlaceTools } from "../named";
 import { Choice } from "../settings";
 import { Button, Failed, Heard, Lost, Say, Wait } from "../states";
@@ -11,7 +15,7 @@ import { bareDeploy, type Deploy } from "./data";
 import type { Desk } from "./desk";
 import { OneDeploy } from "./deployment";
 import { FolderIn, takesFolder, useDrop } from "./folder";
-import { changedOf, titleOf } from "./model";
+import { titleOf } from "./model";
 import { Line } from "./overview";
 import { At, By, Environments } from "./parts";
 import { DeployRows } from "./rows";
@@ -230,12 +234,18 @@ function happened(e: AppEvent, deploys: readonly Deploy[]): string {
       return sentence(here(describe(e), e));
   }
 }
+/** What somebody did, after their name: in the words the project's own history has for it. */
+function did(e: AppEvent, cards: ReturnType<typeof useWorkspace>["inventory"]): string {
+  const { line } = said(ofAudit(e), new Map(), cards);
+  return line[0].toLowerCase() + line.slice(1);
+}
 /** All that happened to the service here, and who changed what. */
 function Everything({ desk }: { desk: Desk }) {
   const { app, who } = desk;
   const [older, setOlder] = useState<AppEvent[]>([]);
   const [ended, setEnded] = useState(false);
   const [asking, setAsking] = useState(false);
+  const { inventory } = useWorkspace();
   return (
     <Heard of={app.events} what="what happened">
       {(first) => {
@@ -248,13 +258,14 @@ function Everything({ desk }: { desk: Desk }) {
               {all.map((e, i) => {
                 const day = dayOf(e.at);
                 const person = e.kind.startsWith("audit.");
+                const whole = describe(e, true);
                 return (
                   <li key={e.seq} data-tone={/failed|crash|^alert\.(?!resolved)|expired|spend\.limit/.test(e.kind) ? "bad" : undefined}>
                     {(!i || day !== dayOf(all[i - 1].at)) && <h3>{day}</h3>}
                     <div>
                       <At ms={e.at}>{stamp(e.at).split(", ").at(-1)}</At>
                       {person ? <By who={who(typeof e.data.actor === "string" ? e.data.actor : null)} /> : null}
-                      <span title={describe(e, true)}>{person ? (changedOf(e) ?? here(describe(e), e)) : happened(e, app.deploys.value ?? [])}</span>
+                      <span title={e.kind.endsWith(whole) ? undefined : whole}>{person ? did(e, inventory) : happened(e, app.deploys.value ?? [])}</span>
                     </div>
                   </li>
                 );
@@ -265,9 +276,13 @@ function Everything({ desk }: { desk: Desk }) {
                 disabled={asking}
                 onClick={async () => {
                   setAsking(true);
-                  const page = await appsApi.activity(app.id, true, read.at(-1)!.seq).catch(() => []);
-                  setOlder((was) => [...was, ...page]);
-                  setEnded(page.length < EVENTS);
+                  try {
+                    const page = await appsApi.activity(app.id, true, read.at(-1)!.seq);
+                    setOlder((was) => [...was, ...page]);
+                    setEnded(page.length < EVENTS);
+                  } catch (e) {
+                    noticeFailed("Couldn't load what happened earlier", e);
+                  }
                   setAsking(false);
                 }}
               >

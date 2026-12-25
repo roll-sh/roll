@@ -16,6 +16,8 @@ export interface Notice {
   /** Something failed: said as an alert, and it stays a little longer. */
   error?: boolean;
   action?: { label: string; run: () => void };
+  /** It's being done: it stays, without a way to dismiss it, until another notice takes its place. */
+  busy?: boolean;
   /** Nobody would hear of it again: it stays until it's dismissed, and comes back after another one. */
   stays?: boolean;
 }
@@ -32,6 +34,14 @@ export function showNotice(n: Notice | null) {
   now = n ? { ...n, key: ++key } : (waiting.pop() ?? null);
   for (const f of subs) f();
 }
+let hosts = 0;
+/** A page draws them (`NoticeHost`), until what this returns is called. */
+export function drawsNotices() {
+  hosts++;
+  return () => void hosts--;
+}
+/** A failure nobody may miss: where nothing draws notices (a public page), in the browser's own box. */
+export const sayFailed = (text: string) => (hosts ? showNotice({ text, error: true }) : window.alert(text));
 /** What was just said isn't so any more. One that stays has nothing to do with that. */
 export function noticeOver() {
   if (now && !now.stays) showNotice(null);

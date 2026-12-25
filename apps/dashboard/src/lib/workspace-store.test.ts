@@ -230,7 +230,7 @@ describe("moving cards", () => {
     const outlasts = (path: string) => rolld.fetch.mock.calls.filter(([url, init]) => init?.method === "PATCH" && new URL(url).pathname === path).map(([, init]) => !!init?.keepalive);
     expect(outlasts("/v1/workspace/projects/prj_a/canvas")).toEqual([true]);
     expect(outlasts("/v1/workspace/projects/prj_a")).toEqual([false]);
-    expect(rolld.fetch.mock.calls.some(([, init]) => !init?.method && init?.keepalive)).toBe(false);
+    expect(rolld.fetch.mock.calls.some(([, init]) => init?.method === "GET" && init.keepalive)).toBe(false);
   });
 });
 

@@ -44,6 +44,22 @@ it("pages an export with search_after from the cluster's own sort text, at an in
   expect(n).toBe(2);
 });
 
+it("writes both of two documents that share an id under two routings, where a page ends between them", async () => {
+  const docs: ExportHit[] = ["north", "south", "west"].map((r, i) => ({ _index: "orders", _id: "1", _routing: r, sortText: `[5000,${i}]`, source: "{}" }));
+  const written = async (s: DiscoverState) => {
+    const all: (string | undefined)[] = [];
+    const search = async (body: Record<string, unknown> | string) => {
+      const b = (typeof body === "string" ? JSON.parse(body) : body) as { search_after?: number[]; from?: number; size: number };
+      const rest = b.search_after ? docs.filter((_, i) => i > b.search_after![1]) : docs.slice(b.from ?? 0);
+      return { hits: rest.slice(0, b.size), value: {} };
+    };
+    for await (const p of exportPages(s, search, { page: 1 })) all.push(...p.map((h) => h._routing));
+    return all;
+  };
+  expect(await written(view)).toEqual(["north", "south", "west"]);
+  expect(await written({ ...view, timeField: null })).toEqual(["north", "south", "west"]);
+});
+
 it("writes the visible columns as CSV a spreadsheet won't run, or as NDJSON with the values as the document has them", () => {
   const h: ExportHit = { _index: "logs-a", _id: "1", source: '{"message":"=HYPERLINK(\\"x\\"), \\"quoted\\"","http":{"status":500},"user":"a"}', fields: { "@timestamp": ["1764849600123"] } };
   // A byte order mark, so Excel reads UTF-8; `@timestamp` as it is, a header that reads as a call guarded.

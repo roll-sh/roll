@@ -35,6 +35,7 @@ export const EXPORT_FROM_MAX = 10_000;
 export interface ExportHit {
   _index: string;
   _id: string;
+  _routing?: string;
   /** `_source` as the answer's own text. */
   source?: string;
   /** The `sort` array as the answer's own text. */

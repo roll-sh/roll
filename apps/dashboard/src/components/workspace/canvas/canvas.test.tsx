@@ -17,14 +17,15 @@ const view = (kind: string, ref: string, name: string) => ({ kind, ref, name, su
 const at = { api: { x: 48, y: 48 }, cache: { x: 500, y: 48 } };
 const project = (role: string, id: string) =>
   ({ id, name: "shop", description: "", icon: null, role, resources: [{ kind: "service", ref: "svc_api", ...at.api }, { kind: "redis", ref: "rdb_cache", ...at.cache }] }) as unknown as WorkspaceProject;
-const ws = {
+const began = () => ({
   status: "ready",
   projects: [project("admin", "prj_mine"), project("developer", "prj_ours"), project("viewer", "prj_seen")],
   inventory: new Map([["service:svc_api", view("service", "svc_api", "api")], ["redis:rdb_cache", view("redis", "rdb_cache", "cache")]]),
   kinds: new Set(["service", "redis"]),
   spend: new Map(),
   staged: {},
-} as unknown as WorkspaceState;
+}) as unknown as WorkspaceState;
+const ws = began();
 const links = vi.hoisted(() => [] as { kind: string; ref: string }[]);
 const environments = vi.hoisted(() => [] as { name: string }[]);
 /** The kinds an app can be let only read, as the server says. */
@@ -76,6 +77,11 @@ function drag(from: Element, by: { x: number; y: number }, over: Element | null 
 }
 
 beforeEach(() => {
+  // One that ran out of time never put these back.
+  vi.useRealTimers();
+  delete ws.coming;
+  Object.assign(ws, began());
+  has.app = true;
   links.length = 0;
   environments.length = 0;
   takes.length = 0;

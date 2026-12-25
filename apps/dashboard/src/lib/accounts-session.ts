@@ -13,7 +13,7 @@ import { writeHint } from "./signed-in-hint";
 import { withReauth } from "./reauth";
 import { apiUrl } from "./roll-api";
 import { forgetSeqs } from "./secrets-seq";
-import { arrives, isLeaving, letGo, loadAnew, onOtherTab, tabOf } from "./whose-tab";
+import { arrives, isLeaving, leave, letGo, loadAnew, onOtherTab, tabOf } from "./whose-tab";
 
 /** An error from the accounts API, with its `code` (`bad_code`, `invite_invalid`, `csrf`…). */
 export class AccountsError extends Error {
@@ -34,7 +34,9 @@ export function accountsCall<T>(method: string, path: string, body?: unknown): P
 // With the operator's token kept (no person signed in), it's the caller here as on every product:
 // it invites the first person (`/dashboard/people`).
 async function callOnce<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const headers = { ...operatorHeaders(), ...(body === undefined ? {} : { "content-type": "application/json" }) };
+  // Signing out ends the person's own session, which a token sent along would stand before; and it's done though the tab is closed before roll has answered.
+  const out = path === "/signout";
+  const headers = { ...(out ? {} : operatorHeaders()), ...(body === undefined ? {} : { "content-type": "application/json" }) };
   const res = await fetch(
     apiUrl(`/v1/accounts${path}`),
     withSession({
@@ -42,6 +44,7 @@ async function callOnce<T>(method: string, path: string, body?: unknown): Promis
       headers: Object.keys(headers).length ? headers : undefined,
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
+      keepalive: out,
     }),
   );
   const text = await res.text();
@@ -87,7 +90,10 @@ export function refreshSession(): Promise<void> {
       (s) => {
         const was = whoOf(state);
         // Somebody else: nothing here goes on as them, with what it remembers of the last one.
-        if (s.status === "signed_in" && arrives(s.user.id)) return loadAnew();
+        if (s.status === "signed_in" && arrives(s.user.id)) {
+          writeHint(true); // The page that comes is drawn as signed in from the start.
+          return loadAnew();
+        }
         set(s);
         // The agents, the owner and roll code resolve the caller again when it changed, and the
         // read-your-writes seqs the last account kept go with it (lib/secrets-seq.ts).
@@ -135,12 +141,27 @@ export function acceptSignIn(answer: SignInAnswer): boolean {
 
 /** Sign out: the session and the token this browser kept both end, and `to` (this page without it) is
  *  loaded with nothing of theirs left in the tab. A sign-in only half made has nothing here yet, and
- *  its page goes on. Pressed by a person: `signOutHere`, which asks when something isn't saved. */
+ *  its page goes on. Where roll didn't do it, everything stays and this throws. Pressed by a person: `signOutHere`,
+ *  which asks when something isn't saved. */
 export async function signOut(to?: string) {
   const half = state.status === "mfa_required";
+  if (!half) leave(true);
+  await sessionApi.signout().catch(async (e) => {
+    if (half || !(e instanceof AccountsError && e.code === "csrf")) throw e;
+    // They signed in again in another tab: once more, with that session's token, if it's still them.
+    const s = await sessionApi.session();
+    if (s.status !== "signed_in") return;
+    if (s.user.id !== tabOf()) throw new Error("somebody else has signed in here since");
+    setCsrf(s.csrf);
+    await sessionApi.signout();
+  }).catch((e) => {
+    // No session there any more, or a rolld without accounts: as good as signed out.
+    if (half || state.status === "anonymous" || (e instanceof AccountsError && [401, 404].includes(e.status))) return;
+    leave(false);
+    throw e;
+  });
   if (!half) letGo();
   if (getToken()) setToken(null);
-  await sessionApi.signout().catch(() => {});
   forgetSeqs();
   set({ status: "anonymous" });
   notifyTokenChanged();
@@ -150,8 +171,9 @@ export async function signOut(to?: string) {
 if (typeof window !== "undefined") {
   // Back to a page the browser held on to as it was, with who was signed in then.
   window.addEventListener("pageshow", (e) => {
-    if (!e.persisted || !tabOf()) return;
+    if (!e.persisted) return;
     if (isLeaving()) return loadAnew();
+    if (!tabOf()) return;
     void refreshSession().then(() => whoOf(state) !== tabOf() && state.status !== "offline" && loadAnew());
   });
   onOtherTab(() => loadAnew());

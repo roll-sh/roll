@@ -63,8 +63,13 @@ test("a product that hasn't answered has its row among the resources, and one th
   again.unmount();
   // Streams turn out not to be this person's to see, which the visit after that goes by.
   render(panel(lists([view("redis", "a")], {}))).unmount();
-  render(panel(lists([view("redis", "a")], { coming: late, unread: late })));
+  const third = render(panel(lists([view("redis", "a")], { coming: late, unread: late })));
   expect(rows()).toEqual(["Redis1"]);
+  third.unmount();
+  // The same where nothing else is left to show.
+  render(panel(lists([], {}))).unmount();
+  render(panel(lists([], { coming: late, unread: late })));
+  expect(rows()).toEqual([]);
 });
 
 test("what's in no project is said once every product has answered", () => {

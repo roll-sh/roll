@@ -15,8 +15,10 @@ const DROPPED = ["roll.code.token", "roll.operator", "roll.storage.session"];
 /** What a tab takes along when somebody signs in: where they were going, and when it last loaded itself anew. */
 const ALONG = ["roll.return-to", "roll.invite-link", "roll:stale-build-reload"];
 
-/** Asked of whatever can't wait for the page to load: what was typed, a value on the clipboard. */
+/** Asked of whatever can't wait for the page to load: what was typed. */
 export const LET_GO = "roll:let-go";
+/** Asked as soon as they press "Sign out", before roll has answered: a value on the clipboard. */
+export const LEAVES = "roll:leaves";
 
 let mine: string | undefined;
 let leaving = false;
@@ -86,9 +88,15 @@ export function arrives(id: string): boolean {
 /** The last moment: what's on the page writes until then. */
 const atTheEnd = (to: string) => window.addEventListener("pagehide", () => changeHands(to), { once: true });
 
+/** Somebody signs out; false: they couldn't, and stay with what they had. */
+export function leave(yes: boolean) {
+  leaving = yes;
+  if (yes) window.dispatchEvent(new Event(LEAVES));
+}
+
 /** Empties what can't wait for the page to load. */
 export function letGo() {
-  leaving = true;
+  leave(true);
   window.dispatchEvent(new Event(LET_GO));
 }
 

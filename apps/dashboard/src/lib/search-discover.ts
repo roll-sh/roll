@@ -398,10 +398,12 @@ const contextSort = (tf: string, order: "asc" | "desc", nanos: boolean) => [
 /** The time field as epoch milliseconds in each hit's `fields`, whatever its format in `_source`. */
 export const timeValue = (tf: string) => [{ field: tf, format: "epoch_millis" }];
 
-/** `POST /<index>/_search` for the anchor itself (by id on its own index): its source, its time,
- * and its sort values for `search_after`. */
-export function anchorBody(tf: string, id: string, nanos = false): Record<string, unknown> {
-  return { size: 1, query: { ids: { values: [id] } }, sort: contextSort(tf, "desc", nanos), fields: timeValue(tf), track_total_hits: false };
+/** `POST /<index>/_search` for the anchor itself (by id on its own index, and by its routing when it
+ * has one: another document can have its id under another): its source, its time, and its sort
+ * values for `search_after`. */
+export function anchorBody(tf: string, { _id, _routing }: { _id: string; _routing?: string }, nanos = false): Record<string, unknown> {
+  const ids = { ids: { values: [_id] } };
+  return { size: 1, query: _routing ? { bool: { filter: [ids, { term: { _routing } }] } } : ids, sort: contextSort(tf, "desc", nanos), fields: timeValue(tf), track_total_hits: false };
 }
 
 /**
