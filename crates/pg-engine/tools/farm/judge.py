@@ -63,6 +63,8 @@ def case(d):
     if a == "policies":
         # (Its tables are in a schema of their own, and a script begins with RESET ALL.)
         return d["ddl"], [q for q in d["ddl"] if q.startswith("SET search_path")] + d["history"], False
+    if a == "owners":
+        return d["ddl"], d["history"], True
     if a == "kept":
         # The tables carry what the seed's sessions before this one did, and the server's plans are as old as they are.
         r, msgs = random.Random(f"kept-{d['seed']}"), []

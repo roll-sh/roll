@@ -174,7 +174,7 @@ def again(base, dst, commit):
             steps = [(int(m[1]), m[2]) for m in (re.match(r"s(\d+): (.*)", q, re.S) for q in c["msgs"])]
             d.update(sessions=[[q for i, q in steps if i == j] for j in range(max(i for i, _ in steps) + 1)], order=[i for i, _ in steps])
         else:
-            d.update(ddl=c["ddl"], msgs=c["msgs"], changes=e["area"] == "kept", ordered=e["bucket"] == "order")
+            d.update(ddl=c["ddl"], msgs=c["msgs"], changes=e["area"] in ("kept", "owners"), ordered=e["bucket"] == "order")
         out.append(d)
     out.sort(key=lambda d: (d["area"] in SESSIONS, RANK.get(d["bucket"], 9)))  # (Schedules take a minute each: those not reached stay open.)
     with open(dst, "w") as f:
