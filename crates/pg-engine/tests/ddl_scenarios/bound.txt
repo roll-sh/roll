@@ -1,6 +1,6 @@
 # Statements of every kind (s2 to s22) beside a session that changes what their tables are (s1): they wait for its
 # locks, or come after it in a transaction that has its snapshot, its plans or its own DDL from before. Each has to write
-# what the tables' definition is once it has their locks. 
+# what the tables' definition is once it has their locks.
 # The finals read every table by its heap and by its index.
 S: CREATE TABLE r(id int PRIMARY KEY); INSERT INTO r SELECT generate_series(10, 40); CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.b := coalesce(NEW.b, ''-'') || ''!''; RETURN NEW; END'
 S: CREATE TABLE t(id int, a int, b text, e int); INSERT INTO t VALUES (1, 11, 'x', 1), (2, 12, 'y', 2), (3, 13, 'z', 3), (4, 14, 'w', 4); CREATE VIEW vw AS SELECT id, a FROM t
