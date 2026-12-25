@@ -79,7 +79,7 @@ function Ask({ code, again }: { code: string; again: () => void }) {
       catalog={cli ? loaded.cli : loaded.catalog}
       clientName={request.client.name}
       scope={request.scope}
-      cli={cli ? "there" : undefined}
+      cli={cli}
       onAllow={async (a) => {
         const { pending } = await toDo(`Let ${request.client.name} in`, () => accessApi.allowDevice(request.user_code, a));
         setDone(pending ? "waits" : "allowed");
@@ -115,7 +115,7 @@ function Ask({ code, again }: { code: string; again: () => void }) {
 
 function Done({ how }: { how: "allowed" | "waits" | "denied" }) {
   const [title, text] = {
-    allowed: ["The device is signed in", "Go back to it: it carries on by itself. Revoke it any time in MCP & access."],
+    allowed: ["The device is signed in", "Go back to it: it carries on by itself. Remove it any time under Connections."],
     waits: ["The device is signed in, and waits for an admin", "It works once an admin approves it (they're mailed)."],
     denied: ["Refused", "The device isn't signed in. You can close this page."],
   }[how];

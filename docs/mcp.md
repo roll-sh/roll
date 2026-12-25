@@ -101,11 +101,11 @@ admin's approval on the specific card. See [the tool list](code/mcp.md).
 ## Connect
 
 Use the API's address: `https://api.roll.sh/v1/mcp` on roll cloud, or `http://127.0.0.1:7070/v1/mcp`
-for a local daemon. The dashboard's **MCP & access** page (`/dashboard/access`) shows each client's
-config with your address filled in.
+for a local daemon. The dashboard's **Connections** page (`/dashboard/access`) shows each client's
+config with your address filled in, under "Set it up by hand".
 
-Home's **Connect an agent** (`/dashboard`, the top bar) is the one-step way: it makes a scoped token
-with the preset and lifetime you pick and copies a setup prompt to paste into a coding agent
+**Connect an agent** (Home's and Connections' top bar) is the one-step way: it makes a scoped token
+with what it may do (full access unless you pick less) and the lifetime you pick and copies a setup prompt to paste into a coding agent
 (Claude Code, Codex, Cursor, anything with a terminal). The agent then installs the CLI, keeps
 `ROLL_API_URL` and `ROLL_TOKEN` in `~/.config/roll/agent.env` (0600) for its roll commands, adds this
 server to itself with the token as a bearer header, and checks both, with no browser sign-in. The
@@ -1147,8 +1147,8 @@ person's, in their session.
 ### With OAuth (Claude Code, Claude.ai, Cursor, VS Code, …)
 
 Add the server by its URL. The client finds roll's authorization server, registers itself, and
-opens the browser on roll's consent screen. There you see the client, choose what it may do (a
-preset, then any narrowing), and approve. The client gets a one-hour access token and a refresh
+opens the browser on roll's consent screen. There you see the client and what it gets, and approve: full access for
+an app on your computer, "Ask first" for a website, or whichever you pick. The client gets a one-hour access token and a refresh
 token. Rules that could `reveal` or `admin` anything (an `ask` too) are given only by a session
 that signed in or confirmed it's you in the last two hours: otherwise "Confirm it's you" first
 (docs/permissions.md, "Step-up").
@@ -3506,8 +3506,9 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
   false`. `roll login`'s tokens are always bound.
 - Codes are good for one minute, once. Access tokens (`rlo_`) last an hour. Refresh tokens (`rlf_`)
   rotate on every use, and a used one fails; a connection expires 30 days after its last refresh.
-- `scope` (`read-only`, `agent`, `project`, `development`, `previews`, `full`) picks the preset the
-  consent screen starts from. The user decides what's granted, and the consent screen is the only
+- `scope` (`read-only`, `agent`, `project`, `development`, `previews`, `full`) is what the
+  consent screen starts from when it names something narrower than full access (docs/permissions.md,
+  "Presets", has the rule). The user decides what's granted, and the consent screen is the only
   place a connection's rules come from: a client can't widen them. A consent or a step-up whose
   rules `reveal` or `admin` on any product (or reach roll secrets' step-up environments) needs a
   fresh session, 403 `reauth_required` otherwise (`Access::needs_step_up`).
@@ -3594,7 +3595,7 @@ project, is theirs to make).
 ### Connect your site
 
 A website lets its people connect roll with no app to make, nothing to register and no secret. The
-dashboard's **MCP & access → Connect a site** (`/dashboard/access/site`) shows what they'll see and
+dashboard's **Connections → Connect a website** (`/dashboard/access/site`) shows what they'll see and
 gives the one file that does it; it saves nothing.
 
 - **The `client_id` is the site's address**: `https://acme.com`, with or without the slash (http on

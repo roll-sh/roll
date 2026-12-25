@@ -25,7 +25,7 @@ const Body = onDemand(() => import("./connect-agent-body").then((m) => m.Connect
  * it in the prompt; the token is in no other place, and gone from here when the popup closes.
  * `prominent`: nothing is connected yet, so this is the bar's first button.
  */
-export function ConnectAgentPopover({ prominent, openAtOnce, focusAtOnce }: { prominent: boolean; openAtOnce: boolean; focusAtOnce: boolean }) {
+export function ConnectAgentPopover({ prominent, footer, openAtOnce, focusAtOnce }: { prominent: boolean; footer: boolean; openAtOnce: boolean; focusAtOnce: boolean }) {
   // Pressed on the light button before this code arrived: open from the start.
   const [open, setOpen] = useState(openAtOnce);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -71,15 +71,15 @@ export function ConnectAgentPopover({ prominent, openAtOnce, focusAtOnce }: { pr
           <Suspense fallback={<BodyLoading />}>
             <Body key={turn} popup={popup} loaded={loaded} onLoaded={setLoaded} />
           </Suspense>
-          <Link
+          {footer && <Link
             href="/dashboard/access"
             onClick={() => toggle(false)}
             className="flex items-center gap-2 border-t border-line px-4 py-2.5 text-[11.5px] text-muted transition-colors duration-150 hover:text-fg"
           >
             <KeyRound className="size-3.5 text-subtle" />
-            Tokens, approvals and the audit log
+            Everything that&apos;s connected
             <ArrowUpRight className="ml-auto size-3.5 text-subtle" />
-          </Link>
+          </Link>}
         </PopoverPopup>
       </Popover>
     </AgentsLayer>

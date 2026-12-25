@@ -4,6 +4,6 @@ import { pageHead } from "@/lib/head";
 
 /** The permission builder: a new scoped token. */
 export const Route = createFileRoute("/dashboard/access/new")({
-  head: () => pageHead({ title: "New token · MCP & access" }),
+  head: () => pageHead({ title: "New token · Connections" }),
   component: NewToken,
 });

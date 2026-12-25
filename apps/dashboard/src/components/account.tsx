@@ -956,7 +956,7 @@ function Sessions() {
           <span className="text-[11.5px] text-subtle">
             Tokens and app connections keep working: check them on{" "}
             <Link href="/dashboard/access" className="text-accent hover:underline">
-              MCP &amp; access
+              Connections
             </Link>
             .
           </span>

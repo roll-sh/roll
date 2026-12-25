@@ -47,6 +47,7 @@ vi.mock("@/lib/access-api", async (orig) => ({
     update: (id: string, patch: Partial<Grant>) => update(id, patch).then(() => Object.assign(grant, patch)),
     forget: (id: string, approval: string) => forget(id, approval),
     policy: async () => null,
+    catalog: async () => ({ presets: [] }),
   },
 }));
 vi.mock("@/lib/workspace-resources", () => ({
@@ -58,22 +59,23 @@ vi.mock("@/lib/workspace-store", () => ({ useWorkspace: () => workspace }));
 vi.mock("../link", () => ({ Link: ({ children, href }: { children: React.ReactNode; href: string }) => <a href={href}>{children}</a> }));
 vi.mock("./shell", async (orig) => ({ ...(await orig<typeof import("./shell")>()), AccessShell: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
 
-/** A token's page: what it may do and for a while by name (taking a while back), what it's asked lately, and revoking it there. */
+/** A connection's page: what it may do and for a while by name (taking a while back), what it did lately, and removing it there. */
 describe("the token page", () => {
-  it("shows the token's rules and requests, and revokes it", async () => {
+  it("shows the token's rules and what it did, and removes it", async () => {
     render(<TokenPage id="tok_1" />);
-    expect(await screen.findByText("Reads billing.")).toBeTruthy();
+    expect((await screen.findAllByText("Reads billing.")).length).toBeGreaterThan(0);
     expect(await screen.findByText("Changes billing. Reading isn't part of it.")).toBeTruthy();
-    expect((await screen.findByText("Refused")).parentElement?.textContent).toBe("ci tried to delete a Postgres database. Refused");
+    expect((await screen.findByText("Refused")).parentElement?.textContent).toBe("Tried to delete a Postgres database. Refused");
     // What an agent with it is offered over MCP.
+    await userEvent.click(screen.getByRole("button", { name: /^Details/ }));
     expect(await screen.findByText(/offered 2 tools \(1 that change things\)/)).toBeTruthy();
     expect(screen.getByRole("link", { name: "Everything it did" }).getAttribute("href")).toBe("/dashboard/access/audit?grant=tok_1");
     vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
     await userEvent.click(screen.getByRole("button", { name: "Take back" }));
     await waitFor(() => expect(forget).toHaveBeenCalledWith("tok_1", "apr_9"));
-    await userEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    await userEvent.click(screen.getByRole("button", { name: "Remove" }));
     expect(revoke).not.toHaveBeenCalled();
-    await userEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    await userEvent.click(screen.getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(revoke).toHaveBeenCalledWith("tok_1"));
   });
 
@@ -92,6 +94,7 @@ describe("the token page", () => {
 
   it("tightens the token to what it used, in one click", async () => {
     render(<TokenPage id="tok_1" />);
+    await userEvent.click(await screen.findByRole("button", { name: /^Details/ }));
     await userEvent.click(await screen.findByRole("button", { name: "See what it used" }));
     expect(await screen.findByText(/From 12 requests over 30 days/)).toBeTruthy();
     await userEvent.click(screen.getByRole("button", { name: "Apply these rules" }));

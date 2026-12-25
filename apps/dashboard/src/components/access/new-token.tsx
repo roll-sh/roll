@@ -57,7 +57,7 @@ export function NewToken() {
   }, []);
 
   const rules = rulesOfChoice(choice);
-  const tabs = tabsFor("full", catalog?.presets ?? []);
+  const tabs = tabsFor(null, catalog?.presets ?? []);
   const ipList = ips.split(/[\s,]+/).filter(Boolean);
   const rate = parseRate(rateText);
   const rateCap = policy?.max_rate_per_minute ?? null;

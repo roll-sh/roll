@@ -61,107 +61,59 @@ const Builder = onDemand(() => import("./builder").then((m) => m.Builder));
 const LATER = [Builder];
 
 const NOBODY: Person[] = [];
+const NO_GRANTS: Grant[] = [];
 
 type Finding = Checkup["findings"][number]["kind"];
 /** What "Needs attention" says about each token on the page: its row doesn't say it again. */
 const SaidAbove = createContext<ReadonlyMap<string, ReadonlySet<Finding>>>(new Map());
 
+/** What a person chose when they connected it, or can't act on: full access and a long life are no concern of their own. */
+const CHOSEN = new Set<Checkup["findings"][number]["kind"]>(["everything", "never_expires", "narrower", "over_cap", "no_sponsor"]);
+const worthIt = (list: Checkup[]) => byConcern(list.flatMap((c) => { const findings = c.findings.filter((f) => !CHOSEN.has(f.kind)); return findings.length ? [{ ...c, findings }] : []; }));
+
 /**
- * `/dashboard/access`: what waits for you, then every token and connection with what it may do, then
- * how to connect a client. What holds for everyone is on its own tab (`policy-page.tsx`).
+ * What's worth a look about every connection, above the log of what they did: the checkup's findings
+ * and their fixes, what's unusual, and who did how much. Nothing when there's nothing.
  */
-export function AccessOverview() {
-  useWarm(LATER, true);
-  // The list pages and searches on the server; only the page shown is polled.
-  const [typed, setTyped] = useState("");
-  const search = useSettled(typed.trim());
-  const [cursors, setCursors] = useState<string[]>([]);
-  const after = cursors.at(-1);
-  const { data: page, error, refresh } = usePoll(() => accessApi.tokens({ ...tokenSearch(search), status: ACTIVE, after }), 10_000, `${search}\n${after ?? ""}`);
+export function WorthALook() {
   const { data: me } = usePoll(() => accessApi.me(), 60_000);
   const checkup = usePoll(() => ifMine(accessApi.checkup), 60_000);
   const activity = usePoll(() => ifMine(accessApi.activity), 60_000);
   const alerts = usePoll(() => ifMine(accessApi.latestAlerts), 60_000);
-  // Machine clients: every one for the operator, a person's own for them (a token is refused: the
-  // panel stays hidden). Their grants are listed with them, not among the tokens.
-  const machines = usePoll(() => ifMine(accessApi.machineClients), 30_000);
   const [allConcerns, setAllConcerns] = useState(false);
-  const concerns = useMemo(() => byConcern(checkup.data?.tokens ?? []).slice(0, allConcerns ? undefined : 3), [checkup.data, allConcerns]);
-  const saidAbove = useMemo(() => new Map(concerns.map((c) => [c.grant.id, new Set(c.findings.map((f) => f.kind))])), [concerns]);
-  const machineGrants = new Set((machines.data ?? []).map((c) => c.grant.id));
+  const found = useMemo(() => worthIt(checkup.data?.tokens ?? []), [checkup.data]);
+  const concerns = allConcerns ? found : found.slice(0, 3);
   return (
-    <SaidAbove.Provider value={saidAbove}>
-    <AccessShell tab="overview">
-      <div className="space-y-6">
-        {me?.locked === false && (
-          <p className="rounded-lg border border-line bg-panel px-4 py-3 text-[13px] text-muted">
-            This daemon is open (no <code className="font-mono">ROLL_ADMIN_TOKEN</code>): tokens keep well-behaved clients to their
-            rules, but anything on this machine can call the API as the operator. Set <code className="font-mono">ROLL_ADMIN_TOKEN</code>{" "}
-            for tokens to protect anything.
-          </p>
-        )}
-        <WaitingPanel />
-        <Unread
-          reads={[
-            { what: "your tokens and connections", error, refresh, shown: page !== null },
-            { what: "what needs attention", ...checkup, shown: checkup.data !== null },
-            { what: "machine clients", ...machines, shown: machines.data !== null },
-            { what: "agent activity", ...activity, shown: activity.data !== null },
-            { what: "alerts", ...alerts, shown: alerts.data !== null },
-          ]}
+    <>
+      {me?.locked === false && (
+        <p className="rounded-lg border border-line bg-panel px-4 py-3 text-[13px] text-muted">
+          This daemon is open (no <code className="font-mono">ROLL_ADMIN_TOKEN</code>): tokens keep well-behaved clients to their
+          rules, but anything on this machine can call the API as the operator. Set <code className="font-mono">ROLL_ADMIN_TOKEN</code>{" "}
+          for tokens to protect anything.
+        </p>
+      )}
+      <Unread
+        reads={[
+          { what: "what needs attention", ...checkup, shown: checkup.data !== null },
+          { what: "agent activity", ...activity, shown: activity.data !== null },
+          { what: "alerts", ...alerts, shown: alerts.data !== null },
+        ]}
+      />
+      {checkup.data && (found.length > 0 || !!checkup.data.policy?.length) && (
+        <Attention
+          shown={concerns}
+          tokens={NO_GRANTS}
+          more={found.length - concerns.length}
+          showAll={() => setAllConcerns(true)}
+          computedAt={checkup.data.computed_at}
+          dead={checkup.data.policy?.length ?? 0}
+          refresh={checkup.refresh}
         />
-        {checkup.data && (checkup.data.tokens.length > 0 || !!checkup.data.policy?.length) && (
-          <Attention
-            shown={concerns}
-            tokens={page?.tokens ?? []}
-            more={checkup.data.tokens.length - concerns.length}
-            showAll={() => setAllConcerns(true)}
-            computedAt={checkup.data.computed_at}
-            dead={checkup.data.policy?.length ?? 0}
-            refresh={async () => {
-              await Promise.all([refresh(), checkup.refresh()]);
-            }}
-          />
-        )}
-        {page === null ? (
-          !error && <Connecting />
-        ) : (
-          <Grants
-            page={{ ...page, tokens: page.tokens.filter((g) => !machineGrants.has(g.id)) }}
-            typed={typed}
-            search={search}
-            onSearch={(t) => {
-              setTyped(t);
-              setCursors([]);
-            }}
-            pageNo={cursors.length + 1}
-            newer={cursors.length > 0 ? () => setCursors((c) => c.slice(0, -1)) : undefined}
-            older={page.next ? () => setCursors((c) => [...c, page.next as string]) : undefined}
-            refresh={refresh}
-          />
-        )}
-        {me?.kind === "user" && (
-          <p className="text-[12px] text-muted">
-            Your tokens and connections act as you: they reach what your account does (roll code, agents, your projects and your search clusters), never
-            more, and their approvals come to you.
-          </p>
-        )}
-        <ConnectPanel />
-        <McpServers admin={me?.kind === "operator"} />
-        {machines.data && (
-          <MachineClients
-            clients={machines.data}
-            refresh={async () => {
-              await Promise.all([refresh(), machines.refresh()]);
-            }}
-          />
-        )}
-        <Workloads />
-        {activity.data && activity.data.calls > 0 && <AgentActivity activity={activity.data} />}
-        {alerts.data && alerts.data.length > 0 && <Alerts list={alerts.data} />}
-      </div>
-    </AccessShell>
-    </SaidAbove.Provider>  );
+      )}
+      {alerts.data && alerts.data.length > 0 && <Alerts list={alerts.data} />}
+      {activity.data && activity.data.calls > 0 && <AgentActivity activity={activity.data} />}
+    </>
+  );
 }
 
 /** One client at a time: its config with the server's address, OAuth first. */
@@ -311,8 +263,8 @@ export function ConnectPanel({ token }: { token?: string }) {
         )}
         {!token && (
           <p className="text-[12px] text-subtle">
-            With OAuth you choose what the client may do when it connects, and can narrow or revoke it here. For CI or a client
-            without OAuth, <Link href="/dashboard/access/new" className="text-accent hover:underline">make a token</Link> and send it as{" "}
+            You choose what it may do when it connects, and can change or remove it here. For CI, or a client that can&apos;t open a
+            browser, <Link href="/dashboard/access/new" className="text-accent hover:underline">make a key</Link> and send it as{" "}
             <code className="font-mono">Authorization: Bearer</code>.
           </p>
         )}
@@ -506,7 +458,7 @@ const ACTIVE = ACTIVE_TOKENS;
 const OLD: TokenState[] = ["revoked", "expired"];
 
 /** `value` once it has stopped changing for `ms`: a search is asked of the server as typing pauses. */
-function useSettled(value: string, ms = 250): string {
+export function useSettled(value: string, ms = 250): string {
   const [settled, setSettled] = useState(value);
   useEffect(() => {
     const t = setTimeout(() => setSettled(value), ms);
@@ -516,7 +468,7 @@ function useSettled(value: string, ms = 250): string {
 }
 
 /** Newer and older pages of a list the server pages. */
-function Pager({ newer, older }: { newer?: () => void; older?: () => void }) {
+export function Pager({ newer, older }: { newer?: () => void; older?: () => void }) {
   if (!newer && !older) return null;
   return (
     <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-2.5">
@@ -530,87 +482,8 @@ function Pager({ newer, older }: { newer?: () => void; older?: () => void }) {
   );
 }
 
-function Grants(props: {
-  page: TokenPage;
-  typed: string;
-  search: string;
-  onSearch: (typed: string) => void;
-  pageNo: number;
-  newer?: () => void;
-  older?: () => void;
-  refresh: () => Promise<void>;
-}) {
-  const { page, typed, search, onSearch, pageNo, newer, older, refresh } = props;
-  const live = page.tokens;
-  const [showOld, setShowOld] = useState(false);
-  // Nothing live on the first page of everything: whether anything was ever made, asked once.
-  const empty = live.length === 0 && !typed && pageNo === 1;
-  const [anyOld, setAnyOld] = useState<boolean | null>(null);
-  useEffect(() => {
-    if (empty) void accessApi.tokens({ status: OLD, limit: 1 }).then((p) => setAnyOld(p.tokens.length > 0), () => setAnyOld(false));
-  }, [empty]);
-  if (empty && anyOld === false) {
-    return (
-      <EmptyPanel>
-        <ShieldCheck className="size-6 text-muted" />
-        <h2 className="text-[15px] font-medium">No tokens or connections yet</h2>
-        <p className="max-w-md text-[13px] text-muted">
-          A token gives an agent, a CI job or a script exactly what you choose: which products, which projects, which actions, and
-          for how long. Connections from MCP clients show up here too.
-        </p>
-        <Link href="/dashboard/access/new" className={btn}>
-          Make a token
-        </Link>
-      </EmptyPanel>
-    );
-  }
-  const soon = expiringSoon(live);
-  const paged = pageNo > 1 || !!older;
-  return (
-    <Panel title="Tokens and connections" aside={<span className="font-mono text-[12px] text-subtle">{paged ? `page ${pageNo}` : `${live.length} active`}</span>}>
-      <div className="border-b border-line px-5 py-2.5">
-        <input
-          value={typed}
-          onChange={(e) => onSearch(e.target.value)}
-          placeholder="Search by name, id or hint, or paste a token to find it"
-          aria-label="Search tokens"
-          spellCheck={false}
-          autoComplete="off"
-          className={`${input} w-full text-[12px]`}
-        />
-        {typed && live.length === 0 && <p className="mt-2 text-[12px] text-subtle">No live token matches.</p>}
-      </div>
-      {soon.length > 0 && (
-        <p className="border-b border-line px-5 py-2.5 text-[12px] text-muted">
-          {soon.length === 1 ? "One expires" : `${soon.length} expire`} within a week:{" "}
-          {soon.map((g, i) => (
-            <span key={g.id}>
-              {i > 0 && ", "}
-              <b className="font-medium text-fg">{g.name}</b> {relative(g.expires_at)}
-            </span>
-          ))}
-          . Edit one to give it longer, or let it go.
-        </p>
-      )}
-      <ul className="divide-y divide-line">
-        {live.map((g) => (
-          <GrantRow key={g.id} g={g} refresh={refresh} />
-        ))}
-      </ul>
-      <Pager newer={newer} older={older} />
-      <div className="border-t border-line">
-        <button onClick={() => setShowOld((s) => !s)} aria-expanded={showOld} className="flex w-full items-center gap-1.5 px-5 py-2.5 text-[12px] text-subtle hover:text-fg">
-          <ChevronRight className={`size-3.5 transition-transform duration-150 ${showOld ? "rotate-90" : ""}`} />
-          Revoked or expired
-        </button>
-        {showOld && <OldGrants key={search} search={search} />}
-      </div>
-    </Panel>
-  );
-}
-
 /** The revoked and expired ones, a page at a time, searched as the list is: asked only while open. */
-function OldGrants({ search }: { search: string }) {
+export function OldGrants({ search }: { search: string }) {
   const [cursors, setCursors] = useState<string[]>([]);
   const after = cursors.at(-1);
   const { data, error, refresh } = usePoll(() => accessApi.tokens({ ...tokenSearch(search), status: OLD, after, limit: 100 }), 30_000, after ?? "");
@@ -631,7 +504,7 @@ function OldGrants({ search }: { search: string }) {
 
 /** Workload tokens live: each a workload's for minutes (a CI job that proved who it is), listed
  * apart from the tokens people make. Nothing shows when there are none. */
-function Workloads() {
+export function Workloads() {
   const { data, error, refresh } = usePoll(() => ifMine(() => accessApi.workloads({ status: ACTIVE })), 30_000);
   const live = data?.tokens ?? [];
   if (live.length === 0) return <Unread reads={[{ what: "workload tokens", error, refresh, shown: data !== null }]} />;

@@ -33,7 +33,7 @@ export function PersonAvatar({ name, size = 22 }: { name: string; size?: number 
 
 /**
  * Who's signed in, at the foot of the sidebar (Linear's account row): a menu that opens upward
- * with the owner to work as (admins can be any), MCP and access (tokens, approvals, the audit log;
+ * with the owner to work as (admins can be any), Connections (tokens, approvals, the audit log;
  * Home's "Connect an agent" makes a new one), the agents' settings and signing out.
  */
 /** Signing out: the token this browser kept and the session, both (the account menu and ⌘K). */
@@ -154,7 +154,7 @@ export function AccountMenu() {
           {billing.status === "ready" && <span className="ml-auto font-mono text-[11px] text-subtle tabular-nums">{formatUsd(billing.summary.usage_usd)}</span>}
         </Link>
         <Link href="/dashboard/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
-          <KeyRound className="size-3.5" /> MCP &amp; access
+          <KeyRound className="size-3.5" /> Connections
         </Link>
         <button
           onClick={() => {

@@ -122,7 +122,7 @@ function ExpressSetup({ req }: { req: AuthorizeRequest }) {
       <p className="text-[13px] leading-relaxed text-muted">
         Approving lets Claude register your Claude organization&apos;s issuer with roll. From then on, its members connect to roll without a
         consent screen, each as their own roll account (found by their Claude account&apos;s email), and only in the domains below. You can
-        remove it any time under MCP &amp; access, Enterprise sign-in.
+        remove it any time under Connections, Rules for your team.
       </p>
       <label className="block space-y-1.5">
         <span className="block text-[12px] text-subtle">Email domains it vouches for (your company&apos;s, never a public one)</span>
@@ -211,7 +211,8 @@ function Ask({ req }: { req: AuthorizeRequest }) {
       catalog={catalog}
       clientName={client.name}
       scope={req.scope}
-      cli={cli ? "here" : undefined}
+      here={!leavesForSite(req.redirect_uri)}
+      cli={cli}
       head={{ title: `Connect ${client.name} to roll`, sub: `It will act as ${actsAs}, and only do what you allow.`, asking }}
       notice={<NotRolls client={client} />}
       foot={<About client={client} redirect={req.redirect_uri} />}
@@ -279,7 +280,7 @@ function Connected({ client, asking, redirect }: { client: OAuthClient; asking: 
   return (
     <div>
       <Head title={`${client.name} is connected`} sub={site ? `Taking you back to ${returnsTo(redirect)}…` : `Go back to ${client.name}. You can close this tab.`} step="done" asking={asking} />
-      <p className="text-[13px] leading-relaxed text-muted">See what it does, change what it can do or remove it any time in MCP &amp; access.</p>
+      <p className="text-[13px] leading-relaxed text-muted">See what it does, or change or remove it, under Connections.</p>
       {stuck && (
         <a href={redirect} className={`arrive ${cardButton} mt-4 w-full`}>
           <ExternalLink className="size-4" /> Nothing happened? Open {client.name}

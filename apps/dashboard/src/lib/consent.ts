@@ -55,33 +55,53 @@ export function plainRules(rules: Rule[], askOtherwise = false): PlainRules {
 }
 
 /** The consent screen's short names for the presets it offers as tabs. */
-const TAB: Record<string, string> = { "read-only": "Read only", agent: "Read and write", development: "Development only", previews: "Previews only", "as-you": "Works as you", developer: "Ask me first", full: "Full access" };
+const TAB: Record<string, string> = { "read-only": "Read only", agent: "Ask first", development: "Development only", previews: "Previews only", developer: "Ask first", full: "Full access" };
 export const tabName = (p: Preset) => TAB[p.id] ?? p.name;
 
 /**
- * The tabs a consent offers: read only and read and write, and whatever else the client asked for.
- * One project is a place, not a kind of access: it's read and write with the project picked below.
+ * The presets a client's `scope` names. One that names every preset roll advertises (some clients
+ * ask for whatever they find) asks for none of them. One project is a place, not a kind of access.
  */
-export function tabsFor(scope: string | null | undefined, presets: Preset[]): Preset[] {
-  const asked = (scope ?? "").split(/\s+/);
-  const ids = ["read-only", "agent", ...presets.map((p) => p.id).filter((id) => asked.includes(id) && id !== "project")];
+function askedFor(scope: string | null | undefined, presets: Preset[]): Preset[] {
+  const words = (scope ?? "").split(/\s+/);
+  const open = presets.filter((p) => !p.cli_only);
+  const asked = presets.filter((p) => words.includes(p.id));
+  return open.length > 1 && open.every((p) => asked.includes(p)) ? [] : asked.filter((p) => p.id !== "project");
+}
+
+/** The tabs a consent offers: full access, ask first (roll's own CLI has its own) and read only, and whatever else the client asked for. */
+export function tabsFor(scope: string | null | undefined, presets: Preset[], cli = false): Preset[] {
+  const ids = ["full", cli ? "developer" : "agent", "read-only", ...askedFor(scope, presets).map((p) => p.id)];
   const tabs = [...new Set(ids)].flatMap((id) => presets.find((p) => p.id === id) ?? []);
   return tabs.length ? tabs : presets.slice(0, 1);
 }
 
-/** `roll login`'s tabs: its own two, and whatever else it asked for (`--scope`). */
-export function cliTabs(scope: string | null | undefined, presets: Preset[]): Preset[] {
-  const asked = (scope ?? "").split(/\s+/);
-  const tabs = presets.filter((p) => p.id === "as-you" || p.id === "developer" || (asked.includes(p.id) && p.id !== "project"));
-  return tabs.sort((a, b) => Number(b.id === "as-you") - Number(a.id === "as-you") || Number(b.id === "developer") - Number(a.id === "developer"));
+/**
+ * What a consent starts from. An app whose answer stays on this very computer (`here`) works as its
+ * person from the first yes: full access, unless it asked for something narrower. A site, and a code
+ * anybody can send, start from asking first, whatever they ask for: full access is a click there.
+ * `waits`: whether rules would wait for an admin; full access never starts there when it would.
+ */
+export function startOf(scope: string | null | undefined, presets: Preset[], from: { here: boolean; cli?: boolean }, waits: (rules: Rule[]) => boolean = () => false): Preset | null {
+  const tabs = tabsFor(scope, presets, from.cli);
+  const full = tabs.find((p) => p.id === "full");
+  const first = tabs.find((p) => p.id === (from.cli ? "developer" : "agent"));
+  const narrower = askedFor(scope, presets).find((p) => p !== full && p !== first);
+  if (narrower) return narrower;
+  return (from.here && full && !waits(rulesIn(full, "")) ? full : first) ?? tabs[0] ?? null;
 }
 
-/** What `roll login`'s two choices mean: their rules, line by line, would say less than they do. */
+/** What a preset means in one line, where its lines one by one would say less, or too much. */
+const IN_SHORT: Record<string, string> = {
+  full: "Works as you. It can make, change, deploy and delete things, read secrets and manage people, without asking again.",
+  agent: "Makes and changes things. Asks you before it deletes, deploys or opens secrets.",
+  developer: "Opens and changes what isn't protected. Asks you before it pushes, deploys, deletes or changes production.",
+  "read-only": "Looks at what you have, and changes nothing.",
+};
+export const inShort = (p: Preset) => IN_SHORT[p.id] ?? p.description;
+
+/** What roll's CLI asks about first: its rules, line by line, would say less than they do. */
 export const CLI_WORDS: Record<string, Pick<PlainRules, "can" | "asks">> = {
-  "as-you": {
-    can: ["Reads, changes, pushes and deploys wherever you can, production too"],
-    asks: "Asks you before it deletes, puts a folder from this computer into production, opens a protected environment, or changes members, tokens or settings",
-  },
   developer: {
     can: ["Opens and changes what isn't protected"],
     asks: "Asks you in the browser before a push, a deploy, a delete or a change to production, whether you typed it or an agent did",
@@ -131,7 +151,7 @@ export function returnsTo(uri: string): string {
   }
 }
 
-/** Whether the browser leaves for a site; an app on the computer takes over and this tab stays. */
+/** Whether the browser leaves for a site, so the answer leaves this computer; an app on the computer takes over and this tab stays. */
 export const leavesForSite = (uri: string) => uri.startsWith("https://");
 
 /** Whose a client is, for the "not affiliated" line: the address that publishes it (whoever controls it does), or nobody roll can name. */

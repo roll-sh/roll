@@ -22,6 +22,8 @@ export const RESERVED_NAMES = [
   "feed",
   "install.sh",
   "install.ps1",
+  // What an agent reads to connect itself (`/SKILL.md`).
+  "skill.md",
   // Web conventions.
   "api",
   "robots.txt",

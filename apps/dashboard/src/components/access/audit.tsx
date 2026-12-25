@@ -13,6 +13,7 @@ import { wentOf } from "../resource/mcp_upstream/words";
 import { btn, Connecting, EmptyPanel, ErrorNote, input } from "../ui";
 import { Find, FoundThing, Letter } from "./find";
 import { Sentence, useNames, usePeople, type Person } from "./names";
+import { WorthALook } from "./overview";
 import { AccessShell, clock, Unread } from "./shell";
 import { Sinks } from "./sinks";
 import { usePoll } from "./use-access";
@@ -248,6 +249,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
   return (
     <AccessShell tab="audit">
       <div className="space-y-4">
+        {!grant && !product && !resource && <WorthALook />}
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <Find
