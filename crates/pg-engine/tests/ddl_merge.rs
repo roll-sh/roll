@@ -553,6 +553,8 @@ fn two_changes_of_the_clusters_catalogs_that_dont_go_together_leave_one() {
             let (mut a, mut b) = (srv.connect("one"), srv.connect(from));
             run(&mut a, "BEGIN");
             run(&mut a, mine);
+            // (A DROP ROLE beside a reference to the role waits for it.)
+            run(&mut b, "SET lock_timeout = '100ms'");
             let theirs = ask(&mut b, theirs);
             let mut said = String::new();
             for sql in std::iter::once(between).chain(last.split("; ")).filter(|s| !s.is_empty()) {

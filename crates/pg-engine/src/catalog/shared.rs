@@ -214,14 +214,9 @@ impl SharedCatalog {
     /// Whether something is left to a role, an owner's or a grantee's, that one side dropped while the
     /// other began to refer to it.
     fn dangling(&self, mine: &SharedCatalog, theirs: &SharedCatalog) -> bool {
+        // (The locks on roles keep the two apart (`sharedlocks`): this is what stays if they don't.)
         let gone = |r: u32| !self.roles.contains_key(&r) && (mine.roles.contains_key(&r) || theirs.roles.contains_key(&r));
-        (self.databases.values().filter_map(|d| d.owner))
-            .chain(self.tablespaces.values().map(|t| t.owner))
-            .chain(self.subscriptions.values().map(|s| s.owner))
-            .chain(self.members.iter().flat_map(|m| [m.role, m.member, m.grantor]))
-            .chain(self.role_settings.iter().map(|s| s.role))
-            .chain(self.acls.iter().flat_map(|a| a.acl.iter().flat_map(|i| [i.grantee, i.grantor])))
-            .any(gone)
+        self.roles_named().any(gone)
     }
 
     /// Three-way merge: what `mine` changed since `base`, applied to `theirs` (a newer version
@@ -301,6 +296,16 @@ impl SharedCatalog {
             tablespaces,
             subscriptions,
         })
+    }
+
+    /// The roles its entries refer to.
+    fn roles_named(&self) -> impl Iterator<Item = u32> {
+        (self.members.iter().flat_map(|m| [m.role, m.member, m.grantor]))
+            .chain(self.role_settings.iter().map(|s| s.role))
+            .chain(self.acls.iter().flat_map(|a| a.acl.iter().flat_map(|i| [i.grantee, i.grantor])))
+            .chain(self.tablespaces.values().map(|t| t.owner))
+            .chain(self.subscriptions.values().map(|x| x.owner))
+            .chain(self.databases.values().filter_map(|d| d.owner))
     }
 
     /// FNV-1a of the serialised form: whether a transaction changed its copy.
