@@ -77,13 +77,28 @@ const ROLE_CLASS: u32 = 1260;
 /// pg_auth_members (role memberships, shared).
 pub(super) const AUTH_MEMBERS_CLASS: u32 = 1261;
 
-/// Whether `oid` is a user type of `c`: an enum, composite, range, multirange or domain.
-fn before_has_type(c: &Catalog, oid: u32) -> bool {
-    c.enums.contains_key(&oid)
-        || c.composites.contains_key(&oid)
-        || c.ranges.contains_key(&oid)
-        || c.domains.contains_key(&oid)
-        || c.ranges.values().any(|r| r.multi_oid == oid)
+/// The user type of `c` that goes when `oid` does, which DROP TYPE locks: itself, an array's element
+/// type, a multirange's range type. (None: a built-in type, or one `c` doesn't have.)
+fn type_behind(c: &Catalog, oid: u32) -> Option<u32> {
+    if oid < crate::catalog::FIRST_USER_OID {
+        return None;
+    }
+    if c.enums.contains_key(&oid) || c.composites.contains_key(&oid) || c.ranges.contains_key(&oid) || c.domains.contains_key(&oid) || c.base_types.contains_key(&oid) {
+        return Some(oid);
+    }
+    (c.enums.values().map(|e| (e.oid, [e.array_oid, 0, 0])))
+        .chain(c.composites.values().map(|t| (t.oid, [t.array_oid, 0, 0])))
+        .chain(c.domains.values().map(|d| (d.oid, [d.array_oid, 0, 0])))
+        .chain(c.base_types.values().map(|b| (b.ty.oid, [b.ty.array_oid, 0, 0])))
+        .chain(c.ranges.values().map(|r| (r.oid, [r.array_oid, r.multi_oid, r.multi_array_oid])))
+        .find(|(_, of)| of.contains(&oid))
+        .map(|x| x.0)
+        // (A table's or view's row type.)
+        .or_else(|| {
+            let (schema, name, _) = c.user_type_name(oid)?;
+            let rel = c.relation_entry(schema, name)?.1;
+            c.tables.get(&rel).map(|t| t.rowtype).or_else(|| c.views.get(&rel).map(|v| v.rowtype))
+        })
 }
 
 thread_local! {
@@ -928,6 +943,28 @@ impl<'c, 'a> Ddl<'c, 'a> {
             add(NAMESPACE_CLASS, d.schema);
             add(TYPE_CLASS, d.parent.or(d.base_domain).unwrap_or_else(|| ty(&d.base)));
         }
+        for (oid, c) in self.cat.composites.iter() {
+            let was = before.composites.get(oid);
+            if was.is_some_and(|b| Arc::ptr_eq(b, c)) {
+                continue;
+            }
+            if was.is_none() {
+                add(NAMESPACE_CLASS, c.schema);
+            }
+            let domains = |c: &Catalog, f: &str| c.composite_domains.get(oid).and_then(|d| d.get(f).copied());
+            for (f, t) in &c.fields {
+                let d = domains(&self.cat, f);
+                if !was.is_some_and(|w| w.fields.iter().any(|(n, x)| n == f && x == t) && domains(&before, f) == d) {
+                    add(TYPE_CLASS, d.unwrap_or_else(|| ty(t)));
+                }
+            }
+        }
+        for (oid, r) in self.cat.ranges.iter() {
+            if !before.ranges.contains_key(oid) {
+                add(NAMESPACE_CLASS, r.schema);
+                add(TYPE_CLASS, r.subtype_domain.unwrap_or_else(|| ty(&r.subtype)));
+            }
+        }
         // The functions and relations (a sequence, by its name's regclass) a new default calls.
         // (A constant, and a serial column's own sequence made with it, refer to nothing.)
         let mut cat = None;
@@ -966,7 +1003,12 @@ impl<'c, 'a> Ddl<'c, 'a> {
             add(FDW_CLASS, sv.fdw);
         }
         // (Types made with this command's objects, a table's row type, aren't others'.)
-        refs.retain(|(class, o)| *class != TYPE_CLASS || before_has_type(&before, *o));
+        let mut refs: Vec<(u32, u32)> = refs
+            .into_iter()
+            .filter_map(|(class, o)| if class == TYPE_CLASS { type_behind(&before, o).map(|t| (class, t)) } else { Some((class, o)) })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        refs.retain(|r| seen.insert(*r));
         // (But a new table's row type: its array type's dependency on it locks it.)
         let mut made: Vec<(u32, u32)> = Vec::new();
         for (oid, _, t) in before.tables.changes(&self.cat.tables) {
@@ -988,7 +1030,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             let now = self.ctx.catalog();
             let exists = |c: &Catalog| match class {
                 NAMESPACE_CLASS => c.schemas.contains_key(&oid),
-                TYPE_CLASS => before_has_type(c, oid),
+                TYPE_CLASS => type_behind(c, oid).is_some(),
                 PROC_CLASS => c.functions.contains_key(&oid),
                 FDW_CLASS => c.fdws.contains_key(&oid),
                 crate::catalog::depend::REL => c.relation_place(oid).is_some(),

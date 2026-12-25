@@ -647,3 +647,31 @@ s2: ROLLBACK TO p; INSERT INTO pt VALUES (12)
 s1: COMMIT
 s2: COMMIT
 F: SELECT string_agg(id::text, ' ' ORDER BY id) FROM pt
+== an array of a type, and what else is made of one, while the type is being dropped
+s1: CREATE TYPE ty AS ENUM ('a'); CREATE DOMAIN dm AS int; CREATE TYPE ct AS (x int); CREATE TABLE has(i int); CREATE TYPE cz AS (x int)
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; DROP TYPE ty; DROP DOMAIN dm; DROP TYPE ct
+s2: ALTER TABLE has ADD a ty[]
+s3: CREATE DOMAIN d1 AS ty[]
+s4: CREATE TYPE c1 AS (a ty)
+s5: CREATE TYPE c2 AS (a dm[])
+s6: CREATE TYPE r1 AS RANGE (subtype = dm)
+s7: CREATE TYPE r2 AS RANGE (subtype = ct)
+s8: ALTER TYPE cz ADD ATTRIBUTE a ty[]
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(t.typname, ' ' ORDER BY t.typname) FROM pg_type t WHERE t.typname IN ('d1', 'c1', 'c2', 'r1', 'r2')
+F: SELECT string_agg(attrelid::regclass || '.' || attname, ' ' ORDER BY 1) FROM pg_attribute WHERE attnum > 0 AND NOT EXISTS (SELECT FROM pg_type WHERE oid = atttypid)
+== a multirange while its range type is being dropped
+s1: CREATE TYPE rg AS RANGE (subtype = float8); CREATE TABLE has(i int)
+s1: BEGIN; DROP TYPE rg
+s2: ALTER TABLE has ADD a rg_multirange
+s1: COMMIT
+F: SELECT count(*) FROM pg_attribute WHERE attrelid = 'has'::regclass AND attnum > 0
+== a type is dropped while something made of it isn't committed
+s1: CREATE TYPE ty AS ENUM ('a'); CREATE DOMAIN dm AS int; CREATE TABLE has(i int)
+s1: BEGIN; ALTER TABLE has ADD a ty[]; CREATE TYPE c1 AS (x dm)
+s2: DROP TYPE ty
+s3: DROP DOMAIN dm
+s1: COMMIT
+F: SELECT string_agg(attname || ' ' || atttypid::regtype, ', ' ORDER BY attname) FROM pg_attribute WHERE attnum > 0 AND attrelid IN ('has'::regclass, 'c1'::regclass)

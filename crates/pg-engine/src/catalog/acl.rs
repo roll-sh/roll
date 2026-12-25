@@ -591,7 +591,10 @@ impl Catalog {
     /// Forget the ACLs of an object (and its columns) that no longer exists.
     pub fn drop_acls(&mut self, kind: ObjKind, oid: u32) {
         let class = kind.class_oid();
-        self.acls.retain(|a| !(a.class == class && a.oid == oid));
+        // (Not written to for nothing: its copies stay one.)
+        if self.acls.iter().any(|a| a.class == class && a.oid == oid) {
+            self.acls.retain(|a| !(a.class == class && a.oid == oid));
+        }
     }
 
     pub fn is_superuser(&self, role: u32) -> bool {

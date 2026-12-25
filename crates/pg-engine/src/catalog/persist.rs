@@ -191,6 +191,34 @@ impl<V: Serialize> StoredMap<V> for BTreeMap<u32, V> {
     }
 }
 
+/// (Two copies nobody wrote to since are one map: nothing is gone through.)
+impl<V: Serialize + Clone> StoredMap<V> for super::onwrite::OnWrite<BTreeMap<u32, V>> {
+    fn diff_into(&self, tag: u8, new: &Self, same: fn(&V, &V) -> bool, out: &mut Writes) -> Result<()> {
+        if self.is(new) { Ok(()) } else { diff_map(tag, self, new, same, out) }
+    }
+    fn put_all(&self, tag: u8, out: &mut Writes) -> Result<()> {
+        let m: &BTreeMap<u32, V> = self;
+        m.put_all(tag, out)
+    }
+    fn load_one(&mut self, oid: u32, v: V) {
+        self.insert(oid, v);
+    }
+    fn remove_one(&mut self, oid: u32) {
+        if self.contains_key(&oid) {
+            self.remove(&oid);
+        }
+    }
+    fn get_one(&self, oid: u32) -> Option<&V> {
+        self.get(&oid)
+    }
+    fn changed_keys(&self, new: &Self, same: fn(&V, &V) -> bool, out: &mut Vec<u32>) {
+        if !self.is(new) {
+            let (a, b): (&BTreeMap<u32, V>, &BTreeMap<u32, V>) = (self, new);
+            a.changed_keys(b, same, out);
+        }
+    }
+}
+
 /// (Chunks the two maps share are skipped: a statement's diff follows what it changed.)
 impl<V: Serialize + Clone> StoredMap<V> for PMap<V> {
     fn diff_into(&self, tag: u8, new: &Self, same: fn(&V, &V) -> bool, out: &mut Writes) -> Result<()> {
@@ -319,6 +347,16 @@ macro_rules! stored_fields {
             $(
                 out.extend(a.$s.symmetric_difference(&b.$s).map(|k| ($stag, *k)));
             )*
+        }
+
+        /// `changed_records` of `tags`' maps alone.
+        fn changed_records_of(a: &Catalog, b: &Catalog, tags: &[u8], out: &mut Vec<(u8, u32)>) {
+            let mut keys = Vec::new();
+            $(if tags.contains(&$mtag) {
+                keys.clear();
+                a.$m.changed_keys(&b.$m, $cmp, &mut keys);
+                out.extend(keys.iter().map(|k| ($mtag, *k)));
+            })*
         }
 
         /// Whether record (`tag`, `oid`) is alike in `a` and `b`.
@@ -623,6 +661,13 @@ pub fn changed_record_keys(a: &Catalog, b: &Catalog) -> Vec<(u8, u32)> {
     out
 }
 
+/// `changed_record_keys` of the maps of `tags`, the others' not looked at.
+pub fn changed_record_keys_of(a: &Catalog, b: &Catalog, tags: &[u8]) -> Vec<(u8, u32)> {
+    let mut out = Vec::new();
+    changed_records_of(a, b, tags, &mut out);
+    out
+}
+
 /// Whether record (`tag`, `oid`) is alike in `a` and `b` (by pointer where entries are
 /// shared).
 pub fn same_record(a: &Catalog, b: &Catalog, tag: u8, oid: u32) -> bool {
@@ -663,6 +708,7 @@ pub fn set_header(c: &mut Catalog, m: &serde_json::Map<String, serde_json::Value
 pub const CLASS_ORDER_TAG: u8 = 46;
 /// `sequences`' and `filenodes`' (below).
 pub const SEQUENCE_TAG: u8 = 5;
+pub const ROLES_TAG: u8 = 14;
 pub const FILENODE_TAG: u8 = 45;
 
 /// The record tag of `comments` (merged apart, `txn::catmerge`).
