@@ -49021,3 +49021,8 @@ Test: `tests/object_rights.rs`, 330 commands from six logins recorded from 18.6.
 otherwise, none of them allowing what 18.6 refuses for want of a right): REASSIGN OWNED doesn't ask for the new owner's rights per object; renaming a base
 or shell type says it did and doesn't; row and array types, system objects, ALTER EXTENSION plpgsql, DEPENDS ON EXTENSION;
 ALTER DATABASE .. RENAME isn't undone by ROLLBACK.
+
+**A null test alone through a GiST index reads the right rows** (a370-2, 2026-12-25; farm find F28). A plain scan of a one-column GiST
+index whose only conditions were null tests ran as a point_ops scan (`scan::gist_point_scan`) whatever the key's type: every key read as
+NULL, so IS NULL gave every row and IS NOT NULL none. Now only for points. Bitmap scans, more columns, SP-GiST, GIN, BRIN, btree
+and hash were right (205 cases against 18.6, ~/.cache/a370/nul.py). Golden a370_gist_null.

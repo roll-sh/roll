@@ -11281,6 +11281,8 @@ fn gist_point_scan(
     let mut none = false;
     for q in quals {
         match &q.expr {
+            // (Another type's key isn't a point's box: it would read as NULL in every row.)
+            Expr::IsNull(x, _) if !matches!(x.ty(), DataType::Point) => return Ok(None),
             Expr::IsNull(_, not) => conds.push(PointCond::Null(!*not)),
             Expr::Call(def, args, ty) if args.len() == 2 => {
                 if !matches!(args[0].ty(), DataType::Point) {
