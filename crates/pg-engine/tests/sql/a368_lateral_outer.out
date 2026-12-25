@@ -1,0 +1,98 @@
+> CREATE TABLE qo (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO qo VALUES (1, 1)
+-- INSERT 0 1
+
+> CREATE TABLE qw (id int, a int)
+-- CREATE TABLE
+
+> INSERT INTO qw VALUES (1, 1), (2, NULL), (3, 5)
+-- INSERT 0 3
+
+> CREATE TABLE qk (id int PRIMARY KEY, a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO qk SELECT i, i % 4, i % 3 FROM generate_series(1, 6) i
+-- INSERT 0 6
+
+> SELECT count(*) FROM qo LEFT JOIN LATERAL (SELECT FROM qk LEFT JOIN (SELECT x y) s ON y <= a) l ON true GROUP BY id ORDER BY id
+count:int8
+6
+-- SELECT 1
+
+> SELECT l.* FROM qo LEFT JOIN LATERAL (SELECT qk.id, y FROM qk LEFT JOIN (SELECT x y) s ON y <= a) l ON true ORDER BY 1
+id:int4 | y:int4
+1 | 1
+2 | 1
+3 | 1
+4 | NULL
+5 | 1
+6 | 1
+-- SELECT 6
+
+> SELECT l.* FROM qo JOIN LATERAL (SELECT qk.id, y FROM (SELECT x + 1 y) s RIGHT JOIN qk ON y <= a) l ON true ORDER BY 1
+id:int4 | y:int4
+1 | NULL
+2 | 2
+3 | 2
+4 | NULL
+5 | NULL
+6 | 2
+-- SELECT 6
+
+> SELECT l.* FROM qo LEFT JOIN LATERAL (SELECT qk.id, y FROM qk LEFT JOIN (SELECT x y FROM qk q WHERE q.id = 1) s ON y = a) l ON true ORDER BY 1
+id:int4 | y:int4
+1 | 1
+2 | NULL
+3 | NULL
+4 | NULL
+5 | 1
+6 | NULL
+-- SELECT 6
+
+> SELECT l.* FROM qo LEFT JOIN LATERAL (SELECT qk.id, w.id w FROM qk LEFT JOIN (qw w JOIN (SELECT x y) s ON y <= w.a) ON w.id = qk.id) l ON true ORDER BY 1
+id:int4 | w:int4
+1 | 1
+2 | NULL
+3 | 3
+4 | NULL
+5 | NULL
+6 | NULL
+-- SELECT 6
+
+> SELECT l.* FROM qo LEFT JOIN LATERAL (SELECT qk.id, y FROM qk JOIN (SELECT x y) s ON y <= a) l ON true ORDER BY 1
+id:int4 | y:int4
+1 | 1
+2 | 1
+3 | 1
+5 | 1
+6 | 1
+-- SELECT 5
+
+> SELECT l.* FROM qo LEFT JOIN LATERAL (SELECT qk.id, r.a w FROM qk LEFT JOIN LATERAL (SELECT q.a FROM qw q JOIN (SELECT x y) s ON y = q.id) r ON true) l ON true ORDER BY 1
+id:int4 | w:int4
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+5 | 1
+6 | 1
+-- SELECT 6
+
+> SELECT count(*) FROM qo LEFT JOIN LATERAL (SELECT FROM (SELECT x y) s FULL JOIN qk ON y = a) l ON true
+count:int8
+6
+-- SELECT 1
+
+> SET join_collapse_limit = 1
+-- SET
+
+> SELECT count(*) FROM qo LEFT JOIN LATERAL (SELECT id y FROM qk LEFT JOIN (SELECT x y) s ON y <= a) l ON y <> x GROUP BY id ORDER BY id
+count:int8
+5
+-- SELECT 1
+
+> RESET join_collapse_limit
+-- RESET
+

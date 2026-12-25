@@ -49383,3 +49383,12 @@ index's alone, or a LATERAL item's output NULL. Both as old as the engine (2026-
 - Checked builds assert where a join is made that each side returns what the join's clauses read.
 - `tools/random-queries.py --areas placed` (in the default areas): conditions through sub-selects, CASE and volatile calls in WHERE and ON at any
   place of a tree of outer joins, LATERAL items and WITH items, over tiny, empty and never analyzed tables. Golden `a368_placed`.
+
+## An outer join's condition inside a LATERAL item stays that join's (agent 368, cand/a368-4, 2026-12-25)
+
+`o LEFT JOIN LATERAL (SELECT FROM t LEFT JOIN (SELECT o.x y) s ON s.y <= t.a) l ON true` gave 5 rows for 6 (F314, F333), default settings, since LATERAL
+sub-selects over joins are pulled up (2026-10-24). `lateral_pullable` refuses one whose outer joins' clauses read the row outside, but was
+asked before the sub-select's own were pulled up into it: with s gone the clause is `o.x <= t.a`, and as the group's it was checked where o joins,
+above its own join. `flatten_tree` asks again now, as pull_up_simple_subquery does ("is the subquery still simple enough"):
+`outer_quals_read_frame`, jointree_contains_lateral_outer_refs over the tree with everything pulled up. Such an item is planned apart, as
+in 18.6. Golden `a368_lateral_outer`.
