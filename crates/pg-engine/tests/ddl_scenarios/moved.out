@@ -1145,3 +1145,77 @@ s1: DROP ROLE IF EXISTS rvn; DROP TABLE sec, own; REVOKE ALL ON SCHEMA public FR
 F28
 F3
 F6
+== rights taken away: a table given to someone else while its owner has DDL of its own
+s1: CREATE SCHEMA sa; GRANT ALL ON SCHEMA sa TO rvo; CREATE TABLE sa.par(a int); CREATE TABLE sa.kid() INHERITS (sa.par); CREATE TYPE sa.ct AS (x int, y int); CREATE TABLE sa.typed OF sa.ct; CREATE FUNCTION sa.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE FUNCTION sa.ev() RETURNS int LANGUAGE sql AS 'SELECT 1'
+  s1 <- ok
+s1: ALTER TABLE sa.par OWNER TO rvo; ALTER TABLE sa.kid OWNER TO rvo; ALTER TYPE sa.ct OWNER TO rvo; ALTER TABLE sa.typed OWNER TO rvo; ALTER FUNCTION sa.tf() OWNER TO rvo; ALTER FUNCTION sa.ev() OWNER TO rvo
+  s1 <- ok
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s3@rvo: BEGIN; CREATE TABLE z3(i int)
+  s3 <- ok
+s4@rvo: BEGIN; CREATE TABLE z4(i int)
+  s4 <- ok
+s5@rvo: BEGIN; CREATE TABLE z5(i int)
+  s5 <- ok
+s6@rvo: BEGIN; CREATE TABLE z6(i int)
+  s6 <- ok
+s7@rvo: BEGIN; CREATE TABLE z7(i int)
+  s7 <- ok
+s1: ALTER TABLE sa.kid OWNER TO rvp; ALTER TABLE sa.typed OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TABLE sa.par ALTER a SET DEFAULT sa.ev()
+  s2 <- ERR 42501 must be owner of table kid
+s3@rvo: ALTER TYPE sa.ct DROP ATTRIBUTE y CASCADE
+  s3 <- ERR 42501 must be owner of table typed
+s4@rvo: ALTER TYPE sa.ct RENAME ATTRIBUTE y TO yy CASCADE
+  s4 <- ERR 42501 must be owner of table typed
+s2@rvo: ROLLBACK
+  s2 <- ok
+s3@rvo: ROLLBACK
+  s3 <- ok
+s4@rvo: ROLLBACK
+  s4 <- ok
+s1: ALTER TABLE sa.par OWNER TO rvp
+  s1 <- ok
+s5@rvo: CREATE TRIGGER tg BEFORE INSERT ON sa.par FOR EACH ROW EXECUTE FUNCTION sa.tf()
+  s5 <- ERR 42501 permission denied for table par
+s6@rvo: CREATE RULE ru AS ON INSERT TO sa.par DO ALSO SELECT sa.ev()
+  s6 <- ERR 42501 must be owner of table par
+s7@rvo: CREATE POLICY po ON sa.par USING (sa.ev() > 0)
+  s7 <- ERR 42501 must be owner of table par
+s5@rvo: COMMIT
+  s5 <- ok
+s6@rvo: COMMIT
+  s6 <- ok
+s7@rvo: COMMIT
+  s7 <- ok
+F69= g kid par pk pk_pkey q t typed u w
+F3
+F6
+F70= sa.kid.afalse sa.par.afalse sa.typed.xfalse sa.typed.yfalse
+== rights taken away: a typed table's owner changes while its type's change waits for it
+s1: CREATE SCHEMA sa; GRANT ALL ON SCHEMA sa TO rvo; CREATE TYPE sa.ct AS (x int, y int); CREATE TABLE sa.typed OF sa.ct; ALTER TYPE sa.ct OWNER TO rvo; ALTER TABLE sa.typed OWNER TO rvo
+  s1 <- ok
+s1: BEGIN; ALTER TABLE sa.typed OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TYPE sa.ct DROP ATTRIBUTE y CASCADE
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table typed
+s3@rvo: BEGIN; CREATE TABLE z(i int)
+  s3 <- ok
+s1: BEGIN; ALTER TABLE sa.typed OWNER TO rvo
+  s1 <- ok
+s3@rvo: ALTER TYPE sa.ct ADD ATTRIBUTE w int CASCADE
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s3 <- ok
+s3@rvo: COMMIT
+  s3 <- ok
+F71= g pk pk_pkey q t typed u w z
+F3
+F6
+F72= sa.typed.x sa.typed.y sa.typed.w

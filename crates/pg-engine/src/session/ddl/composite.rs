@@ -244,7 +244,9 @@ impl Ddl<'_, '_> {
                 return Err(typed_table_error(&comp.name));
             }
             for t in typed {
-                // (ATTypedTableRecursion prepares the commands for each: ATSimplePermissions.)
+                // ATTypedTableRecursion: each is locked, then the commands are prepared for it as it is then
+                // (ATSimplePermissions: whoever owns it by now).
+                let t = self.lock_and_reread(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
                 let mut nt = self.mine(&t)?;
                 self.typed_cascade = true;
                 let r = (|| -> Result<()> {

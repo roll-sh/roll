@@ -530,3 +530,38 @@ s4@rvs: COMMIT
 s5@rvm: COMMIT
 s1: SELECT string_agg(rolname || rolsuper, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('rvg', 'rvm', 'rvn', 'rvs')
 s1: DROP ROLE IF EXISTS rvn; DROP TABLE sec, own; REVOKE ALL ON SCHEMA public FROM rvm; DROP ROLE rvg, rvm, rvs
+== rights taken away: a table given to someone else while its owner has DDL of its own
+s1: CREATE SCHEMA sa; GRANT ALL ON SCHEMA sa TO rvo; CREATE TABLE sa.par(a int); CREATE TABLE sa.kid() INHERITS (sa.par); CREATE TYPE sa.ct AS (x int, y int); CREATE TABLE sa.typed OF sa.ct; CREATE FUNCTION sa.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE FUNCTION sa.ev() RETURNS int LANGUAGE sql AS 'SELECT 1'
+s1: ALTER TABLE sa.par OWNER TO rvo; ALTER TABLE sa.kid OWNER TO rvo; ALTER TYPE sa.ct OWNER TO rvo; ALTER TABLE sa.typed OWNER TO rvo; ALTER FUNCTION sa.tf() OWNER TO rvo; ALTER FUNCTION sa.ev() OWNER TO rvo
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+s3@rvo: BEGIN; CREATE TABLE z3(i int)
+s4@rvo: BEGIN; CREATE TABLE z4(i int)
+s5@rvo: BEGIN; CREATE TABLE z5(i int)
+s6@rvo: BEGIN; CREATE TABLE z6(i int)
+s7@rvo: BEGIN; CREATE TABLE z7(i int)
+s1: ALTER TABLE sa.kid OWNER TO rvp; ALTER TABLE sa.typed OWNER TO rvp
+s2@rvo: ALTER TABLE sa.par ALTER a SET DEFAULT sa.ev()
+s3@rvo: ALTER TYPE sa.ct DROP ATTRIBUTE y CASCADE
+s4@rvo: ALTER TYPE sa.ct RENAME ATTRIBUTE y TO yy CASCADE
+s2@rvo: ROLLBACK
+s3@rvo: ROLLBACK
+s4@rvo: ROLLBACK
+s1: ALTER TABLE sa.par OWNER TO rvp
+s5@rvo: CREATE TRIGGER tg BEFORE INSERT ON sa.par FOR EACH ROW EXECUTE FUNCTION sa.tf()
+s6@rvo: CREATE RULE ru AS ON INSERT TO sa.par DO ALSO SELECT sa.ev()
+s7@rvo: CREATE POLICY po ON sa.par USING (sa.ev() > 0)
+s5@rvo: COMMIT
+s6@rvo: COMMIT
+s7@rvo: COMMIT
+F: SELECT string_agg(attrelid::regclass || '.' || attname || atthasdef, ' ' ORDER BY attrelid::regclass::text, attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid IN ('sa.par'::regclass, 'sa.kid'::regclass, 'sa.typed'::regclass)
+== rights taken away: a typed table's owner changes while its type's change waits for it
+s1: CREATE SCHEMA sa; GRANT ALL ON SCHEMA sa TO rvo; CREATE TYPE sa.ct AS (x int, y int); CREATE TABLE sa.typed OF sa.ct; ALTER TYPE sa.ct OWNER TO rvo; ALTER TABLE sa.typed OWNER TO rvo
+s1: BEGIN; ALTER TABLE sa.typed OWNER TO rvp
+s2@rvo: ALTER TYPE sa.ct DROP ATTRIBUTE y CASCADE
+s1: COMMIT
+s3@rvo: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; ALTER TABLE sa.typed OWNER TO rvo
+s3@rvo: ALTER TYPE sa.ct ADD ATTRIBUTE w int CASCADE
+s1: COMMIT
+s3@rvo: COMMIT
+F: SELECT string_agg(attrelid::regclass || '.' || attname, ' ' ORDER BY attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid = 'sa.typed'::regclass
