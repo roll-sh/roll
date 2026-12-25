@@ -5,7 +5,7 @@
     collect.py <dir> take <round.jsonl> <verdicts>    the judge's verdicts into groups.json, and found.md anew
     collect.py <dir> write                            found.md anew
     collect.py <dir> regroup                          groups.json and found.md anew from every verdict there is
-    collect.py <dir> again <round.jsonl>              every open entry's small case for judge.py, which says what the build still has
+    collect.py <dir> again <round.jsonl> <commit>     every open entry's small case for judge.py, which says what the build still has
     collect.py <dir> gone <round.jsonl> <verdicts> <commit>    what no build shows any more gets that commit in found.md
     collect.py <dir> hours                            what the machines did: queries an hour by area
 
@@ -161,13 +161,13 @@ def take(base, src, verdicts):
     write(base)
 
 
-def again(base, dst):
-    """The open entries as finds: `entry` is the id, a schedule of sessions is its steps in their order."""
+def again(base, dst, commit):
+    """The open entries that weren't run on this build yet, as finds: `entry` is the id, a schedule of sessions is its steps in their order."""
     g, notes = json.load(open(base + "/groups.json")), json.load(open(base + "/notes.json")) if os.path.exists(base + "/notes.json") else {}
     out = []
     for e in g["groups"].values():
         c = e["case"]
-        if not c.get("msgs") or e.get("gone") or notes.get(e["id"], {}).get("fixed"):
+        if not c.get("msgs") or e.get("gone") or e.get("on") == commit or notes.get(e["id"], {}).get("fixed"):
             continue
         d = dict(entry=e["id"], area=e["area"], bucket=e["bucket"])
         if e["area"] in SESSIONS:
@@ -176,6 +176,7 @@ def again(base, dst):
         else:
             d.update(ddl=c["ddl"], msgs=c["msgs"], changes=e["area"] == "kept", ordered=e["bucket"] == "order")
         out.append(d)
+    out.sort(key=lambda d: (d["area"] in SESSIONS, RANK.get(d["bucket"], 9)))  # (Schedules take a minute each: those not reached stay open.)
     with open(dst, "w") as f:
         f.writelines(json.dumps(d) + "\n" for d in out)
     print(f"{len(out)} entries")
@@ -185,9 +186,12 @@ def gone(base, src, verdicts, commit):
     g, finds, n = json.load(open(base + "/groups.json")), load(src), 0
     by = {e["id"]: e for e in g["groups"].values()}
     for v in load(verdicts):
-        if v.get("again") == []:
-            by[finds[v["key"]]["entry"]]["gone"] = commit
-            n += 1
+        if v.get("again") is not None:
+            e = by[finds[v["key"]]["entry"]]
+            e["on"] = commit
+            if not v["again"]:
+                e["gone"] = commit
+                n += 1
     json.dump(g, open(base + "/groups.json", "w"), indent=1)
     write(base)
     print(f"{n} gone on {commit}, {sum(1 for v in load(verdicts) if v.get('again'))} still there")
@@ -274,7 +278,7 @@ def main():
     elif cmd == "take":
         take(base, a[2], a[3])
     elif cmd == "again":
-        again(base, a[2])
+        again(base, a[2], a[3])
     elif cmd == "gone":
         gone(base, a[2], a[3], a[4])
     elif cmd == "write":
