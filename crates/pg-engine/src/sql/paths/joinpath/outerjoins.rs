@@ -398,6 +398,13 @@ pub(in crate::sql::paths) fn absorbable(pred: &Expr) -> bool {
     ok
 }
 
+/// A clause a relation's scan can check: no value made above the joins.
+pub(in crate::sql::paths) fn item_clause(e: &Expr) -> bool {
+    let mut ok = true;
+    e.walk(&mut |x| ok &= !matches!(x, Expr::Agg(..) | Expr::Window(..) | Expr::Srf(..) | Expr::Grouping(..)));
+    ok
+}
+
 /// The items for which a clause can't be true when all their columns are NULL
 /// (find_nonnullable_rels).
 fn strict_items(e: &Expr, item: &dyn Fn(usize) -> u32) -> u32 {

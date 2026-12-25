@@ -49370,3 +49370,16 @@ row of the table where there is none for it: under SERIALIZABLE, when the snapsh
 over text among them (wrong in one session, no transaction). It keeps the whole filter now. GIN and BRIN only have bitmap scans, whose heap side was never reduced. Golden `a371_partial_access`.
 `random-sessions/run.py <port> indexes <seed> <secs> <out>` (work-a371, for the farm): eight sessions write a table with seven indexes of every method, half of them partial, and compare each index scan or
 bitmap with a sequential scan under the same snapshot: 3 to 5 differences in 12 s before, none in 16 turns after; 18.6 itself: none in 7.
+
+## A condition on one item is checked at that item (agent 368, cand/a368-4, 2026-12-25)
+
+Wrong rows under default settings, five finds of the farm with one cause (F158, F163, F270, F278, F317). A clause of an inner join or WHERE
+over one item's columns goes into that item (distribute_qual_to_rels), but one holding a sub-select or a volatile call, as a pull-up
+leaves it (`n4.y >= (SELECT n1.y)` where n1.y is the constant 2; `(SELECT y) < x` with x of the row outside), stayed a clause of the group,
+checked at its LAST join (`crossing_all`, `general_restrict`). There it was above the outer join it was written inside of and dropped
+the rows that join adds; or its column no longer came: `needed_above` counts the clause as checked at the item, so the scan was an
+index's alone, or a LATERAL item's output NULL. Both as old as the engine (2026-10-20, moved since 2026-10-22 for the others).
+- `outerjoins::item_clause`: whatever a scan can check moves now. An ON condition over one placeholder of the nullable side is still checked above its join.
+- Checked builds assert where a join is made that each side returns what the join's clauses read.
+- `tools/random-queries.py --areas placed` (in the default areas): conditions through sub-selects, CASE and volatile calls in WHERE and ON at any
+  place of a tree of outer joins, LATERAL items and WITH items, over tiny, empty and never analyzed tables. Golden `a368_placed`.

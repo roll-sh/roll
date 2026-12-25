@@ -11,7 +11,7 @@ by UPDATE, DELETE, INSERT and MERGE (areas `classes`, `constructs`, `dml`), quer
 many (`everyday`), and values of the queries around read from
 every place, each column marked with a type of its own (`passed`, `nested`), CTEs read inside LATERAL items (`ctes`), and what a
 condition sees of the rows a policy hides (`leaks`), and columns made equal beside conditions with other operators between them
-(`equal`). A query runs on 18.6 once and on the
+(`equal`), and conditions through sub-selects at any place of the tree (`placed`). A query runs on 18.6 once and on the
 engine three ways or more: as written, under other planner settings, prepared, by the extended protocol, through a
 cursor. A seed is `<area>-<n>` and the same everywhere while random-queries/gen.py (passed.py) is unchanged.
 
@@ -72,7 +72,7 @@ def crashed(name, what):
 
 def main():
     args = sys.argv[1:]
-    opts = {"--seconds": "55", "--seed": str(int(time.time()) % 100000000), "--areas": "everyday,everyday,classes,constructs,dml,passed,nested,leaks,equal", "--cpus": "0-5,18-23", "--keep": "", "--ports": ""}
+    opts = {"--seconds": "55", "--seed": str(int(time.time()) % 100000000), "--areas": "everyday,everyday,classes,constructs,dml,passed,nested,leaks,equal,placed", "--cpus": "0-5,18-23", "--keep": "", "--ports": ""}
     for o in opts:
         if o in args:
             i = args.index(o)

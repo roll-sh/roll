@@ -8185,6 +8185,18 @@ impl Search<'_, '_, '_> {
                         && !(self.semi_classes() && matches!(jt, Jt::Semi | Jt::RightSemi))
                         && (cl.sj.is_none() || self.others_semi(*jt, cl) || (cl.req | cl.leaves) & !p.set != 0)
                 };
+                // (What a clause checked here reads is a column its side returns, not one dropped
+                // as read by nothing above it: a NULL in its place, or an index without it. A
+                // PlaceHolderVar the side doesn't return is computed here.)
+                #[cfg(debug_assertions)]
+                for &c in quals.iter().chain(keys.iter()) {
+                    for g in self.clauses[c].expr.columns() {
+                        let Some(&l) = self.leaf_of.get(g).filter(|l| **l < 32 && self.phv(g).is_none()) else { continue };
+                        for side in [outer.set, inner.set] {
+                            assert!(side >> l & 1 == 0 || self.needed_above(g, side), "a join's clause reads column {g}, which its side {side:b} drops: {:?}", self.clauses[c].expr);
+                        }
+                    }
+                }
                 let post: Vec<usize> = quals.iter().copied().filter(|&c| post_join(c)).collect();
                 let mut cond: Vec<Expr> = quals
                     .iter()
@@ -9911,7 +9923,9 @@ impl Planner<'_, '_> {
             return None;
         }
         // distribute_qual_to_rels: a clause of an inner join over one item's columns (a
-        // pulled-up subquery's value put into an ON clause) restricts that item.
+        // pulled-up subquery's value put into an ON clause) restricts that item, whatever else it
+        // reads: a sub-select, a volatile call, the row outside. (One left here is checked at the
+        // group's last join only: above an outer join the clause was written inside of.)
         {
             // (A PlaceHolderVar evaluated at one item: its expression in place.)
             let lw = raw_leaves
@@ -9980,8 +9994,7 @@ impl Planner<'_, '_> {
                     && sj.is_none()
                     && nullable == 0
                     && (!general || req.count_ones() <= 1)
-                    && outerjoins::absorbable(e)
-                    && !crate::sql::explain::expr_volatile_deep(e);
+                    && outerjoins::item_clause(e);
                 match own {
                     Some(l) if movable => {
                         let off = raw_leaves[l].1;
