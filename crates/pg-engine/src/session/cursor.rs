@@ -197,6 +197,12 @@ impl Lazy {
         }
     }
 
+    /// Opened by a routine: with a snapshot of its own (`ExecCtx::routine_command`).
+    pub fn in_routine(mut self, ctx: &ExecCtx) -> Result<Lazy> {
+        self.snap = ctx.routine_command(|| Ok(ctx.cursor_snapshot()))?;
+        Ok(self)
+    }
+
     /// With parameters ($n) for the query.
     pub fn with_params(mut self, params: Vec<Value>) -> Lazy {
         self.params = params;
@@ -2180,6 +2186,7 @@ pub fn spi_cursor_stmt(
                 None => bq.plan.clone(),
             };
             let lazy = Lazy::new(ctx, plan, Rc::new(Vec::new()), None, ctx.child(&[]).keep())
+                .in_routine(ctx)?
                 .with_params(params.iter().map(|p| p.0.clone()).collect())
                 .for_cursor(ctx, scroll)?;
             let mut c = Cursor::new_lazy(

@@ -2735,13 +2735,15 @@ impl ExecCtx<'_> {
         snap.expect("taking a snapshot can't fail")
     }
 
-    /// A cursor's snapshot, taken at its OPEN for a command of its own (in a non-volatile
+    /// A cursor's snapshot for a command of its own, as the transaction reads now (in a non-volatile
     /// function: the calling query's).
     pub fn cursor_snapshot(&self) -> Rc<crate::txn::Snap> {
         if let Some(s) = self.stable_snap.borrow().clone() {
             return s;
         }
-        self.fresh_snapshot()
+        let mut txn = self.txn.borrow_mut();
+        let cid = txn.next_cid();
+        Rc::new(txn.snap_for(cid))
     }
 
     /// CommandCounterIncrement between the queries of a statement the rule system made

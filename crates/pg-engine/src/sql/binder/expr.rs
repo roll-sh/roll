@@ -8224,6 +8224,7 @@ impl Binder<'_, '_> {
             };
             return Ok((plan, cols));
         }
+        let _left_out = super::optimize::leave_out_unreadable(self.ctx);
         let parsed = crate::sql::parse::parse_body(fdef);
         for w in crate::sql::scs::take_warnings() {
             self.ctx.notice(w);

@@ -385,14 +385,16 @@ fn ddl_beside_ddl_as_postgres_does() {
             if there == *here || refused && here.contains("ERR 40001 ") {
                 continue;
             }
-            // (Likewise every statement of `bound`'s after its own DDL: each is refused, or as 18.6's.)
-            if n.ends_with(" | after its own DDL") && there.lines().zip(here.lines()).all(|(a, b)| a == b || b.contains("ERR 40001 ") || a.starts_with('F')) {
-                continue;
-            }
             let (a, b): (Vec<&str>, Vec<&str>) = (there.lines().collect(), here.lines().collect());
-            let differs = |i: usize| a.get(i) != b.get(i);
+            // (Likewise each statement of `bound`'s after its own DDL, which then writes nothing.)
+            let own = n.ends_with(" | after its own DDL");
+            let refused = |i: usize| own && (b.get(i).is_some_and(|l| l.contains("ERR 40001 ")) || a.get(i).is_some_and(|l| l.starts_with("F ")));
+            let differs = |i: usize| a.get(i) != b.get(i) && !refused(i);
             let lines = (0..a.len().max(b.len())).filter(|&i| differs(i)).take(4);
             let shown: String = lines.map(|i| format!("  18.6: {}\n  here: {}\n", a.get(i).unwrap_or(&""), b.get(i).unwrap_or(&""))).collect();
+            if own && shown.is_empty() {
+                continue;
+            }
             wrong.push(format!("{name}: {n}\n{shown}"));
         }
         assert!(recorded.is_empty(), "{name}.out has scenarios {name}.txt doesn't: {:?}", recorded.keys());

@@ -2334,7 +2334,6 @@ impl<'c, 'a> Interp<'c, 'a> {
             if let Compiled::Query { perms, .. } = &*c
                 && !crate::sql::binder::perms::lock(perms, &self.cx())?
             {
-                self.resync();
                 continue;
             }
             return Ok(c);
@@ -5094,6 +5093,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 coerce,
                 self.cx().child(&[]).keep(),
             )
+            .in_routine(&self.cx())?
             .with_params(vals.clone());
             Ok((Ok(lazy), cols, table, sql.clone(), backward))
         })();
@@ -5169,7 +5169,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             Rc::new(values),
             coerce.clone(),
             self.cx().child(&[]).keep(),
-        );
+        )
+        .in_routine(&self.cx())?;
         Ok((Ok(lazy), cols, table, q.text.clone(), backward))
     }
 
