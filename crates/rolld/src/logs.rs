@@ -281,10 +281,21 @@ impl http_body::Body for Counted {
 }
 
 /// The product a matched route belongs to; git's smart-HTTP routes are `git` (pushes and clones
-/// take as long as the pack, which mustn't count as code's API latency).
+/// take as long as the pack, which mustn't count as code's API latency). What waits for an owner's
+/// machine to answer (up to 30 s from a busy or waking sandbox) is `machines` for the same reason:
+/// it once rolled a good release back (2026-12-25). An MCP tool can wait for one too, or for a
+/// person's approval.
 fn route_product(route: &str) -> &'static str {
     if route == "/git" || route.starts_with("/git/") {
         return "git";
+    }
+    if route == "/v1/code/mcp" {
+        return "mcp";
+    }
+    if let Some(agents) = route.strip_prefix("/v1/code/agents/{owner}/")
+        && (["machines/{machine}/commands", "machines/{machine}/projects"].contains(&agents) || agents == "gateway" || agents.starts_with("gateway/"))
+    {
+        return "machines";
     }
     // roll secrets is always on (no ROLL_PRODUCTS switch), so it isn't a `Product`.
     if route == "/v1/secrets" || route.starts_with("/v1/secrets/") {
@@ -687,6 +698,8 @@ mod tests {
         assert_eq!((l["PreviewConvergeFailures"].as_u64(), l["PreviewScreenshotFailures"].as_u64()), (Some(1), Some(2)));
         // Pushes and clones aren't code's API latency; roll secrets' routes are its own product.
         assert_eq!((route_product("/git/{*rest}"), route_product("/v1/code/repos"), route_product(UNMATCHED)), ("git", "code", "rolld"));
+        // Nor is waiting for somebody's sandbox to answer.
+        assert_eq!((route_product("/v1/code/agents/{owner}/machines/{machine}/commands"), route_product("/v1/code/agents/{owner}/machines")), ("machines", "code"));
         assert_eq!((route_product("/v1/secrets/projects/{project}/environments/{env}/values"), route_product("/v1/secretsx")), ("secrets", "rolld"));
         // roll secrets' line: counters as what changed since the last one, gauges as they are.
         let last = roll_secrets::Metrics { reads: 10, sync_failures: 1, leases_live: 4, ..Default::default() };

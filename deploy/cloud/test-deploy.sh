@@ -287,6 +287,18 @@ alarming() { echo alarm; }
 RECORD_ID=0
 if (WATCH_SECONDS=300 deploy_swap base new) 2>alarm.log; then exit 1; fi
 grep -q 'in ALARM after the swap' alarm.log
+# Slow minutes from before the switch aren't the release's; three of its own are, and any other
+# alarm is at once.
+(
+  breaches() { echo "  $ALARMS (GreaterThanThreshold 2000.0): $minutes breaching minute(s)"; }
+  minutes=2
+  [[ -z $(own_alarms "$STACK-latency" 0) ]]
+  [[ $(own_alarms "$STACK-latency $STACK-errors" 0) == "$STACK-errors" ]]
+  minutes=3
+  [[ $(own_alarms "$STACK-latency" 0) == "$STACK-latency" ]]
+  breaches() { return 1; }
+  if own_alarms "$STACK-latency" 0; then exit 1; fi
+)
 # Even a replacement between polls can't hide a failed task. A drained
 # instance can be replaced while the watch continues through a shortfall.
 (

@@ -733,7 +733,7 @@ response body ends:
 | --- | --- |
 | `method` | |
 | `route` | the matched route pattern (`/v1/code/repos/{owner}/{repo}`), `unmatched`, or what the edge served (`dashboard`, `queues`, `edge`). Never the path or query: no tenant names, tokens or query strings |
-| `product` | the product the route belongs to (`git` for git's smart-HTTP routes), `dashboard`, `edge`, or `rolld` (`/v1/info`, unmatched paths) |
+| `product` | the product the route belongs to (`git` for git's smart-HTTP routes, `machines` for code's routes that wait for an owner's machine or sandbox to answer, `mcp` for roll code's MCP server), `dashboard`, `edge`, or `rolld` (`/v1/info`, unmatched paths) |
 | `status` | a number |
 | `duration_ms` | until the response body ended |
 | `ttfb_ms` | until the response head was sent |
