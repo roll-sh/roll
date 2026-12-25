@@ -206,7 +206,44 @@ pub fn add_security_filter(cat: &Catalog, plan: Plan, pred: Expr) -> Plan {
     QUERY_RLS.with(|f| f.set(true));
     let _sq = crate::scoped::set(&SECURITY_QUALS, true, "optimize::SECURITY_QUALS");
     let _rls = crate::scoped::set(&RLS_ADDING, true, "optimize::RLS_ADDING");
-    add_filter(cat, plan, pred)
+    // (A policy that reads no column, `USING (is_member())`, is the target's scan's all
+    // the same: placed as a clause of the join it would be checked after the statement's own.)
+    let mut parts = Vec::new();
+    conjuncts(pred, &mut parts);
+    let (own, rest): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(|p| !matches!(p, Expr::Const(..)) && p.columns().is_empty());
+    let plan = match and_all(own) {
+        Some(p) => add_at_target(cat, plan, p),
+        None => plan,
+    };
+    match and_all(rest) {
+        Some(p) => add_filter(cat, plan, p),
+        None => plan,
+    }
+}
+
+/// Add `pred` over the first relation of join tree `plan`, a changed table's scan.
+fn add_at_target(cat: &Catalog, plan: Plan, pred: Expr) -> Plan {
+    match plan {
+        Plan::Join { kind, left, right, cond, hash, params, nleft, nright, meta } => {
+            let l = Arc::try_unwrap(left).unwrap_or_else(|a| (*a).clone());
+            Plan::Join { kind, left: Arc::new(add_at_target(cat, l, pred)), right, cond, hash, params, nleft, nright, meta }
+        }
+        Plan::Filter { input, pred: own } => {
+            let i = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
+            Plan::Filter { input: Arc::new(add_at_target(cat, i, pred)), pred: own }
+        }
+        p => add_filter(cat, p, pred),
+    }
+}
+
+/// The conditions of the security barrier views a statement writes through (innermost view
+/// first) over their relation's scan: security quals, a level a view, under the statement's own.
+pub fn add_view_security(cat: &Catalog, mut plan: Plan, secure: Vec<Expr>) -> Plan {
+    for (i, f) in secure.into_iter().enumerate() {
+        mark_statement_rls();
+        plan = if i == 0 { add_rls_filter(cat, plan, f) } else { add_filter(cat, plan, f) };
+    }
+    plan
 }
 
 /// Add a relation's row-level security quals over its scan (security level 0), where they
@@ -230,50 +267,86 @@ pub(crate) fn leakproof_procs() -> &'static std::collections::HashSet<u32> {
     })
 }
 
-/// contain_leaked_vars: whether a qual could reveal the values of the columns it reads to
-/// a non-leakproof function (one taking only constants can't).
+/// contain_leaked_vars: whether a qual could reveal the values of the columns it reads, to a
+/// function that isn't leakproof or by an error of its own. Asked of each expression in it
+/// (a sub-select's plan is one leaky whole).
 fn leaks(cat: &Catalog, e: &Expr) -> bool {
-    let reads_cols = |args: &[Expr]| {
+    let mut leak = false;
+    e.walk(&mut |x| leak = leak || leaks_itself(cat, x));
+    leak
+}
+
+/// Whether evaluating `e` over its operands' values can reveal them (its operands are asked by
+/// themselves). As contain_leaked_vars_walker: what is safe is named, everything else leaks. No
+/// `_` here: a new kind of expression has to be placed before it compiles.
+fn leaks_itself(cat: &Catalog, e: &Expr) -> bool {
+    // (The CASE operand a WHEN compares stands for the columns it reads.)
+    let reads = |args: &[&Expr]| {
         let mut any = false;
         for a in args {
-            a.walk(&mut |x| any |= matches!(x, Expr::Col(..) | Expr::Outer(..)));
+            a.walk(&mut |x| any |= matches!(x, Expr::Col(..) | Expr::Outer(..) | Expr::CaseTest(..)));
         }
         any
     };
-    let mut leak = false;
-    e.walk(&mut |x| match x {
-        Expr::Call(d, args, _) => {
-            // (A made type's operator over a built-in's implementation (`LANGUAGE internal
-            // AS 'int8eq'`) is its own function, not leakproof.)
-            let made = args.iter().any(|a| matches!(a.ty(), DataType::Base(_)));
-            let proof = (leakproof_procs().contains(&d.oid) && !made)
-                || cat.functions.get(&d.oid).is_some_and(|f| f.leakproof);
-            if !proof && reads_cols(args) {
-                leak = true;
-            }
+    let proof = |oid: u32| leakproof_procs().contains(&oid) || cat.functions.get(&oid).is_some_and(|f| f.leakproof);
+    // (A made type's operator over a built-in's implementation (`LANGUAGE internal AS 'int8eq'`)
+    // is its own function, not leakproof.)
+    let calls = |d: &crate::sql::func::FuncDef, args: &[&Expr]| {
+        let made = args.iter().any(|a| matches!(a.ty(), DataType::Base(_)));
+        let proof = if made { cat.functions.get(&d.oid).is_some_and(|f| f.leakproof) } else { proof(d.oid) };
+        !proof && reads(args)
+    };
+    match e {
+        // Values, and what only passes on or tests the ones it is given.
+        Expr::Const(..) | Expr::Col(..) | Expr::Outer(..) | Expr::Param(..) | Expr::CaseTest(..) => false,
+        Expr::And(..) | Expr::Or(..) | Expr::Not(..) | Expr::IsNull(..) | Expr::BoolTest(..) | Expr::Case { .. } => false,
+        Expr::Array(..) | Expr::Row(..) | Expr::Field(..) | Expr::Relabel(..) | Expr::SqlSyntax(..) | Expr::Collate(..) => false,
+        // (Its comparisons are calls, asked by themselves.)
+        Expr::RowCompare(..) => false,
+        Expr::Call(d, args, _) => calls(d, &args.iter().collect::<Vec<_>>()),
+        // (Against a NULL constant nothing is compared: a NullTest.)
+        Expr::IsDistinct(a, b, _, op) => {
+            let null = |x: &Expr| matches!(x, Expr::Const(Value::Null, _));
+            !null(a) && !null(b) && calls(op, &[&**a, &**b])
         }
-        // A user function's call: as its function.
-        Expr::Subquery(sq) if sq.call.is_some() => {
-            let oid = sq.call.as_ref().map_or(0, |c| c.def.oid);
-            let proof = leakproof_procs().contains(&oid)
-                || cat.functions.get(&oid).is_some_and(|f| f.leakproof);
-            if !proof && reads_cols(&sq.params) {
-                leak = true;
-            }
+        Expr::NullIf(a, b, op, _) => calls(op, &[&**a, &**b]),
+        Expr::MinMax(args, _, _, op) => calls(op, &args.iter().collect::<Vec<_>>()),
+        Expr::ArrayOp { left, right, op, .. } => calls(op, &[&**left, &**right]),
+        Expr::InList(x, items, _) => items.iter().any(|(i, op)| calls(op, &[&**x, i])),
+        Expr::Cast(x, from, to, _) => !cast_is_leakproof(from, to) && reads(&[&**x]),
+        // (array_subscript_handler and jsonb_subscript_handler: fetch_leakproof.)
+        Expr::Subscript(x, idx, _) => {
+            let mut args = vec![&**x];
+            args.extend(idx.iter().flat_map(|(l, u, _)| [l.as_ref(), u.as_ref()]).flatten());
+            !matches!(x.ty(), DataType::Array(_) | DataType::Jsonb) && reads(&args)
         }
-        Expr::Subquery(_) => leak = true,
-        // (No node contain_leaked_vars_walker knows: taken for a leaky one.)
-        Expr::Coalesce(..) => leak = true,
-        Expr::Cast(inner, from, to, _)
-            if from.without_typmod() != to.without_typmod()
-                && !(from.is_string() && to.is_string())
-                && reads_cols(std::slice::from_ref(inner)) =>
-        {
-            leak = true
-        }
-        _ => {}
-    });
-    leak
+        // (A domain with nothing to check is its base type: eval_const_expressions.)
+        Expr::CoerceToDomain(_, d) => !free_any(d),
+        // A user function's call: as its function. A sub-select leaks.
+        Expr::Subquery(s) => match &s.call {
+            Some(c) => !proof(c.def.oid) && reads(&s.params.iter().collect::<Vec<_>>()),
+            None => true,
+        },
+        // Not named by contain_leaked_vars_walker.
+        Expr::Coalesce(..) | Expr::Xml(..) => true,
+        Expr::Agg(..) | Expr::Window(..) | Expr::Grouping(..) | Expr::Srf(..) | Expr::Default(..) | Expr::Assign { .. } => true,
+    }
+}
+
+/// Whether a cast can't fail on, or show, the value it is given: it runs no function (nor one
+/// for the type's length, an array's elements' neither), or a leakproof one.
+fn cast_is_leakproof(from: &DataType, to: &DataType) -> bool {
+    if from == to {
+        return true;
+    }
+    if matches!((from, to), (DataType::Array(_), _) | (_, DataType::Array(_)) | (DataType::Row(_), _) | (_, DataType::Row(_))) {
+        return from.same_base(to) && to.catalog_typmod() < 0;
+    }
+    if crate::sql::costs::binary_coercible(from, to) {
+        return true;
+    }
+    !crate::sql::costs::length_coercion(from, to)
+        && crate::sql::nodetree::cast_function(from.oid(), to.oid()).is_some_and(|f| leakproof_procs().contains(&f))
 }
 
 /// Whether scan filter `f` holds one of the statement's row-level security quals: the other
@@ -284,6 +357,11 @@ pub(crate) fn holds_security_quals(f: &Expr) -> bool {
         conjuncts(f.clone(), &mut parts);
         LEVEL0_QUALS.with_borrow(|l| parts.iter().any(|p| l.iter().any(|q| q.same_as(p))))
     }
+}
+
+/// Whether `e` is a security qual as placed in its scan (`LEVEL0_QUALS`).
+pub(crate) fn security_qual(e: &Expr) -> bool {
+    QUERY_RLS.get() && LEVEL0_QUALS.with_borrow(|l| l.iter().any(|q| q.same_as(e)))
 }
 
 /// Whether a relation of join tree `p` has row-level security quals (its level's

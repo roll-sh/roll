@@ -336,6 +336,12 @@ fn casts() -> &'static HashMap<(u32, u32), (u32, char)> {
     })
 }
 
+/// The function pg_cast converts `source` to `target` with; None: none (binary-coercible, through
+/// text, or no built-in cast).
+pub(crate) fn cast_function(source: u32, target: u32) -> Option<u32> {
+    casts().get(&(source, target)).filter(|c| c.1 == 'f').map(|c| c.0)
+}
+
 /// The operator `name` over (left, right) (0: none): exactly, else the one declared over
 /// polymorphic pseudo-types that matches the most argument types exactly
 /// (`text || anynonarray`).

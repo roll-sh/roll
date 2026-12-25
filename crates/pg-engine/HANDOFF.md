@@ -49133,9 +49133,19 @@ run and a function's COST counted, stable; under row security a cheap leakproof 
 count(*) <> 6` were 22012 here and rows there. COALESCE counts as leaky (contain_leaked_vars doesn't know it): it is no longer
 pushed below a security barrier view. MERGE's policy quals are marked as such (`add_rls_filter`).
 **A policy's quals stay first in their scan** (`order_scan_quals`): sorted by cost with the join's, `1 / (CASE WHEN r.hidden ..)`
-moved into the inner scan ran before a policy that calls a function, and its error told of hidden rows. No row test sees
-that: the golden has it, and `~/.cache/a368/h/leak.py` runs 145 statements over 5 kinds of secured relation, 4 join settings, 6
-ways to run them against an expression that fails on a hidden row (0 of 2,510; 16 of 1,300 without the rule).
+moved into the inner scan ran before a policy that calls a function, and its error told of hidden rows. No row test sees that.
+**What may run before a policy** (cand/a368-2b, with the review's fix; all but the first were on the head before):
+- A write through a plain view over a security barrier view: the barrier's condition is a security qual now, a level a view, the
+  innermost first (`add_view_security`); it was a qual of the statement's like any.
+- `leaks` said no to what it didn't know: casts to `numeric(3,0)`, also of an array's elements, and to domains, `op ANY / ALL (array)`, IN lists, NULLIF,
+  IS DISTINCT FROM, GREATEST, XMLPARSE showed hidden values by their error in a plain SELECT. It names what is safe now, as
+  contain_leaked_vars does, in a match without `_` (`leaks_itself`): a new kind of expression doesn't compile until it is placed.
+- A policy that reads no column (`USING (is_member())`) in UPDATE .. FROM, DELETE .. USING and under NOT EXISTS was a clause of the join, checked last.
+`tools/random-queries.py --areas leaks` (in the default areas): conditions that fail on hidden rows only, over policies and barrier views;
+an error only the engine gives counts as other rows. 236 of 3,031 queries on cand/a368-2. Goldens `a368_leaks_*`: 18.6 fails in none.
+An uncorrelated `> ALL (SELECT ..)` costs its rows read again (cost_subplan with build_subplan's Materialize); it cost nothing and ran first.
 Golden `a368_qual_order`. Plans: only the quals' order.
 Left: 18.6 moves a join clause with a sub-select or a user function into the inner index scan too; here it stays the join's
 filter, costed on fewer rows, so ours takes some nested loops 18.6 hashes. Two sub-selects of one scan's WHERE cost the same.
+A NOT EXISTS over a relation under a volatile policy stays a SubPlan (18.6: an anti join); a policy
+that reads no column gates its scan (One-Time Filter) where 18.6 has it in the scan's filter; a scan's EXPLAIN total leaves an uncorrelated ALL's out.

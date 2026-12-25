@@ -21506,7 +21506,8 @@ impl PlanEstimate {
 }
 
 /// cost_subplan for the sub-selects in `exprs`: (startup, per evaluation). A hashed one
-/// builds its table once; a correlated one runs each time (an EXISTS to its first row).
+/// builds its table once; a correlated one runs each time (an EXISTS to its first row), and an
+/// uncorrelated ANY or ALL that can't hash reads its rows each time.
 pub(crate) fn subplan_costs(exprs: &[Expr], ctx: &ExecCtx) -> (f64, f64) {
     use crate::sql::expr::SubqueryKind as K;
     let (mut startup, mut per) = (0.0, 0.0);
@@ -21536,6 +21537,14 @@ pub(crate) fn subplan_costs(exprs: &[Expr], ctx: &ExecCtx) -> (f64, f64) {
                         _ => run,
                     }
                     + est.startup;
+            } else if matches!(s.kind, K::Any | K::All) {
+                // (An uncorrelated `> ALL` or `<> ANY`: no InitPlan. build_subplan puts a Materialize
+                // over a plan that doesn't keep its rows; each test reads half of them again.)
+                let est = estimate_subquery(&s.plan, ctx);
+                let keeps = matches!(&*s.plan, Plan::Sort { .. } | Plan::CteScan { .. } | Plan::FunctionScan { .. });
+                let store = if keeps || !crate::sql::joins::JoinGucs::read(ctx).material { 0.0 } else { 2.0 * costs::CPU_OPERATOR_COST * est.rows };
+                startup += est.startup;
+                per += ops + 0.5 * (est.total - est.startup + store) + 0.5 * est.rows * costs::CPU_OPERATOR_COST;
             }
         });
     }
