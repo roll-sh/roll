@@ -2044,10 +2044,12 @@ fn check_fk(
         }
         return Ok(());
     }
+    // (Its query locks the referenced table and its partitions, then looks.)
+    let parent = |ctx: &ExecCtx| ctx.with_catalog(|cat| cat.tables.get(ref_table).cloned());
+    let Some(before) = parent(ctx) else { return Ok(()) };
+    lock_fk_table(&before, ref_columns, crate::txn::locks::LockMode::RowShare, ctx)?;
     let cat = ctx.catalog();
-    let Some(parent) = cat.tables.get(ref_table).cloned() else {
-        return Ok(());
-    };
+    let Some(parent) = parent(ctx) else { return Ok(()) };
     // RI_FKey_check: over the transaction snapshot in REPEATABLE READ unless the referenced
     // table is partitioned (detectNewRows).
     let xact_snapshot = parent.partkey.is_none() && ctx.txn.borrow().isolation.txn_snapshot();
@@ -2788,6 +2790,19 @@ fn scan_matching(
     Ok(out)
 }
 
+/// The lock a foreign key's query takes of the table it reads, `t`, and of its partitions.
+fn lock_fk_table(t: &Arc<Table>, cols: &[usize], mode: crate::txn::locks::LockMode, ctx: &ExecCtx) -> Result<()> {
+    let lock = |t: &Table| ctx.txn.borrow_mut().lock_relation(t.oid, mode, WaitPolicy::Block, &|| t.name.clone()).map(|_| ());
+    lock(t)?;
+    if t.partkey.is_some() {
+        let now = ctx.catalog();
+        for (leaf, _) in fk_leaves(now.tables.get(&t.oid).unwrap_or(t), cols, ctx) {
+            lock(&leaf)?;
+        }
+    }
+    Ok(())
+}
+
 /// The referential action of foreign key `con` (of `child`) for a row of `t` deleted
 /// (new = None) or whose key was updated, as its trigger runs it once the statement is done.
 fn fk_parent_action(
@@ -2814,16 +2829,12 @@ fn fk_parent_action(
         FkAction::NoAction | FkAction::Restrict => crate::txn::locks::LockMode::RowShare,
         _ => crate::txn::locks::LockMode::RowExclusive,
     };
-    let lock = |t: &Table| ctx.txn.borrow_mut().lock_relation(t.oid, mode, WaitPolicy::Block, &|| t.name.clone()).map(|_| ());
-    lock(child)?;
-    let now = ctx.catalog();
-    let child = now.tables.get(&child.oid).unwrap_or(child);
-    if child.partkey.is_some() {
-        for (leaf, _) in fk_leaves(child, columns, ctx) {
-            lock(&leaf)?;
-        }
-    }
+    lock_fk_table(child, columns, mode, ctx)?;
     let cat = ctx.catalog();
+    let child = cat.tables.get(&child.oid).unwrap_or(child);
+    // (What the child's rules name may have been made while it was waited for.)
+    let newer = ctx.names_stale().then(|| ctx.resynced());
+    let bind = newer.as_ref().unwrap_or(ctx);
     let oldvals: Vec<Value> = ref_columns.iter().map(|c| old[*c].clone()).collect();
     if con.is_period() {
         return fk_parent_period(t, child, con, &oldvals, ctx);
@@ -2875,7 +2886,7 @@ fn fk_parent_action(
             // child's triggers fire around it: its BEFORE STATEMENT ones once per statement, its
             // AFTER ones queued after the events queued so far (the query runs without firing
             // them: `SPI_execute_snapshot(..., false, ...)`).
-            let root_rules = crate::sql::binder::table_rules(&child, ctx)?;
+            let root_rules = crate::sql::binder::table_rules(&child, bind)?;
             let ev = if new.is_none() && action == FkAction::Cascade {
                 tt::DELETE
             } else {
@@ -2889,7 +2900,7 @@ fn fk_parent_action(
             trigger::statement(&root_rules.triggers, &child, true, ev, &set_cols, ctx)?;
             // Rows of a partitioned table may move to another partition.
             let routing = if ev == tt::UPDATE {
-                crate::sql::binder::partition_routing(&child, ctx)?
+                crate::sql::binder::partition_routing(&child, bind)?
             } else {
                 None
             };
@@ -2902,7 +2913,7 @@ fn fk_parent_action(
                 let rules = if leaf.oid == root_rules.table.oid {
                     root_rules.clone()
                 } else {
-                    crate::sql::binder::table_rules(&leaf, ctx)?
+                    crate::sql::binder::table_rules(&leaf, bind)?
                 };
                 let set_cols: Vec<usize> = if ev == tt::UPDATE {
                     set_pos.iter().map(|p| columns[*p]).collect()

@@ -538,11 +538,17 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                             let made = crate::sql::binder::perms::locked(ctx, (plan, own), |m| &m.1, |ctx| match custom {
                                 Some(c) => {
                                     let (p, o) = crate::plpgsql::sql_fn_again(ctx, c)?;
-                                    // (The calling statement is planned for the columns there were.)
-                                    let width = |p| crate::sql::paths::analyzejoins::col_types(p).len();
-                                    if width(&p) != width(input) {
+                                    // (The calling statement is planned for the columns there were: more
+                                    // after those are left out, others can't be read.)
+                                    let types = crate::sql::paths::analyzejoins::col_types;
+                                    let (was, is) = (types(input), types(&p));
+                                    if !is.starts_with(&was) {
                                         return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
                                     }
+                                    let p = match is.len() > was.len() {
+                                        true => Arc::new(Plan::Project { input: p, exprs: was.into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect() }),
+                                        false => p,
+                                    };
                                     Ok((p, Arc::new(o)))
                                 }
                                 // (A body run when called has no relations of its own.)

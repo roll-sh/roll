@@ -5412,6 +5412,11 @@ fn bind_simple(
                     .any(|(x, ..)| matches!(x, pg_query::NodeRef::SubLink(_)))
             })
         });
+    if b.expanded {
+        // (Its sub-selects' partitions are locked with it.)
+        let plan = Plan::Project { input: Arc::new(Plan::One), exprs: out.clone() };
+        b.perms.add_plan_locks(&plan, &b.cat, true);
+    }
     Ok(Some(Compiled::Query {
         plan: Arc::new(Plan::One),
         cols: outcols,
