@@ -1,0 +1,4 @@
+[
+ {"bucket": "error", "area": "types", "got": "\"42883\"", "why": "a built-in function the engine doesn't have (farm/functions.py lists them)"},
+ {"area": "wide|joins", "bucket": "hang", "want": "null", "why": "a turn of 500 queries was longer than its limit (fixed in node.py)"}
+]

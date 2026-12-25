@@ -8,13 +8,16 @@ to <out.jsonl> with everything to repeat it, in a bucket:
   error    one side fails, or with another SQLSTATE                 crash    connection lost
   repr     the same up to equal values' spelling                    vague    18.6 itself varies by plan
   slow     the engine passes 2.5 s where 18.6 answers
+18.6 crashes too, now and then, and drops every connection: the query is counted (`pg-gone`) and the shard goes on; the
+server's log names the statement. A server that doesn't come back within 30 s ends the shard (`dead`).
 """
 import collections, json, os, random, re, sys, time
-import gen, passed
+import ctes, gen, passed, wider
 from gen import settings, quote
 from pgc import Conn, Gone
 
 PG = int(os.environ["RANDOM_QUERIES_PG"])
+KINDS = {"passed": passed, "nested": passed, "ctes": ctes, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
 NUM = re.compile(r"-?\d+\.\d*?0*$")
 PGSETS = ["SET enable_self_join_elimination = off", "SET enable_hashjoin = off; SET enable_hashagg = off", "SET enable_mergejoin = off; SET enable_sort = off", "SET enable_nestloop = off; SET enable_indexscan = off",
           "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off"]
@@ -80,7 +83,7 @@ def modes(q, r):
             else:
                 out.append((m, s2 + f"; SET plan_cache_mode = {m}; DEALLOCATE ALL; PREPARE s1 AS {text}", [(ex(k), k) for k in (0, 1, 0)]))
     elif x < .4:
-        sc = r.random() < .3
+        sc = r.random() < .3 and not re.search(r"\bFOR (UPDATE|NO KEY|SHARE|KEY SHARE)\b", q.text)  # (18.6 refuses a scroll cursor that locks.)
         n = r.choice([1, 3, 10])
         f = f"BEGIN; DECLARE c {'SCROLL ' if sc else ''}CURSOR FOR {q.render(0)}; "
         f += f"FETCH {n} FROM c; MOVE BACKWARD ALL FROM c; FETCH ALL FROM c; ROLLBACK" if sc else f"FETCH {n} FROM c; FETCH ALL FROM c; ROLLBACK"
@@ -92,21 +95,34 @@ def modes(q, r):
     return out
 
 
+class Dead(Exception):
+    """A server that doesn't answer any more."""
+
+
 class Side:
     """A server's connection to one seed's database."""
 
     def __init__(s, port, db, tz, fresh=None):
         s.port, s.db, s.tz = port, db, tz
         if fresh is not None:
-            a = Conn(port)
+            a = s.connect()
             a.simple(f"DROP DATABASE IF EXISTS {db}")
             r = a.simple(f"CREATE DATABASE {db}")
             assert not r[0][2], r
             a.close()
         s.open()
 
+    def connect(s, *db):
+        for _ in range(60):
+            try:
+                return Conn(s.port, *db)
+            except (Gone, OSError) as e:
+                why = e
+                time.sleep(.5)
+        raise Dead(f"{'18.6' if s.port == PG else 'engine'}: {why}")
+
     def open(s):
-        s.c = Conn(s.port, s.db)
+        s.c = s.connect(s.db)
         s.c.simple(f"ALTER DATABASE {s.db} SET timezone = '{s.tz}'; ALTER DATABASE {s.db} SET statement_timeout = {400 if s.port == PG else 2500}")
         s.c.close()
         s.c = Conn(s.port, s.db)
@@ -139,18 +155,31 @@ def got_of(e, mode, msg):
                 r = (None, all_[min(n, len(all_) - 0):] if len(all_) >= 2 * n else all_[len(all_) // 2:], "") if all_ else r
         return r
     except Gone as x:
-        e.open()
+        try:
+            e.open()
+        except Dead:
+            pass  # (The caller writes the crash down first; the next statement says it again.)
         return "GONE", [], str(x)
 
 
 def main():
     port, area, seed, secs, path = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
     per = int(sys.argv[6]) if len(sys.argv) > 6 else 250
-    kind = passed if area in ("passed", "nested") else gen
+    kind = KINDS.get(area, gen)
     end = time.time() + secs
     n = collections.Counter()
     tags = collections.Counter()
     out = open(path, "a")
+    try:
+        seed = turns(kind, port, area, seed, end, per, n, tags, out)
+    except Dead as e:
+        n["dead"] += 1
+        print(f"dead: {e}")
+    print(json.dumps(dict(area=area, next=seed, counts=n, tags=tags)))
+
+
+def turns(kind, port, area, seed, end, per, n, tags, out):
+    """Seed after seed until `end`; the next one."""
     while time.time() < end:
         r = random.Random(f"{area}-{seed}")
         sc = kind.Schema(r)
@@ -160,10 +189,21 @@ def main():
         en.c.simple("SET statement_timeout = 0")
         ddl = sc.ddl()
         for q in ddl:
-            a, b = answer(pg.c.simple(q)), answer(en.c.simple(q))
+            a = b = None
+            try:
+                a = answer(pg.c.simple(q))
+                b = answer(en.c.simple(q))
+            except Gone as x:
+                if a is None:
+                    n["pg-gone"] += 1
+                    break
+                b = "GONE", [], str(x)
             if a[0] != b[0]:
                 n["ddl"] += 1
                 out.write(json.dumps(dict(bucket="ddl", area=area, seed=seed, sql=q[:400], want=a, got=b)) + "\n")
+                out.flush()
+            if b[0] == "GONE":
+                break
         pg.open(), en.open()
         g = kind.G(r, sc)
         for i in range(per):
@@ -171,12 +211,17 @@ def main():
                 break
             q = g.query(area)
             rm = random.Random(f"{area}-{seed}-{i}")
-            if q.dml:
-                want = [ask(pg.c, f"BEGIN; {q.render(0)}; {q.dml}; ROLLBACK")]
-                if want[0][0]:
-                    pg.c.simple("ROLLBACK")
-            else:
-                want = [ask(pg.c, q.render(k)) for k in ((0, 1) if q.params else (0,))]
+            try:
+                if q.dml:
+                    want = [ask(pg.c, f"BEGIN; {q.render(0)}; {q.dml}; ROLLBACK")]
+                    if want[0][0]:
+                        pg.c.simple("ROLLBACK")
+                else:
+                    want = [ask(pg.c, q.render(k)) for k in ((0, 1) if q.params else (0,))]
+            except Gone:
+                n["pg-gone"] += 1
+                pg.open()
+                continue
             n["queries"] += 1
             if want[0][0] == "57014" or want[-1][0] == "57014":
                 n["pg-slow"] += 1
@@ -203,15 +248,19 @@ def main():
                     b = "crash" if got[0] == "GONE" else "slow" if got[0] == "57014" else judge(want[which], got, q.ordered)
                     if b in ("rows", "order", "error") and b not in seen:
                         # Does 18.6 itself give other rows under other plans?
-                        for ps in PGSETS:
-                            w = f"BEGIN; {q.render(which)}; {q.dml}; ROLLBACK" if q.dml else q.render(which)
-                            o = ask(pg.c, w, "RESET ALL; " + ps)
-                            if o[0]:
-                                pg.c.simple("ROLLBACK")
-                            if o[0] != "57014" and judge(want[which], o, q.ordered) not in (None, "repr"):
-                                b = "vague"
-                                break
-                        pg.c.simple("RESET ALL")
+                        try:
+                            for ps in PGSETS:
+                                w = f"BEGIN; {q.render(which)}; {q.dml}; ROLLBACK" if q.dml else q.render(which)
+                                o = ask(pg.c, w, "RESET ALL; " + ps)
+                                if o[0]:
+                                    pg.c.simple("ROLLBACK")
+                                if o[0] != "57014" and judge(want[which], o, q.ordered) not in (None, "repr"):
+                                    b = "vague"
+                                    break
+                            pg.c.simple("RESET ALL")
+                        except Gone:
+                            n["pg-gone"] += 1
+                            pg.open()
                     if b and b not in seen:
                         seen.add(b)
                         n[b] += 1
@@ -220,7 +269,7 @@ def main():
                         out.flush()
         pg.drop(), en.drop()
         seed += 1
-    print(json.dumps(dict(area=area, next=seed, counts=n, tags=tags)))
+    return seed
 
 
 if __name__ == "__main__":

@@ -6,9 +6,10 @@ still differs in the same bucket; then settings; then rows, indexes, constraints
 Writes min/<area>-<seed>-<i>.txt.
 """
 import json, os, random, re, sys, time
-from gen import G, Schema, Query, quote
+import gen
+from gen import Query, quote
 from pgc import Conn, Gone
-from run import PG, PGSETS, Side, answer, ask, judge, got_of
+from run import KINDS, PG, PGSETS, Side, answer, ask, judge, got_of
 
 TOK = re.compile(r"\s+|'(?:[^']|'')*'|\"[^\"]*\"|\x01\d+\x02|\w+|::|<>|<=|>=|\|\||.", re.S)
 
@@ -45,7 +46,7 @@ class Case:
     def __init__(s, d, port, secs, tag=""):
         s.d, s.end = d, time.time() + secs
         r = random.Random(f"{d['area']}-{d['seed']}")
-        s.sc = Schema(r)
+        s.sc = KINDS.get(d["area"], gen).Schema(r)
         db = f"sh{tag}_{d['area']}_{d['seed']}_{d['i']}"
         s.pg, s.en = Side(PG, db, s.sc.tz, 1), Side(port, db + "e", s.sc.tz, 1)
         for q in s.sc.ddl():
