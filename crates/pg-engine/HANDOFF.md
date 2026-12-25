@@ -49314,3 +49314,14 @@ Foreign keys (`dml::scan_matching`, `find_parent`, `validate_fk`): the child's i
 UPDATE CASCADE and SET NULL left orphans and NO ACTION let the parent go, where the child's column is an indexed char(n) with a shorter value or text under an ICU
 collation; a bare bpchar's trailing spaces counted. An INVALID index was read as well. 396 keys over 22 types and 6 index shapes equal 18.6 (54 differed).
 Tests: goldens a370_probes, `optimize::probe_tests` (a btree type that isn't probed has to be named), index_key_format. Generators ~/.cache/a370/{probe,fkgen,pr}.py.
+
+## A class's equality is told by its operator, not by its columns (agent 368, cand/a368-6, 2026-12-26)
+
+Wrong rows under default settings since the first version (2026-10-20): `r LEFT JOIN t ON x = id AND id > a WHERE x = a` gave 37 for 0 (F383). x, id and a are one class: t checks `a = id`, the join one
+clause of the class. `has_qual` (does the item check that already?) took any two-argument call with the operands the other way round for it, so `id > a` stood for `a = id`. Inner joins too, where a
+condition of the ON or WHERE has the class's two columns in that order. A join sent to another server had the same (`reoriented`: `b.id <> a.id` was sent as `a.id = b.id`).
+- `commuted_equality` (analyzejoins.rs) is the one comparison now: both `=`, the same operator or the built-in ones of their types, one collation, operands swapped.
+- Checked builds: `Search::assert_classes_checked` follows the path chosen for a join group and asserts that the class's columns are all compared with each other in it, directly or through one another
+  (restrictions, scans' and joins' clauses, constants). Items it can't read (sub-selects planned apart, partitionwise and foreign joins) count as comparing.
+- `random-queries.py --areas equal` (in the default areas and the farm): classes of three to nine columns over two to four tables beside other operators between the same columns. Golden `a368_class_beside`.
+- OPEN: the clauses of a join sent to another server come in another order than 18.6 sends them (the class's equality first).

@@ -422,18 +422,26 @@ impl Planner<'_, '_> {
 }
 
 /// The same qual, or the same equality commuted.
-fn same_qual(a: &Expr, b: &Expr) -> bool {
-    if a.same_as(b) {
-        return true;
-    }
-    match (a, b) {
-        (Expr::Call(d1, x, _), Expr::Call(d2, y, _))
-            if d1.name == "=" && d2.name == "=" && x.len() == 2 && y.len() == 2 =>
-        {
-            x[0].same_as(&y[1]) && x[1].same_as(&y[0])
-        }
-        _ => false,
-    }
+pub(super) fn same_qual(a: &Expr, b: &Expr) -> bool {
+    a.same_as(b) || commuted_equality(a, b)
+}
+
+/// Whether both are the same equality, the operands the other way round. (By the operator, not by
+/// the operands alone: `id > a` is no `a = id`.)
+pub(super) fn commuted_equality(a: &Expr, b: &Expr) -> bool {
+    let (Expr::Call(d1, x, _), Expr::Call(d2, y, _)) = (a, b) else { return false };
+    let coll = |d: &crate::sql::func::FuncDef| d.coll.as_ref().map(|c| c.name.clone());
+    let builtin = |d: &crate::sql::func::FuncDef, a: &[Expr]| {
+        crate::sql::func::resolve_binop("=", &a[0].ty(), &a[1].ty()).is_ok_and(|r| r.def.oid == d.oid)
+    };
+    d1.name == "="
+        && d2.name == "="
+        && x.len() == 2
+        && y.len() == 2
+        && x[0].same_as(&y[1])
+        && x[1].same_as(&y[0])
+        && coll(d1) == coll(d2)
+        && (d1.oid == d2.oid || builtin(d1, x) && builtin(d2, y))
 }
 
 /// `constant = column` as `column = constant` (an equivalence class's generated clause),
