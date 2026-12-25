@@ -39,6 +39,8 @@ pub trait NameResolver: Send + Sync {
     fn enum_labels(&self, _oid: u32) -> Option<Vec<String>> {
         None
     }
+    /// From here on the names are `catalog`'s.
+    fn follow(&self, _catalog: &Arc<crate::catalog::Catalog>) {}
     /// The version of the catalog names resolve through (None: not a catalog's).
     fn catalog_version(&self) -> Option<u64> {
         None
