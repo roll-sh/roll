@@ -579,6 +579,18 @@ impl Database {
         pending.unwrap_or_else(|| self.catalog())
     }
 
+    /// When the index entry `k` belongs to was committed, if a snapshot may be older.
+    #[cold]
+    fn index_made(&self, k: &[u8]) -> Option<u64> {
+        let (Some(t), Some(i)) = (k.first_chunk::<4>(), k.get(4..8).and_then(|i| i.first_chunk::<4>())) else {
+            return None;
+        };
+        let (table, id) = (u32::from_be_bytes(*t), u32::from_be_bytes(*i));
+        let cat = self.latest_catalog();
+        let ix = cat.table_indexes(cat.tables.get(&table)?).into_iter().find(|x| x.id == id)?;
+        self.index_since.made(ix.oid)
+    }
+
     /// Catalog `c` of the commit at `ts` published, unless a later commit's is already.
     fn publish_catalog(&self, ts: u64, c: Arc<Catalog>) {
         {
@@ -727,6 +739,7 @@ impl Database {
             catalog_base_cat: None,
             relcache: Vec::new(),
             read_catalog: None,
+            locked_at: 0,
             locks_held: room.held,
             table_used: false,
             lock_journal: room.journal,
@@ -1049,6 +1062,13 @@ impl Database {
     }
 }
 
+/// `TxnState::utility_snapshot`.
+pub struct UtilitySnapshot {
+    txn: u64,
+    ts: u64,
+    _pin: SnapshotPin,
+}
+
 struct Savepoint {
     name: String,
     journal_len: usize,
@@ -1323,6 +1343,9 @@ pub struct TxnState {
     /// The catalog the running statement reads (`catalog`, while it has none of its own): the
     /// database's as it began, then as it is whenever the statement takes a new lock.
     read_catalog: Option<Arc<Catalog>>,
+    /// The version of the catalog as the transaction was last granted a lock (or waited): what was
+    /// read of a relation from one before that may be from before its lock (`Perms::over`).
+    locked_at: u64,
     /// Heavyweight locks held, by key and mode, with the subtransaction depth that took them.
     locks_held: hashbrown::HashMap<HeldLock, usize>,
     /// Something went to the lock manager's main table (a lock off the fast path, a row lock,
@@ -1566,6 +1589,11 @@ impl IndexSince {
         !self.pending.load(Ordering::Acquire)
             || self.max.load(Ordering::Acquire) <= ts
             || self.map.lock().get(&oid).is_none_or(|&t| t <= ts)
+    }
+
+    /// When index `oid` was committed, when some snapshot may be older.
+    fn made(&self, oid: u32) -> Option<u64> {
+        self.map.lock().get(&oid).copied()
     }
 
     /// Whether some snapshot may still leave an index out (`pending`). `hint`: a horizon the
@@ -1897,6 +1925,20 @@ impl TxnState {
     /// Whether `begin_latest_reads` is running.
     fn latest_reads(&self) -> bool {
         self.ddl_reads.as_ref().is_some_and(|d| d.latest.is_some())
+    }
+
+    /// The statement's snapshot, for the contexts a utility statement goes on in (READ COMMITTED: the
+    /// others have one for the transaction).
+    pub fn utility_snapshot(&self) -> Option<UtilitySnapshot> {
+        (!self.isolation.txn_snapshot()).then(|| UtilitySnapshot { txn: self.id, ts: self.snapshot_ts, _pin: self.pin_at(self.snapshot_ts) })
+    }
+
+    /// Read as of `s`, a snapshot of this transaction's.
+    pub fn read_as_of(&mut self, s: &UtilitySnapshot) {
+        if s.txn == self.id && s.ts != self.snapshot_ts {
+            self.snapshot_ts = s.ts;
+            self._pin = Some(self.pin_at(s.ts));
+        }
     }
 
     /// The statement's snapshot, pinned, for `restore_snapshot` (None: it has none).
@@ -4879,14 +4921,24 @@ impl TxnState {
     /// The running statement reads the database's catalog as it is now, after a lock or a
     /// wait (AcceptInvalidationMessages): `catalog`'s `read_catalog`.
     pub fn accept_catalog(&mut self) {
-        if self.catalog.is_none()
-            && let Some(rc) = &self.read_catalog
-        {
+        if let Some(own) = &self.catalog {
+            self.locked_at = own.version;
+        } else if let Some(rc) = &self.read_catalog {
             // (Unchanged, as it mostly is: no new reference to it.)
-            if let Some(now) = self.db.with_catalog(|now| (!Arc::ptr_eq(rc, now)).then(|| now.clone())) {
-                self.read_catalog = Some(now);
+            match self.db.with_catalog(|now| (!Arc::ptr_eq(rc, now)).then(|| now.clone())) {
+                Some(now) => {
+                    self.locked_at = now.version;
+                    self.read_catalog = Some(now);
+                }
+                None => self.locked_at = rc.version,
             }
         }
+    }
+
+    /// The version of the catalog as the transaction was last granted a lock.
+    #[inline]
+    pub fn locked_at(&self) -> u64 {
+        self.locked_at
     }
 
     /// Begin a speculative insertion (SpeculativeInsertionLockAcquire): its token, whose lock
@@ -4998,6 +5050,14 @@ impl TxnState {
             self.check_writable(rel)?;
         }
         Ok(got)
+    }
+
+    /// Whether it holds relations `rels` locked, in those modes or stronger ones.
+    pub fn holds_relations(&self, rels: &[(u32, LockMode)]) -> bool {
+        rels.iter().all(|(rel, mode)| {
+            let key = locks::relation_key_bytes(self.db.oid, *rel);
+            self.holds_lock_mode(&key, *mode) || LockMode::ALL.iter().any(|m| m > mode && self.holds_lock_mode(&key, *m))
+        })
     }
 
     /// A transaction that ran DDL goes on with the catalog of its first: it can't write the rows of
@@ -5210,6 +5270,8 @@ impl TxnState {
             self.catalog_base = None;
             self.catalog_base_cat = None;
         }
+        // (Its versions are older ones again.)
+        self.locked_at = self.locked_at.min(self.catalog_version());
         // Locks taken after the savepoint are released, as Postgres does for subtransactions:
         // what DDL read under them goes too (`DdlReads`).
         self.rollback_rewrites(i + 1, self.savepoints[i].est_undo_len);
@@ -5518,6 +5580,15 @@ impl TxnState {
         }
         // (The database by reference: a clone's count is written by every session.)
         let db = &self.db;
+        // Whether another transaction committed a write of `k` that this one's snapshot (`since`)
+        // misses. (The entries an index made since got from the rows as they were, `IndexSince`,
+        // say nothing new of a row: its own key tells whether it changed.)
+        let conflicts = |store: &Store, k: &[u8], since: u64| -> Result<bool> {
+            Ok(match store.latest_version_ts(k)? {
+                Some(ts) if ts > since => db.index_made(k).is_none_or(|made| ts > made),
+                _ => false,
+            })
+        };
         // The change stream's commit record (`repl::log`): a placeholder until `check`
         // seals it under the commit lock.
         let xid = self.xid;
@@ -5568,7 +5639,7 @@ impl TxnState {
             }
             if strict {
                 for k in &keys {
-                    if store.latest_version_ts(k)?.is_some_and(|ts| ts > since(k)) {
+                    if conflicts(store, k, since(k))? {
                         return Err(Error::new(
                             code::SERIALIZATION_FAILURE,
                             "could not serialize access due to concurrent update",
@@ -5621,7 +5692,7 @@ impl TxnState {
             // (A snapshot transaction's conflict check, key by key as they are written.)
             let store_watch = &self.db.watch;
             let each = |store: &Store, k: &[u8]| -> Result<()> {
-                if strict && !crate::storage::rdel::is_marker(k) && store.latest_version_ts(k)?.is_some_and(|ts| ts > since(k)) {
+                if strict && !crate::storage::rdel::is_marker(k) && conflicts(store, k, since(k))? {
                     return Err(Error::new(
                         code::SERIALIZATION_FAILURE,
                         "could not serialize access due to concurrent update",

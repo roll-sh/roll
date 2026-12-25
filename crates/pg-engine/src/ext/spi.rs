@@ -180,10 +180,10 @@ fn execp(ctx: &ExecCtx, sql: &str, vals: &[Value], types: &[DataType], tcount: O
         let select = matches!(node.node, Some(pg_query::NodeEnum::SelectStmt(_)));
         let child = ctx.child(vals);
         let r = (|| {
-            let mut b = crate::sql::binder::Binder::new(&child, types.to_vec());
-            let bq = b.bind_statement(node)?;
+            let bind = |ctx: &ExecCtx| crate::sql::binder::Binder::new(ctx, types.to_vec()).bind_statement(node);
+            let bq = crate::sql::binder::perms::locked(&child, bind(&child)?, |b| &b.perms, bind)?;
             crate::sql::binder::perms::check(&bq.perms, &child)?;
-            let rows = crate::exec::collect(&bq.plan, &child, if select { tcount } else { None })?;
+            let rows = child.routine_command(|| crate::exec::collect(&bq.plan, &child, if select { tcount } else { None }))?;
             Ok(if select { rows.len() as u64 } else { child.processed.get() })
         })();
         ctx.notices.borrow_mut().extend(child.notices.borrow_mut().drain(..));

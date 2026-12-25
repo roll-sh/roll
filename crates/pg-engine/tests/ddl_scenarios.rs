@@ -2,7 +2,8 @@
 //! renamed, replaced, dropped or given away while a command waits for its lock (`names.txt`),
 //! commands of users without rights, and of owners who lose the table meanwhile (`rights.txt`),
 //! the locks each command holds (`locks.txt`), drops' cascades (`drops.txt`),
-//! foreign keys' actions (`actions.txt`), and DDL that a command's functions run (`nested.txt`).
+//! foreign keys' actions (`actions.txt`), DDL that a command's functions run (`nested.txt`), and
+//! what statements of every kind do once they have the locks they waited for (`bound.txt`).
 //! The files, in `ddl_scenarios/`, each with its
 //! transcript recorded from 18.6 (`.out`):
 //!
@@ -11,6 +12,7 @@
 //!     == <name>
 //!     s1: <sql>         a step of session s1 (`s1@role`: as that role)
 //!     s1: +<sql>        likewise, waited for until it ends (a lock_timeout's)
+//!     s1: <copy> <- <line>    COPY FROM STDIN and its data
 //!     LK                the locks the sessions hold on what was there before
 //!     F: <query>        one more at the end
 //!
@@ -186,7 +188,9 @@ fn transcript(srv: &Server, ctl: &mut PgClient, db: &str, finals: &[String], ste
             writeln!(out, "  {s} <- {}", line(&sessions.get_mut(s).unwrap().simple_query(sql).unwrap())).unwrap();
             continue;
         }
-        sessions.get_mut(s).unwrap().send_query(sql).unwrap();
+        // (COPY FROM STDIN <- its line.)
+        let copy = sql.split_once(" <- ").map(|(copy, data)| format!("{copy}\n\\copy-data\n{data}\n"));
+        sessions.get_mut(s).unwrap().send_query(copy.as_deref().unwrap_or(sql)).unwrap();
         waiting.push(s.into());
         // Every session has answered or is blocked, twice in a row (one that was woken may
         // block again).
@@ -199,8 +203,17 @@ fn transcript(srv: &Server, ctl: &mut PgClient, db: &str, finals: &[String], ste
             waiting.retain(|w| {
                 let c = sessions.get_mut(w).unwrap();
                 if c.readable_within(Duration::from_millis(2)).unwrap() {
-                    said.push(format!("  {w} <- {}", line(&c.results().unwrap())));
                     settled = 0;
+                    // (A COPY has asked for its data, and may wait for a partition's lock with it.)
+                    let copy = w == s && copy.is_some();
+                    c.set_timeout(copy.then_some(Duration::from_millis(200))).unwrap();
+                    let r = c.results();
+                    c.set_timeout(None).unwrap();
+                    let r = match r {
+                        Err(_) if copy => return true,
+                        r => r.unwrap(),
+                    };
+                    said.push(format!("  {w} <- {}", line(&r)));
                     return false;
                 }
                 let blocked = format!("SELECT cardinality(pg_blocking_pids({})) > 0", pids[w]);
@@ -281,7 +294,7 @@ fn unpacked(text: &str) -> BTreeMap<String, String> {
     all
 }
 
-const FILES: [&str; 6] = ["locks", "names", "rights", "drops", "actions", "nested"];
+const FILES: [&str; 7] = ["locks", "names", "rights", "drops", "actions", "nested", "bound"];
 
 /// Refused with 40001 where 18.6 goes on: a transaction that ran DDL keeps the catalog it began with,
 /// and what another session did to the table's columns since can't be told from it (`catmerge`).
@@ -373,9 +386,15 @@ fn ddl_beside_ddl_as_postgres_does() {
                 continue;
             }
             let (a, b): (Vec<&str>, Vec<&str>) = (there.lines().collect(), here.lines().collect());
-            let differs = |i: usize| a.get(i) != b.get(i);
+            // (Likewise each statement of `bound`'s after its own DDL, which then writes nothing.)
+            let own = n.ends_with(" | after its own DDL");
+            let refused = |i: usize| own && (b.get(i).is_some_and(|l| l.contains("ERR 40001 ")) || a.get(i).is_some_and(|l| l.starts_with("F ")));
+            let differs = |i: usize| a.get(i) != b.get(i) && !refused(i);
             let lines = (0..a.len().max(b.len())).filter(|&i| differs(i)).take(4);
             let shown: String = lines.map(|i| format!("  18.6: {}\n  here: {}\n", a.get(i).unwrap_or(&""), b.get(i).unwrap_or(&""))).collect();
+            if own && shown.is_empty() {
+                continue;
+            }
             wrong.push(format!("{name}: {n}\n{shown}"));
         }
         assert!(recorded.is_empty(), "{name}.out has scenarios {name}.txt doesn't: {:?}", recorded.keys());
@@ -460,5 +479,65 @@ fn ddl_of_a_transaction_that_ran_ddl_leaves_the_table_that_had_the_name() {
         run(&mut a, "DROP TABLE IF EXISTS t, s.t, t_old, k, p, own CASCADE; DROP PUBLICATION IF EXISTS pb");
     }
     drop((a, b));
+    engine.shutdown();
+}
+
+/// A statement whose locks let in a newer catalog is bound again, over and over only while it finds
+/// relations to lock: beside sessions that commit DDL without a pause, each statement ends.
+#[test]
+fn statements_beside_ddl_without_a_pause_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = pg_engine::engine::Engine::open(pg_engine::engine::EngineOptions {
+        data_dir: dir.path().to_path_buf(),
+        sync: false,
+        idle_close: Duration::from_secs(600),
+        superuser: "postgres".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let (stop, commands) = (std::sync::atomic::AtomicBool::new(false), AtomicUsize::new(0));
+    let (ended, wait) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        for k in 0..3 {
+            let (engine, stop, commands) = (&engine, &stop, &commands);
+            s.spawn(move || {
+                let mut b = engine.connect(2 + k, "postgres", "postgres", "t").unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    b.query(&format!("CREATE TABLE made{k} (i int)")).unwrap();
+                    b.query(&format!("DROP TABLE made{k}")).unwrap();
+                    commands.fetch_add(2, Ordering::Relaxed);
+                }
+            });
+        }
+        s.spawn(|| {
+            let mut a = engine.connect(1, "postgres", "postgres", "t").unwrap();
+            for q in [
+                "CREATE TABLE t (id int, a int)",
+                "CREATE TABLE pt (id int, a int) PARTITION BY LIST (id)",
+                "CREATE TABLE p1 PARTITION OF pt FOR VALUES IN (1)",
+                "CREATE TABLE p2 PARTITION OF pt FOR VALUES IN (2)",
+                "PREPARE q AS SELECT count(*) FROM pt",
+                "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS 'INSERT INTO pt VALUES (2, 1); UPDATE t SET a = 2'",
+            ] {
+                a.query(q).unwrap();
+            }
+            let statements = [
+                "INSERT INTO t VALUES (1, 1)",
+                "INSERT INTO pt VALUES (1, 1), (2, 2)",
+                "UPDATE pt SET id = 3 - id",
+                "EXECUTE q",
+                "DO 'BEGIN INSERT INTO pt VALUES (1, 1); PERFORM count(*) FROM pt; END'",
+                "SELECT f()",
+                "MERGE INTO pt USING t ON pt.id = t.id + 9 WHEN NOT MATCHED THEN INSERT VALUES (1, 5)",
+                "TRUNCATE t, pt",
+            ];
+            let done = (0..15).flat_map(|_| statements).try_for_each(|q| a.query(q).map(drop).map_err(|e| format!("{q}: {e:?}")));
+            let _ = ended.send(done);
+        });
+        let done = wait.recv_timeout(Duration::from_secs(120));
+        stop.store(true, Ordering::Relaxed);
+        done.expect("a statement goes on for ever").unwrap();
+    });
+    assert!(commands.load(Ordering::Relaxed) > 50, "no DDL beside them");
     engine.shutdown();
 }

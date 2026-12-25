@@ -48891,3 +48891,19 @@ read. REASSIGN OWNED takes databases along (it left them), and a new owner gets 
 datacl. DROP OWNED leaves the ACL of a database or tablespace its role owns. Open: two sessions changing one option of one database: the second commit fails as 40001 where
 18.6 waits (object locks, -51b), and so does an ALTER DATABASE OWNER whose new owner another session
 drops, or that DROP ROLE, whichever commits last; ALTER DATABASE REFRESH COLLATION VERSION still writes the registry itself.
+
+**A statement never runs on a definition from before its last lock** (a364-62, 2026-12-25). It was bound, then
+locked, and ran as bound: behind another session's CREATE UNIQUE INDEX, ADD CHECK, SET NOT NULL, trigger or
+type change it stored rows the new definition forbids, left the index without them, or read columns by their
+old places. One rule, `sql/binder/perms.rs` (`locked`, `lock`): a statement knows the catalog version it was
+bound over (`Perms::over`), the transaction the one its last lock let in (`Txn::locked_at`); while the first
+is older the statement is bound again. It ends beside any stream of DDL, as only a new lock raises the second.
+Top-level statements, COPY, EXECUTE, SPI, SQL functions, PL/pgSQL, cursors, EXPLAIN, CREATE TABLE AS, REFRESH
+and logical apply all go through it; `perms::check` asserts it (shipped: 40001 for a write). A leaf partition is
+bound under its lock as rows are routed (`dml::lock_leaf`; the planned leaves are private). Inheritance children
+are the ones found under the parent's lock (`members_left`). A volatile routine's every command has its own
+snapshot; a cursor's, COPY's and EXPLAIN's is from before its children's locks. FK checks lock the table they
+read. tests/ddl_scenarios/bound.txt: 21 kinds of statement x 10 changes x 3, and 13 more, recorded from 18.6.
+Open: a transaction that ran DDL keeps its catalog, so its writes to a table changed since are 40001 and its
+reads miss new columns (-51c); a snapshot older than another's TRUNCATE or rewrite still reads the old rows
+(18.6: none); EXPLAIN ANALYZE never has the "Trigger ...: calls=" lines.

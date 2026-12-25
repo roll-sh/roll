@@ -4774,6 +4774,16 @@ impl Catalog {
         self.enums.get(&oid)
     }
 
+    /// The schema of type `oid` (made by CREATE TYPE or CREATE DOMAIN).
+    pub fn obj_schema_of_type(&self, oid: u32) -> u32 {
+        (self.enums.get(&oid).map(|e| e.schema))
+            .or_else(|| self.domains.get(&oid).map(|d| d.schema))
+            .or_else(|| self.composites.get(&oid).map(|c| c.schema))
+            .or_else(|| self.base_types.get(&oid).map(|b| b.ty.schema))
+            .or_else(|| self.ranges.values().find(|r| r.oid == oid || r.multi_oid == oid).map(|r| if r.oid == oid { r.schema } else { self.multirange_schema(r) }))
+            .unwrap_or(PUBLIC_OID)
+    }
+
     pub fn type_by_name(
         &self,
         schema: Option<u32>,

@@ -1773,16 +1773,14 @@ impl Ddl<'_, '_> {
             // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
             // before the wait, over the tables as they are now.)
             let kept = self.ctx.txn.borrow().keep_snapshot();
-            crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
-            while self.moved_on() {
-                self.refresh_catalog()?;
+            let v = v.oid;
+            bq = self.locked_query(bq, |me| {
                 // (Its text too: a column or table it reads may have another name by now.)
-                if let Some(v) = self.cat.views.get(&v.oid) {
+                if let Some(v) = me.cat.views.get(&v) {
                     node = ast::parse_stmt(&v.query)?;
                 }
-                bq = self.binder().bind_statement(&node)?;
-                crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
-            }
+                me.binder().bind_statement(&node)
+            })?;
             // (reindex_relation builds the indexes again; CONCURRENTLY writes to them.)
             let index_mode = match s.concurrent {
                 true => super::table::lockmode::ROW_EXCLUSIVE,
@@ -2743,6 +2741,18 @@ impl Ddl<'_, '_> {
     }
 
     // ── TYPES ──
+
+    /// A type of schema `schema`, a new one or one that moves there or is renamed, can't be called
+    /// `name` if another is: a type of its own, or a table's or a view's. (An array type of that name
+    /// gives way.)
+    pub(super) fn type_name_free(&self, schema: u32, name: &str, moved: bool) -> Result<()> {
+        let relation = matches!(self.cat.relation_in(schema, name), Some(Relation::Table(_) | Relation::View(_)));
+        if !relation && self.cat.type_by_name(Some(schema), name, &[]).is_none() {
+            return Ok(());
+        }
+        let at = if moved { format!(" in schema \"{}\"", self.cat.schema_name(schema)) } else { String::new() };
+        Err(Error::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists{at}")))
+    }
 
     /// Schema and name for a new type; errors if a type or relation of that name exists.
     fn type_target(&mut self, list: &[pb::Node]) -> Result<(u32, String)> {

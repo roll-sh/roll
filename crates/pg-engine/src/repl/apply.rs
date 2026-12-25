@@ -1798,6 +1798,13 @@ impl Worker<'_> {
                 crate::txn::locks::WaitPolicy::Block,
                 &|| rel.name.clone(),
             )?;
+            // (logicalrep_rel_open: looked at once it is locked. What changed while that was waited
+            // for is the change's to keep.)
+            if !lr.current(ctx) {
+                let newer = ctx.resynced();
+                local.insert(id, apply_rows::open(rel, &newer)?);
+            }
+            let lr = &local[&id];
             // (Any user code runs as the table's owner unless run_as_owner is set.)
             let switched = !run_as_owner && apply_rows::switch_to_owner(lr.owner(), ctx)?;
             let r = match &ch {

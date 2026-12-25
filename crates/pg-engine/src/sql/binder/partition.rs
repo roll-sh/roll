@@ -225,11 +225,28 @@ impl Binder<'_, '_> {
         let mut leaves = Vec::new();
         let router = self.router(root, root, &mut leaves)?;
         let check = self.partition_levels(root, None)?;
-        Ok(Some(Arc::new(PartRouting {
-            router,
-            leaves,
-            check,
-        })))
+        Ok(Some(Arc::new(PartRouting::new(router, leaves, check, self.cat.version))))
+    }
+
+    /// Leaf partition `c` of `root` as an INSERT's target.
+    pub(crate) fn part_leaf(&mut self, root: &Table, c: &Arc<Table>) -> Result<PartLeaf> {
+        let mut rules = self.table_rules(c)?;
+        let check = rules.part_check.clone();
+        // Routed rows fit by construction; a BEFORE ROW trigger moving one is caught.
+        let m = {
+            use crate::catalog::trigger_type as tt;
+            tt::ROW | tt::BEFORE | tt::INSERT
+        };
+        if !rules.triggers.iter().any(|t| t.trig.tgtype & m == m) {
+            rules.part_check = None;
+        }
+        let map = (root.columns.iter())
+            .map(|rc| match rc.dropped {
+                true => None,
+                false => c.column_index(&rc.name),
+            })
+            .collect();
+        Ok(PartLeaf { rules, check, map })
     }
 
     fn router(
@@ -283,28 +300,8 @@ impl Binder<'_, '_> {
             let target = if c.partkey.is_some() {
                 PartTarget::Sub(Box::new(self.router(root, &c, leaves)?))
             } else {
-                let mut rules = self.table_rules(&c)?;
-                let check = rules.part_check.clone();
-                // Routed rows fit by construction; a BEFORE ROW trigger moving one is caught.
-                let m = {
-                    use crate::catalog::trigger_type as tt;
-                    tt::ROW | tt::BEFORE | tt::INSERT
-                };
-                if !rules.triggers.iter().any(|t| t.trig.tgtype & m == m) {
-                    rules.part_check = None;
-                }
-                let map = root
-                    .columns
-                    .iter()
-                    .map(|rc| {
-                        if rc.dropped {
-                            None
-                        } else {
-                            c.column_index(&rc.name)
-                        }
-                    })
-                    .collect();
-                leaves.push(PartLeaf { rules, check, map });
+                let leaf = self.part_leaf(root, &c)?;
+                leaves.push(leaf);
                 PartTarget::Leaf(leaves.len() - 1)
             };
             parts.push((bound, target));

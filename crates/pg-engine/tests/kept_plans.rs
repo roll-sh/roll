@@ -975,6 +975,70 @@ fn an_execution_bound_again_counts_one_plan() {
         a.query("EXECUTE b1(500)").unwrap();
     }
     assert_eq!(counts_of(&mut a, "b1"), (Value::Int8(0), Value::Int8(7)));
+    // EXPLAIN EXECUTE's plan, custom and generic, and a SQL function's.
+    a.query("PREPARE b2 (int) AS SELECT id FROM band WHERE c = $1").unwrap();
+    waits_on(&mut a, "band", "EXPLAIN EXECUTE b2(500)").unwrap();
+    waits_on(&mut a, "band", "EXPLAIN ANALYZE EXECUTE b2(500)").unwrap();
+    a.query("SET plan_cache_mode = force_generic_plan").unwrap();
+    waits_on(&mut a, "band", "EXPLAIN EXECUTE b2(500)").unwrap();
+    a.query("RESET plan_cache_mode").unwrap();
+    assert_eq!(counts_of(&mut a, "b2"), (Value::Int8(1), Value::Int8(2)));
+    a.query("CREATE FUNCTION two(i int) RETURNS SETOF int LANGUAGE sql AS 'SELECT 1; SELECT id FROM band WHERE c = i'").unwrap();
+    for n in 1..=3 {
+        waits_on(&mut a, "band", "SELECT two(500)").unwrap();
+        let plans = a.state.sql_fn_plans.borrow();
+        assert_eq!(plans.iter().filter(|(k, _)| k.1 == 1).map(|(_, p)| p.custom).collect::<Vec<_>>(), [n]);
+    }
+    // And PL/pgSQL's.
+    a.query("CREATE FUNCTION pl(i int) RETURNS int LANGUAGE plpgsql AS 'DECLARE x int; BEGIN SELECT id INTO x FROM band WHERE c = i; RETURN x; END'").unwrap();
+    for n in 1..=3 {
+        waits_on(&mut a, "band", "SELECT pl(500)").unwrap();
+        assert_eq!(a.state.pl_plans.borrow().values().map(|p| p.custom).max(), Some(n));
+    }
+}
+
+/// The same beside sessions that commit DDL without a pause, on tables of their own: each execution
+/// counts one plan, five custom ones and then, as cheap, the generic one.
+#[test]
+fn executions_beside_ddl_without_a_pause_count_one_plan_each() {
+    use pg_engine::session::{Session, state::SessionState};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    a.query("CREATE TABLE pc (id int PRIMARY KEY, c int)").unwrap();
+    a.query("INSERT INTO pc SELECT g, g FROM generate_series(1, 1000) g").unwrap();
+    a.query("ANALYZE pc").unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for k in 0..3 {
+            let (db, cluster, stop) = (a.state.db.clone(), a.state.cluster.clone(), &stop);
+            scope.spawn(move || {
+                let mut b = Session::new(SessionState::new(db, cluster, "postgres", 4260 + k));
+                while !stop.load(Ordering::Relaxed) {
+                    b.query(&format!("CREATE TABLE made{k} (i int)")).unwrap();
+                    b.query(&format!("DROP TABLE made{k}")).unwrap();
+                }
+            });
+        }
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for (name, run) in [("q", "EXECUTE q(7)"), ("e", "EXPLAIN EXECUTE e(7)"), ("x", "")] {
+                let sql = "SELECT c FROM pc WHERE id = $1";
+                if !run.is_empty() {
+                    a.query(&format!("PREPARE {name} (int) AS {sql}")).unwrap();
+                }
+                for n in 1..=8 {
+                    match run {
+                        "" => drop(ext(&mut a, name, "SELECT c FROM pc WHERE id = $1::int", &[Some("7")]).unwrap()),
+                        run => drop(a.query(run).unwrap()),
+                    }
+                    let r = a.query(&format!("SELECT custom_plans, generic_plans FROM pg_prepared_statements WHERE name = '{name}'")).unwrap();
+                    assert_eq!(r.last().unwrap().rows[0], [Value::Int8(n.min(5)), Value::Int8((n - 5).max(0))], "{name}, execution {n}");
+                }
+            }
+        }));
+        stop.store(true, Ordering::Relaxed);
+        done.unwrap_or_else(|e| std::panic::resume_unwind(e));
+    });
 }
 
 /// A subquery's row descriptor survives both custom and cached plans.

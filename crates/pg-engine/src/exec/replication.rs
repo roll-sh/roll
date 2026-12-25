@@ -301,7 +301,7 @@ pub fn insert(tg: &Target, row: Row, ctx: &ExecCtx) -> Result<()> {
 
 fn fire_routed(routing: &PartRouting, routed: Vec<(usize, AfterRow)>, ctx: &ExecCtx) -> Result<()> {
     for (leaf, a) in routed {
-        fire(&routing.leaves[leaf].rules, vec![a], tt::INSERT, &[], ctx)?;
+        fire(&dml::leaf_of(routing, leaf, ctx).rules, vec![a], tt::INSERT, &[], ctx)?;
     }
     dml::check_statement_rechecks(ctx)
 }

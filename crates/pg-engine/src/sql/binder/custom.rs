@@ -261,6 +261,7 @@ impl Analyzed {
             cols: self.cols.clone(),
             params: self.params.clone(),
             perms: self.perms.clone(),
+            expanded: self.expanded,
             hidden_rtes: self.hidden_rtes,
             param_domains: Vec::new(),
             cat: self.cat.clone(),

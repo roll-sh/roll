@@ -848,9 +848,59 @@ pub enum PartTarget {
 #[derive(Clone, Debug)]
 pub struct PartRouting {
     pub router: PartRouter,
-    pub leaves: Vec<PartLeaf>,
+    /// The leaf partitions as they were when the statement was bound. The statement locks one when it
+    /// routes the first row to it (ExecInitPartitionInfo): what it then is, `exec::dml::leaf` has.
+    planned: Vec<PartLeaf>,
     /// The root's own partition constraint, when it is a partition too.
     pub check: Option<Arc<Vec<PartLevel>>>,
+    /// The version of the catalog it was bound over.
+    pub over: u64,
+    /// What the statement adds to a leaf's rules.
+    pub extra: LeafExtra,
+    /// Names it among a statement's routings.
+    pub id: u64,
+}
+
+/// What a statement adds to a leaf's own rules.
+#[derive(Clone, Debug, Default)]
+pub struct LeafExtra {
+    /// The views' check options, over the root's columns, that a foreign leaf checks itself.
+    pub view_checks: Vec<(String, Expr)>,
+    /// COPY: only generated columns' domains are checked at the insertion.
+    pub generated_domains: bool,
+}
+
+impl PartRouting {
+    pub fn new(router: PartRouter, planned: Vec<PartLeaf>, check: Option<Arc<Vec<PartLevel>>>, over: u64) -> PartRouting {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PartRouting { router, planned, check, over, extra: Default::default(), id }
+    }
+
+    /// The leaves as they were bound: for what doesn't write to them.
+    pub fn planned(&self) -> &[PartLeaf] {
+        &self.planned
+    }
+
+    /// `extra` in force, in the leaves bound already too.
+    pub fn with_extra(mut self, extra: LeafExtra) -> PartRouting {
+        self.extra = extra;
+        let root = self.router.table.clone();
+        self.planned.iter_mut().for_each(|l| self.extra.put(l, &root));
+        self
+    }
+}
+
+impl LeafExtra {
+    pub fn put(&self, leaf: &mut PartLeaf, root: &Table) {
+        if self.generated_domains {
+            leaf.rules.keep_generated_domains();
+        }
+        if !self.view_checks.is_empty() && leaf.rules.table.foreign.is_some() {
+            let t = leaf.rules.table.clone();
+            leaf.rules.view_checks = self.view_checks.iter().map(|(n, e)| (n.clone(), crate::sql::binder::inherit::to_child(e.clone(), root, &t))).collect();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1190,6 +1240,18 @@ pub struct TableRules {
     /// A partition: its partition constraint (every level up to the root), checked on
     /// direct writes.
     pub part_check: Option<Arc<Vec<PartLevel>>>,
+}
+
+impl TableRules {
+    /// Only its generated columns' domains are checked as a row is stored: COPY checks the others' as
+    /// it reads them.
+    pub fn keep_generated_domains(&mut self) {
+        for (check, generated) in self.domain_checks.iter_mut().zip(&self.generated) {
+            if generated.is_none() {
+                *check = None;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

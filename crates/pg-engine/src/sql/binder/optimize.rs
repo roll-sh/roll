@@ -4454,6 +4454,31 @@ fn index_columns(cat: &Catalog, t: &Table) -> Vec<Arc<Index>> {
     v
 }
 
+thread_local! {
+    /// The indexes `choose_index` leaves out (`leave_out_unreadable`).
+    static LEFT_OUT: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `leave_out_unreadable`, while it lives.
+pub struct LeftOut(Vec<u32>);
+
+impl Drop for LeftOut {
+    fn drop(&mut self) {
+        LEFT_OUT.set(std::mem::take(&mut self.0));
+    }
+}
+
+/// The indexes `ctx`'s snapshot doesn't read (`paths::index_readable`) aren't chosen for what is
+/// bound from here on: a function's INSERT, UPDATE or DELETE runs as it is bound.
+pub fn leave_out_unreadable(ctx: &crate::exec::ExecCtx) -> Option<LeftOut> {
+    if crate::sql::paths::every_index_readable(ctx) {
+        return None;
+    }
+    let cat = ctx.catalog();
+    let out = cat.indexes.values().filter(|ix| !crate::sql::paths::index_readable(ctx, ix)).map(|ix| ix.oid).collect();
+    Some(LeftOut(LEFT_OUT.replace(out)))
+}
+
 /// Pick the best index for a scan's filter.
 fn choose_index(cat: &Catalog, s: &mut ScanPlan) {
     let Some(f) = &s.filter else { return };
@@ -4464,6 +4489,9 @@ fn choose_index(cat: &Catalog, s: &mut ScanPlan) {
     conjuncts(f.clone(), &mut parts);
     let mut best: Option<(i32, Arc<Index>, IndexBounds)> = None;
     for ix in index_columns(cat, &s.table) {
+        if LEFT_OUT.with_borrow(|out| out.contains(&ix.oid)) {
+            continue;
+        }
         let mut b = IndexBounds::default();
         let mut score = 0;
         for (k, c) in ix.columns.iter().enumerate() {

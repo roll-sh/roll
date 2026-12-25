@@ -103,7 +103,8 @@ pub(crate) fn explain(
     let pctx = ctx.child(&values);
     let ctx = &pctx;
     let start = std::time::Instant::now();
-    let bq = Binder::new(ctx, types).bind_statement(q)?;
+    let bind = |ctx: &crate::exec::ExecCtx| Binder::new(ctx, types.clone()).bind_statement(q);
+    let bq = crate::sql::binder::perms::locked(ctx, bind(ctx)?, |b| &b.perms, bind)?;
     let planning = start.elapsed().as_secs_f64();
     bq.check_perms(ctx)?;
     let mut plan = (bq.plan.clone(), bq.hidden_rtes);
