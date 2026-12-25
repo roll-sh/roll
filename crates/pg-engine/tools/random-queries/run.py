@@ -17,7 +17,7 @@ from gen import settings, quote
 from pgc import Conn, Gone
 
 PG = int(os.environ["RANDOM_QUERIES_PG"])
-KINDS = {"passed": passed, "nested": passed, "ctes": ctes, "leaks": leaks, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
+KINDS = {"passed": passed, "nested": passed, "ctes": ctes, "images": ctes.Images, "leaks": leaks, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
 NUM = re.compile(r"-?\d+\.\d*?0*$")
 PGSETS = ["SET enable_self_join_elimination = off", "SET enable_hashjoin = off; SET enable_hashagg = off", "SET enable_mergejoin = off; SET enable_sort = off", "SET enable_nestloop = off; SET enable_indexscan = off",
           "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off"]

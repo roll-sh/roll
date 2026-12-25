@@ -1,0 +1,432 @@
+> create collation eq_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> create domain eq_dom as numeric
+-- CREATE DOMAIN
+
+> create type eq_row as (a numeric, b text)
+-- CREATE TYPE
+
+> create table eq (id int, n numeric, j jsonb, i interval, f8 float8, f4 float4, na numeric[], d eq_dom, rw eq_row, r numrange, mr nummultirange, c text collate eq_ci, b char(4), tz timetz, big numeric)
+-- CREATE TABLE
+
+> insert into eq values
+>  (1, '1', '{"a": [1]}', '1 mon', '0', '0', '{1}', '1', '(1,x)', '[1,2]', '{[1,2]}', 'ab', 'a', '12:00+00', '1e40'),
+>  (2, '1.0', '{"a": [1.0]}', '30 days', '-0', '-0', '{1.0}', '1.0', '(1.0,x)', '[1.0,2]', '{[1.0,2]}', 'AB', 'a ', '13:00+01', '10000000000000000000000000000000000000000.00'),
+>  (3, '1.00', '{"a": [1.00]}', '720:00', '0', '0', '{1.00}', '1.00', '(1.00,x)', '[1,2.0]', '{[1,2.0]}', 'Ab', 'a', '12:00+00', '1e40'),
+>  (4, null, null, null, null, null, null, null, null, null, null, null, null, null, null),
+>  (5, '1', '{"a": [1]}', '1 mon', '0', '0', '{1}', '1', '(1,x)', '[1,2]', '{[1,2]}', 'ab', 'a', '12:00+00', '1e40')
+-- INSERT 0 5
+
+> analyze eq
+-- ANALYZE
+
+> explain (costs off) select id, y from eq, lateral jsonb_path_query(j, '$.a[*]') y
+QUERY PLAN:text
+Nested Loop
+  ->  Seq Scan on eq
+  ->  Memoize
+        Cache Key: eq.j
+        Cache Mode: binary
+        ->  Function Scan on jsonb_path_query y
+-- EXPLAIN
+
+> select id, y from eq, lateral (select n y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:numeric
+1 | 1
+2 | 1.0
+3 | 1.00
+4 | NULL
+5 | 1
+-- SELECT 5
+
+> select id, y from eq, lateral (select j y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:jsonb
+1 | {"a": [1]}
+2 | {"a": [1.0]}
+3 | {"a": [1.00]}
+4 | NULL
+5 | {"a": [1]}
+-- SELECT 5
+
+> select id, y from eq, lateral (select i y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:interval
+1 | 1 mon
+2 | 30 days
+3 | 720:00:00
+4 | NULL
+5 | 1 mon
+-- SELECT 5
+
+> select id, y from eq, lateral (select f8 y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:float8
+1 | 0
+2 | -0
+3 | 0
+4 | NULL
+5 | 0
+-- SELECT 5
+
+> select id, y from eq, lateral (select f4 y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:float4
+1 | 0
+2 | -0
+3 | 0
+4 | NULL
+5 | 0
+-- SELECT 5
+
+> select id, y from eq, lateral (select na y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:numeric[]
+1 | {1}
+2 | {1.0}
+3 | {1.00}
+4 | NULL
+5 | {1}
+-- SELECT 5
+
+> select id, y from eq, lateral (select d y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:numeric
+1 | 1
+2 | 1.0
+3 | 1.00
+4 | NULL
+5 | 1
+-- SELECT 5
+
+> select id, y from eq, lateral (select rw y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:user
+1 | (1,x)
+2 | (1.0,x)
+3 | (1.00,x)
+4 | NULL
+5 | (1,x)
+-- SELECT 5
+
+> select id, y from eq, lateral (select r y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:3906
+1 | [1,2]
+2 | [1.0,2]
+3 | [1,2.0]
+4 | NULL
+5 | [1,2]
+-- SELECT 5
+
+> select id, y from eq, lateral (select mr y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:4532
+1 | {[1,2]}
+2 | {[1.0,2]}
+3 | {[1,2.0]}
+4 | NULL
+5 | {[1,2]}
+-- SELECT 5
+
+> select id, y from eq, lateral (select c y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:text
+1 | ab
+2 | AB
+3 | Ab
+4 | NULL
+5 | ab
+-- SELECT 5
+
+> select id, y from eq, lateral (select b y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:bpchar
+1 | a   
+2 | a   
+3 | a   
+4 | NULL
+5 | a   
+-- SELECT 5
+
+> select id, y from eq, lateral (select tz y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:timetz
+1 | 12:00:00+00
+2 | 13:00:00+01
+3 | 12:00:00+00
+4 | NULL
+5 | 12:00:00+00
+-- SELECT 5
+
+> select id, y from eq, lateral (select big y, count(*) from generate_series(1, 2) group by 1) x order by id
+id:int4 | y:numeric
+1 | 10000000000000000000000000000000000000000
+2 | 10000000000000000000000000000000000000000.00
+3 | 10000000000000000000000000000000000000000
+4 | NULL
+5 | 10000000000000000000000000000000000000000
+-- SELECT 5
+
+> select id, y from eq, lateral jsonb_path_query(j, '$.a[*]') y order by id
+id:int4 | y:jsonb
+1 | 1
+2 | 1.0
+3 | 1.00
+5 | 1
+-- SELECT 4
+
+> select id, y from eq, lateral unnest(na) y order by id
+id:int4 | y:numeric
+1 | 1
+2 | 1.0
+3 | 1.00
+5 | 1
+-- SELECT 4
+
+> select id, y from eq, lateral string_to_table('1.0', n::text) y order by id, y
+id:int4 | y:text
+1 | 
+1 | .0
+2 | 
+2 | 
+3 | 1.0
+4 | .
+4 | 0
+4 | 1
+5 | 
+5 | .0
+-- SELECT 10
+
+> select id, y from eq, lateral string_to_table(to_oct((-1)::int8), jsonb_pretty(j -> 'a' -> 0)) y order by id, y
+id:int4 | y:text
+1 | 
+1 | 777777777777777777777
+2 | 1777777777777777777777
+3 | 1777777777777777777777
+4 | 1
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+4 | 7
+5 | 
+5 | 777777777777777777777
+-- SELECT 28
+
+> create table eqk (n numeric, a int, t text)
+-- CREATE TABLE
+
+> insert into eqk select g, g, 't' || g from generate_series(1, 3000) g
+-- INSERT 0 3000
+
+> create index on eqk (n)
+-- CREATE INDEX
+
+> create table eqp (n numeric, t text) partition by range (n)
+-- CREATE TABLE
+
+> create table eqp1 partition of eqp for values from (0) to (2)
+-- CREATE TABLE
+
+> create table eqp2 partition of eqp for values from (2) to (4000)
+-- CREATE TABLE
+
+> insert into eqp select n, t from eqk
+-- INSERT 0 3000
+
+> create index on eqp (n)
+-- CREATE INDEX
+
+> analyze eqk
+-- ANALYZE
+
+> analyze eqp
+-- ANALYZE
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_mergejoin = off
+-- SET
+
+> explain (costs off) select eq.id, k.t from eq join eqk k on k.n = eq.n
+QUERY PLAN:text
+Nested Loop
+  ->  Seq Scan on eq
+  ->  Memoize
+        Cache Key: eq.n
+        Cache Mode: logical
+        ->  Index Scan using eqk_n_idx on eqk k
+              Index Cond: (n = eq.n)
+-- EXPLAIN
+
+> select id, s, t from eq left join lateral (select coalesce(scale(eq.n), 9) s, k.t from eqk k where k.n = eq.n) x on x.t <> 'x' order by id
+id:int4 | s:int4 | t:text
+1 | 0 | t1
+2 | 1 | t1
+3 | 2 | t1
+4 | NULL | NULL
+5 | 0 | t1
+-- SELECT 5
+
+> select id, s, t from eq left join lateral (select eq.n::text || k.t s, k.t from eqp k where k.n = eq.n) x on true order by id
+id:int4 | s:text | t:text
+1 | 1t1 | t1
+2 | 1.0t1 | t1
+3 | 1.00t1 | t1
+4 | NULL | NULL
+5 | 1t1 | t1
+-- SELECT 5
+
+> select id, s from eq join lateral (select eq.n::text || k.t s from eqk k where k.n = eq.n offset 0) x on true order by id
+id:int4 | s:text
+1 | 1t1
+2 | 1.0t1
+3 | 1.00t1
+5 | 1t1
+-- SELECT 4
+
+> select eq.id, eq.n, k.n, k.t from eq join eqk k on k.n = eq.n order by eq.id
+id:int4 | n:numeric | n:numeric | t:text
+1 | 1 | 1 | t1
+2 | 1.0 | 1 | t1
+3 | 1.00 | 1 | t1
+5 | 1 | 1 | t1
+-- SELECT 4
+
+> reset enable_hashjoin
+-- RESET
+
+> reset enable_mergejoin
+-- RESET
+
+> select id, (select max(k.t || eq.n) from eqk k where k.n <= eq.n), (select scale(eq.n) from eqk k where k.n = eq.n) from eq order by id
+id:int4 | max:text | scale:int4
+1 | t11 | 0
+2 | t11.0 | 1
+3 | t11.00 | 2
+4 | NULL | NULL
+5 | t11 | 0
+-- SELECT 5
+
+> create function eq_im(numeric) returns text language plpgsql immutable as $$ begin return $1 || '!'; end $$
+-- CREATE FUNCTION
+
+> create function eq_st(numeric) returns text language sql stable as $$ select $1 || '!' $$
+-- CREATE FUNCTION
+
+> select id, eq_im(n), eq_st(n), x, y from eq, lateral eq_im(n) x, lateral eq_st(n) y order by id
+id:int4 | eq_im:text | eq_st:text | x:text | y:text
+1 | 1! | 1! | 1! | 1!
+2 | 1.0! | 1.0! | 1.0! | 1.0!
+3 | 1.00! | 1.00! | 1.00! | 1.00!
+4 | NULL | NULL | NULL | NULL
+5 | 1! | 1! | 1! | 1!
+-- SELECT 5
+
+> do $$ declare a numeric; o text = ''; begin foreach a in array '{1,1.0,1.00,1}'::numeric[] loop o = o || ' ' || a || ' ' || scale(a) || ' ' || (select a::text) || ' ' || eq_im(a); end loop; raise notice '%', o; end $$
+NOTICE 00000:  1 0 1 1! 1.0 1 1.0 1.0! 1.00 2 1.00 1.00! 1 0 1 1!
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> prepare eq_p(numeric) as select $1::text, scale($1), (select count(*) from eq where n = $1)
+-- PREPARE
+
+> execute eq_p(1)
+text:text | scale:int4 | count:int8
+1 | 0 | 4
+-- SELECT 1
+
+> execute eq_p(1.0)
+text:text | scale:int4 | count:int8
+1.0 | 1 | 4
+-- SELECT 1
+
+> execute eq_p(1.00)
+text:text | scale:int4 | count:int8
+1.00 | 2 | 4
+-- SELECT 1
+
+> execute eq_p(1)
+text:text | scale:int4 | count:int8
+1 | 0 | 4
+-- SELECT 1
+
+> execute eq_p(1.0)
+text:text | scale:int4 | count:int8
+1.0 | 1 | 4
+-- SELECT 1
+
+> execute eq_p(1.00)
+text:text | scale:int4 | count:int8
+1.00 | 2 | 4
+-- SELECT 1
+
+> execute eq_p(1.000)
+text:text | scale:int4 | count:int8
+1.000 | 3 | 4
+-- SELECT 1
+
+> select id, 1.0, scale(n + 1.0) from eq where id = 1
+id:int4 | ?column?:numeric | scale:int4
+1 | 1.0 | 1
+-- SELECT 1
+
+> select id, 1.00, scale(n + 1.00) from eq where id = 1
+id:int4 | ?column?:numeric | scale:int4
+1 | 1.00 | 2
+-- SELECT 1
+
+> select n, count(*) from eq group by n order by n
+n:numeric | count:int8
+1 | 4
+NULL | 1
+-- SELECT 2
+
+> select i, count(*) from eq group by i order by i
+i:interval | count:int8
+1 mon | 4
+NULL | 1
+-- SELECT 2
+
+> select distinct j -> 'a' from eq order by 1
+?column?:jsonb
+[1]
+NULL
+-- SELECT 2
+
+> select id, first_value(n) over (order by n), lag(n) over (partition by n order by id) from eq order by id
+id:int4 | first_value:numeric | lag:numeric
+1 | 1 | NULL
+2 | 1 | 1
+3 | 1 | 1.0
+4 | 1 | NULL
+5 | 1 | 1.00
+-- SELECT 5
+
+> select a.id, b.id, n from eq a join eq b using (n) order by 1, 2
+id:int4 | id:int4 | n:numeric
+1 | 1 | 1
+1 | 2 | 1
+1 | 3 | 1
+1 | 5 | 1
+2 | 1 | 1.0
+2 | 2 | 1.0
+2 | 3 | 1.0
+2 | 5 | 1.0
+3 | 1 | 1.00
+3 | 2 | 1.00
+3 | 3 | 1.00
+3 | 5 | 1.00
+5 | 1 | 1
+5 | 2 | 1
+5 | 3 | 1
+5 | 5 | 1
+-- SELECT 16
+

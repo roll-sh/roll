@@ -49145,6 +49145,21 @@ are checked at once if the caller may read both tables, else each is looked up a
 `a369_foreign_key_owner`. Differs on purpose: 18.6 keeps a plan made without FORCE for the owner's next statement of the same
 function, so their policies are skipped there too; ours are not.
 
+**What is kept for a value answers for that value only** (a371-2, 2026-12-25). `1`, `1.0` and `1.00` are equal and not the same.
+A Memoize in binary mode (LATERAL references, clauses whose operator isn't hashable) kept its rows under the values' equality,
+floats apart: `SELECT .. FROM v, LATERAL jsonb_path_query(v.j, '$')` gave a row the answer of the first equal one, with default
+settings, for numeric, jsonb, interval and the arrays, rows and domains of them. Now `Value::image_key` (datum_image_eq): the
+value as `storage::row` stores it, except for kinds whose equality is their image (`equal_is_image`), so a type added later is
+right without a line here. Logical mode stays equality; the mode is chosen as in 18.6 (11 shapes compared). A STABLE call bound
+as a scan key (`bound_calls`) compares its arguments so, too. Found by tools/farm; its area `images` (random-queries/ctes.py)
+has such values in every table and sums their scales. Golden `a371_equal_not_same`.
+Compared too, and as 18.6: hashed SubPlans and `memo_rows` (exact types only), kept literal plans, PL/pgSQL, prepared and SQL
+functions, immutable calls folded, GROUP BY / DISTINCT / set operations' and windows' representative, joins, index-only scans,
+sorts, spills, foreign keys, generated columns, partition bounds, statistics.
+Open: 18.6 keys on a value the inner side computes of outer columns alone (`Cache Key: v.a, scale(v.n)`,
+extract_lateral_vars_from_PHVs), ours on the columns it reads (`v.a, v.n`): the same rows, sometimes more misses, and another cost.
+numeric_larger, bpchar_larger, interval_larger and their _smaller called by name return the other of two equal values.
+
 ## Quals are checked in 18.6's order (agent 368, cand/a368-2, 2026-12-25)
 
 order_qual_clauses was there for scans only. A nested loop sorted its quals by a cost that left sub-selects out, so the sub-select
