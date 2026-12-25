@@ -13,7 +13,7 @@ import { bytes, counted, kindOf, kindsOf, leaves, patternOf, startsWith, types }
 type Search = { match: string; type: string };
 type Listed = Search & { keys: readonly RedisKey[]; cursor: string | null; busy?: boolean; failed?: string };
 
-/** Some of the keys, asked for by somebody: their names are written in the audit log each time. */
+/** Some of the keys, asked for by somebody. */
 function useListed(id: string) {
   const [listed, set] = useState<Listed | null>(null);
   /** An answer to an older question isn't shown over a newer one. */

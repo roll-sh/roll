@@ -4,7 +4,7 @@ import { useKnown } from "@/lib/known";
 import { useProjectCan } from "@/lib/project-can";
 import { canDo, type WorkspaceProject } from "@/lib/workspace-api";
 import { KIND_PRODUCT } from "@/lib/workspace-resources";
-import { CostOf, mark, ONLY_ADMINS, useCost, type Marked } from "./cost";
+import { CostOf, mark, onlyAdmins, useCost, type Marked } from "./cost";
 import type { Person } from "./people";
 import { list } from "./words";
 
@@ -65,7 +65,7 @@ function Question({ card, project, people, of, called }: { card: Marked; project
   const [too, take] = useState(false);
   return (
     <div className="tw-sure tw-protect" role="group" aria-label={`Protect ${card.name}`}>
-      <CostOf cost={cost} kind={card.kind} project={project.id} called={called} first={ONLY_ADMINS} too={too} take={take} />
+      <CostOf cost={cost} kind={card.kind} project={project.id} called={called} first={onlyAdmins(card.kind)} too={too} take={take} />
       <button type="button" className="tw-small" onClick={() => of.ask()} autoFocus>
         Cancel
       </button>
@@ -98,7 +98,7 @@ export function OpenToThem({ cards, of, asks, ...rest }: { cards: readonly Marke
               <li key={c.key}>
                 <span>
                   <strong>{c.name}</strong>
-                  <small role={of.here(c.key) ? "status" : undefined}>{of.here(c.key) ? asks ? "Protected now. Developers can ask to be let in" : "Protected now. Only admins open it" : of.is(c.key) === undefined ? "Open to them unless it's protected" : "They can open and change it"}</small>
+                  <small role={of.here(c.key) ? "status" : undefined}>{of.here(c.key) ? asks ? "Protected now. Developers can ask to be let in" : "Protected now. Only admins change it" : of.is(c.key) === undefined ? "Open to them unless it's protected" : "They can open and change it"}</small>
                   {of.is(c.key) === false && of.may(c.key) === false && <Others card={c} />}
                 </span>
                 {of.here(c.key) ? (
@@ -126,7 +126,7 @@ export function OpenToThem({ cards, of, asks, ...rest }: { cards: readonly Marke
           )}
         </ul>
       )}
-      {shut.length > 0 && <p className="tw-fine">{list(shut.map((c) => c.name))}: protected, so only admins open {shut.length === 1 ? "it" : "them"}</p>}
+      {shut.length > 0 && <p className="tw-fine">{list(shut.map((c) => c.name))}: protected, so only admins change {shut.length === 1 ? "it" : "them"}</p>}
     </>
   );
 }

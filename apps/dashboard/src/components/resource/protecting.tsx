@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ShellDialog } from "@/components/lazy-dialogs";
 import { useProjectPeople } from "@/components/workspace/team";
-import { CostOf, mark, ONLY_ADMINS, useCost } from "@/components/workspace/team/cost";
+import { CostOf, mark, onlyAdmins, useCost } from "@/components/workspace/team/cost";
 import type { ResourceKind } from "@/lib/workspace-api";
 import { useOpenCard } from "./open";
 import { Button } from "./states";
@@ -40,7 +40,7 @@ export function Protecting({ of, open, close, onExited, protect, else: other, ch
       onClose={close}
       onExited={() => (take(false), onExited?.())}
       title={`Protect ${of.name}?`}
-      lead={ONLY_ADMINS}
+      lead={onlyAdmins(of.kind)}
       className="w-[min(440px,100%)]"
       footer={
         <>

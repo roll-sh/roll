@@ -67,7 +67,7 @@ it("protects a database before somebody is let in, says what that costs, and tak
   await invite();
   await userEvent.click(await screen.findByRole("button", { name: /^Protect / }));
   const asked = screen.getByRole("group", { name: /^Protect / });
-  await waitFor(() => expect(asked).toHaveTextContent("lee loses access, and 1 of their keys. A password they know works until you make a new one."));
+  await waitFor(() => expect(asked).toHaveTextContent("lee can't change it or get its password any more, and neither can 1 of their keys. A password they know works until you make a new one."));
   // An admin's own link, an address and what an app linked itself go on.
   expect(asked).toHaveTextContent("CACHE_URL in Staging stops filling in, so the next deploy fails.");
   expect(screen.getByRole("link", { name: "CACHE_URL" })).toHaveAttribute("href", "/dashboard/projects/prj_1?card=secrets&item=/CACHE_URL");
