@@ -8,6 +8,11 @@
 //!                    │                          └─► push_failed(..) ──► backoff, poll() again
 //!                    └─ Wait(d): debounce / backoff      Blocked: the host has commits roll doesn't
 //! ```
+//!
+//! A push replaces what the host has, and the host takes it: the expected old value only says
+//! *where* its ref is, not that roll has what's there. So `poll` is the only place a push comes
+//! from, and it answers one only after reading, right then, that roll's head contains the host's
+//! commit. "No" blocks; "roll can't tell" waits and asks again. Neither ever pushes.
 
 use std::time::{Duration, Instant};
 
@@ -33,14 +38,23 @@ impl Default for MirrorConfig {
     }
 }
 
+/// Why nobody can say whether a commit is in roll's history. Neither is a "no".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unknown {
+    /// roll doesn't have one of the commits (the host's isn't brought in yet).
+    Missing,
+    /// roll's history couldn't be read.
+    Unread,
+}
+
 /// Answers "is `ancestor` reachable from `descendant`?" over roll's history (git commit ids).
 /// A commit counts as its own ancestor.
 pub trait Ancestry {
-    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool;
+    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, Unknown>;
 }
 
-impl<F: Fn(&str, &str) -> bool> Ancestry for F {
-    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
+impl<F: Fn(&str, &str) -> Result<bool, Unknown>> Ancestry for F {
+    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, Unknown> {
         self(ancestor, descendant)
     }
 }
@@ -54,8 +68,9 @@ pub enum MirrorAction {
     /// Push `to` to the host. `from` is the sha the host is expected to have (`None`: create the ref);
     /// use it as the old value of the ref update so a concurrent writer makes the push fail.
     Push { from: Option<String>, to: String },
-    /// The host's ref holds commits roll doesn't have, so a fast-forward is impossible until the
-    /// caller ingests them (`remote_ahead`) or someone resolves a real fork (`diverged`).
+    /// The host's ref holds commits roll's head doesn't, so a fast-forward is impossible until the
+    /// caller ingests them (`remote_ahead`) or someone resolves a real fork (`diverged`). A block
+    /// because roll can't tell ([`BlockedKind::unsure`]) is a `Wait` instead: `poll` asks again.
     Blocked(Blocked),
 }
 
@@ -72,6 +87,26 @@ pub enum BlockedKind {
     RemoteAhead,
     /// The host and roll each have commits the other doesn't.
     Diverged,
+    /// roll doesn't have the host's commit yet: nobody knows how the two stand.
+    Missing,
+    /// roll couldn't read its own history: nobody knows how the two stand.
+    Unread,
+}
+
+impl BlockedKind {
+    /// Nobody knows how the host and roll stand: asked again, never taken for a fork.
+    pub fn unsure(self) -> bool {
+        matches!(self, BlockedKind::Missing | BlockedKind::Unread)
+    }
+}
+
+impl From<Unknown> for BlockedKind {
+    fn from(u: Unknown) -> Self {
+        match u {
+            Unknown::Missing => BlockedKind::Missing,
+            Unknown::Unread => BlockedKind::Unread,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,7 +180,15 @@ impl Mirror {
         }
     }
 
-    pub fn poll(&mut self, now: Instant) -> MirrorAction {
+    pub fn poll(&mut self, now: Instant, ancestry: &dyn Ancestry) -> MirrorAction {
+        if self.blocked.as_ref().is_some_and(|b| b.kind.unsure()) {
+            if let Some(at) = self.retry_at.filter(|at| *at > now) {
+                return MirrorAction::Wait(at - now);
+            }
+            if !self.resolve(ancestry) {
+                return self.held(now);
+            }
+        }
         if let Some(b) = &self.blocked {
             return MirrorAction::Blocked(b.clone());
         }
@@ -171,11 +214,55 @@ impl Mirror {
                 return MirrorAction::Wait(due - now);
             }
         }
+        // The one place a push comes from: never over a commit roll's head isn't known to contain
+        // (`mirrored` may be what a record from before a restart says).
+        if let Some(from) = self.mirrored.clone()
+            && let Some(kind) = Self::fork(&from, &head, ancestry)
+        {
+            self.block(from, kind);
+            return self.held(now);
+        }
         self.retry_at = None;
         self.in_flight = Some(head.clone());
         MirrorAction::Push {
             from: self.mirrored.clone(),
             to: head,
+        }
+    }
+
+    /// The host is at `remote`, which roll's head doesn't contain as far as anyone knows. Then it
+    /// isn't where roll has mirrored to either: whoever starts from that next would replace it.
+    fn block(&mut self, remote: String, kind: BlockedKind) {
+        if kind != BlockedKind::Unread && self.mirrored.as_deref() == Some(remote.as_str()) {
+            self.mirrored = None;
+        }
+        self.blocked = Some(Blocked { remote, kind });
+    }
+
+    /// The answer while blocked: a fork waits for the caller, "can't tell" is asked again later.
+    fn held(&mut self, now: Instant) -> MirrorAction {
+        let Some(b) = self.blocked.clone() else {
+            return MirrorAction::Idle;
+        };
+        if !b.kind.unsure() {
+            return MirrorAction::Blocked(b);
+        }
+        self.failures += 1;
+        let wait = self.backoff();
+        self.retry_at = Some(now + wait);
+        MirrorAction::Wait(wait)
+    }
+
+    /// How the host's `remote` and roll's `head` stand; `None`: `head` contains it.
+    fn fork(remote: &str, head: &str, ancestry: &dyn Ancestry) -> Option<BlockedKind> {
+        match ancestry.is_ancestor(remote, head) {
+            Ok(true) => None,
+            Ok(false) => Some(match ancestry.is_ancestor(head, remote) {
+                Ok(true) => BlockedKind::RemoteAhead,
+                Ok(false) => BlockedKind::Diverged,
+                Err(u) => u.into(),
+            }),
+            Err(u) => Some(u.into()),
         }
     }
 
@@ -218,26 +305,18 @@ impl Mirror {
             self.blocked = None;
             return;
         };
-        if self.mirrored.as_deref() == Some(remote) && self.blocked.is_none() {
+        let fork = self.head.as_deref().and_then(|head| Self::fork(remote, head, ancestry));
+        if let Some(kind) = fork {
+            self.block(remote.to_owned(), kind);
             return;
         }
-        match self.head.as_deref() {
-            None => self.mirrored = Some(remote.to_owned()),
-            Some(head) if ancestry.is_ancestor(remote, head) => {
-                self.mirrored = Some(remote.to_owned());
-                self.blocked = None;
-            }
-            Some(head) => {
-                let kind = if ancestry.is_ancestor(head, remote) {
-                    BlockedKind::RemoteAhead
-                } else {
-                    BlockedKind::Diverged
-                };
-                self.blocked = Some(Blocked {
-                    remote: remote.to_owned(),
-                    kind,
-                });
-            }
+        self.mirrored = Some(remote.to_owned());
+        self.blocked = None;
+        // The host has all of roll's: whatever failed on the way there is over.
+        if self.head == self.mirrored && self.in_flight.is_none() {
+            self.failures = 0;
+            self.retry_at = None;
+            self.last_error = None;
         }
     }
 

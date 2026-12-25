@@ -626,17 +626,23 @@ async fn ingest_default(code: &Code, side: &dyn Side, r: &RepoRow, before: Optio
         if code.store.is_ancestor(&r.id, &remote, &head)? {
             return Ok(());
         }
-        let base = [before.map(str::to_string), side.remote_head()]
-            .into_iter()
-            .flatten()
-            .filter_map(|s| oid_hex(&s))
-            .filter_map(|o| code.store.changeset_of_git(&r.id, &o).ok().flatten())
-            .find(|b| code.store.is_ancestor(&r.id, b, &head).unwrap_or(false) && code.store.is_ancestor(&r.id, b, &remote).unwrap_or(false));
-        // No push said where the host started from (a reconcile after an outage): the newest of
-        // the host's first parents that's on roll's mainline, within the commits it got.
-        let base = match base {
+        // A read that fails ends this try, which comes again (the delivery's retry, the reconcile):
+        // it never counts as "no common base", which would pause the mirror.
+        let on_both = |sha: Option<&str>| -> Result<Option<ChangesetId>> {
+            let Some(b) = sha.and_then(oid_hex).map(|o| code.store.changeset_of_git(&r.id, &o)).transpose()?.flatten() else { return Ok(None) };
+            Ok((code.store.is_ancestor(&r.id, &b, &head)? && code.store.is_ancestor(&r.id, &b, &remote)?).then_some(b))
+        };
+        let known = match on_both(before)? {
             Some(b) => Some(b),
-            None => first_parent_on(code, &r.id, &remote, &head)?,
+            None => on_both(side.remote_head().as_deref())?,
+        };
+        // The newest of the host's first parents that's on roll's mainline, within the commits it
+        // got, unless what the push or the link names is newer. Theirs can be far too old (the
+        // link's, when another branch is the default one since), and then everything after it
+        // looks changed on both sides.
+        let base = match (known, first_parent_on(code, &r.id, &remote, &head)?) {
+            (Some(known), Some(parent)) if code.store.is_ancestor(&r.id, &known, &parent)? => Some(parent),
+            (known, parent) => known.or(parent),
         };
         let Some(base) = base else {
             return side.pause(code, &r.id, format!("{host}'s history was rewritten; roll can't merge it automatically"));
@@ -679,11 +685,12 @@ async fn ingest_default(code: &Code, side: &dyn Side, r: &RepoRow, before: Optio
 const BASE_WALK: usize = 10_000;
 
 /// The first of `remote`'s first-parent ancestors that's an ancestor of `head` (at most
-/// [`BASE_WALK`] steps).
+/// [`BASE_WALK`] steps). A commit whose record isn't there is an error: nobody read the history to
+/// its end.
 fn first_parent_on(code: &Code, repo: &str, remote: &ChangesetId, head: &ChangesetId) -> Result<Option<ChangesetId>> {
     let mut at = *remote;
     for _ in 0..BASE_WALK {
-        let Some(meta) = code.store.meta(repo, &at)? else { return Ok(None) };
+        let meta = code.store.meta(repo, &at)?.ok_or_else(|| anyhow::anyhow!("a commit's record is missing from the history the host sent"))?;
         let Some(parent) = meta.cs.parents.first().copied() else { return Ok(None) };
         if code.store.is_ancestor(repo, &parent, head)? {
             return Ok(Some(parent));
