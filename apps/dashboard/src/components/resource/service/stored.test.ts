@@ -28,8 +28,18 @@ it("shows MongoDB's own values as the plain things they are, long numbers to the
 
 it("writes a table's filter so that a value stays a value", () => {
   const filters = [{ column: "name", op: "eq", value: "x' OR 1=1 -- \\" }] as const;
-  expect(written("mysql", orders, false, { column: "id", desc: true }, filters)).toBe("SELECT * FROM `order`\nWHERE name = 'x'' OR 1=1 -- \\\\'\nORDER BY id DESC\nLIMIT 100;");
-  expect(browseOf(orders, null, filters, 100)).toEqual({ table: "order", database: "app", sort: [], filters: [...filters], offset: 100 });
+  expect(written("mysql", orders, false, [{ column: "id", desc: true }], filters)).toBe("SELECT * FROM `order`\nWHERE name = 'x'' OR 1=1 -- \\\\'\nORDER BY id DESC\nLIMIT 100;");
+  expect(browseOf(orders, [], filters, 100)).toEqual({ table: "order", database: "app", sort: [], filters: [...filters], offset: 100 });
+});
+
+it("writes the order of several columns so that the first one counts most", () => {
+  const sort = [{ column: "status", desc: false }, { column: "order", desc: true }];
+  expect(written("mysql", orders, false, sort, [])).toBe("SELECT * FROM `order`\nORDER BY status, `order` DESC\nLIMIT 100;");
+  // The server puts an object's names in the order of the alphabet, and a list stays as it is.
+  const mongo = written("mongodb", orders, false, sort, []);
+  expect(mongo).toContain('"sort": [\n    ["status", 1],\n    ["order", -1]\n  ]');
+  expect(JSON.parse(mongo).sort).toEqual([["status", 1], ["order", -1]]);
+  expect(JSON.parse(written("mongodb", orders, false, sort.slice(1), [])).sort).toEqual({ order: -1 });
 });
 
 it("offers what a cell can be asked for, and nothing for a whole object", () => {

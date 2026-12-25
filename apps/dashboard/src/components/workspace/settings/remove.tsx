@@ -48,7 +48,7 @@ export function Remove({ project, address }: Props) {
   const lost = useKnown<number>(old ? `lost-apps:${project.id}` : null, { read: () => appsApi.deletedServices(project.id).then((all) => all.length) }).value;
   const theirs = admin || (viewer.status === "signed_in" && !!viewer.user && viewer.user.id === project.owner);
   const days = back.value ? some(back.value.days, "day") : old && holds && window_days && theirs ? some(window_days, "day") : undefined;
-  const half = job ? undefined : cutOff(project, ws.inventory);
+  const half = job || ws.coming ? undefined : cutOff(project, ws.inventory);
   /** Those that only go when somebody says so. What was ticked before the page was closed still is. */
   const [ticked, tick] = useState<ReadonlySet<string>>(() => new Set([...(half?.meant ?? []), ...(job?.things.flatMap((t) => (t.stays ? [] : [t.key])) ?? [])]));
   // Nothing goes along with a project on an older server, so there it isn't asked.
@@ -65,7 +65,7 @@ export function Remove({ project, address }: Props) {
   };
   const stays = things.filter((t) => t.stays);
   const goes = things.filter((t) => !t.stays);
-  const wait = (back.value === undefined && !back.error) || (told && homes.value === undefined && !homes.error);
+  const wait = !!ws.coming || (back.value === undefined && !back.error) || (told && homes.value === undefined && !homes.error);
 
   if (!job && told && homes.value === undefined && homes.error)
     return (

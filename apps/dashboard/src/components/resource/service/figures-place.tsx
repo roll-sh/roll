@@ -25,7 +25,7 @@ const FIXED: Partial<Record<SubjectId, string>> = { routes: "The last hour", ins
  * picked is told in full: a sentence first, then what it's from.
  */
 export function Numbers({ desk }: { desk: Desk }) {
-  const { app, asked, go } = desk;
+  const { app, go } = desk;
   const figures = useAllFigures(desk);
   const { open, subjects, range, short, at } = figures;
   const env = app.env.value;
@@ -45,7 +45,7 @@ export function Numbers({ desk }: { desk: Desk }) {
   return (
     <div className="ap-page an-page">
       <PlaceTools of={<Environments desk={desk} />}>
-        {at && open && (fixed ? <p className="an-fixed">{fixed}</p> : <Ranges range={open === "time" ? range : short} to={open === "time" && asked.to ? Number(asked.to) : undefined} most={open === "time" ? undefined : WEEK} pick={({ range, to }) => go({ to: null, at: null, ...(to === undefined && { range: range === "24h" ? null : range }) })} />)}
+        {at && open && (fixed ? <p className="an-fixed">{fixed}</p> : <Ranges range={open === "time" ? range : short} to={open === "time" ? figures.to : undefined} most={open === "time" ? "90d" : WEEK} since={open === "time" ? (env?.created_at ?? 0) / 1000 : undefined} pick={({ range, to }) => go({ to: null, at: null, ...(to === undefined && { range: range === "24h" ? null : range }) })} />)}
       </PlaceTools>
       <Heard of={app.env} what="this environment" waiting={<Outline />}>
         {() =>

@@ -6,9 +6,21 @@ import { ApiError, callQuiet } from "@/lib/roll-api";
 import type { Asked } from "./address";
 import { begins } from "./trace";
 
+/** What `/numbers` answers. */
 export const RANGES: readonly NumbersRange[] = ["1h", "6h", "24h", "7d", "30d"];
+/**
+ * How long a chart can be. No `/numbers` goes back 90 days: a page has them only where its server says so in
+ * another way, and asks for them by name (`useWindow(asked, usual, "90d")`, `<Ranges most="90d">`).
+ */
+export type Range = NumbersRange | "90d";
+const LENGTHS: readonly Range[] = [...RANGES, "90d"];
 /** How long each is, in seconds. */
-export const SPAN: Readonly<Record<NumbersRange, number>> = { "1h": 3600, "6h": 21_600, "24h": 86_400, "7d": 604_800, "30d": 2_592_000 };
+export const SPAN: Readonly<Record<Range, number>> = { "1h": 3600, "6h": 21_600, "24h": 86_400, "7d": 604_800, "30d": 2_592_000, "90d": 7_776_000 };
+/** Those up to `most` that something made at `since` (unix seconds) is old enough for: more than the one before would show. */
+export function rangesTo(most: Range, since = 0): Range[] {
+  const age = Date.now() / 1000 - since;
+  return LENGTHS.slice(0, LENGTHS.indexOf(most) + 1).filter((_, i) => !i || age > SPAN[LENGTHS[i - 1]]);
+}
 
 /** A server that keeps no numbers, or none for this person yet: the page leaves the part out and still looks finished. */
 export const none = Symbol("none");
@@ -27,29 +39,41 @@ export type Series = Numbers<string>;
 export type Bill = Spend<string>;
 
 /** What an address asks for: how long, when it ended if that's over, and the moment in it that it's about. */
-export type Window = { range: NumbersRange; to?: number; at?: number };
+export type Window<R extends Range = NumbersRange> = { range: R; to?: number; at?: number };
 const moment = (s: string | undefined) => (s && /^\d{9,11}$/.test(s) ? Number(s) : undefined);
-/** A moment that's longer ago than the range shows has as much after it as before it. */
-export function windowOf({ range: asked, to, at: about }: Asked, usual: NumbersRange = "24h"): Window {
-  const range = RANGES.find((r) => r === asked) ?? usual;
+/**
+ * A moment that's longer ago than the range shows has as much after it as before it. One that asks for longer than
+ * `most`, the longest its page has, gets that.
+ */
+export function windowOf(asked: Asked, usual?: NumbersRange): Window;
+export function windowOf(asked: Asked, usual: NumbersRange | undefined, most: Range): Window<Range>;
+export function windowOf({ range: asked, to, at: about }: Asked, usual: NumbersRange = "24h", most: Range = "30d"): Window<Range> {
+  const known = LENGTHS.find((r) => r === asked) ?? usual;
+  const range = SPAN[known] > SPAN[most] ? most : known;
   const at = moment(about);
+  // Before the last 90 days there's nothing, so those always end now.
+  if (range === "90d") return { range, to: undefined, at };
   const now = Math.floor(Date.now() / 1000);
   return { range, to: moment(to) ?? (at && now - at > SPAN[range] ? Math.min(now, at + SPAN[range] / 2) : undefined), at };
 }
-export function useWindow({ range, to, at }: Asked, usual?: NumbersRange): Window {
-  return useMemo(() => windowOf({ range, to, at }, usual), [range, to, at, usual]);
+export function useWindow(asked: Asked, usual?: NumbersRange): Window;
+export function useWindow(asked: Asked, usual: NumbersRange | undefined, most: Range): Window<Range>;
+export function useWindow({ range, to, at }: Asked, usual?: NumbersRange, most: Range = "30d"): Window<Range> {
+  return useMemo(() => windowOf({ range, to, at }, usual, most), [range, to, at, usual, most]);
 }
 
+const inNumbers = (range: Range): range is NumbersRange => range !== "90d";
 /** The same once, for a card on the canvas. */
 export const numbersOf = (of: string, { range, to }: Window) => orNone<Series>(`${of}/numbers${numbersQuery(range, to)}`);
 /**
  * The numbers of the resource at `of` (its own route, as `/v1/projects/prj_x/branches/br_y`), asked
- * again while somebody looks. A window that's over stands still.
+ * again while somebody looks. A window that's over stands still. There are none of 90 days, so nothing is asked.
  */
-export function useNumbers(of: string | null, { range, to }: Window): Heard<OrNone<Series>> {
-  const path = of && `${of}/numbers${numbersQuery(range, to)}`;
+export function useNumbers(of: string | null, { range, to }: Window<Range>): Heard<OrNone<Series>> {
+  const path = of && inNumbers(range) ? `${of}/numbers${numbersQuery(range, to)}` : null;
   const every = to ? 0 : range === "1h" || range === "6h" ? 30_000 : range === "24h" ? 60_000 : 300_000;
-  return useKnown<OrNone<Series>>(path, { every, read: () => orNone<Series>(path!) });
+  const heard = useKnown<OrNone<Series>>(path, { every, read: () => orNone<Series>(path!) });
+  return of && !path ? { ...heard, value: none } : heard;
 }
 /**
  * The range a chart opens with: a day, or less where there's less than that to see, as on the first
@@ -76,7 +100,8 @@ export function useSpend<More = object>(of: string | null, month?: string): Hear
   return useKnown<Answer>(path, { every: 300_000, read: () => orNone(path!) as Promise<Answer> });
 }
 /** The same, before somebody asks: for `before`, and for a range that's pointed at. */
-export function numbersAhead(of: string, { range, to }: Window = { range: "24h" }) {
+export function numbersAhead(of: string, { range, to }: Window<Range> = { range: "24h" }) {
+  if (!inNumbers(range)) return;
   const path = `${of}/numbers${numbersQuery(range, to)}`;
   ahead(path, () => orNone(path));
 }

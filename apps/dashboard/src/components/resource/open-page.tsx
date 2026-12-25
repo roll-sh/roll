@@ -30,9 +30,10 @@ export function OpenPage({ kind, of }: { kind: string; of: string }) {
   const address = useMemo(() => new Address(router, card), [router, card]);
   const ws = useWorkspace();
   const is = RESOURCE_KINDS.find((k) => k === kind && of);
-  const waits = !!is && ws.status === "loading";
+  const loads = !!is && ws.status === "loading";
+  const waits = loads || (!!is && !!ws.coming?.has(is));
   // Beside all the rest, so what's on a canvas doesn't wait for every product's list.
-  const soon = useKnown<WorkspaceProject[]>(waits ? "/v1/workspace/projects" : null).value;
+  const soon = useKnown<WorkspaceProject[]>(loads ? "/v1/workspace/projects" : null).value;
   const projects = ws.status === "loading" ? (soon ?? none) : ws.projects;
   const at = useMemo(() => (is ? whereIs(card, projects, ws.inventory) : undefined), [is, card, projects, ws.inventory]);
 
@@ -48,7 +49,7 @@ export function OpenPage({ kind, of }: { kind: string; of: string }) {
     if (at.card !== card) return openHref(at.card, here);
     return opensPage(at.view!.kind) ? undefined : at.view!.href;
   }, [at, host, address, card]);
-  const early = waits ? projects.find((p) => p.id === at?.project) : undefined;
+  const early = loads ? projects.find((p) => p.id === at?.project) : undefined;
   useEffect(() => {
     if (early) knowEarly(early);
     // In place of this address, so Back doesn't come here again. What a link looks for stands behind its #, which no server is told.

@@ -468,10 +468,12 @@ export function tasksServer({ id, name, path, parent }: TasksServer): ResourceVi
  *  deleted, so nobody tidies away a card everyone else still uses. A list has what its reader may
  *  see: only roll's admins, and who's in the project it's at home in, know from it that it's gone.
  *  Who may see a repository is said in the repository itself. */
-export function missing(p: { kind: ResourceKind; ref: string; home?: PlacedResource["home"] }, { refused, unread, off }: Pick<Inventory, "refused" | "unread" | "off">, last?: string, admin?: boolean): ResourceView {
+export function missing(p: { kind: ResourceKind; ref: string; home?: PlacedResource["home"] }, { refused, unread, off, coming }: { [k in "refused" | "unread" | "off" | "coming"]?: ReadonlySet<ResourceKind> }, last?: string, admin?: boolean): ResourceView {
   // Most products call theirs by an id, and nobody knows one by that.
-  const name = last ?? ((p.kind === "queue" ? /^vh_[0-9a-f]{20}$/ : p.kind === "nosql" ? /^n[0-9a-z]{11}$/ : /^[a-z]{2,5}_/).test(p.ref) && !["bucket", "repo"].includes(p.kind) ? KIND_LABEL[p.kind] : (p.ref.split("/").pop() ?? p.ref));
+  const name = last ?? ((p.kind === "queue" ? /^vh_[0-9a-f]{20}$/ : p.kind === "nosql" ? /^n[0-9a-z]{11}$/ : p.kind === "tasks" ? /^(default$|[a-z]{2,5}_)/ : /^[a-z]{2,5}_/).test(p.ref) && !["bucket", "repo"].includes(p.kind) ? KIND_LABEL[p.kind] : (p.ref.split("/").pop() ?? p.ref));
   if (off?.has(p.kind)) return { kind: p.kind, ref: p.ref, name, sub: `This roll doesn't run ${productName(KIND_PRODUCT[p.kind])}`, state: "off", stateLabel: "Switched off", meta: "", stats: [], facts: [] };
+  // Its product hasn't answered yet, so it says nothing. The line under its name keeps its place.
+  if (coming?.has(p.kind)) return { kind: p.kind, ref: p.ref, name, sub: "\u00a0", state: "idle", stateLabel: "", meta: "", stats: [], facts: [] };
   if (refused?.has(p.kind) || unread?.has(p.kind)) {
     const admins = refused?.has(p.kind);
     return {
@@ -513,6 +515,8 @@ export interface Inventory {
   unread?: Set<ResourceKind>;
   /** The kinds whose product is off here (`/v1/info` doesn't name it, or its list is a 404): nothing of theirs is missing. */
   off?: Set<ResourceKind>;
+  /** The kinds whose list isn't here yet (they're in `unread` too), while there's anything to wait for. */
+  coming?: Set<ResourceKind>;
 }
 
 /** One kind's resources, from its product's own list. One that isn't open to this person is asked once. */
@@ -580,7 +584,7 @@ export function withProvisioning(view: ResourceView | undefined, r: PlacedResour
 }
 
 /** The kinds whose product this rolld doesn't run. None while it doesn't say. */
-export const kindsOff = () =>
+const kindsOff = () =>
   api.info().then(
     (i) => {
       const on = new Set<string>(i.products).add("mcp");
@@ -589,9 +593,9 @@ export const kindsOff = () =>
     () => new Set<ResourceKind>(),
   );
 
-/** Every resource of every product this rolld runs. Off products are skipped. */
-export async function loadInventory(asked = kindsOff()): Promise<Inventory> {
-  const off = new Set(await asked);
+/** Every resource of every product this rolld runs. Off products are skipped. `tell` hears before the first list and with each one: what it's given says what's here by then. */
+export async function loadInventory(tell?: (soFar: () => Inventory) => void): Promise<Inventory> {
+  const off = new Set(await kindsOff());
   const on = (k: ResourceKind) => !off.has(k);
   // An MCP server is registered with its own form (the Add list's, for a project's admins), never
   // staged on a canvas: it counts as a kind only where a project has one.
@@ -606,18 +610,35 @@ export async function loadInventory(asked = kindsOff()): Promise<Inventory> {
     (status === 403 ? refused : status === 404 ? off : unread).add(k);
     return [];
   };
-  // Asked beside the lists: every page waits for all of this.
+  // Asked beside the lists.
   const previews = on("repo") && callQuiet<{ id: string; resources?: { kind: string; parent: string; ref: string | null }[] }[]>("/v1/previews").catch(() => null);
-  const lists = await Promise.all(RESOURCE_KINDS.map((k) => (on(k) ? listOf(k).catch(failed(k)) : [])));
-  const views = lists.flat();
+  const lists = new Map<ResourceKind, ResourceView[]>();
+  const all = () => RESOURCE_KINDS.flatMap((k) => lists.get(k) ?? []);
+  const soFar = (): Inventory => {
+    const coming = new Set(RESOURCE_KINDS.filter((k) => !lists.has(k)));
+    return {
+      views: new Map(all().map((v) => [resourceKey(v), v])),
+      // What this person may make: a kind they're refused, or that's off, isn't offered (Add, the canvas's bar, a new project).
+      kinds: new Set([...kinds].filter((k) => !refused.has(k) && !off.has(k))),
+      refused: new Set(refused),
+      unread: new Set([...unread, ...coming]),
+      off: new Set(off),
+      coming,
+    };
+  };
+  tell?.(soFar);
+  await Promise.all(
+    RESOURCE_KINDS.map(async (k) => {
+      lists.set(k, on(k) ? await listOf(k).catch(failed(k)) : []);
+      tell?.(soFar);
+    }),
+  );
   // Previews' own copies of a project's resources, of every kind: a preview lists its copies with
   // their parents, and an earlier push's copy carries the preview's name (`pv-<id>-<revision>`).
   // Only the previews the caller reads; a list refused or off says nothing.
   const copies = await previews;
-  if (copies) copiesOf(views, copies);
-  // What this person may make: a kind they're refused, or that's off, isn't offered (Add, the canvas's bar, a new project).
-  for (const k of [...refused, ...off]) kinds.delete(k);
-  return { views: new Map(views.map((v) => [resourceKey(v), v])), kinds, refused, unread, off };
+  if (copies) copiesOf(all(), copies);
+  return { ...soFar(), coming: undefined };
 }
 
 /** Sets `parent` on the views that are a preview's copies, from the previews list (see `loadInventory`). */

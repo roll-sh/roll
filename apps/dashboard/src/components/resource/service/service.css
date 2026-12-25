@@ -651,6 +651,10 @@ button.ap-env:is(:hover, [data-popup-open]) {
 }
 
 @media (pointer: coarse) {
+  /* What stands in an empty box fits it, as "Any 2xx or 3xx". */
+  .ap-page .ls-amount input::placeholder {
+    font-size: 14px;
+  }
   .ap-do .rp-button,
   .ap-command,
   .ap-check,
@@ -1039,6 +1043,26 @@ button.ap-env:is(:hover, [data-popup-open]) {
 .ap-list li > div > button svg {
   margin-left: auto;
 }
+.ap-list li > div > .ap-around {
+  flex: none;
+  align-self: stretch;
+  align-items: center;
+  margin: -2px -9px -2px auto;
+  padding: 0 9px;
+  opacity: 0;
+}
+.ap-list li > div:hover > .ap-around,
+.ap-list li > div > .ap-around:focus-visible {
+  opacity: 1;
+}
+.ap-around:hover svg {
+  color: var(--fg);
+}
+@media (hover: none) {
+  .ap-list li > div > .ap-around {
+    opacity: 1;
+  }
+}
 .ap-list [aria-expanded="true"] > svg {
   rotate: 90deg;
 }
@@ -1054,6 +1078,11 @@ button.ap-env:is(:hover, [data-popup-open]) {
 }
 .ap-list li[data-tone="bad"] :is(.ap-text, .ap-asked b) {
   color: var(--danger);
+}
+.ap-warns {
+  flex: none;
+  color: var(--muted);
+  font-style: normal;
 }
 .ap-list li[data-tone="roll"] .ap-text {
   color: var(--muted);
@@ -1808,6 +1837,9 @@ button.ap-env:is(:hover, [data-popup-open]) {
   max-height: 330px;
   overflow: auto;
 }
+.ap-holes:empty {
+  display: none;
+}
 .ap-holes li {
   display: grid;
   grid-template-columns: 66px minmax(0, 1fr) minmax(0, 0.7fr) 150px;
@@ -2014,6 +2046,9 @@ button.ap-env:is(:hover, [data-popup-open]) {
 .ap-vars .sk-columns button { min-width: 0; height: 26px; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
 .ap-vars .sk-columns button:hover { color: var(--fg); }
 .ap-vars .sk-folder .sk-name { flex: 1; }
+/* every value of one environment, each under its name */
+.ap-vars .sk-row:has(> .ap-opened) { height: auto; padding-block: 5px 9px; contain-intrinsic-height: 66px; }
+.ap-opened { grid-column: 1 / -1; display: -webkit-box; overflow: hidden; color: var(--soft); font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; white-space: pre-wrap; -webkit-box-orient: vertical; -webkit-line-clamp: 3; cursor: text; user-select: all; }
 .ap-vars .rp-say { min-height: 0; padding: 44px 0; }
 .ap-vars .sk-find { flex-shrink: 1; min-width: 84px; }
 .ap-vars .sk-find:focus-within { box-shadow: inset 0 0 0 1.5px var(--accent); }
@@ -2101,6 +2136,7 @@ button.ap-env:is(:hover, [data-popup-open]) {
   .ap-vars .sk-table { --cols: repeat(var(--envs), minmax(84px, 1fr)); }
   .ap-vars .sk-columns > span:last-child:not(:first-child) { display: flex; }
   .ap-vars .sk-row > .sk-cell { padding-right: 0; }
+  .ap-vars .sk-row:has(> .ap-opened) { padding-block: 11px; }
   .ap-vars .sk-tools { flex-wrap: wrap; height: auto; padding: 12px 0 6px; }
   .ap-vars .sk-find { flex: 1 1 120px; min-width: 0; }
   .ap-vars .sk-end { display: none; }
@@ -2204,6 +2240,16 @@ button.ap-env:is(:hover, [data-popup-open]) {
   height: 100%;
   min-height: 0;
   container: ap-settings / inline-size;
+}
+/* How a stream's records go stands under its line: the topic and the path need the room. */
+.ap-settings .ls-line:has(> .ap-delivered) {
+  flex-wrap: wrap;
+  padding: 6px 0 12px;
+}
+.ap-settings .ls-line > .ap-delivered {
+  order: 1;
+  flex: 1 0 100%;
+  white-space: normal;
 }
 @container ap-settings (width < 800px) {
   .ap-settings .ls-line:has(> [data-wrong]) {

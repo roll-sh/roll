@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { appsApi, VARIABLE_NAME, type Environment, type EnvironmentDiff, type Link, type Pending, type Service, type Variables } from "@/lib/apps-api";
 import { env as envPath, PRODUCTION, svc } from "@/lib/apps-services";
 import { setKnown, useKnown } from "@/lib/known";
@@ -6,6 +6,7 @@ import { noticeFailed, showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
 import { callQuiet } from "@/lib/roll-api";
 import { refreshInventory } from "@/lib/workspace-store";
+import { useHere } from "../here";
 import { askedFor, bareEnv, type Env } from "./data";
 import type { Desk } from "./desk";
 import { listed } from "./model";
@@ -23,6 +24,38 @@ export type Run = { envs: Column[]; cell: Cell | null | undefined };
 /** Set on the service itself, or kept in its own folder of the project's Secrets: changed here either way. */
 export const isOwn = (c: Cell | null | undefined, folder: string) => !!c && (c.source === "service" || c.source === "reference" || (c.source === "secret" && c.path === folder));
 export const folderOf = (service: string) => `/services/${service}`;
+
+/**
+ * Every value of one environment at once, from a press until the next, until something is saved or
+ * another environment is chosen, and until this is left. Longer than one value is shown (covered.ts):
+ * a list takes its time to read.
+ */
+function useAll(id: string, env: string) {
+  const [values, set] = useState<Readonly<Record<string, string>>>();
+  /** An answer that comes after it was covered again isn't shown. */
+  const turn = useRef(0);
+  const hide = useCallback(() => {
+    turn.current++;
+    set(undefined);
+  }, []);
+  useHere(hide);
+  useLayoutEffect(() => hide, [id, env, hide]);
+  useEffect(() => {
+    const hidden = () => document.visibilityState === "hidden" && hide();
+    document.addEventListener("visibilitychange", hidden);
+    return () => document.removeEventListener("visibilitychange", hidden);
+  }, [hide]);
+  const show = async () => {
+    const mine = ++turn.current;
+    try {
+      const all = await toDo(`Show all values in ${envName(env)}`, () => appsApi.reveal(id, env));
+      if (mine === turn.current) set(all);
+    } catch (e) {
+      if (mine === turn.current) noticeFailed("Couldn't show them", e);
+    }
+  };
+  return { values, show, hide };
+}
 
 type Answers = Readonly<Record<string, Variables | null>>;
 /** Every environment's names side by side. Reads roll's own list, which has no values and starts nothing. */
@@ -82,13 +115,15 @@ export function useVars(desk: Desk) {
       .sort((a, b) => (a.name < b.name ? -1 : 1));
   }, [answers.value, slugs, id]);
 
+  const all = useAll(id, name);
   /** Everything here again, and the page and its card with it. */
   const changed = useCallback(async () => {
+    all.hide();
     await Promise.all([answers.again(), again(), links.again(), differ.again(), envs.again(), pending.again()]);
     void refreshInventory().catch(() => {});
-  }, [answers.again, again, links.again, differ.again, envs.again, pending.again]); // eslint-disable-line react-hooks/exhaustive-deps -- the answers themselves change with every read
+  }, [all.hide, answers.again, again, links.again, differ.again, envs.again, pending.again]); // eslint-disable-line react-hooks/exhaustive-deps -- the answers themselves change with every read
   const hear = useCallback((env: string, v: Variables) => setKnown<Answers>(path, (was) => ({ ...was, [env]: v })), [path]);
-  return { id, service: service?.name ?? "", answers, envs, columns, vars, links, differ, pending, changed, hear, desk };
+  return { id, service: service?.name ?? "", answers, envs, columns, vars, links, differ, pending, all, changed, hear, desk };
 }
 export type Vars = ReturnType<typeof useVars>;
 

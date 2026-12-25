@@ -384,6 +384,25 @@ describe("the project's canvas", () => {
     }
   });
 
+  it("opens the page of a card whose product hasn't answered yet, and offers nothing that needs the answer", async () => {
+    const cache = ws.inventory.get("redis:rdb_cache")!;
+    ws.inventory.delete("redis:rdb_cache");
+    ws.coming = new Set(["redis"]);
+    try {
+      render(<ProjectPage id="prj_mine" />);
+      expect(screen.queryByRole("button", { name: "Tidy" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Connect Redis" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "More for Redis" }));
+      const open = await screen.findByRole("menuitem", { name: "Open" });
+      expect(screen.queryByRole("menuitem", { name: "Take off the canvas" })).toBeNull();
+      fireEvent.click(open);
+      await waitFor(() => expect(document.querySelector("[data-canvas]")!.hasAttribute("inert")).toBe(true));
+    } finally {
+      ws.inventory.set("redis:rdb_cache", cache);
+      delete ws.coming;
+    }
+  });
+
   it("opens a card's menu on every other press of its button, also where the open menu takes the press that closes it", async () => {
     render(<ProjectPage id="prj_mine" />);
     const more = screen.getByRole("button", { name: "More for cache" });

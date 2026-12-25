@@ -108,6 +108,7 @@ export function Canvas({
   cover,
   selected,
   moves,
+  waits,
   removes,
   connects,
   open,
@@ -146,6 +147,8 @@ export function Canvas({
   selected: string | null;
   /** They may move cards, for everybody. Whoever can't has nothing to take hold of: a drag from a card moves the canvas. */
   moves: boolean;
+  /** Some products haven't answered: how large every card is and what uses what isn't known yet, and Tidy goes by that. */
+  waits?: boolean;
   /** They may take a card off it. */
   removes: boolean;
   /** This card can be joined to another, by them. */
@@ -349,7 +352,7 @@ export function Canvas({
     hands.current = {
       find: () => setFinding(true),
       on: () => held.current,
-      tidy: phone ? undefined : tidy,
+      tidy: phone || waits ? undefined : tidy,
       middle: phone
         ? undefined
         : () => {
@@ -853,7 +856,7 @@ export function Canvas({
               {tidied ? "Tidied" : "Already tidy"} {tidied && <button type="button" onClick={tidied}>Undo</button>}
             </span>
           ) : (
-            moves && (
+            moves && !waits && (
               <button type="button" className="pc-tidy" onClick={tidy}>
                 <LayoutGrid size={14} strokeWidth={1.5} /> Tidy
               </button>

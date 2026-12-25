@@ -1,6 +1,7 @@
-import type { Browse, BrowseFilter, BrowseOp, BrowseSort, QueryAsk, SavedQuery, ServiceTemplate, TemplateField, TemplateTable } from "@/lib/apps-api";
+import type { Browse, BrowseFilter, BrowseOp, QueryAsk, SavedQuery, ServiceTemplate, TemplateField, TemplateTable } from "@/lib/apps-api";
 import { kindOf, OPS, takesValue } from "@/lib/apps-browse";
 import { candidates, context, MYSQL_KEYWORDS, needs, POSTGRES_KEYWORDS, type Dialect } from "@/lib/data-complete";
+import type { GridSort } from "../grid";
 import type { Offer } from "../nosql/editor";
 import type { Token } from "../nosql/cql-words";
 
@@ -60,20 +61,17 @@ export const cellOf = (f: TemplateField | undefined, v: string | null) => (v !==
 /** Rows a table can have and still be sorted by something that isn't its key without anybody asking. */
 const QUICK = 200_000;
 /** How a table is read until somebody says: newest first, where something says what's new. */
-export function usualSort(template: Kind, fields: readonly TemplateField[], rows: number | null): BrowseSort | null {
+export function usualSort(template: Kind, fields: readonly TemplateField[], rows: number | null): GridSort | null {
   const key = fields.find((f) => f.primary_key);
-  if (template === "mongodb") return { column: "_id", desc: true };
+  // The server refuses what it doesn't find, and an empty collection has no fields. A view can be without this one.
+  if (template === "mongodb") return fields.some((f) => f.name === "_id") ? { column: "_id", desc: true } : null;
   if (key && /^(\w*int|date|timestamp)\b/.test(key.type)) return { column: key.name, desc: true };
   const times = fields.filter((f) => /^(datetime|timestamp)/.test(f.type));
   const made = times.find((f) => /creat|insert|placed|made/i.test(f.name)) ?? times[0];
   if (made && rows !== null && rows <= QUICK) return { column: made.name, desc: true };
-  return key ? { column: key.name } : null;
+  return key ? { column: key.name, desc: false } : null;
 }
-export function sortOf(asked: string | undefined, fields: readonly TemplateField[]): BrowseSort | null {
-  const column = asked?.replace(/^-/, "");
-  return column && fields.some((f) => f.name === column) ? { column, ...(asked!.startsWith("-") && { desc: true }) } : null;
-}
-export const browseOf = (t: TemplateTable, sort: BrowseSort | null, filters: readonly BrowseFilter[], offset: number): Browse => ({ table: t.name, database: t.database, sort: sort ? [sort] : [], filters: [...filters], offset });
+export const browseOf = (t: TemplateTable, sort: readonly GridSort[], filters: readonly BrowseFilter[], offset: number): Browse => ({ table: t.name, database: t.database, sort: [...sort], filters: [...filters], offset });
 
 /** What a filter says, in the words the page has for it. */
 export const opName = (op: BrowseOp) => ({ eq: "is", ne: "isn't", lt: "is less than", gt: "is more than", is_null: "is null", not_null: "isn't null", is_true: "is yes", is_false: "is no", has_key: "has the key" })[op as string] ?? OPS.find((o) => o.op === op)!.label;
@@ -103,10 +101,13 @@ export function likeIt(f: TemplateField | undefined, template: Kind, value: stri
 export const inWords = (says: string, { rows }: Words) => says.replace("{rows}", rows).replace("{Rows}", rows[0].toUpperCase() + rows.slice(1));
 
 /** The table's rows as somebody would type it, to go on from. */
-export function written(template: Kind, t: TemplateTable, several: boolean, sort: BrowseSort | null, filters: readonly BrowseFilter[]): string {
+export function written(template: Kind, t: TemplateTable, several: boolean, sort: readonly GridSort[], filters: readonly BrowseFilter[]): string {
   if (template === "mongodb") {
     const only = Object.fromEntries(filters.filter((f) => f.op === "eq").map((f) => [f.column, f.value ?? ""]));
-    return JSON.stringify({ ...(several && { database: t.database }), find: t.name, filter: only, ...(sort && { sort: { [sort.column]: sort.desc ? -1 : 1 } }), limit: 100 }, null, 2);
+    const by = sort.map((s) => [s.column, s.desc ? -1 : 1] as const);
+    // An object's names have no order on their way to the server, so several are a list, each on a line of its own.
+    const asked = { ...(several && { database: t.database }), find: t.name, filter: only, ...(by.length && { sort: by.length > 1 ? by : Object.fromEntries(by) }), limit: 100 };
+    return JSON.stringify(asked, null, 2).replace(/\[\s+("(?:\\.|[^"\\])*"),\s+(-?1)\s+\]/g, "[$1, $2]");
   }
   const name = (n: string) => (/^[A-Za-z_]\w*$/.test(n) && !KEYS.mysql.has(n.toUpperCase()) ? n : "`" + n.replaceAll("`", "``") + "`");
   const text = (v = "") => (/^-?\d+(\.\d+)?$/.test(v) ? v : `'${v.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`);
@@ -117,7 +118,7 @@ export function written(template: Kind, t: TemplateTable, several: boolean, sort
     const to = { eq: "=", ne: "<>", lt: "<", gt: ">", before: "<", after: ">" }[f.op as string];
     return to ? `${c} ${to} ${text(f.value?.replace("T", " "))}` : `${c} ${{ is_null: "IS NULL", not_null: "IS NOT NULL", is_true: "= 1", is_false: "= 0" }[f.op as string]}`;
   };
-  return [`SELECT * FROM ${several ? name(t.database) + "." : ""}${name(t.name)}`, ...(filters.length ? ["WHERE " + filters.map(says).join("\n  AND ")] : []), ...(sort ? [`ORDER BY ${name(sort.column)}${sort.desc ? " DESC" : ""}`] : []), "LIMIT 100;"].join("\n");
+  return [`SELECT * FROM ${several ? name(t.database) + "." : ""}${name(t.name)}`, ...(filters.length ? ["WHERE " + filters.map(says).join("\n  AND ")] : []), ...(sort.length ? ["ORDER BY " + sort.map((s) => name(s.column) + (s.desc ? " DESC" : "")).join(", ")] : []), "LIMIT 100;"].join("\n");
 }
 
 const KEYS = { mysql: new Set<string>(MYSQL_KEYWORDS), postgres: new Set<string>(POSTGRES_KEYWORDS) };
@@ -170,7 +171,7 @@ export function nextOf(dialect: Dialect, text: string, at: number, asked: boolea
 /** Run by its id while its text is the saved one, so that's what's written down of it. */
 export const askFor = (text: string, saved: SavedQuery | undefined, source: Source): QueryAsk => ({ ...(saved?.query === text ? { saved: saved.id } : { query: text }), ...(source && { source }) });
 /** To begin with, where nothing is saved and nothing ran. */
-export const beginWith = (dialect: Dialect, t: TemplateTable, several: boolean) => (dialect === "mongodb" ? `{"find": ${JSON.stringify(t.name)}, "sort": {"_id": -1}, "limit": 100}` : dialect === "mysql" ? written("mysql", t, several, null, []).replaceAll("\n", " ") : `select * from ${t.database === "public" ? "" : t.database + "."}${t.name} limit 100;`);
+export const beginWith = (dialect: Dialect, t: TemplateTable, several: boolean) => (dialect === "mongodb" ? `{"find": ${JSON.stringify(t.name)}, "sort": {"_id": -1}, "limit": 100}` : dialect === "mysql" ? written("mysql", t, several, [], []).replaceAll("\n", " ") : `select * from ${t.database === "public" ? "" : t.database + "."}${t.name} limit 100;`);
 
 export const AGES: readonly (readonly [number, string])[] = [
   [0, "Always read again"],

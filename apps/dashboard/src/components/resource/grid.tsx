@@ -33,8 +33,11 @@ type Props = {
   rows: readonly GridRow[];
   /** Where values were cut, if they were. */
   cut?: number;
-  sort?: GridSort | null;
+  /** What they're in the order of. Of several columns the first counts most. */
+  sort?: GridSort | readonly GridSort[] | null;
   onSort?: (column: string) => void;
+  /** Shift and a press: the column goes after those they're in the order of (`beside` in order.ts). Without it there's one at a time. */
+  onBeside?: (column: string) => void;
   /** The row that's open beside it. */
   current?: number;
   /** Opens a row, or the one next to it while one is open. */
@@ -75,7 +78,7 @@ function wideOf(value: string | null, look: Look, measure: (text: string) => num
 }
 
 /** Rows of whatever has columns, as many as there are: only those in sight are drawn. */
-export function Grid({ label, columns, rows, cut, sort, onSort, current, open, follow, items, end, children }: Props) {
+export function Grid({ label, columns, rows, cut, sort, onSort, onBeside, current, open, follow, items, end, children }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState({ width: 0, height: 700, edge: 27 });
   const [top, setTop] = useState(0);
@@ -106,7 +109,8 @@ export function Grid({ label, columns, rows, cut, sort, onSort, current, open, f
       const each = values.map((v) => wideOf(v, look, measure, c.mark && !!c.mark(v ?? ""))).sort((a, b) => a - b);
       const [most, nine] = [each.at(-1) ?? 56, each[Math.floor(each.length * 0.9)] ?? 56];
       const value = look === "word" || most - nine < 40 ? most : nine;
-      const name = measure(c.name) + (zone ? measure(zone) + 5 : 0) + (c.key ? 19 : 0) + 8;
+      // Room for its key and the arrow of the order, which take no letter from it.
+      const name = measure(c.name) + (zone ? measure(zone) + 5 : 0) + (c.key ? 19 : 0) + 12;
       return { ...c, look, zone, tones: look === "word" && !c.mark ? tonesOf(values) : undefined, wide: Math.ceil(Math.min(340, Math.max(44, value + 2, name)) + 26) };
     });
   }, [columns, rows]);
@@ -194,6 +198,13 @@ export function Grid({ label, columns, rows, cut, sort, onSort, current, open, f
   const openRow = useCallback((y: number) => opens.current.open(y), []);
   const followIt = useCallback((y: number, x: number) => opens.current.follow?.(y, x), []);
 
+  const order = [sort ?? []].flat();
+  /** Not every browser says of a click made by a key that Shift was down. */
+  const besideByKey = (e: KeyboardEvent, column: string) => {
+    if (!onBeside || !e.shiftKey || e.key !== "Enter") return;
+    e.preventDefault();
+    if (!e.repeat) onBeside(column);
+  };
   const picked = menu && rows[menu.y];
   return (
     <div className="gr" ref={host} onScroll={(e) => setTop(Math.floor(e.currentTarget.scrollTop / ROW / STEP) * STEP)}>
@@ -226,7 +237,8 @@ export function Grid({ label, columns, rows, cut, sort, onSort, current, open, f
         <thead>
           <tr aria-rowindex={1}>
             {shown.map((c, i) => {
-              const sorted = sort?.column === c.name ? sort : null;
+              const nth = order.findIndex((s) => s.column === c.name);
+              const sorted = nth < 0 ? null : order[nth];
               const Arrow = sorted?.desc ? ArrowDown : ArrowUp;
               const name = (
                 <>
@@ -234,12 +246,22 @@ export function Grid({ label, columns, rows, cut, sort, onSort, current, open, f
                   <span>{c.name}</span>
                   {c.zone && <small>{c.zone}</small>}
                   {sorted && <Arrow />}
+                  {sorted && order.length > 1 && <b>{nth + 1}</b>}
                 </>
               );
-              const title = [c.type, c.unsorted].filter(Boolean).join(". ") || undefined;
+              const title = [c.type, c.unsorted ?? (onBeside && "Shift and a click adds it to the order")].filter(Boolean).join(". ") || undefined;
               return (
                 <th key={i} scope="col" title={title} data-side={sideOf(c.look)} aria-sort={sorted ? (sorted.desc ? "descending" : "ascending") : undefined}>
-                  {onSort && !c.unsorted ? <button onClick={() => onSort(c.name)}>{name}</button> : <div>{name}</div>}
+                  {onSort && !c.unsorted ? (
+                    <button
+                      onClick={(e) => (onBeside && e.shiftKey ? onBeside : onSort)(c.name)}
+                      onKeyDown={(e) => besideByKey(e, c.name)}
+                    >
+                      {name}
+                    </button>
+                  ) : (
+                    <div>{name}</div>
+                  )}
                   <i role="separator" aria-orientation="vertical" aria-label={"Width of " + c.name} onPointerDown={(e) => drag(e, i)} onDoubleClick={() => setWidths(({ [i]: _, ...rest }) => rest)} />
                 </th>
               );

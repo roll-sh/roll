@@ -291,6 +291,33 @@ describe("the live feed", () => {
 });
 
 describe("a list that doesn't answer", () => {
+  it("holds nothing else up: its cards stand where they are and say nothing until it does", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    rolld.redis.push({ id: "rdb_1", name: "sessions" });
+    rolld.placed.push({ kind: "redis", ref: "rdb_1", x: 10, y: 10 });
+    const release = rolld.holdRedis();
+    const { loadWorkspace, workspace, workspaceState } = await import("./workspace-store");
+    const { missing } = await import("./workspace-resources");
+    await loadWorkspace();
+    const now = workspaceState();
+    expect([now.status, now.projects[0].name, [...now.coming!]]).toEqual(["ready", "shop", ["redis"]]);
+    const card = missing(now.projects[0].resources[0], now);
+    expect([card.name, card.state, card.stateLabel]).toEqual(["Redis", "idle", ""]);
+    // Put here meanwhile: a list that was asked for before doesn't have it, and doesn't take it away.
+    workspace.added("prj_a", { ...card, ref: "rdb_2", name: "made since" }, 300, 10);
+    // What it cost isn't asked before it either.
+    const costs = () => rolld.fetch.mock.calls.filter(([url]) => url.includes("/rdb_1/usage")).length;
+    await new Promise((go) => setTimeout(go, 80));
+    expect(costs()).toBe(0);
+    release();
+    await vi.waitFor(() => expect(workspaceState().coming).toBeUndefined());
+    expect(["redis:rdb_1", "redis:rdb_2"].map((key) => workspaceState().inventory.get(key)?.name)).toEqual(["sessions", "made since"]);
+    expect(workspaceState().unread?.size).toBe(0);
+    await vi.waitFor(() => expect(workspaceState().spend.has("redis:rdb_1")).toBe(true));
+    expect(costs()).toBe(1);
+  });
+
   it("is admins-only when refused and keeps what it read when it fails: a card is never called deleted for it", async () => {
     const rolld = fakeRolld();
     vi.stubGlobal("fetch", rolld.fetch);

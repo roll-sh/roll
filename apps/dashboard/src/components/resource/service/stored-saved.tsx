@@ -11,7 +11,7 @@ import { useCopied } from "../top-row";
 import { calledBy } from "./data";
 import type { Desk } from "./desk";
 import { AGES, DAYS, inARow } from "./stored";
-import { ago, refusalOf, until, whole } from "./words";
+import { ago, refusalOf, span, until, whole } from "./words";
 import { useShownOnce } from "../here";
 
 /** The queries somebody saved here, to open one. */
@@ -228,6 +228,8 @@ export function Links({ desk, query, links, heard, close, gives, all, run }: Lin
                     ) : (
                       <small>
                         {l.reads ? `Read ${formatCount(l.reads)} ${l.reads === 1 ? "time" : "times"}${l.last_read_at ? `, last ${ago(l.last_read_at)}` : ""}` : "Not read yet"}. <time title={whole(l.expires_at)}>Ends {until(l.expires_at)}</time>
+                        {l.max_age > 0 && `. What it shows can be ${span(l.max_age * 1000)} old`}
+                        {l.stale_from ? `. The last time it showed what was read ${ago(l.stale_from)}, as it couldn't be read again right then` : ""}
                       </small>
                     )}
                   </div>

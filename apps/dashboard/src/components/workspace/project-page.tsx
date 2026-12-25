@@ -5,7 +5,7 @@ import type { Finding, Overview } from "@/lib/secrets-api";
 import { useKnown } from "@/lib/known";
 import { ApiError } from "@/lib/roll-api";
 import type { Search } from "@/lib/search";
-import { workspaceApi, type ResourceKind, type RoleRules, type WorkspaceProject } from "@/lib/workspace-api";
+import { RESOURCE_KINDS, workspaceApi, type ResourceKind, type RoleRules, type WorkspaceProject } from "@/lib/workspace-api";
 import { CARD_H, CARD_W, freeSpot, GAP_X, mcpUpstream, missing, outsideWhy, resourceKey, service as serviceView, spotAt, spotNear, spotWithin, trafficLines, untangle, withProvisioning, type ResourceView } from "@/lib/workspace-resources";
 import { onSecretsChanged, secretsSpot } from "@/lib/workspace-secrets-card";
 import { noticeFailed, showNotice } from "@/lib/notice";
@@ -109,6 +109,7 @@ const WITH_COLUMN = 940;
 const FIRST = { x: 48, y: 48 };
 /** The same list each time, or every click draws every card anew. */
 const NOTHING_STAGED: Staged[] = [];
+const EVERY_KIND: ReadonlySet<ResourceKind> = new Set(RESOURCE_KINDS);
 /** Where the Secrets card goes until somebody puts it somewhere: in a gap among the cards here, or beside the first one. */
 const secretsBeside = (cards: readonly Card[]) => spotWithin(cards) ?? (cards.length ? spotNear([...cards], { x: cards[0].x + CARD_W + GAP_X, y: cards[0].y }) : FIRST);
 
@@ -255,17 +256,24 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   const called = useRef(new Map<string, string>());
   // Once the canvas is known, so the card's spot is a free one.
   const ready = ws.status === "ready";
+  /** Where the cards are is known before what they say: they stand there, and each says it once its product has answered. */
+  const stands = ready || project.resources.length > 0;
+  const coming = ws.coming ?? (ready ? undefined : EVERY_KIND);
+  /** Nothing is known of this card but that it's here: what needs more isn't offered on it. */
+  const silent = (key: string) => !!coming?.has(kindOf(key) as ResourceKind) && !ws.inventory.has(key);
+  /** The one of them that's asked for. The router hears of that a while later, so this asks the page's own address. */
+  const asksSilent = () => project.resources.map(resourceKey).find((key) => key === address.card() && silent(key));
+  const unsaid = useSyncExternalStore(address.subscribe, asksSilent, asksSilent);
   // How those stand whose product's list doesn't say: asked again when an opened one closes.
   const looks = useLooks(useMemo(() => (tab === "canvas" && ready ? toAsk(project.resources.map((r) => ws.inventory.get(resourceKey(r)))) : ""), [tab, ready, project.resources, ws.inventory]), askedCard && opensPage(kindOf(askedCard)) ? askedCard : undefined);
   const resourceCards: Card[] = useMemo(() => {
-    if (!ready) return [];
     for (const [key, v] of ws.inventory) called.current.set(key, v.name);
     // In the order they were added: a card that covers an earlier one is drawn in the next free cell.
     const placed = [...project.resources].sort((a, b) => (a.added_at ?? 0) - (b.added_at ?? 0));
     const fixed = project.secrets_at ? [project.secrets_at] : [];
     const at = untangle(placed.map((r) => ({ x: r.x, y: r.y })), fixed);
     // Made and here already: that card is the one.
-    const waits = staged.filter((s) => s.phase !== "creating" || !s.ref || !placed.some((r) => r.kind === s.kind && r.ref === s.ref));
+    const waits = (ready ? staged : NOTHING_STAGED).filter((s) => s.phase !== "creating" || !s.ref || !placed.some((r) => r.kind === s.kind && r.ref === s.ref));
     // What's still being made steps aside for what somebody else put there meanwhile.
     const taken = [...fixed, ...at];
     const aside = waits.map((s) => {
@@ -277,11 +285,11 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
       ...placed.map((r, i): Card => {
         const key = resourceKey(r);
         // Still being made, or its making failed: said on the card over what its product says.
-        return { type: "placed", key, x: at[i].x, y: at[i].y, view: withProvisioning(withLook(ws.inventory.get(key), looks), r) ?? missing(r, ws, called.current.get(key), admin), addedAt: r.added_at };
+        return { type: "placed", key, x: at[i].x, y: at[i].y, view: withProvisioning(withLook(ws.inventory.get(key), looks), r) ?? missing(r, { ...ws, coming }, called.current.get(key), admin), addedAt: r.added_at };
       }),
       ...waits.map((s, i): Card => ({ type: "staged", key: s.id, ...aside[i], staged: s })),
     ];
-  }, [project.resources, project.secrets_at, staged, ws.inventory, ws.refused, ws.unread, ws.off, ready, looks, admin]);
+  }, [project.resources, project.secrets_at, staged, ws.inventory, ws.refused, ws.unread, ws.off, coming, ready, looks, admin]);
 
   // The project's secrets, a card among them once it holds one, anything else is here or an address asks for them. An empty
   // project's canvas stays the list of what it could run.
@@ -290,7 +298,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   /** What the secrets panel opens on (an environment, the add form or the paste dialog); `n` makes each opening a new one. */
   const [secretsAt, setSecretsAt] = useState<{ search: Search; n: number }>({ search: {}, n: 0 });
   const held = secrets.summary?.envs.reduce((n, e) => n + e.secrets, 0) ?? 0;
-  const showSecrets = ready && !!secrets.summary && (held > 0 || resourceCards.length > 0 || askedCard === SECRETS);
+  const showSecrets = stands && !!secrets.summary && (held > 0 || resourceCards.length > 0 || askedCard === SECRETS);
   const secretsXY = useMemo(() => project.secrets_at ?? spot ?? secretsBeside(resourceCards), [project.secrets_at, spot, resourceCards]);
   const real: Card[] = useMemo(() => (showSecrets ? [...resourceCards, { type: "secrets", key: SECRETS, ...secretsXY }] : resourceCards), [resourceCards, showSecrets, secretsXY]);
   useWarm(ON_DEMAND, ready);
@@ -456,19 +464,19 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   useEffect(() => {
     if (!showSecrets || project.secrets_at) return;
     setSpot(secretsXY);
-    if (may.moves) void workspace.arrange(project.id, { [SECRETS]: secretsXY }).catch(() => {});
+    if (ready && may.moves) void workspace.arrange(project.id, { [SECRETS]: secretsXY }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once, when the card first shows
-  }, [showSecrets, may.moves]);
+  }, [showSecrets, ready, may.moves]);
   // Drawn beside its kept place, since another lies there (two made at once, or made outside the dashboard): kept where it's
   // seen, so it doesn't move by itself once the other is gone. Not at once: whoever makes it now is about to say where it goes.
   const aside = resourceCards.filter((c) => c.type === "placed" && project.resources.some((r) => resourceKey(r) === c.key && (r.x !== c.x || r.y !== c.y)));
   const asides = aside.map((c) => `${c.key} ${c.x} ${c.y}`).join();
   useEffect(() => {
-    if (!asides || !may.moves) return;
+    if (!ready || !asides || !may.moves) return;
     const id = setTimeout(() => void workspace.arrange(project.id, Object.fromEntries(aside.map(({ key, x, y }) => [key, { x, y }]))).catch(() => {}), 5000);
     return () => clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once for the same places
-  }, [asides, may.moves, project.id]);
+  }, [asides, ready, may.moves, project.id]);
   const drift = useProjectDrift(project, arranges ? live.services : null);
   const deploys = changed.some((c) => may.deploys(`service:${c.service}`, c.env));
   const environs = !!live.services && appsOf(live.services).some((a) => makes(a, may, ""));
@@ -567,13 +575,13 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   const remove = useCallback(({ kind, ...c }: PageCard) => void (kind !== "secrets" && taking.current({ ...c, kind })), []);
   // What a card's page starts from.
   const pageCards = useMemo(() => {
-    const all = new Map(resourceCards.flatMap((c): [string, PageCard][] => (c.type === "placed" ? [[c.key, { ...c.view, key: c.key, spent: ws.spend.get(c.key) }]] : [])));
+    const all = new Map(resourceCards.flatMap((c): [string, PageCard][] => (c.type === "placed" && (!coming?.has(c.view.kind) || ws.inventory.has(c.key)) ? [[c.key, { ...c.view, key: c.key, spent: ws.spend.get(c.key) }]] : [])));
     if (secrets.summary) all.set(SECRETS, { kind: SECRETS, key: SECRETS, ref: project.id, name: "Secrets", ...secretsSay(secrets.summary), meta: "", stats: [], facts: [], spent: null });
     // What the address asks for opens before the canvas knows what its card says.
-    const early = askedCard && !all.has(askedCard) && (askedCard === SECRETS ? secrets.reading : !ready && hasAsked) ? cardOfAddress(askedCard, project.id) : undefined;
+    const early = cardOfAddress(unsaid ?? (askedCard === SECRETS && !all.has(SECRETS) && secrets.reading ? SECRETS : undefined), project.id);
     if (early) all.set(early.key, early);
     return all;
-  }, [resourceCards, ws.spend, secrets.summary, secrets.reading, project.id, askedCard, hasAsked, ready]);
+  }, [resourceCards, ws.spend, secrets.summary, secrets.reading, project.id, askedCard, unsaid, coming, ws.inventory]);
   // Add is gone once the popup it asked for is open: closed with nothing made, the keyboard goes back to where Add was asked from.
   const wayBack = useRef<{ from?: string; go: boolean }>({ go: false });
   const closeMaking = () => {
@@ -706,7 +714,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   const offers: (Offer | false)[] = [
     canvas && ready && adds && !empty && { id: "add", name: "Add something", also: "new app service database storage", letter: opened ? undefined : "a", run: add },
     canvas && !opened && real.length > 0 && { id: "find", name: "Find a card", also: "search", letter: "/", run: () => hands.current?.find() },
-    canvas && !opened && !narrow && may.moves && real.length > 1 && { id: "tidy", name: "Tidy the canvas", also: "arrange order", run: () => hands.current?.tidy?.() },
+    canvas && ready && !coming?.size && !opened && !narrow && may.moves && real.length > 1 && { id: "tidy", name: "Tidy the canvas", also: "arrange order", run: () => hands.current?.tidy?.() },
     deploys && { id: "deploy", name: changed.length === 1 ? "Deploy 1 change" : `Deploy ${changed.length} changes`, run: () => review() },
     { id: "people", name: "People", also: "members roles access who", run: () => openTeam({ what: "people" }) },
     arranges && { id: "invite", name: "Invite somebody", also: "add member teammate", run: () => openTeam({ what: "people", invite: "" }) },
@@ -755,12 +763,12 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     only();
     const today = todays(key, more);
     if (today) void navigate({ href: today });
-    else if (pageCards.has(key) && opensPage(kindOf(key))) address.open(key, more?.place || more?.env ? { place: more.place, item: more.item, env: more.env } : undefined);
+    else if (opensPage(kindOf(key)) && (pageCards.has(key) || silent(key))) address.open(key, more?.place || more?.env ? { place: more.place, item: more.item, env: more.env } : undefined);
     else setSelected(key);
   };
   // An app whose last deploy failed, and whose code asks for a key nobody set: its card says so, and leads there.
   const unset = useUnset(live.services, ws.inventory, askedCard);
-  const apart = useApart(project.id, canvas && ready && !narrow && !opened && !adding && !toMake && !making && !staged.length, real, edges, live.services, may);
+  const apart = useApart(project.id, canvas && ready && !coming?.size && !narrow && !opened && !adding && !toMake && !making && !staged.length, real, edges, live.services, may);
   const hint: Note | undefined = apart && {
     key: resourceKey(apart.app),
     text: `${apart.app.name} isn't connected to ${apart.to.name} yet`,
@@ -857,8 +865,8 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
           }}
         >
           {!canvas && <div className="absolute inset-0 overflow-x-hidden overflow-y-auto [scrollbar-width:thin]">{lacks ? <p className="grid h-full place-items-center px-6 text-center text-[13px] text-muted">{lacks}</p> : children}</div>}
-          {canvas && !ready && <Dots />}
-          {canvas && ready && (
+          {canvas && !stands && <Dots />}
+          {canvas && stands && (
             <Canvas
               project={project.id}
               name={project.name}
@@ -870,12 +878,13 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
               busy={making}
               cover={covered}
               selected={selected}
-              moves={may.moves}
-              removes={arranges}
+              moves={ready && may.moves}
+              waits={!!coming?.size}
+              removes={ready && arranges}
               connects={(key) => {
                 const v = viewOf(key);
                 // Everything here is connected to an app, or deployed as one.
-                if (!v || !connects(v) || !ws.kinds.has("service")) return false;
+                if (!ready || !v || silent(key) || !connects(v) || !ws.kinds.has("service")) return false;
                 if (v.kind === "service") return may.on(key, "write");
                 if (may.makes("service")) return v.kind === "repo" || may.lends(key);
                 return v.kind !== "repo" && may.lends(key) && project.resources.some((r) => r.kind === "service" && may.on(resourceKey(r), "write"));
@@ -906,7 +915,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
                 else if (await confirmAction(`Disconnect ${from.name} from ${to.name}? Only an admin can connect them again.`, { action: "Disconnect" })) void disconnect(from.ref, to);
               }}
               connect={(key, at) => openAdd({ place: "spot", from: key, screen: onPage(at) })}
-              addAt={adds ? (at, screen) => openAdd({ place: "spot", at, screen: onPage(screen) }) : undefined}
+              addAt={ready && adds ? (at, screen) => openAdd({ place: "spot", at, screen: onPage(screen) }) : undefined}
               make={create}
               drop={(key) => {
                 const v = viewOf(key);
@@ -917,20 +926,18 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
                 may,
                 deploy: review,
                 addSecret: writesSecrets ? () => openSecrets({ add: "secret" }) : undefined,
-                takeOff: arranges
-                  ? (key) => {
-                      const v = viewOf(key);
-                      if (v) void takeOff(v);
-                    }
-                  : undefined,
+                takeOff: (key) => {
+                  const v = ready && arranges && !silent(key) ? viewOf(key) : undefined;
+                  return v && (() => void takeOff(v));
+                },
                 goesTo: (key) => {
                   const r = project.resources.find((o) => resourceKey(o) === key);
-                  return r ? goesTo(project, r, ws.projects, { said: may.said, admin }) : [];
+                  return r && !silent(key) ? goesTo(project, r, ws.projects, { said: may.said, admin }) : [];
                 },
                 move: (key, to) => void moveAway(key, to),
                 letIn: (key) => {
                   const r = project.resources.find((o) => resourceKey(o) === key);
-                  return r && letsIn(project, r, { said: may.said, admin, products }) ? () => void letIn(key) : undefined;
+                  return r && !silent(key) && letsIn(project, r, { said: may.said, admin, products }) ? () => void letIn(key) : undefined;
                 },
               }}
               marks={marks}
@@ -943,7 +950,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
               {(box) => overlay && <PreviewsOverlay projectId={project.id} placed={project.resources} box={box} />}
             </Canvas>
           )}
-          {canvas && ready && <Behind address={address} cards={pageCards} />}
+          {canvas && stands && <Behind address={address} cards={pageCards} />}
           {column && (
             <div className="absolute inset-y-0 right-0 z-10 border-l border-line-2 bg-canvas empty:hidden" style={{ width: COLUMN }}>
               <TeamColumn project={project} />
@@ -993,7 +1000,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
                 }}
                 onClose={closeSheet}
                 onRemove={
-                  arranges
+                  arranges && !silent(current.key)
                     ? () => {
                         setSelected(null);
                         void takeOff(current.view);

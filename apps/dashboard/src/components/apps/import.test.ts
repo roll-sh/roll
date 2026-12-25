@@ -58,4 +58,16 @@ describe("importing a project's file", () => {
     // Where the server doesn't ask what an app may do, it isn't told.
     expect(said(imp())).toEqual(["link one to made", "link two to here"]);
   });
+
+  it("says that a running app is without a bucket the file lets it only read", () => {
+    const imp = (access?: "read" | "write"): ProjectImport => ({ roll_toml: "", notes: [], databases: { files: { kind: "bucket", access } }, apps: { web: { source: { kind: "image", image: "x" }, branch: null, run: {}, links: [{ kind: "bucket", name: "files" }], variables: {}, generate: [], ask: [] } } });
+    const plan = (i: ProjectImport, access?: "read" | "write", active: object | null = { id: "dep_1" }) => {
+      const service = { ...svc("web", { kind: "image", image: "x" }), environments: [{ name: "production", active, latest: null, ephemeral: false }] } as unknown as Service;
+      return planImport(i, { services: new Map([["web", { service, links: [{ kind: "bucket", ref: "files", access } as Link] }]]), dbs: new Map([["bucket:files", "files"]]) }).slice(2).map((s) => stepLine(s).text);
+    };
+    expect(plan(imp("read"), "write")).toEqual(["link web to files (reads files)", "web: the running app is without the bucket files until its next deploy"]);
+    expect(plan(imp("read"), "write", null)).toEqual(["link web to files (reads files)"]);
+    // Nothing changes, more is given, the file doesn't say, or the server doesn't keep the two apart.
+    expect([plan(imp("read"), "read"), plan(imp("write"), "read"), plan(imp(), "write"), plan(imp("read"))]).toEqual([[], ["link web to files (reads, adds and deletes files)"], [], []]);
+  });
 });

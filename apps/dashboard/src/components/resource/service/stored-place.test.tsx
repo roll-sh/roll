@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { ConfirmHost } from "@/components/confirm-dialog";
 import { appsApi, type SavedQuery } from "@/lib/apps-api";
@@ -12,11 +12,11 @@ vi.mock("@/lib/roll-api", async (original) => ({ ...(await original<object>()), 
 
 let at = 0;
 /** A MySQL as its page has it. Its own address each time, so nothing is known of it yet. */
-const desk = (over: { values?: boolean; state?: string } = {}) => {
+const desk = (over: { values?: boolean; state?: string; asked?: Desk["asked"]; template?: string } = {}) => {
   const id = `svc_${++at}`;
   return {
-    app: { id, name: "production", at: `/v1/apps/services/${id}/environments/production`, acting: null, env: { value: { state: over.state ?? "running", active: { id: "dep_1" }, instances: [{ state: over.state ?? "running" }] } }, service: { value: { name: "db", template: "mysql", links: [], environments: [{ name: "production" }] } }, act: { wake: vi.fn() } },
-    asked: {},
+    app: { id, name: "production", at: `/v1/apps/services/${id}/environments/production`, acting: null, env: { value: { state: over.state ?? "running", active: { id: "dep_1" }, instances: [{ state: over.state ?? "running" }] } }, service: { value: { name: "db", template: over.template ?? "mysql", links: [], environments: [{ name: "production" }] } }, act: { wake: vi.fn() } },
+    asked: over.asked ?? {},
     rights: { values: over.values ?? true, deploy: true, manage: true },
     who: () => ({ name: "maya" }),
     go: vi.fn(),
@@ -53,6 +53,50 @@ it("asks a sleeping database nothing, since that would wake it", async () => {
   render(<Data desk={desk({ state: "sleeping" })} />);
   await new Promise((done) => setTimeout(done, 20));
   expect(callQuiet).not.toHaveBeenCalled();
+});
+
+it("reads a table in the order its link says, and Shift adds a column to it", async () => {
+  const field = (name: string, type: string, primary_key = false) => ({ name, type, nullable: false, primary_key });
+  vi.spyOn(appsApi, "templateColumns").mockResolvedValue({ columns: ["id", "status", "created_at"], fields: [field("id", "bigint", true), field("status", "varchar(20)"), field("created_at", "datetime")], cut: false } as never);
+  const rows = vi.spyOn(appsApi, "templateQuery").mockResolvedValue({ columns: ["id", "status", "created_at"], rows: [[1, "paid", "2026-12-01 10:00:00"]], cut: null } as never);
+  const open = async (sort?: string) => {
+    const d = desk({ asked: { table: "app/orders", sort } });
+    const { unmount } = render(<Data desk={d} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Rows" }));
+    const head = await screen.findByRole("button", { name: /^created_at/ });
+    fireEvent.click(head, { shiftKey: true });
+    unmount();
+    return [rows.mock.lastCall![2], d.go] as const;
+  };
+  const [read, went] = await open("status");
+  expect(read).toMatchObject({ browse: { sort: [{ column: "status", desc: false }] } });
+  expect(went).toHaveBeenCalledWith({ sort: "status,created_at" }, true);
+  const [both] = await open("status,-created_at");
+  expect(both).toMatchObject({ browse: { sort: [{ column: "status", desc: false }, { column: "created_at", desc: true }] } });
+  // No two rows share a key, so nothing could count after the usual order.
+  const [usual, alone] = await open();
+  expect(usual).toMatchObject({ browse: { sort: [{ column: "id", desc: true }] } });
+  expect(alone).toHaveBeenCalledWith({ sort: "created_at" }, true);
+});
+
+it("asks a collection only for an order its first documents have, and an empty one for none", async () => {
+  const field = (name: string) => ({ name, type: "objectId", nullable: false, primary_key: name === "_id" });
+  const names = vi.spyOn(appsApi, "templateColumns").mockResolvedValue({ columns: ["_id"], fields: [field("_id")], cut: false } as never);
+  const rows = vi.spyOn(appsApi, "templateQuery").mockResolvedValue({ columns: ["_id", "total"], rows: [["65a0", 12]], cut: null } as never);
+  const open = async (sort?: string) => {
+    render(<Data desk={desk({ asked: { table: "app/orders", sort }, template: "mongodb" })} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Documents" }));
+  };
+  await open("-total");
+  expect(await screen.findByRole("button", { name: /_id/ })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /total/ })).toBeNull();
+  expect(rows.mock.lastCall![2]).toMatchObject({ browse: { sort: [{ column: "_id", desc: true }] } });
+  cleanup();
+  names.mockResolvedValue({ columns: [], fields: [], cut: false } as never);
+  rows.mockResolvedValue({ columns: [], rows: [], cut: null } as never);
+  await open();
+  await screen.findByText("No documents yet");
+  expect(rows.mock.lastCall![2]).toMatchObject({ browse: { sort: [] } });
 });
 
 it("makes no public link before somebody saw what it gives away and said yes", async () => {

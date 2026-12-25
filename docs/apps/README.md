@@ -70,15 +70,15 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   the environment's deploys (Vercel's Instant Rollback; `Environment.held_after`): a push, a CI
   wait whose checks pass, a deploy hook (409) and a moved tag aren't put live, each said in the
   environment's log, so the next merge doesn't put back what was just rolled away from. A person's
-  deploy, redeploy or promotion lifts it, as does Resume deploys (`PUT …/environments/{env}
-  {held: false}`, `roll apps env --resume-deploys`, the service page). A secrets redeploy still
+  deploy, redeploy or promotion lifts it, as does letting pushes deploy again (`PUT …/environments/{env}
+  {held: false}`, `roll apps env --resume-deploys`, the Overview's "Let pushes deploy"). A secrets redeploy still
   runs: it's the live image again, with new values. A crash loop's rollback holds too.
   `a_rollback_holds_the_next_push_until_deploys_resume`.
 
 ### Builds
 
 - **How long a build may take**: the node's limit (`ROLL_APPS_BUILD_TIMEOUT`, in minutes, 30 by
-  default), or the service's own `build.timeout_s` (Settings → Build timeout, `roll apps set
+  default), or the service's own `build.timeout_s` (Settings' "Give up after", `roll apps set
   --build-timeout 1800`; Render's, Cloud Build's) from a minute to six hours, held to the node's
   (the build log says when it is). A build past it fails as `the build took longer than N
   minutes`.
@@ -242,8 +242,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   timings) but the volume, and `[app.environments.<name>]` (with its own `.run`) goes on top in
   that environment only, as Railway's environment overrides do. Without a file, an environment
   sets its own size and scale (`PUT …/environments/{env}` `run`: instances, CPU, memory,
-  concurrency, suspend and sleep; `roll apps env --run min_instances=1`; "Its own size" in the
-  dashboard) over the service's, checked with them as one run. The file still goes on top of
+  concurrency, suspend and sleep; `roll apps env --run min_instances=1`; Settings' Size, for the
+  environment that's open) over the service's, checked with them as one run. The file still goes on top of
   both, as config as code wins on Railway. Changing one marks the environment `needs_deploy`,
   and an environment's own `min_instances` keeps the service owned, as the service's does. `[app.previews]` (and `.run`)
   goes on top in preview environments (ephemeral ones, `pv-<id>`), before a named block. A
@@ -595,8 +595,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   whichever node queued it, and a build that lost its status while it ran never rolls out; a
   deploy already rolling out finishes, and a deploy someone asked for (not a push) is never
   stopped. Different environments deploy in parallel.
-- **What a deploy brings** (Render's deploy view): `GET …/deploys/{dep}/commits` and the
-  dashboard's build log list the commits a repo deployment has over the live one (for the live
+- **What a deploy brings** (Render's deploy view): `GET …/deploys/{dep}/commits` and an opened
+  deployment list the commits a repo deployment has over the live one (for the live
   one, over the one live before it), newest first, at most 50, through roll code's first-parent
   history (`Sources::commits`); one not in its history (a rollback) says so. A Git URL
   service's come from its host the same way (Render's for GitLab and Bitbucket): one fetch of
@@ -649,26 +649,28 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   (`live.rs::a_switch_routes_before_the_store_and_a_refused_one_puts_the_old_routing_back`).
   On real Docker, a request every 10 ms through a redeploy is answered 200 every time
   (`docker.rs::a_deploy_under_traffic_answers_every_request`).
-- **Environments**: production comes with the service; more are made from the switcher (a
-  name, the branch that deploys to it, and the environment whose variables it starts with:
-  `variables_from`) or `roll apps env`. One for the whole project at once (Railway's) is
-  "Every service in the project" in the switcher or `roll apps env --all-services`: each
+- **Environments**: production comes with the service; more are made with "New environment", in
+  the menu of environments on a service's page or in the project's (a name, the branch that
+  deploys to it, and the environment whose variables it starts with: `variables_from`), or
+  `roll apps env`. One for the whole project at once (Railway's) is every service ticked there, or
+  `roll apps env --all-services`: each
   service's own `PUT …/environments/{env}`, each result reported and any that failed named.
   Deliberately not a project route: the permissions catalogue decides by the service and the
   environment in the path (`apps:service:<id>`, production deploys being `deploy`), and one
   request touching every service would need its own check per service inside the product,
-  which products never make (decided 2026-11-14; reversible). An environment's Settings panel changes its branch,
-  makes it private (a fresh 32-character token from the browser's CSPRNG; the link is shown
-  once, only its hash kept) or public again, promotes another environment's live deployment to
-  it, and deletes it (production stays). **Promotion** (`POST …/promote {from}`, `roll apps
+  which products never make (decided 2026-11-14; reversible). A service's Settings, in the environment
+  that's open, change its branch,
+  make it private (a fresh 32-character token from the browser's CSPRNG; the link is shown
+  once, only its hash kept) or public again, and delete it (production stays); "Promote" puts what
+  another environment runs live in it. **Promotion** (`POST …/promote {from}`, `roll apps
   promote --from staging`, Railway's) deploys the image `from` runs, with no build or pull, under
   the target's own variables and the service's current settings: staging's tested image goes to
   production as it was tested. With `expect` (a deployment id; `roll apps promote --expect`,
   roll previews' sheet) it's that deployment or nothing: a 409 when `from` runs another, checked
   against the read the promotion is made from, so a push that went live between a reviewer's
   look and the click isn't what's promoted. A whole project is promoted the same way (Heroku
-  Pipelines' promote): `roll apps promote --from staging --all-services` and the project's
-  Settings → Apps "Promote the project" read what each service runs in `from` once, list it,
+  Pipelines' promote): `roll apps promote --from staging --all-services` and "Promote"
+  in the project's Settings → Environments read what each service runs in `from` once, list it,
   then promote each through its own call with that deployment as its `expect` (so a service
   that changed since the list is refused, not promoted unseen), naming what failed. A service
   with nothing live there is said and left alone. As with `roll apps env --all-services`, there's
@@ -742,21 +744,21 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   `?instance=`. `roll apps cp ./seed.db :/data/` and `roll apps cp :/app/report.csv .` (`:`
   marks the instance's side; unpacked here with nothing outside the target). Admin, as a shell
   is (files hold what the app keeps, its secrets too, and what's written runs next), behind roll
-  secrets' reveal rule, and each copy is `audit.files.read`/`audit.files.written`. The Shell tab's
-  Files panel does both from the browser: a path downloaded as a tar, files picked and written
-  under a directory (a plain tar made in the page, `lib/bundle.ts::tarOf`), in the instance chosen
-  for the shell.
+  secrets' reveal rule, and each copy is `audit.files.read`/`audit.files.written`. "Files", under the
+  dashboard's Shell, does both from the browser: a path taken out (one file as itself, a folder as
+  a tar), and files or a folder chosen or dropped in and written under a directory, 100 MB at once
+  (a plain tar made in the page, `lib/bundle.ts::tarOf`), in the instance chosen for the shell.
 - **A shell** (`GET …/shell`, a WebSocket; `roll apps ssh`), as `railway ssh` and
   `fly ssh console`: `bash` (else `sh`) in a running instance through a TTY exec over the Engine
   API, the terminal raw on the CLI's side and resized with the window. A web service asleep is
   woken and held awake while the shell is open; a worker's running instance is used; a cron
   service has none (a job does that). It needs Docker on a local socket. The dashboard's Shell
-  tab is the same shell over HTTP sessions (a browser can't send the token on a WebSocket): the
+  is the same shell over HTTP sessions (a browser can't send the token on a WebSocket): the
   screen over SSE with its scrollback, keys and resizes as POSTs, at most 8 open per
   environment, closed on leaving the page or after 10 idle minutes. Plain `ssh`, `scp`, `sftp`
   and `rsync -e ssh` with a key on the person's account are the same shell ("Plain SSH, scp and
   rsync").
-- **Sidecars** (`run.sidecars`, roll.toml's `[[app.run.sidecars]]`, Settings → Sidecars), as Cloud
+- **Sidecars** (`run.sidecars`, roll.toml's `[[app.run.sidecars]]`, Settings' "What runs beside it"), as Cloud
   Run's sidecars and Fly's multi-container machines: up to four containers beside each instance
   of a web service or a worker (a database proxy, an agent, a collector), in its network
   namespace, so the app reaches one on localhost: its sandbox's when it has one, else its own.
@@ -781,7 +783,7 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   (256–16384) or the environment's own size, and removed when the terminal closes. The serving
   instances are never touched. Metered as an instance while it runs; capped and paused services
   have none. Opening one is `audit.console.opened` (whether a command was given and its size,
-  never the command, which can hold a credential); the Shell tab's "A new console". With
+  never the command, which can hold a credential); Shell's "A copy of what's live". With
   `deployment` (`roll apps run -i --deployment dep_… -- sh`, Fly's `fly console --image`) it's
   another kept deployment's image and settings instead, the one that won't come up, to see why
   (the environment's variables as they are now; 404 for another environment's, 409 for one never
@@ -842,8 +844,9 @@ whole. The environment's log
   When one landing or Git push deploys both, the follower's deploy (a push's) waits for the
   leader's newest deployment of that commit in the same environment, whatever made it (the push,
   or a manual or API deploy of the same commit the landing matched). It builds as before, then waits at `ready`
-  (`release.state: "waiting"`; the deployments list says "Waiting for web's release", `roll apps
-  deploys` and the build log too) until the leader's deployment has passed its pre-deploy and gone
+  (`release.state: "waiting"`; the opened deployment says it waits for web to go live with the same
+  push, `roll apps deploys` and the build log too) until the leader's deployment has passed its
+  pre-deploy and gone
   live; only then does it switch, through the same compare-and-swap, with the image it built (no
   second build). Its own pre-deploy runs after the leader's release, unless it's the same command
   as the leader's, which ran once already: the log says it's skipped. When the leader's deploy
@@ -932,11 +935,12 @@ whole. The environment's log
     deploy goes live; a data reset does the same.
   - Where it is shows on the environment (`preview_seed`: `due`, `running`, `succeeded`,
     `failed` or `skipped` with why); a failure is said in the environment's log and as
-    `job.failed`, and the deployment stays live. The dashboard shows it above a preview's tabs:
-    its state and why, the job's output, and "Run seed again" on a failed, cancelled or skipped
-    one, saying whether it runs now or the refusal's reason; with it the environment's `left_out`
+    `job.failed`, and the deployment stays live. A preview's Overview says so
+    ("This preview's first data is missing") with why, "See why" (the job's output, in Jobs) and
+    "Run it again" on a failed, cancelled or skipped one; it says the environment's `left_out` too
     (a template's preview left out, and how it's tried again) and `restore_refused` (why no backup
-    is restored into it). Both settings are in the service's Run settings. `roll apps seed
+    is restored into it). Both settings are in the service's Settings, under Start ("In a new
+    preview", "Before a preview goes"). `roll apps seed
     --follow` prints the job's output to its end (running it again first when it failed, was
     cancelled or skipped) and exits as the job did. The importer carries app.json's
     `scripts.postdeploy` into it. `api.rs::a_previews_seed_runs_once_after_its_first_deploy`,
@@ -950,8 +954,9 @@ whole. The environment's log
   (`branch feature-x at 1a2b3c4d5e6f`). It's one deploy: the environment keeps following its own
   branch, so its next push deploys that again.
   `api.rs::a_public_git_url_deploys_its_branch_and_follows_new_commits`.
-- **Redeploy** (`POST …/redeploy`, `roll apps redeploy`, the dashboard's banner after a change
-  of variables or settings): the active image again with the service's current run settings and
+- **Redeploy** (`POST …/redeploy`, `roll apps redeploy`, the Overview's "Deploy them" once
+  changes of variables or settings wait for a deploy): the active image again with the service's
+  current run settings and
   variables, same revision, no build. It's how a `roll up` service takes new variables.
 - **Retries**: `POST …/deploys` takes an `Idempotency-Key`; a retry answers the first call's
   deployment.
@@ -983,15 +988,16 @@ whole. The environment's log
   (`api.rs::old_deployments_are_pruned_past_what_an_environment_keeps`). Before this, nothing but
   a service's deletion removed an image: every push, and every deleted preview, kept its own.
   A **pinned** deployment (Heroku's releases, Vercel's retention exceptions; `POST
-  …/deploys/{dep}/pin`, the Deployments tab's Pin, `roll apps deploys --pin DEP`, MCP's
+  …/deploys/{dep}/pin`, an opened deployment's "Keep it for good", `roll apps deploys --pin DEP`, MCP's
   `apps_pin_deploy`) is never pruned, nor counted toward the ten, so a known-good release stays
   one rollback away however many deploys follow; `DELETE …/pin` lets it go again, and a pruned one
-  has nothing to pin (409). Both are audited. An environment's `keep_days` (1–90; the environment
-  panel's "Rollbacks kept", `roll apps env --set keep_days=30`; Vercel's retention by age) keeps every
+  has nothing to pin (409). Both are audited. An environment's `keep_days` (1–90; Settings'
+  "Keep older versions for", `roll apps env --set keep_days=30`; Vercel's retention by age) keeps every
   built deployment of those days too, however many deploys come.
   A folder upload's **source** (Vercel's Source tab) is kept with its deployment once it built,
   and goes when the deployment is pruned or the service deleted: `GET …/deploys/{dep}/source`
-  lists its files and `?path=` reads one (UTF-8, at most 1 MiB), the deployment's Source panel,
+  lists its files and `?path=` reads one (UTF-8, at most 1 MiB), the opened deployment's "The files
+  that were sent",
   `roll apps deploys --source DEP [--path FILE] [--out FILE]`,
   MCP's `apps_deploy_source`; source can hold credentials, so reading it is `reveal`. It's
   unpacked by roll-fetch's hostile-tree rules (at most 512 MiB, two reads at once a node) into a
@@ -1001,12 +1007,12 @@ whole. The environment's log
   Each hour its owner meters the kept bundles' bytes as stored data (`stored_gb_hours`, priced as
   stored logs and build caches are). A static build's **output** (Vercel's Output tab) is read the same way
   from its site's own index, no unpacking: `GET …/deploys/{dep}/output` and `?path=`, the
-  deployment's Output panel, `roll apps deploys --build-output DEP [--path FILE] [--out FILE]`,
+  opened deployment's "The files it serves", `roll apps deploys --build-output DEP [--path FILE] [--out FILE]`,
   MCP's `apps_deploy_output`.
   The list is narrowed in the database (Vercel's Deployments filters): `?status=` (`failed`,
   `active`…), `?actor=` and `?q=` (in its message, or the start of its commit) on `…/deploys`, and
   `GET /v1/apps/services/{id}/deploys` lists every environment's at once (previews' too); the
-  Deployments tab's state and search, MCP's `apps_list_deploys` and `apps_service_deploys`.
+  search and choice of state in Deployments, MCP's `apps_list_deploys` and `apps_service_deploys`.
 
 ### The runtime: scale to zero, wake on request
 
@@ -1125,7 +1131,7 @@ whole. The environment's log
   Crashed ones beyond what's wanted (a backlog fell while they waited) are removed, not started
   again to be scaled in; their crashes stay in the crash list.
 - **Commands on a schedule on any service** (Heroku Scheduler, Vercel crons): `run.schedules`,
-  at most 20 of `{name, schedule, command, timezone?, timeout_s?}` (the Jobs tab's "On a
+  at most 20 of `{name, schedule, command, timezone?, timeout_s?}` (Jobs' "On a
   schedule", `roll apps jobs --schedule NAME --at "0 3 * * *" --command …`, roll.toml
   `[[app.run.schedules]]`), so a nightly cleanup doesn't need a cron service of its own. The
   owner's reaper pass starts each due one as a job of the live deployment (`jobs`: its
@@ -1134,7 +1140,7 @@ whole. The environment's log
   before it existed or while the environment was paused. An environment's own run can set its
   own list. A start that fails (spend limit, five jobs already running) is said in the
   environment's log. The environment's `schedules` say when each is next due and the job it last
-  started (Heroku Scheduler's "Next due"): the Jobs tab shows both with a Run now (the same
+  started (Heroku Scheduler's "Next due"): Jobs shows both with a Run now (the same
   command as a job, its schedule untouched), `roll apps jobs` lists them.
 - **An environment whose schedules don't run** (Heroku review apps don't get the scheduler):
   `scheduled: false` on an environment skips what falls due on it, a cron service's schedule and
@@ -1145,7 +1151,7 @@ whole. The environment's log
   (`api.rs::cron_fires_on_its_schedule_and_skips_while_the_last_run_goes`).
 - **Schedules that call a path** (Vercel's crons): a web service's schedule can be `{name,
   schedule, path: "/api/cron"}` instead of a command (`roll apps jobs --schedule NAME --at …
-  --path /api/cron`; in the Jobs tab, a "command" starting with `/`). Each due time the owner
+  --path /api/cron`; in Jobs, a "command" starting with `/`). Each due time the owner
   GETs it through the environment's own proxy (it wakes a sleeping service), past its allow
   list, firewall, rate limit and access gate (`public::Scheduled`, an extension no client can
   send), with `User-Agent: roll-cron/1.0` and `Authorization: Bearer $CRON_SECRET` when the
@@ -1164,10 +1170,11 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   read as that log is), a hung
   one is canceled (`…/runs/{run}/cancel`), and a run a dead node left `running` fails with its
   `cron.failed` when the service is taken over, instead of holding every later run back; `roll
-  apps runs [--now | --logs RUN [--follow] | --cancel RUN]`, and the dashboard's Scheduled runs
-  open one's output (Render's, Cloud Run Jobs').
+  apps runs [--now | --logs RUN [--follow] | --cancel RUN]`, and Jobs, a cron service's own runs
+  among them, opens one's output (Render's, Cloud Run Jobs').
   A run that fails or times out is tried again as `run.retries` (0–5; Cloud Run Jobs'
-  `--max-retries`; `roll apps set --retries`, Settings' Retries) allows: after 30 s, then twice
+  `--max-retries`; `roll apps set --retries`, Settings' "Try again when it fails") allows: after 30 s,
+  then twice
   as long each time (10 min at most), each try its own run with its `attempt`, and only the last
   failure is a `cron.failed` (a team hears about a run that kept failing, not each try). A
   canceled run isn't tried again, nor one whose service moved or whose environment was paused
@@ -1184,17 +1191,17 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
 - **How full a volume is** (Railway's and Render's disk charts): measured once an hour on the
   service's owner (`Runtime::volume_used`: on Docker `du -skx` in a helper container that
   mounts it read-only, after `docker volume inspect`, since `-v` would make a missing one), kept
-  in `state` and answered as the environment's `volume_used`; the volume's backups panel shows
-  it as a meter. Passing 90% of its size is `volume.full` (notified by default) once, again
+  in `state` and answered as the environment's `volume_used`; Numbers' "Disk" shows
+  it. Passing 90% of its size is `volume.full` (notified by default) once, again
   only after it went under 80%: a host without disk quotas doesn't stop a volume growing past
   its size, and a full disk takes its database down. Each hour's size is kept too (90 days,
-  `volume_hours`), so Metrics charts it against its size and says when it'd be full at its last
-  week's pace ("full in about 6 days"), before `volume.full` fires. **Egress per minute** is in Metrics (the
-  proxy's bytes answered, what egress is billed by) and the Prometheus text.
+  `volume_hours`), so Numbers' "Disk" charts it against its size and says when it'd be full at its last
+  week's pace, before `volume.full` fires. **Egress per minute** is in Numbers' "Over time" ("Traffic
+  out": the proxy's bytes answered, what egress is billed by) and the Prometheus text.
 - **Volumes**: a service may have one volume (a mount path and a size). Locally it's a named
   Docker volume `roll-apps-vol-<service>-<env>`; a service with a volume runs at most one
   instance (`max_instances` is forced to 1, as on Railway), the old stopped before the new
-  starts. A **shared** volume (`volume.shared: true`, Settings' "Instances that mount it"; Cloud
+  starts. A **shared** volume (`volume.shared: true`, Settings' "Shared by all instances"; Cloud
   Run's NFS and Cloud Storage mounts) is mounted by every instance instead: the service scales
   past one, deploys overlap (rollout steps, approvals, holds, deployment URLs and no-traffic
   deploys work as without a volume), and backups read it as ever. Writers at once are the app's
@@ -1331,8 +1338,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
 - **Public URLs**: every service in an environment gets
   `https://<service>-<project>[-<env>].up.roll.site` (production omits the env, and the project
   is left out when it has the service's name, as `roll up` names both; a taken name
-  gets a 4-character suffix). The name can be changed, as Railway's can: "Change" under roll
-  domain in Domains, `roll domains rename NAME`, or `hostname` in `PUT …/environments/{env}`
+  gets a 4-character suffix). The name can be changed, as Railway's can: in
+  Domains, `roll domains rename NAME`, or `hostname` in `PUT …/environments/{env}`
   (`an_environments_generated_name_can_be_changed`). The old name stops answering at once and is
   anyone's after. A few names are roll's (`www`, `api`, `status`…), and a name with `--` would
   read as a deployment's own (`<id>--<name>`). Where custom domains' CNAMEs name the old one
@@ -1343,7 +1350,7 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `apps.localhost` on the apps listener (`ROLL_APPS_LISTEN`, `127.0.0.1:7080`), and each service
   can also get a port of its own (`ROLL_APPS_PORTS=58100-58199`) so it opens on a machine without
   wildcard DNS (a Tailscale name).
-- **Notifications** (`…/projects/{project}/notifications`; Project settings → Services, and a service's Settings → The project): a project's
+- **Notifications** (`…/projects/{project}/notifications`; the project's Settings → Notifications): a project's
   failed deploys and crash loops, and whatever waits on a person (`rollout.waiting`: a manual
   rollout's step passed; `deploy.ready`: a deployment built beside the live one, under a hold or
   `no_traffic`), and when asked every new live deployment, go to its targets:
@@ -1444,7 +1451,7 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `State.OOMKilled`/`ExitCode`, or Fargate's container `reason`/`exitCode`); the Memory chart
   draws the limit; three in ten minutes is a crash loop, said once in the
   environment's log and on `Environment.crash_loop` (the count, when, and why), which the
-  service page shows as a banner with its logs a click away.
+  service's Overview says, its last lines a click away.
 - **Private environments** (previews): an environment with an access token answers only
   visitors who bring it: `?roll_access=<token>` once sets a host-only `HttpOnly; SameSite=Lax`
   cookie and redirects to the URL without the token; a request without it is a 401 that wakes
@@ -1544,21 +1551,21 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   around the token (quotes); `domain.active` when it goes live, `domain.expiring` a day before an
   unverified one goes (with what DNS said) and `domain.expired` when it does, `domain.tls_failed`
   when its certificate fails (once, in the same transaction as the state), the last three
-  notified by default, and the Domains tab counts the days left (Vercel's "Invalid
+  notified by default, and Domains counts the days left (Vercel's "Invalid
   configuration"; `model.rs::domain_diagnosis`, `api.rs::a_custom_domain_routes_once_its_dns_points_at_roll`).
   A domain still unverified 7 days after it was added is removed (`PENDING_CLAIM_TTL`), so
   a squatted hostname comes free for its real owner; one verified once never expires. A name
   another environment holds, verified or not, is taken by whoever proves its DNS (Vercel's "this
   domain is linked to another team"): adding it answers a 409 pointing at `POST
-  …/domains/{host}/claim` (the Domains tab's "Claim it", `roll domains claim <host>`), whose
+  …/domains/{host}/claim` (adding it in Domains offers "Show me what to add", `roll domains claim <host>`), whose
   first ask answers a TXT record of the claimant's own at the name's `_roll-challenge` (beside any
   value there, the holder's own token proving nothing for it; kept a week); once DNS has it, one
   write moves the domain there, verified, the holder's `domain.expired` (`reason: claimed`) said
   in the same transaction, and the certificate's provider lets the name go and is asked again.
   `api.rs::a_held_domain_is_claimed_by_proving_its_dns`. A domain
   whose DNS is on Cloudflare can have its records written there (Vercel's and Netlify's own DNS:
-  `POST …/domains/{host}/configure {cloudflare_token}`, the Domains tab's "Write the records
-  there", `roll domains verify <host> --cloudflare-token roll://…`): the token is a roll secret
+  `POST …/domains/{host}/configure {cloudflare_token}`, Domains' "Let roll add
+  them", `roll domains verify <host> --cloudflare-token roll://…`): the token is a roll secret
   the caller names by its `roll://` reference, scoped to Zone:DNS:Edit on that one zone, bound to
   them for this call only (roll secrets' `use_once`: refused unless they may reveal it, where an
   approved `ask` is enough; a `sensitive` key only once an admin of its folder opted it in for
@@ -1567,10 +1574,10 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   working the moment they lose the project. The TXT
   challenge is written first where the domain needs one, then its CNAME, unproxied (flattened at
   an apex); a name still holding A or AAAA records (its old host) answers a 409 naming them, and
-  `replace: true` (the tab's "Replace them") deletes them for the CNAME. All of it goes through
+  `replace: true` (Domains' "Take those out and add roll's") deletes them for the CNAME. All of it goes through
   roll-edge's Cloudflare client (a fixed host, no redirects, bounded answers), and then it's
   verified. `api.rs::a_domains_records_are_written_with_the_customers_token`. The same call
-  writes at three more providers (`provider` in the body; the tab's provider choice; `roll
+  writes at three more providers (`provider` in the body; the same form's choice of provider; `roll
   domains verify <host> --provider …`), each behind `DnsWriter` (`apps-control/src/dns.rs`):
   - **Route 53**, with no key: `{provider: "route53", role_arn, hosted_zone_id}`. roll's issuer
     signs a five-minute token for the service in this environment (`sub =
@@ -1841,7 +1848,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   and `roll apps export` writes it).
 - **Rotating a link's credential** (Heroku's `pg:credentials:rotate`, Render's): `POST
   …/links/{kind}/{ref}/rotate {environment?}` (`roll apps rotate-link search logs [-e staging]`,
-  the dashboard's Rotate beside the link, the MCP tool `apps_rotate_link`; admin on the service)
+  "Make a new login" on the link in the dashboard's Variables, the MCP tool `apps_rotate_link`; admin
+  on the service)
   makes a new credential through `Resources::link`, as linking does, and stores it sealed in place
   of the old one: a compare-and-swap in the same transaction that records the old one's pending
   revocation (`link_revocations`: every deployment made up to then may hold it). Then it redeploys
@@ -1915,7 +1923,7 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     variables stay roll apps' until it's applied; a request that ends unapplied isn't asked again
     by deploys). A deploy started by a person or a token does it on the way (`variables_move` in
     its answer, a line in the environment's log), and so does `POST …/variables/move` (the
-    variables panel's "Move to roll secrets", `roll apps vars --move`, `apps_move_variables`). A
+    "Move them" under "Where they're kept" in Variables, `roll apps vars --move`, `apps_move_variables`). A
     deploy nobody started (a push, a schedule) doesn't. Refused (they may not write the folder
     outright: a rule that asks is refused there, never held; docs/permissions.md, "A deploy writes
     roll secrets as its caller"), the deploy says so and goes on with roll apps' sealed copies,
@@ -2053,8 +2061,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   form is let through, read the same everywhere. A reference that doesn't
   resolve fails the deploy, naming the variable. A preview copies its base's variables, so a
   reference there names the base and is left out, as an untrusted preview's secrets are. The
-  variables panel moves a secret-looking variable there in one step ("Move to roll secrets", on an
-  unsealed one): its value goes into the environment's folder of the service's own,
+  dashboard's Variables moves one there in one step (an opened variable's "Keep it in Secrets", on
+  an unsealed one): its value goes into the environment's folder of the service's own,
   `/services/<service id>`, and the variable becomes
   `roll://<env>/services/<service id>/<NAME>`. Its value is read as any reveal is. A reference
   to another service's `/services/<id>` folder is a 400, at set and at deploy, so that folder is
@@ -2067,7 +2075,7 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   by its text and the environment's secrets digest.
   `api.rs::a_roll_reference_variable_reads_its_environments_secret`,
   `rolld/tests/secrets.rs::a_variables_reference_reads_only_what_its_setter_may_reveal`.
-- The variables panel edits one at a time, stages a pasted `.env` for review, copies another
+- The dashboard's Variables edits one at a time, stages a pasted `.env` for review, copies another
   environment's (as a reveal there), or edits them all as one `.env` text (Railway's raw editor:
   `toEnv` writes what `parseEnv` reads back exactly, quotes and line breaks included; saved as
   the difference, a line removed is unset; links, secrets, roll's own and sealed ones aren't in
@@ -2121,12 +2129,12 @@ copy would read them, and that can take less than deploying where they are). A s
 - What the next deploy changes (Railway's staged changes): `GET …/pending` names the
   environment's own variables added, removed or changed since its live deployment (from the
   snapshot sealed at its switch, values never shown) and the run settings the service sets that
-  it doesn't run with; the dashboard says them under "needs a deploy", `roll apps pending` as
+  it doesn't run with; the Overview and Variables say what waits for a deploy, `roll apps pending` as
   `+`/`-`/`~` lines. Across a project (Railway's "Deploy N changes"): every list's environments
   carry `needs_deploy` (cached a minute per environment, as an environment's read is; a node
   that doesn't own the service sees another node's change within the minute), the canvas's cards
-  say "changes to deploy", Home counts them per project, and the project's staged-changes bar
-  counts them with its new resources; "Review and deploy" opens one sheet naming what changed in
+  say "Changes to deploy", Home counts them per project, and the project's header
+  counts them ("2 changes to deploy"): pressed, it opens one popup naming what changed in
   each environment (not previews), fires each picked one's own redeploy (the same image, no
   build, so permissions stay per service) and says how each went, a failed one offered again.
   `roll apps open` opens the environment's address (`--print`: only prints
@@ -2374,7 +2382,7 @@ On any environment it also asks to make a saved query's link (`POST …/template
 link hands out rows), to change the text of a query with live links (`PATCH …/template/queries/{q}
 {query}`, or restoring a version: what its links hand out; that takes `admin` at the gate too,
 review 28, finding 3), to delete a service, or to offer it to another project (`POST …/transfer`).
-Reading rows in the Data tab isn't asked: it's the person's own read, as a database console is.
+Reading rows in Data isn't asked: it's the person's own read, as a database console is.
 Otherwise it's refused as secrets refuses it, 403 `step_up_required` saying what was asked
 (`api::need_fresh`, the one check), and the dashboard's "Confirm it's you" dialog asks and runs the
 call again (every apps call goes through `withReauth`). Where roll apps writes into roll secrets
@@ -2482,27 +2490,30 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   `since=`: memory, then the stored chunks newest first, one that starts after the window
   skipped by its name) and narrowed to an `instance`, a `deployment` or a `stream`, a search
   (`q=`) included; a route's own narrowing (one cron run's lines, the access log's `status`)
-  holds for all of them (`roll apps logs --before 2h --instance 1`; the Logs tab's Read back to
-  and Earlier; Railway's, Render's, Cloud Run's). The Logs tab searches as far back as the
-  environment keeps them (its "Search back": a day, 7, 30 or 90 days, up to
-  `log_retention_days`), shows a search hit's neighbours ("context": the lines up to half a minute
-  after it, read back from there), and downloads what it found as NDJSON (Railway's Log Explorer,
-  Cloud Run's Logs Explorer). A search takes `"a phrase"`, `-word` and `OR` (`logs::Search`;
-  every word otherwise, any case; the live filter reads them the same way), and what it found is drawn over its window as 48 bars above
-  the lines, error lines marked (Railway's Log Explorer). A search is kept in the page's URL (`?tab=logs&q=…&back=30`), and
-  opening such a link runs it, so a teammate sees the same lines.
+  holds for all of them (`roll apps logs --before 2h --instance 1`; the dashboard's Logs read up to a
+  time, "Now" or one that's picked, and go back from there with "Earlier"; Railway's, Render's,
+  Cloud Run's). Logs search everything the environment keeps (`log_retention_days`), show a search
+  hit's neighbours ("The lines around it": up to half a minute
+  after it, read back from there), and download what's shown as text or as one JSON object a line
+  (Railway's Log Explorer, Cloud Run's Logs Explorer). A search takes `"a phrase"`, `-word` and `OR` (`logs::Search`;
+  every word otherwise, any case; the live filter reads them the same way), and what it found is drawn
+  over its time as 60 bars above
+  the lines, what went wrong in red (Railway's Log Explorer). A search is kept in the page's URL
+  (`place=logs&find=…`), and
+  opening such a link runs it, so a teammate sees the same lines; one that looks like a password or a
+  key stays out of it.
 - **Metrics** per service and environment, per minute: requests, 2xx/4xx/5xx, latency p50/p95/p99
   (a fixed-bucket histogram at the proxy), CPU (cores used), memory (bytes resident), instances,
   cold starts and their duration (from wake to the first byte the instance answers). Kept 7 days
   at minute resolution in the store, then 90 days as hourly rollups ("Metrics past a week"). The
-  dashboard's charts mark each deployment that went live
-  in the window with a dashed rule, listed under them with its commit, message and who (Vercel's
+  charts of the Overview and of Numbers' "Over time" mark each deployment that went live
+  in the window; a mark opens it in Deployments, with its commit, message and who (Vercel's
   and Render's deploy markers: did that deploy move the errors or the latency).
   Each instance's own CPU and memory over the last hour (Railway's per replica, Render's, Fly's)
   come with them (`by_instance`): the samples the reaper already takes for metering and
   `cpu_target`, kept by minute on the instance (60 a piece, in the owner's memory, gone with the
-  instance), under Metrics as a table of each one's CPU (of its cores) and memory (of its limit)
-  now, its peak and its line: one instance pinned while the others idle is a hot key or a stuck
+  instance), in Numbers' "Instances" with each one's CPU (of its cores) and memory (of its limit)
+  and its line: one instance pinned while the others idle is a hot key or a stuck
   request, not load. A runtime that can't measure an instance (Fargate) has none.
 - **Errors and latency by route** (Vercel's Observability, Render's slowest requests):
   `GET …/routes?minutes=` (5–60) groups the environment's access log by method and route, an
@@ -2510,13 +2521,13 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   word, `v2` or `page-2`) and the query dropped: requests, 5xx, 4xx, p50, p95 and the slowest.
   It answers the busiest, the most 5xx and the slowest (5 requests or more), 50 of each, read
   from the newest 50,000 lines (`cut` says when it stopped there) with at most 1,000 routes kept
-  apart (the rest one `*`). Nothing new is stored: the proxy already writes the line. Metrics
-  shows it under the charts (busiest, most 5xx, slowest); `roll apps routes --sort errors`.
+  apart (the rest one `*`). Nothing new is stored: the proxy already writes the line. Numbers'
+  "Routes" shows it (by requests, by what failed or by the slowest); `roll apps routes --sort errors`.
   The same requests come split by the deployment and the instance that answered
   (`deployments`, `instances`; Render's instance breakdown, Railway's per-replica graphs): each
   access line names its deployment, so during a gradual rollout the canary's 5xx and latency
-  sit beside the live one's, and Metrics shows "By deployment" and "By instance" when more than
-  one answered. CPU and memory stay per environment.
+  sit beside the live one's, and Numbers shows "By deployment" in Routes, and each instance's in
+  Instances, when more than one answered.
 - **Metering**: usage per service and environment per hour: CPU-seconds used, GB-seconds of
   memory resident while running, requests, egress bytes, build minutes. Suspended and stopped
   instances meter nothing.
@@ -2547,7 +2558,7 @@ that the person asks for it themselves (403 `reveal_approval_required`).
 ## Errors
 
 An environment's errors, grouped from its log with nothing to install (Cloud Run's Error
-Reporting; `errors.rs`): `GET …/errors?minutes=`, the Metrics tab's Errors panel (the newest of
+Reporting; `errors.rs`): `GET …/errors?minutes=`, "Errors" in the dashboard's Logs (the newest of
 each opens whole), `roll apps errors [--sample]`.
 
 - **A trace is one error.** Each instance's and stream's lines are followed: Python's
@@ -2576,9 +2587,9 @@ each opens whole), `roll apps errors [--sample]`.
   `source_maps::tests`.
 
 - **A trace is one entry in the log too.** The same joining marks each line as it's written
-  (`trace: start` on the first, `more` on the rest from its instance and stream), so the Logs tab
-  shows a trace as one entry at its first line, however other instances' lines fall between
-  (its lines past the first three folded, and a link to the Errors panel), and `roll apps
+  (`trace: start` on the first, `more` on the rest from its instance and stream), so the dashboard's Logs
+  show a trace as one entry at its first line, however other instances' lines fall between
+  (the rest folded under it), and `roll apps
   logs` prints its lines together under the first (`┆`, no times of their own; a followed log
   marks them as they come). Drains and stored chunks keep the mark.
 - **A new one tells someone** (Sentry's and Error Reporting's new-issue alerts): each minute
@@ -2589,8 +2600,8 @@ each opens whole), `roll apps errors [--sample]`.
   notifications (on by default) and webhooks. It names the error's type (`ValueError`, `panic`,
   `an error line`), never its message, as `alert.log` names its pattern and never a line.
 - **Its lifecycle** (Cloud Run Error Reporting's, Sentry's resolve and ignore): a group is open,
-  resolved or muted (`PATCH …/errors/{fingerprint} {state}`, the Errors panel's Resolve, Mute and
-  Reopen; a write, the team's triage). A resolved one seen again is open again and an
+  resolved or muted (`PATCH …/errors/{fingerprint} {state}`, the dashboard's "It's fixed", "Mute it" and
+  "Open it again"; a write, the team's triage). A resolved one seen again is open again and an
   `error.regressed` event (on by default), naming the deployment it came back in; a muted one is
   never said. Each group says the deployment it was first seen in (`first_deployment`, the
   instance that wrote it), as the listing shows (`state`, `first_deployment`).
@@ -2609,10 +2620,9 @@ bunyan's numbers), logfmt's `level=`, or an upper-case level word among its firs
 Apache's `[error]`); prose that mentions an error isn't one. It's read
 once, as the line is written, and kept with it (`LogLine.level`, absent when it says none), so a
 read costs nothing more; lines written before levels were read have none. `?level=warn` (`roll
-logs --level warn`, the dashboard's level filter) keeps warnings and worse, live and back
-through the stored days, and the dashboard marks warn, error and fatal lines and colours a line by
-its level when it says one (only error and fatal red: an nginx notice on stderr isn't an error),
-by its stream when it doesn't.
+logs --level warn`, "Warnings and errors" in the dashboard's Logs) keeps warnings and worse, live and back
+through the stored days, and the dashboard draws error and fatal lines in red (an nginx notice on
+stderr isn't an error) and says "warning" before a warn line whose first words don't.
 `an_apps_log_filters_by_the_level_its_lines_say`.
 
 **By a line's fields** (Railway's `@attr:value`, Cloud Run's `jsonPayload`): `?where=level:error
@@ -2628,9 +2638,9 @@ the live view matches them the same way (`lib/log-where.ts`).
 
 A project's Logs view (beside Canvas and Previews; Railway's Log Explorer) follows every
 service's runtime log in one environment and merges them by time, each line named by its
-service, with the level and text filters a service's Logs tab has. It reads each service's own
-stream (the same route and permission as that tab, so nothing new can read them) and keeps the
-newest 2,000 lines on screen; reading back through the stored days stays a service's Logs tab's.
+service, with a level and a text filter as a service's Logs have. It reads each service's own
+stream (the same route and permission as those, so nothing new can read them) and keeps the
+newest 2,000 lines on screen; Enter in its filter searches the last 7 days across the services.
 Looked at against a live rolld with two nginx services (2026-11-15), wide and at phone width,
 where the time moves into the service's title and lines wrap only where they must.
 `roll logs --all-services [-p project]` does the same from a terminal: each service's newest
@@ -2640,9 +2650,9 @@ where the time moves into the service's title and lines wrap only where they mus
 A project's Metrics view (beside Logs; Railway's Observability, Vercel's) puts its web services
 side by side in one environment over the last hour or day: each one's requests, its share
 answered 5xx, its worst minute's p95, its open error groups and a line of its requests. The
-worst comes first (5xx, then open errors, then p95), and each row opens that service's Metrics
-tab. Each row reads its service's own Metrics and Errors routes, so nothing new reads them and
-each read is allowed as that tab's is.
+worst comes first (5xx, then open errors, then p95), and each row opens that service's
+Numbers. Each row reads its service's own metrics and errors routes, so nothing new reads them and
+each read is allowed as on that page.
 
 Above the table is the project's board (Railway's observability widgets, Cloud Monitoring's
 dashboards): charts someone picked, kept with the project for everyone on it
@@ -2711,7 +2721,7 @@ of rolld's (`<home>/apps/flows/<instance>/`, `0733` under a `0700` one), renamed
 ## Request logs
 
 Every request through the proxy is a line in the environment's access log (`http:<service>/<env>`,
-`?http=1` on its logs route, the Logs tab's Requests view, `roll logs --http`), as Railway's HTTP
+`?http=1` on its logs route, "Requests" in the dashboard's Logs, `roll logs --http`), as Railway's HTTP
 logs: method, path (no query string: it can carry tokens), status, milliseconds, bytes out, the
 instance, the request id (`X-Request-Id`, made when the client sent none) and a cold start's wait.
 Every line carries who asked: the client's address (the one the fleet vouches for), its user
@@ -2732,11 +2742,12 @@ deployment's `run.alerts` (Railway's monitors, Heroku's alerts): memory at or ab
 minutes (default off), each instance's CPU at or above `cpu_pct` of its vCPU in every minute
 (default off; Railway's CPU monitor). Each is one event (`alert.memory`, `alert.errors`,
 `alert.latency`, `alert.cpu`) when it starts, notified like a crash loop, and can fire again once
-it has cleared. Settings has the thresholds, as does `roll.toml` `[app.run.alerts]`.
+it has cleared. The dashboard's Alerts has the thresholds ("What counts as a problem"), as does
+`roll.toml` `[app.run.alerts]`.
 
 **Alerts on the app's own gauges** (Cloud Monitoring's metric alerts): `alerts.metrics`, at
-most 10 entries like `{ name = "queue_depth", above = 1000, minutes = 5 }`. They're Settings'
-"Alerts on its own gauges" (`queue_depth > 1000 for 5m`) and `roll apps set --alert-metric
+most 10 entries like `{ name = "queue_depth", above = 1000, minutes = 5 }`. They're Alerts'
+"Its own numbers" and `roll apps set --alert-metric
 'queue_depth>1000 for 5m'`. Each is read once a minute, the same way scaling on a gauge reads
 one: each series' newest point in the last minute, from its Prometheus endpoint, OTLP or a log
 metric, taking the largest, or the sum with `sum`. It fires as `alert.metric` (naming the gauge,
@@ -2745,7 +2756,7 @@ one threshold, above or below. A judgment that finds it back, or finds nothing, 
 again, and the resolution names the gauge (`api.rs::a_5xx_rate_past_the_alert_is_an_event_once`).
 
 **Unusual for the hour** (Vercel Observability's anomaly alerts): with `alerts.anomaly` on
-(Settings' "Alert when it's unusual for the hour", `roll apps set --alert-anomaly on`, default
+(Alerts' "It isn't as usual", `roll apps set --alert-anomaly on`, default
 off), each minute's judgment also reads the last hour against the same hour of the week over the
 last four weeks (`metrics_hourly`; at least two of them must have rows), taking the median of
 each. It fires `alert.anomaly`, notified by default, with `data.kind`, `value` and `usual`, when
@@ -2757,20 +2768,21 @@ would: a service whose traffic stops at noon, or one that's twice as slow but un
 
 **Metrics past a week** (Cloud Run keeps six weeks): minute rows are kept a week; before they go
 they're rolled up into hours in the same transaction (`metrics_hourly`: counts summed, latency,
-CPU, memory and instances their peak), kept 90 days. A range past a week (Metrics' 30d and
-90d) answers a point an hour (`step: 60`), those hours and the week's minutes grouped
+CPU, memory and instances their peak), kept 90 days. A range past a week (the page's 30
+days, `?minutes=` up to all of them) answers a point an hour (`step: 60`), those hours and the week's
+minutes grouped
 (`metrics_past_a_week_come_from_hourly_rollups`).
 
 **Saturation** (Cloud Run's max-instances warning, Heroku's queue time). At `max_instances` a
 request isn't queued: it goes to the least busy instance even past its `concurrency`. Each such
-request is counted that minute (`over_capacity` in Metrics' "Over capacity" chart, and
+request is counted that minute (`over_capacity`, "Found all busy" in Numbers' "Over time", and
 `roll_apps_over_capacity_per_minute` for a scraper). `alert.capacity` fires when at least
 `capacity_pct` of five minutes' requests (at least 20) were over capacity. It's on by default at
 10%, notified by default, and its message names the instances and concurrency to raise.
 `saturation_is_counted_and_alerted` covers it.
 
 A hard limit instead (Cloud Run's, Fly's `hard_limit`): with `run.queue_s` (1–60; Settings'
-"Queue at the limit"), a request that finds every instance at its `concurrency` at
+"Let a request wait"), a request that finds every instance at its `concurrency` at
 `max_instances` waits up to that long for one to finish a request (no polling: each finished
 request wakes one waiter). If none does, it gets a 429 ("Every instance of this service is busy")
 with `Retry-After` and counts as over capacity, so `alert.capacity` reads it. The wait is in the
@@ -2779,8 +2791,8 @@ least busy takes the request meanwhile, as without it. Every request the app get
 `X-Request-Start` (Heroku's: unix ms when roll took it), so an APM agent shows the time it queued.
 `api.rs::requests_past_an_instances_concurrency_scale_it_out_and_back_in`.
 
-**One route** (Cloud Monitoring's path filters): `alerts.routes` (at most 10; Settings' "Alerts
-on one route", a line each like `POST /api/checkout 5xx >= 2% p95 >= 800ms`) watches a route
+**One route** (Cloud Monitoring's path filters): `alerts.routes` (at most 10; Alerts' "One of
+its routes") watches a route
 group as Routes shows it (`/users/:id/orders`; a path given is folded the same way) or every route
 under a prefix (`/api/*`), for one method or all, with a 5xx share (`error_pct`), a p95
 (`p95_ms`) or both. Each is judged with the same minute from the access log's last five minutes
@@ -2790,12 +2802,12 @@ service is fine, which the service's own share hides. `roll apps set --alert-rou
 /api/checkout 5xx>=2%'` sets one (again for more, `none` for none). An objective for one route
 isn't there yet (`## Next`). `api.rs::a_5xx_rate_past_the_alert_is_an_event_once`.
 
-A log alert (`alerts.log_match`, `alerts.log_count`: Settings' "Alert: its log says") is
+A log alert (`alerts.log_match`, `alerts.log_count`: Alerts' "Its log says") is
 `alert.log` when that many lines of its output, stdout and stderr, match it (default 10) in the
-five minutes. It's the Logs tab's search (Cloud Logging's and Datadog's alerts take the
+five minutes. It's the search of the dashboard's Logs (Cloud Logging's and Datadog's alerts take the
 explorer's query): words in any case, `"a phrase"`, `-word` absent, `OR` between alternatives,
 so `timeout OR refused` fires on either (a pattern of several words matches lines with all of
-them: quote it for the phrase). A search in Logs has "Alert on this", which makes it the
+them: quote it for the phrase). Logs' "…" has "Tell us when it says" for what's searched, which makes it the
 service's log alert, its count and the other alerts kept. It's judged each minute from the lines still in memory
 (nothing stored is read, so a quiet minute costs a scan of at most 5,000 lines). roll's own and
 the build's lines don't count (the
@@ -2813,8 +2825,8 @@ notifications --edit ID --events …`, the dashboard's Events), keeping its URL 
 ### Silencing alerts
 
 An environment's alerts can be quiet for a while (Cloud Monitoring's snoozes, Better Stack's
-maintenance windows): `POST …/environments/{env}/silences {until, reason, alerts?}` (Settings'
-"Silence alerts", `roll apps silence --for 2h --reason "db migration"`, MCP's
+maintenance windows): `POST …/environments/{env}/silences {until, reason, alerts?}` (Alerts'
+"Keep it quiet", `roll apps silence --for 2h --reason "db migration"`, MCP's
 `apps_silence_alerts`), at most 30 days ahead and 20 open at once. Until then those alerts (every
 kind, or the ones named: checks, heartbeats, crash loops, the metric, log, route, objective and
 anomaly alerts, failed runs and deploys) reach no notification target, on-call included; the
@@ -2831,7 +2843,7 @@ A repeating one (Better Stack's recurring maintenance windows, Cloud Monitoring'
 snoozes) quiets only inside its weekly `every: {windows: [{from: "sat 02:00", to: "sat 04:00"}],
 timezone?}` (the pause schedule's windows; 1–14, the time zone's daylight saving followed) for a
 year, or until its `until` within one: a nightly backup's load alerts, a weekly maintenance's
-checks (Settings' "every week, in a window", `roll apps silence --every "sat 02:00-sat 04:00"
+checks (the same place's choice of every week, `roll apps silence --every "sat 02:00-sat 04:00"
 --timezone Europe/Berlin --reason backups`). An alert held back in a window is sent as it closes,
 as a snooze's end does. A held alert keeps its event until it goes out, past the week events are
 kept, and one environment's held alerts never wait behind another's (one still quiet is looked at
@@ -2894,10 +2906,10 @@ deleted; a closed one is dropped after 30 days
 A repo deployment reports on its commit as a roll code status (`roll/apps/<service>/<env>`,
 mirrored to GitHub with the rest), pending while it's on its way and then success or failure,
 linking to the environment, as Railway's and Vercel's GitHub deployments do. An environment with
-`report: false` (Settings → the environment → Report deploys) posts none of it, nor a GitHub
+`report: false` (Settings' "Show each deploy on its commit") posts none of it, nor a GitHub
 Deployment, on any host: roll previews sets it on every `pv-` environment it makes, so a pull
 request hears one voice (its `roll/preview` status and comment), as Vercel's does. An environment with
-`wait_for_ci` (the Environment panel, `roll apps env --wait-for-ci true`) deploys a push only
+`wait_for_ci` (Settings' "Wait for its checks", `roll apps env --wait-for-ci true`) deploys a push only
 once its commit's checks pass (Railway's "Wait for CI", Render's "after CI checks pass"). On a
 roll code repository those are roll CI's own checks on the landed head, its post-merge run
 (`Code::landed_ci`: pending until the run decides each check the default branch's `roll.toml`
@@ -2956,8 +2968,9 @@ before and after (`data.changes`: `run.min_instances` 1 → 2, as the service's 
 shows them), so a reviewer sees what moved, not only that something did. Never a secret's value:
 variables by name, and an environment's access (its token, password), runtime config, data,
 checks, heartbeats, headers and snippets by key only, as is any value over 1 KiB.
-`GET /v1/apps/services/{id}/activity` reads it, newest first: Settings' Audit log and
-`roll apps events --changes` show who changed what, and the Events tab and `roll apps events`
+`GET /v1/apps/services/{id}/activity` reads it, newest first: `roll apps events --changes` shows who
+changed what, and "Everything" in
+the dashboard's Deployments and `roll apps events`
 (`?all=1`) the whole timeline, roll's own events too, paging back with `--before`. Audit events
 are kept 90 days (the rest of the log 7).
 
@@ -2987,8 +3000,9 @@ aren't narrowed to services or environments.
 
 ## Incidents
 
-A crash loop's banner on the service page has the logs a click away and **Roll back** to the
-deployment that was live before (its image again, no build); `roll apps rollback` with no id
+A crash loop is said on the service's Overview, its last lines a click away, with **Roll back** to the
+deployment that was live before while nothing answers (its image again, no build);
+`roll apps rollback` with no id
 does the same, as `heroku rollback`. The server picks the target (`POST …/rollback`): it follows
 the `rollback_of` chain, so after B → A the next goes before A, never forward to B. A failed or
 timed-out cron run is a `cron.failed` event,
@@ -3062,12 +3076,12 @@ they would, and the environment's log says once which function isn't run.
 ## Functions from the dashboard
 
 A function (Railway Functions, Cloud Run's inline editor, Netlify's and Vercel's functions without
-a repo) is a web service made from one file in the dashboard: New service → A function names it
-and opens `index.ts` with a handler in it, and Deploy makes the service and puts it live. Its
-**Code** tab (`/dashboard/apps/$id?tab=code`) is a plain monospace editor of its files (`index.ts`
+a repo) is a web service made from one file in the dashboard: "Function" in what a project's canvas adds
+makes the service with a handler in its `index.ts`. Its
+**Code** (`/dashboard/open/service/$id?place=code`) is an editor of its files (`index.ts`
 or `index.js` at the root, a `package.json` if it has dependencies, and a few beside them:
-`./lib/util.ts` imports work); ⌘S or Save and deploy uploads them, and the deploy's build log
-follows below as on Deployments. `roll apps function hello.ts [--name hello] [-p project]` does the
+`./lib/util.ts` imports work) that marks mistakes as they're typed; ⌘S or "Save and deploy" uploads
+them, and the deploy's build log is in Logs. `roll apps function hello.ts [--name hello] [-p project]` does the
 same from a terminal: the file becomes its `index` (`hello.ts` → `index.ts`, with the `package.json`
 and `package-lock.json` beside it), deployed to the function of that name, made if it's new.
 
@@ -3096,7 +3110,7 @@ and `package-lock.json` beside it), deployed to the function of that name, made 
   a function, whose newest upload is an older folder's, opens on the starter: an upload over a
   function's size (20 files of 256 KiB and their headers) isn't read, and one that isn't a
   function's answers no files.
-- **Beside the editor.** "Send a request" sends a method, a path, headers and a body to the
+- **Beside the editor.** "Try it" sends a method, a path, headers and a body to the
   environment and shows the answer's status, headers and body (the first 256 KiB): `POST
   …/environments/{env}/fetch` (MCP's `apps_send_request`), sent as `GET …/fetch` reads a page,
   through its own proxy in process, past its gates. It takes a path, never a host, so it reaches
@@ -3105,8 +3119,7 @@ and `package-lock.json` beside it), deployed to the function of that name, made 
   query string, and the status it got; never its headers or body), so a write past the gates
   shows in the activity feed (review 26, finding 6). It stays `reveal`, writes too: `reveal`
   already reads the environment's variables, the database passwords and API keys among them,
-  which reach more than any one request to the app can. The runtime log follows beside the build
-  log (`…/logs`, as the Logs tab reads it).
+  which reach more than any one request to the app can.
 - **On a schedule.** New → Function → On a schedule makes it a cron service (`run.type: "cron"`,
   `run.schedule`): each run calls its handler once (`GET /`, `User-Agent: roll-cron/1.0`; the
   functions server's `ROLL_FUNCTION_ONCE`, which roll sets for a function's runs) and ends with
@@ -3133,9 +3146,10 @@ or, where the builder can't say (CodeBuild, an image reused without a build), as
 says it right after (a manifest `HEAD`). Both are the tag's digest in its registry (an index's,
 for a multi-platform image), so the hourly comparison reads them alike. Each hour the owner asks the
 registries again for every built environment's live deployment (a manifest `HEAD` per image a
-pass, no pull): a base that moved is `base_updated` on the environment (with a "Deploy without
-the cache" on the service page) and a `deploy.base_updated` event once per new digest (off by
-default in notifications). With `run.rebuild_on_base` (Settings' "When a base image is updated",
+pass, no pull): a base that moved is `base_updated` on the environment (the Overview says its base
+image has an update, with "Build
+on it") and a `deploy.base_updated` event once per new digest (off by
+default in notifications). With `run.rebuild_on_base` (Settings' "Build again when its base is updated",
 `roll apps set --rebuild-on-base true`) the same revision is built again without the cache, a
 deploy like any other (health-checked, a gradual rollout if it has one). An upload has no
 revision to build again, so it only says so. A plan also names a runtime past its end of life,
@@ -3175,7 +3189,7 @@ variables, and a deploy's log names those the environment still doesn't set befo
 
 A variable can be kept as a file in its instances instead of in their environment (Render's
 Secret Files, Fly's `[[files]]`, Cloud Run's secret volumes): `files: {NAME: "/etc/secrets/key.json"}`
-on `PATCH …/variables` (the Variables tab's file button, `roll apps vars --as-file
+on `PATCH …/variables` (an opened variable's choice of "A file", `roll apps vars --as-file
 NAME=/etc/secrets/key.json`). From the next deploy the Docker runtime writes it there (0444, so the
 app reads it whatever user it runs as; its folders made) before the instance first starts, and it
 isn't in the environment. It's how a credentials JSON, a client certificate or an `.npmrc` gets
@@ -3192,14 +3206,14 @@ out of the environment) and
 
 ## Holding deploys
 
-`held: true` on an environment (the environment panel's "Hold deploys", `roll apps env --hold`)
+`held: true` on an environment (Settings' "A push": "Waits for a yes", `roll apps env --hold`)
 is a person's hold, as Netlify's locked deploys and Vercel's production builds that aren't
 assigned to the domain are: pushes, CI waits, deploy hooks, the Git watch and tag moves still
 build, but to `ready` (`no_traffic`: built and health-checked beside what's live, on their own
 URL), and a person puts one live from Deployments ("Put live", a rollback to it, which keeps the
 hold). A service that can't run beside the live one (a worker, a volume) isn't deployed while
 held, the log saying why (a hook's answer is a 409). Deploying by hand works as ever. `held:
-false` (or "Resume deploys") ends it, as it ends a rollback's hold; a rollback never replaces a
+false` (or the Overview's "Let pushes deploy") ends it, as it ends a rollback's hold; a rollback never replaces a
 person's hold with its own. `api.rs::a_rollback_holds_the_next_push_until_deploys_resume` holds
 production, pushes (ready, not live), puts it live (still held) and resumes.
 
@@ -3209,8 +3223,8 @@ that puts it live; `roll deploy --no-traffic` ends the same way.
 
 ## Status badges
 
-An environment's `badge: true` (Netlify's deploy status badges; the environment panel's "Status
-badge", with a copy button for its Markdown) answers `GET /_roll/badge/<service>/<env>.svg` on the
+An environment's `badge: true` (Netlify's deploy status badges; Settings'
+"Badge", with a copy button for its Markdown) answers `GET /_roll/badge/<service>/<env>.svg` on the
 apps listener to anyone (`badge_url` is on the environment's own public name): a flat SVG naming the service and environment and what its deploys stand
 at (`live`, `deploying`, `waiting` for a person or approvals, `failed`, `paused`, `not
 deployed`), cached a minute. Off (the default), it's a 404 as any path that isn't one, so a
@@ -3219,7 +3233,7 @@ private service says nothing. `api.rs::a_status_badge_says_what_deploys_stand_at
 ## Deploy approvals
 
 An environment's `approvals: 1–3` (GitHub Environments' required reviewers, Cloud Deploy's
-approvals; the environment panel's "Deploy approvals"; setting it, or taking it off, is an admin's
+approvals; Settings' "Who says yes"; setting it, or taking it off, is an admin's
 call in the permissions catalogue, as a freeze is) puts a second person between a build and
 production: deploys, redeploys and promotions by a person, and pushes, hooks, tag moves and the
 Git watch, build to `ready` and wait, and nothing of a waiting build runs before it's approved
@@ -3257,8 +3271,8 @@ window pauses again. Checked each cron pass (every ten seconds) on the owner.
 ## Deploy freezes
 
 An environment's `freeze: {until?, windows?, timezone?, reason?}` (GitLab's deploy freeze
-periods, a change window; the environment panel's "Freeze deploys", the service page's notice
-with "Lift the freeze") stops what goes live without stopping work: while it's on, pushes, tag
+periods, a change window; Settings' "Stop all deploys", which the Overview says while it's on)
+stops what goes live without stopping work: while it's on, pushes, tag
 moves, deploy hooks and the Git watch build to `ready` beside the live deployment, exactly as a
 person's hold ("Holding deploys") does (a service that can't wait beside the live one isn't
 deployed, the log saying why), and a person's deploy, redeploy or promotion is a 409 that says
@@ -3287,7 +3301,8 @@ environment takes goes as JSON with `roll apps env --set FIELD=JSON` (a window's
 A deploy starts the new instances beside the old ones and switches once they're healthy, so
 nothing waits. A worker that must run alone (a chat bot, a scheduler, a consumer that keeps a
 single connection) sets `run.rollout.overlap: false` (Fly's `immediate` strategy, Heroku's
-workers; Settings' "During a deploy", `roll apps set --overlap false`, roll.toml): the old
+workers; Settings' "A new version": "Starts when the old one has stopped",
+`roll apps set --overlap false`, roll.toml): the old
 instances stop first, draining for `drain_s` (as a volume's single writer does), and the
 environment stays locked until the new ones are healthy, so two never run at once. A web
 service's requests wait for the new instance meanwhile, and there are no gradual steps without
@@ -3320,7 +3335,7 @@ deployment's instances are health-checked on its own path. A failure rolls it ba
 one's instances drain, and the deploy fails with the numbers ("rolled back at 10% of requests:
 14 of its 40 requests were 5xx…"). After the last step, the store switches the active
 deployment (`switch_active`, the same compare-and-swap) and the old instances drain. Canceling
-the deploy, or Roll back on the service page, does the same as a failed step. The environment
+the deploy, or "Stop it" on the Overview, does the same as a failed step. The environment
 shows `canary` (deployment and share) while one runs, and each step is in the deployment's
 steps (`canary_10`). A visitor stays on one deployment through a step (Vercel's rolling
 releases): while a canary runs, the proxy gives a visitor without one a `roll_bucket` cookie
@@ -3329,7 +3344,7 @@ the app. A client that keeps no cookies is routed by turns, as above.
 
 With `rollout.manual` (Vercel's manual rolling releases, Cloud Run's held split), a step that
 passes holds its split instead of moving on: the environment's `canary` says `waiting`, the
-service page shows Next step, Put it all live and Roll back, and `roll apps rollout
+Overview shows "Next step", "Give it to all" and "Stop it", and `roll apps rollout
 advance|all|abort` does the same (`POST …/deploys/{dep}/rollout`, audited as
 `rollout.decided`). It's still judged while it waits, so a deployment that starts failing at
 10% rolls back by itself whether or not anyone is looking. Advancing past the last step puts it
@@ -3337,8 +3352,9 @@ live. A held rollout is a running deploy: the environment's next deploy queues b
 it's decided or canceled. The wait is in the owning node's memory; a takeover fails the deploy,
 as it does any rollout, and every request stays on the old deployment.
 
-With `rollout.checks` (Checkly's deployment checks, through Vercel; Settings' "Browser checks
-first", `roll apps set --rollout-checks true`), the canary starts with none of the requests and the
+With `rollout.checks` (Checkly's deployment checks, through Vercel; Settings' "Its browser checks
+fail", among the reasons to go back, `roll apps set --rollout-checks true`), the canary starts with
+none of the requests and the
 environment's browser checks ("Uptime checks") run against its own URL first, each a step
 (`check_<name>`); one that fails rolls it back before any visitor reaches it, saying which check and
 why, and the old deployment never stops serving. Then its steps go on as above.
@@ -4097,7 +4113,7 @@ a preview's is roll previews' to branch: both are refused (400)
   preview is. A Redis, bucket, stream or queue branch is never masked (nothing masks those
   kinds), and neither is a record from before roll previews reported what it masked
   (`"masked": true`): those stay an admin's. The environment's answer says per branch
-  `masked: true|false`, and the dashboard says "a copy of production's data, not masked" on such
+  `masked: true|false`, and Settings' "Its data" says "A copy of everything in it" on such
   an environment. A branch is masked once, when it's made: a rule changed later makes it count
   as unmasked, the environment protected again, until it's made again (`--data none`, then
   `--data branch`), never masked under code that's running.
@@ -4105,7 +4121,7 @@ a preview's is roll previews' to branch: both are refused (400)
   data (`"branch"` too) is the admin's; anyone else's new environment takes the default.
 - **A kind that can't be branched keeps sharing.** A service whose linked data is only kinds no
   branch is made of (a roll tasks tenant) shares production's, said by the environment's
-  `cannot_branch` and the dashboard's line ("can't have its own yet").
+  `cannot_branch` and Settings' "Its data".
 - **Sharing is the choice that needs power.** `data: "none"` (or null) on a new environment, or
   turning a branch off, on a service that links data, hands that environment's code production's
   databases: it asks production's check ("Permissions and MCP"), 403 "sharing production's
@@ -4116,8 +4132,8 @@ a preview's is roll previews' to branch: both are refused (400)
   environment with no data of its own (keeping it, unless the same `PUT` gives it
   `data: "branch"`), whose links a preview never got.
 - **Existing environments keep what they have.** One made before this default that shares
-  production's data isn't changed behind it: its answer says `shares_production_data: true`, the
-  dashboard shows one line on it ("Shares production's database", with "Give it its own data",
+  production's data isn't changed behind it: its answer says `shares_production_data: true`,
+  Settings' "Its data" says it's production's own (with "Give it copies",
   which is `data: "branch"`), and `roll apps env` says so.
 
 ## Edge settings as code
@@ -4170,7 +4186,7 @@ preview.
 
 ## Comparing two environments
 
-Settings → an environment → Compare (Railway's environment sync; `roll apps env-diff --from
+Settings' "Compare with another environment" (Railway's environment sync; `roll apps env-diff --from
 staging`) shows what an environment doesn't share with another: its own variables missing, extra
 or set to another value (by name, never a value, and a sealed one can't be compared), and each
 setting that differs (`run.*` scale, the CI and tag switches, traces and vitals, egress, the allow
@@ -4247,7 +4263,7 @@ Nothing is built.
 A project can have a domain of its own for its previews (Vercel's preview deployment suffix), so
 a preview answers at `web-pr12.preview.acme.dev` and cookies on the team's domain and OAuth
 redirect allowlists work: `POST /v1/apps/projects/{project}/preview-domain {hostname:
-"*.preview.acme.dev"}` (the project's Settings → Apps → Preview domain; `roll apps
+"*.preview.acme.dev"}` (the project's Settings → Environments, "A domain for previews"; `roll apps
 preview-domain <service> --set '*.preview.acme.dev'`, then `--verify`, or `--remove`). It's a wildcard verified
 as a custom domain is (the CNAME to its own target, `previews-<project>.<domain>`, or the
 `_roll-challenge` TXT), one a project, and no other project's or service's domain. Each preview
@@ -4267,7 +4283,7 @@ person's visit ticket may land on the environment's own label under the active p
 
 A custom domain can go to another port of the app than the service's own (Railway's target
 port, Fly's services): an admin UI on 9000 beside the app on 8080, on `admin.example.com`
-(Settings → Domains → On the app's port, `PATCH …/domains/{host} {port}`, `roll apps domains
+(Domains, an opened one's "The app's port", `PATCH …/domains/{host} {port}`, `roll apps domains
 port admin.example.com 9000`). From the next deploy each instance publishes that port too, on
 loopback as it does its own (`InstanceSpec::ports`; a sandbox's port bindings, the main one
 labelled `sh.roll.apps.port` so it's never mistaken for another), and the proxy sends that host's
@@ -4279,13 +4295,13 @@ The flow is `a_custom_domain_routes_once_its_dns_points_at_roll`.
 
 ## Deleting and restoring a service
 
-A delete can be undone for 48 hours (Railway's). `DELETE …/services/{id}` (Settings → Danger zone,
+A delete can be undone for 48 hours (Railway's). `DELETE …/services/{id}` (Settings → Delete,
 `roll apps delete`) cancels the service's pending deploys, removes its instances and hides it:
 its hostnames, custom domains and hooks answer nothing, every route of it is a 404, and no sweep
 (schedules, prunes, domain checks, resume on a new owner) touches it. What it needs to come back
 stays: its environments, volumes, images, backups, domains, links and their credentials, and its
 name (creating another of that name says to restore it or delete it for good). The project's
-Settings → Apps lists it under Recently deleted (`GET /v1/apps/services?deleted=true`,
+Settings → Recently deleted lists it (`GET /v1/apps/services?deleted=true`,
 `roll apps restore --list`); Restore (`POST …/services/{id}/restore`, `roll apps restore -s
 <name>`) clears the mark, places its card on the canvas again and loads its environments' live
 deployments as a new owner would (a token needs `deploy` for it: production runs again). Its activity says who deleted and restored it. A deleted
@@ -4432,7 +4448,8 @@ Either side cancels a pending one (`…/cancel`: the offerer, or the target decl
 
 ## Duplicating a service
 
-Settings → Duplicate (Railway's; `roll apps duplicate <name>`) makes a new service in the project, beside the original on the
+Settings' "Duplicate it" (Railway's; `roll apps duplicate <name>`) makes a new service in the project,
+beside the original on the
 canvas, with its source, build and run settings, links, and production's own variables (a
 reference's template as written). It's made with the calls a person can make, so it copies only
 what that person can read: sealed variables are never shown again, so they're named for the copy
@@ -4465,8 +4482,8 @@ missing. Without a terminal (CI, a script) it asks nothing and does what it alwa
 ## The data rolled back with the code
 
 Heroku Postgres' rollback, Render's and Railway's point-in-time restores, with the code:
-`roll apps rollback --data` (`POST …/rollback {data: true}`; the rollback confirm's "Also rewind
-the data") rewinds the environment's linked roll Postgres and Redis too.
+`roll apps rollback --data` (`POST …/rollback {data: true}`; "The data too" when rolling back in the
+dashboard) rewinds the environment's linked roll Postgres and Redis too.
 
 - **Restore points.** Before a deployment's pre-deploy command runs (`deploy.rs`, the step before
   `pre_deploy`), each roll Postgres and Redis the environment links is asked where it is, all at
@@ -4547,7 +4564,7 @@ Redis' keys", below): the source's URL says which.
   what a source's dump is run through is the tools roll checked. The first container looks (the
   target's tables, the source's extensions); the second pipes `pg_dump --no-owner --no-acl
   --no-subscriptions` into `psql`: the rows never touch a fleet node's disk. It is
-  a job (`job_…`): `roll apps jobs` lists it, its output is the job's log (and the Jobs tab's),
+  a job (`job_…`): `roll apps jobs` lists it, its output is the job's log (the dashboard's Jobs open it),
   and canceling the job cancels it. One runs at a time in an environment, for 12 hours at most;
   a second is refused before anything is made for it.
 - **The source's URL** is never an argument. `--from-var NAME` names a variable of the
@@ -4875,7 +4892,7 @@ copy as above, then the target keeps taking the source's changes until a cutover
 ## Deploy hooks
 
 An environment can have a deploy hook (Render's): a secret URL that deploys it with no API
-token, for CI or a registry's webhook (`POST …/hook`, "Deploy hook" in the environment panel,
+token, for CI or a registry's webhook (`POST …/hook`, "Deploy address" in Settings,
 `roll apps hook`). Only the token's hash is kept, and a new one replaces the old. A POST to it
 deploys the service's own source as a manual deploy would (actor `deploy hook`, and an
 `audit.hook.deployed` entry with the caller's address, since the API's gate never sees it); for an image
@@ -4908,7 +4925,7 @@ is ignored. Each branch a Bitbucket push moved counts. It's keyed by the commit,
 so a redelivery or the watch makes no second deploy. A branch no environment follows (without
 roll previews on the node), a deleted branch, a `[skip ci]` commit and GitHub's ping are 200
 `{ ignored }`. The URL's token is the secret
-(GitHub's webhook signature isn't needed on top), and the environment panel says where to add it.
+(GitHub's webhook signature isn't needed on top), and Settings says what it's for beside it.
 
 A push to a branch none of the service's environments follows is roll previews' when it's on the
 node (`Apps::set_git_pushes`, `integrations::GitPush`): previews makes that branch's `pv-…`
@@ -5215,8 +5232,8 @@ or a download with digits in its name is never one.
 
 ### Skew protection
 
-A web service can have the same (`run.skew_protection: true`; Settings' "A page loaded before a
-deploy"). A request that names a deployment goes to that deployment's own instance, woken as its
+A web service can have the same (`run.skew_protection: true`; Settings' "Keep open pages on their
+version"). A request that names a deployment goes to that deployment's own instance, woken as its
 own URL would wake it, when the deployment is one of the environment's last three live ones before
 the live one and the live one went live less than a day ago. This is how a single-page app loaded
 before a deploy keeps calling the API it was built against, and how a framework's client router
@@ -5264,14 +5281,14 @@ takes quotes as a browser does (a word in another attribute's value isn't an att
 site has that page (303), else roll's own thanks page. Each kept one is `form.submitted` (its
 form, its id and its fields' names, never their values; a notification target asks for it).
 What was sent comes back only through `GET …/forms/{form}/submissions`, a reveal, each read an
-`audit.forms.read`; the Events tab's Forms panel shows them and deletes one (`audit.forms.deleted`).
+`audit.forms.read`; the service's Forms shows them and deletes one (`audit.forms.deleted`).
 Deleting the environment or the service deletes its submissions. `a_static_sites_form_keeps_its_submissions`, `forms::tests`.
 
 ## Traces
 
 An app with an OpenTelemetry SDK sends its traces to roll with no setup (Vercel's Observability,
 Cloud Run's Cloud Trace, Heroku's OpenTelemetry): `traces: true` on an environment (`PUT
-…/environments/{env}`, the environment panel's Traces switch) sets `OTEL_EXPORTER_OTLP_ENDPOINT`
+…/environments/{env}`, "Traces" under Settings' "What's measured") sets `OTEL_EXPORTER_OTLP_ENDPOINT`
 (this environment's address, with a token of its own, kept sealed: `trace_ingest`),
 `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`, `OTEL_TRACES_EXPORTER=otlp`,
 `OTEL_METRICS_EXPORTER=otlp`, `OTEL_LOGS_EXPORTER=none` (logs only when the app sets `otlp`
@@ -5279,7 +5296,7 @@ itself: most apps also print them, and the environment's log would hold each twi
 `OTEL_SERVICE_NAME` from the next deploy (the app's own variables win).
 
 **With no SDK at all** (Heroku's Telemetry, `@vercel/otel`, the OpenTelemetry Operator's
-injection): `build.otel` (Settings' "OpenTelemetry agent", `roll apps set --otel true`) adds the
+injection): `build.otel` (Settings' "Trace it without code", `roll apps set --otel true`) adds the
 language's zero-code agent to a generated Dockerfile, pinned (`apps_build::otel`).
 - **Node:** `@opentelemetry/auto-instrumentations-node` goes in `/opt/roll-otel`, outside the
   app's `node_modules`.
@@ -5317,7 +5334,8 @@ present) or JSON, gzip or not, at most 8 MiB; the token is the credential, as a 
 environment's `trace:` log (a JSON line a span: ids, name, service, times, error, up to 32
 attributes of 256 characters), with the log's retention. `GET …/traces?minutes=&min_ms=` lists
 recent traces (root span, duration, span count, any error), `GET …/traces/{trace}` one trace's
-spans; the Metrics tab shows them with a waterfall, and `roll apps traces [--min-ms N] [--trace
+spans; "Errors" in Logs shows the slowest of the last hour with a waterfall, and a route opened in
+Numbers its own; `roll apps traces [--min-ms N] [--trace
 ID]` prints them.
 
 Logs and metrics come in the same way (`…/v1/logs`, `…/v1/metrics`, the same token; Heroku's and
@@ -5325,7 +5343,7 @@ Cloud Run's). A log record becomes a line of the environment's own log, as JSON 
 severity, `msg`, `trace_id` and `span_id`, its attributes), so the log's level and field filters
 and its drains read it, and a line opens its trace. A metric's data points (gauges, sums,
 histograms; at most 8 attributes each, which name its series) are the environment's `metric:`
-log. `GET …/app-metrics?minutes=`, the Metrics tab's App metrics panel and `roll apps app-metrics`
+log. `GET …/app-metrics?minutes=`, Numbers' "Your app's own numbers" and `roll apps app-metrics`
 show each series (at most 50) as at most 60 points: a gauge's last value, a cumulative counter's
 rate a second (a reset starts again), a histogram's mean. `api.rs::traces_sent_by_instances_read_back`
 sends a log record (read back by its level, with its trace id and attribute) and two counter
@@ -5400,7 +5418,7 @@ merged; heap is a gauge, so its profiles are averaged: the tree is one instance'
 an average snapshot, not sixty snapshots' sum. Merges run off the async threads, four at a time on
 a node, each within 50,000 stacks and 50,000 names. `?format=pprof` answers the same merge as a
 gzip'd pprof for `go tool pprof` (marked as from outside for a preview environment, as the JSON
-is). The Metrics tab's Profiles panel draws it (CPU or heap, the last hour to the last week, all
+is). Numbers' "Profiles" draws it (CPU or memory, the last hour to the last week, all
 deployments or one), `roll apps profiles [--type heap] [--minutes N] [--deployment ID] [--pprof
 out.pb.gz]` prints its hottest frames or writes the pprof, and the MCP tool `apps_profiles` reads
 the flamegraph. `api.rs::profiles_pushed_by_instances_read_back_merged` covers the flow,
@@ -5411,7 +5429,7 @@ build.
 ## Web Vitals
 
 How fast an environment's pages are for real visitors (Vercel's Speed Insights, Netlify's Real
-User Metrics), with nothing to install: `vitals: true` (the environment panel's Web Vitals,
+User Metrics), with nothing to install: `vitals: true` ("Page speed" under Settings' "What's measured",
 `roll apps env --vitals true`) has the proxy add `<script src="/__roll/vitals.js" defer>` to
 its HTML pages, as it adds roll previews' feedback button (`vitals.rs`, `assets/vitals.js`). The
 script is the browser's own `PerformanceObserver`: LCP, INP (the slowest interaction), CLS (the
@@ -5425,8 +5443,8 @@ the same host. No cookie, no id, no third party.
   asked for it uncompressed); its caching is the app's (a shared cache still keeps it, its ETag
   made weak since the bytes changed), and a cached page gets the tag too.
 - **Read back** as each metric's p75 rated by web.dev's thresholds (good, needs improvement,
-  poor), overall and for the 20 busiest routes: `GET …/vitals?minutes=`, the Metrics tab's Speed
-  panel, `roll apps vitals`.
+  poor), overall and for the 20 busiest routes: `GET …/vitals?minutes=`, Numbers' "Page
+  speed", `roll apps vitals`.
 
 `api.rs::analytics_count_page_views_and_visitors`: on, pages carry the tag and beacons read back
 as p75s by route.
@@ -5434,7 +5452,7 @@ as p75s by route.
 ## CSP reports
 
 What visitors' browsers block on an environment's pages (Report URI's, Cloudflare Page Shield's),
-with nothing to run: `csp_reports: true` (the environment panel's CSP reports, `roll apps env
+with nothing to run: `csp_reports: true` (Settings' "Hear what they blocked", `roll apps env
 --csp-reports true`, MCP's `csp_reports` on `apps_set_environment`; default off) has the proxy
 (`csp.rs`):
 
@@ -5466,7 +5484,7 @@ with nothing to run: `csp_reports: true` (the environment panel's CSP reports, `
   groups an environment (past it, the one seen longest ago goes), kept as long as its logs
   (`log_retention_days`); a deleted environment's go with it.
 - **Read back** the groups seen in the last 60–10,080 minutes, the most frequent first: `GET
-  …/csp-reports?minutes=`, the Metrics tab's CSP reports, `roll apps csp-reports`, MCP's
+  …/csp-reports?minutes=`, Numbers' "Blocked by browsers", `roll apps csp-reports`, MCP's
   `apps_csp_reports`.
 - **A new directive is an alert.** A directive the environment's reports never named is
   `alert.csp` (its directive, blocked origin and path), once a directive ever, in the same
@@ -5479,7 +5497,7 @@ with nothing to run: `csp_reports: true` (the environment panel's CSP reports, `
 
 An environment's `checks` (Cloud Monitoring's uptime checks, Render's and Fly's HTTP checks;
 `PUT …/environments/{env} {checks: [{name, path, every_s?, timeout_s?, status?, contains?}]}`,
-the environment's Settings → Uptime checks): at most five, each a GET of its own `path` every
+Alerts' "Checks"): at most five, each a GET of its own `path` every
 `every_s` (30–3600, default 60) through the environment's own proxy on its owner, as a visitor's
 request goes but past its gates (allow list, firewall, rate limit, access), as a path schedule's
 call is, with `roll-uptime/1.0` as its user agent. It passes on `status` (any 2xx or 3xx when it
@@ -5501,7 +5519,7 @@ all hold too, read from the same 64 KiB: `{json: "$.db.status", equals: "ok"}` (
 and the value at that dotted path, an array's index as `$.items.0.id`, at most 10 segments and no
 wildcards, equals any JSON value), `{not_contains: "error"}`, and `{header: "content-type",
 matches: "json"}` (sent, and holding the text: never a pattern). One that doesn't hold fails the
-try, saying which (`assert $.db.status: "down" isn't "ok"`). Settings' "slower than … ms" sets
+try, saying which (`assert $.db.status: "down" isn't "ok"`). A check's "Slow after" sets
 `slow_ms`; assertions and thresholds are the API's and MCP's. A check is a request: it wakes a service
 that scales to zero and keeps it from sleeping as often as it runs, so a sleepy service's check
 runs rarely or not at all. Not run in a preview, a paused environment or one in maintenance. How
@@ -5528,7 +5546,7 @@ has them. Switching `run.tcp` waits until the environments' checks of the old ki
 `tests/api.rs::a_tcp_service_answers_on_its_own_port`.
 
 **From outside** (Cloud Monitoring's checks from six regions, Checkly's, Better Stack's): with
-`from: "public"` (Settings' "from outside") a check fetches the environment's real URL over the
+`from: "public"` ("Asked from": "The internet") a check fetches the environment's real URL over the
 network, or with `host` one of its active custom domains over HTTPS, as a visitor's request goes:
 its DNS, the domain's certificate and the edge are all on its path, so a broken record or an
 expired certificate shows as down with what failed (`… certificate has expired`). Over HTTPS it
@@ -5557,7 +5575,7 @@ skew protection apply, so a form posting to a routed `/api/*` reaches that servi
 keeps the page's screenshot and Playwright's trace (recorded through the run, with its DOM
 snapshots and network) in object storage in place of the last failure's: `GET
 …/checks/{check}/screenshot` (PNG) and `…/trace` (a zip for `npx playwright show-trace` or
-trace.playwright.dev), Settings' links beside the error, `roll apps checks --screenshot NAME --out
+trace.playwright.dev), the links beside the error in Alerts, `roll apps checks --screenshot NAME --out
 shot.png` and `--trace NAME --out trace.zip` (binary: to a file or a pipe, never a terminal; `roll
 apps checks` alone lists the checks as they stand), the check's `failure_at` saying when
 (in the owner's memory, so a takeover forgets it; the files stay). They go with the environment.
@@ -5565,8 +5583,8 @@ apps checks` alone lists the checks as they stand), the check's `failure_at` say
 Each run also measures the page in the same Chromium (Lighthouse's lab metrics, Netlify's
 Lighthouse plugin): its largest contentful paint and cumulative layout shift as Chromium records
 them, its time to first byte, its weight (every response's encoded body as the network carried
-it, a stream's never waited for) and its requests, all in the check's `metrics` and on Settings'
-line. Past one of its `budgets` (`{lcp_ms, cls, ttfb_ms, kb, requests}`, any of them) is a verdict
+it, a stream's never waited for) and its requests, all in the check's `metrics` and on its line in
+Alerts. Past one of its `budgets` (`{lcp_ms, cls, ttfb_ms, kb, requests}`, any of them) is a verdict
 of its own, `over_budget` (`over its budget: LCP 3210 ms > 2500 ms`): on an uptime check it's said
 on its state but never down (the page answered: no `check.down`, no status page incident), while a
 preview head's or a canary's check fails on it, as on a broken flow.
@@ -5578,14 +5596,14 @@ the preview's `ready`. Its `check_states` lists them, each with `deployment`, th
 result is of: a new head's run clears the last one's first, so until its result (`up` true or
 false) names this deployment it hasn't run for it. roll previews folds them into its one status
 and sheet (and, with its project rule, holds the landing until they pass).
-`api.rs::a_browser_check_runs_its_script_past_the_password`. Settings →
-Uptime checks takes a script beside the path. `a_browser_check_runs_its_script_past_the_password`,
+`api.rs::a_browser_check_runs_its_script_past_the_password`. A check in
+Alerts takes a script beside its path ("In a browser"). `a_browser_check_runs_its_script_past_the_password`,
 `docker.rs::a_browser_check_runs_in_chromium`, `browser::tests`.
 
 ## Heartbeats
 
 An environment's `heartbeats` (Healthchecks', Cronitor's dead man's switches; `PUT
-…/environments/{env} {heartbeats: [{name, every_s, grace_s?}]}`, Settings → Heartbeats) watch
+…/environments/{env} {heartbeats: [{name, every_s, grace_s?}]}`, Alerts' "Jobs that report here") watch
 things outside roll: a backup on another machine, a job in someone else's scheduler, a device.
 Each pings `https://<the environment's host>/__roll/heartbeat/<token>` (GET or POST, `curl -fsS`
 at the end of the job) at least every `every_s` (a minute to a week); one that doesn't within
@@ -5617,8 +5635,8 @@ the rule lets any image deploy. Every image that runs with the app's values meet
 sidecar's (pinned or not), an image service's again on a rollback, redeploy or promotion (the rule
 may be newer than the image), and a sandbox's named image, whose checked digest is what runs (403
 unsigned). Setting it is admin; reading it is read. In the dashboard it's Signed images in the
-project's settings (Services; `components/apps/signing.tsx`): its keys, numbered as a deploy's log
-names the one that verified, keys pasted or chosen as files, whether it's required, removing the
+project's settings (`components/workspace/settings/signing.tsx`): its keys, numbered as a
+deploy's log names the one that verified, keys pasted or chosen as files, whether it's required, removing the
 rule (typing the project's name), and roll's own key to copy. roll's own builds aren't images from a registry
 and pass (roll built them from the source), and keyless signatures (Fulcio, Rekor) aren't read
 (`api.rs::a_project_that_requires_signed_images_refuses_unsigned_ones`,
@@ -5648,8 +5666,8 @@ rollout, so a deploy is no slower, or before it with `run.block_on` (below). The
 of every environment is scanned again each day on its owner, as advisories come out for the same
 packages. The counts by severity are on the deployment (`vulnerabilities`), the findings at
 `…/deploys/{dep}/vulnerabilities` (the most severe first, then those with a fix; at most 2,000;
-`roll apps deploys --vulnerabilities DEP [--severity high]`), and both on the Deployments tab,
-beside the build log. Advisories at high or worse that the
+`roll apps deploys --vulnerabilities DEP [--severity high]`), and both on the opened deployment
+("Known security holes"). Advisories at high or worse that the
 deployment's last scan, else the environment's deployment before, didn't have are
 `deploy.vulnerable` (not in the default events: every base image has some on its first scan).
 
@@ -5663,7 +5681,7 @@ minutes), and a scan with none fails (kept as its `error`). One scan at a time p
 takes a few seconds (4 s for `node:22-slim`, 330 MB). Fargate's builder (CodeBuild) doesn't scan
 yet.
 
-`run.block_on: "critical" | "high" | "medium" | "low"` (Settings' "Known vulnerabilities",
+`run.block_on: "critical" | "high" | "medium" | "low"` (Settings' "Known security holes",
 `roll apps set --block-on critical`) holds
 a deploy whose image has one that severe or worse: the scan runs before the rollout and the deploy
 fails with how many, the live deployment serving on; one that can't be scanned (a builder that
@@ -5672,19 +5690,20 @@ rollback is never held: it's the way out of a bad deploy. Changing `block_on` is
 permissions catalogue, as any run key that decides what production runs.
 The same run lists every package it found and converts that to an SBOM (CycloneDX JSON; Docker
 Scout's, GitHub's dependency graph): `GET …/deploys/{dep}/sbom` (`roll apps deploys --sbom DEP
-[-o sbom.json]`, and the Deployments tab's
-"SBOM" download), kept with the scan up to 8 MiB and dropped with the findings when the
+[-o sbom.json]`, and the opened deployment's
+"Everything that's in it, as a file"), kept with the scan up to 8 MiB and dropped with the findings when the
 deployment is pruned; `sbom: true` on the scan says it's there.
 `api.rs::images_are_scanned_and_block_on_holds_a_deploy`, `scan::tests`.
 
 ## SLOs
 
 A web service's `run.slo: {objective, latency_ms?, window_days?}` (Cloud Monitoring's SLOs;
-Settings' "Objective", roll.toml's `[app.run] slo`; `roll apps slo` shows the budget) says what share of its requests must succeed,
+Numbers' "Goal", roll.toml's `[app.run] slo`; `roll apps slo` shows the budget) says what share of its
+requests must succeed,
 not 5xx, over `window_days` (1–60, default 28), and with `latency_ms` what share of its minutes
 with requests must keep p95 under it (a window-based indicator: the proxy's minutes keep
 percentiles, not each request's time). What may fail is the error budget. `GET
-…/environments/{env}/slo` and the Metrics tab's Error budget panel show each indicator's share
+…/environments/{env}/slo` and Numbers' "Goal" show each indicator's share
 and the budget left over the window: the last week from minutes, before that from hours (an
 hour's latency fails whole when its slowest minute did, the safe side).
 
@@ -5699,8 +5718,8 @@ permissions catalogue: it only changes how the service is watched.
 `api.rs::an_slo_shows_its_budget_and_a_fast_burn_alerts`, `slo::tests`.
 
 **One route's objective** (Cloud Monitoring's request-based SLOs on a path filter): `slo.routes`
-(at most 5; Settings' "Objectives for one route", a line each like `POST /api/checkout 99.95%
-p95 < 800ms`) holds a route to its own `objective` and `latency_ms` over the service's window: a
+(at most 5; "Routes with a goal of their own" in Numbers' "Goal")
+holds a route to its own `objective` and `latency_ms` over the service's window: a
 route as `alerts.routes` names one (a route group as Routes shows it, a path folded the same way,
 or a prefix `/api/*`; one method or all). Its minutes are counted apart where the proxy writes
 each request's access line (`RouteMeter`, only for the routes an objective names) and written
@@ -5715,14 +5734,15 @@ alert) taken out of the settings while it fires is said to clear.
 
 ## Split tests
 
-An environment's `split: {environment, percent}` (Netlify's split testing; Settings → Split test)
+An environment's `split: {environment, percent}` (Netlify's split testing; Settings' "Try another
+environment on some")
 serves `percent` (1–99) of its visitors from another environment of the same service: production
 against a `beta` environment that follows another branch, say. A visitor is kept on one side by
 the `roll_bucket` cookie a gradual rollout already uses (0–99, a day; taken off before the app
 sees cookies): the split takes the top buckets, a rollout's canary the bottom ones, so the two
 only overlap past 100 together. The other environment answers past its own access gate (this
 environment's let the visitor in; its own firewall and rate limit still apply), its requests in
-its own access log and Metrics, so each side's errors, latency, visitors and custom events read
+its own access log and Numbers, so each side's errors, latency, visitors and custom events read
 apart. roll's own scheduled calls and a deployment's own URL never split, nor does a request
 another environment sent (no chains). A static site on the other side skips its own `service:`
 rewrites, as any rewritten request does. Production's split goes only to another of its own
@@ -5736,7 +5756,7 @@ An environment's `mirror: {environment, percent}` (Envoy's request mirroring, a 
 quiet cousin) copies `percent` (1–100) of its GET and HEAD requests to another environment of
 the same service, past that environment's gates, and drops the copy's answer (30 s at most), so a
 new version sees production's real reads without a visitor seeing it: its errors, latency and
-logs read apart in its own access log and Metrics. The visitor's request goes on untouched and
+logs read apart in its own access log and Numbers. The visitor's request goes on untouched and
 first. Nothing with a body is copied (a write must never happen twice), nor an upgrade, roll's
 own scheduled call, a deployment's own URL or a request another environment sent. A copy is
 marked as roll's own (`X-Roll-Mirror`, taken off any visitor's request), so the target counts
@@ -5757,7 +5777,7 @@ token as the OIDC address's; Vercel's `waitUntil`): `POST $ROLL_AWAKE_URL?instan
 sleep or scaled in until the hold ends, and answers `{held_until}`. It runs on the service's owner,
 where its instances are; another instance's name or a wrong token is a 404. A held instance is
 metered as any running one. An app that can't be changed to ask can set `run.busy_cpu` (1–100;
-Railway's sleep that watches what the app is doing; Settings' "Busy over CPU", `roll apps set
+Railway's sleep that watches what the app is doing; Settings' "Stay awake while CPU is over", `roll apps set
 --busy-cpu 20`): an instance measured over that percent of its CPU (its sidecars' included, as
 `cpu_target` counts) is held the same way, until it's been under it for 30 s, and the environment's
 log says `<instance> kept awake: CPU at N%` when a hold by CPU begins. Only what the runtime measures
@@ -5767,7 +5787,7 @@ counts (Docker's cgroup; Fargate, which bills by size, never holds).
 ## Instances' identity (OIDC)
 
 An app that reaches a cloud (S3, BigQuery, Azure Key Vault) or roll secrets needs no key of its
-own: with `run.oidc_audiences` (Vercel's OIDC federation; Settings' "Identity", `roll apps set
+own: with `run.oidc_audiences` (Vercel's OIDC federation; Settings' "Who trusts its identity", `roll apps set
 --oidc-audience sts.amazonaws.com`, roll.toml), each instance has `ROLL_OIDC_URL` (sealed, on
 the apps listener as runtime config's address is) and `ROLL_OIDC_AUDIENCE` (the first). A `GET`
 (`?aud=` one of the list) answers `{token, expires_at}`: roll secrets' issuer's token
@@ -5802,8 +5822,8 @@ rolld's `secrets::tests::a_service_gets_an_issuer_token_only_from_a_project_that
 
 ## Runtime config
 
-An environment's `config: {key: value}` (Vercel's Edge Config and feature flags; the environment
-panel's "Runtime config", `roll apps env --set 'config={"new_checkout":true}'`) is values its
+An environment's `config: {key: value}` (Vercel's Edge Config and feature flags; Settings'
+"Values it reads while it runs", `roll apps env --set 'config={"new_checkout":true}'`) is values its
 instances read while they run, changed without a deploy: a flag, a banner, a rate. At most 200
 keys and 64 KiB. Instances get `ROLL_CONFIG_URL`, a token URL on the apps listener as traces'
 intake is, sealed as a credential. Setting the first config needs one deploy to give them the
@@ -5814,8 +5834,9 @@ within a quarter of a second. A node holds at most 64 long polls an environment,
 re-reads only the version; past that, a poll answers at once. Emptied (`config: null`), the
 same address answers `config: null`: running instances keep it, and it goes only with the
 environment. A deleted service's answers nothing. It's read from the store, so any node answers. A wrong token is a
-404, as any path that isn't one. A leaked address is rotated (`POST …/config/rotate`, the panel's
-"Rotate address", `roll apps env --rotate-config`): a new token, audited, and the old one keeps
+404, as any path that isn't one. A leaked address is rotated (`POST …/config/rotate`, a new one for
+"The address it
+asks" there, `roll apps env --rotate-config`): a new token, audited, and the old one keeps
 reading only while instances started with it may run, which is while the environment's live
 deployment (of the service, or of its site's functions service) was made before the rotation. The
 redeploy that hands out the new address ends it; an older deployment still answering (at its own
@@ -5831,7 +5852,7 @@ keeps it current with the same long poll. Its functions service gets the site's
 ## Snippets
 
 An environment's `snippets: [{at: "head" | "body_end", html}]` (Netlify's snippet injection;
-the environment panel's "Snippets") puts HTML of its own in every page the proxy answers, so an
+Settings' "Code in every page") puts HTML of its own in every page the proxy answers, so an
 analytics, consent or chat tag needs no code change and no deploy. A `head` snippet goes
 before `</head>`; a page without one gets none. A `body_end` snippet goes before `</body>`, or
 at the end of a page without one. Pages are what Web Vitals' tag goes in: a browser's page load
@@ -5847,14 +5868,14 @@ is read again).
 ## The app's Prometheus endpoint
 
 An app that already exposes Prometheus metrics doesn't need an OpenTelemetry SDK: `run.metrics:
-{port?, path?}` (Fly's `[metrics]`, imported from fly.toml; Settings' "Metrics endpoint") has the
+{port?, path?}` (Fly's `[metrics]`, imported from fly.toml; Settings' "Numbers for Prometheus") has the
 owner GET `path` (default `/metrics`) on `port` (the app's own by default; a worker names one) of
 each running instance every 15 seconds. A suspended or sleeping instance isn't scraped, so a
 scrape never wakes anything or keeps it up. The text format is read with bounds (4 MiB an answer,
 2,000 series a scrape, 16 labels a series, names and values cut): counters (and `_total` names
 with no type) are rates, gauges values, histograms and summaries their sum and count (a mean;
 buckets and quantiles aren't kept). Each series gets an `instance` label. They go where an SDK's
-OTLP metrics go, so the Metrics tab's app metrics panel and `…/app-metrics` show both alike. The
+OTLP metrics go, so Numbers' "Your app's own numbers" and `…/app-metrics` show both alike. The
 metrics port is published as a custom domain's is, never in a closed environment. A scrape that
 fails is said once in the environment's log, until one works. Changing `metrics` is a write: it
 only changes how the service is watched. `api.rs::an_apps_prometheus_endpoint_is_scraped`,
@@ -5863,9 +5884,9 @@ only changes how the service is watched. `api.rs::an_apps_prometheus_endpoint_is
 Counts of its own log lines are metrics too (Cloud Logging's log-based metrics): `run.log_metrics:
 [{name, pattern}]` counts, each minute with the other alerts, the lines of its output (stdout and
 stderr, never roll's) that match `pattern` (the same search as a log alert's) and keeps the count as a gauge named `name`
-(labelled `source=log`) beside what it scrapes or its SDK sends, so the app metrics panel shows it
-and a worker's `scale` can follow it. At most ten; Settings' "Metrics from its log" takes them as
-`name: pattern` lines. `api.rs::an_apps_prometheus_endpoint_is_scraped`.
+(labelled `source=log`) beside what it scrapes or its SDK sends, so "Your app's own numbers" shows it
+and a worker's `scale` can follow it. At most ten; Settings' "Counted in its log" takes each with
+its name. `api.rs::an_apps_prometheus_endpoint_is_scraped`.
 
 ## Status pages
 
@@ -5895,10 +5916,10 @@ store last said, not the node's memory. A minute's sweep closes the ones nothing
 more ("It's no longer checked."): the check or heartbeat removed or off the page, its environment
 paused or in maintenance, its service deleted. A person posts their own (`POST …/status-page/incidents {title, state?, text}`) and
 updates it (`…/incidents/{id}/updates {state, text}`: investigating, identified, monitoring,
-resolved; the project's Settings → Apps lists them and updates an open one).
+resolved; the project's Settings → Status page lists them and updates an open one).
 A scheduled maintenance (Better Stack's, Instatus's) is an incident posted `scheduled` with
-`starts_at` and `ends_at` (in the next 90 days, at most a week long; the dashboard's "Scheduled
-maintenance", `roll apps status-page --incident … --starts … --ends …`): the page lists it ahead
+`starts_at` and `ends_at` (in the next 90 days, at most a week long; in the dashboard with when it begins and
+ends, `roll apps status-page --incident … --starts … --ends …`): the page lists it ahead
 with its window, the minute's sweep moves it to `maintenance` at its start ("Under scheduled
 maintenance") and resolves it at its end, each said as an update; a person can update or end it
 early (`a_status_page_shows_the_projects_checks`). The page lists the open ones and the last 90 days' with their updates, `/status.json`
@@ -5912,7 +5933,7 @@ adds an update.
 `api.rs::a_status_page_shows_the_projects_checks`.
 
 A page can answer on a domain of its own too (`POST …/status-page/domain {hostname}`, one name a
-page; the status page panel's "Use a domain of its own", `roll apps status-page --domain
+page; the same section's "A domain of yours", `roll apps status-page --domain
 status.acme.dev`): pending until its DNS checks out as a custom domain's does (a CNAME to the
 page's `status-<slug>` name, or the `_roll-challenge` TXT, which a shared CNAME target needs),
 checked at once (`…/verify`, `--verify-domain`) and every minute after, then given its
@@ -5929,7 +5950,7 @@ Taking the page down removes it. `api.rs::a_status_page_shows_the_projects_check
 Visitors and page views (Vercel's Web Analytics, Netlify's, Plausible's way: no script to add, no
 cookie, nothing kept about a person) come from the access log the proxy already writes:
 `GET …/environments/{env}/analytics?minutes=` (an hour to a week, default a day), `roll apps
-analytics`, and the Metrics tab's Visitors panel. A page view is a browser's page load
+analytics`, and Numbers' "Visitors". A page view is a browser's page load
 (`Sec-Fetch-Dest: document`, else `Accept: text/html`) answered 2xx or 304, cached answers
 included; an API's calls aren't. A visitor is an address and user agent on one day, counted in
 memory for the answer and never stored. The access line gains `page`, `ref` (the referring site's
@@ -5951,7 +5972,8 @@ names; strings, numbers or booleans as text of at most 200), kept as a line of t
 400, more than 1,200 a minute an environment a 429. It goes through the environment's gates (allow
 list, firewall, rate limit, access) as a page does. `events` lists the 20 most counted names, each
 with its properties' five most common values (500 names, 20 properties a name and 500 values
-a property counted apart at most, so beacons that invent keys can't make a read hold millions). The Metrics tab's Visitors panel and `roll apps analytics` show them.
+a property counted apart at most, so beacons that invent keys can't make a read hold millions).
+Numbers' "Visitors" and `roll apps analytics` show them.
 `analytics_count_page_views_and_visitors`, `track::tests`.
 
 ## Caching answers
@@ -5982,15 +6004,15 @@ surrogate keys) are what the app's answer named in `Cache-Tag`, `Netlify-Cache-T
 `Vercel-Cache-Tag` (comma-separated) or `Surrogate-Key` (space-separated): at most 128 an answer,
 matched in any case, so a CMS's webhook can drop every page showing product 42 with
 `{tags: ["product-42"]}`. Those headers are the cache's: they never reach a visitor. Settings'
-Networking has the same purge (paths starting with `/`, the rest tags, or nothing for
-everything). A Next app's shared cache is purged with it ("Next.js across instances"): a
+"Cache" has the same purge (all of it, or only some paths or tags). A Next app's shared cache is
+purged with it ("Next.js across instances"): a
 purge of everything empties it, tags (as given: Next's are case-sensitive) are expired, and a
 path's own tag too (`/blog/hello` is `revalidatePath("/blog/hello")`, `/blog/*` the layout's).
 Not yet: caching across nodes.
 
 ## Maintenance and draining
 
-An environment in maintenance (Render's maintenance mode; Settings' "Maintenance", `roll apps
+An environment in maintenance (Render's maintenance mode; Settings' "Closed for maintenance", `roll apps
 env --maintenance [NOTE]`, `--serve` to end it) answers its public names with roll's 503 page,
 the note as text (never markup), `Retry-After: 30`, and wakes nothing, so a sleeping service
 costs nothing meanwhile. A deployment's own URL still answers, to try a fix first; the private
@@ -6014,7 +6036,7 @@ another's.
 An environment's own pages (Heroku's error and maintenance pages, stored rather than fetched, so
 no request waits on another site): `PUT …/environments/{env} {pages: {error?, maintenance?}}`,
 `roll apps env --error-page FILE --maintenance-page FILE` (`--roll-pages` to go back), or
-Settings → Your pages. Each is HTML of at most 64 KiB, served as it is, with roll's status and
+Settings' "Pages and code of your own". Each is HTML of at most 64 KiB, served as it is, with roll's status and
 `Retry-After`, never cached: `maintenance` in maintenance, `error` for the 502, 503 and 504 roll
 answers while the app can't answer, wake or start in time. Only roll's own pages are replaced
 (they're marked inside the proxy); the app's own 5xx answers go out as the app sent them.
@@ -6040,8 +6062,9 @@ takeover keeps it paused. `a_paused_worker_stays_stopped_until_its_resumed`.
 
 ## A password for an environment
 
-An environment's `access: {password}` (Vercel's and Netlify's password protection; "Who gets in"
-→ Use a password) lets in visitors who type it, for a client or a reviewer without a roll login
+An environment's `access: {password}` (Vercel's and Netlify's password protection; Settings'
+"Open to": "Whoever knows a password") lets in visitors who type it, for a client or a reviewer
+without a roll login
 or the link: a page load without a session gets roll's page asking for it (a 401, nothing woken),
 whose form posts to `/__roll/password` on the environment's host. The right password sets a
 host-only `HttpOnly; SameSite=Lax` cookie, `roll_pass_<env>`, signed for seven days under a key
@@ -6056,7 +6079,7 @@ still let in whoever they let in; a request that isn't a page load gets the plai
 
 ## Signing in to an environment
 
-`access: {signed_in: true}` (the environment panel's "Require sign-in", `roll apps env
+`access: {signed_in: true}` (Settings' "Open to": "People in this project", `roll apps env
 --signed-in`) lets in people signed in to roll who can open the project, as Vercel's
 Authentication, Cloud Run's IAM invoker and Netlify's team access do, instead of a link everyone
 shares (`visit.rs`):
@@ -6110,8 +6133,8 @@ A node without roll's accounts refuses `sso` (409).
 **Who's signed in** (Cloudflare Access's sessions and logs, IAP's audit logs):
 `GET …/environments/{env}/visitors` lists the sessions still going, newest first (who: a
 provider's verified email or a roll person's id; how: GitHub, Google, their organisation's SSO or
-roll; the entry that let them in; since and until), the environment panel's "Signed in now" with
-Sign out, and `DELETE …/visitors/{id}` ends one at once (the owner forgets it; audited as
+roll; the entry that let them in; since and until), Settings' "Who's signed in now", where one is
+signed out, and `DELETE …/visitors/{id}` ends one at once (the owner forgets it; audited as
 `audit.visitor.signed_out`). Every session opened is `visit.admitted`, and someone a provider
 vouched for whom access turns away is `visit.denied`, once in ten minutes a person, so a stream
 of tries can't fill the log; neither is notified by default (a SIEM's webhook can ask). MCP's
@@ -6131,8 +6154,9 @@ ends at the recheck once the connection is removed or no longer answers for the 
 a group's membership is read at each sign-in, so someone taken out of the group keeps their
 session until it ends (12 hours) or the entry leaves `allow`. The start is public, so it checks
 the request apps signed (and its time) before it costs anything, and visits have throttles of
-their own (an address's, an email's, a connection's), apart from sign-ins to roll. The environment panel's "Their
-organisation's SSO" sets it. `flows.rs::a_visitor_signs_in_through_their_organisations_sso`,
+their own (an address's, an email's, a connection's), apart from sign-ins to roll. "Their
+company's sign-in" under Settings' "They sign in with" sets it.
+`flows.rs::a_visitor_signs_in_through_their_organisations_sso`,
 `api.rs::a_provider_signs_visitors_in_by_their_domain_or_organisation`.
 
 With Google, an `@domain` entry also needs the
@@ -6169,7 +6193,8 @@ the API with its own (a token, a session); the call itself still meets the gate.
 
 On HTTPS every gate cookie (`roll_visit_`, `roll_visit_state_`, `roll_access_`, `roll_pass_`,
 `roll_challenge_`) is named `__Host-…`, which browsers keep to the host that set it: another
-tenant's app under the same apps domain can't plant one. Settings' "Who gets in" sets it (a provider and
+tenant's app under the same apps domain can't plant one. Settings' "Open to": "People you name" sets
+it (a provider and
 who, `@acme.com, org:acme`), as does `roll apps env --sso github:@acme.com,org:acme`.
 
 The app is told who a sign-in let in: `x-roll-visitor` carries a provider's visitor's verified
@@ -6193,7 +6218,7 @@ its own origin, `exp`.
 
 ## Private services
 
-`run.public: false` (Settings' "Reachable", `roll apps set --public false`) takes a web service
+`run.public: false` (Settings' "Anyone can reach it", `roll apps set --public false`) takes a web service
 off the internet, as Render's private services: its `up.roll.site` names, its deployments' own
 hostnames and its custom domains are 404s like an address nobody has, and `Environment.url` is
 null. It's read from the service's settings on each request, so it takes effect at once, not
@@ -6203,9 +6228,10 @@ public URL either.
 
 ## Advice
 
-`GET …/environments/{env}/advice` (the Usage tab's "From its last week", MCP's `apps_advice`, `roll apps advice`;
+`GET …/environments/{env}/advice` (Settings' Size, where it says what its last week needed, MCP's
+`apps_advice`, `roll apps advice`;
 Cloud Run's recommender, Render's memory warnings) reads the environment's last week of minutes
-and says what to change, each with the `PUT …/environments/{env}` body that does it (Apply): memory
+and says what to change, each with the `PUT …/environments/{env}` body that does it (one press there): memory
 past 85% of its limit in its busiest minute (raise it, before an OOM kill), CPU past 90% in its
 busiest minutes (raise it), requests that found every instance busy at `max_instances` (raise it),
 and a web service's warm `min_instances` idle in 80% of its minutes (let it sleep; with the month's
@@ -6314,7 +6340,8 @@ cgroups (`a_busy_instance_brings_another_on_its_cpu`, `--docker`): a quarter-CPU
 read "CPU at 100% of the 50% target" and got its second instance 11 s after it was made.
 
 On its answers' time too (Heroku's response-time autoscaling): with `run.latency_target_ms`
-(50–60,000; Settings' "p95 target", `roll apps set --latency-target MS`), the proxy keeps each window's answer times (to their
+(50–60,000; Settings' "When answers are slower than", `roll apps set --latency-target MS`), the proxy
+keeps each window's answer times (to their
 headers, in the 2^¼ buckets a rollout judges by), and a window's p95 over the target (with at
 least 20 answers) asks for `awake × p95 / target` instances, started one at a time as for CPU;
 scale-in is the same. It sizes for slowness that more instances fix (queueing, CPU); a slow
@@ -6322,14 +6349,14 @@ database isn't fixed by more of them, so it's best beside `max_instances`.
 `api.rs::a_web_service_scales_on_its_cpu`.
 
 `run.memory_target` (10–100, Render's target memory, `roll apps set --memory-target`, Settings'
-"Memory target") does the same on memory: the minute's memory in use against the instances'
+"When memory is over") does the same on memory: the minute's memory in use against the instances'
 `memory_mb`, so a memory-bound Node or JVM app scales out before it runs out of memory. With both
 targets, whichever asks for more instances decides, and the log says which ("scaled out: memory
 at 94% of the 70% target"). Docker only, as CPU. `api.rs::a_web_service_scales_on_its_cpu`
 follows both out and back in.
 
 
-Session affinity (`run.affinity`, Cloud Run's; Settings' "Session affinity", `roll apps set
+Session affinity (`run.affinity`, Cloud Run's; Settings' "Keep each visitor on one instance", `roll apps set
 --affinity true`) keeps each visitor on one instance while it's up and has room: the proxy sets a
 `roll_instance` cookie (a digest of the instance's name, taken out of what the app sees), and a
 request carrying it goes to that instance before any other. When it's gone or full another
@@ -6337,7 +6364,7 @@ answers and the cookie moves to it. For apps that keep sessions in memory or fan
 by instance; the rollout bucket still decides the deployment first.
 ## Allowed networks
 
-An environment's allow list (Render's `ipAllowList`; Settings' "Allowed networks", `roll apps env
+An environment's allow list (Render's `ipAllowList`; Settings' "Only from these networks", `roll apps env
 --allow-ip CIDR …`, `--allow-any`) lets only its networks in through the public names, its
 deployments' own URLs included. It's the first thing the proxy checks, before access, maintenance
 or a wake, on the address the fleet vouches for (`roll_cluster::client_addr`: a forward's signed
@@ -6346,7 +6373,7 @@ address is refused. At most 100 networks, kept canonical (`10.1.2.3/8` is `10.0.
 read with maintenance into the environment's live state on its owner, so a request reads no row.
 The project's private network doesn't go through the proxy and isn't affected.
 
-Firewall rules (Vercel's; Settings' "Firewall", one a line, `roll apps env --firewall 'deny
+Firewall rules (Vercel's; "Rules" under Settings' Firewall, `roll apps env --firewall 'deny
 /admin/*'`, `--no-firewall`) come after the allow list: at most 50, in order, and the first whose
 given fields all match decides, `allow` letting the request in, `deny` answering a 403 that
 names nothing of the rule, and `limit` (Vercel's rate-limit rules: `limit 10[:20] /login
@@ -6370,9 +6397,10 @@ the node that serves the environment, so a takeover starts them again. Attack mo
 Attack Challenge Mode and automatic mitigation, Cloudflare's "I'm under attack";
 `attack_mode.rs`) puts every request without this hour's pass through the challenge page, before
 any rule could let it in (a rule that denies still denies; verified search engines pass): by
-hand with `challenge_until` (a time within the next 24 hours, null to end it; Settings' "Attack
-mode for an hour"), or by itself with `attack_mode: {per_minute, minutes?}`, which turns it on for
-`minutes` (default 60) once a minute's requests through the environment's public names reach
+hand with `challenge_until` (a time within the next 24 hours, null to end it; Settings' "Check
+everybody"), or by itself with `attack_mode: {per_minute, minutes?}`, which turns it on for
+`minutes` (default 60; "Start it by itself" there) once a minute's requests through the environment's
+public names reach
 `per_minute`, says so as `attack.mode` and in the audit log, and lets it end on its own.
 `api.rs::a_flood_turns_attack_mode_on_until_it_ends`. A script that runs no JavaScript stays out,
 but a search engine's crawler roll has verified passes (below), so pages stay indexed under a
@@ -6414,7 +6442,7 @@ Every field a rule gives must match. The logs' request lines say "block" beside 
 and `;params` resolved, in any case and without a trailing slash, so `/%61dmin/x`,
 `/a/../admin/x`, `/ADMIN;s=1/x` and `/admin` are all caught by a rule on `/admin/*`. HTTP only: a TCP service has none.
 
-Response headers (Vercel's and Netlify's `headers`; Settings' "Response headers", one a line,
+Response headers (Vercel's and Netlify's `headers`; Settings' "Headers",
 `roll apps env --header '/api/* Cache-Control: no-store'`, `--no-headers`): at most 20 rules,
 each a path (matched as a firewall rule's; none: every path) and the headers to set, which an
 app's own header of the same name wins over unless the rule `replace`s it (a line starting with
@@ -6429,14 +6457,15 @@ HSTS by default (Vercel's, Netlify's): when roll serves HTTPS, an environment's 
 its response headers send one. `hsts` on the environment changes it (`{max_age,
 include_subdomains?, preload?}`; `max_age` 0 tells browsers to forget it; preload, for the
 browsers' list, needs `include_subdomains` and a year at least), turns it off (`false`) or puts
-the default back (`null`; Settings' "HSTS", `roll apps env --hsts off|default|31536000,subdomains`,
+the default back (`null`; Settings' "Only ever over HTTPS",
+`roll apps env --hsts off|default|31536000,subdomains`,
 MCP's `hsts` on `apps_set_environment`). Not set by default: `includeSubDomains`, which would
 reach a custom domain's other names, and preload, which only a domain's owner should ask for
 (hstspreload.org; the roll domain's own entry is the edge owner's to make).
 `api.rs::an_environments_headers_are_on_its_answers`.
 
 Routes to other services (Vercel's rewrites to another project, Netlify's proxy rules, Cloud
-Run's URL maps; Settings' "Routes to other services", `/api/* api` a line, `roll apps env
+Run's URL maps; Settings' "Paths another app answers", `roll apps env
 --route '/api/*=api'`, `--no-routes`): at most 20 rules on an environment of a web service, each
 a path or a prefix ending in `*` and another service of the project by name, so `example.com/api/*`
 is answered by the API service while the server-rendered frontend answers the rest. The first
@@ -6458,7 +6487,7 @@ before routes, so nothing wakes for it, the query kept unless the rule names one
 line says `by: redirect`. A line roll doesn't take (a rewrite, a 404, nonsense) is refused by its
 number. `api.rs::an_environments_headers_are_on_its_answers`, `site_rules::tests`.
 
-A rate limit (Vercel's firewall rate limits; Settings' "Rate limit", `roll apps env --rate-limit
+A rate limit (Vercel's firewall rate limits; Settings' "Limit for each visitor", `roll apps env --rate-limit
 N[:BURST]`, `--no-rate-limit`) gives each client address `burst` requests at once (default: a
 minute's worth) and then `per_minute`, a token bucket; more get a 429 with `Retry-After` (when
 the next token comes), right after the allow list and before anything wakes. The buckets are the
@@ -6477,7 +6506,7 @@ else does, with a scoped token that may `read` the service (`roll token create`)
 ## TCP services
 
 A service whose port isn't HTTP (a game server, MQTT, Redis of its own) sets `run.tcp` (Railway's
-TCP proxy, Fly's raw TCP; Settings' "HTTP or TCP", `roll apps set --tcp true`). Each of its
+TCP proxy, Fly's raw TCP; Settings' "It speaks", `roll apps set --tcp true`). Each of its
 environments gets a port from the node's range (`ROLL_APPS_TCP_PORTS=20000-20999`, kept with the
 environment, `Environment.tcp` the `host:port` clients use at `ROLL_PUBLIC_HOST`). A connection
 there is let in by the environment's allow list (its peer) and its rate limit (connections per
@@ -6496,7 +6525,7 @@ test:apps --docker`) keeps it measured: 156 ms over its port from asleep, 168 ms
 ## UDP services
 
 A service whose port speaks UDP (a game server, DNS, WebRTC's media, QUIC of its own) sets
-`run.udp` (Fly's UDP services; Settings' "HTTP, TCP or UDP", `roll apps set --udp true`).
+`run.udp` (Fly's UDP services; Settings' "It speaks", `roll apps set --udp true`).
 - **Its port:** each environment gets one from the node's range (`ROLL_APPS_UDP_PORTS=21000-21099`,
   kept in `udp_ports`); `Environment.udp` is the `host:port` clients use at `ROLL_PUBLIC_HOST`.
 - **Flows:** each client address is a flow. Its first datagram is let in by the environment's
@@ -6582,8 +6611,8 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
 - **The host key** is one Ed25519 key made once in apps' store, sealed with `ROLL_SECRET_KEY`
   (one write wins, so every node serves the same key). `GET /v1/apps/ssh` (read, for anyone
   with a grant: nothing in it is a secret) answers the listener's host, port, key, fingerprint and `known_hosts` line; the
-  service's Shell tab shows them with the `ssh` command, and `roll apps ssh-keyscan` prints the
-  line. The host is `ROLL_PUBLIC_HOST` and the listener's port, or `ROLL_APPS_SSH_PUBLIC`
+  service's Shell shows the `ssh` command and the fingerprint ("From your terminal"), and `roll apps
+  ssh-keyscan` prints the line. The host is `ROLL_PUBLIC_HOST` and the listener's port, or `ROLL_APPS_SSH_PUBLIC`
   (`host:port`) behind a load balancer.
 - **Behind a load balancer** every per-address rule (the limits, the sign-in throttle, a
   company's allowed networks) needs the client's address. Either the balancer keeps it (AWS
@@ -6606,7 +6635,7 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   too), never cached. On a fleet the route runs on the service's owner (`Cluster::dispatch`
   forwards the upgrade there), whichever node took the SSH connection. The route checks roll
   secrets' reveal rule (a shell reads every variable), takes one of the environment's 8 shell
-  places (shared with `roll apps ssh` and the Shell tab; at most 4 of them a person's sessions
+  places (shared with `roll apps ssh` and the dashboard's Shell; at most 4 of them a person's sessions
   through `…/exec`, so one person's scripts can't take them all), and runs the command through the
   runtime's exec in the instance: Docker's Engine API, the command in the exec's config, never a
   shell on the host. A refusal is the gate's words on stderr (`roll: your role in project … can't
@@ -6636,7 +6665,7 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   group (`setsid`), or runs as another user than the container's, survives; so does one that
   detaches entirely (`nohup cmd >/dev/null 2>&1 &`, its streams closed), since its command then
   exits on its own and nothing is hung up, as a daemon started over OpenSSH outlives the
-  session. An image without `sh` and `grep` can't be swept. The Shell tab's and `roll apps ssh`'s
+  session. An image without `sh` and `grep` can't be swept. The dashboard's and `roll apps ssh`'s
   shells end the same way.
 - **Refused:** RSA signatures with SHA-1 (`ssh-rsa`; `rsa-sha2-256`/`512` are fine, as every
   OpenSSH since 7.2 sends), port forwarding both ways (`ssh -L`/`-R`/`-D`, streamlocal), agent forwarding,
@@ -6775,7 +6804,8 @@ own project, and only on a project the operator owns: anyone can put any referen
 canvas and streams don't know their owners yet, so a person's project doesn't follow a stream
 (as roll secrets refuses links there), and roll MCP's gate wants read on the stream to set it.
 Or a worker follows a gauge of its own (KEDA's Prometheus scaler, Cloud Run's custom metrics):
-`run.scale: {metric, sum?, per_instance}` (Settings' "Or follow its own gauge") reads, every ten
+`run.scale: {metric, sum?, per_instance}` (Settings' "More of them when more waits", "A number it
+reports") reads, every ten
 seconds, the newest point of each series of that name from the last minute, from its Prometheus
 endpoint ("The app's Prometheus endpoint") or its OpenTelemetry SDK, the largest of them (each
 instance sees the same queue) or with `sum` their total (jobs in flight per instance), and runs
@@ -6799,7 +6829,7 @@ dropped (it scales on its requests); the reaper starts instances at once and
 stops one (the newest, given the drain to finish its work) only after fewer were wanted for
 `scale_down_after`. rolld reads the lag from its own API (`GET /v1/streams/{s}/groups/{g}`, the
 operator's token), which on a fleet forwards to the stream's owner, the only node whose numbers
-are right (checked against a live rolld: 30 records, a group committed at 5, lag 25). Settings
+are right (checked against a live rolld: 30 records, a group committed at 5, lag 25). The same setting
 picks the stream from the project's own, with the group and messages per instance (`roll apps
 set --scale <stream>:<group>[:<per instance>]`), and the environment shows the backlog last read
 and the instances it wants (`Environment.scaling`).
@@ -6812,8 +6842,8 @@ starts at what it wants, `scale.out`/`scale.in` "its backlog", one at a time in.
 (`Workspace::trusts`: the operator's project, or one whose owner roll can tell it's theirs, as
 roll secrets' queue links ask): another tenant's queue is never read, and roll-access wants read
 on the vhost to set it. rolld reads `GET /v1/queues/vhosts/{v}/queues/{q}`'s `messages` from its
-own API; on a fleet a queue another node runs is counted from its owner's stats. Settings'
-"Or follow a queue" picks the vhost from the project's own, with the queue's name (`roll apps
+own API; on a fleet a queue another node runs is counted from its owner's stats. The same
+setting picks the vhost from the project's own, with the queue's name (`roll apps
 set --scale-queue <vhost>:<queue>[:<per instance>]`). `api.rs::a_worker_follows_its_queues_depth`,
 rolld's `a_queues_depth_is_read_from_roll_queues`.
 **A Redis queue** (Heroku's Judoscale and HireFire, KEDA's Redis scaler): `run.scale: { redis,
@@ -6831,7 +6861,7 @@ is an error, never a length of 0. A Redis that can't be read keeps what it wante
 (six reads in a row), then one instance runs (or `min_instances`) until a read works again: a
 backlog seen long ago doesn't hold many instances up. rolld sends only `LLEN` and `ZCOUNT`,
 through roll Redis' own `POST /v1/redis/databases/{id}/command` on its API, which on a fleet
-forwards to the database's owner. Settings' "Or follow a Redis queue" picks the Redis from the
+forwards to the database's owner. The same setting picks the Redis from the
 project's own, then the queue's kind and name (`roll apps set --scale-redis
 <redis>:<list|sidekiq|bullmq|celery>:<name>[:<per instance>]`, `--scale-due`).
 `api.rs::a_worker_follows_a_redis_queue`, rolld's `a_redis_queues_length_is_read_from_roll_redis`.
@@ -6842,13 +6872,13 @@ may. `app.rs::its_shape_is_checked_and_its_build_settings_planned_with`.
 
 
 A deployment that crash-loops soon after it went live can undo itself (`run.rollback_on_crash`,
-Settings' "A crash loop after a deploy", `roll apps set --rollback-on-crash true`): when the
+Settings' "Go back by itself", `roll apps set --rollback-on-crash true`): when the
 reaper notices the loop within ten minutes of the switch, it rolls back to the deployment before
 it (its image, no build, actor `crash loop`), the at-once deploy's version of a gradual
 rollout's error rollback. A deployment that is itself a rollback is never rolled back this way,
 so a bad rollback target stays and alerts rather than flapping.
 
-A worker's restart policy (Railway's; Settings' "Restart", `roll apps set --restart
+A worker's restart policy (Railway's; Settings' "When it ends by itself", `roll apps set --restart
 always|on_failure|never [--restart-tries N]`) says what happens when it stops: `always` (the
 default) starts it again with the backoff, `on_failure` only after a nonzero exit or out of
 memory, up to `restart_tries` in a row (10), and `never` leaves it. A clean exit under the last
@@ -6857,7 +6887,7 @@ the worker's instances, so nothing takes its place, until a deploy or a restart 
 ones.
 
 One instance is restarted on its own (`POST …/instances/{name}/restart`, `roll apps restart
---instance 1`, Restart on its row in Settings' Instances; Fly's `machine restart`): a web
+--instance 1`, Restart on it in Numbers' "Instances"; Fly's `machine restart`): a web
 service's fresh instance starts and answers first (outside the wake lock, as a deploy's do),
 then the two swap under the lock and this one drains, so no request sees it go. One with a
 volume, a worker's, an old deployment's or a canary's, one with `rollout.overlap: false`, or one
@@ -6869,8 +6899,8 @@ serving and the answer says why
 ### Restarts on a schedule
 
 Each instance can be replaced on a cadence (Heroku's daily dyno cycling), so a slow leak never
-builds to a crash: `run.restart_every_h`, 6–168 hours, off unless set (Settings' "Restart every
-(h)", `roll apps set --restart-every 24` and `0` to turn it off, roll.toml `[app.run]
+builds to a crash: `run.restart_every_h`, 6–168 hours, off unless set (Settings' "A fresh
+instance", `roll apps set --restart-every 24` and `0` to turn it off, roll.toml `[app.run]
 restart_every_h`; an environment's own run can set its own). Web services and workers; 400 on a
 cron service, whose runs are fresh each time. An instance is due once it's been running that
 long plus a jitter of up to a tenth of the cadence, the same for its name on every node, so
@@ -6895,7 +6925,7 @@ after a takeover it counts from when the new owner took the instances over
 A web service with `run.push` (Cloud Run's Pub/Sub push subscriptions) gets a roll stream's records
 as HTTP requests, so a service that reacts to events needs no consumer of its own and still sleeps
 when nothing comes: `[{ stream: "st_…", topic, group, path, environment?, dead_letter?,
-max_attempts?, timeout_s?, max_in_flight? }]`, at most four (Settings, `roll apps set --push
+max_attempts?, timeout_s?, max_in_flight? }]`, at most four (Settings' "A stream's records", `roll apps set --push
 <stream>/<topic>/<group>:<path>[,dead_letter=…]`). It's a service setting only, never roll.toml's (a
 file in the tree being deployed can't subscribe to a stream): setting it needs read on each stream
 it names, and write where a rule has a dead letter, as roll-access's catalogue lends them
@@ -6962,7 +6992,7 @@ or HTTP/1.1); on the fleet the edge's HTTPS listener offers only `http/1.1` toda
 internet waits for it to offer `h2` (in `## Next`).
 
 A gRPC server's health is gRPC's own with `run.health_grpc` (Cloud Run's and Kubernetes' gRPC
-probes; Settings' "Health check" with h2c, `roll apps set --health-grpc acme.Orders`, or `.` for the
+probes; Settings' "Ask it the gRPC way", `roll apps set --health-grpc acme.Orders`, or `.` for the
 server as a whole). It's a unary `grpc.health.v1.Health/Check` for that service, over h2c, at start
 and every `health_every_s`, in place of `health_path`. It passes only on a 200, a `grpc-status` of
 0 and a `SERVING` status, with the answer read to 1 KiB. So a server that's up but `NOT_SERVING`
@@ -7002,8 +7032,8 @@ production, write elsewhere
 
 ## Following a tag
 
-An image service's environment can follow its tag (`follow_tag`; "Follow the tag" in the
-environment panel; `roll apps env --follow-tag true`), as Railway's image auto updates do:
+An image service's environment can follow its tag (`follow_tag`; Settings' "Follow its
+tag"; `roll apps env --follow-tag true`), as Railway's image auto updates do:
 every five minutes the owner asks the registry what the tag points at (a manifest `HEAD`
 through `Runtime::remote_digest`, no pull, with the service's registry login when it's that
 registry's, after the same public-address check a deploy makes) and compares it with the digest
@@ -7341,10 +7371,9 @@ field makes that visible, and gives a second region a home without a breaking ch
   summary in a list too), `region_from` (`environment`, `service` or `default`), `databases_in`
   (where the databases it links are, for those whose product says: a Postgres project's `region`,
   its `local` read as this deployment's), and `far_from_data` (one of them is elsewhere, which can't
-  happen with one region yet; the dashboard's line needs no change when it can).
-- **Where it shows.** The service's overview has one quiet line beside its URL ("This server ·
-  Postgres in This server"). Its environment's own size has a Region row, a select with one option,
-  disabled, with the hint "one region here". `roll apps list` has a region column, `roll apps env
+  happen with one region yet).
+- **Where it shows.** The dashboard shows none, as there's nothing to choose yet.
+  `roll apps list` has a region column, `roll apps env
   <env>` prints the region and `--region <id>` sets it (`--region ""` goes back to the service's),
   and `roll apps regions` lists them. No map, no flags.
 - **Later, on the fleet.** `available` lists each region whose ECS cluster and node pool exist,
@@ -7373,10 +7402,9 @@ database's allowlist (Railway's and Render's static outbound IPs, Fly's egress I
   stored, `apps.egress_ips.changed` (`data.ips`, `data.was`) goes to every project with services,
   once across nodes (the compare and the events are one write). A notification target asks for it;
   it isn't sent by default.
-- **Where it shows.** A web service's Settings → Networking has "Outbound IPs" with the list, a copy
-  button and "stable", or "not configured on this server (`ROLL_APPS_EGRESS_IPS`)". The
-  environment's outbound traffic block shows the same line, and "through its egress proxy" for a
-  closed environment. `roll apps egress-ips` (`--json`) lists them, and `roll apps env <env>` prints
+- **Where it shows.** Settings' "Where it calls from", under Network, has the list, a copy
+  button and whether they stay the same. `roll apps egress-ips` (`--json`) lists them, and
+  `roll apps env <env>` prints
   them.
 - **Later, on the fleet.** A NAT gateway with Elastic IPs per region (`source: "nat"`), the
   addresses read from the stack into `ROLL_APPS_EGRESS_IPS` at deploy time, so the contract stays
@@ -7440,13 +7468,13 @@ app installed and no roll code mirror. `git_source.rs` is the whole of it:
   one path segment (never `.`, `..` or `.git`), nothing is written over (a repeated name fails),
   symlinks are left out (a link out of the tree would build from the host), at most 100,000
   files and 64 levels; the pack is bounded by `code_git::Limits`. Submodules are left out unless
-  `build.submodules: true` (Vercel's, Netlify's, Render's; Settings' "Submodules", `roll apps set
+  `build.submodules: true` (Vercel's, Netlify's, Render's; Settings' "Get its submodules", `roll apps set
   --submodules true`): then each one `.gitmodules` names is fetched shallowly at the commit its
   gitlink pins, from its own URL (relative ones against the repository's; checked as a service's
   own URL is, through the same public-only client; the service's Git login only on the same host)
   and written at its path by the same rules, two levels deep at most and 32 in all
   (`api.rs::a_repos_submodules_come_from_roll_code_and_from_elsewhere`). Git LFS pointers are built as text
-  unless `build.lfs: true` (Settings' "Git LFS", `roll apps set --lfs true`): then each pointer's
+  unless `build.lfs: true` (Settings' "Get large files", `roll apps set --lfs true`): then each pointer's
   object is asked of the repository's LFS batch API (with the service's Git login), downloaded
   from the address it answers through the public-only client (an `https` one), checked against
   the pointer's sha256 and size as it streams, and written in the pointer's place, 2 GiB in all and
@@ -7466,7 +7494,7 @@ app installed and no roll code mirror. `git_source.rs` is the whole of it:
   as it is (deploys, the hook and the watch don't ask again); changing its source asks.
 - **Private repositories** on GitLab, Bitbucket, Gitea or any smart-HTTP host (Render's,
   Vercel's, Netlify's): the service's own login (`PUT …/git-login`, `git_login` when it's made,
-  `roll apps git-login`, Settings' "Private repository": a deploy token, an app password or an
+  `roll apps git-login`, Settings' "Login": a deploy token, an app password or an
   access token, or the name of the project's roll secret that holds it, read from its production
   secrets at each fetch so a rotated token, or one roll secrets issues per lease from the project's
   own GitHub App, just works and nothing is kept here; naming a secret is `deploy` in the
@@ -7486,7 +7514,7 @@ app installed and no roll code mirror. `git_source.rs` is the whole of it:
   with read access to contents), or roll's GitHub App (below).
 - **roll's GitHub App** (Vercel's GitHub integration; roll code's App, `GitHubApp` port in
   `integrations.rs`, rolld's `CodeGitHub`): `PUT …/services/{id}/github`, `roll apps github`, or
-  Settings' "GitHub App" connects a Git URL service on the App's host to the installation that
+  Settings' "GitHub" connects a Git URL service on the App's host to the installation that
   sees its repository. Then every fetch uses a short-lived installation token (no personal token
   held), and its deploys post commit statuses (`roll/apps/<service>/<env>`, as a roll code repo's
   do) and GitHub Deployments of each environment (Vercel's: made when a deploy starts,
@@ -7516,13 +7544,13 @@ app installed and no roll code mirror. `git_source.rs` is the whole of it:
 ## Volume backups
 
 A volume is backed up to object storage as a tar (`apps/volumes/<service>/<env>/<unix ms>.tar`),
-on demand (`POST …/volume/backups`, "Back up now" in the environment panel, `roll apps backups
+on demand (`POST …/volume/backups`, "Back up now" in Backups, `roll apps backups
 --now`) and on a schedule by its owner: once a day with the newest seven kept, or the volume's own
-`backups {every_hours, keep}` (Settings → Back up every / Backups kept; Fly's snapshot retention,
+`backups {every_hours, keep}` (Settings' "Backed up" and "Backups kept"; Fly's snapshot retention,
 Railway's schedules: every 1–168 hours, 0 for by hand only, and 1–90 kept, scheduled and by hand
 alike), as Railway's volume backups and Render's and Fly's snapshots. A restore can take another
-environment's backup of the service (`{from: "production"}`, the environment panel's "production's
-backups", `roll apps backups -e staging --from production --restore <id>`): staging seeded from
+environment's backup of the service (`{from: "production"}`, "Copy to another environment" in
+Backups, `roll apps backups -e staging --from production --restore <id>`): staging seeded from
 production's data, what staging had backed up first under its own name. Copying another
 environment's files needs reveal there for a scoped token, as copying its variables does. A throwaway busybox container with no
 network mounts the volume read-only and streams `tar c` into `Objects::upload`, so nothing holds
@@ -7881,9 +7909,9 @@ back through `AMQP_URL`, and a backup's export.
 ## Data tab
 
 A template database's rows without a client (Railway's Data tab, Heroku's Dataclips): a MySQL's or
-MongoDB's **Data** tab on its service page lists its tables or collections with their sizes, opens
-one in a table browser (Supabase's table editor, Railway's data view: sorted, filtered, 100 rows a
-page), and runs one read of your own from a small query box.
+MongoDB's **Data** on its service page lists its tables or collections with their sizes, opens
+one in a table browser (Supabase's table editor, Railway's data view: sorted, filtered, 100 rows at
+a time), and under "Queries" runs one read of your own.
 A RabbitMQ's lists its queues and their messages: it holds messages, not rows, and `roll apps
 proxy` reaches its management UI.
 
@@ -7892,13 +7920,14 @@ proxy` reaches its management UI.
   run on its owner. `roll apps data tables -s db` and `roll apps data query 'SELECT …' -s db`
   print them tab-separated; the MCP tools are `apps_template_tables` and `apps_template_query`.
 - **The table browser.** A table opens on its first 100 rows. A click on a column's header sorts by
-  it (ascending, descending, off; with Shift, a second and third column after it), the bar above
-  the grid adds filters (every one must match), and the pager moves 100 rows at a time ("rows
-  101–200 of ~12,400", the table's estimate from `…/tables` while nothing filters it; MySQL's read
+  it (ascending, then descending), and with Shift, a second and third column after it (`status,-created_at`
+  in the address). "Filter" adds filters (every one must match), and the next 100 rows come as the
+  end of these is reached, up to 2,000 ("200 of about 12,400
+  rows", the table's estimate from `…/tables` while nothing filters it; MySQL's read
   with `information_schema_stats_expiry = 0`, since MySQL otherwise keeps a table's count for a
   day, review 34, finding 3). It knows the
-  table, as Supabase's table editor does: each header shows its column's type under its name (a key
-  beside a primary key's), from the columns read's `fields` (MySQL's `column_type`, Postgres'
+  table, as Supabase's table editor does: it shows its rows or its columns, each column with its
+  type and whether it's a key, from the columns read's `fields` (MySQL's `column_type`, Postgres'
   `format_type`, the BSON types a collection's first 100 documents hold there). A filter offers what
   its column's type takes: a date or timestamp `before` and `after` (a date input; the server reads
   the date's digits and writes the literal itself, `DATE'…'`/`TIMESTAMP'…'` on MySQL, an untyped
@@ -7912,20 +7941,21 @@ proxy` reaches its management UI.
   `<` and `>`, and a nullable one is null and is not null (a column whose type isn't known, every
   one but the typed ones). A foreign key's cell is a link (`pg_constraint`, `KEY_COLUMN_USAGE`; one
   column of a composite key filters on that column alone) that opens the table it references
-  filtered to that value (`=` on the referenced column), through the same address; plain text
-  ("in <schema>.<table>, which this view can't open") when that table isn't in the tables list,
+  filtered to that value (`=` on the referenced column); plain text when that table isn't in the tables list,
   which holds only those the reader may read (MySQL's `information_schema`; a linked Postgres'
-  `has_table_privilege` and its schema's `USAGE`), unless the list was cut. The address keeps the table, its sort,
-  filters and page (`?tab=data&table=…&db=…&sort=…&where=…&page=…`, `pg=<ref>` for a linked
-  Postgres), so a view can be sent; Download (CSV or JSON) downloads the view from its first row.
+  `has_table_privilege` and its schema's `USAGE`), unless the list was cut. The address keeps the
+  table and its sort
+  (`place=data&table=…&sort=…`), never the filters, which would carry what somebody looked for;
+  a view's download (CSV or JSON) starts at its first row, and "Write this as a query" puts it in
+  Queries.
   Pages hold still (review 33, finding 7): every read ends its order with the table's primary
   key, or with none (a view) every column (Postgres' as their text), and MongoDB's with `_id`,
   read with the columns, so a row is never on two pages or none. A filter's `=` on a Postgres
   column is `pg_catalog`'s, so a `citext` column compares as text, case and all (its own `=`
-  would ignore case); a MySQL binary column, shown as `0x…`, compares as that text with `=`
+  would ignore case); a MySQL binary column, answered as `0x…`, compares as that text with `=`
   and `≠`; a MongoDB field is one of its collection's first 100 documents' (another is a 400
   saying so). The MySQL client reads in utf8mb4 (review 33, finding 6: without it the image's
-  latin1 showed every non-ASCII name and value as `?`). It's read-only, as the tab is. Nothing
+  latin1 showed every non-ASCII name and value as `?`). It's read-only. Nothing
   it runs is text the browser wrote: it sends `browse`
   (`{table, database | schema, sort, filters, offset}`) and roll builds the read
   (`apps-control/src/template_browse.rs`), every column one the table's columns read answers
@@ -7936,11 +7966,12 @@ proxy` reaches its management UI.
   `roll apps data browse users --sort created_at:desc --where 'plan = pro' --where 'created_at
   after 2026-01-01' --page 2` reads the same (`before`, `after`, `has key`, `is true`, `is false`).
 - **How it runs:** as a backup's dump does, an exec in the environment's live instance, woken
-  first as a shell's is (the tab says so where it reads), signed in as `roll_read`, never root. The reader's password and the query
+  first as a shell's is (the dashboard says so, and waits to be asked), signed in as `roll_read`,
+  never root. The reader's password and the query
   are in the exec's 0600 env file, the query on one line, reaching mysql on its stdin through the
   shell's own `printf` (its escapes three digits after `\0`, so a digit after a line break stays
   one); neither is ever on a command line.
-- **The reader account.** What keeps the tab read-only is the server's own grants, not parsing
+- **The reader account.** What keeps this read-only is the server's own grants, not parsing
   the query (review 25, finding 1: the `mysql` client and MySQL's lexer disagreed on where a `--`
   comment starts, and as root that ran any statement). In MySQL, `'roll_read'@'localhost'` has
   `SELECT, SHOW VIEW` on every schema and nothing else (no write, `FILE`, `PROCESS`, `SUPER` or
@@ -7950,8 +7981,9 @@ proxy` reaches its management UI.
   volume restore (`Template::reader`, `Apps::template_reader`); its password is a sealed variable of
   roll apps' own (`MYSQL_READ_PASSWORD`, `MONGO_READ_PASSWORD`), made the first time and kept
   through a rollback, as the server's other users are. Set anew, the next deploy gives the server
-  it. A database deployed before it has none until its next deploy: the tab answers 409 saying so,
-  and never reads as root instead. Reading every schema gives a `reveal` caller nothing more: the
+  it. A database deployed before it has none until its next deploy: a read answers 409 saying so (Data offers
+  "Deploy it once more"), and never reads as root instead. Reading every schema gives a `reveal`
+  caller nothing more: the
   variables' values (root's password too) are `reveal`.
 - **Reads only.** Neither takes a control character (below U+0020 but tab, line feed and carriage
   return, and DEL). MySQL takes one statement (a `;` only at its end) starting with `SELECT`,
@@ -7976,7 +8008,7 @@ proxy` reaches its management UI.
   combobox with a listbox to a screen reader. A table's columns come from `GET
   …/template/tables/{table}/columns` (`reveal`, since a collection's field names can be its data,
   as a map keyed by email's are; as `roll_read` like the tables, MongoDB's from its first 100
-  documents, whose keys alone the server sends), read once while the tab is open (a failed read
+  documents, whose keys alone the server sends), read once while the page is open (a failed read
   is asked again); without reveal the box still offers tables, keywords and operators. It isn't
   audited, as the tables aren't: it answers names, never rows (review 27 decided so).
 - **Permissions:** the tables are `read`; a query is `reveal`, as variables' values are (rows are
@@ -7993,8 +8025,8 @@ proxy` reaches its management UI.
   `apps_save_template_query`, `apps_update_template_query` and `apps_delete_template_query`, and
   `roll apps data saved` lists them (`roll apps data query --saved <id>`). A saved query's text
   can change (`PATCH …/queries/{q} {query}`, `apps_update_template_query`): checked as a save is,
-  sealed again, and audited as `audit.template.query_changed`, never with the text. In the tab,
-  editing a loaded query offers Update (in place) and Save as… (a new one). Only queries whose
+  sealed again, and audited as `audit.template.query_changed`, never with the text. In the dashboard, a
+  loaded query that was edited can be saved in place or as a new one. Only queries whose
   seal opens count toward the 100 (one mid key rotation is neither listed nor counted). A
   preview's `pv-` environment starts with none: they're kept per environment.
 - **A saved query's versions** (Dataclips keep a clip's history): a saved query has a `version`,
@@ -8008,9 +8040,9 @@ proxy` reaches its management UI.
   ran (`version`), a link's too, so what a link sent on a given day is in its activity and the
   query's history. The MCP tools `apps_template_query_versions` and `apps_template_query_version`
   read them (restoring is `apps_update_template_query` with that text); `roll apps data saved
-  versions <saved>`, `show-version <saved> <v>` and `restore <saved> <v>`. In the tab, a loaded
-  query that was edited shows "Edited N times · History": its versions with who and when, one's
-  text read-only on a click, and Restore.
+  versions <saved>`, `show-version <saved> <v>` and `restore <saved> <v>`. In the dashboard, a saved
+  query that was changed has "What it said before": its versions with who and when, one's
+  text on a click, and "Use this text".
 - **Downloads:** `format: "csv"` or `"json"` on `…/template/query` answers a file of up to 50,000
   rows and 50 MiB of the client's output (`limit` 1–50,000, all of them by default), written as
   mysql or mongosh prints them and never held whole (`template_stream.rs`: rows parsed as each
@@ -8025,10 +8057,11 @@ proxy` reaches its management UI.
   line or start a cell (review 27, finding 1): control characters, `"`, `,` and `;` as `\u{…}`, a
   `'` before a formula's first character, at most 100 characters; names are joined with ` | ` and
   parts with `. `, so the whole line is one cell (review 28), still unquoted so it starts with `#`. The run's 15 s covers the transfer too: what was read by then is the
-  answer, cut `stopped`. The Data tab's own table keeps 500 rows and 1 MiB. The CSV quotes every field, and a cell starting with `=`, `+`, `-`, `@`, a tab or a
+  answer, cut `stopped`. The dashboard's own table keeps 500 rows and 1 MiB. The CSV quotes every
+  field, and a cell starting with `=`, `+`, `-`, `@`, a tab or a
   carriage return gets a leading `'`, so a spreadsheet never runs it as a formula, unless it's
   wholly a plain number (`-12.50`, `+3e5`): a number is never a formula, and a `'` would make a
-  balance text that a SUM skips. The Data tab
+  balance text that a SUM skips. The dashboard
   downloads either; `roll apps data query --csv` prints the CSV.
 - **Links** to one saved query (Dataclips' links), made as `admin` with `…/queries/{q}/links
   {days?}` (7 days by default, 90 at most, 10 live a query), revoked with a `DELETE`, gone with
@@ -8057,11 +8090,11 @@ proxy` reaches its management UI.
   because it goes exactly when it must on any node: the query's edit, its deletion, the link's
   revocation or leak, its expiry and its environment's deletion delete it in the same write. A key
   rotation drops them all (they can be megabytes, so they aren't resealed). Running the saved
-  query in the Data tab is the admin's refresh (`?refresh=1` on the public route stays a 400): an
+  query in the dashboard is the admin's refresh (`?refresh=1` on the public route stays a 400): an
   answer that came back whole (not cut, not streamed) becomes each of its links' kept result, in
   one write, so the next read doesn't hit production again; one that was cut drops theirs, and
   one that failed leaves them. A kept result answers only the query's version that ran it. A run
-  of a query edited while it ran keeps nothing, the link's or the Data tab's: the keep checks, in
+  of a query edited while it ran keeps nothing, the link's or the dashboard's: the keep checks, in
   its write, that the query's `updated_at` is still the one the run read (review 27, finding 3; an
   edit always moves it on). Kept results are at most 16 MiB in a project, the
   project's oldest going first, and 256 MiB in all (a node's store; a fleet's shared catalog),
@@ -8075,9 +8108,10 @@ proxy` reaches its management UI.
   allows one more. A kept read is audited with `kept: true` once a minute a link, its `reads` the
   kept reads it stands for since the link's last such entry, so a link read in a loop adds one
   entry a minute, not one a read (the audit log is append-only, followed by webhooks and drains,
-  so an entry isn't counted up in place); the link's `reads` counts every one. In the Data tab, "Share link" offers "Refresh at most every"
-  read, minute, 5 minutes, hour or day, and each link's row says how long its result is kept;
-  `roll apps data link --max-age <s>`.
+  so an entry isn't counted up in place); the link's `reads` counts every one. In the dashboard, "Make
+  a link" asks how old
+  what it shows may be (always read again, up to a minute, 5 minutes, an hour or a day), and each
+  link's row says it; `roll apps data link --max-age <s>`.
 - **The last result while a link refreshes** (Dataclips always serve the last result and say how
   old it is): a read that would answer 409 (the database waking, unreachable or failing; the
   link's last read still running) or 429 for its floor (2 s between runs) answers the link's kept
@@ -8088,8 +8122,7 @@ proxy` reaches its management UI.
   `X-Roll-Result-At` as ever. It passes every check a fresh read does (the maker asked again,
   expiry, revocation, the query's version), is audited as a kept read with `stale`, and never
   refreshes what's kept; a failure is still never kept. The link's `stale_from` says when its last
-  read was such a result, and its row in the Data tab says "Serving a result from <time> while the
-  database wakes".
+  read was such a result, and its row in the dashboard says from when it was.
 - **A link acts at its maker's rights now** (review 26, finding 1; as roll secrets'
   `maker_reaches`): it keeps who made it (the operator, a token's grant, or a signed-in person),
   and every read asks again, through `integrations::LinkMakers`, which rolld answers with
@@ -8106,11 +8139,13 @@ proxy` reaches its management UI.
   make links there), never the query's text. At most once a link a day: when its maker was last
   told is kept on the link's row, so a holder reading it in a loop (60 a minute at most already)
   writes once a day, and the event goes in the same write. Its holder still gets the 404 of an
-  unknown link. In the Data tab its row says "Stopped …: <who> can no longer read this database";
+  unknown link. In the dashboard its row says it "Shows nothing while <who> can't read this database";
   a read that finds its maker able again clears it.
-- **Seeing and revoking links.** In the Data tab, a loaded saved query shows its live links (who
-  made each, when it expires; "Revoke") to whoever may list them (`admin`), and "Share link" makes
-  one for 7 days, its URL shown once with a copy button. `roll apps data links <saved>`, `roll
+- **Seeing and revoking links.** In the dashboard, a saved query shows its live links
+  (who made each, when it expires; "Stop") to whoever may list them (`admin`), and once it has run,
+  "Make a link"
+  makes one for a day, or 7, 30 or 90, its URL shown once with a copy button.
+  `roll apps data links <saved>`, `roll
   apps data link <saved> [--days N] [--max-age S]` (the URL printed once) and `roll apps data unlink <saved>
   <link>` do the same. Links aren't MCP tools (`no-tool.txt`: a standing credential for whoever
   holds it is a person's call).
@@ -8128,14 +8163,14 @@ that reads, takes no other query or parameter, is no link under another service'
 refused once its maker can't make it, revoked, leaked or expired, then deleted; a second read
 within `max_age` running nothing, an edit dropping it, and a run within the floor a 429);
 - **A linked roll Postgres** (Supabase's and Neon's table views, Heroku's Dataclips on Postgres).
-  A service that links a roll Postgres has a Data tab too, template or not: one row per linked
-  database, its name and the branch the environment reaches (its own with `data: "branch"`, which
-  `Environment.data.branches` now names by `branch` id and `name`, else the main one), "Open in
-  Postgres" (`/dashboard/databases?project=<ref>&branch=<id>`: the console on that branch) and
-  "Query (read-only)". A database the viewer can't read keeps only its link out.
+  A service that links a roll Postgres has **Queries** on its page, template or not: the same
+  query box on the branch the environment reaches (its own with `data: "branch"`, which
+  `Environment.data.branches` now names by `branch` id and `name`, else the main one), a choice of
+  database where it links several, and a way to the Postgres' own page, where its tables are. A
+  database that may be asleep is asked for its names only once somebody says so.
 - **Saved queries, links and history on a linked Postgres** (Heroku's Dataclips, review 29). That
-  query box is the template's: Save, Saved, Recent, Share link, History and CSV or JSON downloads,
-  the same components. Every route above takes a `source`: `template` (the default, so nothing
+  query box is the template's: Save, "Saved", "You ran before", links, versions and CSV or JSON
+  downloads, the same components. Every route above takes a `source`: `template` (the default, so nothing
   before changes) or `pg:<ref>`, a roll Postgres the service links. `POST …/template/query
   {query | saved, source: "pg:<ref>"}` runs the SQL through roll Postgres' own `POST
   /v1/endpoints/{id}/query` with `read_only` (a role made for it that reads the app's tables, as
@@ -8178,7 +8213,7 @@ within `max_age` running nothing, an edit dropping it, and a run within the floo
   can't read the database, through a fake of roll Postgres' route;
   `a_linked_postgres_lists_its_tables_and_columns_as_the_caller` reads its tables and a table's
   columns there as a person.
-- **Recent: each person's own queries.** The Data tab keeps the last 50 reads each person ran in an
+- **"You ran before": each person's own queries.** roll keeps the last 50 reads each person ran in an
   environment of a template service, or on each linked Postgres there (`?source=pg:<ref>`; Supabase
   keeps each person's recent runs): a `POST
   …/template/query` without `format`, by a person (signed in, or with their own token, so `roll
@@ -8441,8 +8476,8 @@ search in `rolld/tests/secrets.rs::an_apps_drain_appends_to_its_own_search_data_
 the dashboard's Edit has the switch): beside its logs' stream the drain gets
 `metrics-roll.apps.otel-<namespace>`, a time series data stream with the same retention, and its
 key appends to both.
-- **What goes:** each minute an environment ran, as its meter writes it (the Metrics tab's
-  numbers, within about 10 s of the minute's end), as gauges:
+- **What goes:** each minute an environment ran, as its meter writes it (Numbers'
+  own, within about 10 s of the minute's end), as gauges:
   `roll_apps_requests_per_minute`, `roll_apps_errors_per_minute` (5xx answers),
   `roll_apps_latency_p50_ms`, `_p95_ms` and `_p99_ms` (only a minute with requests),
   `roll_apps_cpu_cores` (cores used on average), `roll_apps_memory_bytes`, `roll_apps_instances`,
@@ -8600,9 +8635,8 @@ row is `roll up` of a two-file Node app against a real rolld, timed with curl ov
   memory on the host (roll's cost, not billed) for `sleep_after` (10 minutes by default).
 - The service page follows `GET …/changes` (server-sent ticks from the owner: a deploy's steps
   and end, every audited change, and its instances' states, compared in memory each second) and
-  reads the service again 250 ms after a burst of them; while that stream is up it polls once a
-  minute as a safety net instead of every 3 s during a deploy and every 15 s otherwise, and
-  nothing at all while the tab is hidden.
+  reads the service again 300 ms after a burst of them; while that stream is up it polls every
+  30 s as a safety net instead of every 5 s, and nothing at all while it's hidden.
 - An environment's read (the dashboard's every few seconds) worked out `needs_deploy` each
   time: every variable decrypted and every link resolved, then the fingerprint. It's cached per
   environment, keyed by the active deployment and a generation every settings, variables, link
@@ -8687,7 +8721,7 @@ framework, its own Dockerfile), at most 20. New service asks for them once per r
 (`POST /v1/apps/plan {roots: true}`) and offers each as a root directory, and a Git URL's plan
 shows before its first build (`an_app_in_a_js_workspace_builds_from_the_repo_root`).
 
-**Drop a folder to deploy it** (Netlify Drop): an upload service's Deployments tab takes a folder
+**Drop a folder to deploy it** (Netlify Drop): an upload service's Deployments takes a folder
 dropped on it (or chosen), bundles it in the browser exactly as `roll up` does (`lib/bundle.ts`:
 the `roll-bundle-1` tar, gzipped with `CompressionStream`, `.git`, `node_modules`, build output
 and `.env` files left out, at most 256 MiB) and posts it to `…/deploys` as an upload: a static
@@ -8776,7 +8810,7 @@ so the next step (a Dockerfile, the root directory) is plain.
   Angular app without `@angular/ssr` in angular.json's `outputPath` + `/browser`) are provider
   `static` on busybox httpd; one with a client-side router is a single-page app ("Single-page
   apps"). `build.output` (Netlify's publish directory, Vercel's output directory; Settings'
-  "Output directory", `[app] output`, `roll apps set --output`) says where the files are,
+  "Output folder", `[app] output`, `roll apps set --output`) says where the files are,
   whatever was detected: a Node app with one is built and that directory served. Without it,
   netlify.toml's `[build] publish` or vercel.json's `outputDirectory` does, for a static build or
   an app with no server framework (a Next.js app's netlify.toml publishes `.next`, which isn't a
@@ -8835,7 +8869,7 @@ so the next step (a Dockerfile, the root directory) is plain.
   node that built untrusted code prunes BuildKit's cache once (`docker builder prune`).
 - **Deploy without the cache** (Render's "Clear build cache & deploy"): `POST …/deploys
   {no_cache: true}`, `roll deploy --no-cache`, `roll up --no-cache` (`X-Roll-No-Cache: 1`),
-  or Settings → Build. The build runs with `--no-cache --pull` (CodeBuild: without
+  or "Build without the cache" beside Deploy. The build runs with `--no-cache --pull` (CodeBuild: without
   `--cache-from`, and writes the registry cache afresh) and the service gets a new cache-mount
   namespace, so the dependency caches start empty for it and every build after it. A deploy of an
   image has no build: 400.
@@ -9087,7 +9121,7 @@ site"), and it put items 1–3 first.
 2. **Tidy.**
    - *With roll MCP's owner:* whether an environment's public HTML (`snippets`, `pages`, `maintenance` in `PUT …/environments/{env}`) counts as text that lands outside, as the status page does, by body field like `admin_if_field`, or why it doesn't in docs/mcp.md (review 33, finding 8), and `Store::deploys_publicly(repo)` (a production that follows the repo with no access restriction) for its `public-repo` resolver (docs/mcp-next.md item 7; review 34, finding 5). The drain's `POST` is marked now, as its `PATCH` was.
    - *With roll previews' owner:* one `no_forwarding()` for both. roll previews' (`runtime::no_forwarding`) and roll apps' (`runtime::docker::no_forwarding`, which asks the Docker daemon since review 32) are two copies of one rule: share it through a crate both use, and pass `--ipv6=false` on apps' networks too.
-   - Review 31's loose ends. A saved Postgres query of two statements, saved before roll Postgres' `read_only` took one statement a call, fails on every read: mark its links stopped with a third reason (`query`), or say so once in the Data tab. Resolve a production deploy's revision once and deploy the sha `is_branch_head` saw. Name builders and their networks per home, so two rollds on one host with one project never share one. Refuse making a current mirror or split target ephemeral, or check the target at proxy time. `data.link_stopped`'s `maker` says a display name or "a token", never the kept form.
+   - Review 31's loose ends. A saved Postgres query of two statements, saved before roll Postgres' `read_only` took one statement a call, fails on every read: mark its links stopped with a third reason (`query`), or say so once in the dashboard. Resolve a production deploy's revision once and deploy the sha `is_branch_head` saw. Name builders and their networks per home, so two rollds on one host with one project never share one. Refuse making a current mirror or split target ephemeral, or check the target at proxy time. `data.link_stopped`'s `maker` says a display name or "a token", never the kept form.
 3. *Decided 2026-12-08 (reversible); phase 3 waits on the user: where roll's compute images are published. Roll apps' thread builds the pooled URL ([docs/postgres/pooled-url.md](../postgres/pooled-url.md), "Decided").* **A pooled `DATABASE_URL`** (Neon's pooler, Supabase's Supavisor, Heroku's Connection Pooling, Render's pooling since 2026-06, Railway's one-click PgBouncer).
    - A compute has `max_connections` 200, and `DATABASE_URL` reaches it one to one. So an autoscaled web service, its workers and its cold starts run out in the first week; pg-proxy routes `<id>-pooler` to the compute's PgBouncer since #2317, but no link hands that URL out yet.
    - Phase 2b is on main (#2317) behind `ROLL_PG_POOLER` (off): PgBouncer in each compute on roll's image (`deploy/postgres`), its logins through a lookup the pg-engine coordinator set the rules for, and pg-proxy routing `<id>-pooler` to it. Phase 2's relay in rolld is deleted ([docs/postgres/pooled-url.md](../postgres/pooled-url.md), "Built (phase 2b)").

@@ -51,7 +51,8 @@ export const OPS = ["=", "≠", ">", "<", "≥", "≤", "contains", "is null", "
 export type Op = (typeof OPS)[number];
 export type Filter = { column: string; op: Op; value: string };
 export type Sort = { column: string; desc: boolean };
-export type View = { term: string; filters: readonly Filter[]; sort: Sort | null };
+/** `sort`: by which columns, the first one first. By none it's as usual. */
+export type View = { term: string; filters: readonly Filter[]; sort: readonly Sort[] };
 
 /** Characters of a value that are read for its cell: a column can hold megabytes. One more says there's more. */
 export const CELL = 200;
@@ -98,7 +99,7 @@ const QUICK = 64 << 20;
 function restOf(t: Table, { term, filters, sort }: View, names: Names) {
   const where = [...filters.map((f) => condition(f, names)), ...(term.trim() ? [`t::text ilike ${like(term.trim())}`] : [])];
   const usual = usualSort(t);
-  const order = (sort ? [sort] : usual && usual.column !== t.key[0] ? [usual] : t.key.map((column) => ({ column, desc: true }))).map(({ column, desc }) => {
+  const order = (sort.length ? sort : usual && usual.column !== t.key[0] ? [usual] : t.key.map((column) => ({ column, desc: true }))).map(({ column, desc }) => {
     // An index reads backwards only as it is: "nulls last" would sort the whole table again.
     const last = desc && !t.key.includes(column) && t.rows !== null && t.rows <= SORTABLE;
     return names.column(column) + (desc ? " desc" : "") + (last ? " nulls last" : "");

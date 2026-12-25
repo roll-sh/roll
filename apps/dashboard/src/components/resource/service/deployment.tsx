@@ -10,7 +10,7 @@ import { calledBy, type Deploy } from "./data";
 import { keptOf, type Desk } from "./desk";
 import { listed, titleOf, under } from "./model";
 import { At, useNow } from "./parts";
-import { sentence, sha, span, stamp, whole, whyFailed } from "./words";
+import { ago, sentence, sha, span, stamp, whole, whyFailed } from "./words";
 
 /** Asked for once somebody opens it, and again while it's on its way. Kept nowhere else. */
 function useAsked<T>(ask: () => Promise<T>, by: unknown[], every?: number | null) {
@@ -303,8 +303,14 @@ function save(name: string, of: unknown, type = "application/json") {
 function Holes({ desk: { app }, d }: { desk: Desk; d: Deployment }) {
   const { value, error, again } = useAsked<Vulnerability[]>(() => appsApi.vulnerabilities(app.id, app.name, d.id).then((r) => r.vulnerabilities), [d.id]);
   if (!value) return error ? <Failed what="them" error={error} again={async () => again()} /> : <Wait />;
+  const { critical, high, medium, low, unknown, fixable, scanner, scanned_at } = d.vulnerabilities!;
+  const all = critical + high + medium + low + unknown;
   return (
     <>
+      <p>
+        {all > 0 && `${fixable || "None"} of ${all} ${fixable === 1 ? "has" : "have"} a fix. `}
+        Checked with {scanner} <At ms={scanned_at}>{ago(scanned_at)}</At>.
+      </p>
       <ul className="ap-holes">
         {value.map((v) => (
           <li key={v.id + v.package + v.target} data-tone={v.severity === "critical" ? "bad" : undefined}>

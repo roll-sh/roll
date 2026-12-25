@@ -4,12 +4,28 @@ import type { Crash } from "./model";
 
 /** What's read: what the app prints, what it's asked, how it was built, or its errors put together. */
 export type Kind = "output" | "requests" | "build" | "errors";
-/** What's left of it: one word in the address, and what it asks of the server. */
+/** What's left of it: one word in the address, and what it asks of the server. The most used first; `apart` begins the other group. */
 export const only = {
-  output: { warnings: { name: "Warnings and errors", ask: { level: "warn" } }, errors: { name: "Only errors", ask: { level: "error" } }, stderr: { name: "Only stderr", ask: { stream: "stderr" } }, roll: { name: "What roll says", ask: { stream: "system" } } },
-  requests: { failed: { name: "Failed, 5xx", ask: { status: "5xx" } }, refused: { name: "Refused, 4xx", ask: { status: "4xx" } }, slow: { name: "Slower than 1 s", ask: { min_ms: 1000 } }, turned: { name: "Turned away by roll", ask: { by: "any" } } },
+  output: {
+    warnings: { name: "Warnings and errors", ask: { level: "warn" } },
+    errors: { name: "Only errors", ask: { level: "error" } },
+    info: { name: "Info and worse", ask: { level: "info" } },
+    debug: { name: "Debug and worse", ask: { level: "debug" } },
+    stdout: { name: "Only stdout", ask: { stream: "stdout" }, apart: true },
+    stderr: { name: "Only stderr", ask: { stream: "stderr" } },
+    roll: { name: "What roll says", ask: { stream: "system" } },
+  },
+  requests: {
+    failed: { name: "Failed, 5xx", ask: { status: "5xx" } },
+    refused: { name: "Refused, 4xx", ask: { status: "4xx" } },
+    fine: { name: "Answered, 2xx", ask: { status: "2xx" } },
+    turned: { name: "Turned away by roll", ask: { by: "any" } },
+    over500ms: { name: "Slower than 500 ms", ask: { min_ms: 500 }, apart: true },
+    slow: { name: "Slower than 1 s", ask: { min_ms: 1000 } },
+    over5s: { name: "Slower than 5 s", ask: { min_ms: 5000 } },
+  },
 } as const;
-export type Narrow = { level?: "warn" | "error"; stream?: string; status?: string; min_ms?: number; by?: string };
+export type Narrow = { level?: "warn" | "error" | "info" | "debug"; stream?: string; status?: string; min_ms?: number; by?: string };
 export const narrowOf = (kind: Kind, word: string | undefined): Narrow => (word && (only as Record<string, Record<string, { ask: Narrow }>>)[kind]?.[word]?.ask) || {};
 
 const sourceOf = { output: "runtime", requests: "http", build: "build", errors: "runtime" } as const;
@@ -98,6 +114,10 @@ export function withEnds(entries: readonly Entry[], crashes: readonly Crash[]): 
   }
   return all;
 }
+
+/** What's shown as a file, the oldest first and without colours: as a terminal has it, or each line as the API answers it, one object a line. How a process ended is this page's own, so it isn't in the second. */
+export const asText = (entries: readonly Entry[]) => [...entries].reverse().flatMap((e) => [`${new Date(e.line.t).toISOString()} ${e.line.instance ?? "-"} ${e.line.text}`, ...e.more.map((m) => m.text)]).join("\n") + "\n";
+export const asJson = (entries: readonly Entry[]) => [...entries].reverse().flatMap((e) => (e.ended ? [] : [e.line, ...e.more])).map((l) => JSON.stringify(l) + "\n").join("");
 
 /** Whether what somebody types is in it: every word, `"a phrase"`, `-without`, or a field as `user:42`. */
 export function finds(typed: string): (e: Entry) => boolean {

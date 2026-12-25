@@ -49,7 +49,7 @@ export function useFigures(desk: Desk) {
   const close = useClose(desk);
   const day = useUsual(at, began);
   const usual = close ?? day;
-  const window = useWindow(asked, usual);
+  const window = useWindow(asked, usual, "90d");
   const heard = useSeries(at, window, app.site);
   const alerts = app.service.value?.run.alerts;
   const first = useMemo(() => Math.min(...[...livesOf(app.deploys.value ?? []).values()].map((l) => l.from)), [app.deploys.value]);
@@ -62,7 +62,7 @@ export type Figures = ReturnType<typeof useFigures>;
 /** How long the chart is, in the top row. */
 export function HowLong({ desk, figures: { at, usual, window, began } }: { desk: Desk; figures: Figures }) {
   if (!at) return null;
-  return <Ranges {...window} since={began} ahead={(range) => numbersAhead(at, { range })} pick={({ range, to }) => desk.go({ to: null, at: null, ...(to === undefined && { range: range === usual ? null : range }) })} />;
+  return <Ranges {...window} most="90d" since={began} ahead={(range) => numbersAhead(at, { range })} pick={({ range, to }) => desk.go({ to: null, at: null, ...(to === undefined && { range: range === usual ? null : range }) })} />;
 }
 
 /** What it's asked and what that takes, with every deploy where it went live. */

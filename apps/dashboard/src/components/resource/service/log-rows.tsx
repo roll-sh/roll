@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, UnfoldVertical } from "lucide-react";
 import { TraceWaterfall } from "@/components/apps/metrics";
 import { appsApi, formatMs, type AccessLine } from "@/lib/apps-api";
 import { noticeFailed, showNotice } from "@/lib/notice";
@@ -27,11 +27,15 @@ const BY: Record<NonNullable<AccessLine["by"]>, string> = {
   unavailable: "Nothing running could answer",
 };
 
-type Rows = { desk: Desk; entries: readonly Entry[]; /** From more than one deployment. */ several: boolean; crash?: Crash; /** From more than one instance. */ many: boolean; older: boolean; asking: boolean; earlier: () => Promise<void> };
-export function Rows({ desk, entries, several, crash, many, older, asking, earlier }: Rows) {
+type Rows = { desk: Desk; entries: readonly Entry[]; /** From more than one deployment. */ several: boolean; crash?: Crash; /** From more than one instance. */ many: boolean; older: boolean; asking: boolean; earlier: () => Promise<void>; /** What stands around a line, where only some of them are here. */ around?: (t: number) => void };
+export function Rows({ desk, entries, several, crash, many, older, asking, earlier, around }: Rows) {
   const [pages, setPages] = useState(1);
   const latest = useRef(desk);
-  useEffect(() => void (latest.current = desk));
+  const near = useRef(around);
+  useEffect(() => {
+    latest.current = desk;
+    near.current = around;
+  });
   const shown = entries.slice(0, some * pages);
   const all = desk.app.deploys.value ?? [];
   // Why it ended is most likely in the last thing that went wrong before it.
@@ -54,6 +58,7 @@ export function Rows({ desk, entries, several, crash, many, older, asking, earli
               many={many}
               opened={e.key === cause}
               desk={latest}
+              around={around && near}
             />
           );
         })}
@@ -75,12 +80,14 @@ export function Rows({ desk, entries, several, crash, many, older, asking, earli
   );
 }
 
-type RowProps = { entry: Entry; /** Said over it: another day, another deployment. */ over?: string; many: boolean; opened: boolean; desk: { current: Desk } };
+type RowProps = { entry: Entry; /** Said over it: another day, another deployment. */ over?: string; many: boolean; opened: boolean; desk: { current: Desk }; around?: { current: Rows["around"] } };
 const Row = memo(
-  function Row({ entry: e, over, many, opened, desk }: RowProps) {
+  function Row({ entry: e, over, many, opened, desk, around }: RowProps) {
     const [open, setOpen] = useState(opened);
     const { line, more, request } = e;
     const tone = isBad(e) ? "bad" : line.level === "warn" ? "warn" : line.stream === "system" ? "roll" : undefined;
+    // Most say it in their first words.
+    const warns = tone === "warn" && !/\bwarn/i.test(line.text.slice(0, 40));
     const body = request ? <Asked r={request} /> : <span className="ap-text">{line.text}</span>;
     return (
       <li data-tone={tone} data-ended={e.ended || undefined}>
@@ -92,6 +99,7 @@ const Row = memo(
           {many && (
             <i title={line.instance ?? undefined}>{line.instance?.replace(/^ins_/, "").slice(0, 5)}</i>
           )}
+          {warns && <em className="ap-warns">warning</em>}
           {more.length || request ? (
             <button type="button" aria-expanded={open} onClick={() => !getSelection()?.toString() && setOpen(!open)}>
               {body}
@@ -101,13 +109,18 @@ const Row = memo(
           ) : (
             body
           )}
+          {around && (
+            <button type="button" className="ap-around" title="The lines around it" aria-label="The lines around it" onClick={() => around.current?.(line.t)}>
+              <UnfoldVertical />
+            </button>
+          )}
         </div>
         {open && more.length > 0 && <pre>{more.map((m) => m.text).join("\n")}</pre>}
         {open && request && <Request r={request} entry={e} desk={desk.current} />}
       </li>
     );
   },
-  (a, b) => a.entry.key === b.entry.key && a.entry.more.length === b.entry.more.length && a.over === b.over && a.many === b.many && a.opened === b.opened,
+  (a, b) => a.entry.key === b.entry.key && a.entry.more.length === b.entry.more.length && a.over === b.over && a.many === b.many && a.opened === b.opened && a.around === b.around,
 );
 
 function Asked({ r }: { r: AccessLine }) {
