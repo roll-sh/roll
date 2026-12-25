@@ -12,12 +12,12 @@ to <out.jsonl> with everything to repeat it, in a bucket:
 server's log names the statement. A server that doesn't come back within 30 s ends the shard (`dead`).
 """
 import collections, json, os, random, re, sys, time
-import ctes, gen, leaks, passed, wider
+import ctes, everyday, gen, leaks, passed, wider
 from gen import settings, quote
 from pgc import Conn, Gone
 
 PG = int(os.environ["RANDOM_QUERIES_PG"])
-KINDS = {"passed": passed, "nested": passed, "ctes": ctes, "images": ctes.Images, "leaks": leaks, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
+KINDS = {"everyday": everyday, "passed": passed, "nested": passed, "ctes": ctes, "images": ctes.Images, "leaks": leaks, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
 NUM = re.compile(r"-?\d+\.\d*?0*$")
 PGSETS = ["SET enable_self_join_elimination = off", "SET enable_hashjoin = off; SET enable_hashagg = off", "SET enable_mergejoin = off; SET enable_sort = off", "SET enable_nestloop = off; SET enable_indexscan = off",
           "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off"]
@@ -71,6 +71,15 @@ def modes(q, r):
     if q.dml:
         w = lambda k: f"BEGIN; {q.render(k)}; {q.dml}; ROLLBACK"
         return [("simple", d, [(w(0), 0)]), ("simple", s, [(w(0), 0)])]
+    if "everyday" in q.tags:
+        # (Plain queries under the default settings: more of them, not each in more ways.)
+        out, text, used = [("simple", "RESET ALL", [(q.render(0), 0)])], *q.prepared()
+        if q.params and r.random() < .5:
+            ex = lambda k: "EXECUTE s1" + (" (" + ", ".join(quote(q.params[i][1][k]) for i in used) + ")" if used else "")
+            out.append(("auto", f"RESET ALL; DEALLOCATE ALL; PREPARE s1 AS {text}", [(ex(k), k) for k in (0, 1)]))
+        elif r.random() < .25:
+            out.append(("simple", d + "; " + s, [(q.render(0), 0)]))
+        return out
     out = [("simple", d, [(q.render(0), 0)]), ("simple", s, [(q.render(0), 0)] + ([(q.render(1), 1), (q.render(0), 0)] if q.params else []))]
     s2 = "; ".join(settings(r))
     x = r.random()
