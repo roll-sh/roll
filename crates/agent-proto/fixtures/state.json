@@ -1087,7 +1087,11 @@
               "price_usd": 0.001184
             }
           },
-          "stopped_reason": "idle"
+          "stopped_reason": "idle",
+          "disk": {
+            "gb": 32,
+            "max_gb": 100
+          }
         },
         "appearance": {
           "color": "violet",
@@ -1640,7 +1644,11 @@
               "price_usd": 0.001184
             }
           },
-          "stopped_reason": "owner"
+          "stopped_reason": "owner",
+          "disk": {
+            "gb": 32,
+            "max_gb": 100
+          }
         },
         "appearance": {
           "role": "eval box"
@@ -2187,6 +2195,10 @@
             "stopped": {
               "price_usd": 0.001184
             }
+          },
+          "disk": {
+            "gb": 32,
+            "max_gb": 100
           }
         },
         "appearance": {

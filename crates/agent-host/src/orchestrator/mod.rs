@@ -446,6 +446,7 @@ impl Host {
         projects::spawn_puller(Arc::downgrade(&host));
         settle::spawn_sweeper(Arc::downgrade(&host));
         whole_diff::spawn_counting(Arc::downgrade(&host));
+        disk::spawn_keeper(Arc::downgrade(&host));
         Ok(host)
     }
 

@@ -50,7 +50,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-pub use agent_proto::SandboxTier as Tier;
+pub use agent_proto::{SandboxDisk as Disk, SandboxTier as Tier};
 pub use billing::{Namespaces, PlanLimit, ROLL_ACCOUNT};
 
 /// A size owners pick.
@@ -76,6 +76,11 @@ impl Size {
 
     pub fn vm(name: &str, cpu: u32, memory_gb: u32, disk_gb: u32) -> Size {
         Size { tier: Tier::Vm, ..Size::new(name, cpu, memory_gb, disk_gb) }
+    }
+
+    /// The largest disk it may have, whatever its plan.
+    pub fn max_disk_gb(&self) -> u32 {
+        roll_billing::machines::max_disk_gb(u64::from(self.memory_gb) * 1024)
     }
 
     fn same_shape(&self, other: &Size) -> bool {
@@ -480,7 +485,7 @@ impl SandboxConfig {
         }
         if backend == Some("machines") {
             for s in &sizes {
-                let max = roll_billing::machines::max_disk_gb(u64::from(s.memory_gb) * 1024);
+                let max = s.max_disk_gb();
                 if s.disk_gb > max {
                     anyhow::bail!("size {} has a {} GB disk; on roll's machines {} GB of memory takes up to {max} GB", s.name, s.disk_gb, s.memory_gb);
                 }
@@ -646,6 +651,21 @@ pub struct BackendImage {
     pub pending: bool,
 }
 
+/// What one look at a sandbox's backend finds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub state: BackendState,
+    pub image: Option<BackendImage>,
+    /// Its disk now, where that can change.
+    pub disk: Option<Disk>,
+}
+
+impl From<BackendState> for Seen {
+    fn from(state: BackendState) -> Seen {
+        Seen { state, image: None, disk: None }
+    }
+}
+
 /// Where sandboxes run. Every call is idempotent: the reconciler repeats them.
 #[async_trait]
 pub trait SandboxBackend: Send + Sync {
@@ -689,8 +709,13 @@ pub trait SandboxBackend: Send + Sync {
         Ok(())
     }
     /// Read the actual image with the state, including for sandboxes made before it was recorded.
-    async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
-        Ok((self.status(backend_id).await?, None))
+    async fn inspect(&self, backend_id: &str) -> Result<Seen, BackendError> {
+        Ok(self.status(backend_id).await?.into())
+    }
+    /// Make its disk `gb` (never smaller than it is) and let it grow by itself up to `max_gb`; what
+    /// isn't given stays. At once, under what runs on it.
+    async fn resize_disk(&self, _backend_id: &str, _gb: Option<u32>, _max_gb: Option<u32>) -> Result<Disk, BackendError> {
+        Err(BackendError::Ours("This sandbox's disk can't change its size.".into()))
     }
     /// Move to the configured image, keeping the home and restarting only a running sandbox.
     async fn update_image(&self, _backend_id: &str, _spec: &SandboxSpec, _running: bool) -> Result<BackendImage, BackendError> {

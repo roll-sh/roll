@@ -722,6 +722,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("start_agent_sandbox", "POST", "/v1/code/agents/{owner}/sandboxes/{id}/start"),
     ("stop_agent_sandbox", "POST", "/v1/code/agents/{owner}/sandboxes/{id}/stop"),
     ("update_agent_sandbox", "POST", "/v1/code/agents/{owner}/sandboxes/{id}/update"),
+    ("resize_agent_sandbox_disk", "POST", "/v1/code/agents/{owner}/sandboxes/{id}/disk"),
     ("delete_agent_sandbox", "DELETE", "/v1/code/agents/{owner}/sandboxes/{id}"),
     ("get_agent_sandbox_usage", "GET", "/v1/code/agents/{owner}/sandboxes/usage"),
     ("list_ci_runs", "GET", "/v1/code/repos/{owner}/{repo}/ci/runs"),
@@ -1758,6 +1759,7 @@ fn every_tool() -> Vec<Value> {
         tool("start_agent_sandbox", "Start a sandbox", "Start the sandbox at its running rate. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
         tool("stop_agent_sandbox", "Stop a sandbox", "Interrupt running work and stop running charges. Storage may still cost money. A command starts it again. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
         tool("update_agent_sandbox", "Update a sandbox image", "Apply the current image, discarding processes or the sleep checkpoint. Keeps files and size. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
+        tool("resize_agent_sandbox_disk", "Change a sandbox's disk", "Make its disk larger now (gb; never smaller), or set how large it gets by itself as it fills up (max_gb), up to its disk_limit_gb. Nothing running on it stops. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)"), "gb": { "type": "integer", "minimum": 1 }, "max_gb": { "type": "integer", "minimum": 1 } }), &["owner", "sandbox"], false),
         tool("delete_agent_sandbox", "Delete a sandbox", "Permanently remove the sandbox, its machine and disk. In a bot chat the person approves first.", json!({ "owner": owner.clone(), "sandbox": s("A sandbox id (sbx_…)") }), &["owner", "sandbox"], false),
         tool(
             "get_agent_sandbox_usage",
@@ -3115,6 +3117,11 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
                 "update_agent_sandbox" => c.post(&format!("{base}/update"), json!({})).await,
                 _ => c.delete(&base).await,
             })
+        }
+        "resize_agent_sandbox_disk" => {
+            let owner = c.owner(args)?;
+            let sbx = str_arg(args, "sandbox").ok_or_else(|| fail("sandbox is required (sbx_…)"))?;
+            pass(c.post(&format!("/v1/code/agents/{}/sandboxes/{}/disk", seg(owner), seg(sbx)), body_of(args, &["owner", "sandbox"])).await)
         }
         "get_agent_sandbox_usage" => {
             let owner = c.owner(args)?;

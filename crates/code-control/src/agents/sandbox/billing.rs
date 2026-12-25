@@ -23,7 +23,7 @@
 //!
 //! [`SandboxBackend::bills_accounts`]: super::SandboxBackend::bills_accounts
 
-use super::store;
+use super::store::{self, SandboxRow};
 use crate::Code;
 use roll_workspace::Namespace;
 use serde::{Deserialize, Serialize};
@@ -214,6 +214,30 @@ impl Code {
                 None
             }
         }
+    }
+
+    /// The largest disk sandbox `s` may have: its memory's, and its plan's where roll billing
+    /// charges for it.
+    pub(crate) fn sandbox_disk_limit(&self, s: &SandboxRow) -> u32 {
+        let most = s.size.max_disk_gb();
+        let Some(billing) = self.sandboxes.billing.get() else { return most };
+        let account = match &s.account {
+            Some(a) => Ok(a.clone()),
+            None => self.sandbox_account(&s.owner_id, s.project.as_deref()),
+        };
+        match account.and_then(|a| billing.quotas_of(&a).map_err(|e| e.to_string())) {
+            Ok(q) => q.max_disk_gb.map_or(most, |gb| gb.min(most)).max(s.size.disk_gb),
+            Err(e) => {
+                tracing::warn!(sandbox = %s.id, error = %e, "asking roll billing for a plan's largest disk");
+                most
+            }
+        }
+    }
+
+    /// `disk` of sandbox `s` growing no further than its plan lets it: the fleet knows an account's
+    /// quota, but says only what the machine itself may grow to.
+    pub(crate) fn within_plan(&self, s: &SandboxRow, disk: super::Disk) -> super::Disk {
+        super::Disk { max_gb: disk.max_gb.min(self.sandbox_disk_limit(s)).max(disk.gb), ..disk }
     }
 
     /// Roll billing makes `account` (on `free`) and sets its quotas at machines, if it hasn't yet:

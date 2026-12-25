@@ -257,6 +257,7 @@ Repos are `"owner/repo"`. Changes are `"chg_…"` or `"owner/repo#N"`, and work 
 | `test_agent_automation` | what a spec would do with an event, saving and running nothing | `POST …/automations/test` |
 | `list_agent_sandboxes`, `get_agent_sandbox_usage` | the owner's sandboxes, sizes, rates, limits and a month's usage | `GET /agents/{owner}/sandboxes`, `GET …/usage` |
 | `create_agent_sandbox`, `start_agent_sandbox`, `stop_agent_sandbox` | create with an explicit size and optional name, start or stop one. Storage charges can continue while stopped | `POST /agents/{owner}/sandboxes`, `POST …/{id}/start`, `POST …/{id}/stop` |
+| `resize_agent_sandbox_disk` | make its disk larger now, or set how large it gets by itself | `POST …/{id}/disk` |
 | `update_agent_sandbox`, `delete_agent_sandbox` | change the image (discarding running processes or a sleep checkpoint), or delete the machine and disk | `POST …/{id}/update`, `DELETE …/{id}` |
 | `get_change_runs` | a change's CI runs at its head: each check's decision, outcome (exit code, or why it couldn't run and whose), summary, timings and cost; the failed ones listed | `GET /changes/{id}/runs` |
 | `list_ci_runs`, `get_ci_run` | a repo's runs, newest first, by change, check, status or stage; one run | `GET /repos/{owner}/{repo}/ci/runs`, `GET …/ci/runs/{number}` |

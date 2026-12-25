@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { DISK_FEATURE, USAGE_FEATURE, type Gauge, type Machine } from "@/lib/agents-api";
 import { openProjectDialog } from "@/lib/agents-project-dialogs";
+import { diskGrows } from "@/lib/sandbox-disk";
 import { useAgents } from "./use-agents";
 
 const GB = 1024 ** 3;
@@ -9,12 +10,15 @@ const gb = (bytes: number) => (bytes / GB).toLocaleString("en-US", { maximumFrac
 const FULL = 90;
 /** A sandbox's disk this full says so in words, with what to do about it. */
 const FILLING = 80;
+/** One that still grows by itself has by now, unless there was no room for it. */
+const STUCK = 96;
 
 /**
  * What a machine is using right now (docs/code/agents.md, "Usage"): its CPU, memory and disk, each a
  * number over a thin bar, moving as its daemon says so. The room is there from the start, so a card
  * doesn't grow as the first numbers come. Nothing for a machine that's off, or whose daemon is older.
- * A sandbox whose disk is filling up says how much is left, with a way to free some.
+ * A sandbox whose disk is filling up says how much is left, with a way to get more; one whose disk
+ * grows by itself has nothing to say.
  */
 export function MachineUsage({ machine }: { machine: Machine }) {
   const { client } = useAgents();
@@ -35,15 +39,16 @@ export function MachineUsage({ machine }: { machine: Machine }) {
 function DiskFilling({ machine, disk }: { machine: Machine; disk: Gauge }) {
   const { readOnly } = useAgents();
   const { value = 0, full } = gauge(disk, "Disk");
-  if (value < FILLING) return null;
+  if (value < (diskGrows(machine.sandbox) ? STUCK : FILLING)) return null;
+  const action = machine.sandbox?.disk ? ({ label: "More room", kind: "disk" } as const) : machine.info?.features?.includes(DISK_FEATURE) ? ({ label: "Free up space", kind: "space" } as const) : null;
   return (
     <div data-nodrag role="status" className="flex items-center justify-between gap-2 text-[11.5px]">
       <span data-line className={`min-w-0 truncate ${full ? "text-danger" : "text-muted"}`}>
         {full ? "Disk almost full" : "Disk filling up"}, {gb(disk.total - disk.used)} GB left
       </span>
-      {!readOnly && machine.info?.features?.includes(DISK_FEATURE) && (
-        <button type="button" onClick={() => openProjectDialog({ kind: "space", machine: machine.id })} className="shrink-0 rounded-sm font-medium text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/60">
-          Free up space
+      {!readOnly && action && (
+        <button type="button" onClick={() => openProjectDialog({ kind: action.kind, machine: machine.id })} className="shrink-0 rounded-sm font-medium text-accent outline-none hover:underline focus-visible:ring-2 focus-visible:ring-accent/60">
+          {action.label}
         </button>
       )}
     </div>
@@ -56,6 +61,20 @@ function gauge(g: Gauge | undefined, what: string) {
   return { value, full: value >= FULL, title: `${what}: ${gb(g.used)} of ${gb(g.total)} GB in use` };
 }
 
+/** How full a disk is, across the width it's given. */
+export function DiskBar({ disk }: { disk: Gauge }) {
+  const { value = 0, full } = gauge(disk, "Disk");
+  return <Bar value={value} tone={full ? "bg-danger" : "bg-fg/35"} className="mt-2 h-1" />;
+}
+
+function Bar({ value, tone, className }: { value: number; tone: string; className: string }) {
+  return (
+    <div data-meter data-mark className={`overflow-hidden rounded-full bg-fg/10 ${className}`}>
+      <span className={`block h-full origin-left rounded-full transition-transform duration-700 ease-out motion-reduce:transition-none ${tone}`} style={{ transform: `scaleX(${value / 100})` }} />
+    </div>
+  );
+}
+
 function Meter({ label, value, title, busy = false, full = false }: { label: string; value?: number; title?: string; busy?: boolean; full?: boolean }) {
   return (
     <div title={title} className="min-w-0">
@@ -63,9 +82,7 @@ function Meter({ label, value, title, busy = false, full = false }: { label: str
         <span data-line>{label}</span>
         <span data-line className={`font-mono tabular-nums ${full ? "text-danger" : "text-muted"}`}>{value === undefined ? "–" : `${value}%`}</span>
       </p>
-      <div data-meter data-mark className="mt-0.5 h-[3px] overflow-hidden rounded-full bg-fg/10">
-        <span className={`block h-full origin-left rounded-full transition-transform duration-700 ease-out motion-reduce:transition-none ${full ? "bg-danger" : busy ? "bg-accent" : "bg-fg/35"}`} style={{ transform: `scaleX(${(value ?? 0) / 100})` }} />
-      </div>
+      <Bar value={value ?? 0} tone={full ? "bg-danger" : busy ? "bg-accent" : "bg-fg/35"} className="mt-0.5 h-[3px]" />
     </div>
   );
 }

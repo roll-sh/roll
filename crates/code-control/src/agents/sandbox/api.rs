@@ -6,7 +6,7 @@ pub(crate) mod chat;
 
 use super::reconcile::seal_scope;
 use super::store::{self, Created, NewSandbox, SandboxRow};
-use super::{BackendError, BackendState, Desired, Size};
+use super::{BackendError, BackendState, Desired, Seen, Size};
 use crate::pricing::usd;
 use crate::agents::api::{machine_name, new_machine_token};
 use chat::Action;
@@ -37,6 +37,7 @@ pub fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/agents/{owner}/sandboxes/{id}/start", post(start))
         .route("/v1/code/agents/{owner}/sandboxes/{id}/stop", post(stop))
         .route("/v1/code/agents/{owner}/sandboxes/{id}/update", post(update))
+        .route("/v1/code/agents/{owner}/sandboxes/{id}/disk", post(disk))
 }
 
 /// The inventory a bot in a manager's chat may inspect. Its env never leaves the server, nor
@@ -62,6 +63,9 @@ fn sandbox_summary(code: &Code, s: &SandboxRow) -> Value {
         "last_active_at": s.last_active_at,
         "project": s.project,
         "copy_of": s.copy_of,
+        // How large its disk gets by itself, and at most; null where it can't change.
+        "disk_max_gb": s.disk_max_gb,
+        "disk_limit_gb": s.disk_max_gb.map(|_| code.sandbox_disk_limit(s)),
     })
 }
 
@@ -401,15 +405,8 @@ pub(crate) async fn update_image(code: &Code, owner_id: &str, id: &str, expected
     }
     let busy = || Error::Conflict("Wait until the sandbox finishes changing state.".into());
     let backend_id = s.backend_id.as_deref().filter(|_| s.desired != Desired::Deleted).ok_or_else(busy)?;
-    let failed = |e| match e {
-        BackendError::Ours(why) => Error::Conflict(why),
-        BackendError::Limited(limit, _) => Error::PlanLimited(Box::new(limit)),
-        e => {
-            tracing::warn!(sandbox = %id, error = %e, "updating a sandbox");
-            Error::Unavailable("Couldn't update the sandbox. Try again later.".into())
-        }
-    };
-    let (state, actual) = b.inspect(backend_id).await.map_err(failed)?;
+    let failed = |e| refused(id, e);
+    let Seen { state, image: actual, .. } = b.inspect(backend_id).await.map_err(failed)?;
     if state == BackendState::Gone {
         return Err(Error::Conflict("This sandbox is no longer available.".into()));
     }
@@ -434,6 +431,74 @@ pub(crate) async fn update_image(code: &Code, owner_id: &str, id: &str, expected
     if s.image.as_ref() != Some(&actual.name) || s.image_pending() != actual.pending {
         code.save_sandbox_image(&mut s, actual).await?;
     }
+    code.kick_sandbox(owner_id, id);
+    Ok(Json(sandbox_json(code, &find(code, owner_id, id)?)))
+}
+
+/// Why its backend didn't change the sandbox, as its owner reads it.
+fn refused(id: &str, e: BackendError) -> Error {
+    match e {
+        BackendError::Ours(why) => Error::Conflict(why),
+        BackendError::Limited(limit, _) => Error::PlanLimited(Box::new(limit)),
+        e => {
+            tracing::warn!(sandbox = %id, error = %e, "updating a sandbox");
+            Error::Unavailable("Couldn't update the sandbox. Try again later.".into())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DiskBody {
+    gb: Option<u32>,
+    max_gb: Option<u32>,
+}
+
+/// `POST …/sandboxes/{id}/disk {gb?, max_gb?}`: a larger disk now, and how large it may get by
+/// itself. Nothing on it stops.
+async fn disk(State(code): S, caller: Caller, Path((owner, id)): Path<(String, String)>, Json(b): Json<DiskBody>) -> Result<Response> {
+    let o = chat::owner(&code, &caller, &owner)?;
+    if let Some(bot) = caller.bot() {
+        return chat::propose(&code, bot, &o, Action::Disk { id, gb: b.gb, max_gb: b.max_gb }).map(IntoResponse::into_response);
+    }
+    Ok(resize_disk(&code, &o.id, &id, b.gb, b.max_gb).await?.into_response())
+}
+
+/// The sandbox, whose disk is asked to be `gb` and to grow up to `max_gb`: within what its size
+/// and its plan allow, and never smaller than it is.
+fn check_disk(code: &Code, owner_id: &str, id: &str, gb: Option<u32>, max_gb: Option<u32>) -> Result<SandboxRow> {
+    let s = find(code, owner_id, id)?;
+    if gb.or(max_gb).is_none() {
+        return Err(Error::Invalid("gb or max_gb is required".into()));
+    }
+    if s.disk_max_gb.is_none() {
+        return Err(Error::Conflict("This sandbox's disk can't change its size.".into()));
+    }
+    let limit = code.sandbox_disk_limit(&s);
+    if let Some(n) = [gb, max_gb].into_iter().flatten().find(|n| *n == 0 || *n > limit) {
+        return Err(Error::Unprocessable(format!("This sandbox's disk can be up to {limit} GB, not {n}.")));
+    }
+    if gb.is_some_and(|gb| gb < s.size.disk_gb) {
+        return Err(Error::Unprocessable(format!("A disk only gets larger: this one is {} GB.", s.size.disk_gb)));
+    }
+    Ok(s)
+}
+
+async fn resize_disk(code: &Code, owner_id: &str, id: &str, gb: Option<u32>, max_gb: Option<u32>) -> Result<Json<Value>> {
+    let lock = code.sandboxes.lock(id);
+    let _one = lock.lock().await;
+    let s = check_disk(code, owner_id, id, gb, max_gb)?;
+    let b = code.sandboxes.backend.as_deref().filter(|b| b.name() == s.backend).ok_or_else(|| Error::Unavailable("sandboxes aren't set up on this server".into()))?;
+    let backend_id = s.backend_id.as_deref().filter(|_| s.desired != Desired::Deleted).ok_or_else(|| Error::Conflict("Wait until the sandbox finishes changing state.".into()))?;
+    let disk = b.resize_disk(backend_id, gb.filter(|gb| *gb != s.size.disk_gb), max_gb).await.map_err(|e| refused(id, e))?;
+    let disk = code.within_plan(&s, disk);
+    {
+        let hub = code.agents.hub(owner_id);
+        let _order = hub.order.lock().await;
+        if let Some(m) = store::set_disk(code.db.sql(), id, disk)? {
+            code.publish_machine(&m);
+        }
+    }
+    // What an hour of it costs now.
     code.kick_sandbox(owner_id, id);
     Ok(Json(sandbox_json(code, &find(code, owner_id, id)?)))
 }
@@ -476,6 +541,8 @@ fn free_asleep(code: &Code, rows: &mut [store::UsageRow], free_gb: u32, month: &
         .iter()
         .map(|u| {
             sizes.iter().find(|s| s.name == u.size).map_or((0, 0), |s| {
+                // Its disk may have grown since it was made.
+                let s = &Size { disk_gb: u.disk_gb.unwrap_or(s.disk_gb), ..s.clone() };
                 let list = code.sandboxes.rates(s).stopped().price() as i128 * u.stopped_ms as i128 / 3_600_000;
                 (s.disk_gb as i64 * u.stopped_ms, list as i64)
             })

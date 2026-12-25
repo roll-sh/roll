@@ -75,7 +75,10 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     -- once for sandboxes whose copied secrets named one (db.rs, `agent_sandboxes_env_scrub`).
     env_scrub INTEGER NOT NULL DEFAULT 0,
     -- The sandbox (sbx_…) it was made as a copy of.
-    copy_of TEXT
+    copy_of TEXT,
+    -- How large its disk gets by itself, as its backend last said (disk_gb is what it is now).
+    -- NULL where it can't change.
+    disk_max_gb INTEGER
 );
 CREATE INDEX IF NOT EXISTS agent_sandboxes_owner ON agent_sandboxes (owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS agent_sandboxes_machine ON agent_sandboxes (machine_id);
@@ -134,6 +137,8 @@ pub struct SandboxRow {
     pub plan_limit: Option<PlanLimit>,
     /// The sandbox it was made as a copy of.
     pub copy_of: Option<String>,
+    /// How large its disk gets by itself (`size.disk_gb` is what it is now); `None`: it can't change.
+    pub disk_max_gb: Option<u32>,
 }
 
 /// The roll secrets environment a sandbox's env has values of, and which of its variables they
@@ -177,6 +182,7 @@ impl SandboxRow {
             status: self.status,
             hourly: self.rates.map(|r| r.info()),
             stopped_reason: self.stopped_reason(),
+            disk: self.disk_max_gb.map(|max_gb| super::Disk { gb: self.size.disk_gb, max_gb }),
         }
     }
 
@@ -192,7 +198,7 @@ impl SandboxRow {
 
 const COLS: &str = "id, owner_id, machine_id, name, backend, backend_id, size, cpu, memory_gb, disk_gb, status, desired, sealed, error, \
                     created_at, updated_at, metered_at, deleted_at, last_active_at, secrets_by, secrets_from, secrets_dropped, secrets_unset, \
-                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target, env_scrub, copy_of";
+                    running_cost_nanos, stopped_cost_nanos, markup_percent, tier, account, project, plan_limit, image, image_target, env_scrub, copy_of, disk_max_gb";
 
 pub(crate) fn status_str(s: SandboxStatus) -> &'static str {
     match s {
@@ -247,6 +253,7 @@ fn row(r: &Row<'_>) -> code_sql::Result<SandboxRow> {
         image_target: r.get(31)?,
         env_scrub: r.get::<_, i64>(32)? != 0,
         copy_of: r.get(33)?,
+        disk_max_gb: r.get::<_, Option<i64>>(34)?.and_then(|n| u32::try_from(n).ok()),
         account: r.get(27)?,
         project: r.get(28)?,
         plan_limit: r.get::<_, Option<String>>(29)?.and_then(|j| serde_json::from_str(&j).ok()),
@@ -304,6 +311,15 @@ pub fn set_image(db: &code_sql::Db, s: &SandboxRow) -> code_sql::Result<Option<M
     db.write(|c| {
         c.execute("UPDATE agent_sandboxes SET image = ?, image_target = ?, updated_at = ? WHERE id = ?", params![s.image, s.image_target, code_sql::now_ms(), s.id])?;
         let Some(row) = get(c, &s.id)? else { return Ok(None) };
+        sync_machine(c, &row)
+    })
+}
+
+/// Record a disk its owner just changed.
+pub fn set_disk(db: &code_sql::Db, id: &str, disk: super::Disk) -> code_sql::Result<Option<MachineRow>> {
+    db.write(|c| {
+        c.execute("UPDATE agent_sandboxes SET disk_gb = ?, disk_max_gb = ?, updated_at = ? WHERE id = ?", params![disk.gb as i64, disk.max_gb as i64, code_sql::now_ms(), id])?;
+        let Some(row) = get(c, id)? else { return Ok(None) };
         sync_machine(c, &row)
     })
 }
@@ -377,7 +393,7 @@ pub fn create(db: &code_sql::Db, n: &NewSandbox<'_>) -> code_sql::Result<Created
             return Ok(Created::TooManyMachines);
         }
         c.execute(
-            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0, ?)"),
+            &format!("INSERT INTO agent_sandboxes ({COLS}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'creating', 'running', ?, NULL, ?, ?, NULL, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, 0, ?, NULL)"),
             params![
                 n.id,
                 n.owner_id,
@@ -451,6 +467,8 @@ pub struct Observed<'a> {
     pub backend_id: Option<&'a str>,
     pub image: Option<&'a str>,
     pub image_target: Option<&'a str>,
+    pub disk_gb: u32,
+    pub disk_max_gb: Option<u32>,
     /// The sealed secrets went to the backend (or never will): drop them.
     pub unseal: bool,
 }
@@ -472,13 +490,13 @@ pub fn observe(db: &code_sql::Db, id: &str, o: &Observed<'_>, rates: SandboxRate
             meter(c, &s, Some(rates), from, now)?;
         }
         let metered_at = matches!(status, SandboxStatus::Running | SandboxStatus::Stopped).then_some(now.max(s.metered_at.unwrap_or(0)));
-        let changed = o.image != s.image.as_deref() || o.image_target != s.image_target.as_deref() || status != s.status || o.error != s.error.as_deref() || o.plan_limit != s.plan_limit.as_ref() || s.rates != Some(rates);
+        let changed = (o.disk_gb, o.disk_max_gb) != (s.size.disk_gb, s.disk_max_gb) || o.image != s.image.as_deref() || o.image_target != s.image_target.as_deref() || status != s.status || o.error != s.error.as_deref() || o.plan_limit != s.plan_limit.as_ref() || s.rates != Some(rates);
         let plan_limit = o.plan_limit.map(|l| serde_json::to_string(l).unwrap_or_default());
         // Coming up is activity: its idle window starts once it runs, however long it took.
         let active = if status == SandboxStatus::Running && s.status != SandboxStatus::Running { Some(now.max(s.last_active_at.unwrap_or(0))) } else { s.last_active_at };
         c.execute(
             "UPDATE agent_sandboxes SET status = ?, error = ?, metered_at = ?, updated_at = ?, backend_id = COALESCE(?, backend_id), \
-             sealed = CASE WHEN ? THEN NULL ELSE sealed END, last_active_at = ?, running_cost_nanos = ?, stopped_cost_nanos = ?, markup_percent = ?, plan_limit = ?, image = ?, image_target = ? WHERE id = ?",
+             sealed = CASE WHEN ? THEN NULL ELSE sealed END, last_active_at = ?, running_cost_nanos = ?, stopped_cost_nanos = ?, markup_percent = ?, plan_limit = ?, image = ?, image_target = ?, disk_gb = ?, disk_max_gb = ? WHERE id = ?",
             params![
                 status_str(status),
                 o.error,
@@ -493,6 +511,8 @@ pub fn observe(db: &code_sql::Db, id: &str, o: &Observed<'_>, rates: SandboxRate
                 plan_limit,
                 o.image,
                 o.image_target,
+                o.disk_gb as i64,
+                o.disk_max_gb.map(i64::from),
                 id
             ],
         )?;
@@ -625,6 +645,8 @@ pub struct UsageRow {
     pub sandbox_id: String,
     pub name: Option<String>,
     pub size: String,
+    /// Its disk now (it may have been smaller earlier that month).
+    pub disk_gb: Option<u32>,
     pub running_ms: i64,
     pub stopped_ms: i64,
     pub cost_nanos: Option<i64>,
@@ -633,7 +655,7 @@ pub struct UsageRow {
 
 pub fn usage(db: &code_sql::Db, owner_id: &str, month: &str) -> code_sql::Result<Vec<UsageRow>> {
     db.query(
-        "SELECT u.sandbox_id, s.name, u.size, u.running_ms, u.stopped_ms, u.cost_nanos, u.price_nanos FROM agent_sandbox_usage u \
+        "SELECT u.sandbox_id, s.name, u.size, u.running_ms, u.stopped_ms, u.cost_nanos, u.price_nanos, s.disk_gb FROM agent_sandbox_usage u \
          LEFT JOIN agent_sandboxes s ON s.id = u.sandbox_id WHERE u.owner_id = ? AND u.month = ? ORDER BY u.sandbox_id",
         [owner_id, month],
         |r| {
@@ -645,6 +667,7 @@ pub fn usage(db: &code_sql::Db, owner_id: &str, month: &str) -> code_sql::Result
                 stopped_ms: r.get(4)?,
                 cost_nanos: r.get(5)?,
                 price_nanos: r.get(6)?,
+                disk_gb: r.get::<_, Option<i64>>(7)?.and_then(|n| u32::try_from(n).ok()),
             })
         },
     )

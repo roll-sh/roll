@@ -254,6 +254,19 @@ agents' own rights, follow no symlink, are the owner's alone (agents' tokens can
 `machine.disk` among the daemon's features (Linux only); an older daemon's card shows the warning
 without the button.
 
+**A sandbox's disk looks after itself.** On roll's machines a disk that runs low (a quarter of it
+free, 8 GB at most) gets a quarter larger, 8 GB at least, while everything on it runs, up to
+`disk_max_gb`: 100 GB unless the owner chose another, never past what its memory (16 GB per GB) or
+its plan allows. The machines service does it from its host's reports; roll follows
+(`SandboxInfo.disk`) and bills the size it has. The owner sets the limit, or a larger size at once,
+in "Disk size…" (`POST …/sandboxes/{id}/disk`, `components/agents/disk-size.tsx`); a disk never
+gets smaller. So a card says nothing while the disk still grows (until 96%, when there was no room
+for it), and at its limit the warning's button is "More room". When the disk can't grow and is
+almost full (under 5% of it free, 4 GB at most, twice in a row a minute apart), the sandbox's daemon clears by
+itself what "Free up space" would tick, the largest first, until a fifth is free, and says so there
+(`MachineUsage.cleared`): never packages, or anything in use. A person's own computer is never
+cleared unasked.
+
 **The mirror's quota.** The relay keeps at most 250,000 records and 512 MB of record JSON per
 machine, and 2 GB over all of an owner's machines (`store::QUOTA`; counted from the records
 again at every `hello`). A batch that would go past it is still acked, but its new and growing
@@ -1849,7 +1862,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
       `vm` (2, 4, 8) and `vm-large` (4, 8, 16). `ROLL_SANDBOX_SIZES` names a tier after the numbers
       (`box=2:4:8@vm`; none is `shared`), and a `vm` size with any other backend is a config error.
       So is a size whose disk is past what machines allow its memory (16 GB per GB, at most 256 GB:
-      docs/billing.md, "Plans"); the plan's largest disk can hold it lower (`max_disk_gb`).
+      docs/billing.md, "Plans"); the plan's largest disk can hold it lower (`max_disk_gb`). It's the disk they start with:
+      it grows ("Room on the disk").
   - **docker** (self-hosted and development): the `docker` CLI; no new privileges, every capability
     dropped but CAP_SETUID, CAP_SETGID and CAP_KILL (what the daemon needs to run agents as their
     own user, "Two users" below), memory (no swap), CPU and process limits, an init, a named volume for `/home/roll`, no

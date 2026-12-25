@@ -31,6 +31,7 @@ import { SandboxesProblem } from "./sandbox";
 import { MachineIcon } from "./identity";
 import { groupByRole, roleMachine } from "@/lib/machine-roles";
 import { CopySandboxDialog } from "./copy-sandbox";
+import { DiskDialog } from "./disk-size";
 import { FreeSpaceDialog } from "./free-space";
 import { RenameMachineDialog } from "./machine-actions";
 import { useCanvasProjects, type CanvasProjects } from "./machine-projects";
@@ -115,7 +116,7 @@ export function useProjectActions(project: Project, opts: { remove?: () => void 
   return projectActions({ ...ctx, canvas }, project, opts);
 }
 
-/** The page's project dialogs (add a project, put a repo on a machine, rename a machine, copy a sandbox, free up space on one); mount once. */
+/** The page's project dialogs (add a project, put a repo on a machine, rename a machine, copy a sandbox, its disk); mount once. */
 export function ProjectDialogs() {
   const { client } = useAgents();
   // Back from connecting GitHub: the add-project dialog that went there, open again.
@@ -136,6 +137,10 @@ export function ProjectDialogs() {
   if (shown.kind === "space") {
     const machine = client.data.machines.get(shown.machine)?.value;
     return machine ? <FreeSpaceDialog key={kept.key} machine={machine} open={kept.open} onExited={kept.onExited} /> : null;
+  }
+  if (shown.kind === "disk") {
+    const machine = client.data.machines.get(shown.machine)?.value;
+    return machine ? <DiskDialog key={kept.key} machine={machine} open={kept.open} onExited={kept.onExited} /> : null;
   }
   const { repo, name } = shown;
   return (

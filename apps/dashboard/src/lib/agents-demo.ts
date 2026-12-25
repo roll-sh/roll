@@ -1161,7 +1161,7 @@ export class DemoOwner implements AgentsTransport {
   private sandboxMachine(s: Sandbox, patch: Partial<Machine>) {
     const m = this.machines.get(s.machine);
     if (!m) return;
-    const sandbox: SandboxInfo = { ...(m.sandbox?.local && { local: true }), size: s.size.name, tier: s.size.tier, status: s.status, ...(s.hourly && { hourly: s.hourly }) };
+    const sandbox: SandboxInfo = { ...(m.sandbox?.local && { local: true }), size: s.size.name, tier: s.size.tier, status: s.status, ...(s.hourly && { hourly: s.hourly }), ...(s.disk_max_gb && { disk: { gb: s.size.disk_gb, max_gb: s.disk_max_gb } }) };
     if (s.status === "stopped") sandbox.stopped_reason = s.desired === "stopped" ? "owner" : "idle";
     const next: Machine = { ...m, ...patch, sandbox };
     this.machines.set(m.id, next);
@@ -1248,6 +1248,11 @@ export class DemoOwner implements AgentsTransport {
         async update(_o, sid) {
           sandbox(sid);
           return owner.setSandbox(sid, { update_available: false, image_pending: false, image_failed: false })!;
+        },
+        async disk(_o, sid, to) {
+          const s = sandbox(sid);
+          const disk_gb = to.gb ?? s.size.disk_gb;
+          return owner.setSandbox(sid, { size: { ...s.size, disk_gb }, disk_max_gb: Math.max(to.max_gb ?? s.disk_max_gb ?? disk_gb, disk_gb) })!;
         },
         async stop(_o, sid) {
           sandbox(sid);
@@ -1793,10 +1798,13 @@ export class DemoOwner implements AgentsTransport {
       if (!m.online || !m.info) return;
       const running = [...this.records.values()].filter((r) => r.machine === m.id && r.entity.kind === "thread" && r.entity.status === "running").length;
       const wave = (n: number) => (Math.sin(i * 7.3 + n * 2.1 + round * 0.9) + 1) / 2;
-      const total = ([...this.sandboxes.values()].find((s) => s.machine === m.id)?.size.memory_gb ?? 32) * 1024 ** 3;
+      const size = [...this.sandboxes.values()].find((s) => s.machine === m.id)?.size;
+      const total = (size?.memory_gb ?? 32) * 1024 ** 3;
+      const disk = (size?.disk_gb ?? 40) * 1024 ** 3;
+      const full = m.name === "image-build" ? 0.93 : 0.15 + (i % 9) * 0.09;
       const cpu = Math.min(100, Math.round(running ? 35 + running * 12 + wave(0) * 40 : wave(0) * 6));
       const used = total * Math.min(0.96, (running ? 0.35 : 0.12) + Math.abs(Math.sin(i * 3.7)) * 0.55);
-      this.emit({ type: "usage", machine: m.id, usage: { cpu, memory: { used: Math.round(used), total }, disk: { used: Math.max(0, Math.round((6 + (i % 9) * 3.6) * 1024 ** 3) - (this.freed.get(m.id) ?? 0)), total: 40 * 1024 ** 3 } } });
+      this.emit({ type: "usage", machine: m.id, usage: { cpu, memory: { used: Math.round(used), total }, disk: { used: Math.max(0, Math.round(full * disk) - (this.freed.get(m.id) ?? 0)), total: disk }, ...(m.name === "image-build" && { cleared: { at: Date.now() - 7_200_000, bytes: 5.2 * 1024 ** 3 } }) } });
     });
     if (!this.still || round < 2) this.after(3000, () => this.measure(round + 1));
   }
@@ -1813,12 +1821,14 @@ export class DemoOwner implements AgentsTransport {
         name,
         online: !asleep,
         info: { hostname: name, os: "linux", arch: "x86_64", version: "0.1.0", home: "/home/roll", seal_key: DEMO_SEAL_KEY, ...this.catalog(mid, "/home/roll", [claude(), codex()]) },
-        sandbox: { size: size.name, tier: size.tier, status: asleep ? "stopped" : "running", ...(asleep && { stopped_reason: "idle" as const }), hourly: size.hourly },
+        sandbox: { size: size.name, tier: size.tier, status: asleep ? "stopped" : "running", ...(asleep && { stopped_reason: "idle" as const }), hourly: size.hourly, disk: { gb: size.disk_gb, max_gb: name === "image-build" ? size.disk_gb : 100 } },
         appearance: { color: colors[i % colors.length] },
         created_at: t0 + i,
         last_seen: now(),
       });
-      this.sandboxes.set(`sbx_fleet_${i}`, { ...this.sandboxes.get("sbx_demo_box")!, id: `sbx_fleet_${i}`, name, machine: mid, size, hourly: size.hourly, status: asleep ? "stopped" : "running", desired: asleep ? "stopped" : "running", stopped_reason: asleep ? "idle" : null });
+      // Their disks grow by themselves, but for one its owner stopped.
+      const disk = { disk_max_gb: name === "image-build" ? size.disk_gb : 100, disk_limit_gb: 128 };
+      this.sandboxes.set(`sbx_fleet_${i}`, { ...this.sandboxes.get("sbx_demo_box")!, ...disk, id: `sbx_fleet_${i}`, name, machine: mid, size, hourly: size.hourly, status: asleep ? "stopped" : "running", desired: asleep ? "stopped" : "running", stopped_reason: asleep ? "idle" : null });
       if (i % 3 === 0) {
         const over = i % 2 === 1;
         this.put("terminal", { id: `trm_fleet_${i}`, project: null, thread: null, cwd: "/home/roll", title: over ? "cargo test --workspace" : "bash", status: over ? "exited" : "running", exit_code: over ? 101 : null, cols: 100, rows: 26, created_at: t0 + i }, mid);

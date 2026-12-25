@@ -25,7 +25,7 @@
 //! Every call has timeouts, follows no redirects and reads at most a bounded body. The API key is
 //! sent as a bearer token and never logged, returned or put in an error (`Debug` leaves it out).
 
-use super::{BackendError, BackendImage, BackendState, EnvChange, HourlyCost, PlanLimit, ROLL_ACCOUNT, SandboxBackend, SandboxSpec, Size, Tagged, Tier};
+use super::{BackendError, BackendImage, BackendState, Disk, EnvChange, HourlyCost, PlanLimit, ROLL_ACCOUNT, SandboxBackend, SandboxSpec, Seen, Size, Tagged, Tier};
 use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -260,6 +260,12 @@ fn image_of(machine: &Value) -> Result<BackendImage, BackendError> {
     Ok(BackendImage { name: name.into(), pending: machine["image_pending"] == true })
 }
 
+/// `None` from a service that can't grow one.
+fn disk_of(machine: &Value) -> Option<Disk> {
+    let gb = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+    Some(Disk { gb: gb(&machine["size"]["disk_gb"])?, max_gb: gb(&machine["disk_max_gb"])? })
+}
+
 /// Being deleted, or asked to be: not roll's to adopt or sweep any more.
 fn going(machine: &Value) -> bool {
     machine["state"] == "deleting" || machine["desired"] == "deleted"
@@ -436,7 +442,7 @@ impl SandboxBackend for Machines {
     }
 
     async fn status(&self, backend_id: &str) -> Result<BackendState, BackendError> {
-        Ok(self.inspect(backend_id).await?.0)
+        Ok(self.inspect(backend_id).await?.state)
     }
 
     fn image(&self) -> Option<String> {
@@ -470,9 +476,27 @@ impl SandboxBackend for Machines {
         Ok(())
     }
 
-    async fn inspect(&self, backend_id: &str) -> Result<(BackendState, Option<BackendImage>), BackendError> {
-        let Some(m) = self.get(backend_id).await? else { return Ok((BackendState::Gone, None)) };
-        Ok((state_of(&m), Some(image_of(&m)?)))
+    async fn inspect(&self, backend_id: &str) -> Result<Seen, BackendError> {
+        let Some(m) = self.get(backend_id).await? else { return Ok(BackendState::Gone.into()) };
+        Ok(Seen { state: state_of(&m), image: Some(image_of(&m)?), disk: disk_of(&m) })
+    }
+
+    async fn resize_disk(&self, backend_id: &str, gb: Option<u32>, max_gb: Option<u32>) -> Result<Disk, BackendError> {
+        let mut body = json!({});
+        if let Some(gb) = gb {
+            body["disk_gb"] = gb.into();
+        }
+        if let Some(gb) = max_gb {
+            body["disk_max_gb"] = gb.into();
+        }
+        let a = self.call(Method::POST, &format!("/v1/machines/{}/resize", check_id(backend_id)?), &[], Some(&body), MAX_BODY).await?;
+        match a.status {
+            s if s.is_success() => disk_of(&a.body).ok_or_else(|| BackendError::Transient("machines returned no disk".into())),
+            // Asleep, on its way somewhere, or its server can't: roll's own words, not the service's.
+            StatusCode::CONFLICT => Err(BackendError::Ours("Its disk can't get larger right now. Start the sandbox, or try again in a minute.".into())),
+            StatusCode::SERVICE_UNAVAILABLE => Err(BackendError::Ours("There's no room for a disk that large right now. Try a smaller one, or again later.".into())),
+            _ => Err(a.error()),
+        }
     }
 
     async fn update_image(&self, backend_id: &str, _spec: &SandboxSpec, _running: bool) -> Result<BackendImage, BackendError> {

@@ -3164,6 +3164,16 @@ pub struct MachineUsage {
     /// The disk its home is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<Gauge>,
+    /// What the daemon last cleared by itself as the disk was about to be full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared: Option<DiskFreed>,
+}
+
+/// Room a sandbox's daemon made by itself (docs/code/agents.md, "Room on the disk").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskFreed {
+    pub at: Millis,
+    pub bytes: u64,
 }
 
 /// A folder that takes room and can be made again (`disk.look`).
@@ -3394,6 +3404,17 @@ pub struct SandboxInfo {
     /// otherwise. A command to either wakes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_reason: Option<StopReason>,
+    /// Its disk, where that can get larger (roll's own machines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<SandboxDisk>,
+}
+
+/// A sandbox's disk: how large it is, and how large it gets by itself as it runs low
+/// (docs/code/agents.md, "Room on the disk"). `max_gb` at `gb`: it's as large as it gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxDisk {
+    pub gb: u32,
+    pub max_gb: u32,
 }
 
 /// What an hour of a sandbox is charged (docs/code/agents.md, "Metering"): the price only, never
