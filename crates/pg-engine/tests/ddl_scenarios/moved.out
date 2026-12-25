@@ -1219,3 +1219,33 @@ F71= g pk pk_pkey q t typed u w z
 F3
 F6
 F72= sa.typed.x sa.typed.y sa.typed.w
+== two changes of one composite type
+s1: CREATE TYPE ct AS (x int, y int); CREATE TABLE typed1 OF ct; CREATE TABLE typed2 OF ct
+  s1 <- ok
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s3: BEGIN; CREATE TABLE z3(i int)
+  s3 <- ok
+s4: BEGIN; CREATE TABLE z4(i int)
+  s4 <- ok
+s2: ALTER TYPE ct ADD ATTRIBUTE w int CASCADE
+  s2 <- ok
+s3: ALTER TYPE ct DROP ATTRIBUTE y CASCADE
+  s3 waits
+s4: ALTER TYPE ct RENAME ATTRIBUTE x TO xx CASCADE
+  s4 waits
+LK s2 ct: AccessExclusive, s2 typed1: AccessExclusive, s2 typed2: AccessExclusive
+s2: ALTER TYPE ct DROP ATTRIBUTE y CASCADE
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+  s3 <- ERR 42703 column "y" of relation "ct" does not exist
+  s4 <- ok
+s3: ROLLBACK
+  s3 <- ok
+s4: COMMIT
+  s4 <- ok
+F73= g pk pk_pkey q t typed1 typed2 u w z z4
+F3
+F6
+F74= ct.xx ct.w typed1.xx typed1.w typed2.xx typed2.w

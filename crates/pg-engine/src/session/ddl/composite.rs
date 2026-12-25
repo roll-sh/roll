@@ -48,13 +48,29 @@ impl Ddl<'_, '_> {
         }
     }
 
+    /// The composite type `rv` names, which the command is to change: its relation locked, before the typed
+    /// tables are, so that two such commands wait here for each other and not among those. Whose it is, is
+    /// asked before the wait (RangeVarCallbackForAlterRelation) and after it, when it may be someone else's.
+    fn composite_to_alter(&mut self, rv: &pb::RangeVar) -> Result<(Arc<CompositeType>, super::rights::Checked)> {
+        loop {
+            // (Its relation's owner: ATSimplePermissions.)
+            let comp = self.composite(rv)?;
+            self.require_owner(comp.owner, "table", &comp.name)?;
+            self.note_lock(comp.relid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+            self.refresh_catalog()?;
+            let now = self.composite(rv)?;
+            if now.oid == comp.oid {
+                let may = self.require_owner(now.owner, "table", &now.name)?;
+                return Ok((now, may));
+            }
+        }
+    }
+
     /// ALTER TYPE name ADD / DROP / ALTER ATTRIBUTE ...
     pub(super) fn alter_composite(&mut self, s: &pb::AlterTableStmt) -> Result<String> {
         use pb::AlterTableType as A;
         let rv = s.relation.as_ref().unwrap();
-        let comp = self.composite(rv)?;
-        // (Its relation's owner: ATSimplePermissions.)
-        self.require_owner(comp.owner, "table", &comp.name)?;
+        let (comp, _) = self.composite_to_alter(rv)?;
         let cmds: Vec<&pb::AlterTableCmd> = s
             .cmds
             .iter()
@@ -443,9 +459,7 @@ impl Ddl<'_, '_> {
         newname: String,
     ) -> Result<Done> {
         let rv = s.relation.as_ref().unwrap();
-        let comp = self.composite(rv)?;
-        // (RangeVarCallbackForRenameAttribute: a relation's, to it.)
-        let may = self.require_owner(comp.owner, "table", &comp.name)?;
+        let (comp, may) = self.composite_to_alter(rv)?;
         let mut fields = comp.fields.clone();
         let Some(i) = fields.iter().position(|(n, _)| *n == s.subname) else {
             return Err(Error::new(

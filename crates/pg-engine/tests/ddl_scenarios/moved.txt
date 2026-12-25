@@ -565,3 +565,17 @@ s3@rvo: ALTER TYPE sa.ct ADD ATTRIBUTE w int CASCADE
 s1: COMMIT
 s3@rvo: COMMIT
 F: SELECT string_agg(attrelid::regclass || '.' || attname, ' ' ORDER BY attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid = 'sa.typed'::regclass
+== two changes of one composite type
+s1: CREATE TYPE ct AS (x int, y int); CREATE TABLE typed1 OF ct; CREATE TABLE typed2 OF ct
+s2: BEGIN; CREATE TABLE z(i int)
+s3: BEGIN; CREATE TABLE z3(i int)
+s4: BEGIN; CREATE TABLE z4(i int)
+s2: ALTER TYPE ct ADD ATTRIBUTE w int CASCADE
+s3: ALTER TYPE ct DROP ATTRIBUTE y CASCADE
+s4: ALTER TYPE ct RENAME ATTRIBUTE x TO xx CASCADE
+LK
+s2: ALTER TYPE ct DROP ATTRIBUTE y CASCADE
+s2: COMMIT
+s3: ROLLBACK
+s4: COMMIT
+F: SELECT string_agg(attrelid::regclass || '.' || attname, ' ' ORDER BY attrelid::regclass::text, attnum) FROM pg_attribute WHERE attnum > 0 AND NOT attisdropped AND attrelid IN ('ct'::regclass, 'typed1'::regclass, 'typed2'::regclass)
