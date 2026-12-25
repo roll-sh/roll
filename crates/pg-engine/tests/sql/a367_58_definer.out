@@ -600,3 +600,146 @@ a:int4 | b:text
 > drop role gx1, gx2
 -- DROP ROLE
 
+> reset client_min_messages
+-- RESET
+
+> create role gy1 login
+-- CREATE ROLE
+
+> grant all on schema public to gy1
+-- GRANT
+
+> create table gys(x text)
+-- CREATE TABLE
+
+> insert into gys values ('owner only')
+-- INSERT 0 1
+
+> set role gy1
+-- SET
+
+> create function gyf() returns text language sql as 'select ''harmless''::text'
+-- CREATE FUNCTION
+
+> reset role
+-- RESET
+
+> create view gyv as select gyf()
+-- CREATE VIEW
+
+> create view gyw as select * from gyf()
+-- CREATE VIEW
+
+> grant select on gyv, gyw to gy1
+-- GRANT
+
+> set role gy1
+-- SET
+
+> create or replace function gyf() returns text language sql as 'select x from gys'
+-- CREATE FUNCTION
+
+> select * from gyv
+ERROR 42501: permission denied for table gys
+CONTEXT: SQL function "gyf" statement 1
+
+> select * from gyw
+ERROR 42501: permission denied for table gys
+CONTEXT: SQL function "gyf" statement 1
+
+> create or replace function gyf() returns text language sql as 'update gys set x = ''changed'' returning x'
+-- CREATE FUNCTION
+
+> select * from gyv
+ERROR 42501: permission denied for table gys
+CONTEXT: SQL function "gyf" statement 1
+
+> reset role
+-- RESET
+
+> select * from gys
+x:text
+owner only
+-- SELECT 1
+
+> create table gyl(t text)
+-- CREATE TABLE
+
+> create function gyd(text) returns void language sql security definer as 'insert into gyl values ($1)'
+-- CREATE FUNCTION
+
+> create function gyr(text) returns text language sql as 'insert into gyl values ($1) returning t'
+-- CREATE FUNCTION
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from gyd('a')
+-- DECLARE CURSOR
+
+> fetch all from c
+gyd:void
+NULL
+-- FETCH 1
+
+> close c
+-- CLOSE CURSOR
+
+> declare c cursor for select * from gyr('b')
+-- DECLARE CURSOR
+
+> fetch all from c
+gyr:text
+b
+-- FETCH 1
+
+> commit
+-- COMMIT
+
+> select * from gyl order by t
+t:text
+a
+b
+-- SELECT 2
+
+> create role gy2 login
+-- CREATE ROLE
+
+> create schema gy1 authorization gy1
+-- CREATE SCHEMA
+
+> grant usage on schema gy1 to gy2
+-- GRANT
+
+> set role gy1
+-- SET
+
+> create table gy1.mine as select 1 as only_mine
+-- SELECT 1
+
+> create function public.gyn() returns record language sql security definer as 'select 1; select * from mine'
+-- CREATE FUNCTION
+
+> reset role
+-- RESET
+
+> set role gy2
+-- SET
+
+> select row_to_json(gyn())
+row_to_json:json
+{"only_mine":1}
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop owned by gy1, gy2 cascade
+-- DROP OWNED
+
+> drop role gy1, gy2
+-- DROP ROLE
+

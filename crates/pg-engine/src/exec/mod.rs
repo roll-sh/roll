@@ -2513,7 +2513,7 @@ pub fn collect(plan: &Arc<Plan>, ctx: &ExecCtx, limit: Option<usize>) -> Result<
             out.push(r);
             if limit.is_some_and(|l| out.len() >= l) {
                 // A data-modifying query runs to completion all the same.
-                if plan.writes() {
+                if plan.modifies() {
                     while node.next(ctx)?.is_some() {}
                 }
                 break;

@@ -49040,4 +49040,10 @@ statement's column names (`sql_record_type`: PostgreSQL's record carries them, `
 PL/pgSQL function's record is still `f1`, `f2` to `row_to_json`). A folded call is remembered with the role it ran as.
 With it: a STRICT SQL function in FROM ran over a NULL; LANGUAGE internal functions in FROM (a syntax error) and
 SECURITY DEFINER ones (ran as the caller); a CALL in a SQL body lost its notices in an embedded session.
-Goldens `a367_58_{definer,results}.sql`, `tests/ddl_scenarios/definer.txt`.
+An invoker's body is bound as the current user (`check_as` = the definer's owner or nobody) wherever the call stands: in a
+view or a rule it had the view owner's rights, so whoever could replace a function a view calls read and wrote what
+the view's owner may. What binds under `check_as` is the view's or rule's own text only.
+`Plan::modifies` is the statement's own writing (WITH, a rule's commands), `Plan::writes` a called function's too: a
+cursor may call a function that writes, a CTE nobody reads doesn't run one, and one that starts runs to its end
+(`ContextNode::whole`).
+Goldens `a367_58_{definer,results,rights,calls}.sql`, `tests/ddl_scenarios/definer.txt`.

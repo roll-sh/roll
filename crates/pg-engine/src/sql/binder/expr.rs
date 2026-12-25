@@ -8305,6 +8305,9 @@ impl Binder<'_, '_> {
         if fdef.security_definer {
             self.check_as = Some(fdef.owner);
             self.definer = Some(fdef.owner);
+        } else {
+            // (Another one as whoever calls it: not as the owner of the view that does.)
+            self.check_as = self.definer;
         }
         // Positions are in the body: `in_sql_fn` makes them the internal query's. A statement
         // run on its own that writes a relation with rules is rewritten by them, as a

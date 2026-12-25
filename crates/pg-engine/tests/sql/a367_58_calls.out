@@ -1,0 +1,483 @@
+> create table g(t text)
+-- CREATE TABLE
+
+> create function v1(text) returns void language sql as 'insert into g values ($1)'
+-- CREATE FUNCTION
+
+> create function r1(text) returns text language sql as 'insert into g values ($1) returning t'
+-- CREATE FUNCTION
+
+> create function s1(text) returns setof text language sql as 'insert into g select $1 || i from generate_series(1, 3) i returning t'
+-- CREATE FUNCTION
+
+> create function p1(text) returns text language plpgsql as 'begin insert into g values ($1); return $1; end'
+-- CREATE FUNCTION
+
+> create function ps(text) returns setof text language plpgsql as 'begin return query insert into g select $1 || i from generate_series(1, 3) i returning t; end'
+-- CREATE FUNCTION
+
+> create function q1(text) returns void language sql as 'insert into g select $1 || i from generate_series(1, 3) i; insert into g values ($1)'
+-- CREATE FUNCTION
+
+> create function mix(text) returns setof text language sql as 'insert into g values ($1); select t from g order by t'
+-- CREATE FUNCTION
+
+> create function wi(text) returns setof text language sql as 'with x as (insert into g select $1 || i from generate_series(1, 3) i returning t) select t from x'
+-- CREATE FUNCTION
+
+> with c as (select v1('a')) select 1
+?column?:int4
+1
+-- SELECT 1
+
+> with c as (select * from r1('b')) select 1
+?column?:int4
+1
+-- SELECT 1
+
+> with c as (select * from s1('c')) select 1
+?column?:int4
+1
+-- SELECT 1
+
+> with c as (select p1('d')) select 1
+?column?:int4
+1
+-- SELECT 1
+
+> with c as (insert into g values ('e') returning t) select 1
+?column?:int4
+1
+-- SELECT 1
+
+> with c as (select * from s1('f')) select * from c limit 0
+s1:text
+-- SELECT 0
+
+> with c as (select * from s1('g')) select * from c limit 1
+s1:text
+g1
+-- SELECT 1
+
+> with c as (select s1('h')) select * from c limit 1
+s1:text
+h1
+-- SELECT 1
+
+> table g
+t:text
+e
+g1
+g2
+g3
+h1
+h2
+h3
+-- SELECT 7
+
+> truncate g
+-- TRUNCATE TABLE
+
+> select * from r1('a') limit 0
+r1:text
+-- SELECT 0
+
+> select * from s1('b') limit 0
+s1:text
+-- SELECT 0
+
+> select * from s1('c') limit 1
+s1:text
+c1
+-- SELECT 1
+
+> select s1('d') limit 1
+s1:text
+d1
+-- SELECT 1
+
+> select r1('e') limit 0
+r1:text
+-- SELECT 0
+
+> select r1('f' || i) from generate_series(1, 3) i limit 1
+r1:text
+f1
+-- SELECT 1
+
+> select * from ps('g') limit 1
+ps:text
+g1
+-- SELECT 1
+
+> select ps('h') limit 1
+ps:text
+h1
+-- SELECT 1
+
+> select * from v1('i') limit 0
+v1:void
+-- SELECT 0
+
+> select * from wi('j') limit 1
+wi:text
+j1
+-- SELECT 1
+
+> select wi('k') limit 1
+wi:text
+k1
+-- SELECT 1
+
+> select * from q1('l') limit 0
+q1:void
+-- SELECT 0
+
+> select * from mix('m') limit 1
+mix:text
+c1
+-- SELECT 1
+
+> select * from (select * from s1('n') offset 0) x limit 1
+s1:text
+n1
+-- SELECT 1
+
+> select * from s1('o') offset 2
+s1:text
+o3
+-- SELECT 1
+
+> select * from s1('p') offset 5
+s1:text
+-- SELECT 0
+
+> table g
+t:text
+c1
+c2
+c3
+d1
+d2
+d3
+f1
+g1
+g2
+g3
+h1
+h2
+h3
+j1
+j2
+j3
+k1
+k2
+k3
+m
+n1
+n2
+n3
+o1
+o2
+o3
+p1
+p2
+p3
+-- SELECT 29
+
+> truncate g
+-- TRUNCATE TABLE
+
+> select * from r1('a') union all select * from r1('b') limit 1
+r1:text
+a
+-- SELECT 1
+
+> select * from r1('c') union all select 'x'
+r1:text
+c
+x
+-- SELECT 2
+
+> select 'x' union all select * from s1('d') limit 1
+?column?:text
+x
+-- SELECT 1
+
+> select * from (select 1 a) x left join s1('e') on false
+a:int4 | s1:text
+1 | NULL
+-- SELECT 1
+
+> select * from (select 1 where false) x cross join s1('f')
+?column?:int4 | s1:text
+-- SELECT 0
+
+> select exists (select * from s1('g'))
+exists:bool
+t
+-- SELECT 1
+
+> select (select r1 from r1('h'))
+r1:text
+h
+-- SELECT 1
+
+> select count(*) from s1('i')
+count:int8
+3
+-- SELECT 1
+
+> select 1 where 'x' in (select * from s1('j'))
+?column?:int4
+-- SELECT 0
+
+> select case when false then r1('k') end
+case:text
+NULL
+-- SELECT 1
+
+> select coalesce('a', r1('l'))
+coalesce:text
+a
+-- SELECT 1
+
+> select * from s1('m') x, s1('n') y limit 1
+x:text | y:text
+m1 | n1
+-- SELECT 1
+
+> values (r1('o'))
+column1:text
+o
+-- SELECT 1
+
+> table g
+t:text
+a
+c
+g1
+g2
+g3
+h
+i1
+i2
+i3
+j1
+j2
+j3
+m1
+m2
+m3
+n1
+n2
+n3
+o
+-- SELECT 19
+
+> truncate g
+-- TRUNCATE TABLE
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from s1('a')
+-- DECLARE CURSOR
+
+> fetch 1 from c
+s1:text
+a1
+-- FETCH 1
+
+> select count(*) from g
+count:int8
+3
+-- SELECT 1
+
+> fetch 1 from c
+s1:text
+a2
+-- FETCH 1
+
+> close c
+-- CLOSE CURSOR
+
+> declare c cursor for select * from s1('b')
+-- DECLARE CURSOR
+
+> close c
+-- CLOSE CURSOR
+
+> declare c cursor for select r1('c' || i) from generate_series(1, 3) i
+-- DECLARE CURSOR
+
+> fetch 1 from c
+r1:text
+c1
+-- FETCH 1
+
+> select count(*) from g
+count:int8
+4
+-- SELECT 1
+
+> close c
+-- CLOSE CURSOR
+
+> declare c scroll cursor for select r1('d' || i) from generate_series(1, 3) i
+-- DECLARE CURSOR
+
+> fetch 2 from c
+r1:text
+d1
+d2
+-- FETCH 2
+
+> fetch backward 1 from c
+r1:text
+d1
+-- FETCH 1
+
+> fetch 1 from c
+r1:text
+d2
+-- FETCH 1
+
+> close c
+-- CLOSE CURSOR
+
+> declare c cursor for with x as (insert into g values ('e') returning t) select * from x
+ERROR 0A000: DECLARE CURSOR must not contain data-modifying statements in WITH
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor with hold for select r1('f' || i) from generate_series(1, 3) i
+-- DECLARE CURSOR
+
+> fetch 1 from c
+r1:text
+f1
+-- FETCH 1
+
+> commit
+-- COMMIT
+
+> fetch all from c
+r1:text
+f2
+f3
+-- FETCH 2
+
+> close c
+-- CLOSE CURSOR
+
+> declare c cursor with hold for select * from v1('g')
+-- DECLARE CURSOR
+
+> fetch all from c
+v1:void
+NULL
+-- FETCH 1
+
+> close c
+-- CLOSE CURSOR
+
+> table g
+t:text
+f1
+f1
+f2
+f3
+g
+-- SELECT 5
+
+> truncate g
+-- TRUNCATE TABLE
+
+> create function lp() returns void language plpgsql as $$ declare r record; begin for r in select * from s1('a') loop raise notice '% %', r, (select count(*) from g); exit; end loop; for r in select r1('b' || i) x from generate_series(1, 3) i loop raise notice '% %', r, (select count(*) from g); exit; end loop; end $$
+-- CREATE FUNCTION
+
+> select lp()
+NOTICE 00000: (a1) 3
+CONTEXT: PL/pgSQL function lp() line 1 at RAISE
+NOTICE 00000: (b1) 6
+CONTEXT: PL/pgSQL function lp() line 1 at RAISE
+lp:void
+
+-- SELECT 1
+
+> table g
+t:text
+a1
+a2
+a3
+b1
+b2
+b3
+-- SELECT 6
+
+> truncate g
+-- TRUNCATE TABLE
+
+> explain (costs off) with c as (select v1('a')) select 1
+QUERY PLAN:text
+Result
+-- EXPLAIN
+
+> explain (costs off) select * from r1('a') union all select * from r1('b')
+QUERY PLAN:text
+Append
+  ->  Function Scan on r1
+  ->  Function Scan on r1 r1_1
+-- EXPLAIN
+
+> explain (costs off) select * from s1('c') limit 1
+QUERY PLAN:text
+Limit
+  ->  Function Scan on s1
+-- EXPLAIN
+
+> explain (analyze, costs off, timing off, summary off, buffers off) select r1('d')
+QUERY PLAN:text
+Result (actual rows=1.00 loops=1)
+-- EXPLAIN
+
+> table g
+t:text
+d
+-- SELECT 1
+
+> truncate g
+-- TRUNCATE TABLE
+
+> create view gv as select r1('v') f
+-- CREATE VIEW
+
+> select * from gv limit 0
+f:text
+-- SELECT 0
+
+> select * from gv
+f:text
+v
+-- SELECT 1
+
+> create table ct as select r1('ct') limit 0
+-- SELECT 0
+
+> prepare p as select r1('pp') limit 0
+-- PREPARE
+
+> execute p
+r1:text
+-- SELECT 0
+
+> table g
+t:text
+v
+-- SELECT 1
+

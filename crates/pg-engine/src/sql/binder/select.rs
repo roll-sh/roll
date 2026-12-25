@@ -140,7 +140,7 @@ impl Binder<'_, '_> {
         if !self.deparse
             && let Plan::With { ctes, .. } = &mut r.0
         {
-            for (_, c) in ctes.iter_mut().filter(|(_, c)| c.writes()) {
+            for (_, c) in ctes.iter_mut().filter(|(_, c)| c.modifies()) {
                 self.planned_in_analysis += 1;
                 self.hidden_rtes += crate::sql::paths::plan_query(self.ctx, Arc::make_mut(c));
             }
@@ -289,7 +289,7 @@ impl Binder<'_, '_> {
                         c.inline.is_some()
                             || (!self.deparse
                                 && !c.used.get()
-                                && plans.iter().any(|(id, p)| *id == c.id && !p.writes()))
+                                && plans.iter().any(|(id, p)| *id == c.id && !p.modifies()))
                     })
                     .map(|c| c.id)
                     .collect()

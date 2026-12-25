@@ -357,13 +357,13 @@ fn open_append(inputs: &[Arc<Plan>], inh: bool, ctx: &ExecCtx) -> BoxNode {
     let dml = inh && inputs.first().is_some_and(|p| matches!(&**p, Plan::Update(_) | Plan::Delete(_)));
     // (A UNION ALL's members that are partitions are pruned too: make_partition_pruneinfo
     // for an appendrel of several partitioned tables.)
-    let inputs = if (inh && !dml) || (!inh && !inputs.iter().any(|p| p.writes())) {
+    let inputs = if (inh && !dml) || (!inh && !inputs.iter().any(|p| p.modifies())) {
         runtime_pruned(inputs, crate::sql::binder::partition::Known::Exec, ctx)
     } else {
         inputs.to_vec()
     };
     // The statements a rule made of one: separate commands.
-    let commands = !inh && inputs.iter().any(|p| p.writes());
+    let commands = !inh && inputs.iter().any(|p| p.modifies());
     // (Async Foreign Scans: the synchronous members' rows come first.)
     let (inputs, first_async) = if dml || commands { (inputs, None) } else { crate::ext::postgres_fdw::scan::async_order(inputs, ctx) };
     Box::new(AppendNode {
@@ -606,6 +606,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             }
             drop(as_owner);
             let input = opened?;
+            let whole = ran.as_ref().is_some_and(|p| p.modifies());
             let explain = match (explain.take(), ran) {
                 (Some((run, instr)), Some(plan)) => {
                     let params = custom.as_ref().map_or_else(Vec::new, |c| {
@@ -633,6 +634,8 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 pg_frame,
                 explain,
                 definer: *definer,
+                whole,
+                rest: None,
             })
         }
         // create_gating_plan: the quals that read no column of the row (pseudoconstant) run
@@ -917,7 +920,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             with_ties: with_ties.clone(),
             state: None,
             last: None,
-            drain: input.writes(),
+            drain: input.modifies(),
         }),
         // (Rows a nondeterministic collation finds equal: never a Unique comparing bytes.)
         Plan::Distinct { input, on, hashed, nondet, .. } => {
@@ -1095,7 +1098,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             let mut dml = Vec::new();
             for (id, p) in ctes {
                 ctx.cte_plans.borrow_mut().insert(*id, Rc::new(crate::sql::explain::CtePlan::of(p)));
-                let state = if p.writes() {
+                let state = if p.modifies() {
                     let st = Rc::new(RefCell::new(CteState {
                         node: None,
                         store: CteState::store(p, ctx),
@@ -11807,6 +11810,11 @@ struct ContextNode {
     /// auto_explain's nested statement, logged when its rows are done.
     explain: Option<Box<NestedExplain>>,
     definer: Option<u32>,
+    /// The statement writes: it runs to its end once its first row is asked for (init_execution_state's
+    /// lazyEval, of a SELECT only).
+    whole: bool,
+    /// Its rows not given yet, once it ran.
+    rest: Option<std::vec::IntoIter<Row>>,
 }
 
 struct NestedExplain {
@@ -11842,6 +11850,23 @@ fn sql_fn_frame(scan: bool) -> usize {
 
 impl Node for ContextNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        if !self.whole {
+            return self.step(ctx);
+        }
+        if self.rest.is_none() {
+            let mut all = Vec::new();
+            while let Some(r) = self.step(ctx)? {
+                all.push(r);
+            }
+            self.rest = Some(all.into_iter());
+        }
+        Ok(self.rest.as_mut().and_then(Iterator::next))
+    }
+}
+
+impl ContextNode {
+    /// The next row of the function's statement, run as the function.
+    fn step(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         let _as_owner = crate::plpgsql::DefinerGuard::of(ctx, self.definer);
         let input = &mut self.input;
         let frame = &self.frame;

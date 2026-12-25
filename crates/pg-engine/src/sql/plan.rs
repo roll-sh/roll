@@ -1991,6 +1991,28 @@ impl Plan {
         Arc::new(self)
     }
 
+    /// Whether the statement itself writes (in WITH: query.hasModifyingCTE), not a function it calls.
+    pub fn modifies(&self) -> bool {
+        match self {
+            Plan::With { ctes, body, .. } => ctes.iter().any(|(_, p)| p.modifies()) || body.modifies(),
+            Plan::Context { .. } => false,
+            Plan::Filter { input, .. }
+            | Plan::Project { input, .. }
+            | Plan::ProjectSet { input, .. }
+            | Plan::Agg { input, .. }
+            | Plan::Window { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::Distinct { input, .. }
+            | Plan::LockRows { input, .. }
+            | Plan::Barrier { input, .. } => input.modifies(),
+            Plan::SetOp { left, right, .. } | Plan::Join { left, right, .. } => left.modifies() || right.modifies(),
+            Plan::Append { inputs, .. } => inputs.iter().any(|p| p.modifies()),
+            Plan::Recursive { base, recursive, .. } => base.modifies() || recursive.modifies(),
+            _ => self.writes(),
+        }
+    }
+
     /// Whether running this plan writes.
     pub fn writes(&self) -> bool {
         match self {

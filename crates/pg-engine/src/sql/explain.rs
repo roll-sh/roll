@@ -4048,7 +4048,7 @@ fn assign_refnames_skip(
             }
             if let (Some(ctx), Plan::Append { inputs: all, inh, .. }) = (ctx, p)
                 && !matches!(all.first().map(|i| &**i), Some(Plan::Update(_) | Plan::Delete(_)))
-                && (inh.is_some() || !all.iter().any(|i| i.writes()))
+                && (inh.is_some() || !all.iter().any(|i| i.modifies()))
             {
                 let kept = crate::exec::nodes::runtime_pruned(
                     all,
@@ -10054,7 +10054,7 @@ impl Builder<'_, '_> {
                 crate::scoped::checkpoint("explain::INH_SCANS");
                 // Partitions pruned when the executor starts aren't shown (a UNION ALL's
                 // too).
-                let kept = if inh.is_some() || !inputs.iter().any(|i| i.writes()) {
+                let kept = if inh.is_some() || !inputs.iter().any(|i| i.modifies()) {
                     crate::exec::nodes::runtime_pruned(
                         inputs,
                         crate::sql::binder::partition::Known::Start,

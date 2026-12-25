@@ -16,3 +16,12 @@ reset role; set role gx2; select gxe(); select current_user; select * from gxp; 
 prepare gxq as select gxm(), gxi(); execute gxq; reset role; create table gxun(x int); set role gx2; execute gxq; reset role;
 create schema gx2 authorization gx2; set role gx2; select gxr(); select * from gxr() as (a int, b text); select gxr1(); select * from gxr1() as (a int, b text); select gxs(); select * from gxs(); reset role;
 set client_min_messages = warning; drop owned by gx1, gx2 cascade; drop role gx1, gx2;
+reset client_min_messages;
+create role gy1 login; grant all on schema public to gy1; create table gys(x text); insert into gys values ('owner only'); set role gy1; create function gyf() returns text language sql as 'select ''harmless''::text'; reset role; create view gyv as select gyf(); create view gyw as select * from gyf(); grant select on gyv, gyw to gy1;
+set role gy1; create or replace function gyf() returns text language sql as 'select x from gys'; select * from gyv; select * from gyw; create or replace function gyf() returns text language sql as 'update gys set x = ''changed'' returning x'; select * from gyv; reset role; select * from gys;
+-- 2: a cursor over a function that writes.
+create table gyl(t text); create function gyd(text) returns void language sql security definer as 'insert into gyl values ($1)'; create function gyr(text) returns text language sql as 'insert into gyl values ($1) returning t';
+begin; declare c cursor for select * from gyd('a'); fetch all from c; close c; declare c cursor for select * from gyr('b'); fetch all from c; commit; select * from gyl order by t;
+-- 3: a record's column names from a table only the owner's path has.
+create role gy2 login; create schema gy1 authorization gy1; grant usage on schema gy1 to gy2; set role gy1; create table gy1.mine as select 1 as only_mine; create function public.gyn() returns record language sql security definer as 'select 1; select * from mine'; reset role; set role gy2; select row_to_json(gyn()); reset role;
+set client_min_messages = warning; drop owned by gy1, gy2 cascade; drop role gy1, gy2;
