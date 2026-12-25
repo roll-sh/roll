@@ -155,7 +155,7 @@ fn review_row(r: &Row<'_>) -> code_sql::Result<Review> {
         verdict: Verdict::parse(&r.get::<_, String>(7)?).unwrap_or(Verdict::Comment),
         body: r.get(8)?,
         source: r.get(9)?,
-        url: r.get(10)?,
+        url: crate::db::link(r.get(10)?),
         dismissed: r.get::<_, Option<i64>>(11)?.is_some(),
         dismissed_by: r.get(12)?,
         dismiss_reason: r.get(13)?,
@@ -317,11 +317,16 @@ pub struct DeliveryRow {
 const DELIVERY_COLS: &str = "id, app_id, event, payload, state, attempts, next_at, last_status, last_error, created_at, delivered_at, last_response";
 
 fn delivery_row(r: &Row<'_>) -> code_sql::Result<DeliveryRow> {
+    let (event, payload): (String, String) = (r.get(2)?, r.get(3)?);
+    // One kept from when a turn's event said what bots told each other, and what its receiver
+    // answered to that.
+    let unsaid = crate::bots::exchanges::unsaid_delivery(&event, &payload);
+    let last_response = if unsaid.is_some() { None } else { r.get(11)? };
     Ok(DeliveryRow {
         id: r.get(0)?,
         app_id: r.get(1)?,
-        event: r.get(2)?,
-        payload: r.get(3)?,
+        event,
+        payload: unsaid.unwrap_or(payload),
         state: r.get(4)?,
         attempts: r.get(5)?,
         next_at: r.get(6)?,
@@ -329,7 +334,7 @@ fn delivery_row(r: &Row<'_>) -> code_sql::Result<DeliveryRow> {
         last_error: r.get(8)?,
         created_at: r.get(9)?,
         delivered_at: r.get(10)?,
-        last_response: r.get(11)?,
+        last_response,
     })
 }
 

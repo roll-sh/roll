@@ -475,9 +475,9 @@ function ReplicaLag({ r, primaryActive }: { r: RedisReplica; primaryActive: bool
 
 // --- Branches & restore --------------------------------------------------------------------------
 
-/** Earliest restorable second: the restore window, but never before the database existed. */
+/** Earliest restorable second: the restore window, but never before the database existed or its kept history. */
 function earliest(db: RedisDb) {
-  return Math.max(db.created_at, now() - db.history_retention_s);
+  return Math.max(db.created_at, now() - db.history_retention_s, db.restorable_from ?? 0);
 }
 
 function PointInTime({ db, value, onChange }: { db: RedisDb; value: number; onChange: (t: number) => void }) {

@@ -180,7 +180,7 @@ impl Access {
             scope_index: None,
             scope_key: None,
             wait_ms: WAIT_MS,
-            also: None,
+            also: &[],
             flow: None,
             flow_pass: None,
             asked_because: crate::decided::AskedBecause::only(crate::decided::AskKind::ClientChanged),

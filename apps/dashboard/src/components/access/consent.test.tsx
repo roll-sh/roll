@@ -1,9 +1,12 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Catalog, Me, OAuthClient, StepUp } from "@/lib/access-api";
+import type { Catalog, DeviceRequest, Me, OAuthClient, StepUp } from "@/lib/access-api";
+import { accountsApi } from "@/lib/accounts-api";
+import { withReauth } from "@/lib/reauth";
 import { MarkStateProvider } from "../mark-state";
 import { Consent as Page } from "./consent";
+import { Device } from "./device";
 
 const Consent = (p: Parameters<typeof Page>[0]) => (
   <MarkStateProvider>
@@ -24,10 +27,12 @@ const CATALOG: Catalog = {
 const proposal = (rule: StepUp["rule"]): StepUp => ({ id: "stp_abc", connection: { id: "tok_conn", name: "Claude Code on laptop", client_id: CLIENT.id }, rule, waits_for_admin: false });
 let client = CLIENT;
 let stepUp: () => Promise<StepUp> = async () => proposal({ product: "postgres", resources: [{ id: "pa" }], actions: { delete: "allow" } });
+const ASKED: DeviceRequest = { user_code: "XJDS-MRKV", client: CLIENT, created_at: Date.now(), expires_at: Date.now() + 600_000 };
+const allowDevice = vi.fn(async (_code: string) => ({ grant_id: "tok_1", pending: false }));
 const authorize = vi.fn(async (_c: unknown) => ({ redirect: "http://127.0.0.1:33418/callback?code=x" }));
 vi.mock("@/lib/access-api", async (orig) => ({
   ...(await orig<typeof import("@/lib/access-api")>()),
-  accessApi: { me: async () => ME, catalog: async () => CATALOG, client: async () => client, stepUp: () => stepUp(), authorize: (c: unknown) => authorize(c) },
+  accessApi: { me: async () => ME, catalog: async () => CATALOG, client: async () => client, stepUp: () => stepUp(), authorize: (c: unknown) => withReauth(() => authorize(c)), device: async () => ASKED, allowDevice: (code: string) => withReauth(() => allowDevice(code)) },
 }));
 vi.mock("@/lib/code-token", async (orig) => ({ ...(await orig<typeof import("@/lib/code-token")>()), requestSignIn: () => {}, subscribeToken: () => () => {} }));
 vi.mock("../code/sign-in", () => ({ SignIn: () => null }));
@@ -93,4 +98,26 @@ describe("consent: a website", () => {
       page.unmount();
     }
   });
+});
+
+/** Somebody who signed in hours ago is asked to confirm it's them, right there, and Allow goes on: these pages have no shell to ask. */
+it("asks for the recent proof Allow can take, on the consent page and for a device's code", async () => {
+  vi.spyOn(accountsApi, "reauthInfo").mockResolvedValue({ fresh_until: 0, methods: ["totp"] });
+  vi.spyOn(accountsApi, "reauth").mockResolvedValue({ fresh_until: Date.now() + 60_000 });
+  const stale = Object.assign(new Error("confirm it's you first"), { code: "reauth_required" });
+  const confirmed = async (page: React.ReactElement, allow: typeof authorize | typeof allowDevice) => {
+    allow.mockRejectedValueOnce(stale);
+    const { unmount } = render(page);
+    await userEvent.click(await screen.findByRole("button", { name: /^Allow/ }));
+    await userEvent.type(await screen.findByLabelText(/Code from your authenticator app/), "123456");
+    await waitFor(() => expect(allow).toHaveBeenCalledTimes(2));
+    unmount();
+  };
+  await confirmed(<Consent search={search("agent")} />, authorize);
+  await confirmed(
+    <MarkStateProvider>
+      <Device search={{ code: "XJDS-MRKV" }} />
+    </MarkStateProvider>,
+    allowDevice,
+  );
 });

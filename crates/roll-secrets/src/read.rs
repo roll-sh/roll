@@ -1641,16 +1641,10 @@ impl Secrets {
         let mut plain = vec![];
         let mut withheld = vec![];
         let mut followed = vec![];
-        // Keys sensitive now: none of their versions shows, however old.
-        let now_sensitive: std::collections::HashSet<String> = if caller.runtime {
-            Default::default()
-        } else {
-            self.db.read(|c| c.query("SELECT id, tags FROM secrets WHERE project_id = ?", [project], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))))?.into_iter().filter(|(_, t)| names::sensitive(&crate::from_json::<Vec<String>>(t))).map(|(id, _)| id).collect()
-        };
         let here = Scope::at(project, slug, &path);
         for v in state.into_iter().filter(|v| v.owner.is_empty() && v.path == path && crate::access::reaches(caller, Action::Reveal, &here, &v.key)) {
-            // A version of a key sensitive now, or written while it was, stays out of reach.
-            if !caller.runtime && (now_sensitive.contains(&v.secret_id) || names::sensitive(&crate::from_json::<Vec<String>>(&v.tags))) {
+            // Written while its key was sensitive, or before it was tagged: out of reach.
+            if !caller.runtime && v.closed {
                 withheld.push(v.key);
                 continue;
             }
@@ -2247,10 +2241,10 @@ impl Secrets {
         self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let v = c.query(
-                "SELECT version, seq, op, what, fp, comment, tags, link, at, by, purged_at IS NOT NULL, expires_at FROM versions WHERE env_id = ? AND path = ? AND key = ? AND owner = ? ORDER BY seq DESC LIMIT 500",
+                &format!("SELECT version, seq, op, what, fp, comment, tags, link, at, by, purged_at IS NOT NULL, expires_at, {} FROM versions v WHERE env_id = ? AND path = ? AND key = ? AND owner = ? ORDER BY seq DESC LIMIT 500", crate::write::CLOSED),
                 [&env.id, &path, key, &owner],
                 |r| {
-                    Ok(Version {
+                    let v = Version {
                         version: r.get(0)?,
                         seq: r.get(1)?,
                         op: r.get(2)?,
@@ -2263,19 +2257,20 @@ impl Secrets {
                         by: r.get(9)?,
                         purged: r.get::<_, i64>(10)? != 0,
                         expires_at: r.get(11)?,
-                    })
+                    };
+                    Ok((v, r.get::<_, i64>(12)? != 0))
                 },
             )?;
             if v.is_empty() {
                 return Err(Error::NotFound(format!("no secret {key} in {slug}:{path}")));
             }
             // A version's fingerprint only where the caller may reveal the key, as its row in
-            // the list shows one ([`Caller::sees`]). None of a key that's sensitive now (an older
-            // version holds the same value), nor of a version written while it was.
+            // the list shows one ([`Caller::sees`]). None of a key that's sensitive now, nor of a
+            // version written while it was or before (an older one holds the same value).
             let now_sensitive = owner.is_empty() && crate::write::sensitive_now(c, &env.id)?.contains(&(path.clone(), key.to_string()));
             Ok(v.into_iter()
-                .map(|v| {
-                    let shown = caller.sees_key(project, slug, &path, key, now_sensitive || names::sensitive(&v.tags));
+                .map(|(v, closed)| {
+                    let shown = caller.sees_key(project, slug, &path, key, now_sensitive || closed);
                     Version { fp: v.fp.filter(|_| shown), ..v }
                 })
                 .collect())
@@ -2290,21 +2285,21 @@ impl Secrets {
         let dek = self.project(project)?;
         let owner = self.owner_of(kind, caller)?;
         let passes = |p: &str, e: &str, at: &str| caller.passes_freeze(p, e, at);
-        let (id, ct, link, tags): (String, Option<Vec<u8>>, Option<String>, String) = self.db.read(|c| {
+        let (id, ct, link, closed): (String, Option<Vec<u8>>, Option<String>, bool) = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
             unfrozen(c, &env, &path, Some(&passes))?;
+            // Another key moved over this one brought its own numbers: the later of the two.
             c.query_row(
-                "SELECT secret_id, value, link, tags FROM versions WHERE env_id = ? AND path = ? AND key = ? AND owner = ? AND version = ?",
+                &format!("SELECT secret_id, value, link, {} FROM versions v WHERE env_id = ? AND path = ? AND key = ? AND owner = ? AND version = ? ORDER BY seq DESC LIMIT 1", crate::write::CLOSED),
                 params![env.id, path, key, owner, version],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
             )
             .map_err(|_| Error::NotFound(format!("no version {version} of {key}")))
         })?;
-        // Any version of a key that's sensitive now (tagging one keeps its value: an older version
-        // holds it too), and any written while it was.
-        let now_sensitive = self.db.read(|c| c.query_row("SELECT tags FROM secrets WHERE id = ?", [&id], |r| r.get::<_, String>(0)).optional())?.is_some_and(|t: String| names::sensitive(&crate::from_json::<Vec<String>>(&t)));
-        if !caller.runtime && (now_sensitive || names::sensitive(&crate::from_json::<Vec<String>>(&tags))) {
-            return Err(Error::Forbidden(format!("{key} is sensitive: none of its versions reaches a person or a token")));
+        // Written while the key was sensitive, or before it was tagged: tagging one keeps its value,
+        // so an older version holds it too, whatever became of the key since.
+        if !caller.runtime && closed {
+            return Err(Error::Forbidden(format!("version {version} of {key} is sensitive: it reaches no person or token")));
         }
         let v = match (ct, link) {
             (Some(ct), _) => dek.open(&value_aad(project, &id, version), &ct)?,

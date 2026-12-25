@@ -354,18 +354,16 @@ pub fn check_url(url: &str, block_private: bool) -> Result<reqwest::Url> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return invalid(format!("URL must be http or https: {url:?}"));
     }
-    if block_private {
-        let blocked = match parsed.host() {
-            Some(url::Host::Ipv4(ip)) => crate::dispatch::is_private(std::net::IpAddr::V4(ip)),
-            Some(url::Host::Ipv6(ip)) => crate::dispatch::is_private(std::net::IpAddr::V6(ip)),
-            Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".localhost") || d.ends_with(".internal"),
-            None => true,
-        };
-        if blocked {
-            return invalid(format!("URL points at a private address: {url:?}"));
-        }
+    if block_private && private(&parsed) {
+        return invalid(format!("URL points at a private address: {url:?}"));
     }
     Ok(parsed)
+}
+
+/// Whether `url` names a private address without a look at the DNS: written out, or by a name that
+/// only means something inside.
+pub(crate) fn private(url: &reqwest::Url) -> bool {
+    roll_net::literal_private_host(url) || url.host_str().is_none_or(|h| h.trim_end_matches('.').ends_with(".internal"))
 }
 
 
@@ -1297,7 +1295,7 @@ mod tests {
         assert!(check_url("ftp://example.com", false).is_err());
         assert!(check_url("not a url", false).is_err());
         assert!(check_url("http://127.0.0.1:8080", false).is_ok());
-        for blocked in ["http://127.0.0.1", "http://169.254.169.254/latest", "http://[::1]/", "http://10.1.2.3", "http://localhost:3000"] {
+        for blocked in ["http://127.0.0.1", "http://169.254.169.254/latest", "http://[::1]/", "http://10.1.2.3", "http://localhost:3000", "http://localhost.", "http://metadata.google.internal.", "http://[64:ff9b::a9fe:a9fe]/", "http://198.18.0.1"] {
             assert!(check_url(blocked, true).is_err(), "{blocked}");
         }
     }

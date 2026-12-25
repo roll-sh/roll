@@ -276,7 +276,8 @@ impl Control {
                     if let Err(e) = control.expire_archives().await {
                         tracing::warn!(error = %e, "expiring redis restore archives failed");
                     }
-                    match persist::collect_garbage(control.objects(), every).await {
+                    let window = |id: &str| Some(control.store.db(id).ok()??.history_retention_s * 1000);
+                    match persist::collect_garbage(control.objects(), every, window).await {
                         Ok(st) => tracing::info!(deleted = st.deleted, bytes = st.deleted_bytes, pending = st.unreferenced - st.deleted, "redis storage gc"),
                         Err(e) => tracing::warn!(error = %e, "redis storage gc failed"),
                     }
@@ -439,6 +440,7 @@ impl Control {
         }
         self.store.update_db(&d)?;
         self.node.set_idle_timeout(&d.id, Some(Duration::from_secs(d.idle_timeout_s as u64)));
+        self.node.set_retention(&d.id, Duration::from_secs(d.history_retention_s as u64));
         let mut targets: Vec<String> = vec![d.id.clone()];
         targets.extend(self.store.replicas(&d.id)?.into_iter().map(|r| r.id));
         let cfg = engine_config(&d);
@@ -496,7 +498,7 @@ impl Control {
     pub async fn branch(&self, parent: &str, name: &str, at: Option<i64>) -> Result<RedisDb> {
         let p = self.get(parent)?;
         if let Some(t) = at {
-            self.check_window(&p, t)?;
+            self.check_window(&p, t).await?;
         }
         let d = RedisDb {
             id: new_id("rdb"),
@@ -523,11 +525,23 @@ impl Control {
         Ok(d)
     }
 
-    fn check_window(&self, d: &RedisDb, at: i64) -> Result<()> {
+    /// The oldest moment `d` can go back to (Unix seconds): its restore window, never before it
+    /// was made, and never before the history that's kept (a database from before the log was kept
+    /// past its first snapshot, or one whose window was shorter).
+    pub async fn restorable_from(&self, d: &RedisDb) -> Result<i64> {
+        let m = match self.shipper.manifest(&d.id) {
+            Some(m) => Some(m),
+            None => persist::read_manifest(self.objects(), &d.id).await?,
+        };
+        let kept = m.and_then(|m| m.oldest_ms()).map_or(0, |ms| (ms + 999).div_euclid(1000));
+        Ok((now() - d.history_retention_s).max(d.created_at).max(kept))
+    }
+
+    async fn check_window(&self, d: &RedisDb, at: i64) -> Result<()> {
         if at > now() + 1 {
             return Err(ControlError::Invalid("that point in time is in the future".into()));
         }
-        let oldest = (now() - d.history_retention_s).max(d.created_at);
+        let oldest = self.restorable_from(d).await?;
         if at < oldest {
             return Err(ControlError::Invalid(format!("outside the restore window (earliest is {oldest})")));
         }
@@ -536,8 +550,9 @@ impl Control {
 
     /// Restore a database in place to `at` (Unix seconds). Clients are disconnected and
     /// reconnect to the restored state. The pre-restore state stays available: branch from the
-    /// returned archive id to get it back. `archive`: its suffix, chosen by the caller (a retry
-    /// with the same one keeps the first archive: `Node::restore_in_place`).
+    /// returned archive id to get it back. `archive`: its suffix, chosen by the caller: a retry
+    /// with the same one and `at` changes nothing once it's done, and another restore can't have it
+    /// (`Node::restore_in_place`).
     pub async fn restore(&self, id: &str, at: i64, archive: Option<&str>) -> Result<String> {
         if let Some(a) = archive
             && (a.is_empty() || a.len() > 64 || !a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
@@ -545,8 +560,9 @@ impl Control {
             return Err(ControlError::Invalid("archive: 1-64 of [a-z0-9-_]".into()));
         }
         let d = self.get(id)?;
-        self.check_window(&d, at)?;
-        let archive = self.node.restore_in_place(&d.id, Until::time(at * 1000), archive).await?;
+        self.check_window(&d, at).await?;
+        let done = self.node.restore_in_place(&d.id, Until::time(at * 1000), archive, d.history_retention_s * 1000).await;
+        let archive = done.map_err(|e| if e.is::<redis_server::node::ArchiveTaken>() { ControlError::Conflict(e.to_string()) } else { e.into() })?;
         // Replicas, wherever they're served, load the restored history afresh.
         for r in self.store.replicas(&d.id)? {
             self.evict_replica(&r.id).await?;

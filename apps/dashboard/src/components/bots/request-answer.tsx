@@ -4,7 +4,7 @@ import { Markdown } from "@/components/code/markdown";
 import { ApiError } from "@/lib/code-call";
 import { viewerBots, type BotRequest, type RequestAnswer } from "@/lib/bots-api";
 import { approvalOf, wordsAnswer, wordsPlaceholder } from "@/lib/bot-state";
-import { manageOf, manageTitle } from "@/lib/bot-together";
+import { manageOf } from "@/lib/bot-together";
 import { TeammateHead } from "./teammate-head";
 import { errorText } from "@/lib/error-text";
 import { Busy } from "./session-parts";
@@ -127,7 +127,7 @@ export function useAnswer(r: BotRequest, owner: string, onAnswered: (said: strin
  * What it asks. An approval is worded as what it is: what the bot wants to run (the command in
  * mono) or change (its files), and why it says it needs to; a bot's change to another bot that
  * needs the person's yes (§4.4) names the bot it would change, with its head, and what changes;
- * anything else is its title and body.
+ * anything else, and a change these words don't know, is the server's title and body.
  */
 export function RequestWords({ request: r, handle, owner, size = "card" }: { request: BotRequest; handle: string; owner?: string; size?: "card" | "inline" }) {
   const head = size === "card" ? "text-[14px] leading-snug" : "text-[13.5px]";
@@ -149,13 +149,14 @@ export function RequestWords({ request: r, handle, owner, size = "card" }: { req
           </span>
         )}
         <div className="min-w-0">
-          <p className={`${head} font-medium text-pretty text-fg`}>{manageTitle(m)}</p>
-          <p className="mt-0.5 text-[13px] text-muted">{m.change}</p>
-          <p className="mt-1 text-[12px] text-subtle">Nothing changes unless you approve.</p>
+          <p className={`${head} font-medium text-pretty text-fg`}>{m.title}</p>
+          {m.change && <p className="mt-0.5 text-[13px] text-muted">{m.change}</p>}
+          <Markdown source={r.body || "Nothing changes unless you approve."} className="mt-1 text-[12.5px] text-muted" />
         </div>
       </div>
     );
-  const a = approvalOf(r);
+  // Only the bot's thread asks to run or change something; any other approval's title says what it is.
+  const a = r.thread_request ? approvalOf(r) : null;
   if (!a)
     return (
       <>

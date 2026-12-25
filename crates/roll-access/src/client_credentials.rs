@@ -72,36 +72,37 @@ pub async fn token(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, Stri
     let id = client_id.clone();
     let client = tokio::task::spawn_blocking(move || a2.store.machine_client(&id)).await.map_err(|e| Error::Internal(e.to_string()))??.ok_or_else(unknown)?;
     let credential = if assertion.is_err() { "secret" } else { "key" };
-    match assertion {
+    // Its credential, or the one before a rotation while that still works (`old`).
+    let old = match assertion {
         Err(secret) => {
-            // Its secret, or the one before a rotation while that still works.
             let h = hash(&secret);
-            if ![&client.secret_hash, &client.old_secret_hash].into_iter().flatten().any(|s| same(&h, s)) {
+            let is = |s: &Option<String>| s.as_ref().is_some_and(|s| same(&h, s));
+            let (now, before) = (is(&client.secret_hash), is(&client.old_secret_hash));
+            if !now && !before {
                 return Err(unknown());
             }
+            !now
         }
         Ok(jwt) => {
-            let keys: Vec<&str> = [&client.jwk, &client.old_jwk].into_iter().flatten().map(String::as_str).collect();
-            if keys.is_empty() {
-                return Err(unknown());
-            }
-            // Its key, or the one before a rotation: the first that verifies.
+            // The first key that verifies.
             let mut checked = Err(unknown());
-            for jwk in keys {
-                checked = verify(&jwt, jwk, &client_id, &api);
+            for (jwk, old) in [(&client.jwk, false), (&client.old_jwk, true)] {
+                let Some(jwk) = jwk else { continue };
+                checked = verify(&jwt, jwk, &client_id, &api).map(|(jti, exp)| (jti, exp, old));
                 if checked.is_ok() {
                     break;
                 }
             }
-            let (jti, exp) = checked?;
+            let (jti, exp, old) = checked?;
             let a2 = a.clone();
             let id = client_id.clone();
             let kept_until = exp + LEEWAY_S as i64 * 1000;
             if !tokio::task::spawn_blocking(move || a2.store.first_jti(&id, &jti, kept_until)).await.map_err(|e| Error::Internal(e.to_string()))?? {
                 return Err(Error::OAuth("invalid_client", "that assertion was used already: sign a new one (a new jti)".into()));
             }
+            old
         }
-    }
+    };
     let (grant_id, generation) = (client.grant_id.clone(), client.generation);
     tokio::task::spawn_blocking(move || {
         // As a trusted client's: counted once the credential checks out, so a holder of a leaked
@@ -109,7 +110,7 @@ pub async fn token(a: Arc<Access>, headers: &HeaderMap, f: &HashMap<String, Stri
         if !a.sign_ins.allow(&client_id, SIGN_INS_PER_MINUTE) {
             return Err(Error::TooMany(format!("at most {SIGN_INS_PER_MINUTE} sign-ins a minute for one machine client")));
         }
-        let made = a.store.issue_client_access(&grant_id, &client_id, generation, read_only)?;
+        let made = a.store.issue_client_access(&grant_id, &client_id, generation, old, read_only)?;
         audit_sign_in(&a, &made.0, &client_id, json!({ "by": client_id, "credential": credential, "read_only": read_only }), ip);
         Ok(made)
     })
@@ -241,11 +242,12 @@ pub async fn federated(a: Arc<Access>, f: &HashMap<String, String>, ip: Option<s
         // Clients sharing an issuer, audience and keys share one signature check.
         let mut checked: Vec<(Checked, Result<(), String>)> = Vec::new();
         let mut why = String::from("no machine client trusts this token");
-        let mut matched: Vec<(String, crate::store::MachineClient, crate::store::TrustedIdentity)> = Vec::new();
+        // `bool`: by the identity it trusted before a rotation, which still works.
+        let mut matched: Vec<(String, crate::store::MachineClient, crate::store::TrustedIdentity, bool)> = Vec::new();
         for (client_id, client) in candidates {
-            let identities: Vec<crate::store::TrustedIdentity> = [&client.oidc, &client.old_oidc].into_iter().flatten().filter_map(|o| serde_json::from_str(o).ok()).collect();
+            let identities: Vec<(crate::store::TrustedIdentity, bool)> = [(&client.oidc, false), (&client.old_oidc, true)].into_iter().filter_map(|(o, old)| Some((serde_json::from_str(o.as_ref()?).ok()?, old))).collect();
             let mut trusted = None;
-            for i in identities {
+            for (i, old) in identities {
                 // The shared-issuer rule again, at every sign-in: an identity stored before roll-oidc
                 // knew a spelling of a shared issuer (#1650), or a new shared issuer, never lets
                 // another tenant's runs in.
@@ -287,23 +289,23 @@ pub async fn federated(a: Arc<Access>, f: &HashMap<String, String>, ip: Option<s
                         continue;
                     }
                 }
-                trusted = Some(i);
+                trusted = Some((i, old));
                 break;
             }
-            if let Some(i) = trusted {
-                matched.push((client_id, client, i));
+            if let Some((i, old)) = trusted {
+                matched.push((client_id, client, i, old));
             }
         }
         if matched.len() > 1 {
             return Err(refused(format!("{} machine clients trust this token: name the one to sign in as with client_id", matched.len())));
         }
-        let Some((client_id, client, i)) = matched.pop() else { return Err(refused(why)) };
+        let Some((client_id, client, i, old)) = matched.pop() else { return Err(refused(why)) };
         // Counted only once a token checks out: anyone can send junk naming a client, and that
         // mustn't lock its CI out. This caps what a valid identity mints.
         if !a.sign_ins.allow(&client_id, SIGN_INS_PER_MINUTE) {
             return Err(Error::TooMany(format!("at most {SIGN_INS_PER_MINUTE} sign-ins a minute for one machine client")));
         }
-        let made = a.store.issue_client_access(&client.grant_id, &client_id, client.generation, read_only)?;
+        let made = a.store.issue_client_access(&client.grant_id, &client_id, client.generation, old, read_only)?;
         // Which CI run it was: the token's subject (`repo:acme/web:…`), never the token.
         let sub = jwt.str("sub").unwrap_or_default();
         // Which run, from listed claims only (`roll_oidc::run_claims`).

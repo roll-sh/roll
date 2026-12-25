@@ -44,23 +44,41 @@ impl FromRequestParts<Arc<Code>> for Caller {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, code: &Arc<Code>) -> Result<Self, Self::Rejection> {
+        Opener::of(parts).caller(code)
+    }
+}
+
+/// What a request says about who sent it, kept by what stays open after its answer began (an event
+/// stream) to ask again who that is now. No `Debug`: it holds the token.
+pub(crate) struct Opener {
+    granted: bool,
+    user: Option<roll_auth::SignedIn>,
+    token: Option<String>,
+}
+
+impl Opener {
+    pub(crate) fn of(parts: &Parts) -> Opener {
+        Opener { granted: roll_auth::Grant::on(&parts.extensions).is_some(), user: parts.extensions.get::<roll_auth::SignedIn>().cloned(), token: token(parts) }
+    }
+
+    /// Who that is now: a person's orgs, a token and a bot's rights are read each time.
+    pub(crate) fn caller(&self, code: &Code) -> Result<Caller> {
         // A scoped roll token (docs/permissions.md): rolld's gate decided this request already and
         // sends it on as the operator's, narrowed to what the token allows; a user's own token as
         // that user (the gate signed them in).
-        if roll_auth::Grant::on(&parts.extensions).is_some() {
-            return match parts.extensions.get::<roll_auth::SignedIn>() {
+        if self.granted {
+            return match &self.user {
                 Some(user) => code.session_caller(user),
                 None => Ok(Caller::Admin),
             };
         }
-        let token = token(parts);
         // A session rolld's gate signed in (docs/accounts.md): only without a token of its own.
-        if token.is_none()
-            && let Some(user) = parts.extensions.get::<roll_auth::SignedIn>()
+        if self.token.is_none()
+            && let Some(user) = &self.user
         {
             return code.session_caller(user);
         }
-        code.caller(token.as_deref())
+        code.caller(self.token.as_deref())
     }
 }
 

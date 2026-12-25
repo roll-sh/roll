@@ -7701,6 +7701,88 @@ async fn an_ssh_ca_signs_short_lived_user_certificates_for_its_principals() {
     assert_eq!(sign(json!({ "force_command": "/bin/sh" })).await.0, StatusCode::BAD_REQUEST);
 }
 
+/// A value from before its key was made sensitive stays closed once the key is gone: deleted, or
+/// with another moved over it. Every place that answers an old value or its fingerprint.
+#[tokio::test]
+async fn what_a_sensitive_key_held_stays_closed_once_its_gone() {
+    /// The places that still tell the old value (`FAKE-old`), its fingerprint, or what a request
+    /// proposed for the key.
+    async fn open(api: &Api, seq: i64, fp: &str, request: &str) -> Vec<&'static str> {
+        let env = "/environments/staging";
+        let mut out = vec![];
+        for (place, at, tells) in [
+            ("the version", format!("{env}/secrets/LICENSE/versions/1/value"), "FAKE-old"),
+            ("the environment then", format!("{env}/values?seq={seq}"), "FAKE-old"),
+            ("the key's versions", format!("{env}/secrets/LICENSE/versions"), fp),
+            ("the change", format!("{env}/changes/{seq}"), fp),
+            ("the state after it", format!("{env}/changes/{}?state=1", seq + 1), fp),
+            ("a request", format!("{env}/requests/{request}"), fp),
+            ("the requests", format!("{env}/requests"), fp),
+            ("a request's values", format!("{env}/requests/{request}/values"), "FAKE-next"),
+        ] {
+            if api.call(Method::GET, &at, None).await.1.to_string().contains(tells) {
+                out.push(place);
+            }
+        }
+        out
+    }
+    for gone in ["deleted", "replaced"] {
+        let api = Api::new().await;
+        let at = "/environments/staging/secrets/LICENSE";
+        let set = api.set("staging", "LICENSE", "FAKE-old").await;
+        let (seq, fp) = (set["change"]["seq"].as_i64().unwrap(), set["secret"]["fp"].as_str().unwrap().to_string());
+        api.set("staging", "OTHER", "FAKE-another").await;
+        let request = api.ok(Method::POST, "/environments/staging/requests", Some(json!({ "ops": [{ "op": "set", "key": "LICENSE", "value": "FAKE-next" }] }))).await["id"].as_str().unwrap().to_string();
+        assert_eq!(open(&api, seq, &fp, &request).await.len(), 8, "a readable key's are there to read");
+
+        api.ok(Method::PUT, at, Some(json!({ "tags": ["sensitive"] }))).await;
+        assert_eq!(open(&api, seq, &fp, &request).await, [""; 0], "sensitive now");
+        match gone {
+            "deleted" => _ = api.ok(Method::DELETE, at, None).await,
+            _ => {
+                api.ok(Method::PUT, &format!("{at}?path=/other"), Some(json!({ "value": "FAKE-other" }))).await;
+                api.ok(Method::POST, "/environments/staging/changes", Some(json!({ "path": "/other", "ops": [{ "op": "move", "key": "LICENSE", "to": "/", "replace": true }] }))).await;
+                assert_eq!(api.values("staging", "/").await["values"]["LICENSE"], "FAKE-other");
+                let (_, v) = api.call(Method::GET, &format!("{at}/versions/1/value"), None).await;
+                assert!(v.to_string().contains("FAKE-other"), "the moved key's own first version: {v}");
+            }
+        }
+        assert_eq!(open(&api, seq, &fp, &request).await, [""; 0], "{gone}");
+    }
+}
+
+/// Deleted and set again without the tag, a key has a value people can read, and only that one:
+/// going back to an older one brings it back sensitive, whether the key is there or not.
+#[tokio::test]
+async fn an_old_sensitive_value_comes_back_sensitive_and_a_new_one_can_be_read() {
+    let api = Api::new().await;
+    let at = "/environments/staging/secrets/LICENSE";
+    let first = api.ok(Method::PUT, at, Some(json!({ "value": "FAKE-old", "tags": ["billing"] }))).await;
+    api.ok(Method::PUT, at, Some(json!({ "tags": ["billing", "sensitive"] }))).await;
+    api.ok(Method::DELETE, at, None).await;
+    let new = api.ok(Method::PUT, at, Some(json!({ "value": "FAKE-new" }))).await["secret"]["version"].as_i64().unwrap();
+    assert_eq!(api.values("staging", "/").await["values"]["LICENSE"], "FAKE-new");
+    assert_eq!(api.call(Method::GET, &format!("{at}/versions/{new}/value"), None).await.0, StatusCode::OK);
+    let (s, e) = api.call(Method::GET, &format!("{at}/versions/1/value"), None).await;
+    assert!(s == StatusCode::FORBIDDEN && !e.to_string().contains("FAKE-old"), "{s} {e}");
+    let shown: Vec<i64> = api.ok(Method::GET, &format!("{at}/versions"), None).await.as_array().unwrap().iter().filter(|v| v["fp"].is_string()).map(|v| v["version"].as_i64().unwrap()).collect();
+    assert_eq!(shown, [new], "the new value's fingerprint alone");
+
+    let back = json!({ "to": first["change"]["seq"] });
+    for there in ["set again", "sensitive", "deleted"] {
+        if there == "deleted" {
+            api.ok(Method::DELETE, at, None).await;
+        }
+        let r = api.ok(Method::POST, "/environments/staging/rollback", Some(back.clone())).await;
+        assert!(there == "sensitive" || r["warnings"].to_string().contains("LICENSE was made sensitive"), "{there}: {r}");
+        assert_eq!(api.ok(Method::GET, at, None).await["tags"], json!(["billing", "sensitive"]), "{there}");
+        assert_eq!(api.call(Method::GET, &format!("{at}/value"), None).await.0, StatusCode::FORBIDDEN, "{there}");
+    }
+    let (s, p) = (api.secrets.clone(), api.project.clone());
+    let got = tokio::task::spawn_blocking(move || s.values(&p, "staging", "/", true, Some("app:web"), &roll_secrets::Caller::consumer("app:web")).unwrap()).await.unwrap();
+    assert_eq!(got.values["LICENSE"].expose(), "FAKE-old", "roll's runtimes get it");
+}
+
 #[tokio::test]
 async fn a_sensitive_keys_value_reaches_only_roll_s_runtimes() {
     let api = Api::new().await;
@@ -13400,6 +13482,8 @@ struct FakeCa {
     pause: Mutex<Option<Pause>>,
     /// RFC 2136: the zone's nameservers' addresses, by name ([`FakeDns`]'s NS set).
     nameservers: Mutex<BTreeMap<String, std::net::SocketAddr>>,
+    /// It takes no revocation.
+    no_revokes: std::sync::atomic::AtomicBool,
 }
 
 impl FakeCa {
@@ -13409,7 +13493,7 @@ impl FakeCa {
         root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         root.distinguished_name.push(rcgen::DnType::CommonName, "roll fake public root");
         let root_pem = root.self_signed(&root_key).unwrap().pem();
-        FakeCa { root, root_key, root_pem, orders: Mutex::default(), dns: Mutex::default(), revoked: Mutex::default(), txt: Mutex::default(), pause: Mutex::default(), nameservers: Mutex::default() }
+        FakeCa { root, root_key, root_pem, orders: Mutex::default(), dns: Mutex::default(), revoked: Mutex::default(), txt: Mutex::default(), pause: Mutex::default(), nameservers: Mutex::default(), no_revokes: Default::default() }
     }
 
     /// The credential, as the fake provider takes it: what it was, or its refusal.
@@ -13539,6 +13623,9 @@ impl roll_secrets::public_certs::PublicCa for FakeCa {
 
     fn revoke(&self, r: roll_secrets::public_certs::Revoke<'_>) -> Result<roll_secrets::public_certs::RevokeReason, String> {
         assert_eq!(r.account.expose(), r#"{"fake":"account"}"#, "the account that ordered it");
+        if self.no_revokes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the CA refused: serverInternal try again".into());
+        }
         let (_, x) = x509_parser::parse_x509_certificate(r.certificate).map_err(|e| e.to_string())?;
         self.revoked.lock().unwrap().push((x.raw_serial_as_string().replace(':', ""), r.reason));
         Ok(r.reason)
@@ -13890,6 +13977,61 @@ async fn public_certificates_are_ordered_in_the_background_renewed_and_a_failed_
     // Sent before the renewal it asks for (which the week's cap may refuse).
     api.call(Method::POST, &format!("/public-certs/{id}/revoke"), Some(json!({ "serial": "current", "reason": "keyCompromise" }))).await;
     assert_eq!(ca.revoked.lock().unwrap().len(), revoked + 1, "an admin's revoke sends the held one");
+}
+
+/// A deleted project's public certificates wait for its recovery, and nobody else's do: beside one,
+/// another project's certificate is still ordered, renewed on its schedule and rolled to its keys,
+/// and a revocation the CA didn't take is sent again.
+#[tokio::test]
+async fn a_deleted_project_stops_only_its_own_public_certificates() {
+    use roll_secrets::Sweep::Certificates;
+    let api = Api::new().await;
+    let ca = Arc::new(FakeCa::new());
+    api.secrets.set_public_ca(ca.clone());
+    let new = |name: &str| json!({ "name": name, "directory_url": roll_secrets::public_certs::PUBLIC_CAS[0], "domains": [format!("{name}.roll-fake.test")], "dns_provider": "cloudflare", "dns_credential": "fake-cf-dns-token", "eab_kid": "kid-roll-fake", "eab_hmac_key": "cm9sbC1mYWtlLWhtYWM" });
+    let sweep = || {
+        let s = api.secrets.clone();
+        async move { tokio::task::spawn_blocking(move || s.sweep_public_certs().unwrap()).await.unwrap() }
+    };
+    let (_, gone) = api.call(Method::POST, "/v1/workspace/projects", Some(json!({ "name": "gone" }))).await;
+    let gone = gone["id"].as_str().unwrap().to_string();
+    let certs = [("/public-certs".to_string(), "web"), (format!("/v1/secrets/projects/{gone}/public-certs"), "old")];
+    let mut ids = vec![];
+    for (at, name) in &certs {
+        ids.push(api.ok(Method::POST, at, Some(new(name))).await["id"].as_str().unwrap().to_string());
+    }
+    sweep().await;
+    api.ok(Method::PUT, "/environments/production/secrets/TLS_CERT", Some(json!({ "link": { "kind": "public_cert", "ref": ids[0], "field": "certificate", "mode": "managed" } }))).await;
+    let first = api.values("production", "/").await["values"]["TLS_CERT"].clone();
+    let serial = api.ok(Method::GET, "/public-certs", None).await[0]["serial"].as_str().unwrap().to_string();
+
+    // Both have a revocation the CA didn't take and a renewal due, and one of the projects goes.
+    ca.no_revokes.store(true, std::sync::atomic::Ordering::SeqCst);
+    for ((at, _), id) in certs.iter().zip(&ids) {
+        let (s, e) = api.call(Method::POST, &format!("{at}/{id}/revoke"), Some(json!({ "reason": "superseded" }))).await;
+        assert!(!s.is_success() && e.to_string().contains("roll asks again"), "{s} {e}");
+    }
+    ca.no_revokes.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(api.call(Method::DELETE, &format!("/v1/workspace/projects/{gone}?confirm=gone"), None).await.0, StatusCode::NO_CONTENT);
+    // (61 days on, and past the revocations' wait; the renewals the revocations asked for served,
+    // so only the schedule asks.)
+    api.db
+        .write(|c| {
+            c.execute("UPDATE public_certs SET issued_at = issued_at - ?, renew_at = renew_at - ?, renew_served = renew_requested", [61 * 86_400_000i64, 61 * 86_400_000i64])?;
+            c.execute("UPDATE public_cert_revocations SET failed_at = failed_at - ?", [6 * 60_000i64])
+        })
+        .unwrap();
+    api.ok(Method::POST, "/public-certs", Some(new("api"))).await;
+    let orders = ca.orders.lock().unwrap().len();
+    assert!(api.secrets.sweep_delay(Certificates).unwrap() < std::time::Duration::from_secs(1), "due now");
+    sweep().await;
+    let mut ordered: Vec<String> = ca.orders.lock().unwrap()[orders..].iter().map(|o| o.0.join(",")).collect();
+    ordered.sort();
+    assert_eq!(ordered, ["api.roll-fake.test", "web.roll-fake.test"], "ordered and renewed, the deleted project's not");
+    assert_ne!(api.values("production", "/").await["values"]["TLS_CERT"], first, "its key has the renewed one");
+    let revoked: Vec<String> = ca.revoked.lock().unwrap().iter().map(|r| r.0.clone()).collect();
+    assert_eq!(revoked, [serial], "the revocation sent again, the deleted project's not");
+    assert!(api.secrets.sweep_delay(Certificates).unwrap() > std::time::Duration::from_secs(1), "nor does the deleted project's keep the job awake");
 }
 
 /// Route 53 proves a public certificate's names as one of the project's AWS roles (#945: a session

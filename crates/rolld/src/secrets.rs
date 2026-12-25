@@ -137,7 +137,7 @@ fn request(router: &OnceLock<axum::Router>, method: Method, path: &str, content_
 /// `req`'s status and JSON answer, whatever the status. In process, so dropping this future drops
 /// the product's handler with it (and on a fleet, the hop to another node).
 async fn answer(router: axum::Router, req: Request<Body>) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
-    let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
+    let Ok(resp) = router.oneshot(req).await;
     let status = resp.status();
     let bytes = resp.into_body().collect().await.map_err(|e| Error::Link(e.to_string()))?.to_bytes();
     Ok((status, if bytes.is_empty() { Json::Null } else { serde_json::from_slice(&bytes).unwrap_or(Json::Null) }))
@@ -212,7 +212,7 @@ impl Api {
                 });
             })?,
         };
-        let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
+        let Ok(resp) = router.oneshot(req).await;
         let status = resp.status();
         Ok((status, resp.into_body().collect().await.map_err(|e| Error::Link(e.to_string()))?.to_bytes()))
     }
@@ -314,7 +314,7 @@ impl Api {
         let req = req.body(Body::empty()).map_err(|e| Error::Internal(e.to_string()))?;
         let route = path.split('?').next().unwrap_or(path).to_string();
         tokio::runtime::Handle::current().block_on(async move {
-            let resp = router.oneshot(req).await.map_err(|e| Error::Link(e.to_string()))?;
+            let Ok(resp) = router.oneshot(req).await;
             if !resp.status().is_success() {
                 return Err(Error::Link(format!("GET {route}: {}", resp.status().as_u16())));
             }
@@ -4095,6 +4095,19 @@ impl Asker {
         })?;
         // A tool call through roll's MCP server never uses an approved reveal (as [`apps_caller`]).
         Ok(if self.mcp { caller.through_mcp() } else { caller })
+    }
+}
+
+#[async_trait::async_trait]
+impl code_preview::Homes for ForCode {
+    async fn at_home(&self, repo: &[String], db: code_preview::Database<'_>) -> anyhow::Result<bool> {
+        let (secrets, ws) = self.0.get().cloned().ok_or_else(|| anyhow::anyhow!("roll secrets is starting"))?;
+        let (kind, id) = match db {
+            code_preview::Database::Postgres(id) => (roll_workspace::Kind::Postgres, id.to_string()),
+            code_preview::Database::Redis(id) => (roll_workspace::Kind::Redis, id.to_string()),
+        };
+        let repo = repo.to_vec();
+        tokio::task::spawn_blocking(move || crate::workspace::at_home_for(&ws, |project, repo| secrets.counts_for_repo(project, repo), &repo, kind, &id)).await?
     }
 }
 

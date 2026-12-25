@@ -149,7 +149,7 @@ impl Access {
         let policy = self.workspace.get().and_then(|ws| ws.elevation_policy(roll_workspace::Scope::All, &project).ok()).unwrap_or_default();
         // Protected, or naming none (every environment, production too), or not known: the
         // stricter count.
-        let protected = a.environment.as_deref().is_none_or(|env| self.resolvers.protected.get("secrets").is_none_or(|f| f(&project, env) != Some(false)));
+        let protected = a.environment.as_deref().is_none_or(|env| self.resolvers.protected.get("secrets").is_none_or(|f| f(&project, env) != Ok(Some(false))));
         let mut gates = vec![ElevationGate { approvals: if protected { policy.protected_approvals } else { policy.approvals }, approvers: policy.approvers.clone(), roll: None }];
         let role = Role::parse(&a.action).unwrap_or(Role::Admin);
         let rules = roles::elevation_rules(&project, role, a.environment.as_deref());

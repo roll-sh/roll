@@ -205,7 +205,7 @@ impl Tasks {
                 for (k, v) in self.sign_headers(&new_id("sync"), body) {
                     r = r.header(k, v);
                 }
-                let resp = r.send().await.map_err(|e| TaskError::Invalid(format!("couldn't reach {}: {e}", req.url)))?;
+                let resp = r.send().await.map_err(|e| TaskError::Invalid(format!("couldn't reach {}: {}", req.url, crate::dispatch::why(&e))))?;
                 if !resp.status().is_success() {
                     return invalid(format!("{} answered {}", req.url, resp.status()));
                 }
@@ -1335,6 +1335,9 @@ pub(crate) async fn invoke(t: &Arc<Tasks>, cell: &Arc<Mutex<Message>>) -> anyhow
         "ctx": { "run_id": run.id, "app_id": app.id, "invocation": run.invocations },
     });
     let body = json_body(&payload);
+    if crate::dispatch::refused(t, &app.url) {
+        return Ok(fail(crate::dispatch::PRIVATE, false));
+    }
     let mut url = reqwest::Url::parse(&app.url)?;
     url.query_pairs_mut().append_pair("fnId", &def.id);
     let mut req = t
@@ -1356,7 +1359,7 @@ pub(crate) async fn invoke(t: &Arc<Tasks>, cell: &Arc<Mutex<Message>>) -> anyhow
     let started = std::time::Instant::now();
     let resp = match req.body(body).send().await {
         Ok(r) => r,
-        Err(e) => return Ok(fail(format!("calling {}: {e}", app.url), true)),
+        Err(e) => return Ok(fail(format!("calling {}: {}", app.url, crate::dispatch::why(&e)), true)),
     };
     let status = resp.status();
     let bytes = resp.bytes().await.unwrap_or_default();

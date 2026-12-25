@@ -249,10 +249,11 @@ impl Secrets {
                  SELECT MIN(CASE WHEN claimed_until IS NOT NULL THEN claimed_until
                     WHEN failed_at IS NOT NULL THEN failed_at + ?
                     WHEN certificate IS NULL OR renew_requested > COALESCE(renew_served, 0) THEN 0
-                    ELSE renew_at END) AS due FROM public_certs WHERE {live}
+                    ELSE renew_at END) AS due FROM public_certs WHERE {certs}
                  UNION ALL SELECT MIN(COALESCE(claimed_until, failed_at + ?, 0)) FROM public_cert_revocations
-                    WHERE revoked_at IS NULL AND held IS NULL AND not_after > ? AND {live}) deadlines",
-                    live = crate::deleted::live("project_id")),
+                    WHERE revoked_at IS NULL AND held IS NULL AND not_after > ? AND {revocations}) deadlines",
+                    certs = crate::deleted::live("public_certs.project_id"),
+                    revocations = crate::deleted::live("public_cert_revocations.project_id")),
                 [crate::public_certs::RETRY_MS, crate::public_certs::REVOKE_RETRY_MS, code_sql::now_ms()], |r| r.get(0))?,
             _ => None,
         };

@@ -491,7 +491,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     >
       <div ref={page} className="absolute inset-0 overflow-clip">
         {!canvas && (
-          <div className="absolute inset-0">{children}</div>
+          <div className={tab === "metrics" || tab === "members" ? "absolute inset-0 overflow-y-auto" : "absolute inset-0"}>{children}</div>
         )}
         {canvas && <Board
           cover={covered}

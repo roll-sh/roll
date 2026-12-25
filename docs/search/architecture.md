@@ -946,7 +946,8 @@ restore) after its home project was deleted anyway keeps no home there, and is t
 
   A cluster has no environments, but it can be protected as a whole (`protected`, as other
   products protect production): then only admins and owners change its data, and a developer
-  only reads it (`Resolvers::protected_whole`, read per cluster; unreadable counts as protected).
+  only reads it (`Resolvers::protected_whole`, read per cluster; one that
+  can't be read is a 503, unless the rules allow the request either way).
   A new cluster isn't protected unless its creator says (`protected` on create); an admin changes
   it with `PATCH`; clusters made before members are protected (nobody's role reached them then),
   branches too, until an admin opens them; a new branch never is, whatever its parent, and

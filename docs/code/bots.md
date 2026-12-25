@@ -1350,6 +1350,12 @@ token): `ask` (it wants the answer), `work` (it hands work over and wants the re
 - **The sender's record.** `Turn.exchanges` lists what a turn sent: `{id, bot, mode, message,
   state (sent, running, answered, stopped, stalled, failed), reply (the report's first lines, at
   most 4,000 characters), turn, at, ended_at}`.
+- **Who reads it.** The person in whose chats it was said, and the bots that said it. A change or
+  an issue is read by others, on a public repo by anybody, so there the turn that asked has no
+  `exchanges`, the turn that brings the answers says only that they came, and the step's line is at
+  most "asked @rev" (no name for a bot of another owner). What the bot then writes there is its own.
+  `exchanges::unsaid` is the one rule: for sessions, events, webhook deliveries and automations'
+  events, ones kept from before too, as they're read.
 - **The answer comes back durably.** When a receiving turn ends, its exchange records how, in the
   same write. Once the sending turn has ended (done) and every `ask` and `work` it sent has ended,
   roll queues one turn in the sender's session (origin `bot`, the same provider conversation)
@@ -3824,7 +3830,7 @@ their own transaction (`webhooks::Promises`) and emitted with `Code::emit_kept`.
 | Event | Actions | Payload |
 | --- | --- | --- |
 | `comment` | `created`, `edited`, `deleted` | `{comment: Comment, subject: {kind, id, repo}}` |
-| `bot` | `session.opened`, `turn.queued`, `turn.started`, `turn.held`, `turn.finished`, `request.opened`, `request.answered`, `session.stopped`, `session.ended` | `{bot: PublicBot, session: SessionSummary, turn?: Turn, request?: BotRequest}` without `message` text for repos the hook's receiver can't read |
+| `bot` | `session.opened`, `turn.queued`, `turn.started`, `turn.held`, `turn.finished`, `request.opened`, `request.answered`, `session.stopped`, `session.ended` | `{bot: PublicBot, session: SessionSummary, turn?: Turn, request?: BotRequest}` without `message` text for repos the hook's receiver can't read; a chat's says only that it ran and asked, never what (http-api.md, "Events (SSE)") |
 
 ### 9.2 The agents stream (SSE)
 

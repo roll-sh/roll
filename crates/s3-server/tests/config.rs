@@ -53,6 +53,11 @@ async fn set_policy(t: &TestServer, b: &str, p: serde_json::Value) {
     t.client.put_bucket_policy().bucket(b).policy(p.to_string()).send().await.unwrap();
 }
 
+/// A branch as every API of roll makes one.
+async fn branch(t: &TestServer, parent: &str, name: &str) -> s3_store::Bucket {
+    t.store.branch_bucket_as(parent, name, &|p| s3_server::branch_denies(p, parent, name)).await.unwrap()
+}
+
 async fn ownership(t: &TestServer, b: &str, o: ObjectOwnership) {
     let c = OwnershipControls::builder().rules(OwnershipControlsRule::builder().object_ownership(o).build().unwrap()).build().unwrap();
     t.client.put_bucket_ownership_controls().bucket(b).ownership_controls(c).send().await.unwrap();
@@ -244,14 +249,58 @@ async fn policies_are_enforced() {
     let wc = client(&t.endpoint, &wk.id, &wk.secret);
     wc.copy_object().bucket("other").key("c").copy_source("pol/public/a").send().await.unwrap();
     assert_eq!(err(wc.copy_object().bucket("other").key("c").copy_source("pol/private/a").send().await.unwrap_err()).1, "AccessDenied");
-    // A branch doesn't inherit the policy (it names the parent), and works normally.
-    t.store.branch_bucket("pol", "pol-branch").await.unwrap();
-    assert_eq!(err(t.client.get_bucket_policy().bucket("pol-branch").send().await.unwrap_err()).1, "NoSuchBucketPolicy");
-    t.client.delete_object().bucket("pol-branch").key("keep/a").send().await.unwrap();
+    // A branch has what the policy denies, not what it allows.
+    branch(&t, "pol", "pol-branch").await;
+    assert_eq!(err(t.client.delete_object().bucket("pol-branch").key("keep/a").send().await.unwrap_err()).1, "AccessDenied");
+    assert_eq!(err(rc.get_object().bucket("pol-branch").key("secret/a").send().await.unwrap_err()).1, "AccessDenied");
+    t.client.delete_object().bucket("pol-branch").key("from-scoped").send().await.unwrap();
     assert_eq!(anon(&t, "GET", "/pol-branch/public/a").await, 403);
     // A policy naming another bucket can't be put.
     let e = t.client.put_bucket_policy().bucket("pol-branch").policy(public_read("pol").to_string()).send().await.unwrap_err();
     assert_eq!(err(e).1, "MalformedPolicy");
+}
+
+/// What keeps a file closed in a bucket keeps it closed in a branch of it, and in a branch of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_keeps_closed_what_its_parent_does() {
+    let t = start().await;
+    let public = |b: &'static str| t.store.update_bucket(b, BucketUpdate { public: Some(true), ..Default::default() });
+    let reader = t.store.create_key("reader", KeyPermission::Read, None).await.unwrap();
+    let rc = client(&t.endpoint, &reader.id, &reader.secret);
+    bucket(&t, "site").await;
+    ownership(&t, "site", ObjectOwnership::ObjectWriter).await;
+    for k in ["open", "private/a"] {
+        put(&t, "site", k, b"x").await;
+    }
+    t.client.put_object().bucket("site").key("private/b").acl(ObjectCannedAcl::PublicRead).body(ByteStream::from_static(b"x")).send().await.unwrap();
+    public("site").await.unwrap();
+    set_policy(&t, "site", json!({"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::site/private/*"}]})).await;
+    let closed = async |b: &str, open: u16| {
+        assert_eq!(anon(&t, "GET", &format!("/{b}/open")).await, open, "{b}");
+        for k in ["private/a", "private/b"] {
+            assert_eq!(anon(&t, "GET", &format!("/{b}/{k}")).await, 403, "{b}/{k}");
+            assert_eq!(err(rc.get_object().bucket(b).key(k).send().await.unwrap_err()).1, "AccessDenied", "{b}/{k}");
+        }
+        rc.get_object().bucket(b).key("open").send().await.unwrap();
+    };
+    closed("site", 200).await;
+    assert!(!branch(&t, "site", "dev").await.public);
+    closed("dev", 403).await;
+    // Opened by hand, what was denied stays so.
+    public("dev").await.unwrap();
+    closed("dev", 200).await;
+    branch(&t, "dev", "dev-2").await;
+    closed("dev-2", 403).await;
+
+    // Without a policy nothing is kept back: it's as public as its parent, as far as that's allowed.
+    bucket(&t, "plain").await;
+    put(&t, "plain", "a", b"x").await;
+    public("plain").await.unwrap();
+    assert!(branch(&t, "plain", "plain-dev").await.public);
+    assert_eq!(anon(&t, "GET", "/plain-dev/a").await, 200);
+    t.client.put_public_access_block().bucket("plain").public_access_block_configuration(pab(true, true, true, true)).send().await.unwrap();
+    branch(&t, "plain", "plain-shut").await;
+    assert_eq!((anon(&t, "GET", "/plain/a").await, anon(&t, "GET", "/plain-shut/a").await), (403, 403));
 }
 
 #[tokio::test(flavor = "multi_thread")]

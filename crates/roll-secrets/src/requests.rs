@@ -12,7 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use code_sql::{Conn, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Serialize, Deserialize, Clone)]
 struct StoredOp {
@@ -326,9 +326,9 @@ fn approvals(gates: &[crate::folder_policy::Gate], reviews: &[Review], author: &
     by.len() as i64
 }
 
-/// An environment's sensitive keys (`write::sensitive_now`), read once for the views that need
-/// them: a list's requests share it.
-type Sensitive = std::cell::OnceCell<BTreeSet<(String, String)>>;
+/// Until when an environment's keys were sensitive (`write::sensitive_until`), read once for the
+/// views that need it: a list's requests share it.
+type Sensitive = std::cell::OnceCell<HashMap<(String, String), i64>>;
 
 /// A request's items as `caller` sees them.
 /// - A fingerprint only where it may reveal the key, as everywhere (`Caller::sees_key`): a
@@ -352,14 +352,14 @@ fn shown_items(c: &Conn<'_>, env: &EnvRow, r: &RequestRow, caller: &Caller, sens
             if (i.from_fp.is_none() && i.to_fp.is_none()) || !caller.sees_key(project, &env.slug, &i.path, &i.key, false) {
                 return Ok(i.veiled());
             }
-            let now = match sensitive.get() {
+            let until = match sensitive.get() {
                 Some(s) => s,
                 None => {
-                    let s = crate::write::sensitive_now(c, &env.id)?;
+                    let s = crate::write::sensitive_until(c, &env.id)?;
                     sensitive.get_or_init(|| s)
                 }
             };
-            let is = now.contains(&(i.path.clone(), i.key.clone()));
+            let is = until.get(&(i.path.clone(), i.key.clone())).is_some_and(|seq| *seq > r.base_seq);
             Ok(i.seen_by(caller, project, &env.slug, is))
         })
         .collect()
@@ -620,10 +620,11 @@ impl Secrets {
     pub fn request_values(&self, project: &str, slug: &str, id: &str, only: Option<(&str, &str)>, caller: &Caller) -> Result<Vec<RequestValue>> {
         caller.need(Action::Read, &Scope::env(project, slug))?;
         let dek = self.project(project)?;
-        let (env, r) = self.db.read(|c| {
+        let (env, r, until) = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let r = load(c, &env, id)?;
-            Ok::<_, Error>((env, r))
+            let until = crate::write::sensitive_until(c, &env.id)?;
+            Ok::<_, Error>((env, r, until))
         })?;
         if !carries_values(&r.state) {
             return Err(Error::Conflict("conflict", format!("{id} is {}: what it changed is in each key's history, not the request", r.state)));
@@ -644,9 +645,11 @@ impl Secrets {
         for (n, o) in ops.iter().enumerate().filter(|(_, o)| wanted(o)) {
             let cur = self.db.read(|c| crate::write::current(c, &env.id, &o.path, &o.key, &o.owner))?;
             // A sensitive key's values stay out of reach here too: reviewers approve without them.
-            // …whether it's sensitive now or the request makes it so (a promote, a new key).
+            // …whether it's sensitive now or the request makes it so (a promote, a new key), or it
+            // was after the request was opened and is gone since.
+            let since = o.owner.is_empty() && until.get(&(o.path.clone(), o.key.clone())).is_some_and(|seq| *seq > r.base_seq);
             // Nor a personal value nobody owns any more (`access::unowned`): no one reads those.
-            let hidden = crate::access::unowned(&o.owner) || (!caller.runtime && (cur.as_ref().is_some_and(|c| crate::names::sensitive(&c.tags)) || o.tags.as_ref().is_some_and(|t| crate::names::sensitive(t))));
+            let hidden = crate::access::unowned(&o.owner) || (!caller.runtime && (since || cur.as_ref().is_some_and(|c| crate::names::sensitive(&c.tags)) || o.tags.as_ref().is_some_and(|t| crate::names::sensitive(t))));
             let now = match &cur {
                 _ if hidden => None,
                 Some(cur) if cur.link.as_ref().is_none_or(|l| l.mode == crate::Mode::Managed) => cur.value.as_ref().map(|ct| dek.open(&crate::crypto::value_aad(project, &cur.id, cur.version), ct)).transpose()?,

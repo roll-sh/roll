@@ -11,9 +11,9 @@ use crate::model::*;
 use crate::store::{self, Expect};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Semaphore, watch};
@@ -43,58 +43,49 @@ pub(crate) enum Done {
 
 // --- HTTP client ---
 
-pub fn is_private(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10
-                || o[0] == 0
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_private(IpAddr::V4(v4));
-            }
-            let s = v6.segments();
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
-        }
+/// What a request whose redirect leads to a private address fails with: never what is there.
+pub(crate) const LED_INSIDE: &str = "It redirected to a private address, which Tasks doesn't call";
+/// What one to a private address kept from before they were refused fails with.
+pub(crate) const PRIVATE: &str = "This is a private address, which Tasks doesn't call";
+
+/// At most five redirects. Where private addresses are refused, each one is looked at like the
+/// address somebody gave: one written out never reaches the resolver.
+fn redirects(block_private: bool) -> Policy {
+    let limited = Policy::limited(5);
+    if !block_private {
+        return limited;
     }
+    Policy::custom(move |hop| if crate::engine::private(hop.url()) { hop.error(LED_INSIDE) } else { limited.redirect(hop) })
 }
 
-/// Resolves names and drops private addresses, so a public name can't point inside the network.
-struct PublicResolver;
+/// Whether an address that was let in once isn't any more.
+pub(crate) fn refused(t: &Tasks, url: &str) -> bool {
+    t.config.block_private_urls && crate::engine::check_url(url, true).is_err()
+}
 
-impl reqwest::dns::Resolve for PublicResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.filter(|a| !is_private(a.ip())).collect();
-            if addrs.is_empty() {
-                return Err(format!("{} resolves only to private addresses", name.as_str()).into());
-            }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
+/// What went wrong. Of a redirect reqwest's own words say only that there was one.
+pub(crate) fn why(e: &reqwest::Error) -> String {
+    if e.is_redirect() { root_cause(e) } else { e.to_string() }
 }
 
 pub(crate) fn client(config: &crate::engine::Config) -> anyhow::Result<reqwest::Client> {
+    Ok(client_builder(config).build()?)
+}
+
+fn client_builder(config: &crate::engine::Config) -> reqwest::ClientBuilder {
     let mut b = reqwest::Client::builder()
         .user_agent(&config.user_agent)
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(redirects(config.block_private_urls))
         // Keep connections to endpoints open between deliveries: a new TLS handshake sends
         // more bytes (billed egress) than a typical message.
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10));
     if config.block_private_urls {
-        b = b.dns_resolver(Arc::new(PublicResolver));
+        // A proxy would look the name up itself.
+        b = b.dns_resolver(roll_net::PublicOnly).no_proxy();
     }
-    Ok(b.build()?)
+    b
 }
 
 // --- the worker loop ---
@@ -574,6 +565,13 @@ pub(crate) fn text_or_base64(b: &[u8]) -> String {
 }
 
 async fn deliver_http(t: &Tasks, c: &Message, url: &str, method: &str, headers: &[(String, String)]) -> Done {
+    if refused(t, url) {
+        return Done::Failed {
+            outcome: Outcome { at: now_ms(), error: Some(PRIVATE.into()), ..Default::default() },
+            after_ms: None,
+            retryable: false,
+        };
+    }
     let body = match t.store.msg_body(&c.id).await {
         Ok(b) => b.unwrap_or_default(),
         Err(e) => {
@@ -814,15 +812,112 @@ pub(crate) fn json_body(v: &Value) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
-    #[test]
-    fn private_ranges() {
-        for ip in ["127.0.0.1", "10.0.0.1", "172.16.5.4", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1"] {
-            assert!(is_private(ip.parse().unwrap()), "{ip}");
+    /// Every request `/…` a server here got, as `POST /new hello`, and what it answers: where
+    /// `leads` says so for a path, a redirect to there with that path's status.
+    async fn serve(leads: impl Fn(&str, u16) -> Option<(u16, String)> + Clone + Send + Sync + 'static) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let got: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let log = got.clone();
+        let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: String| {
+            log.lock().unwrap().push(format!("{method} {} {body}", uri.path()));
+            let to = leads(uri.path(), addr.port());
+            async move {
+                let mut res = axum::http::Response::new(axum::body::Body::from("here"));
+                if let Some((status, to)) = to {
+                    *res.status_mut() = axum::http::StatusCode::from_u16(status).unwrap();
+                    res.headers_mut().insert("location", to.parse().unwrap());
+                }
+                res
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, got)
+    }
+
+    /// Redirects are followed, each hop checked like the first address: one that leads to a private
+    /// address, written out or by name, at once or after a public one, never gets a request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirect_goes_on_unless_it_leads_inside() {
+        let (addr, got) = serve(|path, port| {
+            let status = if path.ends_with("/307") { 307 } else { 302 };
+            let to = match path.rsplit_once('/')?.0 {
+                "/literal" => format!("http://127.0.0.1:{port}/inside"),
+                "/mapped" => format!("http://[::ffff:127.0.0.1]:{port}/inside"),
+                "/metadata" => "http://169.254.169.254/latest/meta-data".into(),
+                "/localhost" => format!("http://localhost:{port}/inside"),
+                "/internal" => "http://metadata.google.internal/".into(),
+                "/later" => format!("http://moved.example:{port}/literal/{status}"),
+                "/name" => format!("http://localtest.me:{port}/inside"),
+                "/path" => "/new/".into(),
+                "/host" => format!("http://moved.example:{port}/new/"),
+                "/round" => path.into(),
+                _ => return None,
+            };
+            Some((status, to))
+        })
+        .await;
+        // Two names that lead here, as a public address would: nothing else resolves to one.
+        let config = crate::Config { block_private_urls: true, poll_ms: 25, ..Default::default() };
+        let http = client_builder(&config).resolve("hook.example", addr).resolve("moved.example", addr).build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::sqlite::SqliteStore::open(&dir.path().join("tasks.db"), 4).unwrap());
+        let t = Tasks::with_http(config, store, http).await.unwrap();
+        let worker = start(t.clone());
+        let sent = async |url: String| {
+            let id = t.publish(crate::engine::PublishRequest { url: Some(url), body: Some(json!("hello")), retries: Some(0), ..Default::default() }).await.unwrap().remove(0).message_id;
+            for _ in 0..500 {
+                let m = t.message(&id).await.unwrap();
+                if m.state.is_final() {
+                    return (m.state, m.reason.unwrap_or_default(), std::mem::take(&mut *got.lock().unwrap()));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("{id} is still on its way");
+        };
+        let at = |path: &str| format!("http://hook.example:{}{path}", addr.port());
+
+        // What people have: another path, another host. A 307 brings the body along.
+        for from in ["/path", "/host"] {
+            assert_eq!(sent(at(&format!("{from}/307"))).await, (MsgState::Delivered, String::new(), vec![format!("POST {from}/307 hello"), "POST /new/ hello".into()]));
+            assert_eq!(sent(at(&format!("{from}/302"))).await, (MsgState::Delivered, String::new(), vec![format!("POST {from}/302 hello"), "GET /new/ ".into()]));
         }
-        for ip in ["8.8.8.8", "1.1.1.1", "2606:4700::1111", "172.32.0.1"] {
-            assert!(!is_private(ip.parse().unwrap()), "{ip}");
+        // http to https: what comes to the address it leads to is a TLS handshake.
+        let tls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secure = format!("https://hook.example:{}/", tls.local_addr().unwrap().port());
+        let (plain, _) = serve(move |_, _| Some((308, secure.clone()))).await;
+        let hello = tokio::spawn(async move { tls.accept().await.unwrap().0.read_u8().await.unwrap() });
+        sent(format!("http://hook.example:{}/", plain.port())).await;
+        assert_eq!(hello.await.unwrap(), 0x16);
+        // Five, and no more.
+        let (state, reason, tried) = sent(at("/round/307")).await;
+        assert_eq!((state, reason.as_str(), tried.len()), (MsgState::Failed, "too many redirects", 6));
+
+        // Inside, however it's put: refused before a request, in words that tell nothing of it.
+        for how in ["/literal", "/mapped", "/metadata", "/localhost", "/internal", "/later"] {
+            for status in ["302", "307"] {
+                let (state, reason, tried) = sent(at(&format!("{how}/{status}"))).await;
+                assert_eq!((state, reason.as_str()), (MsgState::Failed, LED_INSIDE), "{how} {status}");
+                assert!(!tried.iter().any(|r| r.contains("/inside")), "{how} {status}: {tried:?}");
+            }
         }
+        // A name is refused where it's resolved, or doesn't resolve without a network.
+        for status in ["302", "307"] {
+            let (state, reason, tried) = sent(at(&format!("/name/{status}"))).await;
+            assert!(state == MsgState::Failed && !tried.iter().any(|r| r.contains("/inside")), "{reason} {tried:?}");
+        }
+        // An app asked for its functions, and one whose function is called.
+        let app = |functions: Value| serde_json::from_value(json!({ "id": "shop", "url": at("/literal/307"), "functions": functions })).unwrap();
+        let e = t.sync_app(app(Value::Null)).await.unwrap_err().to_string();
+        assert!(e.contains(LED_INSIDE) && !e.contains("/inside"), "{e}");
+        t.sync_app(app(json!([{ "id": "pay", "retries": 0 }]))).await.unwrap();
+        let run = t.invoke_function("pay", serde_json::from_value(json!({ "name": "order" })).unwrap()).await.unwrap();
+        let run = t.wait_run(&run, 10_000).await.unwrap();
+        assert!(run.error.as_ref().is_some_and(|e| e.to_string().contains(LED_INSIDE)), "{:?}", run.error);
+        assert!(!got.lock().unwrap().iter().any(|r| r.contains("/inside")));
+        worker.shutdown().await;
     }
 
     #[test]

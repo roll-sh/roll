@@ -44,8 +44,12 @@ const REGISTRIES: &[&str] = &["rotators", "saas_rotators", "public_certs", "publ
 
 /// SQL: the project in column `col` isn't deleted (in its window or after). Background work that
 /// would act for a project (syncs, rotations, reminders, backups) waits on it.
+///
+/// The inner columns have names of their own, so `col` is always the outer query's: a bare
+/// `project_id` would otherwise be `projects`' own, true for no row at all once any project is
+/// deleted.
 pub(crate) fn live(col: &str) -> String {
-    format!("NOT EXISTS (SELECT 1 FROM projects fp WHERE fp.project_id = {col} AND fp.forgotten_at IS NOT NULL)")
+    format!("NOT EXISTS (SELECT 1 FROM (SELECT project_id AS deleted_id, forgotten_at AS deleted_at FROM projects) fp WHERE fp.deleted_id = {col} AND fp.deleted_at IS NOT NULL)")
 }
 
 /// A deleted project, or a deleted environment of a project that isn't, in its recovery window

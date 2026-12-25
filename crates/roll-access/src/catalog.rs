@@ -78,6 +78,14 @@ pub fn body_field<'a>(body: &'a Value, field: &str) -> Option<&'a Value> {
     field.split('.').try_fold(body, |v, name| v.get(name))
 }
 
+/// What a request is besides, when its body raised its action ([`Row::raises`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Raises {
+    From(Action),
+    /// As the body says; none when it does nothing else.
+    By(fn(&[u8]) -> Option<Action>),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
     /// `GET`, `POST`, … or `*` for any.
@@ -155,6 +163,10 @@ pub struct Row {
     /// A JSON body field whose presence makes it `admin` (apps' `freeze`: setting or lifting a
     /// freeze is the same call as going past one).
     pub admin_if_field: Option<&'static [&'static str]>,
+    /// The action it also is when its body makes it `admin` ([`Act::Body`]) or `delete`: a landing
+    /// past the rules is a landing still, a bulk with one deleting line writes the others. What a
+    /// header or a field raised is told without it ([`Row::raised`]).
+    pub raises: Option<Raises>,
     /// Another product's resource the route also writes, as the caller, beside its own (apps'
     /// deploys move a service's variables into its roll secrets folder). That product decides the
     /// write itself with the caller's grant where it happens, never the gate: `/check` and the
@@ -553,7 +565,7 @@ impl Row {
 }
 
 const fn row(method: &'static str, route: &'static str, product: &'static str, act: Act, target: Tgt) -> Row {
-    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, bucket_policy: false, flow_holds: None, lands: None, own_deploy: false, fetches: None, makes_unprotected: false }
+    Row { method, route, product, act, target, env: EnvFrom::None, path_query: None, reveals: &[], redacts_body: &[], copies_from: None, index: None, index_prefix: "", lends: None, filters_itself: false, filters_index: false, secret_key: false, filters_keys: false, admin_if: None, admin_if_field: None, raises: None, capable: &[], project_in_body: None, path_body: None, array_body: false, needs_too: None, standing: false, session_only: None, writes_too: None, never_asks: false, reads_with: None, refuses_without_person: None, publishes: None, bucket_policy: false, flow_holds: None, lands: None, own_deploy: false, fetches: None, makes_unprotected: false }
 }
 
 const R: Act = Act::Is(Action::Read);
@@ -628,6 +640,18 @@ impl Row {
         self
     }
 
+    /// See [`Row::raises`].
+    const fn raises(mut self, from: Action) -> Row {
+        self.raises = Some(Raises::From(from));
+        self
+    }
+
+    /// See [`Row::raises`]: the body says.
+    const fn also_by(mut self, f: fn(&[u8]) -> Option<Action>) -> Row {
+        self.raises = Some(Raises::By(f));
+        self
+    }
+
     /// The action with the request's headers: `admin` when [`Row::admin_if`]'s is `1`.
     pub fn action_with(&self, method: &str, params: &[(String, String)], body: Option<&Value>, headers: &axum::http::HeaderMap) -> Action {
         match (self.admin_if, self.admin_if_field) {
@@ -635,6 +659,31 @@ impl Row {
             (_, Some(fs)) if fs.iter().any(|f| body.and_then(|b| b.get(f)).is_some()) => Action::Admin,
             _ => self.action(method, params, body),
         }
+    }
+    /// What the request does besides, when a header, a field or its body raised it to `admin` or
+    /// `delete`: a deploy past a freeze is a deploy still, so it needs both, and what the policy
+    /// says about deploys (its approval rules, its guardrails) holds it. Only what changes
+    /// something: a `reveal` raised to admin says with [`Row::capable`] whether it shows the value.
+    /// `raw`: the body as it came, when it was read; one that wasn't does all it could.
+    pub fn raised(&self, method: &str, params: &[(String, String)], body: Option<&Value>, raw: Option<&[u8]>, headers: &axum::http::HeaderMap) -> Option<Action> {
+        let action = match (self.act, raw) {
+            (Act::Raw(f), Some(b)) => f(b),
+            _ => self.action_with(method, params, body, headers),
+        };
+        let own = match (action, self.raises) {
+            (Action::Admin | Action::Delete, Some(Raises::By(f))) => raw.map_or(Some(Action::Write), f)?,
+            (Action::Admin, Some(Raises::From(a))) => a,
+            (Action::Admin, None) => self.action(method, params, body),
+            _ => return None,
+        };
+        (own != action && matches!(own, Action::Write | Action::Delete | Action::Deploy)).then_some(own)
+    }
+
+    /// Whether its answer is a credential whatever else the request is ([`Row::capable`]): a new
+    /// password, a key. A console request's and the CDN Worker's settings' are only sometimes, which
+    /// their products tell.
+    pub fn answers_credential(&self) -> bool {
+        self.capable.contains(&Action::Reveal) && !matches!(self.route, "/v1/search/clusters/{id}/request" | "/v1/storage/cdn/worker")
     }
     /// A route that keeps only what the caller's `Grant` allows in each answer (secrets' health
     /// and leaks): a rule limited to some environments or folders matches it too.
@@ -1217,7 +1266,7 @@ pub fn view(r: &Row) -> RowView {
     let action = match r.act {
         Act::Is(a) => a.as_str().to_string(),
         Act::ByMethod => "by method".into(),
-        Act::ProductionIf(p) => format!("deploy when {{{p}}} is production, else write{}", r.admin_if.map(|h| format!("; admin with {h}: 1")).unwrap_or_default()),
+        Act::ProductionIf(p) => format!("deploy when {{{p}}} is production, else write{}", r.admin_if.map(|h| format!("; admin too with {h}: 1")).unwrap_or_default()),
         Act::Body(_) | Act::Raw(_) => "from the body".into(),
         Act::GitPush => "deploy onto the default branch, delete for a deleted ref, else write".into(),
         Act::Pinned(p) => format!("read, write or delete, as {{{p}}} was reviewed (its pinned annotations)"),
@@ -1346,28 +1395,58 @@ fn redis_action(b: &Value) -> Action {
     }
 }
 
+/// What a Redis command does besides its action ([`Row::raises`]): a script can write as well as
+/// flush, a restore writes a key, and a migration takes its keys out of this database.
+fn redis_also(b: &[u8]) -> Option<Action> {
+    let body: Value = serde_json::from_slice(b).ok()?;
+    let cmd = body["command"].as_array().map_or(&body["command"], |a| a.first().unwrap_or(&Value::Null)).as_str()?;
+    match cmd.split_whitespace().next()?.to_ascii_uppercase().as_str() {
+        "EVAL" | "EVALSHA" | "FCALL" | "RESTORE" | "RESTORE-ASKING" => Some(Action::Write),
+        "MIGRATE" => Some(Action::Delete),
+        _ => None,
+    }
+}
+
 /// CQL: `SELECT` (and `DESCRIBE`, `USE`) read, `DROP` and `TRUNCATE` delete, the rest write. A
 /// body with several statements is the strongest of them.
 fn cql_action(b: &Value) -> Action {
-    let raw = b.get("query").or_else(|| b.get("cql")).or_else(|| b.get("statement")).and_then(Value::as_str).unwrap_or("");
+    let raw = cql_text(b);
     if grants_access(raw) {
         return Action::Admin;
     }
+    cql_statements(raw).into_iter().max().unwrap_or(Action::Write)
+}
+
+fn cql_text(b: &Value) -> &str {
+    b.get("query").or_else(|| b.get("cql")).or_else(|| b.get("statement")).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Each statement's own action.
+fn cql_statements(raw: &str) -> Vec<Action> {
     let text = uncommented(raw);
-    let mut out = Action::Read;
-    let mut any = false;
-    for stmt in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        any = true;
-        let first = stmt.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
-        let a = match first.as_str() {
+    let first = |s: &str| s.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+    text.split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| match first(s).as_str() {
             "SELECT" | "DESCRIBE" | "DESC" | "USE" => Action::Read,
             "LIST" => Action::Admin,
             "DROP" | "TRUNCATE" => Action::Delete,
             _ => Action::Write,
-        };
-        out = out.max(a);
-    }
-    if any { out } else { Action::Write }
+        })
+        .collect()
+}
+
+/// `write` when one of its statements writes, a grant among them ([`Row::raises`]).
+fn cql_also(b: &[u8]) -> Option<Action> {
+    let body: Value = serde_json::from_slice(b).ok()?;
+    let raw = cql_text(&body);
+    (cql_statements(raw).contains(&Action::Write) || grants_access(raw)).then_some(Action::Write)
+}
+
+/// A change that also deletes is a change still ([`Row::raises`]).
+fn changes(_: &[u8]) -> Option<Action> {
+    Some(Action::Write)
 }
 
 /// An Elasticsearch bulk (NDJSON): `delete` when an action line deletes or an update runs a script
@@ -1381,6 +1460,14 @@ fn bulk_action(b: &[u8]) -> Action {
         }
     }
     Action::Write
+}
+
+/// `write` when a line does anything but delete a document, or can't be read ([`Row::raises`]).
+fn bulk_also(b: &[u8]) -> Option<Action> {
+    let only_deletes = b.split(|c| *c == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)).all(|line| {
+        serde_json::from_slice::<Value>(line).ok().and_then(|v| v.as_object().map(|o| o.len() == 1 && o.contains_key("delete"))).unwrap_or(false)
+    });
+    (!only_deletes).then_some(Action::Write)
 }
 
 /// Updating an index's documents by query: `delete` when the body has a `script` (one can set
@@ -1737,12 +1824,6 @@ fn topic_change_action(b: &Value) -> Action {
     if drops { Action::Delete } else { Action::Write }
 }
 
-/// Storage's IAM JSON API: reads and simulations are `read`, everything else `admin`.
-fn iam_action(b: &Value) -> Action {
-    let a = b.get("Action").and_then(Value::as_str).unwrap_or("");
-    if ["Get", "List", "Simulate", "Generate"].iter().any(|p| a.starts_with(p)) { Action::Read } else { Action::Admin }
-}
-
 // Credentials in answers, per product: replaced unless the grant may reveal.
 const PG_SECRETS: &[&str] = &["connection_uri", "app_connection_uri", "password"];
 const REDIS_SECRETS: &[&str] = &["redis_url", "rest_token", "password"];
@@ -1752,6 +1833,8 @@ const STREAM_SECRETS: &[&str] = &["connect", "secret", "password"];
 /// (`Roll-Forward-Authorization: Bearer …`, or `headers` in the body), stored as given.
 const TASKS_SECRETS: &[&str] = &["headers"];
 const STORAGE_SECRETS: &[&str] = &["webhook_secret", "secret_access_key", "session_token", "anon_key", "service_key"];
+/// What the CDN's Worker signs with (`GET /v1/storage/cdn/worker?secrets=true`).
+const CDN_WORKER_SECRETS: &[&str] = &["ROLL_CDN_PRESIGN_SECRET", "ROLL_CDN_JWT_SECRET"];
 const QUEUE_SECRETS: &[&str] = &["password", "urls", "password_hash"];
 const SEARCH_SECRETS: &[&str] = &["password"];
 /// A preview's answer: its link and each service's and earlier push's carry the link's access
@@ -2013,7 +2096,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/endpoints/{id}/query", "postgres", Act::Body(sql_action), one(PG, "endpoint"))
         .redacts_body(&["sql"])
         .capable(&[Action::Admin, Action::Delete])
-        .reads_with("read_only", "`roll db sql --read-only`, the postgres_query tool, or `\"read_only\": true` in the body"),
+        .reads_with("read_only", "`roll db sql --read-only`, the postgres_query tool, or `\"read_only\": true` in the body")
+        .raises(Action::Write),
     // Makes one of roll's short list of extensions that need a superuser (pg_stat_statements), as
     // roll's own SQL: a schema change, never the superuser in the caller's hands.
     row("POST", "/v1/endpoints/{id}/extensions", "postgres", W, one(PG, "endpoint")),
@@ -2028,7 +2112,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/redis/databases", "redis", R, list("id")).reveals(REDIS_SECRETS),
     // A database starts unprotected, so a developer in the project makes one (docs/members.md);
     // asking for it protected, or changing the mark, is a project admin's.
-    row("POST", "/v1/redis/databases", "redis", Act::Body(made_protected_action), create("redis", "id")).reveals(REDIS_SECRETS).makes_unprotected(),
+    row("POST", "/v1/redis/databases", "redis", Act::Body(made_protected_action), create("redis", "id")).raises(Action::Write).reveals(REDIS_SECRETS).makes_unprotected(),
     row("GET", "/v1/redis/databases/{id}", "redis", R, one(PG, "database")).reveals(REDIS_SECRETS),
     row("PATCH", "/v1/redis/databases/{id}", "redis", W, one(PG, "database")).reveals(REDIS_SECRETS).admin_if_field(&["protected"]),
     row("DELETE", "/v1/redis/databases/{id}", "redis", D, one(PG, "database")),
@@ -2044,7 +2128,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/redis/databases/{id}/unload", "redis", W, one(PG, "database")),
     // A command can carry a value (`["SET", "session:1", "<value>"]`, `AUTH`, `CONFIG SET
     // requirepass`): whole on an approval, its length elsewhere, as SQL's.
-    row("POST", "/v1/redis/databases/{id}/command", "redis", Act::Body(redis_action), one(PG, "database")).redacts_body(&["command"]),
+    row("POST", "/v1/redis/databases/{id}/command", "redis", Act::Body(redis_action), one(PG, "database")).also_by(redis_also).redacts_body(&["command"]),
     row("DELETE", "/v1/redis/replicas/{id}", "redis", D, one(PG, "replica")),
     row("POST", "/v1/redis/replicas/{id}/unload", "redis", W, one(PG, "replica")),
     // ── streams ──
@@ -2052,7 +2136,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/streams", "streams", R, list("id")),
     row("POST", "/v1/streams", "streams", W, create("stream", "id")).reveals(STREAM_SECRETS),
     row("GET", "/v1/streams/{s}", "streams", R, one(&["s"], "stream")),
-    row("PATCH", "/v1/streams/{s}", "streams", Act::Body(stream_settings_action), one(&["s"], "stream")),
+    row("PATCH", "/v1/streams/{s}", "streams", Act::Body(stream_settings_action), one(&["s"], "stream")).also_by(changes),
     row("DELETE", "/v1/streams/{s}", "streams", D, one(&["s"], "stream")),
     // A copy-on-write branch of the stream (roll previews): its answer has the branch's own key.
     row("POST", "/v1/streams/{s}/branches", "streams", W, one(&["s"], "stream")).reveals(STREAM_SECRETS),
@@ -2063,7 +2147,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/streams/{s}/topics", "streams", W, one(&["s"], "stream")),
     row("GET", "/v1/streams/{s}/topics/{t}", "streams", R, one(&["s"], "stream")),
     row("GET", "/v1/streams/{s}/topics/{t}/offsets", "streams", R, one(&["s"], "stream")),
-    row("PATCH", "/v1/streams/{s}/topics/{t}", "streams", Act::Body(topic_change_action), one(&["s"], "stream")),
+    row("PATCH", "/v1/streams/{s}/topics/{t}", "streams", Act::Body(topic_change_action), one(&["s"], "stream")).also_by(changes),
     row("DELETE", "/v1/streams/{s}/topics/{t}", "streams", D, one(&["s"], "stream")),
     row("GET", "/v1/streams/{s}/groups", "streams", R, one(&["s"], "stream")),
     row("GET", "/v1/streams/{s}/groups/{g}", "streams", R, one(&["s"], "stream")),
@@ -2207,19 +2291,22 @@ static ROWS: &[Row] = &[
     row("*", "/v1/storage/replication-targets/{name}", "storage", ADMIN, Tgt::Product),
     row("GET", "/v1/storage/cdn", "storage", R, Tgt::Product),
     row("PATCH", "/v1/storage/cdn", "storage", ADMIN, Tgt::Product),
-    row("GET", "/v1/storage/cdn/worker", "storage", ADMIN, Tgt::Product),
-    row("POST", "/v1/storage/iam", "storage", Act::Body(iam_action), Tgt::Product),
+    // Its keys are in the answer only with `?secrets=true`, which storage refuses a grant that may
+    // not reveal (`capable`).
+    row("GET", "/v1/storage/cdn/worker", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]).reveals(CDN_WORKER_SECRETS),
+    row("POST", "/v1/storage/iam", "storage", Act::Body(crate::iam_actions::action), Tgt::Product).needs_too(crate::iam_actions::also),
     row("GET", "/v1/storage/api", "storage", REVEAL, Tgt::Product),
     // New keys stop the old ones at once, under every app holding them: admin, with reveal for the
     // answer (`capable`), as a new Redis password.
     row("POST", "/v1/storage/api/keys/rotate", "storage", ADMIN, Tgt::Product).capable(&[Action::Reveal]),
-    row("PUT", "/v1/storage/api/auth", "storage", ADMIN, Tgt::Product),
+    // Its answer is `GET /v1/storage/api`'s, keys and all.
+    row("PUT", "/v1/storage/api/auth", "storage", ADMIN, Tgt::Product).reveals(STORAGE_SECRETS),
     // ── NoSQL ──
     row("GET", "/v1/nosql", "nosql", R, Tgt::AnyGrant),
     row("GET", "/v1/nosql/databases", "nosql", R, list("id")).reveals(NOSQL_SECRETS),
     row("POST", "/v1/nosql/databases", "nosql", W, create("nosql", "id")).reveals(NOSQL_SECRETS),
     row("GET", "/v1/nosql/databases/{id}", "nosql", R, one(PG, "nosql-database")).reveals(NOSQL_SECRETS),
-    row("PATCH", "/v1/nosql/databases/{id}", "nosql", Act::Body(nosql_patch_action), one(PG, "nosql-database")).reveals(NOSQL_SECRETS),
+    row("PATCH", "/v1/nosql/databases/{id}", "nosql", Act::Body(nosql_patch_action), one(PG, "nosql-database")).raises(Action::Write).reveals(NOSQL_SECRETS),
     row("DELETE", "/v1/nosql/databases/{id}", "nosql", D, one(PG, "nosql-database")),
     row("POST", "/v1/nosql/databases/{id}/branches", "nosql", W, one(PG, "nosql-database")).reveals(NOSQL_SECRETS),
     row("POST", "/v1/nosql/databases/{id}/reset", "nosql", D, one(PG, "nosql-database")).reveals(NOSQL_SECRETS),
@@ -2230,7 +2317,7 @@ static ROWS: &[Row] = &[
     // A new superuser password: admin, with reveal for the answer (`capable`), as redis's.
     row("POST", "/v1/nosql/databases/{id}/password", "nosql", ADMIN, one(PG, "nosql-database")).capable(&[Action::Reveal]),
     // CQL text can carry a value too: kept whole only for the approver, as SQL's is.
-    row("POST", "/v1/nosql/databases/{id}/cql", "nosql", Act::Body(cql_action), one(PG, "nosql-database")).redacts_body(&["query"]),
+    row("POST", "/v1/nosql/databases/{id}/cql", "nosql", Act::Body(cql_action), one(PG, "nosql-database")).also_by(cql_also).redacts_body(&["query"]),
     row("GET", "/v1/nosql/databases/{id}/schema", "nosql", R, one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/usage", "nosql", R, one(PG, "nosql-database")),
     row("GET", "/v1/nosql/databases/{id}/alternator", "nosql", REVEAL, one(PG, "nosql-database")),
@@ -2382,11 +2469,11 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/search/clusters/{id}/indices/{index}/delete_by_query", "search", D, one(PG, "cluster")).index("index"),
     // Each document indexed again (embedding a field added since): write; a script can delete
     // (`ctx.op = 'delete'`), so with one it's delete, as a bulk's script is.
-    row("POST", "/v1/search/clusters/{id}/indices/{index}/update_by_query", "search", Act::Raw(update_by_query_action), one(PG, "cluster")).index("index"),
+    row("POST", "/v1/search/clusters/{id}/indices/{index}/update_by_query", "search", Act::Raw(update_by_query_action), one(PG, "cluster")).also_by(changes).index("index"),
     // A task's status and result (an update by query's): a read of the cluster.
     row("GET", "/v1/search/clusters/{id}/tasks/{task}", "search", R, one(PG, "cluster")),
     // A bulk can delete as well as index: its action lines decide.
-    row("POST", "/v1/search/clusters/{id}/indices/{index}/bulk", "search", Act::Raw(bulk_action), one(PG, "cluster")).index("index"),
+    row("POST", "/v1/search/clusters/{id}/indices/{index}/bulk", "search", Act::Raw(bulk_action), one(PG, "cluster")).also_by(bulk_also).index("index"),
     // Query suggestions built from the index's search analytics: reading them (aggregated query
     // text, like the analytics) and rebuilding its suggestions index now (a write of the cluster).
     row("GET", "/v1/search/clusters/{id}/indices/{index}/suggestions", "search", R, one(PG, "cluster")).index("index"),
@@ -2395,7 +2482,7 @@ static ROWS: &[Row] = &[
     // ones to every caller) change how it searches, as a mapping does, so they're write, except a
     // lifecycle policy, which can delete the index (`index_settings_action`); `_explain` reads one
     // document's score.
-    row("PUT", "/v1/search/clusters/{id}/indices/{index}/settings", "search", Act::Raw(index_settings_action), one(PG, "cluster")).index("index"),
+    row("PUT", "/v1/search/clusters/{id}/indices/{index}/settings", "search", Act::Raw(index_settings_action), one(PG, "cluster")).also_by(changes).index("index"),
     row("POST", "/v1/search/clusters/{id}/indices/{index}/explain/{doc}", "search", R, one(PG, "cluster")).index("index"),
     // Synonyms sets and query rulesets are the cluster's (any index's analyzer or query may name
     // one): reading them is read; putting or deleting a set, a rule or a ruleset changes search
@@ -2465,7 +2552,7 @@ static ROWS: &[Row] = &[
     // A decoy key (docs/secrets.md, "Decoys"): an admin's, and it answers the key, never its value.
     row("POST", "/v1/secrets/projects/{project}/environments/{env}/decoys", "secrets", ADMIN, one(&["project"], "project")).env(EnvFrom::Param("env")).standing(),
     // Imports: write, reveal on each in-project source, admin for another project's folder.
-    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/imports", "secrets", Act::Body(secrets_imports_action), one(&["project"], "project"))
+    row("PUT", "/v1/secrets/projects/{project}/environments/{env}/imports", "secrets", Act::Body(secrets_imports_action), one(&["project"], "project")).raises(Action::Write)
         .array_body()
         .env(EnvFrom::Param("env"))
         .path_query("path")
@@ -2780,7 +2867,7 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/apps/projects/{project}/signing", "apps", ADMIN, one(&["project"], "project")),
     row("DELETE", "/v1/apps/projects/{project}/signing", "apps", ADMIN, one(&["project"], "project")),
     row("GET", "/v1/apps/projects/{project}/notifications", "apps", R, one(&["project"], "project")),
-    row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")).lands(Lands::Out(NOTIFIED)),
+    row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")).raises(Action::Write).lands(Lands::Out(NOTIFIED)),
     row("DELETE", "/v1/apps/projects/{project}/notifications/{nid}", "apps", W, one(&["project"], "project")),
     // A person's own email from the project (docs/apps/README.md, "Notifications"): whoever may
     // read the project may narrow what its email targets send them, never widen it; roll apps
@@ -3264,7 +3351,7 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/inbox/unread", "code", W, Tgt::Product),
     row("POST", "/v1/code/inbox/undone", "code", W, Tgt::Product),
     row("GET", "/v1/code/documents/{id}", "code", R, one(PG, "document")),
-    row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")).publishes("repo", creates_public),
+    row("POST", "/v1/code/repos", "code", Act::Body(code_repo_action), create("repo", "full_name")).raises(Action::Write).publishes("repo", creates_public),
     row("GET", "/v1/code/repos/{owner}/{repo}", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/clone-snapshot", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/clone-files/{owner}/{repo}/{generation}/{file}", "code", R, one(REPO, "repo")),
@@ -3284,7 +3371,7 @@ static ROWS: &[Row] = &[
     // tells a reader which line holds production's key, so it's the repo's managers' (roll code
     // checks manage too): admin.
     row("*", "/v1/code/repos/{owner}/{repo}/leaks", "code", ADMIN, one(REPO, "repo")),
-    row("POST", "/v1/code/repos/{owner}/{repo}/land", "code", Act::Body(code_land_action), one(REPO, "repo")),
+    row("POST", "/v1/code/repos/{owner}/{repo}/land", "code", Act::Body(code_land_action), one(REPO, "repo")).raises(Action::Deploy),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/pause", "code", ADMIN, one(REPO, "repo")),
     // What CI keeps for the repo, thrown away: the repo's managers'.
     row("POST", "/v1/code/repos/{owner}/{repo}/ci/reset", "code", ADMIN, one(REPO, "repo")),
@@ -3321,7 +3408,7 @@ static ROWS: &[Row] = &[
     row("PATCH", "/v1/code/repos/{owner}/{repo}/review-settings", "code", ADMIN, one(REPO, "repo")),
     row("*", "/v1/code/changes/{id}", "code", M, one(PG, "change")),
     row("*", "/v1/code/changes/{id}/", "code", M, one(PG, "change")),
-    row("POST", "/v1/code/changes/{id}/land", "code", Act::Body(code_land_action), one(PG, "change")),
+    row("POST", "/v1/code/changes/{id}/land", "code", Act::Body(code_land_action), one(PG, "change")).raises(Action::Deploy),
     row("POST", "/v1/code/changes/{id}/enqueue", "code", DEPLOY, one(PG, "change")),
     // Auto-land lands it later, as Land would: deploy (turning it off stays a write).
     row("PUT", "/v1/code/changes/{id}/auto-land", "code", DEPLOY, one(PG, "change")),
@@ -3475,7 +3562,7 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/code/agents/{owner}/bots/{handle}/instructions", "agents", ADMIN, one(&["owner"], "owner")).flow_holds("changes what a bot is told on every turn"),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/instructions/{rev}", "agents", R, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", R, one(&["owner"], "owner")),
-    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", Act::Body(bot_memory_action), one(&["owner"], "owner")),
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", "agents", Act::Body(bot_memory_action), one(&["owner"], "owner")).raises(Action::Write),
     // Forgetting a note is its admins' (it can't poison); editing one, or vouching for what a turn
     // or a token remembered (§7.8) and making it owner-wide, is a person's in their session, never
     // a token's: an agent's could make what it just read the bot's own trusted notes everywhere.
@@ -3834,6 +3921,10 @@ mod tests {
         for route in ["deploys", "redeploy", "promote", "deploys/{dep}/rollback"] {
             let f = find("POST", &format!("/v1/apps/services/{{id}}/environments/{{env}}/{route}"), "x").unwrap();
             assert_eq!(f.row.action_with("POST", &[("env".into(), "staging".into())], None, &over), Action::Admin, "{route}");
+            // It's a deploy still, so a rule about deploys holds it too.
+            assert_eq!(f.row.raised("POST", &[("env".into(), "production".into())], None, None, &over), Some(Action::Deploy), "{route}");
+            assert_eq!(f.row.raised("POST", &[("env".into(), "staging".into())], None, None, &over), Some(Action::Write), "{route}");
+            assert_eq!(f.row.raised("POST", &[("env".into(), "production".into())], None, None, &axum::http::HeaderMap::new()), None, "{route}");
         }
         // Lifting a freeze would get past it, and so would turning approvals off: admin too, any
         // environment.
@@ -3844,6 +3935,42 @@ mod tests {
         // Naming whose placeholders a closed environment uses is the operator's call, never write's.
         assert_eq!(env.row.action_with("PUT", &[("env".into(), "staging".into())], Some(&serde_json::json!({ "closed_by": null })), &none), Action::Admin);
         assert_eq!(env.row.action_with("PUT", &[("env".into(), "staging".into())], Some(&serde_json::json!({ "vitals": true })), &none), Action::Write);
+        assert_eq!(env.row.raised("PUT", &[("env".into(), "production".into())], Some(&serde_json::json!({ "freeze": null })), None, &none), Some(Action::Deploy));
+        // A landing past the rules is a landing; a statement that grants writes; a password that's
+        // changed says with `capable` whether it's shown.
+        for (method, path, body, also) in [
+            ("POST", "/v1/code/changes/{id}/land", serde_json::json!({ "bypass": true }), Some(Action::Deploy)),
+            ("POST", "/v1/code/changes/{id}/land", serde_json::json!({}), None),
+            ("POST", "/v1/endpoints/{id}/query", serde_json::json!({ "sql": "grant all on t to x" }), Some(Action::Write)),
+            ("POST", "/v1/projects/{id}/branches/{branch}/app-role", serde_json::json!({ "rotate": true }), None),
+        ] {
+            let f = find(method, path, "x").unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(f.row.raised(method, &[], Some(&body), Some(body.to_string().as_bytes()), &none), also, "{method} {path} {body}");
+        }
+        // What deletes, or manages, is told what it writes besides, and only then.
+        for (method, path, body, also) in [
+            ("POST", "/v1/search/clusters/{id}/indices/{index}/bulk", "{\"index\":{}}\n{\"a\":1}\n{\"delete\":{\"_id\":\"1\"}}\n", Some(Action::Write)),
+            ("POST", "/v1/search/clusters/{id}/indices/{index}/bulk", "{\"delete\":{\"_id\":\"1\"}}\n{\"delete\":{\"_id\":\"2\"}}\n", None),
+            ("POST", "/v1/search/clusters/{id}/indices/{index}/bulk", "{\"index\":{}}\n{\"a\":1}\n", None),
+            ("POST", "/v1/search/clusters/{id}/indices/{index}/update_by_query", r#"{"script":"ctx.op = 'delete'"}"#, Some(Action::Write)),
+            ("PUT", "/v1/search/clusters/{id}/indices/{index}/settings", r#"{"index.lifecycle.name":"short"}"#, Some(Action::Write)),
+            ("PATCH", "/v1/streams/{s}", r#"{"settings":{"retention_ms":1}}"#, Some(Action::Write)),
+            ("PATCH", "/v1/streams/{s}/topics/{t}", r#"{"configs":{"cleanup.policy":"delete"}}"#, Some(Action::Write)),
+            ("POST", "/v1/redis/databases/{id}/command", r#"{"command":["EVAL","return 1","0"]}"#, Some(Action::Write)),
+            ("POST", "/v1/redis/databases/{id}/command", r#"{"command":["FLUSHALL"]}"#, None),
+            ("POST", "/v1/redis/databases/{id}/command", r#"{"command":["RESTORE","k","0","x"]}"#, Some(Action::Write)),
+            ("POST", "/v1/redis/databases/{id}/command", r#"{"command":["MIGRATE","h","6379","k","0","9"]}"#, Some(Action::Delete)),
+            ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"insert into t (a) values (1); drop table u"}"#, Some(Action::Write)),
+            ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"drop table u"}"#, None),
+            ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"list roles"}"#, None),
+            ("POST", "/v1/nosql/databases/{id}/cql", r#"{"query":"grant select on t to r"}"#, Some(Action::Write)),
+            ("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", r#"{"text":"x"}"#, Some(Action::Write)),
+            ("POST", "/v1/code/agents/{owner}/bots/{handle}/memory", r#"{"text":"x","repo":"alice/site"}"#, None),
+        ] {
+            let f = find(method, path, "x").unwrap_or_else(|| panic!("{path}"));
+            let json = serde_json::from_str(body).ok();
+            assert_eq!(f.row.raised(method, &[], json.as_ref(), Some(body.as_bytes()), &none), also, "{method} {path} {body}");
+        }
         assert_eq!(dep.row.action("POST", &[("env".into(), "staging".into())], None), Action::Write);
         assert_eq!(sql_action(&serde_json::json!({ "sql": "select 1", "read_only": true })), Action::Read);
         assert_eq!(sql_action(&serde_json::json!({ "sql": "select 1" })), Action::Write);
@@ -3965,6 +4092,10 @@ mod tests {
         ("POST", "/v1/apps/services/{id}/environments/{env}/registry-login", "password", None),
         ("POST", "/v1/apps/services/{id}/environments/{env}/template/queries/{q}/links", "path", None),
         ("POST", "/v1/previews/projects/{project}/hooks", "path", None),
+        ("PUT", "/v1/storage/api/auth", "service_key", None),
+        ("PUT", "/v1/storage/api/auth", "anon_key", None),
+        ("GET", "/v1/storage/cdn/worker", "ROLL_CDN_PRESIGN_SECRET", None),
+        ("GET", "/v1/storage/cdn/worker", "ROLL_CDN_JWT_SECRET", None),
         ("POST", "/v1/secrets/projects/{project}/gateways", "token", None),
         ("POST", "/v1/access/tokens", "token", Some(BOUNDED)),
         ("POST", "/v1/access/tokens/{id}/rotate", "token", Some(BOUNDED)),

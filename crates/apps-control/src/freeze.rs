@@ -105,6 +105,27 @@ impl Freeze {
         })
     }
 
+    /// Whether it holds deploys whenever `was` would from `now` on: a freeze set or made longer,
+    /// never one shortened. Weekly windows are compared in one time zone only; in two, it isn't.
+    pub fn keeps(&self, was: &Freeze, now: i64) -> bool {
+        let always = |f: &Freeze| f.until.is_none() && f.windows.is_empty();
+        if always(self) {
+            return true;
+        }
+        if always(was) || was.until.is_some_and(|u| now < u && self.until.is_none_or(|mine| mine < u)) {
+            return false;
+        }
+        let zone = |f: &Freeze| f.timezone.as_deref().map_or(Some(chrono_tz::UTC), |z| crate::cron::zone(z).ok());
+        let holds = |f: &Freeze, at: u32| {
+            f.windows.iter().any(|w| match (week_minute(&w.from), week_minute(&w.to)) {
+                (Some(a), Some(b)) if a < b => (a..b).contains(&at),
+                (Some(a), Some(b)) => at >= a || at < b,
+                _ => false,
+            })
+        };
+        was.windows.is_empty() || (zone(self).is_some() && zone(self) == zone(was) && (0..7 * 1440).all(|at| !holds(was, at) || holds(self, at)))
+    }
+
     /// What a refusal or the page says.
     pub fn says(&self) -> String {
         let why = if self.reason.is_empty() { String::new() } else { format!(": {}", self.reason) };
@@ -115,6 +136,31 @@ impl Freeze {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_freeze_keeps_another_only_when_it_holds_all_of_it() {
+        let f = |v: serde_json::Value| -> Freeze { serde_json::from_value(v).unwrap() };
+        let w = |from: &str, to: &str| serde_json::json!({ "from": from, "to": to });
+        let always = serde_json::json!({});
+        let weekend = serde_json::json!({ "windows": [w("fri 17:00", "mon 09:00")] });
+        let longer = serde_json::json!({ "windows": [w("fri 12:00", "sun 00:00"), w("sun 00:00", "mon 10:00")] });
+        let elsewhere = serde_json::json!({ "windows": [w("fri 12:00", "mon 10:00")], "timezone": "Europe/Berlin" });
+        for (new, was, keeps) in [
+            (&always, &always, true),
+            (&always, &weekend, true),
+            (&weekend, &always, false),
+            (&longer, &weekend, true),
+            (&weekend, &longer, false),
+            (&elsewhere, &weekend, false),
+            (&serde_json::json!({ "until": 2_000 }), &serde_json::json!({ "until": 2_000, "reason": "a fair" }), true),
+            (&serde_json::json!({ "until": 1_999 }), &serde_json::json!({ "until": 2_000 }), false),
+            (&serde_json::json!({ "until": 1 }), &serde_json::json!({ "until": 999 }), true), // over already
+            (&serde_json::json!({ "until": 3_000 }), &serde_json::json!({ "until": 2_000, "windows": [w("fri 17:00", "mon 09:00")] }), false),
+            (&weekend, &serde_json::json!({ "until": 2_000 }), false),
+        ] {
+            assert_eq!(f(new.clone()).keeps(&f(was.clone()), 1_000), keeps, "{new} over {was}");
+        }
+    }
 
     #[test]
     fn a_freeze_is_on_in_its_windows_and_until_its_end() {

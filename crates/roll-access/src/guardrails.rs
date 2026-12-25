@@ -10,7 +10,7 @@ use axum::extract::{MatchedPath, OriginalUri, RawPathParams, Request};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use roll_auth::scope::{Action, Effect, Resources, Rule, Scope, Target};
+use roll_auth::scope::{Action, Effect, Outcome, Resources, Rule, Scope, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
@@ -131,6 +131,8 @@ impl Never {
 pub struct Guard {
     entries: Arc<Vec<(usize, Never, Rule)>>,
     hit: Arc<OnceLock<usize>>,
+    /// What the policy has agents ask a person about first (`agents_ask`), for an agent's request.
+    asks: Arc<Vec<crate::AskRule>>,
 }
 
 impl Guard {
@@ -138,7 +140,19 @@ impl Guard {
     /// passes every guardrail (the operator's token, or an admin under `exempt_admins`).
     pub fn new(policy: &crate::Policy, agent: bool, exempt: bool) -> Guard {
         let entries = if exempt { Vec::new() } else { policy.never.iter().enumerate().filter(|(_, n)| agent || !n.agents_only).map(|(i, n)| (i, n.clone(), n.rule())).collect() };
-        Guard { entries: Arc::new(entries), hit: Arc::default() }
+        let asks = if agent { policy.agents_ask.clone() } else { Vec::new() };
+        Guard { entries: Arc::new(entries), hit: Arc::default(), asks: Arc::new(asks) }
+    }
+
+    /// What the caller's rules decide about `action` on `on`, as the policy holds it: an agent asks
+    /// a person first for what the policy says it always does (`agents_ask`), whatever they allow.
+    pub fn held(&self, outcome: Outcome, on: &Target, action: Action) -> Outcome {
+        let (product, environment) = match on {
+            Target::One(r) => (&*r.product, r.environment.as_deref()),
+            Target::Create { product, .. } | Target::List { product } | Target::Product { product } => (&**product, None),
+        };
+        let asks = || self.asks.iter().any(|r| r.covers(product, action, environment, Some(code_sql::now_ms())));
+        if outcome == Outcome::Allow && asks() { Outcome::Ask } else { outcome }
     }
 
     /// The entry (its index in `never`) that refuses `action` on `target`, if any. A list is
@@ -257,18 +271,22 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
     if !guard.touches(row.product) && row.copies_from.is_none() && row.lends.is_none() {
         return pass(access, Request::from_parts(parts, body), next).await;
     }
-    let (body, json_body) = if row.needs_body() {
+    let (body, json_body, raw) = if row.needs_body() {
         match axum::body::to_bytes(body, 4 << 20).await {
             Ok(b) => {
                 let v = serde_json::from_slice::<Value>(&b).ok();
-                (axum::body::Body::from(b), v)
+                (axum::body::Body::from(b.clone()), v, Some(b))
             }
             Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(json!({ "error": "the body is too large to check against roll's policy", "code": "too_large" }))).into_response(),
         }
     } else {
-        (body, None)
+        (body, None, None)
     };
-    let mut action = row.action_with(&method, &params, json_body.as_ref(), &parts.headers);
+    let mut action = match (row.act, raw.as_deref()) {
+        (catalog::Act::Raw(f), Some(b)) => f(b),
+        _ => row.action_with(&method, &params, json_body.as_ref(), &parts.headers),
+    };
+    let raised = crate::evaluate::raised(&access, row, &method, &params, (json_body.as_ref(), raw.as_deref()), &parts.headers).await;
     let (a, path, query, headers, params2) = (access.clone(), original.path().to_string(), original.query().map(str::to_string), parts.headers.clone(), params.clone());
     let body_env = row.env_in_body(json_body.as_ref());
     let Ok(mut target) = tokio::task::spawn_blocking(move || crate::evaluate::target(&a, row, &path, &params2, query.as_deref(), &headers, body_env, false)).await else {
@@ -290,7 +308,10 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
             r.args = roll_auth::scope::Args::Checked(Arc::new(pin.met(arguments)));
         }
     }
-    let needs: Vec<Action> = std::iter::once(action).chain(row.needs_too.zip(json_body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default()).collect();
+    // A new password is in the answer, and nobody asks an admin whether they may see it: what keeps
+    // everyone from revealing keeps them from this too.
+    let shows = row.answers_credential().then_some(Action::Reveal);
+    let needs: Vec<Action> = std::iter::once(action).chain(raised).chain(shows).chain(row.needs_too.zip(json_body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default()).collect();
     let _ = crate::evaluate::project_from_body(row, &mut target, json_body.as_ref());
     let _ = crate::evaluate::folder_from_body(row, &mut target, json_body.as_ref());
     for need in &needs {

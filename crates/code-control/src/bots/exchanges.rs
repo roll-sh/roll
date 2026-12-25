@@ -183,6 +183,41 @@ pub(crate) fn sent_by(db: &code_sql::Db, turn: &str) -> code_sql::Result<Vec<Exc
     db.query(&format!("SELECT {COLS} FROM bot_exchanges WHERE from_turn = ? ORDER BY created_at, id"), [turn], row)
 }
 
+/// What a turn that brings answers says outside its person's chat: their words are in there.
+pub(crate) const ANSWERS_HELD: &str = "Its teammates answered. What was said is in the chats of the person who asked.";
+
+/// Takes out of a `Turn` what bots said to each other: the messages it sent with their answers, and
+/// the answers a turn was started with. They're for the person in whose chats they were said and the
+/// bots that said them, whoever reads the change or issue the turn worked on. The one place that
+/// decides it: for turns read now, their events, and what was kept from before. Doing it again
+/// changes nothing. Whether it took anything.
+pub(crate) fn unsaid(turn: &mut Value) -> bool {
+    let sent = turn["exchanges"].as_array().is_some_and(|x| !x.is_empty());
+    if sent {
+        turn["exchanges"] = json!([]);
+    }
+    let brought = turn["origin"] == REPLIES_ORIGIN && turn["message"].as_str().is_some_and(|m| !m.is_empty() && m != ANSWERS_HELD);
+    if brought {
+        turn["message"] = json!(ANSWERS_HELD);
+    }
+    sent || brought
+}
+
+/// [`unsaid`] for the data of a kept event `kind`: only `bot` carries a turn.
+pub(crate) fn unsaid_event(kind: &str, data: &mut Value) -> bool {
+    kind == "bot" && data.get_mut("turn").is_some_and(|t| t.is_object() && unsaid(t))
+}
+
+/// [`unsaid_event`] for a kept webhook delivery's body: what it's read as, shown and sent as. `None`:
+/// there's nothing to take out.
+pub(crate) fn unsaid_delivery(kind: &str, payload: &str) -> Option<String> {
+    if kind != "bot" {
+        return None;
+    }
+    let mut v: Value = serde_json::from_str(payload).ok()?;
+    v.get_mut("data").is_some_and(|d| unsaid_event(kind, d)).then(|| v.to_string())
+}
+
 /// What a sending turn asked for: the bot it's sent to, by `handle` (its own owner's) or
 /// `owner/handle`.
 fn receiver(code: &Code, me: &BotRow, to: &str) -> Result<BotRow> {
@@ -517,5 +552,33 @@ pub(crate) fn after(code: &Code, sessions: Vec<String>) {
             code.wake_automations(&owner);
         }
         code.push_bot_session(&s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A turn's event kept for an automation, or as a delivery, loses what bots said to each other
+    /// and nothing else; another event, and one with nothing to lose, stays as it is.
+    #[test]
+    fn a_kept_event_loses_what_bots_said() {
+        let turn = |origin: &str, message: &str, sent: Value| json!({ "action": "turn.finished", "turn": { "origin": origin, "message": message, "reply": "Done.", "exchanges": sent } });
+        let sent = json!([{ "message": "asked", "reply": "answered" }]);
+        for (mut data, want) in [
+            (turn("mention", "@fix go", sent.clone()), Some(turn("mention", "@fix go", json!([])))),
+            (turn("bot", "[From @rev] answered", json!([])), Some(turn("bot", ANSWERS_HELD, json!([])))),
+            (turn("mention", "@fix go", json!([])), None),
+            (json!({ "action": "session.ended", "turn": null }), None),
+            (json!({ "truncated": true, "bytes": 9 }), None),
+        ] {
+            let body = json!({ "event": "bot", "data": data }).to_string();
+            let kept = unsaid_delivery("bot", &body).map(|p| serde_json::from_str::<Value>(&p).unwrap()["data"].clone());
+            assert_eq!(kept, want);
+            assert_eq!(unsaid_event("bot", &mut data), want.is_some());
+            assert!(want.is_none_or(|w| w == data) && !unsaid_event("bot", &mut data), "again changes nothing: {data}");
+        }
+        assert_eq!(unsaid_delivery("change", &json!({ "event": "change", "data": turn("bot", "m", sent) }).to_string()), None);
+        assert_eq!(unsaid_delivery("bot", "not json"), None);
     }
 }

@@ -1987,7 +1987,6 @@ pub trait Secrets: Send + Sync {
     /// that out.
     /// `branches`: what the preview branched (`(kind, parent)`): a link of the environment (or its
     /// base) to one of those parents isn't resolved but comes back in [`Resolved::followed`].
-    #[allow(clippy::too_many_arguments)]
     /// `refs`: the project's rules' `roll://` references (checked when they were saved), kept as
     /// roll secrets' own references; every value in `vars` is plain text, whatever it looks like.
     #[allow(clippy::too_many_arguments)]

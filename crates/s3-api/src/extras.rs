@@ -163,7 +163,7 @@ async fn branch(r: &Req, caller: &AppCaller, b: &Bucket, body: Body) -> ApiResul
         name: String,
     }
     let q: Branch = util::read_json(body).await?;
-    let c = r.store().branch_bucket(&b.name, &q.name).await.map_err(|e| match e {
+    let c = r.store().branch_bucket_as(&b.name, &q.name, &|p| s3_server::branch_denies(p, &b.name, &q.name)).await.map_err(|e| match e {
         s3_store::StoreError::InvalidBucketName(_) => ApiError::invalid_bucket_name(),
         e => e.into(),
     })?;

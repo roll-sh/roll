@@ -171,7 +171,7 @@ pub fn wrap_redirect(store: &Store, domain: &str, preview: &str, service: &str, 
     if !row.trusted || row.desired == crate::Desired::Deleted {
         return None;
     }
-    let settings = store.settings(&row.project_id).unwrap_or_default();
+    let settings = store.settings(&row.project_id).ok()?;
     wrap_location(store, domain, preview, &row.project_id, service, |h| app_path(&settings.oauth_callback_paths, settings.oauth_callback_path.as_deref(), h), location).ok()
 }
 
@@ -184,7 +184,7 @@ pub fn start_for(store: &Store, domain: &str, http_ok: bool, preview: &str, serv
     if !row.trusted || service.split_once('@').is_some_and(|(_, tag)| crate::on_a_copy(tag)) {
         return Err("This preview runs code from a fork, which never takes a sign-in through the project's callback.".into());
     }
-    let settings = store.settings(&row.project_id).unwrap_or_default();
+    let settings = store.settings(&row.project_id).map_err(|_| "This preview's rules can't be read, so it takes no sign-in for now.")?;
     start(store, domain, preview, &row.project_id, service, &settings, http_ok, query)
 }
 

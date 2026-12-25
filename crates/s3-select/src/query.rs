@@ -759,8 +759,8 @@ impl Engine {
                     }
                     let header = self.header.as_deref().unwrap_or(&[]);
                     let mut cells = Vec::with_capacity(f.len());
-                    for i in 0..f.len() {
-                        let name = header.get(i).unwrap_or(&self.positional[i]);
+                    for (i, unnamed) in self.positional.iter().enumerate().take(f.len()) {
+                        let name = header.get(i).unwrap_or(unnamed);
                         cells.push((name.as_str(), Cell::Text(f.text(i)?.unwrap_or(""))));
                     }
                     self.out.record(&cells)?;

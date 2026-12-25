@@ -32,6 +32,8 @@
 //! Scoped tokens (docs/permissions.md) are an [`Authorizer`]'s: a request bearing one goes to it
 //! whatever the route and whether or not the operator's token is set, so a token's limits hold
 //! everywhere. It sends allowed requests on with [`Operator`] and a [`Grant`] in their extensions.
+//!
+//! The gate decides when something is opened. What stays open is asked about again ([`stay`]).
 
 pub mod approval;
 pub mod audit;
@@ -43,6 +45,7 @@ pub mod person_only;
 pub mod roles;
 pub mod scope;
 pub mod sensitive;
+pub mod stay;
 pub mod totp;
 
 pub use audit::{Actor, Audit, AuditLog, AuditRow, AuditTo, EnvelopeRow, EventOutcome, McpConnection, ProductEvent};
@@ -411,6 +414,34 @@ pub struct Approved {
 impl Approved {
     pub fn on(extensions: &axum::http::Extensions) -> Option<&Approved> {
         extensions.get::<Approved>()
+    }
+}
+
+/// In a token's request: which of its grant's secrets it came with. A token or a machine client
+/// that's given a new secret keeps its id, so what outlives the request (a shell in roll apps) ends
+/// with this. Not on a workload's: its one secret ends with its grant.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct TokenSecret {
+    /// As roll-access keeps it.
+    pub hash: Arc<str>,
+    /// An OAuth access token's. Its client gets another one every hour, so this one's own end ends
+    /// nothing; a new credential of its client does. None: a plain token's secret.
+    pub access: Option<AccessToken>,
+}
+
+/// What [`TokenSecret`] says of an access token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AccessToken {
+    /// When it runs out by itself (unix ms).
+    pub until: i64,
+    /// Which of its client's credentials it was got with, as roll-access counts them.
+    pub generation: i64,
+}
+
+/// Only what kind it is: a hash of a secret belongs in no log either.
+impl fmt::Debug for TokenSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenSecret").field("access", &self.access).finish_non_exhaustive()
     }
 }
 
@@ -1143,7 +1174,7 @@ fn safe(m: &Method) -> bool {
 }
 
 /// An HTTP/1.1 upgrade to a WebSocket (`Upgrade: websocket`).
-fn is_upgrade(headers: &HeaderMap) -> bool {
+pub fn is_upgrade(headers: &HeaderMap) -> bool {
     headers.get(header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("websocket")))
 }
 

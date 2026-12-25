@@ -39,6 +39,8 @@ struct Host {
     parsed: AtomicUsize,
     /// The clone URL the host answers, when not its git side's (a private address).
     clone_url: Mutex<Option<String>>,
+    /// The repository's page the host answers, when not its own.
+    web_url: Mutex<Option<String>>,
     /// Making roll's hook waits while set (an import that's still going).
     hold_hook: AtomicBool,
     /// (cursor, limit) of every merge request listing asked for.
@@ -91,7 +93,7 @@ impl Conn {
             description: None,
             default_branch: Some("main".into()),
             private: true,
-            web_url: format!("{}/acme/app", self.host.base),
+            web_url: self.host.web_url.lock().clone().unwrap_or_else(|| format!("{}/acme/app", self.host.base)),
             clone_url: self.host.clone_url.lock().clone().unwrap_or_else(|| format!("{}/git/acme/app.git", self.host.base)),
             can_push: Some(true),
             archived: false,
@@ -873,6 +875,34 @@ async fn a_huge_listing_is_cut_and_resumed() {
     assert!(asked.iter().all(|(_, limit)| *limit <= 2), "{asked:?}");
     assert!(asked.iter().any(|(cursor, _)| cursor.is_some()), "a look went on from the cursor: {asked:?}");
     until("caught up", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["remote"]["catching_up"].is_null() }).await;
+}
+
+/// The dashboard links what a host says is a page: only a web address is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_from_a_host_is_answered_only_when_its_a_web_address() {
+    let remote = remote().await;
+    let host = host_for(&remote);
+    let odd = "javascript:alert(1)";
+    *host.web_url.lock() = Some(odd.into());
+    host.changes.lock()[1].url = Some(odd.into());
+    let issue = host.issues.lock()[0].clone();
+    host.issues.lock().push(WorkItemDraft { external_id: "gitlab#2".into(), number: 2, url: Some(odd.into()), ..issue });
+    let a = app(None);
+    hosted(&a, &host);
+    let (id, _) = start(&a, &remote, quick()).await;
+    imported(&a).await;
+    let picker = a.ok("GET", &format!("/v1/code/owners/acme/hosts/{id}/repos"), None).await;
+    assert_eq!(picker["repos"][0]["web_url"], "", "{picker}");
+    assert_eq!(a.ok("GET", "/v1/code/repos/acme/app", None).await["remote"]["web_url"], "");
+    // What's a page stays one; the other is answered without a link.
+    for (what, good, bad) in [("changes", 5, 6), ("work", 1, 2)] {
+        let list = || async { a.ok("GET", &format!("/v1/code/repos/acme/app/{what}"), None).await.as_array().unwrap().clone() };
+        until(what, || async { list().await.iter().filter(|c| !c["origin"].is_null()).count() == 2 }).await;
+        let list = list().await;
+        let of = |n: u64| list.iter().find(|c| c["origin"]["number"] == n).unwrap();
+        assert!(of(good)["origin"]["url"].as_str().unwrap().starts_with("https://gitlab.example/"), "{list:?}");
+        assert!(of(bad)["origin"]["url"].is_null() && of(bad)["github_url"].is_null(), "{list:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

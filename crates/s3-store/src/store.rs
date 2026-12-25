@@ -612,8 +612,17 @@ impl Store {
         self.bucket(name)
     }
 
-    /// A new bucket that sees `parent`'s objects as of now (copy-on-write; nothing is copied).
+    /// A new bucket that sees `parent`'s objects as of now (copy-on-write; nothing is copied). A
+    /// parent with a policy is refused: what that denies has to hold for the branch too
+    /// ([`Store::branch_bucket_as`]).
     pub async fn branch_bucket(&self, parent: &str, name: &str) -> Result<Bucket> {
+        self.branch_bucket_as(parent, name, &|_| Err(format!("bucket {parent} has a policy, and nobody said what of it holds for a branch"))).await
+    }
+
+    /// [`Store::branch_bucket`], of a parent that may have a policy: `denies` answers what that
+    /// denies, written for the branch (`None`: nothing), which is the branch's policy. Such a
+    /// branch starts private, also when its parent is public.
+    pub async fn branch_bucket_as(&self, parent: &str, name: &str, denies: &(dyn Fn(&str) -> std::result::Result<Option<String>, String> + Sync)) -> Result<Bucket> {
         // A branch is its parent's account's.
         validate::new_bucket_name(name, self.bucket(parent)?.account_id == self.default_account_id())?;
         // A branch of a directory bucket is a directory bucket, and only theirs are.
@@ -630,13 +639,15 @@ impl Store {
             if c.query_row("SELECT 1 FROM buckets WHERE name = ?1", [name], |_| Ok(())).optional()?.is_some() {
                 return Err(StoreError::BucketExists(name.to_string()));
             }
+            let policy = crate::config::bucket_config_row(c, &p.id, crate::config::kind::POLICY, "")?;
+            let denied = policy.as_deref().map(denies).transpose().map_err(StoreError::InvalidRequest)?.flatten();
             c.execute(
                 &format!(
-                    "INSERT INTO buckets ({BUCKET_COLS}) SELECT ?1, ?2, region, ?3, public, recover_days, cors, lifecycle, id, ?3, 0, 0, 0, versioning, object_lock, 0, 0, account_id FROM buckets WHERE id = ?4"
+                    "INSERT INTO buckets ({BUCKET_COLS}) SELECT ?1, ?2, region, ?3, public AND ?5, recover_days, cors, lifecycle, id, ?3, 0, 0, 0, versioning, object_lock, 0, 0, account_id FROM buckets WHERE id = ?4"
                 ),
-                params![id, name, now, p.id],
+                params![id, name, now, p.id, policy.is_none()],
             )?;
-            crate::config::copy_bucket_config(c, &p.id, &id)?;
+            crate::config::copy_bucket_config(c, &p.id, &id, denied.as_deref())?;
             Ok(())
         })
         .await?;

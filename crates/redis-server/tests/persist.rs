@@ -301,11 +301,11 @@ async fn snapshots_retention_and_garbage_collection() {
 
     // Two-phase: the first pass only notes what's unreferenced.
     let window = Duration::from_millis(100);
-    let first = persist::collect_garbage(&o, window).await.unwrap();
+    let first = persist::collect_garbage(&o, window, |_| None).await.unwrap();
     assert_eq!(first.deleted, 0);
     assert!(first.unreferenced > 0);
     tokio::time::sleep(window).await;
-    let second = persist::collect_garbage(&o, window).await.unwrap();
+    let second = persist::collect_garbage(&o, window, |_| None).await.unwrap();
     assert_eq!(second.deleted, first.unreferenced);
     assert!(!o.exists(&s1.key).await.unwrap(), "the dropped snapshot is gone");
     assert!(o.exists(&s2.key).await.unwrap());
@@ -356,9 +356,227 @@ async fn databases_snapshot_on_unload() {
     assert!(node.unload("a").await.unwrap());
     let m = persist::read_manifest(&o, "a").await.unwrap().unwrap();
     assert_eq!(m.snapshots.len(), 1);
-    assert!(m.segments.is_empty());
+    assert!(m.whole, "the log before it stays for the restore window");
     let db = node.open(&spec).await.unwrap();
     assert_eq!(run(&db, &mut c, "MGET k0 k1 k2"), Reply::Array(vec![Reply::bulk(b"0"), Reply::bulk(b"1"), Reply::bulk(b"2")]));
+}
+
+const WEEK_MS: i64 = 7 * 86_400_000;
+
+/// A moment between two writes.
+async fn moment() -> i64 {
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let t = redis_engine::util::now_ms();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    t
+}
+
+/// What `k` was in database `id` at `t`, or why that can't be read.
+async fn k_at(o: &Objects, id: &str, t: i64) -> Result<Reply, String> {
+    let past = Database::new("scratch", Config::default(), 1);
+    persist::restore_at(o, id, &past, Until::time(t), Some(&StringCodec)).await.map_err(|e| e.to_string())?;
+    Ok(run(&past, &mut Client::new(9), "GET k"))
+}
+
+fn is(v: &'static str) -> Result<Reply, String> {
+    Ok(Reply::bulk(v.as_bytes()))
+}
+
+#[tokio::test]
+async fn the_time_before_the_first_snapshot_can_be_gone_back_to() {
+    use redis_server::node::{Node, NodeConfig, StaticCatalog};
+    let o = objects("before-snap");
+    let shipper = Shipper::start("n1", o.clone(), ShipperConfig { codec: Some(Arc::new(StringCodec)), ..cfg() }).await.unwrap();
+    let node = Node::new(Arc::new(StaticCatalog::default()), Some(shipper.clone()), NodeConfig { idle_timeout: None, ..Default::default() });
+    let db = Database::new("main", Config::default(), 1);
+    shipper.attach(&db, Default::default()).await.unwrap();
+    let mut c = Client::new(1);
+    run(&db, &mut c, "SET k one");
+    let one = moment().await;
+    run(&db, &mut c, "SET k two");
+    let two = moment().await;
+    shipper.snapshot(&db, WEEK_MS).await.unwrap().unwrap();
+    run(&db, &mut c, "SET k three");
+    let three = moment().await;
+    shipper.snapshot(&db, WEEK_MS).await.unwrap().unwrap();
+    assert_eq!(k_at(&o, "main", one).await, is("one"));
+    assert_eq!(k_at(&o, "main", two).await, is("two"));
+    assert_eq!(k_at(&o, "main", three).await, is("three"));
+
+    // A branch, from before the snapshot, with a first snapshot of its own.
+    node.branch("main", "dev", Until::time(one)).await.unwrap();
+    let made = moment().await;
+    let dev = Database::new("dev", Config::default(), 1);
+    let m = persist::restore(&o, &dev, Some(&StringCodec)).await.unwrap();
+    shipper.attach(&dev, m).await.unwrap();
+    run(&dev, &mut c, "SET k dev");
+    let own = moment().await;
+    shipper.snapshot(&dev, WEEK_MS).await.unwrap().unwrap();
+    shipper.detach(&dev).await.unwrap();
+    assert_eq!(k_at(&o, "dev", made).await, is("one"));
+    assert_eq!(k_at(&o, "dev", own).await, is("dev"));
+
+    // Past the window it's dropped, by the garbage pass when nobody serves the database.
+    shipper.detach(&db).await.unwrap();
+    persist::collect_garbage(&o, Duration::ZERO, |_| Some(WEEK_MS)).await.unwrap();
+    assert_eq!(k_at(&o, "main", one).await, is("one"));
+    persist::collect_garbage(&o, Duration::ZERO, |id| (id == "main").then_some(0)).await.unwrap();
+    let m = persist::read_manifest(&o, "main").await.unwrap().unwrap();
+    assert_eq!((m.snapshots.len(), m.segments.len(), m.whole), (1, 0, false));
+    assert_eq!(m.oldest_ms(), Some(m.snapshots[0].at_ms));
+    assert!(k_at(&o, "main", one).await.unwrap_err().contains("older than the retained history"));
+    for _ in 0..2 {
+        persist::collect_garbage(&o, Duration::ZERO, |_| Some(WEEK_MS)).await.unwrap();
+    }
+    assert_eq!(k_at(&o, "main", redis_engine::util::now_ms()).await, is("three"));
+    assert_eq!(k_at(&o, "dev", made).await, is("one"), "what the branch starts from is its own");
+}
+
+#[tokio::test]
+async fn a_restore_in_place_keeps_every_moment_of_the_window() {
+    use redis_server::node::{DbSpec, Node, NodeConfig, StaticCatalog};
+    let o = objects("restore-again");
+    let shipper = Shipper::start("n1", o.clone(), ShipperConfig { codec: Some(Arc::new(StringCodec)), ..cfg() }).await.unwrap();
+    let catalog = Arc::new(StaticCatalog::default());
+    let spec = DbSpec::new("a", "pw");
+    catalog.insert(spec.clone());
+    let node = Node::new(catalog, Some(shipper.clone()), NodeConfig { idle_timeout: None, ..Default::default() });
+    let mut c = Client::new(1);
+    let mut seen = Vec::new();
+    for v in ["one", "two", "three"] {
+        let db = node.open(&spec).await.unwrap();
+        run(&db, &mut c, &format!("SET k {v}"));
+        seen.push((moment().await, v));
+        shipper.snapshot(&db, WEEK_MS).await.unwrap().unwrap();
+        node.unload("a").await.unwrap();
+    }
+    // Back and forth, writing after each: whatever was seen at a moment is what it goes back to.
+    // "ten" ends at the offset where "two", undone by then, ended.
+    for (to, then) in [(0, "ten"), (2, "five"), (1, "six"), (3, "seven")] {
+        let (t, was) = seen[to];
+        node.restore_in_place("a", Until::time(t), None, WEEK_MS).await.unwrap();
+        let db = node.open(&spec).await.unwrap();
+        assert_eq!(run(&db, &mut c, "GET k"), Reply::bulk(was.as_bytes()));
+        seen.push((moment().await, was));
+        run(&db, &mut c, &format!("SET k {then}"));
+        seen.push((moment().await, then));
+        shipper.snapshot(&db, WEEK_MS).await.unwrap().unwrap();
+        shipper.write_manifests(true).await.unwrap();
+        for (t, was) in &seen {
+            assert_eq!(k_at(&o, "a", *t).await, is(was), "after going back to {to}");
+        }
+    }
+    // However often, its manifest stays readable: only the oldest go.
+    let mut last = Vec::new();
+    for _ in 0..40 {
+        let now = moment().await;
+        node.restore_in_place("a", Until::time(now), None, WEEK_MS).await.unwrap();
+        let db = node.open(&spec).await.unwrap();
+        run(&db, &mut c, "SET k last");
+        last.push(moment().await);
+    }
+    node.unload("a").await.unwrap();
+    for t in &last[30..] {
+        assert_eq!(k_at(&o, "a", *t).await, is("last"));
+    }
+    let oldest = persist::read_manifest(&o, "a").await.unwrap().unwrap().oldest_ms().unwrap();
+    assert!(oldest > seen[0].0 && oldest < last[30]);
+    // Nor by restores (and branches of branches) nobody writes in between.
+    for _ in 0..40 {
+        node.restore_in_place("a", Until::time(moment().await), None, WEEK_MS).await.unwrap();
+    }
+    let size = o.get(&persist::manifest_key("a")).await.unwrap().unwrap().len();
+    assert!(size < 32 << 10, "{size} bytes");
+    let now = moment().await;
+    assert_eq!(k_at(&o, "a", now).await, is("last"));
+    let db = node.open(&spec).await.unwrap();
+    run(&db, &mut c, "SET k more");
+    shipper.flush().await.unwrap();
+    assert_eq!(k_at(&o, "a", now).await, is("last"));
+    let mut parent = "a".to_string();
+    for i in 0..40 {
+        node.branch(&parent, &format!("b{i}"), Until::LATEST).await.unwrap();
+        parent = format!("b{i}");
+    }
+    assert_eq!(k_at(&o, &parent, moment().await).await, is("more"));
+}
+
+/// Restored so often that a branch writes a snapshot to begin at: beside its parent's, never over one.
+#[tokio::test]
+async fn a_branch_of_an_undone_moment_leaves_its_parent_alone() {
+    use redis_server::node::{DbSpec, Node, NodeConfig, StaticCatalog};
+    let o = objects("undone-branch");
+    let catalog = Arc::new(StaticCatalog::default());
+    let spec = DbSpec::new("a", "pw");
+    catalog.insert(spec.clone());
+    let start = async |name: &str| {
+        let shipper = Shipper::start(name, o.clone(), ShipperConfig { codec: Some(Arc::new(StringCodec)), ..cfg() }).await.unwrap();
+        (Node::new(catalog.clone(), Some(shipper.clone()), NodeConfig { idle_timeout: None, ..Default::default() }), shipper)
+    };
+    let mut c = Client::new(1);
+    let (node, shipper) = start("n1").await;
+    run(&node.open(&spec).await.unwrap(), &mut c, "SET k start");
+    for _ in 0..16 {
+        node.restore_in_place("a", Until::time(moment().await), None, WEEK_MS).await.unwrap();
+    }
+    let before = moment().await;
+    // Its server dies, so no unload takes a snapshot of this.
+    run(&node.open(&spec).await.unwrap(), &mut c, "SET k old");
+    shipper.flush().await.unwrap();
+    let undone = moment().await;
+    let (node, shipper) = start("n2").await;
+    node.restore_in_place("a", Until::time(before), None, WEEK_MS).await.unwrap();
+    let db = node.open(&spec).await.unwrap();
+    run(&db, &mut c, "SET k new");
+    let snap = shipper.snapshot(&db, WEEK_MS).await.unwrap().unwrap();
+    node.branch("a", "b", Until::time(undone)).await.unwrap();
+    let from = persist::read_manifest(&o, "b").await.unwrap().unwrap().base.unwrap().history.unwrap();
+    assert_eq!(from.snapshots.iter().map(|s| s.offset).collect::<Vec<_>>(), [snap.offset], "the branch wrote no snapshot where its parent has one");
+    assert_eq!(k_at(&o, "b", moment().await).await, is("old"));
+    assert_eq!(k_at(&o, "a", moment().await).await, is("new"));
+}
+
+#[tokio::test]
+async fn a_named_restore_asked_again_is_done_once() {
+    use redis_server::node::{ArchiveTaken, DbSpec, Node, NodeConfig, StaticCatalog};
+    let o = objects("named-restore");
+    let shipper = Shipper::start("n1", o.clone(), ShipperConfig { codec: Some(Arc::new(StringCodec)), ..cfg() }).await.unwrap();
+    let catalog = Arc::new(StaticCatalog::default());
+    let spec = DbSpec::new("a", "pw");
+    catalog.insert(spec.clone());
+    let node = Node::new(catalog, Some(shipper.clone()), NodeConfig { idle_timeout: None, ..Default::default() });
+    let mut c = Client::new(1);
+    let mut write = async |v: &str| {
+        let db = node.open(&spec).await.unwrap();
+        run(&db, &mut c, &format!("SET k {v}"));
+        moment().await
+    };
+    let one = write("one").await;
+    let two = write("two").await;
+    let restore = async |t: i64, name: &'static str| node.restore_in_place("a", Until::time(t), Some(name), WEEK_MS).await;
+    let current = async || {
+        node.unload("a").await.unwrap();
+        k_at(&o, "a", moment().await).await
+    };
+    // Its server died once the archive was there: asked again, it's finished.
+    node.unload("a").await.unwrap();
+    let m = persist::read_manifest(&o, "a").await.unwrap().unwrap();
+    assert!(persist::create_manifest(&o, "a.x", &persist::Manifest { stream: Some("a".into()), ..m }).await.unwrap());
+    assert_eq!(restore(one, "x").await.unwrap(), "a.x");
+    assert_eq!(current().await, is("one"));
+    // The answer got lost: asked again, what was written since stays.
+    let three = write("three").await;
+    assert_eq!(restore(one, "x").await.unwrap(), "a.x");
+    assert_eq!(current().await, is("three"));
+    // Another restore can't have the name: that archive doesn't know "three".
+    assert!(restore(two, "x").await.unwrap_err().is::<ArchiveTaken>());
+    assert_eq!(current().await, is("three"));
+    assert_eq!(restore(two, "y").await.unwrap(), "a.y");
+    assert_eq!(current().await, is("two"));
+    assert!(restore(one, "x").await.unwrap_err().is::<ArchiveTaken>());
+    for (t, was) in [(one, "one"), (two, "two"), (three, "three")] {
+        assert_eq!(k_at(&o, "a", t).await, is(was));
+    }
 }
 
 /// Order-insensitive form of a reply (hashtable sets and hashes iterate in hash order).

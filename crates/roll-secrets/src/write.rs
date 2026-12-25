@@ -264,6 +264,22 @@ impl ItemDiff {
     }
 }
 
+/// Of a row `v` of `versions`: whether its value stays closed to people and tokens, as it or a
+/// later version of the same secret is tagged `sensitive`. The versions decide, never the key's
+/// row, which goes when it's deleted or another key is moved over it. A key set again keeps its id
+/// and its numbering, so what it was before stays closed and its new value, untagged, doesn't.
+pub(crate) const CLOSED: &str = "EXISTS (SELECT 1 FROM versions s WHERE s.secret_id = v.secret_id AND s.version >= v.version AND s.tags LIKE '%\"sensitive\"%')";
+
+/// The last change at which each shared key of an environment was sensitive, by (folder, key): a
+/// request opened before it shows none of the key's fingerprints or values. `i64::MAX` for one
+/// that's sensitive now.
+pub(crate) fn sensitive_until(c: &Conn<'_>, env_id: &str) -> Result<HashMap<(String, String), i64>> {
+    let rows = c.query("SELECT path, key, MAX(seq) FROM versions WHERE env_id = ? AND owner = '' AND tags LIKE '%\"sensitive\"%' GROUP BY path, key", [env_id], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
+    let mut until: HashMap<_, _> = rows.into_iter().collect();
+    until.extend(sensitive_now(c, env_id)?.into_iter().map(|at| (at, i64::MAX)));
+    Ok(until)
+}
+
 /// The keys of an environment that are sensitive now, as (folder, key): none of their
 /// fingerprints shows to a person or a token, in an old version or change either (tagging a key
 /// keeps its value, so an older version holds the same one).
@@ -1934,8 +1950,10 @@ impl Secrets {
         };
         let dek = self.project(project)?;
         let mut purged: Vec<String> = vec![];
+        let mut tagged: Vec<String> = vec![];
         let (target, items) = self.db.read(|c| {
             purged.clear();
+            tagged.clear();
             let env = envs::by_slug(c, project, slug)?;
             let target = match (r.to, r.at) {
                 (Some(s), None) => s,
@@ -1958,7 +1976,11 @@ impl Secrets {
             // (`access::unowned`) is left as it is too: no caller is its person.
             let theirs = |owner: &str| !owner.is_empty() && Some(owner) != caller.owner();
             for v in state.iter().filter(|v| !theirs(&v.owner)) {
-                let same = now.iter().any(|n| n.0 == v.path && n.1 == v.key && n.2 == v.owner && n.3 == v.fp && n.4 == v.comment && n.5 == v.tags && n.6 == v.link && n.7 == v.expires_at);
+                // A value from before its key was sensitive comes back sensitive.
+                let then: Vec<String> = from_json(&v.tags);
+                let tags = if v.closed { names::with_sensitive(&then) } else { then.clone() };
+                let tags_json = json(&tags);
+                let same = now.iter().any(|n| n.0 == v.path && n.1 == v.key && n.2 == v.owner && n.3 == v.fp && n.4 == v.comment && n.5 == tags_json && n.6 == v.link && n.7 == v.expires_at);
                 if same {
                     continue;
                 }
@@ -1966,6 +1988,9 @@ impl Secrets {
                 if v.purged && v.value.is_none() {
                     purged.push(v.key.clone());
                     continue;
+                }
+                if tags != then {
+                    tagged.push(v.key.clone());
                 }
                 let link: Option<Link> = v.link.as_deref().and_then(|l| serde_json::from_str(l).ok());
                 // A managed credential isn't rolled back: the old one was retired (and revoked)
@@ -1980,7 +2005,7 @@ impl Secrets {
                     path: v.path.clone(),
                     key: v.key.clone(),
                     owner: v.owner.clone(),
-                    action: ItemAction::Set { value, comment: Some(v.comment.clone()), tags: Some(from_json(&v.tags)), link: Some(link), link_state: None, expires_at: Some(v.expires_at) },
+                    action: ItemAction::Set { value, comment: Some(v.comment.clone()), tags: Some(tags), link: Some(link), link_state: None, expires_at: Some(v.expires_at) },
                 });
             }
             for n in now.iter().filter(|n| !theirs(&n.2)) {
@@ -2005,6 +2030,7 @@ impl Secrets {
         };
         let mut res = self.commit_then(project, slug, items, &[], Via::Rollback, &message, None, r.bypass, caller, &bypassed)?;
         res.warnings.extend(purged.iter().map(|k| format!("{k}'s value at #{target} was purged: it stays as it is now")));
+        res.warnings.extend(tagged.iter().map(|k| format!("{k} was made sensitive after #{target}: it stays sensitive")));
         Ok(res)
     }
 
@@ -2237,11 +2263,14 @@ impl Secrets {
                 .query_row(&format!("SELECT {CHANGE_COLUMNS} FROM changes c JOIN environments e ON e.id = c.env_id WHERE c.env_id = ? AND c.seq = ?"), params![env.id, seq], change_row)
                 .optional()?
                 .ok_or_else(|| Error::NotFound(format!("no change #{seq} in {slug}")))?;
-            // Each item with whether its key was sensitive then (this version or the one before).
+            // Each item with whether its key was sensitive then (this version or the one before) or
+            // later on (`CLOSED`).
             let rows = c.query(
-                "SELECT v.key, v.path, v.owner, v.what, v.fp, p.fp, v.tags, p.tags
-                 FROM versions v LEFT JOIN versions p ON p.secret_id = v.secret_id AND p.version = v.version - 1
-                 WHERE v.env_id = ? AND v.seq = ? ORDER BY v.path, v.key",
+                &format!(
+                    "SELECT v.key, v.path, v.owner, v.what, v.fp, p.fp, {CLOSED}, p.tags
+                     FROM versions v LEFT JOIN versions p ON p.secret_id = v.secret_id AND p.version = v.version - 1
+                     WHERE v.env_id = ? AND v.seq = ? ORDER BY v.path, v.key"
+                ),
                 params![env.id, seq],
                 |r| {
                     let owner: String = r.get(2)?;
@@ -2256,7 +2285,7 @@ impl Secrets {
                         owner: owner.clone(),
                     };
                     let was = |tags: Option<String>| tags.is_some_and(|t| names::sensitive(&from_json::<Vec<String>>(&t)));
-                    Ok((owner, item, was(r.get(6)?) || was(r.get(7)?)))
+                    Ok((owner, item, r.get::<_, i64>(6)? != 0 || was(r.get(7)?)))
                 },
             )?;
             // A fingerprint only where the caller may reveal the key, as the folder's list shows
@@ -2284,7 +2313,7 @@ impl Secrets {
                     .into_iter()
                     .filter(|v| v.owner.is_empty() && caller.allows(Action::Read, &Scope::at(project, slug, &v.path)))
                     .map(|v| {
-                        let shown = caller.sees_key(project, slug, &v.path, &v.key, hidden(&v.path, &v.key, names::sensitive(&from_json::<Vec<String>>(&v.tags))));
+                        let shown = caller.sees_key(project, slug, &v.path, &v.key, hidden(&v.path, &v.key, v.closed));
                         (if shown { v.fp.clone() } else { String::new() }, v)
                     })
                     .map(|(fp, v)| serde_json::json!({ "key": v.key, "path": v.path, "version": v.version, "fp": fp, "comment": v.comment, "tags": from_json::<Vec<String>>(&v.tags), "link": v.link.as_deref().and_then(|l| serde_json::from_str::<Json>(l).ok()), "at": v.at, "expires_at": v.expires_at }))
@@ -2328,15 +2357,19 @@ pub(crate) struct StateRow {
     pub at: i64,
     pub purged: bool,
     pub expires_at: Option<i64>,
+    /// [`CLOSED`]: no person or token reads its value.
+    pub closed: bool,
 }
 
 /// Every key of an environment as it was after change `seq`.
 pub(crate) fn state_at(c: &Conn<'_>, env_id: &str, seq: i64) -> Result<Vec<StateRow>> {
     let rows = c.query(
-        "SELECT v.secret_id, v.version, v.op, v.path, v.key, v.owner, v.value, v.fp, v.comment, v.tags, v.link, v.at, v.purged_at IS NOT NULL, v.expires_at FROM versions v
-         JOIN (SELECT path, key, owner, MAX(seq) AS top FROM versions WHERE env_id = ? AND seq <= ? GROUP BY path, key, owner) t
-           ON t.path = v.path AND t.key = v.key AND t.owner = v.owner AND v.seq = t.top
-         WHERE v.env_id = ? ORDER BY v.path, v.key",
+        &format!(
+            "SELECT v.secret_id, v.version, v.op, v.path, v.key, v.owner, v.value, v.fp, v.comment, v.tags, v.link, v.at, v.purged_at IS NOT NULL, v.expires_at, {CLOSED} FROM versions v
+             JOIN (SELECT path, key, owner, MAX(seq) AS top FROM versions WHERE env_id = ? AND seq <= ? GROUP BY path, key, owner) t
+               ON t.path = v.path AND t.key = v.key AND t.owner = v.owner AND v.seq = t.top
+             WHERE v.env_id = ? ORDER BY v.path, v.key"
+        ),
         params![env_id, seq, env_id],
         |r| {
             let op: String = r.get(2)?;
@@ -2354,6 +2387,7 @@ pub(crate) fn state_at(c: &Conn<'_>, env_id: &str, seq: i64) -> Result<Vec<State
                 at: r.get(11)?,
                 purged: r.get::<_, i64>(12)? != 0,
                 expires_at: r.get(13)?,
+                closed: r.get::<_, i64>(14)? != 0,
             }))
         },
     )?;

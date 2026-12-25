@@ -2260,6 +2260,174 @@ async fn an_orgs_private_repo_is_its_members_and_follows_its_base_and_name() {
     assert_eq!((s, v["code"].as_str()), (409, Some("not_empty")), "{v}");
 }
 
+/// docs/permissions.md, "What's open asks again": a private repo's events go on for a member and
+/// end within a minute once the org doesn't let him read it, though he's signed in as before; and
+/// with a token of his, once that doesn't. Hers go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "waits for the minute that's between two questions"]
+async fn a_repos_events_end_for_whoever_may_not_read_it_any_more() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::new();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut people = Vec::new();
+    for email in ["ada@example.com", "bob@example.com"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
+    }
+    let does = |who: usize, method: reqwest::Method, path: String, body: serde_json::Value| {
+        let (cookie, csrf) = &people[who];
+        let req = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            let (status, v) = (r.status(), r.json::<serde_json::Value>().await.unwrap_or_default());
+            assert!(status.is_success(), "{status}: {v}");
+            v
+        }
+    };
+    let (ada, bob) = (0, 1);
+    use reqwest::Method;
+    does(ada, Method::POST, "/v1/orgs".into(), serde_json::json!({ "name": "acme" })).await;
+    does(ada, Method::POST, "/v1/code/repos".into(), serde_json::json!({ "owner": "acme", "name": "site", "visibility": "private" })).await;
+    let inv = does(ada, Method::POST, "/v1/orgs/acme/invites".into(), serde_json::json!({ "email": "bob@example.com", "role": "member" })).await;
+    does(bob, Method::POST, format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), serde_json::json!({})).await;
+    let rules = serde_json::json!([{ "product": "code", "resources": "*", "actions": { "read": "allow" } }]);
+    let made = does(bob, Method::POST, "/v1/access/tokens".into(), serde_json::json!({ "name": "watch", "rules": rules })).await;
+    let token = made["token"].as_str().unwrap_or_else(|| panic!("{made}")).to_string();
+
+    let events = |req: reqwest::RequestBuilder| async move {
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        r
+    };
+    let of = |who: usize| events(http.get(format!("{api}/v1/code/repos/acme/site/events")).header("cookie", &people[who].0));
+    let (mut hers, mut his, mut by_token) = (of(ada).await, of(bob).await, events(http.get(format!("{api}/v1/code/repos/acme/site/events")).bearer_auth(&token)).await);
+    let open = async |r: &mut reqwest::Response, s: u64| tokio::time::timeout(Duration::from_secs(s), async { while r.chunk().await.is_ok_and(|c| c.is_some()) {} }).await.is_err();
+    let (a, b, c) = tokio::join!(open(&mut hers, 65), open(&mut his, 65), open(&mut by_token, 65));
+    assert!(a && b && c, "asked about once, and let in: {a} {b} {c}");
+    does(ada, Method::PATCH, "/v1/orgs/acme".into(), serde_json::json!({ "base_repo_permission": "none" })).await;
+    let (a, b, c) = tokio::join!(open(&mut hers, 65), open(&mut his, 65), open(&mut by_token, 65));
+    assert_eq!((a, b, c), (true, false, false), "hers goes on, his end");
+}
+
+/// docs/permissions.md, "What's open asks again", for what's said live on an org's agents: it ends
+/// within a minute for one of its admins who signs out, who leaves the org, or who was roll's admin
+/// too when they opened it; for a token that was revoked and one that was rotated; and for roll
+/// code's own, the org's and a bot's. A colleague's goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "waits for the minute that's between two questions"]
+async fn an_orgs_live_agents_end_for_whoever_isnt_let_in_any_more() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::new();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    use reqwest::Method;
+    use serde_json::json;
+    let (ada, bob, cy, dan) = (0, 1, 2, 3);
+    let mut people = Vec::new();
+    for handle in ["ada", "bob", "cy", "dan"] {
+        let cookie = sign_in_as(&http, &api, &home.path().join("outbox"), &format!("{handle}@example.com"), handle == "dan").await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string(), session["user"]["id"].as_str().unwrap().to_string()));
+    }
+    async fn sent(req: reqwest::RequestBuilder) -> serde_json::Value {
+        let r = req.send().await.unwrap();
+        let (status, v) = (r.status(), r.json::<serde_json::Value>().await.unwrap_or_default());
+        assert!(status.is_success(), "{status}: {v}");
+        v
+    }
+    let does = |who: usize, method: Method, path: String, body: serde_json::Value| {
+        let (cookie, csrf, _) = &people[who];
+        sent(http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).json(&body))
+    };
+    let operator = |method: Method, path: String, body: serde_json::Value| sent(http.request(method, format!("{api}{path}")).bearer_auth(TOKEN).json(&body));
+    let secret = |v: &serde_json::Value| v["token"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    let id = |v: &serde_json::Value| v["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+
+    does(ada, Method::POST, "/v1/orgs".into(), json!({ "name": "acme" })).await;
+    for (who, email) in [(bob, "bob@example.com"), (cy, "cy@example.com"), (dan, "dan@example.com")] {
+        let inv = does(ada, Method::POST, "/v1/orgs/acme/invites".into(), json!({ "email": email, "role": "admin" })).await;
+        does(who, Method::POST, format!("/v1/org-invites/{}/accept", id(&inv)), json!({})).await;
+    }
+    let rules = json!([{ "product": "agents", "resources": "*", "actions": { "read": "allow" } }]);
+    let revoked = does(ada, Method::POST, "/v1/access/tokens".into(), json!({ "name": "watch", "rules": rules })).await;
+    let rotated = does(ada, Method::POST, "/v1/access/tokens".into(), json!({ "name": "watch too", "rules": rules })).await;
+    does(ada, Method::POST, "/v1/code/agents/acme/bots".into(), json!({ "handle": "rollie", "home": { "kind": "sandbox" } })).await;
+    let orgs = operator(Method::POST, "/v1/code/owners/acme/tokens".into(), json!({ "name": "ci" })).await;
+    let bots = operator(Method::POST, "/v1/code/owners/acme/tokens".into(), json!({ "name": "agent:rollie" })).await;
+
+    let events = || http.get(format!("{api}/v1/code/agents/acme/events"));
+    let mut open = Vec::new();
+    for (who, req) in [
+        ("Ada", events().header("cookie", &people[ada].0)),
+        ("Bob, signed out", events().header("cookie", &people[bob].0)),
+        ("Cy, who left", events().header("cookie", &people[cy].0)),
+        ("Dan, roll's admin no more", events().header("cookie", &people[dan].0)),
+        ("a revoked token", events().bearer_auth(secret(&revoked))),
+        ("a rotated token", events().bearer_auth(secret(&rotated))),
+        ("the org's code token", events().bearer_auth(secret(&orgs))),
+        ("the bot", events().bearer_auth(secret(&bots))),
+    ] {
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), 200, "{who}");
+        open.push((who, r));
+    }
+    /// Which of them go on for this long.
+    async fn go_on(open: &mut [(&'static str, reqwest::Response)]) -> Vec<&'static str> {
+        futures::future::join_all(open.iter_mut().map(|(who, r)| async move {
+            let ended = tokio::time::timeout(Duration::from_secs(65), async { while r.chunk().await.is_ok_and(|c| c.is_some()) {} }).await;
+            ended.is_err().then_some(*who)
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+    assert_eq!(go_on(&mut open).await.len(), open.len(), "asked about once, and let in");
+
+    does(bob, Method::POST, "/v1/accounts/signout".into(), json!({})).await;
+    does(cy, Method::DELETE, "/v1/orgs/acme/members/me".into(), json!({})).await;
+    operator(Method::PATCH, format!("/v1/accounts/users/{}", people[dan].2), json!({ "admin": false })).await;
+    does(ada, Method::DELETE, format!("/v1/access/tokens/{}", id(&revoked["grant"])), json!({})).await;
+    does(ada, Method::POST, format!("/v1/access/tokens/{}/rotate", id(&rotated["grant"])), json!({})).await;
+    for own in [&orgs, &bots] {
+        operator(Method::DELETE, format!("/v1/code/owners/acme/tokens/{}", id(own)), json!({})).await;
+    }
+    assert_eq!(go_on(&mut open).await, ["Ada"]);
+    // Dan still manages the org: they open it again, as one of its admins.
+    let r = events().header("cookie", &people[dan].0).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+}
+
 /// An org's billing (docs/billing.md) through the gate: its members read where it stands, only its
 /// owners and admins see statements and set the cap, Checkout and the portal are a person's
 /// signed-in session's (never a token's), every account is the operator's, someone outside
@@ -2430,7 +2598,7 @@ async fn an_admins_own_bot_works_in_rolls_own_repos() {
 
 /// docs/permissions.md, "Cutting a person off": an admin's cut-off ends the person's roll code
 /// owner tokens and their machines' links (`rlm_`) too, as disabling does, and nobody else's; a
-/// second call ends nothing more.
+/// second call ends nothing more. What they have open ends with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
     let home = tempfile::tempdir().unwrap();
@@ -2452,7 +2620,7 @@ async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     // Each person mints a roll code token and connects a machine with their session.
-    let mut held = Vec::new();
+    let (mut held, mut signed_in) = (Vec::new(), Vec::new());
     for handle in ["ada", "bob"] {
         let cookie = sign_in(&http, &api, &home.path().join("outbox"), &format!("{handle}@example.com")).await;
         let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
@@ -2466,6 +2634,7 @@ async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
         let polled: serde_json::Value = http.post(format!("{api}/v1/code/agents/login/poll")).json(&serde_json::json!({ "device_code": login["device_code"] })).send().await.unwrap().json().await.unwrap();
         let machine = polled["token"].as_str().unwrap_or_else(|| panic!("{polled}")).to_string();
         held.push((handle, token, machine));
+        signed_in.push((handle, cookie));
     }
     let code_token = |t: String, handle: &'static str| {
         let (http, api) = (http.clone(), api.clone());
@@ -2477,6 +2646,12 @@ async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
     };
     for (handle, token, machine) in &held {
         assert_eq!((code_token(token.clone(), handle).await, link(machine.clone()).await), (200, 200), "{handle}'s before");
+    }
+    let mut news = Vec::new();
+    for (handle, cookie) in &signed_in {
+        let r = http.get(format!("{api}/v1/code/agents/{handle}/events")).header("cookie", cookie).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        news.push(r);
     }
     let users: serde_json::Value = http.get(format!("{api}/v1/accounts/users")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
     let ada = users.as_array().unwrap().iter().find(|u| u["handle"] == "ada").unwrap()["id"].as_str().unwrap().to_string();
@@ -2493,6 +2668,10 @@ async fn cutting_a_person_off_ends_their_code_tokens_and_machine_links() {
     let (_, adas, adas_machine) = &held[0];
     assert_eq!(code_token(adas.clone(), "ada").await, 401, "her roll code token after the cut-off");
     assert_eq!(link(adas_machine.clone()).await, 401, "her machine's link after the cut-off");
+    // The page she has open hears nothing more, though it never asked again.
+    let ends = async |r: &mut reqwest::Response| tokio::time::timeout(Duration::from_secs(5), async { while r.chunk().await.is_ok_and(|c| c.is_some()) {} }).await.is_ok();
+    assert!(ends(&mut news[0]).await, "her stream after the cut-off");
+    assert!(!ends(&mut news[1]).await, "Bob's goes on");
     let (_, bobs, bobs_machine) = &held[1];
     assert_eq!((code_token(bobs.clone(), "bob").await, link(bobs_machine.clone()).await), (200, 200), "Bob's after hers is cut off");
     // Again: nothing more, still 200.
@@ -2980,6 +3159,69 @@ async fn a_wrapped_deployment_key_reaches_apps_and_accounts_through_a_restart_an
 
     let (_d, api) = start(vec![("ROLL_SECRET_KEY_VAULT_TRANSIT", wrapped_new)]).await;
     assert_ne!(variable(api).await.0, 200, "the variable opened without the previous key");
+}
+
+/// Stopping deploys is never harder than `admin`, whatever the policy says about deploys, as
+/// somebody may need it in an incident; lifting or shortening a freeze is a deploy (docs/permissions.md,
+/// "Two-person approvals"). As roll apps' own freezes say, through the running daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_deploys_is_never_held_as_a_deploy() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![("ROLL_ADMIN_TOKEN", TOKEN.to_string()), ("ROLL_PRODUCTS", "apps".to_string())];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let began = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(began.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let call = |token: &str, method: reqwest::Method, path: String, body: serde_json::Value| {
+        let req = http.request(method, format!("{api}{path}")).bearer_auth(token).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let (_, p) = call(TOKEN, reqwest::Method::POST, "/v1/workspace/projects".into(), serde_json::json!({ "name": "shop" })).await;
+    let (_, svc) = call(TOKEN, reqwest::Method::POST, "/v1/apps/services".into(), serde_json::json!({ "project": p["id"], "name": "api", "source": { "kind": "upload" } })).await;
+    let production = format!("/v1/apps/services/{}/environments/production", svc["id"].as_str().unwrap_or_else(|| panic!("{svc}")));
+    let rules = serde_json::json!([{ "product": "apps", "resources": "*", "actions": { "read": "allow", "write": "allow", "deploy": "allow", "admin": "allow" } }]);
+    let (_, t) = call(TOKEN, reqwest::Method::POST, "/v1/access/tokens".into(), serde_json::json!({ "name": "on call", "rules": rules })).await;
+    let token = t["token"].as_str().unwrap_or_else(|| panic!("{t}"));
+    let soon = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + 3_600_000;
+    // Under a rule only what goes on by itself is sent: what waits for two people waits a minute.
+    for (rule, policy) in [
+        (false, serde_json::json!({ "never": [{ "product": "apps", "actions": ["deploy"] }] })),
+        (true, serde_json::json!({ "never": [], "approval_rules": [{ "product": "apps", "actions": ["deploy"], "approvals": 2, "approvers": ["operator", "slack:U1"] }] })),
+    ] {
+        let (s, v) = call(TOKEN, reqwest::Method::PUT, "/v1/access/policy".into(), policy).await;
+        assert_eq!(s, 200, "{v}");
+        for (freeze, stops) in [
+            (serde_json::json!({ "until": soon }), true),
+            (serde_json::json!({ "until": soon + 60_000, "reason": "an incident" }), true),
+            (serde_json::json!({ "until": soon }), false),
+            (serde_json::json!({}), true),
+            (serde_json::json!({ "until": soon + 60_000 }), false),
+            (serde_json::Value::Null, false),
+        ] {
+            if rule && !stops {
+                continue;
+            }
+            let (s, v) = call(token, reqwest::Method::PUT, production.clone(), serde_json::json!({ "freeze": freeze })).await;
+            assert_eq!((s, v["code"] == "policy_never"), if stops { (200, false) } else { (403, true) }, "{freeze}: {v}");
+        }
+        // With another setting beside it, it's a change to production as any other.
+        if !rule {
+            let (_, v) = call(token, reqwest::Method::PUT, production.clone(), serde_json::json!({ "freeze": {}, "keep_days": 9 })).await;
+            assert_eq!(v["code"], "policy_never", "{v}");
+        }
+        let (s, v) = call(TOKEN, reqwest::Method::PUT, production.clone(), serde_json::json!({ "freeze": null })).await;
+        assert_eq!(s, 200, "{v}");
+    }
 }
 
 /// A CDN in front of rolld caches by file extension when the origin sends no `Cache-Control`, with

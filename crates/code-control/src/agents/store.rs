@@ -923,6 +923,22 @@ pub fn thread_of(db: &code_sql::Db, owner_id: &str, thread: &str) -> code_sql::R
     }))
 }
 
+/// Whom a thread is private to now, by its record from `machine`. Machines choose their ids, so any
+/// of an owner's may say it has a thread another one has: without a `machine`, what each of them
+/// says. Empty: roll has no such thread.
+pub(crate) fn private_to(db: &code_sql::Db, owner_id: &str, machine: Option<&str>, thread: &str) -> code_sql::Result<Vec<Option<String>>> {
+    match machine {
+        Some(m) => db.query("SELECT private_to FROM agent_entities WHERE machine_id = ? AND kind = 'thread' AND id = ? AND owner_id = ?", [m, thread, owner_id], |r| r.get(0)),
+        None => db.query("SELECT private_to FROM agent_entities WHERE owner_id = ? AND kind = 'thread' AND id = ?", [owner_id, thread], |r| r.get(0)),
+    }
+}
+
+/// The thread one of `machine`'s terminals was opened in, if in one, or one of its requests asks in
+/// (`kind`). `None`: the machine has no such record.
+pub(crate) fn thread_with(db: &code_sql::Db, owner_id: &str, machine: &str, kind: agent_proto::EntityKind, id: &str) -> code_sql::Result<Option<Option<String>>> {
+    db.query_row("SELECT thread FROM agent_entities WHERE machine_id = ? AND kind = ? AND id = ? AND owner_id = ?", [machine, kind_str_of(kind), id, owner_id], |r| r.get(0)).optional()
+}
+
 /// Whether a thread of the machine is starting or running, as the mirror has it. A thread that
 /// only waits on its user doesn't count, nor does a parent waiting on its delegated children (the
 /// children are threads of their own, running). The LIKEs only narrow what's read: a match in a

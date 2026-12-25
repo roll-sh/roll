@@ -16,6 +16,13 @@ describe("a bot's change that waits for the person", () => {
     expect(manageOutcome({ ...del, state: "answered", answer: { option: "approve", text: null } })).toBe("Approved: @ivy was deleted.");
     expect(manageOutcome({ ...del, state: "answered", answer: { option: "decline", text: null } })).toBe("Declined: @ivy stays.");
     expect(manageOutcome(del)).toBeNull();
+    // Any other change is the server's own words, never a guess: a deploy approved in advance isn't leading.
+    for (const action of ["routine.standing", "routine.confirm", "a.later_one"]) {
+      const r = manage({ action, bot: "rev", by: "rev", lead: null }, "@rev asks you to approve in advance: deploy web to staging");
+      expect(manageOf(r)).toMatchObject({ action: "other", title: r.title, change: null });
+      expect(manageOutcome({ ...r, state: "answered", answer: { option: "approve", text: null } })).toBe(`Approved: ${r.title}`);
+      expect(manageOutcome({ ...r, state: "answered", answer: { option: "decline", text: null } })).toBe(`Declined: ${r.title}`);
+    }
     // An approval with roll's words but no manage field (a provider's own) is never one.
     expect(manageOf(request({ kind: "approval", title: "@lead wants to delete @ivy" }))).toBeNull();
   });

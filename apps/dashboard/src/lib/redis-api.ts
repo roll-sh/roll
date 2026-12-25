@@ -99,6 +99,8 @@ export interface RedisDb extends RedisConnection, RedisSettings {
   protected: boolean;
   status: RedisStatus;
   replicas: RedisReplica[];
+  /** The oldest moment it can go back to (Unix seconds). Only on `redisApi.get`; absent when its history couldn't be read. */
+  restorable_from?: number;
 }
 
 export interface RedisUsage {

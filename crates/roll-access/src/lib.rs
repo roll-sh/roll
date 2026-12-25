@@ -14,6 +14,7 @@ pub mod api;
 pub mod audit;
 pub mod audit_chain;
 mod bootstrap;
+mod iam_actions;
 pub mod catalog;
 pub mod checkup;
 pub mod constraints;
@@ -212,6 +213,7 @@ mod policy_tests {
                 approved_at: None,
                 decided_by: None,
                 hint: None,
+                access: None,
                 decoy: false,
                 ip_allow: vec![],
                 created_by: "operator".into(),
@@ -405,13 +407,6 @@ pub trait Resolver: Send + Sync + 'static {
         let _ = (kind, id);
         None
     }
-    /// What an environment named in a path is, for rules (`environments`): `env` of the resource
-    /// `id` as the product classes it, `"preview"` for a preview's own environment (`pv-12`), else
-    /// `None` to keep the name.
-    fn environment(&self, id: &str, env: &str) -> Option<String> {
-        let _ = (id, env);
-        None
-    }
     /// The workspace projects a resource of this workspace kind is in.
     fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> Vec<String> {
         let _ = (workspace_kind, r#ref);
@@ -460,11 +455,15 @@ impl Resolver for WorkspaceResolver {
 pub struct Resolvers {
     pub by_kind: HashMap<&'static str, Arc<dyn Resolver>>,
     pub workspace: Option<Arc<dyn Resolver>>,
-    /// Per product: what an environment named in a path is (`Resolver::environment`).
-    pub environments: HashMap<&'static str, Arc<dyn Resolver>>,
+    /// Per product: what an environment named in a path is.
+    pub environments: HashMap<&'static str, EnvironmentFn>,
     /// Per product: whether a resource's environment is protected (`Resource::protected`, for
     /// rules limited to unprotected ones).
     pub protected: HashMap<&'static str, ProtectedFn>,
+    /// Per product: whether a body that changes a resource's environment only stops its deploys (a
+    /// freeze set or made longer). Stopping needs `admin` alone, whatever the policy says about
+    /// deploys: somebody may need it in an incident ([`crate::evaluate::raised`]).
+    pub stops: HashMap<&'static str, StopsFn>,
     /// Per product: the workspace project a resource is in, for a product that keeps it itself
     /// rather than on the canvas (previews: a preview's project).
     pub projects: HashMap<&'static str, ProjectFn>,
@@ -511,8 +510,8 @@ pub type TurnSpaceFn = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
 pub type TurnReachFn = Arc<dyn Fn(&str, &str, &str, Action) -> bool + Send + Sync>;
 
 /// Whether resource `id` is protected as a whole (`None`: not known, so no `unprotected` rule
-/// reaches it).
-pub type WholeProtectedFn = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+/// reaches it). `Err`: the lookup failed.
+pub type WholeProtectedFn = Arc<dyn Fn(&str) -> std::result::Result<Option<bool>, String> + Send + Sync>;
 
 /// The workspace project `product`'s resource `id` is in (`None`: not known, or gone).
 pub type ProjectFn = Arc<dyn Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync>;
@@ -527,8 +526,16 @@ pub type OwnedFn = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 /// The person (`usr_…`) who owns `product`'s resource `id` (`None`: nobody, or not known).
 pub type OwnerFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// Whether environment `env` of resource `id` is protected (`None`: not known).
-pub type ProtectedFn = Arc<dyn Fn(&str, &str) -> Option<bool> + Send + Sync>;
+/// Whether a body for environment `env` of resource `id` only stops its deploys ([`Resolvers::stops`]).
+pub type StopsFn = Arc<dyn Fn(&str, &str, &serde_json::Value) -> bool + Send + Sync>;
+
+/// Whether environment `env` of resource `id` is protected (`None`: not known). `Err`: the lookup
+/// failed.
+pub type ProtectedFn = Arc<dyn Fn(&str, &str) -> std::result::Result<Option<bool>, String> + Send + Sync>;
+
+/// What environment `env` of resource `id` is to rules (`None`: its name). `Err`: the lookup
+/// failed.
+pub type EnvironmentFn = Arc<dyn Fn(&str, &str) -> std::result::Result<Option<String>, String> + Send + Sync>;
 
 impl Resolvers {
     pub fn resolve(&self, kind: &str, id: &str) -> Option<Resolved> {
@@ -542,7 +549,7 @@ impl Resolvers {
     /// Register what a `kind`'s id is checked under: `f(id)` answers the canonical id (a name to its
     /// id, a replica to its database), or `None` to keep it. One line per product in rolld.
     pub fn by_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
-        self.by_kind.insert(kind, Arc::new(Fns { id: Some(Box::new(f)), env: None }));
+        self.by_kind.insert(kind, Arc::new(Fns(Box::new(f))));
     }
 
     /// Register a `kind` whose answer may need another node ([`Resolvers::checks`]): `f(id)`,
@@ -563,12 +570,29 @@ impl Resolvers {
     /// Register what an environment named in `product`'s paths is: `f(id, env)` answers what rules
     /// see (`"preview"` for a preview's own), or `None` to keep the name.
     pub fn environment_fn(&mut self, product: &'static str, f: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
-        self.environments.insert(product, Arc::new(Fns { id: None, env: Some(Box::new(f)) }));
+        self.environment_read_fn(product, move |id, env| Ok(f(id, env)));
+    }
+
+    /// [`Resolvers::environment_fn`] from a lookup that can fail: an `Err` is unknown
+    /// ([`roll_auth::scope::Resource::unread`]), never the name kept.
+    pub fn environment_read_fn(&mut self, product: &'static str, f: impl Fn(&str, &str) -> std::result::Result<Option<String>, String> + Send + Sync + 'static) {
+        self.environments.insert(product, Arc::new(f));
     }
 
     /// Register whether `product`'s environments are protected: `f(id, env)`.
     pub fn protected_fn(&mut self, product: &'static str, f: impl Fn(&str, &str) -> Option<bool> + Send + Sync + 'static) {
+        self.protected_read_fn(product, move |id, env| Ok(f(id, env)));
+    }
+
+    /// [`Resolvers::protected_fn`] from a lookup that can fail: an `Err` is unknown
+    /// ([`roll_auth::scope::Resource::unread`]), never "protected".
+    pub fn protected_read_fn(&mut self, product: &'static str, f: impl Fn(&str, &str) -> std::result::Result<Option<bool>, String> + Send + Sync + 'static) {
         self.protected.insert(product, Arc::new(f));
+    }
+
+    /// Register whether a body only stops deploys: `f(id, env, body)` ([`Resolvers::stops`]).
+    pub fn stops_fn(&mut self, product: &'static str, f: impl Fn(&str, &str, &serde_json::Value) -> bool + Send + Sync + 'static) {
+        self.stops.insert(product, Arc::new(f));
     }
 
     /// Register the project `product`'s resources are in, for a product that keeps it itself:
@@ -595,6 +619,12 @@ impl Resolvers {
     /// Register whether `product`'s resources, which have no environments, are protected:
     /// `f(id)` ([`Resolvers::protected_whole`]).
     pub fn protected_whole(&mut self, product: &'static str, f: impl Fn(&str) -> Option<bool> + Send + Sync + 'static) {
+        self.protected_whole_read(product, move |id| Ok(f(id)));
+    }
+
+    /// [`Resolvers::protected_whole`] from a lookup that can fail: an `Err` is unknown
+    /// ([`roll_auth::scope::Resource::unread`]), never "protected".
+    pub fn protected_whole_read(&mut self, product: &'static str, f: impl Fn(&str) -> std::result::Result<Option<bool>, String> + Send + Sync + 'static) {
         self.protected_whole.insert(product, Arc::new(f));
     }
 
@@ -610,14 +640,34 @@ impl Resolvers {
         self.turn_reach.insert(product, Arc::new(f));
     }
 
-    /// Whether `env` of `product`'s resource `id` is protected, as the product says now.
+    /// Whether `env` of `product`'s resource `id` is protected, as the product says now. `None`:
+    /// not known, or it couldn't be read.
     pub fn protected(&self, product: &str, id: &str, env: &str) -> Option<bool> {
-        self.protected.get(product).and_then(|f| f(id, env))
+        self.protected.get(product).and_then(|f| f(id, env).ok().flatten())
     }
 
-    /// `env` (named in a path) of `product`'s resource `id`, as rules see it.
+    /// `env` (named in a path) of `product`'s resource `id`, as rules see it: the name, when the
+    /// product keeps it or couldn't be read.
     pub fn environment(&self, product: &str, id: &str, env: &str) -> String {
-        self.environments.get(product).and_then(|r| r.environment(id, env)).unwrap_or_else(|| env.to_string())
+        self.environments.get(product).and_then(|f| f(id, env).ok().flatten()).unwrap_or_else(|| env.to_string())
+    }
+
+    /// Puts `env` (named in a path) of `product`'s resource `id` on `r`, as rules see it: what it
+    /// is and whether it's protected, and that either couldn't be read.
+    pub(crate) fn put_environment(&self, r: &mut Resource, product: &str, id: &str, env: &str) {
+        // As an id with a NUL ([`Access::resource_with`]).
+        if id.contains('\0') || env.contains('\0') {
+            r.environment = Some(env.to_string());
+            return;
+        }
+        let is = self.environments.get(product).map_or(Ok(None), |f| f(id, env));
+        let protected = self.protected.get(product).map_or(Ok(None), |f| f(id, env));
+        if let Some(e) = is.as_ref().err().or(protected.as_ref().err()) {
+            tracing::warn!(product, resource = id, environment = env, error = %e, "access: an environment couldn't be read");
+            r.unread = true;
+        }
+        r.environment = Some(is.ok().flatten().unwrap_or_else(|| env.to_string()));
+        r.protected = protected.ok().flatten();
     }
 }
 
@@ -659,7 +709,6 @@ type PersonHook = Box<dyn Fn(String, String) -> roll_auth::BoxFuture<'static, st
 /// What follows an elevation's start (`false`) or end (`true`), from its outbox
 /// ([`Access::on_elevation`]); an error has it told again.
 type ElevationHook = Box<dyn Fn(&store::ElevationRow, bool) -> std::result::Result<(), String> + Send + Sync>;
-type EnvFn = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 /// A name a person or a client chose, fit for a chat message: letters, digits, spaces and plain
 /// punctuation only, so no platform reads markup in it (Slack's `<!channel>`, Discord's
@@ -765,11 +814,8 @@ impl MailGate {
     }
 }
 
-/// A resolver from closures ([`Resolvers::by_fn`], [`Resolvers::environment_fn`]).
-struct Fns {
-    id: Option<IdFn>,
-    env: Option<EnvFn>,
-}
+/// A resolver from a closure ([`Resolvers::by_fn`]).
+struct Fns(IdFn);
 
 /// [`Resolvers::in_projects_fn`]'s.
 struct InProjects(InProjectsFn);
@@ -785,11 +831,7 @@ impl Resolver for InProjects {
 
 impl Resolver for Fns {
     fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
-        self.id.as_ref()?(id).map(|id| Resolved { id, ..Default::default() })
-    }
-
-    fn environment(&self, id: &str, env: &str) -> Option<String> {
-        self.env.as_ref()?(id, env)
+        (self.0)(id).map(|id| Resolved { id, ..Default::default() })
     }
 }
 
@@ -959,6 +1001,11 @@ impl Access {
     pub fn resource_with(&self, person: bool, product: &str, kind: &str, id: &str, memo: &mut TrustMemo) -> Resource {
         // A git URL names its repo with or without `.git`.
         let (product, kind, id) = if kind == "git-repo" { (product, "repo", id.trim_end_matches(".git")) } else { (product, kind, id) };
+        // Nothing's id has a NUL in it (a path's `%00`), and Postgres won't look one up: that's
+        // something nobody has, not something that couldn't be read.
+        if id.contains('\0') {
+            return Resource { product: product.into(), id: Some(id.into()), ..Default::default() };
+        }
         // tasks' queues, topics, schedules and functions share one product: their ids say which
         // (`queue:emails`), so a rule for a queue never matches a topic of the same name.
         if let Some(what) = kind.strip_prefix("tasks-") {
@@ -991,7 +1038,8 @@ impl Access {
             p
         } else if let Some(f) = self.resolvers.projects.get(product) {
             // A failed lookup is unknown, never "in no project" (a bot's turn's crossing holds).
-            f(&id).unwrap_or_else(|_| {
+            f(&id).unwrap_or_else(|e| {
+                tracing::warn!(product, resource = %id, error = %e, "access: the project it's in couldn't be read");
                 unread = true;
                 None
             }).into_iter().collect()
@@ -1011,7 +1059,13 @@ impl Access {
             on
         };
         let project = (!projects.is_empty()).then(|| projects.remove(0));
-        let protected = self.resolvers.protected_whole.get(product).and_then(|f| f(&id));
+        let protected = self.resolvers.protected_whole.get(product).and_then(|f| {
+            f(&id).unwrap_or_else(|e| {
+                tracing::warn!(product, resource = %id, error = %e, "access: whether it's protected couldn't be read");
+                unread = true;
+                None
+            })
+        });
         Resource { product: product.into(), id: Some(id), project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, ..Default::default() }
     }
 
@@ -1082,8 +1136,67 @@ impl Access {
         // grant with its standing, lineage, temporary rules and the policy's guardrails.
         let subject = if acting.starts_with("usr_") { decide::Subject::Session(acting.to_string()) } else { decide::Subject::Grant(acting.to_string()) };
         let headers = axum::http::HeaderMap::new();
-        let req = decide::GateRequest { method, path, headers: &headers, body, agent };
+        let req = decide::GateRequest { method, path, headers: &headers, body, raw: None, agent };
         matches!(self.decide_as_gate(subject, req, code_sql::now_ms()).await, Ok(d) if d.outcome == roll_auth::scope::Outcome::Allow)
+    }
+
+    /// Whether `acting` (as in [`Access::acting_may`]) would still be let in on `GET path` from
+    /// `ip`: what a product asks about somebody whose stream there is open (roll apps' shells,
+    /// commands and tunnels). A token revoked, expired, narrowed, or from an address its list
+    /// doesn't have now isn't. What only holds a request at the door is no reason to end what's
+    /// open: a quota used up since, something unusual about the token, and (`on_a_yes`: a person
+    /// was asked when it opened) a rule that asks. An error is no answer, never a no: a lookup
+    /// that failed is one ([`roll_auth::scope::Resource::unread`]). A token past its own end is
+    /// told apart, and only when it would be let in but for that ([`LetIn::RanOut`]). `secret`: the
+    /// one the token came with ([`roll_auth::TokenSecret`]), which a rotation ends at once or after
+    /// a while.
+    pub async fn would_let_in(self: &Arc<Self>, acting: &str, secret: Option<&roll_auth::TokenSecret>, on_a_yes: bool, ip: Option<std::net::IpAddr>, path: &str) -> Result<LetIn> {
+        // One moment for all of it: a token that runs out while it's asked about is as it was.
+        let now = code_sql::now_ms();
+        let mut ends = None;
+        let mut subjects = Vec::new();
+        if acting.starts_with("usr_") {
+            subjects.push(decide::Subject::Session(acting.to_string()));
+        } else {
+            let (a, id, secret) = (self.clone(), acting.to_string(), secret.cloned());
+            let found = move || -> Result<_> {
+                let Some((g, ends)) = a.store.opened_with(&id, secret.as_ref())? else { return Ok(None) };
+                let asked = if turns::is_turn(&g.created_by) { a.store.asked_within(&g.id)? } else { None };
+                Ok(Some((g, ends, asked)))
+            };
+            let (g, its_end, asked) = match tokio::task::spawn_blocking(found).await.map_err(|e| Error::Internal(e.to_string()))? {
+                Ok(Some(found)) => found,
+                Ok(None) | Err(Error::NotFound(_)) => return Ok(LetIn::No),
+                Err(e) => return Err(e),
+            };
+            ends = its_end;
+            // As the gate reads the list: one that doesn't parse matches no address.
+            let nets = g.ip_allow;
+            if !nets.is_empty() && !ip.is_some_and(|ip| store::parse_ip_allow(&nets).unwrap_or_default().iter().any(|n| n.contains(&ip))) {
+                return Ok(LetIn::No);
+            }
+            subjects.push(if g.expires_at.is_some_and(|at| at <= now) { decide::Subject::PastEnd(g.id) } else { decide::Subject::Grant(g.id) });
+            // A bot's turn's is never wider than the token that asked for the turn, as at the gate.
+            match asked {
+                Some(asked) if asked.revoked_at.is_some() => return Ok(LetIn::No),
+                asked => subjects.extend(asked.map(|asked| decide::Subject::Grant(asked.id))),
+            }
+        }
+        let headers = axum::http::HeaderMap::new();
+        for subject in subjects {
+            let d = self.decide_as_gate(subject, decide::GateRequest { method: "GET", path, headers: &headers, body: None, raw: None, agent: false }, now).await?;
+            let stays = match d.outcome {
+                roll_auth::scope::Outcome::Allow => true,
+                roll_auth::scope::Outcome::Deny => false,
+                // A quota and something unusual are asked about only where the rules allow. An ask
+                // that no route decided is about the token itself: held until its person says so.
+                roll_auth::scope::Outcome::Ask => d.quota.is_some() || d.unusual.is_some() || (on_a_yes && d.route.is_some()),
+            };
+            if !stays {
+                return Ok(LetIn::No);
+            }
+        }
+        Ok(ends.filter(|at| *at <= now).map_or(LetIn::Yes(ends), LetIn::RanOut))
     }
 
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
@@ -1902,6 +2015,7 @@ impl Access {
                 Vec::new()
             };
             let name = mail_name(&a.grant_name);
+            let asks = a.in_words();
             let because = a.asked_because.as_ref().map(|b| format!(" It asked because {}.", b.kind.words())).unwrap_or_default();
             let url = format!("{}/dashboard/access/approvals?id={}", me.web_url(), a.id);
             // A bot's turn's grant ("bot @rollie · btn_…"): its person asked the bot, which asks on a
@@ -1915,18 +2029,15 @@ impl Access {
                     (
                         format!("@{bot} waits on your yes"),
                         format!(
-                            "@{bot} asks to {} in {}.{because} Its card is in your chat with @{bot}; you can also see what it asks and approve or deny it at {url}. It waits until it expires.\n",
-                            a.action, a.product,
+                            "@{bot} asks to {asks}.{because} Its card is in your chat with @{bot}; you can also see what it asks and approve or deny it at {url}. It waits until it expires.\n",
                         ),
                     )
                 } else if own {
                     (
                         format!("Your roll token \"{name}\" waits on your approval"),
                         format!(
-                            "Your roll token \"{name}\" ({}) asks to {} in {}.{because} See what it asks and approve or deny it at {url}; it waits until it expires.\n\nNot something you're running? Revoke the token at {}/dashboard/access/tokens/{}\n",
+                            "Your roll token \"{name}\" ({}) asks to {asks}.{because} See what it asks and approve or deny it at {url}; it waits until it expires.\n\nNot something you're running? Revoke the token at {}/dashboard/access/tokens/{}\n",
                             a.grant_id,
-                            a.action,
-                            a.product,
                             me.web_url(),
                             a.grant_id,
                         ),
@@ -1935,8 +2046,8 @@ impl Access {
                     (
                         format!("roll token \"{name}\" waits on your approval"),
                         format!(
-                            "roll token \"{name}\" ({}) asks to {} in {}.{because} You're one of the people who can decide it. Sign in to see what it asks, and approve or deny it, at {url}; it waits until it expires.\n",
-                            a.grant_id, a.action, a.product,
+                            "roll token \"{name}\" ({}) asks to {asks}.{because} You're one of the people who can decide it. Sign in to see what it asks, and approve or deny it, at {url}; it waits until it expires.\n",
+                            a.grant_id,
                         ),
                     )
                 };
@@ -2014,23 +2125,24 @@ impl Access {
     /// factor"): an `ask` for one of `FRESH_FACTOR_ACTIONS` in a protected environment. Protected
     /// is what the product says now: an environment it can't say about, or a request naming no
     /// resource or environment (it reaches every one), counts as protected; a product with no
-    /// protected environments at all has none. An elevation is decided by its own policy.
+    /// protected environments at all has none. An elevation is decided by its own policy. One yes
+    /// for several actions takes it when any of them does.
     pub fn needs_fresh_factor(&self, a: &store::Approval) -> bool {
-        let risky = roll_auth::roles::decisions::FRESH_FACTOR_ACTIONS.iter().any(|x| x.as_str() == a.action);
-        if !risky || a.method == store::ELEVATE || a.method == client_change::CLIENT_CHANGED {
+        if a.method == store::ELEVATE || a.method == client_change::CLIENT_CHANGED {
             return false;
         }
-        let id = a.resource.as_deref().map(|r| a.scope_index.as_deref().and_then(|ix| r.strip_suffix(&format!("/{ix}"))).unwrap_or(r));
-        if let Some(f) = self.resolvers.protected.get(a.product.as_str()) {
-            return match (id, a.environment.as_deref()) {
-                (Some(id), Some(env)) => f(id, env) != Some(false),
-                _ => true,
-            };
-        }
-        match self.resolvers.protected_whole.get(a.product.as_str()) {
-            Some(f) => id.is_none_or(|id| f(id) != Some(false)),
-            None => false,
-        }
+        a.parts().iter().filter(|p| roll_auth::roles::decisions::FRESH_FACTOR_ACTIONS.iter().any(|x| x.as_str() == p.action)).any(|p| {
+            if let Some(f) = self.resolvers.protected.get(p.product) {
+                return match (p.resource, p.environment) {
+                    (Some(id), Some(env)) => f(id, env) != Ok(Some(false)),
+                    _ => true,
+                };
+            }
+            match self.resolvers.protected_whole.get(p.product) {
+                Some(f) => p.resource.is_none_or(|id| f(id) != Ok(Some(false))),
+                None => false,
+            }
+        })
     }
 
     /// What a fresh proof for `a` is bound to: its id and the hash of the request it decides, so
@@ -2201,6 +2313,17 @@ pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, no
     } else {
         Standing::Honoured
     }
+}
+
+/// Whether somebody with a stream open would still be let in ([`Access::would_let_in`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LetIn {
+    /// And when the token runs out by itself (unix ms), if it does.
+    Yes(Option<i64>),
+    No,
+    /// The token reached its own end, then (unix ms), and that's all: but for that it would be let
+    /// in.
+    RanOut(i64),
 }
 
 /// A grant's standing now ([`Access::standing`]).
@@ -2477,14 +2600,10 @@ impl ApprovalRule {
             }
     }
 
-    /// Whether it's about this approval's request.
+    /// Whether it's about this approval's request: any part of it, so one yes for two actions is
+    /// decided by the people of both.
     pub fn covers(&self, a: &store::Approval) -> bool {
-        (self.product == "*" || self.product == a.product)
-            && (self.actions.is_empty() || Action::parse(&a.action).is_some_and(|x| self.actions.has(x)))
-            && match (&self.environments, &a.environment) {
-                (Some(list), Some(env)) => list.iter().any(|p| roll_auth::scope::env_covers(p, env)),
-                _ => true,
-            }
+        a.parts().iter().any(|p| self.covers_request(p.product, p.action, p.environment))
     }
 
     /// Whether it covers what `rule` allows (some of its actions, in some of its environments): a

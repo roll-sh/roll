@@ -220,6 +220,18 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// owner still running, moving to a new log).
 const LOAD_ATTEMPTS: usize = 3;
 
+/// [`Node::restore_in_place`]: the archive of that name is another restore's.
+#[derive(Debug)]
+pub struct ArchiveTaken(String);
+
+impl std::fmt::Display for ArchiveTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is what an earlier restore kept: choose another archive name", self.0)
+    }
+}
+
+impl std::error::Error for ArchiveTaken {}
+
 impl Node {
     pub fn new(catalog: Arc<dyn Catalog>, shipper: Option<Arc<Shipper>>, cfg: NodeConfig) -> Arc<Self> {
         let node = Arc::new_cyclic(|me| Self {
@@ -294,6 +306,13 @@ impl Node {
             if due && let Err(e) = shipper.snapshot(&db, self.retention_ms(&db.id)).await {
                 tracing::warn!(db = db.id, error = %e, "snapshot failed");
             }
+        }
+    }
+
+    /// Change a loaded database's restore window.
+    pub fn set_retention(&self, id: &str, window: Duration) {
+        if let Some(r) = self.retention.lock().get_mut(id) {
+            *r = window;
         }
     }
 
@@ -577,7 +596,9 @@ impl Node {
                 db: parent.to_string(),
                 offset: m.end,
                 at_ms: until.time_ms.unwrap_or_else(redis_engine::util::now_ms),
-                history: Some(Box::new(persist::history(&m, parent, m.end))),
+                // The branch is offered only from when it was made: its own log leads there.
+                history: Some(shipper.start_from(&m, parent, &scratch, i64::MAX).await?),
+                restored_ms: None,
             }),
             end: m.end,
             ..Default::default()
@@ -590,11 +611,13 @@ impl Node {
 
     /// Restore database `id` in place to `until`. Clients are disconnected; the current history
     /// is kept under a new id (returned) so the restore itself can be undone by branching from it.
-    /// `name`: that id's suffix, chosen by the caller (`<id>.<name>`; default the time). An archive
-    /// of that name there already is this restore's own, asked again (a retry after a lost answer
-    /// or a crash): kept as it is, holding the history from before the first try, and the database
-    /// goes back to the same point from it again.
-    pub async fn restore_in_place(&self, id: &str, until: persist::Until, name: Option<&str>) -> anyhow::Result<String> {
+    /// `name`: that id's suffix, chosen by the caller (`<id>.<name>`; default the time). Asked again
+    /// with the same name and point (a retry after a lost answer or a crash), a restore that's done
+    /// stays as it is, with what was written since, and one cut off is finished from its archive.
+    /// Any other restore under that name is refused ([`ArchiveTaken`]): the archive hasn't what it
+    /// would undo. Every moment of the last `retain_ms` stays
+    /// reachable: those before `until`, and those the restore undid (from the archive).
+    pub async fn restore_in_place(&self, id: &str, until: persist::Until, name: Option<&str>, retain_ms: i64) -> anyhow::Result<String> {
         let Some(shipper) = &self.shipper else { anyhow::bail!("restores need object storage") };
         // Disconnect clients and flush (no-op when not loaded).
         self.evict(id).await?;
@@ -606,15 +629,28 @@ impl Node {
         let Some(current) = persist::read_manifest(&shipper.objects, id).await? else {
             anyhow::bail!("database {id} has no history yet");
         };
+        let at_ms = redis_engine::util::now_ms();
+        let archive = match name {
+            Some(n) => format!("{id}.{n}"),
+            None => format!("{id}.{at_ms}"),
+        };
+        if name.is_some()
+            && let Some(kept) = persist::read_manifest(&shipper.objects, &archive).await?
+        {
+            let restored = |m: &persist::Manifest| m.base.as_ref().and_then(|b| Some((b.db.clone(), b.restored_ms?, b.at_ms)));
+            let now = restored(&current);
+            if now.as_ref().is_some_and(|(db, _, to)| *db == archive && Some(*to) == until.time_ms) {
+                return Ok(archive);
+            }
+            if (kept.end, &kept.node, restored(&kept)) != (current.end, &current.node, now) {
+                return Err(ArchiveTaken(archive).into());
+            }
+        }
         // A manifest that still names a log (its owner crashed): nothing more goes into that
         // log, so the archive's view of it is final.
         if let Some(log) = &current.node {
             persist::fence_log(&shipper.objects, log, current.after_seq).await?;
         }
-        let archive = match name {
-            Some(n) => format!("{id}.{n}"),
-            None => format!("{id}.{}", redis_engine::util::now_ms()),
-        };
         let frozen = persist::Manifest { stream: Some(current.stream.clone().unwrap_or_else(|| id.to_string())), version: None, ..current.clone() };
         if !persist::create_manifest(&shipper.objects, &archive, &frozen).await? && name.is_none() {
             anyhow::bail!("restore archive {archive} exists already; retry");
@@ -625,8 +661,9 @@ impl Node {
             base: Some(persist::Base {
                 db: archive.clone(),
                 offset: m.end,
-                at_ms: until.time_ms.unwrap_or_else(redis_engine::util::now_ms),
-                history: Some(Box::new(persist::history(&m, &archive, m.end))),
+                at_ms: until.time_ms.unwrap_or(at_ms),
+                history: Some(shipper.start_from(&m, &archive, &scratch, at_ms - retain_ms).await?),
+                restored_ms: Some(at_ms),
             }),
             end: m.end,
             version: current.version.clone(),

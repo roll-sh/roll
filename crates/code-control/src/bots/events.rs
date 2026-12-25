@@ -5,8 +5,9 @@
 //! Each is promised in the write that changes the state ([`turn`], [`request`]: the outbox row
 //! names the action and its ids, not the payload), and its payload is read once that write has
 //! committed (`emit_comments`, or the outbox's recovery through [`data`]), so it's the state the
-//! change made. Chats and test chats carry no texts (what was asked, the answer, a request's
-//! words): a repo's webhooks hear that a chat with the bot ran, not what was said in it.
+//! change made. A chat is its person's alone, and a repo's webhooks and event stream go to everyone
+//! who reads the repo: they hear that a chat with the bot ran and that it asked its person
+//! something, not what was said, asked or done in it ([`CHAT_BOT`], [`CHAT_TURN`], [`CHAT_REQUEST`]).
 
 use super::api::{public_bot_json, summary_of, turns_json};
 use super::comments::Kept;
@@ -53,6 +54,25 @@ fn add(c: &Conn<'_>, promised: &mut Promises, session: &str, kind: &'static str,
     Ok(Some(Kept::Bot(repo, kind, subject)))
 }
 
+/// What a chat's event says of its bot, its turn and its request. These are lists of what goes out,
+/// so a field that's new is empty here until it's added.
+const CHAT_BOT: [&str; 8] = ["id", "owner", "handle", "display_name", "avatar", "personal", "display", "created_at"];
+const CHAT_TURN: [&str; 13] =
+    ["id", "session", "seq", "origin", "asked_by", "principal", "attended", "state", "reason", "resume_at", "created_at", "started_at", "ended_at"];
+const CHAT_REQUEST: [&str; 11] = ["id", "session", "turn", "kind", "state", "for_user", "answered_by", "deadline", "on_deadline", "created_at", "answered_at"];
+
+/// Empties every field of `v` that isn't in `keep`. The keys stay: `""` for words, `[]` for a list,
+/// null for the rest.
+fn only(v: &mut Value, keep: &[&str]) {
+    for (k, x) in v.as_object_mut().into_iter().flatten().filter(|(k, _)| !keep.contains(&k.as_str())) {
+        *x = match k.as_str() {
+            "title" | "body" | "message" | "reply" | "role" => json!(""),
+            _ if x.is_array() => json!([]),
+            _ => Value::Null,
+        };
+    }
+}
+
 /// A promised event's payload, read now: `bot` is `{action, bot: PublicBot, session:
 /// SessionSummary, turn: Turn | null}`, `bot_request` `{action, bot, session, request:
 /// BotRequest}`. `None` once the session (or its bot) is gone.
@@ -62,6 +82,15 @@ pub(crate) fn data(code: &Code, kind: &str, subject: &str) -> Result<Option<Valu
     let Some((bot, summary)) = summary_of(code, session)? else { return Ok(None) };
     let chat = summary["subject"]["kind"] == "chat";
     let mut out = json!({ "action": s["action"], "bot": public_bot_json(code, &Caller::Anonymous, &bot)?, "session": summary });
+    if chat {
+        only(&mut out["bot"], &CHAT_BOT);
+        // Why it waits or stopped is a sentence about what the chat asked for: its `reason` says it in a word.
+        for k in ["held", "halted"] {
+            if out["session"][k].is_object() {
+                out["session"][k]["text"] = json!("");
+            }
+        }
+    }
     match kind {
         "bot" => {
             let turn = match s["turn"].as_str() {
@@ -70,14 +99,7 @@ pub(crate) fn data(code: &Code, kind: &str, subject: &str) -> Result<Option<Valu
             };
             out["turn"] = match turn {
                 Some(mut t) if chat => {
-                    for k in ["message", "reply"] {
-                        t[k] = json!("");
-                    }
-                    t["steers"] = json!([]);
-                    if t["report"].is_object() {
-                        t["report"]["summary"] = json!("");
-                        t["report"]["left"] = json!([]);
-                    }
+                    only(&mut t, &CHAT_TURN);
                     t
                 }
                 Some(t) => t,
@@ -88,10 +110,7 @@ pub(crate) fn data(code: &Code, kind: &str, subject: &str) -> Result<Option<Valu
             let Some(r) = by_id(code, s["request"].as_str().unwrap_or_default())? else { return Ok(None) };
             let mut v = request_json(code, &r);
             if chat {
-                v["body"] = json!("");
-                if v["answer"].is_object() {
-                    v["answer"]["text"] = Value::Null;
-                }
+                only(&mut v, &CHAT_REQUEST);
             }
             out["request"] = v;
         }

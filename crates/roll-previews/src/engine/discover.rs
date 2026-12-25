@@ -150,19 +150,52 @@ impl Engine {
         }
     }
 
+    /// The project is gone: so are its rules (first) and its previews (their branches go with
+    /// them).
+    async fn project_gone(&self, project_id: &str) -> anyhow::Result<()> {
+        self.tell_holds(project_id, &[], None).await;
+        for r in self.store.rows(Some(project_id))? {
+            self.mark_deleted(&r.id, "the project was deleted")?;
+        }
+        self.store.delete_settings(project_id)?;
+        Ok(())
+    }
+
+    /// A project whose rules can't be read here ([`Error::RulesUnread`]). Which previews it wants
+    /// isn't known: none is made, none goes, and what holds its changes stays. A preview whose
+    /// change moved on follows it, so that change says at its new head that nothing was copied
+    /// ([`Engine::rules_unread`]).
+    pub(super) async fn discover_unread(&self, project_id: &str) -> anyhow::Result<()> {
+        match self.workspace.get(roll_workspace::Scope::All, project_id) {
+            Ok(_) => {}
+            Err(roll_workspace::Error::NotFound(_)) => return self.project_gone(project_id).await,
+            Err(e) => return Err(e.into()),
+        }
+        for r in self.store.rows(Some(project_id))?.into_iter().filter(|r| r.desired == Desired::Active) {
+            let Some(change) = &r.change_id else { continue };
+            let Some(c) = self.source.change(change).await?.filter(|c| c.open && c.head != r.head) else { continue };
+            self.store.update(&r.id, |row| {
+                row.head = c.head.clone();
+                row.title = c.title.clone();
+                row.trusted = c.trusted;
+                row.github_pr = c.github_pr;
+                row.runs = None;
+                row.error = None;
+                row.attempts = 0;
+                row.next_at = 0;
+                if matches!(row.state, State::Ready | State::Sleeping | State::Failed) {
+                    row.state = State::Updating;
+                }
+            })?;
+            self.store.log(&r.id, &format!("pushed: {}", short(&c.head)))?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn discover(&self, project_id: &str, s: &Settings) -> anyhow::Result<()> {
         let project = match self.workspace.get(roll_workspace::Scope::All, project_id) {
             Ok(p) => p,
-            Err(roll_workspace::Error::NotFound(_)) => {
-                // The project is gone: so are its rules (first) and its previews (their branches
-                // go with them).
-                self.tell_holds(project_id, &[], None).await;
-                for r in self.store.rows(Some(project_id))? {
-                    self.mark_deleted(&r.id, "the project was deleted")?;
-                }
-                self.store.delete_settings(project_id)?;
-                return Ok(());
-            }
+            Err(roll_workspace::Error::NotFound(_)) => return self.project_gone(project_id).await,
             Err(e) => return Err(e.into()),
         };
         self.follow_domain(project_id).await?;

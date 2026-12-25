@@ -419,7 +419,7 @@ impl Routed {
         let mut req = axum::http::Request::get(uri).body(axum::body::Body::empty()).map_err(|e| Failure::Unavailable(e.to_string()))?;
         req.extensions_mut().insert(roll_auth::Operator);
         req.extensions_mut().insert(crate::audit::InProcess);
-        let resp = router.oneshot(req).await.map_err(|e| Failure::Unavailable(e.to_string()))?;
+        let Ok(resp) = router.oneshot(req).await;
         let status = resp.status().as_u16();
         let body = http_body_util::Limited::new(resp.into_body(), max).collect().await.map_err(|e| {
             if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() { Failure::TooLarge } else { Failure::Unavailable(format!("reading the stream's answer: {e}")) }

@@ -348,6 +348,10 @@ pub struct Grant {
     /// (`crate::dpop`). Set by [`Store::by_secret`]; never stored on the grant.
     #[serde(skip)]
     pub dpop_jkt: Option<String>,
+    /// The access token it was looked up by: what [`Store::opened_with`] tells it by later. None
+    /// for a plain token's secret. Set by [`Store::by_secret`]; never stored on the grant.
+    #[serde(skip)]
+    pub access: Option<roll_auth::AccessToken>,
     /// A decoy: never allows; any use is reported (docs/permissions.md, "Decoy tokens").
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub decoy: bool,
@@ -714,10 +718,14 @@ pub struct Approval {
     /// when it's answered, from the policy as it is then; not stored).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gates: Vec<Gate>,
-    /// The route's own rule a lend's approval covers too, as the gate asked for it (the route's
-    /// own action asked as well): shown beside the lent one, and remembered with it.
+    /// What the request needs besides that asked as well (its other actions, a linked resource, a
+    /// copy's source), as the gate asked for it, each as its exact rule: shown beside the first,
+    /// decided by whoever the policy names for any of them, and remembered with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub also: Option<roll_auth::scope::Rule>,
+    /// The rest of them, when there are several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_more: Vec<roll_auth::scope::Rule>,
     /// Asked by the flow guard (docs/mcp.md, "Flow guard"), not by the token's rules: why. Its
     /// approval lets the same destination through for the guard's hour, and is never remembered
     /// as a rule (the rules allow it already).
@@ -738,6 +746,62 @@ pub struct Approval {
     /// Why it asked (docs/permissions.md, "Why it asked"): none on approvals made before roll kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_because: Option<crate::decided::AskedBecause>,
+}
+
+/// One action an approval is for, on one resource.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part<'a> {
+    pub product: &'a str,
+    pub action: &'a str,
+    /// The product's own id, without the part of it (an index) the request was about.
+    pub resource: Option<&'a str>,
+    pub environment: Option<&'a str>,
+}
+
+/// `resource` without the part of it (an index) an approval names with it.
+pub fn whole_of<'a>(resource: &'a str, part: Option<&str>) -> &'a str {
+    part.and_then(|ix| resource.strip_suffix(ix)?.strip_suffix('/')).unwrap_or(resource)
+}
+
+/// What a rule recorded with an approval ([`Approval::also`]) allows, one action at a time.
+pub fn parts_of(rule: &roll_auth::scope::Rule) -> Vec<Part<'_>> {
+    use roll_auth::scope::{Resources, Selector};
+    let resource = match &rule.resources {
+        Resources::Some(l) => l.iter().find_map(|s| match s {
+            Selector::Id { id, .. } => Some(id.as_str()),
+            _ => None,
+        }),
+        Resources::All => None,
+    };
+    let environment = rule.environments.as_ref().and_then(|l| l.first()).map(String::as_str);
+    rule.actions.keys().map(|a| Part { product: &rule.product, action: a.as_str(), resource, environment }).collect()
+}
+
+impl Approval {
+    /// What it covers besides what it's about.
+    pub fn others(&self) -> impl Iterator<Item = &roll_auth::scope::Rule> {
+        self.also.iter().chain(&self.also_more)
+    }
+
+    /// Everything it's for: what it's about, then the others.
+    pub fn parts(&self) -> Vec<Part<'_>> {
+        let resource = self.resource.as_deref().map(|r| whole_of(r, self.scope_index.as_deref()));
+        std::iter::once(Part { product: &self.product, action: &self.action, resource, environment: self.environment.as_deref() }).chain(self.others().flat_map(parts_of)).collect()
+    }
+
+    /// Every action it's for, by product: `deploy in apps`, `deploy and admin in apps, and reveal
+    /// in secrets`.
+    pub fn in_words(&self) -> String {
+        let mut by: Vec<(&str, Vec<&str>)> = Vec::new();
+        for p in self.parts() {
+            match by.iter_mut().find(|(product, _)| *product == p.product) {
+                Some((_, actions)) if actions.contains(&p.action) => {}
+                Some((_, actions)) => actions.push(p.action),
+                None => by.push((p.product, vec![p.action])),
+            }
+        }
+        by.iter().map(|(product, actions)| format!("{} in {product}", actions.join(" and "))).collect::<Vec<_>>().join(", and ")
+    }
 }
 
 /// What deciding reads of an approval: state, expiry, approvers so far, grant, factors proved.
@@ -773,8 +837,8 @@ pub struct Ask<'a> {
     pub scope_key: Option<&'a str>,
     /// How long it waits for its people (the policy's `approval_wait_ms`).
     pub wait_ms: i64,
-    /// The route's own rule it covers too (a lend's approval whose route's own action asked).
-    pub also: Option<&'a roll_auth::scope::Rule>,
+    /// What it covers besides ([`Approval::also`]).
+    pub also: &'a [roll_auth::scope::Rule],
     /// Why the flow guard asks, when it's the one asking ([`Approval::flow`]).
     pub flow: Option<&'a str>,
     /// What the flow guard's yes lets through for its hour (`flow_passes`): the call it asked about.
@@ -1014,6 +1078,37 @@ fn write_audit(db: &Db, key: Option<&crate::audit_chain::AuditKey>, events: &[Au
 /// The longest an old secret keeps working after a rotation (Stripe's limit too).
 pub const MAX_KEEP_OLD_MS: i64 = 7 * 86_400_000;
 
+/// What clocks between nodes may be apart, when a secret that's gone is told from one that ran out.
+const CLOCKS_MS: i64 = 30_000;
+
+/// Client `client_id` (a machine client's, an app's) has a new credential, inside the write that
+/// gives it: what its OAuth grants' access tokens opened ends with the old one
+/// ([`Store::opened_with`]). `old_until`: that one still works until then, and the tokens it got
+/// keep their hour. `None`: it stopped now, with every token it got.
+///
+/// Counted, not timed: a stream was opened with one credential or the other, whatever the clocks
+/// of the nodes between say, and what the new one opens a second later is never taken for the old
+/// one's.
+pub(crate) fn new_credential(c: &code_sql::Conn<'_>, client_id: &str, old_until: Option<i64>) -> Result<()> {
+    let grants = "SELECT id FROM grants WHERE client_id = ? AND kind = 'oauth'";
+    match old_until {
+        Some(_) => c.execute(
+            &format!("UPDATE grant_secrets SET generation = (SELECT g.generation FROM grants g WHERE g.id = grant_secrets.grant_id) WHERE kind = 'access' AND generation IS NULL AND grant_id IN ({grants})"),
+            [client_id],
+        )?,
+        None => c.execute(&format!("DELETE FROM grant_secrets WHERE kind = 'access' AND grant_id IN ({grants})"), [client_id])?,
+    };
+    c.execute(&format!("UPDATE grants SET generation = generation + 1, old_until = ? WHERE id IN ({grants})"), params![old_until, client_id])?;
+    Ok(())
+}
+
+/// The access token `hash` was got with the credential its client had before the current one
+/// ([`new_credential`]), inside the write that makes it.
+pub(crate) fn with_the_old_credential(c: &code_sql::Conn<'_>, hash: &str, now: i64) -> Result<()> {
+    c.execute("UPDATE grant_secrets SET generation = (SELECT CASE WHEN g.old_until > ? THEN g.generation - 1 END FROM grants g WHERE g.id = grant_secrets.grant_id) WHERE hash = ?", params![now, hash])?;
+    Ok(())
+}
+
 /// A grant's columns, as `grant_row` reads them (42 of them: a query may add its own after).
 const GRANT_COLUMNS: &str = "g.id, g.name, g.kind, g.rules, g.expires_at, g.ip_allow, g.created_by, g.created_at, g.last_used_at, g.last_used_ip, g.revoked_at, \
      c.id, c.name, c.uri, c.redirect_uris, c.created_at, c.last_used_at, g.rate_per_minute, g.user_id, g.revoked_why, g.temp_rules, g.ask_otherwise, g.not_before, g.pending, g.approved_at, g.decided_by, g.hint, g.decoy, g.consented, \
@@ -1094,6 +1189,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
         ask_otherwise: r.get::<_, Option<bool>>(21)?.unwrap_or(false),
         mcp_only: false,
         dpop_jkt: None,
+        access: None,
         consented: r.get::<_, Option<bool>>(28)?.unwrap_or(false),
         taint: crate::flow::Taint { untrusted: mark(r, 29)?, private: mark(r, 31)?, from: crate::flow::Sources::from_column(r.get::<_, Option<String>>(41)?.as_deref()) },
         client_changed,
@@ -1216,11 +1312,17 @@ pub(crate) fn name_rules(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<(
     Ok(())
 }
 
+/// The `also` column: a list, or the one rule a server from before the list kept.
+fn also_kept(s: &str) -> Vec<roll_auth::scope::Rule> {
+    serde_json::from_str(s).or_else(|_| serde_json::from_str(s).map(|r| vec![r])).unwrap_or_default()
+}
+
 const APPROVAL_COLUMNS: &str =
     "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow, fresh_factors, unusual, asked_because, query";
 
 fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
     let args: Option<String> = r.get(10)?;
+    let mut also = r.get::<_, Option<String>>(23)?.map(|s| also_kept(&s)).unwrap_or_default().into_iter();
     Ok(Approval {
         id: r.get(0)?,
         grant_id: r.get(1)?,
@@ -1246,7 +1348,8 @@ fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
         scope_index: r.get(21)?,
         approved_by: r.get::<_, Option<String>>(22)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         gates: Vec::new(),
-        also: r.get::<_, Option<String>>(23)?.and_then(|s| serde_json::from_str(&s).ok()),
+        also: also.next(),
+        also_more: also.collect(),
         scope_key: r.get(24)?,
         flow: r.get(25)?,
         fresh_factors: r.get::<_, Option<String>>(26)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
@@ -1364,6 +1467,12 @@ impl Store {
         if !db.has_column("grant_secrets", "jkt")? {
             db.add_column("grant_secrets", "jkt", "TEXT")?;
         }
+        // How many times the client of an OAuth grant was given a new credential since this column,
+        // and until when the one before still works, if it does ([`new_credential`]).
+        db.add_column("grants", "generation", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("grants", "old_until", "INTEGER")?;
+        // Which of them an access token was got with. None: the one its client has now.
+        db.add_column("grant_secrets", "generation", "INTEGER")?;
         // Where an approval's chat card is (`{install, channel, ts}`), once posted.
         if !db.has_column("approvals", "chat")? {
             db.add_column("approvals", "chat", "TEXT")?;
@@ -1865,7 +1974,7 @@ impl Store {
         let now = code_sql::now_ms();
         let h = hash(secret);
         let row = self.db.read(|c| {
-            c.query_row(                &format!("SELECT {GRANT_COLUMNS}, s.kind, s.expires_at, s.read_only, s.audience, s.jkt FROM grant_secrets s JOIN grants g ON g.id = s.grant_id LEFT JOIN oauth_clients c ON c.id = g.client_id WHERE s.hash = ?"),
+            c.query_row(                &format!("SELECT {GRANT_COLUMNS}, s.kind, s.expires_at, s.read_only, s.audience, s.jkt, COALESCE(s.generation, g.generation) FROM grant_secrets s JOIN grants g ON g.id = s.grant_id LEFT JOIN oauth_clients c ON c.id = g.client_id WHERE s.hash = ?"),
                 [&h],
                 |r| {
                     let mut g = grant_row(r)?;
@@ -1874,7 +1983,11 @@ impl Store {
                     }
                     g.mcp_only = r.get::<_, Option<String>>(after_grant(3))?.as_deref() == Some(AUDIENCE_MCP);
                     g.dpop_jkt = r.get(after_grant(4))?;
-                    Ok((g, r.get::<_, String>(after_grant(0))?, r.get::<_, Option<i64>>(after_grant(1))?))
+                    let (kind, until) = (r.get::<_, String>(after_grant(0))?, r.get::<_, Option<i64>>(after_grant(1))?);
+                    if kind == "access" {
+                        g.access = Some(roll_auth::AccessToken { until: until.unwrap_or(i64::MAX), generation: r.get(after_grant(5))? });
+                    }
+                    Ok((g, kind, until))
                 },
             )
             .optional()
@@ -1888,6 +2001,41 @@ impl Store {
             Some((g, ..)) if self.lineage_holds(&g, now)? => Ok(Some(g)),
             _ => Ok(None),
         }
+    }
+
+    /// Grant `id` as whatever was opened with it is asked about later, and when that runs out by
+    /// itself (unix ms): at the grant's end, or at the end a rotation left what it was opened with
+    /// (`secret`). `None`: that was rotated away, or went with the grant.
+    ///
+    /// An access token's own hour ends nothing. What does is its client getting a new credential
+    /// ([`new_credential`]), or the token being revoked by itself (RFC 7009): then it's gone before
+    /// its hour is over.
+    pub fn opened_with(&self, id: &str, secret: Option<&roll_auth::TokenSecret>) -> Result<Option<(Grant, Option<i64>)>> {
+        type Row = (Grant, i64, Option<i64>, Option<String>, Option<i64>);
+        let hash = secret.map(|s| s.hash.to_string());
+        let (grant, generation, old_until, kept, end): Row = self
+            .db
+            .read(|c| {
+                c.query_row(
+                    &format!("SELECT {GRANT_COLUMNS}, g.generation, g.old_until, s.hash, s.expires_at FROM {GRANT_FROM} LEFT JOIN grant_secrets s ON s.grant_id = g.id AND s.hash = ? WHERE g.id = ?"),
+                    params![hash, id],
+                    |r| Ok((grant_row(r)?, r.get(after_grant(0))?, r.get(after_grant(1))?, r.get(after_grant(2))?, r.get(after_grant(3))?)),
+                )
+                .optional()
+            })?
+            .ok_or_else(|| Error::NotFound(format!("no token {id}")))?;
+        let its_end = match secret.map(|s| s.access) {
+            None => None,
+            Some(None) if kept.is_none() => return Ok(None),
+            Some(None) => end,
+            Some(Some(t)) if kept.is_none() && code_sql::now_ms() + CLOCKS_MS < t.until => return Ok(None),
+            Some(Some(t)) if t.generation >= generation => None,
+            // Its client has the next credential, and this one works on for now.
+            Some(Some(t)) if t.generation + 1 == generation && old_until.is_some() => old_until,
+            Some(Some(_)) => return Ok(None),
+        };
+        let ends = grant.expires_at.into_iter().chain(its_end).min();
+        Ok(Some((grant, ends)))
     }
 
     /// A workload token is fixed (minutes, within its identity's scope): never edited, rotated or
@@ -2126,10 +2274,11 @@ impl Store {
         let keep = keep_old_ms.filter(|ms| *ms > 0).map(|ms| ms.min(MAX_KEEP_OLD_MS));
         self.db.write(|c| {
             match keep {
-                // The old secrets end then (sooner if they already did), and the spent ones go.
+                // The old secrets end then (sooner if they already did), and the spent ones go,
+                // a day after their end as in the clean-up.
                 Some(ms) => {
                     c.execute("UPDATE grant_secrets SET expires_at = ? WHERE grant_id = ? AND (expires_at IS NULL OR expires_at > ?)", params![now + ms, id, now + ms])?;
-                    c.execute("DELETE FROM grant_secrets WHERE grant_id = ? AND expires_at IS NOT NULL AND expires_at <= ?", params![id, now])?;
+                    c.execute("DELETE FROM grant_secrets WHERE grant_id = ? AND expires_at < ?", params![id, now - 24 * 3600 * 1000])?;
                 }
                 None => {
                     c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
@@ -2447,7 +2596,6 @@ impl Store {
     /// token's rules for a while in the same write that approves it, however it was decided.
     ///
     /// `factor`: the fresh second factor `by` proved for it, kept beside their name.
-    #[allow(clippy::too_many_arguments)]
     ///
     /// `before`: the approvals the caller counted over; another landed since is "moved" (409), and
     /// the caller counts again (`crate::counted_again`).
@@ -3023,7 +3171,9 @@ impl Store {
             // An MCP upstream's recorded calls past their retention (crate::recordings).
             c.execute("DELETE FROM mcp_upstream_recordings WHERE expires_at <= ?", [now])?;
             c.execute("DELETE FROM flow_passes WHERE until < ?", [now])?;
-            c.execute("DELETE FROM grant_secrets WHERE expires_at IS NOT NULL AND expires_at < ?", [now])?;
+            // A token's old secret a day after its grace: until then what was opened with it can
+            // tell it from one that was rotated away at once ([`Store::opened_with`]).
+            c.execute("DELETE FROM grant_secrets WHERE expires_at < ? AND (kind <> 'token' OR expires_at < ?)", [now, now - 24 * 3600 * 1000])?;
             // A chain's spent secrets are kept until they'd have ended: one used again until then
             // revokes the chain.
             let ended = "SELECT id FROM grants WHERE kind = 'workload' AND (CASE WHEN chain IS NULL THEN COALESCE(revoked_at, expires_at) ELSE expires_at END) < ?";
@@ -3587,7 +3737,9 @@ fn insert_approval(c: &code_sql::Conn<'_>, id: &str, a: &Ask<'_>, now: i64) -> R
             a.environment,
             a.scope_path,
             a.scope_index,
-            a.also.and_then(|r| serde_json::to_string(r).ok()),
+            // Always a list, which a server from before it reads as nothing: it then remembers only
+            // what the approval is about, never a rule it doesn't know to leave out.
+            (!a.also.is_empty()).then(|| serde_json::to_string(a.also).ok()).flatten(),
             a.scope_key,
             a.flow,
             a.unusual,

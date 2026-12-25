@@ -792,7 +792,7 @@ impl roll_region::Home for LinkToHome {
         let (parts, body) = req.into_parts();
         let auth = parts.headers.get("authorization").map(|v| v.to_str().unwrap().to_string());
         self.seen.lock().unwrap().push((auth, roll_region::carries(&parts.headers)));
-        self.router.clone().oneshot(axum::http::Request::from_parts(parts, axum::body::Body::from(body))).await.map_err(|e| e.to_string())
+        self.router.clone().oneshot(axum::http::Request::from_parts(parts, axum::body::Body::from(body))).await.map_err(|e| match e {})
     }
 
     /// As rolld's home answers it: the marks kept, and how far each run is merged.

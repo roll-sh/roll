@@ -441,9 +441,9 @@ fn change_row(r: &Row<'_>) -> code_sql::Result<Change> {
         branch: r.get(11)?,
         base_branch: r.get(31)?,
         github_pr: r.get::<_, Option<i64>>(12)?.map(|n| n as u64),
-        github_url: r.get(13)?,
+        github_url: link(r.get(13)?),
         origin: match (r.get::<_, Option<String>>(25)?.as_deref().and_then(code_forge::HostKind::parse), r.get::<_, Option<i64>>(12)?) {
-            (Some(host), Some(n)) => Some(crate::model::Origin { host, number: n as u64, url: r.get(13)?, author: r.get(26)? }),
+            (Some(host), Some(n)) => Some(crate::model::Origin { host, number: n as u64, url: link(r.get(13)?), author: r.get(26)? }),
             _ => None,
         },
         checks: Vec::new(),
@@ -560,8 +560,8 @@ fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
         priority: r.get(6)?,
         state: WorkState::parse(&r.get::<_, String>(7)?).unwrap_or(WorkState::Open),
         source: r.get(8)?,
-        github_url: r.get(9)?,
-        origin: crate::model::Origin::of_source(&r.get::<_, String>(8)?, r.get(9)?),
+        github_url: link(r.get(9)?),
+        origin: crate::model::Origin::of_source(&r.get::<_, String>(8)?, link(r.get(9)?)),
         claimed_by: r.get(10)?,
         lease_until: r.get(11)?,
         changes: Vec::new(),
@@ -585,6 +585,11 @@ fn work_row(r: &Row<'_>) -> code_sql::Result<WorkItem> {
 
 fn json(v: &impl serde::Serialize) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "null".into())
+}
+
+/// An address an outside host gave, read as none unless it's a [`crate::model::web_link`].
+pub(crate) fn link(u: Option<String>) -> Option<String> {
+    u.filter(|u| crate::model::web_link(u))
 }
 
 /// A `checks` row: `name, status, source, url, summary, started_at, finished_at, decision, diagnosis`.

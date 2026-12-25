@@ -395,7 +395,7 @@ are served from the edge at `<CDN>/storage/v1/...`:
 | `POST /roll/trash/{bucket}` | `s3:ListBucket` | `{prefix, limit, cursor}` | `{items: [{name, size, etag, deleted_at, expires_at, version_id}], next_cursor}` |
 | `POST /roll/trash/{bucket}/restore` | `s3:PutObject` on the path | `{path, deletedAt}` | `ObjectInfo` |
 | `GET /roll/branches/{bucket}` | may list the bucket | | `[Bucket]` |
-| `POST /roll/branches/{bucket}` | service | `{name}` | `Bucket` |
+| `POST /roll/branches/{bucket}` | service | `{name}` | `Bucket` (private if the parent has a bucket policy; what that denies holds in the branch too) |
 | `GET /roll/policy/{bucket}` | service | | `{policy: document \| null}` |
 | `PUT /roll/policy/{bucket}` | service | the policy document (≤ 20 KB) | `{message}` |
 | `DELETE /roll/policy/{bucket}` | service | | `{message}` |

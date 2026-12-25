@@ -32,7 +32,7 @@ impl FlowPolicy for Defaults {
     fn holds(&self, action: Action) -> bool {
         action == Action::Delete
     }
-    fn about(&self, _: &str, _: &str, _: Option<&Value>) -> Option<(&'static str, Action)> {
+    fn about(&self, _: &str, _: &str, _: Option<&Value>) -> Option<(&'static str, Vec<Action>)> {
         None
     }
     fn lockdown(&self) -> bool {
@@ -100,20 +100,20 @@ pub(crate) fn read_only_refusal(tool: &str) -> String {
 }
 
 /// Why `agents_ask` refuses a request a call of `tool` makes, if it does: the request's product and
-/// action as the catalogue gives them (else the tool's product and the method's action).
+/// actions as the catalogue gives them (else the tool's product and the method's action).
 pub(crate) fn asks(code: &Code, tool: &str, method: &Method, path: &str, body: Option<&Value>) -> Option<String> {
     let p = policy(code);
     let path = path.split('?').next().unwrap_or(path);
-    let (product, action) = p.about(method.as_str(), path, body).unwrap_or_else(|| {
+    let (product, actions) = p.about(method.as_str(), path, body).unwrap_or_else(|| {
         let product = if tool.contains("agent") { "agents" } else { "code" };
         let action = match *method {
             Method::GET | Method::HEAD | Method::OPTIONS => Action::Read,
             Method::DELETE => Action::Delete,
             _ => Action::Write,
         };
-        (product, action)
+        (product, vec![action])
     });
-    p.agents_ask(product, action).then(|| {
+    actions.into_iter().find(|a| p.agents_ask(product, *a)).map(|action| {
         format!("refused by roll's policy: {AGENTS_ASK_WHY} ({AGENTS_ASK}: {tool} needs {action} on {product}). roll code's MCP server has no approvals to wait on. Tell the user what you were about to do; they can do it themselves, or connect you through /v1/mcp with a scoped token, where they can approve it")
     })
 }

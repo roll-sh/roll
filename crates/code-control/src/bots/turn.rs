@@ -357,6 +357,10 @@ fn roll_ref(tool: &str, input: &Value) -> Option<String> {
     if let Some(n) = input.get("number").and_then(Value::as_u64) {
         return Some(format!("#{n}"));
     }
+    // Whom it asked is on the line for whoever reads the session: not somebody's own bot, by its owner.
+    if tool == "message_teammate" && s("to").is_some_and(|h| h.contains('/')) {
+        return None;
+    }
     if let Some(h) = s("to").or_else(|| s("handle")).or_else(|| s("bot").filter(|_| !own)) {
         return Some(format!("@{}", h.trim_start_matches('@')));
     }

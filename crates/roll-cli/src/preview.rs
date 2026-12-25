@@ -2101,7 +2101,7 @@ async fn swap_to(url: String, headers: Vec<(String, String)>, port: u16) -> anyh
                 Err(e) => Err(e.to_string()),
             };
             let resp = resp.unwrap_or_else(|e| {
-                let mut x = hyper::Response::new(Full::new(bytes::Bytes::from(format!("127.0.0.1:{} didn't answer: {e}", here.port_u16().unwrap_or(0)))).map_err(|e| anyhow::anyhow!(e)).boxed_unsync());
+                let mut x = hyper::Response::new(Full::new(bytes::Bytes::from(format!("127.0.0.1:{} didn't answer: {e}", here.port_u16().unwrap_or(0)))).map_err(|e| match e {}).boxed_unsync());
                 *x.status_mut() = hyper::StatusCode::BAD_GATEWAY;
                 x
             });

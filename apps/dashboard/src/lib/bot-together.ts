@@ -66,24 +66,32 @@ export interface ManageAsk {
   by: string;
   /** The bot it would change. */
   target: string;
-  action: "delete" | "access" | "lead" | "unlead";
-  /** What will change, in one line. */
-  change: string;
+  /** `other`: one these words don't know (a routine's, a later one): the server's title and body say it. */
+  action: "delete" | "access" | "lead" | "unlead" | "other";
+  title: string;
+  /** What will change, in one line; null when only the server's words say it. */
+  change: string | null;
 }
 
-/** A bot's change to bots that needs the person's yes (§4.4: delete a bot, change its access, make it lead or stop leading), from the request's `manage`. */
-export function manageOf(r: Pick<BotRequest, "kind" | "manage">): ManageAsk | null {
+/**
+ * A bot's change that needs the person's yes (§4.4), from the request's `manage`. Its own words are
+ * only for what it knows (delete a bot, change its access, make it lead or stop leading); any other
+ * is the server's title and body, never a guess.
+ */
+export function manageOf(r: Pick<BotRequest, "kind" | "manage" | "title">): ManageAsk | null {
   const m = r.manage;
   if (r.kind !== "approval" || !m) return null;
   const [by, target] = [m.by ?? "a bot", m.bot ?? "a bot"];
-  if (m.action === "delete") return { by, target, action: "delete", change: `@${target} and its chats and memory go. What it pushed stays.` };
-  if (m.action === "access") return { by, target, action: "access", change: `The repositories @${target} may read and write change.` };
-  const lead = m.lead !== false;
-  return { by, target, action: lead ? "lead" : "unlead", change: lead ? `@${target} becomes a manager: it plans goals and hands their parts to other bots.` : `@${target} stops leading: its team reports to no one.` };
+  const ask = { by, target, title: r.title };
+  if (m.action === "delete") return { ...ask, action: "delete", title: `@${by} wants to delete @${target}`, change: `@${target} and its chats and memory go. What it pushed stays.` };
+  if (m.action === "access") return { ...ask, action: "access", title: `@${by} wants to change what @${target} may touch`, change: `The repositories @${target} may read and write change.` };
+  if (m.action === "can_lead" && m.lead === true) return { ...ask, action: "lead", title: `@${by} wants @${target} to lead goals`, change: `@${target} becomes a manager: it plans goals and hands their parts to other bots.` };
+  if (m.action === "can_lead" && m.lead === false) return { ...ask, action: "unlead", title: `@${by} wants @${target} to stop leading`, change: `@${target} stops leading: its team reports to no one.` };
+  return { ...ask, action: "other", change: null };
 }
 
 /** What became of an answered manage approval, for a quiet line under its turn; null while it's open or for anything else. */
-export function manageOutcome(r: Pick<BotRequest, "kind" | "manage" | "state" | "answer">): string | null {
+export function manageOutcome(r: Pick<BotRequest, "kind" | "manage" | "title" | "state" | "answer">): string | null {
   const a = manageOf(r);
   if (!a || r.state !== "answered") return null;
   const yes = r.answer?.option === "approve";
@@ -91,12 +99,9 @@ export function manageOutcome(r: Pick<BotRequest, "kind" | "manage" | "state" | 
   if (a.action === "delete") return yes ? `Approved: ${t} was deleted.` : `Declined: ${t} stays.`;
   if (a.action === "access") return yes ? `Approved: what ${t} may touch changed.` : `Declined: what ${t} may touch stays as it was.`;
   if (a.action === "lead") return yes ? `Approved: ${t} leads goals now.` : `Declined: ${t} doesn't lead.`;
-  return yes ? `Approved: ${t} stopped leading.` : `Declined: ${t} still leads.`;
+  if (a.action === "unlead") return yes ? `Approved: ${t} stopped leading.` : `Declined: ${t} still leads.`;
+  return `${yes ? "Approved" : "Declined"}: ${a.title}`;
 }
-
-/** A manage approval's words: "@lead wants to delete @ivy". */
-export const manageTitle = (a: ManageAsk) =>
-  a.action === "delete" ? `@${a.by} wants to delete @${a.target}` : a.action === "access" ? `@${a.by} wants to change what @${a.target} may touch` : a.action === "lead" ? `@${a.by} wants @${a.target} to lead goals` : `@${a.by} wants @${a.target} to stop leading`;
 
 // ── roll's lines about a goal ──
 

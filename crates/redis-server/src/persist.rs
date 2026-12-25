@@ -8,7 +8,7 @@
 //! ```text
 //! redis/seg/<log>/<seq>.zst                 segments: frames of (db, start offset, RESP commands)
 //! redis/db/<db>/manifest.json               where a database's state lives: snapshot + segments
-//! redis/db/<db>/snap/<offset>-<log>.rdb.zst snapshots
+//! redis/db/<db>/snap/<offset>-<log>.<random>.rdb.zst snapshots
 //! ```
 //!
 //! A log (`<node>.<random>`) has one writer: the process that started it. Manifests are
@@ -22,8 +22,9 @@
 //! node taking a database over fences the previous owner's log first (see [`Shipper`]). Two nodes
 //! that both believe they own a database (a lease that just moved) can't both commit.
 //!
-//! Snapshots ([`Shipper::snapshot`]) bound how much log a load replays. Branches and in-place
-//! restores embed a frozen copy of the history they start from ([`history`]), so a database's
+//! Snapshots ([`Shipper::snapshot`]) bound how much log a load replays. The log before one stays
+//! as long as the restore window reaches back there ([`Manifest::whole`], [`trim`]). Branches and
+//! in-place restores embed a frozen copy of the history they start from ([`history`]), so a database's
 //! own retention never breaks them, and [`collect_garbage`] can delete whatever no manifest
 //! references.
 
@@ -61,6 +62,10 @@ pub struct Base {
     /// (without it, the parent's current manifest is read).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<Box<Manifest>>,
+    /// An in-place restore: when it was made (Unix ms). What the database held between `at_ms`
+    /// and then is in `db`, the restore's archive ([`undone_at`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -76,14 +81,21 @@ pub struct Manifest {
     /// Retained snapshots, oldest first (point-in-time restore starts from one of them).
     #[serde(default)]
     pub snapshots: Vec<SnapRef>,
-    /// Without snapshots: the parent state this database was branched from.
+    /// Without snapshots, or while the log still leads back to it (`whole`): the parent state
+    /// this database was branched from.
     #[serde(default)]
     pub base: Option<Base>,
+    /// The log before the oldest snapshot is kept too, from where the database began (empty, or
+    /// its `base`): every moment since then can be gone back to. Never set by servers from before
+    /// it, which drop that log at the first snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
     /// The id the log frames are written under, when it isn't the manifest's own (archived
     /// histories keep the original database's frames).
     #[serde(default)]
     pub stream: Option<String>,
-    /// Segments holding the database's frames after the oldest snapshot, in order.
+    /// Segments holding the database's frames after the oldest snapshot (all of them while
+    /// `whole`), in order.
     pub segments: Vec<SegRef>,
     /// Stream offset covered by the snapshot and segments.
     pub end: u64,
@@ -94,6 +106,75 @@ pub struct Manifest {
     /// The stored object's version when it was read (what replacing it compares against).
     #[serde(skip)]
     pub version: Option<ObjectVersion>,
+}
+
+impl Manifest {
+    /// The oldest moment this history leads back to (Unix ms). `None`: to where the database began.
+    pub fn oldest_ms(&self) -> Option<i64> {
+        match self.snapshots.first() {
+            Some(s) if !self.whole => Some(s.at_ms),
+            _ => self.base.as_ref()?.history.as_ref()?.oldest_ms(),
+        }
+    }
+
+    /// How many histories are nested in this one.
+    fn depth(&self) -> usize {
+        self.base.as_ref().and_then(|b| b.history.as_ref()).map_or(0, |h| 1 + h.depth())
+    }
+}
+
+/// In-place restores within one restore window whose earlier histories are kept nested, so a
+/// manifest stays small, and readable. Beyond it the oldest go ([`shorten`]).
+const MAX_DEPTH: usize = 16;
+
+/// Nest at most `keep` histories in this one: the deepest of those that has a snapshot starts at
+/// its newest. Without one there's nothing else to start at, and it stays as it is.
+fn shorten(m: &mut Manifest, keep: usize) {
+    fn cut(m: &mut Manifest, keep: usize) -> bool {
+        let nested = m.base.as_mut().and_then(|b| b.history.as_mut());
+        if keep > 0 && nested.is_some_and(|h| cut(h, keep - 1)) {
+            return true;
+        }
+        let here = !m.snapshots.is_empty();
+        if here {
+            trim(m, i64::MAX);
+        }
+        here
+    }
+    if m.depth() > keep {
+        cut(m, keep);
+    }
+}
+
+/// Drop what no moment from `since_ms` on needs: snapshots before the newest one that old, and the
+/// log only they (or, while `whole`, the beginning) needed. Returns the dropped snapshots.
+fn trim(m: &mut Manifest, since_ms: i64) -> Vec<SnapRef> {
+    let Some(first) = m.snapshots.iter().rposition(|s| s.at_ms <= since_ms) else {
+        return m.base.as_mut().and_then(|b| b.history.as_mut()).map_or_else(Vec::new, |h| trim(h, since_ms));
+    };
+    let dropped = m.snapshots.drain(..first).collect();
+    m.whole = false;
+    drop_before_snapshots(m);
+    dropped
+}
+
+fn drop_before_snapshots(m: &mut Manifest) {
+    let oldest = m.snapshots[0].offset;
+    m.segments.retain(|s| s.end > oldest);
+    m.base = None;
+}
+
+/// The in-place restore that took `t` out of this history: the database went back to before `t`,
+/// and was still past it when it did. Its archive holds what the database was at `t`.
+fn undone_at(m: &Manifest, t: i64) -> Option<&Base> {
+    if m.snapshots.first().is_some_and(|s| !m.whole || s.at_ms <= t) {
+        return None;
+    }
+    let b = m.base.as_ref()?;
+    if b.at_ms < t && b.restored_ms.is_some_and(|r| t < r) {
+        return Some(b);
+    }
+    undone_at(b.history.as_deref()?, t)
 }
 
 /// Object storage for tests: S3 under a unique prefix when `ROLL_E2E_S3_BUCKET` is set (with
@@ -122,9 +203,12 @@ pub fn segment_key(node: &str, seq: u64) -> String {
     format!("redis/seg/{node}/{seq:016}.zst")
 }
 
-/// `log` is the writer's: no two nodes ever write the same snapshot key.
-pub fn snapshot_key(db: &str, offset: u64, log: &str) -> String {
-    format!("redis/db/{db}/snap/{offset:020}-{log}.rdb.zst")
+/// A new key each time. An offset comes again: after an in-place restore the log goes on from the
+/// point restored to, so what's written then ends where something the restore undid ended, and
+/// that one's snapshot is still needed. `log`, the writer's, only says who wrote it; what
+/// [`new_log`] adds to it makes the key new.
+fn snapshot_key(db: &str, offset: u64, log: &str) -> String {
+    format!("redis/db/{db}/snap/{offset:020}-{}.rdb.zst", new_log(log))
 }
 
 /// Serializes a keyspace for snapshots (the RDB format in production).
@@ -136,29 +220,29 @@ pub trait SnapshotCodec: Send + Sync {
 }
 
 /// A frozen copy of the part of `source`'s history (as returned by [`restore_at`]) that leads
-/// to `upto`: the newest snapshot at or before it, the segments after that, or the base chain.
-pub fn history(m: &Manifest, source: &str, upto: u64) -> Manifest {
-    let snap = m.snapshots.iter().rev().find(|s| s.offset <= upto).cloned();
-    let from = snap.as_ref().map_or(0, |s| s.offset);
-    let mut segments = Vec::new();
-    if from < upto {
-        for s in m.segments.iter().filter(|s| s.end > from) {
-            segments.push(s.clone());
-            if s.end >= upto {
-                break;
-            }
-        }
-    }
-    Manifest {
-        base: if snap.is_some() { None } else { m.base.clone() },
-        snapshots: snap.into_iter().collect(),
+/// to `upto`, and to every moment before it from `since_ms` on (`i64::MAX`: to `upto` only): the
+/// snapshots at or before it, the segments after them, and the base chain when they don't reach.
+pub fn history(m: &Manifest, source: &str, upto: u64, since_ms: i64) -> Manifest {
+    let mut h = Manifest {
+        snapshots: m.snapshots.iter().filter(|s| s.offset <= upto).cloned().collect(),
+        base: m.base.clone(),
+        whole: m.whole,
         stream: Some(m.stream.clone().unwrap_or_else(|| source.to_string())),
-        segments,
+        segments: m.segments.clone(),
         end: upto,
-        node: None,
-        after_seq: 0,
-        version: None,
-    }
+        ..Default::default()
+    };
+    h.whole &= !h.snapshots.is_empty();
+    trim(&mut h, since_ms);
+    // With the manifest it goes into, at most `MAX_DEPTH`.
+    shorten(&mut h, MAX_DEPTH - 1);
+    let from = match h.snapshots.first() {
+        Some(s) if !h.whole => s.offset,
+        _ => h.base.as_ref().map_or(0, |b| b.offset),
+    };
+    let needed = if from < upto { h.segments.iter().position(|s| s.end >= upto).map_or(h.segments.len(), |i| i + 1) } else { 0 };
+    h.segments.truncate(needed);
+    h
 }
 
 /// One frame per write batch: `u16 id length, id, u64 start offset, i64 unix ms, u32 length,
@@ -700,15 +784,7 @@ impl Shipper {
             (offset, raw)
         };
         let at_ms = redis_engine::util::now_ms();
-        let level = self.cfg.zstd_level.max(3);
-        let data = Bytes::from(tokio::task::spawn_blocking(move || zstd::encode_all(&raw[..], level)).await??);
-        // Named after this node's log too: two nodes that both thought they owned the database
-        // never write the same snapshot key.
-        let key = snapshot_key(&db.id, offset, &self.log());
-        let size = data.len() as u64;
-        self.objects.put(&key, data).await?;
-        self.bytes_put.fetch_add(size, Ordering::Relaxed);
-        self.objects_put.fetch_add(1, Ordering::Relaxed);
+        let key = self.put_snapshot(&db.id, offset, raw).await?;
         // The log up to the snapshot is in storage too, so the manifest stays consistent.
         self.flush().await?;
         let snap = SnapRef { key, offset, at_ms };
@@ -717,8 +793,40 @@ impl Shipper {
         Ok(Some(snap))
     }
 
-    /// Record a snapshot. Snapshots older than `retain_ms` (but always the newest) are dropped
-    /// from the manifest, with the segments only they needed. Returns the dropped snapshots.
+    /// Stores the encoded keyspace `raw` as a snapshot of `db`, under a key of its own: were there
+    /// one with that key already, it stays and this fails.
+    async fn put_snapshot(&self, db: &str, offset: u64, raw: Vec<u8>) -> anyhow::Result<String> {
+        let level = self.cfg.zstd_level.max(3);
+        let data = Bytes::from(tokio::task::spawn_blocking(move || zstd::encode_all(&raw[..], level)).await??);
+        let (key, size) = (snapshot_key(db, offset, &self.log()), data.len() as u64);
+        if self.objects.put_new(&key, data).await?.is_none() {
+            anyhow::bail!("there is a snapshot {key} already");
+        }
+        self.bytes_put.fetch_add(size, Ordering::Relaxed);
+        self.objects_put.fetch_add(1, Ordering::Relaxed);
+        Ok(key)
+    }
+
+    /// What a branch or a restore in place starts from: the [`history`] of `source` up to the end
+    /// of `m`, which `state` holds. Restored or branched over and over without being used in
+    /// between, a database has no snapshot to shorten its history at: it gets one here.
+    pub(crate) async fn start_from(&self, m: &Manifest, source: &str, state: &Database, since_ms: i64) -> anyhow::Result<Box<Manifest>> {
+        let mut h = history(m, source, m.end, since_ms);
+        if h.depth() >= MAX_DEPTH
+            && let Some(codec) = &self.cfg.codec
+        {
+            let mut raw = Vec::new();
+            codec.save(&state.engine(0), &mut raw)?;
+            let at_ms = redis_engine::util::now_ms();
+            let key = self.put_snapshot(source, m.end, raw).await?;
+            h = Manifest { snapshots: vec![SnapRef { key, offset: m.end, at_ms }], stream: h.stream, end: m.end, ..Default::default() };
+        }
+        Ok(Box::new(h))
+    }
+
+    /// Record a snapshot. What no moment of the last `retain_ms` needs is dropped from the
+    /// manifest ([`trim`]): the log from before the first snapshot stays until a snapshot is that
+    /// old. Returns the dropped snapshots.
     pub fn snapshotted(&self, db: &str, snap: SnapRef, retain_ms: i64) -> Vec<SnapRef> {
         let mut dbs = self.dbs.lock();
         let Some(l) = dbs.get_mut(db) else { return Vec::new() };
@@ -727,12 +835,18 @@ impl Shipper {
         if l.manifest.snapshots.last().is_some_and(|s| s.offset == snap.offset) {
             return Vec::new();
         }
-        l.manifest.snapshots.push(snap);
-        let keep_from = l.manifest.snapshots.iter().rposition(|s| s.at_ms <= horizon).unwrap_or(0);
-        let dropped: Vec<SnapRef> = l.manifest.snapshots.drain(..keep_from).collect();
-        let oldest = l.manifest.snapshots[0].offset;
-        l.manifest.segments.retain(|s| s.end > oldest);
-        l.manifest.base = None;
+        let m = &mut l.manifest;
+        if m.snapshots.is_empty() {
+            // An in-place restore from before `restored_ms` can't tell which moments it undid.
+            let leads_back = |b: &Base| b.history.is_some() && (b.restored_ms.is_some() || !b.db.starts_with(&format!("{db}.")));
+            m.whole = m.base.as_ref().is_none_or(leads_back);
+        }
+        m.snapshots.push(snap);
+        let dropped = trim(m, horizon);
+        if !m.whole {
+            drop_before_snapshots(m);
+        }
+        shorten(m, MAX_DEPTH);
         l.dirty = true;
         dropped
     }
@@ -848,10 +962,22 @@ pub async fn restore(objects: &Objects, db: &Arc<Database>, codec: Option<&dyn S
 /// snapshot the target allows, then log frames up to the target. Branches restore their parent's
 /// history up to the branch point first. Also reads the segments that the last owning node wrote
 /// after the manifest (crash recovery, or a primary that is running).
+///
+/// A moment an in-place restore undid is read from that restore's archive: the database as it was
+/// then, not as the restore left it.
 pub async fn restore_at(objects: &Objects, source: &str, db: &Arc<Database>, until: Until, codec: Option<&dyn SnapshotCodec>) -> anyhow::Result<Manifest> {
     let mut st = Replay { applied: 0, dbsel: 0, last_ms: 0 };
-    let mut m = match read_manifest(objects, source).await? {
-        Some(m) => replay(objects, source, m, db, until, codec, &mut st, None).await?,
+    let mut source = source.to_string();
+    let mut from = read_manifest(objects, &source).await?;
+    while let Some(archive) = until.time_ms.zip(from.as_ref()).and_then(|(t, m)| undone_at(m, t)).map(|b| b.db.clone()) {
+        from = read_manifest(objects, &archive).await?;
+        if from.is_none() {
+            anyhow::bail!("{source}: the requested point was undone by a restore, whose archive {archive} is gone");
+        }
+        source = archive;
+    }
+    let mut m = match from {
+        Some(m) => replay(objects, &source, m, db, until, codec, &mut st, None).await?,
         None => Manifest::default(),
     };
     db.set_offset(st.applied);
@@ -890,7 +1016,7 @@ fn replay<'a>(
             st.applied = snap.offset;
             st.last_ms = snap.at_ms;
             st.dbsel = 0;
-        } else if !m.snapshots.is_empty() {
+        } else if !m.snapshots.is_empty() && !m.whole {
             anyhow::bail!("{id}: the requested point is older than the retained history");
         } else if let Some(base) = m.base.clone() {
             let lim = Until { offset: Some(until.offset.map_or(base.offset, |o| o.min(base.offset))), time_ms: until.time_ms };
@@ -987,7 +1113,10 @@ fn mark(m: &Manifest, keep: &mut HashSet<String>, after: &mut HashMap<String, u6
 /// must be found unreferenced by passes at least `min_age` apart, so references that appear
 /// while a pass runs (a branch being made, a manifest not yet rewritten) keep it. Run from one
 /// place per bucket, every `min_age` or so.
-pub async fn collect_garbage(objects: &Objects, min_age: Duration) -> anyhow::Result<GcStats> {
+///
+/// `retain_ms`: a database's restore window (`None`: not a database). Databases drop what's older
+/// at each snapshot; one that nobody is serving takes none, so it's done here.
+pub async fn collect_garbage(objects: &Objects, min_age: Duration, retain_ms: impl Fn(&str) -> Option<i64>) -> anyhow::Result<GcStats> {
     let now = redis_engine::util::now_ms();
     // List candidates before reading manifests: whatever a manifest written after this refers
     // to is either already listed and marked below, or new and not a candidate.
@@ -1000,12 +1129,21 @@ pub async fn collect_garbage(objects: &Objects, min_age: Duration) -> anyhow::Re
     let mut st = GcStats::default();
     let (mut keep, mut after) = (HashSet::new(), HashMap::new());
     for (key, _) in objects.list("redis/db/").await? {
-        if !key.ends_with("/manifest.json") {
-            continue;
-        }
-        let Some(raw) = objects.get(&key).await? else { continue };
-        let m: Manifest = serde_json::from_slice(&raw).map_err(|e| anyhow::anyhow!("{key}: {e}"))?;
+        let Some(id) = key.strip_prefix("redis/db/").and_then(|k| k.strip_suffix("/manifest.json")) else { continue };
+        let Some(m) = read_manifest(objects, id).await.map_err(|e| anyhow::anyhow!("{key}: {e}"))? else { continue };
         mark(&m, &mut keep, &mut after);
+        // What this drops is marked above: the next pass finds it unreferenced.
+        if m.node.is_none()
+            && (m.whole || m.snapshots.len() > 1)
+            && let Some(retain_ms) = retain_ms(id)
+        {
+            let mut less = m.clone();
+            trim(&mut less, now - retain_ms);
+            // A node loading it just now goes first: it loads again if this went first.
+            if less != m && let Err(e) = replace_manifest(objects, id, &less).await {
+                tracing::warn!(db = id, error = %e, "dropping redis history past its window failed");
+            }
+        }
         st.manifests += 1;
     }
     let live = |key: &str| {

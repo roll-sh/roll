@@ -116,6 +116,50 @@ async fn lifecycle() {
     assert_eq!(s, 404);
 }
 
+/// The window that's offered is one that can be gone back through: the log before the first
+/// snapshot is kept, and where an older server dropped it, the API says where it starts.
+#[tokio::test]
+async fn no_moment_is_offered_that_cant_be_reached() {
+    use redis_server::persist;
+    let e = env().await;
+    let db = e.post("/v1/redis/databases", json!({"name": "app"})).await;
+    let (id, created) = (db["id"].as_str().unwrap().to_string(), db["created_at"].as_i64().unwrap());
+    let path = format!("/v1/redis/databases/{id}");
+    let mut c = e.connect(&token(&db)).await;
+    assert_eq!(c.cmd(["SET", "v", "1"]).await.unwrap(), Reply::Ok);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let t1 = redis_control::control::now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(c.cmd(["SET", "v", "2"]).await.unwrap(), Reply::Ok);
+    let loaded = e.control.node.get_loaded(&id).unwrap();
+    let snap = e.control.node.shipper.as_ref().unwrap().snapshot(&loaded, 7 * 86_400_000).await.unwrap().unwrap();
+    let (_, d) = e.call(reqwest::Method::GET, &path, None).await;
+    assert_eq!(d["restorable_from"], created);
+    e.post(&format!("{path}/restore"), json!({"at": t1})).await;
+    let mut c = e.connect(&token(&db)).await;
+    assert_eq!(c.cmd(["GET", "v"]).await.unwrap(), Reply::bulk(b"1"));
+
+    // As an older server leaves it: the first snapshot, and nothing from before it.
+    drop((c, loaded));
+    e.post(&format!("{path}/unload"), json!({})).await;
+    let m = persist::read_manifest(e.control.objects(), &id).await.unwrap().unwrap();
+    let old = persist::Manifest { snapshots: vec![snap.clone()], end: snap.offset, version: m.version, ..Default::default() };
+    assert!(persist::replace_manifest(e.control.objects(), &id, &old).await.unwrap());
+    let (_, d) = e.call(reqwest::Method::GET, &path, None).await;
+    let from = d["restorable_from"].as_i64().unwrap();
+    assert!(from > t1 && from * 1000 >= snap.at_ms, "{from}");
+    for (what, body) in [("restore", json!({"at": t1})), ("branches", json!({"name": "early", "at": t1}))] {
+        let (s, v) = e.call(reqwest::Method::POST, &format!("{path}/{what}"), Some(body)).await;
+        assert_eq!(s, 400, "{v}");
+        assert!(v.to_string().contains(&from.to_string()), "{v}");
+    }
+}
+
+/// The part of a restore's answer after `<id>.`.
+fn archive_of<'a>(res: &'a Value, id: &str) -> &'a str {
+    res["previous_state"].as_str().unwrap().strip_prefix(id).unwrap().strip_prefix('.').unwrap()
+}
+
 #[tokio::test]
 async fn branches_restore_and_replicas() {
     let e = env().await;
@@ -179,6 +223,10 @@ async fn branches_restore_and_replicas() {
     // Out of the window.
     let (s, _) = e.call(reqwest::Method::POST, &format!("/v1/redis/databases/{id}/restore"), Some(json!({"at": 1}))).await;
     assert_eq!(s, 400);
+    // Another restore's archive name.
+    let taken = archive_of(&res, &id);
+    let (s, v) = e.call(reqwest::Method::POST, &format!("/v1/redis/databases/{id}/restore"), Some(json!({"at": t1 + 1, "archive": taken}))).await;
+    assert_eq!((s, v["error"].as_str().unwrap().contains("choose another archive name")), (409, true));
 
     // The archived pre-restore state lasts as long as the restore window.
     let archive = res["previous_state"].as_str().unwrap();

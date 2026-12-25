@@ -132,21 +132,21 @@ impl Store {
         let now = code_sql::now_ms();
         let keep = keep_old_ms.filter(|ms| *ms > 0).map(|ms| ms.min(MAX_KEEP_OLD_MS));
         self.db.write(|c| {
-            let grant: Option<String> = c.query_row("SELECT grant_id FROM oauth_clients WHERE id = ? AND confidential = 1 AND grant_id IS NOT NULL", [client_id], |r| r.get(0)).optional()?;
-            let Some(grant) = grant else { return Err(Error::NotFound(format!("machine client {client_id}"))) };
+            let found = c.query_row("SELECT 1 FROM oauth_clients WHERE id = ? AND confidential = 1 AND grant_id IS NOT NULL", [client_id], |_| Ok(())).optional()?;
+            if found.is_none() {
+                return Err(Error::NotFound(format!("machine client {client_id}")));
+            }
+            // A credential rotated because it may be out: what it got stops too.
+            new_credential(c, client_id, keep.map(|ms| now + ms))?;
             match keep {
                 Some(ms) => c.execute(
                     "UPDATE oauth_clients SET old_secret_hash = secret_hash, old_jwk = jwk, old_oidc = oidc, old_until = ?, secret_hash = ?, jwk = ?, oidc = ?, generation = generation + 1 WHERE id = ?",
                     params![now + ms, secret_hash, jwk, oidc, client_id],
                 )?,
-                None => {
-                    // A credential rotated because it may be out: what it got stops too.
-                    c.execute("DELETE FROM grant_secrets WHERE grant_id = ? AND kind = 'access'", [&grant])?;
-                    c.execute(
-                        "UPDATE oauth_clients SET old_secret_hash = NULL, old_jwk = NULL, old_oidc = NULL, old_until = NULL, secret_hash = ?, jwk = ?, oidc = ?, generation = generation + 1 WHERE id = ?",
-                        params![secret_hash, jwk, oidc, client_id],
-                    )?
-                }
+                None => c.execute(
+                    "UPDATE oauth_clients SET old_secret_hash = NULL, old_jwk = NULL, old_oidc = NULL, old_until = NULL, secret_hash = ?, jwk = ?, oidc = ?, generation = generation + 1 WHERE id = ?",
+                    params![secret_hash, jwk, oidc, client_id],
+                )?,
             };
             Ok::<_, Error>(())
         })?;
@@ -155,8 +155,9 @@ impl Store {
 
     /// An hour's access token on a machine client's grant, if the client is still live and its
     /// credential still the one checked (`generation`): checked and issued in one write, so a
-    /// rotation or a revocation while a sign-in was being checked leaves it with nothing.
-    pub fn issue_client_access(&self, grant_id: &str, client_id: &str, generation: i64, read_only: bool) -> Result<(Grant, String)> {
+    /// rotation or a revocation while a sign-in was being checked leaves it with nothing. `old`:
+    /// it signed in with the one before a rotation, which still works.
+    pub fn issue_client_access(&self, grant_id: &str, client_id: &str, generation: i64, old: bool, read_only: bool) -> Result<(Grant, String)> {
         let access = new_secret(ACCESS_PREFIX);
         let now = code_sql::now_ms();
         self.db.write(|c| {
@@ -166,6 +167,9 @@ impl Store {
             }
             c.execute("DELETE FROM grant_secrets WHERE grant_id = ? AND kind = 'access' AND expires_at < ?", params![grant_id, now])?;
             c.execute("INSERT INTO grant_secrets (hash, grant_id, kind, expires_at, created_at, read_only) VALUES (?, ?, 'access', ?, ?, ?)", params![hash(&access), grant_id, now + ACCESS_TTL_MS, now, read_only])?;
+            if old {
+                with_the_old_credential(c, &hash(&access), now)?;
+            }
             c.execute("UPDATE oauth_clients SET last_used_at = ? WHERE id = ?", params![now, client_id])?;
             Ok::<_, Error>(())
         })?;

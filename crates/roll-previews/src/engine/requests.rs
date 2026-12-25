@@ -572,9 +572,9 @@ impl Engine {
 
     /// A note on a change's preview was said, answered or resolved: with the project's `notes`
     /// rule on, the preview reports again at once, so `roll/notes` and roll's blocker count it
-    /// (no poll; a preview of no change has neither).
+    /// (no poll; a preview of no change has neither), as it does while the rules can't be read.
     pub(crate) async fn notes_moved(&self, r: Row) {
-        if r.change_id.is_some() && self.store.settings(&r.project_id).is_ok_and(|s| s.notes != crate::settings::NotesRule::Off) {
+        if r.change_id.is_some() && self.store.settings_to_show(&r.project_id).is_ok_and(|s| s.notes != crate::settings::NotesRule::Off) {
             self.report(r).await;
         }
     }
@@ -929,7 +929,9 @@ impl Engine {
             // (its slots, its TTLs).
             self.want(&project.id);
             let rows = self.store.rows(Some(&project.id))?;
-            let s = self.store.settings(&project.id)?;
+            // Rules that can't be read make no new preview and skip nobody; those there are still
+            // follow their branch, and the other projects' pushes go on.
+            let s = self.store.settings_to_show(&project.id)?;
             let bot = p.pull.as_ref().and_then(|pl| pl.author.as_deref()).is_some_and(|a| crate::glob::any(&s.skip_authors, a)) && says != Some(true);
             // A bot's own branch push (its pusher a `skip_authors` glob matches), before any pull
             // request: no preview to make and take back. A preview someone else's push made stays.
@@ -992,6 +994,9 @@ impl Engine {
                                 x.head = sha.clone();
                                 x.last_active_at = now;
                                 x.next_at = 0;
+                                // What kept the head before it from starting is said again if it
+                                // keeps this one too.
+                                x.error = None;
                                 if matches!(x.state, State::Ready | State::Sleeping | State::Failed) {
                                     x.state = State::Updating;
                                 }

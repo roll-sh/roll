@@ -508,13 +508,36 @@ pub(crate) fn session_row(r: &code_sql::Row<'_>) -> code_sql::Result<SessionRow>
 /// turn acting for that person), and roll itself (`Caller::Admin`: the stream and events, which
 /// send each chat to its person alone). Nobody else, not even the bot owner's admins.
 pub(crate) fn reads_chat(caller: &Caller, s: &SessionRow) -> bool {
-    let person = s.subject_id.as_str();
+    reads_chat_with(caller, &s.subject_id, &s.bot_id)
+}
+
+/// [`reads_chat`], of `person`'s chat with the bot `bot_id`.
+pub(crate) fn reads_chat_with(caller: &Caller, person: &str, bot_id: &str) -> bool {
     match caller {
         Caller::Admin => true,
-        Caller::Owner { bot: Some(b), .. } => b.bot.id == person || (b.bot.id == s.bot_id && b.principal.as_deref() == Some(person)),
+        Caller::Owner { bot: Some(b), .. } => b.bot.id == person || (b.bot.id == bot_id && b.principal.as_deref() == Some(person)),
         Caller::Owner { id, .. } => id == person,
         _ => false,
     }
+}
+
+/// Whether `caller` reads the session `s` on a subject in `repo`: whoever reads the repo, a chat its
+/// person. The one place that decides it, for the stored session and for its live text
+/// (`agents::reads`): a rule that keeps a bot's answers to fewer people goes here.
+pub(crate) fn reads_session(caller: &Caller, s: &SessionRow, repo: Option<&RepoRow>) -> bool {
+    match repo {
+        Some(r) => Code::can_read(caller, r),
+        None => s.subject_kind != "chat" || reads_chat(caller, s),
+    }
+}
+
+/// Whether `caller` reads a session whole, as the agents stream sends it (its steps' output and work
+/// log are the bot owner's members'). `None`: there's no such session.
+pub(crate) fn may_read_session(code: &Code, caller: &Caller, session: &str) -> Result<Option<bool>> {
+    let Some(s) = code.db.sql().query_row(&format!("SELECT {SESSION_COLS} FROM bot_sessions WHERE id = ?"), [session], session_row).optional()? else { return Ok(None) };
+    let Some(b) = super::bot_by_id(code.db.sql(), &s.bot_id)? else { return Ok(None) };
+    let subject = subject_of(code, &s.subject_kind, &s.subject_id)?;
+    Ok(Some(Code::bot_member(caller, &b.owner_id) && reads_session(caller, &s, subject.as_ref().map(|(r, _)| r))))
 }
 
 /// `SessionSummary`, or `None` when `caller` can't read its subject's repo (a chat: when it isn't
@@ -523,10 +546,12 @@ pub(crate) fn summary_json(code: &Code, caller: &Caller, b: &BotRow, s: &Session
     // When this record was read, before any of it is: of two, the later read is the newer record
     // (`updated_at` is in seconds and doesn't move with a step or a report).
     let as_of = now_ms();
-    let subject = match subject_of(code, &s.subject_kind, &s.subject_id)? {
-        Some((r, v)) if Code::can_read(caller, &r) => v,
-        Some(_) => return Ok(None),
-        None if s.subject_kind == "chat" && !reads_chat(caller, s) => return Ok(None),
+    let found = subject_of(code, &s.subject_kind, &s.subject_id)?;
+    if !reads_session(caller, s, found.as_ref().map(|(r, _)| r)) {
+        return Ok(None);
+    }
+    let subject = match found {
+        Some((_, v)) => v,
         None if s.subject_kind == "chat" => json!({ "kind": "chat", "id": null, "repo": null, "number": null, "title": "Chat" }),
         None => json!({ "kind": s.subject_kind, "id": s.subject_id, "repo": null, "number": null, "title": "" }),
     };
@@ -760,7 +785,8 @@ fn turns_query(code: &Code, session_id: &str, only: Option<&str>, page: Page) ->
         },
     )?;
     rows.reverse();
-    let machine: Option<String> = code.db.sql().query_row("SELECT machine_id FROM bot_sessions WHERE id = ?", [session_id], |r| r.get(0)).optional()?.flatten();
+    let (machine, chat): (Option<String>, bool) =
+        code.db.sql().query_row("SELECT machine_id, subject_kind = 'chat' FROM bot_sessions WHERE id = ?", [session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|mut t| {
@@ -791,6 +817,10 @@ fn turns_query(code: &Code, session_id: &str, only: Option<&str>, page: Page) ->
             let id = t["id"].as_str().unwrap_or_default().to_string();
             t["actions"] = json!(super::manage::actions_of(code, &id));
             t["exchanges"] = json!(super::exchanges::sent_by(code.db.sql(), &id).unwrap_or_default().iter().map(|x| super::exchanges::exchange_json(code, x)).collect::<Vec<_>>());
+            // Only a chat is its person's alone: a change or an issue is read by others too.
+            if !chat {
+                super::exchanges::unsaid(&mut t);
+            }
             if let Some(steers) = t["steers"].as_array_mut() {
                 for s in steers.iter_mut() {
                     let by = s["by"].as_str().map(|b| code.owner_name_of(b));

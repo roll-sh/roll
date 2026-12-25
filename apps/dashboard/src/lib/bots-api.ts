@@ -614,7 +614,8 @@ export interface BotRequest {
 }
 /** `BotRequest.manage`: what a bot asks the person to let it do, by handles. */
 export interface ManageRequest {
-  action: "delete" | "access" | "can_lead";
+  /** Also `routine.standing` and `routine.confirm` (§5.12), and any a later roll adds: the title and body say those. */
+  action: "delete" | "access" | "can_lead" | (string & {});
   /** The bot it would change (its handle when it was asked, once it's gone). */
   bot: string | null;
   /** The bot that asks. */

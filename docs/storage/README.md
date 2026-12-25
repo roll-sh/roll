@@ -191,6 +191,12 @@ created:
   the parent after the branch was created don't show up in the branch.
 - **It's billed for what it adds.** That's the objects it writes, plus parent objects it keeps
   alive after the parent overwrote or deleted them. Inherited objects stay billed to the parent.
+- **It's as public as its parent, unless that has a bucket policy.** Then the branch starts private.
+  A file that was made public itself stays public. What the policy denies holds in the branch too, what
+  it allows doesn't come along. To open the branch: `roll storage update assets-pr-42 --public`, or
+  give it a policy of its own.
+- **Rules that name the parent don't name the branch.** A `Deny` on `arn:aws:s3:::assets/*` in a
+  user's own policy says nothing about `assets-pr-42`: write `arn:aws:s3:::assets*` to have both.
 - **The parent can't be deleted first.** A bucket with branches can't be deleted until its
   branches are.
 

@@ -331,6 +331,27 @@ impl Engine {
         Ok(())
     }
 
+    /// `r`'s project's rules couldn't be read (`why`): nothing of it is copied, masked or started,
+    /// and it says so ([`crate::RULES_UNREAD`]), once a head. What it already has stays as it is:
+    /// one that's up goes on running. They're read again in a minute.
+    async fn rules_unread(&self, r: &Row, why: &crate::Error) -> anyhow::Result<()> {
+        warn!(preview = %r.id, project = %r.project_id, error = %why, "previews: nothing is copied or started by rules that can't be read");
+        let again = self.store.now_ms()? + RULES_UNREAD_AGAIN_MS;
+        let row = self.store.update(&r.id, |row| {
+            if !matches!(row.state, State::Ready | State::Sleeping) {
+                row.state = State::Failed;
+            }
+            row.attempts = 0;
+            row.next_at = if row.generation == r.generation { again } else { 0 };
+            row.error = Some(crate::RULES_UNREAD.into());
+        })?;
+        if r.error.as_deref() != Some(crate::RULES_UNREAD) {
+            self.store.log(&r.id, crate::RULES_UNREAD)?;
+            self.report(row).await;
+        }
+        Ok(())
+    }
+
     /// No browser runs beside a preview where `r`'s project's code runs (`can`): nothing is
     /// taken at its head, and its activity says what that leaves out, once.
     /// `closed`: a browser runs here, as a task of its own with the internet, which never loads
@@ -536,7 +557,6 @@ impl Engine {
     }
 
     pub(super) async fn converge(&self, r: &Row) -> anyhow::Result<()> {
-        let s = self.store.settings(&r.project_id)?;
         // A fork's head waits for a writer's approval; nothing of it runs meanwhile.
         if let Some(change) = &r.change_id {
             let Some(c) = self.source.change(change).await? else {
@@ -559,6 +579,12 @@ impl Engine {
             self.store.update(&r.id, |row| row.next_at = if row.generation == r.generation { SETTLED } else { 0 })?;
             return Ok(());
         }
+        // Never "no rules". Any other error (the database's) fails this round and is tried again,
+        // as everywhere.
+        let s = match self.store.settings(&r.project_id) {
+            Err(e @ crate::Error::RulesUnread { .. }) => return self.rules_unread(r, &e).await,
+            read => read?,
+        };
         // A head that may run, under rules what runs it here can't keep (code held to roll's
         // products where no network can be closed: `egress` saved before it was refused at save,
         // or `egress_forks`' default for an approved fork): nothing of it starts. What can keep
@@ -1540,8 +1566,18 @@ impl Engine {
                 return false;
             }
         };
+        // The project's rules, read once: what isn't known (whether its code is held, what its
+        // screenshots hide) is never taken for the defaults. Asked again after the next pass.
+        let rules = match self.store.settings(&r.project_id) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(preview = %r.id, error = %e, "previews: reading the project's rules (its screenshot waits)");
+                self.shots_wanted.lock().insert(r.id.clone());
+                return false;
+            }
+        };
         // A browser task of its own never loads the pages of code held to roll's products.
-        let held = can.browser && self.store.settings(&r.project_id).is_ok_and(|s| !s.browser_for(&can, r.trusted));
+        let held = can.browser && !rules.browser_for(&can, r.trusted);
         if !can.browser || held {
             self.say_no_browser(r, &can, held);
             let _ = self.store.set_screenshot_tried(&r.id, r.build());
@@ -1549,11 +1585,10 @@ impl Engine {
         }
         // A browser that's a task of its own takes Chromium's run only (below).
         let apart = Some(&can).filter(|c| !c.browser_beside);
-        let (mut entries, mut hide, widths, openapi, endpoints, mut states, browsers, storybook, modes) = self
-            .store
-            .settings(&r.project_id)
-            .map(|s| (s.checks.pages, s.checks.hide, s.checks.widths, s.checks.openapi, s.checks.endpoints, s.checks.states, s.checks.browsers, s.checks.storybook, s.checks.modes))
-            .unwrap_or_default();
+        // In Chromium, and in each other engine the project asks for (`checks.flow_browsers`).
+        let engines = super::flows::flow_engines(&rules);
+        let c = rules.checks;
+        let (mut entries, mut hide, widths, openapi, endpoints, mut states, browsers, storybook, modes) = (c.pages, c.hide, c.widths, c.openapi, c.endpoints, c.states, c.browsers, c.storybook, c.modes);
         // The month's budget spent under `budget_action: "sleep"`: the other browsers' runs and
         // the flows' replays wait (the run in Chromium is what its reviews and checks read).
         let budget_spent = self.budget_spent(&r.project_id);
@@ -1659,8 +1694,6 @@ impl Engine {
             let _ = self.store.set_runtime_fact::<String>(&r.id, super::budget::SKIPPED, None);
             flows
         };
-        // In Chromium, and in each other engine the project asks for (`checks.flow_browsers`).
-        let engines = self.flow_engines(r);
         let flow_keys: Vec<String> = flows.iter().flat_map(|f| std::iter::once(None).chain(engines.iter().map(|e| Some(e.as_str()))).flat_map(|e| f.pages_in(e))).collect();
         let own_keys: Vec<String> = own_keys.into_iter().chain(flow_keys.iter().cloned()).collect();
         let ran_flows = flows.clone();
@@ -2881,8 +2914,18 @@ impl Engine {
         // The project's teardown, once, at a head the preview ran, while what it made is still
         // there. A failure is logged and the preview goes regardless (Heroku's `pr-predestroy`).
         if let Some(head) = self.store.ran_head(&r.id)? {
-            let s = self.store.settings(&r.project_id)?;
-            if let Some(job) = &s.teardown {
+            let rules = match self.store.settings(&r.project_id) {
+                // It goes all the same, saying what wasn't done.
+                Err(crate::Error::RulesUnread { .. }) => {
+                    let e = "its project's preview rules can't be read, so a teardown job they name didn't run";
+                    warn!(preview = %r.id, "previews: {e}");
+                    self.store.log(&r.id, e)?;
+                    self.store.set_teardown_error(&r.id, e)?;
+                    None
+                }
+                read => Some(read?),
+            };
+            if let Some(s) = rules && let Some(job) = &s.teardown {
                 let at = Row { runs: Some(head), ..r.clone() };
                 let ran = async {
                     let vars = self.preview_vars(&at, &s).await?;
@@ -2935,7 +2978,7 @@ impl Engine {
         // A Git URL service's pull request too, unless another project's preview of it speaks
         // now (it carries the comment on; saying this one went could land after it).
         let hands_over = matches!(self.refresh_voice(r), Ok((_, false)));
-        if !hands_over && let Ok(s) = self.store.settings(&r.project_id) {
+        if !hands_over && let Ok(s) = self.store.settings_to_show(&r.project_id) {
             self.report_on_git(&view, &s, Some(teardown.as_deref())).await;
         }
         // What it cost this month stays counted against the project's budget.
@@ -2956,7 +2999,7 @@ impl Engine {
     }
 
     pub(super) async fn report(&self, row: Row) {
-        let Ok(s) = self.store.settings(&row.project_id) else { return };
+        let Ok(s) = self.store.settings_to_show(&row.project_id) else { return };
         // Who speaks for a Git URL service's branch as of now: another project's preview of it
         // stays on its own sheet (`report_on_git`).
         let _ = self.refresh_voice(&row);
@@ -3052,7 +3095,10 @@ impl Engine {
             }
         }
         let Ok(Some(pull)) = self.store.git_pull(&p.id) else { return };
-        if !s.github.comment {
+        // Rules that can't be read post nothing new, but a comment that's there goes on saying how
+        // the preview is, and that it went.
+        let edits = || comment_id.is_some() && matches!(self.store.settings(&p.project), Err(crate::Error::RulesUnread { .. }));
+        if !s.github.comment && !edits() {
             return;
         }
         // Its repository, as roll apps named it in the pull request's page: the comment's number
@@ -3079,14 +3125,16 @@ impl Engine {
 impl Engine {
     /// The project roll code's `POST …/preview` makes a change's preview in, as `(id, name)`: of
     /// the projects with previews on that stand for `kind r#ref` (`Workspace::trusts`), the one
-    /// that has had it on its canvas longest, then by id.
+    /// that has had it on its canvas longest, then by id. One whose rules can't be read is
+    /// neither on nor off: it still speaks, and making the preview says why it can't (never another
+    /// project's preview, or a plain one by no rules, in its place).
     pub fn speaker(&self, kind: roll_workspace::Kind, r#ref: &str) -> Option<(String, String)> {
         self.workspace
             .projects_of(kind.as_str(), r#ref)
             .ok()?
             .iter()
             .filter_map(|id| self.workspace.get(roll_workspace::Scope::All, id).ok())
-            .filter(|p| self.workspace.trusts(p, kind, r#ref) && self.store.settings(&p.id).is_ok_and(|s| s.enabled))
+            .filter(|p| self.workspace.trusts(p, kind, r#ref) && self.store.settings(&p.id).map_or(true, |s| s.enabled))
             .filter_map(|p| p.resources.iter().find(|x| x.kind == kind && x.r#ref == r#ref).map(|x| (x.added_at, p.id.clone(), p.name.clone())))
             .min()
             .map(|(_, id, name)| (id, name))

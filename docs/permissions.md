@@ -336,7 +336,9 @@ endpoint for an hour's access token, rather than holding a long-lived token in a
   checkup's fix) gives it a new key, or a new
   secret shown once, keeping its id and rules. The old credential stops at once, and so do the
   tokens it got, unless `keep_old_for_s` (at most a week) keeps it working while the automation
-  moves over. A leaked old secret still revokes the client while it works.
+  moves over. What those tokens hold open (live events, a followed CI log; "What's open asks
+  again") ends with them, within about a minute, or when that while is over; what they hold open in
+  roll apps isn't asked about yet. A leaked old secret still revokes the client while it works.
 - **From the CLI:** `roll token client create <name> [rules] [--public-key ci.pub.pem]` (rules
   as `roll token create` takes them; the key an openssl PEM, Ed25519 or P-256, or a JWK; without
   one, roll makes a secret and shows it once), `roll token client list` and
@@ -394,7 +396,8 @@ roll token acting as that person, with no consent screen and no roll sign-in.
   connections take new rules in the same write, so narrowing it narrows every live token at once.
   `POST …/apps/{id}/rotate {public_jwk?, keep_old_for_s?}` gives it a new key, or a new secret
   answered once, keeping its client id and its people's connections; the old secret works up to a
-  week longer while the provider moves over, or stops now with every token its people hold.
+  week longer while the provider moves over, or stops now with every token its people hold and what
+  those hold open.
 - **Claude's auto-connect** (Claude's connector docs, "Enterprise Managed Auth"). Claude signs the identity assertion itself, under an issuer URL of the customer's Claude organization, and presents its Client ID Metadata Document as the client. Set-up and sign-in:
   - **Register Claude as an app** by its documents: `POST …/apps {name, rules, metadata: ["https://claude.ai/oauth/mcp-oauth-client-metadata", "…/confidential_client"], issuers?}` (`roll token enterprise app create Claude --claude`, or the form's "Claude's auto-connect"). It keeps an `ent_…` id of roll's, and roll makes no secret. Its people's connections are kept under that id: the documents' URL is also the client of people's own Claude connections (roll's consent screen), and those stay theirs, never touched by the app's rules or its removal.
   - **Who may vouch for it:** Claude's own issuer, and the trusted providers it names in `issuers` (`--issuer`, for an identity provider that runs Claude's auto-connect, "IdP-managed"). A provider trusted for other apps signs no one in to it.
@@ -425,7 +428,8 @@ roll token acting as that person, with no consent screen and no roll sign-in.
     - **Audited** as `express_setup`, with who approved (`by`).
 - **A leaked app secret** (an `rlc_` with its checksum, found by roll code's push scan or reported
   by GitHub's secret scanning) is revoked like any other: roll drops the secret, the one kept from
-  before a rotation, and every token the app's people hold, in one write, and audits it. The
+  before a rotation, and every token the app's people hold, in one write, and audits it. What those
+  tokens hold open ends within about a minute. The
   connections stay; the app signs in again once the operator rotates it (`leaked` in the listing
   says where it was found; a leaked secret is never kept through that rotation).
 - The access overview's "Enterprise sign-in" panel does all of this, and `roll token enterprise`
@@ -835,7 +839,11 @@ first, so they can't hide what runs, and anything that makes or changes credenti
 - NoSQL settings (`PATCH /v1/nosql/databases/{id}`): changing the masking policy (applied at read
   time for every role, so dropping it shows a reader raw values) or turning `read_only` off is
   `admin`, as roll previews' project settings are; its other settings are `write`.
-- Storage IAM: `Get…`, `List…`, `Simulate…` are `read`, the rest `admin`.
+- Storage IAM: `Get…`, `List…`, `Simulate…` and the credential report are `read`, the rest `admin`.
+  A call that answers a credential or sets one its caller knows needs `reveal` too, as
+  `POST /v1/storage/keys` does: an access key, a console password, an MFA device's seed, a SAML
+  provider's metadata, a signing certificate or an SSH key. So does an action roll doesn't list
+  (`roll-access/src/iam_actions.rs`).
 - git pushes (`POST /git/{owner}/{repo}/git-receive-pack`): from the ref updates at the start
   of the body (read without buffering the pack). Each update is one action: moving the repo's
   default branch, directly or through `refs/land/<default>` (which lands onto it), is `deploy`;
@@ -878,15 +886,14 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   code repo apps reads for the caller: a plan or an import of `repo`, a service built from
   `source: {kind: "repo"}` (made, or changed to it), each needs `read` on that repo, so no apps
   grant reaches a repo's code, head, stack or `roll.toml` by itself. When that decides, the approval is about the linked
-  resource, so remembering it allows revealing that one (all of reveal on it, not only the link), and the route's own action on its resource too when that asked as well (the card names both);
-  when several linked resources aren't allowed outright, the approval names them all and is
-  approved once. Each linked resource's reveal is its own audit row.
+  resource, so remembering it allows revealing that one (all of reveal on it, not only the link), and the route's own action on its resource too when that asked as well (the card names both, whichever of them it's about: "One yes for several actions");
+  when several linked resources aren't allowed outright, the approval names them all. Each linked resource's reveal is its own audit row.
 - A roll secret another product writes or reads once as the caller is lent the same way:
   - **The routes:** search's admin password rotated into one (`POST …/password` with `secret: {environment, path?, project?}`, `write`; the project left out is the one the cluster is on), and roll apps' Cloudflare or DigitalOcean token for writing a domain's records (`POST …/domains/{host}/configure` with `cloudflare_token: "roll://[PROJECT@]ENV[/folder]/KEY"`, or `digitalocean_token` with `provider: "digitalocean"`: `reveal` on its folder, read once with `Secrets::use_once`; the project left out is the service's; `route53` and `clouddns` read no secret).
   - **What's checked:** `write` (or `reveal`) on that folder as roll secrets decides it, protected environments included. The environment and path are checked as roll secrets names them, so a pattern like `prod*` is refused rather than remembered as a wildcard.
   - **An approval** names that folder, even when the route's own action asks too. Remembering it allows that folder and its subfolders in that environment (a folder's rule reaches every folder under it). `/`, the default, is the whole environment, so a secrets approval at the root (or naming no folder) is remembered for 8 hours at most, and the approval screen offers only that. A secret lent to another product's route names its key (apps' DNS token as `roll://production/CF_TOKEN`, search's rotated password's `key`): the rule handed to the product and the one remembering its approval reach that key name only (`keys`), in that folder and the folders under it (a folder's rule reaches them), so a lend at the root is remembered for that key name across the environment, 8 hours at most there, and another key asks again. One naming no key at the root is approved once only (remembered, every later call would reach every key there). Reading the folder to find the secret stays the folder's. The card names the lent key. A folder has one spelling, roll secrets' (`/api/` is `/api`, `roll_secrets_ref::folder` for both): one secrets would refuse (`//`, `/a//b`, `.` or `..`) is refused at the gate before anyone is asked, a rule's `paths` read `/api/` as `/api` and refuse the rest, and anything deciding the whole environment counts `/` spelled with more slashes as the root. A rule stored with `//` before that reaches no folder. The folder is the one the request reads: `?path=` for most routes (a batch's items may each name their own, which roll secrets checks again one by one), the body's `path` for resolving, comparing and importing a `.env` (absent is `/`), a share's `from.path` beside its `from.environment` (the share's environment too, as a path names others'), and an import source's own `path`. An import with `replace` (deleting the folder's keys the file lacks) needs `delete` and `write`. A body the gate decides from must be the JSON object (or, for imports, the array) the route reads: a product parsing into a typed struct would take an array field by field, where the gate reading by name sees nothing.
   - **The grant the product gets** carries one exact rule (that folder: `write` or `reveal`) for this request, plus `read` on that folder whenever the action passes, allowed outright or approved, since the product reads the version back. roll secrets checks the caller again inside, and nothing else in the project opens.
-  - **A remembered approval** keeps to what it named. When the route's own action asked too (admin on the cluster), the card names both ("write secrets prj_… in production:/ai, and admin search cl_…"), and remembering keeps both. What the approval covers is recorded when the gate asks (the approval's `also`), never worked out again from the token at approval time, so a later approval never remembers more than it asked. That route's own rule is skipped when the token's rules, temporary ones included, allow it already, and remembering is refused when roll's policy asks again for it. A route whose action its body decides records none.
+  - **A remembered approval** keeps to what it named. When the route's own action asked too (admin on the cluster), the card names both ("write secrets prj_… in production:/ai, and admin search cl_…"), and remembering keeps both. What the approval covers is recorded when the gate asks (the approval's `also` and `also_more`), never worked out again from the token at approval time, so a later approval never remembers more than it asked. That route's own rule is skipped when the token's rules, temporary ones included, allow it already, and remembering is refused when roll's policy asks again for it. Something new, which has no id yet, is named and never remembered.
   - **A secret a product keeps following needs `reveal` allowed outright.** That covers an inference endpoint keyed by a secret (its sync) and a bound `roll://` reference: either is checked again as its maker at every use, so an approval can't stand in for it.
 - **A deploy writes roll secrets as its caller** (roll apps' env store, docs/apps/README.md, "roll
   secrets as the env store"). A deploy or redeploy a token or a person starts moves the
@@ -918,7 +925,9 @@ first, so they can't hide what runs, and anything that makes or changes credenti
 - Copying another environment's values is reading them: a row with `copies_from` (apps' `PUT
   …/environments/{env}` and its `variables_from`, secrets' `POST …/environments/{env}/promote` and
   its `?from=`) also needs `reveal` on the same resource in the environment the body or query
-  names, and the request gets the weaker of the two decisions. When the copy decides, the approval
+  names, and the request gets the weaker of the two decisions. A person's token needs its person's
+  session to reveal it there too (docs/members.md), and a bot's turn the token that asked it. When
+  the copy decides, the approval
   is about the environment and folder copied from, so remembering it allows exactly that. A query
   parameter the gate decides from (`?path=`, `?from=`) must appear once: a repeated one is
   `400 repeated_parameter`, since the product could read another copy of it.
@@ -1042,7 +1051,9 @@ action its route is: adding an agents machine (`token`, `rlm_…`) or an install
 `rli_…`, one exchange makes a machine and its token), an owner token (`rlc_…`), a review app's
 token and secret (made or rotated), a repo webhook's generated secret, an automation's webhook
 secret when it's saved, and an apps deploy hook's `path` (`rlk_…`). Without `reveal` an `admin`
-grant does the work and gets the credential as `"[redacted]"`. Decided 2026-12-12, after a grant
+grant does the work and gets the credential as `"[redacted]"`. So do storage's app settings
+(`PUT /v1/storage/api/auth`), whose answer holds the app keys. Asking for the CDN Worker's keys
+(`GET /v1/storage/cdn/worker?secrets=true`) is refused without `reveal`. Decided 2026-12-12, after a grant
 with agents `admin` and `reveal` denied got an install code in the clear. roll-access's
 `every_credential_answered_is_revealed` holds every such route (`CREDENTIAL_ANSWERS`) to it, or
 to a reason it needn't: a token made with a token is within its maker's rules, an invite link
@@ -1609,7 +1620,8 @@ was to audit every grant.
   product takes the items it names out of a list of it (a list is refused whole only by an entry
   about every resource), and an entry about `reveal` takes credentials out of answers, as a
   narrower rule would; the product's own second checks through the grant
-  (`roll_auth::OtherIndex`, `Reach`) are held too. An admin's session is held on the request's
+  (`roll_auth::OtherIndex`, `Reach`, `Capable`) are held too, so a route that also answers a new
+  password doesn't (and is refused to an admin signed in, whom the product asks nothing). An admin's session is held on the request's
   own resource, a copy's source and a link's credentials, and a `reveal` entry takes credentials
   out of its answers; a list an admin reads isn't filtered (only an entry about every resource
   refuses it). A route that answers across environments or
@@ -1918,6 +1930,28 @@ secrets:reveal@production=2`, the overview's "Require several approvers…"):
   Left-out `actions` or `environments` mean all; a request about no one environment is covered
   (the stricter reading). The names match roll secrets' protected environments, whose change
   requests count approvals the same way.
+- A header or a field that makes a request `admin` doesn't take away what it was: a deploy with
+  `X-Roll-Override: 1`, an environment's change that lifts or shortens a freeze, or a landing with
+  `bypass` needs `admin` and `deploy` (or `write` outside production), so a rule, a guardrail or
+  `agents_ask` about deploys holds it too. Stopping deploys is never harder than `admin`: a change that
+  only sets a freeze, or makes one longer, isn't held as a deploy, whatever the policy says about them.
+- **One yes for several actions.** One approval covers everything the request asks about: its own
+  actions, a resource it links, a secret it hands over, the environment it copies from. It names
+  each ("deploy and admin apps svc_…", "write apps svc_…, and reveal postgres prj_…"), in its
+  `summary`, and as the exact rule for each beside the first (`also`, and `also_more` when there are
+  several); a request that needs more than 50 others is refused (400 `asks_too_much`). Every rule
+  covering any of them is a gate, and a person named in two counts for both. It waits as long as the
+  shortest of those rules says, takes a fresh second factor when any of them does, and is approved
+  once each time when a rule covers any. A yes is held to this again when it's used: one that names
+  less than the request needs, or that fewer people gave, or gave without the factor it takes (asked
+  or approved by an older server), asks again, or answers `approval_short` to a request that was
+  waiting for it (also when the token's rules or `agents_ask` came to ask about more meanwhile). What
+  the policy has agents ask about first (`agents_ask`) is named with the rest, also what they link,
+  lend or copy. The product is told all of it for that one request, on whichever node it runs: roll
+  secrets asks the grant again about every environment it copies from.
+- A body that deletes as well as writes needs both the same way: a bulk with one deleting line among
+  others, an update by query with a script, a retention change of a stream, a topic or an index, a
+  Redis script, CQL that inserts and drops. One that only deletes needs `delete` alone.
 - Who counts: with `approvers` left out, the people the operator chose: roll's admin accounts, and
   the accounts the operator linked to chat approvers ("Approvals in chat"), while they can sign in;
   never any other signed-in person, who may be another tenant's. One function decides it for a
@@ -3075,7 +3109,22 @@ presented), the request limit, and an approval's wait. So a `yes` here is the ga
 yes; the live request can still be refused for one of those. A product's pre-check
 (`Access::acting_may`, roll apps' rollback with its data) decides this way too, as an agent's when
 the request it acts for was one (`roll_auth::AgentCall`), and the call it then makes still goes
-through the gate.
+through the gate. So does what's asked every minute about a token that has something open
+(`Access::would_let_in`; "What's open asks again"), which reads the `ip_allow` too, and the secret it
+was opened with (one that was rotated away is a no, and so is an access token whose client has a new
+credential since): a no ends it, and an ask does unless a person said yes when it opened, or it's for
+a quota or unusual behaviour. That yes was for opening it: one "for 1 hour" doesn't end what was
+opened in that hour. A token past its own end is told apart (`LetIn::RanOut`, with when that was),
+and only when nothing else is wrong with it: its rules, its person, its addresses and the token it
+was exchanged from are asked as if it hadn't ended.
+
+A lookup that fails is neither a no nor a wrong project. When the product couldn't say which project
+a resource is in, what an environment is or whether it's protected, the gate answers 503
+`unavailable` unless the rules allow the request whatever the answer, and a client tries again.
+Here too: these decisions are an error then, not a refusal. Roll apps doesn't say so yet when it
+couldn't: theirs reads as unknown, so a rule that asks for unprotected ones doesn't match, and the
+request is refused. An id with a NUL in it
+(`%00`) is nobody's, and isn't looked up.
 
 Decided 2026-12-03 (the safest choice each time):
 
@@ -3245,7 +3294,7 @@ SUB=$(roll token narrow --rules rules.json --minutes 20)   # the same, with ROLL
   its ancestors is (live, started, approved, not a decoy) and still covers its rules: a parent
   narrowed, expired or stopped any other way stops its children on their next request. Children of
   a machine client's or connection's grant follow the grant, not the access token they were
-  exchanged with: revoking one access token ends only it.
+  exchanged with: revoking one access token ends only it, and what it opened.
 - **Audit.** The exchange is a row on the parent's grant (`decision: exchange`, the child as its
   `resource`, `args: {child, created_by, rules, expires_at, depth}`, never a token); the child's own
   requests are rows on the child's grant, whose `created_by` names its parent. Ended children are
@@ -3400,6 +3449,16 @@ clocks between nodes), so a terminal opened within 30 seconds after a cut-off th
 person signed in (`sessions: false`) ends too: open it again. Each revoked grant gets an audit
 row naming who and why.
 
+What they have open in every other product (a page's live news, a followed log, a preview's port on
+a laptop) ends at once on the node that cut them off and within about a minute on every other
+("What's open asks again", below), or within that minute everywhere when their sessions were kept.
+
+Revoking one of a person's sessions, or their signing out, isn't this. It ends what was opened from
+that session, normally within about a minute ("What's open asks again"), but not a shell, a command,
+a tunnel, a dashboard terminal or a followed log in roll apps, nor what they opened from another session, with a token or over SSH. To
+end open shells too, cut the person off. Neither takes back what they copied: after removing
+somebody you don't trust, restart the services they had shells in and change their secrets.
+
 It answers `{user, ended: {tokens, connections, machine_clients, approvals, sessions?,
 upstream_sign_ins?, code_tokens?, machine_links?, chat_links?, ssh_keys?, apps_sessions?}, revoked: Grant[]}`
 (each `?` is there when this node runs what it counts; `apps_sessions` counts what ended on this
@@ -3409,6 +3468,54 @@ after everything else did; calling again finishes it. Their account stays on, so
 again and make new tokens: disable them (docs/accounts.md, "Offboarding") to keep them out. People
 in the dashboard lists each person's tokens and connections (`GET /v1/access/tokens?user=`) beside
 "Sign out and revoke everything"; the CLI is `roll access people revoke <user> --why …`.
+
+## What's open asks again
+
+The gate decides a request once, when it comes in. An answer that goes on (`text/event-stream`: a
+page's live news, a followed log, a terminal's screen) and a WebSocket outlive that, so about every
+minute the gate asks again whether it would still let in whoever opened them
+(`crates/roll-auth/src/stay.rs`, right inside the gate; `crates/rolld/src/stay.rs` answers). A no
+ends them, whichever product's they are.
+
+- **A person**: their session still works (not signed out, revoked, or past its end), from an
+  address their company allows, and their roles still reach the route. Roll code decides who reads a
+  repo or an owner's agents by itself, so it's asked by opening the same stream again as them. What
+  roll's admin opened ends when they aren't one any more, whatever they may still read: it shows
+  what an admin sees.
+- **A token or a connection**: it still works, with the secret it came with, from an address on its
+  list, and its rules, its person's and those of what it was exchanged from still reach the route.
+  A used up quota ends nothing, nor does the yes it was opened on having gone, nor an OAuth access
+  token's own hour. A token past its own end does.
+- **A token of roll code's own** (an owner's, a bot's), which goes past the gate: a stream it opened
+  is asked about by opening it again with the same token.
+- **A call** (anything but a GET: a tool's call over MCP, whose answer is a stream) mostly has an end
+  of its own. Only whether the session or the token still works is asked. A token that ran out in the
+  meantime ends it an hour after it began at the latest.
+- **No answer isn't a no**: it's asked again after 20 seconds. But three minutes after the last yes
+  it ends.
+- **The same thing open in several tabs is one question a minute**, for one person or token at one
+  address. The questions are spread over the minute: at most 8 at once on a node, and 2 to each other
+  node that owns what's asked about. So a node that hangs ends what only it can say, not what others
+  have open. While there's no place to ask, the last yes holds for ten minutes at most.
+
+An event stream just ends: a client that asks for it again, as the dashboard does, is told by the
+gate why not. A WebSocket says it in its last message, which `roll preview forward` and `swap`
+print. On several nodes the one the client is connected to asks about an event stream, and the one
+that holds a WebSocket about that.
+
+What isn't asked about here:
+
+- the workspace's live feed and the link of roll secrets' gateway, which ask by themselves
+  (docs/workspace.md, "The live feed"; docs/secrets.md);
+- roll apps' streams (a shell, a command, a tunnel, a dashboard terminal, a followed log), which end
+  by themselves or with their person's cut-off;
+- what a product's own credential opened: a queue's or Redis' over HTTP, a stream's API key, a
+  machine's link;
+- what a visitor of a preview or an app has open there, a WebSocket too: it never passes this gate;
+- the operator's own token, which only changes when rolld starts again;
+- an answer that only takes long: a file, a git clone, an image, an exported log. It has an end of its
+  own, so it's let go on. What's told apart is the answer's type: only `text/event-stream` and
+  WebSockets are asked about.
 
 ## Org admins
 
@@ -3807,7 +3914,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/tokens/{id}/networks` | access read | the networks it's been used from: `[{network, first_at, last_at}]`, newest first ("New networks") |
 | `GET /v1/access/tokens/{id}/tools` | access read | what an agent connected with it is offered over MCP: `{tools: [{name, title, product, read_only, destructive}], prompts, context_tokens}` (served by roll-mcp, which reads the token as the caller first); the token page shows it |
 | `GET /v1/access/tokens/{id}/tighten` | access read | `?days=` (1-90, 30): `{since, days, used: [{product, action, resource, count, last_at}], rules, narrower}`: its rules narrowed to what it used ("Tighten to what it used") |
-| `POST /v1/access/tokens/{id}/rotate` | access admin | `{keep_old_for_s?}`: a new secret with the same rules; the old one stops at once, or works that long (at most 604800, a week: Stripe's roll key); in its grace the old one calls products but manages no tokens (403 `rotated_secret` on `/v1/access`) → `{grant, token}`; not for OAuth connections |
+| `POST /v1/access/tokens/{id}/rotate` | access admin | `{keep_old_for_s?}`: a new secret with the same rules; the old one stops at once, or works that long (at most 604800, a week: Stripe's roll key), and what it holds open ends with it, within about a minute; in its grace the old one calls products but manages no tokens (403 `rotated_secret` on `/v1/access`) → `{grant, token}`; not for OAuth connections |
 | `GET /v1/access/approvals` | access read | newest first; `?state=` one of pending, approved, denied, expired, used (another is a 400), `?grant=<id>` (one token's), `?limit=` (at most 500) |
 | `GET /v1/access/approvals/{id}` | the grant that asked, or access read | an approval; `?wait=55` waits for a decision |
 | `GET /v1/access/approvals/decided` | any grant (its own), a person (their tokens'), the operator (all) | `{events, next}`: approvals decided after `?after=` (each decision's `seq`, given in the deciding write, so none is missed), oldest first, `?limit=` (at most 500); `?latest=1` answers only the newest place (not with `after`). Each says its `id`, `state`, `product`, `action`, `resource`, `tool`, `summary`, `decided_by` and `reason`, never the request's arguments. MCP Events' `access.approval` reads it |
@@ -3825,7 +3932,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PUT /v1/access/enterprise/idps` | operator | `{idps: [{issuer, jwks?, matching?, name?}]}` |
 | `POST /v1/access/enterprise/apps` | operator | `{name, rules, public_jwk?}`: 201 `{client_id, client_secret?}` (the secret once) |
 | `PATCH /v1/access/enterprise/apps/{id}` | operator | `{name?, rules?}`: the app as changed; its people's connections take new rules in the same write |
-| `POST /v1/access/enterprise/apps/{id}/rotate` | operator | `{public_jwk?, keep_old_for_s?}`: a new key, or a new `client_secret` answered once; the old secret works that long (at most a week) or stops now with every token its people hold |
+| `POST /v1/access/enterprise/apps/{id}/rotate` | operator | `{public_jwk?, keep_old_for_s?}`: a new key, or a new `client_secret` answered once; the old secret works that long (at most a week) or stops now with every token its people hold, and what those hold open ends within about a minute |
 | `DELETE /v1/access/enterprise/apps/{id}` | operator | remove an app, revoking its people's connections: `{revoked}` |
 | `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, max_rate_per_minute, max_tokens_per_person, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard, flow_guard_acts, unusual, reviews}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
 | `PUT /v1/access/policy` | operator | change them; a grant made, rotated, or whose rules, lifetime or addresses change, must fit (consent too). Removing or changing a guardrail, or `exempt_admins`, is the operator's own token's only (403 for an admin signed in) |

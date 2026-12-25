@@ -24,6 +24,9 @@ pub enum Subject {
     /// A stored grant by id, as its token would be decided now: its standing (revoked, expired,
     /// idle, a decoy), the tokens it was exchanged from, its temporary rules.
     Grant(String),
+    /// [`Subject::Grant`] past its own end, as if that hadn't come: what else holds it is as now
+    /// ([`Access::would_let_in`]).
+    PastEnd(String),
     /// Rules nobody holds yet, decided as a token made with them would be (`user`: a person's,
     /// held within their session). `ask_otherwise`: what they don't allow asks instead.
     Rules { rules: Scope, ask_otherwise: bool, user: Option<String> },
@@ -42,6 +45,9 @@ pub struct GateRequest<'a> {
     pub path: &'a str,
     pub headers: &'a axum::http::HeaderMap,
     pub body: Option<&'a Value>,
+    /// The body as it was sent, where the caller has it: a bulk's lines aren't JSON, and what it
+    /// does is read from them. `None` (a check): such a body does all it could.
+    pub raw: Option<&'a [u8]>,
     /// Made through roll's MCP server: the policy's agent guardrails and `agents_ask` hold it.
     pub agent: bool,
 }
@@ -163,6 +169,8 @@ pub(crate) struct Located<'a> {
     pub body: Option<&'a Value>,
     pub target: Target,
     pub action: Action,
+    /// What it is besides when a header or its body raised it to `admin` ([`Row::raised`]).
+    pub raised: Option<Action>,
     /// Its body's other needs, copies and lends are decided too. A replayed audit row is one
     /// check alone (each of a request's checks is its own row).
     pub whole: bool,
@@ -187,12 +195,12 @@ async fn blocking<T: Send + 'static>(a: &Arc<Access>, f: impl FnOnce(&Access) ->
 }
 
 impl Access {
-    /// Decide `req` for `subject` as the gate would at `at` (Unix ms): the rules' time windows for
-    /// then; what's held (expiry, temporary rules, memberships) as now. Read-only.
+    /// Decide `req` for `subject` as the gate would at `at` (Unix ms): its end, its temporary rules
+    /// and the rules' time windows for then; everything else as now. Read-only.
     pub async fn decide_as_gate(self: &Arc<Self>, subject: Subject, req: GateRequest<'_>, at: i64) -> Result<Decision> {
         let policy = self.policy_now();
         let with = With { policy: &policy, quotas: true, unusual: true, rules_of: None };
-        let held = match self.held(subject, code_sql::now_ms(), &with).await? {
+        let held = match self.held(subject, at, &with).await? {
             Ok(h) => h,
             Err(d) => return Ok(d),
         };
@@ -253,12 +261,18 @@ impl Access {
             Ok(l) => l,
             Err(d) => return Ok(d),
         };
-        self.judge(held, &loc, req.agent, at, with).await
+        let d = self.judge(held, &loc, req.agent, at, with).await?;
+        // As the gate: what couldn't be read about it is no reason to refuse, or to ask.
+        if d.outcome != Outcome::Allow && crate::evaluate::unread(&loc.target) {
+            return Err(Error::Code(503, "unavailable", crate::evaluate::UNREAD.into()));
+        }
+        Ok(d)
     }
 
     /// Who `subject` is, as the gate finds it; or the answer when that alone decides.
     pub(crate) async fn held(self: &Arc<Self>, subject: Subject, now: i64, with: &With<'_>) -> Result<std::result::Result<Held, Decision>> {
         let policy = with.policy;
+        let past_end = matches!(subject, Subject::PastEnd(_));
         let (scope, ask_otherwise, user, named, session) = match subject {
             Subject::Operator { admin: false } => return Ok(Err(Decision::said(Outcome::Allow, "the operator may do everything"))),
             // An admin signed in acts as the operator, held by the guardrails all the same:
@@ -274,7 +288,7 @@ impl Access {
                 let named = crate::store::Grant { rules: rules.clone(), kind: "token", ..Default::default() };
                 (rules, ask_otherwise, user, Some((named, Vec::new())), None)
             }
-            Subject::Grant(id) => {
+            Subject::Grant(id) | Subject::PastEnd(id) => {
                 let over = with.rules_of.map(|(t, r)| (t.to_string(), r.clone()));
                 let found = blocking(self, move |a| {
                     let mut g = a.store.get(&id)?;
@@ -283,7 +297,13 @@ impl Access {
                     {
                         g.rules = r.clone();
                     }
-                    let lineage = a.store.lineage_holds_with(&g, now, over.as_ref().map(|(t, r)| (t.as_str(), r)))?;
+                    // Those it was exchanged from end with it or later: asked about just before
+                    // it did, and revoked or suspended since they still count as that.
+                    let at = g.expires_at.filter(|_| past_end).map_or(now, |end| now.min(end - 1));
+                    let lineage = a.store.lineage_holds_with(&g, at, over.as_ref().map(|(t, r)| (t.as_str(), r)))?;
+                    if past_end {
+                        g.expires_at = None;
+                    }
                     Ok((g, lineage))
                 })
                 .await?;
@@ -365,7 +385,13 @@ impl Access {
         if let Err(why) = crate::evaluate::folder_from_body(row, &mut target, req.body) {
             return Ok(Err(Decision::deny(why)));
         }
-        let mut action = row.action_with(&method, &params, req.body, req.headers);
+        let mut action = match (row.act, req.raw) {
+            (catalog::Act::Raw(f), Some(b)) => f(b),
+            _ => row.action_with(&method, &params, req.body, req.headers),
+        };
+        // A body read as it came (a bulk's lines) that isn't here does all it could.
+        let sent = req.body.filter(|_| req.raw.is_none() && !matches!(row.act, catalog::Act::Raw(_))).map(Value::to_string);
+        let raised = crate::evaluate::raised(self, row, &method, &params, (req.body, req.raw.or(sent.as_deref().map(str::as_bytes))), req.headers).await;
         // A call of an upstream's pinned tool, as the gate decides it: at the pin's action, about the
         // value of its resource argument when it has one. One that isn't pinned stays the strongest.
         if let catalog::Act::Pinned(tool_param) = row.act
@@ -385,7 +411,7 @@ impl Access {
                 r.args = roll_auth::scope::Args::Checked(Arc::new(pin.met(arguments)));
             }
         }
-        Ok(Ok(Located { row, method, params, query: uri.query().map(str::to_string), body: req.body, target, action, whole: true }))
+        Ok(Ok(Located { row, method, params, query: uri.query().map(str::to_string), body: req.body, target, action, raised, whole: true }))
     }
 
     /// The decision itself, the request located: the rules, the guardrails, a person's session,
@@ -417,7 +443,7 @@ impl Access {
         let target = &loc.target;
         let mut action = loc.action;
         let asked = action;
-        let more: Vec<Action> = if loc.whole { row.needs_too.zip(loc.body).map(|(f, b)| f(b)).unwrap_or_default() } else { Vec::new() };
+        let more: Vec<Action> = if loc.whole { loc.raised.into_iter().chain(row.needs_too.zip(loc.body).map(|(f, b)| f(b)).unwrap_or_default()).collect() } else { Vec::new() };
         // The guardrails, as the gate holds the request: an admin's token passes them only when the
         // policy exempts admins; an agent's call meets the entries for agents too.
         let agent = agent && !session;
@@ -461,11 +487,14 @@ impl Access {
             }
         }
         let mut about: (&str, Option<String>) = (row.product, None);
+        // A copy from another environment decided: it's about that one alone.
+        let mut copies = false;
         if loc.whole {
-            if let Some((copied, _, _, r)) = crate::evaluate::copy_outcome(self, row, &loc.params, target, (loc.body, loc.query.as_deref()), &scope, Some(&guard)).await
-                && crate::evaluate::rank(copied) < crate::evaluate::rank(outcome)
+            if let Some(c) = crate::evaluate::copy_outcome(self, row, &loc.params, target, (loc.body, loc.query.as_deref()), &scope, Some(&guard)).await
+                && crate::evaluate::rank(c.outcome) < crate::evaluate::rank(outcome)
             {
-                (outcome, action, rule) = (copied, Action::Reveal, r);
+                (outcome, action, rule) = (c.outcome, Action::Reveal, c.rule);
+                copies = true;
             }
             let session_of = held.user.as_deref().filter(|_| session);
             // A bot's turn's grant: what it lends of roll code is the product's answer for the bot,
@@ -475,13 +504,14 @@ impl Access {
                 && (crate::evaluate::rank(l.outcome) < crate::evaluate::rank(outcome) || (!l.grants.is_empty() && l.outcome == outcome))
             {
                 (outcome, action, rule) = (l.outcome, l.action, l.rule);
-                about = (l.product, Some(l.id));
+                about = (l.product, Some(l.every));
             }
         }
         let route = format!("{} {}", row.method, row.route);
         // A person's token on a member product reaches only what their session does too (their
         // memberships now, and what they own), creates and what a request hands over from others
-        // included: the gate refuses the rest before any rule can ask, so it's a no here.
+        // or copies from another environment included: the gate refuses the rest before any rule can
+        // ask, so it's a no here.
         if held.person
             && !session
             && let Some(u) = held.user.clone()
@@ -491,7 +521,8 @@ impl Access {
             let own_create = matches!(target, Target::Create { project: None, .. }) && catalog::PERSON_OWN_UNPLACED.iter().any(|(m, r)| *m == loc.method && *r == row.route);
             let reaches = matches!(row.target, Tgt::AnyGrant | Tgt::List { .. } | Tgt::Product) || own_create || within.outcome(target, asked) == Outcome::Allow;
             let lends = !loc.whole || crate::evaluate::lend_outcome(self, row, &loc.params, loc.body, target, &within, true, held.user.as_deref(), None, None).await.is_none_or(|l| l.outcome == Outcome::Allow);
-            if !reaches || !lends {
+            let copies = !loc.whole || crate::evaluate::copy_outcome(self, row, &loc.params, target, (loc.body, loc.query.as_deref()), &within, None).await.is_none_or(|c| c.outcome == Outcome::Allow);
+            if !reaches || !lends || !copies {
                 return Ok(Decision {
                     product: Some(row.product.to_string()),
                     action: Some(asked),
@@ -580,7 +611,9 @@ impl Access {
                 Target::One(r) => r.environment.clone(),
                 _ => None,
             };
-            if policy.agent_asks(about.0, action, env.as_deref(), Some(at)) {
+            let others = more.iter().copied().filter(|_| about.1.is_none());
+            if let Some(a) = std::iter::once(action).chain(others).find(|a| policy.agent_asks(about.0, *a, env.as_deref(), Some(at))) {
+                action = a;
                 outcome = if row.never_asks { Outcome::Deny } else { Outcome::Ask };
                 why = Some(if row.never_asks { "roll's policy asks a person first when an agent does this (agents_ask), and this list never asks: refused" } else { "roll's policy asks a person first when an agent does this (agents_ask)" }.into());
             }
@@ -609,6 +642,16 @@ impl Access {
                     outcome = Outcome::Ask;
                     why = Some(format!("would ask: {}", crate::unusual::why(&open)));
                 }
+            }
+        }
+        // Asked at the action an approval rule is about, as the gate asks it.
+        if outcome == Outcome::Ask && about.1.is_none() && !copies {
+            let env = match target {
+                Target::One(r) => r.environment.as_deref(),
+                _ => None,
+            };
+            if let Some(a) = std::iter::once(asked).chain(more.iter().copied()).filter(|a| policy.gated(about.0, a.as_str(), env)).max() {
+                action = a;
             }
         }
         // What a path resolves to (an endpoint's project, a replica's database) only for what the

@@ -139,13 +139,18 @@ pub(crate) fn event_of(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<A
 }
 
 fn event_row(r: &Row<'_>) -> code_sql::Result<AutomationEvent> {
+    let (source, kind): (String, String) = (r.get(1)?, r.get(2)?);
+    let mut data = serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null);
+    if source == "code" {
+        crate::bots::exchanges::unsaid_event(&kind, &mut data);
+    }
     Ok(AutomationEvent {
         id: AutomationEventId(r.get(0)?),
-        source: r.get(1)?,
-        kind: r.get(2)?,
+        source,
+        kind,
         key: r.get(3)?,
         at: r.get::<_, i64>(4)?.max(0) as u64,
-        data: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+        data,
         automation: r.get::<_, Option<String>>(6)?.map(AutomationId),
     })
 }

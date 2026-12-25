@@ -436,6 +436,10 @@ pub struct PreviewPostgres {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PreviewRedis {
     pub db_id: String,
+    /// The database it's a copy of (roll code's own previews; none in a record from before
+    /// 2026-12-24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

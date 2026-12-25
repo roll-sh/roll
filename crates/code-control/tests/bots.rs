@@ -4412,6 +4412,71 @@ async fn a_bot_asks_another_and_gets_its_answer_once() {
     assert_eq!(home.sent("bot.start").iter().filter(|c| matches!(&c.1, Command::BotStart { title, .. } if title.starts_with("@fix "))).count(), 2, "the answer comes once");
 }
 
+/// §5.10: what a bot working on a change asks another, and what it's answered, stays in the asker's
+/// own chats. Nobody who reads the change, a visitor of a public repo among them, sees a word of it:
+/// not in its session, its webhooks or a delivery kept from before.
+#[tokio::test]
+async fn what_bots_say_to_each_other_isnt_on_the_change() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.teammate("fix", &home).await;
+    let web = "/v1/code/repos/acme/web";
+    assert_eq!(w.a.req("PATCH", web, Some(json!({ "visibility": "public" })), A).await.0, StatusCode::OK);
+    let (s, hook) = w.a.req("POST", &format!("{web}/webhooks"), Some(json!({ "url": "https://hooks.invalid/x", "events": ["bot"] })), A).await;
+    assert_eq!(s, StatusCode::CREATED, "{hook}");
+    let hook = hook["webhook"]["id"].as_str().unwrap().to_string();
+    let (change, session) = w.mention("ana", "@fix make the retry loop safe").await;
+    let (thread, _, token) = home.start_of("fix", 1).await;
+    let (s, x) = w.send_to(&token, "fix", "rev", "ask", "Is it safe? canary-ask").await;
+    assert_eq!(s, StatusCode::CREATED, "{x}");
+    w.report_as("fix", &session, &token, "Asked @rev; I'll go on once it answers.").await;
+    home.finish(&thread, 1, "completed");
+    let (rev_thread, _, rev_token) = home.start_of("rev", 1).await;
+    let chat = w.chat_with_until("ana", "rev", "rev's turn in Ana's chat", |v| v["turns"][0]["state"] == "running").await;
+    w.report_as("rev", chat["id"].as_str().unwrap(), &rev_token, "It backs off. canary-answer").await;
+    home.finish(&rev_thread, 1, "completed");
+    // The bot that asked has the answer, and Ana reads both sides in her chat with the other one.
+    let (_, prompt, token) = home.start_of("fix", 2).await;
+    assert!(prompt.contains("canary-ask") && prompt.contains("canary-answer"), "{prompt}");
+    let (s, own) = w.a.req("GET", "/v1/code/agents/acme/bots/fix/exchanges", None, Some(&token)).await;
+    assert_eq!((s, own[0]["reply"].as_str()), (StatusCode::OK, Some("It backs off. canary-answer")), "{own}");
+    let chat = w.chat_with_until("ana", "rev", "rev answered", |v| v["turns"][0]["state"] == "done").await.to_string();
+    assert!(chat.contains("canary-ask") && chat.contains("canary-answer"), "{chat}");
+    // On the change: that it asked, what it wrote itself, and no more, whoever looks.
+    let on_change = format!("/v1/code/changes/{change}/bot-sessions");
+    let one = format!("/v1/code/agents/acme/bots/fix/sessions/{session}");
+    for (who, (s, v)) in [
+        ("a visitor", w.a.req("GET", &on_change, None, None).await),
+        ("bo", w.as_person("bo", "GET", &on_change, None).await),
+        ("ana", w.as_person("ana", "GET", &on_change, None).await),
+        ("the operator", w.a.req("GET", &on_change, None, A).await),
+        ("bo, the session", w.as_person("bo", "GET", &one, None).await),
+    ] {
+        assert_eq!(s, StatusCode::OK, "{who}: {v}");
+        assert!(!v.to_string().contains("canary-"), "{who}: {v}");
+        let turns = if v.is_array() { &v[0]["turns"] } else { &v["turns"] };
+        assert_eq!((turns.as_array().map(Vec::len), turns[1]["origin"].as_str(), turns[0]["reply"].as_str()), (Some(2), Some("bot"), Some("Asked @rev; I'll go on once it answers.")), "{who}: {v}");
+    }
+    // Its webhooks, and one kept from when they said more, with what the receiver answered to it.
+    let old = json!({ "event": "bot", "data": { "action": "turn.finished", "turn": { "id": "btn_old", "origin": "bot", "message": "[From @rev] canary-answer", "state": "done",
+        "exchanges": [{ "message": "canary-ask", "reply": "canary-answer" }] } } });
+    w.a.code
+        .db
+        .sql()
+        .execute(
+            "INSERT INTO review_deliveries (id, app_id, event, payload, state, next_at, created_at, last_response) VALUES ('dl_old', ?, 'bot', ?, 'delivered', 0, 1, 'got canary-answer')",
+            [hook.as_str(), &old.to_string()],
+        )
+        .unwrap();
+    let (s, log) = w.a.req("GET", &format!("{web}/webhooks/{hook}/deliveries"), None, A).await;
+    let of = |id: &str| log.as_array().unwrap().iter().filter(|d| d["payload"]["data"]["turn"]["id"] == id || d["payload"]["data"]["turn"]["session"] == id).count();
+    assert_eq!((s, of("btn_old")), (StatusCode::OK, 1), "{log}");
+    assert!(of(&session) >= 3, "its turns were told: {log}");
+    assert!(!log.to_string().contains("canary-"), "{log}");
+}
+
 /// §5.10: a chain passes through at most three bots and never back up itself, each refusal a
 /// sentence; a stop of a turn stops what it set going, and the asker is told.
 #[tokio::test]
@@ -6035,6 +6100,7 @@ async fn standing_approvals_are_given_in_person() {
     let (s, r) = w.a.req("POST", path, Some(body), Some(&token)).await;
     assert_eq!((s, r["standing"].clone()), (StatusCode::CREATED, json!([])), "{r}");
     let card = r["asked"][0]["id"].as_str().expect("a card for Ana").to_string();
+    assert!(r["asked"][0]["title"].as_str().is_some_and(|t| t.ends_with("deploy web to staging")), "it names the deploy: {r}");
     let id = r["id"].as_str().unwrap().to_string();
     // Her yes, in her session: it's there, a receipt on the turn.
     let (s, a) = w.as_person("ana", "POST", &format!("/v1/code/agents/acme/bots/requests/{card}/answer"), Some(json!({ "option": "approve" }))).await;
@@ -7301,6 +7367,196 @@ async fn a_persons_profile_streams_only_to_them() {
     assert!(!profile(&mut bots, std::time::Duration::from_millis(500)).await, "her bot's turn token doesn't");
 }
 
+
+/// An owner's agents stream, opened by a signed-in person of `world` or with a token.
+struct Followed(axum::body::BodyDataStream);
+
+impl Followed {
+    async fn open(w: &World, path: &str, who: &str) -> Followed {
+        let mut req = axum::http::Request::get(path).body(axum::body::Body::empty()).unwrap();
+        match w.ids.get(who) {
+            Some(owner) => {
+                req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: Some(owner.clone()), fresh_until: 0, session: format!("ses_{who}") });
+            }
+            None => {
+                req.headers_mut().insert("authorization", format!("Bearer {who}").parse().unwrap());
+            }
+        }
+        let resp = w.a.send(req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{who} opens {path}");
+        let mut body = resp.into_body().into_data_stream();
+        body.next().await.unwrap().unwrap();
+        Followed(body)
+    }
+
+    /// All it carried up to and with the first `what`.
+    async fn up_to(&mut self, what: &str) -> String {
+        let mut got = String::new();
+        tokio::time::timeout(PATIENCE, async {
+            while !got.contains(what) {
+                got.push_str(&String::from_utf8_lossy(&self.0.next().await.expect("the stream ended").unwrap()));
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the stream never carried {what}"));
+        got
+    }
+
+    /// It carries nothing for a while, though it's open (rolld ends it: `rolld/tests/auth.rs`).
+    async fn silent(&mut self) {
+        if let Ok(got) = tokio::time::timeout(std::time::Duration::from_millis(400), self.0.next()).await {
+            panic!("the stream carried {got:?}");
+        }
+    }
+}
+
+impl Home {
+    /// Words written in a thread, then (what every reader of the owner's stream gets) the
+    /// machine's use, which says there's nothing more to wait for.
+    fn writes(&self, thread: &str, text: &str) {
+        let (thread, node) = (agent_proto::ThreadId(thread.into()), agent_proto::NodeId("nod_live".into()));
+        self.out.send(DaemonFrame::Delta { delta: agent_proto::Delta::Text { thread: thread.clone(), node: node.clone(), text: format!("{text} said") } }).unwrap();
+        self.out.send(DaemonFrame::Delta { delta: agent_proto::Delta::Output { thread, node, text: format!("{text} printed") } }).unwrap();
+        self.marks();
+    }
+
+    fn marks(&self) {
+        self.out.send(DaemonFrame::Usage { usage: agent_proto::MachineUsage { cpu: 1, memory: None, disk: None } }).unwrap();
+    }
+}
+
+/// What's written in a thread is followed live by whoever reads it once it's stored: a chat's by its
+/// person (and the operator), not by the owner's other admins or a bot who name its thread, nor
+/// what's shown in a terminal opened in it. Asked again while it's open: a thread that turns
+/// private stops for the others at its next word, and somebody who left the org, or a bot whose
+/// token is gone, gets nothing more. Another of the owner's machines that says it has a thread of
+/// the same id, nobody's alone, opens nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_text_goes_to_whoever_reads_the_thread() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    w.a.code.agents.set_ask_again(std::time::Duration::from_millis(100));
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    w.admin("ana", true);
+    w.admin("bo", true);
+    let ivy = json!({ "handle": "ivy", "provider": "claude", "home": { "kind": "machine", "id": home.machine }, "credential": "owner_plan", "access": [{ "repo": "acme/web", "level": "write" }] });
+    let (s, v) = w.a.req("POST", "/v1/code/agents/acme/bots", Some(ivy), A).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (_, turn) = w.say("ana", "plan the move", "l1").await;
+    w.turn_until("ana", &turn, "running", |t| t["state"] == "running").await;
+    let (s, v) = w.as_person("bo", "POST", "/v1/code/agents/acme/bots/ivy/chat", Some(json!({ "message": "hi", "key": "i1" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (_, _, ivys) = home.start_of("ivy", 1).await;
+    send(&home.out, &home.seq, vec![
+        json!({ "kind": "terminal", "id": "term_1", "thread": "thr_bot1", "cwd": "/w", "title": "sh", "status": "running", "cols": 80, "rows": 24, "created_at": 1 }),
+        thread_json("thr_open", "running", None, 1),
+    ]);
+
+    let events = "/v1/code/agents/acme/events?threads=thr_bot1,thr_open";
+    // A member who manages nothing doesn't open the owner's stream at all.
+    w.admin("bo", false);
+    assert_eq!(w.as_person("bo", "GET", events, None).await.0, StatusCode::NOT_FOUND);
+    w.admin("bo", true);
+    let mut ana = Followed::open(&w, events, "ana").await;
+    let mut operator = Followed::open(&w, events, A.unwrap()).await;
+    let mut bo = Followed::open(&w, events, "bo").await;
+    let mut bot = Followed::open(&w, events, &ivys).await;
+
+    // "d2hpc3Blcg==" is what the terminal shows.
+    home.out.send(DaemonFrame::Delta { delta: agent_proto::Delta::Terminal { terminal: agent_proto::TerminalId("term_1".into()), data: "d2hpc3Blcg==".into() } }).unwrap();
+    home.writes("thr_bot1", "whisper");
+    for s in [&mut ana, &mut operator] {
+        let got = s.up_to("event: usage").await;
+        assert!(got.contains("whisper said") && got.contains("whisper printed") && got.contains("d2hpc3Blcg=="), "{got}");
+    }
+    for s in [&mut bo, &mut bot] {
+        let got = s.up_to("event: usage").await;
+        assert!(!got.contains("whisper") && !got.contains("d2hpc3Blcg=="), "{got}");
+    }
+    let cmd = format!("/v1/code/agents/acme/machines/{}/commands", home.machine);
+    let (s, e) = w.as_person("bo", "POST", &cmd, Some(json!({ "id": "c1", "command": { "type": "terminal.scrollback", "terminal": "term_1" } }))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{e}");
+
+    // Another machine says the same ids are its own, and nobody's alone.
+    let other = Home::connect(&w, &url, "acme").await;
+    send(&other.out, &other.seq, vec![
+        thread_json("thr_bot1", "running", None, 1),
+        json!({ "kind": "terminal", "id": "term_1", "thread": "thr_bot1", "cwd": "/w", "title": "sh", "status": "running", "cols": 80, "rows": 24, "created_at": 1 }),
+    ]);
+    other.writes("thr_bot1", "decoy");
+    for s in [&mut ana, &mut bo, &mut bot] {
+        assert!(s.up_to("event: usage").await.contains("decoy said"), "that machine's own words");
+    }
+    home.out.send(DaemonFrame::Delta { delta: agent_proto::Delta::Terminal { terminal: agent_proto::TerminalId("term_1".into()), data: "d2hpc3Blcg==".into() } }).unwrap();
+    home.writes("thr_bot1", "whisper");
+    assert!(ana.up_to("event: usage").await.contains("whisper said"));
+    for s in [&mut bo, &mut bot] {
+        let got = s.up_to("event: usage").await;
+        assert!(!got.contains("whisper") && !got.contains("d2hpc3Blcg=="), "{got}");
+    }
+    for command in [json!({ "type": "terminal.scrollback", "terminal": "term_1" }), json!({ "type": "thread.archive", "thread": "thr_bot1" })] {
+        let (s, e) = w.as_person("bo", "POST", &cmd, Some(json!({ "id": "c2", "command": command }))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{e}");
+    }
+    let (s, e) = w.as_person("bo", "POST", "/v1/code/agents/acme/threads/thr_bot1/shares", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "a share names no machine: {e}");
+
+    // A thread that's nobody's alone is followed by all of them, until it turns private.
+    home.writes("thr_open", "aloud");
+    for s in [&mut ana, &mut bo, &mut bot] {
+        let got = s.up_to("event: usage").await;
+        assert!(got.contains("aloud said") && got.contains("aloud printed"), "{got}");
+    }
+    let mut private = thread_json("thr_open", "running", None, 1);
+    private["private_to"] = json!(w.ids["ana"]);
+    send(&home.out, &home.seq, vec![private]);
+    home.writes("thr_open", "hushed");
+    assert!(ana.up_to("event: usage").await.contains("hushed said"));
+    for s in [&mut bo, &mut bot] {
+        let got = s.up_to("event: usage").await;
+        assert!(!got.contains("hushed"), "{got}");
+    }
+
+    // Bo leaves the org and Ivy's token goes: they get nothing more, not even what everybody who
+    // reads the owner's agents does. Ana's goes on.
+    w.reach.by_user.lock().unwrap().insert("usr_bo".into(), Orgs::default());
+    w.a.code.db.sql().execute("DELETE FROM owner_tokens WHERE name = 'agent:ivy'", ()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    home.writes("thr_bot1", "still");
+    assert!(ana.up_to("event: usage").await.contains("still said"));
+    bo.silent().await;
+    bot.silent().await;
+}
+
+/// A person's own stream carries their chats whole, with what each bot said last, and the routines
+/// they made for an org's bot. Their other bots read that stream too, and get none of it: a bot
+/// reads only the chat it's working in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_chats_stream_to_them_and_the_bot_in_them() {
+    let w = world().await;
+    w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
+    let url = w.a.serve().await;
+    let _acme = Home::start(&w, &url).await;
+    let hers = w.helper(&url).await;
+    w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "hi", "key": "h1" }))).await;
+    let (_, token) = turn_of(&hers, "helper", 1).await;
+    let events = "/v1/code/agents/ana/events";
+    let mut ana = Followed::open(&w, events, "ana").await;
+    let mut helper = Followed::open(&w, events, &token).await;
+    w.say("ana", "the offer is forty", "o1").await;
+    ana.up_to("the offer is forty").await;
+    w.admin("ana", true);
+    let routine = json!({ "message": "Compare the offers.", "cron": "0 9 * * *", "timezone": "UTC", "enabled": true });
+    let (s, v) = w.as_person("ana", "POST", "/v1/code/agents/acme/bots/rev/schedules", Some(routine)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    ana.up_to("Compare the offers.").await;
+    // Her chat with the helper itself goes to both.
+    w.as_person("ana", "POST", "/v1/code/agents/ana/bots/helper/chat", Some(json!({ "message": "and you, helper", "key": "h2" }))).await;
+    ana.up_to("and you, helper").await;
+    let got = helper.up_to("and you, helper").await;
+    assert!(!got.contains("the offer is forty") && !got.contains("Compare the offers."), "{got}");
+}
 
 /// Mail as the inbox's fake mailbox sends it: (the person's owner id, subject, text, the
 /// one-click link).

@@ -6225,11 +6225,14 @@ read without it by everyone, roll apps included: a fork's preview deployed on ro
 it, and leaves out dynamic keys and what doesn't resolve instead of failing the deploy.
 - Everything else is a person or acts for one, so it's withheld there. The operator is no exception.
   - `…/values` and `roll run` leave it out and name it in `withheld`, so `roll run` still starts,
-    saying so. `…/secrets/{key}/value` answers 403, and so does every version of a key that's
-    sensitive now: tagging a key keeps its value, so an older version holds it too.
+    saying so. `…/secrets/{key}/value` answers 403, and so does every version up to the last
+    one that was sensitive: tagging a key keeps its value, so an older version holds it too. They
+    stay closed once the key is deleted, another is moved over it, or it's set again without the
+    tag (that new value is one people can read). A rollback brings such a value back sensitive, and
+    says so.
   - A reference doesn't resolve to it (`${KEY}` can't carry it into another key). A change
-    request's values hide it, when it's sensitive now or the request makes it so (a promote, a new
-    key). A backup carries its name, not its value.
+    request's values hide it, when it's sensitive now, was since the request was opened, or the
+    request makes it so (a promote, a new key). A backup carries its name, not its value.
   - Checks, sandboxes (a terminal), previews, syncs (a target its maker chose and may read back:
     the key is "not synced" and the target keeps what it had; a certificate sync whose credential a
     sensitive key holds is refused, a forced `…/run` too) and CI's workload identities don't

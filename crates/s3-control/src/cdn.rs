@@ -110,8 +110,14 @@ struct WorkerQ {
     secrets: bool,
 }
 
-/// What to configure the Worker with; `?secrets=true` includes the presigning key's secret.
-async fn worker(State(c): State<AppState>, Query(q): Query<WorkerQ>) -> Result<Json<Value>> {
+/// What to configure the Worker with; `?secrets=true` includes the presigning key's secret and the
+/// signed-URL key, which a grant gets only when the gate says it may reveal (`Capable`). The
+/// operator carries no grant.
+async fn worker(State(c): State<AppState>, ext: axum::http::Extensions, Query(q): Query<WorkerQ>) -> Result<Json<Value>> {
+    let reveals = roll_auth::Grant::on(&ext).is_none() || ext.get::<roll_auth::Capable>().is_some_and(|c| c.has(roll_auth::scope::Action::Reveal));
+    if q.secrets && !reveals {
+        return Err(ControlError::Forbidden("the Worker's keys are credentials: secrets=true needs reveal allowed as well as admin".into()));
+    }
     Ok(Json(s3_server::cdn::worker_env(&c.store, &c.cfg.endpoint, c.api_endpoint.get().map(String::as_str), q.secrets).await?))
 }
 

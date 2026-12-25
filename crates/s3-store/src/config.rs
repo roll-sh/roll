@@ -161,14 +161,19 @@ pub(crate) fn drop_bucket_config(c: &Connection, bucket_id: &str) -> Result<()> 
     Ok(())
 }
 
-/// A new branch starts with its parent's configuration, except the policy (its resources name
-/// the parent bucket), and notifications, replication and the webhook secret: a branch's writes
-/// don't go to its parent's destinations unless it's configured to.
-pub(crate) fn copy_bucket_config(c: &Connection, from: &str, to: &str) -> Result<()> {
+/// A new branch starts with its parent's configuration, except the policy, and notifications,
+/// replication and the webhook secret: a branch's writes don't go to its parent's destinations
+/// unless it's configured to. Of the policy it has what that `denies`, written for the branch.
+pub(crate) fn copy_bucket_config(c: &Connection, from: &str, to: &str, denies: Option<&str>) -> Result<()> {
     c.execute(
         "INSERT INTO bucket_config (bucket_id, kind, id, value) SELECT ?2, kind, id, value FROM bucket_config WHERE bucket_id = ?1 AND kind NOT IN (?3, ?4, ?5, ?6, ?7)",
         params![from, to, kind::POLICY, kind::NOTIFICATION, kind::REPLICATION, kind::WEBHOOK_SECRET, kind::POLICY_PRINCIPALS],
     )?;
+    if let Some(doc) = denies {
+        c.execute("INSERT INTO bucket_config (bucket_id, kind, id, value) VALUES (?1, ?2, '', ?3)", params![to, kind::POLICY, doc])?;
+        // Whom it names is kept by their ids, the same ones for the branch.
+        c.execute("INSERT INTO bucket_config (bucket_id, kind, id, value) SELECT ?2, kind, id, value FROM bucket_config WHERE bucket_id = ?1 AND kind = ?3", params![from, to, kind::POLICY_PRINCIPALS])?;
+    }
     Ok(())
 }
 

@@ -3700,7 +3700,6 @@ impl Store {
     // ── notifications ──
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn add_target(&self, id: &str, project: &str, kind: &str, host: &str, url: &str, secret: Option<&str>, events: &[String], filters: &TargetFilters, to: Option<EmailTo>) -> Result<NotifyTarget> {
         let id = id.to_string();
         let now = self.now()?;

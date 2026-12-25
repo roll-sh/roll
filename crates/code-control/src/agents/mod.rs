@@ -24,6 +24,7 @@ pub mod endpoint_refs;
 mod link;
 pub(crate) mod policy;
 mod pull;
+mod reads;
 pub mod sandbox;
 pub mod roles;
 pub mod share;
@@ -72,6 +73,8 @@ pub struct Agents {
     /// How often it looks, in ms (0: [`code::FOLLOW_EVERY`]).
     follow_ms: AtomicU64,
     follow_wake: Arc<Notify>,
+    /// How often an open stream asks again who reads it, in ms (0: [`api::ASK_AGAIN`]).
+    ask_again_ms: AtomicU64,
     /// When each thread whose claim is kept alive was last seen working, by (machine, thread):
     /// this node's clock, never the daemon's.
     working: Mutex<HashMap<(String, String), std::time::Instant>>,
@@ -245,6 +248,18 @@ impl Agents {
     pub(crate) fn follow_every(&self) -> Duration {
         match self.follow_ms.load(Ordering::Relaxed) {
             0 => code::FOLLOW_EVERY,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    /// How often an open event stream asks again who reads it (tests shorten it).
+    pub fn set_ask_again(&self, d: Duration) {
+        self.ask_again_ms.store(d.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn ask_again(&self) -> Duration {
+        match self.ask_again_ms.load(Ordering::Relaxed) {
+            0 => api::ASK_AGAIN,
             ms => Duration::from_millis(ms),
         }
     }

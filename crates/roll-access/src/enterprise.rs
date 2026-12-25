@@ -320,9 +320,7 @@ impl Access {
             app.leaked = None;
             let out = app.clone();
             write_enterprise(c, &e)?;
-            if kept.is_none() {
-                end_tokens(c, client_id)?;
-            }
+            crate::store::new_credential(c, client_id, kept.map(|ms| now + ms))?;
             Ok::<_, Error>(out)
         })?;
         Ok((app, secret))
@@ -341,7 +339,7 @@ impl Access {
             app.leaked = Some(why.chars().take(300).collect());
             let out = app.clone();
             write_enterprise(c, &e)?;
-            end_tokens(c, &out.client_id)?;
+            crate::store::new_credential(c, &out.client_id, None)?;
             Ok::<_, Error>(Some(out))
         })
     }
@@ -375,12 +373,6 @@ fn read_enterprise(c: &code_sql::Conn<'_>) -> Result<Enterprise, Error> {
 
 fn write_enterprise(c: &code_sql::Conn<'_>, e: &Enterprise) -> Result<(), Error> {
     c.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![SETTING, json!(e).to_string()])?;
-    Ok(())
-}
-
-/// End every access token an app's people's connections hold (the connections stay).
-fn end_tokens(c: &code_sql::Conn<'_>, client_id: &str) -> Result<(), Error> {
-    c.execute("DELETE FROM grant_secrets WHERE kind = 'access' AND grant_id IN (SELECT id FROM grants WHERE client_id = ? AND kind = 'oauth')", [client_id])?;
     Ok(())
 }
 
