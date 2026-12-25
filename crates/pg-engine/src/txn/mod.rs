@@ -582,9 +582,10 @@ impl Database {
     /// Whether another transaction committed a write of `k` after `since`, which one whose snapshot is from
     /// then conflicts with. An index's entry doesn't count: whether its row changed, the row's own key
     /// tells. (An index made or rebuilt since writes the entries of rows as they were; a unique value's
-    /// entry may have gone from a row that gave it up.)
+    /// entry may have gone from a row that gave it up.) Nor MultiXact state: two lockers' records of one
+    /// version don't conflict.
     fn overtaken(&self, store: &Store, k: &[u8], since: u64) -> Result<bool> {
-        Ok(store.latest_version_ts(k)?.is_some_and(|ts| ts > since) && !self.index_entry(k))
+        Ok(store.latest_version_ts(k)?.is_some_and(|ts| ts > since) && !multixact::is_state_key(k) && !self.index_entry(k))
     }
 
     #[cold]
@@ -5555,10 +5556,9 @@ impl TxnState {
         let strict = self.isolation.txn_snapshot() && !self.prepared;
         let keys: Vec<Vec<u8>> = if strict {
             // (Range deletion markers aren't data: the store retires them on its own.)
-            // (Nor MultiXact state: two lockers' records of one version don't conflict.)
             writes
                 .iter()
-                .filter(|(k, _)| !crate::storage::rdel::is_marker(k) && !multixact::is_state_key(k))
+                .filter(|(k, _)| !crate::storage::rdel::is_marker(k))
                 .map(|(k, _)| k.clone())
                 .collect()
         } else {

@@ -502,7 +502,7 @@ impl crate::txn::TxnState {
             return Err(e);
         }
         if self.isolation.txn_snapshot() {
-            for k in self.writes_in(&[], ALL_END)?.keys().filter(|k| k.as_slice() != super::CATALOG_KEY && !crate::storage::rdel::is_marker(k) && !super::multixact::is_state_key(k)) {
+            for k in self.writes_in(&[], ALL_END)?.keys().filter(|k| k.as_slice() != super::CATALOG_KEY && !crate::storage::rdel::is_marker(k)) {
                 if self.db.overtaken(&self.db.store, k, self.conflict_since(k))? {
                     return Err(Error::new(
                         code::SERIALIZATION_FAILURE,
