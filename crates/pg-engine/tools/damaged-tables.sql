@@ -13,6 +13,12 @@
 --              know the index.
 --   missing    an index without some of the table's rows, for the same reason (REINDEX puts them in).
 --
+-- And what a PL/pgSQL function wrote whose variable was named like a column, before cand/a367-61: the
+-- variable stood for the column in the table's own expressions (under `variable_conflict = use_variable`).
+--   generated  a stored generated column holds something else than its expression gives (UPDATE the rows).
+--   entries    a btree index on expressions or with a predicate lacks rows under the keys they give
+--              (REINDEX). An entry too many for its predicate isn't found.
+--
 -- What leaves no trace: columns of one type that changed places without a NOT NULL of their own, and
 -- values lost to a new column's default or NULL. Compare those with what the application wrote.
 SELECT 'twice' AS found, attrelid::regclass AS table, quote_ident(attname) AS column,
@@ -81,6 +87,53 @@ BEGIN
     EXECUTE cond INTO m;
     IF m <> n THEN
       RAISE WARNING 'missing: % of %: % rows of %', i.ix, i.t, m, n;
+    END IF;
+  END LOOP;
+END $$;
+
+DO $$
+DECLARE c record; i record; keys text; same text; given text; q text; n bigint; plan json;
+BEGIN
+  FOR c IN SELECT a.attrelid::regclass AS t, quote_ident(attname) AS col, pg_get_expr(adbin, adrelid) AS expr, format_type(atttypid, atttypmod) AS ty
+           FROM pg_attribute a JOIN pg_class r ON r.oid = attrelid JOIN pg_attrdef d ON adrelid = attrelid AND adnum = attnum
+           WHERE relkind = 'r' AND r.oid >= 16384 AND attgenerated = 's' AND NOT attisdropped ORDER BY 1, attnum LOOP
+    BEGIN
+      EXECUTE format('SELECT count(*) FROM ONLY %s WHERE %s::text IS DISTINCT FROM (%s)::%s::text', c.t, c.col, c.expr, c.ty) INTO n;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'generated: %.%: %', c.t, c.col, SQLERRM;
+      CONTINUE;
+    END;
+    IF n > 0 THEN
+      RAISE WARNING 'generated: %.%: % rows hold something else', c.t, c.col, n;
+    END IF;
+  END LOOP;
+  -- (Each key the rows give, looked for in the index itself; keys with a NULL aren't.)
+  PERFORM set_config('enable_seqscan', 'off', true), set_config('enable_hashjoin', 'off', true), set_config('enable_mergejoin', 'off', true),
+          set_config('enable_material', 'off', true), set_config('enable_memoize', 'off', true), set_config('enable_tidscan', 'off', true), set_config('enable_nestloop', 'on', true),
+          set_config('enable_indexscan', 'on', true), set_config('enable_indexonlyscan', 'on', true), set_config('enable_bitmapscan', 'on', true);
+  FOR i IN SELECT x.indexrelid::regclass AS ix, x.indrelid::regclass AS t, r.relname AS name, x.indexrelid AS oid, x.indnkeyatts AS n,
+                  coalesce(pg_get_expr(indpred, indrelid), 'true') AS pred
+           FROM pg_index x JOIN pg_class r ON r.oid = x.indexrelid JOIN pg_am a ON a.oid = r.relam
+           WHERE x.indexrelid >= 16384 AND r.relkind = 'i' AND amname = 'btree' AND indisvalid AND indisready
+             AND r.relpersistence <> 't' AND (indexprs IS NOT NULL OR indpred IS NOT NULL) ORDER BY 1 LOOP
+    SELECT string_agg(format('(%s) AS k%s', pg_get_indexdef(i.oid, k, false), k), ', '),
+           string_agg(format('(%s) = o.k%s', pg_get_indexdef(i.oid, k, false), k), ' AND '),
+           string_agg(format('(%s) IS NOT NULL', pg_get_indexdef(i.oid, k, false)), ' AND ') INTO keys, same, given FROM generate_series(1, i.n) k;
+    q := format('SELECT count(*) FROM (SELECT ctid AS at, %s FROM ONLY %s WHERE (%s) AND %s) o WHERE (SELECT count(*) FROM ONLY %2$s WHERE (%3$s) AND %5$s AND ctid = o.at) = 0',
+                keys, i.t, i.pred, given, same);
+    BEGIN
+      EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO plan;
+      IF NOT jsonb_path_exists(plan::jsonb, '$.** ? (@."Index Name" == $ix && @."Index Cond" like_regex " = ")', jsonb_build_object('ix', i.name)) THEN
+        RAISE NOTICE 'entries: % of % not looked at: another index is cheaper for its keys', i.ix, i.t;
+        CONTINUE;
+      END IF;
+      EXECUTE q INTO n;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'entries: % of %: %', i.ix, i.t, SQLERRM;
+      CONTINUE;
+    END;
+    IF n > 0 THEN
+      RAISE WARNING 'entries: % of %: % rows aren''t under their keys', i.ix, i.t, n;
     END IF;
   END LOOP;
 END $$;

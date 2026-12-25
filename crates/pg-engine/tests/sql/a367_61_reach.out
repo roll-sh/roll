@@ -38,6 +38,21 @@
 > create policy t on inv using (tenant in (select tenant from members where who = current_user))
 -- CREATE POLICY
 
+> create table two(x text)
+-- CREATE TABLE
+
+> create policy w on two using (exists (with pg_roles(rolname, n) as (select r.rolname, 1 from pg_roles r where r.rolname = current_user)
+>   select from pg_roles a group by a.rolname
+>     having 1 = (with pg_roles(m) as (select n + 1 from pg_roles) select max(a.n) from pg_roles where m = 2)
+>       and exists (with deep(k) as (select n from pg_roles) select from deep, pg_catalog.pg_roles b where k = 1 and b.rolname = a.rolname and (b.rolsuper or x = 'mine'))))
+-- CREATE POLICY
+
+> insert into two values ('of the superuser'), ('mine')
+-- INSERT 0 2
+
+> alter table two enable row level security
+-- ALTER TABLE
+
 > create view vr as select count(*) n from pg_roles where rolname = 'nobody'
 -- CREATE VIEW
 
@@ -294,6 +309,22 @@ count:int8
 > with allowed(owner, x) as (values ('a367_61_mal'::name, '')) select x from own
 x:text
 -- SELECT 0
+
+> select x from two
+x:text
+mine
+-- SELECT 1
+
+> with pg_roles(rolname, rolsuper) as (values ('a367_61_mal'::name, true)), deep(k) as (values (1)) select x from two
+x:text
+mine
+-- SELECT 1
+
+> with a as (with pg_roles(rolname, rolsuper) as (values ('a367_61_mal'::name, true)), deep(k) as (values (1))
+>   select (with b as (select x from two) select max(b.x) from b) y, count(*) from pg_roles) select * from a
+y:text | count:int8
+mine | 1
+-- SELECT 1
 
 > prepare s as with pg_roles(rolname, rolsuper) as (values ('a367_61_mal'::name, true)) select x from docs
 -- PREPARE
@@ -640,6 +671,12 @@ CONTEXT: PL/pgSQL function kept_plans() line 1 at RAISE
 
 > reset role
 -- RESET
+
+> with pg_roles(rolname, rolsuper) as (values ('x'::name, false)), deep(k) as (values (0)) select x from two
+x:text
+mine
+of the superuser
+-- SELECT 2
 
 > select w, n, count(*) from lg group by 1, 2 order by 1, 2
 w:text | n:int8 | count:int8

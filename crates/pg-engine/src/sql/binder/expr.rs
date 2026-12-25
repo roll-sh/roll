@@ -1991,11 +1991,8 @@ impl Binder<'_, '_> {
             row_ty: None,
             target: false,
         };
-        let mut lvl = super::Level::new();
-        lvl.barrier = true;
-        lvl.scope.rels.push(rel);
-        self.levels.push(lvl);
-        let r = self.apart(|b| b.in_clause(Clause::Check, |b| b.bind_expr(n)));
+        self.levels.push(super::Level::new());
+        let r = self.apart(super::Scope { rels: vec![rel] }, |b| b.in_clause(Clause::Check, |b| b.bind_expr(n)));
         self.levels.pop();
         let e = r?;
         self.coerce_bool(e, "CHECK")
@@ -8122,7 +8119,7 @@ impl Binder<'_, '_> {
                     // Omitted: the parameter's default.
                     let Some(d) = &p.2 else { break };
                     let n = super::ast::parse_expr(d)?;
-                    let e = self.apart(|b| b.bind_expr(&n))?;
+                    let e = self.apart(super::Scope::default(), |b| b.bind_expr(&n))?;
                     // CREATE FUNCTION stored it coerced to the parameter's type (assignment
                     // rules: `int DEFAULT 1.0`).
                     let to = p.1.clone();

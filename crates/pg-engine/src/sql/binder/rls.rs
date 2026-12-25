@@ -105,12 +105,9 @@ impl Binder<'_, '_> {
             ));
         }
         let n = ast::parse_expr(sql)?;
-        let mut lvl = Level::new();
-        lvl.barrier = true;
         let mut rel = table_rel(t, &t.name, None);
         rel.sys_col = sys;
-        lvl.scope = Scope { rels: vec![rel] };
-        self.levels.push(lvl);
+        self.levels.push(Level::new());
         self.rls_stack.push(t.oid);
         // The policy's reads of its own table don't count as the statement's (they'd make
         // SELECT policies apply).
@@ -122,7 +119,7 @@ impl Binder<'_, '_> {
             .iter_mut()
             .find(own)
             .map(|p| p.select_cols.clone());
-        let r = self.apart(|b| {
+        let r = self.apart(Scope { rels: vec![rel] }, |b| {
             let e = b.in_clause(Clause::Policy, |b| b.bind_expr(&n))?;
             b.coerce_bool(e, "POLICY")
         });

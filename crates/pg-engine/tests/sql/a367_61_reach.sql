@@ -14,6 +14,13 @@ create table inv(tenant int, x text);
 insert into inv values (1, 'invoice of tenant 1');
 alter table inv enable row level security;
 create policy t on inv using (tenant in (select tenant from members where who = current_user));
+create table two(x text);
+create policy w on two using (exists (with pg_roles(rolname, n) as (select r.rolname, 1 from pg_roles r where r.rolname = current_user)
+  select from pg_roles a group by a.rolname
+    having 1 = (with pg_roles(m) as (select n + 1 from pg_roles) select max(a.n) from pg_roles where m = 2)
+      and exists (with deep(k) as (select n from pg_roles) select from deep, pg_catalog.pg_roles b where k = 1 and b.rolname = a.rolname and (b.rolsuper or x = 'mine'))));
+insert into two values ('of the superuser'), ('mine');
+alter table two enable row level security;
 create view vr as select count(*) n from pg_roles where rolname = 'nobody';
 create view sbv with (security_barrier) as select * from docs where owner in (select rolname from pg_roles where rolname in ('a367_61_mal', 'nobody'));
 create view siv with (security_invoker) as select * from docs;
@@ -92,6 +99,10 @@ select count(*) from fk;
 insert into pk values (1);
 insert into fk values (1);
 with allowed(owner, x) as (values ('a367_61_mal'::name, '')) select x from own;
+select x from two;
+with pg_roles(rolname, rolsuper) as (values ('a367_61_mal'::name, true)), deep(k) as (values (1)) select x from two;
+with a as (with pg_roles(rolname, rolsuper) as (values ('a367_61_mal'::name, true)), deep(k) as (values (1))
+  select (with b as (select x from two) select max(b.x) from b) y, count(*) from pg_roles) select * from a;
 prepare s as with pg_roles(rolname, rolsuper) as (values ('a367_61_mal'::name, true)) select x from docs;
 execute s;
 select x from docs;
@@ -221,6 +232,7 @@ select inv_pl();
 alter trigger t_with on mine rename to z_with;
 insert into mine values ('nobody', true);
 reset role;
+with pg_roles(rolname, rolsuper) as (values ('x'::name, false)), deep(k) as (values (0)) select x from two;
 select w, n, count(*) from lg group by 1, 2 order by 1, 2;
 select owner, x from docs order by 1, 2;
 select count(*) from ix where imm(a) = 0;

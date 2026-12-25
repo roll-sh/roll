@@ -217,19 +217,14 @@ impl Binder<'_, '_> {
         .rels
         .pop()
         .unwrap();
-        // (A level of its own behind a barrier: nothing of the statement's, nor a PL/pgSQL
-        // function's variables when the statement runs in one, is visible to it; `OLD.a`
-        // in a trigger function's UPDATE isn't ambiguous.)
-        let mut lvl = super::Level::new();
-        lvl.barrier = true;
-        lvl.scope = Scope {
-            rels: vec![old, new],
-        };
-        self.levels.push(lvl);
-        let r = (|| {
-            let e = self.apart(|b| b.in_clause(Clause::Where, |b| b.bind_expr(node)))?;
-            self.coerce_implicit(e, &DataType::Bool)
-        })();
+        // (A level of its own: nothing of the statement's, nor a PL/pgSQL function's variables
+        // when the statement runs in one, is visible to it; `OLD.a` in a trigger function's
+        // UPDATE isn't ambiguous.)
+        self.levels.push(super::Level::new());
+        let r = self.apart(Scope { rels: vec![old, new] }, |b| {
+            let e = b.in_clause(Clause::Where, |b| b.bind_expr(node))?;
+            b.coerce_implicit(e, &DataType::Bool)
+        });
         self.levels.pop();
         r
     }
@@ -293,7 +288,7 @@ impl Binder<'_, '_> {
                     // folding fails then.
                     let defer = std::mem::replace(&mut self.defer_fold, true);
                     let e = self
-                        .apart(|b| b.bind_scalar(&n, Clause::Default))
+                        .apart(Scope::default(), |b| b.bind_scalar(&n, Clause::Default))
                         .and_then(|e| self.coerce_assign(e, &c.ty, &c.name));
                     self.defer_fold = defer;
                     let e = e?;
@@ -3807,4 +3802,40 @@ fn expr_collation(t: &Table, k: &Expr) -> Option<String> {
         }
     });
     if many { None } else { found }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Engine, EngineOptions};
+    use crate::sql::binder::{Level, VarConflict};
+
+    /// A CHECK and an index expression of an older version's catalog that still name a column dropped since: the name is
+    /// nobody's, not the PL/pgSQL variable's in whose function the statement runs.
+    #[test]
+    fn a_stored_text_never_reaches_the_variables_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = Engine::open(EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+        let mut s = eng.connect(1, "postgres", "postgres", "old-text-test").unwrap();
+        s.query("CREATE TABLE ck (a int, gone int CHECK (gone > 0)); CREATE TABLE ix (a int, gone int); CREATE INDEX ON ix ((gone + 1))").unwrap();
+        s.apply_begin();
+        for name in ["ck", "ix"] {
+            for dropped in [false, true] {
+                let r = s.apply_step(|ctx| {
+                    let cat = ctx.catalog();
+                    let mut t = (**cat.tables.values().find(|t| t.name == name).unwrap()).clone();
+                    t.columns[1].dropped = dropped;
+                    let mut b = Binder::new(ctx, Vec::new());
+                    let mut vars = Level::new();
+                    vars.fn_args = Some(vec![(Some("gone".into()), DataType::Int4)]);
+                    vars.pl_vars = vec![(None, None)];
+                    vars.var_conflict = Some(VarConflict::UseVariable);
+                    b.levels = vec![vars, Level::new()];
+                    Ok(b.table_rules(&Arc::new(t)).map(|_| ()).map_err(|e| (e.code.to_string(), e.message.to_string())))
+                });
+                let want = if dropped { Err(("42703".to_string(), "column \"gone\" does not exist".to_string())) } else { Ok(()) };
+                assert_eq!(r.unwrap(), want, "{name}, dropped: {dropped}");
+            }
+        }
+    }
 }

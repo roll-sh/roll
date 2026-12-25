@@ -49193,8 +49193,11 @@ reads another session's temporary table; foreign keys' queries run as the caller
 Security. A policy's `pg_roles` was looked up with the caller's WITH items in reach, and anything bound or called while a
 trigger function ran saw its transition tables: `WITH pg_roles AS (..) SELECT .. FROM docs`, or `REFERENCING NEW TABLE AS
 pg_roles`, got past policies (reads and WITH CHECK), views, definer functions, CHECKs and defaults that call them. As 18.6 now:
-- `Binder::apart` (`leave_statement`): what binds a stored text begins with no WITH item, function level or transition table.
-  A new binder of stored text must go through it (`bind_over_table` does).
+- `Binder::apart` (`leave_statement`): what binds a stored text begins with no WITH item, function level or transition table,
+  and over its own scope alone. A new binder of stored text must go through it (`bind_over_table` does). It had no barrier: a
+  PL/pgSQL variable named like a column won over it in CHECKs, generated columns (a WRONG VALUE was stored) and index
+  expressions under `use_variable`, and made virtual columns "ambiguous" by default. Golden `a367_61_names`.
+  What was stored wrong stays until the row is updated or the index rebuilt: `tools/damaged-tables.sql` finds both.
 - `Transitions::Unseen` is the default. Only PL/pgSQL's binders for the trigger function's own statements say `of_trigger`.
 - `NoTransitions`: called functions, DO blocks, procedures and event triggers start with none.
 CREATE VIEW in a trigger function reads the catalog's relation, a materialized view is refused, and an executed DECLARE CURSOR

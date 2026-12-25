@@ -1728,10 +1728,23 @@ impl<'b, 'a> Binder<'b, 'a> {
         (self.ctes, self.future_ctes, self.fn_levels, self.transitions) = (r.ctes, r.future_ctes, r.fn_levels, r.transitions);
     }
 
-    /// Bind (part of) a stored text with `f`: `leave_statement`.
-    pub(crate) fn apart<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    /// Bind an expression of a stored text with `f`, over nothing but `scope`: `leave_statement`, and no name goes on to
+    /// the levels around it. (A PL/pgSQL variable named like a column would win over it, or make it ambiguous.)
+    pub(crate) fn apart<T>(&mut self, scope: Scope, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let reach = self.leave_statement();
+        let l = self.level();
+        let own = (
+            std::mem::replace(&mut l.scope, scope),
+            std::mem::replace(&mut l.barrier, true),
+            l.var_conflict.take(),
+            std::mem::take(&mut l.pl_vars),
+            l.fn_args.take(),
+            std::mem::take(&mut l.fn_quals),
+            std::mem::take(&mut l.fn_aliases),
+        );
         let r = f(self);
+        let l = self.level();
+        (l.scope, l.barrier, l.var_conflict, l.pl_vars, l.fn_args, l.fn_quals, l.fn_aliases) = own;
         self.back_in_statement(reach);
         r
     }
@@ -1768,10 +1781,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         if clause == Clause::Policy || self.deparse {
             rel.sys_col = Some(t.columns.len());
         }
-        let saved = std::mem::replace(&mut self.level().scope, Scope { rels: vec![rel] });
-        let r = self.apart(|b| b.in_clause(clause, |b| b.bind_expr(n)));
-        self.level().scope = saved;
-        r
+        self.apart(Scope { rels: vec![rel] }, |b| b.in_clause(clause, |b| b.bind_expr(n)))
     }
 
     // ── coercion ──
