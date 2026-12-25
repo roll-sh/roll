@@ -219,8 +219,13 @@ def shard(k, once):
             p = sp.Popen(command(area, eng.port, seed, TURN, out), env=ENV, stdout=open(log, "w"), stderr=sp.STDOUT, start_new_session=True, cwd=TMP)
             now[k] = (area, seed, int(t0), p)
             limit = t0 + (TURN + 150 if area not in ONCE else 3600)
+            last, asleep = time.time(), 0
             while p.poll() is None and time.time() < limit and not stopping.is_set():
                 time.sleep(1)
+                if time.time() - last > 60:  # (The machine was asleep: a cloud machine nobody talks to is stopped for a while.)
+                    asleep += time.time() - last
+                    limit += time.time() - last
+                last = time.time()
             late = p.poll() is None and not stopping.is_set()
             if late:
                 q = sp.run([FARM + "/pg/bin/psql", "-X", "-h", "127.0.0.1", "-p", str(eng.port), "-U", "postgres", "-Atc", "SELECT pid, state, wait_event_type, wait_event, now() - query_start, left(query, 3000) FROM pg_stat_activity WHERE state <> 'idle'"],
@@ -239,11 +244,11 @@ def shard(k, once):
                     d = json.loads(l)
                 except ValueError:
                     continue
-                note("finds.jsonl", **{"area": area, "seed": seed, **d, "shard": k})
+                note("finds.jsonl", **{"area": area, "seed": seed, **d, "shard": k}, **({"asleep": round(asleep)} if asleep else {}))
             if area in ONCE and counts:
                 open(f"{FARM}/{area}-{COMMIT}", "w").close()
             after = dict(area=area, seed=seed)
-            note("runs.jsonl", area=area, seed=seed, shard=k, secs=round(time.time() - t0), rss=eng.rss(), **{x: counts[x] for x in ("counts", "tags", "next") if x in counts})
+            note("runs.jsonl", area=area, seed=seed, shard=k, secs=round(time.time() - t0 - asleep), rss=eng.rss(), **{x: counts[x] for x in ("counts", "tags", "next") if x in counts})
             n += 1
     except Exception as e:  # (A shard that ends must be seen.)
         note("finds.jsonl", bucket="broke", area="node", shard=k, log=repr(e))

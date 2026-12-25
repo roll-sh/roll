@@ -39,8 +39,8 @@ NOT = """repeat|lpad|rpad|power|pow|exp|numeric_power|factorial|.*random.*|setse
 to_reg.*|.*regclass.*|.*_to_xml.*|query_.*|table_.*|cursor_.*|schema_.*|database_.*|lo_.*|lo|txid.*|xid.*|.*uuidv.*|gen_.*|obj_description|col_description|shobj_description|format_type|currval|nextval|lastval|setval|set_config|binary_upgrade.*|brin_.*|gin_.*|ts_debug|ts_stat|ts_parse|ts_token_type|
 .*_support|.*selectivity.*|.*sel|.*joinsel|.*typmod.*|unique_key_recheck|array_shuffle|array_sample|array_fill|suppress_redundant.*|amvalidate|get_.*|convert.*|encode_.*|make_interval|loread|be_.*|hash.*extended|jsonb_path.*_tz|ts_rewrite|icu_unicode_version|unicode_version|getdatabaseencoding|parse_ident|statement_.*|mxid.*|to_char|has_any.*|array_subscript.*|jsonb_subscript.*|raw_array.*|is_normalized|normalize|unicode_assigned|generate_series.*|nameconcatoid|acl.*|makeaclitem|satisfies_hash_partition|json_populate.*|jsonb_populate.*|json_to_record.*|jsonb_to_record.*|.*fdw_validator|to_ascii""".replace("\n", "")
 CATALOG, KEYWORDS = None, set()
-# Functions of 18.6's catalog the engine doesn't have (tools/farm/functions.py lists them): one find, not a thousand.
-MISSING = {l.strip() for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "missing-functions.txt")) if l.strip() and not l.startswith("#")}
+# Functions the engine doesn't have (tools/farm/functions.py lists them), or is known to answer otherwise: one find, not a thousand.
+MISSING = {l.split()[0] for f in ("missing-functions.txt", "known-functions.txt") for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f)) if l.strip() and not l.startswith("#")}
 
 
 def catalog():
