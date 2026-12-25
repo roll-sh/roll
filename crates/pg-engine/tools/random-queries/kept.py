@@ -153,7 +153,7 @@ def turns(port, seed, end, n, out):
             # (The limits of Side are for queries that no one waits for; here a change that only one side makes would spoil the rest.)
             say(s, f"ALTER DATABASE {s.db} SET statement_timeout = 8000")
             s.c.close()
-            s.open()
+            s.c = s.connect(s.db)  # (Not open(): that sets the limits again.)
             for q in ddl:
                 say(s, q)
         apart = False

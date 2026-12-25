@@ -278,12 +278,13 @@ class Small:
             if s.bad(msgs=put(sets)):
                 s.msgs = put(s.fewer(sets, lambda x: s.bad(msgs=put(x))))
         s.msgs = s.fewer(s.msgs, lambda x: x and s.bad(msgs=x))
-        # The tables no message names go first: every later try is faster for it.
+        # The statement first, while the tables stay: a try with other tables makes the databases again.
+        words = lambda: [s.message(k) for k in reversed(range(len(s.msgs))) if not (isinstance(s.msgs[k], str) and s.msgs[k].startswith("RESET ALL"))]
+        if not s.changes:
+            words()
         s.ddl = s.fewer(s.ddl, lambda x: s.bad(ddl=x))
-        for k in reversed(range(len(s.msgs))):
-            if not (isinstance(s.msgs[k], str) and s.msgs[k].startswith("RESET ALL")):
-                s.message(k)
-        s.ddl = s.fewer(s.ddl, lambda x: s.bad(ddl=x))
+        if s.changes:
+            words()
         s.rows()
         for k in reversed(range(len(s.msgs))):
             s.message(k)
@@ -445,6 +446,12 @@ def main():
     alone = [x for x in finds if x[1]["bucket"] in ("slow", "hang")]
     todo = [x for x in finds if x not in alone][::-1]
 
+    for k in range(2 * workers):
+        for _ in range(120):
+            if node.up(PG + 1 + k):
+                break
+            time.sleep(.5)
+
     def work(w, items):
         while time.time() < end:
             with lock:
@@ -452,8 +459,9 @@ def main():
                     return
                 i, d = items.pop()
             t = time.time()
+            bad = d["bucket"] in ("rows", "order", "crash", "died") or "XX00" in str((d.get("got") or [""])[0])
             try:
-                r = one(d, w, min(end, t + each))
+                r = one(d, w, min(end, t + each * (1 + 2 * bad)))
             except Exception as e:
                 r = dict(again=None, failed=repr(e)[:500])
             with lock, open(dst, "a") as f:

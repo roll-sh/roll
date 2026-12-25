@@ -184,6 +184,10 @@ def run(port, db, tmpl, P, order, ev, check=True):
                 wait[i] = q
                 settle(i)
             elif not turns and wait and all(j in wait or not Q[j] for j in range(k)):
+                if not check and not any(Q):  # (A schedule cut short: whoever waits now waits for what was cut.)
+                    time.sleep(.4)
+                    settle(-1)
+                    return [], []
                 time.sleep(.05)  # Only the deadlock check can move them.
                 settle(-1)
                 if time.time() - t0 > 60:

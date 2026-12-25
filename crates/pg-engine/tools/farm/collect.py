@@ -4,6 +4,7 @@
     collect.py <dir> pick <round.jsonl> [<most>]      finds not seen yet, a few of each kind, for judge.py
     collect.py <dir> take <round.jsonl> <verdicts>    the judge's verdicts into groups.json, and found.md anew
     collect.py <dir> write                            found.md anew
+    collect.py <dir> regroup                          groups.json and found.md anew from every verdict there is
     collect.py <dir> hours                            what the machines did: queries an hour by area
 
 <dir>/finds/{finds,runs}.jsonl are the machines' lines (node.py). known.json beside this file lists what is accepted, each
@@ -51,8 +52,15 @@ def first_sign(d):
         x = d["where"]
         if b == "diverge":
             a, c = (x[1] or [[0, "", ""]])[0], (x[2] or [[0, "", ""]])[0]
+            if "concurrent schema change" in c[2]:  # (One cause, any statement: told apart by its kind and whether 18.6 goes on.)
+                return f"{b} {' '.join(re.findall(r'[A-Z]+', c[1])[:2])} | {'18.6 fails too' if 'ERR' in a[2] else '18.6 goes on'} | concurrent schema change"
             return f"{b} {d['area']} {shape(a[1])[:60]} | {bare(a[2])[:60]} | {bare(c[2])[:60]}"
         return f"{b} {d['area']} {bare(json.dumps(x[0]))[:120]}"
+    if d["area"] in ("joins", "wide") and b == "error":  # (psql's lines, with the SQLSTATE alone.)
+        code = lambda x: " ".join(sorted(set(re.findall(r"ERROR:\s+(\w{5})", json.dumps(x))))) or "rows"
+        return f"{b} {d['area']} {code(w)} / {code(g)}"
+    if b == "error" and d["area"] == "types" and w[0] and g[0] and bare(w[2]) != bare(g[2]):
+        return f"{b} types, both fail, not alike"  # (Two things wrong in one query: which is met first.)
     if b in ("error", "internal"):
         return f"{b} {w[0]} {bare(w[2])} / {g[0]} {bare(g[2])}" if len(w) > 2 and len(g) > 2 else f"{b} {d['area']} {bare(w)} / {bare(g)}"
     if b in ("hang", "died", "broke", "pg-crash"):
@@ -73,7 +81,7 @@ def pick(base, dst, most):
     seen = json.load(open(seen_path)) if os.path.exists(seen_path) else {"line": 0, "signs": {}, "known": {}}
     finds, rules = load(base + "/finds/finds.jsonl"), json.load(open(HERE + "/known.json"))
     # Of an error, two a build; of what can't be told apart before it is small, as many as fit.
-    cap = {"error": 2, "internal": 3, "diverge": 2, "state": 2, "damage": 3, "slow": 6, "hang": 3}
+    cap = {"rows": 25, "error": 2, "internal": 3, "diverge": 2, "state": 2, "damage": 3, "slow": 6, "hang": 3}
     out, counts = [], collections.Counter()
     for n, d in enumerate(finds[seen["line"]:], seen["line"]):
         if d["bucket"] in ("repr", "vague", "oracle"):
@@ -88,8 +96,13 @@ def pick(base, dst, most):
             out.append({**d, "line": n})
         else:
             counts[k] += 1
+    # The worst first; schedules of sessions take a minute each, so they get no more than a third.
     out.sort(key=lambda d: RANK.get(bucket_of(d), 9))
-    late, out = out[most:], out[:most]
+    long = [d for d in out if d["area"] in SESSIONS]
+    out = sorted([d for d in out if d["area"] not in SESSIONS][:most - min(len(long), most // 3)] + long[:most // 3], key=lambda d: RANK.get(bucket_of(d), 9)) + \
+        [None] + [d for d in out if d["area"] not in SESSIONS][most - min(len(long), most // 3):] + long[most // 3:]
+    cut = out.index(None)
+    late, out = out[cut + 1:], out[:cut]
     seen["line"] = len(finds)
     if late:
         # (Those that don't fit now come first next time.)
@@ -222,6 +235,10 @@ def main():
         take(base, a[2], a[3])
     elif cmd == "write":
         write(base)
+    elif cmd == "regroup":
+        os.path.exists(base + "/groups.json") and os.remove(base + "/groups.json")
+        for v in sorted(x for x in os.listdir(base + "/finds") if x.startswith("verdicts-")):
+            take(base, f"{base}/finds/round-{v[9:]}", f"{base}/finds/{v}")
     elif cmd == "hours":
         hours(base)
     else:
