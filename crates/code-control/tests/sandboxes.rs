@@ -1470,6 +1470,61 @@ async fn a_stopped_sandbox_updates_on_start_but_a_wake_keeps_memory() {
     assert!(actions.ends_with(&["stop", "image", "start"]), "{actions:?}");
 }
 
+/// The sandbox its owner's gateway runs on takes a newer image while it sleeps, without being woken;
+/// not under a thread waiting on someone, not twice to an image that failed there, and no other
+/// sandbox's saved memory is touched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_asleep_gateways_sandbox_updates_itself() {
+    let w = world(|_| {}).await;
+    let (id, machine, token) = w.running().await;
+    let (mid, _) = w.mock.lock().of(&id);
+    let (mut d, _) = Daemon::connect(&w.url, &token).await;
+    d.upsert(vec![Stamped { seq: 1, entity: thread_record("thr_1", "waiting") }]).await;
+    let db = w.a.code.db.sql();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while db.query_row("SELECT COUNT(*) FROM agent_entities WHERE machine_id = ?", [&machine], |r| r.get::<i64>(0)).unwrap() == 0 {
+        assert!(Instant::now() < deadline, "the thread never reached the mirror");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    w.mock.lock().machines.get_mut(&mid).unwrap()["image"] = json!(OLD);
+    db.execute("UPDATE agent_sandboxes SET desired = 'asleep' WHERE id = ?", [&id]).unwrap();
+    w.until(&id, "asleep on the old image", |s| s["stopped_reason"] == "idle" && s["update_available"] == true).await;
+    let looks = || tokio::time::sleep(Duration::from_millis(500));
+    let asked = || w.mock.lock().asked(&mid, "image").len();
+
+    // The gateway's, with a thread waiting on someone: its memory is kept.
+    let plan = json!({ "host": machine, "acknowledged_at": 1_700_000_000_000u64 });
+    let (s, v) = w.req("PUT", "/v1/code/agents/acme/gateway", Some(plan.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    looks().await;
+    assert_eq!(asked(), 0, "a waiting thread's memory is kept");
+
+    // Nothing open on it, but not the gateway's: an ordinary sandbox keeps its memory.
+    db.execute("DELETE FROM agent_gateway_plans", ()).unwrap();
+    db.execute("DELETE FROM agent_entities WHERE machine_id = ?", [&machine]).unwrap();
+    looks().await;
+    assert_eq!(asked(), 0, "only the gateway's sandbox updates itself");
+
+    // The gateway's, with nothing open: updated, still asleep.
+    let (s, v) = w.req("PUT", "/v1/code/agents/acme/gateway", Some(plan)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let s = w.until(&id, "updated", |s| s["image_pending"] == true).await;
+    assert_eq!((&s["desired"], &s["update_available"]), (&json!("asleep"), &json!(false)), "{s}");
+    assert_eq!(w.instance(&id), "sleeping");
+    assert!(w.mock.lock().asked(&mid, "start").is_empty(), "not woken for it");
+
+    // The pull failed: it keeps the old image, and only the owner's Update tries that one again.
+    {
+        let mut f = w.mock.lock();
+        let m = f.machines.get_mut(&mid).unwrap();
+        m.as_object_mut().unwrap().remove("image_pending");
+        m["image"] = json!(OLD);
+    }
+    w.until(&id, "failed", |s| s["image_failed"] == true).await;
+    looks().await;
+    assert_eq!(asked(), 1);
+}
+
 /// An image whose daemon can't start never says hello, and machines shows the machine that exited as
 /// released (asleep): its next start takes the current image, or it would boot the broken one for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

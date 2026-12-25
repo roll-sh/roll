@@ -2770,7 +2770,8 @@ SandboxPrice = {running: {price_usd /* an hour running */},
 
 A stopped sandbox automatically takes the current image before its next cold start, including a start
 triggered by a command. An ordinary wake keeps its checkpoint and image. Only an explicit update
-discards saved memory to change images. The update route returns 200 when accepted. A pending
+discards saved memory to change images, except on the sandbox that hosts its owner's model gateway:
+it takes the current image while it's asleep, unless a thread or terminal is open there. The update route returns 200 when accepted. A pending
 image can wait for the next start or for a host upgrade. A failed pull leaves the sandbox on its
 old image with `image_failed` and `update_available` true. Image names and digests stay on the server.
 

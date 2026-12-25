@@ -147,6 +147,10 @@ machine only"); every other endpoint is behind "Custom endpoint" there.
       roll in place; once it restarts and its `hello` reports `signins`, the tiles unlock by
       themselves.
     - Move to › A new sandbox from a sandbox whose roll is behind is the same update.
+    - **A newer roll otherwise.** A gateway's sandbox takes a newer image by itself while it sleeps
+      (docs/code/agents.md, "A gateway's sandbox updates itself"). Until then the same place says
+      "Update available", and "Update now" updates the sandbox in place after asking, since answers
+      under way stop. Accounts, keys and settings are on its disk and stay.
   - They're connected in one place: the popup's Accounts and the Gateway settings ("Your
     accounts", the picker). The gateway's canvas card lists the connected ones ("Claude · 2
     accounts" with Manage), then the others' marks and Connect. A machine offers

@@ -1758,6 +1758,13 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   fails, machines clears the pending flag and restores the old image when it emits `image_failed`.
   roll detects that fallback from the machine view and offers **Update** again. The sandbox
   keeps running on the old image. An older host may leave an update pending until it upgrades.
+- **A gateway's sandbox updates itself.** A wake resumes the old process from saved memory, so the
+  sandbox that hosts its owner's model gateway would stay on an old roll for good. The reconciler
+  moves it to the current image while it's asleep, without waking it: the next request boots the new
+  one, which takes longer than an ordinary wake. It waits while a thread there is under way or
+  waiting on someone, or a terminal is open (that memory is someone's work), and it doesn't retry an
+  image that failed to load. A gateway that never sleeps is updated by hand (docs/code/gateway.md,
+  "Update the gateway").
 - **Copies.** A new sandbox can start as a copy of one the owner has (`copy_of`; **Make copies…** in
   its ⋯ menu makes up to twenty at once, `build-2`, `build-3`…), so ten of them start with the same
   checkouts, tools and finished builds. Only on roll's machines, once a server that's up can do it

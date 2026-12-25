@@ -938,6 +938,22 @@ pub fn machine_busy(db: &code_sql::Db, machine_id: &str) -> code_sql::Result<boo
     }))
 }
 
+/// Whether an asleep machine's saved memory holds something a person would miss: a thread under way
+/// or waiting on them, or an open terminal, as the mirror has them. An idle thread's session is on
+/// disk. Candidates are narrowed as in [`machine_busy`].
+pub fn machine_memory_matters(db: &code_sql::Db, machine_id: &str) -> code_sql::Result<bool> {
+    let rows: Vec<String> = db.query(
+        "SELECT json FROM agent_entities WHERE machine_id = ? AND kind IN ('thread', 'terminal') AND (json LIKE ? OR json LIKE ? OR json LIKE ?)",
+        params![machine_id, "%\"status\":\"running\"%", "%\"status\":\"starting\"%", "%\"status\":\"waiting\"%"],
+        |r| r.get(0),
+    )?;
+    Ok(rows.iter().any(|j| match serde_json::from_str::<Entity>(j) {
+        Ok(Entity::Thread(t)) => t.status.is_busy(),
+        Ok(Entity::Terminal(t)) => t.status == agent_proto::TerminalStatus::Running,
+        _ => false,
+    }))
+}
+
 fn kind_str_of(kind: agent_proto::EntityKind) -> &'static str {
     use agent_proto::EntityKind as K;
     match kind {
