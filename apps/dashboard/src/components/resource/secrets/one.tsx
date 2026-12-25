@@ -25,6 +25,7 @@ import { Reaches, Working } from "./reach";
 import { Share } from "./share";
 import { Takes, Why } from "./takes";
 import { sayReads, useReads } from "./reads";
+import { TakesIn } from "./refs";
 import { readers, useServices, type User } from "./used";
 import { UsedBy } from "./used-by";
 import { useWho } from "./who";
@@ -35,7 +36,7 @@ import { useWrite } from "./write";
 
 export type Room = { of: Project; project: PageProps["project"]; can: PageProps["can"]; s: Secret; rule?: Required; /** Environments whose value nobody may see, whatever their role. */ never: readonly string[] };
 
-function Value({ room, run, one, editing, edit, services }: { room: Room; run: Run; one: OneShown; editing?: string; edit: (env?: string) => void; services: readonly User[] }) {
+function Value({ room, run, takes, one, editing, edit, services }: { room: Room; run: Run; /** The names of others its value has in it. */ takes: readonly string[]; one: OneShown; editing?: string; edit: (env?: string) => void; services: readonly User[] }) {
   const { of, project, can, s, rule } = room;
   const api = useApi(project.id);
   const came = useCame(project.id, of.secrets);
@@ -58,6 +59,7 @@ function Value({ room, run, one, editing, edit, services }: { room: Room; run: R
   // Several have the same one: only the one that's open changes, unless the others are chosen too.
   const chosen = into ?? mine.map((e) => e.slug).filter((e) => e === editing);
   const again = useRef<HTMLButtonElement>(null);
+  const called = of.reads ? where : upper(where);
   const bad = draft ? misfit(rule, draft) : null;
   const totp = rule?.type === "totp" && !!cell;
   const dynamic = cell?.link?.mode === "dynamic";
@@ -129,7 +131,7 @@ function Value({ room, run, one, editing, edit, services }: { room: Room; run: R
       <div className="sk-value">
         <div className="sk-value-row">
           <div>
-            <strong>{upper(where)}</strong>
+            <strong>{called}</strong>
             <span className="sk-quiet">You can't look here</span>
           </div>
         </div>
@@ -140,7 +142,7 @@ function Value({ room, run, one, editing, edit, services }: { room: Room; run: R
       <div className="sk-value-row">
         <div>
           <strong>
-            {upper(where)}
+            {called}
             {cell?.personal && <small>only yours</small>}
           </strong>
           {cell?.link ? (
@@ -170,10 +172,19 @@ function Value({ room, run, one, editing, edit, services }: { room: Room; run: R
             )
           ) : (
             <span className="sk-quiet" data-bad={s.required || undefined}>
-              {s.required ? "Missing" : "Not set"}
+              {of.reads ? (
+                <button className="sk-link" onClick={() => go({ env: of.reads!.slug })}>
+                  {of.reads.name}'s
+                </button>
+              ) : s.required ? (
+                "Missing"
+              ) : (
+                "Not set"
+              )}
             </span>
           )}
           {cell?.misfit && <span className="sk-bad">{cell.misfit}</span>}
+          {takes.length > 0 && <small className="sk-quiet sk-follows">Follows {listed(takes)}</small>}
           {cell?.source === "import" && <small className="sk-quiet">Kept in another folder. Change it there</small>}
         </div>
         {!open && (
@@ -230,7 +241,9 @@ function Value({ room, run, one, editing, edit, services }: { room: Room; run: R
             void save();
           }}
         >
-          <Typed auto value={draft} set={setDraft} label={"New value in " + where} placeholder="New value" bad={bad} enter={() => void save()} />
+          <TakesIn of={of} path={s.path} into={chosen} self={s.key} value={draft} set={setDraft}>
+            <Typed auto value={draft} set={setDraft} label={"New value in " + where} placeholder="New value" bad={bad} enter={() => void save()} />
+          </TakesIn>
           {cell?.link && (
             <p className="sk-note">
               It no longer comes from {came.name(cell.link)} then.{cell.link.mode === "managed" && ` ${sayOverlap(overlap(cell.link, came.source(cell.link)))}.`}
@@ -379,6 +392,7 @@ function useLast<T>(value: T | undefined) {
   if (value !== undefined) last.current = value;
   return last.current;
 }
+const none: readonly string[] = [];
 const reasons = [
   ["revoked", "It doesn't work any more"],
   ["false_positive", "It's a false alarm"],
@@ -386,11 +400,14 @@ const reasons = [
   ["wont_fix", "It can stay as it is"],
 ] as const satisfies readonly (readonly [DismissReason, string])[];
 
+/** Where a value of one's own can stand in for everybody's. In a preview that's also one it reads from its environment. */
+export const ownable = (of: Project, s: Secret) => of.mine.filter((e) => (s.cells[e.slug] ? !s.cells[e.slug]!.personal : !!of.reads));
+
 /** A value only this person gets, over the one everybody has. */
 function Mine({ room, close }: { room: Room; close: () => void }) {
   const { of, project, s, rule } = room;
   const { write, busy } = useWrite(project.id, of);
-  const from = of.mine.filter((e) => s.cells[e.slug] && !s.cells[e.slug]!.personal);
+  const from = ownable(of, s);
   const [into, setInto] = useState<string[]>(from.slice(0, 1).map((e) => e.slug));
   const [draft, setDraft] = useState("");
   const bad = draft ? misfit(rule, draft) : null;
@@ -414,7 +431,9 @@ function Mine({ room, close }: { room: Room; close: () => void }) {
       }}
     >
       <p>You get this one when you run things yourself. Everybody else, and every service, keeps the shared one.</p>
-      <Typed auto value={draft} set={setDraft} label="Your own value" placeholder="Your own value" bad={bad} enter={() => void save()} />
+      <TakesIn of={of} path={s.path} into={into} self={s.key} value={draft} set={setDraft}>
+        <Typed auto value={draft} set={setDraft} label="Your own value" placeholder="Your own value" bad={bad} enter={() => void save()} />
+      </TakesIn>
       {from.length > 1 && <Chips label="Where" of={from} on={into} set={setInto} />}
       <div className="sk-actions">
         <button type="button" className="sk-button" onClick={close}>
@@ -468,7 +487,7 @@ export function One({ of: known, project, can, s, editing, edit, close }: Omit<R
   /** Where it has to be set and isn't, and this person can't do it. */
   const lacking = s.required ? of.envs.filter((e) => s.cells[e.slug] === null && !of.may(e.slug)) : [];
   const list = values(s, of);
-  const found = (of.health.value ?? []).filter((f) => idOf(f.path, f.key) === s.id && !f.dismissed);
+  const found = of.found.filter((f) => idOf(f.path, f.key) === s.id && !f.dismissed);
   const wrong = troubles(found).filter((t) => t.issue !== "missing" && t.first.level !== "warning");
   /** What they may say isn't a problem. */
   const fair = found.filter((f) => f.issue !== "missing" && of.may(f.environment));
@@ -592,7 +611,7 @@ export function One({ of: known, project, can, s, editing, edit, close }: Omit<R
                 Share by a link
               </MenuItem>
             )}
-            {mayOwn && set.some((e) => of.may(e.slug) && !s.cells[e.slug]!.personal) && (
+            {mayOwn && ownable(of, s).length > 0 && (
               <MenuItem onClick={() => setDoing("mine")}>
                 <Me />
                 Use my own value
@@ -685,7 +704,7 @@ export function One({ of: known, project, can, s, editing, edit, close }: Omit<R
         {doing === "mine" && <Mine room={room} close={() => setDoing(undefined)} />}
         <div className="sk-values">
           {list.map((run) => (
-            <Value key={run.envs[0].slug} room={room} run={run} services={services} one={one} editing={editing} edit={edit} />
+            <Value key={run.envs[0].slug} room={room} run={run} takes={details?.[run.envs[0].slug]?.references ?? none} services={services} one={one} editing={editing} edit={edit} />
           ))}
         </div>
         {(covered.length > 0 || lacking.length > 0) && (

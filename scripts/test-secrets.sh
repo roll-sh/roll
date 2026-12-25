@@ -24,7 +24,7 @@ RUST_PATHS=(crates/roll-secrets crates/roll-secrets-chain crates/roll-secrets-re
             crates/rolld/tests/secrets.rs crates/rolld/tests/auth.rs crates/roll-access/src/catalog.rs crates/roll-access/src/prefix-reviewed.txt
             crates/roll-cli/src/secrets.rs crates/roll-cli/src/secrets crates/roll-cli/src/mask.rs crates/roll-cli/tests/secrets.rs sdk/testdata/lease-schedule.json sdk/testdata/seal-v2-p256.json
             Cargo.toml Cargo.lock scripts/test-secrets.sh scripts/lib/gate.sh)
-WEB_PATHS_SECRETS=(apps/dashboard/src/lib apps/dashboard/src/components/secrets apps/dashboard/package.json apps/dashboard/vitest.config.mts
+WEB_PATHS_SECRETS=(apps/dashboard/src/lib apps/dashboard/src/components/secrets apps/dashboard/src/components/resource apps/dashboard/package.json apps/dashboard/vitest.config.mts
                    pnpm-lock.yaml scripts/test-secrets.sh)
 # Pinned by digest (tag@multi-arch index digest), as scripts/test-code.sh's.
 POSTGRES_IMAGE=postgres:18-alpine@sha256:123b17998ccaf47e53b502e8c6a1e79afd8f579c6f3eec83c563da026f957395
@@ -77,7 +77,7 @@ fi
 web_hash=$(hash_of "${WEB_PATHS_SECRETS[@]}")
 if stale "$TARGET/.test-secrets-web.hash" "$web_hash"; then
   pnpm typecheck
-  # Every test file whose path names a secret: lib/secret*.test.ts and components/secrets/.
+  # Every test file whose path names a secret: lib/secret*.test.ts, components/secrets/ and components/resource/secrets/.
   pnpm --filter dashboard exec vitest run secret
   echo "$web_hash" > "$TARGET/.test-secrets-web.hash"
 else

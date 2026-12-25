@@ -232,9 +232,8 @@ const ORDER = { danger: 0, accent: 1, plain: 2 };
 const TONE = { danger: ["border-danger/35 text-danger", "bg-danger"], accent: ["border-accent/35 text-accent", "bg-accent"], plain: ["border-line-2 text-soft", "bg-subtle"] };
 const PILL = "flex min-h-8 items-center gap-2 rounded-[16px] border px-3.5 py-1 text-[13px] leading-[18px] wrap-anywhere transition-colors duration-150 hover:bg-fg/[0.04]";
 
-const healthOf = (project: string) => `/dashboard/projects/${project}/secrets?view=health`;
 /** A database's leaked password is reset on its own page. One that's in no project comes with no project, to roll's admins only. */
-const putRight = (project: string, { resource }: ProjectFindings["findings"][number]) => (resource ? cardHref(project, `${resource.kind}:${resource.ref}`, { ...resetAt(resource), branch: resource.branch }) : healthOf(project));
+const putRight = (project: string, { resource }: ProjectFindings["findings"][number]) => (resource ? cardHref(project, `${resource.kind}:${resource.ref}`, { ...resetAt(resource), branch: resource.branch }) : cardHref(project, "secrets"));
 /** Those count at the top too: a project's are in its own pill, and nobody else would hear of these. */
 const leakedPills = (found: ProjectFindings[]): Attention[] => found.filter((p) => !p.project).flatMap((p) => p.findings.flatMap((f) => (f.resource ? [{ key: `leaked:${f.resource.kind}:${f.key}`, tone: "danger" as const, text: `${f.resource.name}: password leaked`, href: putRight("", f) }] : [])));
 

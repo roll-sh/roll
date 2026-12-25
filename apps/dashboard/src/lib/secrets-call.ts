@@ -84,7 +84,8 @@ async function sendOnce<T>(method: string, path: string, body: unknown, quiet: b
     const err = (data ?? {}) as { error?: string; code?: string };
     noteRefusal(res.status, data);
     noteRevealAsk(res.status, path, data);
-    throw new SecretsError(err.error ?? (`${res.status} ${res.statusText}`.trim() || "request failed"), res.status, err.code ?? null);
+    // The server's sentence says how to ask in a terminal. The page asks by itself (`AskFirst`).
+    throw new SecretsError(err.code === "lasting_approval_required" ? "Somebody else has to say yes first" : err.error ?? (`${res.status} ${res.statusText}`.trim() || "request failed"), res.status, err.code ?? null);
   }
   return data as T;
 }

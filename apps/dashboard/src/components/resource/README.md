@@ -125,7 +125,7 @@ old page is deleted.
   The section somebody came to, pressed or typed in is marked in the list until they scroll on.
   What went wrong with something says `role="alert"` where it stands: the page then brings it into sight, over the notice.
 - **What's refused comes back to where it was typed.** A name in `<AddLine>` that `useKept().save` (or `useNoticed`) couldn't save is in its
-  field again, with why under it: `add` only has to call `save` right away. A control of your own does it with `heard(hear, run)` (heard.ts).
+  field again, with why under it: `add` only has to call `save` right away, and answers `false` after a no to what it asked. A control of your own does it with `heard(hear, run)` (heard.ts).
 - **The focus never falls to the page.** The shell has it (components/agents/focus-rescue.ts): what's taken away gives it to the
   next one of its kind, also after a question, and what's off while it works has it back after. A panel beside a place (`<Beside>`) gives it back to what opened it.
 - **A button that isn't its form's own says `type="button"`**, also in a part that has no form itself, as somebody will put it

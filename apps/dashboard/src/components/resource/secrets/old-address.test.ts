@@ -15,7 +15,10 @@ test("the old page's addresses lead to the same thing here", () => {
   expect(to("env=production&tab=activity")).toBe(`${at}&place=activity&env=production`);
   expect(to("tab=credentials")).toBe(`${at}&place=keys`);
   expect(to("view=events")).toBe(`${at}&place=activity`);
-  expect(to("env=production&tab=requests&path=/payments&keys=STRIPE_KEY,OTHER")).toBe(`${at}&env=production&item=/payments/STRIPE_KEY`);
+  expect(to("env=production&tab=requests&path=/payments&keys=STRIPE_KEY")).toBe(`${at}&env=production&item=/payments/STRIPE_KEY`);
+  // One yes for all that was refused: a deploy that reads two needs both.
+  expect(to("env=production&tab=requests&path=/payments&keys=STRIPE_KEY,OTHER")).toBe(`${at}&place=approvals&env=production&see=production:/payments:STRIPE_KEY%2COTHER`);
+  expect(to("env=production&tab=requests&path=/payments")).toBe(`${at}&place=approvals&env=production&see=production:/payments`);
   expect(to("env=staging&path=/payments&key=STRIPE_KEY")).toBe(`${at}&env=staging&item=/payments/STRIPE_KEY`);
   expect(to("view=compare&from=staging&to=production&keys=A,B")).toBe(`${at}&place=compare&from=staging&into=production&only=/A%2C/B`);
 });

@@ -1,3 +1,4 @@
+import { cardHref } from "@/components/resource/address";
 import { openHref } from "@/components/resource/address";
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft, Database, ExternalLink, GitMergeConflict, ListOrdered, MemoryStick, MessageSquare, Trash2, X } from "lucide-react";
@@ -475,12 +476,12 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
               ))}
             </div>
           ) : project && b.key ? (
-            <Link href={`/dashboard/projects/${project.id}/secrets?${b.environments?.length ? `env=${encodeURIComponent(b.environments[0])}&` : ""}key=${encodeURIComponent(b.key)}`} className="mt-1 inline-block text-[12px] text-accent hover:underline">
+            <Link href={cardHref(project.id, "secrets", { env: b.environments?.[0], item: `/${b.key}` })} className="mt-1 inline-block text-[12px] text-accent hover:underline">
               {b.kind === "secret_leak" ? `Rotate ${b.key} in roll secrets` : `Add ${b.key} in roll secrets`}
             </Link>
           ) : project && b.validity?.result === "live" && b.validity.rotator ? (
             // A live credential roll can rotate: where its rotation is set up (no new rotation here).
-            <Link href={`/dashboard/projects/${project.id}/secrets?view=syncs`} className="mt-1 inline-block text-[12px] text-accent hover:underline">
+            <Link href={cardHref(project.id, "secrets", { place: "sources", item: b.validity.rotator === "aws-iam" ? "new-aws-user" : "new-github-app" })} className="mt-1 inline-block text-[12px] text-accent hover:underline">
               {b.validity.rotator === "aws-iam" ? "Rotate it: let roll secrets manage this IAM user's keys" : "Rotate it: use a GitHub App's short-lived tokens instead"}
             </Link>
           ) : null;

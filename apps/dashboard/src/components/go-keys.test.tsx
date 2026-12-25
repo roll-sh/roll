@@ -22,7 +22,7 @@ it("G then a letter goes there (the project's own pages too); typed in a field i
 
   fireEvent.keyDown(window, { key: "g" });
   fireEvent.keyDown(window, { key: "s" });
-  expect(navigate).toHaveBeenLastCalledWith({ href: "/dashboard/projects/prj_1/secrets" });
+  expect(navigate).toHaveBeenLastCalledWith({ href: "/dashboard/projects/prj_1?card=secrets" });
 
   navigate.mockClear();
   const field = screen.getByLabelText("Name");

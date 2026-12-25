@@ -97,17 +97,17 @@ export function TakenIn({ taken: { heard, said, inWords, put }, title, may = tru
 }
 
 /** What another project shares, or another folder here has: kept there, and used here too. */
-export function FromFolder({ of, project, can, path: opened, back, close }: In) {
+export function FromFolder({ of, whole, project, can, path: opened, back, close }: In) {
   const { asked } = usePageAddress();
   const at = `${pathOf(project.id)}/shared`;
   const shared = useKnown<Import[]>(at, { every: 60_000, read: () => read(at) });
   const [env, setEnv] = useState(startsIn(project.id, of.mine, asked.env)[0] ?? of.mine[0]?.slug);
   const [path, setPath] = useState(opened);
-  const taken = useTaken(project.id, of, env, path);
+  const taken = useTaken(project.id, whole, env, path);
   const has = (i: Import) => !!taken.heard.value?.some((x) => same(x, i));
   const offered = can.manage ? (shared.value ?? []).filter((i) => i.project) : [];
   // One's own needs the right to open it there.
-  const from = of.envs.filter((e) => of.opens(e.slug));
+  const from = whole.envs.filter((e) => whole.opens(e.slug));
   const [picked, pick] = useState<string>();
   const start = offered.findIndex((i) => !has(i));
   const which = picked ?? (start >= 0 ? String(start) : "own");
@@ -118,9 +118,9 @@ export function FromFolder({ of, project, can, path: opened, back, close }: In) 
   const fromEnv = ownEnv ?? (others.find((e) => !e.protected && !has({ environment: e.slug, path: ownPath })) ?? others[0] ?? from[0])?.slug;
   const it: Import | undefined = which === "own" ? (fromEnv ? { environment: fromEnv, path: ownPath } : undefined) : offered[+which];
   const itself = !!it && !it.project && it.environment === env && it.path === path;
-  const known = useFolder(of, it && !it.project ? it.path : "/");
-  const count = it && !it.project && known ? of.secrets.filter((s) => s.path === it.path && s.cells[it.environment]?.source === "own").length : undefined;
-  const where = of.envs.find((e) => e.slug === env)?.name;
+  const known = useFolder(whole, it && !it.project ? it.path : "/");
+  const count = it && !it.project && known ? whole.secrets.filter((s) => s.path === it.path && s.cells[it.environment]?.source === "own").length : undefined;
+  const where = whole.envs.find((e) => e.slug === env)?.name;
 
   const take = async () => {
     if (!it || itself || has(it)) return;

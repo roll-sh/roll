@@ -394,7 +394,7 @@ export function AddButton({ children, onClick, autoFocus, ref }: { children: Rea
  * Adds a line that's a name: typed where it will be. `check` says what's wrong with it. What the server
  * refuses comes back to be changed, with why, when `add` saves it with `useKept().save`.
  */
-export function AddLine({ children, hint, add, check }: { children: ReactNode; hint: string; add: (v: string) => void; check?: (v: string) => string | undefined }) {
+export function AddLine({ children, hint, add, check }: { children: ReactNode; hint: string; /** `false` once somebody said no to what it asked: then what was typed is still there. */ add: (v: string) => void | Promise<void | false>; check?: (v: string) => string | undefined }) {
   const [typing, type] = useState<{ was?: string; wrong?: string }>();
   const [button, field] = [useRef<HTMLButtonElement>(null), useRef<HTMLInputElement>(null)];
   /** Somebody's here, so what comes next has the focus. */
@@ -438,7 +438,16 @@ export function AddLine({ children, hint, add, check }: { children: ReactNode; h
           return field.current!.focus();
         }
         close();
-        if (v) heard((it) => refused(v, it), () => add(v));
+        if (v)
+          heard(
+            (it) => refused(v, it),
+            () =>
+              void Promise.resolve(add(v)).then((done) => {
+                if (done !== false || !button.current) return;
+                on.current = true;
+                type({ was: v });
+              }),
+          );
       }}
       onKeyDown={(e) => {
         if (e.key !== "Escape") return;

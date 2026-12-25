@@ -60,7 +60,10 @@ export function Tools() {
                       {wrong[rowKey(r)] ? <em role="alert">{wrong[rowKey(r)]}</em> : <span>{r.state === "skipped" ? seen(r.reason ?? "") : saysOf(r)}</span>}
                     </Name>
                     {r.curation?.alias && <code title={r.listedAs}>{r.curation.alias}</code>}
-                    {r.state === "new" && <span className="mu-quiet">Not allowed yet</span>}
+                    <span className="mu-marks mu-quiet">
+                      {!!r.findings?.length && <span>roll found something</span>}
+                      {r.state === "new" && <span>Not allowed yet</span>}
+                    </span>
                     <Allowed row={r} />
                   </li>
                 ))}

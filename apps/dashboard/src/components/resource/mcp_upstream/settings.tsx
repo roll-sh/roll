@@ -86,21 +86,24 @@ function useChange(kept: Kept) {
 function Limit({ kept }: { kept: Kept }) {
   const { up, detail } = useOpenServer();
   const { card } = useOpenCard();
-  const change = useChange(kept);
   const limits = up.limits ?? NO_LIMITS;
-  const set = (to: Partial<Limits>) => {
-    const n = Object.values(to)[0];
+  /** Only this one is sent, also on the way back: somebody else may have changed the other meanwhile. */
+  const set = (which: keyof Limits, n: number | null) => {
+    const show = (v: number | null) => setServer(up.id, (u) => ({ ...u, limits: { ...(u.limits ?? NO_LIMITS), [which]: v } }));
+    const send = (v: number | null) => {
+      show(v);
+      return gatewayApi.limit(up.id, { [which]: v });
+    };
     // Whole calls, as many as the server takes.
     const fit = n == null ? null : Math.min(100_000, Math.max(1, Math.round(n)));
-    const next = { ...limits, ...Object.fromEntries(Object.keys(to).map((k) => [k, fit])) };
-    change({ limits: next }, (p) => gatewayApi.limit(up.id, p.limits ?? NO_LIMITS), "Counts from the next call");
+    void kept.save(() => send(fit), { say: "Counts from the next call", undo: () => send(limits[which]), back: () => show(limits[which]) });
   };
   const s = detail.value?.stats;
   const bad = s ? ([[s.tool_errors, "failed"], [s.unreachable, "got no answer"], [s.limited, "over a limit"]] as const).filter(([n]) => n > 0).map(([n, what]) => `${formatCount(n)} ${what}`) : [];
   return (
     <>
-      <Setting name="All calls together" hint="More than that are refused, and the agent is told to wait." control={<Amount label="All calls together" value={limits.calls_per_minute} unit="a minute" onChange={(calls_per_minute) => set({ calls_per_minute })} />} />
-      <Setting name={up.auth === "oauth" ? "Each person" : "Each token"} control={<Amount label={up.auth === "oauth" ? "Each person" : "Each token"} value={limits.per_caller_per_minute} unit="a minute" onChange={(per_caller_per_minute) => set({ per_caller_per_minute })} />} />
+      <Setting name="All calls together" hint="More than that are refused, and the agent is told to wait." control={<Amount label="All calls together" value={limits.calls_per_minute} unit="a minute" onChange={(n) => set("calls_per_minute", n)} />} />
+      <Setting name={up.auth === "oauth" ? "Each person" : "Each token"} control={<Amount label={up.auth === "oauth" ? "Each person" : "Each token"} value={limits.per_caller_per_minute} unit="a minute" onChange={(n) => set("per_caller_per_minute", n)} />} />
       {s && (
         <Setting
           name={`The last ${s.window_minutes} minutes`}

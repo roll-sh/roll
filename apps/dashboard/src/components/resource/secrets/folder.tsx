@@ -13,6 +13,7 @@ import { usePageAddress } from "../address";
 import { Pick } from "../settings";
 import { Fact, Panel, Unread } from "../values";
 import { useWhoCould } from "./approvers";
+import { seeing } from "./ask-first";
 import { folderPath, folderWrong, useApi, type Project } from "./data";
 import { Typing, type Room } from "./several";
 import { readers, useServices } from "./used";
@@ -77,6 +78,7 @@ const formats: readonly (readonly [ExportFormat, string, string])[] = [
 /** One folder of one environment as a file, written by the server. */
 export function Download({ of, project, at, close }: Omit<Room, "can"> & { at: string; close: () => void }) {
   const api = useApi(project.id);
+  const { go } = usePageAddress();
   const may = of.envs.filter((e) => of.opens(e.slug));
   const [env, setEnv] = useState(may[0]?.slug);
   const [format, setFormat] = useState<ExportFormat>("dotenv");
@@ -89,7 +91,8 @@ export function Download({ of, project, at, close }: Omit<Room, "can"> & { at: s
       saveText(where + formats.find(([f]) => f === format)![2], await toDo(`Download ${of.envs.find((e) => e.slug === env)?.name ?? env}'s values`, () => api.exportText(env, format, at)));
       close();
     } catch (e) {
-      noticeFailed("Couldn't download it", e);
+      if (e instanceof SecretsError && e.code === "reveal_approval_required") go({ see: seeing(env, at) });
+      else noticeFailed("Couldn't download it", e);
     }
     setBusy(false);
   };
@@ -121,7 +124,7 @@ export function useDeleteFolder({ of, project }: Its) {
     const name = nameOf(path);
     const its = of.secrets.filter((s) => inside(s.path, path));
     try {
-      const deeper = of.folders.filter((f) => f !== path && inside(f, path));
+      const deeper = (of.made ?? of.folders).filter((f) => f !== path && inside(f, path));
       // The server forgets both with the folder, and going back brings only the secrets.
       const there = (
         await Promise.all(
@@ -158,6 +161,7 @@ export function useDeleteFolder({ of, project }: Its) {
           .join(" ");
       };
       const envs = of.envs.filter((e) => there.some((f) => f.env === e.slug));
+      if (!envs.length) return showNotice({ text: `${name} is ${of.reads?.name ?? "another project"}'s, not made here` }), false;
       const from = await askWhere({ title: `Delete ${name}?`, envs, open: asked.env, says, action: "Delete", danger: true, name });
       if (!from) return false;
       const parts: Part[] = [];
@@ -188,7 +192,7 @@ export function useDeleteFolder({ of, project }: Its) {
 type Its = Omit<Room, "can">;
 
 export function FolderMenu({ room, path, pick, bar, open }: { room: Room; path: string; pick?: () => void; bar: (what: "folder" | "download", at: string) => void; open: (add: boolean) => void }) {
-  const { of, can } = room;
+  const { can } = room, of = room.of.within?.(path) ?? room.of;
   const remove = useDeleteFolder(room);
   const reads = of.envs.some((e) => of.opens(e.slug));
   const may = of.mine.length > 0;
@@ -203,7 +207,7 @@ export function FolderMenu({ room, path, pick, bar, open }: { room: Room; path: 
         {may && <MenuItem onClick={() => bar("folder", path)}>New folder in it</MenuItem>}
         {pick && <MenuItem onClick={pick}>Pick what's in it</MenuItem>}
         {reads && <MenuItem onClick={() => bar("download", path)}>Download</MenuItem>}
-        {can.manage && <MenuItem onClick={() => open(false)}>Approval and sharing</MenuItem>}
+        {can.manage && !of.reads && <MenuItem onClick={() => open(false)}>Approval and sharing</MenuItem>}
         {/* What goes with it can only be said once every folder is known. */}
         {can.manage && !of.half && (
           <>

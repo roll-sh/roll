@@ -1,8 +1,7 @@
 import { ApiError, callQuiet } from "@/lib/roll-api";
 import { qs, type AuditEntry, type Overview } from "@/lib/secrets-api";
 import { manages } from "@/lib/workspace-members";
-import { searchOf } from "../../resource/address";
-import { opensPage } from "../../resource/page";
+import { cardHref } from "../../resource/address";
 import { kinds } from "../../resource/secrets/acts";
 import type { Whose } from "./keys";
 import type { Way } from "./people";
@@ -104,4 +103,4 @@ export function knewIn(who: string, of: readonly { name: string; secrets: Knew }
 
 /** Where it says who opened what: only their lines, where one person opened something. */
 export const openedAt = (project: string, { by }: Pick<Opened, "by">) =>
-  `/dashboard/projects/${encodeURIComponent(project)}${opensPage("secrets") ? searchOf({ card: "secrets", place: "activity", show: "seen", who: by.length === 1 ? by[0] : undefined }) : "/secrets?view=audit"}`;
+  cardHref(project, "secrets", { place: "activity", show: "seen", who: by.length === 1 ? by[0] : undefined });

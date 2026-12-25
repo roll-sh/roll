@@ -1,3 +1,4 @@
+import { cardHref } from "@/components/resource/address";
 import { copyOrSay } from "@/lib/notice";
 import { Check, Copy } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -168,7 +169,7 @@ function Stored({ stored, onClose }: { stored: UnstoredStored; onClose: () => vo
       </p>
       <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
         <Link
-          href={`/dashboard/projects/${stored.project}/secrets?env=${encodeURIComponent(stored.environment)}&key=${encodeURIComponent(stored.key)}`}
+          href={cardHref(stored.project, "secrets", { env: stored.environment, item: `${stored.path === "/" ? "" : stored.path}/${stored.key}` })}
           className="mr-auto text-[12px] text-accent hover:underline"
         >
           Open in roll secrets

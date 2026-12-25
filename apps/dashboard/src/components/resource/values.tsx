@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Check, ChevronRight, Copy, Eye, EyeOff, Link2, X } from "lucide-react";
-import { copySecret } from "@/lib/clipboard";
+import { CLIPBOARD_MS, copySecret } from "@/lib/clipboard";
 import { noticeFailed } from "@/lib/notice";
 import type { ResourceKind } from "@/lib/workspace-api";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -81,19 +81,32 @@ export function ShownValue({ of: { now }, at, says }: { of: OneShown; at: string
   );
 }
 
+const COPIED = `Copied. It leaves the clipboard in ${CLIPBOARD_MS / 1000} seconds`;
 /** Copies a value without showing it. It's asked for by the click. */
 export function CopyValue({ load, label }: { load: () => Promise<string>; label: string }) {
   const [copied, set] = useState(false);
   const copy = useCopies();
   useEffect(() => {
     if (!copied) return;
-    const id = setTimeout(() => set(false), 1600);
+    const id = setTimeout(() => set(false), 2600);
     return () => clearTimeout(id);
   }, [copied]);
   return (
-    <button type="button" className="sk-button sk-icon" title="Copy" aria-label={copied ? "Copied" : label} data-copied={copied || undefined} onClick={() => void copy(load()).then(set, (e) => noticeFailed("Couldn't copy it", e))}>
-      {copied ? <Check /> : <Copy />}
-    </button>
+    <>
+      <button type="button" className="sk-button sk-icon sk-copies" title="Copy" aria-label={copied ? "Copied" : label} data-copied={copied || undefined} onClick={() => void copy(load()).then(set, (e) => noticeFailed("Couldn't copy it", e))}>
+        {copied ? <Check /> : <Copy />}
+        {copied && (
+          <span className="pop pop-in" aria-hidden>
+            {COPIED}
+          </span>
+        )}
+      </button>
+      {copied && (
+        <span className="sr-only" role="status">
+          {COPIED}
+        </span>
+      )}
+    </>
   );
 }
 

@@ -22,7 +22,7 @@ type Way = keyof typeof ways;
 const may = (way: Way, can: PageProps["can"]) => can.manage || (way !== "decoy" && way !== "link");
 export const isWay = (add: string | undefined, can: PageProps["can"]): add is Way => !!add && Object.hasOwn(ways, add) && may(add as Way, can);
 
-export type In = Pick<PageProps, "project" | "can"> & { of: Project; /** The folder it was opened in, `/` for none. */ path: string; back: () => void; close: () => void };
+export type In = Pick<PageProps, "project" | "can"> & { of: Project; /** With every environment, also while one preview is looked at. */ whole: Project; /** The folder it was opened in, `/` for none. */ path: string; back: () => void; close: () => void };
 
 /** One of them, in the place of the form it was chosen in. */
 export function WayIn({ way, ...at }: Omit<In, "back" | "path"> & { way: Way }) {

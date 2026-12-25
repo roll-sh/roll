@@ -316,8 +316,13 @@ button.mu-mark:hover {
   color: var(--soft);
   font-size: 12px;
 }
-.mu-list .mu-quiet {
+.mu-marks {
+  display: flex;
   flex: none;
+  gap: 14px;
+}
+.mu-marks:empty {
+  display: none;
 }
 .mu-find {
   display: flex;
@@ -517,6 +522,9 @@ button.mu-mark:hover {
   border-radius: 10px;
   background: color-mix(in oklab, var(--danger) 9%, transparent);
   color: var(--fg);
+}
+.mu-found[data-known] {
+  background: color-mix(in oklab, var(--fg) 4%, transparent);
 }
 .mu-found h3 {
   margin: 0;
@@ -752,6 +760,11 @@ button.mu-mark:hover {
   }
   .mu-find {
     width: 100%;
+  }
+  .mu-marks {
+    flex-direction: column;
+    gap: 0;
+    align-items: flex-end;
   }
   .mu-note {
     flex-wrap: wrap;

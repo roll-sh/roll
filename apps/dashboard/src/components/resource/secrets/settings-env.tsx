@@ -419,6 +419,7 @@ const lasts = [
 function Previews({ desk }: { desk: Desk }) {
   const { of, api, kept } = desk;
   const all = usePreviews(desk);
+  const { go } = usePageAddress();
   const [adding, setAdding] = useState(false);
   const [slug, setSlug] = useState("");
   const [label, setLabel] = useState("");
@@ -451,7 +452,9 @@ function Previews({ desk }: { desk: Desk }) {
           <Reading of={all} what="the previews" />
           {all.value?.map((p) => (
             <Line key={p.id} label={`Delete ${p.slug}`} remove={() => void drop(`Delete ${p.slug}?`, () => api.deleteEnvironment(p.slug), `Deleted ${p.slug}`)}>
-              <code>{p.slug}</code>
+              <button className="sk-link" title="What it has of its own" onClick={() => go({ place: null, item: null, env: p.slug })}>
+                <code>{p.slug}</code>
+              </button>
               <span data-wide>
                 reads {nameOf(p.base)}
                 {p.secrets > 0 && `, ${p.secrets} of its own`}

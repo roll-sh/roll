@@ -35,7 +35,7 @@ function sentence(why: string, who: About["who"], what: string): Plain | undefin
     return !name ? `Whoever ${did} can't ${not}` : name === "somebody who left" ? `Whoever ${did} has left` : `${start(name)} ${did}, but can't ${not}`;
   };
   let m = /(\S+) (?:linked (?:it|\S+ to .+?)|wrote this link) and may no longer /.exec(why);
-  if (m) return { says: `${but(m[1], "linked it", `use ${what} any more`)}. Anyone who can use it may unlink it here, then link it anew.`, link: true };
+  if (m) return { says: `${but(m[1], "linked it", `use ${what} any more`)}. Anyone who can use it may delete this and link it again.`, link: true };
   if (/ isn't in this project(?: any more\b|$)| isn't on this project's canvas any more$/.test(why)) return { says: `${start(what)} isn't in this project any more.` };
   if (/ doesn't exist any more$/.test(why)) return { says: `${start(what)} isn't there any more.` };
   m = / was registered by (\S+?), who may no longer manage /.exec(why);

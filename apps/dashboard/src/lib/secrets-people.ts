@@ -29,14 +29,3 @@ export function directory(members: { user: string; handle: string; email?: strin
   if (me) put(me);
   return { people, tokens: new Map(tokens.map((t) => [`token:${t.id}`, t.name])) };
 }
-
-/** An actor as a person reads it: a name (`you` for the caller), and the id behind it as the title. */
-export function actorLabel(who: string, dir: Directory | null, me?: string): { text: string; title: string } {
-  if (who === "operator") return { text: "operator", title: "roll's operator token, or an admin's session before it named its person" };
-  const person = dir?.people.get(who);
-  if (person) return { text: who === me ? `${person.name} (you)` : person.name, title: [person.email, who].filter(Boolean).join(" · ") };
-  const token = dir?.tokens.get(who);
-  if (token) return { text: `token ${token}`, title: who };
-  if (who.startsWith("usr_")) return { text: who, title: `${who}: not a member of this project now` };
-  return { text: who, title: who };
-}

@@ -1,6 +1,6 @@
 import { AlertTriangle, Eye } from "lucide-react";
 import { useState } from "react";
-import { lastingLine, type RevealAsk } from "@/lib/reveal-ask";
+import { dismissRevealAsk, lastingLine, type RevealAsk } from "@/lib/reveal-ask";
 import { secretsApi } from "@/lib/secrets-api";
 import { errorText } from "./previews-common";
 
@@ -42,6 +42,8 @@ function LastingAsk({ page, ask }: { page: string; ask: RevealAsk }) {
     try {
       await secretsApi(ask.project).openRevealRequest(ask.env, { kind: "lasting", lasting, reason });
       setAsked(true);
+      // The Secrets page would ask for it once more.
+      dismissRevealAsk();
       setAsking(false);
     } catch (e) {
       setError(errorText(e));

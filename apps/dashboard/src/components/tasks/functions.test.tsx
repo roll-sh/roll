@@ -31,20 +31,22 @@ it("asks before an app that's at another address moves, says what goes, and only
     </OpenCard>,
   );
   const add = async () => {
-    fireEvent.click(await screen.findByRole("button", { name: "Add an app" }));
     const field = screen.getByPlaceholderText("https://my-app.example.com/api/tasks");
-    fireEvent.change(field, { target: { value: url } });
     await act(async () => void fireEvent.submit(field.closest("form")!));
   };
   const sent = () => vi.mocked(call).mock.calls.flatMap(([method, , body]) => (method === "POST" ? [body] : []));
 
   vi.mocked(confirmAction).mockResolvedValue(false);
+  fireEvent.click(await screen.findByRole("button", { name: "Add an app" }));
+  fireEvent.change(screen.getByPlaceholderText("https://my-app.example.com/api/tasks"), { target: { value: url } });
   await add();
   await waitFor(() => expect(confirmAction).toHaveBeenCalledTimes(1));
   const [said, how] = vi.mocked(confirmAction).mock.calls[0]!;
   expect(said).toMatch(/^shop is at shop\.example\.com today\. Move it to staging\.example\.com\?.*This schedule goes: report \(.*It doesn't have refund, so that stops/);
   expect(how).toMatchObject({ danger: true });
   expect(sent()).toEqual([{ url, move: false }]);
+  // A no leaves what was typed, to change or to add again.
+  expect(await screen.findByPlaceholderText("https://my-app.example.com/api/tasks")).toHaveValue(url);
 
   vi.mocked(confirmAction).mockResolvedValue(true);
   await add();

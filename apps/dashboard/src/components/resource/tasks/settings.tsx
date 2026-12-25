@@ -223,7 +223,7 @@ function Apps({ kept }: { kept: Kept }) {
   const apps = useApps(base);
   const [busy, set] = useState<string>();
   const heard = () => Promise.all([apps.again(), functions.again(), schedules.again()]);
-  const sync = async (key: string, app: { url: string; move?: boolean } | { id: string }, say: (a: App) => string) => {
+  const sync = async (key: string, app: { url: string; move?: boolean } | { id: string }, say: (a: App) => string): Promise<void | false> => {
     set(key);
     let said = "";
     let elsewhere: AppElsewhere | undefined;
@@ -242,7 +242,9 @@ function Apps({ kept }: { kept: Kept }) {
     set(undefined);
     if (!elsewhere) return;
     kept.done();
-    if ("url" in app && (await confirmAction(moves(elsewhere), { action: "Move it", danger: elsewhere.schedules.length + elsewhere.functions.length > 0 }))) await sync(key, { url: app.url, move: true }, (a) => `${a.id} is at ${bare(elsewhere!.to)} now`);
+    if (!("url" in app)) return;
+    if (!(await confirmAction(moves(elsewhere), { action: "Move it", danger: elsewhere.schedules.length + elsewhere.functions.length > 0 }))) return false;
+    return sync(key, { url: app.url, move: true }, (a) => `${a.id} is at ${bare(elsewhere!.to)} now`);
   };
   const again = (a: Source) => sync(a.id, { id: a.id }, () => "Read again");
   const remove = async (a: Source) => {
@@ -294,7 +296,7 @@ function Apps({ kept }: { kept: Kept }) {
         </div>
       )}
       {can.change && can.contents && (
-        <AddLine hint="https://my-app.example.com/api/tasks" check={(v) => (/^https?:\/\/[^/\s]/.test(v) ? undefined : "An address starts with https:// or http://")} add={(url) => void sync("", { url, move: false }, (a) => `${a.id} is in, with ${fns(a.functions.length)}`)}>
+        <AddLine hint="https://my-app.example.com/api/tasks" check={(v) => (/^https?:\/\/[^/\s]/.test(v) ? undefined : "An address starts with https:// or http://")} add={(url) => sync("", { url, move: false }, (a) => `${a.id} is in, with ${fns(a.functions.length)}`)}>
           {busy === "" ? "Reading it…" : "Add an app"}
         </AddLine>
       )}
