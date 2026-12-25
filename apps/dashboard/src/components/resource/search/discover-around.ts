@@ -38,7 +38,7 @@ export function useAround(cluster: string, view: string, time: string | null | u
     close,
     look: (hit: Found) =>
       run(async (current) => {
-        const [anchor] = (await searchHits(cluster, hit._index, anchorBody(time!, hit._id, nanos))).hits;
+        const [anchor] = (await searchHits(cluster, hit._index, anchorBody(time!, hit, nanos))).hits;
         if (!anchor?.sortText || anchor.fields?.[time!]?.[0] == null) throw new Error("It's gone, or doesn't say when it was.");
         const [newer, older] = await Promise.all([side("newer", anchor), side("older", anchor)]);
         if (current()) set({ anchor, newer, older, done: [newer.length < CONTEXT_STEP && "newer", older.length < CONTEXT_STEP && "older"].filter((s): s is Side => !!s) });

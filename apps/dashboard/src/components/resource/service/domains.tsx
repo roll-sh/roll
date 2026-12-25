@@ -155,11 +155,16 @@ function Add({ desk, env, added }: { desk: Desk; env: Env; added: (host: string)
     try {
       await asking(`Add ${host}`, () => appsApi.addDomain(app.id, app.name, host));
       type("");
-      if (offered && both)
-        await appsApi
-          .addDomain(app.id, app.name, offered)
-          .then(() => appsApi.redirectDomain(app.id, app.name, offered, host))
-          .catch((e) => noticeFailed(`${host} is added. Couldn't add ${offered}`, e));
+      if (offered && both) {
+        let failed = `${host} is added. Couldn't add ${offered}`;
+        try {
+          await appsApi.addDomain(app.id, app.name, offered);
+          failed = `Both are added. Couldn't send ${offered}'s visitors to ${host}`;
+          await appsApi.redirectDomain(app.id, app.name, offered, host);
+        } catch (e) {
+          noticeFailed(failed, e);
+        }
+      }
       await app.again();
       added(host);
     } catch (e) {

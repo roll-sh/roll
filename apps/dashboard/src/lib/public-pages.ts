@@ -65,6 +65,13 @@ export function signedInHint(): boolean {
 }
 
 /**
+ * What the server drew this page by, for React's first drawing in the browser, which has to be the
+ * same: `<html data-signed-in>` (__root.tsx). By then the cookie can say something else: the session
+ * ended, or another tab signed in or out.
+ */
+export const drawnSignedIn = () => (typeof document === "undefined" ? signedInHint() : document.documentElement.hasAttribute("data-signed-in"));
+
+/**
  * roll.sh itself: someone signed in goes straight to the app (a 307, decided before anything
  * renders); everyone else gets the marketing page. Every other public page stays readable signed in.
  */

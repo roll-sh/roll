@@ -20,6 +20,7 @@ const project = (closed: string[] = [], unlisted: string[] = []) =>
     grids: { value: ["/", "/db"].map((path) => ({ path, environments: ["staging", "production"].filter((e) => !unlisted.includes(e)) })) },
     look: (folder: string) => (folder === "/hidden" ? "closed" : "open"),
     opens: (env: string) => !closed.includes(env),
+    may: (env: string) => !closed.includes(env),
     open: () => {},
     half: false,
   }) as unknown as Project;
@@ -75,6 +76,8 @@ it("says before it's saved what a value takes in that isn't there", () => {
   // It may be a piece of a password, and the field is covered: it's said once, without it.
   expect(wrong("ab${x!7Kq}z ${two\nlines}")).toEqual(["What's between ${ and } isn't a name, so it stays as it is"]);
   expect(wrong("${production.HOST}", ["staging"], ["production"])).toEqual(["You can't see values in Production, so none can come from there"]);
+  // It couldn't go there either, so nobody has to say first where it goes.
+  expect(wrong("${production.HOST}", [], ["production"])).toEqual(["You can't see values in Production, so none can come from there"]);
   // What isn't known isn't said: that would tell somebody what's in a folder they may not look in.
   expect(wrong("${staging.hidden.X}")).toEqual([]);
   expect(wrong("${NOPE}", ["production"], ["production"], ["production"])).toEqual([]);

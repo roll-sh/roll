@@ -6,7 +6,7 @@
  * it): `copySecret` for a value, `copyText` for what isn't one (a `${env.KEY}` reference).
  */
 
-import { LET_GO } from "./whose-tab";
+import { LEAVES } from "./whose-tab";
 
 /** How long a copied value stays on the clipboard (1Password's 90 seconds). */
 export const CLIPBOARD_MS = 90_000;
@@ -34,7 +34,7 @@ export async function copySecret(value: string | Promise<string>): Promise<void>
     window.removeEventListener("focus", tryNow);
     document.removeEventListener("visibilitychange", tryNow);
     document.removeEventListener("copy", stop);
-    window.removeEventListener(LET_GO, now);
+    window.removeEventListener(LEAVES, now);
     if (pending === stop) pending = null;
   };
   async function attempt() {
@@ -62,7 +62,7 @@ export async function copySecret(value: string | Promise<string>): Promise<void>
   document.addEventListener("visibilitychange", tryNow);
   // A copy in the page since (some other text): clearing would wipe that.
   document.addEventListener("copy", stop);
-  window.addEventListener(LET_GO, now);
+  window.addEventListener(LEAVES, now);
   pending = stop;
 }
 

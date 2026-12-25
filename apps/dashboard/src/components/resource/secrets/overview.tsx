@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { PeopleScope } from "@/components/secrets/people";
+import { useDraft } from "@/lib/drafts";
 import { keyTaken } from "@/lib/opened";
 import { SECRET_KEY } from "@/lib/secrets-api";
 import { usePageAddress } from "../address";
 import type { PageProps } from "../page";
 import type { Project } from "./data";
 import { List } from "./list";
-import { Add } from "./add";
+import { Add, draftOf } from "./add";
 import { askId, AskView } from "./asks";
 import { First } from "./first";
 import { FolderPanel } from "./folder";
@@ -19,8 +20,8 @@ export function Overview({ of, whole = of, project, can, find }: Omit<PageProps,
   const { asked, go } = usePageAddress();
   /** The environment whose value is being typed. */
   const [edit, setEdit] = useState<string>();
-  /** A pasted .env, only ever here. */
-  const [text, setText] = useState("");
+  /** A pasted .env, with what else is typed in Add. */
+  const [text, setText] = useDraft(draftOf(project.id, of) + "text", () => "");
   const pick = useCallback(
     (id: string, env?: string) => {
       setEdit(env);
@@ -30,7 +31,6 @@ export function Overview({ of, whole = of, project, can, find }: Omit<PageProps,
   );
   const close = useCallback(() => {
     setEdit(undefined);
-    setText("");
     go({ item: null, add: null, folder: null, ask: null, from: null, everywhere: null }, true);
   }, [go]);
   const s = of.secrets.find((s) => s.id === asked.item);

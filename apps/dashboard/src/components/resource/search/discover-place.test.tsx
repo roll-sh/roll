@@ -12,8 +12,11 @@ vi.mock("../open", async (all) => ({ ...(await all<object>()), useOpenCard: () =
 
 const of = (id: string) => ({ id, name: "catalog", flavor: "elasticsearch", created_at: 1, stored_bytes: 1, parent_id: null, status: { state: "loaded" } }) as unknown as SearchCluster;
 let reads: string[] = [];
+const paid = { _index: "logs", _id: "a", _source: { "@timestamp": new Date().toISOString(), message: "Order 4711 was paid" }, sort: [1], fields: { "@timestamp": ["1"] } };
+let found: (typeof paid & { _routing?: string })[] = [];
 beforeEach(() => {
   reads = [];
+  found = [paid];
   globalThis.fetch = vi.fn(async (url: string, init: RequestInit = {}) => {
     const path = decodeURIComponent(new URL(url, "http://roll.test").pathname);
     const say = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -21,7 +24,11 @@ beforeEach(() => {
     if (path.endsWith("/request")) return say(403, { error: "not allowed" });
     if (path.includes("/indices/") && path.endsWith("/search")) {
       reads.push(path.split("/indices/")[1]);
-      return say(200, { took: 1, hits: { total: { value: 1 }, hits: [{ _index: "logs", _id: "a", _source: { "@timestamp": new Date().toISOString(), message: "Order 4711 was paid" }, sort: [1] }] } });
+      const body = String(init.body);
+      const routing = /"_routing":"(\w+)"/.exec(body)?.[1];
+      // What came around one: that one by its id, and nothing before or after it.
+      const hits = body.includes('"search_after"') ? [] : body.includes('"ids"') ? found.filter((h) => !routing || h._routing === routing).slice(0, 1) : found;
+      return say(200, { took: 1, hits: { total: { value: hits.length }, hits } });
     }
     return say(200, /\/sc_\w+$/.test(path) ? of(path.split("/").at(-1)!) : init.method === "GET" || !init.method ? [] : {});
   }) as unknown as typeof fetch;
@@ -59,4 +66,17 @@ it("says what to open when nothing says which field is the time", async () => {
   expect(await screen.findByText("Open a saved search instead")).toBeInTheDocument();
   expect(screen.queryByText(/not allowed/)).toBe(null);
   expect(reads).toEqual([]);
+});
+
+it("opens the document that was clicked and shows what came around it, also when another one has its id under another routing", async () => {
+  found = [{ ...paid, _routing: "north" }, { ...paid, _routing: "south", _source: { ...paid._source, message: "Order 4711 was sent" } }];
+  window.history.replaceState(null, "", appLogsHref({ cluster: "sc_two", stream: "logs-roll.apps-d1", service: "svc_a", environment: "production" }).replace("&live=1", ""));
+  render(<Page can={may(false, false)} id="sc_two" />);
+  fireEvent.click(await screen.findByText("Show the documents"));
+  fireEvent.click((await screen.findAllByTitle("Open row (Enter)"))[1]);
+  const text = await screen.findByRole("button", { name: "Copy message" });
+  expect(text.closest("div")).toHaveTextContent("Order 4711 was sent");
+  fireEvent.click(screen.getByRole("button", { name: "What came around it" }));
+  await waitFor(() => expect(screen.queryByText("Order 4711 was paid")).toBe(null));
+  expect(screen.getAllByText("Order 4711 was sent")[0]).toBeInTheDocument();
 });

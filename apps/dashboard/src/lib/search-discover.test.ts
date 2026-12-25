@@ -107,7 +107,7 @@ describe("Discover's saved searches", () => {
 
 describe("Discover's surrounding documents", () => {
   it("find the anchor by id, then search after its sort values both ways", () => {
-    expect(anchorBody("@timestamp", "abc")).toEqual({
+    expect(anchorBody("@timestamp", { _id: "abc" })).toEqual({
       size: 1,
       query: { ids: { values: ["abc"] } },
       sort: [{ "@timestamp": { order: "desc", unmapped_type: "date" } }, { _doc: { order: "desc" } }],

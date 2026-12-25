@@ -7,6 +7,7 @@ import { MarkStateProvider } from "@/components/mark-state";
 import { shellPresence } from "@/lib/bots-panel";
 import { NotFound } from "@/components/not-found";
 import { titled } from "@/lib/head";
+import { drawnSignedIn } from "@/lib/public-pages";
 import { bootGuardScript } from "@/lib/boot-guard";
 import { DESKTOP_MARK } from "@/lib/desktop-frame";
 import { anySearch } from "@/lib/search";
@@ -47,7 +48,7 @@ function Document({ children }: { children: ReactNode }) {
   const nonce = useRouter().options.ssr?.nonce;
   return (
     // The desktop app marks <html> before React arrives (DESKTOP_MARK).
-    <html lang="en" className="h-full antialiased" suppressHydrationWarning>
+    <html lang="en" className="h-full antialiased" data-signed-in={drawnSignedIn() ? "" : undefined} suppressHydrationWarning>
       <head>
         {/* Before the page's code: a script or stylesheet of it that doesn't arrive (lib/boot-guard.ts). */}
         <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: HEAD_SCRIPT }} />

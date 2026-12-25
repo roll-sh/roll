@@ -5,7 +5,7 @@ import { appHref } from "@/lib/app-path";
 import type { Org } from "@/lib/orgs-api";
 import type { Viewer } from "@/lib/viewer";
 import { useDismiss, walkArrows } from "../menu-keys";
-import { signOutHere } from "../sign-out-here";
+import { signOutHere, useSigningOut } from "../sign-out-here";
 import { Portrait } from "./avatar";
 
 const FOCUS = "outline-none focus-visible:ring-2 focus-visible:ring-accent/70";
@@ -19,6 +19,7 @@ export function AvatarMenu({ viewer }: { viewer: Extract<Viewer, { status: "sign
   const trigger = useRef<HTMLButtonElement>(null);
   useDismiss(open, useCallback(() => setOpen(false), []), ref, trigger);
   const { user, handle } = viewer;
+  const going = useSigningOut();
   useEffect(() => {
     // The orgs (and what reads them) load when the menu first opens, not with every page.
     if (open && orgs === null)
@@ -90,15 +91,8 @@ export function AvatarMenu({ viewer }: { viewer: Extract<Viewer, { status: "sign
         <Link href={appHref("/account")} onClick={close} className={item}>
           <Settings className="size-3.5" /> Settings
         </Link>
-        <button
-          type="button"
-          onClick={() => {
-            close();
-            void signOutHere();
-          }}
-          className={item}
-        >
-          <LogOut className="size-3.5" /> Sign out
+        <button type="button" disabled={going} onClick={() => void signOutHere()} className={item}>
+          <LogOut className="size-3.5" /> {going ? <span className="shimmer">Signing out…</span> : "Sign out"}
         </button>
       </div>
     </div>

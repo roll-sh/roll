@@ -31,8 +31,8 @@ export function wrongRefs(value: string, self: string, { of, path, into }: From)
       return lacks.length ? [`There's no ${key} in ${at(lacks, path)}`] : [];
     }
     if (!of.envs.some((e) => e.slug === env)) return of.overview.value?.environments.every((e) => e.slug !== env) ? [`There's no environment ${env} here`] : [];
-    // From its own folder it takes nothing that whoever reads it there can't read already.
-    if (!of.opens(env) && !(folder === path && into.every((e) => e === env))) return [`You can't see values in ${nameOf(env)}, so none can come from there`];
+    // From its own folder it takes nothing that whoever reads it there can't read already. Before it's said where it goes, that's only so where it can go.
+    if (!of.opens(env) && !(folder === path && (into.length ? into.every((e) => e === env) : of.may(env)))) return [`You can't see values in ${nameOf(env)}, so none can come from there`];
     return known(folder, env) && !has(of, folder, key, env) ? [`There's no ${key} in ${at([env], folder)}`] : [];
   });
   return [...new Set(out)];

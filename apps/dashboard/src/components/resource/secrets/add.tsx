@@ -1,9 +1,10 @@
-import { useMemo, useRef, useState, type DragEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import { Dices, FileUp } from "lucide-react";
+import { forgetDrafts, useDraft, useLeaveGuard } from "@/lib/drafts";
 import { FOLDER_PATH, SECRET_KEY, type Op } from "@/lib/secrets-api";
 import { generateValue } from "@/lib/secrets-generate";
 import { misfit } from "@/lib/secrets-required";
-import { noticeFailed } from "@/lib/notice";
+import { noticeFailed, showNotice } from "@/lib/notice";
 import { usePageAddress } from "../address";
 import type { PageProps } from "../page";
 import { AskAdmins } from "../people";
@@ -20,8 +21,11 @@ import { OtherWays } from "./ways-in";
 import { TakesIn } from "./refs";
 import { useWrite, type Part } from "./write";
 
-/** One typed in, or a whole .env pasted into either field. */
-export function Add({ of, project, can, text, setText, close }: Pick<PageProps, "project" | "can"> & { of: Project; /** What was pasted: in this page's memory and nowhere else. */ text: string; setText: (text: string) => void; close: () => void }) {
+/** What's typed here and not saved is kept under it, in the tab's memory only. A preview has its own. */
+export const draftOf = (project: string, of: Project) => `secrets:${project}:${of.reads ? of.envs[0]?.slug : ""}:`;
+
+/** One typed in, or a whole .env pasted into either field. Closed before it's saved, it's all there when it's opened again. */
+export function Add({ of, project, can, text, setText, close }: Pick<PageProps, "project" | "can"> & { of: Project; /** What was pasted. */ text: string; setText: (text: string) => void; close: () => void }) {
   const { mine: envs, secrets } = of;
   const { asked } = usePageAddress();
   const { name: named } = useCame(project.id, secrets);
@@ -29,14 +33,17 @@ export function Add({ of, project, can, text, setText, close }: Pick<PageProps, 
   const api = useApi(project.id);
   const { write, busy } = useWrite(project.id, of);
   const inside = asked.folder && FOLDER_PATH.test("/" + asked.folder) ? asked.folder : "";
-  const [typed, setName] = useState("");
+  const draft = draftOf(project.id, of);
+  const [typed, setName] = useDraft(draft + "name", () => "");
   const name = typed.trim();
-  const [value, setValue] = useState("");
-  const [why, setWhy] = useState("");
-  const [folder, setFolder] = useState(inside);
-  const [into, setInto] = useState<string[]>(() => startsIn(project.id, envs, asked.env));
+  const [value, setValue] = useDraft(draft + "value", () => "");
+  const [why, setWhy] = useDraft(draft + "why", () => "");
+  const [folder, setFolder] = useDraft(draft + "folder", () => inside);
+  const [chosen, setInto] = useDraft<string[]>(draft + "into", () => startsIn(project.id, envs, asked.env));
+  // One that's gone since, or that they may no longer write to, isn't one of them any more.
+  const into = useMemo(() => envs.filter((e) => chosen.includes(e.slug)).map((e) => e.slug), [envs, chosen]);
   /** What somebody ticked or unticked, against what it starts as. */
-  const [turned, turn] = useState<readonly string[]>([]);
+  const [turned, turn] = useDraft<readonly string[]>(draft + "turned", () => []);
   const [over, setOver] = useState(false);
   const first = useRef<HTMLInputElement>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -48,6 +55,22 @@ export function Add({ of, project, can, text, setText, close }: Pick<PageProps, 
   const where = listed(envs.filter((e) => into.includes(e.slug)).map((e) => e.name));
   const badFolder = FOLDER_PATH.test(path) ? null : "Letters, digits, _ and -, with / between folders";
   const { given, wrong } = useMemo(() => read(text), [text]);
+  const unsaved = text ? `${many(given.length, "secret")} ${given.length === 1 ? "isn't saved. It's" : "aren't saved. They're"}` : name || value ? `${name || "What you typed"} isn't saved. It's` : "";
+  const left = useRef(unsaved);
+  useEffect(() => void (left.current = unsaved), [unsaved]);
+  /** On its way to the server, and closed meanwhile: how that went says whether it's kept. */
+  const saving = useRef(false);
+  const closed = useRef(false);
+  useEffect(() => {
+    closed.current = false;
+    return () => {
+      closed.current = true;
+      if (saving.current) return;
+      if (left.current) showNotice({ text: `${left.current} still in Add` });
+      else forgetDrafts(draft);
+    };
+  }, [draft]);
+  useLeaveGuard(!!unsaved);
   const rows = given.map((g) => {
     const cells = into.map((env) => [env, at(g.key)?.cells[env]] as const);
     const link = cells.find(([, c]) => c?.link)?.[1]?.link;
@@ -110,19 +133,27 @@ export function Add({ of, project, can, text, setText, close }: Pick<PageProps, 
       );
     };
     const what = text ? many(going.length, "secret") : name;
-    let parts: Part[];
+    saving.current = true;
+    let ok = false;
     try {
-      parts = await Promise.all(into.map(async (env) => ({ env, path, ops: await ops(env) })));
+      const parts: Part[] = await Promise.all(into.map(async (env) => ({ env, path, ops: await ops(env) })));
+      ok = !!(await write(
+        parts,
+        { done: `Saved ${what} in ${where}`, failed: `Couldn't save ${what}`, message: why.trim() || (text ? `added ${what}` : `${already.length ? "changed" : "added"} ${name}`) },
+      ));
     } catch (e) {
       return noticeFailed(`Couldn't save ${what}`, e);
+    } finally {
+      saving.current = false;
     }
-    const ok = await write(
-      parts,
-      { done: `Saved ${what} in ${where}`, failed: `Couldn't save ${what}`, message: why.trim() || (text ? `added ${what}` : `${already.length ? "changed" : "added"} ${name}`) },
-    );
     if (!ok) return;
     wentInto(project.id, into);
-    if (text) return close();
+    if (text) setText("");
+    if (closed.current) return forgetDrafts(draft);
+    if (text) {
+      left.current = "";
+      return close();
+    }
     // Ready for the next one.
     setName("");
     setValue("");
