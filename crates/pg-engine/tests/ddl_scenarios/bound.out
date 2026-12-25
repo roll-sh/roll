@@ -4455,3 +4455,89 @@ F1
 F34
 F71= cd0.cd0_id_check r.r_pkey
 F72= 3|NULL|6
+== rows for a default partition that waits while another partition takes their place
+s1: CREATE TABLE m(id int, a int, b text) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE m00 PARTITION OF m0 FOR VALUES FROM (0) TO (7); CREATE TABLE m01(b text, a int, id int); ALTER TABLE m0 ATTACH PARTITION m01 FOR VALUES FROM (7) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); INSERT INTO m VALUES (1, 1, 'x'), (12, 12, 'y'), (13, 13, 'z'); CREATE FUNCTION inm(i int) RETURNS void LANGUAGE sql AS 'INSERT INTO m VALUES (i, i, ''f'')'; CREATE TABLE m0d PARTITION OF m0 DEFAULT; ALTER TABLE m0 DETACH PARTITION m00; CREATE TABLE md PARTITION OF m DEFAULT; CREATE TABLE m2(id int, a int, b text) PARTITION BY LIST (id)
+  s1 <- ok
+s1: BEGIN; ALTER TABLE m0 ATTACH PARTITION m00 FOR VALUES FROM (0) TO (7); ALTER TABLE m ATTACH PARTITION m2 FOR VALUES FROM (20) TO (30)
+  s1 <- ok
+s2: INSERT INTO m VALUES (5, 5, 'n')
+  s2 waits
+s3: INSERT INTO m0 VALUES (-1, 5, 'n')
+  s3 <- ERR 23514 new row for relation "m0" violates partition constraint
+s4: INSERT INTO m VALUES (25, 5, 'n')
+  s4 waits
+s5: INSERT INTO m VALUES (35, 5, 'n') RETURNING tableoid::regclass
+  s5 waits
+s6: COPY m FROM STDIN (DELIMITER ',') <- 3,3,c
+  s6 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23514 new row for relation "m0d" violates partition constraint
+  s4 <- ERR 23514 new row for relation "md" violates partition constraint
+  s5 <- md
+  s6 <- ERR 23514 new row for relation "m0d" violates partition constraint
+F32
+F2
+F1
+F34
+F5
+F73= m00(1,1,x) m1(12,12,y) m1(13,13,z) md(35,5,n)
+== a domain and the tables with it change while a new constraint waits for them
+s1: CREATE DOMAIN d AS int; CREATE TABLE u(id int, v d); CREATE TABLE u2(id int, x int, v d); INSERT INTO u2 VALUES (1, 1, 1)
+  s1 <- ok
+s2: BEGIN; LOCK TABLE u; ALTER TABLE u2 DROP x, ADD y d DEFAULT 6; ALTER DOMAIN d ADD CONSTRAINT odd CHECK (VALUE <> 3) NOT VALID
+  s2 <- ok
+s1: ALTER DOMAIN d ADD CONSTRAINT ck CHECK (VALUE < 50)
+  s1 waits
+s2: COMMIT
+  s1 <- ok
+  s2 <- ok
+F32
+F2
+F1
+F34
+F5
+F74= cktrue oddfalse|(1,1,6)
+== a domain's constraint | after its own DDL
+s1: CREATE DOMAIN d AS int; CREATE DOMAIN dd AS d; CREATE TABLE u(id int, v dd)
+  s1 <- ok
+s2: BEGIN; CREATE TABLE mine(i int)
+  s2 <- ok
+s3: BEGIN; CREATE TABLE mine3(i int)
+  s3 <- ok
+s1: ALTER DOMAIN d ADD CONSTRAINT ck CHECK (VALUE < 50)
+  s1 <- ok
+s2: INSERT INTO u VALUES (1, 99)
+  s2 <- ERR 23514 value for domain dd violates check constraint "ck"
+s3: INSERT INTO u VALUES (1, 9)
+  s3 <- ok
+s2: COMMIT
+  s2 <- ok
+s3: COMMIT
+  s3 <- ok
+F32
+F2
+F1
+F34
+F5
+F75= (1,9)
+== rows locked by several, and PREPARE TRANSACTION of a REPEATABLE READ one
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT * FROM t WHERE id = 1 FOR KEY SHARE
+  s2 <- 1|11|x|1
+s3: BEGIN; SELECT * FROM t WHERE id = 1 FOR SHARE
+  s3 <- 1|11|x|1
+s4: BEGIN; SELECT * FROM t WHERE id = 1 FOR KEY SHARE; COMMIT
+  s4 <- 1|11|x|1
+s3: COMMIT
+  s3 <- ok
+s2: SELECT * FROM t WHERE id = 1 FOR SHARE
+  s2 <- 1|11|x|1
+s2: PREPARE TRANSACTION 'bound_l'
+  s2 <- ok
+s3: COMMIT PREPARED 'bound_l'
+  s3 <- ok
+F32
+F2
+F1
+F34
+F5

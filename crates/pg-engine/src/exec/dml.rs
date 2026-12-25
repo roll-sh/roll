@@ -563,11 +563,10 @@ fn router_now(routing: &PartRouting, oid: u32, ctx: &ExecCtx) -> Result<PartRout
     let mut now = ctx.routes_now.borrow_mut();
     let found = now.found.entry(routing.id).or_default();
     let to: Vec<usize> = (leaves.into_iter())
-        .map(|mut l| {
+        .map(|l| {
             let is = |x: &PartLeaf| x.rules.table.oid == l.rules.table.oid;
             let known = routing.planned().iter().position(is).or_else(|| found.iter().position(|x| is(x)).map(|n| routing.planned().len() + n));
             known.unwrap_or_else(|| {
-                routing.extra.put(&mut l, root);
                 found.push(std::rc::Rc::new(l));
                 routing.planned().len() + found.len() - 1
             })

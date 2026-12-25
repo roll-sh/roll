@@ -48907,3 +48907,17 @@ read. tests/ddl_scenarios/bound.txt: 21 kinds of statement x 10 changes x 3, and
 Open: a transaction that ran DDL keeps its catalog, so its writes to a table changed since are 40001 and its
 reads miss new columns (-51c); a snapshot older than another's TRUNCATE or rewrite still reads the old rows
 (18.6: none); EXPLAIN ANALYZE never has the "Trigger ...: calls=" lines.
+
+**Rows find their partition, and domains their tables, under the locks 18.6 takes** (a364-62b, 2026-12-25). An INSERT, COPY
+or moved row that waited while its partition was detached went into the detached table; dropped, it ended in XX000.
+`dml::route_row` is ExecFindPartition now: a partitioned table on a row's way is locked as the first row comes to it, and
+only then are its partitions looked at (`lock_router`; `RoutesNow` has what changed since the statement was bound). Reads
+and changes lock the partitioned tables between, each before what is under it, and FOR UPDATE's mode goes for the members
+(`Perms::add_plan_locks`); MERGE locks the partitions it reads, not all.
+ALTER DOMAIN's CHECK, NOT NULL and VALIDATE lock every table and materialized view with a column of the domain (SHARE,
+`Ddl::domain_locked`) and then check them: another session's row went in unchecked beside a validated constraint.
+An index's entry never makes a REPEATABLE READ transaction fail (`Database::overtaken`, the one check of COMMIT, PREPARE
+TRANSACTION and a rewrite): the row's own key tells whether it changed. DECLARE CURSOR outside a block is refused (25P01)
+before it waits for partitions. Stricter than 18.6, on purpose: it stores a value the new domain constraint forbids through
+a partitioned table or a PL/pgSQL variable made before the wait, and validates beside a column added meanwhile; here 23514.
+Open: the extended protocol locks nothing at Parse and Bind (18.6 does, and plans at Bind).

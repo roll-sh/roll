@@ -1905,3 +1905,37 @@ s2: COPY cd(id) FROM STDIN <- 3
 s3: COPY cd(id) FROM STDIN <- 7
 s1: COMMIT
 F: SELECT * FROM cd
+== rows for a default partition that waits while another partition takes their place
+s1: CREATE TABLE m(id int, a int, b text) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE m00 PARTITION OF m0 FOR VALUES FROM (0) TO (7); CREATE TABLE m01(b text, a int, id int); ALTER TABLE m0 ATTACH PARTITION m01 FOR VALUES FROM (7) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); INSERT INTO m VALUES (1, 1, 'x'), (12, 12, 'y'), (13, 13, 'z'); CREATE FUNCTION inm(i int) RETURNS void LANGUAGE sql AS 'INSERT INTO m VALUES (i, i, ''f'')'; CREATE TABLE m0d PARTITION OF m0 DEFAULT; ALTER TABLE m0 DETACH PARTITION m00; CREATE TABLE md PARTITION OF m DEFAULT; CREATE TABLE m2(id int, a int, b text) PARTITION BY LIST (id)
+s1: BEGIN; ALTER TABLE m0 ATTACH PARTITION m00 FOR VALUES FROM (0) TO (7); ALTER TABLE m ATTACH PARTITION m2 FOR VALUES FROM (20) TO (30)
+s2: INSERT INTO m VALUES (5, 5, 'n')
+s3: INSERT INTO m0 VALUES (-1, 5, 'n')
+s4: INSERT INTO m VALUES (25, 5, 'n')
+s5: INSERT INTO m VALUES (35, 5, 'n') RETURNING tableoid::regclass
+s6: COPY m FROM STDIN (DELIMITER ',') <- 3,3,c
+s1: COMMIT
+F: SELECT string_agg(tableoid::regclass || m::text, ' ' ORDER BY id) FROM m
+== a domain and the tables with it change while a new constraint waits for them
+s1: CREATE DOMAIN d AS int; CREATE TABLE u(id int, v d); CREATE TABLE u2(id int, x int, v d); INSERT INTO u2 VALUES (1, 1, 1)
+s2: BEGIN; LOCK TABLE u; ALTER TABLE u2 DROP x, ADD y d DEFAULT 6; ALTER DOMAIN d ADD CONSTRAINT odd CHECK (VALUE <> 3) NOT VALID
+s1: ALTER DOMAIN d ADD CONSTRAINT ck CHECK (VALUE < 50)
+s2: COMMIT
+F: SELECT (SELECT string_agg(conname || convalidated, ' ' ORDER BY conname) FROM pg_constraint WHERE contypid <> 0 AND connamespace = 'public'::regnamespace), (SELECT string_agg(u2::text, ' ') FROM u2)
+== a domain's constraint | after its own DDL
+s1: CREATE DOMAIN d AS int; CREATE DOMAIN dd AS d; CREATE TABLE u(id int, v dd)
+s2: BEGIN; CREATE TABLE mine(i int)
+s3: BEGIN; CREATE TABLE mine3(i int)
+s1: ALTER DOMAIN d ADD CONSTRAINT ck CHECK (VALUE < 50)
+s2: INSERT INTO u VALUES (1, 99)
+s3: INSERT INTO u VALUES (1, 9)
+s2: COMMIT
+s3: COMMIT
+F: SELECT string_agg(u::text, ' ') FROM u
+== rows locked by several, and PREPARE TRANSACTION of a REPEATABLE READ one
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT * FROM t WHERE id = 1 FOR KEY SHARE
+s3: BEGIN; SELECT * FROM t WHERE id = 1 FOR SHARE
+s4: BEGIN; SELECT * FROM t WHERE id = 1 FOR KEY SHARE; COMMIT
+s3: COMMIT
+s2: SELECT * FROM t WHERE id = 1 FOR SHARE
+s2: PREPARE TRANSACTION 'bound_l'
+s3: COMMIT PREPARED 'bound_l'
