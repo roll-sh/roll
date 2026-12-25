@@ -61,7 +61,7 @@ export function lastLine(text: string): string {
 }
 
 /** What a terminal said last, following it. */
-function useLastLine(terminal: TerminalRec, machine: Machine | undefined): string {
+export function useLastLine(terminal: TerminalRec, machine: Machine | undefined): string {
   const { client } = useAgents();
   const [line, setLine] = useState("");
   const mid = machine?.online ? machine.id : null;

@@ -2456,19 +2456,40 @@ The surface has three views:
     canvas's controls.
   - **A fleet.** With more than five machines (`FLEET`; an agent rents sandboxes to build and test
     on), a machine as a tree is a row three cards wide, and 25 of them a strip nobody can read. So
-    each is a tile (`CanvasShape.tile`, `data-tiled`): its card, its projects as labels, its agents in
-    two lines each and its terminals stacked close under it, in one frame (`Placement.frames`), and the
+    each is a tile (`CanvasShape.tile`, `data-tiled`): its card, its projects as labels and its agents in
+    two lines each, in one frame (`Placement.frames`), and the
     tiles fill the room in columns (`Wraps.tiles`). Its card keeps the name, state, size, price and
     what it's using, with anything that needs doing (a sign-in, an error); what's `data-spare` is left
     to machine settings. A machine with more than three projects (`TILE_PROJECTS`), or one that shares
-    a project with another machine, keeps its tree, the tiles beside and under it. A terminal says what it
-    runs, how it ended (a failed one is red) and its last line, which follows the output; a click opens
-    it to type in, and "Fold the terminal" puts it back. Only a machine that's up is asked for its output.
+    a project with another machine, keeps its tree, the tiles beside and under it.
     A tile's header has the icon of each access card it goes through (`ViaMarks`; red when it couldn't
     join). Pointing at a machine draws its lines; pointing at an access card dims the machines that don't
-    go through it, as a line to each covered them; one that's joining or failed always shows its line.
+    go through it, as a line to each covered them. No other line is drawn: one that's joining or failed
+    says so on its own card.
     A fleet's pan and zoom are remembered apart. Zoomed out, the meters thicken, so where the work is
-    still reads. `?demo=fleet` shows one, `&agents` with agents on all of it, `&machines=100` as many.
+    still reads. `?demo=fleet` shows one, `&agents` with agents on all of it, `&machines=100` as many,
+    `&churn` with commands starting and ending and sandboxes sleeping, waking and being replaced.
+  - **A fleet keeps still** (`lib/agents-steady.ts`). Agents make, stop and replace sandboxes and run a
+    command every second or two; none of it may move what somebody is reading.
+    - Every tile has a seat, and keeps it. A new sandbox takes the seat of the one of its name that
+      left, else the seat open longest, else the end of the shortest column. A seat nobody took in 20 s
+      (`HOLD_MS`) goes to the last tile, so one card moves, once. Room for more is made at once and
+      given back after the same wait (the rows above the tiles after five minutes).
+    - The number of columns changes only when another arrangement is clearly better (`keepWraps`), and
+      a canvas that became a fleet stays one down to four machines (`FLEET_STAYS`).
+    - A tile's card is as tall asleep, starting or joining as it is running: its meters stay, dimmed,
+      its price line is one line, and a sign-in is offered after it has been missing for 6 s.
+    - The view moves by itself only when what's on the canvas no longer fits it (`stillFramed`).
+    - Fit tidies: it closes the gaps and frames everything. Dragging a tile (or ⌥ and an arrow) trades
+      seats with the one it's dropped on; nothing else moves, and the order is kept.
+  - **Commands are on their machine's card** (`foldCommands`, `components/agents/commands.tsx`), on every
+    canvas: a terminal of the machine itself is one row there, of one height, and never a card that
+    comes and goes. It names the command rather than the `bash -c` around it (`commandName`), counts
+    the rest, and says which failed. It opens a list (running first), each a click from its live
+    terminal, with Close, "Clear finished" and "Pin to the canvas", which gives it a card. Opening a
+    terminal on a machine opens it there. A thread's and a project's own terminals are cards under them
+    (folded, they say what they run, how they ended and their last line, which follows the output); only
+    a machine that's up is asked for its output.
   - **Sections.** In a project's space each status group is a section: its header row (dot, name
     at a title's size, count, a hairline as wide as its cards) with its cards in a grid under it,
     flush left; no edge from the header to each card, and an edge into it meets its label, never

@@ -21,7 +21,8 @@ const pickOf = (who: string | null) => (who ? localStorage.getItem(picked(who)) 
 /**
  * The demo's in-memory owner, shared by its client and its services (loaded only when asked for).
  * `?demo=empty` starts it with no machines, to see the empty canvas; `?demo=busy` gives one
- * project 30 more threads, to see the canvas at scale; `?demo=fleet` adds many sandboxes.
+ * project 30 more threads, to see the canvas at scale; `?demo=fleet` adds many sandboxes (`&churn`:
+ * with commands and restarts on them all the time).
  */
 let demo: Promise<{ client: AgentsClient; services: AgentsServices }> | null = null;
 
@@ -33,7 +34,7 @@ function loadDemo() {
     const many = Math.min(5000, Math.max(0, Number(variant) || 0));
     // `&still`: no new runs once the first ones end (frozen data, for the canvas checker's shots).
     const still = params.has("still");
-    const owner = new DemoOwner(1, !still, variant === "empty", variant === "busy", many, still, variant === "fleet", params.has("agents"), Math.min(500, Number(params.get("machines"))) || undefined);
+    const owner = new DemoOwner(1, !still, variant === "empty", variant === "busy", many, still, variant === "fleet", params.has("agents"), Math.min(500, Number(params.get("machines"))) || undefined, params.has("churn"));
     return { client: clientFor(DEMO_OWNER, () => owner), services: owner.services() };
   });
   return demo;
