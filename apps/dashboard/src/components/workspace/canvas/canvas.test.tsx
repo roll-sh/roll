@@ -154,7 +154,8 @@ describe("the project's canvas", () => {
 
   it("copies how to sign in for whoever may see the password, and only the address for everybody else", async () => {
     const written = vi.fn(async (_: string) => {});
-    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText: written } }));
+    // Put on the real navigator: what loads meanwhile may ask it for the browser.
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: written } });
     const cache = ws.inventory.get("redis:rdb_cache")!;
     const url = (password: string) => `rediss://default:${password}@cache.redis.roll.sh:6379`;
     vi.spyOn(redisApi, "get").mockResolvedValue({ id: "rdb_cache", replicas: [], redis_url: url("s3cret"), rest_url: "https://cache", rest_token: "t" } as unknown as Awaited<ReturnType<typeof redisApi.get>>);
@@ -170,7 +171,7 @@ describe("the project's canvas", () => {
       }
     } finally {
       ws.inventory.set("redis:rdb_cache", cache);
-      vi.unstubAllGlobals();
+      Reflect.deleteProperty(navigator, "clipboard");
     }
   });
 

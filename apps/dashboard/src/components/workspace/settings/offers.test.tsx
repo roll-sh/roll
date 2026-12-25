@@ -39,9 +39,9 @@ it("takes an app somebody offers once it's said what that means, and tells what 
 
 it("copies the project's id, which whoever offers one needs", async () => {
   const copied = vi.fn(async () => {});
-  vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText: copied } }));
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: copied } });
   render(<CopyText text="prj_1" />);
   fireEvent.click(screen.getByRole("button", { name: "Copy prj_1" }));
   await waitFor(() => expect(copied).toHaveBeenCalledWith("prj_1"));
-  vi.unstubAllGlobals();
+  Reflect.deleteProperty(navigator, "clipboard");
 });
