@@ -195,6 +195,41 @@ fn prepared_transactions_survive_a_restart() {
     });
 }
 
+/// The rows a prepared transaction has under an exclusion constraint are waited for after a restart
+/// too: before, one with the same value went in beside them.
+#[test]
+fn prepared_rows_of_an_exclusion_constraint_hold_after_a_restart() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let e = engine(dir.path(), 5);
+            let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+            let out = run(
+                &mut s,
+                "CREATE TABLE x (id int, a int, EXCLUDE USING btree (a WITH =)); INSERT INTO x VALUES (1, 1), (2, 2);
+                 BEGIN; INSERT INTO x VALUES (3, 7); UPDATE x SET a = 8 WHERE id = 1; PREPARE TRANSACTION 'g1'",
+            );
+            assert!(!out.contains("ERROR"), "{out}");
+            drop(s);
+            e.shutdown();
+        }
+        let e = engine(dir.path(), 5);
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        for a in [7, 8, 1] {
+            let out = run(&mut s, &format!("SET lock_timeout = '50ms'; INSERT INTO x VALUES (4, {a})"));
+            assert!(out.contains("canceling statement due to lock timeout"), "{a}: {out}");
+        }
+        assert!(!run(&mut s, "COMMIT PREPARED 'g1'").contains("ERROR"));
+        for (a, taken) in [(7, true), (8, true), (1, false)] {
+            let out = run(&mut s, &format!("INSERT INTO x VALUES (4, {a})"));
+            assert_eq!(out.contains("conflicting key value violates exclusion constraint"), taken, "{a}: {out}");
+        }
+        assert_eq!(rows(&mut s, "SELECT * FROM x ORDER BY id"), ["1 | 8", "2 | 2", "3 | 7", "4 | 1"]);
+        drop(s);
+        e.shutdown();
+    });
+}
+
 /// An index a prepared transaction built, committed after a restart between PREPARE and COMMIT
 /// PREPARED: a snapshot taken before the COMMIT PREPARED reads the table's rows (roll's index
 /// entries are the commit's, so it plans without the index); 499 as PostgreSQL 18.6 reads
