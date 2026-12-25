@@ -159,4 +159,51 @@ FETCH ALL FROM cu;
 COMMIT;
 RESET parallel_setup_cost; RESET parallel_tuple_cost; RESET min_parallel_table_scan_size;
 DROP TABLE a, b, c;
+-- A CTE is read through a sub-select of a sub-select, or runs below a join of the LATERAL item that reads it: the rows
+-- around it are the ones where it is written.
+CREATE TABLE t (id int, b int); INSERT INTO t VALUES (1, 1);
+SELECT o.x, (WITH c AS MATERIALIZED (SELECT o.x y) SELECT (SELECT sum(t.b + (SELECT y FROM c)) FROM t WHERE t.ctid = '(0,1)')) FROM (VALUES (1), (2), (3)) o(x) ORDER BY 1;
+SELECT o.x, (WITH c AS MATERIALIZED (SELECT o.x y) SELECT sum(l.k) FROM t, LATERAL (WITH d AS MATERIALIZED (SELECT c.y + t.b k FROM c) SELECT k FROM d) l) FROM (VALUES (1), (2), (3)) o(x) ORDER BY 1;
+SELECT o.x, (WITH c AS MATERIALIZED (SELECT o.x y) SELECT sum(l.k) FROM t, LATERAL (SELECT sum(c.y + t.b) k FROM c) l) FROM (VALUES (1), (2), (3)) o(x) ORDER BY 1;
+DROP TABLE t;
+-- A LATERAL join in a LATERAL item is pulled up: what a join keeps of its clauses for EXPLAIN reads nothing.
+CREATE TABLE o (id int PRIMARY KEY, x int, z int); INSERT INTO o SELECT i, i % 50, i * 3 % 700 FROM generate_series(1, 2000) i;
+CREATE TABLE t (id int PRIMARY KEY, a int, b int); INSERT INTO t SELECT i, i % 300, i % 30 FROM generate_series(1, 6000) i; CREATE INDEX ON t (a);
+CREATE TABLE u (id int PRIMARY KEY, a int, b int); INSERT INTO u SELECT i, i % 40, i % 9 FROM generate_series(1, 900) i;
+VACUUM ANALYZE o; VACUUM ANALYZE t; VACUUM ANALYZE u;
+EXPLAIN (COSTS OFF) SELECT count(*), sum(l.k) FROM o o0 JOIN LATERAL (SELECT r.k FROM u r4 JOIN LATERAL (SELECT r7.a k, r8.b v FROM u r7 JOIN t r8 ON r8.a = r7.a WHERE r8.b = r4.id) r ON r.k < o0.z WHERE r4.a = o0.x) l ON true;
+DROP TABLE o, t, u;
+-- A sub-select in a pulled-up one is planned twice: its join comes in the ORDER BY's order the second time too.
+CREATE TABLE t (id int PRIMARY KEY, a int); INSERT INTO t SELECT i, i % 4 FROM generate_series(1, 24) i; CREATE INDEX ON t (a);
+CREATE TABLE u (id int PRIMARY KEY, a int); INSERT INTO u SELECT i, i % 4 FROM generate_series(1, 7) i;
+ANALYZE t; ANALYZE u;
+SELECT y FROM (SELECT y FROM (SELECT u.a y FROM u JOIN t b ON b.a = u.a ORDER BY 1 LIMIT 2) x) l;
+SELECT y FROM (SELECT y FROM (SELECT u.a y FROM u JOIN t b ON b.a = u.a ORDER BY 1) x) l LIMIT 2;
+SELECT y FROM (SELECT y FROM (SELECT u.a + 1 y FROM u JOIN t b ON b.a = u.a ORDER BY u.a DESC OFFSET 1 LIMIT 2) x WHERE y > 0) l;
+CREATE TABLE o (id int PRIMARY KEY, x int); INSERT INTO o SELECT i, i % 50 FROM generate_series(1, 300) i;
+CREATE TABLE v (id int PRIMARY KEY, a int, b int); INSERT INTO v SELECT i, i % 40, i % 9 FROM generate_series(1, 900) i; CREATE INDEX ON v (b, a);
+CREATE TABLE w (id int PRIMARY KEY, a int); INSERT INTO w SELECT i, i % 300 FROM generate_series(1, 6000) i;
+VACUUM ANALYZE o; VACUUM ANALYZE v; VACUUM ANALYZE w;
+SELECT o.id, l.* FROM o LEFT JOIN LATERAL (SELECT k, v FROM (SELECT v.a k, v.id v FROM o o2 JOIN v v2 ON v2.b = o2.id JOIN w ON w.id = o2.id JOIN v ON v.a = w.a WHERE v.a = o.x AND w.a < v.id ORDER BY 1, 2 LIMIT 3) y) l ON true WHERE o.id < 4;
+DROP TABLE t, u, o, v, w;
+-- An Incremental Sort counts on the order of the merge join below it, which the parallel plan's hash join doesn't have.
+CREATE TABLE a (id int, a int, b int, c int, v int); INSERT INTO a SELECT i, i % 6, i % 4 + 2, i * 5 % 6, i FROM generate_series(1, 18) i;
+CREATE TABLE d (id int, a int, b int, c int, v int); INSERT INTO d VALUES (39, 5, 0, 3, 1), (40, 3, 0, 1, 2), (41, 4, 0, 1, 2);
+CREATE TABLE p (id int, a int, b int, c int, v int) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (0, 1); CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2, NULL);
+CREATE TABLE p3 PARTITION OF p FOR VALUES IN (3, 4, 5); CREATE TABLE p4 PARTITION OF p DEFAULT; INSERT INTO p SELECT i, i % 8, i * 5 % 8, i * 3 % 8, i FROM generate_series(1, 71) i; CREATE INDEX ON p (b, c);
+ANALYZE a; ANALYZE d; ANALYZE p;
+SET enable_nestloop = off; SET enable_seqscan = off; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0; SET join_collapse_limit = 2;
+SELECT count(*), sum(d.a) FROM a LEFT JOIN (p JOIN d ON p.b = d.a) ON a.c = d.c AND a.b = p.b;
+RESET ALL;
+SET search_path = a365p;
+DROP TABLE a, d, p;
+-- A join that passes a value in checks no clause on the columns a semi join below it has dropped.
+CREATE TABLE t2 (n1 numeric UNIQUE DEFERRABLE, s1 text); INSERT INTO t2 VALUES (4, 'k6'); VACUUM ANALYZE t2;
+CREATE TABLE t6 (n1 numeric PRIMARY KEY DEFERRABLE); INSERT INTO t6 SELECT * FROM generate_series(1, 7); ANALYZE t6;
+CREATE TABLE h (n1 int2, s1 text, n3 int8); CREATE TABLE h1 () INHERITS (h); INSERT INTO h1 VALUES (4, 'k6', 4); ANALYZE h;
+BEGIN;
+DECLARE cu CURSOR FOR SELECT 1 FROM h r1 JOIN t2 r4 ON r1.s1 <= r4.s1 JOIN h r5 ON r5.n1 = r4.n1 WHERE (r5.n1, r1.s1) IN (SELECT r7.n1, r7.s1 FROM t2 r6 JOIN t2 r7 ON r5.n3 = r6.n1 AND r6.n1 IN (SELECT n1 FROM t6));
+FETCH ALL FROM cu;
+COMMIT;
+DROP TABLE t2, t6, h, h1;
 DROP SCHEMA a365p CASCADE;

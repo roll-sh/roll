@@ -1095,7 +1095,7 @@ fn as_written(p: &crate::sql::plan::Plan) -> Vec<String> {
             Plan::CteScan { id, .. } | Plan::Recursive { id, .. } | Plan::WorkScan { id, .. } => renumber(id),
             _ => {}
         }
-        crate::sql::nodeexprs::each_expr_mut(p, true, &mut |e| {
+        crate::sql::nodeexprs::each_expr_mut(p, crate::sql::nodeexprs::Held::All, &mut |e| {
             if !e.has_query() {
                 return;
             }

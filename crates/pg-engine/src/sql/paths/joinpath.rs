@@ -8424,6 +8424,7 @@ impl Search<'_, '_, '_> {
                         lateral_sub: false,
                         lateral_flat: false,
                         lateral_held: false,
+                        sort_left_out: Vec::new(),
                     }),
                 };
                 let layout = if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
@@ -9015,10 +9016,11 @@ impl Planner<'_, '_> {
             return false;
         };
         if sorted {
-            let Plan::Sort { input, .. } = std::mem::replace(p, Plan::One) else {
+            let Plan::Sort { input, keys } = std::mem::replace(p, Plan::One) else {
                 unreachable!()
             };
             *p = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
+            super::note_left_out(p, keys);
         }
         true
     }

@@ -131,7 +131,7 @@ fn subst_outer(e: Expr, params: &[Expr]) -> Expr {
 /// Whether the plan reads any value of an enclosing level (a LATERAL join's parameters
 /// included).
 pub(super) fn reads_outer(p: &Plan) -> bool {
-    crate::exec::reads_enclosing(p, 0)
+    crate::exec::written_reads_enclosing(p)
 }
 
 /// Whether a join tree as bound reads a value of an enclosing level, its semi / anti joins'

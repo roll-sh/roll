@@ -42172,6 +42172,17 @@ apart found. All old; `tests/sql/a365_passed_rows.sql` has a query or more for e
   kept analysis whose values make a clause common to every arm of an OR is bound again; a clause on a semi join's unseen side
   repeated by a parameterized join (XX000 "column out of range", default settings).
 Checked fuzzing of the end state: 32,800 queries, 120,500 runs, no row lost or added and no XX000.
+From its review (cand/a365-28c):
+- **2, 2, 2 for 2, 3, 4**: `reads_cte` didn't look into the sub-selects of an expression, so an initplan over a CTE of the row outside
+  was kept. Both questions go through one walk now (`exec::anywhere`: nodes, CTEs, sub-selects in expressions, rows between).
+- **Nested LATERAL joins were planned apart** (24 ms -> 4 s): copies kept for EXPLAIN counted as reads. `node_walker!` takes what is asked
+  about (`Held::Once` / `Run` / `All`): what a node evaluates, that with the copies the run reads, everything a rewrite has to change.
+- A CTE that reads a row outside ran under the row of the join or sub-select that read it first (`Framed`; old, default settings).
+- **`SELECT y FROM (SELECT y FROM (SELECT .. JOIN .. ORDER BY 1 LIMIT 2) x) l` gave 1, 1 for 0, 0** (old, default settings): x is planned with l
+  and again with the query l is pulled up into, the second time without the Sort the first had left out for an index's order. The
+  join keeps the keys (`JoinMeta::sort_left_out`), `sorts_again` puts the Sort back first. 3,000 nested orders and 2,400 random ones as 18.6.
+- Golden cases for the mutants of the Incremental Sort and of the semi join's unseen side; `movable` alone makes no difference any more
+  (`inline_phvs_by` covers it; 9,000 aimed queries).
 Open: a statement whose values are all of the queries around plans a Memoize where 18.6 has a Materialize (rows right);
 MERGE finds a unique violation before 18.6's "a second time"; the checked build's "a sub-select's estimate changed within a
 statement" (random_page_cost 0.01; costs only); EXISTS over set operations, interrupts and the wider fuzz: next parts of -28.

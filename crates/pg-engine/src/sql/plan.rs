@@ -586,6 +586,9 @@ pub struct JoinMeta {
     pub ord_alt: FdwAlt,
     /// Under a LIMIT (consider_startup): the cheapest-to-start such path, when another tree.
     pub ord_alt_start: FdwAlt,
+    /// The ORDER BY whose Sort above this join was left out, its rows coming in that order, over
+    /// the join's row. Whoever plans the join again starts from the Sort (`paths::sorts_again`).
+    pub sort_left_out: Vec<SortKey>,
 }
 
 /// `JoinMeta::fdw_alt`. Not part of its Debug text.

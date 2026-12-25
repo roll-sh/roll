@@ -1240,29 +1240,57 @@ pub struct Enr {
     pub rows: Rc<Vec<Row>>,
 }
 
-/// Whether `p` (run `depth` rows deep) reads a value of a query level enclosing it
-/// (`Expr::Outer` past its own levels): in any field of any node, a CTE's too. A join that
-/// passes values in, and a sub-select with parameters, put a row between.
-pub(crate) fn reads_enclosing(p: &crate::sql::plan::Plan, depth: usize) -> bool {
+/// Whether any part of what `p` runs, its CTEs and the sub-selects in its expressions with it, is
+/// what's asked for: `node`, of each plan node; `value`, of each part of each expression and how
+/// many rows deep it is read (a join that passes values in, and a sub-select with parameters, put
+/// a row between). `written`: a scan's clauses as they were written too.
+fn anywhere(
+    p: &crate::sql::plan::Plan,
+    depth: usize,
+    written: bool,
+    node: &dyn Fn(&crate::sql::plan::Plan) -> bool,
+    value: &dyn Fn(&crate::sql::expr::Expr, usize) -> bool,
+) -> bool {
+    use crate::sql::nodeexprs::{Held, each_expr};
     use crate::sql::plan::Plan;
+    if node(p) {
+        return true;
+    }
     let mut found = false;
-    crate::sql::nodeexprs::each_expr(p, true, &mut |e| found = found || expr_reads_enclosing(e, depth));
+    let held = if written && matches!(p, Plan::Scan(_)) { Held::All } else { Held::Run };
+    each_expr(p, held, &mut |e| {
+        if !found {
+            e.walk(&mut |x| {
+                found = found || value(x, depth);
+                if let crate::sql::expr::Expr::Subquery(s) = x {
+                    found = found || anywhere(&s.plan, depth + usize::from(!s.params.is_empty()), written, node, value);
+                }
+            });
+        }
+    });
     found
         || match p {
-            Plan::Join { left, right, params, .. } => reads_enclosing(left, depth) || reads_enclosing(right, depth + usize::from(!params.is_empty())),
-            _ => crate::sql::explain::plan_children(p).into_iter().any(|c| reads_enclosing(c, depth)),
+            Plan::Join { left, right, params, .. } => {
+                anywhere(left, depth, written, node, value) || anywhere(right, depth + usize::from(!params.is_empty()), written, node, value)
+            }
+            _ => crate::sql::explain::plan_children(p).into_iter().any(|c| anywhere(c, depth, written, node, value)),
         }
 }
 
-pub(crate) fn expr_reads_enclosing(e: &crate::sql::expr::Expr, depth: usize) -> bool {
-    use crate::sql::expr::Expr;
-    let mut found = false;
-    e.walk(&mut |x| match x {
-        Expr::Outer(l, ..) if *l > depth => found = true,
-        Expr::Subquery(s) => found = found || reads_enclosing(&s.plan, depth + usize::from(!s.params.is_empty())),
-        _ => {}
-    });
-    found
+/// Whether `p` (run `depth` rows deep) reads a value of a query level enclosing it
+/// (`Expr::Outer` past its own levels).
+pub(crate) fn reads_enclosing(p: &crate::sql::plan::Plan, depth: usize) -> bool {
+    anywhere(p, depth, false, &|_| false, &|x, d| matches!(x, crate::sql::expr::Expr::Outer(l, ..) if *l > d))
+}
+
+/// `reads_enclosing` for the planner, which plans a scan again from its clauses as written.
+pub(crate) fn written_reads_enclosing(p: &crate::sql::plan::Plan) -> bool {
+    anywhere(p, 0, true, &|_| false, &|x, d| matches!(x, crate::sql::expr::Expr::Outer(l, ..) if *l > d))
+}
+
+/// Whether `p` reads a CTE.
+fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
+    anywhere(p, 0, false, &|p| matches!(p, crate::sql::plan::Plan::CteScan { .. }), &|_, _| false)
 }
 
 /// A statement starts: its waits' limits from the session's settings (lock_timeout,
@@ -1895,30 +1923,6 @@ impl<'a> ExecCtx<'a> {
         }
         // An initplan reading a CTE, inside a correlated subquery: the CTE may read the
         // outer row, so it is redone with it (its chgParam).
-        fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
-            use crate::sql::plan::Plan;
-            match p {
-                Plan::CteScan { .. } => true,
-                Plan::With { ctes, body, .. } => {
-                    ctes.iter().any(|(_, p)| reads_cte(p)) || reads_cte(body)
-                }
-                Plan::Filter { input, .. }
-                | Plan::Project { input, .. }
-                | Plan::ProjectSet { input, .. }
-                | Plan::Agg { input, .. }
-                | Plan::Window { input, .. }
-                | Plan::Sort { input, .. }
-                | Plan::Limit { input, .. }
-                | Plan::Distinct { input, .. }
-                | Plan::LockRows { input, .. }
-                | Plan::Barrier { input, .. } | Plan::Context { input, .. } => reads_cte(input),
-                Plan::SetOp { left, right, .. } | Plan::Join { left, right, .. } => {
-                    reads_cte(left) || reads_cte(right)
-                }
-                Plan::Append { inputs, .. } => inputs.iter().any(|p| reads_cte(p)),
-                _ => false,
-            }
-        }
         if s.params.is_empty() && !self.outer.borrow().is_empty() && reads_cte(&s.plan) {
             return Ok(Rc::new(collect(&s.plan, self, limit)?));
         }

@@ -1078,8 +1078,13 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                     dml.push(st.clone());
                     st
                 } else {
+                    let mut node = open(p, ctx)?;
+                    let frames = ctx.outer.borrow().clone();
+                    if !frames.is_empty() && super::reads_enclosing(p, 0) {
+                        node = Box::new(Framed { input: node, frames });
+                    }
                     Rc::new(RefCell::new(CteState {
-                        node: Some(open(p, ctx)?),
+                        node: Some(node),
                         store: CteState::store(p, ctx),
                         dml: None,
                     }))
@@ -11487,6 +11492,22 @@ impl CteState {
             self.node = Some(Box::new(Uncounted { input: node? }));
         }
         Ok(())
+    }
+}
+
+/// A CTE that reads rows outside it: those of where its WITH is. It runs as it is first read,
+/// perhaps below a join that passes values in, or in a sub-select: under rows of theirs.
+struct Framed {
+    input: BoxNode,
+    frames: Vec<Rc<Row>>,
+}
+
+impl Node for Framed {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        std::mem::swap(&mut self.frames, &mut *ctx.outer.borrow_mut());
+        let r = self.input.next(ctx);
+        std::mem::swap(&mut self.frames, &mut *ctx.outer.borrow_mut());
+        r
     }
 }
 

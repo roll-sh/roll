@@ -6061,6 +6061,7 @@ impl Planner<'_, '_> {
         if let Plan::Barrier { input, secure: false, .. } = p {
             let dirs = self.group_dirs.take();
             self.group_sort_lim.take();
+            sorts_again(take(input));
             let removed = plan_level_ordered(self.ctx, take(input), needed, lim, dirs);
             self.removed.set(self.removed.get() + removed);
             return;
@@ -7907,6 +7908,80 @@ pub fn nullable_side_lock(ctx: &ExecCtx, plan: &Plan) -> Option<crate::sql::plan
     planner.pull_up_consts(&mut p);
     planner.reduce_outer_joins(&mut p);
     rowmarks::nullable_mark(&p)
+}
+
+/// `p`, a Sort's input whose rows come in the Sort's order `keys` (over its row): kept with the
+/// join below it, over the join's own.
+fn note_left_out(p: &mut Plan, mut keys: Vec<SortKey>) {
+    match p {
+        Plan::Project { input, exprs } => {
+            for k in &mut keys {
+                k.expr = reducejoins::subst_cols(&k.expr, exprs);
+            }
+            note_left_out(Arc::make_mut(input), keys)
+        }
+        Plan::Filter { input, .. } => note_left_out(Arc::make_mut(input), keys),
+        Plan::Join { meta, .. } => meta.sort_left_out = keys,
+        // (Joined partition by partition: a Merge Append's, a Sort of its own.)
+        Plan::Sort { .. } => {}
+        _ => debug_assert!(false, "an ordered join group that is none: {p:?}"),
+    }
+}
+
+/// The Sorts a level's planning left out over joins that come in their order, back in place: the
+/// level is planned again (a subquery planned apart, inside one that was planned and then
+/// pulled up), and its joins with it, in the order they are asked for only.
+fn sorts_again(p: &mut Plan) {
+    /// The keys over `p`'s row, where the Sort goes above it (above the select lists that have them).
+    fn found(p: &mut Plan) -> Option<Vec<SortKey>> {
+        match p {
+            Plan::Join { meta, .. } if !meta.sort_left_out.is_empty() => Some(std::mem::take(&mut meta.sort_left_out)),
+            Plan::Project { input, exprs } => {
+                let keys = found(Arc::make_mut(input))?;
+                let above = keys.iter().map(|k| {
+                    let at = exprs.iter().position(|e| matches!((e, &k.expr), (Expr::Col(a, _), Expr::Col(b, _)) if a == b))?;
+                    Some(SortKey { expr: Expr::Col(at, exprs[at].ty()), ..k.clone() })
+                });
+                match above.collect() {
+                    Some(above) => Some(above),
+                    None => {
+                        sort(Arc::make_mut(input), keys);
+                        None
+                    }
+                }
+            }
+            Plan::Filter { input, .. } => {
+                let keys = found(Arc::make_mut(input))?;
+                sort(Arc::make_mut(input), keys);
+                None
+            }
+            _ => {
+                below(p);
+                None
+            }
+        }
+    }
+    fn sort(p: &mut Plan, keys: Vec<SortKey>) {
+        let input = Arc::new(std::mem::replace(p, Plan::One));
+        *p = Plan::Sort { input, keys };
+    }
+    fn below(p: &mut Plan) {
+        match p {
+            // (Another level's: when it is planned again.)
+            Plan::Barrier { .. } | Plan::Context { .. } => {}
+            Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::LockRows { input, .. }
+            | Plan::Window { input, .. }
+            | Plan::Agg { input, .. }
+            | Plan::Distinct { input, .. }
+            | Plan::ProjectSet { input, .. } => sorts_again(Arc::make_mut(input)),
+            _ => {}
+        }
+    }
+    if let Some(keys) = found(p) {
+        sort(p, keys);
+    }
 }
 
 /// A query level's plan, the columns of its output its consumers read being `needed`.

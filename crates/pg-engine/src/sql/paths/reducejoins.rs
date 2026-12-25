@@ -610,7 +610,7 @@ fn result_values(p: &Plan) -> Option<Vec<Expr>> {
 }
 
 /// `e` over a row whose columns are `vals`.
-fn subst_cols(e: &Expr, vals: &[Expr]) -> Expr {
+pub(super) fn subst_cols(e: &Expr, vals: &[Expr]) -> Expr {
     e.clone()
         .transform(&mut |x| {
             Ok(match x {

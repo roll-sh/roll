@@ -8,9 +8,9 @@
 //! is said what it is; and both forms come from one text.
 //!
 //! An expression some node holds more than once, for another reader (a scan's filter as it was
-//! written, an index's conditions, a Memoize's keys), is a copy: the executor may read either,
-//! so what changes one changes all (`node_exprs_mut`); who counts what a node evaluates asks
-//! for the first of them only.
+//! written, an index's conditions, a Memoize's keys), is a copy: what changes one changes all
+//! (`node_exprs_mut`), who counts what a node evaluates asks for the first of them only, and who
+//! asks what it reads leaves out those nothing runs (`Held`).
 
 use super::expr::Expr;
 use super::plan::*;
@@ -31,10 +31,24 @@ fn unshared_list(a: &mut Arc<[Expr]>) -> &mut [Expr] {
     Arc::get_mut(a).expect("just made")
 }
 
+/// Which of the places a plan node holds expressions in (some hold one more than once).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Held {
+    /// What it evaluates, each expression once.
+    Once,
+    /// With the copies its run reads: a scan's index conditions, a Memoize's keys. What the
+    /// node reads of rows outside is in these.
+    Run,
+    /// And those kept for the planner and EXPLAIN alone: clauses as they were written, before
+    /// they moved. They may name rows the node is no longer passed: to be changed with the rest,
+    /// never to be asked.
+    All,
+}
+
 macro_rules! node_walker {
     ($(#[$doc:meta])* $name:ident ($($m:tt)?) $arc:ident $list:ident) => {
         $(#[$doc])*
-        pub(crate) fn $name<'p>(p: &'p $($m)? Plan, copies: bool, f: &mut dyn FnMut(&'p $($m)? Expr)) {
+        pub(crate) fn $name<'p>(p: &'p $($m)? Plan, held: Held, f: &mut dyn FnMut(&'p $($m)? Expr)) {
             fn sort_keys<'p>(keys: &'p $($m)? [SortKey], f: &mut dyn FnMut(&'p $($m)? Expr)) {
                 for SortKey { expr, desc: _, nulls_first: _, using: _ } in keys {
                     f(expr);
@@ -66,7 +80,7 @@ macro_rules! node_walker {
                     BitmapQual::And(v) | BitmapQual::Or(v) => v.into_iter().for_each(|q| bitmap(q, f)),
                 }
             }
-            fn scan<'p>(s: &'p $($m)? ScanPlan, copies: bool, f: &mut dyn FnMut(&'p $($m)? Expr)) {
+            fn scan<'p>(s: &'p $($m)? ScanPlan, held: Held, f: &mut dyn FnMut(&'p $($m)? Expr)) {
                 let ScanPlan {
                     filter, sample, fdw, current_of, written, phv_quals, pred_implied, index, access,
                     // (Over the table's own row, or what the planner costs by.)
@@ -89,13 +103,16 @@ macro_rules! node_walker {
                         sets.into_iter().for_each(|(_, e)| f(e));
                     }
                 }
-                if !copies {
+                if held == Held::Once {
                     return;
                 }
-                current_of.into_iter().chain(written).chain(phv_quals).for_each(&mut *f);
-                if let Some(i) = pred_implied {
-                    let (_, implied) = $arc(i);
-                    implied.into_iter().for_each(&mut *f);
+                current_of.into_iter().for_each(&mut *f);
+                if held == Held::All {
+                    written.into_iter().chain(phv_quals).for_each(&mut *f);
+                    if let Some(i) = pred_implied {
+                        let (_, implied) = $arc(i);
+                        implied.into_iter().for_each(&mut *f);
+                    }
                 }
                 if let Some((_, b)) = index {
                     bounds(b, f);
@@ -127,25 +144,25 @@ macro_rules! node_walker {
                 | Plan::LockRows { input: _, marks: _, width: _ }
                 | Plan::Foreign(_) => {}
                 Plan::Empty { ncols: _, cols: _, info } => {
-                    if copies && let Some(i) = info {
+                    if held == Held::All && let Some(i) = info {
                         let DummyInfo { rels: _, ec: _, table: _, unplanned: _, qual_false, kept, kept_cols } = $arc(i);
                         qual_false.into_iter().chain(kept).for_each(&mut *f);
                         kept_cols.into_iter().for_each(|(_, e)| f(e));
                     }
                 }
                 Plan::Values { rows, ncols: _, rti: _ } => rows.into_iter().flatten().for_each(f),
-                Plan::Scan(s) => scan(s, copies, f),
+                Plan::Scan(s) => scan(s, held, f),
                 Plan::SysScan { table: _, filter, path, alias: _, mark: _ } => {
                     filter.into_iter().for_each(&mut *f);
-                    if copies && let Some(sp) = path {
+                    if held != Held::Once && let Some(sp) = path {
                         let SysPath { scan: s, ordered: _ } = $arc(sp);
-                        scan(s, true, f);
+                        scan(s, held, f);
                     }
                 }
                 Plan::FunctionScan { calls, ordinality: _, alias: _, cols: _, rti: _ } => srfs(calls, f),
                 Plan::PlCall { func: _, args, ncols: _, coll: _, scan: _ } => args.into_iter().for_each(f),
                 Plan::Barrier { input: _, alias: _, cols: _, secure: _, sorted: _, path: _, rti: _, copies: own } => {
-                    if copies {
+                    if held == Held::All {
                         own.into_iter().for_each(f);
                     }
                 }
@@ -181,7 +198,7 @@ macro_rules! node_walker {
                             let AggCall { def: _, args, distinct: _, filter, order_by, direct, ty: _, arg_types: _, cmp: _, json_ctor: _, user: _ } = a;
                             filter.into_iter().for_each(&mut *f);
                             // (The call's own arguments, again.)
-                            if copies {
+                            if held == Held::All {
                                 args.into_iter().chain(direct).for_each(&mut *f);
                                 sort_keys(order_by, f);
                             }
@@ -197,7 +214,7 @@ macro_rules! node_walker {
                                 FrameBound::UnboundedPreceding | FrameBound::CurrentRow | FrameBound::UnboundedFollowing => {}
                             }
                         }
-                        if copies && let Some(t) = target {
+                        if held == Held::All && let Some(t) = target {
                             $list(t).into_iter().for_each(&mut *f);
                         }
                     }
@@ -214,11 +231,11 @@ macro_rules! node_walker {
                         l.into_iter().chain(r).for_each(&mut *f);
                     }
                     params.into_iter().for_each(&mut *f);
-                    if !copies {
+                    if held == Held::Once {
                         return;
                     }
                     let JoinMeta {
-                        memoize, from_call, ec_written, on_written, lateral_quals, bound_pushed,
+                        memoize, from_call, ec_written, on_written, lateral_quals, bound_pushed, sort_left_out,
                         // (Trees, not expressions: whoever walks the inputs walks them.)
                         fdw_alt: _, par_alt: _, ord_alt: _, ord_alt_start: _,
                         kept: _, method: _, material: _, inner_unique: _, rows: _, semi: _, indexed: _, scansel: _, swapped: _,
@@ -231,11 +248,15 @@ macro_rules! node_walker {
                     if let Some(Memo { keys, binary: _, singlerow: _, rescan: _, tlist: _ }) = memoize {
                         keys.into_iter().for_each(&mut *f);
                     }
+                    if held == Held::Run {
+                        return;
+                    }
                     if let Some(c) = from_call {
                         let FromCall { def: _, call, schema: _, alias: _, cols: _, rows: _, cost: _, width: _ } = $arc(c);
                         call.into_iter().for_each(&mut *f);
                     }
                     ec_written.into_iter().chain(on_written).chain(lateral_quals).chain(bound_pushed).for_each(&mut *f);
+                    sort_keys(sort_left_out, f);
                 }
                 // (A statement that writes is no input of a join or a sub-select: no value of a
                 // row outside reaches it. What it evaluates over its rows.)
@@ -268,8 +289,7 @@ macro_rules! node_walker {
 }
 
 node_walker! {
-    /// The expressions of plan node `p` itself, in the order EXPLAIN meets them; with `copies`,
-    /// every place it holds one.
+    /// The expressions of plan node `p` itself, in the order EXPLAIN meets them: which, `held`.
     each_expr () shared shared
 }
 
@@ -280,10 +300,10 @@ node_walker! {
 
 /// What a plan node evaluates: each expression once.
 pub(crate) fn node_exprs<'p>(p: &'p Plan, out: &mut Vec<&'p Expr>) {
-    each_expr(p, false, &mut |e| out.push(e));
+    each_expr(p, Held::Once, &mut |e| out.push(e));
 }
 
 /// Every expression plan node `p` holds, for a change: all its copies.
 pub(crate) fn node_exprs_mut(p: &mut Plan, f: &mut dyn FnMut(&mut Expr)) {
-    each_expr_mut(p, true, &mut |e| f(e));
+    each_expr_mut(p, Held::All, &mut |e| f(e));
 }
