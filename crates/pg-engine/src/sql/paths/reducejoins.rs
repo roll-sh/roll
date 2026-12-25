@@ -417,6 +417,12 @@ impl Planner<'_, '_> {
         if let Some(c) = cond {
             conjuncts(c.clone(), &mut parts);
         }
+        // (The WHERE of a LATERAL subquery pulled up into the right side: of its own FROM list,
+        // it reaches the subquery's joins, not what is beside it nor this join.)
+        let mut own = Vec::new();
+        for q in &meta.lateral_quals {
+            own.extend(parts.iter().position(|p| p.same_as(q)).map(|i| parts.remove(i)));
+        }
         let mut local = clause_nonnull(&parts);
         if let Some((lk, rk)) = hash {
             for e in lk.iter() {
@@ -481,6 +487,10 @@ impl Planner<'_, '_> {
                 (Cols::new(), Cols::new(), Cols::new()),
             ),
         };
+        let mut rpass = rpass;
+        rpass.0.extend(clause_nonnull(&own));
+        rpass.1.extend(forced_null_cols(&own));
+        rpass.2.extend(own.iter().flat_map(truth_cols));
         let dl = self.reduce(
             take(left),
             &range(&lpass.0, 0, nl),

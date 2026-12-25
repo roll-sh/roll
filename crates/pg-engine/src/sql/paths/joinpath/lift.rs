@@ -1242,6 +1242,7 @@ fn lift(
             if !moved.is_empty() {
                 cx.lifted = true;
             }
+            let own_quals = moved.clone();
             let cond2 = match (moved.is_empty(), cond2) {
                 (true, c) => c,
                 (false, c) => {
@@ -1298,6 +1299,8 @@ fn lift(
             // (The equalities as written over the new row: a subquery's output its expression.)
             meta2.ec_written = meta.ec_written.iter().map(|e| subst(e, &map)).collect();
             meta2.on_written = meta.on_written.iter().map(|e| subst(e, &map)).collect();
+            meta2.lateral_quals = meta.lateral_quals.iter().map(|e| subst(e, &map)).collect();
+            meta2.lateral_quals.extend(own_quals);
             // (Its relations the group's now; a LATERAL subquery pulled up into the right
             // side, whose values its relations still read.)
             meta2.lateral_sub = false;
@@ -1530,6 +1533,7 @@ fn lift(
             meta2.pushed = remap_cols(&meta.pushed);
             meta2.ec_written = meta.ec_written.iter().map(|e| subst(e, &map)).collect();
             meta2.on_written = meta.on_written.iter().map(|e| subst(e, &map)).collect();
+            meta2.lateral_quals = meta.lateral_quals.iter().map(|e| subst(e, &map)).collect();
             (
                 Plan::Join {
                     kind: *kind,

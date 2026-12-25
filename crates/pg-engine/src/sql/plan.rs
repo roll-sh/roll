@@ -498,6 +498,10 @@ pub struct JoinMeta {
     /// `ec_written` once reduce_outer_joins makes it an inner join (deconstruct_jointree
     /// then distributes them as an inner join's, before the WHERE's).
     pub on_written: Vec<crate::sql::expr::Expr>,
+    /// The join's clauses that are the WHERE of a LATERAL subquery pulled up into its right
+    /// side (`paths::joinpath::lift`), over the join's row. reduce_outer_joins meets them in
+    /// the subquery's own FROM list: they say nothing of an outer join beside it.
+    pub lateral_quals: Vec<crate::sql::expr::Expr>,
     /// A semi join's right side's columns its join relation's reltarget still has (an
     /// equivalence class's member needed at a join above, generate_base_implied_equalities'
     /// add_vars_to_targetlist over ec_relids): their widths, part of the join's width though

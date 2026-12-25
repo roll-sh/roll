@@ -42195,6 +42195,10 @@ From its review (cand/a365-26c):
 - -26b's merge joins over index scans read to their end (lines JOIN ord 14.8 -> 184.7 ms); as fast as -26 again.
 - The planner's estimate of a CTE goes along to the run (`KEPT_CTES`): q15 +0.03% instructions against -26.
 TPC-H 22 at SF 0.05 against -26, plain dist: instructions +0.04%, cycles -0.51%.
+- cand/a365-26d (the gate's finds): outer joins reduced again after a pull-up took the WHERE of a LATERAL subquery for the
+  whole FROM list's and made a join beside it inner (rows right; join.sql 422, 774). It is kept apart now
+  (`JoinMeta::lateral_quals`) and reaches the subquery's own joins only. A catalog's index scan gives its rows in its
+  index's order, as 18.6 does (pg_description by objoid): `catalog_format`, which checks their places, reads without one.
 Open, next: a partitionwise join below an outer join loses the clause of a class whose other member is outside it (extra
 rows, enable_partitionwise_join only); a CTE in a LATERAL item isn't counted as reading the items beside it.
 

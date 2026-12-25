@@ -62,9 +62,10 @@ const SETUP: &str = "
     COMMENT ON CONSTRAINT t1_a_check ON t1 IS 'check';
     COMMENT ON TABLE t2 IS NULL";
 
-/// What reads comments: pg_description's user rows in their order, the description
-/// functions, pg_shdescription.
+/// What reads comments: pg_description's user rows in their order (an index scan has them in
+/// its index's, as 18.6: none here), the description functions, pg_shdescription.
 fn comments(s: &mut Session) -> Vec<Vec<String>> {
+    run(s, "SET enable_indexscan = off;\nSET enable_bitmapscan = off");
     vec![
         rows(s, "SELECT objoid::regclass::text, objsubid, description FROM pg_description WHERE objoid >= 16384 AND classoid = 'pg_class'::regclass"),
         rows(s, "SELECT classoid::regclass, objsubid, description FROM pg_description WHERE objoid >= 16384"),

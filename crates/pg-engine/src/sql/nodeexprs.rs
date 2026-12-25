@@ -218,7 +218,7 @@ macro_rules! node_walker {
                         return;
                     }
                     let JoinMeta {
-                        memoize, from_call, ec_written, on_written, bound_pushed,
+                        memoize, from_call, ec_written, on_written, lateral_quals, bound_pushed,
                         // (Trees, not expressions: whoever walks the inputs walks them.)
                         fdw_alt: _, par_alt: _, ord_alt: _, ord_alt_start: _,
                         kept: _, method: _, material: _, inner_unique: _, rows: _, semi: _, indexed: _, scansel: _, swapped: _,
@@ -235,7 +235,7 @@ macro_rules! node_walker {
                         let FromCall { def: _, call, schema: _, alias: _, cols: _, rows: _, cost: _, width: _ } = $arc(c);
                         call.into_iter().for_each(&mut *f);
                     }
-                    ec_written.into_iter().chain(on_written).chain(bound_pushed).for_each(&mut *f);
+                    ec_written.into_iter().chain(on_written).chain(lateral_quals).chain(bound_pushed).for_each(&mut *f);
                 }
                 // (A statement that writes is no input of a join or a sub-select: no value of a
                 // row outside reaches it. What it evaluates over its rows.)

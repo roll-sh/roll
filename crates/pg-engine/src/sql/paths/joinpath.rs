@@ -8375,6 +8375,7 @@ impl Search<'_, '_, '_> {
                         hash_swapped: Vec::new(),
                         ec_written: Vec::new(),
                         on_written: Vec::new(),
+                        lateral_quals: Vec::new(),
                         fdw_alt: Default::default(),
                         par_alt: Default::default(),
                         par_alt_cost: Default::default(),
