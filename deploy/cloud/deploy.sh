@@ -554,15 +554,33 @@ wait_nodes() (
   done
 )
 
+# The alarms $1 (`alarming`), without the latency one while the release that serves since epoch $2
+# doesn't meet its rule by itself (3 slow minutes): it looks 5 minutes back, and minutes from before
+# the switch aren't the release's (50eb76e5, 2026-12-25: two of its three were).
+own_alarms() {
+  local name slow
+  for name in $1; do
+    if [ "$name" = "$STACK-latency" ]; then
+      slow=$(ALARMS=$name breaches "$2" | sed -nE 's/.*: ([0-9]+) breaching minute.*/\1/p') || return 1
+      [[ $slow =~ ^[0-9]+$ ]] || return 1
+      (( slow >= 3 )) || continue
+    fi
+    echo "$name"
+  done
+}
+
 # Follow task identities even when a replacement is already running by the next poll.
 # Describe the previous set too: RUNNING lists omit a task as soon as ECS wants it
 # stopped. Only an explicit external stop can excuse a lost task.
 watch_swap() {
-  local image=$1 tag=$2 tracked current tasks states bad s until=$((SECONDS + WATCH_SECONDS)) short='' count
+  local image=$1 tag=$2 tracked current tasks states bad s until=$((SECONDS + WATCH_SECONDS)) short='' count since all
+  # The first whole minute only the new build answers.
+  since=$(( ($(date -u +%s) / 60 + 1) * 60 ))
   tracked=$(awk 'NF {print $2}' <<<"$3" | jq -Rsc 'split("\n") - [""]') || die "couldn't read the swapped tasks"
   while :; do
-    bad=$(alarming) || die "couldn't read the alarms"
-    [ -z "$bad" ] || die "in ALARM after the swap: $bad"
+    all=$(alarming) || die "couldn't read the alarms"
+    bad=$(own_alarms "$all" "$since") || die "couldn't read the slow minutes"
+    [ -z "$bad" ] || die "in ALARM after the swap: $(echo $bad)"
     s=$(service "$SERVICE") || die "couldn't read $SERVICE"
     count=$(jq -er '.desiredCount | select(. > 0)' <<<"$s") || die "no desired nodes after the swap"
     current=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --desired-status RUNNING --output json) || die "couldn't list $SERVICE tasks"
@@ -583,7 +601,8 @@ watch_swap() {
     [ -z "$bad" ] || die "a node failed after the swap: $bad"
     tracked=$(jq -c '[.tasks[] | select(.desiredStatus == "RUNNING") | .taskArn]' <<<"$states") || die "couldn't track the swapped tasks"
     if jq -e --argjson n "$count" '[.tasks[] | select(.desiredStatus == "RUNNING" and .lastStatus == "RUNNING" and .healthStatus == "HEALTHY")] | length >= $n' <<<"$states" >/dev/null; then
-      if (( SECONDS >= until )); then
+      # An alarm from before the switch goes, or becomes the release's, within its 5 minutes.
+      if (( SECONDS >= until )) && { [ -z "$all" ] || (( SECONDS >= until + 300 )); }; then
         wait_nodes "$image" "$tag" -1 serving && return 0
       else
         short=''

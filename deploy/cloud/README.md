@@ -798,7 +798,7 @@ stack update's change reaches the nodes even if a deploy got in its way.
 | `roll-cloud-tcp-resets` | more than `ResetsPerMinute` resets from nodes and the NLB, in 3 of 5 minutes, beyond the health checks of instances without a node (`HealthCheckResetsPerHost` for each unhealthy one) | yes |
 | `roll-cloud-task-failures` | a node's task stopped: it crashed soon after its start, failed to start or failed its health checks, in the last 5 minutes | yes |
 | `roll-cloud-errors` | more than `ErrorsPerMinute` HTTP 5xx answers, in 3 of 5 minutes | yes |
-| `roll-cloud-latency` | the slowest p99 time to the response head of code, postgres, redis, storage, nosql or tasks above `LatencyP99Ms`, in 3 of 5 minutes | yes |
+| `roll-cloud-latency` | the slowest p99 time to the response head of code, postgres, redis, storage, nosql or tasks above `LatencyP99Ms`, in 3 of 5 minutes. Waiting for somebody's sandbox to answer isn't in it (`logs.rs`, `route_product`) | yes, for 3 slow minutes since the switch |
 | `roll-cloud-handoff-failures` | a lease handoff failed (timed out with requests in flight, its release not written, or left by a drain), in the last 5 minutes | yes |
 | `roll-cloud-lease-takeovers` | a node took over leases their holder never released (it died or lost DynamoDB), in the last 5 minutes | yes |
 | `roll-cloud-preview-converge-failures` | over half of roll previews' converges failed, with at least 10 in each of three 5-minute periods (one project's broken `roll.toml` fails only its own) | no |
