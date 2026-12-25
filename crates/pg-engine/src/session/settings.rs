@@ -2260,13 +2260,6 @@ impl Settings {
                     );
                 }
                 check_custom_name(name, &self.reserved)?;
-                if value.is_some() && !granted {
-                    if !self.doubtful.contains(&canon) {
-                        self.doubtful.insert(canon.clone());
-                    }
-                } else if !self.stack.contains_key(&canon) {
-                    self.doubtful.remove(&canon);
-                }
                 value.map(str::to_string)
             }
         };
@@ -2279,6 +2272,14 @@ impl Settings {
                     StackState::Set
                 },
             );
+        }
+        if def.is_none() {
+            // (Only when no older value may come back.)
+            if value.is_some() && !granted {
+                self.doubtful.insert(canon.clone());
+            } else if !self.stack.contains_key(&canon) {
+                self.doubtful.remove(&canon);
+            }
         }
         self.touched(&canon);
         match new {

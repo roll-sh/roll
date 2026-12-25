@@ -2428,3 +2428,44 @@ auto_explain.log_analyze:text
 on
 -- SHOW
 
+\db a library doesn't take what an ordinary role set before it was loaded
+> create role cal login password 'pw'
+-- CREATE ROLE
+
+\login postgres
+
+> set session authorization cal
+-- SET
+
+> set auto_explain.log_level = 'notice'
+-- SET
+
+> reset session authorization
+-- RESET
+
+> begin
+-- BEGIN
+
+> set local auto_explain.log_level = 'debug1'
+-- SET
+
+> commit
+-- COMMIT
+
+> set auto_explain.log_nested_statements = on
+-- SET
+
+> load 'auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_level"
+-- LOAD
+
+> show auto_explain.log_level
+auto_explain.log_level:text
+log
+-- SHOW
+
+> show auto_explain.log_nested_statements
+auto_explain.log_nested_statements:text
+on
+-- SHOW
+
