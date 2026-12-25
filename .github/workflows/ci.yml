@@ -20,12 +20,20 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# A fetch from GitHub sometimes hangs, and git would wait until the job's limit. These make it give
+# up after 20 s under 1 MB/s; actions/checkout then tries again by itself, 10 to 20 s later. A
+# normal checkout takes about 6 s.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000000'
+  GIT_HTTP_LOW_SPEED_TIME: '20'
+
 jobs:
   # The Rust smoke tests, one job per dependency tree so the slowest cold build stays under a
   # minute. Only main saves the cache; pull requests restore it.
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    # A minute more than the tests get, for a checkout that has to try again.
+    timeout-minutes: 3
     strategy:
       matrix:
         include:
@@ -74,6 +82,7 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked ${{ matrix.packages }} --lib
+        timeout-minutes: 2
 
   # The server, which the smoke tests above don't build: code-control, rolld and the crates
   # around them, so a change there lands with no local compile. Three runners, each one cargo
@@ -163,7 +172,8 @@ jobs:
   # The dashboard's vitest suite, split across runners.
   dashboard:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    # A minute more than the tests get, for a checkout that has to try again.
+    timeout-minutes: 3
     strategy:
       matrix:
         shard: [1, 2, 3]
@@ -173,6 +183,7 @@ jobs:
         with:
           filter: dashboard...
       - run: pnpm --filter dashboard exec vitest run --shard=${{ matrix.shard }}/3
+        timeout-minutes: 2
 
   # The dashboard's first loads against their budget (apps/dashboard/weight-budget.json): a build,
   # and the entry's and Home's chunks summed. A pull request that grows either past it fails here

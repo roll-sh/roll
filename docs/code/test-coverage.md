@@ -10,7 +10,8 @@ real Docker previews and the cluster of real `rolld` containers, `--stress` the 
 GitHub Actions uses `.github/workflows/ci.yml` for pull requests and merge groups. Its smoke jobs
 finish in under a minute: Rust smoke tests, TypeScript checks (TypeScript 7), the dashboard's
 vitest suite in three shards, its node tests, the desktop app's tests, and script/workflow validation,
-each job in parallel with a two-minute timeout. Its `server` jobs build the server the smoke tests
+each job in parallel with a two-minute timeout (three for the Rust tests and the dashboard's shards,
+whose tests still get two: a checkout that hangs has room to try again). Its `server` jobs build the server the smoke tests
 don't: `cargo check --tests` of code-control, rolld, agent-host, roll-mcp and roll-access, rolld's
 own tests with this map's `coverage_map`, and roll-mcp's lib tests with roll-access's `access`
 suite. They start from main's build of roll's crates (`scripts/ci-workspace-cache.sh`) and take
