@@ -1,4 +1,4 @@
-import { searchOf, type Asked } from "../address";
+import { openHref, searchOf, type Asked } from "../address";
 
 /** Where each tab of the old page went, by its name in the hash. */
 const NOW: Record<string, Asked> = {
@@ -31,5 +31,11 @@ export function homeOf(id: string, clusters: readonly Cluster[], projects: reado
   }
 }
 
-/** An old link's page now. What it looks for in Discover isn't in it: an address holds nothing that's stored. */
-export const hrefNow = (hash: string, { project, card, branch }: NonNullable<ReturnType<typeof homeOf>>) => `/dashboard/projects/${encodeURIComponent(project)}${searchOf({ card, branch, ...NOW[hash.slice(1).split("?")[0]] })}`;
+const placeOf = (hash: string) => NOW[hash.slice(1).split("?")[0]];
+/** What a link to Discover looks for stays behind the `#`, which no server is told. That place fills it in and takes it out. */
+const viewOf = (hash: string) => (hash.startsWith("#discover?") ? hash : "");
+
+/** An old link's page now. */
+export const hrefNow = (hash: string, { project, card, branch }: NonNullable<ReturnType<typeof homeOf>>) => `/dashboard/projects/${encodeURIComponent(project)}${searchOf({ card, branch, ...placeOf(hash) })}${viewOf(hash)}`;
+/** The same for one in no project. */
+export const aloneNow = (hash: string, id: string) => openHref("search:" + id, placeOf(hash)) + viewOf(hash);

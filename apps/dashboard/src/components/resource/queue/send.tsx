@@ -81,6 +81,8 @@ function Form({ queue, exchange = "" }: { queue?: string; exchange?: string }) {
   return (
     <form
       onChange={() => say("")}
+      // One without a body goes only by its button: Enter in a field below may come from somebody who isn't done.
+      onKeyDown={(e) => e.key === "Enter" && !body && e.target instanceof HTMLInputElement && e.preventDefault()}
       onSubmit={(e) => {
         e.preventDefault();
         void send();
@@ -88,7 +90,7 @@ function Form({ queue, exchange = "" }: { queue?: string; exchange?: string }) {
     >
       <label className="fl-field">
         <span>Message{queue ? "" : ` through ${exchange}`}</span>
-        <textarea autoFocus value={body} onChange={(e) => write(e.target.value)} placeholder='{"order": "ord_1"}' spellCheck={false} onKeyDown={sendsForm} aria-invalid={!!body && garbled} aria-describedby={body && garbled ? "fl-send-garbled" : undefined} />
+        <textarea autoFocus value={body} onChange={(e) => write(e.target.value)} placeholder='{"order": "ord_1"}' spellCheck={false} onKeyDown={(e) => body && sendsForm(e)} aria-invalid={!!body && garbled} aria-describedby={body && garbled ? "fl-send-garbled" : undefined} />
         {body && garbled && (
           <small id="fl-send-garbled" data-bad="">
             This isn&apos;t base64
@@ -140,8 +142,8 @@ function Form({ queue, exchange = "" }: { queue?: string; exchange?: string }) {
           {sent}.
         </p>
       )}
-      <Button type="submit" data-main="" disabled={!body || garbled || odd || !!not || !!busy}>
-        {busy ? "Sending…" : "Send"}
+      <Button type="submit" data-main="" disabled={garbled || odd || !!not || !!busy}>
+        {busy ? "Sending…" : body ? "Send" : "Send an empty one"}
       </Button>
     </form>
   );

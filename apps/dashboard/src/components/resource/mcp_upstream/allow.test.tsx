@@ -28,6 +28,7 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = () => {};
   Element.prototype.scrollTo = () => {};
   vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} });
+  vi.spyOn(gatewayApi, "upstream").mockImplementation(async () => listed);
   vi.mocked(callQuiet).mockReset().mockImplementation(async (path) => (path === "/v1/mcp/upstreams" ? [known] : listed));
 });
 
@@ -71,6 +72,22 @@ it("allows a tool with the hash it was read with, and shows it again when it cha
   expect(review).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole("button", { name: "Allow the new version" }));
   await waitFor(() => expect(review).toHaveBeenLastCalledWith("mcpu_1", sent(`hash-${moved.length}`)));
+});
+
+it("keeps what another admin allowed meanwhile, and asks before one goes off that can't be allowed again", async () => {
+  const create = { name: "create", reason: "new", now: { ...says("Open an issue"), name: "create" }, now_hash: "hash-create", action: "write" };
+  const unseen = { ...search, name: "find", findings: [{ kind: "hidden_characters", field: "description", span: "a\\u{200b}" }] };
+  listed = detail({ tools: [search] as never, unpinned: [create] as never });
+  const review = vi.spyOn(gatewayApi, "review").mockReset().mockImplementation(async () => listed);
+  render(opened("tool:create"));
+  const allow = await screen.findByRole("button", { name: "Allow it" });
+  listed = detail({ tools: [search, { ...search, name: "close", hash: "hash-close" }, unseen] as never, unpinned: [create] as never });
+  fireEvent.click(allow);
+  const asks = await screen.findByRole("dialog");
+  expect(asks).toHaveTextContent("find goes off with this and can't be allowed again");
+  expect(review).not.toHaveBeenCalled();
+  fireEvent.click(within(asks).getByRole("button", { name: "Allow it" }));
+  await waitFor(() => expect(review).toHaveBeenCalledWith("mcpu_1", { tools: { search: "hash-search", close: "hash-close", create: "hash-create" }, prompts: {}, resources: {} }));
 });
 
 it("asks before a tool that deletes now is allowed again, whatever it was allowed as", async () => {

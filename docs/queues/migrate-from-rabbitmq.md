@@ -80,8 +80,8 @@ roll queues migrate --stop       # remove the migration shovels (and the source 
 - `--watch` shows each shovel as `waiting` (it hasn't read the source queue yet), `moving`,
   `drained` (running, source queue empty) or `failed` (with its reason; it retries). It stops
   once every shovel has drained.
-- The dashboard has the same flow under **Queues → Migrate**, with an optional **AMQP URI**
-  field and a **Stop migration** button.
+- The dashboard has the same flow in a queue host's Settings, under **Move from RabbitMQ**, with an
+  optional **Its address for messages** (under More) and a **Stop** button.
 
 ### With the API
 
@@ -386,5 +386,4 @@ to 56613 (WebSocket: 55674 `/ws`), Stream protocol clients to 55552, and the man
 - [ ] Monitoring scrapes `http://127.0.0.1:55673/metrics` (or `<your-endpoint>`), and
       dashboards show `rabbitmq_queue_messages_ready` from `/metrics/per-object`.
 - [ ] Migration shovels and federation upstreams are deleted.
-- [ ] Cost: compare the workload under **Queues → Usage** in the dashboard, or
-      `roll queues usage`.
+- [ ] Cost: compare the workload with `roll queues usage`.

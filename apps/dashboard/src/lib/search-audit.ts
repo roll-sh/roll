@@ -29,12 +29,6 @@ export interface AuditPage {
   more: boolean;
 }
 
-/** What the filter offers: what roll records, by default first. */
-export const AUDIT_EVENTS: Record<Flavor, string[]> = {
-  elasticsearch: ["roll_control", "authentication_failed", "anonymous_access_denied", "access_denied", "run_as_denied", "security_config_change", "access_granted", "authentication_success"],
-  opensearch: ["ROLL_CONTROL", "FAILED_LOGIN", "MISSING_PRIVILEGES", "COMPLIANCE_INTERNAL_CONFIG_WRITE", "COMPLIANCE_INTERNAL_CONFIG_READ", "INDEX_EVENT", "GRANTED_PRIVILEGES", "AUTHENTICATED"],
-};
-
 /** One table row. */
 export interface AuditRow {
   at_ms: number;
@@ -152,9 +146,4 @@ export function auditRow(a: AuditEntry): AuditRow {
     action: config ? str(e["event.action"]) : (str(e.action) ?? (str(e["url.path"]) && `${e["request.method"] ?? ""} ${e["url.path"]}`.trim())),
     target: config ? changed(e) : list(e.indices),
   };
-}
-
-/** `access_denied` → `access denied`; OpenSearch's categories read as they are. */
-export function eventLabel(event: string): string {
-  return event === event.toUpperCase() ? event : event.replace(/_/g, " ");
 }

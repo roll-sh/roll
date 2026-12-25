@@ -119,6 +119,11 @@ it("numbers the readers of somebody who isn't told which apps they are", () => {
   expect(readers.map((r) => [r.name, r.from])).toEqual([["Reader 1", undefined], ["Reader 2", undefined]]);
 });
 
+it("takes the server's answer to a move, which says nothing of who reads", () => {
+  const now = groupOf({ group_id: "g", offsets: [{ topic: "orders", partition: 0, committed_offset: 42, high_watermark: 60, lag: 18 }], lag: 18 } as unknown as Parameters<typeof groupOf>[0]);
+  expect(now).toMatchObject({ id: "g", lag: 18, readers: [], on: [{ topic: "orders", lag: 18, parts: [{ partition: 0, read: 42 }] }] });
+});
+
 it("says that somebody may not open messages only when that's the answer", () => {
   expect(notOpened(403)).toBe("You may not open these.");
   for (const other of [401, 404, 429, 500, 503, undefined]) expect(notOpened(other)).not.toContain("may not");

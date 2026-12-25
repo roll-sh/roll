@@ -52,11 +52,13 @@ export function unmeasured({ awake, series }: Series): boolean {
   const none = (key: string) => !!series[key] && series[key].every((v) => v === null);
   return none("cpu_cores") && none("memory_bytes") && awake.filter(Boolean).length >= 3;
 }
+/** A server without `/numbers` keeps an hour's peak past a week, and no average (minutes.ts). */
+const peaks = ({ step_s, series }: Series) => step_s >= 3600 && !series.cpu_limit_cores;
 /** What it's asked first, how it answers, then what that takes. */
 export function readingsOf(numbers: Series, { alerts, tcp, udp }: Pick<Run, "alerts" | "tcp" | "udp">): readonly Reading[] {
   const [failed, slow] = [alerts?.error_pct || USUAL.failed, alerts?.p95_ms];
   // Some runtimes don't say what an instance uses. Nothing is said of it then, and not that it's none.
-  const said = [cpu, ram].filter((r) => numbers.series[r.key]?.some((v) => v !== null) || !numbers.awake.some(Boolean));
+  const said = (peaks(numbers) ? [{ ...cpu, name: "Peak CPU" }, { ...ram, name: "Peak memory" }] : [cpu, ram]).filter((r) => numbers.series[r.key]?.some((v) => v !== null) || !numbers.awake.some(Boolean));
   if (tcp || udp) return [paced(numbers, { key: "requests", name: "Connections" }), ...said];
   return [
     paced(numbers, { key: "requests", name: "Requests", wrong: { key: "failing", counted: true, say: () => "" } }),
@@ -77,7 +79,10 @@ export function readingsOf(numbers: Series, { alerts, tcp, udp }: Pick<Run, "ale
 export function readyOf(numbers: Series, alerts?: Run["alerts"], first?: number): Series {
   const { requests, errors } = numbers.series;
   // Its first minute isn't counted yet. That nothing ran while it was built isn't what somebody waits to see.
-  if (first && Math.abs(numbers.to * 1000 - first) < SOON && !requests?.some((v) => v !== null) && !numbers.series.instances?.some(Boolean)) return { ...numbers, awake: numbers.awake.map(() => null) };
+  if (first && Math.abs(numbers.to * 1000 - first) < SOON && !requests?.some((v) => v !== null) && !numbers.series.instances?.some(Boolean)) {
+    const none = numbers.awake.map(() => null);
+    return { ...numbers, awake: none, series: { ...numbers.series, instances_max: none } };
+  }
   // A busy app always has one that fails somewhere. Red is where somebody has to look; how many there were counts all of them.
   const failing = errors?.map((v, i) => (v && requests?.[i] && v / requests[i]! >= (alerts?.error_pct || USUAL.failed) / 100 ? v : v && 0));
   const totals = { ...numbers.totals, failing: numbers.totals.errors ?? null };

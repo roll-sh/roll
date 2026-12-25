@@ -1,12 +1,11 @@
 import { Fragment } from "react";
 import { usePageAddress } from "./address";
 import { useOpenCard } from "./open";
-import { opensPage } from "./page";
 
 /** An app that uses what's open: its own page. */
 export function AppLink({ id, name }: { id: string; name: string }) {
   const { link, leave } = usePageAddress();
-  const href = opensPage("service") ? link({ card: "service:" + id, place: null, branch: null, range: null, to: null, at: null }) : `/dashboard/apps/${id}`;
+  const href = link({ card: "service:" + id, place: null, branch: null, range: null, to: null, at: null });
   return (
     <a
       className="rp-app"

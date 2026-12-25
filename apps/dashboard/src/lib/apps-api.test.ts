@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import cases from "../../../../crates/roll-secrets/src/dotenv-cases.json";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { APPS_ERROR_CODES, appsApi, canPassAlerts, deployChange, followLog, formatFirewall, formatHeaders, parseEnv, parseFirewall, parseHeaders, refused, toEnv, type DeployStatus, type EnvironmentSummary, type InstanceState, type Service } from "./apps-api";
+import { APPS_ERROR_CODES, appsApi, canPassAlerts, deployChange, followLog, formatFirewall, parseEnv, parseFirewall, parseHeaders, refused, toEnv, type DeployStatus, type EnvironmentSummary, type InstanceState, type Service } from "./apps-api";
 import { service } from "./workspace-resources";
 
 const svc = (env: Partial<EnvironmentSummary>, id = "svc_a"): Service => ({
@@ -38,7 +38,7 @@ describe("a service on the canvas", () => {
     expect(view("stopped", { attention: ["capped"] })).toMatchObject({ state: "idle" });
     // A first deploy that failed: nothing serves.
     expect(view("none", latest("failed"))).toMatchObject({ state: "failed" });
-    expect(view("running").href).toBe("/dashboard/apps/svc_a");
+    expect(view("running").href).toBe("/dashboard/open/service/svc_a");
   });
 });
 
@@ -111,7 +111,7 @@ describe("firewall rules and response headers as typed", () => {
       { path: "/api/*", set: { "Cache-Control": "no-store" } },
       { path: "/api/*", set: { "Content-Type": "application/problem+json" }, replace: true },
     ]);
-    expect(parseHeaders(formatHeaders(headerRules))).toEqual(headerRules);
+    expect(parseHeaders(headers)).toEqual(headerRules);
   });
 });
 

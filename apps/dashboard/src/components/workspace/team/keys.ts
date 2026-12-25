@@ -97,8 +97,6 @@ export const signs = (card: string) => card.startsWith("tasks:");
 /** The pages these had before, for as long as their cards don't open one. */
 const before: { [K in ResourceKind]?: (ref: string) => string } = {
   postgres: (ref) => `/dashboard/databases?project=${at(ref)}`,
-  redis: (ref) => `/dashboard/redis/${at(ref)}`,
-  search: (ref) => `/dashboard/search/${at(ref)}`,
 };
 /** Where a new password is made ("Who can use it" in its settings), or signing keys are switched. */
 export function passwordAt(project: string, card: string): string | undefined {

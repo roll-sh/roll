@@ -210,9 +210,6 @@ export function hitTexts(responseText: string): HitText[] {
 /** The `_source` of each hit ([`hitTexts`]). */
 export const hitSources = (responseText: string) => hitTexts(responseText).map((h) => h.source);
 
-/** The `sort` array of each hit ([`hitTexts`]). */
-export const hitSortTexts = (responseText: string) => hitTexts(responseText).map((h) => h.sort);
-
 /**
  * JSON text re-indented by `indent` spaces (0: one compact line), token by token, so numbers,
  * keys and their order stay exactly as written. Text that isn't JSON comes back unchanged.
@@ -604,15 +601,6 @@ export function newIndexBody(fields: NewField[], dynamic: "true" | "strict", ope
 /** A documents view's time range: the last stretch of time (`null`: all of it), or a span picked
  * on the histogram (epoch ms, end excluded). */
 export type TimeRange = { last: string | null } | { gte: number; lt: number };
-
-export const TIME_PRESETS: { label: string; value: string | null }[] = [
-  { label: "15m", value: "15m" },
-  { label: "1h", value: "1h" },
-  { label: "24h", value: "24h" },
-  { label: "7d", value: "7d" },
-  { label: "30d", value: "30d" },
-  { label: "all", value: null },
-];
 
 /** The field a time-based index is browsed by: `@timestamp` (Elastic Common Schema, data
  * streams), else `timestamp`, else its only top-level date field. */

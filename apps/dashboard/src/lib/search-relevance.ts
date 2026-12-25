@@ -110,59 +110,6 @@ export interface SynonymsUpdate {
   };
 }
 
-export interface ReloadSummary {
-  /** Each index whose analyzers read the set, with the analyzers reloaded. */
-  indices: { index: string; analyzers: string[] }[];
-  failedShards: number;
-  /** The update in one plain sentence. */
-  text: string;
-}
-
-const list = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
-
-/** `reload_analyzers_details` in plain words. */
-export function reloadSummary(set: string, u: SynonymsUpdate): ReloadSummary {
-  const verb = u.result === "created" ? "Created" : u.result === "deleted" ? "Deleted a rule of" : "Saved";
-  const details = u.reload_analyzers_details;
-  const indices = (details?.reload_details ?? []).map((d) => ({ index: d.index, analyzers: [...d.reloaded_analyzers].sort() }));
-  const failedShards = details?._shards?.failed ?? 0;
-  let text: string;
-  if (!details) {
-    text = `${verb} ${set}. Analyzers keep the rules they loaded until they're reloaded.`;
-  } else if (indices.length === 0) {
-    text = `${verb} ${set}. No index's analyzers use it yet, so there was nothing to reload.`;
-  } else {
-    const parts = indices.map((i) => `${list(i.analyzers)} in ${i.index}`);
-    const n = indices.reduce((a, i) => a + i.analyzers.length, 0);
-    text = `${verb} ${set} and reloaded ${n === 1 ? "the analyzer" : `${n} analyzers`} using it: ${list(parts)}. Searches use the new rules now.`;
-  }
-  if (failedShards > 0) text += ` ${failedShards} shard${failedShards === 1 ? "" : "s"} failed to reload.`;
-  return { indices, failedShards, text };
-}
-
-/**
- * Index settings that use a synonym set at search time: a `synonym_graph` filter reading the set,
- * `updateable` so saving the set reloads it, in an analyzer the field uses as its
- * `search_analyzer` (updateable filters are only allowed at search time).
- */
-export function synonymSettingsSnippet(set: string, field = "title"): string {
-  const filter = `${set}_synonyms`;
-  const analyzer = `${set}_search`;
-  return JSON.stringify(
-    {
-      settings: {
-        analysis: {
-          filter: { [filter]: { type: "synonym_graph", synonyms_set: set, updateable: true } },
-          analyzer: { [analyzer]: { tokenizer: "standard", filter: ["lowercase", filter] } },
-        },
-      },
-      mappings: { properties: { [field]: { type: "text", analyzer: "standard", search_analyzer: analyzer } } },
-    },
-    null,
-    2,
-  );
-}
-
 // --- Query rules -----------------------------------------------------------------------------
 
 export const CRITERIA_TYPES = ["exact", "fuzzy", "prefix", "suffix", "contains", "lt", "lte", "gt", "gte", "always"] as const;
@@ -218,41 +165,6 @@ export interface RulesetSummary {
 
 /** A piece of a rule's sentence: words, or something shown as code (metadata, values, ids). */
 export type Part = { text: string; code?: boolean };
-
-const quote = (v: string | number) => (typeof v === "number" ? String(v) : `'${v}'`);
-
-/** The documents a rule's action names (`products/doc-1` for a `docs` entry). */
-export function actionTargets(rule: QueryRule): string[] {
-  if (rule.actions.ids) return rule.actions.ids.map(String);
-  return (rule.actions.docs ?? []).map((d) => `${d._index}/${d._id}`);
-}
-
-/** A rule as a sentence: "When query_string is exactly 'iphone', pin doc-1, doc-7". */
-export function ruleSentence(rule: QueryRule): Part[] {
-  const parts: Part[] = [];
-  const real = rule.criteria.filter((c) => c.type !== "always");
-  if (real.length === 0) {
-    parts.push({ text: "Always " });
-  } else {
-    parts.push({ text: "When " });
-    real.forEach((c, i) => {
-      if (i > 0) parts.push({ text: " and " });
-      parts.push({ text: c.metadata ?? "", code: true });
-      parts.push({ text: ` ${CRITERIA_WORDS[c.type] ?? c.type} ` });
-      (c.values ?? []).forEach((v, j) => {
-        if (j > 0) parts.push({ text: " or " });
-        parts.push({ text: quote(v), code: true });
-      });
-    });
-    parts.push({ text: ", " });
-  }
-  parts.push({ text: rule.type === "exclude" ? "hide " : "pin " });
-  actionTargets(rule).forEach((t, i) => {
-    if (i > 0) parts.push({ text: ", " });
-    parts.push({ text: t, code: true });
-  });
-  return parts;
-}
 
 export const sentenceText = (parts: Part[]) => parts.map((p) => p.text).join("");
 
@@ -356,33 +268,6 @@ export function matchCriteria(criteria: RuleTest["criteria"]): Record<string, st
     if (k) out[k] = value;
   }
   return out;
-}
-
-/**
- * The `_search` request a test runs: a `rule` retriever around a plain query (every document when
- * the text is empty), so the result is the organic hits with the rules' pins on top and their
- * exclusions gone.
- */
-export function ruleTestRequest(t: RuleTest): { path: string; body: unknown } {
-  const query = t.query.trim() ? { simple_query_string: { query: t.query.trim() } } : { match_all: {} };
-  return {
-    path: `/${encodeURIComponent(t.index)}/_search`,
-    body: {
-      size: t.size ?? 10,
-      retriever: {
-        rule: {
-          ruleset_ids: [t.ruleset],
-          match_criteria: matchCriteria(t.criteria),
-          retriever: { standard: { query } },
-        },
-      },
-    },
-  };
-}
-
-/** The body of `POST _query_rules/<ruleset>/_test` for the same criteria (which rules match). */
-export function ruleTestMatchBody(t: RuleTest) {
-  return { match_criteria: matchCriteria(t.criteria) };
 }
 
 /**

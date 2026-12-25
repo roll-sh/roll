@@ -95,7 +95,7 @@ export function Tools() {
       )}
       {!may ? (
         <Say title="These show what's stored">
-          They&apos;re for people who may open documents. <AskAdmins environment={markOf(c)} />
+          Your role in the project comes without them. <AskAdmins environment={markOf(c)} />
         </Say>
       ) : !one ? (
         <div className="se-tools">

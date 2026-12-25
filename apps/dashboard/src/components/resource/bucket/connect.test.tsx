@@ -27,7 +27,7 @@ it("keeps a new key's secret on an empty bucket's page while Connect opens and c
   const { container } = render(
     <Looking value={look}>
       <BucketHere value={{ main: bucket, bucket, again: async () => {} }}>
-        <KeyDesk bucket="assets">
+        <KeyDesk bucket="assets" known>
           <Connect />
           <First />
         </KeyDesk>

@@ -29,7 +29,7 @@ function Page({ card, project, can }: PageProps) {
   const up = server.value;
   const detail = useDetail(ref);
   const rows = useRows(up, detail.value);
-  const calls = useCalls(up);
+  const calls = useCalls(up, asked.place === "calls" && asked.show === "kept");
   const connections = useConnections(up, can.manage);
   const people = useProjectPeople(project);
   // Its groups and its organisation come after its own members, and an organisation always has somebody in it.

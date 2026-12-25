@@ -7,7 +7,8 @@ import { callQuiet } from "@/lib/roll-api";
 import { none, SPAN, useNumbers, useWindow, windowOf, type OrNone, type Series } from "../numbers";
 import { goingOn } from "./backups-model";
 import type { Desk } from "./desk";
-import { diskOf, failing, kept, oddOne, RATING, saySpeed, seriesOf, sortRoutes, time } from "./figures";
+import { diskOf, failing, kept, oddOne, RATING, saySpeed, sortRoutes, time } from "./figures";
+import { useMinutes } from "./minutes";
 
 export type SubjectId = "routes" | "instances" | "time" | "visitors" | "speed" | "blocked" | "goal" | "disk" | "own" | "profiles";
 export type Figure = { text: string; bad?: boolean; /** It's no figure: off, none, not measured. */ quiet?: boolean };
@@ -141,11 +142,8 @@ export function useOverTime(desk: Desk, at: string | null) {
   const heard = useNumbers(at, window);
   const known = heard.value;
   const lacks = known === none || (known && !known.series.latency_p99_ms && !known.series.cold_starts);
-  // It only goes back from now, so a window that's over isn't there.
-  const path = at && lacks && !window.to ? `${at}/metrics?minutes=${SPAN[window.range] / 60}` : null;
-  const old = useKnown<Metrics>(path, { every: 60_000, ...get<Metrics>(path!) });
-  const made = useMemo(() => old.value && seriesOf(old.value), [old.value]);
-  const of: Heard<OrNone<Series>> = lacks ? { ...old, value: made ?? (known !== none && window.to ? known : undefined) } : heard;
+  const old = useMinutes(lacks ? at : null, window, desk.app.site);
+  const of: Heard<OrNone<Series>> = lacks ? old : heard;
   return { window, of };
 }
 /** What the slowest requests of the last hour did, where the app says so. */

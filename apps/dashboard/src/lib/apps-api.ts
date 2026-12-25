@@ -679,18 +679,6 @@ export interface Pending {
   code?: { deployment: string; revision: string | null; status: DeployStatus } | null;
 }
 
-/** The changes as a line ("MODE changed, ADDED added, memory_mb"), or null when there are none to name. */
-export function describePending(p: Pending): string | null {
-  const parts = [
-    ...(p.variables?.changed ?? []).map((n) => `${n} changed`),
-    ...(p.variables?.added ?? []).map((n) => `${n} added`),
-    ...(p.variables?.removed ?? []).map((n) => `${n} removed`),
-    ...p.run.map((f) => `${f.replaceAll("_", " ")} set`),
-    ...(p.secrets ? ["the project's secrets changed"] : []),
-  ];
-  return parts.length ? parts.join(", ") : null;
-}
-
 export interface FirewallRule {
   /** `limit`: let in at `per_minute` a client, a 429 past it. */
   action: "allow" | "deny" | "limit" | "challenge" | "log";
@@ -848,14 +836,6 @@ export function parseRoutes(text: string): RouteRule[] {
       const [path, service = ""] = l.split(/\s+/);
       return { path, service };
     });
-}
-
-export function formatRoutes(rules: RouteRule[]): string {
-  return rules.map((r) => `${r.path} ${r.service}`).join("\n");
-}
-
-export function formatHeaders(rules: HeaderRule[]): string {
-  return rules.flatMap((r) => Object.entries(r.set).map(([k, v]) => `${r.replace ? "!" : ""}${r.path ? `${r.path} ` : ""}${k}: ${v}`)).join("\n");
 }
 
 export { parseAllowList } from "./allow-list";
@@ -3110,18 +3090,6 @@ export function followLog(
 
 export type Tone = "busy" | "ok" | "error" | "muted";
 
-/** A deployment's own URL (`<id>--<slug>`), from its environment's: a web service's built deployment runs there, whatever is live. */
-export function deploymentUrl(envUrl: string | null | undefined, deployment: string): string | null {
-  if (!envUrl) return null;
-  try {
-    const u = new URL(envUrl);
-    u.hostname = `${deployment.replace(/^dep_/, "")}--${u.hostname}`;
-    return u.toString().replace(/\/$/, "");
-  } catch {
-    return null;
-  }
-}
-
 const STEP_LABEL: Record<string, string> = { build: "Build", release_wait: "Waiting for release", pre_deploy: "Pre-deploy", rollout: "Rollout", live: "Live", failed: "Failed" };
 
 /** A deployment's steps as label and duration: queued until the first, each until the next; the last (live, failed) has none. `now` closes a step still running. One that was ready and went live later, as after somebody's approval, has the time between as "Ready". */
@@ -3138,31 +3106,8 @@ export function stepDurations(d: Pick<Deployment, "created_at" | "steps"> & { fi
   return out;
 }
 
-const RUN: Record<RunStatus, { label: string; tone: Tone }> = {
-  running: { label: "Running", tone: "busy" },
-  succeeded: { label: "Succeeded", tone: "ok" },
-  failed: { label: "Failed", tone: "error" },
-  timed_out: { label: "Timed out", tone: "error" },
-  canceled: { label: "Canceled", tone: "muted" },
-  skipped: { label: "Skipped", tone: "muted" },
-};
-
-export const runStatus = (s: RunStatus) => RUN[s];
-
 /** Still on its way: queued, building or rolling out. */
 export const isPending = (s: DeployStatus) => deployStatus(s).tone === "busy";
-
-export const TRIGGER_LABEL: Record<DeployTrigger, string> = {
-  push: "Push",
-  manual: "Manual",
-  rollback: "Rollback",
-  upload: "roll up",
-  api: "API",
-  settings: "Redeploy",
-  promote: "Promote",
-};
-
-export const shortSha = (sha: string | null | undefined) => (sha ? sha.slice(0, 7) : "");
 
 /** A build's signed provenance as the API answers it: a DSSE envelope, its in-toto statement base64 in `payload`. */
 export interface ProvenanceEnvelope {

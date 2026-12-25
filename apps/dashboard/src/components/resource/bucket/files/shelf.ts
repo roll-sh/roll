@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { storageApi, type FindOnly, type FolderSize, type Hidden, type ObjectSummary } from "@/lib/storage-api";
-import { asked } from "../data";
+import type { FindOnly, FolderSize, Hidden, ObjectSummary } from "@/lib/storage-api";
 import { nameOf } from "../folder";
+import { find, objects } from "../older";
 
 export type Item = {
   /** As the bucket has it; a folder's ends with `/`. */
@@ -136,17 +136,21 @@ export class Shelf {
 
   private async look({ dir: prefix, q, deep, sort, only }: Ask, cursor: string | null, signal: AbortSignal): Promise<Page> {
     if (!q && !only && sort.by === "name" && !sort.desc) {
-      const p = await asked(storageApi.objects(this.bucket, { prefix, delimiter: deep ? undefined : "/", limit: most, cursor }));
+      const p = await objects(this.bucket, { prefix, delimiter: deep ? undefined : "/", limit: most, cursor });
       return { items: rows(p.objects, p.prefixes, p.public_prefixes, p.sizes).sort(byPath), size: p.sizes?.[prefix], hidden: p.hidden, counting: !!p.counting, looked: 0, blind: false, cut: false, next: p.next_cursor };
     }
-    const p = await asked(storageApi.find(this.bucket, { prefix, name: q || undefined, deep, only, sort: sort.by, order: sort.desc ? "desc" : "asc", limit: most, cursor }, signal));
+    const p = await find(this.bucket, { prefix, name: q || undefined, deep, only, sort: sort.by, order: sort.desc ? "desc" : "asc", limit: most, cursor }, signal);
     return { items: rows(p.objects, p.prefixes, p.public_prefixes, p.sizes), hidden: nothing.hidden, counting: false, looked: p.looked, blind: p.without_private, cut: p.more, next: p.next_cursor };
   }
   /** One more page after what's there. */
   private join(ask: Ask, was: Listing, p: Page): Listing {
     let items: Item[];
     let cut = was.cut;
-    if (paged(ask)) items = ask.q ? [...was.items, ...p.items.sort(byPath)] : [...was.items, ...p.items];
+    if (paged(ask)) {
+      // A folder whose files begin on one page and go on over the next is found twice.
+      const had = ask.q ? new Set(was.items.map((i) => i.path)) : null;
+      items = [...was.items, ...(had ? p.items.filter((i) => !had.has(i.path)).sort(byPath) : p.items)];
+    }
     else {
       const all = new Map([...was.items, ...p.items].map((i) => [i.path, i]));
       items = [...all.values()].sort(compare(ask.sort));

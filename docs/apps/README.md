@@ -15,9 +15,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
 - Contract: [http-api.md](http-api.md), with `apps/dashboard/src/lib/apps-api.ts`. Change both
   together.
 - CLI: `roll up`, `roll deploy`, `roll logs`, `roll domains`, `roll apps …` (`crates/roll-cli/src/apps.rs`).
-- Dashboard: services on the project canvas (`/dashboard/projects/$id`) and a service page at
-  `/dashboard/apps/$id` (deployments, a template database's data, logs, metrics, variables, jobs,
-  shell, domains, usage, settings).
+- Dashboard: services on the project canvas (`/dashboard/projects/$id`) and a service's page over it
+  (`/dashboard/open/service/$id` finds the canvas it's on; `components/resource/service/`): its overview,
+  deployments, a template database's data, logs, numbers, alerts, variables, jobs, shell, domains and settings.
 
 ```
   browser / curl ──▶ <slug>.up.roll.site, custom domains  (Cloudflare, proxied)
@@ -626,12 +626,11 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   deployment (asking again reads it back; `again` asks anew, at most once a minute, and one
   question a deployment runs at a time, so clicks don't add up on the owner's bill) and shown as
   text, never markup:
-  model output is untrusted. `POST …/deploys/{dep}/explain`, the button on a failed deployment in
+  model output is untrusted. `POST …/deploys/{dep}/explain`, "Ask why it failed" on a failed deployment in
   Deployments, `roll apps deploys --explain DEP [--again]`. A service that doesn't deploy from a
   roll code repo (an image, an upload, a Git URL) has no owner to ask and isn't explained.
   Tests: `api.rs::a_failed_deploy_is_explained_once_by_its_repo_owners_model` (a fake model),
-  roll code's `reviewer.rs::another_products_question_is_metered_and_capped` (a mock provider),
-  `deployments.test.tsx`.
+  roll code's `reviewer.rs::another_products_question_is_metered_and_capped` (a mock provider).
 - **States**: `queued → building → deploying → active`, or `failed`, `canceled`, `superseded`;
   an active deployment becomes `inactive` when another replaces it. The dashboard maps them onto
   the shared mark states through `MarkStateProvider` (`deploying` while building or rolling out,
@@ -731,8 +730,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   host's process list. Everything but
   listing is admin, as a shell is; a command is audited by its length and exit code, never its
   text. The MCP tools are `apps_create_sandbox`, `apps_sandbox_exec`, `apps_list_sandboxes`,
-  `apps_get_sandbox` and `apps_delete_sandbox`. In the dashboard they're the service's Jobs tab,
-  under its jobs (`components/apps/sandboxes.tsx`): each with its image, size, network, when it
+  `apps_get_sandbox` and `apps_delete_sandbox`. In the dashboard they're in the service's Shell
+  (`components/resource/service/shell-apart.tsx`): each with its image, size, network, when it
   started and when it ends, a form to start one, a command run in one with its exit code and
   output, and stop-and-remove.
   `api.rs::a_sandbox_runs_commands_apart_from_the_environment_until_its_end`.
@@ -943,7 +942,7 @@ whole. The environment's log
     `scripts.postdeploy` into it. `api.rs::a_previews_seed_runs_once_after_its_first_deploy`,
     `api.rs::a_previews_data_reset_empties_its_template_previews`,
     `roll-cli/tests/apps.rs::a_previews_failed_seed_is_run_again_and_followed`, the dashboard's
-    `preview-seed.test.tsx`.
+    `components/resource/service/model.test.ts`.
 - **Deploy another revision once** (Render's, Railway's and Vercel's manual deploys; Deploy's
   options, `roll deploy --revision`): `revision` is a commit, or a branch or tag by name. A
   repo service takes a full or short sha or a branch; a Git URL service a full commit, or a
@@ -1688,13 +1687,13 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   most 50 custom domains and a project 200 (`MAX_DOMAINS_PER_SERVICE`, `_PER_PROJECT`):
   certificates and their orders are shared, and the edge's pass over active hostnames takes turns
   (one past its `max_domains` waits a pass, never loses its certificate). A custom domain can redirect
-  to another of the environment's hostnames (`PATCH …/domains/{host} {redirect_to}`, the Domains
-  tab): a 308 with the path and query, as Render does for www and apex; it can't point at
+  to another of the environment's hostnames (`PATCH …/domains/{host} {redirect_to}`, Domains):
+  a 308 with the path and query, as Render does for www and apex; it can't point at
   itself, at one that redirects, or redirect while another points at it. Adding an apex
   (`example.com`, `example.co.uk`) or its `www.` name offers the other half too, as Vercel and
-  Render add both: the Domains tab's "Also add www.example.com, redirecting to example.com"
+  Render add both: Domains' "Add www.example.com too, and send its visitors to example.com"
   (ticked by default) and `roll domains add example.com --www` add it and point it at the one
-  typed, which serves (`domains.test.tsx`).
+  typed, which serves (`components/resource/service/domains.tsx`).
 - **Custom domains' certificates** (`Domain.tls`: `none`, `pending` → `issued`, or `failed`, with
   `tls_error`): one seam, `integrations::DomainTls`, chosen by `ROLL_APPS_TLS`:
   - `cloudflare` (the fleet): each domain is a **Cloudflare for SaaS** custom hostname on the site
@@ -4438,8 +4437,8 @@ canvas, with its source, build and run settings, links, and production's own var
 reference's template as written). It's made with the calls a person can make, so it copies only
 what that person can read: sealed variables are never shown again, so they're named for the copy
 to set, and other environments, domains and a registry login stay with the original. A repo or
-image copy deploys at once, as any new one does. What's copied is `duplicate.test.ts` and
-`settings_through_the_cli`.
+image copy deploys at once, as any new one does. What's copied is
+`components/resource/service/settings-save.test.ts` and `settings_through_the_cli`.
 
 ## A service and its database
 
@@ -5636,8 +5635,8 @@ view's `roll_key`, made the first time it's asked for) and kept with the image, 
 that reused an earlier build's image has that build's. `GET …/deploys/{dep}/provenance`
 (`apps_deploy_provenance`) answers it; verify the signature over DSSE's PAE with `roll_key` (any
 DSSE library) and check the subject's digest against what runs. An image service's has none: roll didn't build
-it. In the dashboard it's Provenance on the open deployment (Deployments, beside its build steps;
-`components/apps/deployments.tsx`): the image and its digest, the builder, the source and revision,
+it. In the dashboard it's "Proof of where it was
+built" on the open deployment (`components/resource/service/deployment.tsx`): the image and its digest, the builder, the source and revision,
 what it was built from, the build variables' names, and the envelope to download.
 `provenance::tests`, `api.rs::a_build_has_signed_provenance`.
 
@@ -5709,10 +5708,10 @@ each minute beside the environment's (`route_metrics`, rolled up by the hour as 
 environment's are). Its burn is judged as the service's is, `alert.slo` naming the route and
 method, once until it slows (`alert.resolved` naming them), and pages an on-call incident of its
 own, apart from the service's; `…/slo` answers each route against the window beside the
-service's own, and Metrics' error budget shows them. A route (or a route alert, or a metric
+service's own, and the goal under Numbers shows them. A route (or a route alert, or a metric
 alert) taken out of the settings while it fires is said to clear.
 `metrics::tests::minutes_roll_over_and_idle_costs_nothing`,
-`api.rs::an_slo_shows_its_budget_and_a_fast_burn_alerts`, `settings.test.ts`.
+`api.rs::an_slo_shows_its_budget_and_a_fast_burn_alerts`, `settings-lists.test.tsx`.
 
 ## Split tests
 
@@ -6757,10 +6756,11 @@ shouldn't wait for a cold start, a batch window, a launch. In any of a rule's we
 `max_instances`; out of them the service's own floor holds, and what scales on requests, CPU or
 a backlog still scales above it. The reaper reads it each second, so a window starts and ends
 within one. At most ten rules; changing them is a write in the permissions catalogue (it only
-changes how much runs). Settings' "Floors by the clock" takes a line a window
-(`mon 08:00..fri 18:00=3 Europe/Berlin`), and so does `roll apps set --floor 'mon 08:00..fri
+changes how much runs). In the dashboard it's "More at certain times"
+under Settings, as days, hours and how many
+(`components/resource/service/settings-size.tsx`), and in a terminal `roll apps set --floor 'mon 08:00..fri
 18:00=3' --floor-timezone Europe/Berlin` (again for more, `none` for none).
-`freeze::tests::a_schedule_raises_the_floor_in_its_window_only`, `settings.test.ts`.
+`freeze::tests::a_schedule_raises_the_floor_in_its_window_only`.
 
 ## Workers that follow their work
 
@@ -7133,12 +7133,12 @@ roll://production/WG --route db.acme.corp=10.0.3.4:5432`, `apps_set_private_netw
   api.acme.corp=api.tail1234.ts.net:443`.
 - **Who may.** Setting or removing it is admin, as a shell is (it reaches into the customer's
   network); its routes and reference are read.
-- **In the dashboard** it's Private network in the service's Settings, with the environment's
-  other panels (`components/apps/private-network.tsx`): its tunnel, reference, routes and status,
+- **In the dashboard** it's "Your own network" in the service's Settings
+  (`components/resource/service/settings-net.tsx`): its tunnel, reference, routes and status,
   and a form that takes what the CLI takes (the kind, the `roll://` reference, a control server,
   routes `NAME=HOST:PORT` a line) and refuses what the API would before sending it. The reference
   field keeps only a reference: a config or a key pasted there is dropped and said. Removing it
-  takes typing the environment's name (`private-network.test.tsx`).
+  asks first (`settings-net.test.tsx`).
 
 `api.rs::a_private_network_reaches_the_customers_hosts_through_a_peer`,
 `docker.rs::a_private_network_reaches_a_host_inside_a_wireguard_tunnel` (a WireGuard server whose
@@ -8192,16 +8192,13 @@ within `max_age` running nothing, an edit dropping it, and a run within the floo
   there (`roll_auth::person_only`; rolld's gate answers a grant with no person first, as it does
   roll code's comments and stars: the catalogue's rows are `refuses_without_person`); a
   download and a link's read keep none either. Deleting the environment or the service deletes
-  everyone's in the same write. In the tab, "Recent" sits under "Saved": a click loads an entry's
-  text into the box without running it, its save button names it as a saved query, and "Clear"
-  deletes yours. `roll apps data history [--clear]` prints yours. No MCP tool (`no-tool.txt`: a
+  everyone's in the same write. In the dashboard, "You ran before" sits under "Saved": a click loads an
+  entry's text into the box without running it, and "Clear" deletes yours. `roll apps data history [--clear]` prints yours. No MCP tool (`no-tool.txt`: a
   person's own, read only by them).
 
 `template_stream.rs`'s unit test (rows as they complete, MongoDB's columns growing in a streamed
-CSV and JSON); `docker.rs`'s MySQL test downloads 50,000 rows streamed and cut; `data.test.tsx`
-the tab (a saved query run by its id only while the box holds its text; a linked Postgres opened
-on the environment's branch and read through roll apps on its `pg:<ref>` source, its saved
-queries read there). The saved-query
+CSV and JSON); `docker.rs`'s MySQL test downloads 50,000 rows streamed and cut; the
+dashboard's `stored.test.ts` runs a saved query by its id only while the box holds its text. The saved-query
 test above keeps a run in its person's history, sealed at rest, not another's, none for a token
 of no one's, and cleared by `DELETE`.
 

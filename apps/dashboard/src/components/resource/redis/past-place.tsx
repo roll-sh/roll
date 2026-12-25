@@ -74,7 +74,8 @@ function Back({ start }: { start: number }) {
   const { at } = moment;
   const numbers = useRedisNumbers(db.id, moment.window);
   const deploys = useDeployMarks();
-  const { value: archives = [], again: read } = useArchives(db.id);
+  const { value: held, again: read } = useArchives(db.id);
+  const archives = useMemo(() => held ?? [], [held]);
   const marks: Mark[] = useMemo(() => [...(deploys ?? []), ...archives.map((a) => ({ at: a.until, label: `${db.name} was brought back` }))], [deploys, archives, db.name]);
   const busy = doing[db.id];
   const last = restored?.id === db.id ? restored : null;
@@ -91,7 +92,6 @@ function Back({ start }: { start: number }) {
           <section>
             <h2>Open it beside {db.name}</h2>
             <p>A branch with everything as it was then. {db.name} stays as it is.</p>
-            {db.protected && can.change && <p className="rd-quiet">Protected, like {db.name}</p>}
             {can.change && (
               <Button data-main disabled={!!busy?.says || moment.off} onClick={() => setDraft({ at })}>
                 <GitBranch />
@@ -102,10 +102,10 @@ function Back({ start }: { start: number }) {
           <section>
             <h2>Bring {db.name} back</h2>
             <p>
-              Takes back everything written in the last <b ref={moment.gone} />, whoever wrote it. What it holds now can still be opened as a branch.
+              Takes back everything written in the last <b ref={moment.gone} />, whoever wrote it.{held && " What it holds now can still be opened as a branch."}
             </p>
             {can.manage ? (
-              <Button disabled={!!busy?.says || moment.off} onClick={() => void restore(at).then(read)}>
+              <Button disabled={!!busy?.says || moment.off} onClick={() => void restore(at, !!held).then(read)}>
                 <History />
                 {busy?.says ? <Still {...busy} /> : `Restore ${db.name}`}
               </Button>
@@ -129,6 +129,11 @@ function Back({ start }: { start: number }) {
             <h2>{last ? `${db.name} is back at ${momentAt(last.at)}` : `What ${db.name} held before`}</h2>
             {last && usedBy.length > 0 && <UsedBy />}
           </header>
+          {last && !held && (
+            <p className="rd-quiet">
+              What it held before that is kept as <code>{last.before}</code>
+            </p>
+          )}
           {[...archives]
             .sort((a, z) => z.until - a.until)
             .map((a) => (

@@ -283,7 +283,7 @@ function Nothing() {
                 <span>{recorded}</span>
               ) : (
                 <span>
-                  You can&apos;t see what people type. <AskAdmins environment={markOf(c)} />
+                  What people type is hidden from you. <AskAdmins environment={markOf(c)} />
                 </span>
               )}
               <button className="rp-place" onClick={() => go({ place: "searches", range: "24h" })}>

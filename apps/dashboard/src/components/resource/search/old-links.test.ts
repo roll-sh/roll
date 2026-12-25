@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { homeOf, hrefNow } from "./old-links";
+import { aloneNow, homeOf, hrefNow } from "./old-links";
 
 const clusters = [
   { id: "sc_1", name: "catalog", parent_id: null, flavor: "elasticsearch" },
@@ -13,5 +13,7 @@ it("leads an old link to the same thing on the project's page, a branch to its c
   expect(hrefNow("", home)).toBe("/dashboard/projects/prj_shop?card=search:sc_1");
   expect(hrefNow("#snapshots", home)).toBe("/dashboard/projects/prj_shop?card=search:sc_1&place=tools&item=snapshots");
   expect(hrefNow("#indices", homeOf("sc_2", clusters, projects)!)).toBe("/dashboard/projects/prj_shop?card=search:sc_1&branch=try-it&place=indexes");
+  expect(hrefNow("#discover?view=logs-*", home)).toBe("/dashboard/projects/prj_shop?card=search:sc_1&place=discover#discover?view=logs-*");
   expect(homeOf("sc_9", clusters, projects)).toBe(undefined);
+  expect(aloneNow("#alerts", "sc_9")).toBe("/dashboard/open/search/sc_9?place=tools&item=watches");
 });

@@ -2,15 +2,17 @@ import { createContext, useContext } from "react";
 import { ahead, forgetKnown, setKnown, useKnown } from "@/lib/known";
 import { ApiError } from "@/lib/roll-api";
 import { storageApi, type Bucket, type FindPage, type FolderAccess, type FolderSize, type Hidden, type ObjectSummary, type StorageUsage } from "@/lib/storage-api";
+import { bucketLook, keeps, openness, rulesOf } from "@/lib/storage-buckets";
 import { StorageError, subscribe } from "@/lib/storage-session";
+import { keepUp } from "@/lib/workspace-store";
 import { spendAhead, type Series } from "../numbers";
 
-export { bucketLook as lookOf, keeps, openness, rulesOf } from "@/lib/storage-buckets";
+export { bucketLook as lookOf, keeps, openness, rulesOf };
 
 export const pathOf = (name: string) => `/v1/storage/buckets/${encodeURIComponent(name)}`;
 
 // Another account, or a console user who signed in or out: nothing heard before is theirs.
-if (typeof window !== "undefined") subscribe(forgetKnown);
+if (typeof window !== "undefined") subscribe(() => (forgetKnown(), void keepUp()));
 
 /** The storage client's own errors, as the page's parts know them: a refusal then reads as one. */
 export const asked = <T>(answer: Promise<T>): Promise<T> =>
@@ -21,7 +23,20 @@ export const asked = <T>(answer: Promise<T>): Promise<T> =>
 
 /** The bucket, without the secret its webhooks are signed with (Settings asks for that when somebody copies it). */
 export type Known = Bucket;
-const bare = (b: Bucket): Known => (b.notifications?.webhook_secret ? { ...b, notifications: { ...b.notifications, webhook_secret: "" } } : b);
+/** Of a server from before rules for folders: its buckets, and whether anyone may open their files. */
+const before = new Map<string, boolean>();
+/**
+ * Whether the server is from before rules for folders (`Bucket.folders`). `older.ts` does what it can with what
+ * that one has, and the page leaves the rest out: nothing is asked for that isn't there.
+ */
+export const isOlder = () => before.size > 0;
+export const openBefore = (name: string) => !!before.get(name);
+/** Every answer says which server it is. */
+export function tellServer(b: Bucket) {
+  if (b.folders === undefined) before.set(b.name, openness(b) === "public");
+  else before.clear();
+}
+const bare = (b: Bucket): Known => (tellServer(b), b.notifications?.webhook_secret ? { ...b, notifications: { ...b.notifications, webhook_secret: "" } } : b);
 const read = (name: string) => asked(storageApi.bucket(name)).then(bare);
 export const useBucket = (name: string) => useKnown<Known>(pathOf(name), { every: 10_000, read: () => read(name) });
 type Branches = ReadonlyMap<string, Known>;
@@ -132,6 +147,8 @@ export type Inside = {
   hidden: Hidden;
   /** There's more at the top than one answer has: the biggest are here, and `loose` isn't told apart. The same where the server doesn't count folders. */
   more: boolean;
+  /** Not even a folder is in it. */
+  empty: boolean;
   /** The first count is still going. */
   counting: { done: number; of: number } | null;
 };
@@ -139,14 +156,14 @@ const page = 1000;
 async function inside(name: string): Promise<Inside> {
   const list = await asked(storageApi.objects(name, { delimiter: "/", limit: page }));
   let { prefixes, sizes = {}, public_prefixes: open } = list;
-  if (list.next_cursor) ({ prefixes, sizes, open } = await biggest(name));
+  if (list.next_cursor && list.sizes) ({ prefixes, sizes, open } = await biggest(name));
   const folders = prefixes
     .filter((path) => sizes[path])
     .map((path) => ({ path, ...sizes[path], open: open.includes(path) }))
     .sort((a, b) => b.bytes - a.bytes || b.objects - a.objects);
   // A folder's own marker isn't a file.
   const files = list.objects.filter((o) => !o.key.endsWith("/"));
-  return { folders, total: list.sizes?.[""], loose: { objects: files.length, bytes: sum(files) }, hidden: list.hidden, more: !!list.next_cursor || !list.sizes, counting: list.counting ?? null };
+  return { folders, total: list.sizes?.[""], loose: { objects: files.length, bytes: sum(files) }, hidden: list.hidden, more: !!list.next_cursor || !list.sizes, empty: !list.objects.length && !list.prefixes.length && !list.hidden.objects && !list.hidden.prefixes, counting: list.counting ?? null };
 }
 const sum = (files: readonly ObjectSummary[]) => files.reduce((n, o) => n + o.size, 0);
 /** The server looks for about a second at a time, and each look has the best of its own part. */

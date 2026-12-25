@@ -91,7 +91,7 @@ function Who({ kept }: { kept: Kept }) {
     <>
       <OfThis>
         <Protected kept={kept} />
-        <WhoCan name="Open documents and use Console" others="its indexes, their fields, sizes and numbers" />
+        <WhoCan name="Change documents and use Console" />
       </OfThis>
       <AppsThatCan />
       <OfThis>
@@ -115,7 +115,7 @@ function Protected({ kept }: { kept: Kept }) {
     <>
       <Setting
         name="Protected"
-        hint={c.protected ? "Only admins open its documents and change them." : "Developers open its documents and change them too."}
+        hint={c.protected ? "Only admins change its documents and make keys for it." : "Developers change its documents too."}
         control={
           <Switch
             checked={c.protected}
@@ -123,8 +123,8 @@ function Protected({ kept }: { kept: Kept }) {
             aria-label="Protected"
             onCheckedChange={async (v) => {
               if (v) return ask(true);
-              if (!(await confirmAction(`Let developers into ${inFull(all, c)}? They see its documents, can search and change them, and use Console.`, { action: "Open it", danger: false }))) return;
-              void save({ protected: false }, `Developers can open ${name} now`, () => void again());
+              if (!(await confirmAction(`Let developers change ${inFull(all, c)}? They can change its documents then, and use Console.`, { action: "Let them", danger: false }))) return;
+              void save({ protected: false }, `Developers can change ${name} now`, () => void again());
             }}
           />
         }
@@ -135,7 +135,7 @@ function Protected({ kept }: { kept: Kept }) {
         close={() => ask(false)}
         protect={(along) => {
           const set = (to: boolean) => change(c, { protected: to }).then(() => along(to)).finally(() => void again());
-          void kept.save(() => set(true), { say: `Only admins open ${name} now`, undo: () => set(false) });
+          void kept.save(() => set(true), { say: `Only admins change ${name} now`, undo: () => set(false) });
         }}
       />
     </>

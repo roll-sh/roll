@@ -2,7 +2,7 @@
 
 import { withSession } from "./code-token";
 import { forRead, Unanswered } from "./in-time";
-import { startEarly, viaEarly } from "./prefetch";
+import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
 import { ago as since } from "./time";
 import { apiHeaders, onApiStatus, apiUrl, ROLL_API } from "./roll-api";
@@ -339,11 +339,6 @@ function call<T>(method: string, path: string, body?: unknown, headers?: Record<
   return viaEarly(method, `${ROLL_API}${path}`, () => send<T>(method, path, body, false, headers));
 }
 
-/** Start the GETs a queues page will make (a route's `loader`: on hover, and as its navigation starts). */
-export function prefetchQueues(...paths: string[]) {
-  for (const path of paths) startEarly(`${ROLL_API}${path}`, () => send("GET", path, undefined, true));
-}
-
 // `quiet`: started early, so it never asks for sign-in itself.
 const send = <T>(method: string, path: string, body?: unknown, quiet = false, headers?: Record<string, string>): Promise<T> => forRead(method, (signal) => sendOnce<T>(method, path, body, quiet, headers, signal));
 async function sendOnce<T>(method: string, path: string, body: unknown, quiet: boolean, headers?: Record<string, string>, signal?: AbortSignal): Promise<T> {
@@ -481,49 +476,6 @@ export const qapi = {
   stopMigration: () => call<{ stopped: string[] }>("DELETE", "/v1/queues/migrate"),
 };
 
-/* ---------- formatting ---------- */
-
-/** 1234 → "1,234"; large numbers compact ("1.2M"). */
-export function formatNum(n: number | null | undefined) {
-  if (n == null || !Number.isFinite(n)) return "—";
-  const a = Math.abs(n);
-  if (a >= 1e9) return `${(n / 1e9).toFixed(a >= 1e10 ? 0 : 1)}B`;
-  if (a >= 1e6) return `${(n / 1e6).toFixed(a >= 1e7 ? 0 : 1)}M`;
-  if (a >= 1e5) return `${Math.round(n / 1e3)}k`;
-  if (Number.isInteger(n)) return n.toLocaleString("en-US");
-  return n.toFixed(a < 10 ? 2 : 1);
-}
-
-/** Messages per second. */
-export function formatRate(n: number | null | undefined) {
-  if (n == null || !Number.isFinite(n)) return "—";
-  if (n === 0) return "0/s";
-  if (n < 0.1) return `${n.toFixed(2)}/s`;
-  if (n < 10) return `${n.toFixed(1)}/s`;
-  return `${formatNum(Math.round(n))}/s`;
-}
-
-export function formatDuration(s: number) {
-  if (s < 60) return `${Math.floor(s)}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
-}
-
 export function ago(unixS: number) {
   return since(unixS, Date.now() / 1000);
-}
-
-/** Display name for an exchange; the default exchange has the empty name. */
-export function exchangeLabel(name: string) {
-  return name === "" ? "(AMQP default)" : name;
-}
-
-/** Dashboard URL of a queue's detail page. */
-export function queueHref(vhost: string, name: string) {
-  return `/dashboard/queues/queues/${e(vhost)}/${e(name)}`;
-}
-
-export function errorMessage(err: unknown) {
-  return err instanceof Error ? err.message : String(err);
 }

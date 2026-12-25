@@ -4,7 +4,7 @@ import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/agents/ui/m
 import { refusal, type Refusal } from "../doing";
 import { Refused } from "../settings";
 import { Button, Say } from "../states";
-import { awake, useRedis, why, type Db } from "./data";
+import { awake, useRedis, why } from "./data";
 
 /** Which database the page is about: the card's own, or one of its branches. */
 export function BranchMenu() {
@@ -48,12 +48,9 @@ export function Asleep({ children }: { children: string }) {
   );
 }
 
-/** A copy opens as its original does, and says so where it's made. */
-export const Alike = ({ of }: { of: Db }) => (of.protected ? <p className="rd-quiet">Protected, like {of.name}</p> : null);
-
 /** Names a branch where it's made. */
 export function Naming({ from, says, done }: { from: string; says: string; done: () => void }) {
-  const { create, draft, db } = useRedis();
+  const { create, draft } = useRedis();
   const [value, type] = useState("");
   const [making, make] = useState(false);
   const [no, say] = useState<Refusal>();
@@ -100,7 +97,6 @@ export function Naming({ from, says, done }: { from: string; says: string; done:
         Cancel
       </button>
       <p className="rd-quiet">{says}</p>
-      <Alike of={db} />
       {no && <Refused {...no} />}
     </form>
   );

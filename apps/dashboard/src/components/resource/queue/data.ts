@@ -150,14 +150,14 @@ async function logins(host: Its): Promise<Logins> {
   return { list: own.logins.map((l) => ({ ...l, own: true })), more: own.more };
 }
 export const useLogins = (host: Its) => useKnown<Logins>(loginsPath(host), { every: 30_000, read: () => logins(host) });
-/** A server that names its hosts by `ref` also ends what a login made with its old password, can disconnect its apps, and does so once when it may do less. */
+/** What a login made ends with its old password, where the server names its hosts by `ref`. */
 export const endsLogins = (host: Its) => host.ref !== undefined;
 /** Whether the server counts `to` as less than `was`: patterns can't be compared, so any change does but to everything. */
 export const less = (was: Rights, to: Rights) => (["configure", "write", "read"] as const).some((k) => was[k] !== to[k] && to[k] !== ".*");
-/** A new password. Whoever runs this roll says what it is, for a login that isn't this host's alone; else the server makes one. */
-export async function renewLogin(host: Its, { name, tags, own }: Login, disconnect: boolean, password: string): Promise<Omit<VHostCredentials, "urls"> & Partial<Pick<VHostCredentials, "urls">>> {
+/** A new password: the one somebody `chose`, which only whoever runs this roll can, or one that's made here or by the server. */
+export async function renewLogin(host: Its, { name, tags, own }: Login, disconnect: boolean, password: string, chose = false): Promise<Omit<VHostCredentials, "urls"> & Partial<Pick<VHostCredentials, "urls">>> {
   const cut = disconnect && { disconnect };
-  if (tags && !(own && endsLogins(host))) return { user: name, password, ...(await call<{ disconnected?: boolean }>("PUT", `${usersPath}/${encodeURIComponent(name)}`, { password, ...cut })) };
+  if (tags && (chose || !(own && endsLogins(host)))) return { user: name, password, ...(await call<{ disconnected?: boolean }>("PUT", `${usersPath}/${encodeURIComponent(name)}`, { password, ...cut })) };
   return call<VHostCredentials>("POST", `${at(refOf(host))}/credentials`, { user: name, ...cut });
 }
 export const loginAt = (host: Its, name: string) => `${loginsPath(host)}/${encodeURIComponent(name)}`;
@@ -179,7 +179,7 @@ export async function newLogin(host: Its, name: string): Promise<VHostCredential
   const known = (await operators<User[]>(usersPath)) ?? (host.ref === undefined ? await callQuiet<User[]>(usersPath).catch(() => null) : null);
   if (!known && host.ref === undefined) throw new ApiError(`It can't be told whether there's a login called ${name} already. Try again.`, 409);
   const was = known?.find((u) => u.name === name);
-  if (was) throw new ApiError(`There's a login called ${name} already${was.permissions.some((p) => p.vhost === host.name) ? ". Its password can be changed in Settings." : was.permissions.length ? ", on another host. Choose another name." : ", which can't use any host. Settings has it."}`, 409);
+  if (was) throw new ApiError(`There's a login called ${name} already${was.permissions.some((p) => p.vhost === host.name) ? ". Its password can be changed in Settings." : was.permissions.length ? ", on another host. Let that one in here from Settings, or choose another name." : ", which can't use any host. Settings has it."}`, 409);
   const made = await call<VHostCredentials>("POST", `${at(refOf(host))}/credentials`, { user: name, only_new: true }).catch((e) => {
     throw e instanceof ApiError && e.status === 409 ? new ApiError(`There's a login called ${name} already. Choose another name.`, 409) : e;
   });
@@ -195,8 +195,9 @@ export async function saveRule(host: Its, name: string, rule: Pick<Policy, "patt
 }
 
 /** Logins that can use no host: they're on nobody's list, and still count on the server. */
-export const strayPath = `${all}/users?on=nothing`;
-export const useStray = (asks: boolean) => useKnown<User[]>(asks ? strayPath : null, { every: 60_000, read: () => operators<User[]>(usersPath).then((l) => (l ?? []).filter((u) => !u.permissions.length)) });
+export const othersPath = (host: Its) => `${usersPath}?not=${encodeURIComponent(host.name)}`;
+export const othersOf = (users: readonly User[], name: string) => users.filter((u) => !u.permissions.some((p) => p.vhost === name));
+export const useOthers = (host: Its, asks: boolean) => useKnown<User[]>(asks ? othersPath(host) : null, { every: 60_000, read: () => operators<User[]>(usersPath).then((l) => othersOf(l ?? [], host.name)) });
 
 /** What went through a host a second, and what waited to be worked on, when it was asked (unix seconds). */
 type Flow = { t: number; in: number; out: number };
@@ -265,12 +266,13 @@ export type Used = Pick<Usage, "daily" | "pricing">;
 const usedPath = (name: string) => `${all}/usage?vhost=${encodeURIComponent(name)}&days=400`;
 /** Each day it was charged for, as far back as the server keeps them. It wakes nothing. `null` where only whoever runs this roll is told. */
 export const useUsed = (host: Its) => useKnown<Used | null>(usedPath(host.name), { every: 60_000, read: () => operators<Used>(usedPath(host.name)) });
-export const ranges = ["7d", "30d"] as const;
+export const ranges = ["7d", "30d", "90d"] as const;
+const spans = { "7d": SPAN["7d"], "30d": SPAN["30d"], "90d": 90 * DAY };
 export type Range = (typeof ranges)[number];
 /** The same names as its numbers will have, a step a day. */
 export function daysOf({ daily }: Pick<Used, "daily">, range: Range, now: number, host?: Pick<VHost, "connections" | "stored_bytes">): Series {
-  const from = Math.floor(now / DAY) * DAY - SPAN[range] + DAY;
-  const steps = Array.from({ length: SPAN[range] / DAY }, (_, i) => from + i * DAY);
+  const from = Math.floor(now / DAY) * DAY - spans[range] + DAY;
+  const steps = Array.from({ length: spans[range] / DAY }, (_, i) => from + i * DAY);
   const of = new Map(daily.map((d) => [d.day, d]));
   const first = daily[0]?.day ?? Infinity;
   const each = (get: (d: Usage["daily"][number]) => number) => steps.map((s) => (s < first || now - s < 60 ? null : of.has(s) ? get(of.get(s)!) : 0));
@@ -282,7 +284,8 @@ export function daysOf({ daily }: Pick<Used, "daily">, range: Range, now: number
     series.connections[steps.length - 1] = host.connections;
     series.stored_bytes[steps.length - 1] = host.stored_bytes;
   }
-  return { range, step_s: DAY, from, to: from + SPAN[range], awake: steps.map((s) => (s < first ? null : 1)), series, totals: {} };
+  // Its `range` is one of those a server's numbers have. Nothing that draws days reads it.
+  return { range: range === "90d" ? "30d" : range, step_s: DAY, from, to: from + spans[range], awake: steps.map((s) => (s < first ? null : 1)), series, totals: {} };
 }
 /** A month's bill from what each of its days cost. */
 export function billOf({ daily, pricing }: Used, month: string, now: number): Bill {

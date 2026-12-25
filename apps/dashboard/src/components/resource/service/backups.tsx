@@ -3,8 +3,8 @@ import { ArrowLeft, ArrowRight, CopyPlus, RotateCcw, Undo2 } from "lucide-react"
 import { confirmAction } from "@/components/confirm-dialog";
 import { appsApi, type Backup, type EnvironmentSummary, type Run, type VolumeWork } from "@/lib/apps-api";
 import { env as envPath, PRODUCTION } from "@/lib/apps-services";
-import { setKnown, useKnown } from "@/lib/known";
-import { toDo } from "@/lib/reauth";
+import { NoAnswer } from "@/lib/in-time";
+import { useKnown } from "@/lib/known";
 import { sizeOf } from "../chart";
 import { PlaceTools } from "../named";
 import { AskAdmins } from "../people";
@@ -181,7 +181,7 @@ function Strip({ all, at, choose }: { all: readonly Backup[]; at: number; choose
 type WaysProps = { desk: Desk; env: Env; b: Backup; /** How many stay, and which one goes when another is made. */ keep: number; goes?: Backup; mount: string };
 /** Restores one, or copies it somewhere. The server does it by itself and says how it goes, so whoever opens the page sees it. */
 function Ways({ desk, env, b, keep, goes, mount }: WaysProps) {
-  const { app, act, can, rights } = desk;
+  const { app, act, can, rights, workOf } = desk;
   const service = app.service.value!;
   const here = envName(env.name);
   // Either replaces what's there; copied, they show what's in them too.
@@ -193,8 +193,8 @@ function Ways({ desk, env, b, keep, goes, mount }: WaysProps) {
   const [soon, setSoon] = useState(false);
   const other = useKnown<Env>(to ? envPath(app.id, to.name) : null, { every: soon ? 2_000 : 30_000, read: () => appsApi.environment(app.id, to!.name).then(bareEnv) });
   const refused = other.value?.restore_refused;
-  const own = env.volume_work;
-  const theirs = other.value?.volume_work;
+  const own = workOf(env);
+  const theirs = other.value && workOf(other.value);
   useEffect(() => setSoon(!!goingOn(theirs)), [theirs]);
   /** Asked for, until the server says it began, or why it doesn't. */
   const [asked, ask] = useState<{ to: string; why?: string }>();
@@ -202,12 +202,12 @@ function Ways({ desk, env, b, keep, goes, mount }: WaysProps) {
   const start = async (on: string, backup: string, from?: string) => {
     ask({ to: on });
     try {
-      const begun = await (on === env.name ? act.restore(backup) : toDo(`Copy files to ${envName(on)}`, () => appsApi.restore(app.id, on, backup, from)));
-      if (on !== env.name) setKnown<Env>(envPath(app.id, on), (was) => ({ ...was, volume_work: begun }));
+      const work = await act.restore(on, backup, from);
       ask(undefined);
-      return begun.id;
+      if (work.finished_at) void other.again();
+      return work.id;
     } catch (e) {
-      ask({ to: on, why: dotted(refusalOf(e)) });
+      ask(e instanceof NoAnswer ? undefined : { to: on, why: dotted(refusalOf(e)) });
       // It may have begun all the same.
       void app.again();
       void other.again();
@@ -217,9 +217,9 @@ function Ways({ desk, env, b, keep, goes, mount }: WaysProps) {
   const busy = asking || !!goingOn(own);
   const full = asking || !!goingOn(theirs);
   const now = Date.now();
-  const went = [env, theirs?.from === env.name && other.value]
-    .flatMap((e) => (e && justEnded(e.volume_work, now) && !e.volume_work!.error ? [e] : []))
-    .sort((a, z) => z.volume_work!.finished_at! - a.volume_work!.finished_at!)[0];
+  const went = [{ to: env, work: own }, { to: other.value, work: theirs?.from === env.name || theirs?.id === undone ? theirs : undefined }]
+    .flatMap(({ to, work }) => (to && justEnded(work, now) && !work!.error ? [{ to, work: work! }] : []))
+    .sort((a, z) => z.work.finished_at! - a.work.finished_at!)[0];
   const web = service.run.type === "web";
   const keeps = !(service.template && to?.ephemeral);
   const lost = goes && goes.id !== b.id && !busy ? ` ${keep === 1 ? "One is" : `${keep} are`} kept, so the one from ${on(goes.at)} goes then.` : "";
@@ -234,8 +234,8 @@ function Ways({ desk, env, b, keep, goes, mount }: WaysProps) {
     const name = envName(to!.name);
     if (await confirmAction(`Copy these files to ${name}? They replace what ${name} has in ${mount}${keeps ? ", which is backed up first" : ", which isn't kept"}. Whoever can open ${name} can then read them. ${stops} there until it's done.`, { action: "Copy", danger: !keeps, word: keeps && to!.name !== PRODUCTION ? undefined : to!.name })) void start(to!.name, b.id, env.name);
   };
-  const undo = async ({ name, volume_work: work }: Env) => {
-    if (await confirmAction(`Give ${envName(name)} back what it had? What was written since ${on(work!.finished_at!)} is gone from ${mount}. What's there now is backed up first. ${stops}${name === env.name ? "" : " there"} until it's done.`, { action: "Undo it", word: name })) void start(name, work!.before!).then(setUndone);
+  const undo = async ({ to: { name }, work }: Ended) => {
+    if (await confirmAction(`Give ${envName(name)} back what it had? What was written since ${on(work.finished_at!)} is gone from ${mount}. What's there now is backed up first. ${stops}${name === env.name ? "" : " there"} until it's done.`, { action: "Undo it", word: name })) void start(name, work.before!).then(setUndone);
   };
   return (
     <>
@@ -250,7 +250,7 @@ function Ways({ desk, env, b, keep, goes, mount }: WaysProps) {
             (may(env.name) ? (
               <Button disabled={busy || !!app.acting} onClick={() => void back()}>
                 <RotateCcw />
-                {asked?.to === env.name && asking ? "One moment…" : goingOn(own) === "restore" ? "Restoring…" : "Restore"}
+                {goingOn(own) === "restore" ? "Restoring…" : asked?.to === env.name && asking ? "One moment…" : "Restore"}
               </Button>
             ) : (
               <small>
@@ -268,7 +268,7 @@ function Ways({ desk, env, b, keep, goes, mount }: WaysProps) {
               {!refused && (
                 <Button disabled={full || !!app.acting} onClick={() => void over()}>
                   <CopyPlus />
-                  {asked?.to === to.name && asking ? "One moment…" : goingOn(theirs) === "restore" ? "Copying…" : "Copy"}
+                  {goingOn(theirs) === "restore" ? "Copying…" : asked?.to === to.name && asking ? "One moment…" : "Copy"}
                 </Button>
               )}
             </div>
@@ -276,7 +276,7 @@ function Ways({ desk, env, b, keep, goes, mount }: WaysProps) {
           </section>
         )}
       </div>
-      {went && <Went desk={desk} env={went} undone={went.volume_work!.id === undone} undo={may(went.name) && !busy && !full ? () => void undo(went) : undefined} />}
+      {went && <Went desk={desk} of={went} undone={went.work.id === undone} undo={may(went.to.name) && !busy && !full ? () => void undo(went) : undefined} />}
     </>
   );
 }
@@ -310,10 +310,11 @@ function Told({ desk: { app, who }, work, why, copied }: { desk: Desk; work?: Vo
   );
 }
 
+type Ended = { to: Env; work: VolumeWork };
 /** What the last restore came to, and the way back. */
-function Went({ desk, env, undone, undo }: { desk: Desk; env: Env; undone: boolean; undo?: () => void }) {
+function Went({ desk, of: { to: env, work }, undone, undo }: { desk: Desk; of: Ended; undone: boolean; undo?: () => void }) {
   const { app, choose, who } = desk;
-  const { backup, from, before, actor, finished_at } = env.volume_work!;
+  const { backup, from, before, actor, finished_at } = work;
   const by = who(actor);
   const name = envName(env.name);
   const when = on(Number(backup));

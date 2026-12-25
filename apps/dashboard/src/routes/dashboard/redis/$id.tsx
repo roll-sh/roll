@@ -1,13 +1,8 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { RedisDatabase } from "@/components/redis/database";
-import { pageHead } from "@/lib/head";
-import { prefetch } from "@/lib/roll-api";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
+/** The address roll's MCP server still gives a database: its page is wherever its card is. */
 export const Route = createFileRoute("/dashboard/redis/$id")({
-  head: () => pageHead({ title: "Redis" }),
-  loader: () => prefetch("/v1/redis", "/v1/redis/databases"),
-  component: function RedisDatabasePage() {
-    const { id } = Route.useParams();
-    return <RedisDatabase key={id} id={id} />;
+  beforeLoad: async ({ params }) => {
+    throw redirect({ href: (await import("@/components/resource/address")).openHref(`redis:${params.id}`), replace: true });
   },
 });

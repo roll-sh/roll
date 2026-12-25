@@ -104,18 +104,3 @@ export function relative(at: number, now = Date.now()): string {
   const v = d < 60_000 ? null : d < 3_600_000 ? `${Math.floor(d / 60_000)}m` : d < 86_400_000 ? `${Math.floor(d / 3_600_000)}h` : `${Math.floor(d / 86_400_000)}d`;
   return v ? `in ${v}` : "in a moment";
 }
-
-/** Indices with analytics on and whether each has suggestions on, from `GET /_settings/index.roll.*?flat_settings=true`. */
-export function suggestionIndices(settings: Record<string, { settings?: Record<string, unknown> }>): { index: string; suggestions: boolean }[] {
-  const on = (v: unknown) => String(v ?? "false").toLowerCase() === "true";
-  return Object.entries(settings)
-    .filter(([k, v]) => !k.startsWith(".") && on(v.settings?.["index.roll.analytics.enabled"]) && v.settings?.["index.roll.suggestions.source"] === undefined)
-    .map(([index, v]) => ({ index, suggestions: on(v.settings?.[SUGGEST.enabled]) }))
-    .sort((a, b) => a.index.localeCompare(b.index));
-}
-
-/** The weight as a share of the heaviest suggestion's (for the bar beside it). */
-export function share(weight: number, rows: SuggestionRow[]): number {
-  const top = Math.max(1, ...rows.map((r) => r.weight));
-  return Math.max(0.02, Math.min(1, weight / top));
-}

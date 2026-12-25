@@ -2,19 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import {
-  answerParts,
-  buildPrompt,
-  chatCode,
-  chatEvents,
-  citations,
-  FRAME,
-  profileBody,
-  profileCode,
-  profileName,
-  sourcesOf,
-  sseReader,
-  type ChatHit,
-  type ChatPlan,
+  answerParts, buildPrompt, chatCode, chatEvents, citations, FRAME, profileCode, profileName, sourcesOf, sseReader, type ChatHit, type ChatPlan,
 } from "./search-chat";
 
 const BOUNDARY = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
@@ -174,13 +162,6 @@ test("view code composes the search and the streamed chat completion", () => {
 
 test("a saved profile's code calls its _answer route and the OpenAI SDK against the cluster", () => {
   assert.equal(profileName("Help-Center_2026"), "help-center_2026");
-  assert.deepEqual(profileBody("help", "gpt", " Be brief. ", { title: "title", text: ["body"] }), {
-    index: "help",
-    inference_id: "gpt",
-    instructions: "Be brief.",
-    context: { fields: ["title"], max_sources: 5, max_context_tokens: 6000 },
-    max_output_tokens: 1024,
-  });
   const js = profileCode("answer", "help", "reset it", target);
   assert.ok(js.includes('fetch(URL + "/_roll/chat/help/_answer"') && js.includes('question: "reset it", messages: [], stream: true'));
   const py = profileCode("openai", "help", "reset it", target);

@@ -4,7 +4,6 @@ import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuShortcut, MenuTrigger } f
 import { useKept } from "@/components/agents/ui/kept";
 import { copyPlain } from "@/lib/copy-plain";
 import { formatBytes } from "@/lib/roll-api";
-import { storageApi } from "@/lib/storage-api";
 import { agoMs } from "@/lib/time";
 import { enqueue } from "@/lib/upload-queue";
 import { usePageAddress } from "../../address";
@@ -12,9 +11,10 @@ import { useOpenCard } from "../../open";
 import { AskAdmins } from "../../people";
 import { Button, Failed, Say, Wait } from "../../states";
 import { BranchMenu } from "../branches";
-import { asked as answer, useBranches, useHere, why } from "../data";
+import { isOlder, useBranches, useHere, why } from "../data";
 import { sealed } from "@/lib/storage-buckets";
 import { nameOf, trail, useFolder, within } from "../folder";
+import { objects } from "../older";
 import { Ask, type Question } from "./ask";
 import { ADMINS_DELETE, addressOf, Details, FolderDetails, GoneDetails, unseen } from "./details";
 import { already, anyone, type Back, bringBack, download, downloads, goes, Halfway, keeps, openInBranches, plain, privateOver, remove, setOpen, signedStay, walk, type Dropped } from "./doing";
@@ -111,7 +111,7 @@ function Room() {
   const { all: uploads, going } = useGoing(b.name, landed);
   const moves = useMoves(
     b.name,
-    here,
+    here && !isOlder(),
     (still) => (still ? shelf.glance() : landed()),
     (m, undid) => {
       const [from, now] = [m.from ?? "", m.to ?? ""];
@@ -240,7 +240,7 @@ function Room() {
     const path = clean(said, b.name, [b.public_url, b.url, b.virtual_host_url].filter((u) => !!u) as string[]);
     if (!path) return go(""), true;
     try {
-      const p = await answer(storageApi.objects(b.name, { prefix: path, delimiter: "/", limit: 50 }));
+      const p = await objects(b.name, { prefix: path, delimiter: "/", limit: 50 });
       const dir = path.endsWith("/") ? path : p.prefixes.includes(path + "/") ? path + "/" : null;
       const file = p.objects.find((o) => o.key === path);
       if (file && !path.endsWith("/")) {
@@ -306,7 +306,7 @@ function Room() {
         }
         landed();
       };
-      setToast({ say: `${what(of)} deleted`, undo: keeps(b) ? () => back(() => bringBack(b, was, files > 1000 ? (n) => setToast({ say: far(n) }) : undefined)) : undefined });
+      setToast({ say: `${what(of)} deleted`, undo: keeps(b) && !isOlder() ? () => back(() => bringBack(b, was, files > 1000 ? (n) => setToast({ say: far(n) }) : undefined)) : undefined });
     } finally {
       landed();
     }
@@ -318,7 +318,7 @@ function Room() {
     put({ title: `Delete ${what(of)}?`, says: goes(b, of), does: "Delete", danger: true, run: () => drop(of) });
   };
   /** Whether these are folders whose files can be made public or private from here, and what they'd become. */
-  const turns = (of: readonly Item[]) => (can.manage && maySee && b.folders !== null && of.length > 0 && of.every((i) => i.dir && !privateOver(b, i.path)) ? { to: !of.every((i) => i.open) } : null);
+  const turns = (of: readonly Item[]) => (can.manage && maySee && b.folders && of.length > 0 && of.every((i) => i.dir && !privateOver(b, i.path)) ? { to: !of.every((i) => i.open) } : null);
   const share = (of: readonly Item[], anyoneMay: boolean) => {
     const run = async () => {
       const back = await setOpen(b, of.map((i) => i.path), anyoneMay);
@@ -645,7 +645,7 @@ function Room() {
                   </button>
                   <b>{targets.length.toLocaleString("en-US")} selected</b>
                   <span>
-                    {formatBytes(targets.reduce((n, i) => n + (i.bytes ?? 0), 0))}
+                    {targets.every((i) => i.bytes !== undefined) && formatBytes(targets.reduce((n, i) => n + (i.bytes ?? 0), 0))}
                     {targets.length === items.length && (list.more || list.cut) && ". There are more files than the list has read so far."}
                   </span>
                   {targets.length < items.length && (

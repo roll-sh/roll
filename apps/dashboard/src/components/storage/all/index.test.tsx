@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { beforeEach, expect, it, vi } from "vitest";
 import { forgetKnown } from "@/lib/known";
 import { storageApi, type AccessKey, type Bucket, type StorageInfo, type StorageUsage, type StorageUsageAll } from "@/lib/storage-api";
+import { accountsApi, setAccount, type StorageAccount } from "@/lib/storage-session";
 
 const here = vi.hoisted(() => ({ admin: true, search: {} as Record<string, unknown>, go: (_: unknown) => {} }));
 vi.mock("@tanstack/react-router", async (orig) => ({ ...(await orig<typeof import("@tanstack/react-router")>()), useSearch: () => here.search, useNavigate: () => (to: unknown) => here.go(to) }));
@@ -52,6 +53,18 @@ it("adds a branch to its bucket and says what a deleted one cost, so the rows co
   expect(screen.queryByText("assets-pr7")).toBeNull();
   // A branch of a branch is the same bucket's.
   expect(screen.queryByText("assets-pr7-fix")).toBeNull();
+});
+
+it("says whose buckets these are while that isn't the default account", async () => {
+  vi.spyOn(accountsApi, "get").mockResolvedValue({ id: "210987654321", name: "partner", alias: null } as StorageAccount);
+  render(<AllStorage />);
+  await row("assets");
+  expect(screen.queryByText(/storage account/)).toBeNull();
+  act(() => setAccount("210987654321"));
+  expect(await screen.findByText("You're in the storage account partner (210987654321)")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Change" })).toHaveAttribute("href", "/dashboard/storage/-/accounts");
+  act(() => setAccount(null));
+  expect(screen.queryByText(/storage account/)).toBeNull();
 });
 
 it("shows only the buckets anyone can open files of, when that's asked for", async () => {

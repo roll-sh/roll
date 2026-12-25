@@ -72,13 +72,6 @@ import { Route as DashboardPreviewsNoteRouteImport } from './routes/dashboard/pr
 import { Route as DashboardPreviewsVisitRouteImport } from './routes/dashboard/previews/visit'
 import { Route as DashboardProjectsIdRouteImport } from './routes/dashboard/projects/$id'
 import { Route as DashboardQueuesIndexRouteImport } from './routes/dashboard/queues/index'
-import { Route as DashboardQueuesConnectionsRouteImport } from './routes/dashboard/queues/connections'
-import { Route as DashboardQueuesExchangesRouteImport } from './routes/dashboard/queues/exchanges'
-import { Route as DashboardQueuesMigrateRouteImport } from './routes/dashboard/queues/migrate'
-import { Route as DashboardQueuesPoliciesRouteImport } from './routes/dashboard/queues/policies'
-import { Route as DashboardQueuesUsageRouteImport } from './routes/dashboard/queues/usage'
-import { Route as DashboardQueuesUsersRouteImport } from './routes/dashboard/queues/users'
-import { Route as DashboardQueuesVhostsRouteImport } from './routes/dashboard/queues/vhosts'
 import { Route as DashboardRedisIndexRouteImport } from './routes/dashboard/redis/index'
 import { Route as DashboardRedisIdRouteImport } from './routes/dashboard/redis/$id'
 import { Route as DashboardSearchIndexRouteImport } from './routes/dashboard/search/index'
@@ -444,43 +437,6 @@ const DashboardQueuesIndexRoute = DashboardQueuesIndexRouteImport.update({
   path: '/dashboard/queues/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DashboardQueuesConnectionsRoute =
-  DashboardQueuesConnectionsRouteImport.update({
-    id: '/dashboard/queues/connections',
-    path: '/dashboard/queues/connections',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const DashboardQueuesExchangesRoute =
-  DashboardQueuesExchangesRouteImport.update({
-    id: '/dashboard/queues/exchanges',
-    path: '/dashboard/queues/exchanges',
-    getParentRoute: () => rootRouteImport,
-  } as any)
-const DashboardQueuesMigrateRoute = DashboardQueuesMigrateRouteImport.update({
-  id: '/dashboard/queues/migrate',
-  path: '/dashboard/queues/migrate',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const DashboardQueuesPoliciesRoute = DashboardQueuesPoliciesRouteImport.update({
-  id: '/dashboard/queues/policies',
-  path: '/dashboard/queues/policies',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const DashboardQueuesUsageRoute = DashboardQueuesUsageRouteImport.update({
-  id: '/dashboard/queues/usage',
-  path: '/dashboard/queues/usage',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const DashboardQueuesUsersRoute = DashboardQueuesUsersRouteImport.update({
-  id: '/dashboard/queues/users',
-  path: '/dashboard/queues/users',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const DashboardQueuesVhostsRoute = DashboardQueuesVhostsRouteImport.update({
-  id: '/dashboard/queues/vhosts',
-  path: '/dashboard/queues/vhosts',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const DashboardRedisIndexRoute = DashboardRedisIndexRouteImport.update({
   id: '/dashboard/redis/',
   path: '/dashboard/redis/',
@@ -791,13 +747,6 @@ export interface FileRoutesByFullPath {
   '/dashboard/previews/note': typeof DashboardPreviewsNoteRoute
   '/dashboard/previews/visit': typeof DashboardPreviewsVisitRoute
   '/dashboard/projects/$id': typeof DashboardProjectsIdRouteWithChildren
-  '/dashboard/queues/connections': typeof DashboardQueuesConnectionsRoute
-  '/dashboard/queues/exchanges': typeof DashboardQueuesExchangesRoute
-  '/dashboard/queues/migrate': typeof DashboardQueuesMigrateRoute
-  '/dashboard/queues/policies': typeof DashboardQueuesPoliciesRoute
-  '/dashboard/queues/usage': typeof DashboardQueuesUsageRoute
-  '/dashboard/queues/users': typeof DashboardQueuesUsersRoute
-  '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
@@ -909,13 +858,6 @@ export interface FileRoutesByTo {
   '/dashboard/previews/note': typeof DashboardPreviewsNoteRoute
   '/dashboard/previews/visit': typeof DashboardPreviewsVisitRoute
   '/dashboard/projects/$id': typeof DashboardProjectsIdRouteWithChildren
-  '/dashboard/queues/connections': typeof DashboardQueuesConnectionsRoute
-  '/dashboard/queues/exchanges': typeof DashboardQueuesExchangesRoute
-  '/dashboard/queues/migrate': typeof DashboardQueuesMigrateRoute
-  '/dashboard/queues/policies': typeof DashboardQueuesPoliciesRoute
-  '/dashboard/queues/usage': typeof DashboardQueuesUsageRoute
-  '/dashboard/queues/users': typeof DashboardQueuesUsersRoute
-  '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
@@ -1029,13 +971,6 @@ export interface FileRoutesById {
   '/dashboard/previews/note': typeof DashboardPreviewsNoteRoute
   '/dashboard/previews/visit': typeof DashboardPreviewsVisitRoute
   '/dashboard/projects/$id': typeof DashboardProjectsIdRouteWithChildren
-  '/dashboard/queues/connections': typeof DashboardQueuesConnectionsRoute
-  '/dashboard/queues/exchanges': typeof DashboardQueuesExchangesRoute
-  '/dashboard/queues/migrate': typeof DashboardQueuesMigrateRoute
-  '/dashboard/queues/policies': typeof DashboardQueuesPoliciesRoute
-  '/dashboard/queues/usage': typeof DashboardQueuesUsageRoute
-  '/dashboard/queues/users': typeof DashboardQueuesUsersRoute
-  '/dashboard/queues/vhosts': typeof DashboardQueuesVhostsRoute
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
@@ -1150,13 +1085,6 @@ export interface FileRouteTypes {
     | '/dashboard/previews/note'
     | '/dashboard/previews/visit'
     | '/dashboard/projects/$id'
-    | '/dashboard/queues/connections'
-    | '/dashboard/queues/exchanges'
-    | '/dashboard/queues/migrate'
-    | '/dashboard/queues/policies'
-    | '/dashboard/queues/usage'
-    | '/dashboard/queues/users'
-    | '/dashboard/queues/vhosts'
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
     | '/dashboard/settings/$page'
@@ -1268,13 +1196,6 @@ export interface FileRouteTypes {
     | '/dashboard/previews/note'
     | '/dashboard/previews/visit'
     | '/dashboard/projects/$id'
-    | '/dashboard/queues/connections'
-    | '/dashboard/queues/exchanges'
-    | '/dashboard/queues/migrate'
-    | '/dashboard/queues/policies'
-    | '/dashboard/queues/usage'
-    | '/dashboard/queues/users'
-    | '/dashboard/queues/vhosts'
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
     | '/dashboard/settings/$page'
@@ -1387,13 +1308,6 @@ export interface FileRouteTypes {
     | '/dashboard/previews/note'
     | '/dashboard/previews/visit'
     | '/dashboard/projects/$id'
-    | '/dashboard/queues/connections'
-    | '/dashboard/queues/exchanges'
-    | '/dashboard/queues/migrate'
-    | '/dashboard/queues/policies'
-    | '/dashboard/queues/usage'
-    | '/dashboard/queues/users'
-    | '/dashboard/queues/vhosts'
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
     | '/dashboard/settings/$page'
@@ -1499,13 +1413,6 @@ export interface RootRouteChildren {
   DashboardPreviewsNoteRoute: typeof DashboardPreviewsNoteRoute
   DashboardPreviewsVisitRoute: typeof DashboardPreviewsVisitRoute
   DashboardProjectsIdRoute: typeof DashboardProjectsIdRouteWithChildren
-  DashboardQueuesConnectionsRoute: typeof DashboardQueuesConnectionsRoute
-  DashboardQueuesExchangesRoute: typeof DashboardQueuesExchangesRoute
-  DashboardQueuesMigrateRoute: typeof DashboardQueuesMigrateRoute
-  DashboardQueuesPoliciesRoute: typeof DashboardQueuesPoliciesRoute
-  DashboardQueuesUsageRoute: typeof DashboardQueuesUsageRoute
-  DashboardQueuesUsersRoute: typeof DashboardQueuesUsersRoute
-  DashboardQueuesVhostsRoute: typeof DashboardQueuesVhostsRoute
   DashboardRedisIdRoute: typeof DashboardRedisIdRoute
   DashboardSearchIdRoute: typeof DashboardSearchIdRoute
   DashboardSettingsPageRoute: typeof DashboardSettingsPageRoute
@@ -1981,55 +1888,6 @@ declare module '@tanstack/react-router' {
       path: '/dashboard/queues'
       fullPath: '/dashboard/queues/'
       preLoaderRoute: typeof DashboardQueuesIndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/queues/connections': {
-      id: '/dashboard/queues/connections'
-      path: '/dashboard/queues/connections'
-      fullPath: '/dashboard/queues/connections'
-      preLoaderRoute: typeof DashboardQueuesConnectionsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/queues/exchanges': {
-      id: '/dashboard/queues/exchanges'
-      path: '/dashboard/queues/exchanges'
-      fullPath: '/dashboard/queues/exchanges'
-      preLoaderRoute: typeof DashboardQueuesExchangesRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/queues/migrate': {
-      id: '/dashboard/queues/migrate'
-      path: '/dashboard/queues/migrate'
-      fullPath: '/dashboard/queues/migrate'
-      preLoaderRoute: typeof DashboardQueuesMigrateRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/queues/policies': {
-      id: '/dashboard/queues/policies'
-      path: '/dashboard/queues/policies'
-      fullPath: '/dashboard/queues/policies'
-      preLoaderRoute: typeof DashboardQueuesPoliciesRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/queues/usage': {
-      id: '/dashboard/queues/usage'
-      path: '/dashboard/queues/usage'
-      fullPath: '/dashboard/queues/usage'
-      preLoaderRoute: typeof DashboardQueuesUsageRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/queues/users': {
-      id: '/dashboard/queues/users'
-      path: '/dashboard/queues/users'
-      fullPath: '/dashboard/queues/users'
-      preLoaderRoute: typeof DashboardQueuesUsersRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/dashboard/queues/vhosts': {
-      id: '/dashboard/queues/vhosts'
-      path: '/dashboard/queues/vhosts'
-      fullPath: '/dashboard/queues/vhosts'
-      preLoaderRoute: typeof DashboardQueuesVhostsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/redis/': {
@@ -2516,13 +2374,6 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardPreviewsNoteRoute: DashboardPreviewsNoteRoute,
   DashboardPreviewsVisitRoute: DashboardPreviewsVisitRoute,
   DashboardProjectsIdRoute: DashboardProjectsIdRouteWithChildren,
-  DashboardQueuesConnectionsRoute: DashboardQueuesConnectionsRoute,
-  DashboardQueuesExchangesRoute: DashboardQueuesExchangesRoute,
-  DashboardQueuesMigrateRoute: DashboardQueuesMigrateRoute,
-  DashboardQueuesPoliciesRoute: DashboardQueuesPoliciesRoute,
-  DashboardQueuesUsageRoute: DashboardQueuesUsageRoute,
-  DashboardQueuesUsersRoute: DashboardQueuesUsersRoute,
-  DashboardQueuesVhostsRoute: DashboardQueuesVhostsRoute,
   DashboardRedisIdRoute: DashboardRedisIdRoute,
   DashboardSearchIdRoute: DashboardSearchIdRoute,
   DashboardSettingsPageRoute: DashboardSettingsPageRoute,

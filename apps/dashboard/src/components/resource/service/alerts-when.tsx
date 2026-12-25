@@ -1,12 +1,12 @@
 import { useState } from "react";
 import type { MetricAlert, RouteAlert, Run } from "@/lib/apps-api";
-import { none, useNumbers } from "../numbers";
 import { Folded, Line, Lines, Pick, Setting } from "../settings";
 import { mostFailed, mostOf, USUAL, wrongMetric } from "./alerts-model";
 import { Part } from "./alerts-parts";
 import type { Desk } from "./desk";
+import { useSeries } from "./minutes";
 import { numbersAt } from "./numbers";
-import { AddForm, Count, Field, Text, Toggle } from "./settings-parts";
+import { AddForm, Count, Field, Method, Text, Toggle } from "./settings-parts";
 import { useNoticed, useSettings } from "./settings-save";
 
 type Alerts = NonNullable<Run["alerts"]>;
@@ -22,8 +22,7 @@ export function When({ desk }: { desk: Desk }) {
   const { run } = s.service;
   const a: Alerts = { ...USUAL, ...run.alerts };
   const may = desk.rights.service;
-  const heard = useNumbers(numbersAt(app.id, app.name), DAY).value;
-  const numbers = heard === none ? undefined : heard;
+  const numbers = useSeries(numbersAt(app.id, app.name), DAY, app.site).value;
   const of = numbers?.series ?? {};
   const web = run.type === "web" && !run.tcp && !run.udp;
   const set = (to: Partial<Alerts>, say?: string) => s.start({ alerts: { ...a, ...to } }, say);
@@ -46,9 +45,9 @@ export function When({ desk }: { desk: Desk }) {
           )}
         </>
       )}
-      <Count name="Memory is used up to" hint={came(mostOf(of.memory_bytes, of.memory_limit_bytes), "%")} may={may} value={a.memory_pct || undefined} unit="%" none="Off" most={100} set={(n, say) => void set({ memory_pct: n ?? 0 }, say)} />
+      <Count name="Memory is used up to" hint={came(mostOf(of.memory_bytes, of.memory_limit_bytes ?? []), "%")} may={may} value={a.memory_pct || undefined} unit="%" none="Off" most={100} set={(n, say) => void set({ memory_pct: n ?? 0 }, say)} />
       <Folded title="More to watch for" says={more ? `${more} on` : undefined}>
-        <Count name="CPU is used up to" hint={came(mostOf(of.cpu_cores, of.cpu_limit_cores), "%")} may={may} value={a.cpu_pct || undefined} unit="%" none="Off" most={100} set={(n, say) => void set({ cpu_pct: n ?? 0 }, say)} />
+        <Count name="CPU is used up to" hint={came(mostOf(of.cpu_cores, of.cpu_limit_cores ?? []), "%")} may={may} value={a.cpu_pct || undefined} unit="%" none="Off" most={100} set={(n, say) => void set({ cpu_pct: n ?? 0 }, say)} />
         {web && (
           <Count name="Requests find no room" hint={came(mostFailed(of.over_capacity, of.requests, numbers?.step_s ?? 60), "%") ?? "Every instance is busy, and there are as many as there may be."} may={may} value={a.capacity_pct || undefined} unit="%" none="Off" most={100} set={(n, say) => void set({ capacity_pct: n ?? 0 }, say)} />
         )}
@@ -79,6 +78,7 @@ const routeSays = ({ error_pct, p95_ms }: RouteAlert) => [error_pct && `${error_
 type ListProps<T> = { all: readonly T[]; may: boolean; set: (all: T[]) => void };
 /** One route that matters more than the others, such as the checkout. */
 function Routes({ all, may, set }: ListProps<RouteAlert>) {
+  const [method, only] = useState("");
   if (!may && !all.length) return null;
   return (
     <Setting name="One of its routes">
@@ -102,10 +102,11 @@ function Routes({ all, may, set }: ListProps<RouteAlert>) {
             const route = said("route");
             if (!route.startsWith("/")) return "A route starts with /";
             if (!error_pct && !p95_ms) return "Say how many may fail, or how slow it may be";
-            if (all.some((r) => r.route === route)) return "It's watched already";
-            set([...all, { route, ...(error_pct && { error_pct }), ...(p95_ms && { p95_ms }) }]);
+            if (all.some((r) => r.route === route && (r.method ?? "") === method)) return "It's watched already";
+            set([...all, { route, ...(method && { method }), ...(error_pct && { error_pct }), ...(p95_ms && { p95_ms }) }]);
           }}
         >
+          <Method value={method} onChange={only} />
           <Field name="route" says="/checkout" wide autoFocus required />
           <Field name="share" says="5" aria-label="Share that fails, in %" type="number" min={1} max={100} />
           <span>% fail, or slower than</span>
@@ -117,7 +118,7 @@ function Routes({ all, may, set }: ListProps<RouteAlert>) {
   );
 }
 
-const metricSays = ({ above, below, minutes = 1, sum }: MetricAlert) => `${above !== undefined ? `above ${above.toLocaleString("en-US")}` : `below ${(below ?? 0).toLocaleString("en-US")}`}${sum ? ", all instances together" : ""}${minutes > 1 ? `, for ${minutes} minutes` : ""}`;
+const metricSays = ({ above, below, minutes = 3, sum }: MetricAlert) => `${above !== undefined ? `above ${above.toLocaleString("en-US")}` : `below ${(below ?? 0).toLocaleString("en-US")}`}${sum ? ", all instances together" : ""}${minutes > 1 ? `, for ${minutes} minutes` : ""}`;
 /** What only the app can count, such as how much waits in its queue. */
 function Metrics({ all, may, set }: ListProps<MetricAlert>) {
   const [way, turn] = useState<"above" | "below">("above");
@@ -138,20 +139,26 @@ function Metrics({ all, may, set }: ListProps<MetricAlert>) {
       {may && all.length < 10 && (
         <AddForm
           label="Add a number"
-          under="One that the app sends itself, with OpenTelemetry or Prometheus."
+          under="One the app sends or shows, or one that's counted in its log."
           save={(said) => {
             const name = said("name");
             const n = Number(said("n"));
             const no = wrongMetric(name);
             if (no) return no;
             if (said("n") === "" || !Number.isFinite(n)) return "Say from which number on";
-            set([...all, { name, [way]: n, minutes: 5 }]);
+            set([...all, { name, [way]: n, minutes: Number(said("minutes")), ...(said("sum") && { sum: true }) }]);
           }}
         >
           <Field name="name" says="queue_depth" wide autoFocus required />
           <Pick label="Which way" value={way} options={[["above", "Above"], ["below", "Below"]] as const} onChange={turn} />
           <Field name="n" says="100" type="number" step="any" />
-          <span>for 5 minutes</span>
+          <span>for</span>
+          <Field name="minutes" says="5" aria-label="For how many minutes" type="number" min={1} max={5} defaultValue={5} required />
+          <span>minutes</span>
+          <label className="ap-check">
+            <input type="checkbox" name="sum" value="1" />
+            Add up what each instance has
+          </label>
         </AddForm>
       )}
     </Setting>

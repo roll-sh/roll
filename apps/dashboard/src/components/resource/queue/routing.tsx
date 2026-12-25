@@ -14,7 +14,7 @@ import { Fact, Find, Folds, Quiet, Split, To, useDo, useMay, useWide, type Row }
 import { Back } from "../stream/topics";
 import { QueueField } from "./again";
 import { at, exchangesPath, useBindings, useExchanges, useOpenHost, type Exchange } from "./data";
-import { kindOf, lands, takes } from "./route";
+import { keyOf, kindOf, lands, takes } from "./route";
 import { Send } from "./send";
 import { TableField, tableOf } from "./table";
 import { listOf, many, rate } from "./words";
@@ -237,10 +237,10 @@ function Routes({ x, all, bindings, again }: { x: Exchange; all: readonly Exchan
           )}
           {few ? (
             <Folded title="All routes" says={own.length}>
-              <Lines list={own} again={again} />
+              <Lines x={x} list={own} again={again} />
             </Folded>
           ) : (
-            <Lines list={own} again={again} finds />
+            <Lines x={x} list={own} again={again} finds />
           )}
         </>
       )}
@@ -285,7 +285,7 @@ function Picture({ keys, ends, own, lit, any, press, pick }: Drawing) {
 }
 
 const page = 60;
-function Lines({ list, again, finds }: { list: readonly Binding[]; again: () => Promise<void>; finds?: boolean }) {
+function Lines({ x, list, again, finds }: { x: Exchange; list: readonly Binding[]; again: () => Promise<void>; finds?: boolean }) {
   const may = useMay();
   const unbind = useUnbind(again);
   const [term, find] = useState("");
@@ -303,7 +303,7 @@ function Lines({ list, again, finds }: { list: readonly Binding[]; again: () => 
         {found.slice(0, n).map((b) => (
           <li key={`${b.routing_key} ${b.destination_type} ${b.destination} ${JSON.stringify(b.arguments)}`}>
             <div>
-              <strong>{b.routing_key || (Object.keys(b.arguments).length ? "By headers" : "Everything")}</strong>
+              <strong>{keyOf(b, x)}</strong>
               <span>
                 to <To change={b.destination_type === "queue" ? { place: "queues", item: b.destination } : { place: "routing", item: b.destination }}>{b.destination}</To>
                 {b.destination_type === "exchange" && ", an exchange"}
@@ -403,7 +403,7 @@ function RouteForm({ from, to, again, close }: { from?: string; to?: string; aga
         <label className="fl-field">
           <span>Messages sent as</span>
           <input className="ls-text" autoFocus value={key} onChange={(e) => name(e.target.value.trim())} placeholder={kind === "topic" ? "order.*" : "order.paid"} autoComplete="off" spellCheck={false} />
-          {kind === "topic" && <small>* stands for one word between dots, # for any number of them.</small>}
+          {kind === "topic" && <small>* stands for one word between dots, # for any number of them.{!key && " Left empty, it takes only those sent as nothing."}</small>}
         </label>
       )}
       {kind === "headers" && (
@@ -439,7 +439,7 @@ function RouteForm({ from, to, again, close }: { from?: string; to?: string; aga
         </div>
       )}
       {wrong && <Quiet bad>{wrong}</Quiet>}
-      <Button type="submit" data-main="" disabled={!source || !end || (kind === "topic" && !key) || !!not || !!busy}>
+      <Button type="submit" data-main="" disabled={!source || !end || !!not || !!busy}>
         {busy ? "Adding…" : "Add the route"}
       </Button>
     </form>

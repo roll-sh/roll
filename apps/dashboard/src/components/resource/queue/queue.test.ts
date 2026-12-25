@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import type { Binding, Exchange, Policy, Queue } from "@/lib/queues-api";
+import type { Binding, Exchange, Policy, Queue, Replayed } from "@/lib/queues-api";
 import { sendAgain } from "./again";
 import { asideRule, keepRule } from "./aside";
-import { billOf, daysOf, fiveMinutes, less, loginAt, loginsOf, newLogin, renewLogin, saveRule, type Used } from "./data";
+import { billOf, daysOf, fiveMinutes, less, loginAt, loginsOf, newLogin, othersOf, renewLogin, saveRule, type Used } from "./data";
 import { presetOf, rightsOf } from "./logins";
 import { madeOf } from "./new-queue";
-import { failsTo, fits, lands } from "./route";
+import { failsTo, fits, keyOf, lands } from "./route";
 import { fitting } from "./rules";
 import { tableOf, textOf } from "./table";
 import { patternOf } from "./pattern";
@@ -49,13 +49,14 @@ describe("sending failed messages again", () => {
   test("a call at a time, and never more than there are", async () => {
     asked.length = 0;
     expect(await sendAgain(server(0), 500, {})).toMatchObject({ went: 500, stayed: 0 });
-    expect(asked).toEqual([200, 200, 100]);
+    expect(asked).toEqual([100, 100, 100, 100, 100]);
   });
   test("tries none twice: it stops where some can't go back, and says what it didn't try", async () => {
     asked.length = 0;
-    expect(await sendAgain(server(2), 500, {})).toMatchObject({ went: 198, stayed: 2, untried: 300 });
-    expect(asked).toEqual([200]);
+    expect(await sendAgain(server(2), 500, {})).toMatchObject({ went: 98, stayed: 2, untried: 400 });
+    expect(asked).toEqual([100]);
   });
+  test("an older server says only how many", async () => expect(await sendAgain(async () => ({ replayed: 3, skipped: 1 }) as Replayed, 4, {})).toEqual({ went: 3, stayed: 1, untried: 0, left: [], more: false, lost: false }));
 });
 
 const exchange = (name: string, type: string, args = {}): Exchange => ({ name, vhost: "v", type, durable: true, auto_delete: false, internal: false, arguments: args, bindings: 0, rates: { publish_in: 0, publish_out: 0 } });
@@ -70,6 +71,12 @@ describe("where a message lands", () => {
   test("through exchanges bound to each other, each queue once, and round in a circle", () => expect(lands("shop", "order.paid", all, routes)).toMatchObject({ queues: ["mail", "review"], unsure: false }));
   test("to the exchange for what no route takes", () => expect(lands("shop", "stock", all, routes).queues).toEqual(["rest"]));
   test("a key doesn't say what an exchange by headers does", () => expect(lands("shop", "x", all, routes)).toMatchObject({ queues: [], unsure: true }));
+  test("a route with no key takes everything only where the exchange doesn't ask for one", () => {
+    const listed = (type: string, args = {}) => keyOf(bind("x", "", "mail"), exchange("x", type, args));
+    expect(["fanout", "topic", "direct"].map((type) => listed(type))).toEqual(["Everything", "No key", "No key"]);
+    expect(listed("x-delayed-message", { "x-delayed-type": "fanout" })).toBe("Everything");
+    expect(keyOf(bind("x", "", "mail"))).toBe("No key");
+  });
   test("failed messages", () => {
     expect(failsTo({ dead_letter_exchange: null }, null, all, routes)).toBeNull();
     expect(failsTo({ dead_letter_exchange: "" }, "mail.failed", all, routes)?.queues).toEqual(["mail.failed"]);
@@ -157,6 +164,8 @@ test("days and a month's bill come from what was charged", () => {
   expect(series.connections?.at(-1)).toBe(1);
   // Two apps that connected a minute ago are there now, though they're none of a day.
   expect(daysOf(used, "7d", noon, { connections: 2, stored_bytes: 9 }).series).toMatchObject({ connections: [null, null, null, null, 1, 1, 2], stored_bytes: [null, null, null, null, 1, 1, 9] });
+  expect(daysOf(used, "90d", noon).series.messages_in?.slice(-4)).toEqual([null, DAY, DAY, DAY / 2]);
+  expect(daysOf(used, "90d", noon).series.messages_in).toHaveLength(90);
   expect(billOf(used, "2026-12", noon)).toMatchObject({ total_usd: 2.5 });
   expect(billOf(used, "2026-11", noon)).toMatchObject({ total_usd: 0, projected_usd: null });
 });
@@ -261,10 +270,13 @@ test("a new password goes by the host's own route where the server has one, and 
   await renewLogin({ ref: "vh_1", name: "shop" }, { ...login, tags: [] }, true, "mine");
   await renewLogin({ ref: "vh_1", name: "shop" }, { ...login, tags: [], own: false }, false, "mine");
   await renewLogin({ name: "shop" }, login, false, "mine");
+  // One that somebody chose is what it gets.
+  await renewLogin({ ref: "vh_1", name: "shop" }, { ...login, tags: [] }, false, "chosen", true);
   expect(asked).toEqual([
     ["POST", "/v1/queues/vhosts/vh_1/credentials", { user: "api", disconnect: true }],
     ["PUT", "/v1/queues/users/api", { password: "mine" }],
     ["POST", "/v1/queues/vhosts/shop/credentials", { user: "api" }],
+    ["PUT", "/v1/queues/users/api", { password: "chosen" }],
   ]);
   vi.unstubAllGlobals();
 });
@@ -277,6 +289,8 @@ test("a host's logins are found by its name, and only its own say who made them"
   const users = [{ name: "api", tags: [], permissions: [{ vhost: "receipts", ...all }] }, { name: "both", tags: ["monitoring"], permissions: [{ vhost: "receipts", ...all }, { vhost: "other", ...all }] }, { name: "else", tags: [], permissions: [{ vhost: "other", ...all }] }];
   const { list } = loginsOf(users as unknown as Parameters<typeof loginsOf>[0], "receipts", { logins: [{ name: "api", link: false, made_by: "usr_3", ...all }], more: 1 });
   expect(list.map((l) => [l.name, l.own, l.elsewhere, l.made_by])).toEqual([["api", true, false, "usr_3"], ["both", false, true, undefined]]);
+  // Those of other hosts can be let in here too, and one that's here can't be again.
+  expect(othersOf(users as unknown as Parameters<typeof othersOf>[0], "receipts").map((u) => u.name)).toEqual(["else"]);
   // Deleting the host is asked with how many logins go with it, where they go with it.
   expect([loginsGo(true, { list }), loginsGo(true), loginsGo(false, { list })]).toEqual(["1 login that only works here is deleted too. ", "The logins that only work here are deleted too. ", ""]);
 });

@@ -837,6 +837,9 @@ const q = (params: Record<string, string | number | undefined | null>) => {
   return out ? `?${out}` : "";
 };
 
+/** A server from before private folders leaves nothing out, and says nothing of it. */
+const filled = <T extends { hidden: Hidden }>(p: T): T => (p.hidden ? p : { ...p, hidden: { objects: 0, prefixes: 0 } });
+
 export const storageApi = {
   info: () => call<StorageInfo>("GET", "/v1/storage"),
 
@@ -853,7 +856,7 @@ export const storageApi = {
     call<ObjectList>(
       "GET",
       `${bucket(name)}/objects${q({ prefix: opts.prefix, delimiter: opts.delimiter, cursor: opts.cursor, limit: opts.limit })}`,
-    ),
+    ).then((p) => filled({ ...p, public_prefixes: p.public_prefixes ?? [] })),
   /** Files and folders with `name` in their name, all the way down from `prefix`; without it, what's
    *  directly in `prefix`, or with `deep` every file under it. Aborting `signal` ends the look. */
   find: (
@@ -871,7 +874,7 @@ export const storageApi = {
   /** What the last check found missing or cut, as it is now: one that was replaced since isn't in it. */
   damaged: (name: string) => call<DamagedList>("GET", `${bucket(name)}/damaged`),
   versions: (name: string, opts: { prefix?: string; cursor?: string | null; limit?: number } = {}) =>
-    call<VersionList>("GET", `${bucket(name)}/versions${q({ prefix: opts.prefix, cursor: opts.cursor, limit: opts.limit })}`),
+    call<VersionList>("GET", `${bucket(name)}/versions${q({ prefix: opts.prefix, cursor: opts.cursor, limit: opts.limit })}`).then(filled),
   /** The current version, or `versionId`'s. */
   object: (name: string, key: string, versionId?: string | null) =>
     call<ObjectInfo>("GET", `${bucket(name)}/object${q({ key, version_id: versionId })}`),
@@ -935,7 +938,7 @@ export const storageApi = {
     call<TrashList>(
       "GET",
       `${bucket(name)}/trash${q({ prefix: opts.prefix, cursor: opts.cursor, limit: opts.limit })}`,
-    ),
+    ).then(filled),
   restore: (name: string, key: string, deleted_at: number) =>
     call<ObjectInfo>("POST", `${bucket(name)}/trash/restore`, { key, deleted_at }),
   /** Everything deleted from `since` to `until` (as `deleteMany` answered them), a thousand files at a time. */

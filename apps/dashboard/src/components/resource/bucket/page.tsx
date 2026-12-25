@@ -8,6 +8,7 @@ import { ResourcePage } from "../head";
 import type { Action, KindPage, PageProps } from "../page";
 import { useOpenCard } from "../open";
 import { Heard, Lost } from "../states";
+import { Acting } from "./acting";
 import { NewBranch } from "./branches";
 import { Connect } from "./connect";
 import { BucketHere, bucketAhead, lookOf, useBucket, useIsBranch, type Here } from "./data";
@@ -37,7 +38,7 @@ function Page({ card }: PageProps) {
   return (
     <BucketHere value={here}>
       <Folder value={folder}>
-        <KeyDesk key={card.ref} bucket={branch ?? card.ref}>
+        <KeyDesk key={card.ref} bucket={branch ?? card.ref} known={!!b}>
           <Places open={open} here={here} lost={is === false && asked.branch !== m?.name} />
         </KeyDesk>
       </Folder>
@@ -77,7 +78,12 @@ function Places({ open, here, lost }: { open: ReturnType<typeof useBucket>; here
         actions={actions}
         main={here && <Connect />}
         beside={here && asked.damaged && <DamagedBeside bucket={here.bucket.name} close={() => go({ damaged: null })} />}
-        notice={lost && here && <Lost clear={() => go({ branch: null }, true)}>{`This bucket has no such branch. This is ${here.main.name}.`}</Lost>}
+        notice={
+          <>
+            <Acting />
+            {lost && here && <Lost clear={() => go({ branch: null }, true)}>{`This bucket has no such branch. This is ${here.main.name}.`}</Lost>}
+          </>
+        }
         places={{ overview: over(<Overview />), files: over(<Files />), settings: over(<Settings />) }}
       />
       {here && naming.value && <NewBranch key={naming.key} open={naming.open} close={() => setBranching(false)} gone={naming.onExited} />}

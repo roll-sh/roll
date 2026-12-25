@@ -27,6 +27,16 @@ export const heldUp = (since: number) => `Since ${dayAt(since).replace(/^[TY]/, 
 /** A restore that ended a while ago at most: what it came to is said to whoever looks, with the way back. */
 export const justEnded = (work: VolumeWork | undefined, now: number) => (work?.kind === "restore" && work.finished_at && now - work.finished_at < HOUR ? work : undefined);
 
+/**
+ * A restore that was all done by the time it was answered. What was there until then is the newest backup, made right
+ * before the files were replaced: one that's older by whoever's clock isn't it, as a preview's database keeps none.
+ */
+export function endedAs(begun: VolumeWork, there: readonly Backup[], now: number): VolumeWork {
+  const [newest] = there;
+  const before = newest && newest.id !== begun.backup && newest.at > begun.started_at - 5 * 60_000 ? newest.id : undefined;
+  return { ...begun, finished_at: now, ...(before && { before }) };
+}
+
 /** The last one that couldn't be made, when none was made since. roll says so each time its own fails, which is every hour until it works; `work`: one somebody asked for. */
 export function failedOf(events: readonly AppEvent[], env: string, newest = 0, work?: VolumeWork): { at: number; why: string } | undefined {
   const all = events.filter((e) => e.kind === "volume.backup_failed" && e.environment === env).map((e) => ({ at: e.at, why: String(e.data.error ?? "") }));

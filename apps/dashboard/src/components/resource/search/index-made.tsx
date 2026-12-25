@@ -137,7 +137,7 @@ export function IndexMade({ of: h, made, text, again, tries }: { of: Held; made:
         </Folded>
         {!can.contents && (
           <p className="ns-why">
-            Its documents are for people who may open what&apos;s stored. <AskAdmins environment={markOf(c)} />
+            Its documents are hidden from you. <AskAdmins environment={markOf(c)} />
           </p>
         )}
       </aside>

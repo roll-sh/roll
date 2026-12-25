@@ -46,7 +46,7 @@ export function Overview() {
   const born = Math.floor(bucket.created_at / 1000);
   const branch = bucket.id !== main.id;
   // What a branch shares with its parent is in it, and isn't counted as its own.
-  const empty = !now && !bucket.objects && (!bucket.parent || (!inside.error && !inside.value?.total?.objects));
+  const empty = !now && !bucket.objects && (!bucket.parent || (!inside.error && inside.value?.empty !== false));
   if (empty && ((!days.value && !days.error) || (bucket.parent && !inside.value) || inside.value?.counting)) return <Wait />;
   // Nothing was ever in it.
   if (empty && !days.value?.series.stored?.some(Boolean)) return <First />;

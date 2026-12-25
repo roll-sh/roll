@@ -233,7 +233,7 @@ what the best of the four products does:
 - **Provider keys come from roll secrets.** `POST /v1/search/clusters/{id}/inference/secrets`
   (`crates/rolld/src/secrets/syncs/search.rs`, `roll search inference create --secret`).
 - **The Playground compares retrieval and chats (phase 1)** (`apps/dashboard/src/lib/search-playground.ts`,
-  `lib/search-chat.ts`, `components/search/playground.tsx`, `playground-chat.tsx`). It has keyword,
+  `lib/search-chat.ts`, `components/resource/search/compare-place.tsx`, `ask-place.tsx`). It has keyword,
   semantic, hybrid and raw modes and copies a request as curl, Python or JavaScript (`copyAs`); its
   Chat view runs section 6's flow over composed calls through `/v1/search/clusters/{id}/request`
   (`lib/search-api.ts`), which answers JSON, or passes a stream through.

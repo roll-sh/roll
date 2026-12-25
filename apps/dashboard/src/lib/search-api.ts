@@ -759,9 +759,6 @@ export interface SearchExports {
   max_targets: number;
 }
 
-/** A cluster's default target, the one a call naming none acts on. */
-export const DEFAULT_EXPORT_TARGET = "default";
-
 /** Why a target name won't do (the API's rule: 1 to 32 of a-z, 0-9 and -, not starting with -), or null. */
 export function exportTargetNameError(name: string): string | null {
   return /^[a-z0-9][a-z0-9-]{0,31}$/.test(name) ? null : "A name is 1 to 32 of a-z, 0-9 and -, not starting with -.";
@@ -1101,7 +1098,6 @@ export const indexPath = (index: string) => `/${encodeURIComponent(index)}`;
 
 /** Same rule as the control plane: a DNS label (it is the Basic auth user and the host label). */
 export const NAME_RE = /^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-export const NAME_HINT = "1–63 lowercase letters, digits or -, starting with a letter.";
 
 export const IDLE_OPTIONS = [
   { label: "1 min", value: 60 },
@@ -1111,34 +1107,7 @@ export const IDLE_OPTIONS = [
   { label: "Always loaded", value: 0 },
 ];
 
-export const IN_FLIGHT_STEPS = [4, 8, 16, 32, 64, 128, 256, 512];
-export const BODY_MB_STEPS = [1, 10, 50, 100, 200, 500, 1024];
-
 /** What only answers, though it's asked with a POST. */
 const READS = /\/_(m?search|count|mget|field_caps|analyze|explain|validate|rank_eval|m?termvectors|render|search_shards|terms_enum|sql|query|eql)\b/;
 export const METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD"] as const;
 export type Method = (typeof METHODS)[number];
-
-export function formatDuration(s: number) {
-  if (s === 0) return "0s";
-  if (s % 86_400 === 0) return `${s / 86_400}d`;
-  if (s % 3600 === 0) return `${s / 3600}h`;
-  if (s % 60 === 0) return `${s / 60}m`;
-  return `${s}s`;
-}
-
-/** A window such as the deleted-cluster retention: whole days in words ("7 days"). */
-export function formatWindow(s: number) {
-  if (s > 0 && s % 86_400 === 0) {
-    const d = s / 86_400;
-    return `${d} day${d === 1 ? "" : "s"}`;
-  }
-  return formatDuration(s);
-}
-
-/** The URL with credentials embedded (`http://user:password@host:port`). */
-export function urlWithPassword(url: string, user: string, password: string) {
-  const i = url.indexOf("://");
-  if (i < 0) return url;
-  return `${url.slice(0, i + 3)}${encodeURIComponent(user)}:${encodeURIComponent(password)}@${url.slice(i + 3)}`;
-}

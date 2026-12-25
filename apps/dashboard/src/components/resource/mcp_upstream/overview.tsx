@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ChevronRight, CircleAlert, LogIn, RotateCw } from "lucide-react";
 import { Switch } from "@/components/agents/ui/switch";
-import { gatewayApi, rowKey, seen, type ReviewRow, type ToolAction } from "@/lib/mcp-gateway-api";
+import { gatewayApi, rowKey, seen, type ReviewRow, type ToolAction, type Upstream } from "@/lib/mcp-gateway-api";
 import { Unreachable } from "@/lib/roll-api";
 import type { Role } from "@/lib/workspace-api";
 import { usePageAddress } from "../address";
@@ -13,10 +13,10 @@ import { Button } from "../states";
 import { askedFor } from "./actions";
 import { useOpenServer, type Call } from "./data";
 import { Theirs } from "./theirs";
-import { allowed, dated, groups, onlyCode, saysOf, theirsIn, undecided, unusable, wentOf, when, whyOf } from "./words";
+import { allowed, dated, groups, onlyCode, ROLLS_KEY, saysOf, theirsIn, undecided, unusable, wentOf, when, whyOf } from "./words";
 
-/** What a role's agents can't call, whatever is on (docs/members.md). */
-export const beyond = (role: Role | undefined, action: ToolAction) => (role === "viewer" && action !== "read") || (role === "developer" && action === "delete");
+/** What a role's agents can't call, whatever is on (docs/members.md). A server of no project has no roles. */
+export const beyond = (up: Upstream, role: Role | undefined, action: ToolAction) => !!up.project && ((role === "viewer" && action !== "read") || (role === "developer" && action === "delete"));
 
 /** What a click on its name does, in every list of tools. */
 export function Name({ row, children }: { row: ReviewRow; children?: ReactNode }) {
@@ -62,7 +62,7 @@ const order = (r: ReviewRow) => (undecided(r) ? 0 : allowed(r) ? 1 : r.state ===
 const ranked = (tools: readonly ReviewRow[]) => Object.fromEntries(tools.map((r) => [r.name, order(r)]));
 
 export function Overview() {
-  const { rows, wrong, detail } = useOpenServer();
+  const { up, rows, wrong, detail } = useOpenServer();
   const known = !!detail.value;
   const { project } = useOpenCard();
   const { go } = usePageAddress();
@@ -93,7 +93,7 @@ export function Overview() {
               <div key={action}>
                 <h3>
                   {name}
-                  <span>{!its.length || !known ? "" : beyond(project.role, action) ? `not as a ${project.role}` : on === its.length ? "All on" : on ? `${on} of ${its.length} on` : "All off"}</span>
+                  <span>{!its.length || !known ? "" : beyond(up, project.role, action) ? `not as a ${project.role}` : on === its.length ? "All on" : on ? `${on} of ${its.length} on` : "All off"}</span>
                 </h3>
                 {its.length ? (
                   <ul>
@@ -291,7 +291,7 @@ function Used() {
   const mine = up.connection;
   const people = members.people?.filter((m) => !m.inactive) ?? [];
   const signed = new Map(connections.value?.map((c) => [c.user, c]));
-  const [first, title] = up.auth === "shared" ? [people, "Everybody uses the project's key"] : manages ? [[...people].sort((a, b) => Number(signed.has(b.user)) - Number(signed.has(a.user))), "Who is signed in"] : [[], "Your sign-in"];
+  const [first, title] = up.auth === "shared" ? [people, up.project ? "Everybody uses the project's key" : "Who uses it"] : manages ? [[...people].sort((a, b) => Number(signed.has(b.user)) - Number(signed.has(a.user))), "Who is signed in"] : [[], "Your sign-in"];
   return (
     <section>
       <div className="mu-title">
@@ -303,7 +303,9 @@ function Used() {
           </button>
         )}
       </div>
-      {up.auth === "oauth" && !manages ? (
+      {up.auth === "shared" && !up.project ? (
+        <p className="mu-quiet mu-none">{ROLLS_KEY}</p>
+      ) : up.auth === "oauth" && !manages ? (
         <p className="mu-quiet mu-none">{mine ? `Since ${dated(mine.connected_at)}. Your agents see what you can see there.` : "Your agents see what you can see there, once you sign in."}</p>
       ) : (
         <ul className="mu-who">

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowRight, ChevronRight } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import { redisApi, type RedisGroups, type RedisPart } from "@/lib/redis-api";
-import { ApiError } from "@/lib/roll-api";
+import { noRoute } from "@/lib/not-open";
 import { usePageAddress } from "../address";
 import { Button } from "../states";
 import { awake, partOf, useRedis, why } from "./data";
@@ -25,7 +25,7 @@ export function useFill(on = true) {
     () =>
       redisApi.groups(db.id, names).then(
         (g) => set(g.asleep ? { id: db.id, asleep: true } : { id: db.id, value: g }),
-        (e) => set((was) => (e instanceof ApiError && e.status === 404 ? { id: db.id, value: null } : { id: db.id, value: was.id === db.id ? was.value : undefined, failed: why(e) })),
+        (e) => set((was) => (noRoute(e) ? { id: db.id, value: null } : { id: db.id, value: was.id === db.id ? was.value : undefined, failed: why(e) })),
       ),
     [db.id, names],
   );
@@ -144,10 +144,6 @@ export function WhatFills({ fill }: { fill: Fill }) {
             </span>
             {goes && <span>It&apos;s full: {goes}</span>}
             {value.looked_at < value.keys && <span>Worked out from {counted(value.looked_at, "key")}</span>}
-            <button onClick={() => go({ place: "slow" })}>
-              Slow commands
-              <ArrowRight />
-            </button>
           </footer>
         </>
       )}

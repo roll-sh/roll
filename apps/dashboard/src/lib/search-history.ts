@@ -21,22 +21,3 @@ export function historyChoices(max: number, current: number | null) {
   if (current != null) out.add(current);
   return [...out].sort((a, b) => a - b);
 }
-
-/** A window in words: "none", "6 hours", "14 days". */
-export function windowWords(s: number) {
-  const unit = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
-  if (s <= 0) return "none";
-  if (s % 86_400 === 0) return unit(s / 86_400, "day");
-  if (s % 3600 === 0) return unit(s / 3600, "hour");
-  if (s % 60 === 0) return unit(s / 60, "minute");
-  return unit(s, "second");
-}
-
-/** How long until `at` (Unix seconds), as "in 23h"; "now" once it's due. */
-export function inTime(at: number, now: number) {
-  const s = Math.floor(at - now);
-  if (s < 60) return "now";
-  if (s < 3600) return `in ${Math.floor(s / 60)}m`;
-  if (s < 86_400) return `in ${Math.floor(s / 3600)}h`;
-  return `in ${Math.floor(s / 86_400)}d`;
-}

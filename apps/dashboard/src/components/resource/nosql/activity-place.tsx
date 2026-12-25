@@ -78,7 +78,7 @@ export function Activity() {
             </button>
           ) : (
             <span className="ns-says ns-onlyadmins">
-              Only admins see their values. <AskAdmins />
+              Their values are hidden from you. <AskAdmins />
             </span>
           ))}
         {shown && recorded && <span className="ns-says ns-onlyadmins">Opening the text is recorded</span>}
@@ -270,7 +270,7 @@ function One({ slow: s, texts, asking, read, close }: { slow: Slow; texts?: Text
           <Statement cql={cql} />
         </pre>
       ) : (
-        <p className="ns-reason">{can.contents ? `What it says is read when you ask for it${recorded ? ", and that's recorded" : ""}.` : <>Only admins see what it says. <AskAdmins /></>}</p>
+        <p className="ns-reason">{can.contents ? `What it says is read when you ask for it${recorded ? ", and that's recorded" : ""}.` : <>What it says is hidden from you. <AskAdmins /></>}</p>
       )}
       {!!text?.values.length && (
         <ol className="ns-values" aria-label="Its values">

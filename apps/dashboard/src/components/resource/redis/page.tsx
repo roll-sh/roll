@@ -12,7 +12,6 @@ import { Keys } from "./keys-place";
 import { Overview } from "./overview";
 import { Past } from "./past-place";
 import { Settings } from "./settings-place";
-import { Slow } from "./slow-place";
 import "../postgres/postgres.css";
 import "./redis.css";
 
@@ -52,7 +51,7 @@ function Page({ card, can }: PageProps) {
         notice={
           asked.branch && redis && !asksFor(asked)(redis.db) && <Lost clear={() => go({ branch: null }, true)}>{`This database has no such branch. This is ${redis.root.name}.`}</Lost>
         }
-        places={{ overview: over(<Overview />), keys: over(<Keys />), console: over(<Console />), slow: over(<Slow />), past: over(<Past />), settings: over(<Settings />) }}
+        places={{ overview: over(<Overview />), keys: over(<Keys />), console: over(<Console />), past: over(<Past />), settings: over(<Settings />) }}
       />
     </RedisHere>
   );

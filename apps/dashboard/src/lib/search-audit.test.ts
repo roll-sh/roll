@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { auditActors, auditRow, eventLabel, type AuditEntry } from "./search-audit";
+import { auditActors, auditRow, type AuditEntry } from "./search-audit";
 
 describe("auditRow", () => {
   it("reads Elasticsearch's entries", () => {
@@ -56,7 +56,5 @@ describe("auditRow", () => {
       entry: { audit_category: "COMPLIANCE_INTERNAL_CONFIG_WRITE", audit_request_effective_user: "admin", audit_compliance_operation: "UPDATE", audit_trace_doc_id: "roles", audit_trace_indices: [".opendistro_security"] },
     });
     expect(write).toMatchObject({ failure: false, user: "admin", action: "UPDATE roles" });
-    expect(eventLabel("access_denied")).toBe("access denied");
-    expect(eventLabel("FAILED_LOGIN")).toBe("FAILED_LOGIN");
   });
 });

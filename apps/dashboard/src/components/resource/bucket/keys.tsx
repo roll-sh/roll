@@ -1,16 +1,18 @@
 import { useCallback, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { sameEyes, setKnown, useKnown } from "@/lib/known";
-import { storageApi, type BucketKeys, type Permission } from "@/lib/storage-api";
+import type { BucketKeys, Permission } from "@/lib/storage-api";
 import { madeUnseen, useHere as useLeft } from "../here";
 import { useOpenCard } from "../open";
 import { AskAdmins } from "../people";
 import { Choice } from "../settings";
 import { Button } from "../states";
 import { backTo } from "./back-to";
-import { asked, pathOf, useHere, why } from "./data";
+import { pathOf, useHere, why } from "./data";
 import { DeskHere, useDesk, type Desk } from "./desk";
+import { endKey, keysOf, makeKey } from "./older";
 
-export const useKeys = (bucket: string) => useKnown<BucketKeys>(`${pathOf(bucket)}/keys`, { every: 30_000, read: () => asked(storageApi.bucketKeys(bucket)) });
+/** `null` asks nothing: the bucket's own answer says where its keys are asked for (`isOlder`), so it comes first. */
+export const useKeys = (bucket: string | null) => useKnown<BucketKeys>(bucket && `${pathOf(bucket)}/keys`, { every: 30_000, read: () => keysOf(bucket!) });
 export const mayOf = (k: { permission: Permission | null }) => (k.permission === "read" ? "Read" : k.permission === "admin" ? "Everything" : "Read and write");
 
 /** Those that aren't this bucket's alone, by whether they open some buckets or every one. */
@@ -22,7 +24,7 @@ export function shared(of: "key" | "role", others: number, every = 0) {
   ].filter((s) => s !== false);
 }
 
-export function KeyDesk({ bucket, children }: { bucket: string; children: ReactNode }) {
+export function KeyDesk({ bucket, known, children }: { bucket: string; /** The bucket has answered. */ known: boolean; children: ReactNode }) {
   const [open, set] = useState(false);
   const [made, keep] = useState<Desk["made"]>({});
   const forget = useCallback(() => keep((all) => (Object.keys(all).length ? {} : all)), []);
@@ -31,7 +33,7 @@ export function KeyDesk({ bucket, children }: { bucket: string; children: ReactN
   const watch = useCallback(() => (watching.current++, () => void (--watching.current || forget())), [forget]);
   const [picked, pick] = useState("");
   const [branching, setBranching] = useState(false);
-  const { again } = useKeys(bucket);
+  const { again } = useKeys(known ? bucket : null);
   const desk = useMemo<Desk>(
     () => ({
       open,
@@ -44,12 +46,12 @@ export function KeyDesk({ bucket, children }: { bucket: string; children: ReactN
       setBranching,
       make: async (name, write, here) => {
         const same = sameEyes();
-        const key = await asked(storageApi.createBucketKey(bucket, name, write ? "write" : "read"));
+        const key = await makeKey(bucket, name, write ? "write" : "read");
         // Somebody else is there by now: it's none of theirs.
         if (!same()) return;
         const shows = (here ?? stays)();
         if (shows) keep((all) => ({ ...all, [key.id]: key }));
-        else madeUnseen({ name: `The key ${name}`, unseen: "its secret", end: () => asked(storageApi.endBucketKey(bucket, key.id)).then(again) });
+        else madeUnseen({ name: `The key ${name}`, unseen: "its secret", end: () => endKey(bucket, key.id).then(again) });
         pick(key.id);
         // In the list at once, without its secret, also when the list can't be read just now.
         const { secret_access_key: _, ...listed } = key;

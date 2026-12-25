@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { X } from "lucide-react";
+import { useId, useState } from "react";
+import { Plus, X } from "lucide-react";
 import { Popover, PopoverPopup, PopoverTrigger } from "@/components/agents/ui/popover";
 import { Switch } from "@/components/agents/ui/switch";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -11,7 +11,7 @@ import { reworded } from "../doing";
 import { AddLine, Choice, Folded, Line, Lines, Setting, type useKept } from "../settings";
 import { Button, Heard } from "../states";
 import { Came, inSight, Once, Quiet, upper, useDo, useMaker, useMay } from "../stream/parts";
-import { all as root, bySecrets, dropLogin, endsLogins, less, loginAt, newLogin, renewLogin, showLogin, strayPath, useLogins, useOpenHost, useStray, type Login, type Rights } from "./data";
+import { all as root, bySecrets, dropLogin, endsLogins, less, loginAt, newLogin, renewLogin, othersPath, showLogin, useLogins, useOpenHost, useOthers, type Login, type Rights } from "./data";
 import { patternOf } from "./pattern";
 import { cameAlong, many, renewSays, takes, whyOf } from "./words";
 import { useShownOnce } from "../here";
@@ -58,7 +58,9 @@ export function Logins({ kept }: { kept: Kept }) {
   const may = useMay();
   const heard = useLogins(host);
   const maker = useMaker();
-  const stray = useStray(may.manage).value ?? [];
+  const others = useOthers(host, may.manage);
+  const stray = (others.value ?? []).filter((u) => !u.permissions.length);
+  const away = (others.value ?? []).filter((u) => u.permissions.length && !bySecrets(u.name));
   const [made, show] = useShownOnce<Made>("the new password");
   const add = (name: string) =>
     kept.save(
@@ -76,7 +78,8 @@ export function Logins({ kept }: { kept: Kept }) {
       async () => {
         await call("DELETE", own ? loginAt(host, name) : elsewhere ? rightsAt(id, name) : userAt(name));
         showLogin(host, name);
-        setKnown<User[]>(strayPath, (l) => l.filter((o) => o.name !== name));
+        setKnown<User[]>(othersPath(host), (l) => l.filter((o) => o.name !== name));
+        if (elsewhere) void others.again();
         show((m) => (m?.user === name ? undefined : m));
       },
       { say: elsewhere ? `${name} can't use it any more` : `${name} was deleted` },
@@ -113,10 +116,11 @@ export function Logins({ kept }: { kept: Kept }) {
               {more > 0 && <p className="ls-under">{many(more, "login")} of several hosts can use it too. The people who run this roll see {more === 1 ? "that one" : "those"}.</p>}
               {made && <Ready key={made.user + made.password} made={made} close={() => show(undefined)} />}
               {may.keys && (
-                <AddLine hint="Its name, as mailer" add={(v) => void add(v)} check={(v) => ([...list, ...stray].some((u) => u.name === v) ? `There's a login called ${v} already` : /\s/.test(v) ? "Without spaces" : undefined)}>
+                <AddLine hint="Its name, as mailer" add={(v) => void add(v)} check={(v) => ([...list, ...stray].some((u) => u.name === v) ? `There's a login called ${v} already` : away.some((u) => u.name === v) ? `There's one called ${v} on another host. Let that one in, or choose another name` : /\s/.test(v) ? "Without spaces" : undefined)}>
                   New login
                 </AddLine>
               )}
+              {away.length > 0 && <LetIn from={away} kept={kept} />}
             </Setting>
             {stray.length > 0 && (
               <Setting name="On no host" hint="These can't use this host or any other. Give one something to do here, or delete it.">
@@ -139,6 +143,53 @@ export function Logins({ kept }: { kept: Kept }) {
   );
 }
 const strayOf = (u: User): Login => ({ name: u.name, tags: u.tags, link: false, stray: true, configure: "", write: "", read: "" });
+/** Lets a login of another host use this one too. Only whoever runs this roll is told of those. */
+function LetIn({ from, kept }: { from: readonly User[]; kept: Kept }) {
+  const [open, set] = useState(false);
+  const [name, type] = useState("");
+  const [picked, pick] = useState<User>();
+  const list = useId();
+  const it = from.find((u) => u.name === name.trim());
+  const show = (open: boolean) => {
+    set(open);
+    type("");
+    pick(undefined);
+  };
+  return (
+    <Popover open={open} onOpenChange={show}>
+      <PopoverTrigger className="ls-add">
+        <Plus />
+        Let one in from another host
+      </PopoverTrigger>
+      <PopoverPopup align="start" className="fl-pop">
+        {picked ? (
+          <Form login={{ ...strayOf(picked), ...all, elsewhere: true }} kept={kept} close={() => show(false)} />
+        ) : (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              pick(it);
+            }}
+          >
+            <label className="fl-field">
+              <span>Which login</span>
+              <input className="ls-text" autoFocus list={list} value={name} onChange={(e) => type(e.target.value)} placeholder="Its name" autoComplete="off" spellCheck={false} />
+              <small>{it ? `It can use ${it.permissions.length === 1 ? it.permissions[0].vhost : many(it.permissions.length, "host")}, and goes on doing so.` : `${many(from.length, "login")} can use other hosts, but not this one.`}</small>
+            </label>
+            <datalist id={list}>
+              {from.map((u) => (
+                <option key={u.name} value={u.name} />
+              ))}
+            </datalist>
+            <Button type="submit" data-main="" disabled={!it}>
+              Next
+            </Button>
+          </form>
+        )}
+      </PopoverPopup>
+    </Popover>
+  );
+}
 /** A login's password, and the address with it in. It isn't shown again. */
 function Ready({ made, close }: { made: Made; close: () => void }) {
   return (
@@ -180,8 +231,11 @@ function Form({ login, kept, show, close }: { login: Login; kept: Kept; show?: (
   const [has, tag] = useState(login.tags);
   const [renews, renewing] = useState(false);
   const [disconnect, cut] = useState(false);
+  const [password, choose] = useState("");
   const { busy, wrong, run } = useDo();
   const ends = endsLogins(host);
+  /** It's for other hosts so far. */
+  const comes = elsewhere && login.stray;
   const next = preset === "own" ? own : presets[preset][1];
   const unread = (["read", "write", "configure"] as const).filter((k) => !patternOf(next[k]));
   const save = async () => {
@@ -191,14 +245,14 @@ function Form({ login, kept, show, close }: { login: Login; kept: Kept; show?: (
       await call("PUT", rightsAt(id, name), next);
       if (has?.join() !== login.tags?.join()) await call("PUT", userAt(name), { tags: has });
       showLogin(host, name, { ...login, ...next, tags: has, stray: undefined });
-      setKnown<User[]>(strayPath, (l) => l.filter((u) => u.name !== name));
-      kept.keep(once ? `${name} was changed, and its apps were disconnected once` : `${name} was changed`);
+      setKnown<User[]>(othersPath(host), (l) => l.filter((u) => u.name !== name));
+      kept.keep(once ? `${name} was changed, and its apps were disconnected once` : comes ? `${name} can use this host now` : `${name} was changed`);
       close();
     });
   };
   const renew = () =>
     run("renew", "It has its old password", async () => {
-      const made = await renewLogin(host, login, disconnect, secret());
+      const made = await renewLogin(host, login, disconnect, password || secret(), !!password);
       const apps = made.disconnected ? "Apps that used the old one were disconnected." : disconnect ? "Apps that were connected still are: this server can't disconnect them." : undefined;
       show!({ user: name, password: made.password, url: made.urls?.amqps ?? made.urls?.amqp ?? signedIn(host, name, made.password), apps });
       if (login.before) showLogin(host, name, { ...login, before: false, made_by: undefined, made_ms: undefined });
@@ -217,6 +271,12 @@ function Form({ login, kept, show, close }: { login: Login; kept: Kept; show?: (
           <span>Give {name} a new password?</span>
           <small>{renewSays(login, ends, disconnect)}</small>
         </div>
+        {login.tags && (
+          <label className="fl-field">
+            <span>The new one</span>
+            <input className="ls-text" type="password" value={password} onChange={(e) => choose(e.target.value)} placeholder="Made for you" autoComplete="new-password" />
+          </label>
+        )}
         {ends && !login.before && (
           <div className="fl-switch">
             <div className="fl-field">
@@ -234,6 +294,7 @@ function Form({ login, kept, show, close }: { login: Login; kept: Kept; show?: (
             onClick={() => {
               renewing(false);
               cut(false);
+              choose("");
             }}
           >
             Go back
@@ -255,12 +316,13 @@ function Form({ login, kept, show, close }: { login: Login; kept: Kept; show?: (
         <span>What {name} may do</span>
         <div className="fl-ways" role="radiogroup" aria-label={`What ${name} may do`}>
           {(Object.keys(presets) as Preset[]).map((k) => (
-            <button key={k} type="button" role="radio" aria-checked={k === preset} onClick={() => pick(k)}>
+            <button key={k} type="button" role="radio" aria-checked={k === preset} autoFocus={comes && k === preset} onClick={() => pick(k)}>
               {presets[k][0]}
             </button>
           ))}
         </div>
         {preset === "all" && <small>It makes queues and exchanges too, as most apps do when they start.</small>}
+        {comes && <small>It keeps its password, and what it may do on its other hosts.</small>}
       </div>
       {preset === "own" &&
         (

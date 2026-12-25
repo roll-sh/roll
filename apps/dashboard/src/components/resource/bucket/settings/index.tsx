@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { ExternalLink } from "lucide-react";
 import { Switch } from "@/components/agents/ui/switch";
 import { Link } from "@/components/link";
+import { notOpen } from "@/lib/not-open";
 import { formatBytes } from "@/lib/roll-api";
 import { useRunsRoll } from "@/lib/runs-roll";
 import { useProjectPeople } from "@/components/workspace/team";
@@ -18,6 +19,7 @@ import { CopyIt } from "../copy";
 import { asked, keeps, openness, useHere } from "../data";
 import { moment, some } from "../files/words";
 import { mayOf, NewKey, shared, useKeys } from "../keys";
+import { endKey } from "../older";
 import { useChange, type Kept } from "./change";
 import { OldFiles } from "./old-files";
 import { Is, Sure } from "./parts";
@@ -89,7 +91,7 @@ function Keys({ kept }: { kept: Kept }) {
   const used = (at: number | null) => (at ? `Used ${agoMs(at)}` : "Never used");
   return (
     <>
-      <Setting name="S3 keys" hint="An app or a tool that speaks S3 opens this bucket with one. A link an app signs with a key stops with it.">
+      {!notOpen(heard.error) && <Setting name="S3 keys" hint="An app or a tool that speaks S3 opens this bucket with one. A link an app signs with a key stops with it.">
         {heard.value ? (
           (keys.length > 0 || others > 0) && (
             <Lines>
@@ -100,7 +102,7 @@ function Keys({ kept }: { kept: Kept }) {
                     <b data-wide>{k.name}</b>
                     <span data-wide className="bs-below">{used(k.last_used_at)}. What uses it stops working.</span>
                     <span className="ls-gap" />
-                    <Sure no={() => setGoing("")} keep="Keep it" yes="Delete key" go={() => void kept.save(() => asked(storageApi.endBucketKey(b.name, k.id)).then(heard.again), { say: `${k.name} doesn't work any more` })} />
+                    <Sure no={() => setGoing("")} keep="Keep it" yes="Delete key" go={() => void kept.save(() => endKey(b.name, k.id).then(heard.again), { say: `${k.name} doesn't work any more` })} />
                   </Line>
                 ) : (
                   <Line key={k.id} label={"Delete key " + k.name} remove={can.manage ? () => setGoing(k.id) : undefined}>
@@ -126,7 +128,7 @@ function Keys({ kept }: { kept: Kept }) {
           <Unread of={heard} what="its keys" />
         )}
         {can.contents && (making ? <NewKey close={() => make(false)} /> : <AddButton onClick={() => make(true)}>New key</AddButton>)}
-      </Setting>
+      </Setting>}
       {(roles.length > 0 || other_roles > 0 || policies > 0) && (
         <Setting name="Roles and policies" hint="They name this bucket. Whoever runs this roll makes and ends them.">
           <Lines>

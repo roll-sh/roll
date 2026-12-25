@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, FolderInput, Undo2 } from "lucide-react";
+import { confirmAction } from "@/components/confirm-dialog";
 import { formatBytes } from "@/lib/roll-api";
 import { storageApi, type Bucket, type FileMove, type Hidden } from "@/lib/storage-api";
 import { useOpenCard } from "../../open";
 import { Failed, Say, Wait } from "../../states";
-import { asked, why } from "../data";
+import { asked, isOlder, why } from "../data";
 import { nameOf, within } from "../folder";
 import { bringBack, Halfway, type Window } from "./doing";
 import { together, type Gone, type Together } from "./gone";
@@ -19,6 +20,22 @@ const looks = 5;
 const named = 12;
 /** Files of one folder shown when it's opened. */
 const shown = 200;
+
+/** One file, the way a server from before does it. Gives back what to say, or nothing when it was left. */
+async function takeBack(b: Bucket, g: Gone): Promise<string | undefined> {
+  const [name, folder] = [nameOf(g.path), nameOf(within(g.path)) || b.name];
+  if (g.until === undefined) {
+    // Only the note that it was deleted goes: what's under it is the file again.
+    await asked(storageApi.deleteObject(b.name, g.path, g.key.slice(g.path.length + 1)));
+    return `${name} is back in ${folder}`;
+  }
+  if (!b.versioning) {
+    const newer = await asked(storageApi.object(b.name, g.path)).catch((e) => ((e as { status?: number }).status === 404 ? null : Promise.reject(e)));
+    if (newer && !(await confirmAction(`Bring back ${name}? A newer file has that name now, and ${b.recover_days ? "goes to the trash" : "is gone for good"}.`, { action: "Bring it back", keep: "Leave it", danger: !b.recover_days }))) return undefined;
+  }
+  await asked(storageApi.restore(b.name, g.path, g.at));
+  return b.versioning ? `${name} is back among its versions` : `${name} is back in ${folder}`;
+}
 
 /** What was deleted, for as long as the bucket keeps it. */
 export function Trash({ bucket: b, find, look, looked, ended, back, moves, moveBack }: { bucket: Bucket; find: string; /** Opens the older versions of one that has them. */ look: (path: string) => void; looked: string | null; /** Goes up when some of those were deleted. */ ended: number; back: (say: string) => void; moves: readonly FileMove[] | null; /** Not while something is being moved. */ moveBack?: (id: string) => Promise<void> }) {
@@ -101,6 +118,11 @@ export function Trash({ bucket: b, find, look, looked, ended, back, moves, moveB
   };
   const one = (g: Gone) => {
     say({});
+    if (isOlder())
+      return void takeBack(b, g).then(
+        async (said) => said && (await read(null), back(said)),
+        (e) => say({ wrong: why(e) }),
+      );
     // One that was written over takes the place of the newer one, which is here then.
     const is = `${nameOf(g.path)} is back in ${nameOf(within(g.path)) || b.name}`;
     const run = g.replaced
@@ -149,7 +171,7 @@ export function Trash({ bucket: b, find, look, looked, ended, back, moves, moveB
         {g.replaced ? "Replaced" : "Deleted"} {when(g.at)}
       </span>
       <span className="bx-until">{g.until !== undefined && `Gone ${when(g.until)}`}</span>
-      {can.change && (
+      {(isOlder() && g.until === undefined ? can.manage : can.change) && (
         <button className="rp-place" disabled={!!going} onClick={() => one(g)} title={g.replaced ? "The file that has this name now goes to the trash" : undefined}>
           <Undo2 />
           Bring back
@@ -179,7 +201,7 @@ export function Trash({ bucket: b, find, look, looked, ended, back, moves, moveB
           <span className="bx-size">{formatBytes(t.bytes)}</span>
           <span className="bx-changed">Deleted {when(t.to)}</span>
           <span className="bx-until">{last < Infinity && `Gone ${when(last)}`}</span>
-          {can.change && (
+          {can.change && !isOlder() && (
             <button className="rp-place" disabled={!!going} onClick={() => void many(t.files, nameOf(home), t.files, [{ prefix: t.folder, since: t.from, until: t.to }])}>
               <Undo2 />
               {going?.of === t.files ? `${going.n.toLocaleString("en-US")} back` : "Bring back"}
@@ -201,7 +223,7 @@ export function Trash({ bucket: b, find, look, looked, ended, back, moves, moveB
           {versioned && " A file whose older versions are still there stays until those are deleted too. Press its name to see them."}
           {bin.hidden.objects > 0 && ` ${some(bin.hidden.objects, "file")} from private folders ${bin.hidden.objects === 1 ? "isn't" : "aren't"} listed.`}
         </span>
-        {can.change && all.length > 1 && (
+        {can.change && all.length > 1 && !isOlder() && (
           <button
             className="rp-place"
             disabled={!!going}

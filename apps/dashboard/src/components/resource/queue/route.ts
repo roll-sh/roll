@@ -17,6 +17,8 @@ export function fits(pattern: string, key: string): boolean {
 }
 /** How an exchange chooses. One that waits first says it in its arguments. */
 export const kindOf = (x: Pick<Exchange, "type" | "arguments">) => (x.type === "x-delayed-message" ? String(x.arguments["x-delayed-type"] ?? "direct") : x.type);
+/** What a route is listed as. Only some kinds take everything where it has no key. */
+export const keyOf = (b: Binding, x?: Pick<Exchange, "type" | "arguments">) => b.routing_key || (Object.keys(b.arguments).length ? "By headers" : x && ["fanout", "headers"].includes(kindOf(x)) ? "Everything" : "No key");
 export const takes = (kind: string, b: Binding, key: string) => (kind === "fanout" ? true : kind === "topic" ? fits(b.routing_key, key) : kind === "direct" ? b.routing_key === key : false);
 
 export type Lands = {

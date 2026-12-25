@@ -10,6 +10,7 @@ import { useRunsRoll } from "@/lib/runs-roll";
 import { agoMs, type AccessKey, type CreatedKey } from "@/lib/storage-api";
 import { AppShell } from "../../app-shell";
 import { as, Chart, type Follow, type Reading } from "../../resource/chart";
+import { Acting } from "../../resource/bucket/acting";
 import { seriesOf, spans, type Span } from "../../resource/bucket/data";
 import { DamagedBeside } from "../../resource/bucket/damaged";
 import { Face } from "../../resource/face";
@@ -64,6 +65,7 @@ export function AllStorage() {
     <AppShell bleed ownHeader crumb="All of storage">
       <div className="rp-page sa" style={{ "--kind": "var(--kind-bucket)" } as CSSProperties}>
         <Top count={rows?.length} />
+        <Acting />
         <div className="rp-room">
           <div className="rp-body">
             {refused ? (

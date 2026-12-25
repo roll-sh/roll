@@ -163,13 +163,3 @@ export function parseHeaders(text: string): Record<string, string> | string {
   }
   return out;
 }
-
-/** An answer's body as the panel shows it: JSON indented when it says it's JSON and came whole, else as it came. */
-export function shownBody(headers: Record<string, string>, body: string, truncated: boolean): string {
-  if (truncated || !/\bjson\b/i.test(headers["content-type"] ?? "")) return body;
-  try {
-    return JSON.stringify(JSON.parse(body), null, 2);
-  } catch {
-    return body;
-  }
-}

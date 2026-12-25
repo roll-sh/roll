@@ -65,7 +65,7 @@ export function Settings() {
               <>
                 <OfThis>
                   <Protected kept={kept} />
-                  <WhoCan name="See keys and values, use the console and get its password" others="its memory, its numbers and what kinds of keys it holds" />
+                  <WhoCan name="Get its password" />
                 </OfThis>
                 <AppsThatCan />
                 <OfThis>
@@ -267,7 +267,7 @@ function Protected({ kept }: { kept: Kept }) {
     <>
       <Setting
         name="Protected"
-        hint={db.protected ? "Only admins see its keys and values, get its password and change it." : "Developers see its keys and values, get its password and change it too."}
+        hint={db.protected ? "Only admins get its password and change it." : "Developers get its password and change it too."}
         control={
           <Switch
             checked={db.protected}
@@ -275,7 +275,7 @@ function Protected({ kept }: { kept: Kept }) {
             aria-label="Protected"
             onCheckedChange={async (v) => {
               if (v) return ask(true);
-              if (await confirmAction(`Open ${db.name} to developers? They see its keys and values, get its password and can change it.`, { action: "Open it", danger: false })) change({ protected: false }, `Developers can open ${db.name} now`);
+              if (await confirmAction(`Open ${db.name} to developers? They get its password and can change it.`, { action: "Open it", danger: false })) change({ protected: false }, `Developers can change ${db.name} now`);
             }}
           />
         }
@@ -295,11 +295,11 @@ function ProtectingIt({ open, close, kept, again }: { open: boolean; close: () =
       async () => {
         await change({ protected: true });
         await along(true);
-        // After it, so nobody who may not open it any more can look the new one up.
+        // After it, so nobody who may not have it any more can look the new one up.
         if (renew) await newPassword(db.id, cut).catch((e: Error) => Promise.reject(reworded(e, `It's protected. ${e.message}`)));
         await again();
       },
-      renew ? { say: `Only admins open ${db.name} now, with a new password. Connect has it` } : { say: `Only admins open ${db.name} now`, undo: () => change({ protected: false }).then(() => along(false)).then(again) },
+      renew ? { say: `Only admins get its password and change ${db.name} now. The password is new, and Connect has it` } : { say: `Only admins get its password and change ${db.name} now`, undo: () => change({ protected: false }).then(() => along(false)).then(again) },
     );
   };
   return (

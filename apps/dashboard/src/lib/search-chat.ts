@@ -533,24 +533,11 @@ hits.forEach((hit, i) => console.log(\`[\${i + 1}] \${hit._index}/\${hit._id}\`)
 
 /** What "view code" offers for a saved profile: its `_answer` route, or the OpenAI SDK. */
 export type ProfileCode = "answer" | "openai";
-export const PROFILE_CODES: ProfileCode[] = ["answer", "openai"];
 
 /** A profile name from an index's: lowercase letters, digits, `-`, `_` and `.`. */
 export function profileName(index: string): string {
   const name = index.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 128);
   return name || "chat";
-}
-
-/** The `PUT /_roll/chat/{name}` body that answers from `index` with this tab's endpoint. */
-export function profileBody(index: string, inferenceId: string, instructions: string, fields: SourceFields): Record<string, unknown> {
-  const shown = fields.title ? [fields.title] : [];
-  return {
-    index,
-    inference_id: inferenceId,
-    instructions: instructions.trim(),
-    context: { fields: shown, max_sources: MAX_SOURCES, max_context_tokens: MAX_CONTEXT_TOKENS },
-    max_output_tokens: MAX_OUTPUT_TOKENS,
-  };
 }
 
 /**

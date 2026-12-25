@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import type { Metrics, RouteStat, SloReport, SplitStat } from "@/lib/apps-api";
-import { failing, oddOne, sayDisk, sayGoal, sayRoutes, pathOf, sameRoute, seriesOf, sortRoutes, visitsOf } from "./figures";
+import { failing, oddOne, sayDisk, sayGoal, sayRoutes, pathOf, sameRoute, sortRoutes, visitsOf } from "./figures";
+import { seriesOf } from "./minutes";
 
 const route = (method: string, path: string, requests: number, p95_ms: number, errors = 0) => ({ method, route: path, requests, errors, client_errors: 0, p50_ms: 10, p95_ms, max_ms: p95_ms }) as RouteStat;
 
@@ -34,7 +35,7 @@ test("an instance stands out beside others, by its time or by failing alone", ()
   expect(oddOne([one("a", 190), one("b", 9000, 0, 3)])).toBeUndefined();
 });
 
-test("what wasn't measured isn't a 0", () => {
+test("what wasn't measured isn't a 0, and a minute that isn't over isn't a low one", () => {
   const m = { step: 1, minutes: [10, 11, 12], requests: [60, 0, 0], errors: [0, 0, 0], p50_ms: [1, 0, 0], p95_ms: [2, 0, 0], p99_ms: [3, 0, 0], cpu: [1, 1, 0], memory_bytes: [1, 1, 0], instances: [1, 1, 0], cold_starts: [0, 0, 0], cold_start_ms: [0, 0, 0], egress_bytes: [0, 0, 0], over_capacity: [0, 0, 0] } as unknown as Metrics;
   const { awake, series, totals } = seriesOf(m);
   expect(awake).toEqual([1, 1, 0]);
@@ -42,6 +43,12 @@ test("what wasn't measured isn't a 0", () => {
   expect(series.latency_p99_ms).toEqual([3, null, null]);
   expect(series.cold_start_p95_ms).toEqual([null, null, null]);
   expect(totals.cold_start_p95_ms).toBeNull();
+  const live = seriesOf({ ...m, requests: [60, 60, 3], instances: [1, 1, 1], memory_bytes: [0, 512, 512] });
+  expect([live.series.requests, live.series.memory_bytes, live.series.cpu_cores]).toEqual([[1, 1, null], [null, 512, 512], [null, 1, 0]]);
+  // Down, it's asked and nothing runs.
+  expect(seriesOf({ ...m, requests: [60, 60, 0], instances: [1, 0, 0] })).toMatchObject({ awake: [1, 0, 0], series: { requests: [1, 1, null] } });
+  // One that's over ends where it ended.
+  expect(seriesOf({ ...m, requests: [60, 60, 3] }, { to: 12 * 60 })).toMatchObject({ to: 720, series: { requests: [1, 1] } });
 });
 
 test("visitors end with the last whole step: the one that begins now has nobody in it yet", () => {

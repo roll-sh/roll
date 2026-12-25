@@ -96,7 +96,7 @@ export interface RedisDb extends RedisConnection, RedisSettings {
   parent_id: string | null;
   parent_at: number | null;
   created_at: number;
-  /** Changed, and its password read, only by its workspace project's admins (docs/members.md); a developer reaches it while it's false. A branch starts as its parent is. */
+  /** Changed, and its password read, only by its workspace project's admins (docs/members.md); a developer reaches it while it's false. A branch starts open. */
   protected: boolean;
   status: RedisStatus;
   replicas: RedisReplica[];
@@ -252,24 +252,7 @@ export function formatDuration(s: number) {
   return `${s}s`;
 }
 
-/** Elapsed seconds, e.g. `47s`, `1m 47s`, `2h 5m`. */
-export function formatElapsed(s: number) {
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-}
-
 export { formatCount } from "./format-count";
-
-/** Hide the password in a `redis://` URL. */
-export function maskRedisUrl(url: string) {
-  return url.replace(/^(rediss?:\/\/[^:]*:)[^@]+@/, "$1••••••••@");
-}
-
-export function maskToken(token: string) {
-  const i = token.indexOf("_", token.indexOf("_") + 1);
-  return i > 0 ? `${token.slice(0, i + 1)}••••••••` : "••••••••";
-}
 
 // ---------------------------------------------------------------------------------------------
 // Data API (Upstash REST protocol). Replies are requested as raw RESP2 so the console can show

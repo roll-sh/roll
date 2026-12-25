@@ -1,3 +1,4 @@
+import { openHref } from "@/components/resource/address";
 import { HorizonMark } from "@roll/brand";
 import { ArrowLeft, Database, ExternalLink, GitMergeConflict, ListOrdered, MemoryStick, MessageSquare, Trash2, X } from "lucide-react";
 import { usePollLoop } from "@/lib/use-poll-loop";
@@ -1212,7 +1213,7 @@ function PreviewPart({ change, busy, run, writer }: { change: Change; busy: stri
               {p.redis && (
                 <li className="flex items-center gap-2">
                   <MemoryStick className="size-3.5 text-subtle" />
-                  <Link href={`/dashboard/redis/${p.redis.db_id}`} className="font-mono hover:text-fg">
+                  <Link href={openHref(`redis:${p.redis.db_id}`)} className="font-mono hover:text-fg">
                     {p.redis.db_id}
                   </Link>
                   <span className="text-subtle">Redis branch</span>

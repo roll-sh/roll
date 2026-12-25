@@ -1,3 +1,4 @@
+import { openHref } from "@/components/resource/address";
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, formatMs, isOperatorOnly, PRODUCTION, type Metrics, type Service } from "@/lib/apps-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -161,7 +162,7 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
             {rows.map((r) => {
               const name = (
                 <>
-                  <Link href={`/dashboard/apps/${encodeURIComponent(r.id)}?env=${encodeURIComponent(envName)}&tab=metrics`} className="font-medium break-words hover:text-accent">
+                  <Link href={openHref(`service:${r.id}`, { place: "numbers", env: envName })} className="font-medium break-words hover:text-accent">
                     {r.name}
                   </Link>
                   {r.failed && <span className="ml-2 text-[11.5px] text-danger">{r.failed}</span>}

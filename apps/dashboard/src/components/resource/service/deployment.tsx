@@ -133,6 +133,8 @@ function Why({ desk, d }: { desk: Desk; d: Deployment }) {
   const [says, setSays] = useState<Explanation>();
   const [asking, setAsking] = useState(false);
   const { why, fix } = whyFailed(d);
+  // The model that reads it is the one of a repository's owner.
+  const explains = d.explainable ?? app.service.value?.source.kind === "repo";
   const ask = async (again: boolean) => {
     setAsking(true);
     try {
@@ -168,7 +170,7 @@ function Why({ desk, d }: { desk: Desk; d: Deployment }) {
         <Button data-main="" onClick={() => visit("logs", { show: "build", item: d.id })}>
           See the build
         </Button>
-        {d.explainable && rights.deploy && (
+        {explains && rights.deploy && (
           <Button disabled={asking} title="The model of the repository's owner reads the error and the build" onClick={() => void ask(!!says)}>
             {asking ? "Reading the build…" : says ? "Ask again" : "Ask why it failed"}
           </Button>

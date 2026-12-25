@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { RedisKey, RedisReply } from "@/lib/redis-api";
 import { CopyButton } from "../copy";
 import { Button } from "../states";
-import { run, useRedis, why } from "./data";
+import { asClient, run, useRedis, why } from "./data";
 import { bytes, laidOut, partOfAll, types } from "./words";
 
 const PAGE = 100;
@@ -26,7 +26,7 @@ const entries: Record<string, readonly [command: string, one: string]> = {
 
 /** A page of what a key holds, by one command of its type. */
 async function read(id: string, { key, type }: RedisKey, next?: string): Promise<Part> {
-  const ask = (...command: string[]) => run(id, command);
+  const ask = (...command: string[]) => asClient(id, command);
   const from = Number(next ?? 0);
   const count = String(PAGE);
   switch (type) {
@@ -121,8 +121,8 @@ export function Value({ of, changed }: { of: RedisKey; changed: () => void }) {
     );
   const cut = length > LONG;
   const nice = cut ? null : laidOut(text);
-  // What isn't text came with characters in the place of its bytes, and saving would lose them.
-  const plain = !cut && !text.includes("\uFFFD");
+  // What isn't text came with something else in the place of its bytes, and saving would lose them.
+  const plain = !cut && new TextEncoder().encode(text).length === length;
   if (typed !== undefined)
     return (
       <form

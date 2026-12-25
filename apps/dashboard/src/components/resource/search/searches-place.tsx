@@ -213,7 +213,7 @@ function Kept({ a, list, words, one, open, index }: { a: SearchAnalytics; list: 
           </Folded>
         )}
         <p className="se-under-words">
-          {words ? recorded : can.contents ? "" : <>Only people who may open what&apos;s stored see the words. <AskAdmins environment={markOf(c)} /></>}
+          {words ? recorded : can.contents ? "" : <>The words are hidden from you. <AskAdmins environment={markOf(c)} /></>}
         </p>
       </section>
       <section>

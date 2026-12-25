@@ -9,7 +9,6 @@ import { Unreachable } from "@/lib/roll-api";
 import { ago } from "@/lib/time";
 import { usePageAddress } from "../address";
 import { useOpenCard } from "../open";
-import { opensPage } from "../page";
 import { Button } from "../states";
 import { Agents } from "./agents";
 import { addPull, changePull, type App, type Deploy, type Pull, type Repository } from "./data";
@@ -103,7 +102,7 @@ export function Overview({ repo, all, apps, deploys, usual, is, writes }: Props)
         landings={landings}
         red={red && { ...red, checks: broken!.checks }}
         lanes={lanes}
-        appHref={(id) => (opensPage("service") ? link({ card: "service:" + id, range: null, to: null }) : `/dashboard/apps/${id}`)}
+        appHref={(id) => link({ card: "service:" + id, range: null, to: null })}
         queue={queue}
         span={span}
         end={end}

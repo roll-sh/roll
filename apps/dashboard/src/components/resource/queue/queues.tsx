@@ -16,7 +16,7 @@ import { LastMinutes } from "./lately";
 import { Messages } from "./messages";
 import { NewQueue } from "./new-queue";
 import { NoReader } from "./reader";
-import { failsTo } from "./route";
+import { failsTo, keyOf } from "./route";
 import { NewRoute, useUnbind } from "./routing";
 import { Send } from "./send";
 import { failedFrom, keptFor, listOf, many, nameOfClient, ranked, rate, standing, type Stands } from "./words";
@@ -199,8 +199,10 @@ function ReadBy({ q }: { q: Whole }) {
 
 /** What's routed to it. Its own name is always one. */
 function Gets({ q, again }: { q: Whole; again: () => Promise<void> }) {
+  const { id, awake } = useOpenHost();
   const may = useMay();
   const unbind = useUnbind(again);
+  const exchanges = useExchanges(id, awake).value;
   const [all, show] = useState(false);
   const own = q.bindings.filter((b) => b.source);
   const list = all ? own : own.slice(0, few);
@@ -215,7 +217,7 @@ function Gets({ q, again }: { q: Whole; again: () => Promise<void> }) {
           {list.map((b) => (
             <li key={`${b.source} ${b.routing_key} ${JSON.stringify(b.arguments)}`}>
               <div>
-                <strong>{b.routing_key || "Everything"}</strong>
+                <strong>{keyOf(b, exchanges?.find((x) => x.name === b.source))}</strong>
                 <span>
                   from <To change={{ place: "routing", item: b.source }}>{b.source}</To>
                 </span>

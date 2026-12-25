@@ -1,8 +1,9 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { QueueList } from "@/components/queues/queue-list";
-import { pageHead } from "@/lib/head";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
+/** Its address before a queue host was a card's page: roll's MCP server still gives it. */
 export const Route = createFileRoute("/dashboard/queues/queues/")({
-  head: () => pageHead({ title: "Queue list · Queues" }),
-  component: QueueList,
+  beforeLoad: async ({ search }) => {
+    const { vhost } = search as { vhost?: unknown };
+    throw redirect({ href: vhost ? (await import("@/components/resource/address")).openHref(`queue:${vhost}`, { place: "queues" }) : "/dashboard", replace: true });
+  },
 });

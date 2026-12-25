@@ -331,25 +331,3 @@ export function simulateResults(docs: Record<string, unknown>[], r: { docs?: { p
     return { input, steps, output: error ? undefined : output, error };
   });
 }
-
-// --- Indices' pipelines ------------------------------------------------------------------------
-
-/** Each pipeline's indices, from every index's `index.default_pipeline` and `index.final_pipeline`. */
-export function pipelineUsers(settings: Record<string, { settings?: { index?: { default_pipeline?: string; final_pipeline?: string } } }>): Record<string, { index: string; as: "default" | "final" }[]> {
-  const out: Record<string, { index: string; as: "default" | "final" }[]> = {};
-  for (const [index, s] of Object.entries(settings)) {
-    const i = s.settings?.index;
-    if (i?.default_pipeline && i.default_pipeline !== "_none") (out[i.default_pipeline] ??= []).push({ index, as: "default" });
-    if (i?.final_pipeline && i.final_pipeline !== "_none") (out[i.final_pipeline] ??= []).push({ index, as: "final" });
-  }
-  for (const list of Object.values(out)) list.sort((a, b) => a.index.localeCompare(b.index));
-  return out;
-}
-
-/** Same rule as Elasticsearch's pipeline ids: anything but blank or whitespace. */
-export function pipelineIdProblem(id: string, existing: string[]): string | null {
-  if (!id.trim()) return "Name the pipeline.";
-  if (/\s/.test(id)) return "A pipeline's name has no spaces.";
-  if (existing.includes(id)) return `${id} exists already.`;
-  return null;
-}
