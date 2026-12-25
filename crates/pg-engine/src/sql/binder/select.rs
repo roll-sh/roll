@@ -3042,7 +3042,7 @@ impl Binder<'_, '_> {
             && nd_keys.iter().any(|k| {
                 matches!(k, Expr::Call(d, ..) if d.name == super::INDETERMINATE_HASH)
                     || (!self.deparse
-                        && k.ty().holds_composite()
+                        && k.ty().own_order()
                         && crate::types::collation::for_type(&self.cat, &k.ty()).is_some_and(|c| !c.deterministic))
             })
         {

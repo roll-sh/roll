@@ -815,6 +815,10 @@ pub struct PartLevel {
     pub siblings: Vec<crate::catalog::PartBound>,
     /// The key's collations (`catalog::partition::key_collations`).
     pub colls: Vec<Option<Arc<crate::types::collation::Collation>>>,
+    /// Its partitions are in the order builds before gave the key, not in the key type's
+    /// (`Catalog::partition_old_order`): no comparison prunes them, they aren't in the key's
+    /// order one after the other, and equal keys may be in two of them.
+    pub old_order: bool,
     /// When a hash key column's operator class has a made support function: the key as
     /// clauses name it (before hashing), for pruning.
     pub raw: Option<Arc<RawPartKey>>,

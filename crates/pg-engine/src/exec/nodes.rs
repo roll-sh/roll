@@ -1168,6 +1168,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             base: Some(open(base, ctx)?),
             recursive: recursive.clone(),
             all: *all,
+            norms: if *all { Vec::new() } else { output_norms(base, ctx) },
             seen: HashMap::default(),
             working: Vec::new(),
             produced: None,
@@ -6581,14 +6582,26 @@ impl Node for DistinctNode {
             };
             // (Whole rows compare as their columns do: bpchar without trailing spaces, a
             // column under a nondeterministic collation by what it finds equal.)
-            let colls: Vec<Option<Arc<crate::types::collation::Collation>>> = match self.nondet.is_empty() {
+            let types = row_types(&input);
+            let colls: Vec<Option<Arc<crate::types::collation::Collation>>> = match self.nondet.is_empty() && !types.iter().any(|t| t.own_order()) {
                 true => Vec::new(),
                 false => {
                     let cat = ctx.catalog();
-                    self.nondet.iter().map(|n| n.as_deref().and_then(|n| crate::types::collation::by_name(&cat, n))).collect()
+                    types
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            let n = self.nondet.get(i).and_then(|n| n.as_deref());
+                            match t.own_order() {
+                                true if t.collatable() => super::agg::string_order(&cat, n, t),
+                                true => crate::types::collation::for_type(&cat, t).filter(|c| !c.deterministic),
+                                false => n.and_then(|n| crate::types::collation::by_name(&cat, n)),
+                            }
+                        })
+                        .collect()
                 }
             };
-            let norms: Vec<Option<super::agg::KeyNorm>> = row_types(&input)
+            let norms: Vec<Option<super::agg::KeyNorm>> = types
                 .iter()
                 .enumerate()
                 .map(|(i, t)| {
@@ -7490,13 +7503,16 @@ impl SetOpNode {
         // aren't known, and its bpchar columns were then grouped with their trailing spaces.)
         let types = self.col_types();
         let width = types.len().max(self.nondet.len());
-        let cat = (!self.nondet.is_empty() || types.iter().any(|t| t.holds_composite())).then(|| ctx.catalog());
+        let cat = (!self.nondet.is_empty() || types.iter().any(|t| t.own_order())).then(|| ctx.catalog());
         (0..width)
             .map(|i| {
                 let c = match (&cat, self.nondet.get(i), types.get(i)) {
-                    (Some(cat), Some(Some(n)), _) => crate::types::collation::by_name(cat, n),
+                    (Some(cat), Some(Some(n)), t) => match t {
+                        Some(t) if t.own_order() => super::agg::string_order(cat, Some(n), t),
+                        _ => crate::types::collation::by_name(cat, n),
+                    },
                     // (Composites with fields under nondeterministic collations.)
-                    (Some(cat), _, Some(t)) if t.holds_composite() => {
+                    (Some(cat), _, Some(t)) if t.own_order() => {
                         crate::types::collation::for_type(cat, t).filter(|c| !c.deterministic)
                     }
                     _ => None,
@@ -11666,6 +11682,32 @@ impl Drop for CteScanNode {
     }
 }
 
+/// What makes equal values of the output columns of `plan` the same bytes: bpchar without
+/// trailing spaces, a nondeterministic collation's, a type's own (`collation::for_type`). Empty
+/// when every column's are.
+fn output_norms(plan: &Plan, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> {
+    use super::agg::KeyNorm;
+    let types = crate::sql::paths::analyzejoins::col_types(plan);
+    if !types.iter().any(|t| t.collatable() || t.own_order()) {
+        return Vec::new();
+    }
+    let cat = ctx.catalog();
+    let norms: Vec<_> = (types.iter().enumerate())
+        .map(|(i, t)| {
+            let c = match t.collatable() {
+                true => super::agg::string_order(&cat, crate::sql::binder::optimize::output_collation(plan, i).as_deref(), t),
+                false => crate::types::collation::for_type(&cat, t),
+            }
+            .filter(|c| !c.deterministic);
+            match t {
+                crate::types::DataType::Bpchar(_) => Some(KeyNorm::Bpchar(c)),
+                _ => c.map(KeyNorm::Coll),
+            }
+        })
+        .collect();
+    if norms.iter().any(Option::is_some) { norms } else { Vec::new() }
+}
+
 /// WITH RECURSIVE: the base rows, then one iteration of the recursive term at a time over the
 /// previous iteration's rows, until an iteration adds nothing.
 struct RecursiveNode {
@@ -11673,7 +11715,9 @@ struct RecursiveNode {
     base: Option<BoxNode>,
     recursive: Arc<Plan>,
     all: bool,
-    /// UNION (not ALL): rows already returned.
+    /// How the columns' equal values are made the same (`output_norms`); empty when they are.
+    norms: Vec<Option<super::agg::KeyNorm>>,
+    /// UNION (not ALL): rows already returned, as the columns' types compare them.
     seen: HashMap<Row, ()>,
     /// The next iteration's working table.
     working: Vec<Row>,
@@ -11724,10 +11768,16 @@ impl RecursiveNode {
     /// Keep a new row (UNION drops duplicates); it joins the next working table.
     fn keep(&mut self, r: Row, ctx: &ExecCtx) -> Option<Row> {
         if !self.all {
-            if self.seen.contains_key(&r) {
-                return None;
+            if !self.norms.is_empty() {
+                if self.seen.insert(super::agg::group_key(&r, &self.norms), ()).is_some() {
+                    return None;
+                }
+            } else {
+                if self.seen.contains_key(&r) {
+                    return None;
+                }
+                self.seen.insert(r.clone(), ());
             }
-            self.seen.insert(r.clone(), ());
         }
         if let Some(a) = self.acct.as_deref_mut() {
             let t = usize::from(a.started);

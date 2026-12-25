@@ -1147,6 +1147,28 @@ pub(crate) fn row_tid(t: &Table, key: &[u8], ctx: &ExecCtx) -> (u32, u16) {
     }
 }
 
+/// How many rows of `leaf` the bounds of the partition of `parent` it is in (or is) don't hold,
+/// as the key's type compares: for the index key format 5 upgrade
+/// (`Engine::check_partition_order`).
+pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> Result<u64> {
+    let levels = crate::sql::binder::Binder::new(ctx, Vec::new()).partition_levels(leaf, None)?;
+    let Some(level) = levels.iter().flat_map(|l| l.iter()).find(|l| l.parent.oid == parent) else {
+        return Ok(0);
+    };
+    let start = index_prefix(leaf.oid, 0);
+    let mut n = 0;
+    let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+    for r in rows {
+        ctx.check()?;
+        let row = decode_table_row(leaf, &r?.1)?;
+        let fits = crate::sql::binder::partition::check_levels(std::slice::from_ref(level), &mut |key| {
+            key.iter().map(|e| crate::sql::expr::eval(e, &row, ctx)).collect()
+        })?;
+        n += u64::from(!fits);
+    }
+    Ok(n)
+}
+
 /// A committed row (or one this transaction wrote) other than `own` with the unique key.
 pub(crate) fn committed_conflict(
     t: &Table,
@@ -2346,7 +2368,7 @@ fn period_agg(
     let Some(rt) = cols.last().and_then(|c| period_type(&parent.columns[*c].ty)) else {
         return Ok(None);
     };
-    let _coll = crate::types::range::under(rt.coll());
+    let _coll = crate::types::range::under(crate::types::collation::for_type(&ctx.catalog(), &parent.columns[*cols.last().unwrap_or(&0)].ty));
     let mut all = Vec::new();
     let mut any = false;
     for (leaf, lcols, rows) in scan_tree(parent, cols, &key, &types, ctx, false)? {
@@ -2449,7 +2471,7 @@ fn fk_parent_period(
     let Some(rt) = period_type(&t.columns[ref_columns[n - 1]].ty) else {
         return Ok(());
     };
-    let _coll = crate::types::range::under(rt.coll());
+    let _coll = crate::types::range::under(crate::types::collation::for_type(&cat, &t.columns[ref_columns[n - 1]].ty));
     let old_period = &oldvals[n - 1];
     let from = column_types(t, ref_columns);
     let mut replacement = None;
@@ -2919,16 +2941,11 @@ fn ri_colls(
     ctx: &ExecCtx,
 ) -> Option<Vec<Option<Arc<crate::types::collation::Collation>>>> {
     let cat = ctx.catalog();
-    if cat.collations.values().all(|d| d.deterministic) {
+    let own = |c: &usize| t.columns.get(*c).is_some_and(|c| c.ty.own_order());
+    if cat.collations.values().all(|d| d.deterministic) && !cols.iter().any(own) {
         return None;
     }
-    let v: Vec<_> = cols
-        .iter()
-        .map(|c| {
-            let name = t.columns.get(*c)?.collation.clone()?;
-            crate::types::collation::by_name(&cat, &name).filter(|k| !k.deterministic)
-        })
-        .collect();
+    let v: Vec<_> = cols.iter().map(|c| crate::types::collation::equality(&cat, t.columns.get(*c)?)).collect();
     v.iter().any(Option::is_some).then_some(v)
 }
 

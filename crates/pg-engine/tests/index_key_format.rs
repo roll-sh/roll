@@ -374,3 +374,164 @@ fn a_unique_index_its_new_keys_find_duplicates_in_is_left_invalid() {
     assert_eq!(rows(&mut s, valid), ["Bool(true)"]);
     assert_eq!(s.query("INSERT INTO n VALUES (3, 'Abc')").unwrap_err().code, "23505");
 }
+
+/// A process killed half way through an upgrade: `half_an_upgrade` below runs this test binary
+/// again for this one, with the directory in the environment. It dies after three indexes, no
+/// destructor run.
+#[test]
+fn dies_half_way_through_an_upgrade() {
+    let Ok(dir) = std::env::var("ROLL_TEST_HALF_UPGRADE") else { return };
+    let engine = open(dir.as_ref());
+    pg_engine::engine::INDEX_UPGRADE_STOP.store(3, std::sync::atomic::Ordering::Relaxed);
+    let stopped = engine.connect(2, "postgres", "postgres", "t").err();
+    if stopped.is_some_and(|e| e.message == "the index key upgrade was stopped") {
+        std::process::abort();
+    }
+}
+
+fn half_an_upgrade(dir: &std::path::Path) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["dies_half_way_through_an_upgrade", "--exact"])
+        .env("ROLL_TEST_HALF_UPGRADE", dir)
+        .output()
+        .unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(out.status.signal(), Some(6), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// Format 5: enum labels, bare and inside a composite, an array or a range, are keyed in the
+/// type's order, bpchar values inside another type without trailing spaces, jsonb in jsonb_cmp's
+/// order. The indexes with such keys, and only those, are rebuilt when the database is first
+/// opened, again when that was killed half way; a value added to the type later sorts between
+/// its neighbours in them as they are.
+#[test]
+fn enum_nested_and_jsonb_index_keys_are_upgraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let off = "SET enable_seqscan = off; SET enable_sort = off; SET enable_bitmapscan = off";
+    let order = |s: &mut Session, k: &str| {
+        let q = format!("SELECT id FROM t ORDER BY {k}, id");
+        rows(s, &q).join(" ").replace("Int4(", "").replace(')', "")
+    };
+    let keys = ["e", "c", "a", "r", "j", "(j -> 'k')", "b"];
+    let all = |s: &mut Session| keys.iter().map(|k| order(s, k)).collect::<Vec<_>>();
+    let expected = {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query(
+            "CREATE TYPE e AS ENUM ('z', 'm', 'a'); CREATE TYPE c AS (x e, y int); \
+             CREATE TYPE r AS RANGE (subtype = e); CREATE TYPE b AS (x bpchar); \
+             CREATE TABLE t (id int, e e, c c, a e[], r r, j jsonb, b b, n int, s text); \
+             INSERT INTO t VALUES (1, 'a', ROW('a', 1), '{a}', '[a,a]', '{\"k\": [1, 2]}', ROW('b'), 1, 'x'), \
+               (2, 'z', ROW('z', 2), '{z,a}', '[z,a]', '{\"k\": \"b\"}', ROW(E'a\\t'), 2, 'y'), \
+               (3, 'm', ROW('z', 1), '{z,m}', '[z,m)', '{\"k\": 10}', ROW('a '), 3, 'w'), \
+               (4, 'z', ROW('m', 0), '{m}', '[m,a)', '{\"k\": 9}', ROW('c'), 4, 'v'); \
+             CREATE INDEX t_e ON t (e, id); CREATE INDEX t_c ON t (c, id); CREATE INDEX t_a ON t (a, id); \
+             CREATE INDEX t_r ON t (r, id); CREATE INDEX t_j ON t (j, id); CREATE INDEX t_jk ON t ((j -> 'k'), id); \
+             CREATE INDEX t_b ON t (b, id); \
+             CREATE INDEX t_n ON t (n); CREATE INDEX t_s ON t (s); CREATE INDEX t_hash ON t USING hash (s); \
+             CREATE TABLE x (j jsonb, e e); CREATE INDEX x_text ON x ((j ->> 'k')); CREATE UNIQUE INDEX x_e ON x (e) WHERE j IS NOT NULL",
+        )
+        .unwrap();
+        // (By a sort first: the order the indexes must give.)
+        let sorted = all(&mut s);
+        assert_eq!(sorted[0], "2 4 3 1");
+        assert_eq!(sorted[1], "3 2 4 1");
+        assert_eq!(sorted[2], "3 2 4 1");
+        assert_eq!(sorted[3], "3 2 4 1");
+        assert_eq!(sorted[5], "2 4 3 1");
+        assert_eq!(sorted[6], "3 2 1 4");
+        s.query(off).unwrap();
+        assert_eq!(all(&mut s), sorted);
+        for (k, ix) in keys.iter().zip(["t_e", "t_c", "t_a", "t_r", "t_j", "t_jk", "t_b"]) {
+            let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) SELECT id FROM t ORDER BY {k}, id"));
+            assert!(plan[0].contains(&format!(" using {ix} on t")), "{plan:?}");
+        }
+        sorted
+    };
+    let mut names = engine.reencoded_indexes_for_test("postgres", 4).unwrap();
+    names.sort();
+    assert_eq!(
+        names,
+        ["public.t_a", "public.t_b", "public.t_c", "public.t_e", "public.t_j", "public.t_jk", "public.t_r", "public.x_e"]
+    );
+    engine.downgrade_index_keys_for_test("postgres").unwrap();
+    engine.shutdown();
+    drop(engine);
+    // Killed after three of the indexes, twice.
+    half_an_upgrade(dir.path());
+    half_an_upgrade(dir.path());
+    let engine = open(dir.path());
+    let mut s = engine.connect(3, "postgres", "postgres", "t").unwrap();
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
+    let invalid = "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid OR NOT indisready";
+    assert_eq!(rows(&mut s, invalid), [""; 0]);
+    s.query(off).unwrap();
+    assert_eq!(all(&mut s), expected);
+    // A value between two others, with the indexes as they are.
+    s.query("ALTER TYPE e ADD VALUE 'x' BEFORE 'm'; ALTER TYPE e ADD VALUE 'b' BEFORE 'z'").unwrap();
+    s.query("INSERT INTO t (id, e, c, a, r) VALUES (5, 'x', ROW('x', 1), '{x}', '[x,m]'), (6, 'b', ROW('b', 9), '{b,a}', '[b,x]')").unwrap();
+    for (k, want) in [("e", "6 2 4 5 3 1"), ("c", "6 3 2 5 4 1"), ("a", "6 3 2 5 4 1"), ("r", "6 3 2 5 4 1")] {
+        assert_eq!(order(&mut s, k), want, "{k}");
+    }
+    assert_eq!(rows(&mut s, "SELECT id FROM t WHERE c < ROW('m', 0)::c ORDER BY c"), ["Int4(6)", "Int4(3)", "Int4(2)", "Int4(5)"]);
+    // And renamed, the rows and their keys with it.
+    s.query("ALTER TYPE e RENAME VALUE 'x' TO 'a_'").unwrap();
+    for (k, want) in [("e", "6 2 4 5 3 1"), ("c", "6 3 2 5 4 1"), ("r", "6 3 2 5 4 1")] {
+        assert_eq!(order(&mut s, k), want, "{k}");
+    }
+    assert_eq!(rows(&mut s, "SELECT c::text || a::text || r::text FROM t WHERE c = ROW('a_', 1)::c"), [r#"Text("(a_,1){a_}[a_,m]")"#]);
+}
+
+/// Before format 5 an enum partition key compared by its labels' text: rows can be in another
+/// partition than the type's order says, or bounds contradict it. The upgrade finds such tables
+/// and leaves them on the order before, in which every row is found and new ones are routed; the
+/// others follow the type's.
+#[test]
+fn partitions_in_the_labels_text_order_are_found() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE TYPE e AS ENUM ('a', 'z', 'm')").unwrap();
+        pg_engine::storage::keys::with_legacy_index_keys(|| {
+            s.query(
+                "CREATE TABLE misplaced (v e) PARTITION BY RANGE (v); \
+                 CREATE TABLE misplaced_1 PARTITION OF misplaced FOR VALUES FROM ('a') TO ('m'); \
+                 CREATE TABLE misplaced_d PARTITION OF misplaced DEFAULT; \
+                 INSERT INTO misplaced VALUES ('a'), ('z'), ('m'); \
+                 CREATE TABLE crossed (v e) PARTITION BY RANGE (v); \
+                 CREATE TABLE crossed_1 PARTITION OF crossed FOR VALUES FROM ('m') TO ('z'); \
+                 INSERT INTO crossed VALUES ('m'); \
+                 CREATE TABLE fine (v e) PARTITION BY RANGE (v); \
+                 CREATE TABLE fine_1 PARTITION OF fine FOR VALUES FROM ('a') TO ('m'); \
+                 CREATE TABLE fine_d PARTITION OF fine DEFAULT; \
+                 INSERT INTO fine VALUES ('a'), ('m')",
+            )
+            .unwrap();
+        });
+    }
+    engine.downgrade_index_keys_for_test("postgres").unwrap();
+    engine.shutdown();
+    drop(engine);
+    // (Opened twice: what the first found is kept.)
+    for _ in 0..2 {
+        let engine = open(dir.path());
+        let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+        let mut at = |t: &str| rows(&mut s, &format!("SELECT DISTINCT tableoid::regclass::text FROM {t} WHERE v = 'z'"));
+        assert_eq!(at("misplaced"), [r#"Text("misplaced_d")"#]);
+        s.query("INSERT INTO misplaced VALUES ('z'); INSERT INTO fine VALUES ('z')").unwrap();
+        let mut at = |t: &str, v: &str| {
+            rows(&mut s, &format!("SELECT DISTINCT tableoid::regclass::text FROM {t} WHERE {v} ORDER BY 1"))
+        };
+        assert_eq!(at("misplaced", "v = 'z'"), [r#"Text("misplaced_d")"#]);
+        assert_eq!(at("misplaced", "v > 'a'"), [r#"Text("misplaced_d")"#]);
+        assert_eq!(at("crossed", "v >= 'm'"), [r#"Text("crossed_1")"#]);
+        assert_eq!(at("fine", "v = 'z'"), [r#"Text("fine_1")"#]);
+        assert_eq!(at("fine", "v < 'm'"), [r#"Text("fine_1")"#]);
+        engine.shutdown();
+    }
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    let warned = |t: &str| text.lines().filter(|l| l.contains("left in the order") && l.contains(t)).count();
+    assert_eq!((warned("public.misplaced"), warned("public.crossed"), warned("public.fine")), (1, 1, 0), "{text}");
+}

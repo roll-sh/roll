@@ -461,6 +461,13 @@ const REGISTRY_FILE: &str = "databases.json";
 /// it closes (`Engine::cancel_request`).
 pub const CANCEL_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// For testing an upgrade killed half way: `upgrade_index_keys` fails after this many indexes.
+#[doc(hidden)]
+pub static INDEX_UPGRADE_STOP: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// The types of indexes' expression keys, by index and key column (`Engine::expr_key_types`).
+type ExprKeyTypes = std::collections::HashMap<(u32, usize), Option<crate::types::DataType>>;
+
 impl Engine {
     /// The server's listening address (the first one noted), for connections the engine
     /// makes to itself (dblink, postgres_fdw without a host).
@@ -1846,9 +1853,12 @@ impl Engine {
     /// 3, those with composite keys whose fields are under such collations (an expression
     /// key may be one when the database's default is or a composite type has a COLLATE);
     /// format 4, those with a bpchar key under a collation that sorts by bytes (its trailing
-    /// spaces dropped from the key, `KeyColl::trims_only`). Each with its oid and whether
-    /// format 4 is a reason.
-    fn reencoded_indexes(cat: &Catalog, from: u32) -> Vec<(String, u32, bool)> {
+    /// spaces dropped from the key, `KeyColl::trims_only`); format 5, those with a jsonb key,
+    /// and those whose key holds an enum, bpchar values inside another type or a range of
+    /// strings inside one. (An expression key's type is known once it is bound: `expr_key_types`,
+    /// None where it can't be, which counts as any.) Each with its oid and whether format 4 is a
+    /// reason.
+    fn reencoded_indexes(cat: &Catalog, from: u32, exprs: &ExprKeyTypes) -> Vec<(String, u32, bool)> {
         let mut out = Vec::new();
         let icu_default = !crate::types::collation::default_for(cat).bytewise();
         let collated_composites = cat.composites.values().any(|c| !c.collations.is_empty());
@@ -1868,7 +1878,21 @@ impl Engine {
                 && (colls.iter().flatten().any(|k| k.coll.fields.is_some())
                     || (btree_expr && (icu_default || collated_composites)));
             let bpchar = from < 4 && colls.iter().flatten().any(crate::storage::keys::KeyColl::trims_only);
-            if ix.id == 0 || !(nulls || collated || composite || bpchar) {
+            let rekeyed = |ty: &crate::types::DataType| crate::types::collation::rekeyed(cat, ty, from);
+            let ordered = from < 5
+                && (ix.columns.iter().enumerate().any(|(i, c)| match &c.key {
+                    crate::catalog::IndexKey::Column(k) => t.columns.get(*k).is_some_and(|c| rekeyed(&c.ty)),
+                    crate::catalog::IndexKey::Expr(_) => {
+                        exprs.get(&(ix.oid, i)).and_then(Option::as_ref).is_none_or(rekeyed)
+                    }
+                })
+                // (What an expression or a predicate compares: nested values, whose order the
+                // operators took from their bytes before; an enum's own was right.)
+                || ((ix.predicate.is_some() || ix.columns.iter().any(|c| matches!(c.key, crate::catalog::IndexKey::Expr(_))))
+                    && t.columns.iter().any(|c| {
+                        !matches!(c.ty, crate::types::DataType::Enum(..) | crate::types::DataType::Jsonb) && rekeyed(&c.ty)
+                    })));
+            if ix.id == 0 || !(nulls || collated || composite || bpchar || ordered) {
                 continue;
             }
             let schema = cat.schema_name(t.schema);
@@ -1891,22 +1915,7 @@ impl Engine {
 
     /// Record `db`'s index key format.
     fn set_index_key_format(db: &Arc<Database>, format: u32) -> Result<()> {
-        for _ in 0..20 {
-            let from = db.catalog();
-            let mut c: Catalog = (*from).clone();
-            c.index_key_format = format;
-            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
-            txn.set_catalog_from(c, &from)?;
-            match txn.commit() {
-                Ok(_) => return Ok(()),
-                Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(internal(format!(
-            "could not record the index key format of database \"{}\"",
-            db.name
-        )))
+        Self::change_catalog(db, "the index key format", |c| c.index_key_format = format)
     }
 
     /// A database from before the current index key format: rebuild the indexes whose keys
@@ -1920,7 +1929,8 @@ impl Engine {
         if cat.index_key_format >= crate::storage::keys::INDEX_KEY_FORMAT {
             return Ok(());
         }
-        let names = Self::reencoded_indexes(&cat, cat.index_key_format);
+        let from = cat.index_key_format;
+        let names = Self::reencoded_indexes(&cat, from, &self.expr_key_types(db)?);
         drop(cat);
         if !names.is_empty() {
             // (A REINDEX of a valid index leaves its entries as they are: an INVALID one is built
@@ -1930,7 +1940,10 @@ impl Engine {
                 Self::mark_index(db, *oid, false)?;
             }
             let mut s = self.internal_session(db);
-            for (n, oid, bpchar) in &names {
+            for (done, (n, oid, bpchar)) in names.iter().enumerate() {
+                if done == INDEX_UPGRADE_STOP.load(Ordering::Relaxed) {
+                    return Err(internal("the index key upgrade was stopped"));
+                }
                 match s.query(&format!("REINDEX INDEX {n}")) {
                     Ok(_) => {}
                     // A unique index holding rows its new keys find equal (bpchar values equal
@@ -1952,7 +1965,104 @@ impl Engine {
             }
             info!(database = %db.name, indexes = names.len(), "rebuilt indexes for the current key format");
         }
+        if from < 5 {
+            self.check_partition_order(db)?;
+        }
         Self::set_index_key_format(db, crate::storage::keys::INDEX_KEY_FORMAT)
+    }
+
+    /// The types of the expression keys of `db`'s indexes, by index and key column (None: not
+    /// known here).
+    fn expr_key_types(&self, db: &Arc<Database>) -> Result<ExprKeyTypes> {
+        let cat = db.catalog();
+        let mut out = ExprKeyTypes::new();
+        if !cat.indexes.values().any(|ix| ix.columns.iter().any(|c| matches!(c.key, crate::catalog::IndexKey::Expr(_)))) {
+            return Ok(out);
+        }
+        let r = self.internal_session(db).query(
+            "SELECT a.attrelid, a.attnum::int4, a.atttypid FROM pg_catalog.pg_index i \
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indexrelid WHERE i.indexprs IS NOT NULL",
+        )?;
+        for row in r.iter().flat_map(|r| &r.rows) {
+            if let [ix, att, ty] = &row[..]
+                && let (Some(ix), Some(att), Some(ty)) = (ix.as_i64(), att.as_i64(), ty.as_i64())
+            {
+                out.insert((ix as u32, (att - 1) as usize), cat.any_data_type(ty as u32));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Index key format 5 also changed the order partition keys compare in where that isn't the
+    /// values' bytes: an enum's, a bpchar's, an array's, a range's and a composite's. A partitioned table whose bounds and rows are
+    /// where the new order puts them follows it from here on; any other stays on the order
+    /// before (`Catalog::partition_old_order`), with a warning that names it.
+    fn check_partition_order(&self, db: &Arc<Database>) -> Result<()> {
+        use crate::catalog::partition;
+        let cat = db.catalog();
+        let changed = |t: &crate::catalog::Table| {
+            let Some(key) = &t.partkey else { return false };
+            key.strategy != partition::PartStrategy::Hash
+                && !cat.partition_old_order.contains(&t.oid)
+                && partition::key_collations(&cat, t).iter().zip(&key.cols).any(|(c, k)| {
+                    c.as_ref().is_some_and(|c| partition::comparator_fn(c).is_none())
+                        && (!k.ty.collatable()
+                            || matches!(k.ty, crate::types::DataType::Array(_) | crate::types::DataType::Bpchar(_)))
+                })
+        };
+        let mut stay = Vec::new();
+        for t in cat.tables.values().filter(|t| changed(t)) {
+            let name = |t: &crate::catalog::Table| {
+                format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name))
+            };
+            let mut misplaced = 0;
+            let agree = partition::bounds_agree(&cat, t, partition::key_collations(&cat, t));
+            if agree {
+                let mut s = self.internal_session(db);
+                s.apply_begin();
+                for leaf in cat.inheritors(t.oid).into_iter().skip(1).filter_map(|o| cat.table(o)) {
+                    if leaf.partkey.is_some() || leaf.foreign.is_some() {
+                        continue;
+                    }
+                    match s.apply_step(|ctx| crate::exec::dml::misplaced_rows(leaf, t.oid, ctx)) {
+                        Ok(n) => misplaced += n,
+                        // (A key's expression that fails: nothing says where the row belongs. The
+                        // database opens.)
+                        Err(e) => {
+                            warn!(database = %db.name, table = %name(leaf), error = %e.message, "a partition's rows could not be checked");
+                            misplaced += 1;
+                            break;
+                        }
+                    }
+                }
+                s.apply_commit()?;
+            }
+            if !agree || misplaced > 0 {
+                warn!(database = %db.name, table = %name(t), rows = misplaced, bounds_agree = agree, "partitioned table left in the order builds before gave its key: its bounds or rows are not in the key type's order; make it again to partition it by that");
+                stay.push(t.oid);
+            }
+        }
+        if stay.is_empty() {
+            return Ok(());
+        }
+        Self::change_catalog(db, "the partition order", |c| c.partition_old_order.extend(stay.iter().copied()))
+    }
+
+    /// Commit `f`'s change of `db`'s catalog.
+    fn change_catalog(db: &Arc<Database>, what: &str, f: impl Fn(&mut Catalog)) -> Result<()> {
+        for _ in 0..20 {
+            let from = db.catalog();
+            let mut c: Catalog = (*from).clone();
+            f(&mut c);
+            let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
+            txn.set_catalog_from(c, &from)?;
+            match txn.commit() {
+                Ok(_) => return Ok(()),
+                Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(internal(format!("could not record {what} of database \"{}\"", db.name)))
     }
 
     /// Index `oid` made INVALID (a REINDEX of it builds it again) and not ready: writers don't
@@ -1979,6 +2089,15 @@ impl Engine {
         Err(internal(format!("could not record index {oid} of database \"{}\" as invalid", db.name)))
     }
 
+    /// The indexes of `dbname` an upgrade from index key format `from` rebuilds.
+    #[doc(hidden)]
+    pub fn reencoded_indexes_for_test(&self, dbname: &str, from: u32) -> Result<Vec<String>> {
+        let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
+        let db = self.open_db(&entry)?;
+        let names = Self::reencoded_indexes(&db.catalog(), from, &self.expr_key_types(&db)?);
+        Ok(names.into_iter().map(|n| n.0).collect())
+    }
+
     /// Testing the upgrade: rebuild `dbname`'s affected indexes in the legacy key format and
     /// record that format.
     #[doc(hidden)]
@@ -1987,10 +2106,11 @@ impl Engine {
             .entry(dbname)
             .ok_or_else(|| internal(format!("no database {dbname}")))?;
         let db = self.open_db(&entry)?;
-        let names = Self::reencoded_indexes(&db.catalog(), 0);
+        let names = Self::reencoded_indexes(&db.catalog(), 0, &self.expr_key_types(&db)?);
         for (_, oid, _) in &names {
             Self::mark_index(&db, *oid, false)?;
         }
+        Self::change_catalog(&db, "the partition order", |c| c.partition_old_order.clear())?;
         let mut s = self.internal_session(&db);
         crate::storage::keys::with_legacy_index_keys(|| -> Result<()> {
             for (n, _, _) in &names {

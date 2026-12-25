@@ -15,6 +15,7 @@
 pub mod case;
 pub mod dblocale;
 pub mod icu;
+pub mod labels;
 #[cfg(feature = "icu4x")]
 mod icu4x;
 mod libc;
@@ -159,6 +160,12 @@ pub struct Collation {
     /// A composite type's comparison (`Collation::record`): per field, the collation its
     /// values compare under.
     pub fields: Option<Arc<[Option<Arc<Collation>>]>>,
+    /// An enum's comparison (`Collation::enumeration`): its labels by their places.
+    pub labels: Option<Arc<labels::Labels>>,
+    /// bpchar's (`Collation::blank_trimmed`): strings without their trailing spaces. The
+    /// collation's own `deterministic` and oid; this one's `deterministic` is false (equal
+    /// values can differ in bytes).
+    trims: Option<(bool, u32)>,
 }
 
 /// `builtin_validate_locale`'s canonical names.
@@ -226,6 +233,8 @@ impl Collation {
             collate_is_c,
             icu,
             fields: None,
+            labels: None,
+            trims: None,
         })
     }
 
@@ -255,13 +264,66 @@ impl Collation {
             collate_is_c: false,
             icu: None,
             fields: Some(fields.into()),
+            labels: None,
+            trims: None,
         }))
     }
 
+    /// enum_cmp: the values of enum `labels.oid` by their labels' places (`EnumType::order`).
+    pub fn enumeration(labels: labels::Labels) -> Collation {
+        Collation {
+            // (As a record's: an identity of its own, the type's.)
+            oid: labels.oid.wrapping_mul(0x9E37_79B1) | 0x8000_0000,
+            name: "enum".into(),
+            provider: 'e',
+            deterministic: true,
+            ctype: Ctype::Ascii,
+            collate_is_c: false,
+            icu: None,
+            fields: None,
+            labels: Some(Arc::new(labels)),
+            trims: None,
+        }
+    }
+
+    /// bpcharcmp under this collation, for bpchar values inside an array, a range or a
+    /// composite, and partition bounds (a bare one's operators trim their operands themselves).
+    pub fn blank_trimmed(&self) -> Arc<Collation> {
+        if self.trims.is_some() {
+            return Arc::new(self.clone());
+        }
+        Arc::new(Collation {
+            oid: self.oid.wrapping_mul(0x9E37_79B1).wrapping_add(0x42) | 0x8000_0000,
+            deterministic: false,
+            trims: Some((self.deterministic, self.oid)),
+            ..self.clone()
+        })
+    }
+
+    /// The collation strings sort and compare under when that isn't by bytes, by oid; one that
+    /// trims as the collation it is made of (bpchar's operators trim by themselves).
+    pub fn order_oid(&self) -> Option<u32> {
+        match self.trims {
+            Some((exact, oid)) => (self.icu.is_some() || !exact).then_some(oid),
+            None => (!self.bytewise() || !self.deterministic).then_some(self.oid),
+        }
+    }
+
+    /// Whether equal strings are the same bytes, those of a blank-trimmed one after trimming:
+    /// `deterministic` of the collation itself.
+    pub fn exact(&self) -> bool {
+        self.trims.map_or(self.deterministic, |t| t.0)
+    }
+
+    /// A string as it is compared: bpchar's without trailing spaces.
+    fn shown<'a>(&self, s: &'a str) -> &'a str {
+        if self.trims.is_some() { crate::types::text::bpchar_trim(s) } else { s }
+    }
+
     /// Whether strings compare as bytes (`collate_is_c`, or a libc locale whose strcoll is
-    /// strcmp). A record collation never does.
+    /// strcmp). A record collation, an enum's and one that trims never do.
     pub fn bytewise(&self) -> bool {
-        self.icu.is_none() && self.fields.is_none()
+        self.icu.is_none() && self.fields.is_none() && self.labels.is_none() && self.trims.is_none()
     }
 
     /// `ctype_is_c`.
@@ -282,10 +344,14 @@ impl Collation {
         if a == b {
             return Ordering::Equal;
         }
+        if let Some(l) = &self.labels {
+            return l.cmp(a, b);
+        }
+        let (a, b) = (self.shown(a), self.shown(b));
         match &self.icu {
             None => a.as_bytes().cmp(b.as_bytes()),
             Some(i) => match icu_compare(i, a, b) {
-                Ordering::Equal if self.deterministic => a.as_bytes().cmp(b.as_bytes()),
+                Ordering::Equal if self.exact() => a.as_bytes().cmp(b.as_bytes()),
                 o => o,
             },
         }
@@ -303,7 +369,8 @@ impl Collation {
     /// A key equal for strings the collation finds equal (for hashing and grouping under a
     /// nondeterministic collation: its sort key, with the terminating NUL hashtext hashes).
     pub fn key(&self, s: &str) -> Vec<u8> {
-        match (&self.icu, self.deterministic) {
+        let s = self.shown(s);
+        match (&self.icu, self.exact()) {
             (Some(i), false) => match unicode(s) {
                 Some(u) => i.sort_key(&u),
                 None => i.sort_key(s),
@@ -315,12 +382,33 @@ impl Collation {
     /// A byte string comparing as `strcoll` does (ICU's sort key; the bytes for a collation
     /// that sorts by them).
     pub fn sort_key(&self, s: &str) -> Vec<u8> {
+        let s = self.shown(s);
         match &self.icu {
             Some(i) => match unicode(s) {
                 Some(u) => i.sort_key(&u),
                 None => i.sort_key(s),
             },
             None => s.as_bytes().to_vec(),
+        }
+    }
+
+    /// Append the parts of an index key a string has under this collation (each ended by
+    /// `put`): they compare as the strings do and are the same for equal ones.
+    pub fn index_key(&self, s: &str, put: &mut dyn FnMut(&[u8])) {
+        if let Some(l) = &self.labels {
+            return put(&l.key(s));
+        }
+        let s = self.shown(s);
+        if self.icu.is_some() {
+            // (Without ICU's terminating 0.)
+            let mut k = self.sort_key(s);
+            if k.last() == Some(&0) {
+                k.pop();
+            }
+            put(&k);
+        }
+        if self.icu.is_none() || self.exact() {
+            put(s.as_bytes());
         }
     }
 
@@ -597,7 +685,7 @@ pub fn cmp_values(c: &Collation, a: &Value, b: &Value) -> Ordering {
         (Value::Text(x), Value::Text(y)) => c.cmp(x, y),
         // Ranges of a collatable subtype: their bounds under it.
         (Value::Range(_), Value::Range(_)) | (Value::Multirange(_), Value::Multirange(_)) => {
-            let _g = crate::types::range::under(Some(Arc::new(c.clone())));
+            let _g = crate::types::range::under_ref(c);
             a.cmp_total(b)
         }
         // record_cmp: a NULL field after a value, two NULLs equal.
@@ -641,13 +729,32 @@ pub fn cmp_values(c: &Collation, a: &Value, b: &Value) -> Ordering {
     }
 }
 
-/// How values of `ty` compare when it holds composite values with fields under collations
-/// that don't compare as bytes (record_cmp, under each field's attcollation): a record
-/// collation (`Collation::record`); an array's its elements', a range's its subtype's. None
-/// when values compare as their bytes do (`cmp_total`). A field without a COLLATE (an
-/// anonymous record's without one in `RowType::colls`) is under the database default.
+/// How values of `ty` compare when it isn't as the values say by themselves (`cmp_total`),
+/// `DataType::own_order`: a composite's fields each under its attcollation or its type's own
+/// order (`Collation::record`: record_cmp), an enum's labels by their places, bpchar values
+/// inside another type without their trailing spaces; an array's its elements', a range's its
+/// subtype's. None when values compare as they are. A field without a COLLATE (an anonymous
+/// record's without one in `RowType::colls`) is under the database default. (A bare string, or an
+/// array of strings, is under the collation its expression derives: `for_strings`.)
 pub fn for_type(cat: &crate::catalog::Catalog, ty: &crate::types::DataType) -> Option<Arc<Collation>> {
+    if !ty.own_order() {
+        return None;
+    }
     for_type_at(cat, ty, 0)
+}
+
+/// The comparison of values of `ty`, a string type or an array of one, inside another type
+/// under collation `c`: bpchar's trims; None where they compare as bytes.
+pub fn for_strings(c: Arc<Collation>, ty: &crate::types::DataType) -> Option<Arc<Collation>> {
+    use crate::types::DataType as T;
+    let mut elem = ty;
+    while let T::Array(e) = elem {
+        elem = e;
+    }
+    if matches!(elem, T::Bpchar(_)) {
+        return Some(c.blank_trimmed());
+    }
+    (!c.bytewise() || !c.deterministic).then_some(c)
 }
 
 fn for_type_at(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth: usize) -> Option<Arc<Collation>> {
@@ -656,6 +763,7 @@ fn for_type_at(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth
         return None;
     }
     match ty {
+        T::Enum(oid, ..) => cat.enums.get(oid).map(|e| e.order().clone()),
         T::Row(rt) => {
             let fields = rt
                 .fields
@@ -664,7 +772,7 @@ fn for_type_at(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth
                 .map(|(i, (_, fty))| {
                     if fty.collatable() {
                         let c = by_name(cat, field_collation(cat, rt, i).as_deref().unwrap_or("default"))?;
-                        (!c.bytewise() || !c.deterministic).then_some(c)
+                        for_strings(c, fty)
                     } else {
                         for_type_at(cat, fty, depth + 1)
                     }
@@ -672,8 +780,10 @@ fn for_type_at(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth
                 .collect();
             Collation::record(fields)
         }
-        T::Array(e) if !e.collatable() => for_type_at(cat, e, depth + 1),
-        T::Range(r) | T::Multirange(r) if !r.subtype.collatable() => for_type_at(cat, &r.subtype, depth + 1),
+        T::Array(e) if e.collatable() => for_strings(default_for(cat), ty),
+        T::Array(e) => for_type_at(cat, e, depth + 1),
+        T::Range(r) | T::Multirange(r) if r.subtype.collatable() => r.coll(),
+        T::Range(r) | T::Multirange(r) => for_type_at(cat, &r.subtype, depth + 1),
         _ => None,
     }
 }
@@ -687,7 +797,17 @@ pub fn field_collation(cat: &crate::catalog::Catalog, rt: &crate::types::RowType
     }
     let field = &rt.fields.get(i)?.0;
     if let Some(c) = cat.composites.get(&rt.oid) {
-        return c.collations.get(field).cloned();
+        // (Without a COLLATE, the domain's it is declared as.)
+        return c.collations.get(field).cloned().or_else(|| {
+            let mut d = cat.domains.get(cat.composite_domains.get(&rt.oid)?.get(field)?)?;
+            for _ in 0..32 {
+                if d.collation.is_some() {
+                    return d.collation.clone();
+                }
+                d = cat.domains.get(&d.base_domain?)?;
+            }
+            None
+        });
     }
     let (rel, false) = *cat.tables.ix().rowtypes.get(&rt.oid)? else {
         return None;
@@ -711,6 +831,9 @@ pub fn eq_values(c: &Collation, a: &Value, b: &Value) -> bool {
                     },
                     _ => false,
                 })
+        }
+        (Value::Range(_), Value::Range(_)) | (Value::Multirange(_), Value::Multirange(_)) => {
+            cmp_values(c, a, b) == Ordering::Equal
         }
         (Value::Array(x), Value::Array(y)) => {
             x.items.len() == y.items.len()
@@ -752,7 +875,17 @@ pub fn key_value(c: &Collation, v: &Value) -> Value {
             }
             Value::Array(Arc::new(a))
         }
+        Value::Range(r) => Value::Range(Arc::new(key_range(c, r))),
+        Value::Multirange(m) => Value::Multirange(Arc::new(m.iter().map(|r| key_range(c, r)).collect())),
         v => v.clone(),
+    }
+}
+
+fn key_range(c: &Collation, r: &crate::types::range::Range) -> crate::types::range::Range {
+    crate::types::range::Range {
+        lower: r.lower.as_ref().map(|v| key_value(c, v)),
+        upper: r.upper.as_ref().map(|v| key_value(c, v)),
+        ..r.clone()
     }
 }
 
@@ -923,6 +1056,49 @@ pub fn no_such_collation(names: &[String]) -> Error {
     )
 }
 
+/// What finds column `c`'s values equal when they can be so and differ in bytes: its
+/// nondeterministic collation, or its type's own comparison (bpchar inside another type).
+pub fn equality(cat: &crate::catalog::Catalog, c: &crate::catalog::Column) -> Option<Arc<Collation>> {
+    if !c.ty.own_order() {
+        return by_name(cat, c.collation.as_deref()?).filter(|k| !k.deterministic);
+    }
+    let k = match c.ty.collatable() {
+        true => for_strings(by_name(cat, c.collation.as_deref().unwrap_or("default"))?, &c.ty),
+        false => for_type(cat, &c.ty),
+    };
+    k.filter(|k| !k.deterministic)
+}
+
+/// Whether index key format 5 changed how a key of type `ty` is encoded: jsonb, an enum, and
+/// what holds one, bpchar values, a range of strings under a collation, or a field under its
+/// domain's collation. (An array of bpchar was keyed without trailing spaces since format 4.)
+pub fn rekeyed(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, from: u32) -> bool {
+    use crate::types::DataType as T;
+    fn inside(cat: &crate::catalog::Catalog, ty: &T, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match ty {
+            T::Jsonb | T::Enum(..) | T::Bpchar(_) => true,
+            T::Array(e) => inside(cat, e, depth + 1),
+            T::Range(r) | T::Multirange(r) => r.coll().is_some() || inside(cat, &r.subtype, depth + 1),
+            T::Row(rt) => {
+                cat.composite_domains
+                    .get(&rt.oid)
+                    .is_some_and(|m| m.values().any(|d| cat.domains.get(d).is_some_and(|d| d.collation.is_some() || d.base_domain.is_some())))
+                    || rt.fields.iter().any(|(_, t)| inside(cat, t, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    match ty {
+        T::Bpchar(_) => false,
+        T::Array(e) if matches!(**e, T::Bpchar(_)) => from < 4,
+        T::Range(r) | T::Multirange(r) if !matches!(r.subtype, T::Bpchar(_)) => inside(cat, &r.subtype, 0),
+        ty => inside(cat, ty, 0),
+    }
+}
+
 /// Per key column of an index, the nondeterministic collation its uniqueness follows (its
 /// COLLATE, or the column's); empty when none has one.
 pub fn index_nondet(
@@ -930,17 +1106,22 @@ pub fn index_nondet(
     t: &crate::catalog::Table,
     ix: &crate::catalog::Index,
 ) -> Vec<Option<Arc<Collation>>> {
-    if cat.collations.values().all(|d| d.deterministic) {
+    let trims = |i: &crate::catalog::IndexColumn| match i.key {
+        crate::catalog::IndexKey::Column(i) => t.columns.get(i).is_some_and(|c| c.ty.own_order()),
+        crate::catalog::IndexKey::Expr(_) => false,
+    };
+    if cat.collations.values().all(|d| d.deterministic) && !ix.columns.iter().any(trims) {
         return Vec::new();
     }
     let v: Vec<Option<Arc<Collation>>> = ix
         .columns
         .iter()
         .map(|c| {
-            // (A composite column: its fields' collations.)
+            // (A composite column: its fields' collations; bpchar inside another type.)
             if let crate::catalog::IndexKey::Column(i) = c.key
                 && let Some(col) = t.columns.get(i)
-                && col.ty.holds_composite()
+                && !col.ty.collatable()
+                && col.ty.own_order()
             {
                 return for_type(cat, &col.ty).filter(|k| !k.deterministic);
             }

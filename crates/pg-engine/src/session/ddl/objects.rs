@@ -1855,17 +1855,12 @@ impl Ddl<'_, '_> {
         rows: Vec<crate::exec::Row>,
     ) -> Result<()> {
         use std::collections::{HashMap, HashSet};
+        // (record_image_eq: the values as they are stored, not their operator classes' keys, in
+        // which 1.0 is 1.00 and citext 'Two' is 'two': each replaces the other.)
         let image = |r: &[Value]| {
             let mut k = Vec::new();
             for x in r {
-                // (An extension type's image is its bytes, not its operator class's key:
-                // citext 'Two' replaces 'two'.)
-                match x {
-                    Value::Ext(_, b) => {
-                        crate::storage::keys::encode_value(&mut k, &Value::Bytea(b.clone()), false)
-                    }
-                    x => crate::storage::keys::encode_value(&mut k, x, false),
-                }
+                crate::storage::row::encode_value(&mut k, x);
             }
             k
         };
@@ -2735,7 +2730,8 @@ impl Ddl<'_, '_> {
         Err(Error::new(code::DUPLICATE_OBJECT, format!("type \"{name}\" already exists{at}")))
     }
 
-    /// Schema and name for a new type; errors if a type or relation of that name exists.
+    /// Schema and name for a new type; errors if a type of that name exists (a table's or a
+    /// view's row type too: an index or a sequence has none).
     fn type_target(&mut self, list: &[pb::Node]) -> Result<(u32, String)> {
         let parts = names(list);
         let name = crate::catalog::truncate_ident(parts.last().map(String::as_str).unwrap_or(""));
@@ -2746,7 +2742,7 @@ impl Ddl<'_, '_> {
         };
         self.require_schema_create(schema)?;
         if self.cat.type_by_name(Some(schema), &name, &[]).is_some()
-            || self.cat.name_taken(schema, &name)
+            || matches!(self.cat.relation_in(schema, &name), Some(Relation::Table(_) | Relation::View(_)))
             || DataType::from_name(&name).is_some() && schema == crate::catalog::PG_CATALOG_OID
         {
             return Err(Error::new(
@@ -2797,6 +2793,8 @@ impl Ddl<'_, '_> {
                 owner: self.ctx.current_user(),
                 label_oids,
                 sort,
+                keys: Vec::new(),
+                order: Default::default(),
             }),
         );
         self.save()?;
@@ -3192,40 +3190,51 @@ impl Ddl<'_, '_> {
     fn relabel_enum(&mut self, oid: u32, old: &str, new: &str) -> Result<()> {
         let tables: Vec<Arc<Table>> = self.cat.tables.values().cloned().collect();
         for t in tables {
-            let cols: Vec<(usize, bool)> = t
-                .columns
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| match &c.ty {
-                    DataType::Enum(o, ..) if *o == oid => Some((i, false)),
-                    DataType::Array(el) if matches!(&**el, DataType::Enum(o, ..) if *o == oid) => {
-                        Some((i, true))
+            let renamed = |v: &Value, ty: &DataType| crate::types::collation::labels::relabel(v, ty, oid, old, new);
+            // (A partition's bounds and a value an added column's older rows have are kept with
+            // the table.)
+            let mut t2 = (*t).clone();
+            let mut changed = false;
+            for c in t2.columns.iter_mut() {
+                if let Some(v) = c.missing.as_ref().and_then(|v| renamed(v, &c.ty)) {
+                    c.missing = Some(v);
+                    changed = true;
+                }
+            }
+            let key: Vec<DataType> = (t.partbound.as_ref())
+                .and_then(|_| t.inherits.first())
+                .and_then(|p| self.cat.table(*p))
+                .and_then(|p| p.partkey.as_ref().map(|k| k.types()))
+                .unwrap_or_default();
+            if let Some(b) = &mut t2.partbound {
+                changed |= b.each_value(&mut |i, v| match key.get(i).and_then(|ty| renamed(v, ty)) {
+                    Some(n) => {
+                        *v = n;
+                        true
                     }
-                    _ => None,
-                })
+                    None => false,
+                });
+            }
+            let t = if changed {
+                self.cat.put_table(t2);
+                match self.cat.table(t.oid) {
+                    Some(t) => t.clone(),
+                    None => continue,
+                }
+            } else {
+                t
+            };
+            let cols: Vec<usize> = (t.columns.iter().enumerate())
+                .filter(|(_, c)| c.ty.contains_enum(oid))
+                .map(|(i, _)| i)
                 .collect();
             if cols.is_empty() || !self.has_rows(&t)? {
                 continue;
             }
-            let fix = |v: &mut Value| {
-                if let Value::Text(s) = v
-                    && &**s == old
-                {
-                    *v = Value::Text(new.into());
-                }
-            };
             self.rewrite(&t, &t, |mut r| {
-                for (i, arr) in &cols {
-                    if *arr {
-                        if let Value::Array(a) = &mut r[*i] {
-                            let mut a2 = (**a).clone();
-                            for v in a2.items.iter_mut() {
-                                fix(v);
-                            }
-                            *a = Arc::new(a2);
-                        }
-                    } else {
-                        fix(&mut r[*i]);
+                for &i in &cols {
+                    if let Some(v) = renamed(&r[i], &t.columns[i].ty) {
+                        r[i] = v;
                     }
                 }
                 Ok(r)

@@ -1,0 +1,105 @@
+-- values inside a composite, an array, a range or a partition bound compare as bare ones do
+create type e as enum ('z', 'm', 'q', 'a');
+create type ec as (x e, y int);
+create type er as range (subtype = e);
+select '[z,a]'::er, '[z,z)'::er, er('m', 'a', '()') @> 'q'::e, '[a,z]'::text as txt;
+select '[a,z]'::er;
+select row('z', 1)::ec < row('a', 1)::ec, array['z', 'a']::e[] < array['m']::e[], '[z,m]'::er < '[m,m]'::er,
+  row('z'::e) < row('m'::e), greatest(array['z']::e[], array['a']::e[]), least(row('z', 1)::ec, row('m', 1)::ec);
+create domain ed as e check (value <> 'q');
+create type en as (d ed, a e[], c ec, r er);
+create table t (id int, e e, c ec, a e[], r er, n en, m er_multirange);
+insert into t select i, v.e, row(v.e, i % 2)::ec, array[v.e, 'm']::e[], er(v.e, 'a', '[]'), row(nullif(v.e, 'q'), array[v.e], row(v.e, 1), er(v.e, null))::en,
+  er_multirange(er(v.e, 'a', '[]')) from (values (1, 'a'::e), (2, 'z'), (3, 'q'), (4, 'm'), (5, 'z'), (6, 'q')) v(i, e);
+insert into t (id) values (7);
+select string_agg(id::text, ' ' order by e, id) as e, string_agg(id::text, ' ' order by c, id) as c, string_agg(id::text, ' ' order by a desc, id) as a,
+  string_agg(id::text, ' ' order by r, id) as r, string_agg(id::text, ' ' order by n, id) as n, string_agg(id::text, ' ' order by m, id) as m from t;
+select min(c), max(c), min(a), max(a), min(e), max(e) from t;
+select id, rank() over (order by c), dense_rank() over (order by a), count(*) over (order by r) from t order by id;
+select array_sort(array_agg(c)) from t where id < 5;
+select range_agg(r), range_intersect_agg(r) from t;
+select distinct on (c) c, id from t order by c, id;
+select a from t union select array['q', 'z']::e[] order by 1;
+select t.id, u.id from t join t u on t.c = u.c and t.id < u.id order by 1, 2;
+analyze t;
+select attname, most_common_vals, histogram_bounds from pg_stats where tablename = 't' and attname in ('e', 'c', 'a', 'r') order by 1;
+create index te on t (e); create index tc on t (c); create index ta on t (a); create index tr on t (r); create index tn on t (n);
+set enable_seqscan = off; set enable_sort = off; set enable_bitmapscan = off;
+explain (costs off) select id from t order by e;
+explain (costs off) select min(e) from t;
+explain (costs off) select id from t where c < row('q', 0)::ec order by c desc;
+select id from t where e > 'm' order by e, id;
+select id, c from t where c < row('q', 0)::ec order by c desc, id;
+select id, a from t where a between array['z']::e[] and array['q', 'z']::e[] order by a, id;
+select id, r from t where r >= '[m,a]'::er order by r, id;
+select id, n from t where n < row('a', null, null, null)::en order by n, id;
+select min(e), max(e) from t;
+-- a value added between two others, with the indexes as they are
+alter type e add value 'b' before 'm';
+alter type e add value 'zz' after 'a';
+alter type e add value '0' before 'z';
+insert into t (id, e, c, a, r) values (8, 'b', row('b', 0), '{b}', '[b,m)'), (9, 'zz', row('zz', 0), '{zz}', '[a,zz)'), (10, '0', row('0', 0), '{0}', '[0,b]');
+select id, e from t order by e, id;
+select id, c from t where c >= row('b', 0)::ec order by c, id;
+select id, r from t where r < '[m,a]'::er order by r, id;
+begin; alter type e add value 'new' after 'z'; select row('new', 1)::ec < row('z', 1)::ec; rollback;
+begin; alter type e add value 'new' after 'z'; select '[z,new]'::er; rollback;
+-- renamed: nested values, bounds
+create table p (v e) partition by range (v);
+create table p1 partition of p for values from ('0') to ('b');
+create table p2 partition of p for values from ('b') to ('q');
+create table p0 partition of p for values from ('q') to ('m');
+create table p3 partition of p default;
+insert into p values ('zz'), ('z'), ('0'), ('b'), ('m'), ('q') ;
+select tableoid::regclass, v from p order by v;
+explain (costs off) select * from p where v < 'm';
+alter type e rename value 'b' to 'yy';
+select id, c, a, r from t where c = row('yy', 0)::ec;
+select tableoid::regclass, v from p where v = 'yy';
+select pg_get_expr(relpartbound, oid) from pg_class where relname in ('p1', 'p2') order by 1;
+create table pc (c ec) partition by range (c);
+create table pc1 partition of pc for values from (row('z', 0)) to (row('m', 5));
+create table pc2 partition of pc for values from (row('m', 5)) to (row('a', 0));
+insert into pc values (row('m', 4)), (row('q', 0)), (row('yy', 9));
+select tableoid::regclass, c from pc order by c;
+reset all;
+-- bpchar inside another type: trailing blanks don't count
+create type bc as (b bpchar, n int);
+create type br as range (subtype = bpchar);
+select row('a', 1)::bc = row('a  ', 1)::bc, array['a']::bpchar[] = array['a ']::bpchar[], br('a', 'b') = br('a ', 'b  '), row('a '::bpchar) < row(E'a\t'::bpchar);
+create table b (id int, c bc unique, a bpchar[]);
+insert into b values (1, row('a', 1), '{a}'), (2, row(E'a\t', 1), array[E'a\t']), (3, row('b', 1), '{b}');
+insert into b values (4, row('a   ', 1), '{x}');
+insert into b values (4, row('a   ', 2), '{"a  "}');
+select a, count(*) from b group by a order by a;
+select id from b where a = '{"a "}' order by id;
+set enable_seqscan = off; set enable_sort = off;
+select id from b order by c;
+select id from b where c = row('b  ', 1)::bc;
+reset all;
+create table bp (id int, v char(3)) partition by range (v);
+create table bp1 partition of bp for values from ('a') to ('b');
+create table bpd partition of bp default;
+insert into bp values (1, 'a'), (2, E'a\t'), (3, 'b'), (4, E'\t');
+select tableoid::regclass, id from bp order by v;
+select id from bp where v >= 'a' order by id;
+explain (costs off) select id from bp where v = 'a';
+-- jsonb keys are in jsonb's order, 1.0 is 1
+create table j (id int, v jsonb);
+insert into j values (1, '1'), (2, '"B"'), (3, '"a"'), (4, '[]'), (5, '{}'), (6, 'null'), (7, 'true'), (8, '10'), (9, '9'), (10, '[1, 2]'), (11, '[3]'), (12, '{"b": 1}'), (13, '{"aa": 1}'), (14, '{"a": 1, "c": 2}'), (15, 'false'), (16, '-3'), (17, '"ab"');
+create unique index ji on j (v);
+insert into j values (18, '1.0');
+set enable_seqscan = off; set enable_sort = off; set enable_bitmapscan = off;
+explain (costs off) select id from j order by v;
+select id, v from j order by v;
+select id from j where v > '9' and v < '[1, 2]' order by v desc;
+select id from j where v = '1.00';
+reset all;
+-- strings under a collation inside a range, a domain or an array inside a composite
+create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+create type tr as range (subtype = text, collation = "en-x-icu");
+create domain td as text collate "en-x-icu";
+create type sc as (r tr, d td);
+select row('[a,b]', 'x')::sc < row('[B,C]', 'x')::sc, row(null, 'a')::sc < row(null, 'B')::sc, '[a,B]'::tr;
+create type sn as (x text collate ci);
+select row('A')::sn = row('a')::sn, count(*) from (select row('A')::sn union select row('a')::sn) x;

@@ -3681,10 +3681,7 @@ impl Ddl<'_, '_> {
         // its sort keys.
         let colls: Vec<_> = ref_cols
             .iter()
-            .map(|c| {
-                let name = parent.columns.get(*c)?.collation.clone()?;
-                crate::types::collation::by_name(&self.cat, &name).filter(|k| !k.deterministic)
-            })
+            .map(|c| crate::types::collation::equality(&self.cat, parent.columns.get(*c)?))
             .collect();
         let key_of = |vals: &[Value]| -> Vec<u8> {
             let vals: Vec<Value> = vals

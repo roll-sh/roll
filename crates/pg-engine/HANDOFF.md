@@ -49521,3 +49521,25 @@ Test `tests/index_functions.rs`.
 Checked builds only (everyday-1798260427 query 129): `g LEFT JOIN u ON g.id = u.org JOIN h .. WHERE g.id = u.age ORDER BY u.org LIMIT 1` ended in "column 9 of a nested loop's inner side taken for its order". The plan is right: g comes in
 g.id's order, the join checks g.id = u.age, u's scan u.age = u.org. `may_order` (exec/widths.rs) looked for an equality of u.org itself with the outer side; it takes the columns the inner side's own clauses equate with it now.
 Golden `a368_order_through_two`.
+array of enums (14; format 5's). Golden a370_index_order. Found beside it, open: a probe with an enum first through a partitioned
+table's index reads the whole partition (258 probes 2.9 s, with int 8 ms).
+reads another session's temporary table; foreign keys' queries run as the caller, not the table's owner (a369-0d).
+
+**Values inside a composite, an array, a range or a partition bound compare as bare ones; index key format 5** (a370-1,
+2026-12-25). One description of a type's comparison, `collation::for_type` (`DataType::own_order`), goes with every `<`, sort
+key, index key column, partition key and statistic: an enum's labels by their places (`Collation::enumeration`), a composite's
+fields each under its own, bpchar inside another type without trailing blanks (`blank_trimmed`), a range's bounds under its
+subtype's. Wrong before, by a generator over 38 types x 15 shapes against 18.6 (98,941 answers, 7,818 differed, now 2,410):
+enums in anything (ranges refused, partitions refused or misrouted, orders, joins with `<`, histograms), bpchar in anything (even
+`=`), ICU text in a range, domain or array inside a composite, bpchar range partitions, jsonb through a btree index (its keys were
+the text: ORDER BY and merge joins wrong, `1` beside `1.0` in a unique index), RENAME VALUE of labels inside other values.
+Format 5: an enum's label is keyed by its order key (`collation/labels.rs`), a byte string with room between any two, so ADD VALUE
+BEFORE / AFTER rewrites no index; bare enum indexes are in the type's order too and serve ORDER BY, ranges and min / max. The keys
+of a new type's labels are computed (`initial_keys`, never change it); ADD VALUE stores them (`EnumType::keys`). jsonb is keyed in
+jsonb_cmp's order. `Engine::reencoded_indexes` picks the indexes to rebuild at the first open, expression keys by their bound type.
+Partitioned tables: rows could be in another partition than the type's order says (an enum key whose labels don't sort as text).
+`check_partition_order` evaluates each leaf's partition constraint; a table with misplaced rows or crossed bounds stays on the order
+before (`Catalog::partition_old_order`, a warning names it), unpruned and never read as ordered; the others follow the new one.
+Open: composites with a made default btree operator class compare by record_cmp, bare and nested (generator's `sub`); enum hash
+partitions and stored expression texts (views, defaults, predicates) don't follow a RENAME VALUE; hash_record and friends hash under no
+collation; CHECKs and stored generated columns over nested values keep what they computed; generator: ~/.cache/a370/gen.py, shards.sh.
