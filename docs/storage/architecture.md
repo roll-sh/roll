@@ -131,8 +131,8 @@ bucket_config (bucket_id, kind TEXT, id TEXT /* '' = one per bucket */, value TE
          -- kind: tagging, policy, public_access_block, ownership, acl, encryption, website,
          -- logging, accelerate, notification, replication, webhook_secret, limits (one per bucket);
          -- analytics, metrics, inventory, intelligent_tiering (by id). Branches copy their
-         -- parent's, except the policy (its resources name the parent), notifications,
-         -- replication and the webhook secret; deleted buckets drop theirs.
+         -- parent's, except notifications, replication and the webhook secret, and of the policy
+         -- only what it denies, written for the branch; deleted buckets drop theirs.
 parts   (upload_id, part_number, size, etag, checksum, backend_etag, created_at, crc32c,
          PRIMARY KEY (upload_id, part_number))
 
@@ -363,6 +363,13 @@ the old state down first**. For each child that has no own row for the key:
 - if the parent's view had no row → insert a tombstone in the child
 
 This happens in the same transaction as the parent's write. Creating a branch costs one row.
+
+What keeps something closed in the parent keeps it closed in the branch. The public access block, ACLs
+and Object Ownership are copied. The policy's `Deny` statements come along in the transaction that makes
+the branch, their resources written for it (`Policy::of_branch`: each pattern matches there what it
+matched in the parent); if they can't be written for it, there's no branch. A parent with a policy also has a
+private branch, whatever its `public` says, and what the policy allows stays the parent's
+(`left_out` in the answer).
 
 Two restrictions:
 
@@ -1380,7 +1387,10 @@ PATCH  /v1/storage/buckets/{name}  { public?, recover_days?, cors?: [CorsRule], 
                                      file_size_limit?: number | string /* "20MB" */ | null,
                                      allowed_mime_types?: [string] /* "image/*" wildcards */ | null /* developer API limits; null removes */ } → Bucket
 DELETE /v1/storage/buckets/{name}?force=true     → { deleted }   (force: delete all objects first)
-POST   /v1/storage/buckets/{name}/branches  { name }  → Bucket
+POST   /v1/storage/buckets/{name}/branches  { name }  → Bucket & { left_out?: ["public" | "policy"] }
+                                                   (left_out: only of a parent with a policy. "public": the
+                                                   parent is public, the branch starts private; "policy":
+                                                   the branch is without what the policy allows)
 
 GET    /v1/storage/buckets/{name}/objects?prefix=&delimiter=/&cursor=&limit=200
   → { objects: [ObjectSummary], prefixes: [string], next_cursor: string|null }
@@ -1402,6 +1412,7 @@ GET    /v1/storage/cdn   → { base_url, zone_id, api_token_set, purge, routes, 
 PATCH  /v1/storage/cdn   { base_url?, zone_id?, api_token?, purge?: "files"|"tags", routes?,
                            mutable_ttl_s?, purge_batch?, purge_per_minute? }
 GET    /v1/storage/cdn/worker?secrets=   → { vars: {ROLL_ORIGIN, ROLL_ROUTES, …}, secrets: [names] }
+       (secrets=true: the Worker's keys are in vars; a grant: admin and reveal)
 
 GET    /v1/storage/buckets/{name}/trash?prefix=&cursor=&limit=
   → { objects: [TrashEntry], next_cursor }
@@ -1410,7 +1421,7 @@ POST   /v1/storage/buckets/{name}/trash/restore  { key, deleted_at } → ObjectI
 GET    /v1/storage/api                          → { account_id, endpoint, anon_key, service_key, key_generation, keys_issued_at,
                                                      auth: { jwt_secret_set, jwt_issuer, jwt_audience, oidc }, presets }
 POST   /v1/storage/api/keys/rotate              → the same (new keys; the old ones stop working at once; a grant: admin and reveal)
-PUT    /v1/storage/api/auth  { jwt_secret?, jwt_issuer?, jwt_audience?, oidc? }  → the same (omitted: unchanged, null: removed)
+PUT    /v1/storage/api/auth  { jwt_secret?, jwt_issuer?, jwt_audience?, oidc? }  → the same (omitted: unchanged, null: removed; a grant without reveal: no keys in it)
 GET    /v1/storage/buckets/{name}/rules/{preset}  → { preset, policy }
 POST   /v1/storage/buckets/{name}/rules  { preset }  → Bucket   (sets the preset's bucket policy)
        the developer API's project, auth providers and rule presets: see api.md

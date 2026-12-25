@@ -39,20 +39,28 @@ const PUBLIC_BUCKET_WAIT: std::time::Duration = std::time::Duration::from_secs(2
 #[derive(Clone, Default)]
 pub struct PackagesSlot(pub Arc<std::sync::OnceLock<Arc<packages_control::Packages>>>);
 
+/// Environment `env` of `project` in roll secrets: `None` when there's none, `Err` when it couldn't
+/// be read.
+fn secrets_env(slot: &std::sync::OnceLock<Arc<roll_secrets::Secrets>>, project: &str, env: &str) -> Result<Option<roll_secrets::Environment>, String> {
+    let Some(secrets) = slot.get() else { return Ok(None) };
+    match secrets.environment(project, env, &roll_secrets::Caller::operator()) {
+        Ok(e) => Ok(Some(e)),
+        Err(e @ (roll_secrets::Error::Db(_) | roll_secrets::Error::Internal(_))) => Err(e.to_string()),
+        Err(_) => Ok(None),
+    }
+}
+
 fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Resolvers {
     let mut r = Resolvers { workspace: Some(Arc::new(WorkspaceResolver(workspace))), ..Default::default() };
     let slot = p.secrets.0.clone();
-    r.environment_fn("secrets", move |project, env| {
-        let e = slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok()?;
-        (e.kind == roll_secrets::EnvironmentKind::Ephemeral).then(|| "preview".to_string())
-    });
+    r.environment_read_fn("secrets", move |project, env| Ok(secrets_env(&slot, project, env)?.filter(|e| e.kind == roll_secrets::EnvironmentKind::Ephemeral).map(|_| "preview".to_string())));
     // A gateway (its link's route names only it) is in its project: a project admin's gateway
     // token is theirs and acts within their session, whose rules are on projects.
     let gw = p.secrets.0.clone();
     r.in_projects_fn("gateway", move |id: &str| gw.get()?.gateway_project(id).ok().flatten().map(|p| (id.to_string(), vec![p])));
     // A developer's default reaches every environment that isn't protected (docs/members.md, D3).
     let slot = p.secrets.0;
-    r.protected_fn("secrets", move |project, env| slot.get()?.environment(project, env, &roll_secrets::Caller::operator()).ok().map(|e| e.protected));
+    r.protected_read_fn("secrets", move |project, env| Ok(secrets_env(&slot, project, env)?.map(|e| e.protected)));
     if let Some(pg) = p.postgres {
         // A project by its id; an endpoint is in its project. Postgres has no protection mark of
         // its own yet, and so no resolver for one: only an admin or owner of a database's project
@@ -66,9 +74,9 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         let r3 = redis.clone();
         r.by_fn("replica", move |id: &str| r3.store.replica(id).ok().flatten().map(|r| r.db_id));
         // A database has no environments: a developer's default reaches it whole unless it's
-        // protected (its own mark; unreadable counts as protected), and only an admin or owner
-        // changes one that is (docs/members.md).
-        r.protected_whole("redis", move |id: &str| redis.store.protected_of(id).ok().flatten());
+        // protected (its own mark), and only an admin or owner changes one that is
+        // (docs/members.md).
+        r.protected_whole_read("redis", move |id: &str| redis.store.protected_of(id).map_err(|e| e.to_string()));
     }
     if let Some(nosql) = p.nosql {
         // NoSQL's `{id}` is "database" too, under its own product: one resolver per product kind.
@@ -89,9 +97,8 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         let s4 = search.clone();
         r.owner_fn("search", move |id: &str| s4.store.owner_of(id).ok().flatten().flatten());
         // A cluster has no environments: a developer's default reaches it whole unless it's
-        // protected (its own mark; unreadable counts as protected), and only an admin or owner
-        // manages it.
-        r.protected_whole("search", move |id: &str| search.store.protected_of(id).ok().flatten());
+        // protected (its own mark), and only an admin or owner manages it.
+        r.protected_whole_read("search", move |id: &str| search.store.protected_of(id).map_err(|e| e.to_string()));
     }
     if let Some(code) = p.code {
         let c = code.clone();
@@ -200,6 +207,9 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // (docs/members.md), the one its second checks use too.
         let a = apps.clone();
         r.protected_fn("apps", move |id: &str, env: &str| a.env_protected(id, env));
+        // Whether a change to an environment only stops its deploys: that's never held as one.
+        let a = apps.clone();
+        r.stops_fn("apps", move |id: &str, env: &str, put: &serde_json::Value| a.only_stops(id, env, put));
         let a = apps.clone();
         r.protected_whole("apps", move |id: &str| a.service_protected(id));
         // A transfer's accept is about the project it's offered to (admin there); its cancel
@@ -748,11 +758,14 @@ fn card(web: &str, a: &roll_access::store::Approval) -> code_control::chatops::a
         other => Some(("roll".into(), other.to_string())),
     };
     let decided = decided.map(|(by, what)| (by.split(", ").map(mention).collect::<Vec<_>>().join(", "), what));
+    // One yes for several actions: the title names each, as the page does.
+    let parts = a.parts();
+    let more: String = parts.iter().skip(1).map(|p| format!(", and {} {}{}{}", p.action, p.product, p.resource.map(|r| format!(" {r}")).unwrap_or_default(), p.environment.map(|e| format!(" in {e}")).unwrap_or_default())).collect();
     code_control::chatops::access::AccessCard {
         approval: a.id.clone(),
-        title: format!("{} wants to {} {what}", a.grant_name, a.action),
+        title: format!("{} wants to {} {what}{more}", a.grant_name, a.action),
         detail,
-        destructive: matches!(a.action.as_str(), "delete" | "deploy"),
+        destructive: parts.iter().any(|p| matches!(p.action, "delete" | "deploy")),
         decided,
     }
 }
@@ -828,9 +841,14 @@ impl code_control::FlowPolicy for CodeFlow {
         self.0.policy_now().flow_guard_acts.0.has(action)
     }
 
-    fn about(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<(&'static str, roll_auth::scope::Action)> {
+    fn about(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<(&'static str, Vec<roll_auth::scope::Action>)> {
         let found = roll_access::catalog::by_path(method, path)?;
-        Some((found.row.product, found.row.action(method, found.params.as_deref().unwrap_or_default(), body)))
+        let (row, params) = (found.row, found.params.unwrap_or_default());
+        // Every one the gate would ask for: a repo made from GitHub is `admin`, and a write still.
+        let raw = body.map(serde_json::Value::to_string);
+        let raised = row.raised(method, &params, body, raw.as_deref().map(str::as_bytes), &axum::http::HeaderMap::new());
+        let more = row.needs_too.map(|f| f(body.unwrap_or(&serde_json::Value::Null))).unwrap_or_default();
+        Some((row.product, std::iter::once(row.action(method, &params, body)).chain(raised).chain(more).collect()))
     }
 
     fn lockdown(&self) -> bool {
@@ -1067,6 +1085,22 @@ mod tests {
         use code_control::mcp_policy as policy;
         let kind = roll_access::decided::AskKind::AgentsAsk;
         assert_eq!((serde_json::json!(policy::AGENTS_ASK), policy::AGENTS_ASK_WHY), (serde_json::to_value(kind).unwrap(), kind.words()));
+    }
+
+    /// What roll code's own MCP server is told a request needs (`agents_ask` and the flow guard):
+    /// all of it, not only the strongest.
+    #[test]
+    fn roll_codes_mcp_server_is_told_every_action() {
+        use code_control::FlowPolicy;
+        use roll_auth::scope::Action::{Admin, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let access = roll_access::Access::open(&code_sql::Target::Sqlite(dir.path().join("access.db")), Default::default(), Default::default(), Default::default()).unwrap();
+        let flow = super::CodeFlow(access);
+        let github = serde_json::json!({ "owner": "acme", "name": "web", "source": { "installation": 1, "full_name": "acme/web" } });
+        assert_eq!(flow.about("POST", "/v1/code/repos", Some(&github)), Some(("code", vec![Admin, Write])));
+        let everywhere = serde_json::json!({ "text": "we deploy on Fridays" });
+        assert_eq!(flow.about("POST", "/v1/code/agents/acme/bots/rollie/memory", Some(&everywhere)), Some(("agents", vec![Admin, Write])));
+        assert_eq!(flow.about("POST", "/v1/code/repos/acme/web/work", Some(&serde_json::json!({ "title": "x" }))), Some(("code", vec![Write])));
     }
 
     /// A workflow may need roll code's tools by their fronted names: each is one roll code has.

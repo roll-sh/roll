@@ -364,12 +364,9 @@ pub trait FlowPolicy: Send + Sync {
     fn on(&self) -> bool;
     /// `action` is one of the policy's `flow_guard_acts`.
     fn holds(&self, action: roll_auth::scope::Action) -> bool;
-    /// The product and action roll's permission catalogue gives a request (`None`: it has no row).
-    fn about(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<(&'static str, roll_auth::scope::Action)>;
-    /// The action roll's permission catalogue gives a request (`None`: it has no row).
-    fn action(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<roll_auth::scope::Action> {
-        self.about(method, path, body).map(|(_, a)| a)
-    }
+    /// The product and the actions (one, or every one it needs) roll's permission catalogue gives a
+    /// request (`None`: it has no row).
+    fn about(&self, method: &str, path: &str, body: Option<&serde_json::Value>) -> Option<(&'static str, Vec<roll_auth::scope::Action>)>;
     /// The policy's `mcp_lockdown`: every agent connection withholds outsiders' text.
     fn lockdown(&self) -> bool;
     /// The policy's `mcp_read_only`: every agent connection only reads.

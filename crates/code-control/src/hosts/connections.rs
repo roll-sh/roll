@@ -509,7 +509,7 @@ impl Code {
                     "private": r.private,
                     "archived": r.archived,
                     "default_branch": r.default_branch,
-                    "web_url": r.web_url,
+                    "web_url": super::linked(&r.web_url),
                     "can_push": r.can_push,
                     "connected_repo": connected.iter().find(|(rm, _)| rm.matches(c.kind, &c.base_url, Some(r.id.as_str()), r.path.as_str())).map(|(_, n)| n.clone()),
                 })

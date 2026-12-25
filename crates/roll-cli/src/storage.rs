@@ -958,6 +958,12 @@ pub async fn run(api: &Api, as_json: bool, cmd: Storage) -> anyhow::Result<()> {
             let v = api.post(&bucket_path(&bucket, "/branches"), json!({ "name": name })).await?;
             if !as_json {
                 println!("branch {} of {bucket} (copy-on-write, nothing copied)\n{}", s(&v["name"]), s(&v["url"]));
+                for part in v["left_out"].as_array().into_iter().flatten() {
+                    match part.as_str() {
+                        Some("public") => println!("private, though {bucket} is public, because {bucket} has a bucket policy. What the policy denies holds here too. To open it: roll storage update {name} --public"),
+                        _ => println!("without what {bucket}'s bucket policy allows. What it denies holds here too"),
+                    }
+                }
                 return Ok(());
             }
             v

@@ -93,6 +93,15 @@ pub fn validate_bucket_policy(doc: &str, bucket: &str) -> Result<bool, String> {
     policy::Policy::parse(doc.as_bytes(), bucket).map(|p| p.is_public()).map_err(|e| e.message)
 }
 
+/// What the policy `doc` of bucket `parent` denies, written for its branch `branch`
+/// ([`Store::branch_bucket_as`]). `Ok(None)`: nothing; `Err`: it can't be written for a branch.
+pub fn branch_denies(doc: &str, parent: &str, branch: &str) -> Result<Option<String>, String> {
+    match policy::Policy::of_branch(doc, parent, branch, true) {
+        Some(denies) => Ok(denies.map(|(doc, _)| doc)),
+        None => Err(format!("The policy of bucket {parent} denies something in a way that can't be written for a branch, so it can't have one")),
+    }
+}
+
 /// Check a bucket policy's principals as PutBucketPolicy does (each user, role and account it
 /// names must exist). `Ok`: the principals to keep with the policy
 /// ([`Store::set_bucket_policy`]); `Err` says what's wrong.

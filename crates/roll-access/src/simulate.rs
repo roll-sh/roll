@@ -292,7 +292,7 @@ impl Access {
                 Change::Upstream(u) => u.action.unwrap_or(loc.action),
                 _ => loc.action,
             };
-            let new_loc = Located { action: new_action, target: loc.target.clone(), params: Vec::new(), method: loc.method.clone(), query: None, body: None, row: loc.row, whole: false };
+            let new_loc = Located { action: new_action, raised: None, target: loc.target.clone(), params: Vec::new(), method: loc.method.clone(), query: None, body: None, row: loc.row, whole: false };
             let agent = row.source == "mcp";
             let was = match &was_h {
                 Ok(h) => self.judge(h, &loc, agent, row.at, &was_with).await,
@@ -426,7 +426,7 @@ impl Access {
             }
             _ => Target::Product { product: product.clone() },
         };
-        Some((Located { row: crow, method: row.method.clone(), params: Vec::new(), query: None, body: None, target, action, whole: false }, unknown))
+        Some((Located { row: crow, method: row.method.clone(), params: Vec::new(), query: None, body: None, target, action, raised: None, whole: false }, unknown))
     }
 }
 

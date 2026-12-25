@@ -2399,7 +2399,7 @@ mod tests {
         const FIELDS: &[(&str, Kind)] = &[
             ("id", Kind::Id), ("db_id", Kind::Id), ("parent_id", Kind::Id), ("project_id", Kind::Id), ("branch_id", Kind::Id), ("deleted", Kind::Id),
             ("region", Kind::State), ("eviction_policy", Kind::State), ("durability", Kind::State), ("state", Kind::State), ("kind", Kind::State), ("local_state", Kind::State),
-            ("max_memory_mb", Kind::Number), ("idle_timeout_s", Kind::Number), ("history_retention_s", Kind::Number), ("parent_at", Kind::Number), ("created_at", Kind::Number),
+            ("max_memory_mb", Kind::Number), ("idle_timeout_s", Kind::Number), ("history_retention_s", Kind::Number), ("restorable_from", Kind::Number), ("parent_at", Kind::Number), ("created_at", Kind::Number),
             ("port", Kind::Number), ("used_memory", Kind::Number), ("keys", Kind::Number), ("connections", Kind::Number), ("commands", Kind::Number), ("idle_ms", Kind::Number),
             ("durable_offset", Kind::Number), ("offset", Kind::Number), ("lag_bytes", Kind::Number), ("pg_version", Kind::Number), ("min_cu", Kind::Number), ("max_cu", Kind::Number),
             ("cu", Kind::Number), ("suspend_timeout_s", Kind::Number), ("host_port", Kind::Number), ("last_active", Kind::Number), ("storage_bytes", Kind::Number),

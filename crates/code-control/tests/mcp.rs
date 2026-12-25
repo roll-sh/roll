@@ -1762,8 +1762,9 @@ impl code_control::FlowPolicy for Policy {
     fn holds(&self, action: roll_auth::scope::Action) -> bool {
         action == roll_auth::scope::Action::Delete
     }
-    fn about(&self, _: &str, _: &str, _: Option<&Value>) -> Option<(&'static str, roll_auth::scope::Action)> {
-        None
+    /// Making a repo is `admin` here, and a write still.
+    fn about(&self, _: &str, path: &str, _: Option<&Value>) -> Option<(&'static str, Vec<roll_auth::scope::Action>)> {
+        (path == "/v1/code/repos").then(|| ("code", vec![roll_auth::scope::Action::Admin, roll_auth::scope::Action::Write]))
     }
     fn lockdown(&self) -> bool {
         self.lockdown.load(std::sync::atomic::Ordering::Relaxed)
@@ -1825,6 +1826,8 @@ async fn the_deployments_mcp_policy_holds_owner_tokens() {
     policy.asks_writes.store(true, Relaxed);
     let asked = agent.call("create_work", json!({ "repo": "ada/app", "title": "from an agent" })).await;
     assert_eq!((asked["isError"].as_bool(), asked["structuredContent"]["code"].as_str()), (Some(true), Some("agents_ask")), "{asked}");
+    let asked = agent.call("create_repo", json!({ "owner": "ada", "name": "more" })).await;
+    assert_eq!(asked["structuredContent"]["code"], "agents_ask", "a write that's admin too: {asked}");
     op.tool("create_work", json!({ "repo": "ada/app", "title": "from the operator" })).await;
     let (_, work) = a.req("GET", "/v1/code/repos/ada/app/work", None, root).await;
     assert!(!work.to_string().contains("from an agent"), "{work}");

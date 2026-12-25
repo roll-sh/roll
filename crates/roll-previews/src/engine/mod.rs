@@ -32,6 +32,9 @@ pub(crate) const CONVERGE_LEASE_MS: i64 = 300_000;
 /// The first retry after a failed step, doubling up to [`MAX_BACKOFF_MS`].
 const BACKOFF_MS: i64 = 15_000;
 const MAX_BACKOFF_MS: i64 = 600_000;
+/// How soon a preview whose project's rules couldn't be read reads them again: a server of the
+/// version that wrote them is minutes away in a release.
+const RULES_UNREAD_AGAIN_MS: i64 = 60_000;
 /// A preview unused this long has its branches told it's idle ([`Brancher::idle`]).
 pub const IDLE_AFTER_MS: i64 = 3_600_000;
 
@@ -673,10 +676,10 @@ impl Engine {
     }
 
     /// Every project with previews on is discovered, and the previews of those with previews
-    /// off go (never for rules that don't parse).
+    /// off go. One whose rules can't be read is neither ([`Engine::discover_unread`]).
     async fn sweep(&self) -> Result<()> {
         let started = std::time::Instant::now();
-        let enabled = self.store.enabled_projects()?;
+        let crate::store::EnabledProjects { enabled, unread } = self.store.enabled_projects()?;
         *self.swept.lock() = Some(started);
         // The safety net under `egress_watch`: rules a node on a version before it stored.
         match self.store.rederive_egress_watch() {
@@ -691,11 +694,18 @@ impl Engine {
                 self.want(project);
             }
         }
+        for project in &unread {
+            if let Err(e) = self.discover_unread(project).await {
+                warn!(%project, error = %e, "previews: following a project whose rules can't be read");
+                self.want(project);
+            }
+        }
         // Rules that hold changes for a project whose previews are off, or that's gone (told by
-        // this node or another, before a restart or the lease moving): let go.
+        // this node or another, before a restart or the lease moving): let go. Never of one
+        // whose rules can't be read.
         match self.source.held_projects().await {
             Ok(held) => {
-                for project in held.iter().filter(|p| !enabled.iter().any(|(e, _)| e == *p)) {
+                for project in held.iter().filter(|p| !unread.contains(p) && !enabled.iter().any(|(e, _)| e == *p)) {
                     // roll code still has them, whatever this node last told.
                     self.holds_told.lock().remove(project);
                     self.tell_holds(project, &[], None).await;
@@ -740,9 +750,13 @@ impl Engine {
     }
 
     /// Discover one project something named: its previews under its rules, or, with previews
-    /// turned off, its previews gone (never for rules that don't parse).
+    /// turned off, its previews gone (never for rules that can't be read).
     async fn discover_named(&self, project: &str) -> anyhow::Result<()> {
-        match self.store.stored_settings(project)? {
+        let stored = match self.store.stored_settings(project) {
+            Err(Error::RulesUnread { .. }) => return self.discover_unread(project).await,
+            read => read?,
+        };
+        match stored {
             Some(s) if s.enabled => self.discover(project, &s).await?,
             Some(_) => {
                 // Its rules hold nothing any more, before its previews go.

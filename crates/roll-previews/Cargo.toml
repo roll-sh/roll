@@ -57,4 +57,5 @@ tempfile.workspace = true
 code-store.workspace = true
 cssparser.workspace = true
 pg-storage.workspace = true
+tokio-tungstenite.workspace = true
 tower.workspace = true

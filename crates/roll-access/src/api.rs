@@ -482,7 +482,7 @@ async fn check_held(a: &Arc<Access>, ext: &Extensions, c: &Check, held: &crate::
     }
     // Decided as a call through roll's MCP server when it's one, or says it is.
     let agent = c.agent || ext.get::<crate::evaluate::McpCall>().is_some();
-    let req = crate::decide::GateRequest { method: &c.method, path: &c.path, headers: &headers, body: c.body.as_ref(), agent };
+    let req = crate::decide::GateRequest { method: &c.method, path: &c.path, headers: &headers, body: c.body.as_ref(), raw: None, agent };
     Ok(Json(a.decide_held(held, req, at, with).await?.json()))
 }
 
@@ -1672,12 +1672,18 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     }
     let g = found.grant_id.clone();
     let grant = blocking(a.clone(), move |a| a.store.get(&g)).await?;
-    // A lend's approval (a secret a route writes as the caller) covers the route's own action too
-    // when that asked as well: remembered with it, so the next call doesn't ask about half of it.
+    // What the request needed besides (its other actions, a linked resource) is remembered with
+    // it, so the next call doesn't ask about half of it.
     let mut rules = vec![rule];
-    if let Some(own) = own_rule(a, &found, &grant) {
-        // What roll's policy asks several people for (or asks again) is approved once each time,
-        // the route's own rule too.
+    let lends = catalog::find(&found.method, &found.route, &found.path).is_some_and(|f| f.row.product != "secrets");
+    for own in other_rules(a, &found, &grant) {
+        if let Some(why) = never_kept(&own, lends, until) {
+            return Err(Error::BadRequest(why.into()));
+        }
+        if let Some(p) = roll_auth::scope::Scope(vec![own.clone()]).problems().first() {
+            return Err(Error::BadRequest(format!("this request can't be remembered ({p}): approve it once")));
+        }
+        // What roll's policy asks several people for (or asks again) is approved once each time.
         if a.policy().asks_again(&own) {
             return Err(Error::BadRequest(format!("roll's policy asks again for {} on {}: approve it once", own.actions.keys().map(|a| a.as_str()).collect::<Vec<_>>().join(", "), own.product)));
         }
@@ -1699,14 +1705,37 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     Ok(Some((found.grant_id, rules, until)))
 }
 
-/// The route's own rule a lend's approval covers too, as the gate recorded it when it asked (never
-/// worked out again from the token as it is now): none when the token allows it already, its
-/// temporary rules included.
-fn own_rule(a: &Access, found: &crate::store::Approval, grant: &crate::store::Grant) -> Option<roll_auth::scope::Rule> {
-    let own = found.also.clone()?;
+/// The rules for what an approval covers besides, as the gate recorded them when it asked (never
+/// worked out again from the token as it is now): none for what the token allows already, its
+/// temporary rules included, nor for what names no resource of its own (something new), which as a
+/// rule would reach every one.
+fn other_rules(a: &Access, found: &crate::store::Approval, grant: &crate::store::Grant) -> Vec<roll_auth::scope::Rule> {
     let policy = a.policy_now();
     let now = grant.effective_rules(code_sql::now_ms(), |r| policy.asks_again(r));
-    (!now.covers(&roll_auth::scope::Scope(vec![own.clone()]))).then_some(own)
+    found
+        .others()
+        .filter(|r| matches!(r.resources, roll_auth::scope::Resources::Some(_)))
+        .filter(|r| !now.covers(&roll_auth::scope::Scope(vec![(*r).clone()])))
+        .cloned()
+        .collect()
+}
+
+/// Why `rule`, something an approval covers besides what it's about, isn't remembered until then:
+/// the limits what it's about has itself. A whole environment's secrets for 8 hours at most, and
+/// only for a named key when another product's route reads them (`lends`); and no part a rule can't name.
+fn never_kept(rule: &roll_auth::scope::Rule, lends: bool, until: Option<i64>) -> Option<&'static str> {
+    use roll_auth::scope::{Resources, Selector};
+    if let Resources::Some(l) = &rule.resources
+        && l.iter().any(|s| matches!(s, Selector::Id { index: Some(ix), .. } if !roll_auth::scope::rememberable_part(&rule.product, ix)))
+    {
+        return Some("this request names a part of a resource that a rule can't: approve it once");
+    }
+    let root = rule.product == "secrets" && rule.paths.as_ref().is_none_or(|p| p.iter().any(|p| roll_auth::scope::is_root(p)));
+    match root {
+        true if lends && rule.keys.is_none() => Some("this reaches a whole environment's secrets: approve it once"),
+        true if until.is_none_or(|u| u > code_sql::now_ms() + 8 * 3_600_000) => Some("this reaches every folder of the environment: remember it for an hour or 8 hours at most, or approve it once"),
+        _ => None,
+    }
 }
 
 /// The rule an approval is about: its action on its one resource (or the product's every resource
@@ -1860,7 +1889,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
             scope_index: index.as_deref(),
             scope_key: None,
             wait_ms,
-            also: None,
+            also: &[],
             flow: None,
             flow_pass: None,
             asked_because: crate::decided::AskedBecause::only(crate::decided::AskKind::AccessRequest),

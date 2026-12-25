@@ -70,9 +70,10 @@ async fn configuration_limits_branches_and_deletes() {
     assert!(matches!(s.set_bucket_tags("lim", &[("aws:x".to_string(), "y".to_string())].into()).await, Err(StoreError::InvalidArgument(_))));
     s.set_bucket_tags("lim", &[("k".to_string(), "v".to_string())].into()).await.unwrap();
     s.set_bucket_config("lim", kind::POLICY, "", Some("{\"Statement\":[]}"), None).await.unwrap();
-    // A branch starts with its parent's configuration (but its policy, which names the parent),
-    // then has its own.
-    s.branch_bucket("lim", "lim-branch").await.unwrap();
+    // A branch starts with its parent's configuration (of its policy only what that denies, here
+    // nothing), then has its own.
+    assert!(matches!(s.branch_bucket("lim", "lim-branch").await, Err(StoreError::InvalidRequest(_))), "nobody said what the policy denies");
+    s.branch_bucket_as("lim", "lim-branch", &|_| Ok(None)).await.unwrap();
     assert_eq!(s.bucket_tags("lim-branch").unwrap().len(), 1);
     assert!(s.bucket_config("lim-branch", kind::POLICY, "").unwrap().is_none());
     assert_eq!(s.list_bucket_config("lim-branch", kind::METRICS, None, 10).unwrap(), vec![("a".to_string(), "1".to_string()), ("b".to_string(), "2b".to_string())]);

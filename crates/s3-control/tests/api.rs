@@ -108,6 +108,40 @@ impl T {
     }
 }
 
+/// `t`'s API as the gate hands a scoped token's request on: with its grant, and what it may do
+/// beside the route's own action.
+async fn as_grant(t: &T, may: Option<roll_auth::scope::Action>) -> String {
+    let grant = roll_auth::Grant { id: "tok_1".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::default(), user: None, ask_otherwise: false, consented: false };
+    let control = Control::new(t.store.clone(), ControlConfig::local(t.s3.clone())).await.unwrap();
+    let mut app = s3_control::api::router(control).layer(axum::Extension(grant));
+    if let Some(a) = may {
+        app = app.layer(axum::Extension(roll_auth::Capable(vec![a])));
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    api
+}
+
+/// The CDN Worker's settings are an admin's to read; its keys, asked for, need reveal too.
+#[tokio::test]
+async fn the_cdn_workers_keys_need_reveal() {
+    let t = start().await;
+    let get = async |api: &str, query: &str| {
+        let r = t.http.get(format!("{api}/v1/storage/cdn/worker{query}")).send().await.unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let (admin, reveals) = (as_grant(&t, None).await, as_grant(&t, Some(roll_auth::scope::Action::Reveal)).await);
+    let (s, v) = get(&admin, "").await;
+    assert_eq!((s, &v["vars"]["ROLL_ORIGIN"]), (StatusCode::OK, &json!(t.s3)), "{v}");
+    let (s, v) = get(&admin, "?secrets=true").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("reveal"), "{v}");
+    let (s, v) = get(&reveals, "?secrets=true").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["vars"]["ROLL_CDN_PRESIGN_SECRET"].is_string(), "{v}");
+}
+
 fn md5_hex(b: &[u8]) -> String {
     let mut m = s3_proto::checksum::Md5::new();
     m.update(b);
@@ -1001,6 +1035,17 @@ async fn bucket_settings_are_validated() {
     t.ok("PATCH", "/v1/storage/buckets/settings", Some(json!({ "public": true, "recover_days": 2 }))).await;
     let br = t.ok("POST", "/v1/storage/buckets/settings/branches", Some(json!({ "name": "settings-br" }))).await;
     assert_eq!((br["public"].as_bool(), br["recover_days"].as_u64()), (Some(true), Some(2)));
+    assert_eq!(br["left_out"], Value::Null);
+    // With a policy it starts private, with what that denies, and the answer says so.
+    let says = |effect: &str| json!({ "Effect": effect, "Principal": "*", "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::settings/{effect}/*") });
+    for (i, (statements, left_out, denies)) in [(json!([says("Deny")]), json!(["public"]), true), (json!([says("Allow"), says("Deny")]), json!(["public", "policy"]), true), (json!(says("Allow")), json!(["public", "policy"]), false)].into_iter().enumerate() {
+        t.ok("PATCH", "/v1/storage/buckets/settings", Some(json!({ "policy": { "Version": "2012-10-17", "Statement": statements } }))).await;
+        let name = format!("settings-br-{i}");
+        let br = t.ok("POST", "/v1/storage/buckets/settings/branches", Some(json!({ "name": name }))).await;
+        assert_eq!((&br["public"], &br["left_out"]), (&json!(false), &left_out), "{br}");
+        let kept = br["policy"].to_string();
+        assert_eq!((kept.contains(&format!("{name}/Deny/*")), kept.contains("Allow")), (denies, false), "{br}");
+    }
 }
 
 #[tokio::test]

@@ -453,6 +453,32 @@ async fn blocks_private_destinations_when_asked() {
     assert!(m["reason"].as_str().unwrap().contains("private") || m["reason"].as_str().unwrap().contains("dns") || m["reason"].as_str().unwrap().contains("resolve"), "{m}");
 }
 
+/// An address given while private ones were allowed isn't called once they aren't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_address_kept_from_before_is_not_called() {
+    let env = env().await;
+    let recv = Receiver::start().await;
+    env.shutdown().await;
+    let id = env.publish(json!({ "url": recv.url("/inside"), "retries": 3 })).await;
+    let node = env.node(|c| c.block_private_urls = true).await;
+    let m = env.wait_state(&id, "failed", 5000).await;
+    assert_eq!(m["reason"], "This is a private address, which Tasks doesn't call");
+    assert_eq!(m["attempts"], 1, "trying again doesn't help");
+    assert!(recv.all_hits().is_empty());
+    node.worker.unwrap().shutdown().await;
+}
+
+/// Where private addresses are allowed (somebody's own computer) a redirect to one is followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_is_followed_on_ones_own_computer() {
+    let env = env().await;
+    let recv = Receiver::start().await;
+    recv.on("/old", Rule { status: 307, headers: vec![("location".into(), recv.url("/new"))], ..Default::default() });
+    let id = env.publish(json!({ "url": recv.url("/old"), "body": "x" })).await;
+    env.wait_state(&id, "delivered", 5000).await;
+    assert_eq!(recv.hits("/new")[0].text(), "x");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn auth_with_admin_token_and_api_keys() {
     let env = env_with(|c| c.token = Some("admin-secret".into())).await;

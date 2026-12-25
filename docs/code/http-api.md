@@ -213,7 +213,7 @@ Remote = {kind: "github" | "gitlab" | "bitbucket" | "bitbucket-dc" | "gitea" | "
           connection: string | null /* the owner's host connection (hc_…); null for a plain git remote and for GitHub's App */,
           base_url /* the host's web address, or a plain remote's origin */, path /* on the host: group/sub/project */,
           id: string | null /* the host's own id for the repository: a rename never hands it to someone else */,
-          web_url, clone_url /* without credentials */,
+          web_url /* "" when the host names no http(s) address */, clone_url /* without credentials */,
           mirror: {state: "ok" | "pending" | "error" | "paused", last_push_at: number | null, behind: number, error: string | null},
           remote_head: sha | null /* the host's default branch as last seen */, connected: bool, private: bool | null,
           default_branch_protected: bool | null, hook_id: string | null /* roll's webhook on the host; null: roll polls */,
@@ -555,7 +555,7 @@ Check   = {name, status: "queued" | "running" | "success" | "failure" | "cancell
            diagnosis?: {what, cause, look_at: [{path, why}] /* 5 at most */, model}
              /* a model's read of a failed runner check on a trusted change, with the owner's reviewer on: advice only */}
 Preview = {state: "creating" | "running" | "sleeping" | "failed", url: string | null,
-           postgres: {project_id, branch_id} | null, redis: {db_id} | null, error: string | null, created_at,
+           postgres: {project_id, branch_id} | null, redis: {db_id, parent_id? /* the database it's a copy of, roll code's own previews */} | null, error: string | null, created_at,
            environment?: {id /* pv_… */, slug, state /* roll previews' Preview.state */,
                           services: [{name, url, state}], resources: [{kind, parent, ref: string | null, data?: "none" | "masked" | "real" /* what of the parent's data it gets; real: as it is */}],
                           sleeping_usd_month, active_usd_hour, dashboard_url: string | null,
@@ -1740,7 +1740,7 @@ Turn    = {id /* btn_… */, session, seq, origin: "mention" | "chat" | "schedul
            | "exchange" /* another bot's message (relayed_by) */ | "bot" /* the answers to what it sent */ | "progress" /* a goal's line from its
            lead, written by roll with no model: done at once, its message and report's summary the line */ | …, asked_by: string | null, principal, attended, message,
            relayed_by: string | null /* the bot that sent it (a handle) */, root_turn: string | null /* the person's turn its chain started from */,
-           exchanges: Exchange[] /* what it sent other bots */, actions: BotAction[] /* what it changed of bots and routines */,
+           exchanges: Exchange[] /* what it sent other bots; [] outside a chat */, actions: BotAction[] /* what it changed of bots and routines */,
            agents: {thread, title, state}[] /* the agents its run started (bots.md §5.13), as the mirror had them when it ended (one
                                                still going then is "stopped"; at most 16); [] while it runs (`live.agents` has them)
                                                and for a turn that started none. As private as the turn */,
@@ -2138,8 +2138,11 @@ GET /v1/code/owners/{owner}/bots/{handle}/activity?before= → PublicActivity[] 
 A `bot` event is a bot's session in the repo moving: `{action: "session.opened" | "turn.queued" | "turn.started" | "turn.held" | "turn.finished" | "session.stopped" | "session.ended",
 bot: PublicBot, session: SessionSummary, turn: Turn | null}`; a `bot_request` event is one of its requests: `{action: "opened" | "answered" | "expired" | "withdrawn",
 bot: PublicBot, session: SessionSummary, request: BotRequest}`. Each is promised in the write that made the change and read once it committed, so it's the
-state that change made. A chat's words aren't in them: the turn's `message`, `reply`, `steers` and its report's `summary` and `left`
-are empty, and a request's `body` and answer `text` too. The agents stream (Agents, "Events") has a bot's record and its requests as `bot` and `bot_request` too.
+state that change made. A chat is its person's alone, so its events say that it ran and that it asked its person something, and nothing of what was
+said, asked or done in it. They fill only these fields: of `bot` its `id`, `owner`, `handle`, `display_name`, `avatar`, `personal`, `display` and
+`created_at`; of `turn` its `id`, `session`, `seq`, `origin`, `asked_by`, `principal`, `attended`, `state`, `reason`, `resume_at` and times; of `request` its
+`id`, `session`, `turn`, `kind`, `state`, `for_user`, `answered_by`, `deadline`, `on_deadline` and times. The other keys are there with `""`, `[]` or null (also
+where the type says otherwise), and so is the `text` of the session's `held` and `halted`. The agents stream (Agents, "Events") has a bot's record and its requests as `bot` and `bot_request` too.
 A `comment` event is `{action: "created" | "edited" | "deleted", comment: Comment, subject: Comment["subject"]}` (Bots, "Comments"); a bot's tracking comment is one too.
 A `release` event is `{action: "published" | "created" /* a draft saved */ | "edited" | "deleted", release: Release}` (Releases),
 promised in the write that made it; a deleted release is as it was, its tag kept. A draft's events
@@ -2346,7 +2349,14 @@ GET /v1/code/agents/{owner}/events?threads=…&after=<cursor> → SSE, events na
        changed since, from the mirror (each record once, at its newest), then goes on live; cursors
        only ascend. Without either, only what happens from now on. `entity` events include tombstones
        ({kind: "removed", entity, id, thread?}). Text and output deltas only for the listed threads;
-       terminal deltas always. Deltas are never replayed. Stream limits as for repo events (429).
+       terminal deltas always. Live text goes to whoever reads the record it's written in: nothing of a thread
+       private to someone else (nor a terminal opened in it), and a `bot_session`, `bot_request` or `chat` only
+       to who reads that session; a `bot_routine` of another owner's bot only to who reads that bot. An open
+       stream asks again who its reader is every 10 seconds, and carries nothing more once they no longer read
+       the owner's agents, or the roll code token (or bot's) they opened it with is gone. Within about a minute
+       it ends (404 or 401 on the next try), and so it does after a sign-out, for a scoped token that was
+       revoked or rotated, and for somebody who isn't roll's admin any more (docs/permissions.md, "What's open
+       asks again"). Deltas are never replayed. Stream limits as for repo events (429).
        With both `?after=` and Last-Event-ID (the canvas sends both on a reconnect) the stream resumes
        after the newer; a Last-Event-ID that isn't a number is ignored, an `after` that isn't is a 400.
 

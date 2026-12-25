@@ -1208,8 +1208,9 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!(keys(&got["comment"]), sorted(vec!["id", "subject", "author", "body", "tracking", "acks", "created_at", "edited_at", "outside"]));
 
     // bot = {action, bot: PublicBot, session: SessionSummary, turn: Turn | null}: a chat with a
-    // bot that may act here, its words blanked (a repo's webhooks hear that it ran, not what was
-    // said). bot_request = {action, bot, session, request: BotRequest}.
+    // bot that may act here, which is its person's: a repo's webhooks and stream hear that it ran,
+    // and nothing of what was said, asked or done in it.
+    // bot_request = {action, bot, session, request: BotRequest}.
     let made = json!({ "handle": "helper", "provider": "claude", "home": { "kind": "sandbox" }, "instructions": "Help.", "access": [{ "repo": "acme/api", "level": "write" }] });
     a.ok("POST", "/v1/code/agents/acme/bots", Some(made)).await;
     let asked = a.ok("POST", "/v1/code/agents/acme/bots/helper/chat", Some(json!({ "message": "what's in a.txt?", "key": "k1" }))).await;
@@ -1218,13 +1219,29 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
     assert_eq!(keys(&got), ["action", "bot", "session", "turn"]);
     assert_eq!((got["action"].as_str(), got["session"]["id"].as_str(), got["bot"]["handle"].as_str()), (Some("session.opened"), Some(sid.as_str()), Some("helper")), "{got}");
     assert_eq!((got["turn"]["message"].as_str(), got["turn"]["state"].is_string(), got["session"]["subject"]["title"].as_str()), (Some(""), true, Some("Chat")), "{got}");
+    // The names of the fields of `v` that aren't empty.
+    let said = |v: &Value| -> Vec<String> {
+        let empty = |x: &Value| x.is_null() || x == "" || x.as_array().is_some_and(Vec::is_empty);
+        v.as_object().unwrap().iter().filter(|(_, x)| !empty(x)).map(|(k, _)| k.clone()).collect()
+    };
+    let turn = ["id", "session", "seq", "origin", "asked_by", "principal", "attended", "state", "reason", "resume_at", "created_at", "started_at", "ended_at"];
+    assert_eq!(said(&got["turn"]).iter().find(|k| !turn.contains(&k.as_str())), None, "{got}");
+    assert_eq!((got["bot"]["role"].as_str(), &got["bot"]["home"], &got["bot"]["made_by"]), (Some(""), &Value::Null, &Value::Null), "{got}");
+    a.code.db.sql().execute("UPDATE bot_turns SET state = 'held', reason = 'no_home', reason_text = 'Waiting to deploy shop.' WHERE session_id = ?", [sid.as_str()]).unwrap();
     let rid = "brq_parity";
     a.code
         .db
         .sql()
         .execute(
             "INSERT INTO bot_requests (id, session_id, kind, payload, key, created_at) VALUES (?, ?, 'question', ?, ?, 1)",
-            code_sql::params![rid, sid, json!({ "title": "Which file?", "body": "a.txt or b.txt?", "options": [] }).to_string(), "parity"],
+            code_sql::params![
+                rid,
+                sid,
+                json!({ "title": "Which file of shop?", "body": "a.txt or b.txt?", "options": [{ "id": "a", "label": "shop's a.txt" }],
+                    "data": { "for": "sandbox", "operation": { "action": { "kind": "deploy", "name": "shop" } } } })
+                .to_string(),
+                "parity"
+            ],
         )
         .unwrap();
     a.ok("POST", &format!("/v1/code/agents/acme/bots/requests/{rid}/answer"), Some(json!({ "text": "a.txt" }))).await;
@@ -1235,7 +1252,10 @@ async fn every_event_is_the_same_on_the_stream_and_in_webhooks() {
         }
     };
     assert_eq!(keys(&got), ["action", "bot", "request", "session"]);
-    assert_eq!((got["action"].as_str(), got["request"]["state"].as_str(), got["request"]["body"].as_str(), &got["request"]["answer"]["text"]), (Some("answered"), Some("answered"), Some(""), &Value::Null), "{got}");
+    assert_eq!((got["action"].as_str(), got["request"]["state"].as_str(), got["request"]["title"].as_str()), (Some("answered"), Some("answered"), Some("")), "{got}");
+    let request = ["id", "session", "turn", "kind", "state", "for_user", "answered_by", "deadline", "on_deadline", "created_at", "answered_at"];
+    assert_eq!(said(&got["request"]).iter().find(|k| !request.contains(&k.as_str())), None, "{got}");
+    assert!(got["request"].get("sandbox").is_some() && !got.to_string().contains("shop"), "the keys stay, empty: {got}");
 
     // review = Review, thread = Thread
     let r = a

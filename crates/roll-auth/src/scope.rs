@@ -743,8 +743,10 @@ pub struct Resource {
     /// A call of an upstream's tool: which of the tool's constraint sets its arguments meet
     /// ([`Rule::within`]).
     pub args: Args,
-    /// Where it is couldn't be read (the product's lookup failed; not a resource that isn't
-    /// there): `project` is unknown, never "in none". A bot's turn's crossing holds on it.
+    /// Something about it couldn't be read: its project, what its environment is, or whether
+    /// that's protected (the product's lookup failed; not a resource that isn't there). What's
+    /// missing is unknown, never "in no project" or "protected", so nothing is refused for it:
+    /// the gate answers 503. A bot's turn's crossing holds on it.
     pub unread: bool,
 }
 

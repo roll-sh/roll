@@ -551,6 +551,16 @@ impl Code {
 
     // ── routing ──
 
+    /// The other node a request for `path` is answered on. None: this one, or none right now.
+    pub async fn answered_on(&self, path: &str) -> Option<String> {
+        let cluster = self.cluster()?;
+        let key = classify(path).and_then(|t| self.route_key(&t))?;
+        match cluster.route_async(&key).await {
+            Ok(roll_cluster::Route::Forward(node)) => Some(node.id),
+            _ => None,
+        }
+    }
+
     /// The repo a request is for, by id (renames followed); `None` for global routes and for
     /// names and ids that don't exist (they answer 404 wherever they land).
     fn route_key(&self, t: &Target) -> Option<String> {

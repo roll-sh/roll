@@ -949,10 +949,12 @@ impl Guard {
         if !policy.on() {
             return None;
         }
-        let action = policy.action(method.as_str(), path, body).unwrap_or(match *method {
-            Method::GET | Method::HEAD | Method::OPTIONS => Action::Read,
-            Method::DELETE => Action::Delete,
-            _ => Action::Write,
+        let actions = policy.about(method.as_str(), path, body).map(|(_, a)| a).unwrap_or_else(|| {
+            vec![match *method {
+                Method::GET | Method::HEAD | Method::OPTIONS => Action::Read,
+                Method::DELETE => Action::Delete,
+                _ => Action::Write,
+            }]
         });
         let repo = || repo_of(&self.code, path);
         if let Some((private, private_until)) = live(&self.marks.private, now) {
@@ -962,7 +964,7 @@ impl Guard {
                 Some(roll_auth::mcp::makes_public_call(&self.tool, what))
             } else if let Some(place) = self.lands(method, path, body) {
                 Some(roll_auth::mcp::lands_public_call(&self.tool, &place))
-            } else if matches!(action, Action::Write | Action::Deploy | Action::Admin) {
+            } else if actions.iter().any(|a| matches!(a, Action::Write | Action::Deploy | Action::Admin)) {
                 repo().and_then(|r| self.code.sends_out(&r)).map(|p| format!("{}, a write to {p}", self.tool))
             } else {
                 None
@@ -974,9 +976,7 @@ impl Guard {
         if let Some(what) = held_route(method, path, body) {
             return Some((why_held(untrusted, &format!("{what} ({})", self.tool)), untrusted_until));
         }
-        if !policy.holds(action) {
-            return None;
-        }
+        let action = actions.into_iter().find(|a| policy.holds(*a))?;
         let on = repo().map(|r| format!(" on {}", r.full_name())).unwrap_or_default();
         Some((why_acts(untrusted, &format!("needs {action} ({}{on})", self.tool)), untrusted_until))
     }

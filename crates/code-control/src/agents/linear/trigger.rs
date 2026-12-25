@@ -144,10 +144,7 @@ impl Config {
                 return false;
             }
         }
-        if self.mentions_roll && kind.starts_with("comment.") && d["mentions_roll"].as_bool() != Some(true) {
-            return false;
-        }
-        true
+        !self.mentions_roll || !kind.starts_with("comment.") || d["mentions_roll"].as_bool() == Some(true)
     }
 }
 

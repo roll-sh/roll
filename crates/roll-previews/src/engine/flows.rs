@@ -307,15 +307,9 @@ impl Engine {
         }
         let ran = self.store.runtime_fact::<Vec<FlowRun>>(&r.id, FLOWS_RAN).ok().flatten().unwrap_or_default();
         let engines = self.store.runtime_fact::<EnginesRan>(&r.id, FLOWS_ENGINES).ok().flatten().unwrap_or_default();
-        let now = self.flow_engines(r);
+        // Rules that can't be read name no engines to settle by: not due until they can be.
+        let Ok(now) = self.store.settings(&r.project_id).map(|s| flow_engines(&s)) else { return false };
         self.flows_for_run(r).is_ok_and(|flows| flows != ran || (!flows.is_empty() && !engines.settled(r.build(), &flows, &now)))
-    }
-
-    /// The engines the project's flows replay in besides Chromium (`checks.flow_browsers`), as
-    /// roll checks them.
-    pub(super) fn flow_engines(&self, r: &Row) -> Vec<String> {
-        let s = self.store.settings(&r.project_id).map(|s| s.checks.flow_browsers).unwrap_or_default();
-        s.into_iter().filter(|b| crate::flows::FLOW_BROWSERS.contains(&b.as_str())).collect()
     }
 
     /// A screenshot run's flows (`ran`, as [`Engine::flows_for_run`] gives them), in runs side by
@@ -344,7 +338,8 @@ impl Engine {
         let mut units: Vec<FlowsUnit> = Vec::new();
         // Each service's sign-in for its flows (`checks.logins`; the first's, `checks.login` where
         // it has none there), resolved once a run, and why there's none.
-        let logins_set = self.store.settings(&r.project_id).map(|s| s.checks.logins).unwrap_or_default();
+        let checks = self.store.settings(&r.project_id)?.checks;
+        let logins_set = checks.logins;
         let mut logins: HashMap<String, (Option<crate::ports::Login>, Option<String>)> = HashMap::new();
         for (i, svc) in services.iter().enumerate() {
             if !ran.iter().any(|f| f.service.as_deref().unwrap_or(&services[0].name) == svc.name) {
@@ -379,7 +374,7 @@ impl Engine {
         let (inputs, rest) = self.flows_inputs(r, base).await?;
         let passed: Vec<FlowsPassed> = if r.change_id.is_some() && !main { self.store.runtime_fact(&r.id, FLOWS_PASSED)?.unwrap_or_default() } else { Vec::new() };
         let had: Vec<String> = self.store.page_checks(&r.id)?.into_iter().map(|p| p.path).collect();
-        let browser_paths = self.store.settings(&r.project_id).map(|s| s.checks.browser_paths).unwrap_or_default();
+        let browser_paths = checks.browser_paths;
         let mut run: Vec<(FlowsUnit, String)> = Vec::new();
         // (where, the flows, the head whose results they keep, none of their code is in the push)
         let mut kept: Vec<(String, Vec<String>, String, bool)> = Vec::new();
@@ -1032,6 +1027,12 @@ impl Engine {
         }
         Ok(out)
     }
+}
+
+/// The engines the project's flows replay in besides Chromium (`checks.flow_browsers`), as roll
+/// checks them.
+pub(super) fn flow_engines(s: &crate::Settings) -> Vec<String> {
+    s.checks.flow_browsers.iter().filter(|b| crate::flows::FLOW_BROWSERS.contains(&b.as_str())).cloned().collect()
 }
 
 /// The checkpoints of `ran` in `engine` that `pages` (what a flows' run brought back) hasn't: a

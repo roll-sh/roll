@@ -13,9 +13,10 @@
 //!   the rest.
 
 use crate::Args;
+use roll_auth::stay::Stays;
 use roll_auth::{Access, AdminToken, Gate, Origins, Rule};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tracing::{debug, info, warn};
 
 /// Routes that don't need the operator's token, longest match wins (`/v1/code` covers everything
@@ -225,6 +226,8 @@ pub struct Auth {
     /// Previews' domain: others' pages on the API's listener, never a loopback name to an open
     /// gate.
     hosted: Vec<String>,
+    /// What's open behind the gate, asked about again (stay.rs).
+    stays: OnceLock<Arc<Stays>>,
 }
 
 impl Auth {
@@ -281,7 +284,7 @@ impl Auth {
         let gate = Gate::new(token.clone(), RULES.to_vec());
         let hosted = vec![args.code_preview_domain.clone()];
         gate.set_hosted(hosted.clone());
-        Ok(Self { token, gate, origins, hosted })
+        Ok(Self { token, gate, origins, hosted, stays: OnceLock::new() })
     }
 
     /// Whether requests need the token: products with credentials of their own then require
@@ -314,7 +317,24 @@ impl Auth {
             debug!(target: "rolld::auth", host = %host, route = %r, scoped = %scoped, access = %access, methods = %m, "route");
         }
         info!(host = %host, routes = routes.len(), operator, operator_or_credential = credential, user, product, public, "control-plane routes");
-        router.layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
+        self.asked_again(router).layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
+    }
+
+    /// The rules the gate goes by (stay.rs).
+    pub fn rules(&self) -> Arc<Gate> {
+        self.gate.clone()
+    }
+
+    /// What's open is asked about again from here on: set before the first router gets its gate.
+    pub fn set_stays(&self, stays: Arc<Stays>) {
+        let _ = self.stays.set(stays);
+    }
+
+    fn asked_again(&self, router: axum::Router) -> axum::Router {
+        match self.stays.get() {
+            Some(s) => router.layer(axum::middleware::from_fn_with_state(s.clone(), roll_auth::stay::watch)),
+            None => router,
+        }
     }
 
     /// Scoped tokens' evaluator (`access.rs`): set before serving.
@@ -335,7 +355,7 @@ impl Auth {
         // Inside the gate: whatever a product forwards to another node (`Cluster::dispatch`)
         // carries the client's address as the gate read it (`roll_auth::ClientIp`, a trusted
         // proxy's header or the signed `Forwarded`), not this node's TCP peer.
-        router.layer(axum::middleware::from_fn(carry_client_addr)).layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
+        self.asked_again(router.layer(axum::middleware::from_fn(carry_client_addr))).layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
     }
 
     /// `router` answering the dashboard's origins (CORS), preflights included.

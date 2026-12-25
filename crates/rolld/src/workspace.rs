@@ -312,6 +312,24 @@ pub fn postgres_homed(workspace: Arc<roll_workspace::Workspace>, linked: impl Fn
     })
 }
 
+/// Whether `kind id` is at home in a project that counts for a repository (`counts`: roll secrets'
+/// `counts_for_repo`), which the project has on its canvas by one of `names`. The home itself and
+/// nothing less, on an operator's project too: such a project trusts all its canvas, and anything
+/// can be put on a canvas.
+pub fn at_home_for(ws: &roll_workspace::Workspace, counts: impl Fn(&str, &str) -> bool, names: &[String], kind: roll_workspace::Kind, id: &str) -> anyhow::Result<bool> {
+    let Some(home) = ws.home_of(kind, id)? else { return Ok(false) };
+    if !ws.trusts(&ws.get(roll_workspace::Scope::All, &home)?, kind, id) {
+        return Ok(false);
+    }
+    let repo = roll_workspace::Kind::Repo.as_str();
+    for on_canvas in ws.refs_named(repo, names)? {
+        if ws.projects_of(repo, &on_canvas)?.contains(&home) && counts(&home, &on_canvas) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -334,5 +352,33 @@ mod tests {
             assert!(homed(id), "{id}");
         }
         assert!(!homed("prj_alone"), "on no canvas, at home nowhere and linked by nothing: the operator's");
+    }
+
+    /// The databases a repository's previews copy: at home in a project that has the repository
+    /// (by any name it's asked by, whatever the case) on its canvas and counts for it.
+    #[test]
+    fn a_repositorys_databases_are_at_home_in_its_projects() {
+        use roll_workspace::{Actor, Kind, Scope};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), Default::default()).unwrap();
+        let [shop, other] = ["shop", "other"].map(|n| ws.create("", n, "", None).unwrap().id);
+        for (project, kind, r) in [(&shop, Kind::Repo, "Acme/Web"), (&other, Kind::Repo, "globex/site"), (&shop, Kind::Redis, "rdb_canvas"), (&shop, Kind::Redis, "rdb_other")] {
+            ws.place(Scope::All, project, kind, r, 0.0, 0.0).unwrap();
+        }
+        for (project, kind, r) in [(&shop, Kind::Redis, "rdb_shop"), (&shop, Kind::Postgres, "prj_shop"), (&other, Kind::Redis, "rdb_other")] {
+            ws.set_home(&Actor::operator(), project, kind, r, false).unwrap();
+        }
+        let asked = |names: &[&str], kind, id: &str, counts: bool| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            super::at_home_for(&ws, |_, _| counts, &names, kind, id).unwrap()
+        };
+        assert!(asked(&["acme/web"], Kind::Redis, "rdb_shop", true));
+        assert!(asked(&["acme/site", "acme/web"], Kind::Postgres, "prj_shop", true), "by a name it had");
+        assert!(!asked(&["acme/web"], Kind::Redis, "rdb_shop", false), "the project doesn't count for the repository");
+        assert!(!asked(&["acme/web"], Kind::Redis, "rdb_canvas", true), "on the canvas, at home nowhere");
+        assert!(!asked(&["acme/web"], Kind::Redis, "rdb_other", true), "on the canvas, at home in another project");
+        assert!(!asked(&["acme/web"], Kind::Redis, "rdb_nosuch", true));
+        assert!(!asked(&["acme/api"], Kind::Redis, "rdb_shop", true), "a repository on no canvas");
+        assert!(!asked(&[], Kind::Redis, "rdb_shop", true));
     }
 }

@@ -576,7 +576,74 @@ fn validate_resource(r: &str, bucket: &str) -> Result<(), S3Error> {
     Ok(())
 }
 
+/// The resource patterns that mean on `branch` what `r` means on `parent`: between them they match
+/// `<branch>…` where `r` matches `<parent>…`. None, if `r` isn't about `parent`.
+fn resources_of_branch(r: &str, parent: &str, branch: &str) -> Vec<String> {
+    if r == "*" {
+        return vec![r.into()];
+    }
+    let Some(at) = r.find(":s3:::").map(|i| i + 6).or_else(|| r.find(":bucket/").map(|i| i + 8)) else { return Vec::new() };
+    let (head, tail) = r.split_at(at);
+    // Several `*` in a row say what one says.
+    let mut tail: Vec<char> = tail.chars().collect();
+    tail.dedup_by(|b, a| *a == '*' && *b == '*');
+    // The name has no `/`, so the pattern has come to its end before its own first one. It may do so in
+    // more than one place (`a*b*`), and a `*` that took the last of the name goes on taking.
+    let name = tail.iter().position(|c| *c == '/').unwrap_or(tail.len());
+    let mut out = Vec::new();
+    // A longer one has more to say than the name has characters.
+    for i in 1..=name.min(2 * parent.len() + 1) {
+        if tail.get(i) == Some(&'*') || !wildcard(&tail[..i].iter().collect::<String>(), parent, false) {
+            continue;
+        }
+        let rest: String = tail[if tail[i - 1] == '*' { i - 1 } else { i }..].iter().collect();
+        let said = format!("{head}{branch}{rest}");
+        if !out.contains(&said) {
+            out.push(said);
+        }
+    }
+    out
+}
+
 impl Policy {
+    /// The policy `doc` of bucket `parent` as it reads for its branch `branch`, and whether it's public;
+    /// with `denies`, only what it denies. `Some(None)`: there's nothing of it left. `None`: it can't be
+    /// said of the branch (a resource that isn't about `parent`, or more than a policy may have).
+    pub(crate) fn of_branch(doc: &str, parent: &str, branch: &str, denies: bool) -> Option<Option<(String, bool)>> {
+        fn one(s: &mut Value, parent: &str, branch: &str) -> Option<()> {
+            for field in ["Resource", "NotResource"] {
+                let Some(r) = s.get_mut(field) else { continue };
+                let mut now = Vec::new();
+                for r in r.as_array().map_or_else(|| std::slice::from_ref(&*r), Vec::as_slice) {
+                    let of = resources_of_branch(r.as_str()?, parent, branch);
+                    if of.is_empty() {
+                        return None;
+                    }
+                    now.extend(of.into_iter().map(Value::String));
+                }
+                *r = Value::Array(now);
+            }
+            Some(())
+        }
+        let mut v: Value = serde_json::from_str(doc).ok()?;
+        let statements = v.get_mut("Statement")?;
+        let mut now = match statements.take() {
+            Value::Array(all) => all,
+            s => vec![s],
+        };
+        if denies {
+            now.retain(|s| s["Effect"] != "Allow");
+        }
+        if now.is_empty() {
+            return Some(None);
+        }
+        now.iter_mut().try_for_each(|s| one(s, parent, branch))?;
+        *statements = Value::Array(now);
+        let doc = v.to_string();
+        let public = Self::parse(doc.as_bytes(), branch).ok()?.is_public();
+        Some(Some((doc, public)))
+    }
+
     /// Parse and validate a policy document for `bucket` (`PutBucketPolicy`).
     pub(crate) fn parse(doc: &[u8], bucket: &str) -> Result<Self, S3Error> {
         Self::parse_for(doc, Some(bucket))
@@ -1276,6 +1343,36 @@ mod tests {
         assert_eq!(get(&[("aws:useragent", "curl/8.0")]), Decision::Allow);
         assert_eq!(get(&[("aws:useragent", "wget")]), Decision::None);
         assert_eq!(get(&[]), Decision::None);
+    }
+
+    #[test]
+    fn a_policy_reads_for_a_branch_as_for_its_parent() {
+        let arn = |r: &str| format!("arn:aws:s3:::{r}");
+        for r in ["shop", "shop/*", "shop/logs/a*", "sho?/x", "sh*", "s*p/x", "s*p*", "*shop*/*.png", "**", "sh*p/*/y", "*/private/*", "shop*", "????", "?*/z"] {
+            let now = resources_of_branch(&arn(r), "shop", "try-1");
+            assert!(!now.is_empty(), "{r}");
+            for key in ["", "/", "/x", "/logs/abc", "/a.png", "/q/y", "/private/k", "/p/x", "/z", "-other", "-other/x", "op/x"] {
+                let was = wildcard(&arn(r), &arn(&format!("shop{key}")), false);
+                let is = now.iter().any(|n| wildcard(n, &arn(&format!("try-1{key}")), false));
+                assert_eq!(was, is, "{r} on {key:?}: {now:?}");
+            }
+        }
+        assert!(resources_of_branch(&arn("other/*"), "shop", "try-1").is_empty());
+        assert_eq!(resources_of_branch("arn:aws:s3express:us-east-1:123456789012:bucket/a--x-s3/k*", "a--x-s3", "b--x-s3"), ["arn:aws:s3express:us-east-1:123456789012:bucket/b--x-s3/k*"]);
+
+        let doc = serde_json::json!({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": ["arn:aws:s3:::shop/*"]},
+            {"Effect": "Deny", "Principal": "*", "Action": "s3:*", "NotResource": "arn:aws:s3:::shop/open/${aws:username}/*"},
+        ]});
+        let (now, public) = Policy::of_branch(&doc.to_string(), "shop", "try-1", false).unwrap().unwrap();
+        assert!(public && now.contains("try-1/open/${aws:username}/*") && !now.contains("shop"), "{now}");
+        assert!(Policy::parse(now.as_bytes(), "try-1").is_ok());
+        // Only what it denies.
+        let (now, public) = Policy::of_branch(&doc.to_string(), "shop", "try-1", true).unwrap().unwrap();
+        assert!(!public && !now.contains("Allow") && now.contains("try-1/open/"), "{now}");
+        let allows = r#"{"Statement":{"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::shop/*"}}"#;
+        assert_eq!(Policy::of_branch(allows, "shop", "try-1", true), Some(None));
+        assert!(Policy::of_branch(r#"{"Statement":{"Effect":"Deny","Principal":"*","Action":"s3:*","Resource":"arn:aws:s3:::gone/*"}}"#, "shop", "try-1", true).is_none());
     }
 
     #[test]

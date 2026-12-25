@@ -167,8 +167,8 @@ impl FixedBitSet {
             return;
         }
         let (first, last) = ((start >> 6) as usize, ((end - 1) >> 6) as usize);
-        for wi in first..=last {
-            let mut w = self.words[wi];
+        for (i, &word) in self.words[first..=last].iter().enumerate() {
+            let (wi, mut w) = (first + i, word);
             if wi == first {
                 w &= u64::MAX << (start & 63);
             }

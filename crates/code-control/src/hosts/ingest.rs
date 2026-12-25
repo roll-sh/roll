@@ -518,7 +518,8 @@ pub(crate) fn issue_in_sync(code: &Code, r: &RepoRow, d: &WorkItemDraft) -> Resu
         && w.body == d.body
         && w.labels == d.labels
         && w.outside == d.outside
-        && (d.url.is_none() || w.github_url == d.url))
+        // An address that's no link is read as none (`db::work_row`): nothing to bring in.
+        && d.url.as_deref().is_none_or(|u| !crate::model::web_link(u) || w.github_url.as_deref() == Some(u)))
 }
 
 /// The host's default branch is roll's head, or behind it (the mirror catches it up).

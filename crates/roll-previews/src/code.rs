@@ -248,7 +248,7 @@ impl CodeSource {
             _ => PreviewState::Creating,
         };
         let pg = p.resources.iter().find(|r| r.kind == Kind::Postgres).and_then(|r| r.r#ref.clone().map(|b| PreviewPostgres { project_id: r.parent.clone(), branch_id: b }));
-        let redis = p.resources.iter().find(|r| r.kind == Kind::Redis).and_then(|r| r.r#ref.clone().map(|db_id| PreviewRedis { db_id }));
+        let redis = p.resources.iter().find(|r| r.kind == Kind::Redis).and_then(|r| r.r#ref.clone().map(|db_id| PreviewRedis { db_id, parent_id: None }));
         let web = self.code.config.web_url.trim_end_matches('/');
         code_control::model::Preview {
             state,

@@ -12,6 +12,15 @@ mod sign_off;
 pub use sign_off::Named;
 pub use reseal::Resealed;
 
+/// Every project's stored rules, by what they say ([`Store::enabled_projects`]).
+#[derive(Default)]
+pub struct EnabledProjects {
+    /// Previews are on, with its rules.
+    pub enabled: Vec<(String, Settings)>,
+    /// Its rules can't be read here ([`Error::RulesUnread`]): neither on nor off.
+    pub unread: Vec<String>,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (
     project_id TEXT PRIMARY KEY,
@@ -1960,17 +1969,38 @@ impl Store {
 
     // ── settings ──
 
+    /// A project's rules: the defaults when it never saved any. Ones that are stored and can't be
+    /// read are an error ([`Error::RulesUnread`]), never the defaults: those would copy what the
+    /// project left out, and hold nothing it asked to have held.
     pub fn settings(&self, project: &str) -> Result<Settings> {
-        // Only checked settings are stored; a row that doesn't parse (an older version's) is the
-        // defaults with previews off, never a guess.
         Ok(self.stored_settings(project)?.unwrap_or_default())
     }
 
-    /// A project's rules as stored: `None` when it has none, or they don't parse (a newer
-    /// version's, say), which is neither on nor off.
+    /// A project's rules as stored: `None` only when it never saved any. Ones that don't parse (a
+    /// newer version's, say) or whose sealed values don't open are [`Error::RulesUnread`].
     pub fn stored_settings(&self, project: &str) -> Result<Option<Settings>> {
         let raw: Option<String> = self.db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional())?;
-        raw.and_then(|s| Settings::parse(&s)).map(|s| self.open_rules(project, s)).transpose()
+        raw.map(|s| self.open_rules(project, parse_rules(project, &s)?)).transpose()
+    }
+
+    /// The rules a preview is shown and reported by: its project's, or, while those can't be read,
+    /// the ones that say and open the least. No link carries a token, a rule that holds the change
+    /// isn't let go of (a fact that isn't there holds it), and nothing new is posted to its pull
+    /// request. For showing, and for a push to a Git URL service ([`crate::Engine::git_push`]),
+    /// which by these makes no preview and only follows or deletes those there are: nothing is
+    /// copied or started by them.
+    pub fn settings_to_show(&self, project: &str) -> Result<Settings> {
+        match self.settings(project) {
+            Err(Error::RulesUnread { .. }) => Ok(Settings {
+                access: crate::settings::Access::Team,
+                egress: crate::settings::EgressRule::Roll,
+                traces: true,
+                notes: crate::settings::NotesRule::Check,
+                github: crate::settings::GithubRule { comment: false, status: false, deployment: false },
+                ..Default::default()
+            }),
+            read => read,
+        }
     }
 
     /// The rules' variables (`env`, `env_for`) with each pasted value sealed (`v1:…`, bound to
@@ -2041,7 +2071,7 @@ impl Store {
     }
 
     fn open_rules(&self, project: &str, s: Settings) -> Result<Settings> {
-        self.rules_values(project, s, true)
+        self.rules_values(project, s, true).map_err(|e| Error::RulesUnread { project: project.into(), why: e.to_string() })
     }
 
     /// The deployment key, from now on: what's kept in the clear from before (the rules' pasted
@@ -2114,10 +2144,26 @@ impl Store {
         })
     }
 
-    /// Projects with previews on.
-    pub fn enabled_projects(&self) -> Result<Vec<(String, Settings)>> {
+    /// Projects with previews on, and those whose rules can't be read: one's rules never stop
+    /// the others from being discovered.
+    pub fn enabled_projects(&self) -> Result<EnabledProjects> {
         let rows: Vec<(String, String)> = self.db.read(|c| c.query("SELECT project_id, json FROM settings ORDER BY project_id", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
-        rows.into_iter().filter_map(|(p, j)| Settings::parse(&j).filter(|s| s.enabled).map(|s| (p, s))).map(|(p, s)| Ok((p.clone(), self.open_rules(&p, s)?))).collect()
+        let mut out = EnabledProjects::default();
+        for (project, json) in rows {
+            let rules = match parse_rules(&project, &json) {
+                Ok(s) if !s.enabled => continue,
+                Ok(s) => self.open_rules(&project, s),
+                Err(e) => Err(e),
+            };
+            match rules {
+                Ok(s) => out.enabled.push((project, s)),
+                Err(e) => {
+                    tracing::warn!(%project, error = %e, "previews: a project's rules can't be read");
+                    out.unread.push(project);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Projects whose stored rules parse and say previews are off (rules that don't parse,
@@ -2423,7 +2469,8 @@ impl Store {
         let now = self.now_ms()?;
         self.db.write(|c| {
             let before: Option<String> = c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional()?;
-            let before = before.and_then(|j| Settings::parse(&j)).unwrap_or_default();
+            // Rules this server can't read are never replaced by ones nobody compared with them.
+            let before = before.map(|j| parse_rules(project, &j)).transpose()?.unwrap_or_default();
             c.execute(
                 "INSERT INTO settings (project_id, json, updated_at, egress_watch) VALUES (?, ?, ?, ?) \
                  ON CONFLICT (project_id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at, egress_watch = excluded.egress_watch",
@@ -3275,7 +3322,11 @@ impl Store {
         let projects: Vec<String> = self.db.read(|c| c.query("SELECT DISTINCT project_id FROM previews", params![], |r| r.get(0)))?;
         let mut out = Vec::new();
         for p in projects {
-            let s = self.settings(&p)?;
+            let s = match self.settings(&p) {
+                // Nothing is branched for it meanwhile; its base is made again once it is.
+                Err(Error::RulesUnread { .. }) => continue,
+                read => read?,
+            };
             // Bases are of full branches; one with no rules is masked by default all the same.
             if s.mode_of(kind, parent) == Some(crate::Mode::Branch) && s.masks(kind, parent, crate::Mode::Branch) {
                 out.push(crate::engine::mask_base_digest(&p, &s.masking.get(&key).cloned().unwrap_or_default(), s.relations_of(&key)));
@@ -6219,7 +6270,11 @@ impl Store {
         let now = self.now_ms()?;
         let mut gone = 0;
         for p in projects {
-            let rule = self.settings(&p)?.sessions;
+            let rule = match self.settings(&p) {
+                // How long it keeps them isn't known: none goes, and none is shown.
+                Err(Error::RulesUnread { .. }) => continue,
+                read => read?.sessions,
+            };
             gone += self.db.write(|c| {
                 let n = if rule.on {
                     c.execute("DELETE FROM sessions WHERE project_id = ? AND at <= ?", params![p, now - days_ms(rule.days)])?
@@ -6959,13 +7014,19 @@ impl Store {
     }
 
     pub fn view(&self, r: Row) -> Result<Preview> {
-        let settings = self.settings(&r.project_id)?;
+        let (settings, unread) = match self.settings(&r.project_id) {
+            Err(Error::RulesUnread { .. }) => (self.settings_to_show(&r.project_id)?, true),
+            read => (read?, false),
+        };
         let resources = self.resources(&r.id)?;
         let services = self.services_with_time(&r.id)?;
         let cost = self.cost_of(&r, &resources, &services)?;
         // With link access, the links roll hands out carry the token (once; then a cookie). With
         // team access they're plain: people sign in instead.
-        let token = self.access(&r.id)?.and_then(|a| a.link_token().map(str::to_string));
+        let token = match self.access(&r.id) {
+            Err(Error::RulesUnread { .. }) => None,
+            read => read?.and_then(|a| a.link_token().map(str::to_string)),
+        };
         let share = |u: &str| match &token {
             Some(t) => format!("{}/?roll_access={t}", u.trim_end_matches('/')),
             None => u.to_string(),
@@ -7082,13 +7143,13 @@ impl Store {
             crate::settings::ReleaseChecksRule::Required => Some("required".to_string()),
         };
         // An acceptance counts at its head, for what it accepted (more at that head asks again), and
-        // for a required rule only a person's.
+        // for a required rule (or while the rules can't be read) only a person's.
         let showing = crate::RegressionsAccepted::of(slower_routes.as_ref(), new_errors.as_ref());
         let errors_total = new_errors.as_ref().map_or(0, |n| n.total);
         let regressions_accepted = self
             .runtime_fact::<crate::RegressionsAccepted>(&r.id, "regressions_accepted")?
             .filter(|a| a.head == r.head && errors_total <= a.errors_total && showing.iter().all(|w| a.what.contains(w)))
-            .filter(|a| a.person || settings.regressions != crate::settings::RegressionsRule::Required);
+            .filter(|a| a.person || (!unread && settings.regressions != crate::settings::RegressionsRule::Required));
         let screenshot_link = screenshot_at.map(|at| self.link_at(&r.id, at, None)).transpose()?;
         let diff_link = match screenshot_at.filter(|_| base_differs) {
             Some(at) => Some(self.link_at(&r.id, at, Some("diff=base"))?),
@@ -7223,6 +7284,11 @@ impl Store {
             updated_at: r.updated_at,
         })
     }
+}
+
+/// `project`'s stored rules, still sealed, or why they can't be read.
+fn parse_rules(project: &str, json: &str) -> Result<Settings> {
+    Settings::parse(json).ok_or_else(|| Error::RulesUnread { project: project.into(), why: "a newer version of roll wrote them, or what's stored is damaged".into() })
 }
 
 /// Whether `project`'s previews let people in by signing in (`access: team`), inside a write.

@@ -174,8 +174,8 @@ image = "node:22"
 build = "pnpm i && pnpm build"  # before run (optional): once per revision in a project's previews (docs/previews.md)
 run = "pnpm start --port $PORT"
 port = 3000
-postgres = "prj_…"     # roll Postgres project to branch
-redis = "rdb_…"        # roll Redis database to branch
+postgres = "prj_…"     # roll Postgres project to branch, at home in a project of the repo's
+redis = "rdb_…"        # roll Redis database to branch, the same
 ```
 
 - **Checks** run on every revision of a change, and on main after landings, coalesced so only
@@ -198,6 +198,10 @@ redis = "rdb_…"        # roll Redis database to branch
   - The container gets `DATABASE_URL`, `REDIS_URL`, `PORT`, `ROLL_REPO`, `ROLL_CHANGE` and
     `ROLL_CHANGESET`.
   - A preview stops after ten minutes idle.
+  - The databases it copies have to be at home in a project that has the repo on its canvas and
+    whose owners own the repo (docs/members.md, "The canvas rule"). A database made in a project
+    is at home there. One made outside any project has no home until an admin of this roll gives
+    it one (`PUT /v1/workspace/projects/{id}/homes/redis/{ref}`, or `postgres`).
   - When its change lands or closes, the preview is deleted, along with its data branches.
   - These previews run one `[preview]`, from an image. A monorepo's several services
     (`[[preview.services]]`, each with its own `dir`) and a repo's own Dockerfile

@@ -1375,7 +1375,7 @@ impl Secrets {
             c.query(
                 &format!(
                     "SELECT cert_id, serial, project_id, CASE WHEN failed_at IS NULL THEN 0 ELSE 1 END FROM public_cert_revocations WHERE revoked_at IS NULL AND held IS NULL AND not_after > ? AND (claimed_until IS NULL OR claimed_until <= ?) AND (failed_at IS NULL OR failed_at <= ?) AND {} ORDER BY asked_at LIMIT 5",
-                    crate::deleted::live("project_id")
+                    crate::deleted::live("public_cert_revocations.project_id")
                 ),
                 params![now, now, now - REVOKE_RETRY_MS],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
@@ -1491,7 +1491,7 @@ impl Secrets {
                 &format!(
                     "SELECT {COLUMNS} FROM public_certs WHERE (claimed_until IS NULL OR claimed_until <= ?)
                      AND (renew_requested > COALESCE(renew_served, 0) OR certificate IS NULL OR failed_at IS NOT NULL OR renew_at IS NULL OR renew_at <= ?) AND {}",
-                    crate::deleted::live("project_id")
+                    crate::deleted::live("public_certs.project_id")
                 ),
                 params![now, now],
                 row,
@@ -1525,7 +1525,7 @@ impl Secrets {
                 &format!(
                     "SELECT id, project_id, serial, rolled_at FROM public_certs WHERE serial IS NOT NULL AND COALESCE(rolled_at, 0) <= ?
                      AND (COALESCE(rolled_serial, '') <> serial OR COALESCE(linked_at, 0) + ? >= COALESCE(rolled_at, 0) OR COALESCE(rolled_at, 0) + ? <= ?) AND {}",
-                    crate::deleted::live("project_id")
+                    crate::deleted::live("public_certs.project_id")
                 ),
                 params![now, LINK_GRACE_MS, RECHECK_MS, now],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),

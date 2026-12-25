@@ -115,6 +115,9 @@ pub struct Remote {
     /// The host's own id for the repository, which a rename never hands to someone else.
     #[serde(default)]
     pub id: Option<String>,
+    /// The repository's page on the host, as the host names it; empty when that's no web address
+    /// ([`linked`]).
+    #[serde(serialize_with = "as_link")]
     pub web_url: String,
     /// Where git reaches it, without credentials.
     pub clone_url: String,
@@ -148,6 +151,17 @@ pub struct Remote {
     /// GitHub only: the App installation the repo goes through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installation_id: Option<u64>,
+}
+
+/// A page as a host names it, or nothing when it isn't a [`crate::model::web_link`]: the
+/// dashboard links it, for everyone who sees the repo, and an owner may connect any host.
+pub(crate) fn linked(u: &str) -> &str {
+    if crate::model::web_link(u) { u } else { "" }
+}
+
+/// [`Remote::web_url`] stored and answered, so one stored before the rule is answered as nothing.
+fn as_link<S: serde::Serializer>(u: &str, s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_str(linked(u))
 }
 
 impl Remote {

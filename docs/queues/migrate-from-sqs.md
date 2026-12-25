@@ -34,7 +34,7 @@ Paths name a vhost and a queue: `/v1/vhosts/{vhost}/queues/{queue}`. The default
 | `SentTimestamp`                              | `published_at_ms`                                                        |
 | redrive policy, `maxReceiveCount`            | quorum queue with `x-dead-letter-exchange` / `x-dead-letter-routing-key` and `x-delivery-limit` |
 | DLQ redrive (`StartMessageMoveTask`)         | `roll queues replay <dlq>`, or `POST /v1/queues/vhosts/{vhost}/queues/{dlq}/replay` on the roll API |
-| `DelaySeconds` per message, message timers   | publish through an `x-delayed-message` exchange with an `x-delay` header (ms) |
+| `DelaySeconds` per message, message timers   | publish through an `x-delayed-message` exchange with an `x-delay` header (ms). Not dependable yet, see [Delayed messages](#delayed-messages) |
 | `MessageRetentionPeriod`                     | messages stay until consumed. Set `x-message-ttl` (ms) to expire them.   |
 | FIFO queue, `MessageGroupId`                 | partial; see [FIFO](#fifo-queues)                                        |
 | `MessageDeduplicationId`                     | the message `id` (5-minute window), or an `Idempotency-Key` header (24 h) |
@@ -192,6 +192,10 @@ See [http-api.md](http-api.md#server-sent-events).
 
 ## Delayed messages
 
+**Delayed exchanges aren't dependable yet.** A delayed message can arrive twice or not at all, above
+all when roll runs on several servers, as roll cloud does. Don't use them for messages you can't
+lose or can't handle twice. Keep those on SQS for now.
+
 `DelaySeconds` maps to an `x-delayed-message` exchange. Declare it once and bind the queue:
 
 ```sh
@@ -210,8 +214,8 @@ curl -u guest:guest $ROLL/v1/vhosts/%2F/exchanges/orders.delayed/publish \
   -d '{"routing_key": "orders", "body": {"order": 1042}, "headers": {"x-delay": 30000}}'
 ```
 
-Delayed messages are stored durably when persistent, which is the HTTP default. There is no
-per-queue default delay; set `x-delay` on each message.
+Delayed messages are stored when persistent, which is the HTTP default. That alone doesn't make them
+dependable yet (see above). There is no per-queue default delay; set `x-delay` on each message.
 
 ## FIFO queues
 
@@ -339,7 +343,8 @@ There is no SQS importer. Run both systems side by side and move traffic in step
 - **No IAM.** Authentication is HTTP Basic with broker users, or bearer tokens.
 - **FIFO message groups** have no direct equivalent. See [FIFO](#fifo-queues).
 - **Content-based deduplication** isn't built in.
-- **Queue-level `DelaySeconds`** doesn't exist. Delay per message through a delayed exchange.
+- **Queue-level `DelaySeconds`** doesn't exist. Delay per message through a
+  delayed exchange, which isn't dependable yet ([Delayed messages](#delayed-messages)).
 - **Retention.** Messages don't expire unless you set `x-message-ttl`. Expired messages are
   dead-lettered when a dead-letter exchange is set.
 - **Lambda batching.** Webhooks send one message per request.

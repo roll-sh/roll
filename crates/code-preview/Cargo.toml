@@ -43,6 +43,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
+redis-server.workspace = true
 zeroize.workspace = true
 code-sql.workspace = true
 reqwest.workspace = true

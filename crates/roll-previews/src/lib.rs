@@ -74,11 +74,19 @@ pub enum Error {
     /// for before saving again (docs/previews.md, "Secrets"). Boxed: the error stays small.
     #[error("{}", .0.why)]
     ApprovalRequired(Box<ports::Approval>),
+    /// A project's stored preview rules that this server can't read (a newer version's, damaged,
+    /// or sealed with a key it doesn't have): a 409. Never the default rules instead, which would
+    /// copy data its project said to leave out.
+    #[error("{project}'s preview rules can't be read here ({why}): nothing is copied and no preview starts by them until they can be")]
+    RulesUnread { project: String, why: String },
     #[error("previews database: {0}")]
     Db(#[from] code_sql::Error),
     #[error("{0}")]
     Internal(String),
 }
+
+/// What a preview says while its project's rules can't be read ([`Error::RulesUnread`]).
+pub const RULES_UNREAD: &str = "The preview's rules can't be read, so no data was copied.";
 
 impl From<roll_workspace::Error> for Error {
     fn from(e: roll_workspace::Error) -> Error {

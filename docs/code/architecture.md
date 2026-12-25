@@ -405,6 +405,13 @@ merges per second; most of the time goes into writing the tree out for each test
     `ROLL_REPO`, `ROLL_CHANGE` and `ROLL_CHANGESET`.
   - After 10 minutes without requests the container stops. The data branches stay until the
     change lands or closes; then the preview and its branches are deleted.
+  - `RollData` branches a database, or uses a branch it finds again, only when `Homes` says the
+    database is at home in a project that counts for the repo (rolld:
+    `workspace::at_home_for`, by the repo's name or one it was renamed away from under the same
+    owner). No answer is a no, and the preview says the same whatever the reason. A database with
+    the preview's name that isn't a branch of the one `roll.toml` names is left alone.
+  - A preview's own branch goes with it wherever its database is at home by then: the preview's
+    record says what it's a branch of.
   - `auto = false` creates previews only on request (`POST /changes/{id}/preview`).
 
 ```toml
@@ -420,8 +427,8 @@ image = "node:22"
 build = "pnpm i && pnpm build"  # before run (optional): once per revision in a project's previews (docs/previews.md)
 run = "pnpm start --port $PORT"
 port = 3000
-postgres = "prj_…"     # roll Postgres project to branch
-redis = "rdb_…"        # roll Redis database to branch
+postgres = "prj_…"     # roll Postgres project to branch, at home in a project of the repo's
+redis = "rdb_…"        # roll Redis database to branch, the same
 auto = true            # a preview for every change (default); they cost nothing until visited
 ```
 

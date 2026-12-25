@@ -338,7 +338,7 @@ to 56613 (WebSocket: 55674 `/ws`), Stream protocol clients to 55552, and the man
 | classic, quorum and stream queues            | supported. Quorum queues default to a delivery limit of 20, as in RabbitMQ 4. |
 | mirrored classic queues (`ha-*` policies)    | dropped from imported policies (RabbitMQ 4 removed them); every queue is durable in the replicated log |
 | queue arguments                              | `x-message-ttl`, `x-expires`, `x-max-length`, `x-max-length-bytes`, `x-overflow`, `x-dead-letter-exchange`, `x-dead-letter-routing-key`, `x-dead-letter-strategy`, `x-delivery-limit`, `x-single-active-consumer`, `x-max-priority`, `x-consumer-timeout`, `x-queue-mode` (accepted), `x-max-age`, `x-stream-max-segment-size-bytes` |
-| delayed message exchange plugin              | `x-delayed-message` exchange with the `x-delay` header                      |
+| delayed message exchange plugin              | `x-delayed-message` exchange with the `x-delay` header. Not dependable yet: a delayed message can arrive twice or not at all, above all with several servers. Don't use it for messages you can't lose or can't handle twice |
 | message deduplication plugin                 | `x-message-deduplication` exchange, or a queue with `x-message-deduplication: true`; `x-deduplication-header`, `x-cache-size`, `x-cache-ttl` |
 | consistent hash and random exchanges         | `x-consistent-hash`, `x-random`, `x-local-random`                           |
 | shovel and federation plugins                | dynamic shovels and federation upstreams, configured as parameters (AMQP 0-9-1 endpoints only) |

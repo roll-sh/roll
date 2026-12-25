@@ -661,7 +661,7 @@ impl code_preview::Isolation for FakeIsolation {
         false
     }
     async fn logs_tail(&self, _name: &str, _lines: usize) -> String {
-        String::new()
+        "what the app printed".into()
     }
     async fn remove(&self, _name: &str) {}
     async fn release(&self, _name: &str) {}
@@ -1573,4 +1573,191 @@ async fn a_batch_runs_on_the_owners_runner_and_lands() {
     assert_eq!(ran.runner.as_ref().map(|r| r.1.as_str()), Some("box"), "{ran:?}");
     assert_eq!((ran.charged_to.as_deref(), ran.price_nanos), (Some("none"), Some(0)));
     assert!(ran.summary.as_deref().unwrap_or_default().contains("on runner box"), "{:?}", ran.summary);
+}
+
+/// Which databases are at home in a project of which repository's names; `down`: nobody can tell.
+#[derive(Default)]
+struct FakeHomes {
+    of: Mutex<Vec<(String, String)>>,
+    down: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl code_preview::Homes for FakeHomes {
+    async fn at_home(&self, repo: &[String], db: code_preview::Database<'_>) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.down.load(std::sync::atomic::Ordering::SeqCst), "the workspace doesn't answer");
+        let (code_preview::Database::Postgres(id) | code_preview::Database::Redis(id)) = db;
+        Ok(self.of.lock().iter().any(|(r, d)| d == id && repo.contains(r)))
+    }
+}
+
+/// roll code's own previews over a real roll Redis, with nothing that runs a container.
+struct Data {
+    a: App,
+    redis: Arc<redis_control::Control>,
+    homes: Arc<FakeHomes>,
+    previews: Arc<code_preview::Previews>,
+}
+
+impl Data {
+    async fn new() -> Data {
+        let a = app(false, TOML).await;
+        let home = a._dir.path().join("redis");
+        let objects = redis_server::persist::Objects::new(&StorageConfig::Local(a._dir.path().join("redis-objects"))).unwrap();
+        let redis = redis_control::Control::new(redis_control::RedisConfig::local(home), objects).await.unwrap();
+        let homes = Arc::new(FakeHomes::default());
+        let data = code_preview::RollData::new(None, Some(redis.clone()), homes.clone());
+        let previews = code_preview::Previews::new(code_preview::PreviewConfig::default(), Some(Arc::new(data)), Arc::new(FakeIsolation::default()));
+        previews.attach(&a.code);
+        a.code.set_preview_backend(previews.clone());
+        Data { a, redis, homes, previews }
+    }
+
+    fn db(&self, name: &str) -> String {
+        self.redis.create(name, Default::default()).unwrap().id
+    }
+
+    /// A change whose roll.toml has `line` in `[preview]`, with its preview.
+    async fn change(&self, line: &str) -> Change {
+        let toml = format!("{TOML}\n[preview]\nimage = \"busybox\"\nrun = \"true\"\nport = 8080\n{line}\n");
+        let c = self.a.change(json!({ "roll.toml": { "content": toml } })).await;
+        self.a.code.create_preview(&self.a.repo(), &c).await.unwrap()
+    }
+
+    /// What a visitor of `c`'s preview reads. It never starts: nothing here runs a container.
+    async fn visit(&self, c: &Change) -> String {
+        use tower::ServiceExt;
+        let router = axum::Router::new().layer(axum::middleware::from_fn_with_state(self.previews.clone(), code_preview::route));
+        let host = self.previews.url(&c.id).trim_start_matches("http://").to_string();
+        let req = axum::http::Request::get("/").header("host", host).body(axum::body::Body::empty()).unwrap();
+        let body = router.oneshot(req).await.unwrap().into_body();
+        String::from_utf8(axum::body::to_bytes(body, 1 << 20).await.unwrap().to_vec()).unwrap()
+    }
+
+    /// Why `c`'s preview didn't start, as the change says it.
+    async fn why(&self, c: &Change) -> String {
+        self.visit(c).await;
+        self.a.get(&c.id).preview.unwrap().error.unwrap()
+    }
+
+    /// `c` with a preview whose record names Redis database `id`, a copy of `parent`.
+    async fn recorded(&self, c: &Change, id: &str, parent: Option<&String>) -> Change {
+        let c = self.a.code.create_preview(&self.a.repo(), &self.a.get(&c.id)).await.unwrap();
+        let mut p = c.preview.clone().unwrap();
+        p.redis = Some(code_control::model::PreviewRedis { db_id: id.into(), parent_id: parent.cloned() });
+        self.a.code.report_environment(&c.id, Some(&p)).unwrap();
+        self.a.get(&c.id)
+    }
+
+    fn named(&self, c: &Change) -> Option<redis_control::store::RedisDb> {
+        self.redis.store.db_by_name(&format!("preview-{}", c.id)).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_copies_its_repositorys_databases() {
+    let d = Data::new().await;
+    let (own, other) = (d.db("own"), d.db("other"));
+    d.homes.of.lock().push(("acme/web".into(), own.clone()));
+    let refused = "that this repository's previews can't copy";
+
+    // Another's, and one that doesn't exist: the same words, and nothing is made.
+    let pages = [d.visit(&d.change(&format!("redis = \"{other}\"")).await).await, d.visit(&d.change("redis = \"rdb_nosuchdatabase\"").await).await];
+    assert!(pages[0].contains(refused), "{}", pages[0]);
+    assert_eq!(pages[0], pages[1]);
+    // Postgres is asked about first too (it isn't even on here).
+    let page = d.visit(&d.change("postgres = \"prj_other\"").await).await;
+    assert!(page.contains(refused) && !page.contains("is off on this node"), "{page}");
+    // Its own that's gone, and another by the name of that id.
+    d.homes.of.lock().push(("acme/web".into(), "rdb_gone0000000000".into()));
+    let taken = d.db("rdb_gone0000000000");
+    assert_eq!(d.visit(&d.change("redis = \"rdb_gone0000000000\"").await).await, pages[0]);
+    d.redis.delete(&taken).await.unwrap();
+    // Nobody can tell: no copy of its own either.
+    d.homes.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let c = d.change(&format!("redis = \"{own}\"")).await;
+    assert!(d.visit(&c).await.contains(refused));
+    assert_eq!(d.redis.list().unwrap().len(), 2, "nothing was copied");
+
+    // Its own is copied, the copy found again on the next visit, and deleted with the preview.
+    d.homes.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (page, why) = (d.visit(&c).await, d.why(&c).await);
+    assert!(why.contains("no previews here") && why.contains("what the app printed"), "it got as far as its container: {why}");
+    // The page is anybody's who has its address: it says neither.
+    assert!(page.contains("The change says why.") && !page.contains("no previews here") && !page.contains("what the app printed"), "{page}");
+    let copy = d.named(&c).expect("a copy");
+    assert_eq!(copy.parent_id.as_deref(), Some(own.as_str()));
+    assert!(d.why(&c).await.contains("no previews here"));
+    assert_eq!(d.named(&c).map(|r| r.id), Some(copy.id));
+    d.a.code.delete_preview(&d.a.repo(), &d.a.get(&c.id)).await.unwrap();
+    assert_eq!(d.redis.list().unwrap().len(), 2, "the copy went");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preview_leaves_a_database_of_its_name_that_isnt_its_copy() {
+    let d = Data::new().await;
+    let (own, other) = (d.db("own"), d.db("other"));
+    d.homes.of.lock().push(("acme/web".into(), own.clone()));
+    let c = d.change(&format!("redis = \"{own}\"")).await;
+    let name = format!("preview-{}", c.id);
+    // A copy of another database, under the name this preview's would have.
+    let found = d.redis.branch(&other, &name, None).await.unwrap();
+    let page = d.visit(&c).await;
+    assert!(page.contains("isn't a copy of the one roll.toml names"), "{page}");
+
+    // It stays when the preview goes, even if the preview's record names it: a copy of another
+    // database, or no copy at all.
+    d.a.code.delete_preview(&d.a.repo(), &d.a.get(&c.id)).await.unwrap();
+    for (id, parent) in [(&found.id, Some(&own)), (&other, None), (&own, None), (&own, Some(&own))] {
+        d.previews.delete(&d.a.repo(), &d.recorded(&c, id, parent).await).await.unwrap();
+    }
+    assert_eq!(d.redis.list().unwrap().len(), 3, "none was deleted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_previews_copy_goes_with_it_wherever_its_database_is_by_then() {
+    let d = Data::new().await;
+    let own = d.db("own");
+    d.homes.of.lock().push(("acme/web".into(), own.clone()));
+    // Records from before previews kept what they copied hold no parent.
+    for keeps_parent in [true, false] {
+        let c = d.change(&format!("redis = \"{own}\"")).await;
+        assert!(d.why(&c).await.contains("no previews here"));
+        let copy = d.named(&c).expect("a copy").id;
+        assert_eq!(d.a.get(&c.id).preview.unwrap().redis.unwrap().parent_id.as_ref(), Some(&own));
+        if !keeps_parent {
+            d.recorded(&c, &copy, None).await;
+        }
+        // The database left the repository's project: the preview doesn't start on its copy again.
+        let had = std::mem::take(&mut *d.homes.of.lock());
+        assert!(d.visit(&c).await.contains("that this repository's previews can't copy"));
+        assert!(d.named(&c).is_some());
+        d.a.code.delete_preview(&d.a.repo(), &d.a.get(&c.id)).await.unwrap();
+        assert!(d.named(&c).is_none(), "the copy went");
+        *d.homes.of.lock() = had;
+    }
+    assert_eq!(d.redis.list().unwrap().len(), 1, "its database stays");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renamed_repository_keeps_its_previews_databases() {
+    let d = Data::new().await;
+    let (a, admin) = (&d.a, code_control::Caller::Admin);
+    let own = d.db("own");
+    d.homes.of.lock().push(("acme/web".into(), own.clone()));
+    a.code.update_repo(&admin, "acme", "web", &json!({ "name": "site" })).await.unwrap();
+    let c = d.change(&format!("redis = \"{own}\"")).await;
+    assert!(d.why(&c).await.contains("no previews here"));
+    assert!(d.named(&c).is_some(), "copied by the name its project has it by");
+
+    // Another repository takes the old name: it's that one's now.
+    let names = |r: &RepoRow| code_preview::preview::names_of(&a.code, r).unwrap();
+    assert_eq!(names(&a.repo()), ["acme/site", "acme/web"]);
+    let new = a.code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    assert_eq!(names(&a.repo()), ["acme/site"]);
+    assert_eq!(names(&new), ["acme/web"]);
+    // Handed over: the old owner's names stay behind.
+    a.code.create_owner(&admin, "globex", code_control::model::OwnerKind::Org, None).unwrap();
+    a.code.transfer_repo(&admin, "acme", "site", "globex").unwrap();
+    assert_eq!(names(&a.repo()), ["globex/site"]);
 }

@@ -46,6 +46,7 @@ mod streams;
 mod tasks;
 mod secrets;
 mod served_names;
+mod stay;
 mod workspace;
 
 use products::{Product, Products};
@@ -607,7 +608,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let check_keys = previews::CheckKeys::default();
     let code = match on.on(Product::Code) {
         true => {
-            let data = code_preview::RollData { postgres: postgres.as_ref().map(|p| p.control.clone()), redis: redis.as_ref().map(|r| r.control.clone()) };
+            // They copy only what's at home in a project of the repository's, as the workspace says
+            // once it's open (below).
+            let data = code_preview::RollData::new(postgres.as_ref().map(|p| p.control.clone()), redis.as_ref().map(|r| r.control.clone()), std::sync::Arc::new(code_secrets.clone()));
             Some(start_code(&args, &auth, &home, &storage, std::sync::Arc::new(data), code_secrets.clone(), check_keys.clone()).await?)
         }
         false => None,
@@ -924,21 +927,29 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let a = access.clone();
         offboarding.on_offboarded("access.approvals", Box::new(move |user| a.person_offboarded(user).map(|_| ()).map_err(|e| e.to_string())));
     }
+    // What's open is asked about again: whether whoever opened it would still be let in (stay.rs).
+    let door = stay::Door::new(&auth, accounts.clone(), access.clone(), code.as_ref().map(|c| c.code.clone()));
+    let stays = roll_auth::stay::Stays::new(door.clone(), roll_auth::stay::EVERY);
+    auth.set_stays(stays.clone());
     // An admin cutting a person off (docs/permissions.md, "Cutting a person off"): after their
     // tokens and connections, their sessions end (sign out everywhere), unless the call keeps them.
+    // What they have open on this node goes with them, on every other within the minute.
     {
         let accounts = accounts.clone();
         access.on_person_revoked("sessions", move |user, _by| {
-            let a = accounts.clone();
+            let (a, stays) = (accounts.clone(), stays.clone());
             Box::pin(async move {
-                tokio::task::spawn_blocking(move || match a.revoke_sessions(&user) {
+                let who = user.clone();
+                let ended = tokio::task::spawn_blocking(move || match a.revoke_sessions(&user) {
                     Ok(n) => Ok(n),
                     // Nobody by that id signs in: no session to end.
                     Err(roll_accounts::Error::NotFound(_)) => Ok(0),
                     Err(e) => Err(e.to_string()),
                 })
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+                stays.ask_now(&who);
+                ended
             })
         });
     }
@@ -1381,6 +1392,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let platform_products = mcp_products.clone();
     let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, access: Some(access.clone()), inspector: access::mcp_inspector(), gateway };
     let gated = auth.layer(router.clone());
+    door.set_gated(gated.clone());
     // roll secrets' links act through the gate as whoever asked (a Postgres link's rotation
     // through roll apps).
     products_api.set_gated(gated.clone());

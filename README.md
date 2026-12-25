@@ -357,7 +357,10 @@ filters, search).
 Storage stays bounded:
 
 - A database snapshots once its log grows larger than its data, and again when it unloads.
-- Snapshots and log older than `history_retention_s` are dropped.
+- Snapshots and log that no moment of the last `history_retention_s` needs are dropped: at the next
+  snapshot, or by the garbage collector when the database is idle. Until then every moment can be
+  gone back to, those before the first snapshot and those an in-place restore undid too
+  (`restorable_from` on `GET /v1/redis/databases/{id}` is the oldest one).
 - A garbage collector deletes objects that no database, branch or restore archive references any
   more. An object must be found unreferenced on two passes an hour apart before it is deleted.
 - A branch records the part of its parent's history it starts from, so the parent can be deleted

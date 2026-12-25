@@ -278,10 +278,22 @@ struct BranchReq {
     name: String,
 }
 
+/// A branch of a bucket with a policy starts private, with what the policy denies: `left_out` says
+/// what of the parent's it's without (`public`, and `policy` for what that allows).
 async fn branch(State(c): State<AppState>, Acct(a): Acct, Path(name): Path<String>, JsonBody(r): JsonBody<BranchReq>) -> ApiResult<Value> {
-    c.bucket_in(&a, &name)?;
-    let b = c.store.branch_bucket(&name, &r.name).await?;
-    Ok(Json(c.bucket_view(&b)))
+    let parent = c.bucket_in(&a, &name)?;
+    let policy = s3_server::bucket_policy(&c.store, &name).and_then(|p| serde_json::from_str::<Value>(&p).ok());
+    let allows = policy.is_some_and(|p| match &p["Statement"] {
+        Value::Array(all) => all.iter().any(|s| s["Effect"] == "Allow"),
+        s => s["Effect"] == "Allow",
+    });
+    let b = c.store.branch_bucket_as(&name, &r.name, &|p| s3_server::branch_denies(p, &name, &r.name)).await?;
+    let mut v = c.bucket_view(&b);
+    let left_out: Vec<&str> = [("public", parent.public && !b.public), ("policy", allows)].into_iter().filter_map(|(part, left)| left.then_some(part)).collect();
+    if !left_out.is_empty() {
+        v["left_out"] = json!(left_out);
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]

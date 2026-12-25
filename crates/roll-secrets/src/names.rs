@@ -79,6 +79,16 @@ pub fn carried_tags(carried: &[String], current: &[String]) -> Vec<String> {
     let same = out.len() == current.len() && out.iter().all(|t| current.contains(t));
     if same { current.to_vec() } else { out }
 }
+
+/// `tags` with `sensitive`, for a value that comes back from before its key was tagged: as a copy
+/// lands on a sensitive key ([`carried_tags`]), with its own opt-ins.
+pub(crate) fn with_sensitive(tags: &[String]) -> Vec<String> {
+    if sensitive(tags) {
+        return tags.to_vec();
+    }
+    let own: Vec<String> = uses(tags).into_iter().chain([SENSITIVE.to_string()]).collect();
+    carried_tags(tags, &own)
+}
 pub const COMMENT_MAX: usize = 1000;
 pub const TAGS_MAX: usize = 16;
 pub const LABELS_MAX: usize = 16;

@@ -2,12 +2,12 @@
 //! stream and commands (docs/code/http-api.md, "Agents").
 
 use super::ApiRouter;
+use super::reads::{What, reads};
 use super::share;
 use super::store::{self, Filter};
 use crate::api::{Body, Q, stream_key};
 use crate::model::Owner;
 use crate::{Caller, Code, Error, Result, hash_token};
-use code_sql::OptionalExtension;
 use agent_proto::{CommandRequest, ErrorCode, LoginPoll, Mirrored, Reply, State as Snapshot, StreamEvent};
 use axum::Extension;
 use axum::extract::ws::WebSocketUpgrade;
@@ -20,7 +20,7 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -31,6 +31,10 @@ type S = State<Arc<Code>>;
 pub const MAX_FRAME: usize = 16 << 20;
 /// Threads one client may ask detail for.
 const MAX_THREADS: usize = 200;
+/// How long after one that failed an open event stream reads the table again.
+const CATCH_UP_AGAIN: Duration = Duration::from_secs(1);
+/// How long an open event stream goes on before it asks again who reads it.
+pub(super) const ASK_AGAIN: Duration = Duration::from_secs(10);
 
 pub fn routes() -> Router<Arc<Code>> {
     Router::new()
@@ -466,32 +470,33 @@ pub(crate) fn viewer(caller: &Caller) -> Option<String> {
     }
 }
 
-/// The thread a command acts on: its `thread`, or the thread of the request it answers.
-fn thread_named(code: &Code, owner_id: &str, command: &agent_proto::Command) -> Result<Option<String>> {
+/// Whether `caller` sees what's private to `to` (everyone, when it's nobody's alone).
+pub(super) fn sees(caller: &Caller, to: Option<&str>) -> bool {
+    Filter { threads: Vec::new(), viewer: viewer(caller) }.sees(to)
+}
+
+/// The thread a command to `machine` acts on: its `thread`, the one its terminal was opened in, or
+/// the thread of the request it answers.
+fn thread_named(code: &Code, owner_id: &str, machine: &str, command: &agent_proto::Command) -> Result<Option<String>> {
+    use agent_proto::EntityKind;
     let v = serde_json::to_value(command).unwrap_or_default();
-    if let Some(t) = v.get("thread").and_then(serde_json::Value::as_str) {
+    let named = |field: &str| v.get(field).and_then(serde_json::Value::as_str);
+    if let Some(t) = named("thread") {
         return Ok(Some(t.to_string()));
     }
-    let Some(request) = v.get("request").and_then(serde_json::Value::as_str) else { return Ok(None) };
-    Ok(code
-        .db
-        .sql()
-        .query_row("SELECT thread FROM agent_entities WHERE owner_id = ? AND kind = 'request' AND id = ?", [owner_id, request], |r| r.get::<_, Option<String>>(0))
-        .optional()?
-        .flatten())
+    for (field, kind) in [("terminal", EntityKind::Terminal), ("request", EntityKind::Request)] {
+        if let Some(id) = named(field) {
+            return Ok(store::thread_with(code.db.sql(), owner_id, machine, kind, id)?.flatten());
+        }
+    }
+    Ok(None)
 }
 
 /// Refuses a person's command, share or claim on a thread private to someone else, as if it
-/// weren't there.
-pub(crate) fn not_private(code: &Code, caller: &Caller, owner_id: &str, thread: &str) -> Result<()> {
-    let to: Option<String> = code
-        .db
-        .sql()
-        .query_row("SELECT private_to FROM agent_entities WHERE owner_id = ? AND kind = 'thread' AND id = ?", [owner_id, thread], |r| r.get(0))
-        .optional()?
-        .flatten();
-    let f = Filter { threads: Vec::new(), viewer: viewer(caller) };
-    if f.sees(to.as_deref()) { Ok(()) } else { Err(Error::NotFound(format!("thread {thread}"))) }
+/// weren't there. `machine`: the one it's on, where the route says.
+pub(crate) fn not_private(code: &Code, caller: &Caller, owner_id: &str, machine: Option<&str>, thread: &str) -> Result<()> {
+    // One roll has no record of is the daemon's to refuse.
+    if reads(code, caller, owner_id, What::Thread(machine, thread))?.unwrap_or(true) { Ok(()) } else { Err(Error::NotFound(format!("thread {thread}"))) }
 }
 
 async fn state(State(code): S, caller: Caller, Path(owner): Path<String>, Q(q): Q<ThreadsQuery>) -> Result<Json<Snapshot>> {
@@ -519,9 +524,17 @@ struct Stream {
     /// Read the table after `high` before going on live.
     catch_up: bool,
     backlog: VecDeque<StreamEvent>,
-    /// The reader is the stream's person, in their own signed-in session: only they get their
-    /// profile (docs/code/bots.md §7.9), never a token that acts for them (an agent's, a bot's).
-    person: bool,
+    /// Who opened it, and who they are as last asked ([`Agents::ask_again`](super::Agents)).
+    opener: crate::api::Opener,
+    caller: Caller,
+    asked: tokio::time::Instant,
+    /// Opened in a signed-in session. Only the stream's person in their own gets their profile
+    /// (docs/code/bots.md §7.9), never a token that acts for them (an agent's, a bot's).
+    session: bool,
+    /// They don't read it now, or nobody can say: nothing goes out.
+    held: bool,
+    /// What [`reads`] answered since then, by what it was asked about.
+    known: HashMap<String, bool>,
     _permit: crate::streams::Permit,
 }
 
@@ -561,7 +574,101 @@ fn kind_of(ev: &StreamEvent) -> &'static str {
 }
 
 impl Stream {
-    fn wants(&self, ev: &StreamEvent) -> bool {
+    /// Ask again who opened the stream, and go on as who they are now. Nothing more goes out once
+    /// they don't read the owner's agents (left the org, no longer an admin, a bot's token whose turn
+    /// ended), or while roll can't tell. Whether the stream ends isn't decided here: that's
+    /// `roll_auth::stay`'s, for every stream.
+    fn ask_who(&mut self) {
+        self.known.clear();
+        self.asked = tokio::time::Instant::now();
+        self.held = match self.opener.caller(&self.code) {
+            Ok(c) if Code::acts_for(&c, &self.owner_id) => {
+                self.filter.viewer = viewer(&c);
+                self.caller = c;
+                false
+            }
+            Ok(_) => true,
+            Err(e) => {
+                tracing::debug!(error = %e, "agents event stream: asking again who reads it");
+                true
+            }
+        };
+    }
+
+    /// Whether the reader reads this ([`reads`]); something roll has no record of, they don't.
+    fn reads(&mut self, what: What<'_>) -> bool {
+        // The operator reads all of it.
+        if matches!(self.caller, Caller::Admin) {
+            return true;
+        }
+        let key = format!("{what:?}");
+        if let Some(known) = self.known.get(&key) {
+            return *known;
+        }
+        match reads(&self.code, &self.caller, &self.owner_id, what) {
+            Ok(Some(yes)) => {
+                self.known.insert(key, yes);
+                yes
+            }
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "agents event stream: who reads this");
+                false
+            }
+        }
+    }
+
+    /// A thread's record goes by before the next word written in it: when it says something else
+    /// about whose it is than what's known, that's asked again, as are the terminals once it's
+    /// somebody else's (one may be open in it).
+    fn heed(&mut self, ev: &StreamEvent) {
+        let StreamEvent::Entity(m) = ev else { return };
+        let agent_proto::Entity::Thread(t) = &m.entity else { return };
+        let sees = self.filter.sees(m.private_to.as_deref());
+        let thread = format!("{:?}", What::Thread(Some(&m.machine.0), t.id.as_str()));
+        if self.known.get(&thread).is_some_and(|known| *known != sees) {
+            self.known.remove(&thread);
+        }
+        if !sees {
+            self.known.retain(|what, _| !what.starts_with("Terminal("));
+        }
+    }
+
+    /// The event as the reader gets it, if they do.
+    fn given(&mut self, ev: &StreamEvent) -> Option<StreamEvent> {
+        // A person's stream has the bots they talk to with what was said last: theirs alone.
+        if let StreamEvent::Bot { bot } = ev
+            && bot.get("chat").is_some()
+        {
+            let id = bot["id"].as_str().unwrap_or_default();
+            if !self.reads(What::Bot(id)) {
+                return None;
+            }
+            let mut bot = bot.clone();
+            if !self.reads(What::Chat(id))
+                && let Some(b) = bot.as_object_mut()
+            {
+                b.remove("chat");
+            }
+            return Some(StreamEvent::Bot { bot });
+        }
+        // Its maker's stream has a routine whole, whichever owner's bot it's of.
+        if let StreamEvent::BotRoutine { routine } = ev
+            && routine["deleted"] != true
+        {
+            let id = routine["id"].as_str().unwrap_or_default();
+            if !self.reads(What::Bot(routine["bot"].as_str().unwrap_or_default())) {
+                return None;
+            }
+            if !self.reads(What::Waiting(id)) {
+                let routine = Box::new(crate::bots::schedules::without_waiting(&self.code, id)?);
+                return Some(StreamEvent::BotRoutine { routine });
+            }
+        }
+        self.wants(ev).then(|| ev.clone())
+    }
+
+    fn wants(&mut self, ev: &StreamEvent) -> bool {
         match ev {
             StreamEvent::Entity(m) => self.filter.wants(m),
             StreamEvent::Machine { .. }
@@ -573,14 +680,18 @@ impl Stream {
             | StreamEvent::AutomationRun { .. }
             | StreamEvent::Usage { .. }
             | StreamEvent::Notice { .. }
-            | StreamEvent::BotSession { .. }
             | StreamEvent::Bot { .. }
-            | StreamEvent::BotRequest { .. }
             | StreamEvent::BotRoutine { .. } => true,
-            StreamEvent::Profile { .. } => self.person,
-            StreamEvent::Delta { delta, .. } => match delta {
-                agent_proto::Delta::Text { thread, .. } | agent_proto::Delta::Output { thread, .. } => self.filter.threads.iter().any(|t| t == thread.as_str()),
-                agent_proto::Delta::Terminal { .. } => true,
+            StreamEvent::BotSession { session } => self.reads(What::Session(session["id"].as_str().unwrap_or_default())),
+            StreamEvent::BotRequest { item } => self.reads(What::Session(item["request"]["session"].as_str().unwrap_or_default())),
+            StreamEvent::Profile { .. } => {
+                self.session && self.caller.agent().is_none() && matches!(&self.caller, Caller::Owner { id, bot: None, .. } if *id == self.owner_id)
+            }
+            StreamEvent::Delta { machine, delta } => match delta {
+                agent_proto::Delta::Text { thread, .. } | agent_proto::Delta::Output { thread, .. } => {
+                    self.filter.threads.iter().any(|t| t == thread.as_str()) && self.reads(What::Thread(Some(&machine.0), thread.as_str()))
+                }
+                agent_proto::Delta::Terminal { terminal, .. } => self.reads(What::Terminal(&machine.0, terminal.as_str())),
             },
         }
     }
@@ -639,30 +750,51 @@ impl Stream {
 
     async fn next(&mut self) -> Option<StreamEvent> {
         loop {
+            let calm = self.code.agents.ask_again();
+            // Asked sooner while nothing goes out: a database that was away for a moment is back.
+            let every = |held: bool| if held { calm / 5 } else { calm };
+            if self.asked.elapsed() >= every(self.held) {
+                self.ask_who();
+            }
+            let every = every(self.held);
+            if self.held {
+                // What comes meanwhile waits in `rx`, and is judged as things are then.
+                tokio::time::sleep_until(self.asked + every).await;
+                continue;
+            }
             if let Some(ev) = self.backlog.pop_front() {
-                return Some(ev);
+                match self.given(&ev) {
+                    Some(ev) => return Some(ev),
+                    None => continue,
+                }
             }
             if self.catch_up {
                 if let Err(e) = self.read_page() {
                     tracing::warn!(error = %e, "agents event stream: catching up");
-                    return None;
+                    tokio::time::sleep(CATCH_UP_AGAIN).await;
                 }
                 continue;
             }
-            match self.rx.recv().await {
+            // Quiet or not, whoever reads is asked about again in time.
+            let Ok(got) = tokio::time::timeout_at(self.asked + every, self.rx.recv()).await else { continue };
+            match got {
                 Ok(ev) => {
+                    self.heed(&ev);
                     if let Some(c) = cursor_of(&ev) {
                         if c <= self.high {
                             continue;
                         }
                         self.high = c;
                     }
-                    if self.wants(&ev) {
-                        return Some((*ev).clone());
+                    if let Some(ev) = self.given(&ev) {
+                        return Some(ev);
                     }
                 }
                 // Missed some: the table has every durable one (deltas are only smoothness).
-                Err(broadcast::error::RecvError::Lagged(_)) => self.catch_up = true,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.catch_up = true;
+                    self.known.clear();
+                }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
@@ -689,8 +821,22 @@ async fn events(State(code): S, caller: Caller, via: crate::api::Via, parts: Par
         Some(a) => a,
         None => store::owner_cursor(code.db.sql(), &o.id)?,
     };
-    let person = via == crate::api::Via::Session && caller.agent().is_none() && matches!(&caller, Caller::Owner { id, bot: None, .. } if *id == o.id);
-    let s = Stream { code: code.clone(), owner_id: o.id, filter, rx, high, catch_up: after.is_some(), backlog: VecDeque::new(), person, _permit: permit };
+    let s = Stream {
+        code: code.clone(),
+        owner_id: o.id,
+        filter,
+        rx,
+        high,
+        catch_up: after.is_some(),
+        backlog: VecDeque::new(),
+        opener: crate::api::Opener::of(&parts),
+        caller,
+        asked: tokio::time::Instant::now(),
+        held: false,
+        session: via == crate::api::Via::Session,
+        known: HashMap::new(),
+        _permit: permit,
+    };
     let stream = futures::stream::unfold(s, |mut s| async move {
         let ev = s.next().await?;
         let mut sse = SseEvent::default().event(kind_of(&ev)).data(serde_json::to_string(&ev).unwrap_or_default());
@@ -785,8 +931,8 @@ async fn command(
     }
     used(&code, &m).await;
     // A thread private to someone else (a bot's chat, its agents) isn't there for this caller.
-    if let Some(thread) = thread_named(&code, &o.id, &req.command)? {
-        not_private(&code, &caller, &o.id, &thread)?;
+    if let Some(thread) = thread_named(&code, &o.id, &m.id, &req.command)? {
+        not_private(&code, &caller, &o.id, Some(&m.id), &thread)?;
     }
     if caller.agent().is_some() {
         let current = match &req.command {
@@ -1055,7 +1201,7 @@ async fn take_work(
     Body(b): Body,
 ) -> Result<Response> {
     let o = drivable(&code, &caller, &owner)?;
-    not_private(&code, &caller, &o.id, &thread)?;
+    not_private(&code, &caller, &o.id, None, &thread)?;
     Ok(match super::code::take_work(&code, api.as_ref().map(|e| &e.0), &caller, &fwd, &o, &thread, &b).await? {
         Some(w) => Json(w).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
@@ -1064,7 +1210,7 @@ async fn take_work(
 
 async fn drop_work(State(code): S, caller: Caller, Path((owner, thread)): Path<(String, String)>) -> Result<StatusCode> {
     let o = drivable(&code, &caller, &owner)?;
-    not_private(&code, &caller, &o.id, &thread)?;
+    not_private(&code, &caller, &o.id, None, &thread)?;
     super::code::drop_work(&code, &o, &thread).await?;
     Ok(StatusCode::NO_CONTENT)
 }

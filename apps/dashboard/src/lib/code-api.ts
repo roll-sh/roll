@@ -1095,7 +1095,7 @@ export interface Preview {
   url: string | null;
   /** Branched roll Postgres (project + branch) and roll Redis database, when configured. */
   postgres: { project_id: string; branch_id: string } | null;
-  redis: { db_id: string } | null;
+  redis: { db_id: string; parent_id?: string } | null;
   error: string | null;
   created_at: number;
   /** A preview environment of the change's workspace project (roll previews, docs/previews.md). */

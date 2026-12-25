@@ -7,7 +7,7 @@
 //! The data branches stay until the preview is deleted (the change lands or closes).
 
 use crate::config::{PreviewSpec, RollToml};
-use crate::data::{DataBranch, DataBranches};
+use crate::data::{DataBranch, DataBranches, ForThePage};
 use crate::isolation::{Isolation, Job, Kind};
 use async_trait::async_trait;
 use axum::body::Body;
@@ -92,6 +92,32 @@ pub fn label(change_id: &str) -> String {
 fn change_id(label: &str) -> Option<String> {
     let rest = label.strip_prefix("chg-")?;
     (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| format!("chg_{rest}"))
+}
+
+/// What a change's copy of its Postgres project's `main` is called.
+fn postgres_name(change_id: &str) -> String {
+    format!("preview/{change_id}")
+}
+
+/// What a change's copy of its Redis database is called.
+fn redis_name(change_id: &str) -> String {
+    format!("preview-{change_id}")
+}
+
+/// The names a repository's projects may have it by: its own, then those it was renamed away from
+/// that still lead to it. Only under the owner it has now (one handed over leaves the old owner's
+/// projects behind), and never one another repository has taken since.
+pub fn names_of(code: &Code, repo: &RepoRow) -> anyhow::Result<Vec<String>> {
+    let mut names = vec![repo.full_name()];
+    for old in code.db.old_names(&repo.id)? {
+        if let Some((owner, name)) = old.split_once('/')
+            && owner == repo.owner
+            && code.db.repo(&repo.owner_id, name)?.is_none_or(|r| r.id == repo.id)
+        {
+            names.push(old);
+        }
+    }
+    Ok(names)
 }
 
 fn container_name(change_id: &str) -> String {
@@ -214,11 +240,15 @@ impl Previews {
     }
 
     async fn stop(&self, live: &Live) {
+        self.release(live).await;
+        live.phase.send_replace(Phase::Stopped);
+    }
+
+    async fn release(&self, live: &Live) {
         let name = live.container.lock().take();
         if let Some(name) = name {
             self.isolation.release(&name).await;
         }
-        live.phase.send_replace(Phase::Stopped);
     }
 
     /// After a restart no preview container is left, whatever the changes say: a preview
@@ -300,6 +330,12 @@ impl Previews {
                 live.phase.send_replace(Phase::Running { addr });
             }
             failed => {
+                // The page is anybody's who has the address: only what's written for it goes there.
+                let page = match &failed {
+                    Ok(Err(e)) => e.downcast_ref::<ForThePage>().map(|p| p.0.clone()),
+                    _ => None,
+                };
+                let page = page.unwrap_or_else(|| "It couldn't start. The change says why.".into());
                 let e = match failed {
                     Ok(Err(e)) => format!("{e:#}"),
                     _ => format!("didn't answer within {}s", self.cfg.start_timeout.as_secs()),
@@ -309,7 +345,9 @@ impl Previews {
                     Some(name) => self.isolation.logs_tail(&name, 30).await,
                     None => String::new(),
                 };
-                self.stop(live).await;
+                // Not `stop`: whoever waits for this start is told why it failed, not that there's
+                // no preview.
+                self.release(live).await;
                 let error = if tail.trim().is_empty() { e } else { format!("{e}\n\n{}", tail.trim_end()) };
                 warn!(change = %change_id, error = %error.lines().next().unwrap_or(""), "preview failed to start");
                 let stored: String = error.chars().take(4000).collect();
@@ -317,7 +355,7 @@ impl Previews {
                     p.state = PreviewState::Failed;
                     p.error = Some(stored);
                 });
-                live.phase.send_replace(Phase::Failed(error));
+                live.phase.send_replace(Phase::Failed(page));
             }
         }
     }
@@ -343,10 +381,10 @@ impl Previews {
             p.state = PreviewState::Creating;
             p.error = None;
         });
-        let (pg, redis) = self.branch_data(&spec, &c).await?;
+        let (pg, redis) = self.branch_data(&spec, &names_of(&code, &repo)?, &c).await?;
         self.persist(change_id, |p| {
             p.postgres = pg.as_ref().map(|(project, b)| PreviewPostgres { project_id: project.clone(), branch_id: b.id.clone() });
-            p.redis = redis.as_ref().map(|b| PreviewRedis { db_id: b.id.clone() });
+            p.redis = redis.as_ref().map(|b| PreviewRedis { db_id: b.id.clone(), parent_id: spec.redis.clone() });
         });
 
         let env = preview_env(&spec, &repo, &c, pg.as_ref().map(|(_, b)| b), redis.as_ref(), &|u| self.isolation.reach(u));
@@ -403,6 +441,7 @@ impl Previews {
     async fn branch_data(
         &self,
         spec: &PreviewSpec,
+        repo: &[String],
         c: &Change,
     ) -> anyhow::Result<(Option<(String, DataBranch)>, Option<DataBranch>)> {
         if spec.postgres.is_none() && spec.redis.is_none() {
@@ -413,11 +452,11 @@ impl Previews {
         };
         let pg = match &spec.postgres {
             // Branch names are stable, so a restarted daemon finds the same branches.
-            Some(project) => Some((project.clone(), data.postgres_branch(project, &format!("preview/{}", c.id)).await?)),
+            Some(project) => Some((project.clone(), data.postgres_branch(repo, project, &postgres_name(&c.id)).await?)),
             None => None,
         };
         let redis = match &spec.redis {
-            Some(db) => Some(data.redis_branch(db, &format!("preview-{}", c.id)).await?),
+            Some(db) => Some(data.redis_branch(repo, db, &redis_name(&c.id)).await?),
             None => None,
         };
         Ok((pg, redis))
@@ -662,12 +701,12 @@ impl PreviewBackend for Previews {
             && let Some(data) = &self.data
         {
             if let Some(pg) = &p.postgres
-                && let Err(e) = data.delete_postgres(&pg.project_id, &pg.branch_id).await
+                && let Err(e) = data.delete_postgres(&pg.project_id, &pg.branch_id, &postgres_name(&change.id)).await
             {
                 warn!(change = %change.id, error = %e, "deleting the preview's Postgres branch");
             }
             if let Some(r) = &p.redis
-                && let Err(e) = data.delete_redis(&r.db_id).await
+                && let Err(e) = data.delete_redis(r.parent_id.as_deref(), &r.db_id, &redis_name(&change.id)).await
             {
                 warn!(change = %change.id, error = %e, "deleting the preview's Redis branch");
             }

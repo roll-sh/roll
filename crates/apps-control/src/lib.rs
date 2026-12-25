@@ -2968,6 +2968,19 @@ impl Apps {
         self.store.env_protected(service, env, &|p, k, r| resources.mask_digest(p, k, r)).ok()
     }
 
+    /// Whether `put` does nothing to `env` but stop its deploys: a freeze set, or one that holds
+    /// all of what the one there holds ([`crate::freeze::Freeze::keeps`]). Lifting or shortening one
+    /// isn't, nor is one with another setting beside it, nor anything that can't be read.
+    pub fn only_stops(&self, service: &str, env: &str, put: &Value) -> bool {
+        let Some(f) = put.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("freeze")).filter(|f| !f.is_null()) else { return false };
+        let Some(new) = serde_json::from_value::<crate::freeze::Freeze>(f.clone()).ok().filter(|f| f.check().is_ok()) else { return false };
+        match self.store.environment(service, env) {
+            Ok(e) => e.freeze.is_none_or(|was| new.keeps(&was, code_sql::now_ms())),
+            Err(Error::NotFound(_)) => true,
+            Err(_) => false,
+        }
+    }
+
     /// Whether `service` as a whole (its settings, its links: what production runs at its next
     /// deploy) is protected: once it has a production environment. `None`: no such service, or it
     /// can't be read.

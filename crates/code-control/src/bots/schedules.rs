@@ -284,7 +284,7 @@ fn repo_of(code: &Code, bot: &BotRow, person: &str, v: Option<&Value>) -> Result
 
 /// What a request does to a routine's standing approvals (§5.12): `None` when it names none.
 /// Only a person in their signed-in session adds one (`Code::in_person`); a bot's turn asks its
-/// person with a card instead (`Ask`: the list it would be), and any other token is refused (403
+/// person with a card instead (`Ask`: the ones it would add), and any other token is refused (403
 /// `needs_session`). Taking one away is anyone's who may change the routine.
 enum StandingChange {
     Set(Vec<Standing>),
@@ -300,7 +300,9 @@ async fn standing_input(code: &Arc<Code>, caller: &Caller, via: crate::api::Via,
     }
     if bot_asks {
         let kept = existing.iter().filter(|e| list.iter().any(|s| s.id == e.id)).cloned().collect();
-        return Ok(Some(StandingChange::Ask { kept, wanted: v.clone() }));
+        // The new ones, by the service's name: the card says which deploys they are.
+        let new: Vec<Value> = added(existing, &list).iter().map(|s| json!({ "action": s.action, "service": s.service, "service_name": s.service_name, "environment": s.environment })).collect();
+        return Ok(Some(StandingChange::Ask { kept, wanted: json!(new) }));
     }
     code.person_decides(caller, via, "Approving a routine's actions in advance", "/dashboard/bots")?;
     Ok(Some(StandingChange::Set(list)))
@@ -373,10 +375,24 @@ async fn list(State(code): S, caller: Caller, Path((owner, handle)): Path<(Strin
     let o = member_owner(&code, &caller, &owner)?;
     let b = bot_or_404(&code, &o, &handle)?;
     let rows = code.db.sql().query(&format!("{SELECT} WHERE s.bot_id = ? ORDER BY s.created_at, s.id"), [b.id.as_str()], row)?;
-    // Whom a run waits on, and for what, is its maker's and the bot's admins' to see.
-    let me = code.bot_actor(&caller);
-    let admin = Code::manages(&caller, &o.id);
-    Ok(Json(rows.iter().map(|s| schedule_json(&code, s, admin || s.made_by == me)).collect::<Result<_>>()?))
+    Ok(Json(rows.iter().map(|s| schedule_json(&code, s, sees_waiting(&code, &caller, &o.id, s))).collect::<Result<_>>()?))
+}
+
+/// Whom a run waits on, and for what, is its maker's and the bot's admins' to see.
+fn sees_waiting(code: &Code, caller: &Caller, bot_owner: &str, s: &Row) -> bool {
+    Code::manages(caller, bot_owner) || s.made_by == code.bot_actor(caller)
+}
+
+/// [`sees_waiting`] of the routine `id`, for the agents stream (`agents::reads`). `None`: it's gone.
+pub(crate) fn may_see_waiting(code: &Code, caller: &Caller, id: &str) -> Result<Option<bool>> {
+    let Some(s) = one(code.db.sql(), id)? else { return Ok(None) };
+    Ok(bot_by_id(code.db.sql(), &s.bot_id)?.map(|b| sees_waiting(code, caller, &b.owner_id, &s)))
+}
+
+/// The routine `id` as it is now for whoever doesn't see that. `None`: it's gone, or couldn't be read.
+pub(crate) fn without_waiting(code: &Code, id: &str) -> Option<Value> {
+    let s = one(code.db.sql(), id).ok().flatten()?;
+    schedule_json(code, &s, false).ok()
 }
 
 /// Why a change from a token that read outside text in the last hour pauses the routine (§5.12):
@@ -392,8 +408,8 @@ fn routine_cards(code: &Code, a: &super::manage::Acting, bot: &BotRow, id: &str,
     let mut asked = Vec::new();
     let short = super::turn::first_line(message, 80);
     if let Some(w) = wanted {
-        let what: Vec<String> = w.as_array().into_iter().flatten().map(|x| format!("{}'s {}", x["service"].as_str().unwrap_or("?"), x["environment"].as_str().unwrap_or("?"))).collect();
-        let title = format!("@{} asks you to approve in advance, for a routine (\"{short}\"): deploying {}", a.bot.handle, what.join(", "));
+        let what: Vec<String> = w.as_array().into_iter().flatten().map(|x| format!("deploy {} to {}", x["service_name"].as_str().unwrap_or("?"), x["environment"].as_str().unwrap_or("?"))).collect();
+        let title = format!("@{} asks you to approve in advance, for a routine (\"{short}\"): {}", a.bot.handle, what.join(", "));
         let (_, v) = super::manage::approval(code, a, bot, "routine.standing", title, json!({ "routine": id, "standing": w, "turn": a.turn.id }))?;
         asked.push(v.0["approval"].clone());
     }

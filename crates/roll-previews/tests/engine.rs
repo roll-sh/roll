@@ -607,6 +607,57 @@ async fn a_required_rule_holds_a_change_whose_preview_goes() {
     assert!(held(c.id.clone()).await.is_empty(), "previews off before a restart, the rules hold nothing after it");
 }
 
+/// `project`'s stored rules in the previews database `file`, put to `json` (`None`: with a field no
+/// version of roll that this server knows has, as a newer one would write them): what was stored.
+fn store_rules(file: std::path::PathBuf, project: &str, json: Option<&str>) -> String {
+    use code_sql::params;
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(file), "previews").unwrap();
+    let was: String = db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0))).unwrap();
+    let mut newer: serde_json::Value = serde_json::from_str(&was).unwrap();
+    newer["a_rule_of_tomorrow"] = json!(true);
+    let to = json.map_or_else(|| newer.to_string(), str::to_string);
+    db.write(|c| c.execute("UPDATE settings SET json = ? WHERE project_id = ?", params![to, project])).unwrap();
+    was
+}
+
+/// A project's `required` rules that a server can't read (a newer version's) are not "none": its
+/// changes stay held, by the engine that told roll code and by one started since, also once the
+/// change says at its preview that nothing was copied. Real roll code in process.
+#[tokio::test]
+async fn rules_that_cant_be_read_still_hold_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, repo) = code_with_web(dir.path()).await;
+    let c = code.create_change(&repo, &code_control::Caller::Admin, &json!({ "title": "two", "message": "two", "author": "ada", "files": { "index.html": { "content": "two" } } }), None).await.unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    let rules = json!({ "enabled": true, "notes": "required", "sign_off": "required", "sign_off_people": ["carol"], "visual_review": "required", "checks": { "screenshot": true } });
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&rules).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let start = || roll_previews::Engine::new(config.clone(), store.clone(), ws.clone(), source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let engine = start();
+    engine.pass().await.unwrap();
+    let p = store.row_by_change(&c.id).unwrap().expect("its preview");
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "sign_off"]);
+
+    store_rules(dir.path().join("previews.db"), &shop.id, None);
+    store.update(&p.id, |r| (r.state, r.next_at) = (State::Updating, 0)).unwrap();
+    engine.want(&shop.id);
+    engine.pass().await.unwrap();
+    assert_eq!(code.change_or_404(&c.id).unwrap().preview.and_then(|p| p.error).as_deref(), Some(roll_previews::RULES_UNREAD), "its change says so");
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "sign_off"], "and stays held");
+    // A note said now holds it as well.
+    let note = json!({ "verdict": "comment", "body": "**Feedback on the preview** · `/cart` · `button.pay`\n\nThe button is cut off" });
+    code.submit_review(&repo, &code.change_or_404(&c.id).unwrap(), &code_control::review::Reviewer::user("bob"), &note, &code_control::review::Origin::ROLL).await.unwrap();
+    engine.note_said(&c.id).await;
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes", "sign_off"], "an open note");
+    drop(engine);
+    start().pass().await.unwrap();
+    assert_eq!(held_by(&code, &repo, &c.id).await, ["visual", "notes", "sign_off"], "after a restart too");
+}
+
 /// The canvas keeps the name a repo was put on it by: renamed since, the project's `required`
 /// rules still hold its changes, its previews stay (anyone who manages the repo can rename it,
 /// which must not free its changes from the project's rules), and the repo's changes under its new
@@ -1747,6 +1798,15 @@ async fn an_error_mains_preview_doesnt_have_reaches_the_record_and_the_report() 
     assert_eq!(n.head, p.head, "read at its head");
     assert_eq!((n.branch.as_str(), n.total, n.errors.iter().map(|x| x.title.as_str()).collect::<Vec<_>>()), ("main", 2, vec!["Stripe rejected ***", "RangeError"]));
     assert_eq!(e.code.last_report("chg_ne").new_errors, Some(n), "reported again with it");
+    // A token's word counts where they aren't required, and not while the rules can't be read
+    // (they may be).
+    e.engine.accept_regressions(&p.id, "token:ci", &[], false, None, None).await.unwrap();
+    let accepted = || e.engine.store.preview(&p.id).unwrap().regressions_accepted.is_some();
+    assert!(accepted());
+    let db = e._dir.path().join("previews.db");
+    let was = store_rules(db.clone(), &e.project, None);
+    assert!(!accepted(), "rules nobody can read");
+    store_rules(db, &e.project, Some(&was));
     // Required, someone other than its author accepts them at its head (a person, not a token).
     let mut s = e.engine.store.settings(&e.project).unwrap();
     s.regressions = roll_previews::settings::RegressionsRule::Required;
@@ -2445,6 +2505,145 @@ async fn a_masked_branchs_digest_moves_with_the_rules() {
     let moved = roll_previews::Settings::default().patched(&json!({ "enabled": true, "masking": { "postgres:prj_db": { "public.users.name": "redact" } } })).unwrap();
     e.engine.store.put_settings(&e.project, &moved).unwrap();
     assert_ne!(made.digest, e.engine.mask_digest(&e.project, Kind::Postgres, "prj_db").unwrap());
+}
+
+/// A project's rules this server can't read (a newer version's, or damaged) are never the default
+/// ones: a preview whose change moved on gets no new data, masks or code, and its change says so;
+/// a new change gets no preview, a lasting environment's branch isn't made, the sessions it kept
+/// stay, and the rules are neither answered nor saved over (409). Another project's previews go
+/// on, a project that never saved any still has the defaults, and once the rules read again the
+/// preview comes up at its head. One deleted meanwhile still goes, saying its teardown didn't run.
+#[tokio::test]
+async fn rules_that_cant_be_read_copy_nothing_and_say_so() {
+    let rules = json!({ "enabled": true, "data": "branch", "masking": { "postgres:prj_db": { "public.users.note": "null" } }, "sessions": { "on": true, "days": 3 }, "teardown": { "image": "busybox", "run": "true" } });
+    let e = env(rules);
+    let file = e._dir.path().join("previews.db");
+    e.code.open(change("chg_1", 7));
+    e.engine.pass().await.unwrap();
+    let p = e.code.last_report("chg_1");
+    assert_eq!(p.state, State::Ready, "{p:?}");
+    keep_checkout_session(&e, &p.id);
+    let data = || (e.pg.branches.lock().clone(), e.redis.branches.lock().clone(), e.pg.masks.lock().len());
+    let had = data();
+    let speaks = || e.engine.speaker(roll_workspace::Kind::Repo, "acme/web").map(|(id, _)| id);
+    assert_eq!(speaks().as_ref(), Some(&e.project));
+
+    let was = store_rules(file.clone(), &e.project, None);
+    assert_eq!(speaks().as_ref(), Some(&e.project), "asked, and refused: never a plain preview by no rules in its place");
+    let refused = e.engine.create(&e.project, "acme/web", Some("feat-y"), None, "ada").await.unwrap_err();
+    assert!(refused.to_string().contains("rules can't be read"), "{refused}");
+    let other = e.ws.create("", "blog", "", None).unwrap();
+    e.ws.place(roll_workspace::Scope::All, &other.id, roll_workspace::Kind::Repo, "acme/api", 0.0, 0.0).unwrap();
+    e.engine.store.put_settings(&other.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    e.code.open(ChangeInfo { repo: "acme/api".into(), ..change("chg_other", 9) });
+    e.code.open(change("chg_new", 8));
+    e.code.edit("chg_1", |c| c.head = "cs_7b".into());
+    e.engine.reset(&p.id, vec!["postgres:prj_db".into()]).unwrap();
+    e.engine.pass().await.unwrap();
+
+    let now = e.code.last_report("chg_1");
+    assert_eq!((now.head.as_str(), now.state, now.error.as_deref()), ("cs_7b", State::Failed, Some("The preview's rules can't be read, so no data was copied.")));
+    assert_eq!(data(), had, "no branch made, reset or masked");
+    assert_eq!(e.apps.deployed.lock()[&(p.id.clone(), "web".to_string())], "cs_7a", "nothing started at the new head");
+    assert!(e.engine.store.row_by_change("chg_new").unwrap().is_none(), "no preview by rules nobody read");
+    assert_eq!(e.code.last_report("chg_other").state, State::Ready, "another project's go on");
+    assert_eq!(e.engine.store.sessions(&p.id, 0).unwrap().len(), 1, "how long it keeps them isn't known");
+    let refused = e.engine.masked_branch(&e.project, Kind::Postgres, "prj_db", "env-staging", roll_previews::Mode::Branch).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("rules can't be read"), "{refused:#}");
+    assert_eq!(data(), had);
+    let (status, said) = save_rules(&e.engine, &e.project, json!({ "enabled": true })).await;
+    assert_eq!(status, 409, "{said}");
+    assert!(matches!(e.engine.store.put_settings(&e.project, &Default::default()), Err(roll_previews::Error::RulesUnread { .. })), "never saved over");
+    assert_eq!(e.engine.store.settings("prj_never_saved").unwrap(), roll_previews::Settings::default());
+
+    // A server that reads them again (the release reached it): the preview comes up at its head.
+    store_rules(file.clone(), &e.project, Some(&was));
+    e.engine.store.update(&p.id, |r| r.next_at = 0).unwrap();
+    e.engine.pass().await.unwrap();
+    let back = e.code.last_report("chg_1");
+    assert_eq!((back.head.as_str(), back.state, back.error), ("cs_7b", State::Ready, None));
+    assert!(e.pg.masks.lock().len() > had.2, "the reset it was asked for, masked by its own rules");
+    assert!(e.engine.store.row_by_change("chg_new").unwrap().is_some());
+
+    store_rules(file, &e.project, Some("{ not json"));
+    e.engine.delete(&p.id).unwrap();
+    e.engine.pass().await.unwrap();
+    assert!(e.engine.store.row(&p.id).is_err(), "it goes all the same");
+    assert!(!e.pg.branches.lock().iter().any(|b| b.contains(&p.id[3..])), "its data with it");
+    assert!(e.code.teardowns.lock().iter().any(|(id, why)| *id == p.id && why.contains("rules can't be read")));
+}
+
+/// A push to a Git URL service two projects stand for, the first with rules that can't be read:
+/// both previews move to the pushed head (the first starts nothing and says why again at each),
+/// the pull request's comment that's there is edited, no new preview is made by those rules, and a
+/// close deletes both.
+#[tokio::test]
+async fn rules_that_cant_be_read_still_follow_a_git_url_services_pushes() {
+    // Another owner's: a project of the same owner would take the service off the other's canvas.
+    struct Ada;
+    impl roll_workspace::Owners for Ada {
+        fn trusts(&self, user: &str, _: roll_workspace::Kind, r: &str) -> bool {
+            user == "usr_ada" && r == "svc_shop"
+        }
+        fn owns(&self, user: &str, kind: roll_workspace::Kind, r: &str) -> bool {
+            self.trusts(user, kind, r)
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    e.ws.set_owners(Arc::new(Ada));
+    e.ws.place(roll_workspace::Scope::All, &e.project, roll_workspace::Kind::Service, "svc_shop", 0.0, 0.0).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let later = e.ws.create("usr_ada", "later", "", None).unwrap();
+    e.ws.place(roll_workspace::Scope::All, &later.id, roll_workspace::Kind::Service, "svc_shop", 0.0, 0.0).unwrap();
+    e.engine.store.put_settings(&later.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true, "branches": ["feat/*"] })).unwrap()).unwrap();
+    *e.apps.catalog.lock() = Some(vec![roll_previews::ports::CatalogService { name: "shop".into(), repo: Some("git:svc_shop".into()), root: String::new(), memory_mb: 256 }]);
+    let gr = Arc::new(FakeGitReport::default());
+    let _ = e.engine.git_report.set(gr.clone());
+    let push = |branch: &str, number: u64, sha: Option<&str>| roll_previews::ports::GitPush {
+        service: "svc_shop".into(),
+        url: "https://github.com/acme/shop.git".into(),
+        branch: branch.into(),
+        sha: sha.map(Into::into),
+        message: String::new(),
+        pusher: None,
+        pull: Some(roll_previews::ports::GitPull { number, title: "Cart".into(), url: format!("https://github.com/acme/shop/pull/{number}"), fork: false, author: None }),
+    };
+    let of = |project: &str, branch: &str| e.engine.store.rows(Some(project)).unwrap().into_iter().find(|r| r.repo == "git:svc_shop" && r.branch.as_deref() == Some(branch));
+    let passes = || async {
+        for _ in 0..3 {
+            e.engine.pass().await.unwrap();
+        }
+    };
+    e.engine.git_push(&push("feat/cart", 3, Some("a1"))).await.unwrap();
+    e.engine.git_push(&push("wip", 4, Some("a1"))).await.unwrap();
+    passes().await;
+    let (first, wip, second) = (of(&e.project, "feat/cart").unwrap(), of(&e.project, "wip").unwrap(), of(&later.id, "feat/cart").unwrap());
+    let deployed = |id: &str| e.apps.deployed.lock().get(&(id.to_string(), "shop".to_string())).cloned();
+    assert_eq!((deployed(&first.id).as_deref(), deployed(&wip.id).as_deref(), deployed(&second.id).as_deref()), (Some("a1"), Some("a1"), Some("a1")));
+
+    store_rules(e._dir.path().join("previews.db"), &e.project, None);
+    for head in ["b2", "c3"] {
+        e.engine.git_push(&push("feat/cart", 3, Some(head))).await.unwrap();
+        e.engine.git_push(&push("wip", 4, Some(head))).await.unwrap();
+        passes().await;
+        let r = e.engine.store.row(&first.id).unwrap();
+        assert_eq!((r.head.as_str(), r.state, r.error.as_deref(), deployed(&r.id).as_deref()), (head, State::Failed, Some(roll_previews::RULES_UNREAD), Some("a1")), "it follows its branch and starts nothing");
+        assert_eq!(deployed(&second.id).as_deref(), Some(head), "the other project's goes on");
+    }
+    let said = e.engine.store.activity(&wip.id).unwrap().iter().filter(|a| a.message.contains(roll_previews::RULES_UNREAD)).count();
+    assert_eq!(said, 2, "once a head");
+    let last = |n: u64| gr.comments.lock().iter().rev().find(|c| c.0 == n).cloned().unwrap();
+    assert!(last(4).1 == Some(77) && last(4).2 == "Failed at c3", "the comment that's there goes on saying how it is: {:?}", last(4));
+    e.engine.git_push(&push("feat/new", 5, Some("d4"))).await.unwrap();
+    assert!(of(&e.project, "feat/new").is_none() && of(&later.id, "feat/new").is_some(), "no new one by rules nobody read");
+
+    e.engine.git_push(&push("feat/cart", 3, None)).await.unwrap();
+    e.engine.git_push(&push("wip", 4, None)).await.unwrap();
+    passes().await;
+    for id in [&first.id, &wip.id, &second.id] {
+        assert!(e.engine.store.row(id).is_err(), "a close deletes it");
+    }
+    assert!(last(4).2.contains("deleted"), "and its comment says it went: {:?}", last(4));
 }
 
 /// A masked branch whose columns can't be read (so what's masked by default isn't known), or whose

@@ -78,6 +78,9 @@ struct DbView {
     connection: Value,
     status: Value,
     replicas: Vec<ReplicaView>,
+    /// The oldest moment it can go back to (Unix seconds), when one database is asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restorable_from: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -95,7 +98,7 @@ fn replica_view(c: &Control, r: Replica) -> ReplicaView {
 
 fn view(c: &Control, d: RedisDb) -> Result<DbView, ControlError> {
     let replicas = c.store.replicas(&d.id)?.into_iter().map(|r| replica_view(c, r)).collect();
-    Ok(DbView { connection: c.connection(&d.id, &d.password), status: c.status(&d.id)?, replicas, db: d })
+    Ok(DbView { connection: c.connection(&d.id, &d.password), status: c.status(&d.id)?, replicas, restorable_from: None, db: d })
 }
 
 async fn list(State(c): State<AppState>) -> ApiResult<Vec<DbView>> {
@@ -115,7 +118,10 @@ async fn create(State(c): State<AppState>, Json(r): Json<CreateReq>) -> ApiResul
 }
 
 async fn show(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<DbView> {
-    Ok(Json(view(&c, c.get(&id)?)?))
+    let d = c.get(&id)?;
+    // Reading an idle database's history goes to object storage: without it, the rest still answers.
+    let restorable_from = c.restorable_from(&d).await.inspect_err(|e| tracing::warn!(db = d.id, error = %e, "reading how far back it goes failed")).ok();
+    Ok(Json(DbView { restorable_from, ..view(&c, d)? }))
 }
 
 async fn update(State(c): State<AppState>, Path(id): Path<String>, Json(o): Json<DbOptions>) -> ApiResult<DbView> {

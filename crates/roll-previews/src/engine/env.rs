@@ -224,16 +224,20 @@ impl Engine {
     /// none when the project has one: a fork's preview signs in with nothing (its code would get
     /// what's typed), and one whose variables can't be read is taken signed out.
     pub(super) async fn run_login(&self, r: &Row) -> (Option<crate::ports::Login>, Option<String>) {
-        self.login_with(r, self.store.settings(&r.project_id).ok().and_then(|s| s.checks.login)).await
+        match self.store.settings(&r.project_id) {
+            Ok(s) => self.login_with(r, s.checks.login).await,
+            Err(e) => (None, Some(e.to_string())),
+        }
     }
 
     /// The sign-in `service`'s flows' runs take first (`checks.logins.<service>`; the first
     /// service's, `checks.login` where it has none there), and why there's none where the project
     /// has one: never on a fork's preview, as `checks.login` isn't.
     pub(super) async fn flows_login(&self, r: &Row, service: &str, first: bool) -> (Option<crate::ports::Login>, Option<String>) {
-        let s = self.store.settings(&r.project_id).ok();
-        let rule = s.and_then(|s| s.checks.logins.get(service).cloned().or(if first { s.checks.login } else { None }));
-        self.login_with(r, rule).await
+        match self.store.settings(&r.project_id) {
+            Ok(s) => self.login_with(r, s.checks.logins.get(service).cloned().or(if first { s.checks.login } else { None })).await,
+            Err(e) => (None, Some(e.to_string())),
+        }
     }
 
     async fn login_with(&self, r: &Row, rule: Option<crate::settings::LoginRule>) -> (Option<crate::ports::Login>, Option<String>) {

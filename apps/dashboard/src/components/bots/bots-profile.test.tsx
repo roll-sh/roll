@@ -15,7 +15,7 @@ vi.mock("@/lib/my-connections", async (orig) => ({ ...(await orig()), myConnecti
 
 const { ConnectCard, ProfileSecretForm } = await import("./space-cards");
 const { BotsKeep } = await import("./my-profile");
-const { useAnswer } = await import("./request-answer");
+const { RequestWords, useAnswer } = await import("./request-answer");
 
 beforeEach(() => {
   bots.answer.mockReset();
@@ -103,4 +103,23 @@ it("edits what the person's own bot learned about their setup, and forgets it al
   await userEvent.click(screen.getByRole("button", { name: "Forget everything" }));
   expect(bots.forgetProfileFacts).toHaveBeenCalledOnce();
   await waitFor(() => expect(screen.queryByRole("list", { name: "What they know about your setup" })).toBeNull());
+});
+
+it("says every approval in the server's own words, unless it knows the change or the bot's thread asks", () => {
+  const ask = (title: string, over: object = {}) => request({ kind: "approval", title, body: "What it is.\n\n- one\n- two", ...over });
+  const cards = [
+    ask("@rev asks you to approve in advance, for a routine: deploy web to staging", { manage: { action: "routine.standing", bot: "rev", by: "rev", lead: null } }),
+    ask("@rev changed a routine after reading outside text: confirm it before it runs again", { manage: { action: "routine.confirm", bot: "rev", by: "rev", lead: null } }),
+    ask("Import ada/site as acme/site (private) and give @rev write", { github: { action: "something_new" } }),
+    ask("Create org acme (Acme) with you as its admin", { org: { name: "acme", display_name: "Acme" } }),
+    ask("@rev wants to make the repo notes in acme", { place: { what: "the repo notes", ask: false, visibility: "private" } }),
+    ask("Connect your Linear", { profile_connect: { service: "linear", url: null, name: "linear", shown: "Linear" } }),
+  ];
+  for (const r of cards) {
+    const { unmount } = render(<RequestWords request={r} handle="rev" />);
+    expect(screen.getByText(r.title)).toBeVisible();
+    expect(screen.getByText("What it is.")).toBeVisible();
+    expect(screen.queryByText(/lead goals|becomes a manager|asks to go ahead|wants to (run|change)/)).toBeNull();
+    unmount();
+  }
 });

@@ -21,7 +21,7 @@ pub mod sandbox;
 pub mod service;
 
 pub use config::RollToml;
-pub use data::{DataBranch, DataBranches, RollData};
+pub use data::{DataBranch, DataBranches, Database, ForThePage, Homes, RollData};
 pub use fargate::{Fargate, FargateConfig};
 pub use isolation::{Browse, Browsed, Browser, BuildRef, Cache, Can, ImageBuild, Isolation, Job, Keeps, KeptBuild, KeptCache, Kind};
 pub use pool::{Pool, PoolConfig};

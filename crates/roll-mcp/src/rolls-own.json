@@ -91,6 +91,7 @@
    "durability": "async",
    "idle_timeout_s": 300,
    "history_retention_s": 86400,
+   "restorable_from": 1766000000,
    "parent_id": "rdb_0123456789abcdee",
    "parent_at": 1766000000,
    "created_at": 1766000000,

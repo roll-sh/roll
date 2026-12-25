@@ -881,7 +881,14 @@ server (`docs/orchestration-v2/orchestrator-mcp-server.md` there), ported in
   a subagent copy it) marks a chat's thread and its children as one person's. The relay stores it
   with every record of the thread (`agent_entities.private_to`) and gives those records, their
   events and shares only to that person (and the operator): an org's token, its other admins and
-  every bot get nothing, and a command or share naming the thread is a 404. The daemon's own
+  every bot get nothing, and a command or share naming the thread, or a terminal opened in it, is
+  a 404. What's written live asks the same question (`agents/reads.rs`), of the machine that wrote it,
+  and again while a stream is open: at the next word once a thread turns private, and within 10
+  seconds for a reader who left the org, or a roll code token or a bot's that's gone: nothing more
+  goes to them. The stream itself is ended by the gate (docs/permissions.md, "What's open asks
+  again"), within about a minute, as it is for somebody who signed out, for a scoped token that was
+  revoked or rotated, and for somebody who isn't roll's admin any more. A share or a claim names no
+  machine, so it's a 404 when any machine has that thread as somebody else's. The daemon's own
   store and the machine's disk are the machine owner's as before.
 - **Tested end to end** without a model: `ROLL_AGENT_FAKE=1 roll agent up` also offers
   `orchestrate` (`provider::fake::Script::Orchestrate`), a fake orchestrator model that calls this

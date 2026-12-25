@@ -18,8 +18,9 @@ let asks = 0;
 /**
  * Sudo mode (docs/accounts.md): when a change to how the account is reached needs a recent proof,
  * or a protected environment's step-up does (docs/secrets.md), this asks the person to confirm it's
- * them, then the call runs again on its own. Mounted once, by the app shell; the box itself
- * (reauth-box.tsx) loads once the page is idle, or when it's first asked for.
+ * them, then the call runs again on its own. Mounted once, by the app shell or by a page that has
+ * none around it (the consent screen, a device's code); the box itself (reauth-box.tsx) loads once
+ * the page is idle, or when it's first asked for.
  */
 export function ReauthDialog() {
   const [pending, setPending] = useState<Asked | null>(null);

@@ -6,6 +6,7 @@ import { AnimatedHeight } from "../agents/animated-height";
 import { SignIn } from "../code/sign-in";
 import { Link } from "../link";
 import { useMarkState } from "../mark-state";
+import { ReauthDialog } from "../reauth-dialog";
 import { SignInCrew, type CrewStep } from "../signin-crew";
 import type { Loaded } from "./consent-load";
 
@@ -48,6 +49,8 @@ export function ConsentPage({ children }: { children: ReactNode }) {
         </div>
         <ConsentStage className="px-4 pt-[4.5rem] pb-5 md:pb-8 md:pt-[clamp(1.75rem,16svh-5rem,9rem)]">{children}</ConsentStage>
       </main>
+      {/* Allow can take a recent proof that it's them: these pages have no shell around them to ask for it. */}
+      <ReauthDialog />
     </LucideProvider>
   );
 }

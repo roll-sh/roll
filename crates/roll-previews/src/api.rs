@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
+use roll_auth::stay::Stay;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
@@ -250,7 +251,7 @@ impl IntoResponse for Error {
         let status = match &self {
             Error::BadRequest(_) => StatusCode::BAD_REQUEST,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
-            Error::Conflict(_) => StatusCode::CONFLICT,
+            Error::Conflict(_) | Error::RulesUnread { .. } => StatusCode::CONFLICT,
             Error::Forbidden(_) | Error::ApprovalRequired(_) => StatusCode::FORBIDDEN,
             Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -2013,17 +2014,17 @@ struct ForwardQuery {
 
 /// A WebSocket carrying one TCP connection to `port` in the service, from inside it: binary both
 /// ways, an empty message the end of a direction (a half-close), as roll apps' tunnel.
-async fn forward(AxState(e): S, Path(id): Path<String>, Query(q): Query<ForwardQuery>, who: Option<axum::Extension<roll_auth::SignedIn>>, ws: axum::extract::ws::WebSocketUpgrade) -> crate::Result<Response> {
+async fn forward(AxState(e): S, Path(id): Path<String>, Query(q): Query<ForwardQuery>, who: Option<axum::Extension<roll_auth::SignedIn>>, stay: Option<axum::Extension<Stay>>, ws: axum::extract::ws::WebSocketUpgrade) -> crate::Result<Response> {
     check_id(&id)?;
     let by = who.map_or_else(|| "the operator".to_string(), |w| w.handle.clone());
     let f = e.forward(&id, q.service.as_deref(), q.port, &by).await?;
-    Ok(ws.max_message_size(1 << 20).max_frame_size(1 << 20).on_upgrade(move |socket| bridge(socket, f)))
+    Ok(ws.max_message_size(1 << 20).max_frame_size(1 << 20).on_upgrade(move |socket| async move { bridge(socket, f, stay.as_deref()).await }))
 }
 
-async fn bridge(socket: axum::extract::ws::WebSocket, mut f: crate::engine::shell::Forward) {
+async fn bridge(socket: axum::extract::ws::WebSocket, mut f: crate::engine::shell::Forward, stay: Option<&Stay>) {
     // `f` lives as long as the bridge: it holds the service awake.
     let ended = f.ended.clone();
-    bridge_io(socket, &mut f.io, ended).await;
+    bridge_io(socket, &mut f.io, ended, stay).await;
 }
 
 #[derive(serde::Deserialize)]
@@ -2145,13 +2146,13 @@ struct SwapQuery {
 /// A laptop's process standing in for a service (`roll preview swap`): the WebSocket carries one
 /// HTTP/2 connection the laptop serves (binary both ways, as `forward`'s), and the service's
 /// requests go over it while it's open.
-async fn swap(AxState(e): S, Path(id): Path<String>, Query(q): Query<SwapQuery>, who: Option<axum::Extension<roll_auth::SignedIn>>, ws: axum::extract::ws::WebSocketUpgrade) -> crate::Result<Response> {
+async fn swap(AxState(e): S, Path(id): Path<String>, Query(q): Query<SwapQuery>, who: Option<axum::Extension<roll_auth::SignedIn>>, stay: Option<axum::Extension<Stay>>, ws: axum::extract::ws::WebSocketUpgrade) -> crate::Result<Response> {
     check_id(&id)?;
     let by = who.map_or_else(|| "the operator".to_string(), |w| w.handle.clone());
     let mut held = e.swap(&id, q.service.as_deref(), &by).await?;
     Ok(ws.max_message_size(1 << 20).max_frame_size(1 << 20).on_upgrade(move |socket| async move {
         let (ours, theirs) = tokio::io::duplex(256 << 10);
-        let carried = bridge_io(socket, theirs, held.ended.clone());
+        let carried = bridge_io(socket, theirs, held.ended.clone(), stay.as_deref());
         let laptop = async {
             let Ok((sender, conn)) = hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), hyper_util::rt::TokioIo::new(ours)).await else { return };
             held.attach(sender);
@@ -2166,51 +2167,59 @@ async fn swap(AxState(e): S, Path(id): Path<String>, Query(q): Query<SwapQuery>,
     }))
 }
 
-/// One WebSocket carrying `io`'s bytes both ways until either side ends or `ended` turns.
-async fn bridge_io(socket: axum::extract::ws::WebSocket, io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin, mut ended: tokio::sync::watch::Receiver<bool>) {
-    use axum::extract::ws::Message;
+/// One WebSocket carrying `io`'s bytes both ways until either side ends, `ended` turns, or whoever
+/// opened it isn't let in any more (`stay`), which the last message says.
+async fn bridge_io(socket: axum::extract::ws::WebSocket, io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin, mut ended: tokio::sync::watch::Receiver<bool>, stay: Option<&Stay>) {
+    use axum::extract::ws::{CloseFrame, Message, close_code};
     use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut tx, mut rx) = socket.split();
     let (mut rd, mut wr) = tokio::io::split(io);
     let mut buf = vec![0u8; 64 << 10];
     let (mut from_client, mut from_service) = (true, true);
-    while from_client || from_service {
-        tokio::select! {
-            m = rx.next() => match m {
-                Some(Ok(Message::Binary(b))) if b.is_empty() => {
-                    if from_client {
-                        let _ = wr.shutdown().await;
-                        from_client = false;
+    let carried = async {
+        while from_client || from_service {
+            tokio::select! {
+                m = rx.next() => match m {
+                    Some(Ok(Message::Binary(b))) if b.is_empty() => {
+                        if from_client {
+                            let _ = wr.shutdown().await;
+                            from_client = false;
+                        }
                     }
-                }
-                Some(Ok(Message::Binary(_))) if !from_client => {}
-                Some(Ok(Message::Binary(b))) => {
-                    if wr.write_all(&b).await.is_err() || wr.flush().await.is_err() {
-                        break;
+                    Some(Ok(Message::Binary(_))) if !from_client => {}
+                    Some(Ok(Message::Binary(b))) => {
+                        if wr.write_all(&b).await.is_err() || wr.flush().await.is_err() {
+                            break;
+                        }
                     }
-                }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => {}
-            },
-            // The preview went: its forwards end with it.
-            _ = ended.changed() => break,
-            n = rd.read(&mut buf), if from_service => match n {
-                Ok(0) | Err(_) => {
-                    if tx.send(Message::Binary(Bytes::new())).await.is_err() {
-                        break;
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                },
+                n = rd.read(&mut buf), if from_service => match n {
+                    Ok(0) | Err(_) => {
+                        if tx.send(Message::Binary(Bytes::new())).await.is_err() {
+                            break;
+                        }
+                        from_service = false;
                     }
-                    from_service = false;
-                }
-                Ok(n) => {
-                    if tx.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
-                        break;
+                    Ok(n) => {
+                        if tx.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            break;
+                        }
                     }
-                }
-            },
+                },
+            }
         }
-    }
-    let _ = tx.send(Message::Close(None)).await;
+    };
+    // Outside the loop, which waits for a client that stopped reading.
+    let why = tokio::select! {
+        _ = carried => None,
+        // The preview went: its forwards end with it.
+        _ = ended.changed() => None,
+        why = roll_auth::stay::ended(stay) => Some(CloseFrame { code: close_code::POLICY, reason: why.into() }),
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(Message::Close(why))).await;
 }
 
 #[derive(serde::Deserialize)]
@@ -2897,4 +2906,63 @@ mod tests {
         assert_eq!(super::segments("/a+b/%2"), ["a+b", "%2"]);
     }
 
+    /// A port carried to a laptop (`…/forward`, `…/swap`) ends when whoever opened it isn't let in
+    /// any more, and says so. Somebody who has stopped reading by then doesn't keep it open.
+    #[tokio::test]
+    async fn a_carried_port_ends_when_its_opener_isnt_let_in_any_more() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use futures::StreamExt;
+        use roll_auth::stay::{EVERY, LetIn, Question, Said, Stay, Stays, StillIn, watch};
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        struct No;
+        impl StillIn for No {
+            fn still_in<'a>(&'a self, _: &'a Question) -> roll_auth::BoxFuture<'a, Result<Said<'a>, String>> {
+                Box::pin(async { Ok(Said::Answer(LetIn::No)) })
+            }
+        }
+        let stays = Stays::new(std::sync::Arc::new(No), EVERY);
+        let (over, mut ended) = tokio::sync::mpsc::unbounded_channel();
+        // A service that never stops talking.
+        let carry = move |stay: Option<axum::Extension<Stay>>, ws: WebSocketUpgrade| {
+            let over = over.clone();
+            async move {
+                ws.on_upgrade(move |socket| async move {
+                    let (mut service, io) = tokio::io::duplex(64 << 10);
+                    let (_here, gone) = tokio::sync::watch::channel(false);
+                    let talks = tokio::spawn(async move { while service.write_all(&[7; 4096]).await.is_ok() {} });
+                    super::bridge_io(socket, io, gone, stay.as_deref()).await;
+                    let _ = talks.await;
+                    let _ = over.send(());
+                })
+            }
+        };
+        let ada = roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: false, code_owner: None, fresh_until: 0, session: "ses_1".into() };
+        let api = axum::Router::new().route("/port", axum::routing::get(carry)).layer(axum::middleware::from_fn_with_state(stays.clone(), watch)).layer(axum::Extension(ada));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/port", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, api).await });
+
+        let (mut reads, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let (_doesnt, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        assert!(matches!(reads.next().await, Some(Ok(Message::Binary(_)))));
+        // Until what the second one doesn't read fills everything on the way.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stays.ask_now("usr_ada");
+        let said = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match reads.next().await {
+                    Some(Ok(Message::Close(why))) => return why.map(|w| w.reason.to_string()),
+                    Some(Ok(_)) => {}
+                    _ => return None,
+                }
+            }
+        });
+        assert_eq!(said.await.unwrap().as_deref(), Some("You can't do this here any more."));
+        for which in ["one", "both"] {
+            tokio::time::timeout(Duration::from_secs(20), ended.recv()).await.unwrap_or_else(|_| panic!("{which} still open"));
+        }
+    }
 }
