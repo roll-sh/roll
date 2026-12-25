@@ -39,6 +39,7 @@ pub fn conflict() -> Error {
 /// values. (It serialized all three catalogs whole, which `pg_restore -j` over thousands of
 /// tables paid for every index and constraint: 20x a serial restore.)
 pub fn merge(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<Catalog> {
+    shared_apart(base, mine, cur)?;
     let mut out = cur.clone();
     // The header: scalars and lists (comments, ACLs, memberships, ...). Only the fields this
     // transaction changed are merged (`cur`'s are the rest): serializing all three headers,
@@ -185,7 +186,11 @@ fn merge_record(base: &Catalog, mine: &Catalog, cur: &Catalog, out: &mut Catalog
 /// as before. The cost follows what the others changed, not what the transaction did (`merge` at
 /// each of its statements would take longer with every table it makes). An error leaves the caller
 /// what it had: `own` isn't touched.
+///
+/// Whatever `merge` finds wrong has to be found here too: what came in is part of the new base, and the
+/// commit, merging from that, doesn't look at it again.
 pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> {
+    shared_apart(base, own, cur)?;
     let mut out = own.clone();
     let mut head = Map::new();
     for k in persist::header_changed(base, cur) {
@@ -207,12 +212,13 @@ pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> 
     if theirs.iter().any(|(tag, _)| named(*tag)) {
         same_names(base, own, cur, &persist::changed_record_keys(base, own))?;
     }
-    for (tag, oid) in theirs {
+    for &(tag, oid) in &theirs {
         if matches!(tag, 2..=5) {
             rels.insert(oid);
         }
         if persist::same_record(base, own, tag, oid) || persist::STATS_TAGS.contains(&tag) {
             persist::copy_record(cur, &mut out, tag, oid);
+        } else if persist::same_record(own, cur, tag, oid) {
         } else if tag == persist::COMMENTS_TAG {
             persist::copy_record(cur, &mut out, tag, oid);
             commented.push(oid);
@@ -223,13 +229,27 @@ pub fn advance(base: &Catalog, own: &Catalog, cur: &Catalog) -> Result<Catalog> 
         }
     }
     merge_comments(base, own, &commented, &mut out);
-    // (Tables both changed something of, under no lock that kept the other off.)
-    for &oid in rels.iter().filter(|&&oid| base.index_table(oid).is_some() && !persist::same_record(base, own, 2, oid)) {
-        whole(oid, [own, cur], &out)?;
+    // (Tables both changed something of, under no lock that kept the other off. What this transaction
+    // changed is gone through only when others changed a table that was there before.)
+    if touched(base, cur, &theirs).keys().any(|oid| base.index_table(*oid).is_some()) {
+        check_tables(base, (own, &persist::changed_record_keys(base, own)), cur, &out)?;
     }
     out.reindex_rels(own, &rels)?;
     check_names(&out);
     Ok(out)
+}
+
+/// The cluster-wide catalogs others changed since `base`, which `mine` was made from, against what `mine`
+/// changed in them. (A commit has merged those of a newer version into its own already.)
+fn shared_apart(base: &Catalog, mine: &Catalog, cur: &Catalog) -> Result<()> {
+    use crate::catalog::shared::SharedCatalog;
+    if base.shared_stamp == cur.shared_stamp || mine.shared_stamp != base.shared_stamp {
+        return Ok(());
+    }
+    // (Comments on databases, which need their oids, go the way of the others.)
+    let none = Default::default();
+    let [b, m, c] = [base, mine, cur].map(|x| SharedCatalog::extract(x, &none));
+    SharedCatalog::merged(&b, &m, &c).map(|_| ())
 }
 
 /// The records `same_names` compares: 6, 7, 11, 12, 27 types, 13 functions, 16 triggers, 17 policies,

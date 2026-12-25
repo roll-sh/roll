@@ -1281,3 +1281,127 @@ s1: REVOKE ALL ON SCHEMA public FROM rvw; DROP ROLE rvh, rvw
 F28
 F3
 F6
+== a composite type changes while a table becomes one of its
+s1: CREATE TYPE ct AS (x int); CREATE TABLE pl(x int)
+  s1 <- ok
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s3: BEGIN; CREATE TABLE z3(i int)
+  s3 <- ok
+s1: BEGIN; ALTER TYPE ct ADD ATTRIBUTE w int CASCADE
+  s1 <- ok
+s2: CREATE TABLE typed OF ct
+  s2 waits
+s3: ALTER TABLE pl OF ct
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+  s3 <- ERR 42804 table is missing column "w"
+s2: COMMIT
+  s2 <- ok
+s3: COMMIT
+  s3 <- ok
+F75= g pk pk_pkey pl q t typed u w z
+F3
+F6
+F76= pl.x typed.x typed.w
+== rights taken away: a composite type given away while a change of it waits
+s1: CREATE TYPE ct AS (x int, y int); ALTER TYPE ct OWNER TO rvo
+  s1 <- ok
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; ALTER TYPE ct ADD ATTRIBUTE w int; ALTER TYPE ct OWNER TO rvp
+  s1 <- ok
+s2@rvo: ALTER TYPE ct DROP ATTRIBUTE y
+  s2 waits
+s3@rvo: ALTER TYPE ct RENAME ATTRIBUTE y TO yy
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42501 must be owner of table ct
+  s3 <- ERR 42501 must be owner of table ct
+s2@rvo: ROLLBACK
+  s2 <- ok
+F28
+F3
+F6
+F77= x y w
+== one name made by two
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s3: BEGIN; CREATE TABLE z3(i int)
+  s3 <- ok
+s4: BEGIN; CREATE TABLE z4(i int)
+  s4 <- ok
+s1: BEGIN; CREATE SCHEMA nm; CREATE TABLE nn(a int); CREATE TYPE no AS (a int)
+  s1 <- ok
+s2: CREATE SCHEMA nm
+  s2 waits
+s3: CREATE TYPE nn AS (a int)
+  s3 waits
+s4: CREATE TABLE no(b int)
+  s4 waits
+s5: CREATE SCHEMA nm
+  s5 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23505 duplicate key value violates unique constraint "pg_namespace_nspname_index"
+  s3 <- ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+  s4 <- ERR 23505 duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+  s5 <- ERR 23505 duplicate key value violates unique constraint "pg_namespace_nspname_index"
+s2: COMMIT
+  s2 <- ok
+s3: COMMIT
+  s3 <- ok
+s4: COMMIT
+  s4 <- ok
+F78= g nn pk pk_pkey q t u w
+F3
+F6
+F79= 1|nn no
+== what a command refers to is dropped while it waits
+s1: CREATE TYPE ty AS ENUM ('a'); CREATE TABLE has(i int)
+  s1 <- ok
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; DROP TYPE ty
+  s1 <- ok
+s2: CREATE TABLE uses(a ty)
+  s2 waits
+s3: ALTER TABLE has ADD a ty
+  s3 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 42704 referenced type was concurrently dropped
+  s3 <- ERR 42704 referenced type was concurrently dropped
+s2: COMMIT
+  s2 <- ok
+F80= g has pk pk_pkey q t u w
+F3
+F6
+F81= has.i
+== a partition whose detach is pending
+s1: CREATE TABLE pt(id int) PARTITION BY RANGE (id); CREATE TABLE p0 PARTITION OF pt FOR VALUES FROM (0) TO (10); CREATE TABLE p1 PARTITION OF pt FOR VALUES FROM (10) TO (20); INSERT INTO pt VALUES (1), (11)
+  s1 <- ok
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; SELECT count(*) FROM pt
+  s1 <- 2
+s3: ALTER TABLE pt DETACH PARTITION p0 CONCURRENTLY
+  s3 waits
+s2: SELECT count(*) FROM pt
+  s2 <- 1
+s2: SAVEPOINT p; INSERT INTO pt VALUES (2)
+  s2 <- ERR 23514 no partition of relation "pt" found for row
+s2: ROLLBACK TO p; INSERT INTO pt VALUES (12)
+  s2 <- ok
+s1: COMMIT
+  s1 <- ok
+  s3 <- ok
+s2: COMMIT
+  s2 <- ok
+F82= g p0 p1 pk pk_pkey q t u w z
+F3
+F6
+F83= 11 12

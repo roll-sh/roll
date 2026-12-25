@@ -514,3 +514,65 @@ fn a_transaction_that_ran_ddl_misses_no_committed_change() {
     drop((a, b));
     engine.shutdown();
 }
+
+/// Two changes of the cluster-wide catalogs that can't both be: a name twice, or a reference to a role
+/// that the other drops. Whatever the one that commits last did in between (its catalog then has the
+/// other's change already, and its commit finds nothing new: it checked nothing), at most one stays.
+#[test]
+fn two_changes_of_the_clusters_catalogs_that_dont_go_together_leave_one() {
+    const APART: &[(&str, &str)] = &[
+        ("CREATE ROLE x", "CREATE ROLE x SUPERUSER"),
+        ("ALTER ROLE y RENAME TO x", "ALTER ROLE z RENAME TO x"),
+        ("CREATE ROLE x", "ALTER ROLE z RENAME TO x"),
+        ("ALTER TABLESPACE s1 RENAME TO sx", "ALTER TABLESPACE s2 RENAME TO sx"),
+        ("ALTER DATABASE one OWNER TO y", "DROP ROLE y"),
+        ("REASSIGN OWNED BY z TO y", "DROP ROLE y"),
+        ("ALTER TABLESPACE s1 OWNER TO y", "DROP ROLE y"),
+        ("GRANT y TO z", "DROP ROLE y"),
+        ("GRANT z TO y", "DROP ROLE y"),
+        ("ALTER ROLE y SET work_mem = '1MB'", "DROP ROLE y"),
+        ("GRANT CREATE ON DATABASE one TO y", "DROP ROLE y"),
+    ];
+    const BROKEN: &str = "SELECT (SELECT count(*) - count(DISTINCT rolname) FROM pg_authid) + (SELECT count(*) - count(DISTINCT spcname) FROM pg_tablespace)
+        + (SELECT count(*) FROM (SELECT datdba FROM pg_database UNION ALL SELECT spcowner FROM pg_tablespace UNION ALL SELECT roleid FROM pg_auth_members
+           UNION ALL SELECT member FROM pg_auth_members UNION ALL SELECT setrole FROM pg_db_role_setting WHERE setrole <> 0
+           UNION ALL SELECT grantee FROM pg_database, aclexplode(datacl) WHERE grantee <> 0) r(r) WHERE r NOT IN (SELECT oid FROM pg_authid))";
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut ctl = srv.connect("postgres");
+    for sql in ["SET allow_in_place_tablespaces = on", "CREATE TABLESPACE s1 LOCATION ''", "CREATE TABLESPACE s2 LOCATION ''", "CREATE DATABASE one", "CREATE DATABASE two"] {
+        run(&mut ctl, sql);
+    }
+    let mut failed = Vec::new();
+    for (mine, theirs) in APART.iter().flat_map(|&(a, b)| [(a, b), (b, a)]) {
+        for (between, last, from) in ["", "SELECT 1", "CREATE TABLE zz(a int)"].iter().flat_map(|b| {
+            ["COMMIT", "PREPARE TRANSACTION 'apart'; COMMIT PREPARED 'apart'"].iter().flat_map(move |l| ["one", "two"].map(|f| (*b, *l, f)))
+        }) {
+            let case = format!("{mine} // {theirs} ({from}) // {between} // {last}");
+            run(&mut ctl, "CREATE ROLE y; CREATE ROLE z; ALTER DATABASE two OWNER TO z");
+            let (mut a, mut b) = (srv.connect("one"), srv.connect(from));
+            run(&mut a, "BEGIN");
+            run(&mut a, mine);
+            let theirs = ask(&mut b, theirs);
+            let mut said = String::new();
+            for sql in std::iter::once(between).chain(last.split("; ")).filter(|s| !s.is_empty()) {
+                said += &format!("{} ; ", ask(&mut a, sql));
+            }
+            let broken = ask(&mut ctl, BROKEN);
+            if broken != "0" {
+                failed.push(format!("{case}: {broken} broken; theirs {theirs}, mine {said}"));
+            }
+            for sql in ["ROLLBACK", "ROLLBACK PREPARED 'apart'", "DROP TABLE IF EXISTS zz"] {
+                let _ = ask(&mut a, sql);
+            }
+            drop((a, b));
+            for sql in ["ALTER DATABASE one OWNER TO postgres", "ALTER DATABASE two OWNER TO postgres", "ALTER TABLESPACE sx RENAME TO s1", "ALTER TABLESPACE sx RENAME TO s2",
+                "ALTER TABLESPACE s1 OWNER TO postgres", "REVOKE ALL ON DATABASE one FROM y", "DROP ROLE IF EXISTS x", "DROP ROLE IF EXISTS x", "DROP ROLE IF EXISTS y", "DROP ROLE IF EXISTS z"] {
+                let _ = ask(&mut ctl, sql);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} left broken:\n{}", failed.len(), failed.join("\n"));
+    drop(ctl);
+    engine.shutdown();
+}

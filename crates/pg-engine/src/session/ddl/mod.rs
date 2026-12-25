@@ -947,15 +947,16 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 }
             }
         }
-        for (oid, _, t) in before.tables.changes(&self.cat.tables) {
+        for (_, was, t) in before.tables.changes(&self.cat.tables) {
             let Some(t) = t.filter(|t| !t.temporary) else { continue };
-            // (A table's columns: only one this command made.)
-            if before.tables.contains_key(&oid) {
-                continue;
+            if was.is_none() {
+                add(NAMESPACE_CLASS, t.schema);
             }
-            add(NAMESPACE_CLASS, t.schema);
-            for c in t.columns.iter().filter(|c| !c.dropped) {
-                add(TYPE_CLASS, c.domain.unwrap_or_else(|| ty(&c.ty)));
+            // (The columns it made, or gave another type.)
+            for (i, c) in t.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
+                if !was.and_then(|w| w.columns.get(i)).is_some_and(|w| w.ty == c.ty && w.domain == c.domain) {
+                    add(TYPE_CLASS, c.domain.unwrap_or_else(|| ty(&c.ty)));
+                }
             }
         }
         for (oid, sv) in self.cat.servers.iter() {
