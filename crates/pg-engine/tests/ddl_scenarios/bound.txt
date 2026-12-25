@@ -1,7 +1,6 @@
 # Statements of every kind (s2 to s22) beside a session that changes what their tables are (s1): they wait for its
 # locks, or come after it in a transaction that has its snapshot, its plans or its own DDL from before. Each has to write
-# what the tables' definition is once it has their locks. (After its own DDL a transaction still goes on with its catalog:
-# its writes are refused, 40001, and its reads miss the columns: left out.)
+# what the tables' definition is once it has their locks.
 # The finals read every table by its heap and by its index.
 S: CREATE TABLE r(id int PRIMARY KEY); INSERT INTO r SELECT generate_series(10, 40); CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.b := coalesce(NEW.b, ''-'') || ''!''; RETURN NEW; END'
 S: CREATE TABLE t(id int, a int, b text, e int); INSERT INTO t VALUES (1, 11, 'x', 1), (2, 12, 'y', 2), (3, 13, 'z', 3), (4, 14, 'w', 4); CREATE VIEW vw AS SELECT id, a FROM t
@@ -791,6 +790,8 @@ s17: BEGIN; CREATE TABLE o17(i int)
 s18: BEGIN; CREATE TABLE o18(i int)
 s19: BEGIN; CREATE TABLE o19(i int)
 s20: BEGIN; CREATE TABLE o20(i int)
+s21: BEGIN; CREATE TABLE o21(i int)
+s22: BEGIN; CREATE TABLE o22(i int)
 s1: BEGIN; ALTER TABLE t ADD g int GENERATED ALWAYS AS (a * 2) STORED; ALTER TABLE pt ADD g int GENERATED ALWAYS AS (a * 2) STORED; ALTER TABLE par ADD g int GENERATED ALWAYS AS (a * 2) STORED
 s1: COMMIT
 s2: INSERT INTO t(id, a) VALUES (20, 30) RETURNING *
@@ -812,6 +813,8 @@ s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
 s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
 s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
 s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s21: SELECT * FROM t WHERE id = 1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
 s2: COMMIT
 s3: COMMIT
 s4: COMMIT
@@ -831,6 +834,8 @@ s17: COMMIT
 s18: COMMIT
 s19: COMMIT
 s20: COMMIT
+s21: COMMIT
+s22: COMMIT
 == trigger | waits
 s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 30) RETURNING *; SELECT count(*) > 0 FROM t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 30); END IF; END$$; SELECT pl(false)
@@ -1280,6 +1285,8 @@ s17: BEGIN; CREATE TABLE o17(i int)
 s18: BEGIN; CREATE TABLE o18(i int)
 s19: BEGIN; CREATE TABLE o19(i int)
 s20: BEGIN; CREATE TABLE o20(i int)
+s21: BEGIN; CREATE TABLE o21(i int)
+s22: BEGIN; CREATE TABLE o22(i int)
 s1: BEGIN; ALTER TABLE t DROP b CASCADE, ADD b text DEFAULT 'new'; ALTER TABLE pt DROP b CASCADE, ADD b text DEFAULT 'new'; ALTER TABLE par DROP b CASCADE, ADD b text DEFAULT 'new'
 s1: COMMIT
 s2: INSERT INTO t(id, a) VALUES (20, 30) RETURNING *
@@ -1301,6 +1308,8 @@ s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
 s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
 s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
 s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s21: SELECT * FROM t WHERE id = 1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
 s2: COMMIT
 s3: COMMIT
 s4: COMMIT
@@ -1320,6 +1329,8 @@ s17: COMMIT
 s18: COMMIT
 s19: COMMIT
 s20: COMMIT
+s21: COMMIT
+s22: COMMIT
 == type | waits
 s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 30) RETURNING *; SELECT count(*) > 0 FROM t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 30); END IF; END$$; SELECT pl(false)
@@ -1439,6 +1450,8 @@ s17: BEGIN; CREATE TABLE o17(i int)
 s18: BEGIN; CREATE TABLE o18(i int)
 s19: BEGIN; CREATE TABLE o19(i int)
 s20: BEGIN; CREATE TABLE o20(i int)
+s21: BEGIN; CREATE TABLE o21(i int)
+s22: BEGIN; CREATE TABLE o22(i int)
 s1: BEGIN; ALTER TABLE t ALTER e TYPE text USING 'e' || e; ALTER TABLE pt ALTER e TYPE text USING 'e' || e; ALTER TABLE par ALTER e TYPE text USING 'e' || e
 s1: COMMIT
 s2: INSERT INTO t(id, a) VALUES (20, 30) RETURNING *
@@ -1460,6 +1473,8 @@ s17: COPY pt(id, a) FROM STDIN (DELIMITER ',') <- 6,30
 s18: UPDATE par SET a = 30, b = NULL WHERE id = 2 RETURNING *
 s19: MERGE INTO pt USING (VALUES (2), (7)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING pt.*
 s20: MERGE INTO par USING (VALUES (3), (8)) s(i) ON id = i WHEN MATCHED THEN UPDATE SET a = 30 WHEN NOT MATCHED THEN INSERT (id, a) VALUES (i, 30 + 1) RETURNING par.*
+s21: SELECT * FROM t WHERE id = 1
+s22: DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t WHERE id = 1; FETCH ALL FROM c
 s2: COMMIT
 s3: COMMIT
 s4: COMMIT
@@ -1479,6 +1494,8 @@ s17: COMMIT
 s18: COMMIT
 s19: COMMIT
 s20: COMMIT
+s21: COMMIT
+s22: COMMIT
 == rows | waits
 s5: PREPARE p AS INSERT INTO t(id, a) VALUES (22, 30) RETURNING *; SELECT count(*) > 0 FROM t
 s8: CREATE FUNCTION pl(go bool) RETURNS void LANGUAGE plpgsql AS $$BEGIN IF go THEN INSERT INTO t(id, a) VALUES (25, 30); END IF; END$$; SELECT pl(false)

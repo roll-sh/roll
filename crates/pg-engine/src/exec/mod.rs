@@ -1453,14 +1453,33 @@ impl<'a> ExecCtx<'a> {
         self.path_unsure() && self.session_path() != self.search_path
     }
 
-    /// This context's names (reg* input, constants) resolve through an older catalog than
+    /// This context's names (reg* input, constants) resolve through another catalog than
     /// the transaction's: DDL ran since it was made (an earlier statement of a routine).
     pub fn names_stale(&self) -> bool {
         self.fmt
             .names
             .as_ref()
             .and_then(|n| n.catalog_version())
-            .is_some_and(|v| v < self.txn.borrow().catalog_version())
+            .is_some_and(|v| v != self.txn.borrow().catalog_version())
+    }
+
+    /// Another transaction's end was waited for: what the statement looks up by name from here on, it finds
+    /// as that left it.
+    #[cold]
+    pub fn waited(&self) {
+        self.follow_names(&self.catalog());
+    }
+
+    /// What is bound over `cat` in this context resolves names (reg* input, constants, enum labels)
+    /// through it too, then and as it runs: they are the catalog's as others' DDL left it at the last
+    /// lock, and as this transaction's own did.
+    #[inline]
+    pub fn follow_names(&self, cat: &Arc<Catalog>) {
+        if let Some(n) = &self.fmt.names
+            && n.catalog_version().is_some_and(|v| v != cat.version)
+        {
+            n.follow(cat);
+        }
     }
 
     /// A child context (as `child`, with this one's parameters and snapshot) whose names and
