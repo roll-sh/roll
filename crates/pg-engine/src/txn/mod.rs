@@ -2325,15 +2325,16 @@ impl TxnState {
         let mut c = self.onto_own(c, from)?;
         // The tables this change invalidates the relcache entries of: this session forgets its
         // insertion targets for them now (its command's end), every session at commit.
-        if let Some(prev) = self.catalog.clone().or_else(|| self.catalog_base_cat.clone()) {
-            for t in crate::catalog::relcache_changes(&prev, &c) {
+        let prev = self.catalog.clone().or_else(|| self.catalog_base_cat.clone());
+        if let Some(prev) = &prev {
+            for t in crate::catalog::relcache_changes(prev, &c) {
                 crate::exec::sizing::forget_own_target(t, &self.db);
                 if !self.relcache.contains(&t) {
                     self.relcache.push(t);
                 }
             }
         }
-        c.bump();
+        c.bump_from(prev.as_deref().unwrap_or(from));
         // (A stand-in: the commit writes the records of what changed, `catalog_writes`.)
         self.buffer(CATALOG_KEY.to_vec(), Some(Bytes::new()));
         c.freeze();
@@ -2378,7 +2379,7 @@ impl TxnState {
             return Ok(());
         };
         let mut next = catmerge::advance(base, own, &cur)?;
-        next.bump();
+        next.bump_from(own);
         next.freeze();
         self.catalog = Some(Arc::new(next));
         self.catalog_base = Some(cur.version);
@@ -2390,7 +2391,7 @@ impl TxnState {
     /// transaction no id.
     pub fn set_catalog_inplace(&mut self, c: Catalog, from: &Arc<Catalog>) -> Result<()> {
         let mut c = self.onto_own(c, from)?;
-        c.bump();
+        c.bump_from(self.catalog.as_deref().unwrap_or(from));
         self.record(CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
         self.wrote = true;
         c.freeze();
@@ -2440,6 +2441,8 @@ impl TxnState {
             c.version = cur;
             c.bump();
         }
+        // (With others' changes of roles, which a plan may rest on.)
+        c.plan_epoch = c.version;
         c.unview();
         let (cid, ts) = match self.writes.get(WK::of(CATALOG_KEY)) {
             Some(e) => (e.cid, e.ts),
@@ -5637,7 +5640,7 @@ impl TxnState {
                 };
                 let mut merged = catmerge::merge(b, &mine, &cur)?;
                 merged.version = cur.version;
-                merged.bump();
+                merged.bump_from(&cur);
                 merged.freeze();
                 if new_catalog {
                     writes.retain(|w| !persist::is_catalog_key(&w.0));

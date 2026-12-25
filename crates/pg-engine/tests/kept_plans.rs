@@ -868,6 +868,74 @@ fn restarted_trees_follow_another_sessions_ddl() {
     assert_eq!(one(&mut a, "SELECT bal FROM acc WHERE id = 5"), Some(Value::Int8(5)));
 }
 
+/// A prepared statement keeps its plan when others' DDL changes nothing it reads, a temporary table of
+/// another session say, and is planned again after everything else. (Debug builds bind it again each
+/// time it stays and compare.)
+#[test]
+fn prepared_plans_stay_beside_ddl_that_is_not_theirs() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    let mut b = Session::new(SessionState::new(a.state.db.clone(), a.state.cluster.clone(), "postgres", 4245));
+    b.query("CREATE TABLE t (id int PRIMARY KEY, v int, c text); INSERT INTO t SELECT g, g, 'c' FROM generate_series(1, 20) g;
+        CREATE TABLE other (i int, j text); CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE SEQUENCE sq; CREATE ROLE r").unwrap();
+    a.query("PREPARE s AS SELECT v FROM t WHERE id = 7; PREPARE q AS SELECT nextval('sq') > 0").unwrap();
+    // (Whether the plan stays; `mine`: the session's own change.)
+    let mut after = |mine: bool, ddl: &str, stays: bool| {
+        a.query("EXECUTE s; EXECUTE q").unwrap();
+        if mine { a.query(ddl) } else { b.query(ddl) }.unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
+        let was = a.passed_over_uses();
+        assert_eq!(one(&mut a, "EXECUTE s"), Some(Value::Int4(7)), "{ddl}");
+        assert_eq!(a.passed_over_uses() > was, stays, "{ddl}");
+        assert_eq!(one(&mut a, "EXECUTE q"), Some(Value::Bool(true)), "{ddl}");
+    };
+    for (ddl, stays) in [
+        ("CREATE TABLE n (a int PRIMARY KEY, b text UNIQUE)", true),
+        ("ALTER TABLE n ALTER b SET DEFAULT 'x'", true),
+        ("CREATE INDEX ni ON n (b)", true),
+        ("ANALYZE n", true),
+        ("COMMENT ON TABLE t IS 'x'", true),
+        ("DROP TABLE n", true),
+        ("CREATE VIEW w AS SELECT 1 AS a", true),
+        ("CREATE SEQUENCE sq2", true),
+        // Something of the statement's.
+        ("CREATE INDEX ti ON t (v)", false),
+        ("ALTER INDEX ti RENAME TO tj", false),
+        ("ANALYZE t", false),
+        ("ALTER TABLE t ALTER c SET DEFAULT 'x'", false),
+        ("CREATE TABLE k (t int REFERENCES t)", false),
+        ("CREATE TABLE kid () INHERITS (t)", false),
+        ("DROP TABLE kid", false),
+        ("CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()", false),
+        ("GRANT SELECT ON t TO r", false),
+        // Something any statement may read.
+        ("CREATE TABLE par1 PARTITION OF par FOR VALUES FROM (0) TO (9)", false),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", false),
+        ("CREATE TYPE e AS ENUM ('a')", false),
+        ("ALTER TABLE other ADD k int", false),
+        // A name something else has.
+        ("ALTER TABLE other RENAME TO int4", false),
+        ("CREATE SCHEMA ns", false),
+        ("CREATE TABLE ns.t (id int)", false),
+        ("DROP TABLE ns.t", false),
+    ] {
+        after(false, ddl, stays);
+    }
+    // Two sessions' temporary tables of one name; one with a table's name is found before that.
+    after(false, "CREATE TEMP TABLE tmp (a int)", false);
+    after(false, "CREATE TEMP TABLE tmp2 (a int)", true);
+    after(true, "CREATE TEMP TABLE tmp2 (a int)", false);
+    after(true, "CREATE TEMP TABLE tmp (a int)", true);
+    after(true, "BEGIN; CREATE TEMP TABLE own (a int)", true);
+    // (Published as it is: the plan's catalog.)
+    after(true, "COMMIT", false);
+    a.query("CREATE TEMP TABLE t AS SELECT 7 AS id, 70 AS v").unwrap();
+    assert_eq!(one(&mut a, "EXECUTE s"), Some(Value::Int4(70)));
+    // The sequence of a constant, made again.
+    a.query("DROP TABLE t; EXECUTE q; DROP SEQUENCE sq; CREATE SEQUENCE sq MINVALUE -9").unwrap();
+    assert_eq!(one(&mut a, "EXECUTE q"), Some(Value::Bool(false)));
+}
+
 /// An execution bound again counts its plan once (`Session::planned_again`), as PostgreSQL's
 /// GetCachedPlan does: a prepared statement that waits for its table's lock while another
 /// transaction changes the table is bound under the catalog it finds when it has the lock.

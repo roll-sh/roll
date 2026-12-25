@@ -2107,7 +2107,7 @@ pub fn parse_value_ex(s: &str, ty: &DataType, ctx: &FormatCtx, explicit: bool) -
         T::Array(elem) => Value::Array(Arc::new(parse_array(s, elem, ctx)?)),
         T::Regclass => Value::Oid(resolve_reg(s, ctx, |n, x| {
             n.rel_oid(x).map_err(|e| if e.code == code::UNDEFINED_TABLE { e.routine("regclassin") } else { e })
-        })?),
+        }).inspect(|o| crate::catalog::planepoch::note(*o))?),
         T::Regtype => Value::Oid(resolve_reg(s, ctx, |n, x| n.type_oid(x))?),
         T::Regproc => Value::Oid(resolve_reg(s, ctx, |n, x| n.proc_oid(x))?),
         T::Regprocedure => Value::Oid(resolve_reg(s, ctx, |n, x| n.procedure_oid(x))?),

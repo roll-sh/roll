@@ -82,6 +82,9 @@ pub struct BoundQuery {
     /// (`Analyzed::run_plan`), with the plan: `gathers` is made of them the first time it runs.
     /// And what that run asks of the tree besides.
     pub found: std::sync::OnceLock<(Arc<Plan>, Arc<[crate::sql::explain::GatherAt]>, crate::sql::explain::KeptSlot)>,
+    /// What of the catalog it reads, by which the prepared statement keeping it goes on with it after
+    /// others' DDL (`session::plandeps::Reads`).
+    pub reads: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// What planning ran or left of its immutable PL/pgSQL calls over constants
     /// (evaluate_function).
     pub procs: Procs,
@@ -233,6 +236,7 @@ impl Analyzed {
             gathers: Default::default(),
             cost: Default::default(),
             found: Default::default(),
+            reads: Default::default(),
             procs: self.procs.clone(),
         };
         bq.keep_found(found, ctx);
@@ -272,6 +276,7 @@ impl Analyzed {
             gathers: Default::default(),
             cost: Default::default(),
             found: Default::default(),
+            reads: Default::default(),
             procs: self.procs.clone(),
         };
         bq.keep_found(found, ctx);
