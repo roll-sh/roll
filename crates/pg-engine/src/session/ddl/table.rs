@@ -4774,7 +4774,7 @@ impl Ddl<'_, '_> {
         }
         if !into.skip_data {
             // (What lies under a view it reads is waited for only now: planned over it as it is.)
-            bq = self.locked_query(bq, |me| Ok(me.binder().bind_statement(q)?))?;
+            bq = self.locked_query(bq, |me| me.binder().bind_statement(q))?;
             // (Not by a snapshot of a lock's: DDL's SHARE lock refreshes it.)
             self.ctx.txn.borrow_mut().restore_snapshot(kept);
         }

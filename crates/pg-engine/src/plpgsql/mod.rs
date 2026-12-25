@@ -1078,7 +1078,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                             let rtes = b.hidden_rtes;
                             Ok((b, plan, cols, rtes))
                         };
-                        let (mut b, plan, cols) = sql_fn_planned(ctx, f, i, &args, &bind)?;
+                        let (mut b, plan, cols) = sql_fn_planned(ctx, f, i, &args, bind)?;
                         b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
                         if !crate::sql::binder::perms::lock(&b.perms, ctx)? {
                             again.set(true);
