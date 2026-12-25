@@ -237,7 +237,7 @@ struct Bound {
 
 /// What a binding depends on besides relation sizes.
 #[derive(PartialEq)]
-struct Env {
+pub(super) struct Env {
     version: u64,
     settings: u64,
     path: crate::catalog::names::SearchPath,
@@ -248,7 +248,7 @@ impl Session {
     /// The environment plans kept now are kept under, and kept plans must match to run. None
     /// when the next statement's snapshot doesn't read every index (`reads_every_index`):
     /// then no plan is kept or reused.
-    fn lit_env(&mut self) -> Option<Env> {
+    pub(super) fn lit_env(&mut self) -> Option<Env> {
         self.ensure_txn();
         if !self.reads_every_index() {
             return None;
