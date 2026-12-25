@@ -345,8 +345,7 @@ impl Binder<'_, '_> {
         lvl.barrier = true;
         lvl.scope = Scope { rels: vec![rel] };
         self.levels.push(lvl);
-        let saved_ctes = std::mem::take(&mut self.ctes);
-        let saved_fns = std::mem::take(&mut self.fn_levels);
+        let saved_reach = self.leave_statement();
         let r = (|| -> Result<_> {
             let targets =
                 self.in_clause(super::Clause::Select, |b| b.bind_targets(&targets_list))?;
@@ -360,8 +359,7 @@ impl Binder<'_, '_> {
             };
             Ok((targets, st, cond))
         })();
-        self.fn_levels = saved_fns;
-        self.ctes = saved_ctes;
+        self.back_in_statement(saved_reach);
         self.levels.pop();
         self.check_as = saved_as;
         self.perms = saved_perms;

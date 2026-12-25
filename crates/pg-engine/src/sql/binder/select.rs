@@ -4681,8 +4681,7 @@ impl Binder<'_, '_> {
         let mut lvl = super::Level::new();
         lvl.barrier = true;
         self.levels.push(lvl);
-        let saved_ctes = std::mem::take(&mut self.ctes);
-        let saved_fns = std::mem::take(&mut self.fn_levels);
+        let saved_reach = self.leave_statement();
         // The view's query reads its tables with the view owner's privileges; with
         // security_invoker, the current user's (even inside another view).
         if v.option("security_barrier") {
@@ -4707,8 +4706,7 @@ impl Binder<'_, '_> {
             (self.perms, self.deps, self.rowtype_deps) = (perms, deps, rowtype_deps);
         }
         self.check_as = saved_as;
-        self.fn_levels = saved_fns;
-        self.ctes = saved_ctes;
+        self.back_in_statement(saved_reach);
         if let Some(l) = self.levels.pop() {
             self.last_rt_flat = l.rt_flat.max(l.rt_len);
         }
@@ -4857,15 +4855,8 @@ impl Binder<'_, '_> {
             }
         }
         // Transition tables of the trigger being run.
-        if schema.is_none() {
-            let enr = self
-                .ctx
-                .enrs
-                .borrow()
-                .iter()
-                .rev()
-                .find(|e| e.name == rv.relname)
-                .cloned();
+        {
+            let enr = self.transition_table(rv)?;
             if let Some(e) = enr {
                 if self.persistent {
                     return Err(Error::new(

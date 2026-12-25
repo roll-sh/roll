@@ -122,9 +122,10 @@ impl Binder<'_, '_> {
             .iter_mut()
             .find(own)
             .map(|p| p.select_cols.clone());
-        let r = self
-            .in_clause(Clause::Policy, |b| b.bind_expr(&n))
-            .and_then(|e| self.coerce_bool(e, "POLICY"));
+        let r = self.apart(|b| {
+            let e = b.in_clause(Clause::Policy, |b| b.bind_expr(&n))?;
+            b.coerce_bool(e, "POLICY")
+        });
         if let Some(p) = self.perms.rels.iter_mut().find(own) {
             p.select_cols = before.unwrap_or_default();
         }

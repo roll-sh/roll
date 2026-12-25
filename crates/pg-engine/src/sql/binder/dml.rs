@@ -227,7 +227,7 @@ impl Binder<'_, '_> {
         };
         self.levels.push(lvl);
         let r = (|| {
-            let e = self.in_clause(Clause::Where, |b| b.bind_expr(node))?;
+            let e = self.apart(|b| b.in_clause(Clause::Where, |b| b.bind_expr(node)))?;
             self.coerce_implicit(e, &DataType::Bool)
         })();
         self.levels.pop();
@@ -293,7 +293,7 @@ impl Binder<'_, '_> {
                     // folding fails then.
                     let defer = std::mem::replace(&mut self.defer_fold, true);
                     let e = self
-                        .bind_scalar(&n, Clause::Default)
+                        .apart(|b| b.bind_scalar(&n, Clause::Default))
                         .and_then(|e| self.coerce_assign(e, &c.ty, &c.name));
                     self.defer_fold = defer;
                     let e = e?;
@@ -391,7 +391,7 @@ impl Binder<'_, '_> {
             self.check_schema_usage(s, rv.location)?;
         }
         // (setTargetTable: a transition table, an ephemeral relation, can't be written.)
-        if schema.is_none() && self.ctx.enrs.borrow().iter().any(|e| e.name == rv.relname) {
+        if self.transition_table(rv)?.is_some() {
             return Err(Error::new(
                 code::FEATURE_NOT_SUPPORTED,
                 format!(

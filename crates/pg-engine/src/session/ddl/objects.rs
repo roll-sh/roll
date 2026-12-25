@@ -1172,7 +1172,6 @@ impl Ddl<'_, '_> {
         }
         let mut b = self.binder();
         b.unplanned = true;
-        b.persistent = true;
         let mark = self.ctx.txn.borrow().lock_mark();
         let mut bq = b.bind_statement(q)?;
         // Parse analysis locks the relations the query names. What was committed while one was
@@ -1183,7 +1182,6 @@ impl Ddl<'_, '_> {
             self.refresh_catalog()?;
             b = self.binder();
             b.unplanned = true;
-            b.persistent = true;
             let was = std::mem::replace(&mut bq, b.bind_statement(q)?);
             if was.perms.locks != bq.perms.locks {
                 self.ctx.txn.borrow_mut().release_locks_since(mark);

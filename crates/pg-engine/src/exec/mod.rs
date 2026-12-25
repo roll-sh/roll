@@ -2802,9 +2802,25 @@ impl ExecCtx<'_> {
             None
         };
         let outer = self.stable_snap.replace(snap);
+        let _own = NoTransitions::enter(self);
         let r = f();
         *self.stable_snap.borrow_mut() = outer;
         r
+    }
+}
+
+/// Keeps the transition tables of the trigger function that is running from what it calls, until dropped.
+pub(crate) struct NoTransitions<'a>(&'a RefCell<Vec<Rc<Enr>>>, Vec<Rc<Enr>>);
+
+impl NoTransitions<'_> {
+    pub fn enter<'a>(ctx: &'a ExecCtx) -> NoTransitions<'a> {
+        NoTransitions(&ctx.enrs, ctx.enrs.take())
+    }
+}
+
+impl Drop for NoTransitions<'_> {
+    fn drop(&mut self) {
+        self.0.replace(std::mem::take(&mut self.1));
     }
 }
 

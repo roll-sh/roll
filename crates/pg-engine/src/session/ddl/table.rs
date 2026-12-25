@@ -13,7 +13,7 @@ use crate::error::{Error, Result, code};
 use crate::exec::scan::{data_key, index_entry_key, index_value_prefix};
 use crate::exec::{Row, collect};
 use crate::sql::binder::ast::{self, inner, names, with_pos};
-use crate::sql::binder::{Clause, bound_indexes, resolve_type_name, serial_type};
+use crate::sql::binder::{Clause, Transitions, bound_indexes, resolve_type_name, serial_type};
 use crate::sql::expr::{Expr, eval};
 use crate::sql::plan::{BoundIndex, OutCol};
 use crate::types::text::format_value;
@@ -4619,7 +4619,7 @@ impl Ddl<'_, '_> {
         // WITH NO DATA isn't planned. A materialized view is created WITH NO DATA and then
         // refreshed, which plans its query: what fails then has taken the view's oids.
         b.unplanned = into.skip_data || matview;
-        b.persistent = matview;
+        (b.persistent, b.transitions) = (matview, Transitions::Seen);
         let mark = self.ctx.txn.borrow().lock_mark();
         let mut bq = b.bind_statement(q)?;
         // Parse analysis locks what the query names, and reads it as it is then (`create_view`).
@@ -4629,7 +4629,7 @@ impl Ddl<'_, '_> {
             self.refresh_catalog()?;
             b = self.binder();
             b.unplanned = into.skip_data || matview;
-            b.persistent = matview;
+            (b.persistent, b.transitions) = (matview, Transitions::Seen);
             let was = std::mem::replace(&mut bq, b.bind_statement(q)?);
             if was.perms.locks != bq.perms.locks {
                 self.ctx.txn.borrow_mut().release_locks_since(mark);
@@ -4648,7 +4648,7 @@ impl Ddl<'_, '_> {
                 self.refresh_catalog()?;
                 b = self.binder();
                 b.unplanned = matview;
-                b.persistent = matview;
+                (b.persistent, b.transitions) = (matview, Transitions::Seen);
                 bq = b.bind_statement(q)?;
                 bq.perms.bound_over(self.ctx.catalog_version());
             }
