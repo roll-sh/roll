@@ -249,7 +249,8 @@ impl Binder<'_, '_> {
         Ok(PartLeaf { rules, check, map })
     }
 
-    fn router(
+    /// Partitioned table `p`, of `root`'s tree, with its partitions; the leaves go to `leaves`.
+    pub(crate) fn router(
         &mut self,
         root: &Arc<Table>,
         p: &Arc<Table>,
@@ -315,26 +316,6 @@ impl Binder<'_, '_> {
             parts,
             colls: crate::catalog::partition::key_collations(&self.cat, p),
         })
-    }
-}
-
-/// Which leaf of a routing tree takes a row (over the root's columns); Err(router) names the
-/// partitioned table with no partition for it.
-pub fn route_row<'a>(
-    r: &'a PartRouter,
-    key_of: &mut dyn FnMut(&[Expr]) -> Result<Vec<Value>>,
-) -> Result<std::result::Result<usize, (&'a PartRouter, Vec<Value>)>> {
-    let key = key_of(&r.key)?;
-    let routed = {
-        let _g = crate::catalog::partition::under(r.colls.clone());
-        crate::catalog::partition::route(r.parts.iter().map(|(b, _)| b), &key, &r.types)
-    };
-    match routed {
-        Some(i) => match &r.parts[i].1 {
-            PartTarget::Leaf(l) => Ok(Ok(*l)),
-            PartTarget::Sub(s) => route_row(s, key_of),
-        },
-        None => Ok(Err((r, key))),
     }
 }
 

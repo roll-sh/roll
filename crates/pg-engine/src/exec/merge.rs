@@ -177,7 +177,7 @@ impl MergeNode {
                             row,
                             stored,
                             &key,
-                            routing.planned()[leaf].rules.table.oid,
+                            super::dml::leaf_of(&routing, leaf, ctx).rules.table.oid,
                             "INSERT",
                             ctx,
                         );
