@@ -2500,14 +2500,15 @@ impl Session {
     /// they are locked, and its one plan counted is the one it found under the locks.
     pub(super) fn locked_planned(&mut self, p: &Prepared, stmt: &Node, params: &[Value], share: bool) -> Result<(Arc<BoundQuery>, bool)> {
         let (mut custom, mut again) = (false, false);
-        let bq = self.locked_plan(params, |me| {
+        let bind = |me: &mut Self| {
             if std::mem::replace(&mut again, true) {
                 Self::uncounted_plan(p);
             }
             let (bq, c) = me.planned_as(p, stmt, params, share)?;
             custom = c;
             Ok(bq)
-        })?;
+        };
+        let bq = self.locked_plan(params, bind, |_, _| Ok(()))?;
         Ok((bq, custom))
     }
 
@@ -2515,11 +2516,18 @@ impl Session {
     /// a lock it needs lets in what changed its relations.
     /// (The snapshot of the utility statement whose query it is, EXPLAIN's or DECLARE CURSOR's, is
     /// taken once what the query names is locked, by parse analysis: before the rest is.)
-    pub(super) fn locked_plan(&mut self, params: &[Value], mut bind: impl FnMut(&mut Self) -> Result<Arc<BoundQuery>>) -> Result<Arc<BoundQuery>> {
+    /// `named`: what is refused once that is locked, not after a wait for the rest.
+    pub(super) fn locked_plan(
+        &mut self,
+        params: &[Value],
+        mut bind: impl FnMut(&mut Self) -> Result<Arc<BoundQuery>>,
+        named: impl Fn(&Self, &BoundQuery) -> Result<()>,
+    ) -> Result<Arc<BoundQuery>> {
         loop {
             let bq = bind(self)?;
             if self.utility_snapshot.is_none() {
                 self.with_ctx(params, |ctx| crate::sql::binder::perms::lock_directly_named(&bq.perms, ctx))?;
+                named(self, &bq)?;
                 self.utility_snapshot = self.with_ctx(params, |ctx| Ok(ctx.txn.borrow().utility_snapshot()))?;
             }
             if self.with_ctx(params, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
