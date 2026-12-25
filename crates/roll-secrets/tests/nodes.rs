@@ -491,6 +491,79 @@ fn two_nodes_writing_events_never_leave_a_gap_a_follower_has_passed() {
     assert!(b.verify_audit(&project, Default::default(), &caller).unwrap().ok);
 }
 
+/// On Postgres a row's id is given out before its write commits, so another project's later row can
+/// be there first. A machine's read from a new address, recorded that way, is still told, once.
+#[test]
+fn a_read_recorded_beside_another_projects_later_one_is_alerted() {
+    let dir = scratch();
+    let ws_db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+    let ws = Arc::new(roll_workspace::Workspace::new(ws_db).unwrap());
+    let (shop, blog) = (ws.create("", "shop", "", None).unwrap().id, ws.create("", "blog", "", None).unwrap().id);
+    let (a, b) = (node(dir.path(), ws.clone()), node(dir.path(), ws));
+    let db = secrets_db(dir.path());
+    if db.pg_schema().is_none() {
+        eprintln!("skipped: SQLite has one writer");
+        return;
+    }
+    for p in [&shop, &blog] {
+        a.batch(p, "production", Batch { path: None, message: None, ops: vec![set("API_KEY", "fake-value")], if_seq: None, confirm: None }, &Caller::operator()).unwrap();
+    }
+    let read = |s: &Secrets, project: &str, ip: &str| {
+        let mut ci = Caller::consumer("token:tok_ci");
+        ci.ip = Some(ip.into());
+        s.reveal(project, "production", "/", "API_KEY", true, &ci).unwrap();
+    };
+    let told = || a.audit(&shop, roll_secrets::AuditFilter { action: Some("secrets.alert".into()), ..Default::default() }, &Caller::operator()).unwrap();
+    // As if the last sweep's mark were half a minute old.
+    let later = || db.write(|c| c.execute("UPDATE alert_cursor SET audit_id = audit_id - 31000 WHERE name = 'mark_at'", ())).unwrap();
+    b.sweep_local().unwrap();
+    read(&a, &shop, "10.0.0.1");
+    b.sweep_local().unwrap();
+    later();
+
+    // The row's key is held, so the read from another address has its id and waits to commit.
+    let (held, holding) = std::sync::mpsc::channel::<i64>();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (db2, project) = (db.clone(), shop.clone());
+    let holder = std::thread::spawn(move || {
+        db2.write(|c| {
+            c.execute("INSERT INTO audit_key_rows (project_id, key, row_seq) SELECT project_id, 'API_KEY', seq + 1 FROM audit_heads WHERE project_id = ?", [&project])?;
+            held.send(c.query_row("SELECT CAST(pg_backend_pid() AS BIGINT)", (), |r| r.get(0))?).unwrap();
+            wait.recv().unwrap();
+            Err::<(), _>(code_sql::Error::Other("let go".into()))
+        })
+    });
+    let pid = holding.recv().unwrap();
+    std::thread::scope(|t| {
+        let first = t.spawn(|| read(&a, &shop, "203.0.113.7"));
+        let waits = || db.read(|c| c.query_row("SELECT COUNT(*) FROM pg_stat_activity WHERE CAST(? AS INTEGER) = ANY(pg_blocking_pids(pid))", [pid], |r| r.get::<_, i64>(0))).unwrap();
+        for n in 0.. {
+            if waits() > 0 {
+                break;
+            }
+            assert!(n < 500, "the first read never waited");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The other project's read, a later id, is there and swept before the first one ends.
+        read(&b, &blog, "10.0.0.1");
+        b.sweep_local().unwrap();
+        assert!(!first.is_finished() && told().is_empty());
+        go.send(()).unwrap();
+        first.join().unwrap();
+    });
+    assert!(holder.join().unwrap().is_err());
+    let newest: i64 = db.read(|c| c.query_row("SELECT MAX(id) FROM audit", (), |r| r.get(0))).unwrap();
+    b.sweep_local().unwrap();
+    assert_eq!(told().len(), 1, "the read from 203.0.113.7: {:?}", told());
+    for _ in 0..3 {
+        later();
+        b.sweep_local().unwrap();
+    }
+    assert_eq!(told().len(), 1, "once");
+    let cursor: i64 = db.read(|c| c.query_row("SELECT audit_id FROM alert_cursor WHERE name = 'reads'", (), |r| r.get(0))).unwrap();
+    assert!(cursor >= newest, "the sweep moves on: {cursor} of {newest}");
+}
+
 /// The deployment key rotated one node at a time, as a fleet deploys: a node still on the old key
 /// never breaks a head the new key MACed (its write fails with 503 and leaves the head as it was)
 /// and makes no signing key of its own; restarted with the new key and the old one as previous, it
