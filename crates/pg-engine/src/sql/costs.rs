@@ -567,6 +567,12 @@ fn cmp_as(a: &Value, b: &Value, ty: &DataType) -> Ordering {
         (Value::Timestamp(t) | Value::Timestamptz(t), Value::Date(d)) => return t.cmp(&date_instant(*d)),
         _ => {}
     }
+    // (An enum's, a composite's, an array's or a range's own order: the operator carries it.)
+    if !a.is_null() && !b.is_null() && ty.own_order()
+        && let Some(Some(c)) = OP_COLL.with(|c| c.borrow().clone())
+    {
+        return crate::types::collation::cmp_values(&c, a, b);
+    }
     cmp(a, b)
 }
 
@@ -1795,7 +1801,7 @@ impl Est<'_> {
         };
         let stacoll = s.slots.iter().find(|x| x.kind == 2).map_or(0, |x| x.coll);
         let hist_ok = hist_ok
-            && (stacoll == 0
+            && (stacoll == 0 || v.ty().own_order()
                 || OP_COLL.with(|c| c.borrow().clone()).is_none_or(|op| {
                     order(crate::types::collation::by_oid(self.cat, stacoll)) == order(op)
                 }));
@@ -2361,6 +2367,10 @@ fn scalars(v: &Value, lo: &Value, hi: &Value, fmt: &FormatCtx) -> Option<(f64, f
     // (convert_string_datum: under a collation other than C, the strings' strxfrm, ICU's
     // sort keys without their terminating NUL.)
     let coll = OP_COLL.with(|c| c.borrow().clone()).flatten().filter(|c| !c.collate_is_c && !c.bytewise());
+    // (convert_to_scalar knows no enums.)
+    if coll.as_ref().is_some_and(|c| c.labels.is_some()) {
+        return None;
+    }
     if let Some(coll) = coll {
         let x = |s: &str| {
             let mut k = coll.sort_key(s);

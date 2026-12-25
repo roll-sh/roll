@@ -2669,9 +2669,7 @@ impl Binder<'_, '_> {
                 .chain(std::iter::once(ty.clone()))
                 .find_map(|t| match t {
                     // (A composite subtype: its fields' collations.)
-                    DataType::Range(rt) | DataType::Multirange(rt) => rt
-                        .coll()
-                        .or_else(|| crate::types::collation::for_type(&self.cat, &rt.subtype)),
+                    DataType::Range(_) | DataType::Multirange(_) => crate::types::collation::for_type(&self.cat, &t),
                     _ => None,
                 })
         {
@@ -2731,10 +2729,10 @@ impl Binder<'_, '_> {
         }
     }
 
-    /// How values of `e`'s type compare when it holds composites (`collation::for_type`).
+    /// How values of `e`'s type compare when they don't as they are (`collation::for_type`).
     pub(crate) fn record_coll(&self, e: &Expr) -> Option<Arc<crate::types::collation::Collation>> {
         let ty = e.ty();
-        if self.deparse || !ty.holds_composite() {
+        if self.deparse || ty.collatable() {
             return None;
         }
         crate::types::collation::for_type(&self.cat, &ty)
@@ -2771,8 +2769,9 @@ impl Binder<'_, '_> {
         if def.coll.is_some()
             || !matches!(
                 def.name,
-                "=" | "<>" | "<" | "<=" | ">" | ">=" | "btrecordcmp" | "btarraycmp" | "array_sort"
-            )
+                "=" | "<>" | "<" | "<=" | ">" | ">=" | "btrecordcmp" | "btarraycmp" | "enum_cmp" | "enum_larger"
+                    | "enum_smaller" | "array_larger" | "array_smaller" | "record_larger" | "record_smaller" | "width_bucket"
+            ) && !crate::types::collation::sensitive(&def)
         {
             return def;
         }
@@ -2799,7 +2798,8 @@ impl Binder<'_, '_> {
     ) -> Arc<func::FuncDef> {
         let c_def = func::string::c_ctype_variant(&def);
         let needs = needs_collation(&def, args);
-        if c_def.is_none() && needs.is_none() && !crate::types::collation::sensitive(&def) {
+        let sensitive = crate::types::collation::sensitive(&def);
+        if (c_def.is_none() && needs.is_none() && !sensitive) || (sensitive && !args.iter().any(|a| a.ty().collatable())) {
             return self.record_compare_def(def, args);
         }
         let mut coll = super::Coll::None;
@@ -2808,6 +2808,16 @@ impl Binder<'_, '_> {
                 Ok(c) => coll = c,
                 Err(_) => return def,
             }
+        }
+        // (bpchar values in an array compare without their trailing spaces, under any. Not an
+        // element's own operator over one, `= ANY`: it trims its operands itself.)
+        if !self.deparse
+            && def.args.iter().any(|t| matches!(t, DataType::AnyArray | DataType::AnyCompatibleArray | DataType::Array(_)))
+            && let super::Coll::Implicit(c) | super::Coll::Explicit(c, _) = &coll
+            && let Some(t) = args.iter().map(Expr::ty).find(|t| matches!(t, DataType::Array(_)) && t.own_order())
+            && let Some(k) = crate::types::collation::by_name(&self.cat, c)
+        {
+            return Arc::new(FuncDef { coll: crate::types::collation::for_strings(k, &t), ..(*def).clone() });
         }
         // A collation that behaves unlike the default (ICU, PG_UNICODE_FAST, a libc locale)
         // goes with the call.
@@ -6429,16 +6439,11 @@ impl Binder<'_, '_> {
         }
         // min/max over types whose order isn't the storage order use the type's `<`.
         let cmp = match arg_types.first() {
-            Some(t @ DataType::Enum(..)) if matches!(name, "min" | "max") => {
-                Some(resolve_binop("<", t, t)?.def)
-            }
             // Under a collation that doesn't sort by bytes, its "<".
             Some(t) if matches!(name, "min" | "max") && t.collatable() && !self.deparse => {
                 match a2.first().map(|a| self.collation_of(a)).transpose()? {
                     Some(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) => {
-                        match crate::types::collation::by_name(&self.cat, &c)
-                            .filter(|k| !k.bytewise())
-                        {
+                        match crate::exec::agg::string_order(&self.cat, Some(&c), t) {
                             Some(coll) => {
                                 let lt = resolve_binop("<", t, t)?.def;
                                 Some(Arc::new(FuncDef {
@@ -6462,7 +6467,7 @@ impl Binder<'_, '_> {
                 }
             }
             // Composites (and arrays of them) under their fields' collations.
-            Some(t) if matches!(name, "min" | "max") && t.holds_composite() => {
+            Some(t) if matches!(name, "min" | "max") && t.own_order() => {
                 match a2.first().and_then(|a| self.record_coll(a)) {
                     Some(coll) => {
                         let lt = resolve_binop("<", t, t)?.def;
@@ -6926,15 +6931,8 @@ impl Binder<'_, '_> {
                         sb.location,
                     ));
                 }
-                (
-                    op == ">",
-                    if matches!(ty, DataType::Enum(..)) {
-                        Some(resolve_binop("<", &ty, &ty)?.def)
-                    } else {
-                        let _ = res;
-                        None
-                    },
-                )
+                let _ = res;
+                (op == ">", None)
             }
             _ => (false, None),
         };
@@ -6970,9 +6968,7 @@ impl Binder<'_, '_> {
                 super::Coll::Implicit(c) | super::Coll::Explicit(c, _)
                     if using.is_none() && !self.deparse =>
                 {
-                    if let Some(coll) = crate::types::collation::by_name(&self.cat, &c)
-                        .filter(|k| !k.bytewise())
-                    {
+                    if let Some(coll) = crate::exec::agg::string_order(&self.cat, Some(&c), &ty) {
                         let lt = resolve_binop("<", &ty, &ty)?.def;
                         using = Some(Arc::new(FuncDef {
                             coll: Some(coll),
@@ -6984,13 +6980,10 @@ impl Binder<'_, '_> {
             }
         }
         // Ranges order by their bounds under the subtype collation, composites (and arrays
-        // and ranges of them) by their fields under theirs.
+        // and ranges of them) by their fields under theirs, enums by their labels' places.
         if using.is_none()
-            && !self.deparse
-            && let Some(coll) = match &ty {
-                DataType::Range(rt) | DataType::Multirange(rt) if rt.coll().is_some() => rt.coll(),
-                _ => self.record_coll(&expr),
-            }
+            && !ty.collatable()
+            && let Some(coll) = self.record_coll(&expr)
         {
             let lt = resolve_binop("<", &ty, &ty)?.def;
             using = Some(Arc::new(FuncDef {
@@ -6998,13 +6991,6 @@ impl Binder<'_, '_> {
                 ..(*lt).clone()
             }));
         }
-        let using = using.or_else(|| {
-            if matches!(ty, DataType::Enum(..)) {
-                resolve_binop("<", &ty, &ty).ok().map(|r| r.def)
-            } else {
-                None
-            }
-        });
         if unorderable(&ty) {
             return Err(with_pos(
                 Error::new(

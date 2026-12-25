@@ -196,6 +196,31 @@ impl DataType {
         }
     }
 
+    /// Whether values of this type compare by more than the values say (`collation::for_type`):
+    /// an enum's by its labels' places, a composite's fields by their types and collations,
+    /// bpchar inside another type without trailing spaces, a range's bounds under its subtype's
+    /// collation; an array's and a range's as their elements'. (Not a bare string or an array of
+    /// other strings, which compare under a collation of their expression's.)
+    pub fn own_order(&self) -> bool {
+        match self {
+            DataType::Row(_) | DataType::Enum(..) => true,
+            DataType::Array(e) => matches!(**e, DataType::Bpchar(_)) || e.own_order(),
+            DataType::Range(r) | DataType::Multirange(r) => r.subtype.collatable() || r.subtype.own_order(),
+            _ => false,
+        }
+    }
+
+    /// Whether enum `oid` is this type, or an element or (nested) field of it.
+    pub fn contains_enum(&self, oid: u32) -> bool {
+        match self {
+            DataType::Enum(o, ..) => *o == oid,
+            DataType::Row(r) => r.fields.iter().any(|(_, t)| t.contains_enum(oid)),
+            DataType::Array(e) => e.contains_enum(oid),
+            DataType::Range(rt) | DataType::Multirange(rt) => rt.subtype.contains_enum(oid),
+            _ => false,
+        }
+    }
+
     /// Whether composite `oid` is this type, or an element or (nested) field of it.
     pub fn contains_row(&self, oid: u32) -> bool {
         match self {

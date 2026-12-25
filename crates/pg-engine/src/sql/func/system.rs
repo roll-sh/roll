@@ -4599,6 +4599,9 @@ fn enum_last(_: &[Value], c: &FnCtx) -> Result<Value> {
 
 /// Ordering of two enum labels by declaration order.
 fn enum_cmp(a: &[Value], c: &FnCtx) -> Result<std::cmp::Ordering> {
+    if let (Some(k), Value::Text(x), Value::Text(y)) = (c.coll, &a[0], &a[1]) {
+        return Ok(k.cmp(x, y));
+    }
     let ty = c.arg_type(0);
     let pos = |v: &Value| -> Option<usize> {
         let T::Enum(oid, ..) = &ty else { return None };
@@ -4622,9 +4625,14 @@ macro_rules! enum_ops {
     };
 }
 use std::cmp::Ordering;
+/// (A type's labels are distinct: equal values are the same label.)
+fn enum_eq(a: &[Value], _: &FnCtx) -> Result<Value> {
+    Ok(Value::Bool(a[0].cmp_total(&a[1]) == Ordering::Equal))
+}
+fn enum_ne(a: &[Value], _: &FnCtx) -> Result<Value> {
+    Ok(Value::Bool(a[0].cmp_total(&a[1]) != Ordering::Equal))
+}
 enum_ops! {
-    enum_eq => |o| o == Ordering::Equal,
-    enum_ne => |o| o != Ordering::Equal,
     enum_lt => |o| o == Ordering::Less,
     enum_le => |o| o != Ordering::Greater,
     enum_gt => |o| o == Ordering::Greater,

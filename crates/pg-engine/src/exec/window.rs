@@ -2259,10 +2259,10 @@ fn partition_collations(
         .map(|k| match &k.expr {
             crate::sql::expr::Expr::Collate(_, name, _) => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
-                crate::types::collation::by_name(cat, name).filter(|c| !c.bytewise())
+                super::agg::string_order(cat, Some(name), &k.expr.ty())
             }
             // Composites by their fields' collations.
-            k if k.ty().holds_composite() => {
+            k if k.ty().own_order() => {
                 let cat = cat.get_or_insert_with(|| ctx.catalog());
                 crate::types::collation::for_type(cat, &k.ty())
             }

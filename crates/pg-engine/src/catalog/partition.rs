@@ -10,12 +10,13 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 /// The collations a partition key's columns compare under (`partcollation`): an explicit
-/// COLLATE, else the column's; None where that compares as bytes (or the column isn't
-/// collatable).
+/// COLLATE, else the column's, or the order of the column's type (`collation::for_type`); None
+/// where values compare as they are.
 pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<Collation>>> {
     let Some(key) = &t.partkey else {
         return Vec::new();
     };
+    let old_order = crate::storage::keys::legacy_index_keys() || cat.partition_old_order.contains(&t.oid);
     key.cols
         .iter()
         .enumerate()
@@ -26,7 +27,8 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
                 return comparator(f);
             }
             if !k.ty.collatable() {
-                return None;
+                // (Enums, composites, arrays and ranges by their own.)
+                return (!old_order).then(|| crate::types::collation::for_type(cat, &k.ty)).flatten();
             }
             // (No collation of its own: the database default's.)
             let name = k
@@ -34,9 +36,38 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
                 .clone()
                 .or_else(|| k.col.and_then(|i| t.columns.get(i)).and_then(|c| c.collation.clone()))
                 .unwrap_or_else(|| "default".into());
-            crate::types::collation::by_name(cat, &name).filter(|c| !c.bytewise() || !c.deterministic)
+            let c = crate::types::collation::by_name(cat, &name)?;
+            match &k.ty {
+                // (bpchar without its trailing spaces; a hash key's hash drops them itself.)
+                DataType::Array(_) | DataType::Bpchar(_) if !old_order && key.strategy != PartStrategy::Hash => {
+                    crate::types::collation::for_strings(c, &k.ty)
+                }
+                _ => Some(c).filter(|c| !c.bytewise() || !c.deterministic),
+            }
         })
         .collect()
+}
+
+/// Whether the bounds of partitioned table `t`'s partitions are what CREATE TABLE ... PARTITION
+/// OF accepts under `colls`: each range's lower bound below its upper one, no two holding one key.
+pub fn bounds_agree(cat: &super::Catalog, t: &super::Table, colls: Vec<Option<Arc<Collation>>>) -> bool {
+    let _g = under(colls);
+    let bounds: Vec<PartBound> =
+        cat.partitions(t.oid).into_iter().filter_map(|p| cat.table(p)?.partbound.clone()).collect();
+    let mut ranges = Vec::new();
+    let mut listed = Vec::new();
+    for b in &bounds {
+        match b {
+            PartBound::Range { from, to } => ranges.push((from, to)),
+            PartBound::List(v) => listed.extend(v.iter().filter(|d| !d.0.is_null())),
+            _ => {}
+        }
+    }
+    ranges.sort_by(|a, b| range_cmp(a.0, b.0));
+    listed.sort_by(|a, b| key_cmp(0, &a.0, &b.0));
+    ranges.iter().all(|(from, to)| range_cmp(from, to) == Ordering::Less)
+        && ranges.windows(2).all(|w| range_cmp(w[0].1, w[1].0) != Ordering::Greater)
+        && listed.windows(2).all(|w| key_cmp(0, &w[0].0, &w[1].0) == Ordering::Less)
 }
 
 thread_local! {
@@ -149,6 +180,7 @@ pub fn key_cmp(k: usize, a: &Value, b: &Value) -> Ordering {
     }
     match (a, b, coll) {
         (Value::Text(x), Value::Text(y), Some(c)) => c.cmp(x, y),
+        (a, b, Some(c)) if !a.is_null() && !b.is_null() => crate::types::collation::cmp_values(&c, a, b),
         _ => a.cmp_total(b),
     }
 }
@@ -274,6 +306,24 @@ pub enum PartBound {
 }
 
 impl PartBound {
+    /// Run `f` on each value of the bound with its key column's number; whether one said it
+    /// changed it.
+    pub fn each_value(&mut self, f: &mut dyn FnMut(usize, &mut Value) -> bool) -> bool {
+        let mut changed = false;
+        match self {
+            PartBound::Default | PartBound::Hash { .. } => {}
+            PartBound::List(v) => v.iter_mut().for_each(|d| changed |= f(0, &mut d.0)),
+            PartBound::Range { from, to } => {
+                for (i, d) in from.iter_mut().enumerate().chain(to.iter_mut().enumerate()) {
+                    if let RangeDatum::Value(d) = d {
+                        changed |= f(i, &mut d.0);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub fn is_default(&self) -> bool {
         matches!(self, PartBound::Default)
     }

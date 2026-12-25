@@ -3753,28 +3753,20 @@ pub(crate) fn key_colls(
                 return None;
             }
             let ty = k.ty();
-            let elem = match &ty {
-                DataType::Array(e) => (**e).clone(),
-                t => t.clone(),
-            };
-            let coll = match &elem {
-                DataType::Range(rt) | DataType::Multirange(rt) if rt.collation != 0 && rt.subtype.collatable() => {
-                    if rt.collation == collation::DEFAULT_OID && rt.coll_def.is_none() {
-                        Some(collation::default_for(cat))
-                    } else {
-                        rt.coll()
-                    }
+            let bpchar = matches!(ty, DataType::Bpchar(_));
+            let coll = if ty.collatable() {
+                let name = c.collation.clone().or_else(|| expr_collation(t, k)).unwrap_or_else(|| "default".into());
+                let coll = collation::by_name(cat, &name)?;
+                match bpchar {
+                    true => Some(coll).filter(|c| !c.bytewise() || !c.deterministic || trims),
+                    false if trims => collation::for_strings(coll, &ty),
+                    false => Some(coll).filter(|c| !c.bytewise() || !c.deterministic),
                 }
-                _ if ty.collatable() => {
-                    let name = c.collation.clone().or_else(|| expr_collation(t, k)).unwrap_or_else(|| "default".into());
-                    collation::by_name(cat, &name)
-                }
-                // Composites by their fields under theirs (index key format 3).
-                _ if ty.holds_composite() => collation::for_type(cat, &ty),
-                _ => None,
-            };
-            let bpchar = matches!(elem, DataType::Bpchar(_));
-            let coll = coll.filter(|c| !c.bytewise() || !c.deterministic || (bpchar && trims))?;
+            } else {
+                // Composites by their fields under theirs (index key format 3); enums by their
+                // labels' order keys, and what holds enums or bpchar values (format 5).
+                collation::for_type(cat, &ty)
+            }?;
             Some(crate::storage::keys::KeyColl { coll, bpchar })
         })
         .collect();

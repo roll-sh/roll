@@ -1249,9 +1249,34 @@ pub struct EnumType {
     /// enumsortorder of the labels (empty: 1, 2, …).
     #[serde(default)]
     pub sort: Vec<f32>,
+    /// The labels' order keys, what indexes hold for them (`collation::labels`); empty until a
+    /// value is added to the type: `initial_keys` of as many labels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<Vec<u8>>,
+    /// Its comparison, made when first asked for (`EnumType::order`).
+    #[serde(skip)]
+    pub order: crate::types::collation::labels::Order,
 }
 
 impl EnumType {
+    /// How its values compare: enum_cmp, by the labels' places.
+    pub fn order(&self) -> &Arc<crate::types::collation::Collation> {
+        self.order.get(|| {
+            let keys = self.order_keys();
+            Arc::new(crate::types::collation::Collation::enumeration(
+                crate::types::collation::labels::Labels::new(self.oid, self.labels.iter().cloned().zip(keys)),
+            ))
+        })
+    }
+
+    /// The labels' order keys.
+    fn order_keys(&self) -> Vec<Vec<u8>> {
+        match self.keys.len() == self.labels.len() {
+            true => self.keys.clone(),
+            false => crate::types::collation::labels::initial_keys(self.labels.len()),
+        }
+    }
+
     /// The enum as a column / value type.
     pub fn data_type(&self) -> DataType {
         DataType::Enum(self.oid, Arc::from(self.name.as_str()), self.array_oid)
@@ -1287,6 +1312,14 @@ impl EnumType {
     /// oid), an odd one otherwise; the sort order halfway between the neighbours.
     pub fn add_label(&mut self, cat: &mut Catalog, at: usize, label: String) {
         self.fill_label_oids(cat);
+        let mut keys = self.order_keys();
+        let key = crate::types::collation::labels::key_between(
+            at.checked_sub(1).and_then(|i| keys.get(i)).map(|k| &k[..]),
+            keys.get(at).map(|k| &k[..]),
+        );
+        keys.insert(at, key);
+        self.keys = keys;
+        self.order = Default::default();
         if at > 0 && at < self.labels.len() {
             let mid = (self.sort[at - 1] + self.sort[at]) / 2.0;
             if mid == self.sort[at - 1] || mid == self.sort[at] {
@@ -2050,6 +2083,13 @@ pub struct Catalog {
     /// and still kept up on those keys, until a REINDEX of it (on the new keys) succeeds.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub bpchar_legacy_keys: std::collections::BTreeSet<u32>,
+    /// Partitioned tables whose bounds and rows are in the order builds before index key format
+    /// 5 gave their key (an enum's by its labels' text, a composite's by its fields' bytes) and
+    /// not in the key type's own: the upgrade found bounds that contradict it or rows in another
+    /// partition than it says. They are routed and pruned in the order before
+    /// (`partition::key_collations`), which finds every row; making the table again ends that.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub partition_old_order: std::collections::BTreeSet<u32>,
     /// The table storage format the database's rows are in (`storage::keys::
     /// STORAGE_FORMAT`; 0: before it was recorded, primary-keyed tables keyed by the key's
     /// values). Opening a database of an older one re-keys those tables' rows.
@@ -4707,6 +4747,7 @@ impl Catalog {
         self.array_names.remove(&t.array_type());
         self.class_order.remove(&oid);
         self.class_has_triggers.remove(&oid);
+        self.partition_old_order.remove(&oid);
         self.remove_name(t.schema, &t.name);
         self.relstats.remove(&oid);
         self.colstats.remove(&oid);

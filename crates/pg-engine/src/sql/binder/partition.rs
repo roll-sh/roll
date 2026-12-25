@@ -206,6 +206,7 @@ impl Binder<'_, '_> {
                 bound,
                 siblings,
                 colls: crate::catalog::partition::key_collations(&self.cat, &parent),
+                old_order: self.cat.partition_old_order.contains(&parent.oid),
                 raw: self.raw_key(&parent, t)?,
                 parent: parent.clone(),
             });
