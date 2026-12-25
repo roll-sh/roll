@@ -39,7 +39,7 @@ pub(super) fn plan(p: &mut Plan, further: bool) {
 
 /// The LATERAL item `p`, passed `params`, with those written in: no row is passed to it. (For
 /// parameters that read the queries around only.)
-pub(super) fn without(p: &mut Plan, params: &[Expr]) {
+pub(crate) fn without(p: &mut Plan, params: &[Expr]) {
     walk(p, 1, To::Without(params));
 }
 

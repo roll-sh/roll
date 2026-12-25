@@ -141,6 +141,26 @@ enum Bail {
 
 type Put<T> = std::result::Result<T, Bail>;
 
+/// Whether every arm of an OR of `e` has one clause in common (process_duplicate_ors).
+fn shares_clause(e: &Expr) -> bool {
+    let clauses = |x: &'_ Expr| -> Vec<Expr> {
+        match x {
+            Expr::And(xs) => xs.clone(),
+            x => vec![x.clone()],
+        }
+    };
+    match e {
+        Expr::And(xs) => xs.iter().any(shares_clause),
+        Expr::Or(xs) => {
+            xs.iter().any(shares_clause)
+                || xs.split_first().is_some_and(|(first, rest)| {
+                    clauses(first).iter().any(|c| rest.iter().all(|x| clauses(x).iter().any(|y| y.same_as(c))))
+                })
+        }
+        _ => false,
+    }
+}
+
 impl Analyzed {
     /// Whether values may be put in at all: a SELECT's own level planned by `plan`, its
     /// WHERE's place noted (`Binder::keep_site`).
@@ -196,6 +216,10 @@ impl Analyzed {
     /// index choice (`ScanPlan::index`), which only planning it reads.
     fn placed(&self, site: &WhereSite, sub: &Subst<'_, '_>, index: bool) -> Put<Box<ScanPlan>> {
         let pred = sub.expr(&site.pred, true)?;
+        // (Values alike: a clause every arm of an OR has now is taken out in front of it.)
+        if shares_clause(&pred) {
+            return Err(Bail::Rebind);
+        }
         let mut scan = site.scan.clone();
         if !site.alone {
             sub.plan(&mut scan)?;

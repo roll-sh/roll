@@ -6,9 +6,10 @@
 The second generator beside tools/random-joins.py, written without it: tables of every common type, with
 partitions, children, views, domains, enums and collations, statistics fresh, old or never made; joins with
 USING, LATERAL and sub-selects everywhere, grouping sets, windows, set operations, recursive CTEs, and changes
-by UPDATE, DELETE, INSERT and MERGE (areas `classes`, `constructs`, `dml`). A query runs on 18.6 once and on the
+by UPDATE, DELETE, INSERT and MERGE (areas `classes`, `constructs`, `dml`), and values of the queries around read from
+every place, each column marked with a type of its own (`passed`, `nested`). A query runs on 18.6 once and on the
 engine three ways or more: as written, under other planner settings, prepared, by the extended protocol, through a
-cursor. A seed is `<area>-<n>` and the same everywhere while random-queries/gen.py is unchanged.
+cursor. A seed is `<area>-<n>` and the same everywhere while random-queries/gen.py (passed.py) is unchanged.
 
 One shard an area, side by side, for --seconds (55). What counts as different: other rows, another order where the
 query asks for one, a lost connection and an internal error (XX000: in a checked build the engine's own
@@ -28,7 +29,7 @@ def sh(*args):
 
 def main():
     args = sys.argv[1:]
-    opts = {"--seconds": "55", "--seed": str(int(time.time()) % 100000000), "--areas": "classes,constructs,dml,classes,constructs", "--cpus": "0-5,18-23", "--keep": ""}
+    opts = {"--seconds": "55", "--seed": str(int(time.time()) % 100000000), "--areas": "classes,constructs,dml,passed,nested,classes,constructs", "--cpus": "0-5,18-23", "--keep": ""}
     for o in opts:
         if o in args:
             i = args.index(o)

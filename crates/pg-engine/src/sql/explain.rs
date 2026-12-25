@@ -1256,6 +1256,15 @@ pub(crate) fn plan_inputs(p: &Plan) -> Vec<&Arc<Plan>> {
     }
 }
 
+/// The plans a node reads, a WITH's CTEs with them: for who asks what the whole of it reads or
+/// may do. (`plan_inputs` leaves them out: they are EXPLAIN's InitPlans.)
+pub(crate) fn plan_children(p: &Plan) -> Vec<&Arc<Plan>> {
+    match p {
+        Plan::With { ctes, body, .. } => ctes.iter().map(|(_, c)| c).chain([body]).collect(),
+        _ => plan_inputs(p),
+    }
+}
+
 /// The scans of tables other than the target that UPDATE / DELETE statements read (each
 /// has a row mark: its ctid goes up the plan).
 fn rowmark_scans(root: &Arc<Plan>) -> std::collections::HashSet<usize> {

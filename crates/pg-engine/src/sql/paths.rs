@@ -7998,7 +7998,7 @@ fn passes_params(p: &Plan, strict: bool) -> bool {
     }
     fine && match p {
         Plan::Join { left, right, params, .. } => passes_params(left, strict) && (!params.is_empty() || passes_params(right, strict)),
-        _ => crate::sql::explain::plan_inputs(p).into_iter().all(|c| passes_params(c, strict)),
+        _ => crate::sql::explain::plan_children(p).into_iter().all(|c| passes_params(c, strict)),
     }
 }
 

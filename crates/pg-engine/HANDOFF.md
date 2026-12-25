@@ -42148,6 +42148,34 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## Values read of the wrong row or column (agent 365, cand/a365-28, 2026-12-25)
+
+The first part of -28: what the reviews of -26b / -26c left open, and what a check that tells two values of one type
+apart found. All old; `tests/sql/a365_passed_rows.sql` has a query or more for each.
+- **The check.** Checked builds compare the length limit a value or a column is named with to the one of what it reads
+  (`exec/widths.rs`, `same_column`, `columns_as_named`). `tools/random-queries.py`'s new areas `passed` and `nested` give every
+  column a precision of its own (`numeric(p, 0)`, each mention of a table a copy of it), so a value of another column or level is
+  XX000 whatever the data. A schema with plain types is checked as before.
+- **Wrong rows**: a LATERAL item's value put into its join's ON by its number among the item's parameters (12, 12 for 16, 16:
+  `lift`'s `direct`); an index-only scan on an index without a column that is only read to compute an output there (`lread`; 8,960
+  for 384,000); a partitionwise join below an outer join without the clause its class implies (`pw_rel_path`); a Memoize that
+  kept looking up by the old column once a sub-select around was pulled up (3,050 rows for 2,578 at random_page_cost 0.1); an
+  Incremental Sort over a merge join that ran as a parallel plan's hash join (`merge_hashes`); and a cursor over SELECT DISTINCT ..
+  ORDER BY .. DESC / NULLS FIRST whose rows came in the DISTINCT's own order where a parallel plan was possible (the DISTINCT over the
+  ORDER BY's Sort asked an estimate for an order: it keeps the Sort's).
+- **`(q JOIN t ON .. t.a < o.z)` where q reads the query around**: q's values were numbered among the item's, the ON clause's among
+  the query's (`bind_join`): wrong rows or XX000. One numbering now; an item that reads only the queries around has none of its own.
+- **One reader.** Whether a plan reads a row outside was asked by five walkers, none of which saw a CTE, a sub-select two levels
+  down or every field: XX000 "outer reference without an outer row" for a CTE in a LATERAL item, "checked by shallow_param".
+  They are `exec::reads_enclosing` now, over `node_walker!`'s list.
+- 42803 for GROUP BY 1 over an expression with sub-selects in it (`same_query_as` compares the queries, not their numbers); a
+  kept analysis whose values make a clause common to every arm of an OR is bound again; a clause on a semi join's unseen side
+  repeated by a parameterized join (XX000 "column out of range", default settings).
+Checked fuzzing of the end state: 32,800 queries, 120,500 runs, no row lost or added and no XX000.
+Open: a statement whose values are all of the queries around plans a Memoize where 18.6 has a Materialize (rows right);
+MERGE finds a unique violation before 18.6's "a second time"; the checked build's "a sub-select's estimate changed within a
+statement" (random_page_cost 0.01; costs only); EXISTS over set operations, interrupts and the wider fuzz: next parts of -28.
+
 ## Rows a claim of the planner lost (agent 365, cand/a365-26b, 2026-12-24)
 
 A fuzz review of -26 found eleven more causes of silently wrong rows, ten of them old. The checks below and
@@ -42199,8 +42227,6 @@ TPC-H 22 at SF 0.05 against -26, plain dist: instructions +0.04%, cycles -0.51%.
   whole FROM list's and made a join beside it inner (rows right; join.sql 422, 774). It is kept apart now
   (`JoinMeta::lateral_quals`) and reaches the subquery's own joins only. A catalog's index scan gives its rows in its
   index's order, as 18.6 does (pg_description by objoid): `catalog_format`, which checks their places, reads without one.
-Open, next: a partitionwise join below an outer join loses the clause of a class whose other member is outside it (extra
-rows, enable_partitionwise_join only); a CTE in a LATERAL item isn't counted as reading the items beside it.
 
 ## Rows an ALTER leaves alone (agent 365, cand/a365-27, 2026-12-24)
 

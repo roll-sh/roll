@@ -40,7 +40,7 @@ pub(super) fn plan_volatile(p: &Plan) -> bool {
         Plan::PlCall { func, .. } if func.volatility == 'v' => return true,
         _ => {}
     }
-    crate::sql::explain::plan_inputs(p).iter().any(|c| plan_volatile(c))
+    crate::sql::explain::plan_children(p).iter().any(|c| plan_volatile(c))
 }
 
 /// An output column to drop: not volatile, not set-returning (and not a constant already).

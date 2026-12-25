@@ -108,7 +108,7 @@ fn reads_frame(p: &Plan) -> bool {
         }
         match p {
             Plan::Join { left, right, params, .. } if !params.is_empty() => plan(left, d) || plan(right, d + 1),
-            _ => crate::sql::explain::plan_inputs(p).into_iter().any(|c| plan(c, d)),
+            _ => crate::sql::explain::plan_children(p).into_iter().any(|c| plan(c, d)),
         }
     }
     plan(p, 1)

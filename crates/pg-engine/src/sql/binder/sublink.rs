@@ -201,7 +201,7 @@ fn shallow_sublinks(e: &Expr) -> bool {
                 }
             });
             ok
-        }) && crate::sql::explain::plan_inputs(p).iter().all(|c| plan_ok(c))
+        }) && crate::sql::explain::plan_children(p).iter().all(|c| plan_ok(c))
     }
     let mut ok = true;
     e.walk(&mut |x| {
@@ -852,7 +852,7 @@ fn unparameterized(p: &Plan) -> Option<Plan> {
         let mut exprs = Vec::new();
         crate::sql::explain::node_exprs(p, &mut exprs);
         exprs.iter().any(|e| reads_param(e) != Some(false))
-            || crate::sql::explain::plan_inputs(p).iter().any(|c| reads_any(c, reads_param))
+            || crate::sql::explain::plan_children(p).iter().any(|c| reads_any(c, reads_param))
     }
     if moved.is_empty() || reads_any(&r, &reads_param) {
         return None;
