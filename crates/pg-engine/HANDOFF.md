@@ -49007,7 +49007,7 @@ extension asked nobody, a schema's owner dropped triggers and commented on conve
 that forgets to ask doesn't compile, and a kind without an arm is an error (OWNER TO and COMMENT said it was done).
 SET SCHEMA asks for CREATE on the new schema first, then says "done" to anybody if the object is there already, as 18.6.
 Test: `tests/object_rights.rs`, 330 commands from six logins recorded from 18.6. Open (a369-0b; 46 commands that answer
-otherwise, none of them allowing what 18.6 refuses for want of a right): REASSIGN OWNED doesn't ask for the new owner's rights per object; renaming a base
+otherwise, none of them allowing what 18.6 refuses for want of a right): renaming a base
 or shell type says it did and doesn't; row and array types, system objects, ALTER EXTENSION plpgsql, DEPENDS ON EXTENSION;
 ALTER DATABASE .. RENAME isn't undone by ROLLBACK.
 
@@ -49069,3 +49069,16 @@ took the server down (Testing, "Never `--pid=host`"). A read's window is now set
 else the run fails (`count_close`). l0probe and lsm-states count the engine's process, not its cgroup, and the window's idle
 rest with it: compare arms measured the same way, not with older numbers. L0P_PROF samples cycles, not instructions.
 (With kernel.perf_event_paranoid=3 a container with CAP_PERFMON alone can't use perf.)
+
+**A command asks for everything it changes** (a369-0c, 2026-12-25). SECURITY, a369-0's review. (1) A member of a superuser role
+WITH SET FALSE gave it functions by REASSIGN OWNED, which asked only for the privileges of both roles (151 of 769 cases):
+`ddl/give.rs` `Ddl::give` is now the one way to give an object away, for OWNER TO too, and REASSIGN and DROP OWNED take their
+objects from `Catalog::shdepends`. (2) Any schema called `pg_temp..` passed as one's own, so SET SCHEMA put a view before a
+superuser's table in their session: only the session's own passes (`own_temp`). (3) ALTER TABLE, RENAME COLUMN / CONSTRAINT,
+CREATE TRIGGER and ALTER TYPE .. CASCADE asked for the parent's owner alone (90 of 1,026 cases): `alter_cmd` takes a `Mine`,
+a table whose owner was asked, which only rights.rs makes; VALIDATE asks nobody for the children, as 18.6. (4) Nobody was asked
+for: ALTER TYPE SET (receive, ..) and SUPPORT (superuser), an index's schema, a transform's functions, a constraint trigger's
+FROM, a new partition's trigger function, CHECKPOINT, ALTER DATABASE .. SET TABLESPACE. DROP and RENAME DATABASE looked the
+name up again after the check: they take the oid. Tests: `tests/data/{reassign,ddl}_rights.sql`, recorded from 18.6.
+Open: shell, row and array types, ALTER EXTENSION (none allows more); a table called as an existing type is made; a superuser
+reads another session's temporary table; foreign keys' queries run as the caller, not the table's owner (a369-0d).

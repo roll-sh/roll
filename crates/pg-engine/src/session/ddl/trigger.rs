@@ -225,6 +225,22 @@ impl Ddl<'_, '_> {
             }
             None => None,
         };
+        // FROM: the table a constraint trigger's constraint refers to.
+        let constr_rel = match &s.constrrel {
+            Some(rv) if s.isconstraint => match self.open_rel_locked(rv, super::table::lockmode::ACCESS_SHARE)? {
+                Some(r) => {
+                    self.require_rel_priv(r.oid(), crate::catalog::acl::TRIGGER, false)?;
+                    r.oid()
+                }
+                None => {
+                    return Err(crate::catalog::no_such_relation(
+                        Self::rv_schema(rv),
+                        &rv.relname,
+                    ));
+                }
+            },
+            _ => 0,
+        };
         // The function: no declared arguments, returns trigger.
         let parts = names(&s.funcname);
         let fname = parts.last().cloned().unwrap_or_default();
@@ -262,20 +278,7 @@ impl Ddl<'_, '_> {
                     format!("function {}() does not exist", parts.join(".")),
                 )
             })?;
-        if !self.is_superuser() {
-            let (p, _) = self.cat.obj_mask(
-                crate::catalog::acl::ObjKind::Function,
-                func.oid,
-                self.me(),
-                self.db_owner(),
-            );
-            if p & crate::catalog::acl::EXECUTE == 0 {
-                return Err(Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("permission denied for function {}", func.name),
-                ));
-            }
-        }
+        self.require_execute(func.oid, &parts.join("."))?;
         if func.ret != DataType::Trigger {
             return Err(Error::new(
                 code::INVALID_OBJECT_DEFINITION,
@@ -358,19 +361,6 @@ impl Ddl<'_, '_> {
             }
             None => self.cat.alloc_oid(),
         };
-        // FROM: the table a constraint trigger's constraint refers to.
-        let constr_rel = match &s.constrrel {
-            Some(rv) if s.isconstraint => match self.open_rel_locked(rv, super::table::lockmode::ACCESS_SHARE)? {
-                Some(r) => r.oid(),
-                None => {
-                    return Err(crate::catalog::no_such_relation(
-                        Self::rv_schema(rv),
-                        &rv.relname,
-                    ));
-                }
-            },
-            _ => 0,
-        };
         let con_oid = if s.isconstraint {
             self.cat.alloc_oid()
         } else {
@@ -425,6 +415,9 @@ impl Ddl<'_, '_> {
         part: &Table,
         replace: bool,
     ) -> Result<()> {
+        // (CreateTriggerFiringOn runs for each partition, with the function's oid alone: no name in the error.)
+        self.require_rel_priv(part.oid, crate::catalog::acl::TRIGGER, false)?;
+        self.require_execute(trig.function, "")?;
         let oid = match self
             .cat
             .triggers
@@ -558,7 +551,8 @@ impl Ddl<'_, '_> {
             }
             None if missing_ok => {
                 self.notice(format!(
-                    "trigger \"{name}\" for relation \"{table}\" does not exist, skipping"
+                    "trigger \"{name}\" for relation \"{}\" does not exist, skipping",
+                    rel.join(".")
                 ));
                 Ok(None)
             }

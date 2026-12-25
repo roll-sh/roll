@@ -450,7 +450,7 @@ impl Ddl<'_, '_> {
                     .hint("Use ALTER DATABASE ... REFRESH COLLATION VERSION instead."),
             );
         }
-        self.require_owner(d.owner, "collation", &d.name)?;
+        self.require_owner(d.owner, "collation", &parts.join("."))?;
         let new = coll::actual_version(d.provider, d.locale_str())?;
         match (&d.version, &new) {
             (None, Some(_)) | (Some(_), None) => {
@@ -500,19 +500,6 @@ impl Ddl<'_, '_> {
             ..d
         })?;
         Ok(may.done("ALTER COLLATION"))
-    }
-
-    /// ALTER COLLATION ... OWNER TO.
-    pub(super) fn collation_owner(&mut self, parts: &[String], new: u32) -> Result<Option<Checked>> {
-        let d = self
-            .collation_object(parts, false)?
-            .ok_or_else(|| coll::no_such_collation(parts))?;
-        if d.owner == new {
-            return Ok(None);
-        }
-        let may = self.may_give(d.owner, new, Some(d.namespace), "collation", &d.name)?;
-        self.put_collation(CollationDef { owner: new, ..d })?;
-        Ok(Some(may))
     }
 
     fn put_collation(&mut self, d: CollationDef) -> Result<()> {

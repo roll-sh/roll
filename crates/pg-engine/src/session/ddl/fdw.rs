@@ -3,7 +3,7 @@
 //! of postgresql_fdw_validator.
 
 use super::Ddl;
-use super::rights::{Checked, Done, Droppable};
+use super::rights::{Done, Droppable};
 use crate::catalog::userobj::{ForeignDataWrapper, ForeignServer, UserMapping};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{def_arg_str, inner, names, with_pos};
@@ -639,57 +639,4 @@ impl Ddl<'_, '_> {
         Ok(may.done("ALTER FOREIGN DATA WRAPPER"))
     }
 
-    /// ALTER FOREIGN DATA WRAPPER / SERVER ... OWNER TO.
-    pub(super) fn owner_fdw(&mut self, server: bool, obj: Option<&pb::Node>, new: u32) -> Result<Option<Checked>> {
-        let name = obj
-            .and_then(crate::sql::binder::ast::sval)
-            .unwrap_or_default()
-            .to_string();
-        if server {
-            let x = self.server_named(&name)?;
-            if x.owner == new {
-                return Ok(None);
-            }
-            let may = self.may_give(x.owner, new, None, "foreign server", &name)?;
-            if !self.is_superuser() {
-                let (p, _) = self.cat.obj_mask(
-                    crate::catalog::acl::ObjKind::ForeignDataWrapper,
-                    x.fdw,
-                    new,
-                    self.db_owner(),
-                );
-                if p & crate::catalog::acl::USAGE == 0 {
-                    let fname = self.cat.fdws.get(&x.fdw).map(|f| f.name.clone()).unwrap_or_default();
-                    return Err(Error::new(
-                        code::INSUFFICIENT_PRIVILEGE,
-                        format!("permission denied for foreign-data wrapper {fname}"),
-                    ));
-                }
-            }
-            self.reown_acls(crate::catalog::acl::ObjKind::ForeignServer, x.oid, x.owner, new);
-            let mut n = (*x).clone();
-            n.owner = new;
-            self.cat.servers.insert(n.oid, Arc::new(n));
-            return Ok(Some(may));
-        }
-        let x = self.fdw_named(&name)?;
-        let may = self
-            .require_superuser(format!("permission denied to change owner of foreign-data wrapper \"{name}\""))
-            .map_err(|e| e.hint("Must be superuser to change owner of a foreign-data wrapper."))?;
-        if !self.cat.is_superuser(new) {
-            return Err(Error::new(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("permission denied to change owner of foreign-data wrapper \"{name}\""),
-            )
-            .hint("The owner of a foreign-data wrapper must be a superuser."));
-        }
-        if x.owner == new {
-            return Ok(None);
-        }
-        self.reown_acls(crate::catalog::acl::ObjKind::ForeignDataWrapper, x.oid, x.owner, new);
-        let mut n = (*x).clone();
-        n.owner = new;
-        self.cat.fdws.insert(n.oid, Arc::new(n));
-        Ok(Some(may))
-    }
 }

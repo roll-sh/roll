@@ -819,39 +819,6 @@ impl Ddl<'_, '_> {
         Ok(may.done(tag))
     }
 
-    /// ALTER TEXT SEARCH DICTIONARY / CONFIGURATION ... OWNER TO.
-    pub(super) fn owner_ts(
-        &mut self,
-        kind: TsKind,
-        obj: Option<&pb::Node>,
-        new: u32,
-    ) -> Result<Option<Checked>> {
-        let parts = match obj.and_then(inner) {
-            Some(NodeEnum::List(l)) => names(&l.items),
-            _ => Vec::new(),
-        };
-        let oid = self.ts_object(kind, &parts, false)?.unwrap_or(0);
-        let (schema, name) = self.cat.ts_ident(kind, oid).unwrap_or_default();
-        let owner = self.cat.ts_owner(kind, oid);
-        if owner == new {
-            return Ok(None);
-        }
-        let may = self.may_give(owner, new, Some(schema), kind.noun(), &name)?;
-        match kind {
-            TsKind::Config => {
-                if let Some(c) = self.cat.ts_config(oid) {
-                    self.cat.ts_put_config(TsConfigDef { owner: new, ..c });
-                }
-            }
-            TsKind::Dict => {
-                if let Some(d) = self.cat.ts_dict(oid) {
-                    self.cat.ts_put_dict(TsDictDef { owner: new, ..d });
-                }
-            }
-            _ => {}
-        }
-        Ok(Some(may))
-    }
 }
 
 #[cfg(test)]

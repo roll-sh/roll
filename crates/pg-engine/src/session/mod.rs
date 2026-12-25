@@ -1996,6 +1996,15 @@ impl Session {
             NodeEnum::LoadStmt(s) => done(self.load_stmt(s)?),
             NodeEnum::CopyStmt(s) => self.as_utility(|me| me.copy_stmt(s, params)),
             NodeEnum::CheckPointStmt(_) => {
+                let cat = self.state.db.catalog();
+                let me = self.state.current_role(&cat);
+                if !cat.has_privs_of_role(me, crate::catalog::PG_CHECKPOINT_OID, self.state.db_owner(&cat)) {
+                    return Err(Error::new(
+                        code::INSUFFICIENT_PRIVILEGE,
+                        "permission denied to execute CHECKPOINT command",
+                    )
+                    .detail("Only roles with privileges of the \"pg_checkpoint\" role may execute this command."));
+                }
                 let log = self.state.settings.borrow().bool("log_checkpoints");
                 let db = self.state.db.clone();
                 crate::exec::pgstat::report_checkpoint(&db, log, || db.store.flush_all())?;
@@ -4492,20 +4501,26 @@ impl Session {
                 );
                 let cat = self.state.db.catalog();
                 let me = self.state.current_role(&cat);
-                if let Some((_, _, owner)) = self.state.databases(&cat).into_iter().find(|x| x.1 == d.dbname)
-                    && !cat.has_privs_of_role(me, owner, self.state.db_owner(&cat))
-                {
+                let Some((oid, _, owner)) = self.state.databases(&cat).into_iter().find(|x| x.1 == d.dbname) else {
+                    if !d.missing_ok {
+                        return Err(Error::new(
+                            code::INVALID_CATALOG_NAME,
+                            format!("database \"{}\" does not exist", d.dbname),
+                        ));
+                    }
+                    self.raise_notice(notice(format!(
+                        "database \"{}\" does not exist, skipping",
+                        d.dbname
+                    )));
+                    return Ok(QueryResult::command("DROP DATABASE"));
+                };
+                if !cat.has_privs_of_role(me, owner, self.state.db_owner(&cat)) {
                     return Err(Error::new(
                         code::INSUFFICIENT_PRIVILEGE,
                         format!("must be owner of database {}", d.dbname),
                     ));
                 }
-                if !cluster.drop_database(&d.dbname, d.missing_ok, force, &self.state.database)? {
-                    self.raise_notice(notice(format!(
-                        "database \"{}\" does not exist, skipping",
-                        d.dbname
-                    )));
-                }
+                cluster.drop_database(oid, force, self.state.db.oid)?;
                 Ok(QueryResult::command("DROP DATABASE"))
             }
             _ => unreachable!(),

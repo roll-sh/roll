@@ -2425,6 +2425,7 @@ impl Relation {
 
 /// The implicit role standing for the current database's owner (owns `public`).
 pub const PG_DATABASE_OWNER_OID: u32 = 6171;
+pub const PG_CHECKPOINT_OID: u32 = 4544;
 
 /// Postgres's predefined (non-login) roles.
 pub const PREDEFINED_ROLES: &[(u32, &str)] = &[
@@ -2439,7 +2440,7 @@ pub const PREDEFINED_ROLES: &[(u32, &str)] = &[
     (4570, "pg_write_server_files"),
     (4571, "pg_execute_server_program"),
     (4200, "pg_signal_backend"),
-    (4544, "pg_checkpoint"),
+    (PG_CHECKPOINT_OID, "pg_checkpoint"),
     (6337, "pg_maintain"),
     (4550, "pg_use_reserved_connections"),
     (6304, "pg_create_subscription"),

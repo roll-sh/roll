@@ -44,14 +44,9 @@ pub trait Cluster: Send + Sync {
     fn command_line(&self) -> Vec<(String, String)> {
         Vec::new()
     }
-    fn drop_database(
-        &self,
-        name: &str,
-        if_exists: bool,
-        force: bool,
-        current: &str,
-    ) -> Result<bool>;
-    fn rename_database(&self, from: &str, to: &str) -> Result<()>;
+    /// (Both take the database the caller's rights were checked on: another may have its name by now.)
+    fn drop_database(&self, oid: u32, force: bool, current: u32) -> Result<()>;
+    fn rename_database(&self, oid: u32, to: &str) -> Result<()>;
     /// Microseconds since 2000-01-01 when the server started.
     fn start_time(&self) -> i64;
     fn database_size(&self, name: &str) -> Option<i64>;
@@ -325,10 +320,10 @@ impl Cluster for SingleCluster {
     ) -> Result<()> {
         Err(crate::error::unsupported("CREATE DATABASE"))
     }
-    fn drop_database(&self, _: &str, _: bool, _: bool, _: &str) -> Result<bool> {
+    fn drop_database(&self, _: u32, _: bool, _: u32) -> Result<()> {
         Err(crate::error::unsupported("DROP DATABASE"))
     }
-    fn rename_database(&self, _: &str, _: &str) -> Result<()> {
+    fn rename_database(&self, _: u32, _: &str) -> Result<()> {
         Err(crate::error::unsupported("ALTER DATABASE RENAME"))
     }
     fn start_time(&self) -> i64 {

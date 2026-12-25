@@ -248,21 +248,8 @@ impl Ddl<'_, '_> {
                 ));
             }
         }
-        if let Some(f) = self.cat.functions.get(&c.oid)
-            && !self.is_superuser()
-        {
-            let (p, _) = self.cat.obj_mask(
-                crate::catalog::acl::ObjKind::Function,
-                f.oid,
-                self.me(),
-                self.db_owner(),
-            );
-            if p & crate::catalog::acl::EXECUTE == 0 {
-                return Err(Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("permission denied for function {}", f.name),
-                ));
-            }
+        if let Some(f) = self.cat.functions.get(&c.oid) {
+            self.require_execute(f.oid, &f.name)?;
         }
         Ok((c.oid, ret, c.strict))
     }

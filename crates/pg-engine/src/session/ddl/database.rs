@@ -134,6 +134,10 @@ pub(crate) fn apply_values(mut base: DbOptions, v: DbOptionValues) -> DbOptions 
     base
 }
 
+fn no_database(name: &str) -> Error {
+    Error::new(code::UNDEFINED_DATABASE, format!("database \"{name}\" does not exist"))
+}
+
 impl Ddl<'_, '_> {
     /// (oid, owner, options) of database `name`.
     pub(super) fn database_entry(&self, name: &str) -> Option<(u32, u32, DbOptions)> {
@@ -196,15 +200,31 @@ impl Ddl<'_, '_> {
                     d.location,
                 ));
             }
+            super::prevent_in_block("ALTER DATABASE SET TABLESPACE")?;
+            let Some((oid, owner, _)) = self.database_entry(&s.dbname) else {
+                return Err(no_database(&s.dbname));
+            };
+            self.require_owner(owner, "database", &s.dbname)?;
+            if oid == self.ctx.sess.db.oid {
+                return Err(Error::new(
+                    code::OBJECT_IN_USE,
+                    "cannot change the tablespace of the currently open database",
+                ));
+            }
+            let spc = self.tablespace_named(&super::basetype::def_string(d))?;
+            self.require_tablespace_acl(spc)?;
+            if spc == super::tblspc::GLOBAL_TABLESPACE {
+                return Err(Error::new(
+                    code::INVALID_PARAMETER_VALUE,
+                    "pg_global cannot be used as default tablespace",
+                ));
+            }
             // (movedb: a database's relations stay where they are.)
             return Ok("ALTER DATABASE".into());
         }
         let values = opts.values()?;
         let Some((oid, owner, old)) = self.database_entry(&s.dbname) else {
-            return Err(Error::new(
-                code::UNDEFINED_DATABASE,
-                format!("database \"{}\" does not exist", s.dbname),
-            ));
+            return Err(no_database(&s.dbname));
         };
         if old.is_invalid() {
             return Err(Error::new(

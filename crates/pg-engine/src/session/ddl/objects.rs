@@ -370,7 +370,6 @@ impl Ddl<'_, '_> {
         }
         let t = self.cat.tables.get(&t.oid).cloned().unwrap_or(t);
         self.not_in_use(t.oid, "CREATE INDEX", &t.name)?;
-        let spc = self.choose_tablespace(&s.table_space, t.partkey.is_some(), t.temporary, None)?;
         // ProcessUtilitySlow checks the whole partition tree first.
         if rv.inh && t.partkey.is_some() && (s.unique || s.primary) {
             let foreign = self
@@ -401,6 +400,8 @@ impl Ddl<'_, '_> {
                 ),
             ));
         }
+        self.require_schema_create(t.schema)?;
+        let spc = self.choose_tablespace(&s.table_space, t.partkey.is_some(), t.temporary, None)?;
         let mut t = (*t).clone();
         let mut am_name = if s.access_method.is_empty() {
             "btree".to_string()
@@ -1438,9 +1439,9 @@ impl Ddl<'_, '_> {
         let found = self.open_locked(
             rv,
             |r| if matches!(r, Relation::View(_)) { level } else { 0 },
-            |d, r| match r {
-                Relation::View(v) => d.require_owner(v.owner, word(v), &v.name).map(drop),
-                _ => Ok(()),
+            |d, r| {
+                d.require_rel_owner(r.oid(), r.kind_name(), &rv.relname)?;
+                super::table::relation_is(r, kind, &rv.relname)
             },
         )?;
         match found {
@@ -3909,24 +3910,8 @@ impl Ddl<'_, '_> {
             ));
         }
         // A trusted language needs USAGE; an untrusted one, a superuser.
-        if let Some(l) = self.cat.language_by_name(&language)
-            && !self.is_superuser()
-        {
-            let ok = l.trusted && {
-                let (p, _) = self.cat.obj_mask(
-                    crate::catalog::acl::ObjKind::Language,
-                    l.oid,
-                    self.me(),
-                    self.db_owner(),
-                );
-                p & crate::catalog::acl::USAGE != 0
-            };
-            if !ok {
-                return Err(Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("permission denied for language {}", l.name),
-                ));
-            }
+        if let Some(l) = self.cat.language_by_name(&language) {
+            self.require_language_usage(&l)?;
         }
         if leakproof && !self.is_superuser() {
             return Err(Error::new(
@@ -4389,11 +4374,7 @@ impl Ddl<'_, '_> {
                 );
             }
             Some(f) if s.replace => {
-                self.require_owner(
-                    f.owner,
-                    if f.procedure { "procedure" } else { "function" },
-                    &f.name,
-                )?;
+                self.require_owner(f.owner, "function", &f.name)?;
                 // Not okay to change the routine kind (prokind).
                 let window = def_elems(&s.options).any(|d| {
                     d.defname == "window"
@@ -4883,7 +4864,10 @@ impl Ddl<'_, '_> {
                 code::INVALID_OBJECT_DEFINITION,
                 format!("support function {} must return type internal", parts.join(".")),
             )),
-            Some((_, oid)) => Ok(oid),
+            Some((_, oid)) => {
+                self.require_superuser("must be superuser to specify a support function")?;
+                Ok(oid)
+            }
         }
     }
 
@@ -4895,11 +4879,7 @@ impl Ddl<'_, '_> {
         let Some(f) = self.find_routine(owa, kind)? else {
             return Err(self.no_routine(owa, kind));
         };
-        self.require_owner(
-            f.owner,
-            if f.procedure { "procedure" } else { "function" },
-            &f.name,
-        )?;
+        self.require_owner(f.owner, routine_word(kind, f.procedure), &names(&owa.objname).join("."))?;
         if f.agg.is_some() {
             return Err(Error::new(
                 code::WRONG_OBJECT_TYPE,
@@ -5088,7 +5068,12 @@ impl Ddl<'_, '_> {
             | O::ObjectMatview
             | O::ObjectSequence
             | O::ObjectIndex
-            | O::ObjectForeignTable => (rel(self, &list())?.oid(), 0, None),
+            | O::ObjectForeignTable => {
+                let parts = list();
+                let r = rel(self, &parts)?;
+                super::table::relation_is(&r, kind, parts.last().map_or("", String::as_str))?;
+                (r.oid(), 0, None)
+            }
             O::ObjectColumn => {
                 let parts = list();
                 let col = parts.last().cloned().unwrap_or_default();
@@ -5129,6 +5114,16 @@ impl Ddl<'_, '_> {
                     return Ok(may.done("COMMENT"));
                 }
                 let r = rel(self, relparts)?;
+                let columnless = match &r {
+                    Relation::Sequence(_) => Some("sequences"),
+                    Relation::Index(_) => Some("indexes"),
+                    _ => None,
+                };
+                if let Some(what) = columnless {
+                    let name = relparts.last().map_or("", String::as_str);
+                    return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("cannot set comment on relation \"{name}\""))
+                        .detail(format!("This operation is not supported for {what}.")));
+                }
                 let idx = match &r {
                     Relation::Table(t) => t.column_index(&col),
                     Relation::View(v) => v.columns.iter().position(|c| c.0 == col),
@@ -5183,7 +5178,11 @@ impl Ddl<'_, '_> {
                 let Some(NodeEnum::TypeName(tn)) = obj.and_then(inner) else {
                     return Ok(Done::unchanged("COMMENT"));
                 };
-                (self.type_oid(&tn.names)?, 0, None)
+                let oid = self.type_oid(&tn.names)?;
+                if kind == O::ObjectDomain && !self.cat.domains.contains_key(&oid) {
+                    return Err(crate::catalog::wrong_kind(&names(&tn.names).join("."), "domain"));
+                }
+                (oid, 0, None)
             }
             // ON DOMAIN: (type name, constraint name); the domain's owner may comment.
             O::ObjectDomconstraint => {

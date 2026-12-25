@@ -372,7 +372,8 @@ impl Ddl<'_, '_> {
             }
             None if missing_ok => {
                 self.notice(format!(
-                    "rule \"{name}\" for relation \"{rname}\" does not exist, skipping"
+                    "rule \"{name}\" for relation \"{}\" does not exist, skipping",
+                    relp.join(".")
                 ));
                 Ok(None)
             }

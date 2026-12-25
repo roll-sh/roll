@@ -3,7 +3,7 @@
 //! transforms (CreateTransform).
 
 use super::Ddl;
-use super::rights::{Checked, Done, Droppable};
+use super::rights::{Done, Droppable};
 use crate::catalog::userobj::{AccessMethod, Cast, Conversion, Language, Transform};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{inner, names};
@@ -676,17 +676,21 @@ impl Ddl<'_, '_> {
             }
             _ => {}
         }
-        if !self.owns(self.type_owner(ty)) {
-            return Err(Error::new(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("must be owner of type {}", self.type_text(ty)),
-            ));
-        }
+        self.require_type_owner(ty)?;
+        self.require_type_usage(&crate::types::DataType::Unknown, Some(ty))?;
         let Some(lang) = self.cat.language_by_name(&s.lang) else {
             return Err(Error::new(
                 code::UNDEFINED_OBJECT,
                 format!("language \"{}\" does not exist", s.lang),
             ));
+        };
+        self.require_language_usage(&lang)?;
+        // (The function runs in others' calls: its owner's say, and the right to call it.)
+        let may = |d: &Ddl, p: &super::opclass::ProcInfo, owa: &pb::ObjectWithArgs| -> Result<()> {
+            let shown = names(&owa.objname).join(".");
+            let owner = d.cat.obj_owner(crate::catalog::acl::ObjKind::Function, p.oid, d.db_owner()).unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID);
+            d.require_owner(owner, "function", &shown)?;
+            d.require_execute(p.oid, &shown)
         };
         let check = |d: &Ddl, p: &super::opclass::ProcInfo| -> Result<()> {
             if let Some(f) = d.cat.functions.get(&p.oid) {
@@ -726,6 +730,7 @@ impl Ddl<'_, '_> {
         let fromsql = match &s.fromsql {
             Some(owa) => {
                 let p = self.lookup_proc(owa)?;
+                may(self, &p, owa)?;
                 if p.ret != INTERNAL {
                     return Err(Error::new(
                         code::INVALID_OBJECT_DEFINITION,
@@ -740,6 +745,7 @@ impl Ddl<'_, '_> {
         let tosql = match &s.tosql {
             Some(owa) => {
                 let p = self.lookup_proc(owa)?;
+                may(self, &p, owa)?;
                 if p.ret != ty {
                     return Err(Error::new(
                         code::INVALID_OBJECT_DEFINITION,
@@ -976,7 +982,7 @@ impl Ddl<'_, '_> {
             })
     }
 
-    fn language_named(&self, name: &str) -> Result<Language> {
+    pub(super) fn language_named(&self, name: &str) -> Result<Language> {
         self.cat.language_by_name(name).ok_or_else(|| {
             Error::new(
                 code::UNDEFINED_OBJECT,
@@ -985,7 +991,7 @@ impl Ddl<'_, '_> {
         })
     }
 
-    fn update_conversion(&mut self, oid: u32, f: impl FnOnce(&mut Conversion)) -> Result<()> {
+    pub(super) fn update_conversion(&mut self, oid: u32, f: impl FnOnce(&mut Conversion)) -> Result<()> {
         let Some(c) = self.cat.conversions.get(&oid).cloned() else {
             return Err(Error::new(
                 code::INSUFFICIENT_PRIVILEGE,
@@ -998,7 +1004,7 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    fn update_language(&mut self, oid: u32, f: impl FnOnce(&mut Language)) -> Result<()> {
+    pub(super) fn update_language(&mut self, oid: u32, f: impl FnOnce(&mut Language)) -> Result<()> {
         let Some(l) = self.cat.languages.get(&oid).cloned() else {
             return Err(Error::new(
                 code::INSUFFICIENT_PRIVILEGE,
@@ -1009,31 +1015,6 @@ impl Ddl<'_, '_> {
         f(&mut l);
         self.cat.languages.insert(oid, Arc::new(l));
         Ok(())
-    }
-
-    /// ALTER CONVERSION / LANGUAGE ... OWNER TO.
-    pub(super) fn owner_misc(&mut self, kind: pb::ObjectType, obj: Option<&pb::Node>, new: u32) -> Result<Option<Checked>> {
-        use pb::ObjectType as O;
-        if kind == O::ObjectConversion {
-            let c = self.conversion_named(&Self::object_list(obj))?;
-            if c.owner == new {
-                return Ok(None);
-            }
-            let may = self.may_give(c.owner, new, Some(c.schema), "conversion", &c.name)?;
-            self.update_conversion(c.oid, |x| x.owner = new)?;
-            return Ok(Some(may));
-        }
-        let name = obj
-            .and_then(crate::sql::binder::ast::sval)
-            .unwrap_or_default()
-            .to_string();
-        let l = self.language_named(&name)?;
-        if l.owner == new {
-            return Ok(None);
-        }
-        let may = self.may_give(l.owner, new, None, "language", &l.name)?;
-        self.update_language(l.oid, |x| x.owner = new)?;
-        Ok(Some(may))
     }
 
     /// ALTER CONVERSION ... SET SCHEMA.

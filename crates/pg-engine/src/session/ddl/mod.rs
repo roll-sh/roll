@@ -38,6 +38,7 @@ mod userobj;
 mod fdw;
 pub(crate) use fdw::closest_match;
 mod foreign;
+mod give;
 mod publication;
 mod subscription;
 mod tblspc;
@@ -451,6 +452,18 @@ impl<'c, 'a> Ddl<'c, 'a> {
             && names_temp
             && self.cat.schema_by_name("pg_temp").is_none()
         {
+            // (LookupCreationNamespace: made for whoever may. A command on what is there just doesn't find it.)
+            if matches!(
+                node,
+                N::CreateFunctionStmt(_)
+                    | N::CreateEnumStmt(_)
+                    | N::CompositeTypeStmt(_)
+                    | N::CreateRangeStmt(_)
+                    | N::CreateDomainStmt(_)
+                    | N::DefineStmt(_)
+            ) {
+                self.require_temp()?;
+            }
             self.temp_schema()?;
         }
         Ok(match node {
@@ -1569,11 +1582,16 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let temp = rv.relpersistence == "t";
         let name = crate::catalog::truncate_ident(&rv.relname);
         if temp {
-            if !rv.schemaname.is_empty() && !rv.schemaname.starts_with("pg_temp") {
-                return Err(Error::new(
-                    code::INVALID_TABLE_DEFINITION,
-                    "cannot create temporary relation in non-temporary schema",
-                ));
+            if !rv.schemaname.is_empty() && rv.schemaname != "pg_temp" {
+                let schema = self.cat.schema_oid(&rv.schemaname)?;
+                if !self.own_temp(schema) {
+                    self.require_schema_create(schema)?;
+                    self.not_others_temp(schema)?;
+                    return Err(Error::new(
+                        code::INVALID_TABLE_DEFINITION,
+                        "cannot create temporary relation in non-temporary schema",
+                    ));
+                }
             }
             self.require_temp_create()?;
             return Ok((self.temp_schema()?, name));
@@ -1613,16 +1631,24 @@ impl<'c, 'a> Ddl<'c, 'a> {
             )
             .detail("System catalog modifications are currently disallowed."));
         }
-        if self
-            .cat
-            .schemas
-            .get(&schema)
-            .is_some_and(|s| s.name.starts_with("pg_temp"))
-        {
+        if self.own_temp(schema) {
             self.require_temp_create()?;
         }
         self.require_schema_create(schema)?;
+        self.not_others_temp(schema)?;
         Ok((schema, name))
+    }
+
+    /// RangeVarAdjustRelationPersistence: no relation goes into another session's temporary schema.
+    fn not_others_temp(&self, schema: u32) -> Result<()> {
+        let name = self.cat.schema_name(schema);
+        if (name.starts_with("pg_temp_") || name.starts_with("pg_toast_temp_")) && !self.own_temp(schema) {
+            return Err(Error::new(
+                code::INVALID_TABLE_DEFINITION,
+                "cannot create relations in temporary schemas of other sessions",
+            ));
+        }
+        Ok(())
     }
 
     /// This session's temporary schema, created on first use together with the schema of
