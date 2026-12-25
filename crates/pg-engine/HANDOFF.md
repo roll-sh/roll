@@ -48969,7 +48969,7 @@ private, and `Settings::act_as` takes nothing else; every other setter refuses `
 `is_superuser` by name. Don't add a way around it: a new way in calls `SessionState::allow`. The value kept, also
 the one RESET or a rollback goes back to, has the role's oid (`Kept`): one renamed is still it, one made later with its
 name isn't. Rights are asked of `Txn::rights_catalog`: the latest, with the transaction's own changes merged in (its own
-catalog, once it has done DDL, misses what others took away since).
+moves on only at a statement's start and at its locks, a364-51c).
 What only superusers may set is asked of the role in force (`SessionState::may_set`: also GRANT SET ON PARAMETER),
 which every setter is told: not `is_superuser`, which is what the client was told and stays the caller's inside a
 definer function. `set_default` took a login's startup options as granted: `log_statement`, `session_replication_role`.
@@ -49092,7 +49092,9 @@ is 40001 at once, and both catalogs stay (objects without locks yet: a364-51b). 
 catalog and its base; ROLLBACK TO restores both and moves on. `Ddl::synced` is what the command's
 edits are against; it moves at a lock (`refresh_catalog`). A context's names (reg* input, constants) are those
 of the catalog its last binding was over (`ExecCtx::follow_names`, in `Binder::new`). Under
-REPEATABLE READ the catalog is newer than the snapshot, as in 18.6. Tests: ddl_scenarios/moved.txt and
+REPEATABLE READ the catalog is newer than the snapshot, as in 18.6. SECURITY: so rights taken away meanwhile count
+at the next statement (a superuser demoted in between could still make one; a REVOKE, a new owner, a membership);
+`Txn::rights_catalog` stays for what asks within a statement (`set_config('role', ..)`), by the same `advance`. Tests: ddl_scenarios/moved.txt and
 the "pinned" ones of names.txt, `moving_on_as_others_commit_ends_as_one_merge`, tests/ddl_merge.rs
 (now strict: what commits is what the statements give one after the other).
 The stopgaps of a364-56 for this went (`check_writable`, `unwritable`, `Ddl::held`: a save merges what
