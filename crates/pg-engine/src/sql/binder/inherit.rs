@@ -230,6 +230,7 @@ impl super::Binder<'_, '_> {
         scan: ScanPlan,
         refname: &str,
     ) -> crate::error::Result<Plan> {
+        self.expanded = true;
         let cat = self.cat.clone();
         let on = self.exclusion_mode() != "off";
         let root = scan.table.oid;

@@ -270,19 +270,37 @@ fn to_leaf(map: &[Option<usize>], width: usize, row: &[Value]) -> Row {
 /// row and assigned columns in its layout (a partitioned table's: the leaf the row routes
 /// to, apply_handle_tuple_routing's).
 struct Place<'a> {
-    rules: &'a TableRules,
+    rules: Rules<'a>,
     how: Search,
     search: Row,
     sets: Vec<(usize, Value)>,
     leaf: Option<usize>,
 }
 
+/// The rules of the table a change goes to: its own, or a partition's.
+enum Rules<'a> {
+    Own(&'a TableRules),
+    Leaf(crate::exec::dml::LeafRef<'a>),
+}
+
+impl std::ops::Deref for Rules<'_> {
+    type Target = TableRules;
+    fn deref(&self) -> &TableRules {
+        match self {
+            Rules::Own(r) => r,
+            Rules::Leaf(l) => &l.rules,
+        }
+    }
+}
+
 fn place<'a>(lr: &'a LocalRel, search: Row, sets: Vec<(usize, Value)>, ctx: &ExecCtx) -> Result<Place<'a>> {
     let Some(routing) = &lr.target.route else {
-        return Ok(Place { rules: &lr.target.rules, how: lr.target.search, search, sets, leaf: None });
+        return Ok(Place { rules: Rules::Own(&lr.target.rules), how: lr.target.search, search, sets, leaf: None });
     };
     let k = crate::exec::dml::route_row(routing, &search, ctx)?;
-    let leaf = &routing.leaves[k];
+    // (apply_handle_tuple_routing: the partition is locked, then looked at.)
+    crate::exec::dml::lock_leaf(routing, k, ctx)?;
+    let leaf = crate::exec::dml::leaf_of(routing, k, ctx);
     let width = leaf.rules.table.columns.len();
     let mut sent = vec![false; width];
     for (i, m) in leaf.map.iter().enumerate() {
@@ -292,7 +310,8 @@ fn place<'a>(lr: &'a LocalRel, search: Row, sets: Vec<(usize, Value)>, ctx: &Exe
     }
     let how = xr::search_of(&leaf.rules, &sent, lr.full, ctx);
     let sets = sets.into_iter().filter_map(|(c, v)| leaf.map.get(c).copied().flatten().map(|j| (j, v))).collect();
-    Ok(Place { rules: &leaf.rules, how, search: to_leaf(&leaf.map, width, &search), sets, leaf: Some(k) })
+    let search = to_leaf(&leaf.map, width, &search);
+    Ok(Place { rules: Rules::Leaf(leaf), how, search, sets, leaf: Some(k) })
 }
 
 /// The DETAIL of an update_missing / delete_missing conflict.
@@ -323,7 +342,7 @@ fn origin_differs(
         return None;
     }
     let mut d = xr::modified_by(what, "a different origin ", xmin, s, ctx);
-    if let Some(v) = xr::value_details(p.rules, None, Some(local), remote, Some(&p.search), ctx) {
+    if let Some(v) = xr::value_details(&p.rules, None, Some(local), remote, Some(&p.search), ctx) {
         d.push('\n');
         d.push_str(&v);
     }
@@ -345,12 +364,12 @@ pub fn update(lr: &LocalRel, rel: &RemoteRel, old: Option<&[Col]>, new: &[Col], 
         .collect();
     let p = place(lr, search, sets, ctx)?;
     let leaf_row = |remote: Row| match (&lr.target.route, p.leaf) {
-        (Some(r), Some(k)) => to_leaf(&r.leaves[k].map, p.rules.table.columns.len(), &remote),
+        (Some(r), Some(k)) => to_leaf(&crate::exec::dml::leaf_of(r, k, ctx).map, p.rules.table.columns.len(), &remote),
         _ => remote,
     };
-    let Some((dkey, old_row, xmin)) = xr::find(p.rules, p.how, &p.search, false, ctx)? else {
+    let Some((dkey, old_row, xmin)) = xr::find(&p.rules, p.how, &p.search, false, ctx)? else {
         let remote = leaf_row(remote);
-        return Ok(Outcome::Logged("update_missing", missing_detail(p.rules, "updated", Some(&remote), &p.search, ctx)));
+        return Ok(Outcome::Logged("update_missing", missing_detail(&p.rules, "updated", Some(&remote), &p.search, ctx)));
     };
     let differs =
         origin_differs("update_origin_differs", "Updating the row that was", &p, xmin, &old_row, Some(&leaf_row(remote)), origin, ctx);
@@ -363,18 +382,18 @@ pub fn update(lr: &LocalRel, rel: &RemoteRel, old: Option<&[Col]>, new: &[Col], 
     let set_cols: Vec<usize> = p.sets.iter().map(|(c, _)| *c).collect();
     // A row leaving its partition: deleted there, inserted through the partitioned table.
     if let (Some(routing), Some(k)) = (&lr.target.route, p.leaf)
-        && let Some(levels) = &routing.leaves[k].check
+        && let leaf = crate::exec::dml::leaf_of(routing, k, ctx)
+        && let Some(levels) = &leaf.check
         && !crate::sql::binder::partition::check_levels(levels, &mut |key| {
             key.iter().map(|e| crate::sql::expr::eval(e, &new_row, ctx)).collect()
         })?
     {
-        let leaf = &routing.leaves[k];
-        xr::delete(p.rules, &dkey, old_row, ctx)?;
+        xr::delete(&p.rules, &dkey, old_row, ctx)?;
         let root: Row = leaf.map.iter().map(|m| m.map_or(Value::Null, |j| new_row[j].clone())).collect();
         xr::insert(&lr.target, root, ctx)?;
         return Ok(outcome);
     }
-    xr::update(p.rules, &dkey, old_row, new_row, &set_cols, &p.search, ctx)?;
+    xr::update(&p.rules, &dkey, old_row, new_row, &set_cols, &p.search, ctx)?;
     Ok(outcome)
 }
 
@@ -385,13 +404,13 @@ pub fn delete(lr: &LocalRel, rel: &RemoteRel, old: &[Col], origin: u16, ctx: &Ex
     }
     let search = store(lr, rel, old, ctx)?;
     let p = place(lr, search, Vec::new(), ctx)?;
-    match xr::find(p.rules, p.how, &p.search, true, ctx)? {
+    match xr::find(&p.rules, p.how, &p.search, true, ctx)? {
         Some((dkey, old_row, xmin)) => {
             let differs = origin_differs("delete_origin_differs", "Deleting the row that was", &p, xmin, &old_row, None, origin, ctx);
             target_check(&p.rules.table, crate::catalog::acl::DELETE, ctx)?;
-            xr::delete(p.rules, &dkey, old_row, ctx)?;
+            xr::delete(&p.rules, &dkey, old_row, ctx)?;
             Ok(differs.map_or(Outcome::Applied, |(k, d)| Outcome::Logged(k, d)))
         }
-        None => Ok(Outcome::Logged("delete_missing", missing_detail(p.rules, "deleted", None, &p.search, ctx))),
+        None => Ok(Outcome::Logged("delete_missing", missing_detail(&p.rules, "deleted", None, &p.search, ctx))),
     }
 }

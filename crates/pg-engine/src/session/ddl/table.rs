@@ -4567,6 +4567,17 @@ impl Ddl<'_, '_> {
         collect(&bq.plan, self.ctx, None)
     }
 
+    /// `perms::locked` for a query that a command runs, whose catalog has the command's own changes:
+    /// `bind` binds it over that, brought up to date first.
+    pub(super) fn locked_query(&mut self, mut bq: crate::sql::binder::BoundQuery, mut bind: impl FnMut(&mut Self) -> Result<crate::sql::binder::BoundQuery>) -> Result<crate::sql::binder::BoundQuery> {
+        while !crate::sql::binder::perms::lock(&bq.perms, self.ctx)? {
+            self.refresh_catalog()?;
+            bq = bind(self)?;
+            bq.perms.bound_over(self.ctx.catalog_version());
+        }
+        Ok(bq)
+    }
+
     pub(super) fn create_table_as(&mut self, s: &pb::CreateTableAsStmt) -> Result<String> {
         let into = s.into.as_ref().unwrap();
         let rv = into.rel.as_ref().unwrap();
@@ -4612,7 +4623,22 @@ impl Ddl<'_, '_> {
                 crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
             }
         }
+        // What the query names is locked: READ COMMITTED reads what the transactions waited for
+        // committed (CREATE TABLE AS is analyzed, and those relations locked, before PostgreSQL takes
+        // the snapshot it runs with). What lies under them is locked after it.
+        self.ctx.txn.borrow_mut().refresh_read_committed_snapshot();
+        let kept = self.ctx.txn.borrow().keep_snapshot();
         if !into.skip_data {
+            // (`locked_query`, keeping the binder.)
+            while !crate::sql::binder::perms::lock(&bq.perms, self.ctx)? {
+                drop(b);
+                self.refresh_catalog()?;
+                b = self.binder();
+                b.unplanned = matview;
+                b.persistent = matview;
+                bq = b.bind_statement(q)?;
+                bq.perms.bound_over(self.ctx.catalog_version());
+            }
             bq.check_perms(self.ctx)?;
         }
         let colnames = names(&into.col_names);
@@ -4747,17 +4773,10 @@ impl Ddl<'_, '_> {
             *self.ctx.explained.borrow_mut() = Some((bq.plan.clone(), bq.hidden_rtes));
         }
         if !into.skip_data {
-            // The query's relations locked, READ COMMITTED reads what the transactions it
-            // waited for committed: its snapshot is taken after its locks, as a query's
-            // (CREATE TABLE AS is analyzed, and its relations locked, before PostgreSQL takes
-            // the snapshot it runs with).
-            crate::sql::binder::perms::lock_relations(&bq.perms, self.ctx)?;
-            // (What lies under a view it reads was waited for only now: planned over it as it is.)
-            if self.moved_on() {
-                self.refresh_catalog()?;
-                bq = self.binder().bind_statement(q)?;
-            }
-            self.ctx.txn.borrow_mut().refresh_read_committed_snapshot();
+            // (What lies under a view it reads is waited for only now: planned over it as it is.)
+            bq = self.locked_query(bq, |me| me.binder().bind_statement(q))?;
+            // (Not by a snapshot of a lock's: DDL's SHARE lock refreshes it.)
+            self.ctx.txn.borrow_mut().restore_snapshot(kept);
         }
         // (A plain CREATE TABLE AS writes its rows as its query returns them: `stream_new_rows`.
         // A materialized view's, one WITH NO DATA, and one whose inserts a change stream logs
@@ -7687,6 +7706,10 @@ impl Ddl<'_, '_> {
                         format!("relation \"{newname}\" already exists"),
                     ));
                 }
+                // (RenameTypeInternal, for its row type.)
+                if matches!(rel, Relation::Table(_) | Relation::View(_)) {
+                    self.type_name_free(schema, &newname, false)?;
+                }
                 let before = Arc::new(self.cat.clone());
                 let renamed = (!matches!(rel, Relation::Index(_))).then(|| rel.oid());
                 match rel {
@@ -8050,6 +8073,12 @@ impl Ddl<'_, '_> {
                         format!("type \"{tname}\" does not exist"),
                     ));
                 };
+                // (A composite type is a relation too: RenameRelationInternal's check comes first.)
+                let at = self.cat.obj_schema_of_type(oid);
+                if self.cat.composites.contains_key(&oid) && self.cat.name_taken(at, &newname) {
+                    return Err(Error::new(code::DUPLICATE_TABLE, format!("relation \"{newname}\" already exists")));
+                }
+                self.type_name_free(at, &newname, false)?;
                 let before = Arc::new(self.cat.clone());
                 if let Some(e) = self.cat.enums.get(&oid).cloned() {
                     let mut e = (*e).clone();
@@ -8528,6 +8557,9 @@ impl Ddl<'_, '_> {
                     &tname,
                 )?;
                 self.require_schema_create(new_schema)?;
+                if self.cat.obj_schema_of_type(oid) != new_schema {
+                    self.type_name_free(new_schema, &tname, true)?;
+                }
                 let before = Arc::new(self.cat.clone());
                 if let Some(e) = self.cat.enums.get(&oid).cloned() {
                     let mut e = (*e).clone();

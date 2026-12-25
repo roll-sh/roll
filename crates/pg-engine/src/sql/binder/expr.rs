@@ -8224,6 +8224,7 @@ impl Binder<'_, '_> {
             };
             return Ok((plan, cols));
         }
+        let _left_out = super::optimize::leave_out_unreadable(self.ctx);
         let parsed = crate::sql::parse::parse_body(fdef);
         for w in crate::sql::scs::take_warnings() {
             self.ctx.notice(w);
@@ -9298,7 +9299,8 @@ impl Binder<'_, '_> {
                     ..
                 },
             ) => {
-                let outer = std::mem::take(&mut self.perms);
+                let own = super::perms::Perms::new(self.cat.version);
+                let outer = std::mem::replace(&mut self.perms, own);
                 let r = self.ctx.sess.framed(sql_fn_frame(f, c.analyze), |_| run(self));
                 self.fn_perms = Some(std::mem::replace(&mut self.perms, outer));
                 r
@@ -9322,7 +9324,10 @@ impl Binder<'_, '_> {
         plan: Plan,
         place: Option<(crate::sql::plan::SqlFnPlace, &[Expr])>,
     ) -> Plan {
-        let perms = self.fn_perms.take();
+        let mut perms = self.fn_perms.take();
+        if let Some(p) = &mut perms {
+            p.add_plan_locks(&plan, &self.cat, self.expanded);
+        }
         match at {
             Some(SqlFnCall {
                 at: at @ SqlFnAt::Statement(_),
@@ -9338,7 +9343,7 @@ impl Binder<'_, '_> {
                     }
                 }
                 let custom = place
-                    .filter(|_| f.language == "sql" && !f.args.is_empty() && !runs_when_called(&plan))
+                    .filter(|_| f.language == "sql" && !runs_when_called(&plan))
                     .map(|(place, args)| {
                         Arc::new(crate::sql::plan::SqlFnCustom {
                             func: Arc::new(f.clone()),
@@ -9368,7 +9373,7 @@ impl Binder<'_, '_> {
         ctx: &crate::exec::ExecCtx,
         c: &crate::sql::plan::SqlFnCustom,
         args: &[Value],
-    ) -> Result<(Plan, usize)> {
+    ) -> Result<(Plan, usize, super::perms::Perms)> {
         use crate::sql::plan::SqlFnPlace;
         let f = &*c.func;
         let consts: Vec<Expr> = args
@@ -9404,7 +9409,8 @@ impl Binder<'_, '_> {
         {
             return Err(e);
         }
-        Ok((plan, b.hidden_rtes))
+        b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
+        Ok((plan, b.hidden_rtes, b.perms))
     }
 }
 

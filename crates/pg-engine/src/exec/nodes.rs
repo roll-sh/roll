@@ -507,8 +507,6 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             scan,
             custom,
         } => {
-            // A volatile SQL function's statement runs as a command of its own.
-            let snap = volatile.then(|| ctx.fresh_snapshot());
             let pg_frame = sql_fn_frame(*scan);
             // auto_explain.log_nested_statements: the statement is an executor run of its
             // own in PostgreSQL (fmgr_sql's), its plan logged when it ends.
@@ -522,6 +520,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             };
             let outer_instr = explain.as_ref().map(|(_, i)| ctx.instr.replace(i.clone()));
             let mut ran = None;
+            let mut snap = None;
             let mut run = || {
                 ctx.sess.framed(frame.clone(), |_| {
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
@@ -530,23 +529,54 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                         Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input)?,
                         None => None,
                     };
-                    if let Some(p) = perms {
-                        if !volatile && let Some(tag) = p.not_read_only() {
-                            return Err(crate::session::cmdtag::not_allowed(tag));
+                    let (plan, own) = match planned {
+                        Some((plan, own)) => (plan, Some(Arc::new(own))),
+                        None => (input.clone(), perms.clone()),
+                    };
+                    let plan = match own {
+                        Some(own) => {
+                            let made = crate::sql::binder::perms::locked(ctx, (plan, own), |m| &m.1, |now| match custom {
+                                Some(c) => {
+                                    let (p, o) = crate::plpgsql::sql_fn_again(now, ctx, c)?;
+                                    // (The calling statement is planned for the columns there were: more
+                                    // after those are left out, others can't be read.)
+                                    let types = crate::sql::paths::analyzejoins::col_types;
+                                    let (was, is) = (types(input), types(&p));
+                                    if !is.starts_with(&was) {
+                                        return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
+                                    }
+                                    let p = match is.len() > was.len() {
+                                        true => Arc::new(Plan::Project { input: p, exprs: was.into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect() }),
+                                        false => p,
+                                    };
+                                    Ok((p, Arc::new(o)))
+                                }
+                                // (A body run when called has no relations of its own.)
+                                None => Err(crate::error::internal("a function's statement that can't be bound again")),
+                            })?;
+                            let p = &made.1;
+                            if !volatile && let Some(tag) = p.not_read_only() {
+                                return Err(crate::session::cmdtag::not_allowed(tag));
+                            }
+                            crate::sql::binder::perms::check(p, ctx)?;
+                            crate::sql::binder::perms::check_row_security(p, ctx)?;
+                            made.0
                         }
-                        crate::sql::binder::perms::check(p, ctx)?;
-                        crate::sql::binder::perms::check_row_security(p, ctx)?;
+                        None => plan,
+                    };
+                    // A volatile SQL function's statement runs as a command of its own.
+                    if *volatile {
+                        snap = Some(ctx.fresh_snapshot());
                     }
-                    let plan = planned.unwrap_or_else(|| input.clone());
-                    let node = open(&plan, ctx);
+                    let node = match &snap {
+                        Some(s) => ctx.with_snapshot(s.clone(), || open(&plan, ctx)),
+                        None => open(&plan, ctx),
+                    };
                     ran = Some(plan);
                     node
                 })
             };
-            let opened = match &snap {
-                Some(s) => ctx.with_snapshot(s.clone(), run),
-                None => run(),
-            };
+            let opened = run();
             if let Some(outer) = outer_instr {
                 *ctx.instr.borrow_mut() = outer;
             }

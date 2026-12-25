@@ -444,7 +444,7 @@ pub fn route_row(routing: &PartRouting, row: &[Value], ctx: &ExecCtx) -> Result<
     })? {
         // A foreign partition's wrapper would take the row (ExecInitRoutingInfo).
         Ok(leaf) => match routing
-            .leaves
+            .planned()
             .get(leaf)
             .filter(|l| l.rules.table.is_foreign())
             .and_then(|l| ctx.catalog().fdw_modify_error(&l.rules.table, "insert into"))
@@ -518,6 +518,64 @@ pub fn insert_routed(
     }
 }
 
+/// A leaf partition as a statement has it: as it was bound, or bound again under its lock.
+pub enum LeafRef<'a> {
+    Planned(&'a PartLeaf),
+    Now(std::rc::Rc<PartLeaf>),
+}
+
+impl std::ops::Deref for LeafRef<'_> {
+    type Target = PartLeaf;
+    fn deref(&self) -> &PartLeaf {
+        match self {
+            LeafRef::Planned(l) => l,
+            LeafRef::Now(l) => l,
+        }
+    }
+}
+
+/// Leaf `i` of `routing`, whose lock the statement has (`lock_leaf`, or its own as a table it reads).
+pub fn leaf_of<'a>(routing: &'a PartRouting, i: usize, ctx: &ExecCtx) -> LeafRef<'a> {
+    let planned = &routing.planned()[i];
+    debug_assert!(ctx.txn.borrow().holds_relations(&[(planned.rules.table.oid, crate::txn::locks::LockMode::RowExclusive)]), "partition {} written without its lock", planned.rules.table.name);
+    match ctx.leaves_now.borrow().get(&(routing.id, i)) {
+        Some(l) => LeafRef::Now(l.clone()),
+        None => LeafRef::Planned(planned),
+    }
+}
+
+/// `leaf_of` each of `which`.
+pub fn leaves_of<'a>(routing: Option<&'a PartRouting>, which: impl Iterator<Item = usize>, ctx: &ExecCtx) -> std::collections::BTreeMap<usize, LeafRef<'a>> {
+    let mut out = std::collections::BTreeMap::new();
+    for k in which {
+        out.entry(k).or_insert_with(|| leaf_of(routing.expect("a routed row"), k, ctx));
+    }
+    out
+}
+
+/// ExecInitPartitionInfo opens the leaf a row goes to with RowExclusiveLock (an ATTACH PARTITION
+/// changing a default partition holds it off), then makes what an insertion needs of it: its columns'
+/// places, indexes, constraints and triggers as they are under the lock. (They were the statement's
+/// from before the wait: a row went in without the new index's entry.)
+pub fn lock_leaf(routing: &PartRouting, i: usize, ctx: &ExecCtx) -> Result<()> {
+    let table = &routing.planned()[i].rules.table;
+    let current = {
+        let mut txn = ctx.txn.borrow_mut();
+        txn.lock_relation(table.oid, crate::txn::locks::LockMode::RowExclusive, WaitPolicy::Block, &|| table.name.clone())?;
+        routing.over >= txn.locked_at()
+    };
+    if current || ctx.leaves_now.borrow().contains_key(&(routing.id, i)) {
+        return Ok(());
+    }
+    let newer = ctx.names_stale().then(|| ctx.resynced());
+    let mut b = crate::sql::binder::Binder::new(newer.as_ref().unwrap_or(ctx), Vec::new());
+    let now = b.cat.table(table.oid).cloned().ok_or_else(|| crate::error::internal(format!("could not open relation with OID {}", table.oid)))?;
+    let mut leaf = b.part_leaf(&routing.router.table, &now)?;
+    routing.extra.put(&mut leaf, &routing.router.table);
+    ctx.leaves_now.borrow_mut().insert((routing.id, i), std::rc::Rc::new(leaf));
+    Ok(())
+}
+
 /// What became of a routed row.
 pub enum Routed {
     Skipped,
@@ -580,22 +638,12 @@ pub fn insert_routed_oc(
         .table(ctx.catalog().schema_name(t.schema), &t.name));
     }
     let leaf = route_row(routing, &row, ctx)?;
-    let l = &routing.leaves[leaf];
-    // ExecInitPartitionInfo opens the leaf a row goes to with RowExclusiveLock (an
-    // ATTACH PARTITION changing a default partition holds it off).
     let before = ctx.catalog_version();
-    {
-        let name = l.rules.table.name.clone();
-        ctx.txn.borrow_mut().lock_relation(
-            l.rules.table.oid,
-            crate::txn::locks::LockMode::RowExclusive,
-            WaitPolicy::Block,
-            &|| name.clone(),
-        )?;
-    }
+    lock_leaf(routing, leaf, ctx)?;
     if ctx.catalog_version() != before {
         recheck_default_partitions(routing, &row, ctx)?;
     }
+    let l = &*leaf_of(routing, leaf, ctx);
     // ExecInitPartitionInfo's CheckValidResultRel: ON CONFLICT DO UPDATE updates the leaf.
     if on_conflict.is_some_and(|oc| matches!(oc.action, crate::sql::plan::ConflictAction::Update { .. })) {
         check_replica_identity(&l.rules.table, crate::catalog::pubsub::RiCmd::Update, ctx)?;
@@ -623,7 +671,7 @@ fn recheck_default_partitions(routing: &PartRouting, row: &[Value], ctx: &ExecCt
         };
         let (bound, target) = &r.parts[i];
         let part = match target {
-            crate::sql::plan::PartTarget::Leaf(l) => routing.leaves[*l].rules.table.clone(),
+            crate::sql::plan::PartTarget::Leaf(l) => leaf_of(routing, *l, ctx).rules.table.clone(),
             crate::sql::plan::PartTarget::Sub(s) => s.table.clone(),
         };
         if matches!(bound, PartBound::Default) {
@@ -697,7 +745,7 @@ pub fn resume_routed(
     after: &mut Vec<(usize, AfterRow)>,
     ctx: &ExecCtx,
 ) -> Result<Routed> {
-    let l = &routing.leaves[leaf];
+    let l = &*leaf_of(routing, leaf, ctx);
     let mut queue = Vec::new();
     let r = insert_prepared(&l.rules, p, leaf_on_conflict(l, on_conflict, ctx).as_ref(), &mut queue, ctx)?;
     after.extend(queue.into_iter().map(|a| (leaf, a)));
@@ -716,7 +764,7 @@ pub fn finish_routed(
         if let Some(c) = cur
             && c != leaf
         {
-            let l = &routing.leaves[c];
+            let l = leaf_of(routing, c, ctx);
             trigger::finish(
                 &l.rules.triggers,
                 &l.rules.table,
@@ -730,7 +778,7 @@ pub fn finish_routed(
         run.push(a);
     }
     if let Some(c) = cur {
-        let l = &routing.leaves[c];
+        let l = leaf_of(routing, c, ctx);
         trigger::finish(&l.rules.triggers, &l.rules.table, run, &[], &[], ctx)?;
     }
     Ok(())
@@ -1996,10 +2044,12 @@ fn check_fk(
         }
         return Ok(());
     }
+    // (Its query locks the referenced table and its partitions, then looks.)
+    let parent = |ctx: &ExecCtx| ctx.with_catalog(|cat| cat.tables.get(ref_table).cloned());
+    let Some(before) = parent(ctx) else { return Ok(()) };
+    lock_fk_table(&before, ref_columns, crate::txn::locks::LockMode::RowShare, ctx)?;
     let cat = ctx.catalog();
-    let Some(parent) = cat.tables.get(ref_table).cloned() else {
-        return Ok(());
-    };
+    let Some(parent) = parent(ctx) else { return Ok(()) };
     // RI_FKey_check: over the transaction snapshot in REPEATABLE READ unless the referenced
     // table is partitioned (detectNewRows).
     let xact_snapshot = parent.partkey.is_none() && ctx.txn.borrow().isolation.txn_snapshot();
@@ -2740,6 +2790,19 @@ fn scan_matching(
     Ok(out)
 }
 
+/// The lock a foreign key's query takes of the table it reads, `t`, and of its partitions.
+fn lock_fk_table(t: &Arc<Table>, cols: &[usize], mode: crate::txn::locks::LockMode, ctx: &ExecCtx) -> Result<()> {
+    let lock = |t: &Table| ctx.txn.borrow_mut().lock_relation(t.oid, mode, WaitPolicy::Block, &|| t.name.clone()).map(|_| ());
+    lock(t)?;
+    if t.partkey.is_some() {
+        let now = ctx.catalog();
+        for (leaf, _) in fk_leaves(now.tables.get(&t.oid).unwrap_or(t), cols, ctx) {
+            lock(&leaf)?;
+        }
+    }
+    Ok(())
+}
+
 /// The referential action of foreign key `con` (of `child`) for a row of `t` deleted
 /// (new = None) or whose key was updated, as its trigger runs it once the statement is done.
 fn fk_parent_action(
@@ -2766,16 +2829,12 @@ fn fk_parent_action(
         FkAction::NoAction | FkAction::Restrict => crate::txn::locks::LockMode::RowShare,
         _ => crate::txn::locks::LockMode::RowExclusive,
     };
-    let lock = |t: &Table| ctx.txn.borrow_mut().lock_relation(t.oid, mode, WaitPolicy::Block, &|| t.name.clone()).map(|_| ());
-    lock(child)?;
-    let now = ctx.catalog();
-    let child = now.tables.get(&child.oid).unwrap_or(child);
-    if child.partkey.is_some() {
-        for (leaf, _) in fk_leaves(child, columns, ctx) {
-            lock(&leaf)?;
-        }
-    }
+    lock_fk_table(child, columns, mode, ctx)?;
     let cat = ctx.catalog();
+    let child = cat.tables.get(&child.oid).unwrap_or(child);
+    // (What the child's rules name may have been made while it was waited for.)
+    let newer = ctx.names_stale().then(|| ctx.resynced());
+    let bind = newer.as_ref().unwrap_or(ctx);
     let oldvals: Vec<Value> = ref_columns.iter().map(|c| old[*c].clone()).collect();
     if con.is_period() {
         return fk_parent_period(t, child, con, &oldvals, ctx);
@@ -2827,7 +2886,7 @@ fn fk_parent_action(
             // child's triggers fire around it: its BEFORE STATEMENT ones once per statement, its
             // AFTER ones queued after the events queued so far (the query runs without firing
             // them: `SPI_execute_snapshot(..., false, ...)`).
-            let root_rules = crate::sql::binder::table_rules(&child, ctx)?;
+            let root_rules = crate::sql::binder::table_rules(&child, bind)?;
             let ev = if new.is_none() && action == FkAction::Cascade {
                 tt::DELETE
             } else {
@@ -2841,7 +2900,7 @@ fn fk_parent_action(
             trigger::statement(&root_rules.triggers, &child, true, ev, &set_cols, ctx)?;
             // Rows of a partitioned table may move to another partition.
             let routing = if ev == tt::UPDATE {
-                crate::sql::binder::partition_routing(&child, ctx)?
+                crate::sql::binder::partition_routing(&child, bind)?
             } else {
                 None
             };
@@ -2854,7 +2913,7 @@ fn fk_parent_action(
                 let rules = if leaf.oid == root_rules.table.oid {
                     root_rules.clone()
                 } else {
-                    crate::sql::binder::table_rules(&leaf, ctx)?
+                    crate::sql::binder::table_rules(&leaf, bind)?
                 };
                 let set_cols: Vec<usize> = if ev == tt::UPDATE {
                     set_pos.iter().map(|p| columns[*p]).collect()
@@ -4959,8 +5018,8 @@ impl InsertNode {
             return match r {
                 Routed::Skipped => Ok(None),
                 Routed::Stored(leaf, row, key) => {
-                    self.last_table = routing.leaves[leaf].rules.table.oid;
-                    self.virtual_slot = same_layout(&routing.leaves[leaf]);
+                    self.last_table = routing.planned()[leaf].rules.table.oid;
+                    self.virtual_slot = same_layout(&leaf_of(&routing, leaf, ctx));
                     // The views written through check the row as the root's.
                     check_view_options(&self.plan.rules, &row, ctx)?;
                     if trigger::has_transition(&self.plan.rules.triggers, tt::INSERT) {
@@ -4973,7 +5032,7 @@ impl InsertNode {
                     Ok(Some((row, key, None)))
                 }
                 Routed::Conflict(leaf, row, c) => {
-                    self.last_table = routing.leaves[leaf].rules.table.oid;
+                    self.last_table = routing.planned()[leaf].rules.table.oid;
                     Ok(self
                         .on_conflict(c, row, Some((&routing, leaf)), ctx)?
                         .map(|(r, k, o)| (r, k, Some(o))))
@@ -5379,7 +5438,8 @@ impl InsertNode {
         leaf: Option<(&PartRouting, usize)>,
         ctx: &ExecCtx,
     ) -> Result<Option<(Row, Vec<u8>, Row)>> {
-        let l = leaf.map(|(r, i)| &r.leaves[i]);
+        let l = leaf.map(|(r, i)| leaf_of(r, i, ctx));
+        let l = l.as_deref();
         let rules = l.map_or(&self.plan.rules, |l| &l.rules);
         let t = &rules.table;
         let oc = self.plan.on_conflict.as_ref().unwrap();
@@ -6106,7 +6166,9 @@ impl UpdateNode {
         let p = &self.plan;
         let mut runs: Vec<trigger::Run> = Vec::new();
         let mut cur: Option<Owner> = None;
-        for (o, a) in std::mem::take(&mut self.ordered) {
+        let ordered = std::mem::take(&mut self.ordered);
+        let leaves = leaves_of(p.route.as_deref(), ordered.iter().filter_map(|(o, _)| if let Owner::Leaf(k) = o { Some(*k) } else { None }), ctx);
+        for (o, a) in ordered {
             if cur != Some(o) {
                 cur = Some(o);
                 runs.push(match o {
@@ -6125,7 +6187,7 @@ impl UpdateNode {
                         root: false,
                     },
                     Owner::Leaf(k) => {
-                        let l = &p.route.as_ref().expect("a routed row").leaves[k];
+                        let l = &leaves[&k];
                         trigger::Run {
                             trigs: &l.rules.triggers,
                             table: &l.rules.table,
@@ -6165,7 +6227,7 @@ pub(super) fn move_row(
 ) -> Result<Option<(Row, u32, Vec<u8>)>> {
     let t = &rules.table;
     let Some(mi) = routing
-        .leaves
+        .planned()
         .iter()
         .position(|l| l.rules.table.oid == t.oid)
     else {
@@ -6173,7 +6235,7 @@ pub(super) fn move_row(
             "moved row from outside the partition tree",
         ));
     };
-    let me = &routing.leaves[mi];
+    let me = &*leaf_of(routing, mi, ctx);
     // (The RLS UPDATE check and the views' check options look at the row as the destination
     // partition's BEFORE INSERT triggers leave it: after the insert below.)
     // ExecCrossPartitionUpdateForeignKey: a foreign key of its own pointing at an ancestor
@@ -6288,7 +6350,7 @@ pub(super) fn move_row(
             out[*j] = stored[i].clone();
         }
     }
-    Ok(Some((out, routing.leaves[leaf].rules.table.oid, key)))
+    Ok(Some((out, routing.planned()[leaf].rules.table.oid, key)))
 }
 
 /// How this transaction changed a row after the running statement's snapshot, which shows
@@ -6602,10 +6664,10 @@ impl Node for UpdateNode {
                     let (stored, table, new_key) = moved;
                     if self.plan.sys
                         && routing
-                            .leaves
+                            .planned()
                             .iter()
-                            .find(|l| l.rules.table.oid == table)
-                            .is_some_and(same_layout)
+                            .position(|l| l.rules.table.oid == table)
+                            .is_some_and(|l| same_layout(&leaf_of(routing, l, ctx)))
                         && reads_xact_columns(&self.plan.returning, n + 1)
                     {
                         return Err(xact_columns_unavailable());

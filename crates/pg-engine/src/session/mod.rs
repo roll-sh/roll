@@ -572,6 +572,9 @@ pub struct Session {
     pgss_tracked: Option<pgss::Tracked>,
     /// The next `run_query` runs a SQL EXECUTE's plan (`execute_stmt`).
     sql_execute: bool,
+    /// The snapshot a utility statement was given (PortalRunUtility) before it locked what else its
+    /// query reads: the contexts it goes on in read under it.
+    utility_snapshot: Option<crate::txn::UtilitySnapshot>,
     /// The lock manager's fast-path slot of this backend (`LockManager::fast_slot`), found
     /// once: it lasts as long as the session's state (`SessionState`'s drop ends it).
     fast_slot: Option<Option<Arc<crate::txn::locks::FastSlot>>>,
@@ -735,6 +738,7 @@ impl Session {
             sent: None,
             pgss_tracked: None,
             sql_execute: false,
+            utility_snapshot: None,
             fast_slot: None,
             pin_slot: None,
             xmin_slot: None,
@@ -1393,6 +1397,9 @@ impl Session {
                 crate::exec::arm_statement_waits(&mut t, &self.state.settings.borrow());
             }
             t.begin_statement(!self.state.no_snapshot.get())?;
+            if let Some(s) = &self.utility_snapshot {
+                t.read_as_of(s);
+            }
         }
         // (The catalog the statement reads, which `begin_statement` took.)
         crate::sql::binder::note_catalog(&txn.borrow().catalog());
@@ -1966,16 +1973,16 @@ impl Session {
             }
             NodeEnum::ExecuteStmt(s) => self.execute_stmt(s),
             NodeEnum::DeallocateStmt(s) => done(self.deallocate_stmt(s)?),
-            NodeEnum::ExplainStmt(s) => done(self.explain_stmt(s, params, &p.param_types)?),
+            NodeEnum::ExplainStmt(s) => done(self.as_utility(|me| me.explain_stmt(s, params, &p.param_types))?),
             NodeEnum::DeclareCursorStmt(s) => {
                 let text = self.whole_query(p);
-                done(self.declare_cursor(s, params, &text)?)
+                done(self.as_utility(|me| me.declare_cursor(s, params, &text))?)
             }
             NodeEnum::FetchStmt(s) => done(self.fetch_stmt(s)?),
             NodeEnum::ClosePortalStmt(s) => done(self.close_cursor(s)?),
             NodeEnum::DiscardStmt(s) => done(self.discard_stmt(s)?),
             NodeEnum::LoadStmt(s) => done(self.load_stmt(s)?),
-            NodeEnum::CopyStmt(s) => self.copy_stmt(s, params),
+            NodeEnum::CopyStmt(s) => self.as_utility(|me| me.copy_stmt(s, params)),
             NodeEnum::CheckPointStmt(_) => {
                 let log = self.state.settings.borrow().bool("log_checkpoints");
                 let db = self.state.db.clone();
@@ -2486,6 +2493,30 @@ impl Session {
         Ok(self.planned(p, stmt, params)?.0)
     }
 
+    /// `perms::locked` for a statement bound in contexts of the session's: `bind` binds it, again if
+    /// a lock it needs lets in what changed its relations.
+    /// (The snapshot of the utility statement whose query it is, EXPLAIN's or DECLARE CURSOR's, is
+    /// taken once what the query names is locked, by parse analysis: before the rest is.)
+    pub(super) fn locked_plan(&mut self, params: &[Value], mut bind: impl FnMut(&mut Self) -> Result<Arc<BoundQuery>>) -> Result<Arc<BoundQuery>> {
+        loop {
+            let bq = bind(self)?;
+            if self.utility_snapshot.is_none() {
+                self.with_ctx(params, |ctx| crate::sql::binder::perms::lock_directly_named(&bq.perms, ctx))?;
+                self.utility_snapshot = self.with_ctx(params, |ctx| Ok(ctx.txn.borrow().utility_snapshot()))?;
+            }
+            if self.with_ctx(params, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
+                return Ok(bq);
+            }
+        }
+    }
+
+    /// Run `f`, a utility statement that may keep to a snapshot from before its locks.
+    fn as_utility<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let r = f(self);
+        self.utility_snapshot = None;
+        r
+    }
+
     /// cached_plan_cost (`plan_cost_estimate`).
     fn plan_cost(&mut self, bq: &BoundQuery, params: &[Value], planning: bool) -> f64 {
         // (A cost already found for the plan needs no statement of its own; debug builds
@@ -2600,7 +2631,8 @@ impl Session {
         // SQL EXECUTE runs its plan under the snapshot taken before the plan's locks
         // (ExecuteQuery's PortalStart with the active snapshot); a query's own Bind or
         // simple query takes a new one once it holds them (PortalStart's
-        // GetTransactionSnapshot).
+        // GetTransactionSnapshot), and so does an EXECUTE whose plan writes, which the executor starts
+        // only when it is run.
         let keep_snapshot = std::mem::take(&mut self.sql_execute);
         // pg_stat_statements' execution time starts once the locks are held (the executor's).
         let timed = self.pgss_tracked.is_some();
@@ -2609,12 +2641,7 @@ impl Session {
         let mut fused = true;
         let (r, streams, sink, suspended, made, sent, parallel, workers, ae, ae_plan, ran, keyed) = loop {
             if !fused {
-                for _ in 0..8 {
-                    let before = version(self);
-                    self.with_ctx(given, |ctx| crate::sql::binder::perms::lock_named_relations(&bq.perms, ctx))?;
-                    if version(self) == before {
-                        break;
-                    }
+                while !self.with_ctx(given, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
                     bq = self.planned_again(p, own(p)?, given)?;
                     lit_vals.clear();
                 }
@@ -2651,9 +2678,7 @@ impl Session {
             let mut ran = None;
             let r = self.with_ctx(params, |ctx| {
                 if fused {
-                    let before = ctx.txn.borrow().catalog_version();
-                    crate::sql::binder::perms::lock_named_relations(&bq.perms, ctx)?;
-                    if ctx.txn.borrow().catalog_version() != before {
+                    if !crate::sql::binder::perms::lock(&bq.perms, ctx)? {
                         return Ok(None);
                     }
                     if timed {
@@ -2663,7 +2688,7 @@ impl Session {
                     // snapshot, when a transaction ended while they were taken. Its xmin is
                     // the backend's from then on.)
                     let mut t = ctx.txn.borrow_mut();
-                    if !keep_snapshot && (t.snapshot_behind() || t.xmin_stale()) {
+                    if !(keep_snapshot && !bq.plan.writes()) && (t.snapshot_behind() || t.xmin_stale()) {
                         let was = t.snapshot_xmin();
                         t.begin_statement(needs_snapshot)?;
                         if let Some(x) = t.snapshot_xmin().filter(|x| Some(*x) != was) {
@@ -3522,7 +3547,7 @@ impl Session {
             && let Some(stmt) = p.stmt.as_ref()
         {
             self.ensure_txn();
-            let bq = self.planned(&p, stmt, &values)?.0;
+            let bq = self.as_utility(|me| me.locked_plan(&values, |me| Ok(me.planned(&p, stmt, &values)?.0)))?;
             if mismatch {
                 self.with_ctx(&values, |ctx| bq.check_perms(ctx))?;
             }
