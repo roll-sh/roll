@@ -105,7 +105,16 @@ fn legacy_keys_misorder_nulls() {
     });
     s.query("SET enable_seqscan = off; SET enable_sort = off; SET enable_bitmapscan = off")
         .unwrap();
-    let r = rows(&mut s, "SELECT f1 FROM t ORDER BY f1 DESC NULLS LAST");
+    let q = "SELECT f1 FROM t ORDER BY f1 DESC NULLS LAST";
+    // (A checked build stops at rows that aren't in the order their scan claims, `exec/widths.rs`.)
+    if cfg!(debug_assertions) {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rows(&mut s, q)));
+        let e = r.expect_err("rows out of order pass the check");
+        let e = e.downcast_ref::<String>().expect("a message");
+        assert!(e.starts_with("a node's rows aren't in the order it claims"), "{e}");
+        return;
+    }
+    let r = rows(&mut s, q);
     assert_eq!(r.first().unwrap(), "Null", "{r:?}");
 }
 
