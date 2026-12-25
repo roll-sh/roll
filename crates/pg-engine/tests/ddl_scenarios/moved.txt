@@ -481,3 +481,51 @@ s2: ALTER TABLE t ALTER a TYPE bigint
 s2: CREATE TABLE idn(i int GENERATED ALWAYS AS IDENTITY); CREATE TABLE lk(LIKE idn INCLUDING IDENTITY)
 s2: SELECT seqtypid::regtype, seqmax FROM pg_sequence WHERE seqrelid = 'lk_i_seq'::regclass
 s2: COMMIT
+== rights taken away: a table's
+s1: CREATE TABLE sec(x int); INSERT INTO sec VALUES (1); GRANT ALL ON sec TO rvo
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+s2@rvo: SELECT * FROM sec
+s1: REVOKE ALL ON sec FROM rvo
+s2@rvo: SELECT * FROM sec
+s2@rvo: ROLLBACK
+s3@rvo: BEGIN; CREATE TABLE z3(i int)
+s1: GRANT SELECT ON sec TO rvo
+s3@rvo: SELECT * FROM sec
+s3@rvo: INSERT INTO sec VALUES (2)
+s3@rvo: ROLLBACK
+== rights taken away: an object given to someone else
+s1: CREATE SCHEMA so; GRANT ALL ON SCHEMA so TO rvo; CREATE FUNCTION gf() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION gf() OWNER TO rvo; CREATE TABLE gt(i int); ALTER TABLE gt OWNER TO rvo; CREATE TYPE gy AS ENUM ('a'); ALTER TYPE gy OWNER TO rvo; CREATE SCHEMA sg AUTHORIZATION rvo
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+s3@rvo: BEGIN; CREATE TABLE z3(i int)
+s4@rvo: BEGIN; CREATE TABLE z4(i int)
+s5@rvo: BEGIN; CREATE TABLE z5(i int)
+s6@rvo: BEGIN; CREATE TABLE z6(i int)
+s1: ALTER FUNCTION gf() OWNER TO rvp; ALTER TABLE gt OWNER TO rvp; ALTER TYPE gy OWNER TO rvp; ALTER SCHEMA sg OWNER TO rvp
+s2@rvo: ALTER FUNCTION gf() RENAME TO gz
+s3@rvo: ALTER TABLE gt SET SCHEMA so
+s4@rvo: ALTER TYPE gy RENAME TO gw
+s5@rvo: ALTER SCHEMA sg RENAME TO sh
+s6@rvo: ALTER FUNCTION gf() SET SCHEMA so
+s2@rvo: COMMIT
+s3@rvo: COMMIT
+s4@rvo: COMMIT
+s5@rvo: COMMIT
+s6@rvo: COMMIT
+F: SELECT (SELECT string_agg(proname || pronamespace::regnamespace || proowner::regrole, ' ') FROM pg_proc WHERE proname IN ('gf', 'gz')), (SELECT string_agg(relname || relnamespace::regnamespace || relowner::regrole, ' ') FROM pg_class WHERE relname = 'gt'), (SELECT string_agg(typname || typowner::regrole, ' ') FROM pg_type WHERE typname IN ('gy', 'gw')), (SELECT string_agg(nspname || nspowner::regrole, ' ') FROM pg_namespace WHERE nspname IN ('sg', 'sh'))
+== rights taken away: a membership, and being a superuser
+s1: CREATE ROLE rvg; CREATE ROLE rvm; CREATE ROLE rvs SUPERUSER; GRANT rvg TO rvm; CREATE TABLE sec(x int); GRANT SELECT ON sec TO rvg; GRANT CREATE ON SCHEMA public TO rvm; CREATE TABLE own(i int); ALTER TABLE own OWNER TO rvg
+s2@rvm: BEGIN; CREATE TABLE z(i int); SELECT count(*) FROM sec
+s3@rvs: BEGIN; CREATE TABLE z3(i int)
+s4@rvs: BEGIN; CREATE TABLE z4(i int)
+s5@rvm: BEGIN; CREATE TABLE z5(i int)
+s1: REVOKE rvg FROM rvm; ALTER ROLE rvs NOSUPERUSER
+s2@rvm: SELECT count(*) FROM sec
+s3@rvs: CREATE ROLE rvn SUPERUSER
+s4@rvs: ALTER TABLE t RENAME TO tt
+s5@rvm: ALTER TABLE own RENAME TO own2
+s2@rvm: COMMIT
+s3@rvs: COMMIT
+s4@rvs: COMMIT
+s5@rvm: COMMIT
+s1: SELECT string_agg(rolname || rolsuper, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('rvg', 'rvm', 'rvn', 'rvs')
+s1: DROP ROLE IF EXISTS rvn; DROP TABLE sec, own; REVOKE ALL ON SCHEMA public FROM rvm; DROP ROLE rvg, rvm, rvs
