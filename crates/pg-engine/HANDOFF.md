@@ -48979,20 +48979,6 @@ NOTICE when stored and a WARNING at login, which goes on (the login failed); set
 most specific first. Test: `tests/acting_role.rs`, 2,471 lines recorded from 18.6, with logins and startup parameters.
 Open until a367-58b: inside a LANGUAGE sql definer function the role in force is still the caller's.
 
-**Rows find their partition, and domains their tables, under the locks 18.6 takes** (a364-62b, 2026-12-25). An INSERT, COPY
-or moved row that waited while its partition was detached went into the detached table; dropped, it ended in XX000.
-`dml::route_row` is ExecFindPartition now: a partitioned table on a row's way is locked as the first row comes to it, and
-only then are its partitions looked at (`lock_router`; `RoutesNow` has what changed since the statement was bound). Reads
-and changes lock the partitioned tables between, each before what is under it, and FOR UPDATE's mode goes for the members
-(`Perms::add_plan_locks`); MERGE locks the partitions it reads, not all.
-ALTER DOMAIN's CHECK, NOT NULL and VALIDATE lock every table and materialized view with a column of the domain (SHARE,
-`Ddl::domain_locked`) and then check them: another session's row went in unchecked beside a validated constraint.
-An index's entry never makes a REPEATABLE READ transaction fail (`Database::overtaken`, the one check of COMMIT, PREPARE
-TRANSACTION and a rewrite): the row's own key tells whether it changed. DECLARE CURSOR outside a block is refused (25P01)
-before it waits for partitions. Stricter than 18.6, on purpose: it stores a value the new domain constraint forbids through
-a partitioned table or a PL/pgSQL variable made before the wait, and validates beside a column added meanwhile; here 23514.
-Open: the extended protocol locks nothing at Parse and Bind (18.6 does, and plans at Bind).
-
 ## Sub-selects ask the planner about their own nodes once (agent 368, cand/a368-1, 2026-12-25)
 
 A DISTINCT, a set operation and a grouping take their form (sorted or hashed, its order, its table's size) from an EXPLAIN tree

@@ -12,7 +12,7 @@
 //!     == <name>
 //!     s1: <sql>         a step of session s1 (`s1@role`: as that role)
 //!     s1: +<sql>        likewise, waited for until it ends (a lock_timeout's)
-//!     s1: <copy> <- <line>    COPY FROM STDIN and its data
+//!     s1: <copy> <- <line>    COPY FROM STDIN and its data (\n between its lines)
 //!     LK                the locks the sessions hold on what was there before
 //!     F: <query>        one more at the end
 //!
@@ -189,7 +189,7 @@ fn transcript(srv: &Server, ctl: &mut PgClient, db: &str, finals: &[String], ste
             continue;
         }
         // (COPY FROM STDIN <- its line.)
-        let copy = sql.split_once(" <- ").map(|(copy, data)| format!("{copy}\n\\copy-data\n{data}\n"));
+        let copy = sql.split_once(" <- ").map(|(copy, data)| format!("{copy}\n\\copy-data\n{}\n", data.replace("\\n", "\n")));
         sessions.get_mut(s).unwrap().send_query(copy.as_deref().unwrap_or(sql)).unwrap();
         waiting.push(s.into());
         // Every session has answered or is blocked, twice in a row (one that was woken may

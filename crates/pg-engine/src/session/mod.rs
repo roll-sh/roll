@@ -2631,13 +2631,16 @@ impl Session {
         let (mut bq, mut lit_vals) = if let Some(bind) = self.portal_plan.take() {
             (bind, Vec::new())
         } else {
+            #[cfg(debug_assertions)]
+            let env = self.lit_env();
             match self.lit_plan_for(p, params) {
                 Some(kept) => {
-                    // (Debug builds: the kept plan is the one the query plans to.)
+                    // (Debug builds: the kept plan is the one the query plans to, unless another session's
+                    // DDL is in between.)
                     #[cfg(debug_assertions)]
                     {
                         let own = crate::sql::literals::uncounted(|| self.planned(p, own(p)?, params))?.0;
-                        assert!(litplan::same_plan(&own, &kept.0, &kept.0.params, &kept.1), "kept plan of {:?}", p.sql);
+                        assert!(litplan::same_plan(&own, &kept.0, &kept.0.params, &kept.1) || self.lit_env() != env, "kept plan of {:?}", p.sql);
                     }
                     kept
                 }

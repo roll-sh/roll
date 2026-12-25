@@ -4541,3 +4541,213 @@ F2
 F1
 F34
 F5
+== rows for a default partition | another took their place while an earlier row waited
+s1: CREATE TABLE m(id int, a int) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id); CREATE TABLE m0d PARTITION OF m0 DEFAULT; CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); CREATE TABLE md PARTITION OF m DEFAULT PARTITION BY RANGE (id); CREATE TABLE md1 PARTITION OF md FOR VALUES FROM (100) TO (200); CREATE TABLE mdd PARTITION OF md DEFAULT; INSERT INTO m VALUES (12, 1), (13, 1); CREATE TABLE mx(a int, id int); CREATE TABLE m0x(a int, id int)
+  s1 <- ok
+s1: BEGIN; LOCK TABLE m1
+  s1 <- ok
+s2: INSERT INTO m VALUES (12, 2), (55, 2)
+  s2 waits
+s3: INSERT INTO m VALUES (12, 3), (7, 3)
+  s3 waits
+s4: COPY m FROM STDIN (DELIMITER ',') <- 12,4\n56,4
+  s4 waits
+s5: UPDATE m SET id = id + 45 WHERE id = 12 AND a = 1
+  s5 waits
+s7: INSERT INTO m VALUES (12, 7), (150, 7), (99, 7)
+  s7 waits
+s8: ALTER TABLE m ATTACH PARTITION mx FOR VALUES FROM (50) TO (60)
+  s8 <- ok
+s9: ALTER TABLE m0 ATTACH PARTITION m0x FOR VALUES FROM (6) TO (8)
+  s9 <- ok
+s1: COMMIT
+  s1 <- ok
+  s2 <- ERR 23514 new row for relation "md" violates partition constraint
+  s3 <- ok
+  s4 <- ERR 23514 new row for relation "md" violates partition constraint
+  s5 <- ok
+  s7 <- ok
+F32
+F2
+F1
+F34
+F5
+F76= m0x(7,3) m1(12,3) m1(12,7) m1(13,1) mx(57,1) mdd(99,7) md1(150,7)
+== a foreign key's check | locks the partition its key belongs to
+s1: CREATE TABLE m(id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); CREATE TABLE md PARTITION OF m DEFAULT; INSERT INTO m VALUES (1), (11), (30); CREATE TABLE f(id int REFERENCES m); CREATE TABLE mx(id int PRIMARY KEY)
+  s1 <- ok
+s1: BEGIN; LOCK TABLE m1; ALTER TABLE m ATTACH PARTITION mx FOR VALUES FROM (50) TO (60); INSERT INTO mx VALUES (55)
+  s1 <- ok
+s2: INSERT INTO f VALUES (1)
+  s2 waits
+s3: INSERT INTO f VALUES (11)
+  s3 waits
+s4: INSERT INTO f VALUES (30)
+  s4 waits
+s5: INSERT INTO f VALUES (55)
+  s5 waits
+s6: INSERT INTO f VALUES (31)
+  s6 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+  s3 <- ok
+  s4 <- ok
+  s5 <- ok
+  s6 <- ERR 23503 insert or update on table "f" violates foreign key constraint "f_id_fkey"
+s2: INSERT INTO f VALUES (55)
+  s2 <- ok
+F32
+F2
+F1
+F34
+F77= f.f_id_fkey f.f_id_fkey_1 f.f_id_fkey_2 f.f_id_fkey_3 f.f_id_fkey_4 m.m_pkey m0.m0_pkey m1.m1_pkey md.md_pkey mx.mx_pkey r.r_pkey
+F78= 1 11 30 55 55
+== a foreign key's check | beside a lock of another partition, and a partition's ATTACH beside the check
+s1: CREATE TABLE m(id int PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE m0 PARTITION OF m FOR VALUES FROM (0) TO (10); CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (10) TO (20); CREATE TABLE md PARTITION OF m DEFAULT; INSERT INTO m VALUES (1), (11), (30); CREATE TABLE f(id int REFERENCES m); CREATE TABLE mx(id int PRIMARY KEY)
+  s1 <- ok
+s1: BEGIN; LOCK TABLE m1
+  s1 <- ok
+s2: BEGIN; INSERT INTO f VALUES (1)
+  s2 <- ok
+s3: INSERT INTO f VALUES (11)
+  s3 waits
+s4: ALTER TABLE m ATTACH PARTITION mx FOR VALUES FROM (50) TO (60)
+  s4 waits
+s1: COMMIT
+  s1 <- ok
+  s3 <- ok
+s2: INSERT INTO f VALUES (1)
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+  s4 <- ok
+F32
+F2
+F1
+F34
+F77
+F79= 1 1 11
+== children of one parent | REPEATABLE READ and SERIALIZABLE
+s1: CREATE TABLE ch(id int PRIMARY KEY, r int REFERENCES r)
+  s1 <- ok
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM r
+  s2 <- 31
+s3: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM r
+  s3 <- 31
+s4: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT 1
+  s4 <- 1
+s5: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM r
+  s5 <- 31
+s2: INSERT INTO ch VALUES (1, 11)
+  s2 <- ok
+s3: INSERT INTO ch VALUES (2, 11)
+  s3 <- ok
+s4: INSERT INTO ch VALUES (3, 11)
+  s4 <- ok
+s5: INSERT INTO ch VALUES (4, 11)
+  s5 <- ok
+s2: COMMIT
+  s2 <- ok
+s3: COMMIT
+  s3 <- ok
+s4: PREPARE TRANSACTION 'bound_c'
+  s4 <- ok
+s5: COMMIT
+  s5 <- ok
+s1: COMMIT PREPARED 'bound_c'
+  s1 <- ok
+F32
+F2
+F1
+F34
+F80= ch.ch_pkey ch.ch_r_fkey r.r_pkey
+F81= (1,11) (2,11) (3,11) (4,11)
+== an exclusion constraint | the rows of transactions that are over, or gave them up
+s1: CREATE TABLE x(id int, a int, CONSTRAINT xa EXCLUDE USING btree (a WITH =)); INSERT INTO x VALUES (1, 1), (2, 2)
+  s1 <- ok
+s2: UPDATE x SET a = 7 WHERE id = 1
+  s2 <- ok
+s3: BEGIN; UPDATE x SET a = 8 WHERE id = 1
+  s3 <- ok
+s4: INSERT INTO x VALUES (4, 7)
+  s4 waits
+s3: COMMIT
+  s3 <- ok
+  s4 <- ok
+s5: BEGIN; INSERT INTO x VALUES (5, 5); SAVEPOINT p; INSERT INTO x VALUES (6, 6); ROLLBACK TO p; INSERT INTO x VALUES (6, 6)
+  s5 <- ok
+s6: INSERT INTO x VALUES (7, 6)
+  s6 waits
+s5: PREPARE TRANSACTION 'bound_x'
+  s5 <- ok
+s5: INSERT INTO x VALUES (8, 5)
+  s5 waits
+s1: COMMIT PREPARED 'bound_x'
+  s1 <- ok
+  s5 <- ERR 23P01 conflicting key value violates exclusion constraint "xa"
+  s6 <- ERR 23P01 conflicting key value violates exclusion constraint "xa"
+F32
+F2
+F1
+F34
+F82= r.r_pkey x.xa
+F83= (1,8) (2,2) (4,7) (5,5) (6,6)
+== an exclusion constraint | ON CONFLICT DO NOTHING with a snapshot from before the row
+s1: CREATE TABLE x(id int, a int, CONSTRAINT xa EXCLUDE USING btree (a WITH =)); INSERT INTO x VALUES (1, 1), (2, 2)
+  s1 <- ok
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM x
+  s2 <- 2
+s3: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM x
+  s3 <- 2
+s4: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM x
+  s4 <- 2
+s1: INSERT INTO x VALUES (3, 7)
+  s1 <- ok
+s2: INSERT INTO x VALUES (4, 7) ON CONFLICT DO NOTHING
+  s2 <- ERR 40001 could not serialize access due to concurrent update
+s3: INSERT INTO x VALUES (4, 7) ON CONFLICT DO NOTHING
+  s3 <- ERR 40001 could not serialize access due to concurrent update
+s4: INSERT INTO x VALUES (4, 2) ON CONFLICT DO NOTHING
+  s4 <- ok
+s2: ROLLBACK
+  s2 <- ok
+s3: ROLLBACK
+  s3 <- ok
+s4: COMMIT
+  s4 <- ok
+F32
+F2
+F1
+F34
+F82
+F84= (1,1) (2,2) (3,7)
+== a snapshot with two rows of one unique value | another's old one and its own
+s1: CREATE TABLE y(id int, a int UNIQUE); INSERT INTO y SELECT g, g FROM generate_series(1, 5) g
+  s1 <- ok
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL enable_seqscan = off; SELECT count(*) FROM y
+  s2 <- 5
+s1: UPDATE y SET a = 50 WHERE id = 2
+  s1 <- ok
+s2: INSERT INTO y VALUES (9, 2)
+  s2 <- ok
+s2: SELECT * FROM y WHERE a = 2 ORDER BY id
+  s2 <- 2|2 ; 9|2
+s2: COMMIT
+  s2 <- ok
+F32
+F2
+F1
+F34
+F85= r.r_pkey y.y_a_key
+F86= (1,1) (2,50) (3,3) (4,4) (5,5) (9,2)
+== tableoid in a SQL function | the row's own table
+s1: CREATE FUNCTION tq(i int) RETURNS regclass LANGUAGE sql AS 'INSERT INTO pt(id) VALUES (i) RETURNING tableoid::regclass'
+  s1 <- ok
+s1: SELECT tq(5), tq(15)
+  s1 <- pt0|pt1
+F32
+F87= (1,11,x,1) (2,12,y,2) (5,,,) (11,21,z,3) (15,,,)
+F1
+F34
+F5

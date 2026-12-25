@@ -2561,7 +2561,6 @@ fn fk_parents(parent: &Arc<Table>, cols: &[usize], vals: &[Value], same: bool, c
     Ok(own.map(|m| (at, m)).into_iter().collect())
 }
 
-
 /// find_parent over a partitioned table's partitions.
 fn find_parent_tree(parent: &Arc<Table>, cols: &[usize], vals: &[Value], xact_snapshot: bool, ctx: &ExecCtx) -> Result<bool> {
     for (leaf, lcols) in fk_leaves(parent, cols, ctx) {
