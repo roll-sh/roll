@@ -6,11 +6,11 @@ import { usePageAddress, type Change } from "../address";
 import { as, Chart, type Reading } from "../chart";
 import { useOpenCard } from "../open";
 import { Button } from "../states";
-import { failing, over, room, spans, strip, useDays, useMade, useQueues, useTasks, type Fn, type Run, type Span } from "./data";
+import { failing, over, room, spans, strip, useDays, useMade, usePaused, useQueues, useTasks, type Fn, type Run, type Span } from "./data";
 import { lasted, nameOf, oftenOf, said, since, startOf, stopOf, tookOf, until, when, whyOf } from "./words";
 
 /** The server's answer is a second's; a step here is a day. */
-export const daily = (key: string, name: string): Reading => ({ key, name, ...as.count, steps: true, from: (at) => Math.round((at(key) ?? 0) * 86_400) });
+export const daily = (key: string, name: string, how: Omit<Reading, "key" | "name"> = as.count): Reading => ({ key, name, ...how, steps: true, from: (at) => Math.round((at(key) ?? 0) * 86_400) });
 const readings: readonly Reading[] = [daily("runs", "Runs a day"), daily("steps", "Steps a day"), daily("events", "Events a day"), daily("messages", "Messages a day")];
 
 /** A link to somewhere on this page that a click follows at once. */
@@ -114,6 +114,7 @@ function Row({ fn, runs = [], heard }: { fn: Fn; runs?: readonly Run[]; heard: b
   const { go } = usePageAddress();
   const ill = failing(fn);
   const [last] = runs;
+  const paused = usePaused()(fn);
   return (
     <li>
       <To className="tk-fn" change={{ place: "runs", of: fn.id, show: ill ? "failed" : null }}>
@@ -124,7 +125,7 @@ function Row({ fn, runs = [], heard }: { fn: Fn; runs?: readonly Run[]; heard: b
       {ill ? (
         <Button onClick={() => go({ place: "runs", item: ill.id })}>See the run</Button>
       ) : (
-        <em>{fn.paused ? "Paused" : !last ? (heard ? "No runs yet" : "") : over(last) ? since(last.at) : last.status === "waiting" ? "Waiting" : said[last.status]}</em>
+        <em>{paused ? "Paused" : !last ? (heard ? "No runs yet" : "") : over(last) ? since(last.at) : last.status === "waiting" ? "Waiting" : said[last.status]}</em>
       )}
     </li>
   );

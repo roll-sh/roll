@@ -182,7 +182,7 @@ export function Typing({ index }: { index: string }) {
                   <pre tabIndex={0}>{asksFor(cfg.index)}</pre>
                   <div>
                     <CopyButton text={asksFor(cfg.index)} plain className="rp-place" />
-                    {can.contents && (
+                    {can.manage && (
                       <button className="rp-place" title="It's only written there. You run it" onClick={() => write(asksFor(cfg.index))}>
                         <SquareTerminal />
                         Write it in Console

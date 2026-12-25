@@ -4,7 +4,7 @@ import { Switch } from "@/components/agents/ui/switch";
 import { confirmAction } from "@/components/confirm-dialog";
 import { copySecret } from "@/lib/clipboard";
 import { CI_SYSTEMS, statusScript } from "@/lib/ci";
-import { codeApi, WEBHOOK_EVENTS, type Delivery, type Repo, type Webhook, type WebhookEvent } from "@/lib/code-api";
+import { codeApi, hearsAll, WEBHOOK_EVENTS, type Delivery, type Repo, type Webhook, type WebhookEvent } from "@/lib/code-api";
 import { setKnown, useKnown } from "@/lib/known";
 import { callQuiet } from "@/lib/roll-api";
 import { ago } from "@/lib/time";
@@ -21,7 +21,7 @@ const told: Record<WebhookEvent, string> = {
   landed: "Something landed",
   change: "A pull request was opened, changed or closed",
   review: "A review was given",
-  thread: "A comment was made or resolved",
+  thread: "A review comment was made or resolved",
   check: "A check started or ended",
   queue: "The queue moved",
   work: "An issue was opened or closed",
@@ -29,6 +29,9 @@ const told: Record<WebhookEvent, string> = {
   push: "A branch was pushed",
   budget: "Previews near their monthly budget",
   masking: "Previews hid a column that looks personal",
+  comment: "Somebody wrote, changed or deleted a comment",
+  bot: "A bot started, worked or stopped",
+  bot_request: "A bot asked something, or got its answer",
   release: "A release was published or changed",
 };
 const address = (v: string) => (/^https?:\/\/[^\s/]+[^\s]*$/.test(v) ? undefined : "It needs an address that starts with https://");
@@ -101,8 +104,13 @@ function Once({ host, value, done }: { host: string; value: string; done: () => 
 
 type Hook = { of: string; hook: Webhook; kept: Kept; put: (w: Webhook) => void; drop: () => void; /** A new secret, to show once. */ shown: (secret: string) => void };
 function Hook({ of, hook, kept, put, drop, shown }: Hook) {
-  const all = hook.events.includes("*");
-  const some = WEBHOOK_EVENTS.filter((e) => hook.events.includes(e));
+  const every = hearsAll(hook.events);
+  /** What it hears by name, with what this page doesn't know. */
+  const names: string[] = hook.events.includes("*") ? [...WEBHOOK_EVENTS] : hook.events;
+  const some = WEBHOOK_EVENTS.filter((e) => names.includes(e));
+  /** The list is open to switch something off. Nothing changes until that's done. */
+  const [picking, pick] = useState(false);
+  const all = every && !picking;
   const change = (patch: { events?: string[]; active?: boolean }, say?: string) => {
     const was = Object.fromEntries(Object.keys(patch).map((k) => [k, hook[k as keyof typeof patch]]));
     const send = (p: typeof patch) => {
@@ -118,7 +126,7 @@ function Hook({ of, hook, kept, put, drop, shown }: Hook) {
   return (
     <Folded
       title={hostIn(hook.url)}
-      says={!hook.active ? "Off" : all ? "Everything" : some.length === 1 ? told[some[0]] : `${some.length} kinds of news`}
+      says={!hook.active ? "Off" : every ? "Everything" : some.length === 1 ? told[some[0]] : `${some.length} kinds of news`}
     >
       <Setting name="On" control={<Switch checked={hook.active} aria-label={`Tell ${hostIn(hook.url)}`} onCheckedChange={(active) => change({ active }, active ? "It's told again" : "It isn't told any more")} />} />
       <Setting
@@ -131,7 +139,10 @@ function Hook({ of, hook, kept, put, drop, shown }: Hook) {
               ["all", "Everything"],
               ["some", "Some of it"],
             ]}
-            onChange={(v) => change({ events: v === "all" ? ["*"] : ["landed"] })}
+            onChange={(v) => {
+              pick(v === "some");
+              if (v === "all" && !every) change({ events: ["*"] });
+            }}
           />
         }
       >
@@ -146,7 +157,7 @@ function Hook({ of, hook, kept, put, drop, shown }: Hook) {
                   </span>
                   <span className="ls-gap" />
                   {/* It's told something, or it's off. */}
-                  <Switch size="sm" checked={on} disabled={on && some.length === 1} aria-label={told[e]} onCheckedChange={(v) => change({ events: WEBHOOK_EVENTS.filter((x) => (x === e ? v : some.includes(x))) })} />
+                  <Switch size="sm" checked={on} disabled={on && names.length === 1} aria-label={told[e]} onCheckedChange={(v) => change({ events: v ? [...names, e] : names.filter((x) => x !== e) })} />
                 </Line>
               );
             })}

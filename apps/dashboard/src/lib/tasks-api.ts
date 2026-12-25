@@ -5,7 +5,7 @@
 
 import { withSession } from "./code-token";
 import { forRead } from "./in-time";
-import { startEarly, viaEarly } from "./prefetch";
+import { viaEarly } from "./prefetch";
 import { reaching } from "./reach";
 import { apiHeaders, onApiStatus, ROLL_API } from "./roll-api";
 
@@ -529,11 +529,6 @@ function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   return viaEarly(method, `${TASKS_API}${path}`, () => send<T>(method, path, body));
 }
 
-/** Start the GETs the tasks page will make (its route's `loader`: on hover, and as its navigation starts). */
-export function prefetchTasks(...paths: string[]) {
-  for (const path of paths) startEarly(`${TASKS_API}${path}`, () => send("GET", path, undefined, true));
-}
-
 // `quiet`: started early, so it never asks for sign-in itself.
 const send = <T>(method: string, path: string, body?: unknown, quiet = false): Promise<T> => forRead(method, (signal) => sendOnce<T>(method, path, body, quiet, signal));
 async function sendOnce<T>(method: string, path: string, body: unknown, quiet: boolean, signal?: AbortSignal): Promise<T> {
@@ -675,55 +670,10 @@ export function formatTime(ms: Ms | null | undefined) {
   });
 }
 
-/** 1500 → "1.5s", 90000 → "1.5m". */
-export function formatDuration(ms: number | null | undefined) {
-  if (ms == null) return "—";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const s = ms / 1000;
-  if (s < 60) return `${+s.toFixed(s < 10 ? 2 : 1)}s`;
-  if (s < 3600) return `${+(s / 60).toFixed(1)}m`;
-  if (s < 86400) return `${+(s / 3600).toFixed(1)}h`;
-  return `${+(s / 86400).toFixed(1)}d`;
-}
-
-const PERIODS: [number, string][] = [
-  [86_400_000, "d"],
-  [3_600_000, "h"],
-  [60_000, "m"],
-  [1000, "s"],
-];
-
-/** {limit: 10, period_ms: 1000} → "10/s"; {limit: 100, period_ms: 120000} → "100/2m". */
-export function formatRate(r: Rate | null | undefined) {
-  if (!r) return "—";
-  for (const [ms, unit] of PERIODS) {
-    if (r.period_ms % ms === 0) {
-      const n = r.period_ms / ms;
-      return `${r.limit}/${n === 1 ? "" : n}${unit}`;
-    }
-  }
-  return `${r.limit}/${r.period_ms}ms`;
-}
-
 export function formatCount(n: number) {
   if (n < 1000) return String(n);
   if (n < 1_000_000) return `${+(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
   return `${+(n / 1_000_000).toFixed(1)}M`;
-}
-
-/** Parse a string as JSON and pretty-print it; otherwise return it unchanged. */
-export function prettyBody(s: string | undefined | null): { text: string; json: boolean } {
-  if (s == null || s === "") return { text: "", json: false };
-  try {
-    return { text: JSON.stringify(JSON.parse(s), null, 2), json: true };
-  } catch {
-    return { text: s, json: false };
-  }
-}
-
-export function prettyJson(v: unknown) {
-  if (v === undefined) return "";
-  return typeof v === "string" ? v : JSON.stringify(v, null, 2);
 }
 
 /** Where a message goes, in one line. */

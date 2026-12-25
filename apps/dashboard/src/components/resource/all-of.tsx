@@ -7,10 +7,10 @@ import { opensPage } from "./page";
 
 /**
  * Leads to all of one kind, as Home's "Resources" does: the only one there is opens (`only`, its address), and
- * several are listed in ⌘K with that kind chosen. A kind that isn't in `ready` yet still has its old page.
+ * several are listed on their page, or in ⌘K with that kind chosen once that page is gone.
  */
 export function AllOf({ kind, only, className, children }: { kind: ResourceKind; only?: string; className?: string; children: ReactNode }) {
-  const href = opensPage(kind) ? only : KIND_HOME[kind];
+  const href = (opensPage(kind) && only) || KIND_HOME[kind];
   return href ? (
     <Link href={href} className={className}>
       {children}

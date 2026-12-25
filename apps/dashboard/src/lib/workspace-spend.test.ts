@@ -10,6 +10,36 @@ it("tells a spend it couldn't read from one it hasn't read yet", () => {
   expect(spendOf(ws, [{ kind: "bucket", ref: "b_1" }])).toEqual({ usd: 0, pending: true, unread: false });
 });
 
+/** What a cost takes to work out held up the lists behind it, and with them every card. */
+it("asks what things cost once the projects and every list are here, not before", async () => {
+  const asked: string[] = [];
+  let answer = () => {};
+  const held = new Promise<void>((done) => (answer = done));
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = new URL(url, "http://x").pathname;
+    asked.push(path);
+    if (path === "/v1/workspace/projects") return Response.json([{ id: "prj_a", name: "a", resources: [{ kind: "bucket", ref: "files", x: 0, y: 0 }] }]);
+    if (path === "/v1/storage/buckets/files/usage") return Response.json({ cost: { total_usd: 3 } });
+    if (path === "/v1/storage/buckets") return held.then(() => Response.json([]));
+    return new Response(null, { status: 404 });
+  });
+  vi.resetModules();
+  const store = await import("./workspace-store");
+  const read = store.loadWorkspace();
+  await vi.waitFor(() => expect(asked).toEqual(expect.arrayContaining(["/v1/workspace/projects", "/v1/storage/buckets"])));
+  await new Promise((r) => setTimeout(r, 20));
+  const costs = () => asked.filter((p) => /spend|usage/.test(p));
+  expect(costs()).toEqual([]);
+  // Home asks billing for its days as soon as this is known.
+  expect(store.workspaceState().days).toBeUndefined();
+  answer();
+  await read;
+  expect(store.workspaceState().status).toBe("ready");
+  await vi.waitFor(() => expect(store.workspaceState().spend.get("bucket:files")).toBe(3));
+  expect(costs()[0]).toBe("/v1/workspace/spend");
+  vi.unstubAllGlobals();
+});
+
 /** One answer has what everything cost: a card's month is this month's part of it, and nothing asks per resource. */
 it("takes every card's month from the one answer, what it's without for now from its own page, and asks each product only where there is none", async () => {
   vi.useFakeTimers({ now: Date.UTC(2026, 11, 3, 12), toFake: ["Date"] });

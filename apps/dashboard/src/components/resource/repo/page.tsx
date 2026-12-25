@@ -3,7 +3,7 @@ import { GitBranch, GitCommitHorizontal, ListOrdered, RotateCw, Search, Tag, typ
 import { useRouter } from "@tanstack/react-router";
 import { cameFrom } from "@/components/repo/project-back";
 import { codeApi, type Repo } from "@/lib/code-api";
-import { canManageRepo, canWrite } from "@/lib/code-perms";
+import { canManageOwner, canManageRepo, canWrite } from "@/lib/code-perms";
 import { formatCount } from "@/lib/format-count";
 import { hostName, remoteHost } from "@/lib/hosts";
 import { UNCHECKED } from "@/lib/look";
@@ -57,7 +57,7 @@ function Page({ card, project, can }: PageProps) {
   const look = known && lookOf(known);
   const importing = repo?.import && repo.import.state !== "done" ? repo.import.state : undefined;
 
-  // Both have to say so: the project, where a viewer only looks, and the repository's own people.
+  // Its own people decide, whatever somebody is in this project.
   const writes = !!repo && can.change && viewer.status === "signed_in" && canWrite(viewer.info, repo);
   const manages = writes && canManageRepo(viewer.info, repo);
   const actions = pages
@@ -70,13 +70,13 @@ function Page({ card, project, can }: PageProps) {
       tone={look?.tone ?? "quiet"}
       onState={is ? () => void router.navigate({ href: `/${ref}/ci` }) : undefined}
       actions={actions}
-      main={repo && repo.head && !importing && <Clone repo={repo} manages={manages} info={viewer.status === "signed_in" ? viewer.info : null} />}
+      main={repo && repo.head && !importing && <Clone repo={repo} manages={manages && canManageOwner(viewer.info, repo.owner)} info={viewer.status === "signed_in" ? viewer.info : null} />}
       places={{
         overview: (
           <Heard of={all.repo} what="this repository">
             {(r) =>
               r.import && r.import.state !== "done" ? (
-                <Importing at={ref} repo={r} writes={writes} hear={all.repo.again} />
+                <Importing at={ref} repo={r} manages={manages} hear={all.repo.again} />
               ) : !r.head ? (
                 <FirstPush repo={r} />
               ) : usual.current && all.log.value && all.landed.value ? (
@@ -100,7 +100,7 @@ function Page({ card, project, can }: PageProps) {
 }
 
 /** It comes from another host, and isn't all here yet or stopped on the way. */
-function Importing({ at, repo, writes, hear }: { at: string; repo: Repo; writes: boolean; hear: () => Promise<void> }) {
+function Importing({ at, repo, manages, hear }: { at: string; repo: Repo; manages: boolean; hear: () => Promise<void> }) {
   const [state, set] = useState<{ busy?: boolean; wrong?: string }>({});
   const { state: how, commits, total, error } = repo.import!;
   const from = repo.remote ? remoteHost(repo.remote) : hostName(repo.source);
@@ -126,7 +126,7 @@ function Importing({ at, repo, writes, hear }: { at: string; repo: Repo; writes:
     <Say
       title={`The import from ${from} stopped`}
       action={
-        writes && (
+        manages && (
           <Button data-main="" disabled={state.busy} onClick={() => void again()}>
             <RotateCw />
             {state.busy ? "Starting…" : "Go on importing"}

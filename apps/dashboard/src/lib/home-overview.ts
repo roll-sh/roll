@@ -11,9 +11,7 @@ type Inventory = ReadonlyMap<string, ResourceView>;
 /** The page with every one of a kind, until its resources open pages of their own: its line goes with that page. */
 export const KIND_HOME: Partial<Record<ResourceKind, string>> = {
   postgres: "/dashboard/databases",
-  tasks: "/dashboard/tasks",
   repo: "/dashboard/code",
-  mcp_upstream: "/dashboard/access",
 };
 
 /** The order Home lists kinds in: what runs your code, then data, then messaging, then source, then the MCP servers agents reach. */

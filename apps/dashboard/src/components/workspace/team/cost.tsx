@@ -63,29 +63,23 @@ const none = <T,>(e: unknown): T[] => {
   if (e instanceof ApiError && e.status === 404) return [];
   throw e;
 };
-/** Marks each of them until one isn't taken. `went`: those that are marked now. `why`: what stopped it. */
-export async function mark(kind: ResourceKind, ids: readonly string[], to: boolean): Promise<{ went: string[]; why?: string }> {
-  const went: string[] = [];
-  let why: string | undefined;
+/** Protects it, or opens it again. Answers what stopped it. */
+export async function mark(kind: ResourceKind, id: string, to: boolean): Promise<string | undefined> {
   try {
-    for (const id of ids) {
-      await call("PATCH", one(kind, id), { protected: to });
-      went.push(id);
-    }
+    await call("PATCH", one(kind, id), { protected: to });
   } catch (e) {
     const says = e instanceof Error ? e.message : String(e);
-    why = says.charAt(0).toUpperCase() + says.slice(1);
+    return says.charAt(0).toUpperCase() + says.slice(1);
   }
   // Its own page, should it be drawn behind this.
-  for (const id of went) setKnown<object>(one(kind, id), (b) => ({ ...b, protected: to }));
-  setKnown<Branch[]>(LISTS[kind]!, (all) => all.map((b) => (went.includes(b.id) ? { ...b, protected: to } : b)));
-  return { went, why };
+  setKnown<object>(one(kind, id), (b) => ({ ...b, protected: to }));
+  setKnown<Branch[]>(LISTS[kind]!, (all) => all.map((b) => (b.id === id ? { ...b, protected: to } : b)));
 }
 
-export type Cost = { heard?: Loses & { branches: { id: string; name: string }[] }; failed: boolean; again: () => void };
+export type Cost = { heard?: Loses & { branches: { name: string }[] }; failed: boolean; again: () => void };
 /** What protecting it costs. Asked once for each `card`: who's in may be heard again while the question stands there. */
 export function useCost(card: Pick<Marked, "kind" | "ref"> | undefined, project: WorkspaceProject, people?: readonly Person[]): Cost {
-  const [now, setNow] = useState<{ reach: Reach; grids: readonly Grid[]; branches: { id: string; name: string }[] } | "failed">();
+  const [now, setNow] = useState<{ reach: Reach; grids: readonly Grid[]; branches: { name: string }[] } | "failed">();
   const [round, setRound] = useState(0);
   const { kind, ref } = card ?? {};
   useEffect(() => {
@@ -106,8 +100,8 @@ export function useCost(card: Pick<Marked, "kind" | "ref"> | undefined, project:
   return { heard, failed: now === "failed", again: () => setRound(round + 1) };
 }
 
-/** What stops, in a line each and only where there is something, and its branches to take along. */
-export function CostOf({ cost: { heard, failed, again }, kind, project, called = envName, first, else: other, too, take }: { cost: Cost; kind: ResourceKind; project: string; called?: (slug: string) => string; /** Above them. */ first?: string; /** Said where nobody loses it. */ else?: string; too: boolean; take: (too: boolean) => void }) {
+/** What stops and what stays open, in a line each and only where there is something. */
+export function CostOf({ cost: { heard, failed, again }, kind, project, called = envName, first, else: other }: { cost: Cost; kind: ResourceKind; project: string; called?: (slug: string) => string; /** Above them. */ first?: string; /** Said where nobody loses it. */ else?: string }) {
   if (failed)
     return (
       <div className="tw-cost">
@@ -133,37 +127,33 @@ export function CostOf({ cost: { heard, failed, again }, kind, project, called =
   const named = values.length > 3 ? values.slice(0, 2) : values;
   const at = (item?: string) => `/dashboard/projects/${encodeURIComponent(project)}${searchOf({ card: "secrets", item })}`;
   return (
-    <>
-      <div className="tw-cost">
-        {first && <p>{first}</p>}
-        {people.length > 0 ? (
-          <p>
-            {list(people)} {cant}{keys > 0 && `, and neither can ${keys} ${theirs === keys ? "of their keys" : some}`}.{SHARED.includes(kind) && " A password they know works until you make a new one."}
-          </p>
-        ) : (
-          (keys > 0 || other) && <p>{[keys > 0 && `${keys} ${some} ${cant}.`, other].filter(Boolean).join(" ")}</p>
-        )}
-        {values.length > 0 && (
-          <p>
-            {named.map((v, i) => (
-              <span key={v.path + v.key}>
-                {i > 0 && (i === values.length - 1 ? " and " : ", ")}
-                <Link href={at(idOf(v.path, v.key))}>{v.key}</Link> in {list(v.environments.map(called))}
-              </span>
-            ))}
-            {values.length > named.length && ` and ${values.length - named.length} more`} {values.length === 1 ? "stops" : "stop"} filling in, so the next deploy fails. Link {values.length === 1 ? "it" : "them"} again yourself in Secrets.
-          </p>
-        )}
-      </div>
-      {branches.length > 0 && (
-        <label className="tw-along">
-          <input type="checkbox" checked={too} onChange={(e) => take(e.target.checked)} />
-          <span>
-            Protect {list(branches.map((b) => b.name))} too. {branches.length > 1 ? "These branches hold copies of it and stay" : "This branch holds a copy of it and stays"} open otherwise.
-          </span>
-        </label>
+    <div className="tw-cost">
+      {first && <p>{first}</p>}
+      {people.length > 0 ? (
+        <p>
+          {list(people)} {cant}{keys > 0 && `, and neither can ${keys} ${theirs === keys ? "of their keys" : some}`}.{SHARED.includes(kind) && " A password they know works until you make a new one."}
+        </p>
+      ) : (
+        (keys > 0 || other) && <p>{[keys > 0 && `${keys} ${some} ${cant}.`, other].filter(Boolean).join(" ")}</p>
       )}
-    </>
+      {values.length > 0 && (
+        <p>
+          {named.map((v, i) => (
+            <span key={v.path + v.key}>
+              {i > 0 && (i === values.length - 1 ? " and " : ", ")}
+              <Link href={at(idOf(v.path, v.key))}>{v.key}</Link> in {list(v.environments.map(called))}
+            </span>
+          ))}
+          {values.length > named.length && ` and ${values.length - named.length} more`} {values.length === 1 ? "stops" : "stop"} filling in, so the next deploy fails. Link {values.length === 1 ? "it" : "them"} again yourself in Secrets.
+        </p>
+      )}
+      {/* Protecting it never takes a branch along. */}
+      {branches.length > 0 && (
+        <p>
+          Its {branches.length > 1 ? "branches" : "branch"} {list(branches.map((b) => b.name))} {branches.length > 1 ? "hold copies of it and stay" : "holds a copy of it and stays"} open to developers.
+        </p>
+      )}
+    </div>
   );
 }
 /** What every one of these questions says first. */

@@ -143,7 +143,6 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?:
   { label: "Storage roles", href: "/dashboard/storage/-/roles", kind: "bucket", also: "iam sts trust" },
   { label: "Storage accounts", href: "/dashboard/storage/-/accounts", kind: "bucket", runs: true },
   { label: "Storage API", href: "/dashboard/storage/-/api", kind: "bucket", also: "keys endpoint s3" },
-  { label: "Tasks", href: "/dashboard/tasks", kind: "tasks" },
 ];
 
 /** What people call a kind besides its name. */

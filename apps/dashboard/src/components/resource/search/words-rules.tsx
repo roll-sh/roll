@@ -133,7 +133,7 @@ function Uses({ name, rules }: { name: string; rules: readonly QueryRule[] }) {
         <pre tabIndex={0}>{text}</pre>
         <div>
           <CopyButton text={text} plain className="rp-place" />
-          {can.contents && (
+          {can.manage && (
             <button className="rp-place" title="It's only written there. You run it" onClick={() => write(text)}>
               <SquareTerminal />
               Write it in Console

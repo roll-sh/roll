@@ -27,3 +27,10 @@ export function canManageRepo(info: Pick<CodeInfo, "auth"> | null | undefined, r
   const c = info?.auth.caller;
   return c?.kind === "owner" && (c.owner === repo.owner || c.orgs?.[repo.owner]?.repos === "admin");
 }
+
+/** Who makes an owner's tokens: admins, the owner, and whoever manages an org (admin on its repos alone isn't it). */
+export function canManageOwner(info: Pick<CodeInfo, "auth"> | null | undefined, owner: string) {
+  if (isAdmin(info)) return true;
+  const c = info?.auth.caller;
+  return c?.kind === "owner" && (c.owner === owner || !!c.orgs?.[owner]?.manages);
+}

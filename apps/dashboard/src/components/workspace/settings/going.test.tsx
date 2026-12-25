@@ -145,6 +145,9 @@ test("a bucket goes along with files that could be locked and aren't, and not wi
 test("a card whose bucket was deleted has nothing to delete", () => {
   const old = project("shop", [["bucket", "files", { deleted: true }]]);
   expect(thingsOf(old, { projects: [old], inventory: inventory(), told: true, locked: new Map() })).toMatchObject([{ ref: "files", stays: "Isn't there any more, or you can't see it" }]);
+  // Nor does a deleted one hold the project up where the server can't say whose it was.
+  const older = project("shop", [["redis", "gone"]]);
+  expect(thingsOf(older, { projects: [older], inventory: inventory(), told: false })).toMatchObject([{ ref: "gone", stays: "Isn't there any more, or you can't see it" }]);
 });
 
 test("a bucket or a queue stays unless somebody ticks it, and its card doesn't keep the project", async () => {

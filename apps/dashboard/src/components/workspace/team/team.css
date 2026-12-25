@@ -75,10 +75,8 @@
 .tw-cost .tw-link { min-height: 0; }
 .tw-cost a { color: var(--fg); font-weight: 520; text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 3px; }
 .tw-cost a:hover { text-decoration-color: currentColor; }
-.tw-along { display: flex; gap: 9px; width: 100%; color: var(--soft); font-size: 12.5px; cursor: pointer; }
-.tw-along input { flex: none; width: 15px; height: 15px; margin-top: 1px; accent-color: var(--accent); }
 .rs-protect { display: grid; gap: 12px; }
-.rs-protect :is(.tw-cost, .tw-along) { font-size: 13px; }
+.rs-protect .tw-cost { font-size: 13px; }
 .tw-away { min-height: 24px; margin: 9px 0 0 9px; color: var(--danger); font-size: 12.5px; }
 .tw-away:hover { text-decoration: underline; text-underline-offset: 3px; }
 .tw-sure { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; margin: 11px 0 0 9px; padding-top: 10px; border-top: 1px solid var(--line); }

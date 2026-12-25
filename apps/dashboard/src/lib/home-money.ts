@@ -6,7 +6,7 @@
  * them in two parts: each product's own month of what's in a project, and what billing counts, which
  * is the only part that's known by day.
  */
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { billingApi } from "./billing-api";
 import type { ContextBilling } from "./billing-summary";
 import { EVERY_MS, ofEach, SPAN, sum } from "./home-numbers";
@@ -46,6 +46,8 @@ export interface Money {
   partly: boolean;
   /** What's in the month and not in the days, by its product's name. */
   undated: string[];
+  /** What's still on its way, and in none of the sums yet: its products, and the projects it's in. */
+  late?: { products: string[]; projects: ReadonlySet<string> };
   /** What's missing in the sums, because it couldn't be read. */
   unread: string[];
   /** The projects some of that is in. */
@@ -62,6 +64,7 @@ export const inCents = (usd: number) => Math.round(usd * 100);
 const today = () => Math.floor(Date.now() / 86_400_000);
 
 const KIND = Object.fromEntries(Object.entries(KIND_PRODUCT).map(([kind, product]) => [product, kind])) as Record<string, ResourceKind | undefined>;
+const KINDS = Object.keys(KIND_PRODUCT) as ResourceKind[];
 /** The kind of resource a product makes; none for what isn't on a canvas. */
 export const kindOfProduct = (product: string) => KIND[product];
 export const productSaid = (product: string) => (KIND[product] ? KIND_LABEL[KIND[product]] : ({ machines: "Agents' computers", packages: "Packages" }[product] ?? product));
@@ -104,7 +107,11 @@ function whoPays(accounts: ReadonlyMap<string, number>, payers: Payer[] | null, 
   return { split, whose: scope !== "personal" || !(teams || others) ? null : teams ? (others ? "you, your teams and others" : "you and your teams") : "you and others" };
 }
 
-type Months = Pick<WorkspaceState, "spend" | "forecast" | "inventory">;
+type Months = Pick<WorkspaceState, "spend" | "forecast" | "inventory" | "off" | "refused">;
+/** Whether anything in them has a bill of its own. */
+export const billable = (projects: readonly WorkspaceProject[]) => projects.some((p) => p.resources.some((r) => metered(r.kind)));
+/** Whether its month is on its way still. */
+const coming = (ws: Months, r: { kind: ResourceKind; ref: string }) => metered(r.kind) && !ws.off?.has(r.kind) && !ws.refused?.has(r.kind) && !ws.spend.has(resourceKey(r));
 const plus = (a: number | null, b: number | null) => (a === null || b === null ? null : a + b);
 /** What's in these projects, by what its own page says of the month: of all kinds, or only of some. */
 function ownMonths(ws: Months, projects: readonly WorkspaceProject[], of: (kind: ResourceKind) => boolean = () => true) {
@@ -117,8 +124,8 @@ function ownMonths(ws: Months, projects: readonly WorkspaceProject[], of: (kind:
     for (const r of p.resources) {
       if (!of(r.kind)) continue;
       const usd = ws.spend.get(resourceKey(r));
-      // Its product is off here, or not this person's to read.
-      if (usd === undefined && !metered(r.kind)) continue;
+      // Nothing is missing of what has no bill, or whose product is off here.
+      if (ws.off?.has(r.kind) || (usd === undefined && !metered(r.kind))) continue;
       if (usd != null) {
         cells.push({ account: p.owner ?? "", project: p.id, product: KIND_PRODUCT[r.kind], cents: inCents(usd) });
         ends = plus(ends, monthEnds(usd, now, ws.inventory.get(resourceKey(r))?.capped ? usd : (ws.forecast?.get(resourceKey(r)) ?? null)));
@@ -131,7 +138,7 @@ function ownMonths(ws: Months, projects: readonly WorkspaceProject[], of: (kind:
 }
 
 /** From the one answer: this month's part of its days, and the last 30 of them. `own`: what it's without for now. */
-export function moneyByDay(spend: SpendDays, scope: Scope, label: Label, own?: ReturnType<typeof ownMonths>): Money {
+export function moneyByDay(spend: SpendDays, scope: Scope, label: Label, own?: ReturnType<typeof ownMonths>, off?: ReadonlySet<ResourceKind>): Money {
   const rows = spend.rows.filter((r) => scope === "personal" || r.account === scope);
   const from = monthIn(spend);
   // By what each is called: everybody whose name isn't known is one line, "Others".
@@ -152,8 +159,8 @@ export function moneyByDay(spend: SpendDays, scope: Scope, label: Label, own?: R
     ...whoPays(all.accounts, payers, scope, label),
     partly: false,
     undated: [...new Set(own?.cells.flatMap((c) => (c.cents ? [productSaid(c.product)] : [])))],
-    // What nobody is billed for isn't missing.
-    unread: [...spend.unread.filter((p) => !KIND[p] || (metered(KIND[p]) && !(own && alone(KIND[p])))).map(productSaid), ...(own?.unread ?? [])],
+    // What nobody is billed for isn't missing, nor a product that's off here.
+    unread: [...spend.unread.filter((p) => !KIND[p] || (metered(KIND[p]) && !off?.has(KIND[p]) && !(own && alone(KIND[p])))).map(productSaid), ...(own?.unread ?? [])],
     unsure: own?.unsure ?? new Set(),
   };
 }
@@ -166,45 +173,53 @@ export interface Billed {
   month: number;
 }
 const COMPUTERS = "agents' computers";
+type Bills = readonly (Billed | string)[] | null | "lost";
+const known = (billed: Bills) => (billed && billed !== "lost" ? billed.filter((b) => typeof b !== "string") : null);
+/** What the chart shows. */
+export type ByDay = Pick<Money, "payers" | "whose" | "partly" | "undated">;
+/** All there is by day on a server without the one answer: what billing counts. It's known before what each product says of its month is. */
+export function billedByDay(billed: Bills, scope: Scope, label: Label): ByDay {
+  const all = known(billed);
+  const payers = all && paid(all.map(({ account, label, days }) => ({ account, label, days, cents: inCents(sum(days)) })));
+  return { payers, whose: whoPays(new Map(payers?.map((p) => [p.account, p.cents])), payers, scope, label).whose, partly: true, undated: [] };
+}
 /** From its two parts, on a server without the one answer. `billed`: null where billing is off, `lost` when none of it could be read; one account that couldn't be is only its name. */
-export function moneyInParts(ws: Months, projects: readonly WorkspaceProject[], billed: readonly (Billed | string)[] | null | "lost", scope: Scope, label: Label): Money {
-  const { cells, unread, unsure, ends: end } = ownMonths(ws, projects);
+export function moneyInParts(ws: Months, projects: readonly WorkspaceProject[], billed: Bills, scope: Scope, label: Label): Money {
+  const waits = projects.flatMap((p) => p.resources.flatMap((r) => (coming(ws, r) ? [{ project: p.id, product: KIND_PRODUCT[r.kind], key: resourceKey(r) }] : [])));
+  const late = new Set(waits.map((w) => w.key));
+  const { cells, unread, unsure, ends: end } = ownMonths(ws, late.size ? projects.map((p) => ({ ...p, resources: p.resources.filter((r) => !late.has(resourceKey(r))) })) : projects);
   let ends = end;
-  const inProjects = cells.some((c) => c.cents > 0);
   const all = billed === "lost" ? null : billed;
   if (billed === "lost") unread.push(COMPUTERS);
-  const known = all?.filter((b) => typeof b !== "string");
-  for (const b of known ?? []) {
+  for (const b of known(billed) ?? []) {
     cells.push({ account: b.account, project: null, product: "machines", cents: inCents(b.month) });
     // Billing says what was used, not where the month ends.
     if (b.month) ends = null;
   }
   for (const b of all ?? []) if (typeof b === "string") unread.push(b === "You" ? `your ${COMPUTERS}` : `${b}'s ${COMPUTERS}`);
   const sums = added(cells);
-  const payers = known ? paid(known.map(({ account, label, days }) => ({ account, label, days, cents: inCents(sum(days)) }))) : null;
+  const byDay = billedByDay(billed, scope, label);
   return {
     ...sums,
     ends: ends === null ? null : inCents(ends),
-    payers,
-    ...whoPays(sums.accounts, payers, scope, label),
-    partly: inProjects,
-    undated: [],
+    ...byDay,
+    ...whoPays(sums.accounts, byDay.payers, scope, label),
+    late: waits.length ? { products: [...new Set<string>(waits.map((w) => w.product))], projects: new Set(waits.map((w) => w.project)) } : undefined,
     unread,
     unsure,
   };
 }
 
 /** Whether something's month is still on its way, of what isn't in the one answer. */
-const reading = (ws: WorkspaceState, projects: readonly WorkspaceProject[]) =>
-  projects.some((p) => p.resources.some((r) => metered(r.kind) && askedAlone(ws.days ?? null)(r.kind) && !ws.off?.has(r.kind) && !ws.refused?.has(r.kind) && !ws.spend.has(resourceKey(r))));
+const reading = (ws: WorkspaceState, projects: readonly WorkspaceProject[]) => projects.some((p) => p.resources.some((r) => askedAlone(ws.days ?? null)(r.kind) && coming(ws, r)));
 
 /** One project's part of the month, as Home says it. Undefined until all of it is known, `lost` when it couldn't be read. `unread` isn't in it. */
 export function moneyOf(ws: WorkspaceState, project: WorkspaceProject): { cents: number; ends: number | null; unread: string[] } | "lost" | undefined {
   if (ws.days) {
-    if (reading(ws, [project])) return undefined;
+    if (ws.status !== "ready" || reading(ws, [project])) return undefined;
     const inIt = new Set<string>(project.resources.map((r) => KIND_PRODUCT[r.kind]));
     const of = { ...ws.days, rows: ws.days.rows.filter((r) => r.project === project.id), unread: ws.days.unread.filter((product) => inIt.has(product)) };
-    const { month, ends, unread } = moneyByDay(of, "personal", (account) => account, ownMonths(ws, [project], askedAlone(of)));
+    const { month, ends, unread } = moneyByDay(of, "personal", (account) => account, ownMonths(ws, [project], askedAlone(of)), ws.off);
     return { cents: month, ends, unread };
   }
   if (ws.days === undefined) return ws.daysFailed ? "lost" : undefined;
@@ -226,10 +241,11 @@ type Of = {
   me: string | null;
   billing: ContextBilling;
 };
-/** Null when there's nothing to say of money here at all. `lost`: what's by day couldn't be read. */
-export function useMoney({ ws, projects, scope, account, orgs, owners, me, billing }: Of): Pick<Heard<Money | null>, "value" | "at" | "again"> & { lost: boolean } {
+/** Null when there's nothing to say of money here at all. `byDay`: the chart's, which can be here before the rest. `lost`: it couldn't be read. */
+export function useMoney({ ws, projects, scope, account, orgs, owners, me, billing }: Of): Pick<Heard<Money | null>, "value" | "at" | "again"> & { byDay: ByDay | null | undefined; lost: boolean } {
   const { days } = ws;
-  const on = days === null && billing.status !== "loading" && !(billing.status === "none" && billing.why === "off");
+  // Not after billing has said that it's on: where it's off, this says so too.
+  const on = days === null && !(billing.status === "none" && billing.why === "off");
   const parts = useKnown<(Billed | string)[] | null>(owners.length && on ? `home/billed ${owners.join()}|${me ?? ""}` : null, {
     every: EVERY_MS,
     read: async () => {
@@ -243,24 +259,29 @@ export function useMoney({ ws, projects, scope, account, orgs, owners, me, billi
     },
   });
   const failed = !!parts.error && parts.value === undefined;
+  const billed: Bills | undefined = failed ? "lost" : !on ? null : parts.value;
+  const label = useCallback<Label>((a) => (a === account ? "You" : (orgs.find((o) => o.id === a)?.name ?? OTHERS)), [account, orgs]);
   const value = useMemo(() => {
-    const label: Label = (a) => (a === account ? "You" : (orgs.find((o) => o.id === a)?.name ?? OTHERS));
     if (days) {
-      if (reading(ws, projects)) return undefined;
+      if (ws.status !== "ready" || reading(ws, projects)) return undefined;
       const [alone, placed] = [askedAlone(days), placedIn(ws.projects)];
       const own = ownMonths(ws, projects, alone);
       // What's in no project has no card to ask for.
       const loose = new Set(scope === "personal" ? [...ws.inventory.values()].flatMap((v) => (alone(v.kind) && !v.parent && !placed.has(resourceKey(v)) ? [KIND_LABEL[v.kind]] : [])) : []);
-      return moneyByDay(days, scope, label, { ...own, unread: loose.size ? [...own.unread, `${[...loose].join(" and ")} outside your projects`] : own.unread });
+      return moneyByDay(days, scope, label, { ...own, unread: loose.size ? [...own.unread, `${[...loose].join(" and ")} outside your projects`] : own.unread }, ws.off);
     }
-    if (days === undefined || ws.status !== "ready" || billing.status === "loading" || (on && parts.value === undefined && !failed)) return undefined;
-    // All at once: a total that counts up says something else every time.
-    if (reading(ws, projects)) return undefined;
-    return moneyInParts(ws, projects, on ? (failed ? "lost" : parts.value!) : null, scope, label);
+    if (days === undefined || ws.status !== "ready" || billed === undefined) return undefined;
+    return moneyInParts(ws, projects, billed, scope, label);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `projects` is made anew each time from `ws.projects` and the scope
-  }, [days, scope, account, orgs, ws, billing.status, on, parts.value, failed]);
+  }, [days, scope, label, ws, billed]);
+  const byDay = useMemo(() => {
+    if (days === null) return billed !== undefined && owners.length > 0 ? billedByDay(billed, scope, label) : undefined;
+    // With nothing left to ask a product for, the days are all there is to it.
+    return days && !KINDS.some(askedAlone(days)) ? moneyByDay(days, scope, label) : value;
+  }, [days, value, billed, owners.length, scope, label]);
   return {
-    value: value && (value.month || value.payers?.length || value.unread.length) ? value : value && null,
+    value: value && (value.month || value.payers?.length || value.unread.length || value.late) ? value : value && null,
+    byDay,
     at: days ? (days.start + DAYS) * 86_400_000 : parts.at,
     again: () => (failed ? parts.again() : loadSpend(true)),
     lost: failed || (days === undefined && !!ws.daysFailed),

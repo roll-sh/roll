@@ -110,13 +110,15 @@ export const Opened = memo(function Opened({ id, up, closing, still, drawn, done
     if (had.current !== drawn) at.current.seen = 0;
     had.current = drawn;
     if (!up) return;
+    // Its last frame out hid it. Opened again right then, it was never told that it's back.
+    if (!closing) delete page.dataset.off;
     const card = cardOf(id);
     if (still || !card) {
       at.current = rest;
       if (closing) done();
       return;
     }
-    if (at.current.move === to && at.current.seen === to) return;
+    if (at.current.move === to && at.current.seen === to) return closing ? done() : undefined;
     const way = closing ? "out" : "in";
     page.dataset.moving = way;
     const effect = measure(page, card, drawn, last.current);

@@ -6,7 +6,7 @@ Serverless infrastructure for everything.
 
 ```
 apps/
-  dashboard/        TanStack Start app — marketing site (/, /products, /products/<product>, /brand), dashboard (/dashboard, /dashboard/code, /dashboard/databases, /dashboard/tasks, /dashboard/storage, /dashboard/nosql), public repo pages (/<owner>/<repo>)
+  dashboard/        TanStack Start app — marketing site (/, /products, /products/<product>, /brand), dashboard (/dashboard, /dashboard/code, /dashboard/databases, /dashboard/storage, /dashboard/nosql), public repo pages (/<owner>/<repo>)
 packages/
   brand/            @roll/brand — logo geometry, animation engine, React components, SVG assets
   tasks/            @roll/tasks — TypeScript SDK: client, pull consumer, signature verification, workflows
@@ -571,7 +571,7 @@ roll tasks send user.signup '{"id":7}'
 roll tasks messages · dlq · queues · topics · functions · runs · usage
 ```
 
-The dashboard is at `/dashboard/tasks`, the TypeScript SDK is `@roll/tasks` (`packages/tasks`), and
+In the dashboard its card on a project's canvas opens it, the TypeScript SDK is `@roll/tasks` (`packages/tasks`), and
 the CLI is `roll tasks …` (`ROLL_TASKS_URL`, `ROLL_TASKS_TOKEN`).
 
 What it does:

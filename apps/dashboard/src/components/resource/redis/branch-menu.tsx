@@ -50,7 +50,7 @@ export function Asleep({ children }: { children: string }) {
 
 /** Names a branch where it's made. */
 export function Naming({ from, says, done }: { from: string; says: string; done: () => void }) {
-  const { create, draft } = useRedis();
+  const { create, db, draft } = useRedis();
   const [value, type] = useState("");
   const [making, make] = useState(false);
   const [no, say] = useState<Refusal>();
@@ -97,6 +97,7 @@ export function Naming({ from, says, done }: { from: string; says: string; done:
         Cancel
       </button>
       <p className="rd-quiet">{says}</p>
+      {db.protected && <p>{from} is protected, but a new branch isn&apos;t. Developers get the branch&apos;s password, and with it everything the branch holds.</p>}
       {no && <Refused {...no} />}
     </form>
   );

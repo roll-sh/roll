@@ -268,7 +268,7 @@ export async function loadSpend(again = false) {
   const placed = state.projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => alone(r.kind) && !state.off?.has(r.kind) && !state.refused?.has(r.kind) && (again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)))));
   await Promise.all(
     placed.map(async (r) => {
-      const v = await spentThisMonth(r.kind, r.ref, month, r.project).catch(() => null);
+      const v = await spentThisMonth(r.kind, r.ref, month, r.project, !state.days).catch(() => null);
       arrivedSpend.set(resourceKey(r), v);
       spendFlush ??= setTimeout(flushSpend, 50);
     }),
@@ -311,6 +311,7 @@ export function loadWorkspace(): Promise<void> {
       const staged = Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
       set({ status: "ready", error: undefined, projects, early: undefined, ended: undefined, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set(), off: inv.off, staged });
       for (const [id, list] of Object.entries(staged)) for (const s of list) if (s.lost && s.phase === "staged" && [...inv.views.values()].some((v) => v.kind === s.kind && v.name === s.name)) void workspace.deploy(id, s.id);
+      // What it all cost comes after what there is: nobody waits for a cost to see their projects.
       void loadSpend();
       if (listeners.size) follow();
     } catch (e) {

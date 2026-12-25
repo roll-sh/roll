@@ -22,9 +22,9 @@ export const askHref = (a: Approval) => answerHref(a, opens);
 /** What waits for this person right now in all their projects, which Home names. */
 export const useCounted = () => useWaiting().requests;
 
-/** Whether a request is about this project: a role in it, its own settings and secrets, or something on its canvas. */
+/** Whether a request is about this project: a role in it, its own settings and secrets, something on its canvas or something new there. */
 const isOf = (a: Approval, project: string, all: readonly WorkspaceProject[]) =>
-  a.resource === project || !!all.find((p) => p.id === project)?.resources.some((r) => r.ref === a.resource && KIND_PRODUCT[r.kind] === a.product);
+  a.resource === project || a.resource === `new in ${project}` || !!all.find((p) => p.id === project)?.resources.some((r) => r.ref === a.resource && KIND_PRODUCT[r.kind] === a.product);
 
 /** The browser says that a new one waits while roll is in the background, when it was allowed to (the approvals page asks). */
 function useNotices({ requests, known, again }: ReturnType<typeof useWaiting>) {

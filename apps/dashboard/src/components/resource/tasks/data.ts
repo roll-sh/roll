@@ -119,6 +119,9 @@ export type Letter = {
   held?: number;
   retries: number;
   timeout: number;
+  backoff: Message["backoff"];
+  /** How often it was held back since its last try: by a limit, or by the one before it in its group. */
+  kept: number;
   size: number;
   type?: string;
   schedule?: string;
@@ -150,6 +153,8 @@ const letterOf = (m: Message): Letter => ({
   held: m.held_until,
   retries: m.retries,
   timeout: m.timeout_ms,
+  backoff: m.backoff,
+  kept: m.deferrals,
   size: m.body_size,
   type: m.content_type,
   schedule: m.schedule_id,
@@ -250,6 +255,12 @@ export function dropDead(base: string, gone: ReadonlySet<string>) {
 export type Signed = { made?: number; runs?: number; changed?: number; again: boolean };
 export const useSigned = (base: string) => useKnown<Signed>(`${base}/stats?signing`, { every: 30_000, read: () => callQuiet<Stats>(`${base}/stats`).then((s) => ({ made: s.signing?.made_at, runs: s.nodes.length ? Math.max(...s.nodes.map((n) => n.started_at)) : undefined, changed: s.signing?.changed_at ?? undefined, again: !!s.signing?.again })) });
 export const useQueues = (base: string | null, every = 10_000) => useKnown<Queue[]>(base && `${base}/queues`, { every });
+/** Whether a function is paused: itself, or only its queue, which somebody did by hand. */
+export function usePaused() {
+  const { base } = useTasks();
+  const held = new Set(useQueues(base).value?.flatMap((q) => (q.paused && q.name.startsWith("fn:") ? [q.name.slice(3)] : [])));
+  return (f: Pick<Fn, "id" | "paused">) => (f.paused ? "itself" : held.has(f.id) ? "queue" : undefined);
+}
 /** Their addresses by their host, as everywhere. */
 export const useTopics = (base: string) => useKnown<Topic[]>(`${base}/topics`, { every: 30_000, read: () => callQuiet<Topic[]>(`${base}/topics`).then((all) => all.map((t) => ({ ...t, endpoints: t.endpoints.map((e) => ({ ...e, url: plain(e.url) })) }))) });
 /** The server itself: what it's called and whether it's protected. */
@@ -271,8 +282,8 @@ export async function change(server: TasksServer, to: Partial<Pick<TasksServer, 
   workspace.refreshViews([tasksServer(now)]);
   if (to.protected !== undefined) await who();
 }
-export type Source = Pick<App, "id" | "url" | "synced_at"> & { functions: number };
-export const useApps = (base: string) => useKnown<Source[]>(`${base}/apps`, { every: 30_000, read: () => callQuiet<App[]>(`${base}/apps`).then((all) => all.map((a) => ({ id: a.id, url: plain(a.url), synced_at: a.synced_at, functions: a.functions.length }))) });
+export type Source = Pick<App, "id" | "url" | "synced_at" | "sdk"> & { functions: number };
+export const useApps = (base: string) => useKnown<Source[]>(`${base}/apps`, { every: 30_000, read: () => callQuiet<App[]>(`${base}/apps`).then((all) => all.map((a) => ({ id: a.id, url: plain(a.url), synced_at: a.synced_at, sdk: a.sdk, functions: a.functions.length }))) });
 /** Without the hash that comes with each. */
 export type Key = Omit<ApiKey, "hash">;
 export const useKeys = (base: string | null) => useKnown<Key[]>(base && `${base}/api-keys`, { every: 30_000, read: () => callQuiet<ApiKey[]>(`${base}/api-keys`).then((all) => all.map(({ hash: _, ...key }) => key)) });
@@ -321,8 +332,8 @@ export function useDays(base: string, span: Span, made?: number): Heard<Series> 
       const { period, daily } = await callQuiet<UsageReport>(path);
       const of = new Map(daily.map((d) => [d.day, d.usage]));
       const days = Array.from({ length: period.days }, (_, i) => of.get(period.start_day + i));
-      const each = (key: "runs" | "steps" | "events" | "published" | "delivered" | "failed_attempts" | "dead") => days.map((u) => (u?.[key] ?? 0) / day);
-      const series = { runs: each("runs"), steps: each("steps"), events: each("events"), messages: each("published"), delivered: each("delivered"), failed_tries: each("failed_attempts"), given_up: each("dead") };
+      const each = (key: "runs" | "steps" | "events" | "published" | "deliveries" | "delivered" | "failed_attempts" | "dead" | "bytes_in" | "bytes_out") => days.map((u) => (u?.[key] ?? 0) / day);
+      const series = { runs: each("runs"), steps: each("steps"), events: each("events"), messages: each("published"), delivered: each("delivered"), failed_tries: each("failed_attempts"), given_up: each("dead"), tries: each("deliveries"), came: each("bytes_in"), went: each("bytes_out") };
       const totals = Object.fromEntries(Object.entries(series).map(([k, v]) => [k, Math.round(v.reduce((a, n) => a + n, 0) * day)]));
       return { range: span, step_s: day, from: period.start_day * day, to: (period.end_day + 1) * day, awake: days.map(() => 1), series, totals };
     },

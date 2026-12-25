@@ -4,12 +4,14 @@ import { confirmAction } from "@/components/confirm-dialog";
 import { saving, setKnown } from "@/lib/known";
 import { showNotice } from "@/lib/notice";
 import { call } from "@/lib/roll-api";
+import type { Queue } from "@/lib/tasks-api";
 import { usePageAddress } from "../address";
 import { Beside } from "../beside";
 import { useOpenCard } from "../open";
 import { AskAdmins } from "../people";
 import { Button } from "../states";
-import { failing, over, useTasks, type Fn } from "./data";
+import { failing, over, usePaused, useQueues, useTasks, type Fn } from "./data";
+import { useQueue } from "./messages";
 import { Strip, To } from "./overview";
 import { Find } from "./pick";
 import { Fact } from "./run";
@@ -18,16 +20,33 @@ import { rulesOf, said, since, startOf, stopOf } from "./words";
 
 function usePause() {
   const { base, act, functions } = useTasks();
+  const queues = useQueues(base);
+  const { pause: hold } = useQueue();
+  const paused = usePaused();
   const list = `${base}/functions`;
-  const show = (id: string, paused: boolean) => setKnown<Fn[]>(list, (all) => all.map((f) => (f.id === id ? { ...f, paused } : f)));
+  // Its queue is paused and resumed with it.
+  const show = (id: string, paused: boolean) => {
+    setKnown<Fn[]>(list, (all) => all.map((f) => (f.id === id ? { ...f, paused } : f)));
+    setKnown<Queue[]>(`${base}/queues`, (all) => all.map((q) => (q.name === `fn:${id}` ? { ...q, paused } : q)));
+  };
   const pause = async (id: string, paused: boolean, undone = false) => {
     show(id, paused);
     if (!(await act(id, `${id} wasn't ${paused ? "paused" : "resumed"}`, () => saving(list, () => call("POST", `${list}/${encodeURIComponent(id)}/${paused ? "pause" : "resume"}`))))) return show(id, !paused);
     void functions.again();
-    showNotice({ text: paused ? `${id} is paused. New runs wait, and those already running go on.` : `${id} is on again`, action: undone ? undefined : { label: "Undo", run: () => void pause(id, !paused, true) } });
+    void queues.again();
+    showNotice({ text: paused ? `${id} is paused. Its runs wait, and events and the schedules in its code don't start new ones.` : `${id} is on again`, action: undone ? undefined : { label: "Undo", run: () => void pause(id, !paused, true) } });
   };
-  return pause;
+  /** Paused, its button resumes what is: a queue that was paused by hand alone, or the whole function. */
+  const toggle = (f: Fn) => {
+    const own = paused(f) === "queue" && queues.value?.find((q) => q.name === `fn:${f.id}`);
+    void (own ? hold(own, false) : pause(f.id, !f.paused));
+  };
+  return { paused, toggle };
 }
+const meanwhile = "Events and the schedules in its code don't start it, and what comes meanwhile isn't made up for. Runs that aren't over wait, and so do new ones started by hand or by another schedule.";
+const onlyQueue = "Only its queue is. Events and schedules still start runs, and all of them wait.";
+/** Time goes on for a run that waits. */
+const limited = ({ timeouts: t }: Fn) => (t?.start_ms || t?.finish_ms ? " A time limit in its code still counts, and ends them." : "");
 
 /** Everything the apps brought, those that fail first. */
 export function Functions() {
@@ -35,7 +54,7 @@ export function Functions() {
   const { can } = useOpenCard();
   const { asked } = usePageAddress();
   const [term, find] = useState("");
-  const pause = usePause();
+  const { paused, toggle } = usePause();
   const word = term.trim().toLowerCase();
   const of = latest.value?.of ?? {};
   const list = fns.filter((f) => !word || `${f.id} ${startOf(f)} ${f.app_id}`.toLowerCase().includes(word)).sort((a, b) => Number(!!failing(b)) - Number(!!failing(a)) || a.id.localeCompare(b.id));
@@ -52,17 +71,17 @@ export function Functions() {
           {list.map((f) => {
             const [last] = of[f.id] ?? [];
             return (
-              <li key={f.id} data-off={f.paused || undefined} data-here={asked.item === f.id || undefined}>
+              <li key={f.id} data-off={!!paused(f) || undefined} data-here={asked.item === f.id || undefined}>
                 <To className="tk-fn" change={{ item: f.id }} aria-current={asked.item === f.id || undefined}>
                   <strong>{f.id}</strong>
                   <span>{startOf(f)}</span>
                 </To>
                 <span>{f.app_id}</span>
-                <span data-bad={failing(f) ? "" : undefined}>{f.paused ? "Paused" : failing(f) ? stopOf(f.last?.stopped, false, false) : last && !over(last) ? said[last.status] : f.last ? `Ran ${since(f.last.at)}` : ""}</span>
+                <span data-bad={failing(f) ? "" : undefined}>{paused(f) ? "Paused" : failing(f) ? stopOf(f.last?.stopped, false, false) : last && !over(last) ? said[last.status] : f.last ? `Ran ${since(f.last.at)}` : ""}</span>
                 {can.change && (
                   <span className="tk-does">
-                    <button className="rp-place" disabled={busy === f.id} onClick={() => void pause(f.id, !f.paused)}>
-                      {f.paused ? "Resume" : "Pause"}
+                    <button className="rp-place" disabled={busy === f.id || busy === `fn:${f.id}`} onClick={() => toggle(f)}>
+                      {paused(f) ? "Resume" : "Pause"}
                     </button>
                   </span>
                 )}
@@ -81,8 +100,9 @@ export function OneFunction({ id }: { id: string }) {
   const { base, fns, latest, act, busy, begin } = useTasks();
   const { can } = useOpenCard();
   const { go } = usePageAddress();
-  const pause = usePause();
+  const { paused, toggle } = usePause();
   const f = fns.find((x) => x.id === id);
+  const off = f && paused(f);
   const runs = latest.value?.of[id] ?? [];
   const stop = async () => {
     if (!(await confirmAction(`Cancel every run of ${id} that isn't over? Those that wait, too. What they did stays done, and the rest never happens.`, { action: "Cancel them all", keep: "Go back" }))) return;
@@ -131,7 +151,7 @@ export function OneFunction({ id }: { id: string }) {
               <Fact name="Starts">{startOf(f)}</Fact>
               <Fact name="App">{f.app_id}</Fact>
               {f.url && <Fact name="Address">{f.url.replace(/^https?:\/\//, "")}</Fact>}
-              {f.paused && <Fact name="Paused">New runs wait until it&apos;s on again. Those already running go on.</Fact>}
+              {off && <Fact name="Paused">{(off === "queue" ? onlyQueue : meanwhile) + limited(f)}</Fact>}
             </dl>
             <div>
               <h3>What its code says</h3>
@@ -143,9 +163,9 @@ export function OneFunction({ id }: { id: string }) {
             </div>
             {can.change && (
               <div className="tk-decide tk-row">
-                <Button disabled={busy === id} onClick={() => void pause(id, !f.paused)}>
-                  {f.paused ? <Play /> : <Pause />}
-                  {f.paused ? "Resume" : "Pause"}
+                <Button disabled={busy === id || busy === `fn:${id}`} onClick={() => toggle(f)}>
+                  {off ? <Play /> : <Pause />}
+                  {off ? "Resume" : "Pause"}
                 </Button>
                 {can.manage && (
                   <Button data-danger="" disabled={busy === id} onClick={() => void stop()}>

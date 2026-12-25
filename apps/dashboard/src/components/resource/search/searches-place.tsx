@@ -209,7 +209,7 @@ function Kept({ a, list, words, one, open, index }: { a: SearchAnalytics; list: 
         {!rows.length && <p>{emptyOf(list, a)}</p>}
         {list === "low_ctr" && !clicks && (
           <Folded title="What to send">
-            <Picked index={index ?? a.indices[0]} write={can.contents ? write : undefined} />
+            <Picked index={index ?? a.indices[0]} write={can.manage ? write : undefined} />
           </Folded>
         )}
         <p className="se-under-words">
@@ -340,10 +340,12 @@ function One({ row: r, clicks, index, all, pin, close }: { row: QueryRow; clicks
         )}
       </dl>
       <div className="ns-doing">
-        <Button title="It's only written there. You run it" onClick={() => write(searchFor(index ?? all.join(","), r.query))}>
-          <SquareTerminal />
-          Write the search in Console
-        </Button>
+        {can.manage && (
+          <Button title="It's only written there. You run it" onClick={() => write(searchFor(index ?? all.join(","), r.query))}>
+            <SquareTerminal />
+            Write the search in Console
+          </Button>
+        )}
         {can.change && c.flavor === "elasticsearch" && (
           <Button onClick={pin}>
             <Pin />

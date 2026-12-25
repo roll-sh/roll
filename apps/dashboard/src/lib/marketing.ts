@@ -436,7 +436,7 @@ export const PRODUCTS: Product[] = [
         ],
       },
     ],
-    dashboard: "/dashboard/tasks",
+    dashboard: "/dashboard",
     status: "Delivery is at least once.",
   },
   {

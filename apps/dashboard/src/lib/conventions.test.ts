@@ -249,6 +249,7 @@ const NOT_IN_PALETTE: Record<string, string> = {
   "/dashboard/redis": "a list's old address, which only leads on",
   "/dashboard/queues": "a list's old address, which only leads on",
   "/dashboard/apps": "a list's old address, which only leads on",
+  "/dashboard/tasks": "Tasks' old address, which only leads on",
   "/dashboard/deploy": "a Deploy to roll button's landing: it needs the repository it deploys",
   "/dashboard/storage": "an IAM user's buckets, after their sign-in: everybody else is led on",
   "/dashboard/storage/-/signin": "an IAM user's sign-in form, from Storage",
