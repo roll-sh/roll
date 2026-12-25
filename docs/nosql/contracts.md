@@ -212,12 +212,12 @@ frozen it before, so:
 GET    /v1/nosql                                  info: version, endpoints, dialects, defaults, pricing, memory (budgets and use)
 GET    /v1/nosql/databases                        list
 POST   /v1/nosql/databases                        {name, dialect?, datacenter?, rack?, cluster_name?, settings?, durability?, idle_timeout?, history_retention?, read_only?, expires_at?, masking?}
-GET    /v1/nosql/databases/{id}                   detail: endpoints, credentials, state, parent, settings
+GET    /v1/nosql/databases/{id}                   detail: endpoints, credentials, state (running | idle | closed), closed (why it can't be opened, or null), parent, settings
 PATCH  /v1/nosql/databases/{id}                   settings, idle_timeout, durability, history_retention, masking, read_only, expires_at
 DELETE /v1/nosql/databases/{id}
-POST   /v1/nosql/databases/{id}/branches          {name, at?, schema_only?, expires_at?, read_only?}
+POST   /v1/nosql/databases/{id}/branches          {name, at?, schema_only?, expires_at?, read_only?}   schema_only: schema, roles and grants; never a row, also not in its history
 POST   /v1/nosql/databases/{id}/reset             {at?}   re-branch from parent, keep id/endpoint/credentials
-POST   /v1/nosql/databases/{id}/restore           {at}    in place; the replaced state is archived
+POST   /v1/nosql/databases/{id}/restore           {at}    in place; the replaced state is archived. Roles come back as they were then, except the initial superuser's password: it stays the one of now, as in a branch or a reset with at
 GET    /v1/nosql/databases/{id}/diff              schema diff against the parent (CQL)
 POST   /v1/nosql/databases/{id}/imports           {from: "cql://…" | "s3://…" | "file:///…", keyspaces?, every?}
 GET    /v1/nosql/databases/{id}/imports

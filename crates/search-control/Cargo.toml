@@ -63,6 +63,8 @@ rsa.workspace = true
 tracing-subscriber.workspace = true
 tempfile.workspace = true
 futures-util.workspace = true
+# Object storage that holds a request up (tests/cluster.rs).
+object_store.workspace = true
 # The OTLP gRPC flow test's HTTP/2 client (cleartext, prior knowledge).
 hyper.workspace = true
 hyper-util.workspace = true

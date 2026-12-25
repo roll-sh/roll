@@ -6,6 +6,8 @@ import {
   formatTime,
   rel,
   tasks,
+  TasksApiError,
+  type AppElsewhere,
   type FunctionDef,
   type PendingOp,
   type Run,
@@ -68,6 +70,24 @@ export function FunctionsTab() {
   );
 }
 
+/** A copy of an app says the same id: whoever adds it is asked before it takes the place of the one people use. */
+async function addApp(url: string) {
+  try {
+    return await tasks.syncApp(url);
+  } catch (e) {
+    const it = e instanceof TasksApiError ? (e.body as AppElsewhere | undefined) : undefined;
+    if (it?.code !== "app_elsewhere") throw e;
+    const lost = [
+      it.schedules.length > 0 && `These schedules go: ${it.schedules.map((s) => `${s.function} (${s.cron}${s.tz ? ` ${s.tz}` : ""})`).join(", ")}.`,
+      it.functions.length > 0 && `These functions stop: ${it.functions.join(", ")}.`,
+    ].filter(Boolean);
+    const host = (u: string) => u.replace(/^https?:\/\//, "");
+    const where = it.from === it.to ? `${it.id} is at another path of ${host(it.from)} today. Move it?` : `${it.id} is at ${host(it.from)} today. Move it to ${host(it.to)}?`;
+    if (!(await confirmAction([where, "Its functions run there from then on.", ...lost].join(" "), { action: "Move it", danger: lost.length > 0 }))) return;
+    return tasks.syncApp(url, true);
+  }
+}
+
 function Apps() {
   const { run, busy } = useActions();
   const apps = usePoll(() => tasks.apps(), 10_000);
@@ -123,7 +143,7 @@ function Apps() {
         className="mt-auto flex items-center gap-2 border-t border-line px-5 py-3"
         onSubmit={async (e) => {
           e.preventDefault();
-          if (url.trim() && (await act("sync", () => tasks.syncApp(url.trim()))) !== undefined) setUrl("");
+          if (url.trim() && (await act("sync", () => addApp(url.trim()))) !== undefined) setUrl("");
         }}
       >
         <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://app.example.com/api/roll" className={`${input} min-w-0 flex-1 font-mono text-[12px]`} />

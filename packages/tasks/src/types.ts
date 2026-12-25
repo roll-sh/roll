@@ -236,6 +236,10 @@ export interface Message {
   createdAt: number;
   updatedAt: number;
   attempts: number;
+  /** The attempts (by number) roll cut short, moving to another server. They use up no retry. */
+  cut?: number[];
+  /** It waits behind a call roll cut short, in its group or under a limit, at least until that one is sent again. Only for a single message or a single run's. */
+  heldUntil?: number;
   retries: number;
   backoff: Backoff;
   timeoutMs: number;
@@ -267,6 +271,8 @@ export interface Attempt {
   error?: string;
   response?: string;
   nextAt?: number;
+  /** roll moved to another server during the call. Not a failure: it's sent again at `nextAt`. */
+  cut?: boolean;
 }
 
 export interface MessageDetail extends Message {
@@ -379,7 +385,15 @@ export interface StepRecord {
   error?: unknown;
   at: number;
   attempts: number;
+  /** Carried over from the run this one goes on from: it didn't run again. */
+  kept?: boolean;
 }
+
+/** Where a failed run stopped: a step, its app (no usable answer), or the code between steps. */
+export type Stopped =
+  | { at: "step"; id: string; name?: string; tries: number }
+  | { at: "app"; status?: number; tries: number }
+  | { at: "code"; after: number };
 
 export interface Run<O = unknown> {
   id: string;
@@ -390,6 +404,11 @@ export interface Run<O = unknown> {
   events: { id: string; name: string; data: unknown; user: unknown; ts: number }[];
   output?: O;
   error?: { name?: string; message?: string; [k: string]: unknown };
+  stopped?: Stopped;
+  /** The failed run this one goes on from, or starts over. */
+  retryOf?: string;
+  /** The run that took this failed one's place. */
+  replacedBy?: string;
   createdAt: number;
   startedAt?: number;
   endedAt?: number;
@@ -428,6 +447,8 @@ export interface FunctionInfo {
   appId?: string;
   url?: string;
   stats?: QueueStats;
+  /** The last run that completed, or failed with nothing in its place. */
+  last?: { id: string; status: "completed" | "failed"; at: number; stopped?: Stopped };
 }
 
 export interface App {

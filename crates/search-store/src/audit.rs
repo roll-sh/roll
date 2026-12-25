@@ -70,13 +70,20 @@ impl Store {
     /// restore): each object is copied under `to` with its file name, then deleted under
     /// `from`, so a move that stops halfway runs again to the same end.
     pub async fn move_audit(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        self.move_audit_while(from, to, &crate::always()).await
+    }
+
+    /// [`Store::move_audit`], asking `still` before each object it writes or deletes.
+    pub async fn move_audit_while(&self, from: &str, to: &str, still: &crate::Still) -> anyhow::Result<()> {
         keys::validate_cluster(to)?;
         let prefix = keys::audit_prefix(to);
         for o in self.list_audit(from).await? {
             let file = o.key.rsplit('/').next().unwrap_or_default();
             if let Some(raw) = self.inner.objects.get(&o.key).await.with_context(|| format!("reading audit entries {}", o.key))? {
+                still()?;
                 self.inner.objects.put(&format!("{prefix}{file}"), raw).await.with_context(|| format!("copying audit entries {} to {to}", o.key))?;
             }
+            still()?;
             self.inner.objects.delete(&o.key).await?;
         }
         Ok(())

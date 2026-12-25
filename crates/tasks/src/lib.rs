@@ -24,6 +24,8 @@ pub mod pull;
 pub mod schedule;
 pub mod restore;
 pub mod schedules;
+#[cfg(feature = "fleet")]
+pub mod servers;
 pub mod sign;
 pub mod tenants;
 pub mod store;

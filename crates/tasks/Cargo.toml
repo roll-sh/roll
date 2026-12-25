@@ -18,9 +18,9 @@ dynamo = ["dep:aws-config", "dep:aws-sdk-dynamodb"]
 lambda = ["dep:lambda_http"]
 # `roll-tasks restore`: point-in-time restore of a log store from S3 object versions.
 restore = ["dep:aws-config", "dep:aws-sdk-s3"]
-# `tasks::fleet`: the cell on a roll-cluster fleet (rolld turns it on; the standalone binary and
-# the Lambda proxy don't carry the cluster layer).
-fleet = ["dep:roll-cluster"]
+# `tasks::fleet`: the cell on a roll-cluster fleet, with its list of servers in the system database
+# (rolld turns it on; the standalone binary and the Lambda proxy don't carry either).
+fleet = ["dep:roll-cluster", "dep:code-sql"]
 
 [dependencies]
 roll-crypto.workspace = true
@@ -32,6 +32,7 @@ bytes.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 clap.workspace = true
+code-sql = { workspace = true, optional = true }
 croner.workspace = true
 futures.workspace = true
 getrandom.workspace = true

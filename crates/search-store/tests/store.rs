@@ -1592,3 +1592,51 @@ async fn a_reset_needs_nothing_of_its_source_and_a_stale_one_is_dropped() {
     store.collect_garbage(Duration::ZERO).await.unwrap();
     assert!(!objects.exists(orphan).await.unwrap());
 }
+
+/// A copy and a clearing ask before each object they write or delete whether they still may, so
+/// one that lost its right to the name stops where it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copying_and_clearing_stop_when_they_may_not_go_on() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let objects = test_objects("still");
+    let store = open(&objects, &temp_dir("still"), fast_config("n1")).await;
+    for n in 0..3 {
+        let seg = make_segment(&store, 1000).await;
+        let m = seed_cluster(&store, "prod", &shard("idxS", n), &[seg]).await;
+        store.write_pin("prod", &shard("pinned", n), &m).await.unwrap();
+    }
+    store.branch("prod", "whole", None).await.unwrap();
+    // Every object that names the cluster `name`.
+    let of = async |name: &str| {
+        let part = format!("/{name}/");
+        objects.list("search/").await.unwrap().into_iter().map(|(k, _)| k).filter(|k| k.contains(&part)).collect::<Vec<_>>()
+    };
+    let all = of("whole").await.len();
+    assert_eq!(all, 7, "three shards, three pins, the state");
+    let after = |steps: usize| -> (search_store::Still, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let n = asked.clone();
+        (Arc::new(move || if n.fetch_add(1, SeqCst) < steps { Ok(()) } else { anyhow::bail!("not any more") }), asked)
+    };
+    for steps in 0..all {
+        let (still, asked) = after(steps);
+        let copy = format!("copy-{steps}");
+        assert!(store.branch_while("prod", &copy, None, true, &still).await.is_err(), "{steps}");
+        assert!(of(&copy).await.len() <= steps, "one object for each time it was allowed");
+        assert!(!store.cluster_exists(&copy).await.unwrap(), "it's no cluster before the last one");
+        assert!(asked.load(SeqCst) > steps);
+
+        let gone = format!("gone-{steps}");
+        store.branch("prod", &gone, None).await.unwrap();
+        // It asks once more, before it forgets the cluster on this node.
+        assert!(store.delete_cluster_while(&gone, &after(steps + 1).0).await.is_err(), "{steps}");
+        assert_eq!(of(&gone).await.len(), all - steps);
+        // What a stopped one left is cleared by the next.
+        store.delete_cluster(&gone).await.unwrap();
+        assert!(of(&gone).await.is_empty());
+    }
+    let (still, _) = after(usize::MAX);
+    store.branch_while("prod", "last", None, true, &still).await.unwrap();
+    assert_eq!(of("last").await.len(), all);
+}

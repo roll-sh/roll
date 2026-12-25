@@ -5,6 +5,8 @@ mod common;
 use axum::http::{Method, StatusCode};
 use common::*;
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 use tasks::model::now_ms;
 
@@ -299,6 +301,7 @@ async fn failures_retry_the_call_then_fail_the_run_and_notify() {
     let failed = env.runs("broken").await.remove(0);
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["error"]["message"], "kaput");
+    assert_eq!(failed["stopped"], json!({ "at": "code", "after": 0 }));
     assert_eq!(app.calls("broken").len(), 3, "first call + 2 retries");
     assert_eq!(env.runs("on-failure").await[0]["output"]["message"], "kaput");
 
@@ -539,6 +542,7 @@ async fn cron_triggers_and_timeouts() {
     let env = env().await;
     let app = MockApp::start("cron").await;
     app.function(json!({ "id": "every-second", "triggers": [{ "cron": "* * * * * *" }] }), |ctx| Ok(ctx.event["name"].clone()));
+    app.function(json!({ "id": "starts-paused", "paused": true, "triggers": [] }), |_| Ok(json!(1)));
     app.function(json!({ "id": "slow-run", "timeouts": { "finish_ms": 500 }, "triggers": [{ "event": "slow" }] }), |ctx| {
         ctx.sleep("forever", 60_000)?;
         Ok(json!(1))
@@ -554,9 +558,13 @@ async fn cron_triggers_and_timeouts() {
     eventually(5000, "the run to time out", || async { env.runs("slow-run").await.first().is_some_and(|r| r["status"] == "canceled") }).await;
     assert_eq!(env.runs("slow-run").await[0]["error"]["name"], "FinishTimeout");
 
-    // Pausing a function pauses its cron and its queue.
+    let (s, v) = env.call(Method::POST, "/schedules", Some(json!({ "id": "fn-every-second-1", "cron": "@yearly", "function": "every-second" }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a sync would take it for its own: {v}");
+
+    // Pausing a function pauses its cron and its queue, and a deploy's sync leaves it paused.
     env.post("/functions/every-second/pause", json!({})).await;
-    assert_eq!(env.get("/schedules/fn-every-second-0").await["paused"], true);
+    app.sync(&env).await;
+    assert_eq!((&env.get("/functions/every-second").await["paused"], &env.get("/schedules/fn-every-second-0").await["paused"]), (&json!(true), &json!(true)));
     tokio::time::sleep(Duration::from_millis(400)).await;
     let n = env.runs("every-second").await.len();
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -566,6 +574,12 @@ async fn cron_triggers_and_timeouts() {
     assert_eq!(env.get(&format!("/runs/{}", run_id(&r))).await["status"], "queued", "paused functions queue runs");
     env.post("/functions/every-second/resume", json!({})).await;
     env.wait_run(&run_id(&r), 3000).await;
+    // Nor does a sync pause again what the code says is paused, once somebody has resumed it.
+    let paused = async || env.get("/functions/starts-paused").await["paused"].clone();
+    assert_eq!(paused().await, true);
+    env.post("/functions/starts-paused/resume", json!({})).await;
+    app.sync(&env).await;
+    assert_eq!(paused().await, false);
 
     // Removing the trigger removes the schedule.
     let app2 = MockApp::start("cron").await;
@@ -621,6 +635,399 @@ async fn runs_api_rerun_wait_and_apps() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = env.call(Method::GET, "/functions/echo", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// A failed run goes on from the step it failed at, once, and its function says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_run_goes_on_from_where_it_stopped() {
+    let env = env().await;
+    let app = MockApp::start("resume").await;
+    let down = Arc::new(AtomicBool::new(true));
+    let broken = down.clone();
+    app.function(json!({ "id": "order", "retries": 1, "triggers": [] }), move |ctx| {
+        let app = ctx.event["data"]["n"].clone();
+        if ctx.memo("charge").is_none() {
+            ctx.effect("charged");
+        }
+        ctx.run("charge", || Ok(json!("paid")))?;
+        // An error the function lives with isn't what it stopped at.
+        if ctx.memo("coupon").is_none() {
+            ctx.effect("coupon");
+        }
+        let _ = ctx.try_run("coupon", || Err("no such coupon".into()))?;
+        ctx.run("note", || Ok(json!("noted")))?;
+        ctx.run("ship", || if broken.load(SeqCst) { Err("no driver".into()) } else { Ok(app) })
+    });
+    app.sync(&env).await;
+    let first = env.post("/functions/order/invoke", json!({ "data": { "n": 7 }, "wait": "8s" })).await;
+    assert_eq!(first["status"], "failed", "{first}");
+    let stopped = json!({ "at": "step", "id": "ship", "tries": 2 });
+    assert_eq!(first["stopped"], stopped);
+    let last = env.get("/functions").await[0]["last"].clone();
+    assert_eq!(last, json!({ "id": first["id"], "status": "failed", "at": first["ended_at"], "stopped": stopped }));
+
+    // One that failed before roll noted where goes on just the same.
+    let mut before = env.store.run_get(first["id"].as_str().unwrap()).await.unwrap().unwrap();
+    before.stopped = None;
+    assert!(env.store.run_put(&before, tasks::store::Expect::Version(before.version)).await.unwrap());
+
+    down.store(false, SeqCst);
+    let path = format!("/runs/{}/retry", first["id"].as_str().unwrap());
+    let on = env.post(&path, json!({})).await;
+    assert_eq!(on["retry_of"], first["id"]);
+    let on = env.wait_run(on["id"].as_str().unwrap(), 8000).await;
+    assert_eq!((&on["status"], &on["output"]), (&json!("completed"), &json!(7)), "{on}");
+    assert_eq!(app.effects("charged"), 1, "what was done isn't done twice");
+    assert_eq!(app.effects("coupon"), 2, "tried twice in the first run, and not again");
+    let kept = |run: &Value| run["steps"].as_array().unwrap().iter().filter(|s| s["kept"] == true).map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(kept(&on), ["charge", "coupon", "note"]);
+    assert_eq!(env.get("/functions/order").await["last"]["status"], "completed");
+    assert_eq!(env.get(&format!("/runs/{}", first["id"].as_str().unwrap())).await["replaced_by"], on["id"]);
+    // Asked twice, or of one that finished, it says so and starts nothing.
+    for path in [path, format!("/runs/{}/retry", on["id"].as_str().unwrap())] {
+        assert_eq!(env.call(Method::POST, &path, Some(json!({}))).await.0, StatusCode::CONFLICT, "{path}");
+    }
+    assert_eq!(env.runs("order").await.len(), 2);
+
+    // All of a function at once, without those that went on already.
+    down.store(true, SeqCst);
+    for n in 0..3 {
+        let r = env.post("/functions/order/invoke", json!({ "data": { "n": n }, "wait": "8s" })).await;
+        assert_eq!(r["status"], "failed", "{r}");
+    }
+    down.store(false, SeqCst);
+    for (body, went, more) in [(json!({ "limit": 2 }), 2, true), (json!({}), 1, false)] {
+        let r = env.post("/functions/order/retry", body).await;
+        assert_eq!((&r["retried"], &r["more"], r["runs"].as_array().unwrap().len()), (&json!(went), &json!(more), went), "{r}");
+        assert!(env.get(&format!("/runs/{}", r["runs"][0].as_str().unwrap())).await["retry_of"].is_string());
+    }
+    eventually(8000, "all of them to finish", || async { env.runs("order").await.iter().filter(|r| r["status"] == "completed").count() == 4 }).await;
+    assert_eq!(app.effects("charged"), 4);
+}
+
+/// What a failed run had invoked goes on with it: nothing it did is done twice, and a run somebody
+/// went on with by hand is waited for, or its result taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_goes_on_with_what_it_invoked() {
+    let env = env().await;
+    let app = MockApp::start("shop").await;
+    let (down, slow) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    let (broken, takes) = (down.clone(), slow.clone());
+    app.function(json!({ "id": "pay", "retries": 0, "triggers": [] }), move |ctx| {
+        if ctx.memo("charge").is_none() {
+            ctx.effect("charged");
+        }
+        ctx.run("charge", || Ok(json!("paid")))?;
+        ctx.run("receipt", || {
+            if takes.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(800));
+            }
+            if broken.load(SeqCst) { Err("no printer".into()) } else { Ok(json!("receipt")) }
+        })
+    });
+    app.function(json!({ "id": "order", "retries": 0, "triggers": [] }), |ctx| match ctx.invoke("pay", "pay", json!(1), None)? {
+        Ok(v) => Ok(v),
+        Err(error) => Err(Stop::Step { id: "pay".into(), error }),
+    });
+    app.sync(&env).await;
+    let fail = async || {
+        down.store(true, SeqCst);
+        let r = env.post("/functions/order/invoke", json!({ "wait": "8s" })).await;
+        assert_eq!((&r["status"], &r["stopped"]["id"]), (&json!("failed"), &json!("pay")), "{r}");
+        down.store(false, SeqCst);
+        r["id"].as_str().unwrap().to_string()
+    };
+    let done = async |id: &Value| {
+        let r = env.wait_run(id.as_str().unwrap(), 8000).await;
+        assert_eq!((&r["status"], &r["output"]), (&json!("completed"), &json!("receipt")), "{r}");
+    };
+
+    let on = env.post(&format!("/runs/{}/retry", fail().await), json!({})).await;
+    done(&on["id"]).await;
+    assert_eq!((app.effects("charged"), env.runs("pay").await.len()), (1, 2));
+
+    // Went on with by hand: while that works, the run that invoked it says so.
+    let order = fail().await;
+    let pay = env.runs("pay").await.into_iter().find(|r| r["status"] == "failed" && r["replaced_by"].is_null()).unwrap();
+    slow.store(true, SeqCst);
+    let by_hand = env.post(&format!("/runs/{}/retry", pay["id"].as_str().unwrap()), json!({})).await;
+    let (s, v) = env.call(Method::POST, &format!("/runs/{order}/retry"), None).await;
+    assert!(s == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains(by_hand["id"].as_str().unwrap()), "{s} {v}");
+    done(&by_hand["id"]).await;
+    let on = env.post(&format!("/runs/{order}/retry"), json!({})).await;
+    done(&on["id"]).await;
+    assert_eq!((app.effects("charged"), env.runs("pay").await.len()), (2, 4), "its result is taken as it is");
+}
+
+/// Something in the way of an invoked run is that step's error alone: what was finished beside it is
+/// kept, and going on again finds the same run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_beside_an_invoke_that_cant_go_on_is_done_once() {
+    let env = env().await;
+    let app = MockApp::start("side").await;
+    let down = Arc::new(AtomicBool::new(true));
+    let (no_bank, no_card) = (down.clone(), down.clone());
+    app.function(json!({ "id": "pay", "retries": 0, "singleton": { "mode": "skip" }, "triggers": [] }), move |ctx| {
+        if ctx.memo("hold").is_none() {
+            ctx.effect("held");
+        }
+        ctx.run("hold", || Ok(json!(1)))?;
+        if ctx.event["data"] == "slow" {
+            ctx.sleep("work", 60_000)?;
+        }
+        ctx.run("take", || if no_bank.load(SeqCst) { Err("down".into()) } else { Ok(json!("paid")) })
+    });
+    // Both at once, in one answer.
+    app.function(json!({ "id": "order", "retries": 0, "triggers": [] }), move |ctx| {
+        let mut ops = Vec::new();
+        if ctx.memo("pay").is_none() {
+            ops.push(json!({ "op": "invoke", "id": "pay", "function": "pay", "data": "order" }));
+        }
+        if ctx.memo("charge").is_none() {
+            ops.push(if no_card.load(SeqCst) {
+                json!({ "op": "run", "id": "charge", "error": { "name": "Error", "message": "down" } })
+            } else {
+                ctx.effect("charged");
+                json!({ "op": "run", "id": "charge", "data": "done" })
+            });
+        }
+        if !ops.is_empty() {
+            return Err(Stop::Ops(ops));
+        }
+        for id in ["charge", "pay"] {
+            if let Some(Err(error)) = ctx.memo(id) {
+                return Err(Stop::Step { id: id.into(), error });
+            }
+        }
+        Ok(json!("ok"))
+    });
+    app.sync(&env).await;
+    let first = env.post("/functions/order/invoke", json!({ "wait": "8s" })).await;
+    assert_eq!((&first["status"], &first["stopped"]["id"]), (&json!("failed"), &json!("charge")), "{first}");
+    down.store(false, SeqCst);
+    let again = async |run: &Value| {
+        let on = env.post(&format!("/runs/{}/retry", run["id"].as_str().unwrap()), json!({})).await;
+        env.wait_run(on["id"].as_str().unwrap(), 8000).await
+    };
+
+    // Another run of `pay` is working, and it runs one at a time.
+    let live = env.post("/functions/pay/invoke", json!({ "data": "slow" })).await["run_id"].as_str().unwrap().to_string();
+    let second = again(&first).await;
+    assert_eq!((&second["status"], &second["stopped"]["id"]), (&json!("failed"), &json!("pay")), "{second}");
+    assert!(second["error"]["message"].as_str().unwrap().contains(&live), "{second}");
+    assert_eq!(app.effects("charged"), 1);
+
+    env.post(&format!("/runs/{live}/cancel"), json!({})).await;
+    let third = again(&second).await;
+    assert_eq!((&third["status"], &third["output"]), (&json!("completed"), &json!("ok")), "{third}");
+    assert_eq!((app.effects("charged"), app.effects("held")), (1, 2), "one of them is the other run's own");
+}
+
+/// An invoked run that ended while nobody heard it (a crash in between) is heard at the next call.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invoked_run_that_ended_unheard_is_heard_at_the_next_call() {
+    let env = env().await;
+    let app = MockApp::start("unheard").await;
+    app.function(json!({ "id": "child", "triggers": [] }), |ctx| ctx.wait_for_event("never", "never", None, None, 60_000));
+    app.function(json!({ "id": "parent", "triggers": [] }), |ctx| match (ctx.memo("child"), ctx.memo("nap")) {
+        (Some(Ok(v)), _) => Ok(v),
+        (_, nap) => {
+            let mut ops = vec![json!({ "op": "invoke", "id": "child", "function": "child", "data": 1 })];
+            if nap.is_none() {
+                ops.push(json!({ "op": "sleep", "id": "nap", "duration_ms": 1500 }));
+            }
+            Err(Stop::Ops(ops))
+        }
+    });
+    app.sync(&env).await;
+    let parent = env.post("/functions/parent/invoke", json!({})).await["run_id"].as_str().unwrap().to_string();
+    let waits = async |function: &str| env.runs(function).await.first().is_some_and(|r| r["status"] == "waiting");
+    eventually(1400, "both to wait", || async { waits("parent").await && waits("child").await }).await;
+    let id = env.runs("child").await[0]["id"].as_str().unwrap().to_string();
+    let mut child = env.store.run_get(&id).await.unwrap().unwrap();
+    (child.status, child.output, child.ended_at) = (tasks::model::RunStatus::Completed, Some(json!("made")), Some(now_ms()));
+    child.pending.clear();
+    assert!(env.store.run_put(&child, tasks::store::Expect::Version(child.version)).await.unwrap());
+    let r = env.wait_run(&parent, 8000).await;
+    assert_eq!((&r["status"], &r["output"]), (&json!("completed"), &json!("made")), "{r}");
+}
+
+/// A function that runs one at a time: what goes on never takes the place of a run that's working.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_goes_on_cancels_none_that_is_working() {
+    let env = env().await;
+    let app = MockApp::start("single").await;
+    let down = Arc::new(AtomicBool::new(true));
+    let broken = down.clone();
+    app.function(json!({ "id": "one", "retries": 0, "singleton": { "mode": "cancel" }, "triggers": [] }), move |ctx| {
+        ctx.run("work", || {
+            if broken.load(SeqCst) {
+                return Err("down".into());
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            Ok(json!(1))
+        })
+    });
+    app.sync(&env).await;
+    for _ in 0..2 {
+        assert_eq!(env.post("/functions/one/invoke", json!({ "wait": "8s" })).await["status"], "failed");
+    }
+    down.store(false, SeqCst);
+    let live = env.post("/functions/one/invoke", json!({})).await;
+    let none = env.post("/functions/one/retry", json!({})).await;
+    assert_eq!((&none["retried"], &none["more"]), (&json!(0), &json!(true)), "{none}");
+    assert_eq!(env.wait_run(live["run_id"].as_str().unwrap(), 8000).await["status"], "completed");
+    for more in [true, false] {
+        let r = env.post("/functions/one/retry", json!({})).await;
+        assert_eq!((&r["retried"], &r["more"]), (&json!(1), &json!(more)), "{r}");
+        assert_eq!(env.wait_run(r["runs"][0].as_str().unwrap(), 8000).await["status"], "completed");
+    }
+}
+
+/// Canceling doesn't stop the call that's under way: a run goes on only once that has answered, and
+/// what it did counts as done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canceled_run_goes_on_once_its_app_has_answered() {
+    let env = env().await;
+    let app = MockApp::start("slow").await;
+    app.function(json!({ "id": "slow", "triggers": [] }), |ctx| {
+        if ctx.memo("charge").is_none() {
+            ctx.effect("charged");
+        }
+        ctx.run("charge", || {
+            std::thread::sleep(Duration::from_millis(800));
+            Ok(json!("paid"))
+        })
+    });
+    app.sync(&env).await;
+    let id = env.post("/functions/slow/invoke", json!({})).await["run_id"].as_str().unwrap().to_string();
+    eventually(8000, "the step to start", || async { app.effects("charged") == 1 }).await;
+    env.post(&format!("/runs/{id}/cancel"), json!({})).await;
+    let path = format!("/runs/{id}/retry");
+    let (s, v) = env.call(Method::POST, &path, None).await;
+    assert!(s == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("hasn't answered yet"), "{s} {v}");
+    let mut on = Value::Null;
+    let until = now_ms() + 8000;
+    while on.is_null() {
+        assert!(now_ms() < until, "it never went on");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (s, v) = env.call(Method::POST, &path, None).await;
+        if s.is_success() {
+            on = v["id"].clone();
+        }
+    }
+    let r = env.wait_run(on.as_str().unwrap(), 8000).await;
+    assert_eq!((&r["status"], &r["output"], app.effects("charged")), (&json!("completed"), &json!("paid"), 1), "{r}");
+}
+
+/// An app that's down: the run says it's the app, and calls to it aren't counted as messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_says_when_its_app_is_down() {
+    let env = env().await;
+    let app = MockApp::start("gone").await;
+    app.function(json!({ "id": "gone", "retries": 1, "triggers": [] }), |_| Ok(json!(1)));
+    app.sync(&env).await;
+    app.state.forget();
+    let r = env.post("/functions/gone/invoke", json!({ "wait": "8s" })).await;
+    assert_eq!((&r["status"], &r["stopped"]), (&json!("failed"), &json!({ "at": "app", "status": 404, "tries": 2 })), "{r}");
+    let total = env.get("/usage?days=1").await["total"].clone();
+    assert_eq!((&total["deliveries"], &total["failed_attempts"], &total["dead"]), (&json!(2), &json!(0), &json!(0)));
+}
+
+/// A function's name that another app has taken since: a run of the first app isn't started again
+/// there, with what it was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_isnt_started_again_in_another_app() {
+    let env = env().await;
+    let first = MockApp::start("first").await;
+    first.function(json!({ "id": "fails", "retries": 0, "triggers": [] }), |_| Err(Stop::Error { message: "kaput".into(), retriable: false }));
+    first.sync(&env).await;
+    let failed = env.post("/functions/fails/invoke", json!({ "data": "theirs", "wait": "5s" })).await["id"].as_str().unwrap().to_string();
+    first.state.forget();
+    first.sync(&env).await;
+    let second = MockApp::start("second").await;
+    second.function(json!({ "id": "fails", "triggers": [] }), |_| Ok(json!(1)));
+    second.sync(&env).await;
+    for again in ["retry", "rerun"] {
+        let (s, v) = env.call(Method::POST, &format!("/runs/{failed}/{again}"), None).await;
+        assert!(s == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("(first)"), "{again}: {s} {v}");
+    }
+    let all = env.post("/functions/fails/retry", json!({})).await;
+    assert_eq!((&all["retried"], second.calls("fails").len()), (&json!(0), 0), "{all}");
+}
+
+/// A run goes on in the app it began in. When that app no longer has the function and another one brings
+/// the name, the run ends, and the other app gets nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_goes_on_only_in_the_app_it_began_in() {
+    let env = env().await;
+    let waits = |app: &MockApp| app.function(json!({ "id": "waits", "triggers": [] }), |ctx| ctx.wait_for_event("later", "later", None, None, 60_000));
+    let first = MockApp::start("first").await;
+    waits(&first);
+    first.sync(&env).await;
+    let run = run_id(&env.post("/functions/waits/invoke", json!({ "data": "MARK" })).await);
+    eventually(5000, "a waiting run", || async { env.get(&format!("/runs/{run}")).await["status"] == "waiting" }).await;
+    first.state.forget();
+    first.sync(&env).await;
+    let second = MockApp::start("second").await;
+    waits(&second);
+    second.sync(&env).await;
+    env.post("/events", json!({ "name": "later", "data": "MARK" })).await;
+    let ended = env.wait_run(&run, 5000).await;
+    assert_eq!((ended["status"].as_str(), ended["error"]["name"].as_str(), second.calls("waits").len()), (Some("failed"), Some("FunctionNotFound"), 0), "{ended}");
+}
+
+/// Read again by its id: while its old address answers, a deploy moves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_an_app_again_never_puts_it_back() {
+    let env = env().await;
+    let new = MockApp::start("shop").await;
+    new.function(json!({ "id": "new", "triggers": [] }), |_| Ok(json!(1)));
+    let moves = Arc::new(AtomicBool::new(false));
+    let (now, sync, url) = (moves.clone(), format!("{}/v1/tasks/apps", env.api), new.url.clone());
+    let router = axum::Router::new().fallback(move || {
+        let (now, sync, url) = (now.clone(), sync.clone(), url.clone());
+        async move {
+            if now.swap(false, SeqCst) {
+                assert!(reqwest::Client::new().post(sync).json(&json!({ "url": url })).send().await.unwrap().status().is_success());
+            }
+            axum::Json(json!({ "id": "shop", "functions": [{ "id": "old", "triggers": [] }] }))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old = format!("http://{}/api/roll", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    env.post("/apps", json!({ "url": old })).await;
+    moves.store(true, SeqCst);
+    let app = env.post("/apps", json!({ "id": "shop" })).await;
+    assert_eq!((app["url"].as_str(), app["functions"][0]["id"].as_str()), (Some(new.url.as_str()), Some("new")), "{app}");
+    assert!(env.get("/functions").await.as_array().unwrap().iter().all(|f| f["id"] == "new"));
+
+    // Whoever has it read again needn't know the rest of its address.
+    env.post("/apps", json!({ "id": "off", "url": "http://ada:MARK@127.0.0.1:1/MARK?key=MARK", "functions": [] })).await;
+    let (s, v) = env.call(Method::POST, "/apps", Some(json!({ "id": "off" }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("http://127.0.0.1:1") && !v.to_string().contains("MARK"), "{s} {v}");
+}
+
+/// Starting a function with an id asks for the same start again, never for what somebody else sent
+/// under that id.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_used_before_starts_nothing_else() {
+    let env = env().await;
+    let app = MockApp::start("app").await;
+    for id in ["echo", "other"] {
+        app.function(json!({ "id": id, "triggers": [] }), |ctx| Ok(ctx.event["data"].clone()));
+    }
+    app.sync(&env).await;
+    env.post("/events", json!({ "name": "order.paid", "id": "order-7", "data": "MARK" })).await;
+    let start = async |function: &str, body: Value| env.call(Method::POST, &format!("/functions/{function}/invoke"), Some(body)).await;
+    let (s, v) = start("echo", json!({ "id": "order-7", "wait": "5s" })).await;
+    assert!(s == StatusCode::CONFLICT && !v.to_string().contains("MARK"), "{s} {v}");
+    let first = start("echo", json!({ "id": "mine", "data": 1 })).await.1;
+    assert_eq!(start("echo", json!({ "id": "mine", "data": 1 })).await.1["run_id"], first["run_id"]);
+    assert_eq!(start("other", json!({ "id": "mine", "data": 1 })).await.0, StatusCode::CONFLICT);
+    env.wait_run(&run_id(&first), 5000).await;
+    assert_eq!((app.calls("echo").len(), app.calls("other").len()), (1, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -780,4 +1187,53 @@ async fn next_invocation_waits_for_the_run_pointer() {
     assert_eq!(finished["status"], "completed");
     assert_eq!(finished["output"], 3);
     worker.worker.take().unwrap().shutdown().await;
+}
+
+/// Production and a copy of it name the same app. A person who brings the copy is told where the app
+/// is and what would go, and nothing changes until they say it moves. A deploy isn't asked: that's how
+/// an app that moved says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_is_asked_before_an_app_moves() {
+    let env = env().await;
+    let fine = |app: &MockApp, triggers: Value| app.function(json!({ "id": "report", "triggers": triggers }), |_| Ok(json!(1)));
+    let (production, copy) = (MockApp::start("shop").await, MockApp::start("shop").await);
+    fine(&production, json!([{ "cron": "@daily" }, { "cron": "@hourly" }]));
+    production.function(json!({ "id": "cleanup", "triggers": [{ "cron": "@weekly", "tz": "Europe/Vienna" }] }), |_| Ok(json!(1)));
+    fine(&copy, json!([{ "cron": "@hourly" }]));
+    production.sync(&env).await;
+    let with = async |kind: roll_auth::GrantKind, may: Vec<roll_auth::scope::Action>| {
+        let grant = roll_auth::Grant { id: "ses_1".into(), name: "ada".into(), kind, scope: Default::default(), user: Some("usr_ada".into()), ask_otherwise: false, consented: false };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/v1/tasks/apps", listener.local_addr().unwrap());
+        let router = tasks::api::router(env.tasks.clone()).layer(axum::Extension(grant)).layer(axum::Extension(roll_auth::Capable(may)));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        at
+    };
+    let session = with(roll_auth::GrantKind::Session, vec![roll_auth::scope::Action::Read]).await;
+    let token = with(roll_auth::GrantKind::Token, vec![]).await;
+    let sends = async |at: &str, body: Value| {
+        let r = env.http.post(at).json(&body).send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    };
+    let brings = async |body: Value| sends(&session, body).await;
+    let host = |app: &MockApp| app.url.trim_end_matches("/api/roll").to_string();
+    let (s, v) = brings(json!({ "url": copy.url })).await;
+    assert_eq!((s, v["code"].as_str(), v["id"].as_str()), (409, Some("app_elsewhere"), Some("shop")), "{v}");
+    assert_eq!((v["from"].as_str(), v["to"].as_str()), (Some(host(&production).as_str()), Some(host(&copy).as_str())), "{v}");
+    assert_eq!((&v["functions"], &v["schedules"]), (&json!(["cleanup"]), &json!([{ "function": "report", "cron": "@daily" }, { "function": "cleanup", "cron": "@weekly", "tz": "Europe/Vienna" }])), "{v}");
+    let there = async || (env.get("/apps").await[0]["url"].as_str().unwrap().trim_end_matches("/api/roll").to_string(), env.get("/schedules").await.as_array().unwrap().len());
+    assert_eq!(there().await, (host(&production), 3));
+    assert_eq!(brings(json!({ "url": production.url })).await.0, 200, "where it is already");
+    assert_eq!(brings(json!({ "url": copy.url, "move": true })).await.0, 200);
+    assert_eq!(there().await, (host(&copy), 1));
+    let (s, _) = env.call(Method::POST, "/apps", Some(json!({ "url": production.url, "move": false }))).await;
+    assert_eq!((s, there().await.0), (StatusCode::CONFLICT, host(&copy)), "whoever says they want to be asked");
+    production.sync(&env).await;
+    assert_eq!(there().await, (host(&production), 3), "a deploy's");
+    // Somebody's own token in their CI is a deploy too. One that may not read isn't told what's there.
+    let (s, v) = sends(&token, json!({ "url": copy.url, "move": false })).await;
+    assert_eq!((s, &v["functions"], &v["schedules"]), (409, &json!([]), &json!([])), "{v}");
+    let (s, v) = sends(&token, json!({ "url": copy.url })).await;
+    assert_eq!((s, v["moved_from"].as_str(), there().await), (200, Some(host(&production).as_str()), (host(&copy), 1)), "whoever isn't asked is told");
+    assert!(sends(&token, json!({ "url": copy.url })).await.1.get("moved_from").is_none());
 }

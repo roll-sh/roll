@@ -480,6 +480,7 @@ fn write_on(c: &Connection, w: &Write) -> Result<bool> {
         Write::Doc { kind, id, value, expect } => doc_put_on(c, kind, id, value, *expect)?,
         Write::Msg { message, body } => msg_insert_on(c, message, body)?,
         Write::NewRun(run) => run_put_on(c, run, Expect::Absent)?,
+        Write::Run { run, version } => run_put_on(c, run, Expect::Version(*version))?,
         Write::Step(step) => step_put_on(c, step).map(|_| true)?,
         Write::Event(e) => event_put_on(c, e).map(|_| true)?,
         Write::Wait(w) => wait_put_on(c, w).map(|_| true)?,

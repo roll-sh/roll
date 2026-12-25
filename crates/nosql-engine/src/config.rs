@@ -273,9 +273,9 @@ pub struct DbConfig {
 }
 
 /// A masking function call of the platform policy: a function of the column's value and
-/// literal arguments, written as CQL (`mask_inner(1, 1)`, `mask_default()`, `mask_hash('MD5')`;
-/// `system.` may be omitted). The functions are Cassandra 5's masking functions in both
-/// dialects.
+/// literal arguments, written as CQL (`mask_inner(1, 1)`, `mask_default()`; `system.` may be
+/// omitted). The functions are Cassandra 5's masking functions in both dialects, without
+/// `mask_hash` ([`crate::masking::MASKING_FUNCTIONS`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaskCall {
     /// Lower-case function name without the keyspace (`mask_inner`).

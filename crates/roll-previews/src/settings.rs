@@ -1627,7 +1627,13 @@ impl Settings {
     pub fn parse(json: &str) -> Option<Settings> {
         let mut v: Value = serde_json::from_str(json).ok()?;
         upgrade(&mut v);
-        serde_json::from_value(v).ok()
+        let mut s: Settings = serde_json::from_value(v).ok()?;
+        for rule in s.masking.iter_mut().filter(|(k, _)| k.starts_with("nosql:")).flat_map(|(_, cols)| cols.values_mut()) {
+            if crate::mask::nosql_hash(rule) {
+                *rule = "mask_default()".into();
+            }
+        }
+        Some(s)
     }
 }
 
@@ -1998,6 +2004,9 @@ impl Settings {
                 if !(parts == 3 || inside) || col.split('.').any(str::is_empty) || col.len() > 200 || f.trim().is_empty() || f.len() > 200 {
                     return bad(format!("masking: {key}: {col:?} → {f:?} isn't \"schema.table.column\" → a rule{}", if postgres { " (or \"schema.table.column.path.in.its.json\", 8 keys deep at most)" } else { "" }));
                 }
+                if !postgres && crate::mask::nosql_hash(f) {
+                    return bad(format!("masking: {key}: {col}: mask_hash can't be a rule: anyone can hash a value they guess and compare. Use mask_default() or mask_null()"));
+                }
                 if inside && col.contains(['[', ']']) {
                     return bad(format!("masking: {key}: {col:?}: a path inside a column's JSON names keys only, and every element of an array on the way is masked: write contacts.phone, not contacts[].phone"));
                 }
@@ -2362,6 +2371,14 @@ mod tests {
         assert_eq!(schema.mode_of(Kind::Postgres, "prj_1"), Some(Mode::Schema));
         assert_eq!(schema.mode_of(Kind::Stream, "st_1"), Some(Mode::Schema));
         assert!(Settings::default().patched(&json!({ "masking": { "nosql:n1": { "app.users.email": "mask_default()" } } })).is_ok());
+        // A digest tells a value to whoever guesses it: refused, and one saved before hides it.
+        let hash = json!({ "nosql:n1": { "app.users.phone": "mask_hash('MD5')", "app.users.email": "mask_inner(1, 1)" } });
+        assert!(Settings::default().patched(&json!({ "masking": hash })).unwrap_err().to_string().contains("Use mask_default()"));
+        let mut stored = serde_json::to_value(Settings::default()).unwrap();
+        stored["masking"] = hash;
+        let read = Settings::parse(&stored.to_string()).unwrap();
+        assert_eq!(json!(read.masking), json!({ "nosql:n1": { "app.users.phone": "mask_default()", "app.users.email": "mask_inner(1, 1)" } }));
+        assert!(read.patched(&json!({ "enabled": true })).is_ok(), "and doesn't stop a save");
         assert!(Settings::default().patched(&json!({ "masking": { "postgres:p1": { "a.b.c": "mask_null()" } } })).is_err(), "Postgres takes rules, not functions");
         assert!(Settings::default().patched(&json!({ "masking": { "postgres:p1": { "public.users.email": "email" } } })).is_ok());
         // A path inside a Postgres column's JSON, by its keys; the column itself may be kept.

@@ -50,6 +50,9 @@ const MAGIC: &[u8] = b"RTLOG2\n";
 /// The tenant a single-tenant deployment uses (and `/v1/tasks` on a node).
 pub const DEFAULT_TENANT: &str = "default";
 
+/// How long deleting a tenant, or using its id again, waits for its data to be removed.
+const CLEAR_WAIT: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct LogConfig {
     pub objects: Arc<dyn ObjectStore>,
@@ -138,8 +141,12 @@ pub fn objects_from_url(url: &str) -> Result<(Arc<dyn ObjectStore>, String)> {
     })
 }
 
-/// Tenant ids: 1–63 of `a-z`, `0-9` and inner `-`.
+/// Tenant ids: `tsk_…` as `tasks::servers` makes them, or 1–63 of `a-z`, `0-9` and inner `-` as
+/// somebody chose them. Only the first has a `_`, so the two never meet.
 pub fn valid_tenant_id(id: &str) -> bool {
+    if let Some(rest) = id.strip_prefix("tsk_") {
+        return rest.len() == 26 && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    }
     !id.is_empty()
         && id.len() <= 63
         && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -343,6 +350,9 @@ pub struct Log {
     local: SqliteStore,
     /// Log entries after these must stay (deleted tenants whose snapshots are being removed).
     holds: Mutex<BTreeMap<u64, u64>>,
+    /// Deleted tenants whose data is still being removed: their ids can't be used again yet.
+    /// Changed only while `ops` is locked or once nothing of the old tenant is left.
+    leaving: Mutex<BTreeSet<String>>,
     next_hold: AtomicU64,
     reevaluate: AtomicBool,
     /// Something was written since the committer last looked.
@@ -609,17 +619,7 @@ impl Log {
         // A copy that followed the log for a while knows only the snapshots it started from.
         let snaps = list_snapshots(&*objects, &prefix).await?;
         // Snapshots of deleted tenants are garbage now.
-        let stale: Vec<String> = snaps.keys().filter(|t| !replay.tenants.contains_key(*t)).cloned().collect();
-        if !stale.is_empty() {
-            let (objects, prefix) = (objects.clone(), prefix.clone());
-            tokio::spawn(async move {
-                for t in stale {
-                    if let Err(e) = delete_prefix(&*objects, &format!("{prefix}/snap/{t}")).await {
-                        warn!(error = %e, tenant = t, "removing a deleted tenant's snapshots");
-                    }
-                }
-            });
-        }
+        let stale: BTreeSet<String> = snaps.keys().filter(|t| !replay.tenants.contains_key(*t)).cloned().collect();
 
         let mut tenants = BTreeMap::new();
         for (id, (db, mut snap, mut prev, last_section)) in replay.tenants {
@@ -636,6 +636,7 @@ impl Log {
             tenants: RwLock::new(tenants),
             ops: Mutex::new(Vec::new()),
             holds: Mutex::new(BTreeMap::new()),
+            leaving: Mutex::new(stale.clone()),
             next_hold: AtomicU64::new(0),
             reevaluate: AtomicBool::new(false),
             changed: AtomicBool::new(false),
@@ -650,6 +651,10 @@ impl Log {
             stats: Mutex::new(LogStats { seq, pruned, ..Default::default() }),
             cfg,
         });
+        for id in stale {
+            let hold = log.hold(pruned);
+            tokio::spawn(log.clone().clear(id, None, hold, tokio::sync::oneshot::channel().0));
+        }
         tokio::spawn(committer(log.clone(), seq + 1, wal));
         Ok(log)
     }
@@ -667,54 +672,112 @@ impl Log {
         self.tenants.read().unwrap().keys().cloned().collect()
     }
 
-    /// Create an empty tenant; returns once its creation is durable.
+    /// Create an empty tenant; returns once its creation is durable. The id of a deleted tenant
+    /// is free once nothing of that one is left.
     pub async fn create_tenant(self: &Arc<Self>, id: &str) -> Result<Arc<LogStore>> {
         anyhow::ensure!(valid_tenant_id(id), "tenant ids are 1-63 of a-z, 0-9 and inner '-'");
-        self.check_open()?;
-        let t = {
-            let mut ops = self.ops.lock().unwrap();
-            let mut tenants = self.tenants.write().unwrap();
-            // Checked before the files are touched: opening fresh clears them.
-            if tenants.contains_key(id) {
-                return Err(TenantExists(id.to_string()).into());
+        let started = Instant::now();
+        let t = loop {
+            self.check_open()?;
+            if let Some(t) = self.add_tenant(id)? {
+                break t;
             }
-            let db = open_tenant_db(&self.cfg, id, true)?;
-            db.record_changes()?;
-            let t = Arc::new(Tenant::new(id.to_string(), db, 0, 0, 0));
-            tenants.insert(id.to_string(), t.clone());
-            ops.push((id.to_string(), Op::Create));
-            t
+            if started.elapsed() > CLEAR_WAIT {
+                return Err(Unavailable(format!("tenant {id} was deleted and its data is still being removed")).into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         };
         self.written(None).await?;
         Ok(Arc::new(LogStore { log: self.clone(), t }))
     }
 
-    /// Delete a tenant and its data; `false` if there was none. Stop its engine first.
+    /// `None` while a deleted tenant's data is still being removed under this id.
+    fn add_tenant(&self, id: &str) -> Result<Option<Arc<Tenant>>> {
+        let mut ops = self.ops.lock().unwrap();
+        let mut tenants = self.tenants.write().unwrap();
+        // Checked before the files are touched: opening fresh clears them.
+        if tenants.contains_key(id) {
+            return Err(TenantExists(id.to_string()).into());
+        }
+        if self.leaving.lock().unwrap().contains(id) {
+            return Ok(None);
+        }
+        let db = open_tenant_db(&self.cfg, id, true)?;
+        db.record_changes()?;
+        let t = Arc::new(Tenant::new(id.to_string(), db, 0, 0, 0));
+        tenants.insert(id.to_string(), t.clone());
+        ops.push((id.to_string(), Op::Create));
+        Ok(Some(t))
+    }
+
+    /// Delete a tenant and its data; `false` if there was none. Stop its engine first. Returns
+    /// once the deletion is durable. Its data is normally gone by then; if object storage is
+    /// slow or fails, removing it goes on in the background until it worked.
     pub async fn drop_tenant(self: &Arc<Self>, id: &str) -> Result<bool> {
         self.check_open()?;
-        // Keep the deletion in the log until the snapshots are gone, so a crash in between
-        // still deletes it on recovery.
-        let hold = self.next_hold.fetch_add(1, Ordering::SeqCst);
-        let at = self.stats.lock().unwrap().seq;
-        self.holds.lock().unwrap().insert(hold, at);
-        let result = async {
-            let t = {
-                let mut ops = self.ops.lock().unwrap();
-                let Some(t) = self.tenants.write().unwrap().remove(id) else { return Ok(false) };
-                t.dropped.store(true, Ordering::SeqCst);
-                ops.push((id.to_string(), Op::Drop));
-                t
-            };
-            self.written(None).await?;
-            delete_prefix(&*self.cfg.objects, &format!("{}/snap/{id}", self.cfg.prefix)).await?;
-            drop(t);
-            remove_db_files(&db_path(&self.cfg.dir, id));
-            Ok(true)
+        let (tried, first_try) = tokio::sync::oneshot::channel();
+        {
+            let mut ops = self.ops.lock().unwrap();
+            let Some(t) = self.tenants.write().unwrap().remove(id) else { return Ok(false) };
+            t.dropped.store(true, Ordering::SeqCst);
+            self.leaving.lock().unwrap().insert(id.to_string());
+            let hold = self.hold(self.stats.lock().unwrap().seq);
+            ops.push((id.to_string(), Op::Drop));
+            // On its own, so it's finished even when whoever asked for the deletion went away.
+            tokio::spawn(self.clone().clear(id.to_string(), Some(t), hold, tried));
         }
-        .await;
+        self.written(None).await?;
+        let _ = tokio::time::timeout(CLEAR_WAIT, first_try).await;
+        Ok(true)
+    }
+
+    /// Keep the log entries after `seq` until [`Self::release`].
+    fn hold(&self, seq: u64) -> u64 {
+        let hold = self.next_hold.fetch_add(1, Ordering::SeqCst);
+        self.holds.lock().unwrap().insert(hold, seq);
+        hold
+    }
+
+    fn release(&self, hold: u64) {
         self.holds.lock().unwrap().remove(&hold);
         self.reevaluate.store(true, Ordering::SeqCst);
-        result
+    }
+
+    /// Remove what a deleted tenant leaves: its snapshots and its files. Until they're gone its
+    /// deletion stays in the log (`hold`), so whoever opens the log next deletes it again, and
+    /// its id stays taken. `tried` goes after the first attempt.
+    async fn clear(self: Arc<Self>, id: String, t: Option<Arc<Tenant>>, hold: u64, tried: tokio::sync::oneshot::Sender<()>) {
+        if let Some(t) = &t {
+            // An error: this node's log ended. The next one to open it finishes this.
+            if self.written(None).await.is_err() {
+                return;
+            }
+            // A snapshot on its way lands first: removing it before would leave it behind.
+            while t.uploading.load(Ordering::SeqCst) {
+                if !self.is_open() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        // Later snapshots under this id are another leader's, of a new tenant.
+        let through = self.stats.lock().unwrap().seq;
+        let mut tried = Some(tried);
+        let mut delay = Duration::from_millis(200);
+        while let Err(e) = delete_snapshots(&*self.cfg.objects, &self.cfg.prefix, &id, through).await {
+            warn!(error = %e, tenant = id, "removing a deleted tenant's snapshots failed; trying again");
+            tried.take();
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(60));
+            if !self.is_open() {
+                return;
+            }
+        }
+        if t.is_some() {
+            remove_db_files(&db_path(&self.cfg.dir, &id));
+        }
+        self.leaving.lock().unwrap().remove(&id);
+        self.release(hold);
     }
 
     pub fn stats(&self) -> LogStats {
@@ -1046,9 +1109,21 @@ async fn upload_snapshot(objects: Arc<dyn ObjectStore>, file: PathBuf, to: ObjPa
     Ok((size, requests))
 }
 
-async fn delete_prefix(objects: &dyn ObjectStore, prefix: &str) -> Result<()> {
-    let paths = objects.list(Some(&ObjPath::from(prefix))).map_ok(|m| m.location).boxed();
-    objects.delete_stream(paths).try_collect::<Vec<_>>().await?;
+/// Delete a tenant's snapshots up to log entry `through`.
+async fn delete_snapshots(objects: &dyn ObjectStore, prefix: &str, tenant: &str, through: u64) -> Result<()> {
+    let paths = objects
+        .list(Some(&ObjPath::from(format!("{prefix}/snap/{tenant}"))))
+        .map_ok(|m| m.location)
+        .try_filter(move |p| futures::future::ready(snap_of(p).is_none_or(|(_, seq)| seq <= through)))
+        .boxed();
+    let deleted: Vec<_> = objects.delete_stream(paths).collect().await;
+    for d in deleted {
+        if let Err(e) = d
+            && !matches!(e, object_store::Error::NotFound { .. })
+        {
+            return Err(e.into());
+        }
+    }
     Ok(())
 }
 
@@ -1086,9 +1161,6 @@ async fn upload_tenant_snapshot(log: Arc<Log>, t: Arc<Tenant>, file: PathBuf, at
             // Keep two per tenant: the newest and its fallback.
             if old > 0 {
                 let _ = log.cfg.objects.delete(&snap_path(&prefix, &t.id, old)).await;
-            }
-            if t.dropped.load(Ordering::SeqCst) {
-                let _ = delete_prefix(&*log.cfg.objects, &format!("{prefix}/snap/{}", t.id)).await;
             }
             let mut st = log.stats.lock().unwrap();
             st.snapshots += 1;
@@ -1853,6 +1925,8 @@ mod tests {
         assert_eq!(seq_of(&wal_path("t", 7)), Some(7));
         assert_eq!(snap_of(&snap_path("t", "acme", 42)), Some(("acme".into(), 42)));
         assert!(valid_tenant_id("acme-2") && !valid_tenant_id("-a") && !valid_tenant_id("A") && !valid_tenant_id("") && !valid_tenant_id(&"a".repeat(64)));
+        assert!(valid_tenant_id(&crate::ids::new_id("tsk")) && !valid_tenant_id("tsk_jobs") && !valid_tenant_id("my_jobs"));
+        assert_eq!(snap_of(&snap_path("t", &crate::ids::new_id("tsk"), 42)).map(|(_, n)| n), Some(42));
     }
 
     async fn open_log(objects: Arc<dyn ObjectStore>, dir: &std::path::Path, f: impl FnOnce(&mut LogConfig)) -> Arc<Log> {
@@ -1975,11 +2049,152 @@ mod tests {
 
         let d2 = tempfile::tempdir().unwrap();
         drop((keep, gone, reborn));
+        log.close().await;
         let again = open_log(objects, d2.path(), |_| {}).await;
         let reborn = again.tenant("gone").unwrap();
         assert_eq!(get(&reborn, "q", "k1").await, None);
         assert_eq!(get(&reborn, "q", "fresh").await, Some(1));
         assert_eq!(get(&again.tenant("keep").unwrap(), "q", "k29").await, Some(29));
+        again.close().await;
+    }
+
+    /// Object storage where the first snapshot of the tenant `gone` takes until `land`, and its
+    /// snapshots can't be deleted while `keep`.
+    #[derive(Debug, Default)]
+    struct Slow {
+        inner: InMemory,
+        on_its_way: AtomicBool,
+        land: tokio::sync::Notify,
+        keep: Arc<AtomicBool>,
+    }
+
+    fn of_gone(p: &ObjPath) -> bool {
+        p.as_ref().starts_with("t/snap/gone/")
+    }
+
+    impl std::fmt::Display for Slow {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("slow")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Slow {
+        async fn put_opts(&self, to: &ObjPath, body: PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            if of_gone(to) && !self.on_its_way.swap(true, Ordering::SeqCst) {
+                self.land.notified().await;
+            }
+            self.inner.put_opts(to, body, opts).await
+        }
+        async fn put_multipart_opts(&self, to: &ObjPath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(to, opts).await
+        }
+        async fn get_opts(&self, from: &ObjPath, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(from, opts).await
+        }
+        fn delete_stream(&self, paths: futures::stream::BoxStream<'static, object_store::Result<ObjPath>>) -> futures::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+            let keep = self.keep.clone();
+            let paths = paths.map(move |p| match p {
+                Ok(p) if of_gone(&p) && keep.load(Ordering::SeqCst) => Err(object_store::Error::Generic { store: "slow", source: "can't delete now".into() }),
+                p => p,
+            });
+            self.inner.delete_stream(paths.boxed())
+        }
+        fn list(&self, prefix: Option<&ObjPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, opts: object_store::CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    async fn snapshots_of_gone(objects: &dyn ObjectStore) -> usize {
+        objects.list(Some(&ObjPath::from("t/snap/gone"))).try_collect::<Vec<_>>().await.unwrap().len()
+    }
+
+    /// A tenant deleted while a snapshot of it uploads: a new one with its id keeps everything.
+    #[tokio::test]
+    async fn a_late_snapshot_of_a_deleted_tenant_leaves_a_new_one_alone() {
+        let objects = Arc::new(Slow::default());
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let log = open_log(objects.clone(), d1.path(), |c| c.snapshot_commits = 4).await;
+        let keep = log.create_tenant("keep").await.unwrap();
+        let gone = log.create_tenant("gone").await.unwrap();
+        for i in 0..1000 {
+            if objects.on_its_way.load(Ordering::SeqCst) {
+                break;
+            }
+            put(&gone, "q", "old", i).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(objects.on_its_way.load(Ordering::SeqCst), "no snapshot started");
+        let landing = {
+            let objects = objects.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                objects.land.notify_one();
+            })
+        };
+        assert!(log.drop_tenant("gone").await.unwrap());
+        let reborn = log.create_tenant("gone").await.unwrap();
+        for i in 0..30 {
+            put(&reborn, "q", &format!("k{i}"), i).await;
+            put(&keep, "q", &format!("k{i}"), i).await;
+        }
+        landing.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop((keep, gone, reborn));
+        log.close().await;
+
+        let again = open_log(objects, d2.path(), |_| {}).await;
+        let reborn = again.tenant("gone").expect("the new tenant is still there");
+        assert_eq!(get(&reborn, "q", "old").await, None);
+        for i in 0..30 {
+            assert_eq!(get(&reborn, "q", &format!("k{i}")).await, Some(i));
+        }
+        again.close().await;
+    }
+
+    /// Object storage that refuses to delete for a while: the tenant stays deleted, and its data
+    /// goes as soon as it can.
+    #[tokio::test]
+    async fn a_tenant_stays_deleted_when_its_snapshots_cant_be_removed_yet() {
+        let objects = Arc::new(Slow::default());
+        objects.on_its_way.store(true, Ordering::SeqCst);
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let log = open_log(objects.clone(), d1.path(), |c| c.snapshot_commits = 4).await;
+        let keep = log.create_tenant("keep").await.unwrap();
+        let gone = log.create_tenant("gone").await.unwrap();
+        for i in 0..30 {
+            put(&gone, "q", &format!("k{i}"), i).await;
+            put(&keep, "q", &format!("k{i}"), i).await;
+        }
+        eventually(|| log.stats().snapshots >= 4).await;
+        assert!(snapshots_of_gone(&*objects).await > 0);
+        objects.keep.store(true, Ordering::SeqCst);
+        let _ = log.drop_tenant("gone").await;
+        assert!(log.tenant("gone").is_none());
+        for i in 0..60 {
+            put(&keep, "q", &format!("k{i}"), i).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop((keep, gone));
+        log.close().await;
+        objects.keep.store(false, Ordering::SeqCst);
+
+        let again = open_log(objects.clone(), d2.path(), |_| {}).await;
+        assert!(again.tenant("gone").is_none(), "a deleted tenant came back");
+        assert_eq!(get(&again.tenant("keep").unwrap(), "q", "k59").await, Some(59));
+        for _ in 0..200 {
+            if snapshots_of_gone(&*objects).await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(snapshots_of_gone(&*objects).await, 0, "its snapshots are removed");
         again.close().await;
     }
 

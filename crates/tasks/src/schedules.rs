@@ -4,12 +4,13 @@
 //! arms the next tick.
 
 use crate::dispatch::Done;
-use crate::engine::{NewMessage, PublishRequest, Result, TaskError, Tasks, invalid};
+use crate::engine::{NewMessage, Once, PublishRequest, Result, TaskError, Tasks, invalid};
 use crate::ids::new_id;
 use crate::model::*;
 use crate::schedule::{self, Spec};
 use crate::store::{self, Expect, Versioned};
 use crate::engine::KIND_SCHEDULE;
+use crate::workflow::FUNCTION_SCHEDULES;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -88,6 +89,23 @@ impl Tasks {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The ids somebody outside chose for a new schedule. One that's here already isn't new: making it
+    /// again is answered as for any other.
+    pub(crate) async fn check_schedule_ids(&self, req: &ScheduleRequest) -> Result<()> {
+        if let Some(id) = &req.id {
+            if store::get_doc::<Schedule>(&*self.store, KIND_SCHEDULE, id).await?.is_some() {
+                return Ok(());
+            }
+            if id.starts_with(FUNCTION_SCHEDULES) {
+                return invalid(format!(
+                    "the schedule id {id:?} can't be used: ids that start with \"{FUNCTION_SCHEDULES}\" are the ones functions bring. Put something of yours in front, such as {:?}",
+                    format!("app-{id}")
+                ));
+            }
+        }
+        self.check_id(Once::Message, req.publish.as_ref().and_then(|p| p.dedup_id.as_deref())).await
     }
 
     pub async fn create_schedule(&self, req: ScheduleRequest) -> Result<Schedule> {
@@ -175,7 +193,13 @@ impl Tasks {
                 s.tz = tz.clone().filter(|t| !t.is_empty());
             }
             match (&u.publish, &u.event, &u.function) {
-                (Some(p), None, None) => s.target = ScheduleTarget::Publish { request: Box::new(p.clone()) },
+                (Some(p), None, None) => {
+                    let had = matches!(&s.target, ScheduleTarget::Publish { request } if request.dedup_id == p.dedup_id);
+                    if !had {
+                        self.check_id(Once::Message, p.dedup_id.as_deref()).await?;
+                    }
+                    s.target = ScheduleTarget::Publish { request: Box::new(p.clone()) };
+                }
                 (None, Some(e), None) => s.target = ScheduleTarget::Event { name: e.name.clone(), data: e.data.clone() },
                 (None, None, Some(f)) => s.target = ScheduleTarget::Function { function_id: f.clone() },
                 (None, None, None) => {}

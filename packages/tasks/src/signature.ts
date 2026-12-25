@@ -158,9 +158,9 @@ export interface DeliveryInfo {
   /** `webhook-id`: the message id, stable across retries (use it to deduplicate). */
   id: string | undefined;
   messageId: string | undefined;
-  /** How many times this delivery was retried before (0 on the first attempt). */
+  /** How many times this delivery was retried before (0 on the first attempt). To tell a repeat, go by `id`. */
   retried: number;
-  /** Retries allowed in total. */
+  /** Retries allowed in total. A call that roll itself cut and sent again adds one, so `retried` never goes above it. */
   retries: number | undefined;
   queue: string | undefined;
   topic: string | undefined;

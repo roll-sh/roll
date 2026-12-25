@@ -300,7 +300,7 @@ function SettingsPanel({ db, info, busy, run }: { db: NosqlDb; info: NosqlInfo; 
           />
           <JsonField
             label="Masking policy"
-            hint={maskingErr ?? "keyspace.table.column → mask_default() | mask_null() | mask_inner(1, 1) | mask_hash() …; applied at read time, inherited by branches"}
+            hint={maskingErr ?? "keyspace.table.column → mask_default() | mask_null() | mask_inner(1, 1) …; applied at read time, inherited by branches"}
             bad={!!maskingErr}
             value={maskingText}
             onChange={setMaskingText}

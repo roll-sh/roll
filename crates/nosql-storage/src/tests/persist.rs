@@ -158,6 +158,54 @@ async fn a_second_opener_fences_the_first() {
     assert_eq!(writers, 1);
 }
 
+/// What a node still holds of a database another node has had since is nothing to make a branch of,
+/// or to expire history by: the branch is of what's stored, the history the owner keeps stays, and
+/// the node's other databases' manifests are written all the same.
+#[tokio::test]
+async fn a_copy_another_node_has_taken_over_holds_nothing_up() {
+    let objects = crate::test_objects("persist-stale");
+    let clock = TestClock::new(1_000_000);
+    let s1 = store(&objects, "n1", &clock).await;
+    let s2 = store(&objects, "n2", &clock).await;
+    for id in ["branched", "expired"] {
+        // Kept for a day by its owner; the copy has the setting from before.
+        let db1 = s1.open(id, DbConfig { history_retention_ms: 1, ..Default::default() }).await.unwrap();
+        attach(&db1).await;
+        put(&db1, T1, 1, 1, "before", 1).await;
+        s1.shipper.flush().await.unwrap();
+        let db2 = s2.open(id, DbConfig { history_retention_ms: 86_400_000, ..Default::default() }).await.unwrap();
+        attach(&db2).await;
+        put(&db2, T1, 1, 2, "since", 1).await;
+        for _ in 0..3 {
+            clock.0.fetch_add(1_000, Ordering::SeqCst);
+            db2.write_manifest(true).await.unwrap();
+        }
+        db2.flush().await.unwrap();
+    }
+
+    s1.branch("branched", "child", None).await.expect("a branch of what's stored");
+    let child = s1.open("child", DbConfig::default()).await.unwrap();
+    attach(&child).await;
+    assert_eq!(get(&child, T1, 1).await, vec![(1, "before".into()), (2, "since".into())]);
+
+    let others: Vec<String> = (0..4).map(|i| format!("other-{i}")).collect();
+    for id in &others {
+        let db = s1.open(id, DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        put(&db, T1, 1, 1, "x", 1).await;
+    }
+    s1.shipper.flush().await.unwrap();
+    clock.0.fetch_add(60_000, Ordering::SeqCst);
+    let versions = manifest::list_versions(&objects, "expired").await.unwrap();
+    assert!(versions.len() > 3);
+    let written = s1.write_manifests(true).await;
+    assert_eq!(manifest::list_versions(&objects, "expired").await.unwrap(), versions, "another node's history");
+    written.unwrap();
+    for id in &others {
+        assert!(!s1.get(id).unwrap().is_dirty(), "{id} wasn't written");
+    }
+}
+
 #[tokio::test]
 async fn sync_durability_waits_for_the_segment() {
     let objects = crate::test_objects("persist-sync");
@@ -292,6 +340,113 @@ async fn branches_are_zero_copy_and_isolated() {
     assert_eq!(get(&g, T1, 1).await, vec![(1, "in-sstable".into()), (2, "in-log".into()), (3, "child-only".into())]);
     assert_eq!(get(&g, T2, 5).await.len(), 1);
     assert!(s.branch("parent", "child", None).await.is_err(), "existing id");
+}
+
+/// A structure-only branch has the tables to keep and no row of any other: not from the parent's
+/// SSTables, not from its log, not of a table made after the manifest it starts from, and not in
+/// what it's branched or restored from later.
+#[tokio::test]
+async fn structure_branches_never_hold_the_other_tables_rows() {
+    const T3: TableId = TableId(0x3333);
+    let objects = crate::test_objects("persist-structure");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("parent", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    clock.set_s(1_000);
+    put(&db, T1, 1, 1, "schema", 1).await;
+    put(&db, T2, 1, 1, "row", 1).await;
+    db.flush().await.unwrap();
+    clock.set_s(2_000);
+    put(&db, T1, 1, 2, "schema-in-log", 2).await;
+    put(&db, T2, 1, 2, "row-in-log", 2).await;
+    db.table(T3, TableOptions::default()).await.unwrap();
+    put(&db, T3, 1, 1, "late-row", 2).await;
+    s.shipper.flush().await.unwrap();
+    clock.set_s(4_000);
+    let keep = [T1].into();
+    for (name, at) in [("now", None), ("then", Some(2_500_000)), ("older-server", Some(2_500_000))] {
+        // What a whole branch has there, so the emptiness below means something.
+        let whole = format!("whole-{name}");
+        s.branch("parent", &whole, at).await.unwrap();
+        let w = s.open(&whole, DbConfig::default()).await.unwrap();
+        attach(&w).await;
+        w.table(T3, TableOptions::default()).await.unwrap();
+        assert_eq!((get(&w, T1, 1).await.len(), get(&w, T2, 1).await.len(), get(&w, T3, 1).await.len()), (2, 2, 1), "{name}");
+
+        s.branch_structure("parent", name, at, &keep).await.unwrap();
+        if name == "older-server" {
+            // One that doesn't know `only` drops it from what it writes.
+            let (mut m, read) = manifest::read_manifest_versioned(&objects, name).await.unwrap().unwrap();
+            m.bases.iter_mut().for_each(|b| b.only = None);
+            manifest::swap_manifest(&objects, name, &m, true, Some(&read)).await.unwrap();
+        }
+        let c = s.open(name, DbConfig::default()).await.unwrap();
+        attach(&c).await;
+        c.table(T3, TableOptions::default()).await.unwrap();
+        assert_eq!(get(&c, T1, 1).await, vec![(1, "schema".into()), (2, "schema-in-log".into())], "{name}");
+        assert!(get(&c, T2, 1).await.is_empty() && get(&c, T3, 1).await.is_empty(), "{name}");
+        // Its own rows stay, also asleep, and in a branch of it.
+        put(&c, T2, 1, 3, "own", 3).await;
+        s.unload(name).await.unwrap();
+        let child = format!("{name}-child");
+        s.branch(name, &child, None).await.unwrap();
+        for id in [name, child.as_str()] {
+            let c = s.open(id, DbConfig::default()).await.unwrap();
+            attach(&c).await;
+            c.table(T3, TableOptions::default()).await.unwrap();
+            assert_eq!(get(&c, T2, 1).await, vec![(3, "own".into())], "{id}");
+            assert!(get(&c, T3, 1).await.is_empty(), "{id}");
+            assert_eq!(get(&c, T1, 1).await.len(), 2, "{id}");
+        }
+        // No version of its manifest names an SSTable with rows of the parent's.
+        for (_, key) in manifest::list_versions(&objects, name).await.unwrap() {
+            let m = manifest::read_json(&objects, &key).await.unwrap().unwrap();
+            assert!(m.tables.iter().all(|(t, e)| *t == T1 || e.sstables.iter().all(|x| !x.key.starts_with("nosql/db/parent/"))), "{key}");
+        }
+        // Back to the moment it was made.
+        s.restore_at(name, 4_000_000, None).await.unwrap();
+        let c = s.open(name, DbConfig::default()).await.unwrap();
+        attach(&c).await;
+        assert!(!get(&c, T2, 1).await.iter().any(|(_, v)| v.starts_with("row")), "{name}");
+    }
+}
+
+/// A structure-only branch is deleted and made again in a reset. Versions a delete that was cut off
+/// left behind have higher numbers than the new ones, and it never goes back to one of them.
+#[tokio::test]
+async fn a_structure_branch_never_goes_back_to_an_earlier_life() {
+    let objects = crate::test_objects("persist-earlier-life");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("parent", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    put(&db, T2, 1, 1, "row", 1).await;
+    db.flush().await.unwrap();
+    // Made as a whole copy, by a server from before the mark or with a mark of its own.
+    for (name, mark, t) in [("unmarked", None, 2_000), ("marked", Some(12_000_000), 12_000)] {
+        clock.set_s(t);
+        s.branch("parent", name, None).await.unwrap();
+        let earlier = manifest::Manifest { structure: mark, ..manifest::read_manifest(&objects, name).await.unwrap().unwrap() };
+        s.delete_database(name).await.unwrap();
+        clock.set_s(t + 1_000);
+        s.branch_structure("parent", name, None, &[T1].into()).await.unwrap();
+        for version in 4..=9 {
+            let left = manifest::Manifest { version, ..earlier.clone() };
+            objects.put(&manifest::version_key(name, version), serde_json::to_vec(&left).unwrap().into()).await.unwrap();
+        }
+        clock.set_s(t + 2_000);
+        let between = (t + 1_500) * 1_000;
+        let c = s.open(name, DbConfig { structure_only: true, ..Default::default() }).await.unwrap();
+        attach(&c).await;
+        put(&c, T2, 1, 2, "own", 2).await;
+        s.unload(name).await.unwrap();
+        assert!(s.restore_at(name, between, None).await.is_err(), "{name}");
+        assert!(s.branch(name, &format!("{name}-child"), Some(between)).await.is_err(), "{name}");
+        let c = s.open(name, DbConfig { structure_only: true, ..Default::default() }).await.unwrap();
+        attach(&c).await;
+        assert_eq!(get(&c, T2, 1).await, vec![(2, "own".into())], "{name}: a refused restore leaves it as it was");
+    }
 }
 
 #[tokio::test]
@@ -604,4 +759,146 @@ async fn concurrent_writes_flushes_and_compactions() {
     let t = db.table(T1, TableOptions::default()).await.unwrap();
     let total: usize = scan_all(&t, NOW).await.iter().map(|p| p.rows.len()).sum();
     assert_eq!(total, 12_000);
+}
+
+/// A branch whose client hangs up while the parent's manifest is written: the parent's next write
+/// of it doesn't take that one for another node's, which would drop the database and every write
+/// since.
+#[tokio::test]
+async fn a_branch_cut_off_anywhere_keeps_the_parent() {
+    let mut lost = Vec::new();
+    for n in 0.. {
+        let objects = crate::test_objects("persist-cut");
+        let clock = TestClock::new(1_000_000);
+        let s = store(&objects, "n1", &clock).await;
+        let db = s.open("d1", DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        put(&db, T1, 1, 1, "before", 1).await;
+        let ended = cut_off(s.branch("d1", "b1", None), n).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        put(&db, T1, 1, 2, "after", 1).await;
+        s.shipper.flush().await.unwrap();
+        if let Err(e) = db.write_manifest(false).await {
+            lost.push(format!("cut at wait {n}: {e}"));
+        }
+        // The node dies: what the next one finds is what counts.
+        drop(db);
+        drop(s);
+        let s = store(&objects, "n2", &clock).await;
+        let db = s.open("d1", DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        let rows = get(&db, T1, 1).await;
+        if rows != vec![(1, "before".into()), (2, "after".into())] {
+            lost.push(format!("cut at wait {n}: only {rows:?} are left"));
+        }
+        if ended {
+            break;
+        }
+    }
+    assert!(lost.is_empty(), "\n{}", lost.join("\n"));
+}
+
+/// An unload cut off once its last manifest was stored (that one names no node: a clean unload
+/// leaves no log to look for), then one that fails: before the database takes writes again, a
+/// manifest that names this node is stored, or a crash would lose what's acknowledged since.
+#[tokio::test]
+async fn a_database_whose_unload_was_cut_off_takes_no_write_a_crash_would_lose() {
+    let mut lost = Vec::new();
+    for n in 0.. {
+        let objects = crate::test_objects("persist-cut-unload");
+        let clock = TestClock::new(1_000_000);
+        let s = store(&objects, "n1", &clock).await;
+        let sync = DbConfig { durability: Durability::Sync, ..Default::default() };
+        let db = s.open("cutunload", sync).await.unwrap();
+        attach(&db).await;
+        put(&db, T1, 1, 1, "before", 1).await;
+        drop(db);
+        let ended = cut_off(s.unload("cutunload"), n).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let armed = manifest::manifest_key("cutunload");
+        crate::failpoint::arm(&armed);
+        let _ = s.unload("cutunload").await;
+        crate::failpoint::disarm(&armed);
+        let db = s.open("cutunload", sync).await.unwrap();
+        attach(&db).await;
+        put(&db, T1, 1, 2, "after", 1).await;
+        // The node dies.
+        drop(db);
+        drop(s);
+        let s = store(&objects, "n2", &clock).await;
+        let db = s.open("cutunload", sync).await.unwrap();
+        attach(&db).await;
+        let rows = get(&db, T1, 1).await;
+        if rows != vec![(1, "before".into()), (2, "after".into())] {
+            lost.push(format!("cut at wait {n}: only {rows:?} are left"));
+        }
+        if ended {
+            break;
+        }
+    }
+    assert!(lost.is_empty(), "\n{}", lost.join("\n"));
+}
+
+/// A database that a failed unload left closed waits for storage only so long: the others wake
+/// meanwhile, and it serves again once storage answers.
+#[tokio::test]
+async fn a_closed_database_whose_storage_hangs_keeps_no_other_from_waking() {
+    let objects = crate::test_objects("persist-hangs");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("hangs", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    put(&db, T1, 1, 1, "before", 1).await;
+    drop(db);
+    // Nothing left to write out, so the unload fails at its last manifest, the one naming no node.
+    s.unload("hangs").await.unwrap();
+    attach(&s.open("hangs", DbConfig::default()).await.unwrap()).await;
+    let key = manifest::manifest_key("hangs");
+    crate::failpoint::arm(&key);
+    assert!(s.unload("hangs").await.is_err());
+    crate::failpoint::disarm(&key);
+    let held = crate::failpoint::hold(&key);
+    let waiting = tokio::spawn({
+        let s = s.clone();
+        async move { s.open("hangs", DbConfig::default()).await.map(|_| ()) }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while held.count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it serves again without asking storage");
+    tokio::time::timeout(Duration::from_secs(5), s.open("wakes", DbConfig::default())).await.expect("another database can't wake").unwrap();
+    assert!(waiting.await.unwrap().is_err());
+    held.let_all();
+    let db = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(db) = s.open("hangs", DbConfig::default()).await {
+                return db;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("closed for ever");
+    put(&db, T1, 1, 2, "after", 1).await;
+    assert_eq!(get(&db, T1, 1).await, vec![(1, "before".into()), (2, "after".into())]);
+}
+
+/// The manifest is stored, its numbered copy isn't (storage answered with an error): an error to
+/// whoever asked, but still this node's manifest.
+#[tokio::test]
+async fn a_history_copy_that_fails_keeps_the_database() {
+    let objects = crate::test_objects("persist-copy");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("copyfails", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    let armed = manifest::versions_prefix("copyfails");
+    crate::failpoint::arm(&armed);
+    assert!(db.write_manifest(true).await.is_err());
+    crate::failpoint::disarm(&armed);
+    db.write_manifest(true).await.unwrap();
+    assert!(!db.is_fenced());
 }

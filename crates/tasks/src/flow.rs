@@ -109,14 +109,14 @@ pub async fn extend(t: &Tasks, name: &str, holder: &str, until: Ms) -> anyhow::R
 }
 
 pub async fn slot_holders(t: &Tasks, name: &str) -> anyhow::Result<usize> {
+    Ok(holders(t, name).await?.len())
+}
+
+/// Who holds a slot now, by message.
+pub(crate) async fn holders(t: &Tasks, name: &str) -> anyhow::Result<Vec<String>> {
     let now = now_ms();
-    Ok(match t.store.kv_get(&slot_key(name)).await? {
-        Some(v) => {
-            let s: Slots = serde_json::from_value(v.value).unwrap_or_default();
-            s.holders.values().filter(|exp| **exp > now).count()
-        }
-        None => 0,
-    })
+    let (s, _) = load(t, &slot_key(name)).await?;
+    Ok(s.holders.into_iter().filter(|(_, exp)| *exp > now).map(|(id, _)| id).collect())
 }
 
 #[derive(Serialize, Deserialize)]

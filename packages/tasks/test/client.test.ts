@@ -184,6 +184,8 @@ describe("client", () => {
     await t.events.list({ name: "e", limit: 2 });
     await t.functions.invoke(fn, { data: { x: 1 }, wait: "5s", id: "once" });
     await t.functions.cancelRuns("echo", { if: "event.data.x == 1" });
+    await t.functions.retryRuns(fn, { limit: 5 });
+    await t.runs.retry("r1");
     await t.runs.list({ function: "echo", status: "completed" });
     await t.apps.sync({ id: "app", url: "https://app.test/api", functions: [fn, { id: "raw", triggers: [] }] });
     await t.usage(7);
@@ -216,6 +218,8 @@ describe("client", () => {
       "GET /v1/tasks/events?name=e&limit=2",
       'POST /v1/tasks/functions/echo/invoke {"data":{"x":1},"id":"once","wait":5000}',
       'POST /v1/tasks/functions/echo/cancel {"if":"event.data.x == 1"}',
+      'POST /v1/tasks/functions/echo/retry {"limit":5}',
+      "POST /v1/tasks/runs/r1/retry",
       "GET /v1/tasks/runs?function=echo&status=completed",
       `POST /v1/tasks/apps {"url":"https://app.test/api","id":"app","functions":[{"id":"echo","triggers":[]},{"id":"raw","triggers":[]}],"sdk":"roll-tasks-js/0.1.0"}`,
       "GET /v1/tasks/usage?days=7",

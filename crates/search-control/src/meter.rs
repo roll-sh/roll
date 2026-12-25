@@ -487,6 +487,7 @@ mod tests {
                     owner: None,
                     made_by: None,
                     restored_at: None,
+                    delete_stopped: None,
                     ip_allowlist: Vec::new(),
                     cors: None,
                     browser_per_minute: None,

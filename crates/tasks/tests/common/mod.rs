@@ -369,6 +369,13 @@ pub struct AppState {
     id: Mutex<String>,
 }
 
+impl AppState {
+    /// The app no longer has its functions, and roll doesn't know yet.
+    pub fn forget(&self) {
+        self.functions.lock().unwrap().clear();
+    }
+}
+
 pub struct MockApp {
     pub url: String,
     pub state: Arc<AppState>,
@@ -377,6 +384,8 @@ pub struct MockApp {
 pub enum Stop {
     Ops(Vec<Value>),
     Error { message: String, retriable: bool },
+    /// A step's error the function didn't catch, as the SDK reports it.
+    Step { id: String, error: Value },
 }
 
 pub type StepFn = Box<dyn FnOnce() -> Value>;
@@ -418,7 +427,7 @@ impl Ctx {
     pub fn run(&mut self, id: &str, f: impl FnOnce() -> Result<Value, String>) -> Result<Value, Stop> {
         match self.try_run(id, f)? {
             Ok(v) => Ok(v),
-            Err(e) => Err(Stop::Error { message: format!("step {id} failed: {e}"), retriable: false }),
+            Err(error) => Err(Stop::Step { id: id.into(), error }),
         }
     }
 
@@ -525,6 +534,10 @@ async fn app_handler(State(s): State<Arc<AppState>>, method: Method, Query(q): Q
         Err(Stop::Ops(ops)) => json!({ "status": "steps", "steps": ops }),
         Err(Stop::Error { message, retriable }) => {
             json!({ "status": "error", "error": { "name": "Error", "message": message }, "retriable": retriable })
+        }
+        Err(Stop::Step { id, mut error }) => {
+            error["step"] = json!(id);
+            json!({ "status": "error", "error": error, "retriable": false })
         }
     };
     axum::Json(reply).into_response()

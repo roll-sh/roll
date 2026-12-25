@@ -1697,9 +1697,15 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   answer comes, or any other answer (a 404 from a node without the route, mid-deploy).
 - **Riding out a move.** The node a client reached keeps a body of up to 4 MiB and sends the
   request again while the metadata has no owner that can serve it (a handoff, or an owner that
-  died and whose lease hasn't run out), for about a lease's length; a bigger body waits until
-  there's an owner to send it to and then gets one try. If that fails because the owner started
-  handing off at that moment, or the wait ran out, the client gets `503 ServiceUnavailable` with
+  died and whose lease hasn't run out), for as long as a whole handoff may take, counted from the
+  first refusal; a bigger body waits until the owner says it takes requests (a signed question
+  before the body goes) and then gets one try. A kept request also goes again when it was running
+  as the owner's store closed and the store took nothing of it (`s3_store::log::refused_unwritten`:
+  no commit of its is in the log, or may be): the next owner runs it from the start, so it's
+  written once and `If-Match` / `If-None-Match` are judged by what the next owner finds. The
+  blob the first try stored is the orphan scan's. If a big body's one try fails because the owner
+  started handing off at that moment or its store closed under it, or the wait ran out, the client
+  gets `503 ServiceUnavailable` with
   `Retry-After` (S3's XML; the developer API's and the control plane's JSON), which every S3
   SDK retries. A request that reached the owner when the owner died before answering may have
   run: it gets `500 InternalError` (the developer API's JSON; `502` on the control plane), which
@@ -1727,7 +1733,9 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   tenure stops taking requests and waits for the ones in flight (within 60% of the handoff
   timeout), `Store::hand_off` flushes the meter, commits everything and writes a `handoff`
   entry, then the guard goes, the lease is released and the next node takes it over from its
-  copy. Nothing acknowledged is lost and no request fails: requests that arrive meanwhile ride
+  copy. Only the tenure holds a guard, not each request, so one that runs on after the store
+  closed doesn't keep the lease from moving. A request that waits for the store to open holds
+  one, and lets go when the lease starts moving. Nothing acknowledged is lost and no request fails: requests that arrive meanwhile ride
   it out (tested with a client that doesn't retry, `tests/cluster.rs`). Relaxed writes (usage,
   key `last_used_at`, outbox bookkeeping) are committed too.
 - **Crash.** The owner's lease runs out (10 s past its last renewal, measured as roll-cluster

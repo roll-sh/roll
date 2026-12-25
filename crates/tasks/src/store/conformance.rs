@@ -17,6 +17,7 @@ fn message(lane: &str, due_at: Ms) -> Message {
         created_at: now,
         updated_at: now,
         attempts: 0,
+        cut: vec![],
         retries: 3,
         backoff: Backoff::default(),
         timeout_ms: 30_000,
@@ -133,6 +134,7 @@ async fn messages(s: &dyn Store, sfx: &str) {
             error: None,
             response: Some("x".into()),
             next_at: None,
+            cut: false,
         })
         .await
         .unwrap();
@@ -285,6 +287,11 @@ async fn runs(s: &dyn Store, sfx: &str) {
             version: 0,
             expires_at: None,
             followups: false,
+            stopped: None,
+            retry_of: None,
+            goes_on: false,
+            invoked: Default::default(),
+            replaced_by: None,
         };
         assert!(s.run_put(&run, Expect::Absent).await.unwrap());
         assert!(!s.run_put(&run, Expect::Absent).await.unwrap());
@@ -295,8 +302,17 @@ async fn runs(s: &dyn Store, sfx: &str) {
     r.status = RunStatus::Running;
     assert!(s.run_put(&r, Expect::Version(1)).await.unwrap());
     assert!(!s.run_put(&r, Expect::Version(1)).await.unwrap());
-    let r = s.run_get(&ids[0]).await.unwrap().unwrap();
+    let mut r = s.run_get(&ids[0]).await.unwrap().unwrap();
     assert_eq!((r.status, r.version), (RunStatus::Running, 2));
+    // In a group: the run as it was read, or nothing of the group.
+    let key = format!("group{sfx}");
+    r.replaced_by = Some("run_x".into());
+    let group = |version| [Write::claim(&key, serde_json::json!(1), None), Write::Run { run: r.clone(), version }];
+    assert!(!s.write_all(&group(1)).await.unwrap());
+    assert!(s.kv_get(&key).await.unwrap().is_none());
+    assert!(s.write_all(&group(2)).await.unwrap());
+    let r = s.run_get(&ids[0]).await.unwrap().unwrap();
+    assert_eq!((r.replaced_by.as_deref(), r.version), (Some("run_x"), 3));
 
     let page = s.run_list(&RunQuery { function_id: Some(f.clone()), limit: 10, ..Default::default() }).await.unwrap();
     assert_eq!(page.items.iter().map(|r| r.id.clone()).rev().collect::<Vec<_>>(), ids);
@@ -320,6 +336,7 @@ async fn runs(s: &dyn Store, sfx: &str) {
             error: None,
             at: now_ms() + i as i64,
             attempts: 1,
+            kept: false,
         })
         .await
         .unwrap();
@@ -333,6 +350,7 @@ async fn runs(s: &dyn Store, sfx: &str) {
         error: None,
         at: now_ms(),
         attempts: 2,
+        kept: false,
     })
     .await
     .unwrap();

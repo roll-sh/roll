@@ -4,11 +4,14 @@
 //!
 //! - `clusters`: one row per cluster (name, dialect, password, limits, branch origin) plus the
 //!   last figures metering saw (indices, documents, stored bytes), so listing clusters never
-//!   wakes them or touches object storage. A cluster being deleted keeps its row, flagged
-//!   `deleting`, until its data is gone; lookups don't see it.
+//!   wakes them or touches object storage. A cluster being deleted is hidden (`deleting`) from
+//!   lookups under the delete's `claim`, with the name its storage is being copied to in
+//!   `stored_as`, until it counts as deleted. A branch being made is hidden the same way, with its
+//!   own name in `stored_as`: the row holds the name from before anything is copied. Neither is
+//!   ever left so: `Control::sweep_hidden` settles one whose claim lapsed.
 //!   A deleted cluster kept for restoring (`--search-deleted-retention-days`) keeps its row too,
 //!   with `deleted_at`, `purge_at`, the name it had (`deleted_name`) and the name its storage is
-//!   kept under (`stored_as`, also in `name`, so its own name is free at once). Lookups don't see
+//!   kept under (`stored_as`, also in `name` once its own name is cleared and free). Lookups don't see
 //!   it either. Restoring and purging claim the row first (`claim`, a conditional update in one
 //!   transaction), so two nodes never restore and purge the same cluster at once; a restore
 //!   reserves the name it restores to in `name` while it runs. On a fleet every change to a
@@ -75,6 +78,16 @@ use serde::{Deserialize, Serialize};
 
 use std::path::Path;
 use std::sync::Arc;
+
+/// A delete that broke off before it counted, whose cluster was shown again as it was
+/// (`Control::sweep_hidden`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct DeleteStopped {
+    /// When the delete began (Unix seconds); `None`: not known, an older server's.
+    pub began_at: Option<i64>,
+    /// When the cluster was shown again.
+    pub shown_at: i64,
+}
 
 #[derive(Clone, Serialize)]
 pub struct SearchCluster {
@@ -178,6 +191,9 @@ pub struct SearchCluster {
     /// never grew.
     #[serde(skip)]
     pub history_from: Option<i64>,
+    /// Its last delete broke off and nobody heard of it: until the next delete or restore.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete_stopped: Option<DeleteStopped>,
 }
 
 impl SearchCluster {
@@ -392,6 +408,15 @@ pub struct DeletedCluster {
     pub reserved: String,
 }
 
+/// The row that has a name ([`Store::name_holder`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct NameHolder {
+    /// Whose it is, or who made it; `None`: the operator's.
+    pub of: Option<String>,
+    /// Being made, or deleted (and what is stored under the name being cleared or brought back).
+    pub going: bool,
+}
+
 /// What [`Store::claim_deleted`] found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Claim {
@@ -407,6 +432,35 @@ pub enum Claim {
 
 /// What lookups of live clusters filter on.
 const LIVE: &str = "deleting = 0 AND deleted_at IS NULL";
+
+/// Takes the time cluster `id` was hidden out of what its storage costs, up to `now`. When that
+/// began is the row's `delete_began`; an older server's delete left none, or an earlier one's. So it
+/// counts from the last that is known of the cluster: `since`, that, its last use or change of size.
+fn free_while_hidden(x: &code_sql::Conn<'_>, id: &str, since: i64, now: i64) -> code_sql::Result<()> {
+    let last = |sql: &str| x.query_row(sql, params![id], |r| r.get::<_, Option<i64>>(0));
+    let from = [last("SELECT delete_began FROM search_clusters WHERE id = ?1")?, last("SELECT MAX(at) FROM search_usage WHERE cluster_id = ?1")?, last("SELECT MAX(at) FROM search_storage WHERE cluster_id = ?1")?]
+        .into_iter()
+        .flatten()
+        .fold(since, i64::max);
+    let bytes: Option<i64> = x.query_row("SELECT bytes FROM search_storage WHERE cluster_id = ?1 ORDER BY at DESC, rowid DESC LIMIT 1", params![id], |r| r.get(0)).optional()?;
+    let Some(bytes) = bytes.filter(|b| *b > 0 && from < now) else { return Ok(()) };
+    x.execute("DELETE FROM search_storage WHERE cluster_id = ?1 AND at >= ?2", params![id, from])?;
+    for (at, bytes) in [(from, 0), (now, bytes)] {
+        x.execute("INSERT INTO search_storage (cluster_id, at, bytes) VALUES (?1, ?2, ?3)", params![id, at, bytes])?;
+    }
+    Ok(())
+}
+
+/// Hidden from lookups: a branch being made, or a cluster being deleted that doesn't count as
+/// deleted yet.
+const HIDDEN: &str = "deleting = 1 AND deleted_at IS NULL";
+
+/// Of the hidden ones, a branch being made: what is stored under its name is only what it copied.
+const MAKING: &str = "deleting = 1 AND deleted_at IS NULL AND stored_as = name";
+
+/// Of the hidden ones, those nobody has claimed since `?1`: the claim lapsed, or was let go. One
+/// with neither a claim nor a `stored_as` is an older server's, which may still work on it.
+const UNCLAIMED: &str = "(claimed_at < ?1 OR (claimed_at IS NULL AND stored_as IS NOT NULL))";
 
 pub struct Store {
     db: Db,
@@ -528,7 +582,7 @@ const COLS: &str = "id, name, region, flavor, password, idle_timeout_s, max_in_f
                     parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, history_s, expires_at, history_from, spend_cap_usd";
 /// What lookups read: [`COLS`] and where the cluster is loaded.
 const READ_COLS: &str = "id, name, region, flavor, password, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, \
-                         parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, loaded_on, own_bytes, wake_at, restored_at, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, history_s, expires_at, kept_bytes, history_from, spend_cap_usd, spend_capped_at";
+                         parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, loaded_on, own_bytes, wake_at, restored_at, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, history_s, expires_at, kept_bytes, history_from, spend_cap_usd, spend_capped_at, delete_began, delete_undone";
 /// What deleted clusters' reads add to [`READ_COLS`].
 const DELETED_COLS: &str = "deleted_name, deleted_at, purge_at, stored_as, name";
 
@@ -575,16 +629,20 @@ fn row(r: &Row) -> code_sql::Result<SearchCluster> {
         history_from: r.get(33)?,
         spend_cap_usd: r.get(34)?,
         spend_capped_at: r.get(35)?,
+        delete_stopped: match r.get::<_, Option<i64>>(37)? {
+            Some(shown_at) => Some(DeleteStopped { began_at: r.get(36)?, shown_at }),
+            None => None,
+        },
     })
 }
 
 fn deleted_row(r: &Row) -> code_sql::Result<DeletedCluster> {
     let mut c = row(r)?;
-    // [`DELETED_COLS`] follow [`READ_COLS`]' 36 (0-35).
-    c.name = r.get(36)?;
+    // [`DELETED_COLS`] follow [`READ_COLS`]' 38 (0-37).
+    c.name = r.get(38)?;
     c.loaded_on = None;
     c.wake_at = None;
-    Ok(DeletedCluster { cluster: c, deleted_at: r.get(37)?, purge_at: r.get(38)?, stored_as: r.get(39)?, reserved: r.get(40)? })
+    Ok(DeletedCluster { cluster: c, deleted_at: r.get(39)?, purge_at: r.get(40)?, stored_as: r.get(41)?, reserved: r.get(42)? })
 }
 
 /// What the catalog keeps of an index's query suggestions (`crate::suggestions`): its settings
@@ -839,6 +897,9 @@ impl Store {
         db.add_column("search_clusters", "claim", "TEXT")?;
         db.add_column("search_clusters", "claimed_at", "INTEGER")?;
         db.add_column("search_clusters", "restored_at", "INTEGER")?;
+        // When its delete began, and when it was shown again because that broke off.
+        db.add_column("search_clusters", "delete_began", "INTEGER")?;
+        db.add_column("search_clusters", "delete_undone", "INTEGER")?;
         db.ensure_schema("CREATE INDEX IF NOT EXISTS search_clusters_purge ON search_clusters (purge_at) WHERE deleted_at IS NOT NULL")?;
         // Credentials revoked while their cluster was deleted, for its restore to revoke.
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_revokes (cluster_id TEXT NOT NULL, credential TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (cluster_id, credential))")?;
@@ -1058,6 +1119,17 @@ impl Store {
     /// Postgres `SERIALIZABLE`, which re-runs one of two racing creates), so two creates at the
     /// cap can't both pass.
     pub async fn insert(&self, c: &SearchCluster, caps: Caps) -> anyhow::Result<Inserted> {
+        self.insert_row(c, caps, None)
+    }
+
+    /// [`Store::insert`] for a branch that is still to be copied: the row has the name, hidden from
+    /// lookups under `claim` (made at `now`) until [`Store::finish_making`]. It doesn't count toward
+    /// its owner's caps before that, so they're checked again there.
+    pub async fn insert_making(&self, c: &SearchCluster, caps: Caps, claim: &str, now: i64) -> anyhow::Result<Inserted> {
+        self.insert_row(c, caps, Some((claim, now)))
+    }
+
+    fn insert_row(&self, c: &SearchCluster, caps: Caps, making: Option<(&str, i64)>) -> anyhow::Result<Inserted> {
         let password = self.stored_password(c);
         let r = self.db.write(|x| {
             if let Some(owner) = c.counted_toward()
@@ -1099,8 +1171,11 @@ impl Store {
                     c.history_from,
                     c.spend_cap_usd
                 ],
-            )
-            .map(|_| Inserted::Yes)
+            )?;
+            if let Some((claim, now)) = making {
+                x.execute("UPDATE search_clusters SET deleting = 1, claim = ?2, claimed_at = ?3, stored_as = name WHERE id = ?1", params![c.id, claim, now])?;
+            }
+            Ok::<_, code_sql::Error>(Inserted::Yes)
         });
         match r {
             Err(e) if e.is_unique_violation() => Ok(Inserted::Taken),
@@ -1567,24 +1642,104 @@ impl Store {
         Ok(v)
     }
 
-    /// Hides a cluster from lookups while its data is deleted (`on`), or shows it again (the
-    /// delete failed).
-    pub async fn set_deleting(&self, id: &str, on: bool) -> anyhow::Result<()> {
-        self.db.write(|x| x.execute("UPDATE search_clusters SET deleting = ?2 WHERE id = ?1", params![id, on]))?;
+    /// Makes a branch inserted by [`Store::insert_making`] live, if `claim` still holds it, unless
+    /// its owner is at one of `caps`: `Ok(Ok(false))` when the claim was lost.
+    pub async fn finish_making(&self, id: &str, claim: &str, caps: Caps) -> anyhow::Result<Result<bool, Over>> {
+        Ok(self.db.write(|x| {
+            let row: Option<(Option<String>, i64)> = x
+                .query_row(&format!("SELECT COALESCE(owner, made_by), idle_timeout_s FROM search_clusters WHERE id = ?1 AND claim = ?2 AND {MAKING}"), params![id, claim], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            let Some((owner, idle_timeout_s)) = row else { return Ok::<_, code_sql::Error>(Ok(false)) };
+            if let Some(owner) = &owner
+                && let Some(over) = over_caps(x, owner, idle_timeout_s, caps)?
+            {
+                return Ok(Err(over));
+            }
+            let n = x.execute(
+                &format!("UPDATE search_clusters SET deleting = 0, claim = NULL, claimed_at = NULL, stored_as = NULL WHERE id = ?1 AND claim = ?2 AND {MAKING}"),
+                params![id, claim],
+            )?;
+            Ok(Ok(n == 1))
+        })?)
+    }
+
+    /// Removes a branch that wasn't finished, if `claim` still holds it.
+    pub async fn drop_making(&self, id: &str, claim: &str) -> anyhow::Result<bool> {
+        Ok(self.db.write(|x| x.execute(&format!("DELETE FROM search_clusters WHERE id = ?1 AND claim = ?2 AND {MAKING}"), params![id, claim]))? == 1)
+    }
+
+    /// Claims a live cluster for its delete, which copies its storage to `kept`; with `hidden`
+    /// lookups stop seeing it. `false` when it isn't live any more (another delete has it).
+    pub async fn hide(&self, id: &str, claim: &str, kept: Option<&str>, now: i64, hidden: bool) -> anyhow::Result<bool> {
+        let n = self.db.write(|x| {
+            x.execute(&format!("UPDATE search_clusters SET deleting = ?5, claim = ?2, claimed_at = ?4, stored_as = ?3, delete_began = ?4, delete_undone = NULL WHERE id = ?1 AND {LIVE}"), params![id, claim, kept, now, hidden])
+        })?;
+        Ok(n == 1)
+    }
+
+    /// Shows a cluster again whose delete didn't get to [`Store::mark_deleted`], if `claim` still
+    /// holds it. Nobody could see it or delete it while it was hidden, so its storage costs nothing
+    /// for that time. `noted`: its delete broke off without anybody hearing of it, so lookups say it
+    /// ([`SearchCluster::delete_stopped`]).
+    pub async fn show(&self, id: &str, claim: &str, now: i64, noted: bool) -> anyhow::Result<bool> {
+        Ok(self.db.write(|x| {
+            let row: Option<(i64, i64)> = x
+                .query_row(
+                    "SELECT deleting, CASE WHEN COALESCE(restored_at, 0) > created_at THEN restored_at ELSE created_at END FROM search_clusters
+                     WHERE id = ?1 AND claim = ?2 AND deleted_at IS NULL",
+                    params![id, claim],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((hidden, since)) = row else { return Ok::<_, code_sql::Error>(false) };
+            if hidden != 0 {
+                free_while_hidden(x, id, since, now)?;
+            }
+            x.execute(
+                "UPDATE search_clusters SET deleting = 0, claim = NULL, claimed_at = NULL, stored_as = NULL, delete_undone = ?3 WHERE id = ?1 AND claim = ?2",
+                params![id, claim, noted.then_some(now)],
+            )?;
+            Ok(true)
+        })?)
+    }
+
+    /// The hidden rows (being made, or being deleted and not counted as deleted yet) nobody has
+    /// claimed since `stale_before`, each with its `stored_as`. The time of one hidden without a
+    /// claim (an older server's delete) starts at [`Store::stamp_hidden`]. Their passwords are as
+    /// their rows keep them.
+    pub async fn left_hidden(&self, stale_before: i64) -> anyhow::Result<Vec<(SearchCluster, Option<String>)>> {
+        let sql = format!("SELECT {READ_COLS}, stored_as FROM search_clusters WHERE {HIDDEN} AND {UNCLAIMED} ORDER BY created_at, id");
+        // [`READ_COLS`] are 38 (0-37).
+        Ok(self.db.read(|x| x.query(&sql, params![stale_before], |r| Ok((row(r)?, r.get(38)?))))?)
+    }
+
+    /// Notes at `now` the hidden rows an older server left without a claim: whether it still works
+    /// on them can't be told, so they get a claim's time from here.
+    pub async fn stamp_hidden(&self, now: i64) -> anyhow::Result<()> {
+        self.db.write(|x| x.execute(&format!("UPDATE search_clusters SET claimed_at = ?1 WHERE {HIDDEN} AND claimed_at IS NULL AND stored_as IS NULL"), params![now]))?;
         Ok(())
     }
 
-    /// Keeps a deleted cluster for restoring until `purge_at`: its name is freed at once (the
-    /// row's `name` becomes `stored_as`, where its storage now is), and lookups stop seeing it.
-    /// `false` when it isn't a live cluster any more (another delete won).
+    /// Claims a row [`Store::left_hidden`] lists; `false` when it isn't there (any more).
+    pub async fn claim_hidden(&self, id: &str, claim: &str, now: i64, stale_before: i64) -> anyhow::Result<bool> {
+        let n = self.db.write(|x| x.execute(&format!("UPDATE search_clusters SET claim = ?3, claimed_at = ?4 WHERE id = ?2 AND {HIDDEN} AND {UNCLAIMED}"), params![stale_before, id, claim, now]))?;
+        Ok(n == 1)
+    }
+
+    /// Keeps a deleted cluster for restoring until `purge_at`: its storage is under `stored_as` now,
+    /// and lookups stop seeing it. The row keeps its name, under claim `claim`, until what is still
+    /// stored there is cleared ([`Store::release_claim`] frees it): nothing new is made under it
+    /// before. `false` when `claim` ([`Store::hide`]) doesn't hold it any more.
     /// Its web crawlers' site verifications go at once (a restored cluster starts without them),
     /// so nothing re-checks a deleted cluster's sites or counts its pending ones.
-    pub async fn mark_deleted(&self, id: &str, stored_as: &str, at: i64, purge_at: i64) -> anyhow::Result<bool> {
+    pub async fn mark_deleted(&self, id: &str, stored_as: &str, claim: &str, at: i64, purge_at: i64) -> anyhow::Result<bool> {
         let n = self.db.write(|x| {
             let n = x.execute(
-                "UPDATE search_clusters SET deleted_name = name, name = ?2, stored_as = ?2, deleted_at = ?3, purge_at = ?4, deleting = 0,
-                 loaded_on = NULL, wake_at = NULL, claim = NULL, claimed_at = NULL WHERE id = ?1 AND deleted_at IS NULL",
-                params![id, stored_as, at, purge_at],
+                "UPDATE search_clusters SET deleted_name = name, stored_as = ?2, deleted_at = ?3, purge_at = ?4, deleting = 0,
+                 loaded_on = NULL, wake_at = NULL, claimed_at = ?3 WHERE id = ?1 AND claim = ?5 AND deleted_at IS NULL",
+                params![id, stored_as, at, purge_at, claim],
             )?;
             if n == 1 {
                 x.execute("DELETE FROM search_crawler_sites WHERE cluster_id = ?1", params![id])?;
@@ -1621,20 +1776,35 @@ impl Store {
         Ok(v)
     }
 
+    /// Deleted clusters that still reserve a name (their own, or a failed restore's) and that
+    /// nobody has claimed since `stale_before`: something may be stored under it.
+    pub async fn left_names(&self, stale_before: i64) -> anyhow::Result<Vec<String>> {
+        let sql = "SELECT id FROM search_clusters WHERE deleted_at IS NOT NULL AND name <> stored_as AND (claimed_at IS NULL OR claimed_at < ?1) ORDER BY deleted_at";
+        Ok(self.db.read(|x| x.query(sql, params![stale_before], |r| r.get(0)))?)
+    }
+
+    /// Who has `name`, when a row does: a live cluster, or one being made or deleted, or deleted and
+    /// still reserving it (`going`).
+    pub async fn name_holder(&self, name: &str) -> anyhow::Result<Option<NameHolder>> {
+        let sql = format!("SELECT COALESCE(owner, made_by), CASE WHEN {LIVE} THEN 0 ELSE 1 END FROM search_clusters WHERE name = ?1");
+        Ok(self.db.read(|x| x.query_row(&sql, params![name], |r| Ok(NameHolder { of: r.get(0)?, going: r.get::<_, i64>(1)? != 0 })).optional())?)
+    }
+
     /// Claims deleted cluster `id` for a restore (`restore_as`: the name it comes back under,
     /// reserved in the row at once, so no create can take it meanwhile) or a purge (`None`), in
     /// one transaction: a claim another node holds since `stale_before` or later wins. A restore
-    /// needs the window still open at `now`.
+    /// needs the window still open at `now`, and a name the row reserves for something else must be
+    /// cleared before (busy until then): it would be free with its storage still there.
     pub async fn claim_deleted(&self, id: &str, claim: &str, restore_as: Option<&str>, now: i64, stale_before: i64) -> anyhow::Result<Claim> {
         let r = self.db.write(|x| {
-            let cur: Option<(String, Option<i64>, i64)> = x
+            let cur: Option<(String, Option<i64>, i64, String)> = x
                 .query_row(
-                    "SELECT name, claimed_at, purge_at FROM search_clusters WHERE id = ?1 AND deleted_at IS NOT NULL",
+                    "SELECT name, claimed_at, purge_at, stored_as FROM search_clusters WHERE id = ?1 AND deleted_at IS NOT NULL",
                     params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((reserved, claimed_at, purge_at)) = cur else { return Ok(Claim::Gone) };
+            let Some((reserved, claimed_at, purge_at, stored_as)) = cur else { return Ok(Claim::Gone) };
             if claimed_at.is_some_and(|t| t >= stale_before) {
                 return Ok(Claim::Busy);
             }
@@ -1644,6 +1814,9 @@ impl Store {
                         return Ok(Claim::Gone);
                     }
                     if name != reserved {
+                        if reserved != stored_as {
+                            return Ok(Claim::Busy);
+                        }
                         let taken: Option<i64> = x.query_row("SELECT 1 FROM search_clusters WHERE name = ?1", params![name], |r| r.get(0)).optional()?;
                         if taken.is_some() {
                             return Ok(Claim::Taken);
@@ -1665,14 +1838,28 @@ impl Store {
         }
     }
 
-    /// Gives a claim up (the restore failed): the row's name goes back to where its storage is.
+    /// Renews a claim at `now`; `false` when it isn't `claim`'s any more.
+    pub async fn renew_claim(&self, id: &str, claim: &str, now: i64) -> anyhow::Result<bool> {
+        let n = self.db.write(|x| x.execute("UPDATE search_clusters SET claimed_at = ?3 WHERE id = ?1 AND claim = ?2", params![id, claim, now]))?;
+        Ok(n == 1)
+    }
+
+    /// Lets go of a claim and keeps the name it reserved: storage may be left under it, which the
+    /// next restore or the purge clears.
+    pub async fn drop_claim(&self, id: &str, claim: &str) -> anyhow::Result<()> {
+        self.db.write(|x| x.execute("UPDATE search_clusters SET claim = NULL, claimed_at = NULL WHERE id = ?1 AND claim = ?2", params![id, claim]))?;
+        Ok(())
+    }
+
+    /// Gives a claim up when nothing is left under the name it reserved (a delete is done clearing
+    /// it, or a failed restore has): the row's name becomes where its storage is, which frees it.
     pub async fn release_claim(&self, id: &str, claim: &str) -> anyhow::Result<()> {
         self.db.write(|x| x.execute("UPDATE search_clusters SET claim = NULL, claimed_at = NULL, name = stored_as WHERE id = ?1 AND claim = ?2", params![id, claim]))?;
         Ok(())
     }
 
     /// Makes a restored cluster live again under the name its claim reserved; `false` when the
-    /// claim was lost (it went stale and a purge took it).
+    /// claim was lost (it went stale and another restore or a purge took it).
     /// Brings a deleted cluster's row back if `claim` still holds it, unless its owner is at one
     /// of `caps` (counted in this transaction, as [`Store::insert`] counts them): `Ok(Ok(false))`
     /// when the claim was lost.
@@ -2540,6 +2727,9 @@ impl Store {
                 x.execute("INSERT INTO search_slowlog (cluster_id, at, data) VALUES (?1, ?2, ?3)", params![id, at, data])?;
             }
             // The oldest past the newest `keep`.
+            // Exports read by `rowid` (`exports.rs`). On Postgres it's given out before the commit, so
+            // this reading matters to them: two writes that overlap conflict here, and the one that
+            // runs again takes new numbers. Without it a line could come in behind an export's place.
             let edge: Option<(i64, i64)> = x
                 .query_row(
                     "SELECT at, rowid FROM search_slowlog WHERE cluster_id = ?1 ORDER BY at DESC, rowid DESC LIMIT 1 OFFSET ?2",
@@ -2671,6 +2861,7 @@ pub(crate) mod tests {
             owner: None,
             made_by: None,
             restored_at: None,
+            delete_stopped: None,
             ip_allowlist: Vec::new(),
             cors: None,
             browser_per_minute: None,
@@ -2722,9 +2913,11 @@ pub(crate) mod tests {
         c.idle_timeout_s = 0;
         s.update(&c, Caps::NONE).await.unwrap().unwrap();
         assert_eq!(s.always_on().await.unwrap().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["app"]);
-        s.set_deleting("srch_a", true).await.unwrap();
+        assert!(s.hide("srch_a", "h", Some("deleted_srch_a_x"), 100, true).await.unwrap());
         assert!(s.always_on().await.unwrap().is_empty(), "a cluster being deleted is never loaded");
-        s.set_deleting("srch_a", false).await.unwrap();
+        assert!(!s.show("srch_a", "other", 200, false).await.unwrap() && s.show("srch_a", "h", 200, false).await.unwrap());
+        assert!(s.get("srch_a").await.unwrap().unwrap().delete_stopped.is_none(), "whoever deleted it heard of it");
+        assert_eq!(s.always_on().await.unwrap().len(), 1, "shown again");
         s.delete("srch_a").await.unwrap();
         assert!(s.get("srch_a").await.unwrap().is_none());
         s.delete("srch_c").await.unwrap();
@@ -2772,11 +2965,30 @@ pub(crate) mod tests {
     /// Restore and purge exclude each other through the claim, whichever node runs them.
     async fn deleted_claims(s: &Store) {
         assert_eq!(s.insert(&cluster("srch_d", "gone"), Caps::NONE).await.unwrap(), Inserted::Yes);
-        assert!(s.mark_deleted("srch_d", "deleted_srch_d_x", 100, 200).await.unwrap());
-        assert!(!s.mark_deleted("srch_d", "deleted_srch_d_y", 100, 200).await.unwrap(), "deleted once");
+        assert!(s.hide("srch_d", "d1", Some("deleted_srch_d_x"), 90, true).await.unwrap());
+        assert!(!s.hide("srch_d", "d2", None, 90, true).await.unwrap(), "one delete at a time");
+        assert!(!s.mark_deleted("srch_d", "deleted_srch_d_y", "d2", 100, 200).await.unwrap(), "not its claim");
+        assert!(s.mark_deleted("srch_d", "deleted_srch_d_x", "d1", 100, 200).await.unwrap());
+        assert!(!s.show("srch_d", "d1", 100, true).await.unwrap() && s.left_hidden(i64::MAX).await.unwrap().is_empty(), "deleted is deleted");
         assert!(s.by_name("gone").await.unwrap().is_none() && s.get("srch_d").await.unwrap().is_none());
         assert_eq!(s.id_of("srch_d").unwrap().as_deref(), Some("srch_d"), "its restore route resolves");
         assert_eq!(s.id_of("gone").unwrap(), None);
+        // The name is the delete's until it has cleared what was stored under it, or somebody else
+        // has: also when its node died, and never by way of a restore under another name.
+        assert!(s.name_holder("gone").await.unwrap().is_some_and(|h| h.going));
+        assert_eq!(s.insert(&cluster("srch_n", "gone"), Caps::NONE).await.unwrap(), Inserted::Taken);
+        assert_eq!(s.claim_deleted("srch_d", "r0", Some("gone"), 150, 100).await.unwrap(), Claim::Busy);
+        assert!(s.left_names(100).await.unwrap().is_empty(), "the delete still runs");
+        assert_eq!(s.left_names(101).await.unwrap(), ["srch_d"]);
+        assert_eq!(s.claim_deleted("srch_d", "r0", Some("back"), 150, 101).await.unwrap(), Claim::Busy);
+        assert_eq!(s.claim_deleted("srch_d", "c1", None, 150, 101).await.unwrap(), Claim::Claimed { reserved: "gone".into() });
+        s.release_claim("srch_d", "d1").await.unwrap();
+        assert!(s.name_holder("gone").await.unwrap().is_some(), "the delete lost it");
+        s.drop_claim("srch_d", "c1").await.unwrap();
+        assert_eq!(s.left_names(0).await.unwrap(), ["srch_d"], "not cleared: the next one's");
+        assert!(matches!(s.claim_deleted("srch_d", "c2", None, 150, 0).await.unwrap(), Claim::Claimed { .. }));
+        s.release_claim("srch_d", "c2").await.unwrap();
+        assert!(s.name_holder("gone").await.unwrap().is_none() && s.left_names(i64::MAX).await.unwrap().is_empty());
         assert_eq!(s.insert(&cluster("srch_n", "gone"), Caps::NONE).await.unwrap(), Inserted::Yes, "the name is free");
         assert_eq!(s.list_deleted(None).await.unwrap()[0].cluster.name, "gone");
         assert_eq!(s.claim_deleted("srch_d", "r1", Some("gone"), 150, 0).await.unwrap(), Claim::Taken);
@@ -2794,12 +3006,80 @@ pub(crate) mod tests {
         assert!(s.finish_purge("srch_d", "p1").await.unwrap());
         assert_eq!(s.claim_deleted("srch_d", "r2", Some("back"), 150, 0).await.unwrap(), Claim::Gone);
         // A restore after the window is too late; within it, it finishes.
-        assert!(s.mark_deleted("srch_n", "deleted_srch_n_x", 100, 200).await.unwrap());
+        assert!(s.hide("srch_n", "d", None, 100, false).await.unwrap() && s.get("srch_n").await.unwrap().is_some(), "claimed, not hidden");
+        assert!(s.mark_deleted("srch_n", "deleted_srch_n_x", "d", 100, 200).await.unwrap());
+        s.release_claim("srch_n", "d").await.unwrap();
         assert_eq!(s.claim_deleted("srch_n", "r", Some("gone"), 200, 0).await.unwrap(), Claim::Gone);
         assert!(matches!(s.claim_deleted("srch_n", "r", Some("gone"), 199, 0).await.unwrap(), Claim::Claimed { .. }));
         assert!(s.finish_restore("srch_n", "r", 199, Caps::NONE).await.unwrap().unwrap());
         assert_eq!(s.by_name("gone").await.unwrap().unwrap().restored_at, Some(199));
         s.delete("srch_n").await.unwrap();
+    }
+
+    /// A branch has its name from before it's copied and is out of every lookup until it's done,
+    /// which counts it toward its owner's cap. One left behind, and a delete left before it counted,
+    /// are found once their claim is old, an older server's delete only some time after it's noticed.
+    async fn hidden_rows(s: &Store) {
+        let owned = |id: &str, name: &str| SearchCluster { owner: Some("usr_h".into()), ..cluster(id, name) };
+        let caps = Caps { clusters: 1, ..Caps::NONE };
+        let half = owned("srch_h1", "half");
+        assert_eq!(s.insert_making(&half, caps, "m1", 100).await.unwrap(), Inserted::Yes);
+        assert!(s.get("srch_h1").await.unwrap().is_none() && s.by_name("half").await.unwrap().is_none() && s.id_of("srch_h1").unwrap().is_none());
+        assert!(s.name_holder("half").await.unwrap().is_some_and(|h| h.going));
+        assert_eq!(s.insert(&owned("srch_h2", "half"), Caps::NONE).await.unwrap(), Inserted::Taken);
+        // Another one was made meanwhile: the cap decides when it's done.
+        assert_eq!(s.insert(&owned("srch_h2", "whole"), caps).await.unwrap(), Inserted::Yes);
+        assert!(matches!(s.finish_making("srch_h1", "m1", caps).await.unwrap(), Err(Over::Clusters { .. })));
+        assert!(!s.finish_making("srch_h1", "other", Caps::NONE).await.unwrap().unwrap() && !s.drop_making("srch_h1", "other").await.unwrap());
+        // Its server died: whoever finds it takes it over, and it loses it.
+        assert!(s.left_hidden(100).await.unwrap().is_empty() && !s.claim_hidden("srch_h1", "m2", 200, 100).await.unwrap());
+        assert_eq!(s.left_hidden(101).await.unwrap().iter().map(|(c, to)| (c.id.as_str(), to.as_deref())).collect::<Vec<_>>(), [("srch_h1", Some("half"))]);
+        assert!(s.claim_hidden("srch_h1", "m2", 200, 101).await.unwrap() && !s.renew_claim("srch_h1", "m1", 300).await.unwrap());
+        assert!(!s.finish_making("srch_h1", "m1", Caps::NONE).await.unwrap().unwrap());
+        s.drop_claim("srch_h1", "m2").await.unwrap();
+        assert_eq!(s.left_hidden(0).await.unwrap().len(), 1, "let go: the next one's at once");
+        assert!(s.claim_hidden("srch_h1", "m3", 200, 0).await.unwrap() && s.drop_making("srch_h1", "m3").await.unwrap());
+        assert!(s.name_holder("half").await.unwrap().is_none());
+        assert_eq!(s.insert_making(&half, Caps::NONE, "m4", 100).await.unwrap(), Inserted::Yes);
+        assert!(s.finish_making("srch_h1", "m4", Caps::NONE).await.unwrap().unwrap());
+        assert!(s.get("srch_h1").await.unwrap().is_some() && !s.drop_making("srch_h1", "m4").await.unwrap());
+        assert!(s.name_holder("half").await.unwrap().is_some_and(|h| !h.going && h.of.as_deref() == Some("usr_h")));
+
+        assert!(s.hide("srch_h2", "d1", None, 100, true).await.unwrap());
+        s.drop_claim("srch_h2", "d1").await.unwrap();
+        assert!(s.left_hidden(i64::MAX).await.unwrap().is_empty(), "an older server's");
+        s.stamp_hidden(150).await.unwrap();
+        s.stamp_hidden(160).await.unwrap();
+        assert!(s.left_hidden(150).await.unwrap().is_empty());
+        assert!(s.claim_hidden("srch_h2", "d2", 200, 151).await.unwrap() && s.show("srch_h2", "d2", 300, true).await.unwrap());
+        assert_eq!(s.get("srch_h2").await.unwrap().unwrap().delete_stopped, Some(DeleteStopped { began_at: Some(100), shown_at: 300 }));
+        for id in ["srch_h1", "srch_h2"] {
+            s.delete(id).await.unwrap();
+        }
+    }
+
+    /// Nobody pays for the time a cluster was hidden, nor does it count toward its spend limit
+    /// (`month_totals` is what that adds up). When an older server hid it isn't known: it's free from
+    /// the last that is known of it.
+    async fn hidden_time_is_free(s: &Store) {
+        assert_eq!(s.insert(&cluster("srch_f", "free"), Caps::NONE).await.unwrap(), Inserted::Yes);
+        s.set_stats("srch_f", 100, 1, 10, 1000).await.unwrap();
+        assert!(s.hide("srch_f", "d", None, 200, true).await.unwrap());
+        // It unloads, and what it held is written down as it does.
+        s.set_stats("srch_f", 205, 1, 12, 3000).await.unwrap();
+        assert!(s.show("srch_f", "d", 10_000, true).await.unwrap());
+        let paid = 100.0 * 1000.0 + 5.0 * 1000.0 + 100.0 * 3000.0;
+        assert_eq!(s.storage_byte_seconds("srch_f", 0, 10_100).await.unwrap(), paid);
+        assert_eq!(s.storage_byte_seconds("srch_f", 5_000, 10_100).await.unwrap(), 100.0 * 3000.0, "nor in a month it was hidden from before");
+        assert_eq!(s.month_totals("srch_f", month_start(100), 10_100).await.unwrap().stored_gib_months, paid / GIB / MONTH_SECONDS);
+
+        // Used until 10160, then hidden by an older server.
+        s.record_usage("srch_f", &UsageSample { at: 10_160, seconds: 60, loaded_bytes: 1, requests: 1, ..Default::default() }).await.unwrap();
+        s.db.write(|x| x.execute("UPDATE search_clusters SET deleting = 1 WHERE id = ?1", params!["srch_f"])).unwrap();
+        s.stamp_hidden(20_000).await.unwrap();
+        assert!(s.claim_hidden("srch_f", "d2", 30_000, 20_001).await.unwrap() && s.show("srch_f", "d2", 30_000, true).await.unwrap());
+        assert_eq!(s.storage_byte_seconds("srch_f", 10_000, 30_100).await.unwrap(), 160.0 * 3000.0 + 100.0 * 3000.0);
+        s.delete("srch_f").await.unwrap();
     }
 
     async fn metrics_and_slowlog_rings(s: &Store) {
@@ -2870,6 +3150,8 @@ pub(crate) mod tests {
     async fn all(s: &Store) {
         crud(s).await;
         deleted_claims(s).await;
+        hidden_rows(s).await;
+        hidden_time_is_free(s).await;
         usage_totals(s).await;
         storage_is_a_step_function(s).await;
         metrics_and_slowlog_rings(s).await;

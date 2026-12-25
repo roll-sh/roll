@@ -315,19 +315,22 @@ const PROMPTS: &[Prompt] = &[
         name: "debug_failed_run",
         title: "Debug a failed background run",
         asks: "a background job or function failed, a task crashed, why did my job fail",
-        description: "Why a roll tasks run failed: the step that failed and its error, the event that started it, whether it's one run or a pattern, then a fix and a rerun (asking first).",
+        description: "Why a roll tasks run failed: the step that failed and its error, the event that started it, whether it's one run or a pattern, then a fix and going on from the failed step (asking first).",
         args: &[Arg { name: "run", description: "The run (run_…), if you know which (else the latest failed ones are looked at)", required: false }],
-        needs: &["tasks_get_run", "tasks_list_runs", "tasks_get_event", "tasks_get_function", "tasks_rerun"],
+        needs: &["tasks_get_run", "tasks_list_runs", "tasks_get_event", "tasks_get_function", "tasks_retry_run"],
         text: |a| {
             format!(
                 "A roll tasks run failed; it's {} (empty: start with tasks_list_runs with status failed and take the \
-                 newest). tasks_get_run says which step failed, its error and its attempts, and the calls it made \
-                 (messages, with their answers); tasks_get_event on the event that started it shows the data it was \
+                 newest). tasks_get_run says where it stopped (stopped: a step, its app not answering, or the code \
+                 between steps), its error and how often it was tried, and the calls it made (messages, with their \
+                 answers); tasks_get_event on the event that started it shows the data it was \
                  given. tasks_get_function for the function's retries, concurrency and triggers. Then tasks_list_runs \
                  with its function and status failed: one run, or a pattern since some time (if its app runs on roll \
                  apps, compare with apps_list_deploys, if you have it). Tell me the most likely cause with the \
                  evidence: a step's own error, the event's data, a timeout, or retries running out. Once the cause is \
-                 fixed, offer tasks_rerun: it runs the same input again. Don't rerun without asking me. To hear of the \
+                 fixed, offer tasks_retry_run: it goes on from the step that failed, and what's done isn't done twice \
+                 (tasks_retry_function_runs for all of a function's failed runs; tasks_rerun starts one over, and \
+                 every step runs again). Don't run anything again without asking me. To hear of the \
                  next one as it happens, subscribe to the tasks.event feed with kinds roll/function.failed.",
                 a("run")
             )

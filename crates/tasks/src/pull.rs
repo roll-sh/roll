@@ -220,6 +220,7 @@ impl Tasks {
                 error,
                 response: None,
                 next_at: (m.state == MsgState::Pending).then_some(m.due_at),
+                cut: false,
             })
             .await;
         if let Some(q) = self.queue_cached(queue) {

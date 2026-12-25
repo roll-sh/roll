@@ -26,10 +26,11 @@ use bytes::{BufMut, Bytes};
 use parking_lot::Mutex;
 use pg_storage::Objects;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedMutexGuard, watch};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -147,6 +148,49 @@ struct Pending {
     generation: u64,
 }
 
+/// Frames a flush took out of the buffer. Unless they're stored and their databases told, they go
+/// back in front of what was buffered since, however the flush ends (an error, a panic): they're
+/// every database's. Stored twice, they replay to the same rows.
+struct Taken<'a> {
+    shipper: &'a Shipper,
+    data: Bytes,
+    dbs: HashMap<String, (u64, u64, i64)>,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if self.data.is_empty() {
+            return;
+        }
+        let mut cur = self.shipper.pending.lock();
+        let mut data = self.data.to_vec();
+        data.extend_from_slice(&cur.data);
+        cur.data = data;
+        for (db, (first, last, ms)) in self.dbs.drain() {
+            let e = cur.dbs.entry(db).or_insert((first, last, ms));
+            *e = (e.0.min(first), e.1.max(last), e.2.max(ms));
+        }
+    }
+}
+
+/// Runs `work` on a task of its own and waits for it, so a caller that goes away (a request whose
+/// client hung up) doesn't stop it halfway. An error nobody waits for any more is logged.
+pub async fn to_its_end<T, E>(what: impl std::fmt::Display, work: impl Future<Output = Result<T, E>> + Send + 'static) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<anyhow::Error> + std::fmt::Display + Send + 'static,
+{
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let what = what.to_string();
+    let name = what.clone();
+    tokio::spawn(async move {
+        if let Err(Err(e)) = tell.send(work.await) {
+            tracing::warn!(error = %e, "{name} failed after its caller went away");
+        }
+    });
+    told.await.map_err(|_| anyhow::anyhow!("{what} stopped halfway"))?
+}
+
 /// The node's log shipper.
 pub struct Shipper {
     pub node: String,
@@ -155,7 +199,7 @@ pub struct Shipper {
     pending: Mutex<Pending>,
     kick: Arc<Notify>,
     next_seq: AtomicU64,
-    flush_lock: tokio::sync::Mutex<()>,
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
     /// The newest generation stored.
     stored: watch::Sender<u64>,
     /// The newest segment whose databases have been told about it.
@@ -182,7 +226,7 @@ impl Shipper {
             pending: Mutex::new(Pending { generation: 1, ..Default::default() }),
             kick: Arc::new(Notify::new()),
             next_seq: AtomicU64::new(next),
-            flush_lock: tokio::sync::Mutex::new(()),
+            flush_lock: Default::default(),
             stored,
             completed_seq: AtomicU64::new(next - 1),
             sinks: Mutex::new(HashMap::new()),
@@ -298,9 +342,14 @@ impl Shipper {
         Ok(())
     }
 
-    /// Ship everything buffered now as one segment (retrying until stored).
-    pub async fn flush(&self) -> Result<()> {
-        let _serial = self.flush_lock.lock().await;
+    /// Ship everything buffered now as one segment (retrying until stored). It's every database's,
+    /// so it's written to its end whatever becomes of the caller.
+    pub async fn flush(self: &Arc<Self>) -> Result<()> {
+        let turn = self.flush_lock.clone().lock_owned().await;
+        to_its_end("a nosql log flush", self.clone().flush_now(turn)).await
+    }
+
+    async fn flush_now(self: Arc<Self>, _turn: OwnedMutexGuard<()>) -> Result<()> {
         let p = {
             let mut p = self.pending.lock();
             let next = Pending { generation: p.generation + 1, ..Default::default() };
@@ -312,7 +361,8 @@ impl Shipper {
         }
         let mut seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let level = self.cfg.zstd_level;
-        let raw = p.data;
+        let mut taken = Taken { shipper: &self, data: p.data.into(), dbs: p.dbs };
+        let raw = taken.data.clone();
         let data = if raw.len() > 64 << 10 {
             tokio::task::spawn_blocking(move || zstd::bulk::compress(&raw, level)).await??
         } else {
@@ -348,10 +398,11 @@ impl Shipper {
         self.segments_put.fetch_add(1, Ordering::Relaxed);
         let sinks: Vec<(SegRef, Option<Arc<dyn SegmentSink>>)> = {
             let s = self.sinks.lock();
-            p.dbs
-                .into_iter()
-                .map(|(db, (first, last, ms))| {
-                    let sink = s.get(&db).and_then(|w| w.upgrade());
+            taken
+                .dbs
+                .iter()
+                .map(|(db, &(first, last, ms))| {
+                    let sink = s.get(db).and_then(|w| w.upgrade());
                     (SegRef { node: self.node.clone(), seq, first_lsn: first, last_lsn: last, last_ms: ms }, sink)
                 })
                 .collect()
@@ -361,6 +412,7 @@ impl Shipper {
                 sink.shipped(seg);
             }
         }
+        taken.data.clear();
         self.completed_seq.store(seq, Ordering::SeqCst);
         self.stored.send_replace(p.generation);
         Ok(())
@@ -379,6 +431,106 @@ pub async fn read_segment(objects: &Objects, node: &str, seq: u64) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::cut_off;
+
+    /// A database's end of the log: the segments it was told of, which its manifest lists.
+    #[derive(Default)]
+    struct Told {
+        segs: Mutex<Vec<SegRef>>,
+        panics: std::sync::atomic::AtomicBool,
+    }
+
+    impl SegmentSink for Told {
+        fn shipped(&self, seg: SegRef) {
+            assert!(!self.panics.swap(false, Ordering::SeqCst), "a sink that panics once");
+            self.segs.lock().push(seg);
+        }
+    }
+
+    const DBS: [&str; 5] = ["a", "b", "c", "d", "e"];
+
+    async fn shipper(name: &str) -> (Arc<Shipper>, Vec<Arc<Told>>) {
+        let s = Shipper::start("n1", crate::test_objects(name), LogConfig { flush_interval: Duration::from_secs(3600), ..Default::default() }).await.unwrap();
+        let sinks: Vec<Arc<Told>> = DBS.iter().map(|_| Arc::new(Told::default())).collect();
+        for (db, sink) in DBS.iter().zip(&sinks) {
+            let weak: Weak<dyn SegmentSink> = Arc::downgrade(&(sink.clone() as Arc<dyn SegmentSink>));
+            s.register(db, weak);
+        }
+        (s, sinks)
+    }
+
+    /// A write to every database (the first enough to be compressed on a thread of its own), and
+    /// the generation a `sync` client waits for.
+    fn write_all(s: &Shipper, lsn: u64) -> u64 {
+        DBS.iter().map(|db| s.append(db, lsn, 1000, &vec![b'x'; if *db == "a" { 100 << 10 } else { 10 }])).max().unwrap()
+    }
+
+    /// The databases that don't find write `lsn` in the segments they were told of.
+    async fn missing(s: &Shipper, sinks: &[Arc<Told>], lsn: u64) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (db, sink) in DBS.iter().zip(sinks) {
+            let segs = sink.segs.lock().clone();
+            let mut found = false;
+            for seg in segs {
+                found |= read_segment(&s.objects, &seg.node, seg.seq).await.unwrap().unwrap().iter().any(|f| f.db == *db && f.lsn == lsn);
+            }
+            if !found {
+                out.push(*db);
+            }
+        }
+        out
+    }
+
+    /// One flush carries the writes of every database on the node, and requests call it (a
+    /// branch, a snapshot). A client that hangs up during one takes nothing with it, and no
+    /// `sync` client is told that a write is stored that isn't.
+    #[tokio::test]
+    async fn a_flush_cut_off_anywhere_loses_nothing() {
+        let mut lost = Vec::new();
+        for n in 0.. {
+            let (s, sinks) = shipper("cut-flush").await;
+            let first = write_all(&s, 1);
+            let ended = cut_off(s.flush(), n).await;
+            // What was on its way to storage arrives.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let second = write_all(&s, 2);
+            s.flush().await.unwrap();
+            for (lsn, generation) in [(1, first), (2, second)] {
+                assert!(s.stored_generation() >= generation, "a `sync` client is told it's stored");
+                let gone = missing(&s, &sinks, lsn).await;
+                if !gone.is_empty() {
+                    lost.push(format!("cut at wait {n}: write {lsn} of {gone:?} is lost, and a `sync` client was told it's stored"));
+                }
+            }
+            if ended {
+                break;
+            }
+        }
+        assert!(lost.is_empty(), "\n{}", lost.join("\n"));
+    }
+
+    /// A flush that panics halfway puts what it took back, doesn't say it's stored, and leaves the
+    /// next one free to go.
+    #[tokio::test]
+    async fn a_flush_that_panics_puts_the_writes_back() {
+        let (s, sinks) = shipper("panic-flush").await;
+        let generation = write_all(&s, 1);
+        for sink in &sinks {
+            sink.panics.store(true, Ordering::SeqCst);
+        }
+        let me = s.clone();
+        let first = tokio::spawn(async move { me.flush().await }).await;
+        assert!(!matches!(first, Ok(Ok(()))));
+        assert!(s.stored_generation() < generation, "not stored yet");
+        for sink in &sinks {
+            sink.panics.store(false, Ordering::SeqCst);
+        }
+        write_all(&s, 2);
+        tokio::time::timeout(Duration::from_secs(5), s.flush()).await.expect("the next flush gets its turn").unwrap();
+        assert!(s.stored_generation() >= generation);
+        assert_eq!(missing(&s, &sinks, 1).await, Vec::<&str>::new());
+        assert_eq!(missing(&s, &sinks, 2).await, Vec::<&str>::new());
+    }
 
     #[test]
     fn frames_round_trip_and_detect_corruption() {

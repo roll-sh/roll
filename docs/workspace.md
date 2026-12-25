@@ -197,7 +197,7 @@ off the rest.
   canvas by the gateway, and the project's members reach it by role).
 - **Ref**: the product's own id, 1–200 characters. It is a Postgres project id, a Redis database
   id, a stream id, a bucket name, a NoSQL database id, a search cluster id, a queues vhost name, a
-  tasks tenant id, `owner/name` for a repo, a service id (`svc_…`), or an upstream MCP server's id
+  Tasks server's id (`tsk_…`, or its name when it was made at `/_roll/tenants`), `owner/name` for a repo, a service id (`svc_…`), or an upstream MCP server's id
   (`mcpu_…`, never its name). In a path it is
   one percent-encoded segment (`acme%2Fsite`).
 

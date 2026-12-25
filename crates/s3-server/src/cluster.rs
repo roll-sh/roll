@@ -13,7 +13,8 @@
 //!   standby's copy (or from a snapshot), the product's services are built on it ([`Open`]), and
 //!   requests are served. It ends when the lease starts moving (a handoff: requests in flight
 //!   finish, the store commits everything and writes its handoff entry, then the lease goes) or
-//!   is lost (fenced, or another node took it).
+//!   is lost (fenced, or another node took it). A write still running when the store closes isn't
+//!   taken: the node that kept its request sends it to the next owner.
 //! - **Fencing.** Correctness never depends on the lease: the log's entries are create-only, so a
 //!   deposed owner's next commit fails and it stops serving (`s3_store::Store::take_over`).
 //!
@@ -462,18 +463,24 @@ impl StorageNode {
         self.wake.notify_one();
     }
 
-    /// The tenure serving under `epoch`, waiting a little for it to open.
-    async fn tenure_for(&self, epoch: i64) -> Option<Arc<Tenure>> {
+    /// The tenure serving under `guard`'s lease, waiting a little for it to open. Not once the
+    /// lease moves on: the tenure never serves then, and `guard` would keep the lease here.
+    async fn tenure_for(&self, guard: &Guard) -> Option<Arc<Tenure>> {
         let mut rx = self.live.subscribe();
         let until = tokio::time::Instant::now() + self.cfg.open_wait;
+        let ending = guard.ending();
+        tokio::pin!(ending);
         loop {
             let current = rx.borrow_and_update().clone();
-            if let Some(t) = current.filter(|t| t.epoch == epoch) {
+            if let Some(t) = current.filter(|t| t.epoch == guard.epoch()) {
                 return Some(t);
             }
-            match tokio::time::timeout_at(until, rx.changed()).await {
-                Ok(Ok(())) => {}
-                _ => return None,
+            tokio::select! {
+                _ = &mut ending => return None,
+                changed = tokio::time::timeout_at(until, rx.changed()) => match changed {
+                    Ok(Ok(())) => {}
+                    _ => return None,
+                },
             }
         }
     }
@@ -496,21 +503,28 @@ impl StorageNode {
         resp
     }
 
+    /// How long a request is kept from the first time no node could serve it: a whole handoff
+    /// (the owner may use all its patience for what it still runs), or a dead owner's lease
+    /// running out, and the next owner opening its store. A node alone hands nothing over.
+    fn patience(&self) -> Duration {
+        let cfg = self.cluster.config();
+        let away = if self.cfg.single { cfg.lease_ttl } else { cfg.lease_ttl.max(cfg.handoff_timeout) };
+        away + cfg.sweep_every * 2 + Duration::from_secs(1)
+    }
+
     /// The node a client reached keeps a request whose body it could buffer and routes it
     /// again while the metadata has no owner that can serve it (a handoff, or an owner that
-    /// died and whose lease hasn't run out), for about a lease's length. A request with a bigger
-    /// body waits until there's an owner to send it to, and gets one try.
+    /// died and whose lease hasn't run out), or when the owner's store closed before it took the
+    /// request's write ([`Self::local`]), for as long as [`Self::patience`]. A request with a
+    /// bigger body is sent once, after an owner said it takes requests.
     async fn ride(self: &Arc<Self>, surface: Surface, req: Request) -> Response {
         let cfg = self.cluster.config();
-        let deadline = Instant::now() + cfg.lease_ttl + cfg.sweep_every * 2 + Duration::from_secs(1);
         let pause = |w: Duration| w.min(cfg.max_retry_wait).max(Duration::from_millis(20));
         let small = http_body::Body::size_hint(req.body()).exact().is_some_and(|n| n <= RETRY_BODY);
         if !small {
-            loop {
-                match self.cluster.route_async(KEY).await {
-                    Ok(Route::Unavailable { retry_after }) if Instant::now() + retry_after < deadline => tokio::time::sleep(pause(retry_after)).await,
-                    _ => break,
-                }
+            let deadline = Instant::now() + self.patience();
+            while !self.owner_is_ready().await && Instant::now() + cfg.sweep_every < deadline {
+                tokio::time::sleep(pause(cfg.sweep_every)).await;
             }
             return self.dispatch(surface, req).await;
         }
@@ -519,6 +533,8 @@ impl StorageNode {
             Ok(b) => b,
             Err(e) => return (StatusCode::BAD_REQUEST, format!("reading the request body failed: {e}\n")).into_response(),
         };
+        // Counted from the first refusal: the owner may have run it for a while before that.
+        let mut deadline = None;
         loop {
             let resp = self.dispatch(surface, Request::from_parts(parts.clone(), Body::from(body.clone()))).await;
             let wait = match unavailable_for(&resp) {
@@ -530,11 +546,20 @@ impl StorageNode {
                 }
                 None => return resp,
             };
-            if Instant::now() + wait >= deadline {
+            if Instant::now() + wait >= *deadline.get_or_insert_with(|| Instant::now() + self.patience()) {
                 return resp;
             }
             tokio::time::sleep(pause(wait)).await;
         }
+    }
+
+    /// Whether the owner takes requests now, asked before one that can only be sent once: the
+    /// [`PUBLIC_PATH`] question without a bucket, which a node from before this answers too (a
+    /// 404: from before that route, so there's no telling).
+    async fn owner_is_ready(self: &Arc<Self>) -> bool {
+        let mut ask = Request::new(Body::empty());
+        *ask.uri_mut() = Uri::from_static(PUBLIC_PATH);
+        matches!(self.ask_public(ask).await.status(), StatusCode::OK | StatusCode::NOT_FOUND)
     }
 
     async fn dispatch(self: &Arc<Self>, surface: Surface, req: Request) -> Response {
@@ -613,7 +638,7 @@ impl StorageNode {
     /// `POST` of a policy, whether it would let others read it (`{"others": bool}`; a node from
     /// before answers no `others`, which the asker counts as couldn't check).
     async fn answer_public(self: Arc<Self>, req: Request, guard: Guard) -> Response {
-        let Some(t) = self.tenure_for(guard.epoch()).await else { return roll_cluster::unavailable(Duration::from_secs(1)) };
+        let Some(t) = self.tenure_for(&guard).await else { return roll_cluster::unavailable(Duration::from_secs(1)) };
         let Some(_entered) = t.enter() else { return roll_cluster::unavailable(self.cluster.config().sweep_every) };
         let name = url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()).find(|(k, _)| k == "bucket").map(|(_, v)| v.into_owned()).unwrap_or_default();
         if req.method() == axum::http::Method::POST {
@@ -628,14 +653,17 @@ impl StorageNode {
         axum::Json(serde_json::json!({ "readers": readers, "public": readers.map(|r| r != crate::Readers::Account) })).into_response()
     }
 
-    /// Serve a request here, as the owner (`guard` holds the lease while it runs).
+    /// Serve a request here, as the owner (`guard`: that this node still is).
     async fn local(self: Arc<Self>, surface: Surface, req: Request, guard: Guard) -> Response {
         let retry = self.cluster.config().sweep_every;
-        let Some(t) = self.tenure_for(guard.epoch()).await else { return roll_cluster::unavailable(Duration::from_secs(1)) };
+        let Some(t) = self.tenure_for(&guard).await else { return roll_cluster::unavailable(Duration::from_secs(1)) };
         let Some(entered) = t.enter() else { return roll_cluster::unavailable(retry) };
         if !guard.is_valid() {
             return roll_cluster::unavailable(retry);
         }
+        // The tenure holds a guard of its own until its store has closed. This one would keep the
+        // lease, with nobody serving, for a request that runs on after that.
+        drop(guard);
         let router = match surface {
             Surface::S3 => Some(t.services.s3.clone()),
             Surface::Api => t.services.api.clone(),
@@ -646,14 +674,20 @@ impl StorageNode {
             Ok(r) => r,
             Err(r) => return *r,
         };
-        let resp = match router.oneshot(req).await {
+        let (resp, refused) = s3_store::log::refused_unwritten(router.oneshot(req)).await;
+        let resp = match resp {
             Ok(r) => r,
             Err(never) => match never {},
         };
         // The response's head is ready: whatever its body still streams (an object's bytes,
-        // from an immutable blob) needs neither the lease nor the log.
+        // from an immutable blob) doesn't need the log.
         drop(entered);
-        drop(guard);
+        // The store closed under it (a handoff that couldn't wait any longer) and took nothing of
+        // it: the next owner runs it from the start, its conditions judged there.
+        if refused && resp.status().is_server_error() {
+            info!("storage: a request the closing metadata turned away goes to its next owner");
+            return roll_cluster::unavailable(retry);
+        }
         resp
     }
 }

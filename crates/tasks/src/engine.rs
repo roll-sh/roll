@@ -24,6 +24,8 @@ pub enum TaskError {
     TooLarge(String),
     #[error("{0}")]
     Forbidden(String),
+    #[error("{0}")]
+    Elsewhere(Box<crate::workflow::Elsewhere>),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -32,6 +34,33 @@ pub type Result<T> = std::result::Result<T, TaskError>;
 
 pub(crate) fn invalid<T>(msg: impl Into<String>) -> Result<T> {
     Err(TaskError::Invalid(msg.into()))
+}
+
+/// How the ids start that roll makes for its own work.
+pub(crate) const OWN_IDS: &str = "roll:";
+
+/// Whether an id is made like the ones roll sends its own things once by: a schedule's tick
+/// (`sched:<id>:<time>`), how a run ended (`<run>:roll/function.failed`), what a step sent
+/// ([`OWN_IDS`]). The first two are as every version stores them, so an old leader and a new one
+/// never both send a tick.
+pub(crate) fn own_id(id: &str) -> bool {
+    id.starts_with(OWN_IDS) || id.starts_with("sched:") || (id.starts_with("run_") && id.contains(":roll/"))
+}
+
+/// What an id was given to, so that it goes out once. Each keeps its ids apart from the other's.
+#[derive(Clone, Copy)]
+pub(crate) enum Once {
+    Message,
+    Event,
+}
+
+impl Once {
+    pub(crate) fn key(self, id: &str) -> String {
+        match self {
+            Once::Message => format!("dedup:{id}"),
+            Once::Event => format!("evdedup:{id}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -67,7 +96,9 @@ pub struct Config {
     pub block_private_urls: bool,
     /// Admin bearer token; when set, the API requires a token.
     pub token: Option<String>,
-    /// How long a draining worker lets deliveries finish before handing them back.
+    /// How long a draining worker lets deliveries finish before it cuts them. What it cuts is
+    /// sent again when that call's timeout is over; for a timeout over five minutes, its lease
+    /// if that's sooner.
     pub drain_ms: i64,
     /// API nodes reload queues, apps and API keys at least this often (workers also reload on
     /// every heartbeat). Bounds how long a revoked key keeps working on a warm Lambda.
@@ -350,12 +381,14 @@ fn valid_name(kind: &str, name: &str) -> Result<()> {
 }
 
 pub fn check_url(url: &str, block_private: bool) -> Result<reqwest::Url> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| TaskError::Invalid(format!("bad URL {url:?}: {e}")))?;
+    let parsed = reqwest::Url::parse(url).map_err(|e| TaskError::Invalid(format!("bad URL: {e}")))?;
+    // Never more than the host: whoever reads this may not have sent the address (an app synced again).
+    let said = crate::workflow::plain(url);
     if !matches!(parsed.scheme(), "http" | "https") {
-        return invalid(format!("URL must be http or https: {url:?}"));
+        return invalid(format!("URL must be http or https: {said}"));
     }
     if block_private && private(&parsed) {
-        return invalid(format!("URL points at a private address: {url:?}"));
+        return invalid(format!("URL points at a private address: {said}"));
     }
     Ok(parsed)
 }
@@ -489,6 +522,19 @@ impl Tasks {
 
     // --- publishing ---
 
+    /// An id somebody chose, so that what they send goes out once. roll would take its own for sent
+    /// already if theirs looked like it. One they sent by before still answers what it answered then.
+    pub(crate) async fn check_id(&self, once: Once, id: Option<&str>) -> Result<()> {
+        let Some(id) = id.filter(|id| own_id(id)) else { return Ok(()) };
+        if self.store.kv_get(&once.key(id)).await?.is_some() {
+            return Ok(());
+        }
+        invalid(format!(
+            "the id {id:?} can't be used: ids that start with \"roll:\" or \"sched:\", or with a run's id and \":roll/\", are roll's own. Put something of yours in front, such as {:?}",
+            format!("app:{id}")
+        ))
+    }
+
     pub async fn publish(&self, req: PublishRequest) -> Result<Vec<Published>> {
         self.publish_from(req, None).await
     }
@@ -568,7 +614,7 @@ impl Tasks {
             _ => None,
         };
         let ids: Vec<String> = destinations.iter().map(|_| new_id("msg")).collect();
-        let dedup_key = dedup_id.as_ref().map(|d| format!("dedup:{d}"));
+        let dedup_key = dedup_id.as_ref().map(|d| Once::Message.key(d));
         let deduplicated = |existing: Option<Value>| -> Vec<Published> {
             let existing: Vec<String> = serde_json::from_value(existing.unwrap_or(json!([]))).unwrap_or_default();
             existing.into_iter().map(|id| Published { message_id: id, url: None, deduplicated: true }).collect()
@@ -690,6 +736,7 @@ impl Tasks {
             created_at: now,
             updated_at: now,
             attempts: 0,
+            cut: vec![],
             retries: n.retries,
             backoff: n.backoff,
             timeout_ms: n.timeout_ms,
@@ -812,6 +859,7 @@ impl Tasks {
         m.state = MsgState::Pending;
         m.due_at = now;
         m.attempts = 0;
+        m.cut.clear();
         m.deferrals = 0;
         m.reason = None;
         m.expires_at = None;

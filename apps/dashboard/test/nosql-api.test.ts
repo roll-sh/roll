@@ -184,6 +184,7 @@ function sample(over: Partial<NosqlDb> = {}): NosqlDb {
     schema_only: false,
     created_at: 1_700_000_000,
     state: "idle",
+    closed: null,
     endpoints: { cql: "127.0.0.1:59042", cql_shard_aware: "127.0.0.1:59043", alternator: null, rest: "http://127.0.0.1:59100" },
     tls: false,
     server_name: null,

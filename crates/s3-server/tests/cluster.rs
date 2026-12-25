@@ -2,11 +2,16 @@
 //! requests through any node reach the metadata's owner (and so does the flow guard's question
 //! whether a bucket is public, and a call through roll's MCP server arrives marked), a standby takes over from a killed
 //! owner with every acknowledged write, a drain hands the metadata off without failing a
-//! request, a deposed owner can't commit, and events recorded before a crash reach their
+//! request (nor one the owner still runs when its store closes), a deposed owner can't commit,
+//! and events recorded before a crash reach their
 //! destination from the next owner. Each runs on roll-cluster's memory backend and on DynamoDB
 //! Local (`ROLL_CLUSTER_TEST_DYNAMODB`; skipped without it).
 
 mod common;
+
+use common::held::{HANDOFF, Held};
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicUsize;
 
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Event, NotificationConfiguration, QueueConfiguration};
@@ -39,6 +44,9 @@ on_backends!(
     requests_through_any_node_reach_the_owner,
     the_owner_killed_a_standby_takes_over_with_every_acknowledged_write,
     a_drain_hands_the_metadata_off_without_failing_a_request,
+    a_write_still_running_when_the_store_closes_is_written_once_by_the_next_owner,
+    a_write_waiting_as_the_store_closes_slowly_is_written_once_by_the_next_owner,
+    a_request_waiting_for_a_store_to_open_doesnt_keep_the_lease_there,
     a_deposed_owner_cannot_commit,
     events_recorded_before_a_crash_reach_their_destination_from_the_next_owner,
 );
@@ -146,48 +154,172 @@ async fn a_drain_hands_the_metadata_off_without_failing_a_request(kind: Kind) {
     let via = f.non_owner(&[owner]);
     let c = strict(&f.nodes[via]);
     c.create_bucket().bucket("drain").send().await.unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
+    let (stop, written) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
     let writer = {
-        let (c, stop) = (c.clone(), stop.clone());
+        let (c, stop, written) = (c.clone(), stop.clone(), written.clone());
         tokio::spawn(async move {
-            let (mut written, mut failed) = (0usize, Vec::new());
+            let mut failed = Vec::new();
             while !stop.load(Ordering::SeqCst) {
-                let key = format!("w{written:04}");
+                let key = format!("w{:04}", written.load(Ordering::SeqCst));
                 match c.put_object().bucket("drain").key(&key).body(ByteStream::from(key.clone().into_bytes())).send().await {
-                    Ok(_) => written += 1,
+                    Ok(_) => _ = written.fetch_add(1, Ordering::SeqCst),
                     Err(e) => failed.push(format!("{key}: {e:?}")),
                 }
                 if let Err(e) = c.head_object().bucket("drain").key("w0000").send().await {
                     failed.push(format!("HEAD: {e:?}"));
                 }
             }
-            (written, failed)
+            failed
         })
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Writes before it, through it and after it, however fast the machine is.
+    let more = async |by: usize| {
+        let want = written.load(Ordering::SeqCst) + by;
+        eventually(20, "more writes", || written.load(Ordering::SeqCst) >= want).await;
+    };
+    more(5).await;
     let tenures = f.tenures();
     let handoffs = handoff_entries(&f).await;
     let (old, new) = f.drain_owner().await;
     assert_eq!(old, owner);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    more(5).await;
     stop.store(true, Ordering::SeqCst);
-    let (written, failed) = writer.await.unwrap();
+    let failed = writer.await.unwrap();
     assert!(failed.is_empty(), "requests failed during the handoff: {failed:#?}");
-    assert!(written > 10, "{written}");
     let listed = c.list_objects_v2().bucket("drain").max_keys(1000).send().await.unwrap();
-    assert_eq!(listed.contents().len(), written);
+    assert_eq!(listed.contents().len(), written.load(Ordering::SeqCst));
     assert_eq!(f.nodes[new].storage.status().tenures, tenures[new] + 1);
     // The old owner's last entry in the log says it handed off.
     assert_eq!(handoff_entries(&f).await, handoffs + 1);
 }
 
+/// A bucket that keeps every version, so a write made twice shows.
+async fn versioned(c: &aws_sdk_s3::Client, bucket: &str) {
+    c.create_bucket().bucket(bucket).send().await.unwrap();
+    let on = aws_sdk_s3::types::VersioningConfiguration::builder().status(aws_sdk_s3::types::BucketVersioningStatus::Enabled).build();
+    c.put_bucket_versioning().bucket(bucket).versioning_configuration(on).send().await.unwrap();
+}
+
+/// How many versions each key has.
+async fn versions(c: &aws_sdk_s3::Client, bucket: &str) -> BTreeMap<String, usize> {
+    let mut n = BTreeMap::new();
+    for v in c.list_object_versions().bucket(bucket).send().await.unwrap().versions() {
+        *n.entry(v.key().unwrap().to_string()).or_default() += 1;
+    }
+    n
+}
+
+/// The owner still stores three writes' bytes when its patience ends: its store closes, the
+/// metadata moves, and the next owner writes each once, judging their conditions as it finds
+/// things. Whoever arrives meanwhile waits for it, however long the old owner was patient.
+async fn a_write_still_running_when_the_store_closes_is_written_once_by_the_next_owner(kind: Kind) {
+    // The old owner waits 6 s of these, longer than a lease lasts. Then the metadata moves: a
+    // handoff isn't held up, or counted as failed, by what still runs. The other 4 s are for
+    // closing the store, on a slow disk too.
+    let Some((held, f)) = Held::fleet(kind, "running", Duration::from_secs(10)).await else { return };
+    let old = f.wait_owner().await;
+    let c = strict(&f.nodes[f.non_owner(&[])]);
+    versioned(&c, "running").await;
+    let first = c.put_object().bucket("running").key("there").body(ByteStream::from_static(b"one")).send().await.unwrap();
+    held.blobs.store(3, Ordering::SeqCst);
+    let write = |key: &'static str, if_match: Option<String>| {
+        let new_only = if_match.is_none().then(|| "*".to_string());
+        tokio::spawn(c.put_object().bucket("running").key(key).set_if_match(if_match).set_if_none_match(new_only).body(ByteStream::from_static(b"two")).send())
+    };
+    let (there, fresh, taken) = (write("there", first.e_tag().map(str::to_string)), write("fresh", None), write("taken", None));
+    eventually(10, "the owner to store three blobs", || held.blobs_waiting.load(Ordering::SeqCst) == 3).await;
+    let drain = {
+        let cluster = f.nodes[old].cluster.clone();
+        tokio::spawn(async move { cluster.drain(Duration::from_secs(20)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let big = data(9 << 20, 5);
+    let arrived = {
+        let (c, big) = (c.clone(), big.clone());
+        tokio::spawn(async move {
+            tokio::join!(put(&c, "running", "big", big), put(&c, "running", "small", b"small".to_vec()), get(&c, "running", "there")).2
+        })
+    };
+    // They're served by the next owner, while the old one's three writes still run.
+    assert_eq!(arrived.await.unwrap(), b"one");
+    f.wait_owner_not(Some(old)).await;
+    put(&c, "running", "taken", b"first".to_vec()).await;
+    held.blobs_go.send_replace(true);
+    there.await.unwrap().unwrap();
+    fresh.await.unwrap().unwrap();
+    let e = taken.await.unwrap().expect_err("somebody wrote it first");
+    assert_eq!(e.raw_response().unwrap().status().as_u16(), 412, "{e:?}");
+    drain.await.unwrap();
+    assert_eq!(f.nodes[old].cluster.stats().handoff_failures, 0);
+    assert_eq!(get(&c, "running", "there").await, b"two");
+    assert_eq!(get(&c, "running", "taken").await, b"first");
+    assert_eq!(get(&c, "running", "big").await, big);
+    let want = [("big", 1), ("fresh", 1), ("small", 1), ("taken", 1), ("there", 2)];
+    assert_eq!(versions(&c, "running").await, BTreeMap::from(want.map(|(k, n)| (k.to_string(), n))));
+}
+
+/// The store closes so slowly that the metadata has moved before it's through. A write it still
+/// let in, but no longer into the log, is the next owner's.
+async fn a_write_waiting_as_the_store_closes_slowly_is_written_once_by_the_next_owner(kind: Kind) {
+    let Some((held, f)) = Held::fleet(kind, "slowly", Duration::from_millis(1500)).await else { return };
+    let old = f.wait_owner().await;
+    let c = strict(&f.nodes[f.non_owner(&[])]);
+    versioned(&c, "slowly").await;
+    held.blobs.store(1, Ordering::SeqCst);
+    held.handoff.store(true, Ordering::SeqCst);
+    let write = tokio::spawn(c.put_object().bucket("slowly").key("late").if_none_match("*").body(ByteStream::from_static(b"late")).send());
+    eventually(10, "the owner to store the blob", || held.blobs_waiting.load(Ordering::SeqCst) == 1).await;
+    let drain = {
+        let cluster = f.nodes[old].cluster.clone();
+        tokio::spawn(async move { cluster.drain(Duration::from_secs(20)).await })
+    };
+    eventually(10, "the store to close", || held.handoff_waiting.load(Ordering::SeqCst)).await;
+    held.blobs_go.send_replace(true);
+    eventually(10, "the next owner", || (0..f.nodes.len()).any(|i| i != old && f.nodes[i].owns())).await;
+    assert!(!write.is_finished(), "answered before the store closed");
+    held.handoff_go.send_replace(true);
+    write.await.unwrap().unwrap();
+    drain.await.unwrap();
+    assert_eq!(get(&c, "slowly", "late").await, b"late");
+    assert_eq!(versions(&c, "slowly").await, BTreeMap::from([("late".to_string(), 1)]));
+}
+
+/// The metadata moves on while its new owner's store still opens, with a request waiting for that:
+/// the lease goes once the store is through, and the request to the owner after it.
+async fn a_request_waiting_for_a_store_to_open_doesnt_keep_the_lease_there(kind: Kind) {
+    // Far apart: were the lease kept for the request, the handoff's 20 s would run out.
+    let Some((held, f)) = Held::fleet_opening(kind, "opening", Duration::from_secs(20), Duration::from_secs(60)).await else { return };
+    let old = f.wait_owner().await;
+    strict(&f.nodes[old]).create_bucket().bucket("opening").send().await.unwrap();
+    put(&strict(&f.nodes[old]), "opening", "there", b"one".to_vec()).await;
+    held.takeover.store(true, Ordering::SeqCst);
+    f.nodes[old].cluster.drain(Duration::from_secs(30)).await;
+    eventually(20, "the next store to open", || held.takeover_waiting.load(Ordering::SeqCst)).await;
+    let next = (0..f.nodes.len()).find(|i| f.nodes[*i].cluster.owns(lease_key())).expect("a node with the lease");
+    let last = 3 - old - next;
+    let read = {
+        let c = strict(&f.nodes[last]);
+        tokio::spawn(async move { get(&c, "opening", "there").await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let drain = {
+        let cluster = f.nodes[next].cluster.clone();
+        tokio::spawn(async move { cluster.drain(Duration::from_secs(30)).await })
+    };
+    eventually(10, "the handoff to start", || f.nodes[next].cluster.guard(lease_key()).is_none()).await;
+    held.takeover_go.send_replace(true);
+    drain.await.unwrap();
+    assert_eq!(f.nodes[next].cluster.stats().handoff_failures, 0);
+    assert_eq!(read.await.unwrap(), b"one");
+    assert_eq!(f.wait_owner().await, last);
+}
+
 /// Entries in the metadata log that end a tenure with a handoff.
 async fn handoff_entries(f: &Fleet) -> usize {
-    let kind = br#""kind":"handoff""#;
     let mut n = 0;
     for l in s3_store::backend::list_all(&*f.backend, "s3/meta/wal/").await.unwrap() {
         let b = f.backend.get_bytes(&l.key).await.unwrap().unwrap();
-        n += usize::from(b.windows(kind.len()).any(|w| w == kind));
+        n += usize::from(b.windows(HANDOFF.len()).any(|w| w == HANDOFF));
     }
     n
 }

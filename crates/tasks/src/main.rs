@@ -97,7 +97,8 @@ struct Args {
     /// Largest message body.
     #[arg(long, env = "ROLL_TASKS_MAX_BODY", default_value_t = 1 << 20)]
     max_body: usize,
-    /// Seconds to let deliveries finish on shutdown before handing them back.
+    /// Seconds to let deliveries finish on shutdown. One that takes longer is cut, and sent again
+    /// once its timeout is over.
     #[arg(long, env = "ROLL_TASKS_DRAIN_S", default_value_t = 25)]
     drain_s: i64,
     /// Print CloudWatch EMF metrics (worker saturation) for autoscaling.

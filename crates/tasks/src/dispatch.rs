@@ -3,7 +3,10 @@
 //! Lanes (due-index partitions) are spread over live workers by rendezvous hashing on their
 //! heartbeats, so adding or removing a worker moves only its share. Claims are compare-and-set
 //! with a lease: if a worker dies mid-delivery, the lease lapses and another worker retries.
-//! Delivery is therefore at least once; receivers dedupe on `webhook-id`.
+//! Delivery is therefore at least once; receivers dedupe on `webhook-id`. A worker that stops
+//! while a request is out leaves it the same way, marked as cut ([`drain`]): the next request
+//! doesn't go out before the first one's timeout is over; for a timeout over five minutes, its
+//! lease as after a crash, if that's sooner.
 
 use crate::engine::Tasks;
 use crate::flow::{self, Acquire};
@@ -24,6 +27,60 @@ pub(crate) struct Inflight {
     pub msg: Option<Arc<Mutex<Message>>>,
     pub slots: Vec<String>,
     pub abort: Option<AbortHandle>,
+    /// The delivery repeats a call a drain cut short.
+    pub repeat: bool,
+    /// The request, once it went out.
+    pub call: Option<Call>,
+}
+
+/// A request that went out. Whoever got it may work on it until `ends`, its timeout, even when
+/// nobody here waits for the answer any more.
+#[derive(Clone, Copy)]
+pub(crate) struct Call {
+    at: Ms,
+    ends: Ms,
+    /// It was answered or failed: nobody works on it any more.
+    over: bool,
+}
+
+/// A cut call with a timeout up to this isn't sent again before it's over.
+const WAITS_FOR_ALL: Ms = 5 * 60_000;
+
+impl Call {
+    /// When it may be sent again, for a message whose lease ends at `lease`.
+    fn again(&self, lease: Ms) -> Ms {
+        match self.over {
+            // Its outcome didn't get written, but nothing overlaps with a repeat any more.
+            true => now_ms(),
+            false if self.ends - self.at <= WAITS_FOR_ALL => self.ends,
+            false => self.ends.min(lease),
+        }
+    }
+}
+
+/// Note that a message's request goes out now. False when a drain took the message meanwhile:
+/// it's handed back already, so this request must not go out.
+pub(crate) fn calling(t: &Tasks, id: &str, timeout_ms: i64, bytes: usize) -> bool {
+    let repeat = {
+        let mut inflight = t.inflight.lock().unwrap();
+        let Some(i) = inflight.get_mut(id) else { return false };
+        let at = now_ms();
+        i.call = Some(Call { at, ends: at + timeout_ms, over: false });
+        i.repeat
+    };
+    t.count(|u| {
+        // The cut call was counted, and it's roll's doing that there's a second one.
+        u.deliveries += u64::from(!repeat);
+        u.bytes_out += bytes as u64;
+    });
+    true
+}
+
+/// Note that a message's call is over, whatever came of it.
+pub(crate) fn called(t: &Tasks, id: &str) {
+    if let Some(call) = t.inflight.lock().unwrap().get_mut(id).and_then(|i| i.call.as_mut()) {
+        call.over = true;
+    }
 }
 
 /// How a delivery went.
@@ -240,7 +297,7 @@ async fn poll_lane(t: &Arc<Tasks>, lane: &str, sem: &Arc<Semaphore>, set: &mut J
             if inflight.contains_key(id) {
                 continue;
             }
-            inflight.insert(id.clone(), Inflight { msg: None, slots: vec![], abort: None });
+            inflight.insert(id.clone(), Inflight { msg: None, slots: vec![], abort: None, repeat: false, call: None });
         }
         let Ok(permit) = sem.clone().try_acquire_owned() else {
             t.inflight.lock().unwrap().remove(id);
@@ -364,28 +421,85 @@ async fn drain(t: &Arc<Tasks>, mut set: JoinSet<()>) {
             Err(_) => break,
         }
     }
-    // Whatever is still running goes back to the queue for another worker.
+    // Whatever is still running goes to another worker: at once when its request never went out.
+    // One that did may still be worked on where it was sent, so it stays claimed, as after a
+    // crash, until its timeout is over. It keeps its places (flow control, its group) until then.
+    // One canceled while its call runs keeps them in flow control too.
     let left: Vec<(String, Inflight)> = t.inflight.lock().unwrap().drain().collect();
     set.abort_all();
     for (id, inf) in left {
+        let mut held_until = None;
         if let Some(cell) = inf.msg {
             let mut c = cell.lock().await;
             if c.state == MsgState::Active {
-                let v = c.version;
-                c.state = MsgState::Pending;
-                c.attempts = c.attempts.saturating_sub(1);
-                c.lease = None;
-                c.due_at = now_ms();
-                let _ = t.store.msg_update(&c, v).await;
+                if let Some(call) = inf.call {
+                    match cut(t, c.clone(), call).await {
+                        Ok(until) => held_until = until,
+                        Err(e) => {
+                            warn!(message = id, error = %e, "handing back failed; its lease has to run out");
+                            continue;
+                        }
+                    }
+                } else {
+                    let v = c.version;
+                    c.lease = None;
+                    c.state = MsgState::Pending;
+                    c.attempts = c.attempts.saturating_sub(1);
+                    c.due_at = now_ms();
+                    let _ = t.store.msg_update(&c, v).await;
+                }
             }
         }
         for s in inf.slots {
-            let _ = flow::release(t, &s, &id).await;
+            let _ = match held_until {
+                Some(until) => flow::extend(t, &s, &id, until).await,
+                None => flow::release(t, &s, &id).await.map(|_| ()),
+            };
         }
     }
     let _ = t.flush_usage().await;
     let _ = t.store.doc_delete(crate::engine::KIND_NODE, &t.config.node_id).await;
     info!(node = %t.config.node_id, "worker stopped");
+}
+
+/// Mark a message's call as cut: until when it keeps its places. `None` when its outcome is
+/// written already, or it was canceled and the call is over: nothing waits for it.
+async fn cut(t: &Tasks, mut c: Message, call: Call) -> anyhow::Result<Option<Ms>> {
+    loop {
+        let mut next = c.clone();
+        next.lease = None;
+        next.cut.push(c.attempts);
+        next.due_at = call.again(c.due_at);
+        if t.store.msg_update(&next, c.version).await? {
+            if next.state == MsgState::Active {
+                log_cut(t, &next, call).await;
+            }
+            return Ok(Some(next.due_at));
+        }
+        // Written meanwhile: its lease, its outcome, or that it's canceled, which stops no call.
+        match t.store.msg_get(&c.id).await? {
+            Some(m) if m.attempts == c.attempts && (m.state == MsgState::Active || (m.state == MsgState::Canceled && !call.over)) => c = m,
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// A cut call in the message's log. It isn't a failure: nothing counts it as one.
+async fn log_cut(t: &Tasks, c: &Message, call: Call) {
+    let attempt = Attempt {
+        message_id: c.id.clone(),
+        n: c.attempts,
+        at: call.at,
+        duration_ms: now_ms() - call.at,
+        status: None,
+        error: Some("roll moved to another server during this call, so it's sent again".into()),
+        response: None,
+        next_at: Some(c.due_at),
+        cut: true,
+    };
+    if let Err(e) = t.store.attempt_add(&attempt).await {
+        warn!(error = %e, "attempt log failed");
+    }
 }
 
 // --- one message ---
@@ -400,6 +514,7 @@ pub(crate) async fn process(t: &Arc<Tasks>, id: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let v = m.version;
+    let repeat = m.repeats();
     let mut c = m;
     c.state = MsgState::Active;
     c.attempts += 1;
@@ -414,6 +529,7 @@ pub(crate) async fn process(t: &Arc<Tasks>, id: &str) -> anyhow::Result<()> {
     let cell = Arc::new(Mutex::new(c.clone()));
     if let Some(i) = t.inflight.lock().unwrap().get_mut(id) {
         i.msg = Some(cell.clone());
+        i.repeat = repeat;
     }
 
     // A run is written just after its invocation (so a crash leaves an orphan message, never a
@@ -450,6 +566,7 @@ pub(crate) async fn process(t: &Arc<Tasks>, id: &str) -> anyhow::Result<()> {
         Target::Flush { .. } => crate::workflow::flush(t, &c).await,
         Target::Pull => Ok(Done::Skip("pull".into())),
     };
+    called(t, id);
     let done = done.unwrap_or_else(|e| Done::Failed {
         outcome: Outcome { at: now_ms(), error: Some(format!("{e:#}")), ..Default::default() },
         after_ms: None,
@@ -463,23 +580,56 @@ pub(crate) async fn process(t: &Arc<Tasks>, id: &str) -> anyhow::Result<()> {
     result
 }
 
+/// The limits on how many run at once that a message comes under, by their slots' names.
+fn slots_of(c: &Message, queue: Option<&Queue>) -> Vec<(String, u32)> {
+    let queue = queue.and_then(|q| Some((format!("q:{}", q.name), q.parallelism?)));
+    queue.into_iter().chain(c.flows.iter().filter_map(|f| Some((format!("f:{}", f.key), f.parallelism?)))).collect()
+}
+
+/// For a message that waits only for calls a drain cut ([`drain`]): when the first of them is sent
+/// again. Nothing before that lets it go.
+pub(crate) async fn held_until(t: &Tasks, m: &Message) -> anyhow::Result<Option<Ms>> {
+    // Turned away, or due and not even tried, as in a queue whose places are all taken. Any other has a time of its own.
+    if m.state != MsgState::Pending || (m.deferrals == 0 && m.due_at > now_ms()) {
+        return Ok(None);
+    }
+    let mut ahead = Vec::new();
+    if let Some(g) = &m.group {
+        ahead.extend(t.store.msg_group_head(g).await?.filter(|head| *head != m.id));
+    }
+    if ahead.is_empty() {
+        let queue = m.queue.as_deref().and_then(|q| t.queue_cached(q));
+        for (name, limit) in slots_of(m, queue.as_ref()) {
+            let holders = flow::holders(t, &name).await?;
+            if holders.len() >= limit as usize && !holders.contains(&m.id) {
+                ahead = holders;
+                break;
+            }
+        }
+    }
+    // One that wasn't cut can end any moment.
+    let mut until = None;
+    for id in ahead.iter().take(100) {
+        match t.store.msg_get(id).await? {
+            // Canceled meanwhile, it still has its place: the call it cut may go on until then.
+            Some(b) if b.repeats() && b.state != MsgState::Pending => until = Some(until.map_or(b.due_at, |u: Ms| u.min(b.due_at))),
+            _ => return Ok(None),
+        }
+    }
+    Ok(until)
+}
+
 /// Take every flow-control slot and rate unit the message needs. `Some(wait)`: try again later.
 async fn acquire_flow(t: &Tasks, c: &Message, held: &mut Vec<String>) -> anyhow::Result<Option<Ms>> {
     let queue = c.queue.as_deref().and_then(|q| t.queue_cached(q));
-    let mut slots: Vec<(String, u32)> = Vec::new();
+    let slots = slots_of(c, queue.as_ref());
     let mut rates: Vec<(String, Rate)> = Vec::new();
-    if let Some(q) = &queue {
-        if let Some(p) = q.parallelism {
-            slots.push((format!("q:{}", q.name), p));
-        }
-        if let Some(r) = q.rate {
-            rates.push((format!("q:{}", q.name), r));
-        }
+    if let Some(q) = &queue
+        && let Some(r) = q.rate
+    {
+        rates.push((format!("q:{}", q.name), r));
     }
     for f in &c.flows {
-        if let Some(p) = f.parallelism {
-            slots.push((format!("f:{}", f.key), p));
-        }
         if let Some(r) = f.rate {
             rates.push((format!("f:{}", f.key), r));
         }
@@ -604,17 +754,18 @@ async fn deliver_http(t: &Tasks, c: &Message, url: &str, method: &str, headers: 
     }
     set("roll-message-id", &c.id);
     set("roll-retried", &c.attempts.saturating_sub(1).to_string());
-    set("roll-retries", &c.retries.to_string());
+    // A call roll cut uses up no retry, but it's one more: `roll-retried` never goes above this.
+    set("roll-retries", &(c.retries + c.cut.len() as u32).to_string());
     for (k, v) in [("roll-queue", &c.queue), ("roll-topic", &c.topic), ("roll-schedule-id", &c.schedule_id), ("roll-label", &c.label)] {
         if let Some(v) = v {
             set(k, v);
         }
     }
-    let req = t.http.request(method, url).timeout(Duration::from_millis(c.timeout_ms.max(1) as u64)).headers(h);
-    t.count(|u| {
-        u.deliveries += 1;
-        u.bytes_out += body.len() as u64;
-    });
+    let timeout_ms = c.timeout_ms.max(1);
+    let req = t.http.request(method, url).timeout(Duration::from_millis(timeout_ms as u64)).headers(h);
+    if !calling(t, &c.id, timeout_ms, body.len()) {
+        return Done::Deferred(0);
+    }
     let started = std::time::Instant::now();
     let at = now_ms();
     match req.body(body).send().await {
@@ -691,10 +842,10 @@ async fn finish(t: &Arc<Tasks>, cell: &Arc<Mutex<Message>>, done: Done) -> anyho
             (None, false)
         }
         Done::Failed { outcome, after_ms, retryable } => {
-            if retryable && next.attempts <= next.retries {
+            if retryable && next.tries() <= next.retries {
                 let delay = after_ms
                     .map(|a| a.min(next.backoff.max_ms.max(1000)))
-                    .unwrap_or_else(|| next.backoff.delay_ms(next.attempts, crate::ids::random_f64()));
+                    .unwrap_or_else(|| next.backoff.delay_ms(next.tries(), crate::ids::random_f64()));
                 next.state = MsgState::Pending;
                 next.due_at = now + delay.max(0);
             } else {
@@ -723,6 +874,7 @@ async fn finish(t: &Arc<Tasks>, cell: &Arc<Mutex<Message>>, done: Done) -> anyho
             error: o.error.clone(),
             response: o.body.clone(),
             next_at: (next.state == MsgState::Pending).then_some(next.due_at),
+            cut: false,
         };
         if let Err(e) = t.store.attempt_add(&attempt).await {
             warn!(error = %e, "attempt log failed");
@@ -737,23 +889,27 @@ async fn finish(t: &Arc<Tasks>, cell: &Arc<Mutex<Message>>, done: Done) -> anyho
     *c = next.clone();
     drop(c);
 
+    // Calls to a function's app count as runs, not as messages.
+    let sent = matches!(next.target, Target::Http { .. });
     match next.state {
         MsgState::Delivered => {
-            if matches!(next.target, Target::Http { .. }) {
+            if sent {
                 t.count(|u| u.delivered += 1);
             }
         }
         MsgState::Pending => {
-            if log {
+            if log && sent {
                 t.count(|u| u.failed_attempts += 1);
             }
             t.nudge_lane(&next.lane, next.due_at);
         }
         MsgState::Failed => {
-            t.count(|u| {
-                u.failed_attempts += 1;
-                u.dead += 1;
-            });
+            if sent {
+                t.count(|u| {
+                    u.failed_attempts += 1;
+                    u.dead += 1;
+                });
+            }
             if let Err(e) = crate::workflow::on_dead(t, &next).await {
                 warn!(error = %e, "dead-letter hook failed");
             }
@@ -939,6 +1095,44 @@ mod tests {
             }
         }
         assert_eq!(owner("s1", &[]), None);
+    }
+
+    /// What a stopping worker finds written under it: only a call that may still run keeps its places.
+    #[tokio::test]
+    async fn a_cut_call_waits_only_while_it_may_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::sqlite::SqliteStore::open(&dir.path().join("tasks.db"), 1).unwrap();
+        let t = Tasks::new(crate::engine::Config::default(), Arc::new(store)).await.unwrap();
+        // Whether it's cut, and then whether it waits for its timeout.
+        for (written, over, waits) in [
+            (MsgState::Active, false, Some(true)), // its lease was extended
+            (MsgState::Active, true, Some(false)), // and it ended, with nobody left to write how
+            (MsgState::Canceled, false, Some(true)),
+            (MsgState::Canceled, true, None),
+            (MsgState::Delivered, true, None),
+            (MsgState::Pending, true, None), // it failed, and waits for its retry
+        ] {
+            let to = crate::engine::PublishRequest { url: Some("https://example.com".into()), ..Default::default() };
+            let id = t.publish(to).await.unwrap().remove(0).message_id;
+            let mut m = t.message(&id).await.unwrap();
+            let at = now_ms();
+            (m.state, m.attempts, m.due_at) = (MsgState::Active, 1, at + 20_000);
+            assert!(t.store.msg_update(&m, m.version).await.unwrap());
+            m.version += 1;
+            let mut meanwhile = m.clone();
+            (meanwhile.state, meanwhile.due_at) = (written, at + 25_000);
+            assert!(t.store.msg_update(&meanwhile, m.version).await.unwrap());
+
+            let call = Call { at, ends: at + 30_000, over };
+            let until = cut(&t, m, call).await.unwrap();
+            assert_eq!(until.map(|at| at == call.ends), waits, "{written:?}, over: {over}: until {until:?}");
+            assert!(until.is_none_or(|at| at == call.ends || at <= now_ms()), "{until:?}");
+            let m = t.message(&id).await.unwrap();
+            assert_eq!((m.state, m.repeats()), (written, waits.is_some()), "over: {over}");
+        }
+        let call = |timeout: Ms| Call { at: 0, ends: timeout, over: false };
+        assert_eq!(call(300_000).again(270_000), 300_000, "a function's own time limit is waited out");
+        assert_eq!(call(600_000).again(270_000), 270_000, "a longer one waits as after a crash");
     }
 
     #[test]

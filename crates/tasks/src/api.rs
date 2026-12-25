@@ -1,6 +1,6 @@
 //! HTTP API, mounted under `/v1/tasks`.
 
-use crate::engine::{Dur, FlowRequest, PublishRequest, QueueUpdate, RateSpec, TaskError, Tasks, Time, parse_rate};
+use crate::engine::{Dur, FlowRequest, Once, PublishRequest, QueueUpdate, RateSpec, TaskError, Tasks, Time, parse_rate};
 use crate::model::*;
 use crate::schedules::{ScheduleRequest, ScheduleUpdate};
 use crate::store::{EventQuery, MessageQuery, RunQuery};
@@ -26,6 +26,10 @@ impl IntoResponse for TaskError {
             TaskError::NotFound(_) => StatusCode::NOT_FOUND,
             TaskError::Invalid(_) => StatusCode::BAD_REQUEST,
             TaskError::Conflict(_) => StatusCode::CONFLICT,
+            TaskError::Elsewhere(e) => {
+                let body = json!({ "error": self.to_string(), "code": "app_elsewhere", "id": e.id, "from": e.from, "to": e.to, "functions": e.functions, "schedules": e.schedules });
+                return (StatusCode::CONFLICT, Json(body)).into_response();
+            }
             TaskError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             TaskError::Forbidden(_) => StatusCode::FORBIDDEN,
             TaskError::Internal(e) if e.chain().any(|c| c.is::<crate::store::log::Unavailable>()) => {
@@ -90,10 +94,12 @@ pub fn router(tasks: Arc<Tasks>) -> Router {
         .route("/functions/{id}/pause", post(pause_function))
         .route("/functions/{id}/resume", post(resume_function))
         .route("/functions/{id}/cancel", post(cancel_function_runs))
+        .route("/functions/{id}/retry", post(retry_function_runs))
         .route("/runs", get(list_runs))
         .route("/runs/{id}", get(get_run))
         .route("/runs/{id}/cancel", post(cancel_run))
         .route("/runs/{id}/rerun", post(rerun))
+        .route("/runs/{id}/retry", post(retry_run))
         .route("/runs/{id}/wait", get(wait_run))
         .route("/keys", get(signing_keys))
         .route("/keys/rotate", post(rotate_keys))
@@ -177,6 +183,7 @@ fn published(out: Vec<crate::engine::Published>) -> PublishResponse {
 }
 
 async fn publish(State(t): S, Json(req): Json<PublishRequest>) -> Result<(StatusCode, Json<Value>), TaskError> {
+    t.check_id(Once::Message, req.dedup_id.as_deref()).await?;
     let out = t.publish(req).await?;
     Ok((StatusCode::CREATED, ok(published(out))?))
 }
@@ -187,7 +194,11 @@ async fn batch(State(t): S, Json(reqs): Json<Vec<PublishRequest>>) -> Result<(St
     }
     let mut results = Vec::with_capacity(reqs.len());
     for r in reqs {
-        results.push(match t.publish(r).await {
+        let sent = match t.check_id(Once::Message, r.dedup_id.as_deref()).await {
+            Ok(()) => t.publish(r).await,
+            Err(e) => Err(e),
+        };
+        results.push(match sent {
             Ok(out) => serde_json::to_value(published(out)).map_err(anyhow::Error::from)?,
             Err(e) => json!({ "error": e.to_string() }),
         });
@@ -235,6 +246,7 @@ async fn publish_raw(
     req.callback = header_str(&headers, "roll-callback").map(String::from);
     req.failure_callback = header_str(&headers, "roll-failure-callback").map(String::from);
     req.dedup_id = header_str(&headers, "roll-deduplication-id").map(String::from);
+    t.check_id(Once::Message, req.dedup_id.as_deref()).await?;
     req.content_dedup = header_str(&headers, "roll-content-based-deduplication").is_some_and(|v| v == "true" || v == "1");
     req.group = header_str(&headers, "roll-group").map(String::from);
     req.priority = header_parse(&headers, "roll-priority")?;
@@ -310,11 +322,20 @@ fn body_json(b: &[u8]) -> Value {
     }
 }
 
+/// A message as it's shown by itself or with its run: a list doesn't say `held_until`.
+async fn message_shown(t: &Tasks, m: &Message) -> Result<Value, TaskError> {
+    let mut v = serde_json::to_value(m).map_err(anyhow::Error::from)?;
+    if let Some(at) = crate::dispatch::held_until(t, m).await? {
+        v["held_until"] = json!(at);
+    }
+    Ok(v)
+}
+
 async fn get_message(State(t): S, Path(id): Path<String>) -> ApiResult {
     let m = t.message(&id).await?;
     let attempts = t.attempts(&id).await?;
     let body = t.message_body(&id).await?;
-    let mut v = serde_json::to_value(&m).map_err(anyhow::Error::from)?;
+    let mut v = message_shown(&t, &m).await?;
     v["attempts_log"] = json!(attempts);
     if let (Value::Object(o), Value::Object(b)) = (&mut v, body_json(&body)) {
         o.extend(b);
@@ -612,6 +633,7 @@ async fn list_schedules(State(t): S) -> ApiResult {
 }
 
 async fn create_schedule(State(t): S, Json(req): Json<ScheduleRequest>) -> Result<(StatusCode, Json<Value>), TaskError> {
+    t.check_schedule_ids(&req).await?;
     let s = t.create_schedule(req).await?;
     Ok((StatusCode::CREATED, Json(schedule_view(&s))))
 }
@@ -655,6 +677,9 @@ async fn send_events(State(t): S, Json(b): Json<OneOrMany>) -> Result<(StatusCod
         OneOrMany::Many(v) => v,
         OneOrMany::One(e) => vec![e],
     };
+    for e in &events {
+        t.check_id(Once::Event, e.id.as_deref()).await?;
+    }
     let ids = t.send_events(events).await?;
     Ok((StatusCode::CREATED, Json(json!({ "ids": ids }))))
 }
@@ -667,6 +692,7 @@ async fn ingest(State(t): S, Path(name): Path<String>, headers: HeaderMap, body:
         serde_json::from_slice(&body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()))
     };
     let id = header_str(&headers, "roll-event-id").or(header_str(&headers, "idempotency-key")).map(String::from);
+    t.check_id(Once::Event, id.as_deref()).await?;
     let ids = t.send_events(vec![EventIn { name, data, id, ts: None, user: None }]).await?;
     Ok((StatusCode::CREATED, Json(json!({ "ids": ids }))))
 }
@@ -744,8 +770,24 @@ async fn list_apps(State(t): S) -> ApiResult {
     ok(t.apps().await)
 }
 
-async fn sync_app(State(t): S, Json(req): Json<SyncRequest>) -> ApiResult {
-    ok(t.sync_app(req).await?)
+async fn sync_app(State(t): S, ext: axum::http::Extensions, Json(req): Json<SyncRequest>) -> ApiResult {
+    let grant = roll_auth::Grant::on(&ext);
+    // In a browser. A token is in somebody's code or CI, also when it's a person's.
+    let signed_in = grant.map_or(ext.get::<roll_auth::SignedIn>().is_some(), |g| g.kind == roll_auth::GrantKind::Session);
+    let reads = grant.is_none() || ext.get::<roll_auth::Capable>().is_some_and(|c| c.has(roll_auth::scope::Action::Read));
+    match t.sync_app_as(req, signed_in).await {
+        // What the app has is for who may read it.
+        Err(TaskError::Elsewhere(e)) if !reads => Err(TaskError::Elsewhere(Box::new(crate::workflow::Elsewhere { functions: vec![], schedules: vec![], ..*e }))),
+        done => {
+            let (app, from) = done?;
+            let mut v = serde_json::to_value(app).map_err(anyhow::Error::from)?;
+            // Nobody was asked, so whoever sent it learns that it moved.
+            if let Some(from) = from {
+                v["moved_from"] = json!(from);
+            }
+            ok(v)
+        }
+    }
 }
 
 async fn delete_app(State(t): S, Path(id): Path<String>) -> Result<StatusCode, TaskError> {
@@ -760,9 +802,27 @@ fn function_view(app: &App, f: &FunctionDef) -> Value {
     v
 }
 
+/// How the function's last run ended, as `last: { id, status, at, stopped? }`: canceled ones and
+/// failed ones another run took the place of don't count ([`Tasks::last_run`]).
+async fn with_last(t: &Tasks, id: &str, mut v: Value) -> Result<Value, TaskError> {
+    if let Some(r) = t.last_run(id).await? {
+        v["last"] = json!({ "id": r.id, "status": r.status, "at": r.ended_at });
+        if let Some(s) = r.stopped {
+            v["last"]["stopped"] = json!(s);
+        }
+    }
+    Ok(v)
+}
+
 async fn list_functions(State(t): S) -> ApiResult {
-    let cache = t.cache.read().unwrap();
-    ok(cache.registry.functions().map(|(a, f)| function_view(a, f)).collect::<Vec<_>>())
+    use futures::{StreamExt, TryStreamExt};
+    let all: Vec<(String, Value)> = {
+        let cache = t.cache.read().unwrap();
+        cache.registry.functions().map(|(a, f)| (f.id.clone(), function_view(a, f))).collect()
+    };
+    let t = &t;
+    let out: Vec<Value> = futures::stream::iter(all).map(|(id, v)| async move { with_last(t, &id, v).await }).buffered(16).try_collect().await?;
+    ok(out)
 }
 
 async fn get_function(State(t): S, Path(id): Path<String>) -> ApiResult {
@@ -771,7 +831,7 @@ async fn get_function(State(t): S, Path(id): Path<String>) -> ApiResult {
         let (a, f) = cache.registry.function(&id).ok_or_else(|| TaskError::NotFound(format!("function {id}")))?;
         function_view(a, f)
     };
-    let mut v = v;
+    let mut v = with_last(&t, &id, v).await?;
     if let Ok(q) = t.queue(&format!("fn:{id}")).await {
         v["stats"] = t.queue_stats(&q.value).await?;
     }
@@ -791,6 +851,7 @@ struct InvokeBody {
 
 async fn invoke_function(State(t): S, Path(id): Path<String>, body: Option<Json<InvokeBody>>) -> ApiResult {
     let b = body.map(|b| b.0).unwrap_or_default();
+    t.check_id(Once::Event, b.id.as_deref()).await?;
     let run = t
         .invoke_function(&id, EventIn { name: crate::workflow::EVENT_INVOKED.into(), data: b.data, id: b.id, ts: None, user: b.user })
         .await?;
@@ -819,6 +880,26 @@ async fn cancel_function_runs(State(t): S, Path(id): Path<String>, body: Option<
     ok(json!({ "canceled": t.cancel_runs(&id, b.if_.as_deref(), "canceled").await? }))
 }
 
+#[derive(Deserialize)]
+struct RetryRuns {
+    /// At most this many (500).
+    #[serde(default = "RetryRuns::most")]
+    limit: usize,
+}
+
+impl RetryRuns {
+    fn most() -> usize {
+        500
+    }
+}
+
+/// `POST /functions/{id}/retry`: go on with its failed runs, as `{ retried, more, runs }`: how many, and the new runs.
+async fn retry_function_runs(State(t): S, Path(id): Path<String>, body: Option<Json<RetryRuns>>) -> ApiResult {
+    let limit = body.map_or(RetryRuns::most(), |b| b.0.limit).clamp(1, RetryRuns::most());
+    let (runs, more) = t.retry_runs(&id, limit).await?;
+    ok(json!({ "retried": runs.len(), "more": more, "runs": runs }))
+}
+
 #[derive(Deserialize, Default)]
 struct RunParams {
     function: Option<String>,
@@ -841,7 +922,11 @@ async fn get_run(State(t): S, Path(id): Path<String>) -> ApiResult {
     let calls = t.messages(&MessageQuery { run_id: Some(id.clone()), limit: 100, ..Default::default() }).await?;
     let mut v = serde_json::to_value(&run).map_err(anyhow::Error::from)?;
     v["steps"] = json!(steps);
-    v["messages"] = json!(calls.items);
+    let mut messages = Vec::with_capacity(calls.items.len());
+    for m in &calls.items {
+        messages.push(message_shown(&t, m).await?);
+    }
+    v["messages"] = json!(messages);
     Ok(Json(v))
 }
 
@@ -851,6 +936,10 @@ async fn cancel_run(State(t): S, Path(id): Path<String>) -> ApiResult {
 
 async fn rerun(State(t): S, Path(id): Path<String>) -> ApiResult {
     ok(t.rerun(&id).await?)
+}
+
+async fn retry_run(State(t): S, Path(id): Path<String>) -> ApiResult {
+    ok(t.retry_run(&id).await?)
 }
 
 #[derive(Deserialize, Default)]

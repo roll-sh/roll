@@ -144,6 +144,9 @@ aws-sdk-s3.workspace = true
 # `tests/preview.rs`: roll previews on a real roll code.
 roll-previews.workspace = true
 code-preview.workspace = true
+# `tests/tasks.rs`: roll tasks in process, with its own tests' app.
+tasks.workspace = true
+tracing-subscriber.workspace = true
 # `tests/nosql_api.rs`: the real control API in process.
 nosql-control.workspace = true
 nosql-server.workspace = true

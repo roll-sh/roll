@@ -14,7 +14,7 @@
 //! rolld installs roll streams ([`crate::Control::set_streams`]); without them a link is refused
 //! and a connector's sync fails.
 
-use crate::control::{Control, ControlError, Result};
+use crate::control::{Control, ControlError, Result, Woken};
 use crate::store::StreamWakeRow;
 use search_es::xpack::entsearch::sync::stream;
 use async_trait::async_trait;
@@ -339,10 +339,13 @@ impl Control {
             for (r, k) in &news {
                 let _ = self.store.set_stream_wake(&c.id, &r.connector, None, Some(k.as_str()), r.fails).await;
             }
-            if !self.wake_for_jobs(&c).await {
-                for (r, _) in &news {
-                    let _ = self.store.set_stream_wake(&c.id, &r.connector, Some(now.saturating_add(look)), r.woke_for.as_deref(), r.fails).await;
-                }
+            let again = match self.wake_for_jobs(&c).await {
+                Woken::Loaded => continue,
+                Woken::NotNow => now,
+                Woken::Failed => now.saturating_add(look),
+            };
+            for (r, _) in &news {
+                let _ = self.store.set_stream_wake(&c.id, &r.connector, Some(again), r.woke_for.as_deref(), r.fails).await;
             }
         }
     }

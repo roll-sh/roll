@@ -100,8 +100,8 @@ impl Store {
 
     /// Copies `parent`'s pins to `child` (branching): those written at or before `at_ms` when
     /// given (a pin deleted since is gone for good: the branch then restores that snapshot's
-    /// shards empty).
-    pub(crate) async fn copy_pins(&self, parent: &str, child: &str, at_ms: Option<u64>) -> anyhow::Result<()> {
+    /// shards empty). Asks `still` before each it writes.
+    pub(crate) async fn copy_pins(&self, parent: &str, child: &str, at_ms: Option<u64>, still: &crate::Still) -> anyhow::Result<()> {
         let pins = self.list_pins(parent).await?;
         let objects = &self.inner.objects;
         let results: Vec<anyhow::Result<()>> = futures::stream::iter(pins.into_iter().map(|p| async move {
@@ -112,6 +112,7 @@ impl Store {
                     return Ok(());
                 }
             }
+            still()?;
             objects.put(&keys::pin_key(child, &p), raw).await
         }))
         .buffer_unordered(16)

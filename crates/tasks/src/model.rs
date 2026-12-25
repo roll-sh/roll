@@ -202,6 +202,10 @@ pub struct Message {
     pub updated_at: Ms,
     /// Deliveries started so far.
     pub attempts: u32,
+    /// The deliveries (by number) roll cut short itself, moving to another server. They use up no
+    /// retry. While the last one is the newest delivery, it's still to be repeated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<u32>,
     /// Retries allowed after the first attempt.
     pub retries: u32,
     pub backoff: Backoff,
@@ -247,6 +251,16 @@ pub struct Message {
 }
 
 impl Message {
+    /// The deliveries that count against `retries`.
+    pub fn tries(&self) -> u32 {
+        self.attempts.saturating_sub(self.cut.len() as u32)
+    }
+
+    /// Whether its last call was cut and is still to be repeated.
+    pub(crate) fn repeats(&self) -> bool {
+        self.attempts > 0 && self.cut.last() == Some(&self.attempts)
+    }
+
     pub fn is_dlq(&self) -> bool {
         self.state == MsgState::Failed
     }
@@ -268,6 +282,9 @@ pub struct Attempt {
     /// When the next retry is due, if there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_at: Option<Ms>,
+    /// roll moved to another server during the call. Not a failure; it's sent again at `next_at`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -495,6 +512,10 @@ pub struct App {
     pub sdk: Option<String>,
     pub synced_at: Ms,
     pub created_at: Ms,
+    /// The functions somebody paused (`true`) or resumed by hand: a sync leaves them so, whatever
+    /// the app says.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_hand: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,7 +616,45 @@ pub struct Run {
     /// waits and singleton) may not all have happened: whoever sees the run next finishes them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub followups: bool,
+    /// Where a failed run stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<Stopped>,
+    /// The run this one was started again from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+    /// It goes on from where `retry_of` stopped; else it started over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goes_on: bool,
+    /// The runs invoked at steps this one has no result of, or that the run it goes on from had
+    /// invoked: whoever goes on from here goes on with them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub invoked: BTreeMap<String, String>,
+    /// The run that took this one's place: it went on from here, or started over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
 }
+
+/// Where a run failed. No contents: a step's name, an HTTP status and counts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "at", rename_all = "snake_case")]
+pub enum Stopped {
+    /// A step used up its tries.
+    Step {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        tries: u32,
+    },
+    /// The app gave no answer roll could use, or none at all (no `status`).
+    App {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+        tries: u32,
+    },
+    /// The function's own code, with `after` steps finished.
+    Code { after: usize },
+}
+
 
 /// A memoised step result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -612,6 +671,9 @@ pub struct Step {
     pub at: Ms,
     #[serde(default)]
     pub attempts: u32,
+    /// Finished in the run this one went on from, and not done again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -110,7 +110,7 @@ search paths and prepared statements all rely on session state.
 | storage | `storage:meta` | built: one metadata log for the deployment, a hot standby following it (docs/storage/architecture.md, "Many nodes"); `storage:account:<id>` (a log per account) is designed there, not built |
 | queues | `mq:<vhost>/<queue>` (`#<n>` per partition after the first) | built: every node serves every client (stream clients too, as one virtual node) and forwards to each queue's owner over the internal RPC (no splice); logs in S3 Standard, fenced by put-if-absent (docs/queues/architecture.md, "Many nodes") |
 | search | `search:cluster:<name>` | built: the owner loads the cluster from object storage and serves it; any node's REST port and the edge forward a request to it (`Cluster::dispatch`, `/internal/search/rest`); an unloaded cluster's lease is given up; writes are fenced by ownership markers in S3, acknowledged once the WAL batch is in S3 (docs/search/architecture.md, "On the fleet") |
-| tasks | `tasks:cell:default` | built: the log store cell's leader (replaces the cell's own S3 lease; fencing stays in the log), hot standbys following the log (deploy/aws/README.md, "On the roll cloud fleet"); `tasks:tenant:<id>` needs more cells and a tenant catalog, designed there, not built |
+| tasks | `tasks:cell:default` | built: the log store cell's leader (replaces the cell's own S3 lease; fencing stays in the log), hot standbys following the log (deploy/aws/README.md, "On the roll cloud fleet"); what each Tasks server is called is in the system database (schema `tasks`); `tasks:tenant:<id>` needs more cells and a tenant catalog, designed there, not built |
 
 ## The edge
 
@@ -148,7 +148,7 @@ search paths and prepared statements all rely on session state.
 | `<id>.nosql.us-east-1.roll.sh:9042` (TLS), HTTPS Alternator on 443 | nosql | DNS only |
 | `https://<cluster>.search.us-east-1.roll.sh` | search: the Elasticsearch REST API (the label names the cluster) | DNS only |
 | `<vhost>.mq.us-east-1.roll.sh` 5671 AMQPS, 8883 MQTTS, 61614 STOMP TLS, 5551 streams (TLS), 443 web | queues: one hostname per vhost (below) | DNS only |
-| `tasks.us-east-1.roll.sh` | tasks API (`/v1/tasks`, hosted tenants at `/t/<tenant>/v1/tasks`) | DNS only |
+| `tasks.us-east-1.roll.sh` | tasks API (`/v1/tasks`, every other Tasks server at `/t/<id>/v1/tasks`) | DNS only |
 | `s3.us-east-1.roll.site`, `<bucket>.s3.us-east-1.roll.site` | S3 API (path and virtual-host style) | DNS only |
 | `<bucket>.roll.site`, custom domains | public buckets and sites (the CDN Worker) | proxied |
 | `chg-<id>.roll.site` | code previews | proxied |

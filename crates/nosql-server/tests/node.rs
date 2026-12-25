@@ -3,7 +3,9 @@
 
 mod common;
 
+use std::future::Future;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,7 +14,8 @@ use nosql_engine::Dialect;
 use nosql_proto::client::{Client, ClientConfig, ClientError, TlsConfig};
 use nosql_proto::event::{EventType, StatusChangeType};
 use nosql_proto::{Event, QueryParams, ResultBody, Value, Version, code};
-use nosql_server::{DbSpec, Directory, ListenOptions, NodeConfig, net};
+use nosql_server::{DbSpec, Directory, ListenOptions, Node, NodeConfig, net};
+use nosql_storage::store::{Store, StoreConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn q() -> QueryParams {
@@ -303,6 +306,303 @@ async fn idle_unload_and_reload_keep_the_data() {
     n.node.set_idle_timeout("n4", None);
     assert_eq!(n.node.idle_timeout("n4"), Some(Duration::from_millis(300)));
     assert!(wait_for(|| n.node.get_loaded("n4").is_none()).await);
+}
+
+/// Polls `f` until it has waited more than `n` times, then drops it, as the request of a client
+/// that hung up is. True: it ended before that.
+async fn cut_off<F: Future>(f: F, n: usize) -> bool {
+    let mut f = std::pin::pin!(f);
+    let mut left = n;
+    std::future::poll_fn(|cx| match f.as_mut().poll(cx) {
+        Poll::Ready(_) => Poll::Ready(true),
+        Poll::Pending if left == 0 => Poll::Ready(false),
+        Poll::Pending => {
+            left -= 1;
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// A database asked to unload by a request whose client hangs up (a delete, a restore, a setting)
+/// is asleep in the end or serves again, wherever the unload was: the next client gets in and
+/// finds every row.
+#[tokio::test]
+async fn an_unload_cut_off_anywhere_lets_the_next_client_in() {
+    let mut wrong = Vec::new();
+    for w in 0.. {
+        let n = start(NodeConfig::default(), ListenOptions::default()).await;
+        let c = Client::connect(user(n.addr, "cassandra@n1", "pw1")).await.unwrap();
+        create(&c, "srv_cut").await;
+        c.query("INSERT INTO srv_cut.t (k, v) VALUES (1, 'kept')", q()).await.unwrap();
+        let ended = cut_off(n.node.evict("n1"), w).await;
+        let next = async {
+            let c = Client::connect(user(n.addr, "cassandra@n1", "pw1")).await?;
+            c.query("SELECT v FROM srv_cut.t WHERE k = 1", q()).await
+        };
+        match tokio::time::timeout(Duration::from_secs(3), next).await {
+            Ok(Ok(r)) => assert_eq!(rows(r).to_vec(), vec![vec![Some(text("kept"))]], "cut at wait {w}"),
+            Ok(Err(e)) => wrong.push(format!("cut at wait {w}: {e:?}")),
+            Err(_) => wrong.push(format!("cut at wait {w}: the next client waits for ever")),
+        }
+        if ended {
+            break;
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A client hangs up while its database wakes, another node takes the database, and it comes back:
+/// the next client gets in and finds what was written there, whether or not this node noticed
+/// that it had moved. (The wake ends all the same; what one that failed leaves is
+/// `a_copy_that_cant_be_written_out_doesnt_keep_its_database_shut`'s.)
+#[tokio::test]
+async fn a_wake_cut_off_anywhere_leaves_nothing_a_move_makes_stale() {
+    let mut wrong = Vec::new();
+    for noticed in [false, true] {
+        for w in 0.. {
+            let a = start(NodeConfig::default(), ListenOptions::default()).await;
+            {
+                let c = Client::connect(user(a.addr, "x@n2", "x")).await.unwrap();
+                create(&c, "srv_moved").await;
+                c.query("INSERT INTO srv_moved.t (k, v) VALUES (1, 'old')", q()).await.unwrap();
+            }
+            a.node.evict("n2").await.unwrap();
+            let spec = Arc::new(DbSpec::new("n2", Dialect::Cassandra));
+            if cut_off(a.node.open(&spec), w).await {
+                break;
+            }
+            // Its lease is gone: the wake runs on, ends first and is put away.
+            a.node.release("n2").await;
+            let cfg = StoreConfig { node: "elsewhere".into(), ..Default::default() };
+            let store = Store::start(a.store.objects().clone(), cfg).await.unwrap();
+            let b = Node::new(a.catalog.clone(), store, NodeConfig::default());
+            let addr = net::start(b.clone() as Arc<dyn Directory>, ListenOptions::default()).await.unwrap();
+            {
+                // What the cut-off wake had begun to store may still arrive first, and refuse this one once.
+                let c = match Client::connect(user(addr, "x@n2", "x")).await {
+                    Ok(c) => c,
+                    Err(_) => Client::connect(user(addr, "x@n2", "x")).await.unwrap(),
+                };
+                c.query("INSERT INTO srv_moved.t (k, v) VALUES (1, 'elsewhere')", q()).await.unwrap();
+            }
+            b.evict("n2").await.unwrap();
+            if noticed {
+                for db in a.store.loaded() {
+                    let _ = db.write_manifest(false).await;
+                }
+            }
+            let next = async {
+                let c = Client::connect(user(a.addr, "x@n2", "x")).await?;
+                c.query("SELECT v FROM srv_moved.t WHERE k = 1", q()).await
+            };
+            match tokio::time::timeout(Duration::from_secs(5), next).await {
+                Ok(Ok(r)) if rows(r.clone()).to_vec() == vec![vec![Some(text("elsewhere"))]] => {}
+                Ok(Ok(r)) => wrong.push(format!("cut at wait {w}, noticed: {noticed}: an old state: {:?}", rows(r).to_vec())),
+                Ok(Err(e)) => wrong.push(format!("cut at wait {w}, noticed: {noticed}: {e:?}")),
+                Err(_) => wrong.push(format!("cut at wait {w}, noticed: {noticed}: the next client waits for ever")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A client gives up while its database wakes: the wake ends all the same, so the next one finds
+/// it awake. Beginning again each time, a database that takes longer than its clients wait would
+/// never wake.
+#[tokio::test]
+async fn a_wake_nobody_waits_for_still_ends() {
+    let mut wrong = Vec::new();
+    for w in 0.. {
+        let n = start(NodeConfig::default(), ListenOptions::default()).await;
+        let spec = Arc::new(DbSpec::new("n2", Dialect::Cassandra));
+        if cut_off(n.node.open(&spec), w).await {
+            break;
+        }
+        if !wait_for(|| n.node.get_loaded("n2").is_some()).await {
+            wrong.push(format!("cut at wait {w}: asleep"));
+        }
+        if wrong.len() > 3 {
+            break;
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// Storage takes nothing new right under these folders while this is held.
+struct Down(Vec<std::path::PathBuf>);
+
+impl Down {
+    /// No new manifest of `n2`.
+    fn manifests(store: &Store) -> Option<Self> {
+        Self::set(vec![Self::home(store)?])
+    }
+
+    /// No new SSTable of `n2`.
+    fn sstables(store: &Store) -> Option<Self> {
+        let sst = Self::home(store)?.join("sst");
+        let tables = std::fs::read_dir(&sst).unwrap().map(|d| d.unwrap().path());
+        Self::set(tables.chain([sst.clone()]).collect())
+    }
+
+    /// Where a local store keeps it; there's nothing to take away from a bucket.
+    fn home(store: &Store) -> Option<std::path::PathBuf> {
+        let root = store.objects().description.strip_prefix("file://").map(|r| std::path::Path::new(r).join("nosql/db/n2"));
+        if root.is_none() {
+            eprintln!("skipped: needs a local store");
+        }
+        root
+    }
+
+    fn set(dirs: Vec<std::path::PathBuf>) -> Option<Self> {
+        dirs.iter().for_each(|d| Self::mode(d, 0o555));
+        let down = Down(dirs);
+        // Root writes there all the same.
+        let probe = down.0[0].join("probe");
+        if std::fs::write(&probe, "").is_ok() {
+            std::fs::remove_file(&probe).unwrap();
+            eprintln!("skipped: needs a user whose folder rights count");
+            return None;
+        }
+        Some(down)
+    }
+
+    fn mode(dir: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+impl Drop for Down {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|d| Self::mode(d, 0o755));
+    }
+}
+
+/// What a wake whose engine failed leaves when its clean-up fails too. While storage is down the
+/// database doesn't open, says so and keeps the copy. Then it opens with every row: this node's,
+/// or the other node's if one had the database meanwhile.
+#[tokio::test]
+async fn a_copy_whose_unload_failed_is_kept_until_storage_answers() {
+    for had_elsewhere in [false, true] {
+        let a = start(NodeConfig::default(), ListenOptions::default()).await;
+        let read = async || {
+            let c = Client::connect(user(a.addr, "x@n2", "x")).await?;
+            c.query("SELECT v FROM srv_copy.t", q()).await
+        };
+        {
+            let c = Client::connect(user(a.addr, "x@n2", "x")).await.unwrap();
+            create(&c, "srv_copy").await;
+            c.query("INSERT INTO srv_copy.t (k, v) VALUES (1, 'here')", q()).await.unwrap();
+        }
+        a.node.evict("n2").await.unwrap();
+        a.store.open("n2", Default::default()).await.unwrap();
+        {
+            let Some(_down) = Down::manifests(&a.store) else { return };
+            assert!(a.store.unload("n2").await.is_err());
+            assert!(read().await.is_err(), "opened without storage");
+            assert!(a.store.get("n2").is_some(), "thrown away");
+        }
+        let mut want = vec![vec![Some(text("here"))]];
+        if had_elsewhere {
+            let cfg = StoreConfig { node: "elsewhere".into(), ..Default::default() };
+            let b = Node::new(a.catalog.clone(), Store::start(a.store.objects().clone(), cfg).await.unwrap(), NodeConfig::default());
+            let addr = net::start(b.clone() as Arc<dyn Directory>, ListenOptions::default()).await.unwrap();
+            let c = Client::connect(user(addr, "x@n2", "x")).await.unwrap();
+            c.query("INSERT INTO srv_copy.t (k, v) VALUES (1, 'elsewhere')", q()).await.unwrap();
+            drop(c);
+            b.evict("n2").await.unwrap();
+            want = vec![vec![Some(text("elsewhere"))]];
+        }
+        let r = tokio::time::timeout(Duration::from_secs(5), read()).await.expect("waits for ever");
+        assert_eq!(rows(r.unwrap_or_else(|e| panic!("had elsewhere: {had_elsewhere}: {e:?}"))).to_vec(), want);
+    }
+}
+
+/// What a failed wake left holds writes only the log has, and can't be written out although storage
+/// takes the log: the database opens with every row all the same.
+#[tokio::test]
+async fn a_copy_that_cant_be_written_out_doesnt_keep_its_database_shut() {
+    let a = start(NodeConfig::default(), ListenOptions::default()).await;
+    let read = async || {
+        let c = Client::connect(user(a.addr, "x@n2", "x")).await?;
+        c.query("SELECT v FROM srv_stuck.t", q()).await
+    };
+    {
+        let c = Client::connect(user(a.addr, "x@n2", "x")).await.unwrap();
+        create(&c, "srv_stuck").await;
+        c.query("INSERT INTO srv_stuck.t (k, v) VALUES (1, 'written out')", q()).await.unwrap();
+        for cql in [
+            "CREATE TABLE srv_stuck.counted (k int PRIMARY KEY, n counter)",
+            "CREATE TABLE srv_stuck.emptied (k int PRIMARY KEY)",
+            "CREATE TABLE srv_stuck.dropped (k int PRIMARY KEY)",
+            "UPDATE srv_stuck.counted SET n = n + 1 WHERE k = 1",
+            "INSERT INTO srv_stuck.emptied (k) VALUES (1)",
+        ] {
+            c.query(cql, q()).await.unwrap();
+        }
+    }
+    a.node.evict("n2").await.unwrap();
+    {
+        let spec = DbSpec::new("n2", Dialect::Cassandra);
+        let storage = a.store.open("n2", spec.storage_config()).await.unwrap();
+        let db = nosql_engine::Database::open(spec.config.clone(), storage).await.unwrap();
+        let mut s = db.connect(Default::default());
+        for cql in [
+            "INSERT INTO srv_stuck.t (k, v) VALUES (2, 'in the log')",
+            "UPDATE srv_stuck.t SET v = 'on a condition' WHERE k = 1 IF v = 'written out'",
+            "INSERT INTO srv_stuck.t (k, v) VALUES (3, 'if there is none') IF NOT EXISTS",
+            "BEGIN BATCH INSERT INTO srv_stuck.t (k, v) VALUES (4, 'batch'); INSERT INTO srv_stuck.t (k, v) VALUES (5, 'batch') APPLY BATCH",
+            "UPDATE srv_stuck.counted SET n = n + 5 WHERE k = 1",
+            "UPDATE srv_stuck.counted SET n = n - 2 WHERE k = 1",
+            "TRUNCATE srv_stuck.emptied",
+            "INSERT INTO srv_stuck.emptied (k) VALUES (2)",
+            "DROP TABLE srv_stuck.dropped",
+        ] {
+            s.query(cql, Default::default()).await.unwrap_or_else(|e| panic!("{cql}: {e:?}"));
+        }
+    }
+    let check = async || {
+        let mut got = rows(read().await.expect("shut")).to_vec();
+        got.sort();
+        let mut want: Vec<_> = ["on a condition", "in the log", "if there is none", "batch", "batch"].iter().map(|v| vec![Some(text(v))]).collect();
+        want.sort();
+        assert_eq!(got, want);
+        let c = Client::connect(user(a.addr, "x@n2", "x")).await.unwrap();
+        assert_eq!(rows(c.query("SELECT n FROM srv_stuck.counted", q()).await.unwrap()).to_vec(), vec![vec![Some(Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 4]))]]);
+        assert_eq!(rows(c.query("SELECT k FROM srv_stuck.emptied", q()).await.unwrap()).to_vec(), vec![vec![Some(int(2))]]);
+        assert!(c.query("SELECT k FROM srv_stuck.dropped", q()).await.is_err());
+    };
+    {
+        let Some(_down) = Down::sstables(&a.store) else { return };
+        tokio::time::timeout(Duration::from_secs(5), check()).await.expect("waits for ever");
+    }
+    a.node.evict("n2").await.unwrap();
+    check().await;
+}
+
+/// Nobody loads a database while somebody holds its turn to change what's stored. Who waited gets
+/// it as the catalog has it afterwards, or is refused if it's gone.
+#[tokio::test]
+async fn nobody_loads_a_database_whose_turn_is_held() {
+    let n = start(NodeConfig::default(), ListenOptions::default()).await;
+    let spec = Arc::new(DbSpec::new("n2", Dialect::Cassandra));
+    for gone in [false, true] {
+        let held = n.node.evict_held("n2").await.unwrap();
+        let mut opening = std::pin::pin!(n.node.open(&spec));
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut opening).await.is_err(), "gone: {gone}");
+        if gone {
+            n.catalog.remove("n2");
+        } else {
+            n.catalog.insert(DbSpec { read_only: true, ..DbSpec::clone(&spec) });
+        }
+        drop(held);
+        match tokio::time::timeout(Duration::from_secs(5), opening).await.expect("waits for ever") {
+            Ok(l) => assert!(!gone && l.spec.read_only),
+            Err(e) => assert!(gone, "{e:#}"),
+        }
+    }
+    assert!(n.node.get_loaded("n2").is_none());
 }
 
 #[tokio::test]

@@ -624,7 +624,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     };
     // roll tasks on the node's cluster: every node serves it, the cell's leader runs it.
     let tasks = match on.on(Product::Tasks) {
-        true => Some(tasks::start(&args.tasks, &auth, &home, &storage, cluster.clone()).await?),
+        true => Some(tasks::start(&args.tasks, &auth, &home, &storage, cluster.clone(), tasks::servers(&args, &home)?).await?),
         false => None,
     };
     if let Some(r) = &redis {
@@ -683,6 +683,15 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 _ => home(),
             }
             .map_err(|e| e.to_string())
+        }));
+    }
+    // A Tasks server that's deleted leaves every canvas.
+    if let Some(t) = &tasks {
+        let ws = workspace.clone();
+        t.node.servers().on_deleted(Box::new(move |id| {
+            if let Err(e) = ws.forget_resource(roll_workspace::Kind::Tasks, id) {
+                tracing::warn!(server = id, error = %e, "taking a deleted Tasks server off its projects failed");
+            }
         }));
     }
     // roll apps: services built and run on this host's Docker, each on its lease's holder.

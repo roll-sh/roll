@@ -1415,7 +1415,8 @@ fn malformed(m: auth::Malformed) -> EsError {
     }
 }
 
-/// A failed wake, with what the client should see.
+/// A wake refused because the cluster is another node's now or this one is stopping, with what the
+/// client should see. Any other failure isn't one: who wakes clusters for their jobs tells them apart.
 #[derive(Debug)]
 pub struct OpenError {
     pub error: EsError,

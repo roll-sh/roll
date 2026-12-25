@@ -64,7 +64,7 @@ pub struct ClusterArgs {
     pub system_database: Option<String>,
     /// Connections this node may open to the system database, across every product on it: a
     /// hard cap ([`cap_system_db`]), and rolld splits it between the products' pools
-    /// ([`DbBudget`]). Unset: each product's own default (about 59 with every product on). Size
+    /// ([`DbBudget`]). Unset: each product's own default (about 61 with every product on). Size
     /// it so nodes × budget, with a deploy's extra nodes, stays under the database's
     /// `max_connections`.
     #[arg(long = "system-db-connections", env = "ROLL_SYSTEM_DB_CONNECTIONS")]
@@ -200,14 +200,16 @@ pub struct DbBudget {
     pub previews: usize,
     /// Billing (on with Stripe; docs/billing.md).
     pub billing: usize,
+    /// What each Tasks server is called (`tasks::servers`).
+    pub tasks: usize,
 }
 
 impl DbBudget {
     /// Each product's own default when no budget is set.
-    pub const DEFAULT: DbBudget = DbBudget { code: 16, nosql: 16, redis: 8, streams: 8, search: 8, workspace: 2, secrets: 4, apps: 4, packages: 4, accounts: 4, previews: 2, billing: 2 };
+    pub const DEFAULT: DbBudget = DbBudget { code: 16, nosql: 16, redis: 8, streams: 8, search: 8, workspace: 2, secrets: 4, apps: 4, packages: 4, accounts: 4, previews: 2, billing: 2, tasks: 2 };
 
     /// Split `total` between the pools of the products that are on. Queues keeps one
-    /// connection of its own, roll code one for `LISTEN` and one for roll previews, and workspace
+    /// connection of its own, roll tasks one, roll code one for `LISTEN` and one for roll previews, and workspace
     /// projects, roll secrets, accounts and billing (always mounted) one each: they come off the top. The rest
     /// is shared by weight (roll code's two pools 3 each, nosql 2, redis, streams, search, apps and
     /// packages 1). Let each code pool borrow a second connection even at a
@@ -217,12 +219,12 @@ impl DbBudget {
         use crate::products::Product;
         let Some(total) = total else { return DbBudget::DEFAULT };
         let weight = |p: Product, w: usize| if on.on(p) { w } else { 0 };
-        let reserved = weight(Product::Queues, 1) + weight(Product::Code, 2) + 4;
+        let reserved = weight(Product::Queues, 1) + weight(Product::Tasks, 1) + weight(Product::Code, 2) + 4;
         let weights = [weight(Product::Code, 3), weight(Product::Code, 3), weight(Product::Nosql, 2), weight(Product::Redis, 1), weight(Product::Streams, 1), weight(Product::Search, 1), weight(Product::Apps, 1), weight(Product::Packages, 1)];
         let sum: usize = weights.iter().sum::<usize>().max(1);
         let left = total.saturating_sub(reserved);
         let share = |w: usize| (left * w / sum).max(1);
-        DbBudget { code: share(3).max(2), nosql: share(2), redis: share(1), streams: share(1), search: share(1), workspace: 1, secrets: 1, apps: share(1), packages: share(1), accounts: 1, previews: 1, billing: 1 }
+        DbBudget { code: share(3).max(2), nosql: share(2), redis: share(1), streams: share(1), search: share(1), workspace: 1, secrets: 1, apps: share(1), packages: share(1), accounts: 1, previews: 1, billing: 1, tasks: 1 }
     }
 }
 
@@ -381,13 +383,13 @@ mod db_budget_tests {
     #[test]
     fn a_budget_is_split_between_the_pools_of_the_products_that_are_on() {
         assert_eq!(DbBudget::split(None, Products::all()), DbBudget::DEFAULT);
-        // With every product on, 17: less queues', code's LISTEN, previews', workspace's, secrets'
+        // With every product on, 18: less queues', tasks', code's LISTEN, previews', workspace's, secrets'
         // accounts' and billing's connections, over code 3+3, nosql 2, redis, streams, search, apps
         // and packages 1 each
         // (each pool gets at least one, so a smaller budget is overrun).
-        let all = DbBudget::split(Some(17), Products::all());
-        assert_eq!(all, DbBudget { code: 2, nosql: 1, redis: 1, streams: 1, search: 1, workspace: 1, secrets: 1, apps: 1, packages: 1, accounts: 1, previews: 1, billing: 1 });
-        assert!(2 * all.code + all.nosql + all.redis + all.streams + all.search + all.workspace + all.secrets + all.apps + all.packages + all.accounts + all.previews + all.billing + 2 <= 17);
+        let all = DbBudget::split(Some(18), Products::all());
+        assert_eq!(all, DbBudget { code: 2, nosql: 1, redis: 1, streams: 1, search: 1, workspace: 1, secrets: 1, apps: 1, packages: 1, accounts: 1, previews: 1, billing: 1, tasks: 1 });
+        assert!(2 * all.code + all.nosql + all.redis + all.streams + all.search + all.workspace + all.secrets + all.apps + all.packages + all.accounts + all.previews + all.billing + all.tasks + 2 <= 18);
         let code_only = DbBudget::split(Some(12), Products::from_iter([Product::Code]));
         assert_eq!(code_only.code, 3, "code's two pools share what's left after LISTEN, previews, projects, secrets and accounts");
         assert_eq!(DbBudget::split(Some(1), Products::all()).redis, 1, "every pool gets at least one");

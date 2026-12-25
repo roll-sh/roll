@@ -144,7 +144,7 @@ async fn create() {
 async fn set() {
     let seen = requests(&[
         "set", "app-prod", "--idle", "5m", "--durability", "sync", "--retention", "7d", "--read-only", "true", "--expires", "never",
-        "--mask", "ks.users.email=mask_inner(1, 1)", "--mask", "ks.users.ssn=mask_hash('SHA-256')", "--setting", "tombstone_warn_threshold=500",
+        "--mask", "ks.users.email=mask_inner(1, 1)", "--mask", "ks.users.ssn=mask_outer(1, 1, 'x')", "--setting", "tombstone_warn_threshold=500",
     ])
     .await;
     let s = one(&seen);
@@ -152,7 +152,7 @@ async fn set() {
     assert_eq!(
         s.body,
         json!({ "idle_timeout": 300, "durability": "sync", "history_retention": 604800, "read_only": true, "expires_at": null,
-                "masking": { "ks.users.email": "mask_inner(1, 1)", "ks.users.ssn": "mask_hash('SHA-256')" },
+                "masking": { "ks.users.email": "mask_inner(1, 1)", "ks.users.ssn": "mask_outer(1, 1, 'x')" },
                 "settings": { "tombstone_warn_threshold": 500 } })
     );
     let seen = requests(&["set", "app-prod", "--no-masking", "--idle", "0"]).await;

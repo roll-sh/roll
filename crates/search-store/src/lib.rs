@@ -76,6 +76,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// Whether work under a cluster's name may still go on, asked right before each step that deletes
+/// or writes one of its objects ([`Store::branch_while`], [`Store::delete_cluster_while`]). An
+/// error stops the work there: somebody else may have the name.
+pub type Still = Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
+
+/// Nobody else can have the name.
+pub(crate) fn always() -> Still {
+    Arc::new(|| Ok(()))
+}
+
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -1264,6 +1274,11 @@ impl Store {
     /// Write a new generation of a cluster's metadata under this node's epoch. Returns the
     /// generation. Fails with [`Fenced`] when a newer owner has written the cluster's state.
     pub async fn write_cluster(&self, cluster: &str, state: &ClusterState) -> anyhow::Result<u64> {
+        self.write_cluster_while(cluster, state, &always()).await
+    }
+
+    /// [`Store::write_cluster`], asking `still` right before the state is written.
+    pub async fn write_cluster_while(&self, cluster: &str, state: &ClusterState, still: &Still) -> anyhow::Result<u64> {
         keys::validate_cluster(cluster)?;
         let track = self.state_track(cluster);
         let mut written = track.lock().await;
@@ -1279,6 +1294,7 @@ impl Store {
         }
         let data = s.encode(3)?;
         let v = Version::fresh(s.epoch, s.generation);
+        still()?;
         self.inner.objects.put(&keys::state_key(cluster, v), Bytes::from(data)).await?;
         versions.push(v);
         written.insert(v, s.written_ms);
@@ -1321,16 +1337,38 @@ impl Store {
     /// Delete a cluster's metadata and commit points. Segments, live docs and WAL objects only
     /// it referenced go with garbage collection (branches keep what they share).
     pub async fn delete_cluster(&self, cluster: &str) -> anyhow::Result<()> {
+        self.delete_cluster_while(cluster, &always()).await
+    }
+
+    /// [`Store::delete_cluster`], asking `still` before each step: it stops at the first that may
+    /// not be made any more, and what's left is the next delete's.
+    pub async fn delete_cluster_while(&self, cluster: &str, still: &Still) -> anyhow::Result<()> {
         keys::validate_cluster(cluster)?;
         let track = self.state_track(cluster);
         let _t = track.lock().await;
+        still()?;
         self.inner.wal.forget_cluster(cluster);
         // State first: a cluster without state doesn't exist, even while manifests are deleted.
-        self.inner.objects.delete_prefix(&keys::state_prefix(cluster)).await?;
-        self.inner.objects.delete_prefix(&keys::cluster_prefix(cluster)).await?;
+        self.clear(&keys::state_prefix(cluster), still).await?;
+        self.clear(&keys::cluster_prefix(cluster), still).await?;
+        still()?;
         self.release_cluster(cluster);
         self.inner.counters.clusters_deleted.fetch_add(1, Relaxed);
         Ok(())
+    }
+
+    /// Deletes every object under `prefix`, asking `still` before each.
+    pub(crate) async fn clear(&self, prefix: &str, still: &Still) -> anyhow::Result<()> {
+        let objects = &self.inner.objects;
+        let keys = objects.list(prefix).await?;
+        let results: Vec<anyhow::Result<()>> = futures::stream::iter(keys.into_iter().map(|(k, _)| async move {
+            still()?;
+            objects.delete(&k).await
+        }))
+        .buffer_unordered(16)
+        .collect()
+        .await;
+        results.into_iter().collect()
     }
 
     /// Drop what the store remembers about a cluster (it was unloaded). Its shards must be

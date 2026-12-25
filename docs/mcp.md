@@ -3984,7 +3984,7 @@ is `-32602`.
 | `tune_slow_query` | `project` | A slow query made faster on a branch first (Neon's query tuning): its plan, an index tried on a copy, both plans compared, main only when you say so. | `postgres_get_project`, `postgres_slow_queries`, `postgres_explain`, `postgres_create_branch`, `postgres_execute`, `postgres_delete_branch` |
 | `security_checkup` | | Which tokens need attention, most serious first: a narrower rule set for each over-broad one, where roaming ones were used from, which to revoke or give an expiry; adds secrets' findings, a project's secrets audit log that doesn't hold (`secrets_verify_audit`), unmasked personal data, over-broad or unused S3 keys, public buckets, search clusters with no IP allowlist, previews shared outside the team and live images with high or critical vulnerabilities when the connection has those tools. Changes nothing. | `access_checkup`, `access_tighten_token`, `access_token_networks` |
 | `debug_failing_service` | `service`, `env` | Why an environment is failing (what roll already flags in its `attention`, the whole timeline, deploys, deploy logs, failing requests and routes, metrics), then a fix or a rollback it asks about first. `apps_fetch` reads a failing route past the environment's sign-in, if the connection has it. | `apps_get_environment`, `apps_activity`, `apps_route_stats`, `apps_list_deploys`, `apps_deploy_logs`, `apps_logs`, `apps_metrics` |
-| `debug_failed_run` | `run` (optional) | Why a roll tasks run failed: the failed step and its error, the event that started it, one run or a pattern, then a fix and a rerun, asking first; it ends on the `tasks.event` feed for the next one. |
+| `debug_failed_run` | `run` (optional) | Why a roll tasks run failed: the failed step and its error, the event that started it, one run or a pattern, then a fix and going on from the failed step, asking first; it ends on the `tasks.event` feed for the next one. |
 | `ship_a_service` | `project` | A new app service from a repo, a Git URL or an image: what its project file would make (`apps_import`), what it would cost a month (`apps_quote`, you say go), the service with its links and variables, a deploy outside production first, checked (environment, logs, errors), and production only when you say. | `apps_quote`, `apps_create_service`, `apps_deploy`, `apps_wait_deploy`, `apps_get_environment`, `apps_logs` |
 | `ship_from_chat` | `project`, `owner`, `name` | An app from what you describe in the chat, with no git on your side (Vercel's `deploy_to_vercel`, on roll's own tools): a new roll code repo, its files landed, what the service would cost a month (`apps_quote`, you say go), the service deploying from it, a failed build fixed from its deploy logs (three tries, then it shows you), its URL; later changes are lands production follows. `apps_fetch` checks the page answers before it says it's live, if the connection has it. | `code_create_repo`, `code_land`, `apps_quote`, `apps_create_service`, `apps_wait_deploy`, `apps_deploy_logs`, `apps_get_environment` |
 | `tune_slow_search` | `cluster` | Why a search cluster answers slowly: its slowest requests, a profile of the worst, the usual causes in mapping and query, and a fix tried on a branch (`search_branch_cluster`) before the cluster. | `search_slowlog`, `search_cluster_metrics`, `search_get_mapping`, `search_query` |
@@ -4248,13 +4248,15 @@ previews and packages are listed once those products are on.
 | `tasks_create_schedule` | A cron schedule that publishes a task. | `POST /v1/tasks/schedules` |
 | `tasks_delete_schedule` | Delete a schedule. | `DELETE /v1/tasks/schedules/{id}` |
 | `tasks_list_runs` | Durable function runs. | `GET /v1/tasks/runs` |
-| `tasks_get_run` | A run with its steps. | `GET /v1/tasks/runs/{id}` |
+| `tasks_get_run` | A run with its steps and, for a failed one, where it stopped. | `GET /v1/tasks/runs/{id}` |
 | `tasks_invoke` | Start a durable function run. | `POST /v1/tasks/functions/{id}/invoke` |
 | `tasks_retry_message` | Deliver a failed message again. | `POST /v1/tasks/messages/{id}/retry` |
 | `tasks_retry_dead_letters` | Dead letters delivered again: some, a queue's, or all. | `POST /v1/tasks/dlq/retry` |
 | `tasks_cancel_run` | Stop a durable function run. | `POST /v1/tasks/runs/{id}/cancel` |
-| `tasks_rerun` | A past run's function run again with its input. | `POST /v1/tasks/runs/{id}/rerun` |
-| `tasks_list_functions` | Durable functions. | `GET /v1/tasks/functions` |
+| `tasks_rerun` | A past run's function run again from its start with its input: every step runs again. | `POST /v1/tasks/runs/{id}/rerun` |
+| `tasks_retry_run` | A failed or canceled run goes on from where it stopped: finished steps don't run again. | `POST /v1/tasks/runs/{id}/retry` |
+| `tasks_retry_function_runs` | Every failed run of a function goes on from where it stopped, oldest first, at most 500 at once. | `POST /v1/tasks/functions/{id}/retry` |
+| `tasks_list_functions` | Durable functions, and how each one's last run ended. | `GET /v1/tasks/functions` |
 | `tasks_list_apps` | Synced apps: URL, functions, SDK, last sync. | `GET /v1/tasks/apps` |
 | `tasks_delete_app` | Stop syncing an app whose functions tasks runs. | `DELETE /v1/tasks/apps/{id}` |
 | `tasks_list_api_keys` | Tasks' API keys: name, prefix, made, last used (never the key). | `GET /v1/tasks/api-keys` |

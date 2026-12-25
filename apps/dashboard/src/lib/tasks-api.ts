@@ -264,6 +264,17 @@ export interface TaskEvent {
   expires_at?: Ms;
 }
 
+/** The 409 of an app that's at another address and wasn't said to move. */
+export interface AppElsewhere {
+  code: "app_elsewhere";
+  id: string;
+  /** Scheme and host, both. */
+  from: string;
+  to: string;
+  functions: string[];
+  schedules: { function: string; cron: string; tz?: string }[];
+}
+
 export interface SigningKeys {
   current: string;
   next: string;
@@ -425,6 +436,8 @@ export class TasksApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** The answer, when it was JSON: what its code (`AppElsewhere`) goes with. */
+    readonly body?: unknown,
   ) {
     super(message);
   }
@@ -477,7 +490,7 @@ async function send<T>(method: string, path: string, body?: unknown, quiet = fal
       (typeof data === "string" && data.trim()) ||
       (data as { error?: string } | null)?.error ||
       `${res.status} ${res.statusText}`;
-    throw new TasksApiError(msg, res.status);
+    throw new TasksApiError(msg, res.status, data);
   }
   return data as T;
 }
@@ -537,7 +550,8 @@ export const tasks = {
 
   // apps, functions, runs
   apps: () => call<App[]>("GET", "/apps"),
-  syncApp: (url: string) => call<App>("POST", "/apps", { url }),
+  /** `move: false`: an app that's at another address stays there, and the 409 (`AppElsewhere`) says what would go. */
+  syncApp: (url: string, move = false) => call<App>("POST", "/apps", { url, move }),
   deleteApp: (id: string) => call<null>("DELETE", `/apps/${enc(id)}`),
   functions: () => call<FunctionDef[]>("GET", "/functions"),
   fn: (id: string) => call<FunctionDef>("GET", `/functions/${enc(id)}`),

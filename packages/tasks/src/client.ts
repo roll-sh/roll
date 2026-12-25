@@ -381,6 +381,9 @@ export class Tasks {
     /** Cancel unfinished runs, optionally only those whose event matches `if`. */
     cancelRuns: (id: string | { id: string }, o: { if?: string } = {}): Promise<{ canceled: number }> =>
       this.request("POST", `/functions/${enc(fnId(id))}/cancel`, { body: compact({ if: o.if }) }),
+    /** Its failed runs go on from the step each stopped at, oldest first (at most 500 a call). */
+    retryRuns: (id: string | { id: string }, o: { limit?: number } = {}): Promise<{ retried: number; more: boolean; /** The new ones. */ runs: string[] }> =>
+      this.request("POST", `/functions/${enc(fnId(id))}/retry`, { body: compact({ limit: o.limit }) }),
   };
 
   readonly runs = {
@@ -388,7 +391,9 @@ export class Tasks {
     /** The run with its memoised steps and calls. */
     get: <O = unknown>(id: string): Promise<RunDetail<O>> => this.request("GET", `/runs/${enc(id)}`),
     cancel: (id: string): Promise<Run> => this.request("POST", `/runs/${enc(id)}/cancel`),
-    /** Start a new run with the same events. */
+    /** A failed run goes on from the step it stopped at: finished steps don't run again. */
+    retry: (id: string): Promise<Run> => this.request("POST", `/runs/${enc(id)}/retry`),
+    /** Start over with the same events: every step runs again. */
     rerun: (id: string): Promise<Run> => this.request("POST", `/runs/${enc(id)}/rerun`),
     /** Wait for a run to end, up to `timeout` (default 30s). Returns the run either way. */
     wait: async <O = unknown>(id: string, o: { timeout?: Duration; signal?: AbortSignal } = {}): Promise<Run<O>> => {
@@ -405,9 +410,9 @@ export class Tasks {
   readonly apps = {
     /**
      * Register an app. With only `url`, roll fetches the functions from it (`GET url`); or push
-     * them with `id` and `functions`.
+     * them with `id` and `functions`. With only `id`, an app that's here is read again.
      */
-    sync: (o: { url: string; id?: string; functions?: (FunctionDefinition | WorkflowFunction<any, any>)[] }): Promise<App> =>
+    sync: (o: { url?: string; id?: string; functions?: (FunctionDefinition | WorkflowFunction<any, any>)[] }): Promise<App> =>
       this.request("POST", "/apps", {
         body: compact({
           url: o.url,

@@ -26,8 +26,9 @@ use bytes::Bytes;
 use futures::StreamExt;
 use serde::Serialize;
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
@@ -80,6 +81,39 @@ pub struct LogStats {
 struct Durable {
     batch: u64,
     fenced: Option<String>,
+    /// Fenced knowing that no batch after `batch` is in the log: it was closed, or another
+    /// writer's entry has the slot. (After a commit whose outcome isn't known, it isn't.)
+    nothing_after: bool,
+}
+
+/// What became of one request's writes ([`refused_unwritten`]).
+#[derive(Default)]
+struct Trail {
+    /// A read or a write was turned away: the log is closed or fenced, and it isn't in it.
+    refused: AtomicBool,
+    /// Writes that are in the log, or may be.
+    written: AtomicU32,
+}
+
+tokio::task_local! {
+    static TRAIL: Trail;
+}
+
+/// Run a request, and say whether the metadata's next owner can run it instead: the store turned
+/// it away as it closed, and nothing the request wrote is in the log. Whoever runs it again
+/// writes it once. Follows the calls made in `run`'s own task (a task it spawns isn't followed),
+/// and leaves out relaxed writes (usage, when a key was last used).
+pub async fn refused_unwritten<F: Future>(run: F) -> (F::Output, bool) {
+    TRAIL
+        .scope(Trail::default(), async {
+            let out = run.await;
+            (out, TRAIL.with(|t| t.refused.load(Ordering::SeqCst) && t.written.load(Ordering::SeqCst) == 0))
+        })
+        .await
+}
+
+fn trail(note: impl FnOnce(&Trail)) {
+    let _ = TRAIL.try_with(note);
 }
 
 pub(crate) struct MetaLog {
@@ -494,7 +528,10 @@ impl MetaLog {
 
     pub(crate) fn check_open(&self) -> Result<()> {
         match self.durable.borrow().fenced.clone() {
-            Some(reason) => Err(StoreError::Unavailable(reason)),
+            Some(reason) => {
+                trail(|t| t.refused.store(true, Ordering::SeqCst));
+                Err(StoreError::Unavailable(reason))
+            }
             None => Ok(()),
         }
     }
@@ -506,28 +543,52 @@ impl MetaLog {
 
     /// Wait until `batch` is in object storage.
     pub(crate) async fn wait(&self, batch: u64) -> Result<()> {
+        // Written, until it's known not to be: also when the caller stops waiting.
+        trail(|t| {
+            t.written.fetch_add(1, Ordering::SeqCst);
+        });
         self.kick.notify_one();
         let mut rx = self.durable.subscribe();
         loop {
             {
                 let d = rx.borrow_and_update();
-                if let Some(reason) = &d.fenced {
-                    return Err(StoreError::Unavailable(reason.clone()));
-                }
+                // First: a batch that went in just before the log closed is written.
                 if d.batch >= batch {
                     return Ok(());
+                }
+                if let Some(reason) = &d.fenced {
+                    if d.nothing_after {
+                        trail(|t| {
+                            t.written.fetch_sub(1, Ordering::SeqCst);
+                            t.refused.store(true, Ordering::SeqCst);
+                        });
+                    }
+                    return Err(StoreError::Unavailable(reason.clone()));
                 }
             }
             rx.changed().await.map_err(|_| StoreError::Unavailable("metadata log closed".into()))?;
         }
     }
 
+    /// Stop for good. The last commit's outcome isn't known.
     fn fence(&self, reason: String) {
+        self.stop(reason, false);
+    }
+
+    /// Stop for good, knowing that nothing after the last durable batch is in the log.
+    fn fence_nothing_after(&self, reason: String) {
+        self.stop(reason, true);
+    }
+
+    fn stop(&self, reason: String, nothing_after: bool) {
         if reason != "closed" {
             warn!(%reason, "storage metadata log fenced");
         }
         self.stats.lock().unwrap().fenced = Some(reason.clone());
-        self.durable.send_modify(|d| d.fenced = Some(reason));
+        self.durable.send_modify(|d| {
+            d.fenced = Some(reason);
+            d.nothing_after = nothing_after;
+        });
     }
 
     /// Commit everything written so far and stop. Writes (and reads) after this fail.
@@ -603,8 +664,8 @@ impl MetaLog {
                 // attempt of ours, or the client library's own retry, whose response was lost).
                 // Entries carry their writer and a timestamp, so equal bytes mean it's ours.
                 Ok(false) => {
-                    let found = get_retry(&*self.backend, &key).await?;
-                    return Ok(found.as_deref() == Some(&body[..]));
+                    let found = get_retry(&*self.backend, &key).await?.ok_or_else(|| StoreError::internal(format!("metadata log entry {seq} was there and is gone")))?;
+                    return Ok(found[..] == body[..]);
                 }
                 Err(e) if started.elapsed() < Duration::from_secs(30) => {
                     warn!(error = %e, seq, "metadata commit failed; retrying");
@@ -707,7 +768,7 @@ async fn committer(log: Arc<MetaLog>, mut next_seq: u64, mut since_entries: u64,
             last_check = Instant::now();
             match log.backend.head(&wal_key(&cfg.prefix, next_seq)).await {
                 Ok(Some(_)) => {
-                    log.fence(format!("another node took over the metadata log at entry {next_seq}"));
+                    log.fence_nothing_after(format!("another node took over the metadata log at entry {next_seq}"));
                     break;
                 }
                 Ok(None) => {}
@@ -801,7 +862,7 @@ async fn committer(log: Arc<MetaLog>, mut next_seq: u64, mut since_entries: u64,
                     since_bytes += len;
                 }
                 Ok(false) => {
-                    log.fence(format!("another node took over the metadata log at entry {next_seq}"));
+                    log.fence_nothing_after(format!("another node took over the metadata log at entry {next_seq}"));
                     break;
                 }
                 Err(e) => {
@@ -846,13 +907,13 @@ async fn committer(log: Arc<MetaLog>, mut next_seq: u64, mut since_entries: u64,
                 match log.put_entry(next_seq, encode(next_seq, "handoff", &cfg.node, &[])).await {
                     Ok(true) => log.stats.lock().unwrap().seq = next_seq,
                     Ok(false) => {
-                        log.fence(format!("another node took over the metadata log at entry {next_seq}"));
+                        log.fence_nothing_after(format!("another node took over the metadata log at entry {next_seq}"));
                         break;
                     }
                     Err(e) => warn!(error = %e, "writing the metadata log's handoff entry failed (the next writer takes over anyway)"),
                 }
             }
-            log.fence("closed".into());
+            log.fence_nothing_after("closed".into());
             break;
         }
     }
@@ -890,6 +951,32 @@ mod tests {
         // Entries from before the schema field are schema 1.
         let d = decode(&seal([MAGIC, &10u32.to_be_bytes()[..], br#"{"seq": 3}"#, b"p"].concat())).unwrap();
         assert_eq!((d.seq, d.schema, d.patch.as_slice()), (3, 1, &b"p"[..]));
+    }
+
+    /// A request the closing log turned away can run again elsewhere only if nothing it wrote is
+    /// in the log, and a write that went in just before the close is answered as written.
+    #[tokio::test]
+    async fn what_a_closed_log_refused_is_told_from_what_it_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::open(crate::StoreConfig::new(dir.path().to_path_buf()).manual(), crate::backend::test_backend("unit-refused").await).await.unwrap();
+        let log = &store.log;
+        let (_, taken) = log.db.write(|_| Ok(())).unwrap();
+        store.close().await;
+        let (r, again) = refused_unwritten(log.wait(taken)).await;
+        assert!(r.is_ok() && !again, "{r:?} {again}");
+        // Written to this node's copy only, after the last entry.
+        let (_, late) = log.db.write(|_| Ok(())).unwrap();
+        let (r, again) = refused_unwritten(log.wait(late)).await;
+        assert!(r.is_err() && again, "{r:?} {again}");
+        let (r, again) = refused_unwritten(async { store.create_bucket("late", crate::BucketOptions::default()).await.map(|b| b.name) }).await;
+        assert!(r.is_err() && again, "{r:?} {again}");
+        // One of its writes is in.
+        let (r, again) = refused_unwritten(async {
+            log.wait(taken).await?;
+            log.wait(late).await
+        })
+        .await;
+        assert!(r.is_err() && !again, "{r:?} {again}");
     }
 
     #[test]

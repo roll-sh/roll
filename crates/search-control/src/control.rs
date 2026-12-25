@@ -25,6 +25,7 @@
 //! a cluster run on its owner, and writes are acknowledged once in object storage. Garbage
 //! collection runs on one node at a time (`singleton:search-gc`).
 
+use crate::claims::{Held, Lapsed, Moment};
 use crate::meter::{Meter, MeterHooks, engine_figures, index_figures, now_ms};
 use crate::pricing::{Cost, Pricing};
 pub mod app_preset;
@@ -38,7 +39,7 @@ use base64::Engine;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use search_es::{Dialect, EsRequest, EsResponse};
-use search_server::node::Loaded;
+use search_server::node::{Loaded, OpenError};
 use search_server::{ClusterSpec, Credential, Node, NodeConfig, ObjectStores};
 use search_store::{Objects, StoreConfig, WalConfig};
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,12 @@ pub struct SearchConfig {
     /// How often deleted clusters whose window ended are purged ([`Control::purge_deleted`];
     /// `None`: never in the background).
     pub purge_interval: Option<Duration>,
+    /// How long a restore's or purge's claim on a deleted cluster holds unless it's renewed, before
+    /// another node may take it over (the node that held it died). One that can't renew it for a
+    /// third of this gives up by itself, so every node needs the same.
+    pub claim_ttl: Duration,
+    /// The clocks claims go by; tests move them by hand.
+    pub claim_clock: crate::claims::Clock,
     /// How often the node wakes sleeping clusters whose background jobs came due
     /// ([`Control::start_job_wakes`]; `None`: never).
     pub job_wake_interval: Option<Duration>,
@@ -230,6 +237,8 @@ impl SearchConfig {
             gc_interval: Some(Duration::from_secs(3600)),
             deleted_retention: Duration::from_secs(7 * 86_400),
             purge_interval: Some(Duration::from_secs(600)),
+            claim_ttl: Duration::from_secs(15 * 60),
+            claim_clock: Default::default(),
             job_wake_interval: Some(Duration::from_secs(15)),
             reseal_wakes_per_minute: crate::reseal::WAKES_PER_PASS,
             stream_wake_look: Duration::from_secs(60),
@@ -466,9 +475,24 @@ const ALWAYS_ON: Duration = Duration::from_secs(100 * 365 * 86_400);
 
 const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
 
-/// How long a restore's or purge's claim on a deleted cluster holds before another node may take
-/// it over (the node that held it died).
-const CLAIM_TTL: Duration = Duration::from_secs(15 * 60);
+/// `e` from work under a claim, which a person hears about when it was given up.
+fn gave_up(what: &str, e: anyhow::Error) -> ControlError {
+    if e.is::<Lapsed>() {
+        return ControlError::Conflict(format!("{what} hung for too long and was given up: try again in 10 minutes"));
+    }
+    ControlError::Internal(e)
+}
+
+/// What a failed restore or branch leaves under the name it took.
+enum Left {
+    /// Nothing of its own.
+    Nothing,
+    /// What it copied.
+    Copied,
+    /// Perhaps an earlier restore's copy, a cluster that is live after all, or writes still on their
+    /// way: not its to clear, and the name stays reserved.
+    Unknown,
+}
 
 /// Most revokes a deleted cluster keeps for its restore ([`Control::delete_key`]).
 const MAX_KEPT_REVOKES: i64 = 1000;
@@ -572,6 +596,15 @@ pub(crate) fn random_string(n: usize) -> String {
     let mut bytes = vec![0u8; n];
     getrandom::fill(&mut bytes).expect("os randomness");
     bytes.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect()
+}
+
+/// What came of [`Control::wake_for_jobs`].
+pub(crate) enum Woken {
+    Loaded,
+    /// Another node has the cluster (it's moving), this one is stopping, or it's not to be woken:
+    /// it stays due, for the node it's placed on at the next look.
+    NotNow,
+    Failed,
 }
 
 /// A store error as the API answers it: the store's refusals ([`search_store::Refused`]) are 409s.
@@ -1002,18 +1035,18 @@ impl Drop for Operation<'_> {
 pub(crate) struct LockOut {
     control: Arc<Control>,
     name: String,
-    /// The catalog row hidden from other nodes' lookups (a delete on a fleet), by id.
-    hidden: Option<String>,
+    /// The catalog row a delete has claimed (on a fleet it's hidden from lookups), by id, and the
+    /// claim.
+    hidden: Option<(String, String)>,
     ended: bool,
 }
 
 impl LockOut {
     /// The operation's own end (under `specs`): the lock-out goes, and the caller decides about
     /// the hidden row and the spec.
-    fn end(mut self) -> Option<String> {
+    fn end(mut self) {
         self.ended = true;
         self.control.wakes.set_deleting(&self.name, false);
-        self.hidden.take()
     }
 }
 
@@ -1025,10 +1058,8 @@ impl Drop for LockOut {
         self.control.wakes.set_deleting(&self.name, false);
         let (c, name, hidden) = (self.control.clone(), self.name.clone(), self.hidden.take());
         tokio::spawn(async move {
-            if let Some(id) = hidden
-                && let Err(e) = c.store.set_deleting(&id, false).await
-            {
-                tracing::warn!(cluster = name, error = %e, "showing a search cluster again after a stopped operation failed");
+            if let Some((id, claim)) = hidden {
+                c.show(&id, &claim, &name, false).await;
             }
             let _g = c.specs.lock().await;
             c.apply_spec(&name).await;
@@ -1340,19 +1371,20 @@ impl Control {
     }
 
     /// Wakes sleeping cluster `c` here, if this node is the one to (billed as loaded time, as any
-    /// load is). Whether it loaded.
-    pub(crate) async fn wake_for_jobs(&self, c: &SearchCluster) -> bool {
+    /// load is).
+    pub(crate) async fn wake_for_jobs(&self, c: &SearchCluster) -> Woken {
         // At its spend cap its jobs wait (still due) until the cap lifts.
         if !self.may_wake(c) {
-            return false;
+            return Woken::NotNow;
         }
-        if let Err(e) = self.node.open(spec_for(c)).await {
-            // Tried again a minute on, not every pass.
-            tracing::info!(cluster = c.name, error = %e, "waking a search cluster for its due jobs failed");
-            self.note_wake_at(&c.name, Some(crate::meter::now_ms() + 60_000)).await;
-            return false;
+        let Err(e) = self.node.open(spec_for(c)).await else { return Woken::Loaded };
+        tracing::info!(cluster = c.name, error = %e, "waking a search cluster for its due jobs failed");
+        if e.is::<OpenError>() {
+            return Woken::NotNow;
         }
-        true
+        // Tried again a minute on, not every pass.
+        self.note_wake_at(&c.name, Some(crate::meter::now_ms() + 60_000)).await;
+        Woken::Failed
     }
 
     /// Whether sleeping cluster `c` is this node's to wake now: not at its spend cap, not loaded
@@ -1629,9 +1661,20 @@ impl Control {
         Ok(c)
     }
 
-    /// Fails when the name is taken, by a cluster or by data left in object storage.
-    async fn check_free(&self, name: &str) -> Result<()> {
-        if self.store.by_name(name).await?.is_some() || self.wakes.is_deleting(name) {
+    /// Fails when `c`'s name is taken, by a cluster or by data left in object storage.
+    async fn check_free(&self, c: &SearchCluster) -> Result<()> {
+        let name = &c.name;
+        // One being made or deleted has it too: a branch copied there now would go with what is
+        // cleared. Whose it is hears that it's only a moment; nobody else hears there is one.
+        if let Some(h) = self.store.name_holder(name).await? {
+            let theirs = c.counted_toward().is_none_or(|who| h.of.as_deref() == Some(who));
+            return Err(ControlError::Conflict(if h.going && theirs {
+                format!("a search cluster with the name {name} is being made, deleted or brought back right now: try again in a moment")
+            } else {
+                format!("a search cluster named {name} already exists")
+            }));
+        }
+        if self.wakes.is_deleting(name) {
             return Err(ControlError::Conflict(format!("a search cluster named {name} already exists")));
         }
         if self.data.cluster_exists(name).await? {
@@ -1641,7 +1684,11 @@ impl Control {
     }
 
     async fn insert(&self, c: &SearchCluster, caps: Caps) -> Result<()> {
-        match self.store.insert(c, caps).await? {
+        Self::inserted(c, self.store.insert(c, caps).await?)
+    }
+
+    fn inserted(c: &SearchCluster, r: Inserted) -> Result<()> {
+        match r {
             Inserted::Yes => Ok(()),
             Inserted::Taken => Err(ControlError::Conflict(format!("a search cluster named {} already exists", c.name))),
             Inserted::Over(o) => Err(over(o)),
@@ -1692,6 +1739,7 @@ impl Control {
             expires_at: None,
             kept_bytes: 0,
             history_from: None,
+            delete_stopped: None,
         }
     }
 
@@ -1707,7 +1755,7 @@ impl Control {
         self.check_history(&o)?;
         let c = Self::apply(SearchCluster { owner: owner.map(str::to_string), ..self.fresh(name) }, o)?;
         self.check(&c)?;
-        self.check_free(name).await?;
+        self.check_free(&c).await?;
         self.insert(&c, caps).await?;
         self.store.set_stats(&c.id, c.created_at, 0, 0, 0).await?;
         self.open_always_on(&c).await;
@@ -1822,7 +1870,19 @@ impl Control {
     /// is committed first, so the branch sees every acknowledged write. `parent` is the cluster
     /// the caller was checked against: it is read again by its id, never its name, so a cluster
     /// that took the name meanwhile is never branched in its place.
+    ///
+    /// The branch's row takes the name before anything is copied, hidden from every lookup, on
+    /// whichever node, until the copy is whole; whoever doesn't get the name writes and clears
+    /// nothing under it. A branch that fails goes again; one whose node died goes with the sweep
+    /// ([`Self::sweep_hidden`]). It runs on a task of its own, as a delete does, so a request that
+    /// goes away doesn't stop it halfway.
     pub async fn branch(&self, parent: &SearchCluster, name: &str, at: Option<i64>, o: ClusterOptions, made_by: Option<&str>, caps: Caps) -> Result<SearchCluster> {
+        let me = self.arc_for_operation()?;
+        let (parent, name, made_by) = (parent.clone(), name.to_string(), made_by.map(str::to_string));
+        tokio::spawn(async move { me.branch_run(&parent, &name, at, o, made_by.as_deref(), caps).await }).await.map_err(|e| ControlError::Internal(anyhow::anyhow!("the branch stopped: {e}")))?
+    }
+
+    async fn branch_run(&self, parent: &SearchCluster, name: &str, at: Option<i64>, o: ClusterOptions, made_by: Option<&str>, caps: Caps) -> Result<SearchCluster> {
         let p = self.store.get(&parent.id).await?.ok_or_else(|| ControlError::NotFound(format!("no search cluster {}", parent.id)))?;
         // Side by side with other branches of it, never while it is reset or deleted: a reset
         // carried out mid-copy would give the branch some of each.
@@ -1855,6 +1915,7 @@ impl Control {
                 // Its own life: never its parent's expiry, nothing kept yet.
                 expires_at: None,
                 kept_bytes: 0,
+                delete_stopped: None,
                 ..p.clone()
             },
             o,
@@ -1863,52 +1924,33 @@ impl Control {
         // project only once its home there is recorded (rolld's homes).
         let c = SearchCluster { protected: false, project_id: None, ..c };
         self.check(&c)?;
-        self.check_free(name).await?;
-        // Refused by a cap before anything is copied (the insert's count, in its transaction,
-        // still decides).
-        if let Some(owner) = c.counted_toward()
-            && let Some(o) = self.store.check_caps(owner, c.idle_timeout_s, caps).await?
-        {
-            return Err(over(o));
-        }
+        self.check_free(&c).await?;
         // A parent that was never written to has nothing to copy: the branch starts empty too.
-        if self.data.cluster_exists(&p.name).await? {
+        let has_data = self.data.cluster_exists(&p.name).await?;
+        if has_data {
             // What it holds, a reset waiting for its next load included.
             self.finish_pending_reset(&p).await?;
-            let r = match at {
-                None => self.node.branch(&p.name, &c.name).await,
-                Some(t) => self.data.branch(&p.name, &c.name, Some((t.max(0) as u64) * 1000)).await,
-            };
-            if let Err(e) = r {
-                let msg = e.to_string();
-                // No state at or before the point: the parent was still empty then, if its first
-                // state is still kept; otherwise that history is gone (400).
-                if !(at.is_some() && msg.contains("has no retained state at or before")) {
-                    return Err(if msg.contains("already exists") { ControlError::Conflict(msg) } else { ControlError::Internal(e) });
-                }
-                if let Err(e) = self.check_kept(&p, (at.unwrap_or(0).max(0) as u64).saturating_mul(1000)).await {
-                    if let Err(e2) = self.data.delete_cluster(&c.name).await {
-                        tracing::warn!(cluster = c.name, error = %e2, "removing a refused branch's leftovers failed");
-                    }
-                    return Err(e);
-                }
-            }
-            if at.is_some()
-                && let Err(e) = self.adopt_current_security(&p, &c).await
-            {
-                // Never left with security older than its parent's: a revoked key would work.
-                if let Err(e2) = self.data.delete_cluster(&c.name).await {
-                    tracing::warn!(cluster = c.name, error = %e2, "removing a branch whose security couldn't be brought up to date failed");
-                }
-                return Err(ControlError::Internal(e));
-            }
         }
-        if let Err(e) = self.insert(&c, caps).await {
-            // Lost a race for the name, or the owner is at a cap: don't leave the branch's
-            // objects behind.
-            if let Err(e2) = self.data.delete_cluster(&c.name).await {
-                tracing::warn!(cluster = c.name, error = %e2, "removing an orphaned branch failed");
-            }
+        let claim = random_string(16);
+        let since = self.cfg.claim_clock.now();
+        Self::inserted(&c, self.store.insert_making(&c, caps, &claim, since.unix()).await?)?;
+        let held = self.held(&c.id, &claim, since);
+        let mut left = Left::Nothing;
+        let mut made = Ok(());
+        if has_data {
+            made = self.copy_branch(&held, &p, &c, at, &mut left).await;
+        }
+        if made.is_ok() {
+            // The owner's caps once more: it didn't count until now.
+            made = match self.store.finish_making(&c.id, &claim, caps).await {
+                Ok(Ok(true)) => Ok(()),
+                Ok(Ok(false)) => Err(gave_up(&format!("making branch {}", c.name), Lapsed.into())),
+                Ok(Err(o)) => Err(over(o)),
+                Err(e) => Err(e.into()),
+            };
+        }
+        if let Err(e) = made {
+            self.unmake(&held, &c.name, &claim, left).await;
             return Err(e);
         }
         self.store.set_stats(&c.id, now, c.indices, c.docs, c.stored_bytes).await?;
@@ -1929,16 +1971,77 @@ impl Control {
         Ok(c)
     }
 
+    /// Copies `p` to its branch `c`, whose name `held` has. `left`: what is under it when it fails.
+    async fn copy_branch(&self, held: &Held<'_>, p: &SearchCluster, c: &SearchCluster, at: Option<i64>, left: &mut Left) -> Result<()> {
+        let still = held.still();
+        let what = format!("making branch {}", c.name);
+        let at_ms = at.map(|t| (t.max(0) as u64).saturating_mul(1000));
+        let copy = async {
+            if at.is_none() {
+                // What a loaded parent acknowledged, in its commit points.
+                self.node.flush(&p.name).await?;
+            }
+            self.data.branch_while(&p.name, &c.name, at_ms, false, &still).await
+        };
+        *left = Left::Copied;
+        if let Err(e) = held.run(copy).await {
+            // A write it dropped may still arrive after a clearing.
+            if e.is::<Lapsed>() {
+                *left = Left::Unknown;
+            }
+            let msg = e.to_string();
+            if msg == format!("cluster [{}] already exists", c.name) {
+                *left = Left::Nothing;
+                return Err(ControlError::Conflict(msg));
+            }
+            // No state at or before the point: the parent was still empty then, if its first
+            // state is still kept; otherwise that history is gone (400).
+            if !(at.is_some() && msg.contains("has no retained state at or before")) {
+                return Err(gave_up(&what, e));
+            }
+            self.check_kept(p, at_ms.unwrap_or(0)).await?;
+        }
+        // Never left with security older than its parent's: a revoked key would work.
+        if at.is_some() {
+            held.run(self.adopt_current_security(p, c, &still)).await.map_err(|e| {
+                if e.is::<Lapsed>() {
+                    *left = Left::Unknown;
+                }
+                gave_up(&what, e)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Removes a branch that wasn't finished: what it copied, then its row, while `claim` holds it.
+    /// `false` when it's somebody else's by now, or live, or it failed, or it can't tell what is
+    /// `left`: the claim lapses then, and the sweep comes for it.
+    async fn unmake(&self, held: &Held<'_>, name: &str, claim: &str, left: Left) -> bool {
+        let cleared = match left {
+            Left::Nothing => Ok(()),
+            Left::Copied => held.clear(&self.data, name).await,
+            Left::Unknown => return false,
+        };
+        let r = match cleared {
+            Ok(()) => self.store.drop_making(held.id, claim).await,
+            Err(e) => Err(e),
+        };
+        r.unwrap_or_else(|e| {
+            tracing::warn!(cluster = name, error = %e, "removing a search branch that wasn't finished failed; tried again later, the name stays taken until then");
+            false
+        })
+    }
+
     /// A point-in-time branch `c` of `p` takes `p`'s security as it is now, not as it was at the
     /// point: keys revoked, tokens invalidated, users deleted and passwords changed since stay
     /// so (`search_es::xpack::security::adopt_current_security`). Written to the branch's
-    /// stored state before it is in the catalog, so nothing can load the older one meanwhile.
-    async fn adopt_current_security(&self, p: &SearchCluster, c: &SearchCluster) -> anyhow::Result<()> {
+    /// stored state while lookups don't see it yet, so nothing can load the older one meanwhile.
+    async fn adopt_current_security(&self, p: &SearchCluster, c: &SearchCluster, still: &search_store::Still) -> anyhow::Result<()> {
         let Some(branch) = self.data.read_cluster(&c.name).await? else { return Ok(()) };
         let Some(current) = self.data.read_cluster(&p.name).await? else { return Ok(()) };
         let dialect = dialect(&c.flavor).unwrap_or(Dialect::Elasticsearch);
         let json = search_es::xpack::security::adopt_current_security(&branch.json, &current.json, dialect, now_ms())?;
-        self.data.write_cluster(&c.name, &search_store::ClusterState::new(json)).await?;
+        self.data.write_cluster_while(&c.name, &search_store::ClusterState::new(json), still).await?;
         Ok(())
     }
 
@@ -2020,7 +2123,7 @@ impl Control {
             ResetTo::Copy(from) => Some(self.operation(from, false, "reset")?),
             ResetTo::At { .. } => None,
         };
-        let lock = self.lock_out(b, false).await?;
+        let lock = self.lock_out(b, None).await?;
         let r = match to {
             ResetTo::Copy(from) => self.reset_inner(b, from, lease.as_ref()).await.map(|t| (t, None)),
             ResetTo::At { at, made_by, caps } => self.reset_inner_at(b, at, made_by, caps, lease.as_ref()).await.map(|(t, u)| (Some(t), Some(u))),
@@ -2222,10 +2325,11 @@ impl Control {
             expires_at: Some(now + self.window_s(b).max(3600)),
             kept_bytes: 0,
             history_from: None,
+            delete_stopped: None,
             ..b.clone()
         };
         self.check(&u)?;
-        self.check_free(&u.name).await?;
+        self.check_free(&u).await?;
         if let Some(owner) = u.counted_toward()
             && let Some(o) = self.store.check_caps(owner, u.idle_timeout_s, caps).await?
         {
@@ -2332,20 +2436,23 @@ impl Control {
         Ok(Operation { control: self, id: c.id.clone() })
     }
 
-    /// Locks `c` out of waking for a delete or a reset (`hide`: and out of other nodes'
-    /// lookups, a delete on a fleet), until the returned guard ends or is dropped.
-    async fn lock_out(&self, c: &SearchCluster, hide: bool) -> Result<LockOut> {
+    /// Locks `c` out of waking for a delete or a reset, until the returned guard ends or is
+    /// dropped. `delete`, a delete's claim and the name its storage is kept under: its row is the
+    /// claim's, and on a fleet out of other nodes' lookups.
+    async fn lock_out(&self, c: &SearchCluster, delete: Option<(&str, Option<&str>)>) -> Result<LockOut> {
         let control = self.arc_for_operation()?;
         // From here a wake can't open it, and a loaded (or waking) instance checks against an
         // unguessable secret.
         let _g = self.specs.lock().await;
         self.wakes.set_deleting(&c.name, true);
         let mut lock = LockOut { control, name: c.name.clone(), hidden: None, ended: false };
-        if hide && self.cluster_leases().is_some() {
+        if let Some((claim, kept)) = delete {
+            lock.hidden = Some((c.id.clone(), claim.to_string()));
             // Other nodes' lookups no longer find it (none can wake it: this node holds its lease
-            // while the delete runs here).
-            self.store.set_deleting(&c.id, true).await?;
-            lock.hidden = Some(c.id.clone());
+            // while the delete runs here). A node alone keeps it in sight, so a crash hides nothing.
+            if !self.store.hide(&c.id, claim, kept, self.cfg.claim_clock.now().unix(), self.cluster_leases().is_some()).await? {
+                return Err(ControlError::NotFound(format!("no search cluster {}", c.id)));
+            }
         }
         self.apply_spec(&c.name).await;
         Ok(lock)
@@ -2740,27 +2847,44 @@ impl Control {
             tracing::warn!(cluster = c.name, error = %e, "a deleted cluster's pending reset couldn't be carried out; it is kept as it was");
             self.data.cancel_reset(&c.name, "the cluster was deleted").await?;
         }
-        let lock = self.lock_out(&c, true).await?;
-        let r = self.delete_inner(&c).await;
+        let claim = random_string(16);
+        let since = self.cfg.claim_clock.now();
+        let kept = (!self.cfg.deleted_retention.is_zero()).then(|| kept_name(&c.id));
+        let lock = self.lock_out(&c, Some((&claim, kept.as_deref()))).await?;
+        let held = self.held(&c.id, &claim, since);
+        let r = self.delete_inner(&c, &held, &claim, kept.as_deref()).await;
         let _g = self.specs.lock().await;
-        let hidden = lock.end();
+        lock.end();
         match &r {
-            Ok(()) => self.wakes.forget(&c.name),
+            Ok(cleared) => {
+                self.wakes.forget(&c.name);
+                // Free from here, once this node would let a new cluster with the name load.
+                if *cleared {
+                    held.let_go(true).await;
+                }
+            }
             // Still there: give it its credentials back.
             Err(_) => {
-                if let Some(id) = hidden
-                    && let Err(e) = self.store.set_deleting(&id, false).await
-                {
-                    tracing::warn!(cluster = c.name, error = %e, "un-hiding a search cluster after a failed delete failed");
-                }
+                self.show(&c.id, &claim, &c.name, false).await;
                 self.apply_spec(&c.name).await;
                 self.revived(&c.id);
             }
         }
-        r
+        r.map(drop)
     }
 
-    async fn delete_inner(&self, c: &SearchCluster) -> Result<()> {
+    /// Shows cluster `id` again, whose delete didn't get to counting, if `claim` still has it.
+    /// `noted`: nobody heard that the delete stopped, so the cluster says it.
+    async fn show(&self, id: &str, claim: &str, name: &str, noted: bool) -> bool {
+        self.store.show(id, claim, self.cfg.claim_clock.now().unix(), noted).await.unwrap_or_else(|e| {
+            tracing::warn!(cluster = name, error = %e, "showing a search cluster again after its delete stopped failed; tried again later");
+            false
+        })
+    }
+
+    /// Whether nothing is left under the cluster's name, which its row reserves until the claim is
+    /// let go.
+    async fn delete_inner(&self, c: &SearchCluster, held: &Held<'_>, claim: &str, kept: Option<&str>) -> Result<bool> {
         // A wake that read the catalog before the delete finishes loading (and is locked out by
         // its reconcile) before the cluster is unloaded; running requests are waited for.
         self.settle(&c.name).await;
@@ -2773,59 +2897,148 @@ impl Control {
         // So are its requests and observations not handed on yet: they are keyed by its id, so
         // a cluster that takes the name next never sees them, and nothing bills them now.
         self.node.forget_cluster(&c.id);
-        if self.cfg.deleted_retention.is_zero() {
-            self.data.delete_cluster(&c.name).await?;
-            // Its remotes' keys roll made go with it (a restorable one keeps them for its restore).
-            if let Err(e) = self.revoke_remote_keys_of(&c.id).await {
-                tracing::warn!(cluster = c.id, error = %e, "revoking a deleted search cluster's remote keys failed");
-            }
-            self.store.delete(&c.id).await?;
-            if let Some(f) = self.on_purged.get() {
-                f(&c.id);
-            }
-        } else {
-            self.keep_deleted(c).await?;
-        }
+        let cleared = self.mark_and_clear(c, held, claim, kept).await?;
         // Its lease goes for good: the next cluster with this name starts from nothing.
         if let Some(l) = self.cluster_leases() {
             l.cluster().retire(&crate::cluster::key(&c.name));
         }
         self.refreshed.lock().remove(&c.id);
         self.reloads.lock().remove(&c.name);
-        Ok(())
+        Ok(cleared)
     }
 
     /// Moves a deleted cluster's storage to a name of its own (a branch: new commit points that
     /// name the same segments, pins and state; nothing is copied), then flips its catalog row
-    /// to deleted, which frees the name, then removes the commit points under the name. The flip
-    /// is the commit point: before it the cluster is still there (and the copy is removed), after
-    /// it the cluster is deleted, and storage left under the name keeps the name from being
-    /// reused (`check_free`) rather than mixing into another cluster.
-    async fn keep_deleted(&self, c: &SearchCluster) -> Result<()> {
-        let kept = kept_name(&c.id);
-        if self.data.cluster_exists(&c.name).await?
-            && let Err(e) = self.data.branch(&c.name, &kept, None).await
+    /// to deleted, then removes the commit points under the name. The flip is the commit point:
+    /// before it the cluster is still there (and the copy is removed), after it the cluster is
+    /// deleted. The row reserves the name, under a claim, until what is stored under it is gone, so
+    /// nothing made or restored under it, on whichever node, goes with it. With no `kept` there's no
+    /// copy, and the purge follows the flip at once. `false` when something is left, for
+    /// [`Self::clear_left_names`] or the next purge.
+    async fn mark_and_clear(&self, c: &SearchCluster, held: &Held<'_>, claim: &str, kept: Option<&str>) -> Result<bool> {
+        let what = format!("deleting {}", c.name);
+        // Unloading it may have taken minutes.
+        if !held.renew().await? {
+            return Err(gave_up(&what, Lapsed.into()));
+        }
+        if let Some(kept) = kept
+            && self.data.cluster_exists(&c.name).await?
+            && let Err(e) = held.run(self.data.branch_while(&c.name, kept, None, false, &held.still())).await
         {
-            if let Err(e2) = self.data.delete_cluster(&kept).await {
-                tracing::warn!(cluster = c.name, kept, error = %e2, "removing a partial copy of a deleted search cluster failed");
-            }
-            return Err(ControlError::Internal(e));
+            self.drop_copy(&c.name, kept).await;
+            return Err(gave_up(&what, e));
         }
-        let at = now();
+        let at = self.cfg.claim_clock.now().unix();
         let purge_at = at + self.cfg.deleted_retention.as_secs() as i64;
-        if !self.store.mark_deleted(&c.id, &kept, at, purge_at).await? {
-            // Deleted meanwhile by another call: its copy is the one kept.
-            let _ = self.data.delete_cluster(&kept).await;
-            return Err(ControlError::NotFound(format!("no search cluster {}", c.id)));
+        if !self.store.mark_deleted(&c.id, kept.unwrap_or(&c.name), claim, at, purge_at).await? {
+            // Shown again meanwhile: the copy is nobody's.
+            if let Some(kept) = kept {
+                self.drop_copy(&c.name, kept).await;
+            }
+            return Err(gave_up(&what, Lapsed.into()));
         }
-        if let Err(e) = self.data.move_audit(&c.name, &kept).await {
-            tracing::warn!(cluster = c.name, kept, error = %e, "moving a deleted search cluster's audit entries to its kept copy failed");
+        let cleared = match kept {
+            Some(kept) => self.clear_name(held, &c.name, kept).await.map(|()| true).map_err(ControlError::Internal),
+            None => self.purge_claimed(held, claim, at).await,
+        };
+        match cleared {
+            Ok(true) => return Ok(true),
+            // The cluster is deleted; what is left only blocks the name until it's removed.
+            Ok(false) => tracing::warn!(cluster = c.name, "something of a deleted search cluster is left; tried again later, the name stays taken until then"),
+            Err(e) => tracing::warn!(cluster = c.name, kept, error = %e, "removing what a deleted search cluster left under its name failed; tried again later, the name stays taken until then"),
         }
-        if let Err(e) = self.data.delete_cluster(&c.name).await {
-            // The cluster is deleted; its old commit points only block the name until removed.
-            tracing::warn!(cluster = c.name, error = %e, "removing a deleted search cluster's commit points under its name failed; the name stays taken until they are");
+        held.let_go(false).await;
+        Ok(false)
+    }
+
+    /// Removes the copy a delete of cluster `name` made and that isn't its kept one.
+    async fn drop_copy(&self, name: &str, kept: &str) {
+        if let Err(e) = self.data.delete_cluster(kept).await {
+            tracing::warn!(cluster = name, kept, error = %e, "removing the copy of a search cluster whose delete stopped failed");
         }
-        Ok(())
+    }
+
+    /// Settles what is hidden though nobody works on it any more (its node died): a branch that
+    /// wasn't finished goes, with what it copied; a cluster whose delete stopped before it counted
+    /// has lost nothing yet and is shown again, as it was. How many.
+    pub async fn sweep_hidden(&self) -> Result<usize> {
+        self.store.stamp_hidden(self.cfg.claim_clock.now().unix()).await?;
+        let mut settled = 0;
+        for (c, stored_as) in self.store.left_hidden(self.stale_claims()).await? {
+            match self.settle_hidden(&c, stored_as.as_deref()).await {
+                Ok(done) => settled += usize::from(done),
+                Err(e) => tracing::warn!(cluster = c.name, error = %e, "settling a hidden search cluster failed; tried again later"),
+            }
+        }
+        Ok(settled)
+    }
+
+    async fn settle_hidden(&self, c: &SearchCluster, stored_as: Option<&str>) -> Result<bool> {
+        let claim = random_string(16);
+        let since = self.cfg.claim_clock.now();
+        if stored_as == Some(c.name.as_str()) {
+            return Ok(self.store.claim_hidden(&c.id, &claim, since.unix(), self.stale_claims()).await? && self.unmake(&self.held(&c.id, &claim, since), &c.name, &claim, Left::Copied).await);
+        }
+        // A delete runs on the node that has the cluster's lease: one that still has it isn't done,
+        // an older server's too, which has no claim.
+        let Ok(_op) = self.operation(c, true, "clean-up") else { return Ok(false) };
+        let _lease = match self.cluster_leases() {
+            Some(l) => match l.cluster().lease(&crate::cluster::key(&c.name)).await {
+                Ok(Some(g)) => Some(g),
+                _ => return Ok(false),
+            },
+            None => None,
+        };
+        if !self.store.claim_hidden(&c.id, &claim, since.unix(), self.stale_claims()).await? {
+            return Ok(false);
+        }
+        // Its row says it isn't deleted, so nothing is kept for it: this is half a copy.
+        if let Some(kept) = stored_as
+            && let Err(e) = self.held(&c.id, &claim, since).clear(&self.data, kept).await
+        {
+            tracing::warn!(cluster = c.name, kept, error = %e, "removing the copy of a search cluster whose delete stopped failed");
+        }
+        if !self.show(&c.id, &claim, &c.name, true).await {
+            return Ok(false);
+        }
+        self.apply_spec_now(&c.name).await;
+        self.revived(&c.id);
+        Ok(true)
+    }
+
+    /// Clears `name`, which deleted cluster `held` still reserves: what it stored there before its
+    /// delete, or a failed restore's copy. Audit entries go to its kept copy, `kept`.
+    async fn clear_name(&self, held: &Held<'_>, name: &str, kept: &str) -> anyhow::Result<()> {
+        held.run(self.data.move_audit_while(name, kept, &held.still())).await?;
+        held.clear(&self.data, name).await
+    }
+
+    /// Clears the names deleted clusters still reserve though nobody works on them (the node that
+    /// deleted or restored them died, or storage failed), so they can be used again. How many.
+    pub async fn clear_left_names(&self) -> Result<usize> {
+        let mut cleared = 0;
+        for id in self.store.left_names(self.stale_claims()).await? {
+            cleared += usize::from(self.clear_left_name(&id).await?);
+        }
+        Ok(cleared)
+    }
+
+    /// [`Self::clear_left_names`] for one; `false` when somebody else has it, or it failed.
+    async fn clear_left_name(&self, id: &str) -> Result<bool> {
+        let claim = random_string(16);
+        let since = self.cfg.claim_clock.now();
+        let crate::store::Claim::Claimed { reserved } = self.store.claim_deleted(id, &claim, None, since.unix(), self.stale_claims()).await? else { return Ok(false) };
+        let held = self.held(id, &claim, since);
+        let r = match self.store.get_deleted(id).await {
+            Ok(Some(d)) if d.stored_as != reserved => self.clear_name(&held, &reserved, &d.stored_as).await,
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &r {
+            tracing::warn!(cluster = id, storage = reserved, error = %e, "clearing the name of a deleted search cluster failed; tried again later");
+        }
+        held.let_go(r.is_ok()).await;
+        Ok(r.is_ok())
     }
 
     /// Deleted clusters kept for restoring (of `owner` only, when given), newest first.
@@ -2862,52 +3075,84 @@ impl Control {
         if self.store.by_name(&target).await?.is_some() || self.wakes.is_deleting(&target) {
             return Err(taken());
         }
+        let id = d.cluster.id.as_str();
+        // The claim frees whatever other name the row has, so that is cleared first.
+        if d.reserved != d.stored_as && d.reserved != target {
+            self.clear_left_name(id).await?;
+        }
         let claim = random_string(16);
-        let stale_before = now() - CLAIM_TTL.as_secs() as i64;
-        let reserved = match self.store.claim_deleted(&d.cluster.id, &claim, Some(&target), now(), stale_before).await? {
+        let since = self.cfg.claim_clock.now();
+        let reserved = match self.store.claim_deleted(id, &claim, Some(&target), since.unix(), self.stale_claims()).await? {
             crate::store::Claim::Claimed { reserved } => reserved,
             crate::store::Claim::Taken => return Err(taken()),
-            crate::store::Claim::Busy => return Err(ControlError::Conflict(format!("deleted search cluster {id} is being restored or purged; retry"))),
+            crate::store::Claim::Busy => return Err(ControlError::Conflict(format!("deleted search cluster {id} is still being deleted, restored or purged; retry"))),
             crate::store::Claim::Gone => return Err(ControlError::NotFound(format!("no deleted search cluster {id}"))),
         };
-        match self.restore_claimed(&d, &target, &reserved, &claim, caps).await {
-            Ok(c) => Ok(c),
-            Err(e) => {
-                if let Err(e2) = self.store.release_claim(&d.cluster.id, &claim).await {
-                    tracing::warn!(cluster = id, error = %e2, "releasing a failed restore's claim failed; it lapses");
-                }
-                Err(e)
-            }
-        }
+        let held = self.held(id, &claim, since);
+        // Until it's looked at, and cleared: what an earlier try left there must not end up under a
+        // name that is free.
+        let mut left = if reserved == target { Left::Unknown } else { Left::Nothing };
+        let e = match self.restore_claimed(&held, &target, &reserved, &claim, caps, &mut left).await {
+            Ok(c) => return Ok(c),
+            Err(e) => e,
+        };
+        // What it copied goes, while the claim is ours. After a lost claim the storage there is
+        // the next one's to clear, or a live cluster's.
+        let cleared = match left {
+            Left::Nothing => true,
+            Left::Copied => held.clear(&self.data, &target).await.inspect_err(|e| tracing::warn!(cluster = id, storage = target, error = %e, "what a failed restore copied is left; cleared later")).is_ok(),
+            Left::Unknown => false,
+        };
+        held.let_go(cleared).await;
+        Err(e)
     }
 
-    async fn restore_claimed(&self, d: &DeletedCluster, target: &str, reserved: &str, claim: &str, caps: Caps) -> Result<SearchCluster> {
-        // Storage under the reserved name can only be an earlier, crashed restore's: the name
-        // was this row's since then, and was free of storage before.
+    /// Claims made before this moment (Unix seconds) may be taken over.
+    fn stale_claims(&self) -> i64 {
+        self.cfg.claim_clock.now().unix() - self.cfg.claim_ttl.as_secs() as i64
+    }
+
+    fn held<'a>(&'a self, id: &'a str, claim: &'a str, since: Moment) -> Held<'a> {
+        Held::new(&self.store, &self.cfg.claim_clock, id, claim, self.cfg.claim_ttl, since)
+    }
+
+    /// The restore itself, under a claim. `left`: what is under `target` when it fails.
+    async fn restore_claimed(&self, held: &Held<'_>, target: &str, reserved: &str, claim: &str, caps: Caps, left: &mut Left) -> Result<SearchCluster> {
+        let gave_up = |e: anyhow::Error| gave_up(&format!("bringing search cluster {target} back"), e);
+        // As it is under the claim: it may have been restored and deleted again since it was read.
+        let id = held.id;
+        let Some(d) = self.store.get_deleted(id).await? else { return Err(ControlError::NotFound(format!("no deleted search cluster {id}"))) };
+        // Storage under the reserved name can only be what this cluster had before its delete, or an
+        // earlier, crashed restore's copy: the name was this row's since then.
         if reserved == target {
-            if self.data.cluster_exists(target).await? {
-                self.data.delete_cluster(target).await?;
-            }
+            self.clear_name(held, target, &d.stored_as).await.map_err(gave_up)?;
+            *left = Left::Nothing;
         } else if self.data.cluster_exists(target).await? {
             return Err(ControlError::Conflict(format!("object storage already holds data of a cluster named {target}")));
         }
         let had_data = self.data.cluster_exists(&d.stored_as).await?;
-        // Another history than the cluster had: what followed it must not take the restored
-        // one for a newer write of the same history (its epochs start over).
-        if had_data && let Err(e) = self.data.branch_with(&d.stored_as, target, None, true).await {
-            let _ = self.data.delete_cluster(target).await;
-            return Err(ControlError::Internal(e));
+        if had_data {
+            *left = Left::Copied;
+            // Another history than the cluster had: what followed it must not take the restored
+            // one for a newer write of the same history (its epochs start over).
+            held.run(self.data.branch_while(&d.stored_as, target, None, true, &held.still())).await.map_err(|e| {
+                // A write it dropped may still arrive after a clearing, so the claim lapses first,
+                // and whoever comes then clears it.
+                if e.is::<Lapsed>() {
+                    *left = Left::Unknown;
+                }
+                gave_up(e)
+            })?;
         }
-        match self.store.finish_restore(&d.cluster.id, claim, now(), caps).await? {
+        // An error may come after the row went live: what's stored is the live cluster's then.
+        let before = std::mem::replace(left, Left::Unknown);
+        match self.store.finish_restore(id, claim, now(), caps).await? {
             Ok(true) => {}
-            Ok(false) => {
-                // The claim went stale and a purge took it.
-                let _ = self.data.delete_cluster(target).await;
-                return Err(ControlError::Conflict(format!("deleted search cluster {} was purged while restoring", d.cluster.id)));
-            }
+            // Whoever took the claim over clears the copy, or made it live.
+            Ok(false) => return Err(gave_up(Lapsed.into())),
             Err(o) => {
                 // The owner is at a cap: the cluster stays deleted (its kept copy is untouched).
-                let _ = self.data.delete_cluster(target).await;
+                *left = before;
                 return Err(over(o));
             }
         }
@@ -2938,40 +3183,60 @@ impl Control {
     pub async fn purge_deleted(&self, now: i64) -> Result<usize> {
         let mut purged = 0;
         for d in self.store.due_purges(now).await? {
-            let claim = random_string(16);
-            let stale_before = crate::control::now() - CLAIM_TTL.as_secs() as i64;
-            match self.store.claim_deleted(&d.cluster.id, &claim, None, now, stale_before).await? {
-                crate::store::Claim::Claimed { .. } => {}
-                _ => continue,
-            }
-            // A crashed restore's reserved name may hold a copy of the kept storage (see
-            // `restore_claimed`).
-            let mut names = vec![d.stored_as.clone()];
-            if d.reserved != d.stored_as {
-                names.push(d.reserved.clone());
-            }
-            let mut ok = true;
-            for n in &names {
-                if let Err(e) = self.data.delete_cluster(n).await {
-                    tracing::warn!(cluster = d.cluster.id, storage = n, error = %e, "purging a deleted search cluster failed; retried later");
-                    ok = false;
-                }
-            }
-            // Its remotes' keys roll made are revoked first: a purge that can't is retried.
-            if ok && let Err(e) = self.revoke_remote_keys_of(&d.cluster.id).await {
-                tracing::warn!(cluster = d.cluster.id, error = %e, "revoking a purged search cluster's remote keys failed; retried later");
-                ok = false;
-            }
-            if ok && self.store.finish_purge(&d.cluster.id, &claim).await? {
+            if self.purge_one(&d.cluster.id, now).await? {
                 purged += 1;
-                if let Some(f) = self.on_purged.get() {
-                    f(&d.cluster.id);
-                }
-            } else if let Err(e) = self.store.release_claim(&d.cluster.id, &claim).await {
-                tracing::warn!(cluster = d.cluster.id, error = %e, "releasing a purge claim failed; it lapses");
             }
         }
         Ok(purged)
+    }
+
+    /// Purges deleted cluster `id`; `false` when it isn't due (any more), another restore or purge
+    /// has it, or a step failed and it's retried later.
+    async fn purge_one(&self, id: &str, now: i64) -> Result<bool> {
+        let claim = random_string(16);
+        let since = self.cfg.claim_clock.now();
+        match self.store.claim_deleted(id, &claim, None, since.unix(), self.stale_claims()).await? {
+            crate::store::Claim::Claimed { .. } => {}
+            _ => return Ok(false),
+        }
+        let held = self.held(id, &claim, since);
+        let purged = self.purge_claimed(&held, &claim, now).await;
+        if !matches!(purged, Ok(true)) {
+            held.let_go(false).await;
+        }
+        purged
+    }
+
+    async fn purge_claimed(&self, held: &Held<'_>, claim: &str, now: i64) -> Result<bool> {
+        // As it is under the claim: it may have been restored and deleted again since it was
+        // listed, and a restore may have reserved another name.
+        let id = held.id;
+        let Some(d) = self.store.get_deleted(id).await?.filter(|d| d.purge_at <= now) else { return Ok(false) };
+        // A crashed restore's reserved name may hold a copy of the kept storage (see
+        // `restore_claimed`).
+        let mut names = vec![&d.stored_as];
+        if d.reserved != d.stored_as {
+            names.push(&d.reserved);
+        }
+        let mut ok = true;
+        for n in names {
+            if let Err(e) = held.clear(&self.data, n).await {
+                tracing::warn!(cluster = id, storage = n, error = %e, "purging a deleted search cluster failed; retried later");
+                ok = false;
+            }
+        }
+        // Its remotes' keys roll made are revoked first: a purge that can't is retried.
+        if ok && let Err(e) = self.revoke_remote_keys_of(id).await {
+            tracing::warn!(cluster = id, error = %e, "revoking a purged search cluster's remote keys failed; retried later");
+            ok = false;
+        }
+        if !ok || !self.store.finish_purge(id, claim).await? {
+            return Ok(false);
+        }
+        if let Some(f) = self.on_purged.get() {
+            f(id);
+        }
+        Ok(true)
     }
 
     /// Deletes the live clusters whose `expires_at` passed by `now` (reset undo copies,
@@ -3037,6 +3302,16 @@ impl Control {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(purged = n, "purged deleted search clusters"),
                     Err(e) => tracing::warn!(error = %e, "purging deleted search clusters failed"),
+                }
+                match c.sweep_hidden().await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(settled = n, "settled branches and deletes of search clusters that broke off"),
+                    Err(e) => tracing::warn!(error = %e, "settling branches and deletes of search clusters that broke off failed"),
+                }
+                match c.clear_left_names().await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(cleared = n, "cleared the names of deleted search clusters"),
+                    Err(e) => tracing::warn!(error = %e, "clearing the names of deleted search clusters failed"),
                 }
                 match c.sweep_resets(now_ms() - RESET_STALE_MS).await {
                     Ok(0) => {}
@@ -4024,6 +4299,7 @@ mod tests {
             expires_at: None,
             kept_bytes: 0,
             history_from: None,
+            delete_stopped: None,
         };
         let s = spec_for(&c);
         assert!(s.ip_allowlist.contains("::ffff:203.0.113.9".parse().unwrap()) && !s.ip_allowlist.is_open());

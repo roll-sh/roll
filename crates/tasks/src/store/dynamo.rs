@@ -737,6 +737,7 @@ impl Store for DynamoStore {
                 Write::KvDelete { key: k, expect } => self.kv_delete(k, *expect).await,
                 Write::Doc { kind, id, value, expect } => self.doc_put(kind, id, value, *expect).await,
                 Write::NewRun(run) => self.run_put(run, Expect::Absent).await,
+                Write::Run { run, version } => self.run_put(run, Expect::Version(*version)).await,
                 Write::Step(step) => self.step_put(step).await.map(|_| true),
                 Write::Event(e) => self.write_sequenced(Vec::new(), &[e]).await,
                 Write::Wait(wait) => self.wait_put(wait).await.map(|_| true),
@@ -795,6 +796,15 @@ impl Store for DynamoStore {
                 }
                 Write::Msg { message, body } => put(self.msg_insert_parts(message, body).await?, Some("attribute_not_exists(pk)"))?,
                 Write::NewRun(run) => put(run_item(run, 1)?, Some("attribute_not_exists(pk)"))?,
+                Write::Run { run, version } => {
+                    let p = TxPut::builder()
+                        .table_name(&self.table)
+                        .set_item(Some(run_item(run, version + 1)?))
+                        .condition_expression("v = :expect")
+                        .expression_attribute_values(":expect", n(*version as i64))
+                        .build()?;
+                    TransactWriteItem::builder().put(p).build()
+                }
                 Write::Step(step) => put(step_item(step)?, None)?,
                 Write::Event(e) => {
                     events.push(e);

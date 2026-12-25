@@ -3858,7 +3858,7 @@ rotation"), `unopened` how many no key here opens.
       `0`), or nothing. Types are matched by their whole name. A search field that isn't text-like
       is `remove`d (`redact` and `email` write strings), and a search secret is `remove`d; NoSQL
       gets `mask_default()` (`mask_null()` for a secret), which any type takes (`mask_hash`
-      changes the type a client reads). Booleans are never suggested.
+      is refused: whoever hashes a guess finds the value). Booleans are never suggested.
     - Left out on purpose: usernames, logins and handles, and passwords and their hashes,
       salts and digests (a preview's test accounts sign in with them: masking them locks those
       accounts out; a password reset token is a token, and suggested), the names of things

@@ -475,7 +475,7 @@ async fn platform_policy_masks_every_role() {
         let mut cfg = auth_config("db", d);
         cfg.masking = policy(&[
             ("ks", "t", "email", "mask_inner(1, 1)"),
-            ("ks", "t", "n", "mask_hash('MD5')"),
+            ("ks", "t", "n", "mask_inner(1, 1)"),
             ("ks", "t", "ssn", "DEFAULT"),
         ]);
         let (db, _store) = open(cfg).await;
@@ -487,7 +487,7 @@ async fn platform_policy_masks_every_role() {
         )
         .await;
         ok(&mut su, "INSERT INTO ks.t (pk, email, n, ssn, plain) VALUES (1, 'alice@example.com', 7, '123', 'p')").await;
-        // `mask_hash` returns a blob: it doesn't fit an int column, which gets mask_default.
+        // `mask_inner` takes text: it doesn't fit an int column, which gets mask_default.
         assert_eq!(
             rows(&mut su, "SELECT pk, email, n, ssn, plain FROM ks.t").await,
             table(&[&["1", "a***************m", "0", "****", "p"]]),
@@ -614,10 +614,12 @@ fn mask_calls() {
             .args,
         ["0", "2", "'#'"]
     );
-    assert_eq!(
-        MaskCall::parse(" mask_hash('SHA-1') ").unwrap().args,
-        ["'SHA-1'"]
-    );
+    // A digest tells a value to whoever guesses it: refused, naming what to use.
+    for hash in [" mask_hash('SHA-1') ", "MASK_HASH", "system.\"mask_hash\"(null)"] {
+        assert!(MaskCall::parse(hash).unwrap_err().contains("mask_default()"), "{hash}");
+        assert!(crate::masking::is_hash(hash), "{hash}");
+    }
+    assert!(!crate::masking::is_hash("mask_replace('mask_hash')"));
     for bad in [
         "abs(1)",
         "ks.mask_null()",

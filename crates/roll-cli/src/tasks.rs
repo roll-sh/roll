@@ -117,7 +117,17 @@ pub enum Cmd {
         limit: usize,
     },
     /// Sync an app: roll reads its functions from the URL.
-    Sync { url: String },
+    Sync {
+        #[arg(required_unless_present = "app")]
+        url: Option<String>,
+        /// An app that's here already, read again where it is.
+        #[arg(long, conflicts_with = "url")]
+        app: Option<String>,
+        /// The app moved here from another address. Without it, on a terminal, an app that's somewhere
+        /// else stays there and this says so. In a script it moves.
+        #[arg(long = "move", requires = "url")]
+        moves: bool,
+    },
     /// Apps and their functions.
     Apps {
         #[command(subcommand)]
@@ -142,6 +152,11 @@ pub enum Cmd {
     ApiKeys {
         #[command(subcommand)]
         cmd: Option<ApiKeys>,
+    },
+    /// The Tasks servers of this roll: each has its own functions, messages, keys and address.
+    Servers {
+        #[command(subcommand)]
+        cmd: Option<Servers>,
     },
     /// Tenants hosted by a log store cell (with the node's admin token).
     Tenants {
@@ -289,6 +304,13 @@ pub enum Functions {
     },
     Pause { id: String },
     Resume { id: String },
+    /// Its failed runs go on from the step each stopped at.
+    Retry {
+        id: String,
+        /// At most this many (500 a call).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
     /// Cancel every unfinished run.
     Cancel { id: String },
 }
@@ -305,9 +327,12 @@ pub enum Runs {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// A run with its steps.
+    /// A run with its steps, and where it stopped.
     Show { id: String },
     Cancel { id: String },
+    /// Go on from the step a failed run stopped at: finished steps don't run again.
+    Retry { id: String },
+    /// Start over with the same events: every step runs again.
     Rerun { id: String },
     /// Wait for a run to finish.
     Wait {
@@ -323,6 +348,36 @@ pub enum ApiKeys {
     List,
     Create { name: String },
     Delete { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum Servers {
+    #[command(alias = "ls")]
+    List,
+    /// Make one; prints its address and first API key.
+    Create {
+        name: String,
+        /// Mark it as one that only an admin should change.
+        #[arg(long)]
+        protected: bool,
+    },
+    /// Change its name or whether it's protected.
+    Set {
+        /// Its id (`tsk_…`).
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        protected: Option<bool>,
+    },
+    /// Delete one with everything in it. It can't be brought back.
+    Delete { id: String },
+    /// Make another API key for one.
+    Key {
+        id: String,
+        #[arg(long, default_value = "cli")]
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -394,6 +449,44 @@ fn destination(m: &Value) -> String {
         }
     }
     m["queue"].as_str().map(|q| format!("queue {q}")).unwrap_or_else(|| s(&t["kind"]))
+}
+
+fn print_run(r: &Value) {
+    println!("{}  {}  {}  started {}", s(&r["id"]), s(&r["function_id"]), s(&r["status"]), time(&r["created_at"]));
+    for st in r["steps"].as_array().into_iter().flatten() {
+        println!(
+            "  {:<32} {:<8} {}{}",
+            st["name"].as_str().or(st["id"].as_str()).unwrap_or(""),
+            s(&st["op"]),
+            time(&st["at"]),
+            if st["kept"] == true { "  kept from the earlier run" } else { "" }
+        );
+    }
+    let stopped = &r["stopped"];
+    match stopped["at"].as_str() {
+        Some("step") => println!("stopped at step {} after {} tries", stopped["name"].as_str().or(stopped["id"].as_str()).unwrap_or(""), s(&stopped["tries"])),
+        Some("app") => match stopped["status"].as_u64() {
+            Some(code) => println!("stopped: the app answered {code}, {} tries", s(&stopped["tries"])),
+            None => println!("stopped: the app didn't answer, {} tries", s(&stopped["tries"])),
+        },
+        Some(_) => {
+            println!("stopped in the function's own code, after {} finished steps", s(&stopped["after"]));
+            if r["replaced_by"].is_null() {
+                println!("  if it stops there again when it goes on, start it over: roll tasks runs rerun {}", s(&r["id"]));
+            }
+        }
+        None => {}
+    }
+    for (k, says) in [("retry_of", "goes on from"), ("replaced_by", "replaced by")] {
+        if let Some(v) = r[k].as_str() {
+            println!("{says} {v}");
+        }
+    }
+    for k in ["output", "error"] {
+        if !r[k].is_null() {
+            println!("{k:<6} {}", r[k]);
+        }
+    }
 }
 
 fn print_messages(v: &Value) {
@@ -662,10 +755,17 @@ pub async fn run(api: &Api, cmd: Cmd, raw: bool) -> anyhow::Result<()> {
             }
             v
         }
-        Cmd::Sync { url } => {
-            let v = api.post("/apps", json!({ "url": url })).await?;
+        Cmd::Sync { url, app, moves } => {
+            // Somebody at a terminal is asked; a deploy that runs this goes on, as it moved if it did.
+            // Some CI gives its jobs a terminal.
+            let person = std::env::var_os("CI").is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stdout());
+            let moves = if moves { Some(true) } else { (person && url.is_some()).then_some(false) };
+            let v = api.post("/apps", json!({ "url": url, "id": app, "move": moves })).await?;
             if !raw {
                 println!("synced app {} ({} functions)", s(&v["id"]), v["functions"].as_array().map(Vec::len).unwrap_or(0));
+                if let Some(from) = v["moved_from"].as_str() {
+                    println!("moved from {from}");
+                }
                 return Ok(());
             }
             v
@@ -699,10 +799,11 @@ pub async fn run(api: &Api, cmd: Cmd, raw: bool) -> anyhow::Result<()> {
                             .map(|t| t["event"].as_str().or(t["cron"].as_str()).unwrap_or("").to_string())
                             .collect();
                         println!(
-                            "{:<28} {:<16} {:<7} {}",
+                            "{:<28} {:<16} {:<7} {:<20} {}",
                             s(&f["id"]),
                             s(&f["app_id"]),
                             if f["paused"] == true { "paused" } else { "" },
+                            f["last"]["status"].as_str().map(|st| format!("{st} {}", time(&f["last"]["at"]))).unwrap_or_else(|| "-".into()),
                             triggers.join(", ")
                         );
                     }
@@ -714,6 +815,18 @@ pub async fn run(api: &Api, cmd: Cmd, raw: bool) -> anyhow::Result<()> {
             Functions::Invoke { id, data, wait } => {
                 let body = json!({ "data": data.as_deref().map(json_or_text).unwrap_or(Value::Null), "wait": wait });
                 api.post(&format!("/functions/{}/invoke", enc(&id)), body).await?
+            }
+            Functions::Retry { id, limit } => {
+                let mut body = json!({});
+                if let Some(limit) = limit {
+                    body["limit"] = json!(limit);
+                }
+                let v = api.post(&format!("/functions/{}/retry", enc(&id)), body).await?;
+                if !raw {
+                    println!("{} runs go on from where they stopped{}", s(&v["retried"]), if v["more"] == true { ". Others are left: there are more than one call takes, or they run one at a time. Run it again" } else { "" });
+                    return Ok(());
+                }
+                v
             }
             Functions::Pause { id } => api.post(&format!("/functions/{}/pause", enc(&id)), json!({})).await?,
             Functions::Resume { id } => api.post(&format!("/functions/{}/resume", enc(&id)), json!({})).await?,
@@ -733,21 +846,13 @@ pub async fn run(api: &Api, cmd: Cmd, raw: bool) -> anyhow::Result<()> {
             Runs::Show { id } => {
                 let r = api.get(&format!("/runs/{id}")).await?;
                 if !raw {
-                    println!("{}  {}  {}  started {}", s(&r["id"]), s(&r["function_id"]), s(&r["status"]), time(&r["created_at"]));
-                    for st in r["steps"].as_array().into_iter().flatten() {
-                        println!("  {:<32} {:<8} {}", st["name"].as_str().or(st["id"].as_str()).unwrap_or(""), s(&st["op"]), time(&st["at"]));
-                    }
-                    if !r["output"].is_null() {
-                        println!("output {}", r["output"]);
-                    }
-                    if !r["error"].is_null() {
-                        println!("error  {}", r["error"]);
-                    }
+                    print_run(&r);
                     return Ok(());
                 }
                 r
             }
             Runs::Cancel { id } => api.post(&format!("/runs/{id}/cancel"), json!({})).await?,
+            Runs::Retry { id } => api.post(&format!("/runs/{id}/retry"), json!({})).await?,
             Runs::Rerun { id } => api.post(&format!("/runs/{id}/rerun"), json!({})).await?,
             Runs::Wait { id, timeout } => api.get(&format!("/runs/{id}/wait?timeout={}", enc(&timeout))).await?,
         },
@@ -784,6 +889,60 @@ pub async fn run(api: &Api, cmd: Cmd, raw: bool) -> anyhow::Result<()> {
                 return Ok(());
             }
         },
+        Cmd::Servers { cmd } => {
+            let roll = api.cell();
+            let key = async |id: &str, name: &str| -> anyhow::Result<Value> {
+                let base = if id == "default" { String::new() } else { format!("/t/{}", enc(id)) };
+                roll.post(&format!("{base}/v1/tasks/api-keys"), json!({ "name": name })).await
+            };
+            match cmd.unwrap_or(Servers::List) {
+                Servers::List => {
+                    let v = roll.get("/v1/tasks/servers").await?;
+                    if !raw {
+                        for t in v.as_array().into_iter().flatten() {
+                            println!("{:<30} {:<24} {:<10} {}{}", s(&t["id"]), s(&t["name"]), if t["protected"] == true { "protected" } else { "" }, roll.base, s(&t["path"]));
+                        }
+                        return Ok(());
+                    }
+                    v
+                }
+                Servers::Create { name, protected } => {
+                    let mut v = roll.post("/v1/tasks/servers", json!({ "name": name, "protected": protected })).await?;
+                    let id = s(&v["id"]);
+                    let made = key(&id, "cli").await.with_context(|| format!("{id} was made, but without a key: `roll tasks servers key {id}` makes one"))?;
+                    if !raw {
+                        println!("{id}  ROLL_TASKS_URL={}/t/{id}\n\n{}\n\nstore the key now: it isn't shown again", roll.base, s(&made["token"]));
+                        return Ok(());
+                    }
+                    v["token"] = made["token"].clone();
+                    v
+                }
+                Servers::Set { id, name, protected } => {
+                    if name.is_none() && protected.is_none() {
+                        bail!("say what to change: --name or --protected true|false");
+                    }
+                    let v = roll.call(Method::PATCH, &format!("/v1/tasks/servers/{}", enc(&id)), Some(json!({ "name": name, "protected": protected }))).await?;
+                    if !raw {
+                        println!("{id} is called {} and {}", s(&v["name"]), if v["protected"] == true { "is protected" } else { "isn't protected" });
+                        return Ok(());
+                    }
+                    v
+                }
+                Servers::Delete { id } => {
+                    roll.call(Method::DELETE, &format!("/v1/tasks/servers/{}", enc(&id)), None).await?;
+                    println!("deleted {id} and everything in it");
+                    return Ok(());
+                }
+                Servers::Key { id, name } => {
+                    let v = key(&id, &name).await?;
+                    if !raw {
+                        println!("{}  {}\n\n{}\n\nstore it now: it isn't shown again", s(&v["id"]), s(&v["name"]), s(&v["token"]));
+                        return Ok(());
+                    }
+                    v
+                }
+            }
+        }
         Cmd::Tenants { cmd } => {
             let admin = api.cell();
             match cmd.unwrap_or(Tenants::List) {

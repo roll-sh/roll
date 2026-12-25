@@ -4,7 +4,8 @@
 //! - `/v1/tasks/…` is the default tenant: a single-tenant deployment never sees the rest.
 //! - `/t/<tenant>/v1/tasks/…` is any other tenant. Its API takes only its own API keys (it has
 //!   no admin token), so a hosted tenant's API is never open.
-//! - `/_roll/tenants` manages tenants, with the node's admin token:
+//! - `/_roll/tenants` manages tenants, with the node's admin token (on a fleet, `/v1/tasks/servers`
+//!   does too: `servers`):
 //!   `GET` lists, `POST {"id"}` creates (and returns a first API key, `token`),
 //!   `DELETE /_roll/tenants/<id>` deletes with all its data, and
 //!   `POST /_roll/tenants/<id>/keys {"name"}` mints another key.
@@ -95,11 +96,22 @@ impl Cell {
         self.tenants.read().unwrap().keys().cloned().collect()
     }
 
+    /// The tenants the log has, whether or not their engines run.
+    #[cfg(feature = "fleet")]
+    pub(crate) fn stored(&self) -> Vec<String> {
+        self.log.tenant_ids()
+    }
+
+    /// Create a tenant without a key.
+    pub(crate) async fn add(&self, id: &str) -> anyhow::Result<Arc<Tasks>> {
+        let store = self.log.create_tenant(id).await?;
+        Ok(self.run(store).await?.tasks.clone())
+    }
+
     /// Create a tenant; returns its first API key.
     pub async fn create(&self, id: &str) -> anyhow::Result<String> {
-        let store = self.log.create_tenant(id).await?;
-        let rt = self.run(store).await?;
-        let (_, token) = rt.tasks.create_api_key("default").await?;
+        let tasks = self.add(id).await?;
+        let (_, token) = tasks.create_api_key("default").await?;
         info!(tenant = id, "tenant created");
         Ok(token)
     }
@@ -171,7 +183,7 @@ impl Cell {
 
     /// The node's admin: rolld's operator (`roll_auth::Operator`), or the default tenant's token.
     /// Without either configured, open unless the deployment requires credentials.
-    fn is_admin(&self, headers: &axum::http::HeaderMap, operator: bool) -> bool {
+    pub(crate) fn is_admin(&self, headers: &axum::http::HeaderMap, operator: bool) -> bool {
         if operator {
             return true;
         }
@@ -185,11 +197,11 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     error(StatusCode::UNAUTHORIZED, "the node's admin token is required")
 }
 
-fn error(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
@@ -246,7 +258,8 @@ async fn create(State(cell): S, op: Option<axum::Extension<roll_auth::Operator>>
     if !cell.is_admin(&headers, op.is_some()) {
         return unauthorized();
     }
-    if !valid_tenant_id(&b.id) {
+    // (A `tsk_…` is never chosen: `servers` makes it.)
+    if !valid_tenant_id(&b.id) || b.id.contains('_') {
         return error(StatusCode::BAD_REQUEST, "tenant ids are 1-63 of a-z, 0-9 and inner '-'");
     }
     let exists = || error(StatusCode::CONFLICT, format!("tenant {} already exists", b.id));
@@ -291,6 +304,6 @@ async fn new_key(State(cell): S, op: Option<axum::Extension<roll_auth::Operator>
     }
 }
 
-fn internal(e: anyhow::Error) -> Response {
+pub(crate) fn internal(e: anyhow::Error) -> Response {
     crate::engine::TaskError::Internal(e).into_response()
 }

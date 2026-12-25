@@ -13,15 +13,18 @@ use crate::db::{Database, DbConfig};
 use crate::gc::{self, GcStats};
 use crate::log::{LogConfig, Shipper};
 use crate::memory::{MemoryStats, MemtableBudget};
-use crate::manifest::{self, BaseLog, Manifest, Origin, SegRef, TableEntry};
+use crate::manifest::{self, BaseLog, Login, Manifest, Origin, SegRef, TableEntry, TableId};
 use crate::table::{Clock, Env, system_clock};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use pg_storage::Objects;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+/// How long [`Store::open`] waits for storage to take back an unload that failed.
+const REOPEN_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct StoreConfig {
@@ -202,13 +205,21 @@ impl Store {
         self.env.now_ms()
     }
 
-    /// Load a database (or return it if loaded).
+    /// Load a database (or return it if loaded: one an unload left closed takes writes again, or
+    /// it's an error).
     pub async fn open(&self, id: &str, cfg: DbConfig) -> Result<Arc<Database>> {
-        if let Some(db) = self.get(id) {
+        if let Some(db) = self.get(id).filter(|db| !db.is_closed()) {
             return Ok(db);
         }
         let _t = self.transitions.lock().await;
         if let Some(db) = self.get(id) {
+            if db.is_closed() {
+                // Not for as long as storage takes: every other database waits for this lock.
+                match tokio::time::timeout(REOPEN_WAIT, db.reopen()).await {
+                    Ok(r) => r?,
+                    Err(_) => bail!("database {id} is closing, and storage doesn't answer; retry"),
+                }
+            }
             return Ok(db);
         }
         let db = Database::open(self.env.clone(), self.shipper.clone(), id, cfg, self.cfg.memtable_db_bytes).await?;
@@ -242,23 +253,51 @@ impl Store {
         Ok(true)
     }
 
-    /// Ship buffered frames and rewrite a loaded database's manifest, so storage reflects it.
+    /// Ship buffered frames and rewrite a loaded database's manifest, so storage reflects it. One
+    /// another node opened since is stored as it is.
     async fn sync_to_storage(&self, id: &str) -> Result<()> {
-        match self.get(id) {
-            Some(db) => db.checkpoint().await,
-            None => Ok(()),
+        let Some(db) = self.get(id) else { return Ok(()) };
+        match db.checkpoint().await {
+            Err(e) if manifest::is_fenced(&e) => Ok(()),
+            r => r,
         }
+    }
+
+    /// Put away what a failed load left, so that the next one reads what's stored: written out, or
+    /// dropped if another node opened the database since. If it can't be written out though storage
+    /// takes the log and the manifest, the next load has every row from the log: each was logged
+    /// before memory had it, replayed or written. An error keeps it. Only the last look is limited
+    /// in time: the unload itself takes as long as storage does.
+    pub async fn clear(&self, id: &str) -> Result<()> {
+        let Err(error) = self.unload(id).await else { return Ok(()) };
+        let Some(db) = self.get(id) else { return Ok(()) };
+        // The log is retried until it's stored, for as long as that takes.
+        match tokio::time::timeout(REOPEN_WAIT, db.checkpoint()).await {
+            Err(_) => bail!("database {id} can't be written out, and storage doesn't answer; retry"),
+            Ok(Err(e)) if !manifest::is_fenced(&e) => return Err(e),
+            Ok(_) => {}
+        }
+        tracing::error!(db = id, error = %format!("{error:#}"), "flushing a nosql database failed; it's loaded from its log");
+        self.abandon(id).await;
+        Ok(())
     }
 
     /// Drop a database without writing anything (another node opened it since:
     /// [`Database::is_fenced`]; or its flush keeps failing and the log has it). `false` when it
     /// wasn't loaded.
     pub async fn abandon(&self, id: &str) -> bool {
-        let _t = self.transitions.lock().await;
         let Some(db) = self.get(id) else { return false };
+        let fenced = db.is_fenced();
+        // Before it stops hearing of stored segments: a manifest written after that would lead the
+        // next load past those it doesn't list.
+        db.retire().await;
+        let _t = self.transitions.lock().await;
+        if !self.get(id).is_some_and(|d| Arc::ptr_eq(&d, &db)) {
+            return false;
+        }
         db.forget();
         self.dbs.lock().remove(id);
-        tracing::warn!(db = id, fenced = db.is_fenced(), "nosql database dropped without writing");
+        tracing::warn!(db = id, fenced, "nosql database dropped without writing");
         true
     }
 
@@ -277,6 +316,19 @@ impl Store {
 
     /// Create `child` from `parent`'s state at `at_ms` (latest when `None`). Copies nothing.
     pub async fn branch(&self, parent: &str, child: &str, at_ms: Option<i64>) -> Result<()> {
+        self.branch_with(parent, child, at_ms, None, None).await
+    }
+
+    /// [`Store::branch`] with the contents of the tables in `keep` only (the schema, the roles).
+    /// Every other table starts empty: the child's first manifest already leaves its rows out, so
+    /// there is no moment, and nothing in the child's history, that has them.
+    pub async fn branch_structure(&self, parent: &str, child: &str, at_ms: Option<i64>, keep: &BTreeSet<TableId>) -> Result<()> {
+        self.branch_with(parent, child, at_ms, Some(keep), None).await
+    }
+
+    /// [`Store::branch`], or with `keep` [`Store::branch_structure`], that opens with `login`
+    /// whatever the parent's roles said then ([`Manifest::login`]).
+    pub async fn branch_with(&self, parent: &str, child: &str, at_ms: Option<i64>, keep: Option<&BTreeSet<TableId>>, login: Option<Login>) -> Result<()> {
         let _t = self.transitions.lock().await;
         let objects = self.objects();
         if manifest::read_manifest(objects, child).await?.is_some() {
@@ -285,9 +337,16 @@ impl Store {
         self.sync_to_storage(parent).await?;
         let Some(current) = manifest::read_manifest(objects, parent).await? else { bail!("database {parent} does not exist") };
         let mut m = based_on(objects, parent, &current, at_ms, child).await?;
+        if let Some(keep) = keep {
+            leave_out_rows(&mut m, &current, keep);
+        }
         m.origin = Some(Origin { parent: parent.to_string(), at_ms: at_ms.unwrap_or_else(|| self.now_ms()), restore: false });
         m.version = 1;
         m.written_ms = self.now_ms();
+        if keep.is_some() {
+            m.structure = Some(m.written_ms);
+        }
+        m.login = login.or(m.login);
         // Create-only: two branches racing for one id can't both be created.
         match manifest::swap_manifest(objects, child, &m, true, None).await {
             Err(e) if manifest::is_fenced(&e) => bail!("database {child} already exists"),
@@ -303,6 +362,12 @@ impl Store {
             self.branch(id, new, Some(at_ms)).await?;
             return Ok(None);
         }
+        self.restore_with(id, at_ms, None).await.map(Some)
+    }
+
+    /// Restore `id` in place to its state at `at_ms`, to open with `login` whatever its roles
+    /// said then ([`Manifest::login`]). The id the replaced state is archived under.
+    pub async fn restore_with(&self, id: &str, at_ms: i64, login: Option<Login>) -> Result<String> {
         let _t = self.transitions.lock().await;
         self.unload_locked(id).await?;
         let objects = self.objects();
@@ -325,10 +390,11 @@ impl Store {
         m.version = current.version + 1;
         m.written_ms = now;
         m.origin = Some(Origin { parent: archive.clone(), at_ms, restore: true });
+        m.login = login.or(m.login);
         // A claim like an open's: a node that had the database open can't write over this.
         m.fence = current.fence + 1;
         manifest::swap_manifest(objects, id, &m, true, Some(&read)).await?;
-        Ok(Some(archive))
+        Ok(archive)
     }
 
     /// Delete a database's manifests (control plane). Unloads it first.
@@ -361,17 +427,27 @@ impl Store {
         Ok(())
     }
 
-    /// Rewrite manifests that changed, and expire old history.
+    /// Rewrite manifests that changed, and expire old history. One that fails doesn't stop the others;
+    /// the first error is the answer.
     pub async fn write_manifests(&self, expire: bool) -> Result<()> {
+        let mut result = Ok(());
         for d in self.loaded() {
-            if expire {
-                d.expire_history().await?;
-            }
-            if d.is_dirty() {
-                d.write_manifest(false).await?;
+            let done = async {
+                if expire {
+                    d.expire_history().await?;
+                }
+                if d.is_dirty() {
+                    d.write_manifest(false).await?;
+                }
+                Ok(())
+            };
+            match done.await {
+                // Another node's now, and its history with it.
+                Err(e) if manifest::is_fenced(&e) => {}
+                r => result = result.and(r),
             }
         }
-        Ok(())
+        result
     }
 }
 
@@ -394,6 +470,24 @@ async fn maintenance_loop(weak: Weak<Store>, interval: Duration) {
                 tracing::warn!(error = %e, "nosql manifest write failed");
             }
         }
+    }
+}
+
+/// Empties every table of a new state but those in `keep`, as TRUNCATE leaves a table: no
+/// SSTables, and nothing of the source's log to replay. `current` is the source's manifest now: a
+/// table made after the version `m` starts from is only in there. `skip` names each as well,
+/// because a server from before `only` obeys that alone.
+fn leave_out_rows(m: &mut Manifest, current: &Manifest, keep: &BTreeSet<TableId>) {
+    let left_out: BTreeSet<TableId> = m.tables.keys().chain(current.tables.keys()).chain(&current.dropped).filter(|t| !keep.contains(t)).copied().collect();
+    for (_, e) in m.tables.iter_mut().filter(|(t, _)| !keep.contains(t)) {
+        *e = TableEntry { base_done: true, ..Default::default() };
+    }
+    for b in &mut m.bases {
+        b.skip.extend(&left_out);
+        b.only = Some(match b.only.take() {
+            Some(o) => o.intersection(keep).copied().collect(),
+            None => keep.clone(),
+        });
     }
 }
 
@@ -442,11 +536,14 @@ async fn based_on(objects: &Objects, source: &str, current: &Manifest, at_ms: Op
         until_ms: at_ms.unwrap_or(i64::MAX),
         flushed: v.tables.iter().map(|(t, e)| (*t, e.flushed_lsn)).collect(),
         skip: Default::default(),
+        only: None,
     });
     let tables: BTreeMap<_, _> = v.tables.iter().map(|(t, e)| (*t, TableEntry { sstables: e.sstables.clone(), flushed_lsn: 0, base_done: false, truncated_ms: e.truncated_ms })).collect();
     let mut m = Manifest::new(new_id);
     m.tables = tables;
     m.dropped = v.dropped.clone();
     m.bases = bases;
+    m.structure = v.structure;
+    m.login = v.login;
     Ok(m)
 }
