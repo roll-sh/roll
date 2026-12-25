@@ -1147,3 +1147,60 @@ fn no_plan_is_kept_for_a_value_estimated_elsewhere() {
     }
     assert_eq!((s.kept_plan_uses() - kept, s.generic_custom_uses() - custom), (0, 0));
 }
+
+/// A sub-select run for each row of the query around it asks the planner about its own nodes
+/// once, not once a row: as many EXPLAIN trees are built for 200 outer rows as for 20.
+#[test]
+fn a_sub_select_asks_its_plan_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "once");
+    for q in [
+        "CREATE TABLE o (id int PRIMARY KEY, x int, y int)",
+        "INSERT INTO o SELECT i, i % 40, i FROM generate_series(1, 200) i",
+        "CREATE TABLE t (id int PRIMARY KEY, a int, b int, s text, n numeric)",
+        "INSERT INTO t SELECT i, i % 37, i % 200 + 1, 's' || i % 11, i % 5 FROM generate_series(1, 8000) i",
+        "CREATE INDEX ON t (b)",
+        "CREATE TABLE u (id int PRIMARY KEY, a int, b int)",
+        "INSERT INTO u SELECT i, i % 41, i % 200 + 1 FROM generate_series(1, 8000) i",
+        "CREATE INDEX ON u (b)",
+        "VACUUM ANALYZE o",
+        "VACUUM ANALYZE t",
+        "VACUUM ANALYZE u",
+        "SET max_parallel_workers_per_gather = 0",
+    ] {
+        s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    let t = "FROM t WHERE t.b = o.y";
+    let u = "FROM u WHERE u.b = o.y";
+    let mut per_row = Vec::new();
+    for hashagg in ["on", "off"] {
+        s.query(&format!("SET enable_hashagg = {hashagg}")).unwrap();
+        for sub in [
+            format!("SELECT DISTINCT a, s {t}"),
+            format!("SELECT DISTINCT n {t}"),
+            format!("SELECT DISTINCT a {t} LIMIT 3"),
+            format!("SELECT DISTINCT a {t} ORDER BY a DESC LIMIT 3"),
+            format!("SELECT DISTINCT n, s {t} ORDER BY n"),
+            format!("SELECT a {t} UNION SELECT a {u}"),
+            format!("SELECT a {t} INTERSECT SELECT a {u}"),
+            format!("SELECT a {t} EXCEPT ALL SELECT a {u}"),
+            format!("SELECT a {t} EXCEPT SELECT a {u} ORDER BY 1 LIMIT 3"),
+            format!("SELECT a, s, count(*) {t} GROUP BY a, s"),
+            format!("SELECT a, count(DISTINCT s) {t} GROUP BY a"),
+            format!("SELECT a, s, count(*) {t} GROUP BY ROLLUP (a, s)"),
+            format!("SELECT a, s, count(*) {t} GROUP BY GROUPING SETS ((a), (s))"),
+        ] {
+            let mut run = |n: u32| {
+                let q = format!("SELECT sum((SELECT count(*) FROM ({sub}) s)) FROM o WHERE o.id <= {n}");
+                let before = pg_engine::sql::explain::levels_made();
+                one(&mut s, &q);
+                pg_engine::sql::explain::levels_made() - before
+            };
+            let (few, many) = (run(20), run(200));
+            if many > few + 20 {
+                per_row.push(format!("hashagg {hashagg}: {few} trees for 20 rows, {many} for 200: {sub}"));
+            }
+        }
+    }
+    assert!(per_row.is_empty(), "{}", per_row.join("\n"));
+}

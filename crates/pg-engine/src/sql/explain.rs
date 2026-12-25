@@ -5954,6 +5954,7 @@ impl Builder<'_, '_> {
 
     /// A query level (the statement, a CTE or a subquery): its root carries its InitPlans.
     fn level(&mut self, p: &Arc<Plan>) -> ExNode {
+        LEVELS_MADE.set(LEVELS_MADE.get() + 1);
         self.level_in(p, false)
     }
 
@@ -23117,6 +23118,16 @@ impl KeptSlot {
             *ctx.kept_level.borrow_mut() = Some(k);
         }
     }
+}
+
+thread_local! {
+    /// The query levels' trees this thread has built, for tests.
+    static LEVELS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `LEVELS_MADE`: a run builds as many however many rows its sub-selects run for.
+pub fn levels_made() -> u64 {
+    LEVELS_MADE.get()
 }
 
 /// Questions answered from a kept tree (`KeptLevel`), for tests.

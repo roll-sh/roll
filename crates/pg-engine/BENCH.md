@@ -38331,3 +38331,23 @@ The same binaries, client ms a query, best of 2, B/N/B/N, the machine shared:
 | running sum by partition, 300,000 rows | 288 / 246 | 269 / 242 |
 | the same, partitions descending | 314 / 315 | 289 / 302 |
 | `array_agg` over 50 preceding, 40,000 rows | 114 / 107 | 117 / 116 |
+
+## Sub-selects ask the planner about their own nodes once (cand/a368-1, 2026-12-25)
+
+Plain dist, base b209ce5fba, lane C, serial, 5,000 outer rows over 500 keys, 40 rows a run; ms, the least of three; foreign
+load 0.9 cores. User instructions B/N/N/B: `in distinct` -41.2%, `exists except` -31.6%; the shapes with none of these
+nodes (count distinct, order limit, group per row, distinct on, union all) within 0.0%.
+
+| correlated sub-select | 18.6 | base | now |
+|---|---|---|---|
+| count(*) over DISTINCT of two columns | 126 | 612 | 224 |
+| IN (SELECT DISTINCT ..) | 24 | 568 | 223 |
+| IN (SELECT DISTINCT .. LIMIT 5) | 23 | 586 | 211 |
+| IN (.. INTERSECT ..) | 41 | 1050 | 393 |
+| EXISTS (.. UNION ..) | 251 | 164 | 80 |
+| EXISTS (.. EXCEPT ..) | 267 | 81 | 40 |
+| GROUP BY two keys | 128 | 49 | 31 |
+| GROUP BY ROLLUP | 157 | 69 | 35 |
+
+The five of the full suite's slow list, 18.6 / base / now: classes-1798180002/0 18 / 178 / 14; dml-1798180202/143 32 / 2532 /
+432; dml-1798180207/204 24 / 2920 / 1639; classes-1798180007/123 and dml-1798180203/242 have other causes (plans).

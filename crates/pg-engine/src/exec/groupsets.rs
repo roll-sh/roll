@@ -118,7 +118,7 @@ impl GroupingSetsNode {
         self.colls = nondeterministic_keys(&self.groups, ctx);
         let ordered = self.aggs.iter().any(|a| a.distinct || !a.order_by.is_empty());
         if !ordered && crate::sql::paths::Gucs::read(ctx).hashagg {
-            let (sorted, width) = crate::sql::explain::sets_strategy(&self.plan, ctx);
+            let (sorted, width) = super::pghash::sets_strategy(&self.plan, ctx);
             if !sorted {
                 return Ok(State::Hashed(Box::new(self.hashed(input, width, ctx)?)));
             }
@@ -234,7 +234,7 @@ impl GroupingSetsNode {
     /// all counted together from the first group.
     fn hashed(&self, input: BoxNode, width: f64, ctx: &ExecCtx) -> Result<Hashed> {
         let ng = self.groups.len();
-        let (est, red) = crate::sql::explain::sets_tables(&self.plan_in, &self.groups, &self.sets, ctx);
+        let (est, red) = super::pghash::sets_tables(&self.plan, &self.plan_in, &self.groups, &self.sets, ctx);
         let (num_trans, trans_space) = crate::sql::paths::parallel::agg_transitions(&self.aggs);
         let order = hashed_sets_order(&self.sets);
         let sizing = AggSizing {

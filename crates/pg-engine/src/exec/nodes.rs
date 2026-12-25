@@ -6091,7 +6091,7 @@ fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
     let Plan::Distinct { input: below, on: None, nondet, .. } = &**input else { return None };
     let types = row_types(below);
     // (Values a nondeterministic collation finds equal differ as much as `1.0` and `1.00`.)
-    if (nondet.is_empty() && types.iter().all(equal_is_identical)) || !crate::sql::explain::sort_is_unique(plan, ctx) {
+    if (nondet.is_empty() && types.iter().all(equal_is_identical)) || !super::pghash::sort_is_unique(plan, ctx) {
         return None;
     }
     let mut all = keys.clone();
@@ -6585,7 +6585,7 @@ impl Node for DistinctNode {
             // one kept is the first of its run in that order, so all rows are sorted first.)
             // (Over the ORDER BY's own Sort: in its order, whatever an estimate of the DISTINCT
             // alone makes of it.)
-            } else if let Some(cols) = if matches!(&*input, Plan::Sort { .. }) { Some(Vec::new()) } else { crate::sql::explain::distinct_order(&plan, ctx) } {
+            } else if let Some(cols) = if matches!(&*input, Plan::Sort { .. }) { Some(Vec::new()) } else { super::pghash::distinct_order(&plan, ctx) } {
                 let ties = !self.nondet.is_empty() || row_types(&input).iter().any(|t| !equal_is_identical(t));
                 let mut seen: HashMap<Row, ()> = HashMap::default();
                 let mut out: Vec<Row> = Vec::new();
@@ -6692,7 +6692,7 @@ impl UniqueNode {
         let noted = ctx.agg_estimates.borrow().get(&(Arc::as_ptr(plan) as usize)).cloned();
         let cols = match noted.as_ref().and_then(|e| e.sorted.as_ref()) {
             Some(s) => s.iter().map(|k| k.0).collect(),
-            None => match crate::sql::explain::distinct_order(plan, ctx) {
+            None => match super::pghash::distinct_order(plan, ctx) {
                 Some(cols) => cols,
                 None => return Ok(None),
             },
@@ -6730,14 +6730,7 @@ impl UniqueNode {
         let below = match &noted {
             Some(e) if e.incr > 0 => Some(e.incr),
             Some(e) => e.presort.as_ref().map(|_| 0),
-            None => {
-                let e = crate::sql::explain::estimate(plan, ctx);
-                match e.input_type {
-                    "Sort" => Some(0),
-                    "Incremental Sort" => Some(e.input_presorted),
-                    _ => None,
-                }
-            }
+            None => super::pghash::distinct_sort(plan, ctx),
         };
         let counted = ctx.instrumented().then(|| shown_key(input));
         let early = noted.as_ref().is_some_and(|e| e.under_limit);
@@ -6939,7 +6932,7 @@ impl SortedSetOpNode {
     #[inline(never)]
     fn start(&mut self, ctx: &ExecCtx) -> Result<()> {
         let (mut first, mut second) = (self.first.take().unwrap(), self.second.take().unwrap());
-        self.swapped = self.kind == SetOpKind::Intersect && crate::sql::explain::setop_shape(&first, &second, true, ctx).0;
+        self.swapped = self.kind == SetOpKind::Intersect && super::pghash::setop_shape(&first, &second, true, ctx).0;
         if self.swapped {
             std::mem::swap(&mut first, &mut second);
         }
@@ -7359,7 +7352,7 @@ impl SetOpNode {
     fn hashed_groups(&self, first: &Arc<Plan>, second: &Arc<Plan>, ctx: &ExecCtx) -> Result<Vec<(Row, usize)>> {
         let colls = self.key_norms(ctx);
         let key = |r: &Row| -> Row { super::agg::group_key(r, &colls) };
-        let est = crate::sql::explain::setop_shape(&self.left, &self.right, self.kind == SetOpKind::Intersect, ctx).1;
+        let est = super::pghash::setop_shape(&self.left, &self.right, self.kind == SetOpKind::Intersect, ctx).1;
         let mut table = HashedSetOp::new(est, ctx);
         let mut n = 0usize;
         super::for_rows(first, ctx, |node| {
@@ -7429,7 +7422,7 @@ impl SetOpNode {
             // generate_nonunion_paths) being empty, the other one is never read (nor what
             // evaluating it would raise).
             let swapped = self.kind == SetOpKind::Intersect
-                && crate::sql::explain::setop_shape(&self.left, &self.right, true, ctx).0;
+                && super::pghash::setop_shape(&self.left, &self.right, true, ctx).0;
             let (first, second) = if swapped { (&self.right, &self.left) } else { (&self.left, &self.right) };
             // (What `SortedSetOpNode` leaves to this node, composites and a SQL function's
             // statement: a hashed one's inputs are read into its table as they come.)
@@ -7511,7 +7504,7 @@ impl SetOpNode {
                 // read first, in its Sort's order.)
                 if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ()) {
                     let intersect = self.kind == SetOpKind::Intersect;
-                    let swapped = intersect && crate::sql::explain::setop_shape(&self.left, &self.right, true, ctx).0;
+                    let swapped = intersect && super::pghash::setop_shape(&self.left, &self.right, true, ctx).0;
                     let (first, second) = if swapped { (right, left) } else { (left, right) };
                     let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
                     let mut second = second.into_iter();
@@ -7579,7 +7572,7 @@ impl SetOpNode {
         ctx: &ExecCtx,
     ) -> Result<Vec<Row>> {
         let intersect = self.kind == SetOpKind::Intersect;
-        let (swapped, est) = crate::sql::explain::setop_shape(&self.left, &self.right, intersect, ctx);
+        let (swapped, est) = super::pghash::setop_shape(&self.left, &self.right, intersect, ctx);
         let (left, right, lplan) = if swapped {
             (right, left, &self.right)
         } else {

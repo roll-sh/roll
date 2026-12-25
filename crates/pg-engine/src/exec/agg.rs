@@ -3118,17 +3118,17 @@ impl AggNode {
         *self.split.get_or_init(|| {
             self.aggs.iter().any(|a| a.user.as_ref().is_some_and(|u| u.combine.is_some()))
                 && self.sets.is_none()
-                && self.plan.as_ref().is_some_and(|p| crate::sql::explain::agg_split(p, ctx))
+                && self.plan.as_ref().is_some_and(|p| super::pghash::agg_split(p, ctx))
         })
     }
 
     /// The keys that group nothing more (EXPLAIN's redundant keys), per key.
     fn redundant_keys(&self, ctx: &ExecCtx) -> Vec<bool> {
         let n = self.groups.len();
-        match self.plan.as_deref() {
-            Some(crate::sql::plan::Plan::Agg { input, groups, sets, .. }) if n >= 2 && groups.len() == n => {
-                let r = crate::sql::explain::agg_redundant_keys(input, groups, sets.as_deref(), ctx);
-                if r.len() == n { r } else { vec![false; n] }
+        match &self.plan {
+            Some(p) if n >= 2 && matches!(&**p, crate::sql::plan::Plan::Agg { groups, .. } if groups.len() == n) => {
+                let r = super::pghash::redundant_keys(p, ctx);
+                if r.len() == n { r.to_vec() } else { vec![false; n] }
             }
             _ => vec![false; n],
         }
@@ -4420,7 +4420,7 @@ impl AggNode {
         // (Sorted too when hashed aggregation is off.)
         if ordered
             || !crate::sql::paths::Gucs::read(ctx).hashagg
-            || self.plan.as_ref().is_some_and(|p| crate::sql::explain::sets_sorted(p, ctx))
+            || self.plan.as_ref().is_some_and(|p| super::pghash::sets_sorted(p, ctx))
         {
             self.sorted_sets(&sets, rows, fulls, &colls, ctx)
         } else {
@@ -4486,9 +4486,11 @@ impl AggNode {
             Some(crate::sql::plan::Plan::Agg { input, .. }) => Some(input.clone()),
             _ => None,
         };
-        let estimates = input
+        let estimates = self
+            .plan
             .as_ref()
-            .map(|i| crate::sql::explain::set_group_estimates(i, &self.groups, sets, ctx));
+            .zip(input.as_ref())
+            .map(|(p, i)| super::pghash::set_group_estimates(p, i, &self.groups, sets, ctx));
         // (The empty sets' sorted phase first, then the hash tables in rollup order, each
         // keyed by its columns in that order.)
         let mut order: Vec<(usize, Vec<usize>)> =
@@ -5230,7 +5232,7 @@ impl AggNode {
         if leaf_tuples(plan_in, ctx).is_some_and(|t| t * 56.0 <= wm) {
             return false;
         }
-        crate::sql::explain::estimate(plan_in, ctx).rows * 56.0 > wm
+        super::pghash::input_rows(plan_in, ctx) * 56.0 > wm
     }
 
     /// Whether a hashed grouping's groups may pass work_mem: its estimated groups' entries

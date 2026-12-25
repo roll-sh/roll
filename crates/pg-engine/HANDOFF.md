@@ -48978,3 +48978,31 @@ With it: SET ROLE and SET SESSION AUTHORIZATION in functions and procedures; a s
 NOTICE when stored and a WARNING at login, which goes on (the login failed); settings of ALTER ROLE / DATABASE apply the
 most specific first. Test: `tests/acting_role.rs`, 2,471 lines recorded from 18.6, with logins and startup parameters.
 Open until a367-58b: inside a LANGUAGE sql definer function the role in force is still the caller's.
+
+**Rows find their partition, and domains their tables, under the locks 18.6 takes** (a364-62b, 2026-12-25). An INSERT, COPY
+or moved row that waited while its partition was detached went into the detached table; dropped, it ended in XX000.
+`dml::route_row` is ExecFindPartition now: a partitioned table on a row's way is locked as the first row comes to it, and
+only then are its partitions looked at (`lock_router`; `RoutesNow` has what changed since the statement was bound). Reads
+and changes lock the partitioned tables between, each before what is under it, and FOR UPDATE's mode goes for the members
+(`Perms::add_plan_locks`); MERGE locks the partitions it reads, not all.
+ALTER DOMAIN's CHECK, NOT NULL and VALIDATE lock every table and materialized view with a column of the domain (SHARE,
+`Ddl::domain_locked`) and then check them: another session's row went in unchecked beside a validated constraint.
+An index's entry never makes a REPEATABLE READ transaction fail (`Database::overtaken`, the one check of COMMIT, PREPARE
+TRANSACTION and a rewrite): the row's own key tells whether it changed. DECLARE CURSOR outside a block is refused (25P01)
+before it waits for partitions. Stricter than 18.6, on purpose: it stores a value the new domain constraint forbids through
+a partitioned table or a PL/pgSQL variable made before the wait, and validates beside a column added meanwhile; here 23514.
+Open: the extended protocol locks nothing at Parse and Bind (18.6 does, and plans at Bind).
+
+## Sub-selects ask the planner about their own nodes once (agent 368, cand/a368-1, 2026-12-25)
+
+A DISTINCT, a set operation and a grouping take their form (sorted or hashed, its order, its table's size) from an EXPLAIN tree
+of their plan node, and built it at every open: a correlated sub-select's for each outer row, one or two trees a run
+(40-50% of such a query), and a kept plan's at every execution. `presorted_keys` and `sort_elided` kept theirs. Now all
+of them do: `exec/pghash.rs` `kept`, by plan node (held weakly) and settings generation, not while estimates are
+unsettled; also the answer "no" of `note_limit_distinct`, a set operation's form under the ORDER BY above it, a grouping's
+redundant keys and the grouping sets' estimates. An estimate a node makes as it opens goes through it.
+`explain::levels_made` counts the trees a thread builds: `kept_plans::a_sub_select_asks_its_plan_once` runs 13 shapes, with
+and without enable_hashagg, over 20 and 200 outer rows and wants as many trees (without `kept` it fails). Golden
+`a368_sub_select_once`. No plan changes (app.py's 50 and lat.py's 7 queries identical). Numbers: BENCH, same title.
+Left: a DISTINCT, a set operation or a grouping with keys still can't rescan (`Node::rescan`): opened again per outer row; `x IN
+(SELECT DISTINCT ..)` runs per row where 18.6 joins (9x). A grouping's `agg_estimate` is kept for one statement only.
