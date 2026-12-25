@@ -789,7 +789,17 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
     for _ in 0..d.u64()? {
         let k = d.bytes()?.to_vec();
         let xid = d.u64()?;
-        db.locks.set_key_holder(&k, id, super::locks::KeyHolder { holder: id, xid, token: None, row: None, row_key: None });
+        db.locks.set_key_holder(&k, id, super::locks::KeyHolder { holder: id, xid, token: None, row: None, stored: None, row_key: None });
+    }
+    // Its rows' entries in exclusion constraints, which others' checks wait for. (They saw none after a
+    // restart: a conflicting row went in.)
+    let entries: Vec<super::LockKey> = t.locks_held.keys().map(|(k, _)| k.clone()).filter(|k| super::locks::excl_entry_of(k.as_slice()).is_some()).collect();
+    for k in entries {
+        let Some((con, row)) = super::locks::excl_entry_of(k.as_slice()) else { continue };
+        if let Some((_, Some(stored))) = t.get_latest(row)? {
+            let kh = super::locks::KeyHolder { holder: id, xid: info.xid, token: None, row: None, stored: Some(stored), row_key: Some(row.to_vec()) };
+            db.locks.add_excl_entry(con, k.as_slice(), row, id, kh);
+        }
     }
     db.locks.transfer(id, id);
     let mut ddl = None;
