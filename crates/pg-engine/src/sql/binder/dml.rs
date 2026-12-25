@@ -2863,7 +2863,7 @@ impl Binder<'_, '_> {
         self.rls_sys = trel.sys_col;
         if rls && let Some(q) = self.rls_using(t, super::rls::SELECT)? {
             // Rows the user can't see never match.
-            tp = super::optimize::add_filter(&self.cat, tp, q);
+            tp = super::optimize::add_rls_filter(&self.cat, tp, q);
         }
         let nt = super::optimize::width(&tp);
         let trel = Scope { rels: vec![trel] }.shifted(off).rels.pop().unwrap();

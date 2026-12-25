@@ -38351,3 +38351,23 @@ nodes (count distinct, order limit, group per row, distinct on, union all) withi
 
 The five of the full suite's slow list, 18.6 / base / now: classes-1798180002/0 18 / 178 / 14; dml-1798180202/143 32 / 2532 /
 432; dml-1798180207/204 24 / 2920 / 1639; classes-1798180007/123 and dml-1798180203/242 have other causes (plans).
+
+## Quals are checked in 18.6's order (cand/a368-2, 2026-12-25)
+
+Plain dist, base 39426d0719, lane C, serial, three tables of 300 to 400 rows; the dear qual written before the cheap one; ms, the least
+of three; foreign load 1.0 cores.
+
+| query | 18.6 | base | now |
+|---|---|---|---|
+| key join + NOT IN (correlated), nested loops only | 26 | > 6000 | 241 |
+| range join + NOT IN | 14 | > 6000 | 111 |
+| key join + scalar sub-select, nested loops only | 29 | 62 | 50 |
+| hash join, NOT IN, a cheap qual | 9.6 | 238 | 54 |
+| hash join, scalar sub-select, a cheap qual | 7.8 | 34 | 21 |
+| LEFT JOIN, both in its filter | 6.5 | 34 | 22 |
+| HAVING, both | 0.8 | 44 | 7.3 |
+| DELETE USING, both | 1.3 | 37 | 7.4 |
+
+The slow list, 18.6 / base / now: dml-1798180203/242 139 / 9044 / 1205; dml-1798180207/204 23 / 1851 / 79; dml-1798180202/143 29 / 466 /
+299; the two `classes` as before. app.py's 50 queries: plans and rows the same; 12 counted, instructions within 1.0% (0.6 M a run) and 0.3%.
+What is left of the 241 ms: a SubPlan's filtered Seq Scan makes and checks its rows one at a time (91% of it).

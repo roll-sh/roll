@@ -49122,3 +49122,20 @@ part of PL/pgSQL's plan keys). AFTER events and deferred rechecks remember the r
 are checked at once if the caller may read both tables, else each is looked up as the owner (RI_Initial_Check). Golden
 `a369_foreign_key_owner`. Differs on purpose: 18.6 keeps a plan made without FORCE for the owner's next statement of the same
 function, so their policies are skipped there too; ours are not.
+
+## Quals are checked in 18.6's order (agent 368, cand/a368-2, 2026-12-25)
+
+order_qual_clauses was there for scans only. A nested loop sorted its quals by a cost that left sub-selects out, so the sub-select
+ran first, for every pair of rows; hash and merge joins, the filter over an outer join, HAVING and a scan a join passes
+values to kept the order written. `optimize::order_qual_clauses` now orders all of them: cost_qual_eval's cost, a SubPlan's
+run and a function's COST counted, stable; under row security a cheap leakproof qual first (18.6's level 0), not in a HAVING.
+**Results change, to 18.6's**: `ON a.d = b.d WHERE 10 / (a.id - b.id) > 0 AND a.id < b.id`, `HAVING 10 / (count(*) - 6) > 0 AND
+count(*) <> 6` were 22012 here and rows there. COALESCE counts as leaky (contain_leaked_vars doesn't know it): it is no longer
+pushed below a security barrier view. MERGE's policy quals are marked as such (`add_rls_filter`).
+**A policy's quals stay first in their scan** (`order_scan_quals`): sorted by cost with the join's, `1 / (CASE WHEN r.hidden ..)`
+moved into the inner scan ran before a policy that calls a function, and its error told of hidden rows. No row test sees
+that: the golden has it, and `~/.cache/a368/h/leak.py` runs 145 statements over 5 kinds of secured relation, 4 join settings, 6
+ways to run them against an expression that fails on a hidden row (0 of 2,510; 16 of 1,300 without the rule).
+Golden `a368_qual_order`. Plans: only the quals' order.
+Left: 18.6 moves a join clause with a sub-select or a user function into the inner index scan too; here it stays the join's
+filter, costed on fewer rows, so ours takes some nested loops 18.6 hashes. Two sub-selects of one scan's WHERE cost the same.

@@ -2753,10 +2753,15 @@ impl Binder<'_, '_> {
                 };
             }
             if let Some(h) = having.take() {
-                plan = Plan::Filter {
-                    input: Arc::new(plan),
-                    pred: h,
+                // (create_agg_plan's order_qual_clauses; a stored definition keeps its own.)
+                let pred = if self.deparse {
+                    h
+                } else {
+                    let mut parts = Vec::new();
+                    optimize::conjuncts(h, &mut parts);
+                    optimize::and_all(optimize::order_qual_clauses(parts, None, self.ctx)).expect("a HAVING clause")
                 };
+                plan = Plan::Filter { input: Arc::new(plan), pred };
             }
         }
 

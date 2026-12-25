@@ -262,6 +262,8 @@ fn leaks(cat: &Catalog, e: &Expr) -> bool {
             }
         }
         Expr::Subquery(_) => leak = true,
+        // (No node contain_leaked_vars_walker knows: taken for a leaky one.)
+        Expr::Coalesce(..) => leak = true,
         Expr::Cast(inner, from, to, _)
             if from.without_typmod() != to.without_typmod()
                 && !(from.is_string() && to.is_string())
@@ -272,6 +274,81 @@ fn leaks(cat: &Catalog, e: &Expr) -> bool {
         _ => {}
     });
     leak
+}
+
+/// Whether scan filter `f` holds one of the statement's row-level security quals: the other
+/// quals of the query level its relation is in sit at a higher security level.
+pub(crate) fn holds_security_quals(f: &Expr) -> bool {
+    let mut parts = Vec::new();
+    QUERY_RLS.get() && {
+        conjuncts(f.clone(), &mut parts);
+        LEVEL0_QUALS.with_borrow(|l| parts.iter().any(|p| l.iter().any(|q| q.same_as(p))))
+    }
+}
+
+/// Whether a relation of join tree `p` has row-level security quals (its level's
+/// qual_security_level).
+pub(crate) fn level_secured(p: &Plan) -> bool {
+    match p {
+        Plan::Scan(s) => s.filter.as_ref().is_some_and(holds_security_quals),
+        Plan::Join { left, right, .. } => level_secured(left) || level_secured(right),
+        Plan::Filter { input, .. } | Plan::Project { input, .. } => level_secured(input),
+        Plan::Append { inputs, .. } => inputs.iter().any(|i| level_secured(i)),
+        _ => false,
+    }
+}
+
+/// order_qual_clauses: the quals of a join, of the filter over an outer join, of a scan
+/// (`order_scan_quals`) or of a HAVING in the order they are checked, cheapest first, stable. A
+/// SubPlan costs a run of its plan for each row (cost_qual_eval), so it is checked on the rows
+/// the others leave. `secured`: whether a relation of their query level has security quals, so
+/// a cheap leakproof one goes before the others whatever these cost; None: a HAVING's, which
+/// are no RestrictInfos (no level, no pseudoconstant). No security qual may be among them: a
+/// policy's are its relation's scan's.
+pub(crate) fn order_qual_clauses(quals: Vec<Expr>, secured: Option<bool>, ctx: &crate::exec::ExecCtx) -> Vec<Expr> {
+    if quals.len() < 2 {
+        return quals;
+    }
+    let cat = ctx.catalog();
+    let mut keyed: Vec<(bool, f64, Expr)> = quals
+        .into_iter()
+        .map(|q| {
+            let (mut sub, mut user) = (false, 0.0);
+            q.walk(&mut |x| match x {
+                Expr::Subquery(s) => sub |= s.call.is_none(),
+                // (A user function's call: its COST, not one operator.)
+                Expr::Call(d, ..) => {
+                    if let Some(f) = cat.functions.get(&d.oid).filter(|f| f.cost > 0.0) {
+                        user += f.cost as f64 - 1.0;
+                    }
+                }
+                _ => {}
+            });
+            let run = if sub { crate::sql::explain::subplan_costs(std::slice::from_ref(&q), ctx).1 } else { 0.0 };
+            let cost = match secured.is_some() && pseudo_constant(&q) {
+                true => 0.0,
+                false => crate::sql::costs::qual_cost(&q) + user * crate::sql::costs::CPU_OPERATOR_COST + run,
+            };
+            let above = secured == Some(true) && (cost >= 10.0 * crate::sql::costs::CPU_OPERATOR_COST || leaks(&cat, &q));
+            (above, cost, q)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    keyed.into_iter().map(|k| k.2).collect()
+}
+
+/// The quals of a scan a join passes values to, its own and the join's, in the order they are
+/// checked (create_scan_plan's order_qual_clauses). In a statement with row-level security its
+/// own come first, as `order_security_quals` left them: a policy's may cost more than the
+/// join's, which must not see a row it hides (`1 / r.x` tells of one by its error).
+pub(crate) fn order_scan_quals(own: Vec<Expr>, joins: Vec<Expr>, secured: bool, ctx: &crate::exec::ExecCtx) -> Vec<Expr> {
+    let mut all = own;
+    if QUERY_RLS.get() && !all.is_empty() {
+        all.extend(order_qual_clauses(joins, Some(secured), ctx));
+        return all;
+    }
+    all.extend(joins);
+    order_qual_clauses(all, Some(secured), ctx)
 }
 
 /// Order a scan's quals as order_qual_clauses does: by security level (row-level security
@@ -319,10 +396,18 @@ fn order_security_quals(cat: &Catalog, first: Vec<Expr>, rest: Vec<Expr>) -> Vec
             (true, c, level0(&e, c), e)
         })
         .collect();
-    for e in rest {
-        let c = cost(&e);
+    // (The cheap leakproof ones of `rest` first: at the first level too.)
+    let mut rest: Vec<(bool, f64, Expr)> = rest
+        .into_iter()
+        .map(|e| {
+            let c = cost(&e);
+            (!cheap_proof(&e, c), c, e)
+        })
+        .collect();
+    rest.sort_by_key(|r| r.0);
+    for (above, c, e) in rest {
         let mut j = out.len();
-        if cheap_proof(&e, c) {
+        if !above {
             while j > 0 && out[j - 1].0 && (out[j - 1].1 > c || !out[j - 1].2) {
                 j -= 1;
             }
