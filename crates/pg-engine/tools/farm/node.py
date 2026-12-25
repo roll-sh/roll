@@ -5,8 +5,10 @@
     node.py status                                    one JSON line: alive, what runs, the counts of the last hour
     node.py stop                                      ends the one that runs, and its servers
 
-Laid out under ~/farm: pg/ (18.6 with its libraries, see bundle.sh), eng/<commit>/<kind>, tools/ (this directory's
-parent). It writes out/finds.jsonl (a line a difference, with the machine, the build and the time) and out/runs.jsonl
+Laid out under FARM_DIR (~/farm): pg/ (18.6 with its libraries, bundle.sh makes it), eng/<commit>/<kind>, tools/ (this
+directory's parent, or a link to it). Data: FARM_TMP (/tmp/farm). Ports: FARM_PORT (6000) for 18.6 and the next FARM_SHARDS
+(5) for the engines. FARM_TURN (240) seconds a turn. It ends by itself when the disk has less than FARM_MIN_FREE_GB (0) free,
+or its data and output pass FARM_MAX_GB (0: no limit). It writes out/finds.jsonl (a line a difference, with the machine, the build and the time) and out/runs.jsonl
 (a line a shard's turn: area, seed, seconds, counts). collect.py on the other side fetches and empties both.
 
 18.6 is one server for all shards; every shard has an engine of its own, so what ends a server or stalls it has one
@@ -15,14 +17,16 @@ has died, every ENGINE_AGE seconds, and when its memory or data pass a limit.
 """
 import collections, json, os, random, re, shutil, signal, subprocess as sp, sys, threading, time
 
-FARM = os.path.expanduser("~/farm")
-TOOLS, OUT, TMP = FARM + "/tools", FARM + "/out", "/tmp/farm"
-PG_PORT, SHARDS = 6000, int(os.environ.get("FARM_SHARDS", 5))
+FARM = os.path.realpath(os.environ.get("FARM_DIR") or os.path.expanduser("~/farm"))
+TOOLS, OUT, TMP = FARM + "/tools", FARM + "/out", os.environ.get("FARM_TMP", "/tmp/farm")
+MIN_FREE_GB, MAX_GB = float(os.environ.get("FARM_MIN_FREE_GB", 0)), float(os.environ.get("FARM_MAX_GB", 0))
+PG_PORT, SHARDS = int(os.environ.get("FARM_PORT", 6000)), int(os.environ.get("FARM_SHARDS", 5))
 TURN, ENGINE_AGE, MAX_RSS_MB, MAX_DATA_MB = int(os.environ.get("FARM_TURN", 240)), 3600, 2600, 250
 # How often an area comes up. (The sets with one answer a build run once, see ONCE.)
 AREAS = {"classes": 4, "constructs": 5, "dml": 4, "passed": 3, "nested": 3, "joins": 3, "wide": 4, "ctes": 2, "kept": 4,
-         "types": 6, "nodes": 5, "ddl": 3, "beside": 4, "unique": 1}
-ONCE = ["policies"]
+         "types": 6, "nodes": 5, "ddl": 3, "beside": 4, "unique": 1,
+         "writers": 3}
+ONCE = ["policies"]  # (On machine 1, or where FARM_ONCE is set.)
 ENV = {**os.environ, "ICU_DATA": FARM + "/pg/icu/78.1", "LANG": "C", "PYTHONDONTWRITEBYTECODE": "1", "PATH": FARM + "/pg/bin:" + os.environ["PATH"],
        "RANDOM_QUERIES_PG": str(PG_PORT)}
 lock = threading.Lock()
@@ -69,6 +73,14 @@ def tail(path, n=4000):
         return ""
 
 
+def taken(log):
+    """Whether a server didn't start because its port is taken: any client's outgoing connection may have it for a while."""
+    if not re.search("address( already)? in use", tail(log), re.I):
+        return False
+    time.sleep(5)
+    return True
+
+
 def megabytes(path):
     n = 0
     for d, _, fs in os.walk(path):
@@ -80,13 +92,27 @@ def megabytes(path):
     return n >> 20
 
 
+def room():
+    """Why the disk doesn't allow more, or None."""
+    v = os.statvfs(TMP)
+    free = v.f_bavail * v.f_frsize / 1e9
+    if free < MIN_FREE_GB:
+        return f"ended: {free:.0f} GB free, under {MIN_FREE_GB:.0f}"
+    used = (megabytes(TMP) + megabytes(OUT)) / 1000 if MAX_GB else 0
+    if used > MAX_GB:
+        return f"ended: {used:.1f} GB of data and output, over {MAX_GB:.0f}"
+
+
 class Postgres:
     p, read = None, 0
+
+    def log(s):
+        return TMP + "/pg.log"
 
     def crashes(s):
         """18.6's own: a backend that ended by a signal takes every connection with it, and the server goes on. Its log names
         the statement."""
-        with open(FARM + "/pg.log", errors="replace") as f:
+        with open(s.log(), errors="replace") as f:
             f.seek(s.read)
             new = f.read()
             s.read = f.tell()
@@ -99,24 +125,28 @@ class Postgres:
         if s.p and s.p.poll() is None:
             return
         if s.p:
-            note("finds.jsonl", bucket="pg-died", log=tail(FARM + "/pg.log"))
+            note("finds.jsonl", bucket="pg-died", log=tail(s.log()))
         d = TMP + "/pg"
         shutil.rmtree(d, ignore_errors=True)
         sp.run([FARM + "/pg/bin/initdb", "-D", d, "-U", "postgres", "-A", "trust", "--locale=C", "--encoding=UTF8", "--no-sync"], env=ENV, check=True, stdout=sp.DEVNULL)
         conf = dict(port=PG_PORT, listen_addresses="127.0.0.1", unix_socket_directories="", autovacuum="off", fsync="off", max_wal_size="256MB", dynamic_shared_memory_type="mmap",
                     max_connections=200, max_prepared_transactions=20, logging_collector="off", log_min_messages="log", log_min_error_statement="panic", log_checkpoints="off")
         args = [x for k, v in conf.items() for x in ("-c", f"{k}={v}")]
-        s.read = 0
-        s.p = sp.Popen([FARM + "/pg/bin/postgres", "-D", d, *args], env=ENV, stdout=open(FARM + "/pg.log", "w"), stderr=sp.STDOUT, start_new_session=True)
-        if not wait_up(PG_PORT, s.p):
-            raise SystemExit("PostgreSQL doesn't start: " + tail(FARM + "/pg.log"))
+        for _ in range(60):
+            s.read = 0
+            s.p = sp.Popen([FARM + "/pg/bin/postgres", "-D", d, *args], env=ENV, stdout=open(s.log(), "w"), stderr=sp.STDOUT, start_new_session=True)
+            if wait_up(PG_PORT, s.p):
+                return
+            if not taken(s.log()):
+                break
+        raise SystemExit("PostgreSQL doesn't start: " + tail(s.log()))
 
 
 class Engine:
     p, born = None, 0
 
     def __init__(s, k):
-        s.k, s.port, s.data, s.log = k, PG_PORT + 1 + k, f"{TMP}/en{k}", f"{FARM}/en{k}.log"
+        s.k, s.port, s.data, s.log = k, PG_PORT + 1 + k, f"{TMP}/en{k}", f"{TMP}/en{k}.log"
 
     def rss(s):
         try:
@@ -136,14 +166,21 @@ class Engine:
             end(s.p)
         elif s.p:
             note("finds.jsonl", bucket="died", area="engine", rc=s.p.returncode, after=after, log=tail(s.log, 8000))
+        for _ in range(60):
+            s.start()
+            if wait_up(s.port, s.p):
+                return
+            if not taken(s.log):
+                break
+        note("finds.jsonl", bucket="died", area="start", log=tail(s.log, 8000))
+
+    def start(s):
         shutil.rmtree(s.data, ignore_errors=True)
         os.makedirs(s.data)
         s.p = sp.Popen([f"{FARM}/eng/{COMMIT}/{KIND}", "--data", s.data, "--listen", f"127.0.0.1:{s.port}", "--no-sync", "--cache-mb", "192", "--plan-cache-mb", "128",
                         "-c", "autovacuum=off", "-c", "max_prepared_transactions=20", "-c", "log_min_error_statement=panic"],
                        env={**ENV, "TMPDIR": s.data, "RUST_BACKTRACE": "1"}, stdout=open(s.log, "w"), stderr=sp.STDOUT, start_new_session=True)
         s.born = time.time()
-        if not wait_up(s.port, s.p):
-            note("finds.jsonl", bucket="died", area="start", log=tail(s.log, 8000))
 
 
 def command(area, port, seed, secs, out):
@@ -153,7 +190,7 @@ def command(area, port, seed, secs, out):
         return py + [TOOLS + "/random-joins.py", "--ports", f"{PG_PORT},{port}", f"{seed}-{seed + 999}", "--seconds", str(secs), "--shapes", area, "--n", "150", "--keep", out]
     if area == "kept":
         return py + [rq + "/kept.py", str(port), str(seed), str(secs), out]
-    if area in ("ddl", "beside", "unique"):
+    if area in ("ddl", "beside", "unique", "writers"):
         return py + [rs + "/run.py", str(port), area, str(seed), str(secs), out]
     if area == "policies":
         return py + [rs + "/policies.py", str(port), out]
@@ -203,6 +240,8 @@ def shard(k, once):
                 except ValueError:
                     continue
                 note("finds.jsonl", **{"area": area, "seed": seed, **d, "shard": k})
+            if area in ONCE and counts:
+                open(f"{FARM}/{area}-{COMMIT}", "w").close()
             after = dict(area=area, seed=seed)
             note("runs.jsonl", area=area, seed=seed, shard=k, secs=round(time.time() - t0), rss=eng.rss(), **{x: counts[x] for x in ("counts", "tags", "next") if x in counts})
             n += 1
@@ -251,11 +290,13 @@ def main():
         os.makedirs(OUT, exist_ok=True)
         shutil.rmtree(TMP, ignore_errors=True)
         os.makedirs(TMP)
+        if room():
+            sys.exit(room())
         open(pidfile, "w").write(str(os.getpid()))
         signal.signal(signal.SIGTERM, lambda *_: stopping.set())
         pg = Postgres()
         pg.ensure()
-        once = [a for a in ONCE if ME == 1 and os.path.exists(command(a, 0, 0, 0, "")[2])]
+        once = [a for a in ONCE if (ME == 1 or os.environ.get("FARM_ONCE")) and not os.path.exists(f"{FARM}/{a}-{COMMIT}") and os.path.exists(command(a, 0, 0, 0, "")[2])]
         ts = [threading.Thread(target=shard, args=(k, once)) for k in range(SHARDS)]
         for t in ts:
             t.start()
@@ -263,6 +304,11 @@ def main():
             pg.ensure()
             with open(FARM + "/now", "w") as f:
                 f.write("\n".join(f"{k} {v[0]} {v[1]} {int(time.time() - v[2])}s" for k, v in sorted(now.items()) if v))
+            full = room()
+            if full:
+                note("runs.jsonl", area="node", ended=full)
+                print(full, flush=True)
+                stopping.set()
             stopping.wait(10)
         for t in ts:
             t.join()

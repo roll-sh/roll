@@ -7,20 +7,22 @@ On a machine that runs no shards: 18.6 and, a worker, the checked and the plain 
 stands alone (tables, settings, messages), is run on all three, and is then cut while 18.6 and the engine still differ in
 the same way. A line a find: the find's `key` (its place in the file), `again` (which builds still differ; none: it was the
 load), `ddl`, `msgs`, both answers, both plans. Finds not reached in time are left out. What takes too long (`slow`,
-`hang`) is run by itself after the others.
+`hang`) is run by itself after the others. FARM_DIR as for node.py; JUDGE_TMP (/tmp/judge) for data, JUDGE_PORT (6100) and the
+2 x <workers> ports after it.
 """
 import json, os, random, re, sys, threading, time
 
 TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
-os.environ["RANDOM_QUERIES_PG"] = "6100"
+PG = int(os.environ.get("JUDGE_PORT", 6100))
+os.environ["RANDOM_QUERIES_PG"] = str(PG)
 sys.path[:0] = [TOOLS + "/random-queries", TOOLS + "/farm"]
 import importlib.util
 import gen, kept, node, run, shrink
 from gen import Query, quote
 from pgc import Conn, Gone
 
-PG = 6100
+JUDGE = os.environ.get("JUDGE_TMP", "/tmp/judge")
 LIMIT = 10  # Seconds a statement may take here; `slow` is past SLOW of them and past 10 times 18.6's.
 SLOW = 2.5
 
@@ -58,6 +60,8 @@ def case(d):
         sql, _, bind = d["sql"].rstrip(";").partition(" \\bind ")
         last = [[sql, bind.rsplit(" \\g", 1)[0].split()]] if bind else statements(sql)
         return [q.rstrip(";") for q in ddl], [d["settings"].rstrip(";"), *last], False
+    if a == "policies":
+        return d["ddl"], d["history"], False
     if a == "kept":
         # The tables carry what the seed's sessions before this one did, and the server's plans are as old as they are.
         r, msgs = random.Random(f"kept-{d['seed']}"), []
@@ -380,7 +384,7 @@ def one(d, w, end):
         return dict(again=None)
     if "sessions" in d:
         return sessions(d, builds["checked"], builds["plain"], end) or dict(again=[])
-    if a == "unique" or d["bucket"] == "ddl":
+    if a in ("unique", "writers") or d["bucket"] == "ddl":
         return dict(again=None)
     pg, sides, again, first = Side(PG, f"j{w}"), {}, [], None
     try:
@@ -416,7 +420,7 @@ def one(d, w, end):
 def main():
     commit, src, dst, secs = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
     each, workers = float(sys.argv[5]) if len(sys.argv) > 5 else 60, int(sys.argv[6]) if len(sys.argv) > 6 else 3
-    node.ME, node.COMMIT, node.KIND, node.TMP, node.PG_PORT, node.OUT = 0, commit, "", "/tmp/judge", PG, "/tmp/judge"
+    node.ME, node.COMMIT, node.KIND, node.TMP, node.PG_PORT, node.OUT = 0, commit, "", JUDGE, PG, JUDGE
     os.makedirs(node.TMP, exist_ok=True)
     pg = node.Postgres()
     pg.ensure()

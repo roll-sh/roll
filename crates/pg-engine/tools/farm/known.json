@@ -1,5 +1,6 @@
 [
  {"bucket": "error", "area": "types", "got": "\"42883\"", "why": "a built-in function the engine doesn't have (farm/functions.py lists them)"},
  {"area": "wide|joins", "bucket": "hang", "want": "null", "why": "a turn of 500 queries was longer than its limit (fixed in node.py)"},
- {"area": "wide|joins", "bucket": "error", "want": "42P05", "why": "a prepared statement 18.6 kept from a query before, which ran into its time limit"}
+ {"area": "wide|joins", "bucket": "error", "want": "42P05", "why": "a prepared statement 18.6 kept from a query before, which ran into its time limit"},
+ {"area": "dml|constructs|classes", "bucket": "error", "want": "FULL JOIN is only supported", "why": "MERGE and a FULL JOIN across date and timestamp run where 18.6 says 0A000 (HANDOFF, a365-26, Open)"}
 ]

@@ -8,6 +8,7 @@
   ddl      two or three sessions, each with statements of any kind (statements.py's ANY) in transactions and savepoints
   beside   one or two sessions of DDL beside sessions that only change and read rows, some by statements prepared before
   unique   eight sessions take and give up a few unique values on the engine alone (unique.py)
+  writers  writers of every kind at full speed beside a session of DDL that checks what it made, on the engine alone (writers.py)
 
 A step is sent and the schedule goes on when every session has answered or waits for a lock, so both servers see one
 order. Compared: each answer, who waits and who goes on when, then the catalogs, the rows, and writes to every table.
@@ -257,12 +258,15 @@ def main():
         pg, en = both(port, tag, P, o)
         print(verdict(pg, en), "18.6", show(pg[0]), "engine", show(en[0]), sep="\n")
         return
-    if len(a) < 5 or a[1] not in ("ddl", "beside", "unique") or not PG:
+    if len(a) < 5 or a[1] not in ("ddl", "beside", "unique", "writers") or not PG:
         sys.exit(__doc__)
     port, area, seed, secs, path = int(a[0]), a[1], int(a[2]), float(a[3]), a[4]
     if area == "unique":
         import unique
         return unique.main(port, seed, secs, path, *a[5:6])  # (Of the tables t, d, x, p only these.)
+    if area == "writers":
+        import writers
+        return writers.main(port, seed, secs, path)
     groups, iso = a[5] if len(a) > 5 else GROUPS[area], a[6] if len(a) > 6 else ""
     for p in (PG, port):
         base(p, port)
