@@ -964,6 +964,39 @@ mod tests {
         assert_eq!(merge(2, "indexes", "[1,2]", "[1,2,4]", "[2,3]").as_deref(), Some("[2,3,4]"));
     }
 
+    /// Changes of one table that merge, each where the other changed nothing, but don't go together: a
+    /// key or a NOT NULL of a column the other dropped, one name given twice. As they come in
+    /// (`advance`) and at the commit (`merge`) alike.
+    #[test]
+    fn a_table_that_no_longer_holds_together_is_a_conflict() {
+        use crate::catalog::{Constraint, ConstraintKind, Table};
+        let dir = tempfile::tempdir().unwrap();
+        let eng = crate::engine::Engine::open(crate::engine::EngineOptions { data_dir: dir.path().into(), sync: false, ..Default::default() }).unwrap();
+        let mut s = eng.connect(1, "postgres", "postgres", "merge-test").unwrap();
+        s.query("CREATE TABLE t(a int, b text)").unwrap();
+        let base = (*s.state.db.catalog()).clone();
+        let oid = base.tables.values().find(|t| t.name == "t").unwrap().oid;
+        let with = |f: &dyn Fn(&mut Table)| {
+            let mut c = base.clone();
+            let mut t = (*c.tables[&oid]).clone();
+            c.remove_name(t.schema, &t.name);
+            f(&mut t);
+            c.put_table(t);
+            c
+        };
+        let not_null = |name: &str, column| Constraint::new(40_000 + column as u32, name.into(), ConstraintKind::NotNull { column }, true);
+        let drop_b = with(&|t| t.columns[1].dropped = true);
+        let mut cases = vec![(with(&|t| t.constraints.push(not_null("n", 1))), &drop_b, false)];
+        cases.push((with(&|t| t.constraints.push(not_null("n", 0))), &drop_b, true));
+        let named = with(&|t| t.constraints.push(not_null("n", 0)));
+        cases.push((with(&|t| t.constraints.push(not_null("n", 1))), &named, false));
+        for (i, (own, cur, fits)) in cases.iter().enumerate() {
+            assert_eq!([advance(&base, own, cur).is_ok(), merge(&base, own, cur).is_ok()], [*fits; 2], "case {i}");
+        }
+        drop(s);
+        eng.shutdown();
+    }
+
     /// A transaction's catalog that took in others' commits as they came (`advance`), then
     /// committed, is what one commit merge of all of theirs gives: over random DDL of both, on
     /// objects of their own and on one relation, comment lists, statistics and header lists they

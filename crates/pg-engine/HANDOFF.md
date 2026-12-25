@@ -48849,18 +48849,7 @@ bound under its lock as rows are routed (`dml::lock_leaf`; the planned leaves ar
 are the ones found under the parent's lock (`members_left`). A volatile routine's every command has its own
 snapshot; a cursor's, COPY's and EXPLAIN's is from before its children's locks. FK checks lock the table they
 read. tests/ddl_scenarios/bound.txt: 21 kinds of statement x 10 changes x 3, and 13 more, recorded from 18.6.
-Open: a transaction that ran DDL keeps its catalog, so its writes to a table changed since are 40001 and its
-reads miss new columns (-51c); a snapshot older than another's TRUNCATE or rewrite still reads the old rows
-(18.6: none); EXPLAIN ANALYZE never has the "Trigger ...: calls=" lines.
-18.6 waits (object locks, -51b); ALTER DATABASE REFRESH COLLATION VERSION still writes the registry itself.
-acknowledged change at the next kill. The registry now notes the database and the version before the
-commit (`Registry::changing`, one more durable write a role change); at a start `Engine::settle_change`
-opens that database first, and `settle_shared` takes its roles if it has that version, else drops the
-note. While the note's outcome isn't known (a commit whose sync failed, a noted database that doesn't
-open) the server runs, but role changes, DROP and RENAME DATABASE fail as 55000 with the database's name;
-dropping that database settles it. An older build ignores it.
-opens that database first and takes its roles if it has that version, else drops the note. A commit
-whose outcome isn't known keeps the note: no role changes until a restart. An older build ignores it.
+Open: a snapshot older than another's TRUNCATE or rewrite still reads the old rows (18.6: none); EXPLAIN ANALYZE never has the "Trigger ...: calls=" lines.
 
 **A transaction that ran DDL goes on with what others commit** (a364-51c, 2026-12-24). It kept the
 catalog of its first DDL to its end: it wrote to the table that used to have a name, didn't find new
@@ -48871,7 +48860,8 @@ has only the locks there, so a statement that locks nothing may see a function's
 theirs, not its own), then `cur` is its base: the commit's merge is unchanged. What can't go together
 is 40001 at once, and both catalogs stay (objects without locks yet: a364-51b). A savepoint keeps the
 catalog and its base; ROLLBACK TO restores both and moves on. `Ddl::synced` is what the command's
-edits are against, `Ddl::base` where it began; both move at a lock (`refresh_catalog`). Under
+edits are against; it moves at a lock (`refresh_catalog`). A context's names (reg* input, constants) are those
+of the catalog its last binding was over (`ExecCtx::follow_names`, in `Binder::new`). Under
 REPEATABLE READ the catalog is newer than the snapshot, as in 18.6. Tests: ddl_scenarios/moved.txt and
 the "pinned" ones of names.txt, `moving_on_as_others_commit_ends_as_one_merge`, tests/ddl_merge.rs
 (now strict: what commits is what the statements give one after the other).

@@ -377,3 +377,107 @@ s2: ROLLBACK TO s
 s2: ALTER TABLE t ALTER b SET DEFAULT nextval('q')
 s2: ROLLBACK TO s
 s2: COMMIT
+== a table another made since the savepoint isn't one made in it: COPY FREEZE, TRUNCATE
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s2: SAVEPOINT a
+s1: CREATE TABLE late(i int); INSERT INTO late VALUES (1), (2)
+s2: COPY late FROM STDIN (FREEZE) <- 5
+s2: ROLLBACK TO a
+s2: TRUNCATE late
+s2: ROLLBACK TO a
+s2: SELECT * FROM late ORDER BY i
+s2: COMMIT
+== DDL over definitions that name what another made while it waited
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: ALTER TABLE t ADD z int DEFAULT (random() * 0)::int
+s3: ANALYZE t
+s4: CREATE TABLE lk (LIKE t INCLUDING ALL)
+s5: ALTER TABLE t ADD UNIQUE (a)
+s6: REINDEX TABLE t
+s7: CLUSTER t USING ti
+s8: ALTER TABLE t ALTER a TYPE bigint
+s9: CREATE TABLE made AS SELECT * FROM t
+s10: TRUNCATE t
+s1: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid IN ('t'::regclass, 'lk'::regclass)
+F: SELECT string_agg(pg_get_indexdef(indexrelid), ' ; ' ORDER BY indexrelid::regclass::text) FROM pg_index WHERE indrelid IN ('t'::regclass, 'lk'::regclass)
+== a transaction's ALTER TABLE t ADD z over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: ALTER TABLE t ADD z int DEFAULT (random() * 0)::int
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's ANALYZE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: ANALYZE t
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's CREATE TABLE lk over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: CREATE TABLE lk (LIKE t INCLUDING ALL)
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's ALTER TABLE t ADD UNIQUE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: ALTER TABLE t ADD UNIQUE (a)
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's REINDEX over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: REINDEX TABLE t
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's CLUSTER over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: CLUSTER t USING ti
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's ALTER TABLE t ALTER over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: ALTER TABLE t ALTER a TYPE bigint
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's CREATE TABLE made over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: CREATE TABLE made AS SELECT * FROM t
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's TRUNCATE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: TRUNCATE t
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a name made by the transaction whose end a row waited for
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: BEGIN; INSERT INTO pk VALUES (9); CREATE TABLE nx(i int)
+s2: INSERT INTO pk VALUES (9) ON CONFLICT (x) DO UPDATE SET x = CASE WHEN ('n' || 'x')::regclass::oid > 0 THEN 90 END RETURNING x
+s1: COMMIT
+s2: COMMIT
+== repeatable read: a rewrite after a REINDEX over another's rows; an identity copied by LIKE
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ
+s2: SELECT count(*) FROM pk
+s1: CREATE INDEX ta ON t (a); UPDATE t SET b = 9 WHERE a = 1
+s2: REINDEX TABLE t
+s2: ALTER TABLE t ALTER a TYPE bigint
+s2: CREATE TABLE idn(i int GENERATED ALWAYS AS IDENTITY); CREATE TABLE lk(LIKE idn INCLUDING IDENTITY)
+s2: SELECT seqtypid::regtype, seqmax FROM pg_sequence WHERE seqrelid = 'lk_i_seq'::regclass
+s2: COMMIT

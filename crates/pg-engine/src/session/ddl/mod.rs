@@ -303,9 +303,6 @@ pub(crate) struct Ddl<'c, 'a> {
     /// LOCK TABLE ... NOWAIT: the relation locks it takes don't wait.
     pub lock_nowait: bool,
     pub cat: Catalog,
-    /// The catalog this command began with, moved on with what others committed since
-    /// (`refresh_catalog`): without what it saved itself.
-    base: Arc<Catalog>,
     /// The catalog `cat` holds this command's edits against: the one the transaction had when
     /// `cat` was copied from it, last took in what others committed, or was saved. Not the one
     /// the statement reads now: a lock taken since (`Txn::accept_catalog`) moved that on to what
@@ -392,12 +389,11 @@ pub(crate) struct Ddl<'c, 'a> {
 
 impl<'c, 'a> Ddl<'c, 'a> {
     fn new(ctx: &'c ExecCtx<'a>, sql: &'c str) -> Self {
-        let base = ctx.catalog();
+        let synced = ctx.catalog();
         Ddl {
             ctx,
-            cat: (*base).clone(),
-            synced: base.clone(),
-            base,
+            cat: (*synced).clone(),
+            synced,
             sql,
             typed_cascade: false,
             altering_attributes: None,
@@ -685,9 +681,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
     }
 
     pub(super) fn reload_catalog(&mut self) {
-        self.base = self.ctx.catalog();
-        self.synced = self.base.clone();
-        self.cat = (*self.base).clone();
+        self.synced = self.ctx.catalog();
+        self.cat = (*self.synced).clone();
     }
 
     /// The next of a statement's own transactions (DefineIndex's and

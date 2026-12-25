@@ -800,3 +800,245 @@ s2: COMMIT
 F38
 F3
 F6
+== a table another made since the savepoint isn't one made in it: COPY FREEZE, TRUNCATE
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s2: SAVEPOINT a
+  s2 <- ok
+s1: CREATE TABLE late(i int); INSERT INTO late VALUES (1), (2)
+  s1 <- ok
+s2: COPY late FROM STDIN (FREEZE) <- 5
+  s2 <- ERR 55000 cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction
+s2: ROLLBACK TO a
+  s2 <- ok
+s2: TRUNCATE late
+  s2 <- ok
+s2: ROLLBACK TO a
+  s2 <- ok
+s2: SELECT * FROM late ORDER BY i
+  s2 <- 1 ; 2
+s2: COMMIT
+  s2 <- ok
+F52= g late pk pk_pkey q t u w z
+F3
+F6
+== DDL over definitions that name what another made while it waited
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: ALTER TABLE t ADD z int DEFAULT (random() * 0)::int
+  s2 waits
+s3: ANALYZE t
+  s3 waits
+s4: CREATE TABLE lk (LIKE t INCLUDING ALL)
+  s4 waits
+s5: ALTER TABLE t ADD UNIQUE (a)
+  s5 waits
+s6: REINDEX TABLE t
+  s6 waits
+s7: CLUSTER t USING ti
+  s7 waits
+s8: ALTER TABLE t ALTER a TYPE bigint
+  s8 waits
+s9: CREATE TABLE made AS SELECT * FROM t
+  s9 waits
+s10: TRUNCATE t
+  s10 waits
+s1: COMMIT
+  s1 <- ok
+  s10 <- ok
+  s2 <- ok
+  s3 <- ok
+  s4 <- ok
+  s5 <- ok
+  s6 <- ok
+  s7 <- ok
+  s8 <- ok
+  s9 <- ok
+F53= g lk lk_expr_idx made nf nq pk pk_pkey q t t_a_key ti u w
+F10
+F6
+F54= ck ck t_a_key
+F55= CREATE INDEX lk_expr_idx ON public.lk USING btree (((a + ((('nf'::regclass)::oid)::integer * 0)))) ; CREATE UNIQUE INDEX t_a_key ON public.t USING btree (a) ; CREATE INDEX ti ON public.t USING btree (((a + ((('nf'::regclass)::oid)::integer * 0))))
+== a transaction's ALTER TABLE t ADD z over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: ALTER TABLE t ADD z int DEFAULT (random() * 0)::int
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56= g nf nq pk pk_pkey q t ti u w z
+F57= 1|1|0 ; 2|2|0
+F6
+F58= ck
+== a transaction's ANALYZE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: ANALYZE t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56
+F3
+F6
+F58
+== a transaction's CREATE TABLE lk over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: CREATE TABLE lk (LIKE t INCLUDING ALL)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F59= g lk lk_expr_idx nf nq pk pk_pkey q t ti u w z
+F3
+F6
+F58
+== a transaction's ALTER TABLE t ADD UNIQUE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: ALTER TABLE t ADD UNIQUE (a)
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F60= g nf nq pk pk_pkey q t t_a_key ti u w z
+F3
+F6
+F61= ck t_a_key
+== a transaction's REINDEX over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: REINDEX TABLE t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56
+F3
+F6
+F58
+== a transaction's CLUSTER over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: CLUSTER t USING ti
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56
+F3
+F6
+F58
+== a transaction's ALTER TABLE t ALTER over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: ALTER TABLE t ALTER a TYPE bigint
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56
+F3
+F6
+F58
+== a transaction's CREATE TABLE made over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: CREATE TABLE made AS SELECT * FROM t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F62= g made nf nq pk pk_pkey q t ti u w z
+F3
+F6
+F58
+== a transaction's TRUNCATE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+  s1 <- ok
+s2: TRUNCATE t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+F56
+F10
+F6
+F58
+== a name made by the transaction whose end a row waited for
+s2: BEGIN
+  s2 <- ok
+s2: CREATE TABLE z(i int)
+  s2 <- ok
+s1: BEGIN; INSERT INTO pk VALUES (9); CREATE TABLE nx(i int)
+  s1 <- ok
+s2: INSERT INTO pk VALUES (9) ON CONFLICT (x) DO UPDATE SET x = CASE WHEN ('n' || 'x')::regclass::oid > 0 THEN 90 END RETURNING x
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 90
+s2: COMMIT
+  s2 <- ok
+F63= g nx pk pk_pkey q t u w z
+F3
+F6
+== repeatable read: a rewrite after a REINDEX over another's rows; an identity copied by LIKE
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ
+  s2 <- ok
+s2: SELECT count(*) FROM pk
+  s2 <- 2
+s1: CREATE INDEX ta ON t (a); UPDATE t SET b = 9 WHERE a = 1
+  s1 <- ok
+s2: REINDEX TABLE t
+  s2 <- ok
+s2: ALTER TABLE t ALTER a TYPE bigint
+  s2 <- ok
+s2: CREATE TABLE idn(i int GENERATED ALWAYS AS IDENTITY); CREATE TABLE lk(LIKE idn INCLUDING IDENTITY)
+  s2 <- ok
+s2: SELECT seqtypid::regtype, seqmax FROM pg_sequence WHERE seqrelid = 'lk_i_seq'::regclass
+  s2 <- bigint|N
+s2: COMMIT
+  s2 <- ok
+F64= g idn idn_i_seq lk lk_i_seq pk pk_pkey q t ta u w
+F65= 1|9 ; 2|2
+F6

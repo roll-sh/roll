@@ -580,16 +580,17 @@ impl Database {
         pending.unwrap_or_else(|| self.catalog())
     }
 
-    /// When the index entry `k` belongs to was committed, if a snapshot may be older.
+    /// The index, in `cat`, that `k` is an entry of (None: a row's key, or another).
     #[cold]
-    fn index_made(&self, k: &[u8]) -> Option<u64> {
-        let (Some(t), Some(i)) = (k.first_chunk::<4>(), k.get(4..8).and_then(|i| i.first_chunk::<4>())) else {
-            return None;
-        };
+    fn index_of(cat: &Catalog, k: &[u8]) -> Option<Arc<crate::catalog::Index>> {
+        let (t, i) = (k.first_chunk::<4>()?, k.get(4..8)?.first_chunk::<4>()?);
         let (table, id) = (u32::from_be_bytes(*t), u32::from_be_bytes(*i));
-        let cat = self.latest_catalog();
-        let ix = cat.table_indexes(cat.tables.get(&table)?).into_iter().find(|x| x.id == id)?;
-        self.index_since.made(ix.oid)
+        cat.table_indexes(cat.tables.get(&table)?).into_iter().find(|x| x.id == id)
+    }
+
+    /// When the index entry `k` belongs to was committed, if a snapshot may be older.
+    fn index_made(&self, k: &[u8]) -> Option<u64> {
+        self.index_since.made(Self::index_of(&self.latest_catalog(), k)?.oid)
     }
 
     /// Catalog `c` of the commit at `ts` published, unless a later commit's is already.
@@ -2013,6 +2014,9 @@ impl TxnState {
             if !crate::storage::rdel::is_marker(&k)
                 && !multixact::is_state_key(&k)
                 && self.db.store.latest_version_ts(&k)?.is_some_and(|t| t > self.start_ts)
+                // (An index's entry, made by a REINDEX before from the newest rows, say: whether
+                // the row changed, its own key tells.)
+                && Database::index_of(&self.catalog(), &k).is_none()
             {
                 return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
             }

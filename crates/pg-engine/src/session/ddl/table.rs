@@ -2023,6 +2023,8 @@ impl Ddl<'_, '_> {
                 // A sequence of its own, with the original's parameters.
                 let mut sq = self.owned_sequence(t, &c.name, t.columns.len(), &c.ty, &[])?;
                 if let Some(old) = c.seq.and_then(|o| self.cat.sequences.get(&o)) {
+                    // (sequence_options has no AS: it is a bigint one, whose bounds are the original's.)
+                    sq.ty = DataType::Int8;
                     sq.start = old.start;
                     sq.increment = old.increment;
                     sq.min = old.min;
@@ -3983,7 +3985,7 @@ impl Ddl<'_, '_> {
     /// `Txn::begin_latest_reads`): older snapshots, and this transaction's own when its
     /// snapshot doesn't see those rows, don't use it (`Txn::note_index_built`).
     pub(super) fn note_index_built(&self, t: &Table, ix: &Index) -> Result<()> {
-        let fresh = !self.base.indexes.get(&ix.oid).is_some_and(|b| b.id == ix.id);
+        let fresh = !self.ctx.sess.db.catalog().indexes.get(&ix.oid).is_some_and(|b| b.id == ix.id);
         let stale = {
             let txn = self.ctx.txn.borrow();
             let start = crate::storage::keys::index_prefix(t.oid, 0);
@@ -4082,9 +4084,11 @@ impl Ddl<'_, '_> {
                 _ => false,
             };
         });
+        // (As others see it: entries this transaction made itself are written again.)
+        let committed = self.ctx.sess.db.catalog();
         local && old.indexes.iter().all(|&oid| self.cat.index(oid).is_some_and(|ix| {
             ix.valid && !ix.not_ready && ix.check_xmin == 0 && ix.method == "btree" && ix.predicate.is_none()
-                && ix.id != 0 && self.base.indexes.get(&oid).is_some_and(|prev| prev.id == ix.id && prev.valid)
+                && ix.id != 0 && committed.indexes.get(&oid).is_some_and(|prev| prev.id == ix.id && prev.valid)
                 && ix.columns.iter().all(|c| matches!(c.key, IndexKey::Column(i) if i != col && i < old.columns.len()))
                 && !ix.include.contains(&col)
         }))
@@ -8896,7 +8900,7 @@ impl Ddl<'_, '_> {
     /// After waiting for a lock: the catalog as other transactions left it (what Postgres
     /// sees through the invalidations its lock acquisition accepts), with this command's edits
     /// so far carried onto it (an ANALYZE's relations before the one it waited for), and
-    /// `synced` and `base` moved along. (It took `cur` without them, and kept the old base: the
+    /// `synced` moved along. (It took `cur` without them, and kept the old base: the
     /// edits were lost, and the commit merged from the old base, so a record the other
     /// transaction and this command both changed since, an autovacuum worker's statistics of a
     /// table this command then rewrote or dropped, failed as a "concurrent schema change".)
@@ -8904,11 +8908,6 @@ impl Ddl<'_, '_> {
         let cur = self.ctx.txn.borrow().catalog();
         if cur.version != self.synced.version {
             let cat = catmerge::merge(&self.synced, &self.cat, &cur)?;
-            // (Where the command began, without what it saved since.)
-            self.base = match Arc::ptr_eq(&self.base, &self.synced) {
-                true => cur.clone(),
-                false => Arc::new(catmerge::advance(&self.synced, &self.base, &cur)?),
-            };
             (self.cat, self.synced) = (cat, cur);
         }
         Ok(())
