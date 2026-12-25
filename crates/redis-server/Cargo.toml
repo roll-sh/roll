@@ -20,6 +20,8 @@ parking_lot.workspace = true
 pg-storage.workspace = true
 redis-engine.workspace = true
 redis-proto.workspace = true
+# Which addresses are private (MIGRATE, REPLICAOF, FAILOVER).
+roll-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

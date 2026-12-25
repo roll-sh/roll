@@ -688,6 +688,149 @@ async fn scram_login(c: &mut Conn, mech: Mechanism, name: &str, user: &str, pass
     fin.error_code
 }
 
+/// A broker where every connection signs in, and a stream's key.
+async fn signing_in(name: &str, f: impl FnOnce(&mut stream_broker::Config)) -> (TestBroker, String, String) {
+    let tb = TestBroker::start_with(name, |c| {
+        c.default_stream = Some("-".into());
+        f(c);
+    })
+    .await;
+    let (_, key, secret) = tb.broker.create_stream("tenant", Default::default()).unwrap();
+    (tb, key.username, secret)
+}
+
+/// The largest request before a sign-in is 512 KiB, and a length alone never takes memory: not
+/// before one, not after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_length_is_only_a_claim_until_its_bytes_arrive() {
+    let (tb, user, secret) = signing_in("proto-claims", |_| {}).await;
+    const MOST: usize = 512 * 1024;
+    for len in [common::NAMED, MOST + 1] {
+        let mut c = Conn::connect(&tb.addr).await;
+        c.send_raw(&(len as u32).to_be_bytes()).await.unwrap();
+        assert!(c.closed_within(Duration::from_secs(5)).await, "{len} bytes before signing in");
+    }
+    // The most there may be is read, and answered: this is no password.
+    let mut c = Conn::connect(&tb.addr).await;
+    c.call(1, &SaslHandshakeRequest::default().with_mechanism(s("PLAIN"))).await;
+    // 24 bytes around it: the header with the client's name, and the token's length.
+    let r = c.call(1, &SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from(vec![b'x'; MOST - 24]))).await;
+    assert_eq!(r.error_code, code(ResponseError::SaslAuthenticationFailed));
+
+    let mut c = Conn::connect(&tb.addr).await;
+    assert_eq!(scram_login(&mut c, Mechanism::Scram256, "SCRAM-SHA-256", &user, &secret).await, 0);
+    c.send_raw(&(common::NAMED as u32).to_be_bytes()).await.unwrap();
+    c.send_raw(&vec![0; 300_000]).await.unwrap();
+    assert!(!c.closed_within(Duration::from_millis(500)).await, "a large request may take its time");
+    assert_eq!(common::taken(), 0, "memory for bytes that never came");
+}
+
+/// Whoever hasn't signed in when the time is over is gone, whatever they did with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_that_never_signs_in_ends() {
+    const TIME: Duration = Duration::from_secs(2);
+    const SOON: Duration = Duration::from_secs(8);
+    let (tb, ..) = signing_in("proto-silent", |c| c.sign_in_timeout = TIME).await;
+    let silent = async {
+        assert!(Conn::connect(&tb.addr).await.closed_within(SOON).await, "says nothing");
+    };
+    let halfway = async {
+        let mut c = Conn::connect(&tb.addr).await;
+        c.send_raw(&[0, 0, 1, 0, 0, 18]).await.unwrap();
+        assert!(c.closed_within(SOON).await, "stops in the middle of a request");
+    };
+    // An ApiVersions request, as often as it takes.
+    let ask: &[u8] = &[0, 0, 0, 10, 0, 18, 0, 0, 0, 0, 0, 1, 0xff, 0xff];
+    let busy = async {
+        let mut c = Conn::connect(&tb.addr).await;
+        let all = async {
+            while c.send_raw(ask).await.is_ok() && c.recv_frame().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(SOON, all).await.expect("asks for versions for ever");
+    };
+    let deaf = async {
+        let mut c = Conn::connect(&tb.addr).await;
+        let many = ask.repeat(1000);
+        let all = async { while c.send_raw(&many).await.is_ok() {} };
+        tokio::time::timeout(SOON, all).await.expect("reads no answer");
+    };
+    tokio::join!(silent, halfway, busy, deaf);
+
+    // On a listener with its own TLS the handshake is part of the time.
+    let dir = common::temp_dir("proto-silent-tls");
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    std::fs::write(&cert, ck.cert.pem()).unwrap();
+    std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
+    let (tb, ..) = signing_in("proto-silent-tls", |c| {
+        c.sign_in_timeout = TIME;
+        c.tls = Some(stream_broker::config::TlsFiles { cert, key });
+    })
+    .await;
+    assert!(Conn::connect(&tb.addr).await.closed_within(SOON).await, "no TLS handshake");
+}
+
+/// A client on a slow line gets in, and is then as free as any other: it may be idle for longer
+/// than it had to sign in, take as long to sign in again, and send large requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_client_signs_in_and_stays() {
+    const TIME: Duration = Duration::from_secs(4);
+    let (tb, user, secret) = signing_in("proto-slow", |c| c.sign_in_timeout = TIME).await;
+    let slowly = || tokio::time::sleep(Duration::from_millis(400));
+    let mut c = Conn::connect(&tb.addr).await;
+    slowly().await;
+    for part in [&[0, 0, 0][..], &[10, 0, 18, 0], &[0, 0, 0, 0, 1, 0xff, 0xff]] {
+        c.send_raw(part).await.unwrap();
+        slowly().await;
+    }
+    c.recv_frame().await.expect("ApiVersions");
+    assert_eq!(scram_login(&mut c, Mechanism::Scram256, "SCRAM-SHA-256", &user, &secret).await, 0);
+    assert!(!c.closed_within(TIME + Duration::from_secs(1)).await, "idle");
+
+    assert_eq!(create(&mut c, "big", 1, &[("max.message.bytes", "16777216")]).await.error_code, 0);
+    let value = Bytes::from((0..10usize << 20).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    let one = NewRecord { value: Some(value.clone()), ..Default::default() };
+    assert_eq!(produce(&mut c, 9, "big", 0, batch::build(&[one], BatchOptions::default(), now_ms())).await.error_code, 0);
+    let id = tb.broker.find_stream("tenant").unwrap().topic("big").unwrap().id;
+    let r = c.call(12, &fetch_req("big", id, 0, 0, 0)).await;
+    let back = stream_broker::records::decode(&r.responses[0].partitions[0].records.clone().unwrap(), None).unwrap();
+    assert!(back.len() == 1 && back[0].value.as_ref() == Some(&value), "10 MiB came back as they were");
+
+    // Again, on the same connection, with a pause longer than a new one would have.
+    c.call(1, &SaslHandshakeRequest::default().with_mechanism(s("PLAIN"))).await;
+    assert!(!c.closed_within(TIME + Duration::from_secs(1)).await, "signing in again");
+    let r = c.call(1, &SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from(format!("\0{user}\0{secret}")))).await;
+    assert_eq!(r.error_code, 0);
+    assert_eq!(c.call(12, &MetadataRequest::default().with_topics(None)).await.topics.len(), 1);
+}
+
+/// When every place to sign in is taken, the address that holds the most loses its oldest, whatever
+/// that one waits for. A newcomer gets in, and whoever is signed in stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crowd_that_never_signs_in_keeps_nobody_out() {
+    const SOON: Duration = Duration::from_secs(5);
+    let (tb, user, secret) = signing_in("proto-places", |c| c.sign_in_places = 8).await;
+    let mut inside = Conn::connect(&tb.addr).await;
+    assert_eq!(scram_login(&mut inside, Mechanism::Scram256, "SCRAM-SHA-256", &user, &secret).await, 0);
+    // Its answer is out before its place is free: a moment.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut crowd = vec![];
+    for _ in 0..8 {
+        let mut c = Conn::connect(&tb.addr).await;
+        c.call(3, &ApiVersionsRequest::default()).await;
+        crowd.push(c);
+    }
+    let mut next = Conn::connect(&tb.addr).await;
+    assert_eq!(scram_login(&mut next, Mechanism::Scram256, "SCRAM-SHA-256", &user, &secret).await, 0);
+    assert!(crowd.remove(0).closed_within(SOON).await, "the oldest makes room");
+    for c in &mut crowd {
+        c.call(3, &ApiVersionsRequest::default()).await;
+    }
+    assert_eq!(inside.call(12, &MetadataRequest::default().with_topics(None)).await.topics.len(), 0, "signed in, it holds no place");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sasl_flows_and_tenant_isolation() {
     // No default stream: authentication is mandatory.

@@ -6,6 +6,7 @@
 //! steps fail like they would on a server without the matching facility (TLS, rebinding).
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use crate::notify;
 
@@ -162,6 +163,16 @@ pub struct Config {
     pub requirepass: Option<String>,
     /// Parameters without a typed field, by name; absent = default.
     pub extra: BTreeMap<&'static str, Val>,
+    /// Addresses the commands that connect out (MIGRATE, REPLICAOF, FAILOVER) may not reach; the
+    /// server decides, and no parameter shows or changes it. `None`: every address may be.
+    pub refused_addr: Option<fn(IpAddr) -> bool>,
+}
+
+impl Config {
+    /// Whether a command may connect to `ip`.
+    pub fn may_connect(&self, ip: IpAddr) -> bool {
+        self.refused_addr.is_none_or(|refused| !refused(ip))
+    }
 }
 
 impl Default for Config {
@@ -227,6 +238,7 @@ impl Default for Config {
             masteruser: String::new(),
             requirepass: None,
             extra: BTreeMap::new(),
+            refused_addr: None,
         }
     }
 }

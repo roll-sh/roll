@@ -129,6 +129,11 @@ struct Args {
     /// Expect PROXY protocol headers on the Redis port (behind an AWS NLB or HAProxy).
     #[arg(long, env = "ROLL_REDIS_PROXY_PROTOCOL")]
     redis_proxy_protocol: bool,
+    /// Let Redis' MIGRATE, REPLICAOF and FAILOVER connect to private addresses in a cluster or
+    /// behind the edge too, where they reach public ones only (local development and tests; a node
+    /// of its own without the edge always lets them).
+    #[arg(long, env = "ROLL_REDIS_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
+    redis_allow_private: bool,
     /// This node's name in object storage (unique per host).
     #[arg(long, env = "ROLL_NODE", default_value = "local")]
     node: String,

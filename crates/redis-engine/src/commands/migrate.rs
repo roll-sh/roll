@@ -1,7 +1,8 @@
 //! MIGRATE: move keys to another Redis-compatible server. Like Redis it runs synchronously
 //! (the shard waits for the target), over a cached connection per target (reused for 10 seconds,
 //! SELECT sent only when the database changes), and replicates as `DEL` of the keys the target
-//! acknowledged.
+//! acknowledged. The target's name is looked up once, and only an address the server's rule
+//! allows ([`crate::Config::may_connect`]) is connected to.
 
 use super::*;
 use crate::cmd;
@@ -62,7 +63,7 @@ impl Sockets {
         self.0.retain(|_, c| c.last_use.elapsed() <= CACHE_TTL);
     }
 
-    fn get(&mut self, name: &str, host: &str, port: &str, timeout: Duration) -> Result<&mut Cached, Error> {
+    fn get(&mut self, name: &str, host: &str, port: &str, timeout: Duration, cfg: &crate::Config) -> Result<&mut Cached, Error> {
         self.expire();
         if !self.0.contains_key(name) {
             if self.0.len() == CACHE_ITEMS
@@ -70,11 +71,12 @@ impl Sockets {
             {
                 self.0.remove(&k);
             }
-            let stream = match connect(host, port, timeout) {
+            let stream = match connect(host, port, timeout, cfg) {
                 Ok(s) => s,
                 // A refused connection only shows when writing, as with Redis' non-blocking connect.
                 Err(Refused) => return Err(Error::new("IOERR error or timeout writing to target instance")),
                 Err(Unreachable) => return Err(Error::new("IOERR error or timeout connecting to the client")),
+                Err(NotPublic) => return Err(Error::new("IOERR error or timeout connecting to the client: its host has to be a public address")),
             };
             self.0.insert(name.to_string(), Cached { reader: BufReader::new(stream), last_db: -1, last_use: Instant::now() });
         }
@@ -87,12 +89,16 @@ impl Sockets {
 enum ConnectError {
     Refused,
     Unreachable,
+    /// Under a rule ([`crate::Config::refused_addr`]): no address of the host may be reached. A
+    /// name that doesn't resolve is answered the same, so the answer tells neither apart.
+    NotPublic,
 }
 use ConnectError::*;
 
-fn connect(host: &str, port: &str, timeout: Duration) -> Result<TcpStream, ConnectError> {
+fn connect(host: &str, port: &str, timeout: Duration, cfg: &crate::Config) -> Result<TcpStream, ConnectError> {
     let port: u16 = port.parse().map_err(|_| Unreachable)?;
-    let addr = (host, port).to_socket_addrs().map_err(|_| Unreachable)?.next().ok_or(Unreachable)?;
+    let none = || if cfg.refused_addr.is_some() { NotPublic } else { Unreachable };
+    let addr = (host, port).to_socket_addrs().map_err(|_| none())?.find(|a| cfg.may_connect(a.ip())).ok_or_else(none)?;
     let s = TcpStream::connect_timeout(&addr, timeout).map_err(|e| match e.kind() {
         std::io::ErrorKind::ConnectionRefused => Refused,
         _ => Unreachable,
@@ -194,7 +200,7 @@ fn migrate(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let name = format!("{host}:{port}");
     let mut may_retry = true;
     loop {
-        let sock = cx.eng.migrate_sockets.get(&name, &host, &port, timeout)?;
+        let sock = cx.eng.migrate_sockets.get(&name, &host, &port, timeout, &cx.eng.cfg)?;
         let mut out = Vec::new();
         if let Some(p) = &pass {
             match &user {

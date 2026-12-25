@@ -4075,7 +4075,11 @@ rotation"), `unopened` how many no key here opens.
     same 5 minutes and a pass. Once they may not, the secret is deleted (unless someone else
     rotated in a new one meanwhile), the activity of each of the project's previews says whose it
     was, they all converge again, and CI gets 401s until someone who may rotates it: a member
-    taken off the project doesn't keep a header that opens every private preview. **A secret made
+    taken off the project doesn't keep a header that opens every private preview. Only an answer
+    that says they may not ends it: when roll's accounts or the project's members can't be read,
+    the secret stays, the gate answers 503 ("try again") and the next use or pass asks again; a
+    converge meanwhile hands roll apps the hash as it was
+    (`a_bypass_secret_stays_when_its_maker_couldnt_be_looked_up`). **A secret made
     before 2026-11-29 has no maker and keeps working as the operator's** (`made_by: "operator"`)
     until it's rotated or deleted: rotate it once to tie it to a person
     (`a_signed_in_person_gets_into_a_team_preview`). A fork's preview (`trusted: false`) never opens to
@@ -4200,7 +4204,8 @@ rotation"), `unopened` how many no key here opens.
     the token (the rest of the query kept). It lasts as long as the preview, until revoked; only
     its SHA-256 is kept, checked at every request, so a revoked one stops at once, and like a
     share link it acts at its maker's rights now (one who may no longer open the project's
-    previews ends it). Its token is never a share link's (a `roll_share` with it opens
+    previews ends it; one who couldn't be looked up ends nothing, and the sender gets a 503 and
+    sends again). Its token is never a share link's (a `roll_share` with it opens
     nothing), the project's bypass never comes into it, and how many requests it let in and when
     last are kept (`hits`, `last_at`). Only a private, trusted preview takes one: a fork's code
     would get what's sent to it. A service on roll apps gets them on its `pv-` environment's
@@ -4426,7 +4431,9 @@ rotation"), `unopened` how many no key here opens.
   host through a port of roll apps' (`integrations::PreviewShares`, rolld's
   `previews::services::Shares`): `?roll_share=` sets the same cookie, and every request asks
   previews again (`Engine::share_visit`, which previews' own proxy uses too: live, and its maker
-  still reaching the project), so a revoked link stops at once there as well. The cookie never
+  still reaching the project), so a revoked link stops at once there as well. A link whose maker
+  couldn't be looked up stays, on either proxy: its guest gets a 503 until roll can read whether
+  they still may (`a_share_link_stays_when_its_maker_couldnt_be_looked_up`). The cookie never
   reaches the app, and a guest is no visitor session of roll apps'. Guests' notes and their list
   go through the same port. `apps-control/tests/api.rs::a_previews_share_link_lets_its_guest_in_until_it_ends`.
 
@@ -4697,7 +4704,8 @@ deploy hooks are a secret URL the CMS's publish webhook calls. roll's are the sa
 - **It's its maker's**, as the bypass secret and a share link are: who made it is kept with it
   (`made_by` in the list), and each call asks whether they may still open the project's
   previews. Once they may not, the hook is deleted and its URL is that same 404, whoever calls
-  it. A hook made before 2026-11-29 has no maker and keeps working as the operator's
+  it. When that couldn't be read, the call is a 503 that builds nothing and the hook stays. A hook
+  made before 2026-11-29 has no maker and keeps working as the operator's
   (`made_by: "operator"`) until it's deleted.
 
 The rebuild is a number on the preview, part of what each service was deployed with, so a
@@ -7522,7 +7530,7 @@ every route rolld serves under `/v1/previews` with one.
 | `POST /v1/previews/projects/{project}/flows` | `{name, preview, session}` or `{name, preview, note}` (a kept session's `pvs_…` id, or a note with a session replay, on one of the project's previews); or `{name, service, page, steps, given?, repo?, spec?}` ("Made from a Playwright test") | 201 `{flow, said}`: the flow derived from that recording on the server (`said`: what it left out, in words: clicks it couldn't name, a password field it stopped at, steps past 30), or made from `steps` (`said` empty): every typed step's value `null`, its values in `given` by the step's number (1 on; a value, sealed, or `$NAME`, the preview's variable at each run), the steps checked as an edit's are (roll's grammar, the recorder's selectors, 30 at most, 1 to 5 checkpoints, no assertion after the last), `page` a path from `/`, `service` one of the project's trusted previews' (`repo` names which repo's, where several have it; the flow runs only on that repo's previews), `spec` the test file's name. 400 for a recording of a fork's preview, a guest's, or a service the preview no longer has, a name outside `a-z 0-9 -`, steps or a page roll doesn't replay, a value in `steps` or a `given` that isn't a typed step's, and a service no preview of the project (or of `repo`) has, or several repos do; 404 for a session or note that isn't the preview's or has no replay; 409 for a name the project has, a 101st flow, or a checkpoint past the project's 200. The project's admins only (roll-access `admin`). No MCP tool: a person's step from a replay they watched or a test they read in the dashboard |
 | `PUT /v1/previews/projects/{project}/flows/{flow}` | `{name?, steps?, version?}` | `{flow}`: renamed, or its steps replaced whole, within what its recording (or its Playwright test) gave (a typed value may be `$NAME`, the preview's variable at each run; steps taken out, typed values given, waits, checkpoints and assertions (`{"text"}`, `{"present"}`, `{"absent"}`, `{"path"}`, bounded as "What a flow holds" says) added; a click, typing or key on an element the recording didn't name, or an assertion after the last checkpoint, is a 400; more than 5 checkpoints is a 400); its `version` raised. 409 when `version` isn't the flow's, or its checkpoints would take the project's past 40. The project's admins only. No MCP tool: a person's edit in the flow's editor |
 | `DELETE /v1/previews/projects/{project}/flows/{flow}` | | 204; its checkpoints leave the visual review at each preview's next screenshot run. The project's admins only. No MCP tool: a person's call |
-| `POST /v1/previews/hooks/{secret}` | any (ignored: a CMS's own payload) | 202 `{rebuilt: [preview ids], coalesced}`: every active preview of the hook's project whose branch a glob matches is built again at its head with nothing cached (roll apps' `no_cache`; the runtime builds at each start), each said in its activity with the caller's address. At most once a minute per hook (`coalesced: true`, nothing done). No token: the secret is the credential (rolld's gate lets `/v1/previews/hooks` through); anything but a live hook is a 404, one whose maker may no longer open the project's previews included (it's deleted at that call). A leaked `rlb_` secret is revoked like a token (`Access::on_leaked`) |
+| `POST /v1/previews/hooks/{secret}` | any (ignored: a CMS's own payload) | 202 `{rebuilt: [preview ids], coalesced}`: every active preview of the hook's project whose branch a glob matches is built again at its head with nothing cached (roll apps' `no_cache`; the runtime builds at each start), each said in its activity with the caller's address. At most once a minute per hook (`coalesced: true`, nothing done). No token: the secret is the credential (rolld's gate lets `/v1/previews/hooks` through); anything but a live hook is a 404, one whose maker may no longer open the project's previews included (it's deleted at that call); a 503, with nothing done, when whether they still may couldn't be read. A leaked `rlb_` secret is revoked like a token (`Access::on_leaked`) |
 | `DELETE /v1/previews/projects/{project}/bypass` | | 204 |
 
 - 400: a bad body or setting. 404: no such preview, project or repo. 409: the change already has

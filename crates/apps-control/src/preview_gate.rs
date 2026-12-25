@@ -505,7 +505,10 @@ pub(crate) async fn pass(apps: &Arc<Apps>, service: &str, env: &str, access: &cr
         }
     } else if let Some(t) = param("roll_share") {
         let live = match apps.preview_shares() {
-            Some(shares) => shares.live(service, env, &t, true).await,
+            Some(shares) => match shares.live(service, env, &t, true).await {
+                Ok(live) => live,
+                Err(_) => return crate::public::share_unasked(),
+            },
             None => None,
         };
         match live {

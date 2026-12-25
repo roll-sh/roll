@@ -80,6 +80,9 @@ pub struct Config {
     pub dedup_window_ms: u64,
     /// SSE heartbeat comments and WebSocket pings.
     pub heartbeat: Duration,
+    /// Webhooks may go to private addresses (a broker on its own network, tests). Off: a webhook's
+    /// URL is somebody else's choice, so it only reaches public ones.
+    pub webhooks_allow_private: bool,
 }
 
 impl Default for Config {
@@ -96,6 +99,7 @@ impl Default for Config {
             idempotency_max_entries: 100_000,
             dedup_window_ms: 5 * 60 * 1000,
             heartbeat: Duration::from_secs(15),
+            webhooks_allow_private: false,
         }
     }
 }
@@ -129,11 +133,14 @@ impl HttpApi {
             Some(k) if !k.is_empty() => k.clone(),
             _ => receipt::load_or_create_key(broker.meta.as_ref()).await?,
         };
+        // No redirects either way: one would lead a delivery, its body and its headers, to an
+        // address nobody set.
         let http = reqwest::Client::builder()
             .user_agent(concat!("roll-webhooks/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
-            .build()
-            .context("http client")?;
+            .redirect(reqwest::redirect::Policy::none());
+        let http = if config.webhooks_allow_private { http } else { http.no_proxy().dns_resolver(roll_net::PublicOnly) };
+        let http = http.build().context("http client")?;
         let api = Arc::new(HttpApi {
             tokens: tokens::TokenCache::default(),
             idem: idempotency::IdemStore::new(broker.meta.clone(), config.idempotency_ttl_ms, config.idempotency_max_entries),

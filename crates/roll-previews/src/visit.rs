@@ -54,34 +54,39 @@ pub(crate) fn local_path(p: &str) -> String {
 }
 
 /// [`Engine::share_visit`], on the store: a link with a maker due to be asked about again needs
-/// the engine (`engine`), and isn't let in without one.
-pub(crate) async fn share_visit(store: &crate::store::Store, engine: Option<&std::sync::Arc<Engine>>, preview: &str, token: &str, recheck: std::time::Duration) -> Option<crate::store::LiveShare> {
-    let live = store.share_live(preview, token).ok().flatten()?;
+/// the engine (`engine`), and without one it couldn't be asked about (an error).
+pub(crate) async fn share_visit(store: &crate::store::Store, engine: Option<&std::sync::Arc<Engine>>, preview: &str, token: &str, recheck: std::time::Duration) -> anyhow::Result<Option<crate::store::LiveShare>> {
+    let Some(live) = store.share_live(preview, token)? else { return Ok(None) };
     maker_still_reaches(store, engine, preview, live, recheck).await
 }
 
 /// Webhook URL `token` of `preview` for exactly `path`, if it's live and its maker may still
 /// open the project's previews (as [`share_visit`]).
-pub(crate) async fn webhook_visit(store: &crate::store::Store, engine: Option<&std::sync::Arc<Engine>>, preview: &str, token: &str, service: &str, path: &str, recheck: std::time::Duration) -> Option<crate::store::LiveShare> {
-    let live = store.webhook_live(preview, token, service, path).ok().flatten()?;
+pub(crate) async fn webhook_visit(store: &crate::store::Store, engine: Option<&std::sync::Arc<Engine>>, preview: &str, token: &str, service: &str, path: &str, recheck: std::time::Duration) -> anyhow::Result<Option<crate::store::LiveShare>> {
+    let Some(live) = store.webhook_live(preview, token, service, path)? else { return Ok(None) };
     maker_still_reaches(store, engine, preview, live, recheck).await
 }
 
 /// A link a person made (a share link, a webhook URL) acts only at their rights now: checked at
-/// most once a `recheck`, and revoked once they may no longer open the project's previews.
-async fn maker_still_reaches(store: &crate::store::Store, engine: Option<&std::sync::Arc<Engine>>, preview: &str, live: crate::store::LiveShare, recheck: std::time::Duration) -> Option<crate::store::LiveShare> {
+/// most once a `recheck`, and revoked once they may no longer open the project's previews. Only an
+/// answer that says so ends it, since nothing brings one back: a lookup that failed is an error
+/// (the caller's 503), changes nothing, and the next request asks again.
+async fn maker_still_reaches(store: &crate::store::Store, engine: Option<&std::sync::Arc<Engine>>, preview: &str, live: crate::store::LiveShare, recheck: std::time::Duration) -> anyhow::Result<Option<crate::store::LiveShare>> {
     let (share, maker_checked) = (live.id.clone(), live.maker_checked);
-    let Some(maker) = live.maker.clone() else { return Some(live) };
-    let now = store.now_ms().ok()?;
+    let Some(maker) = live.maker.clone() else { return Ok(Some(live)) };
+    let now = store.now_ms()?;
     if maker_checked > now - recheck.as_millis() as i64 {
-        return Some(live);
+        return Ok(Some(live));
     }
-    let project = store.row(preview).ok()?.project_id;
-    let e = engine?.clone();
-    let reaches = tokio::task::spawn_blocking(move || e.maker_reaches(&maker, &project)).await.unwrap_or(false);
-    if reaches {
+    let project = match store.row(preview) {
+        Ok(row) => row.project_id,
+        Err(Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let e = engine.ok_or_else(|| anyhow::anyhow!("roll previews is stopping"))?.clone();
+    if tokio::task::spawn_blocking(move || e.maker_reaches(&maker, &project)).await?? {
         let _ = store.share_maker_checked(&share, now);
-        return Some(live);
+        return Ok(Some(live));
     }
     let webhook = store.webhooks(preview).ok().and_then(|all| all.into_iter().find(|w| w.id == share));
     let by = match &webhook {
@@ -94,37 +99,38 @@ async fn maker_still_reaches(store: &crate::store::Store, engine: Option<&std::s
         let what = if webhook.is_some() { "webhook URL" } else { "share link" };
         let _ = store.log(preview, &format!("{by}'s {what} ended: they may no longer open the project's previews"));
     }
-    None
+    Ok(None)
 }
 
 /// Whether `project`'s bypass secret, made by `maker` and last asked about at `checked`, still
 /// opens its previews: what a person made acts only at their rights now, as a share link does,
 /// so its maker is asked about again at most once a `recheck`, and once they may no longer open
-/// the project's previews the secret ends ([`Engine::end_bypass`]). The operator's (no maker,
+/// the project's previews the secret ends ([`Engine::end_bypass`]). A lookup that failed is an
+/// error and ends nothing, as a share link's. The operator's (no maker,
 /// and every secret from before makers were kept) always does. Asked at every use: the gate's
 /// header, a test's snapshot, each converge that hands the hash to roll apps, and every pass for
 /// the previews roll apps' own gate serves ([`Engine::tend_bypasses`]).
-pub(crate) async fn bypass_visit(store: &crate::store::Store, engine: Option<&Engine>, project: &str, maker: Option<&str>, checked: i64, recheck: std::time::Duration) -> bool {
-    let Some(maker) = maker else { return true };
-    let Ok(now) = store.now_ms() else { return false };
+pub(crate) async fn bypass_visit(store: &crate::store::Store, engine: Option<&Engine>, project: &str, maker: Option<&str>, checked: i64, recheck: std::time::Duration) -> anyhow::Result<bool> {
+    let Some(maker) = maker else { return Ok(true) };
+    let now = store.now_ms()?;
     if checked > now - recheck.as_millis() as i64 {
-        return true;
+        return Ok(true);
     }
-    let Some(e) = engine else { return false };
+    let e = engine.ok_or_else(|| anyhow::anyhow!("roll previews is stopping"))?;
     // As [`Engine::maker_reaches`], off the async workers (it reads roll's accounts).
     let reaches = match e.visitors.get().cloned() {
         None => true,
         Some(v) => {
             let about = (maker.to_string(), project.to_string());
-            tokio::task::spawn_blocking(move || v.maker_reaches(&about.0, &about.1)).await.unwrap_or(false)
+            tokio::task::spawn_blocking(move || v.maker_reaches(&about.0, &about.1)).await??
         }
     };
     if reaches {
         let _ = store.bypass_maker_checked(project, now);
-        return true;
+        return Ok(true);
     }
     e.end_bypass(project, maker);
-    false
+    Ok(false)
 }
 
 /// Whether CI's OIDC `token` is one of `rules` (a project's `bypass_issuers`) takes, on a
@@ -186,9 +192,10 @@ impl Engine {
 
     /// Whether the maker of a share link (`usr_…`) may still open `project`'s previews, as a
     /// link's maker must: yes while nothing says ([`Engine::visitors`] unset: no accounts, only the
-    /// operator makes links). It reads roll's accounts: call it off the async workers.
-    pub fn maker_reaches(&self, user: &str, project: &str) -> bool {
-        self.visitors.get().is_none_or(|v| v.maker_reaches(user, project))
+    /// operator makes links). A failed lookup is an error, never a no: what a no ends doesn't come
+    /// back. It reads roll's accounts: call it off the async workers.
+    pub fn maker_reaches(&self, user: &str, project: &str) -> anyhow::Result<bool> {
+        self.visitors.get().map_or(Ok(true), |v| v.maker_reaches(user, project))
     }
 
     /// `project`'s bypass secret ends: `maker`, who made it, may no longer open its previews. Said
@@ -215,16 +222,20 @@ impl Engine {
         let recheck = crate::runtime::RuntimeConfig::default().visitor_recheck;
         let Ok(now) = self.store.now_ms() else { return };
         for (project, maker, checked) in self.store.bypass_makers_due(now - recheck.as_millis() as i64).unwrap_or_default() {
-            bypass_visit(&self.store, Some(self), &project, Some(&maker), checked, recheck).await;
+            // Not asked for sure: due still, so the next pass asks again.
+            if let Err(e) = bypass_visit(&self.store, Some(self), &project, Some(&maker), checked, recheck).await {
+                tracing::warn!(project = %project, error = %format!("{e:#}"), "previews: whether a bypass secret's maker may still open the project's previews couldn't be read");
+            }
         }
     }
 
     /// Share link `token` of `preview`, if it's live: not revoked or past, and its maker may still
     /// open the project's previews, asked again (off the async workers: it reads roll's accounts)
     /// once last asked `recheck` ago. One whose maker may not ends now, said in the preview's
-    /// activity. Every request through a link asks (previews' proxy, and roll apps' for the
+    /// activity. An error (the link or its maker couldn't be read) lets nobody in and ends
+    /// nothing. Every request through a link asks (previews' proxy, and roll apps' for the
     /// previews it serves), so a revoked one stops at once.
-    pub async fn share_visit(self: &std::sync::Arc<Self>, preview: &str, token: &str, recheck: std::time::Duration) -> Option<crate::store::LiveShare> {
+    pub async fn share_visit(self: &std::sync::Arc<Self>, preview: &str, token: &str, recheck: std::time::Duration) -> anyhow::Result<Option<crate::store::LiveShare>> {
         share_visit(&self.store, Some(self), preview, token, recheck).await
     }
 
@@ -356,8 +367,8 @@ mod tests {
         fn may_open(&self, user: &str, session: &str, _project: &str) -> bool {
             user == "usr_ada" && session == "ses_1" && self.signed_in.load(Ordering::SeqCst) && self.project.load(Ordering::SeqCst)
         }
-        fn maker_reaches(&self, user: &str, _project: &str) -> bool {
-            user == "usr_ada" && self.project.load(Ordering::SeqCst)
+        fn maker_reaches(&self, user: &str, _project: &str) -> anyhow::Result<bool> {
+            Ok(user == "usr_ada" && self.project.load(Ordering::SeqCst))
         }
         fn names_of(&self, user: &str) -> anyhow::Result<crate::ports::Names> {
             Ok(crate::ports::Names { handle: if user == "usr_ada" { "ada".into() } else { String::new() }, github: Vec::new(), owner: None })
@@ -707,6 +718,11 @@ mod tests {
     }
 
     fn pair() -> Pair {
+        pair_asking_every(RuntimeConfig::default().visitor_recheck)
+    }
+
+    /// [`pair`], a link's maker asked about again once a `recheck`.
+    fn pair_asking_every(recheck: std::time::Duration) -> Pair {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("p.db");
         let store = Arc::new(Store::open(&code_sql::Target::Sqlite(db.clone()), Default::default()).unwrap());
@@ -735,7 +751,7 @@ mod tests {
             previews.push(row.id);
         }
         let (id, other) = (previews[0].clone(), previews[1].clone());
-        let cfg = RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), ..Default::default() };
+        let cfg = RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), visitor_recheck: recheck, ..Default::default() };
         let rt = Runtime::new(cfg, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), store.clone());
         let engine = Engine::new(crate::engine::Config { domain: "preview.test".into(), web_url: Some("https://roll.test".into()), ..Default::default() }, store.clone(), ws, Arc::new(NoCode::default()), Vec::new(), rt.clone(), Arc::new(NoSecrets), Box::new(|| false));
         rt.attach(&engine);
@@ -855,6 +871,129 @@ mod tests {
         // The preview's teardown takes one that still waits.
         store.remove(&id).unwrap();
         assert_eq!(store.draft_posted(&id, &forks).unwrap(), None, "gone with the preview");
+    }
+
+    /// Ada as roll's accounts answer about her: whether she may open the project, or (`Err`) that
+    /// it couldn't be read.
+    struct Asked(parking_lot::Mutex<Result<bool, &'static str>>);
+
+    impl Asked {
+        fn now(&self, says: Result<bool, &'static str>) {
+            *self.0.lock() = says;
+        }
+    }
+
+    impl Visitors for Asked {
+        fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn maker_reaches(&self, _: &str, _: &str) -> anyhow::Result<bool> {
+            self.0.lock().map_err(|why| anyhow::anyhow!(why))
+        }
+    }
+
+    /// A private preview whose service answers 200, with roll's accounts as `Asked` says, asked at
+    /// every use; and its project.
+    async fn preview_asking() -> (Pair, Arc<Asked>, String) {
+        let p = pair_asking_every(std::time::Duration::ZERO);
+        let asked = Arc::new(Asked(parking_lot::Mutex::new(Ok(true))));
+        let _ = p.engine.visitors.set(asked.clone());
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        p.rt.pretend_running(&p.id, "web", upstream.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.read(&mut [0u8; 4096]).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi").await;
+                });
+            }
+        });
+        let project = p.store.row(&p.id).unwrap().project_id;
+        (p, asked, project)
+    }
+
+    /// A request to the preview's own host.
+    async fn at_preview(p: &Pair, path: &str, with: Option<(&str, &str)>) -> u16 {
+        let mut b = Request::get(path).header(header::HOST, SESSION_HOST).header("sec-fetch-mode", "navigate").header("sec-fetch-dest", "document");
+        if let Some((name, value)) = with {
+            b = b.header(name, value);
+        }
+        call(&p.app, b.body(axum::body::Body::empty()).unwrap()).await.0
+    }
+
+    const DOWN: Result<bool, &str> = Err("accounts database: gone away");
+
+    /// Whether a share link's maker may still open the project couldn't be read: its guests are
+    /// told to try again and the link stays, so it works once it can be read. Only an answer that
+    /// says they may not ends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_share_link_stays_when_its_maker_couldnt_be_looked_up() {
+        let (p, asked, _) = preview_asking().await;
+        let (_, url) = p.engine.share(&p.id, 1, "ada", Some("usr_ada"), "", false).unwrap();
+        let link = url.strip_prefix(&format!("http://{SESSION_HOST}")).unwrap().to_string();
+        let cookie = format!("roll_share_{}={}", p.id, link.split("roll_share=").nth(1).unwrap());
+        assert_eq!(at_preview(&p, "/", Some(("cookie", &cookie))).await, 200);
+        asked.now(DOWN);
+        assert_eq!((at_preview(&p, "/", Some(("cookie", &cookie))).await, at_preview(&p, &link, None).await), (503, 503));
+        assert!(p.store.shares(&p.id).unwrap().iter().all(|s| !s.revoked), "nothing ended");
+        asked.now(Ok(true));
+        assert_eq!((at_preview(&p, "/", Some(("cookie", &cookie))).await, at_preview(&p, &link, None).await), (200, 302));
+        asked.now(Ok(false));
+        assert_eq!(at_preview(&p, "/", Some(("cookie", &cookie))).await, 401);
+        assert!(p.store.shares(&p.id).unwrap().iter().all(|s| s.revoked));
+    }
+
+    /// As a share link: Stripe gets a 503 (it sends again), and the URL it was given still works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_webhook_url_stays_when_its_maker_couldnt_be_looked_up() {
+        let (p, asked, _) = preview_asking().await;
+        let (_, url) = p.engine.webhook(&p.id, "/api/stripe", "ada", Some("usr_ada"), "Stripe").await.unwrap();
+        let hook = url.strip_prefix(&format!("http://{SESSION_HOST}")).unwrap();
+        assert_eq!(at_preview(&p, hook, None).await, 200);
+        asked.now(DOWN);
+        assert_eq!(at_preview(&p, hook, None).await, 503);
+        assert!(p.store.webhooks(&p.id).unwrap().iter().all(|w| !w.revoked), "nothing ended");
+        asked.now(Ok(true));
+        assert_eq!(at_preview(&p, hook, None).await, 200);
+        asked.now(Ok(false));
+        assert_eq!(at_preview(&p, hook, None).await, 401);
+        assert!(p.store.webhooks(&p.id).unwrap().iter().all(|w| w.revoked));
+    }
+
+    /// As a share link, at the gate and on the engine's own round: an ended secret is deleted, and
+    /// every CI job that sends it would get 401s until a person rotates it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bypass_secret_stays_when_its_maker_couldnt_be_looked_up() {
+        let (p, asked, project) = preview_asking().await;
+        let (secret, _) = p.store.rotate_bypass(&project, "ada", Some("usr_ada")).unwrap();
+        let sent = Some((crate::runtime::BYPASS_HEADER, secret.as_str()));
+        assert_eq!(at_preview(&p, "/", sent).await, 200);
+        asked.now(DOWN);
+        assert_eq!(at_preview(&p, "/", sent).await, 503);
+        p.store.bypass_maker_checked(&project, 0).unwrap();
+        p.engine.tend_bypasses().await;
+        assert!(p.store.bypass_made(&project).unwrap().is_some(), "nothing ended");
+        asked.now(Ok(true));
+        assert_eq!(at_preview(&p, "/", sent).await, 200);
+        asked.now(Ok(false));
+        assert_eq!(at_preview(&p, "/", sent).await, 401);
+        assert!(p.store.bypass_made(&project).unwrap().is_none());
+    }
+
+    /// As a share link: the CMS gets a 503, nothing is built, and the hook's URL still works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deploy_hook_stays_when_its_maker_couldnt_be_looked_up() {
+        let (p, asked, project) = preview_asking().await;
+        let (_, hook) = p.engine.create_hook(&project, "CMS", &["*".into()], "ada", Some("usr_ada")).unwrap();
+        let fire = || async { call(&p.app, Request::post(&hook).body(axum::body::Body::empty()).unwrap()).await.0 };
+        asked.now(DOWN);
+        assert_eq!(fire().await, 503);
+        assert_eq!(p.store.hooks(&project).unwrap().len(), 1, "nothing ended");
+        asked.now(Ok(true));
+        assert_eq!(fire().await, 202);
+        asked.now(Ok(false));
+        assert_eq!(fire().await, 404);
+        assert!(p.store.hooks(&project).unwrap().is_empty());
     }
 
     /// (status, x-roll-outside, body) of a request through previews' API and proxy.

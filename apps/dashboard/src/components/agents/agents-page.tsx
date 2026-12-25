@@ -7,7 +7,7 @@ import { Link } from "@/components/link";
 import { isBusy, reachable, type Thread } from "@/lib/agents-api";
 import { POP_IN, POP_OUT } from "@/lib/agents-motion";
 import { setActiveClient, type AgentsClient } from "@/lib/agents-client";
-import { absorbChildren, deriveGraph, foldQuiet, groupByStatus, newestRuns, rolling, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
+import { absorbChildren, deriveGraph, foldCommands, foldQuiet, groupByStatus, newestRuns, rolling, sameGraph, SHOWN_IN_GROUP, SHOWN_THREADS, type Graph, type GraphNode } from "@/lib/agents-graph";
 import { emptyData, runsOf, waitingOnYou, type AgentsData } from "@/lib/agents-store";
 import type { Direction, Size } from "@/lib/agents-layout";
 import { closePalette, noteThreadOpen, openPalette, togglePalette } from "@/lib/agents-palette";
@@ -53,6 +53,7 @@ import { Conversation, IconButton } from "./session";
 import { closeTopLayer } from "./escape-layers";
 import { openSettings } from "./provider-setup";
 import { useFocusRescue } from "./focus-rescue";
+import { showCommand } from "./commands";
 import { CloseTerminal, FoldTerminal, showTerminal, TerminalNode } from "./terminal";
 import { threadDone } from "./thread-status";
 import { SidebarToggle, ThreadsSidebar, useSidebarOpen } from "./threads-sidebar";
@@ -349,11 +350,15 @@ export function AgentsSurface({
   const focus = useCallback(
     (key: string) => {
       if (key.startsWith("t:")) return openThread(key.slice(2));
-      if (key.startsWith("x:")) showTerminal(key.slice(2));
+      if (key.startsWith("x:")) {
+        showTerminal(key.slice(2));
+        showCommand(key.slice(2));
+      }
       pendingFocus.current = key;
       setAgentsView({ kind: "canvas" });
-      // Again once the canvas has the node (and has measured it).
-      for (const ms of [80, 420]) setTimeout(() => canvas.current?.focus(key), ms);
+      // Again once the canvas has the node (and has measured it). A command opens on its machine's
+      // card: that only has to be in view.
+      for (const ms of [80, 420]) setTimeout(() => (key.startsWith("x:") ? canvas.current?.reveal(key) : canvas.current?.focus(key)), ms);
     },
     [openThread],
   );
@@ -910,6 +915,8 @@ interface CardInputs {
   folded: CanvasFolds["folded"];
   /** Forks and subagents on their thread's card (`absorbChildren`). */
   inside: ReadonlyMap<string, InsideRow[]>;
+  /** The commands on each machine's card (`foldCommands`); `null`: the view hides terminals. */
+  commands: ReadonlyMap<string, readonly string[]> | null;
 }
 
 /** The newest `CardInputs`, and who to tell when they change. */
@@ -934,7 +941,7 @@ function cardDeps(i: CardInputs, n: GraphNode): readonly unknown[] {
   const machine = data.machines.get(n.machine)?.value;
   switch (n.kind) {
     case "machine":
-      return [data.machines.get(n.id)?.value, data.projects, i.bots.get(n.id)];
+      return [data.machines.get(n.id)?.value, data.projects, i.bots.get(n.id), !i.commands, i.toggle, ...(i.commands?.get(n.key) ?? []).map((t) => data.terminals.get(t)?.value)];
     case "project":
       // Its stats count its threads and their runs; its providers are its machine's.
       return [data.projects.get(n.id)?.value, machine, data.threads, data.runs];
@@ -976,7 +983,10 @@ const CanvasCard = memo(function CanvasCard({ node: n, store }: { node: GraphNod
   switch (n.kind) {
     case "machine": {
       const m = data.machines.get(n.id)?.value;
-      return m ? <MachineNode machine={m} bots={store.current.bots.get(n.id)} /> : null;
+      if (!m) return null;
+      const { commands } = store.current;
+      const terminals = (commands?.get(n.key) ?? []).flatMap((t) => data.terminals.get(t)?.value ?? []);
+      return <MachineNode machine={m} bots={store.current.bots.get(n.id)} commands={commands ? { terminals, onPin: (t) => toggle("terminal", t) } : undefined} />;
     }
     case "project": {
       const p = data.projects.get(n.id)?.value;
@@ -1135,7 +1145,7 @@ function CanvasViewBody({
   const graphData = canvasShown ? data : EMPTY_DATA;
   // A sign-in's terminal is driven from its card: on the canvas only once asked for ("Show terminal").
   const hidden = useSignInTerminals();
-  const whole = useMemo(() => deriveGraph(graphData, { showArchived, expanded, docked, hidden }), [graphData, showArchived, expanded, docked, hidden]);
+  const whole = useMemo(() => deriveGraph(graphData, { showArchived, expanded, docked, hidden, finished: true }), [graphData, showArchived, expanded, docked, hidden]);
   const display = view.display;
   const visibleBots = useMemo(() => botsInView({ machines: data.machines }, bots, filter, display, Date.now()).byMachine, [data.machines, bots, filter, display]);
   // An explicit reveal (a deep link, ⌘K) can show a project hidden by Display
@@ -1235,7 +1245,10 @@ function CanvasViewBody({
   // them (`components/agents/access.tsx`). Not inside one project's space.
   const machines = useMemo(() => [...data.machines.values()].map((r) => r.value), [data.machines]);
   const access = useAccess(machines, (k) => canvasRef.current?.reveal(k));
-  const withCards = useMemo(() => (focused || !canvasShown ? absorbed.graph : withAccess(absorbed.graph, access.cards)), [absorbed.graph, access.cards, focused, canvasShown]);
+  // The commands on a machine show on its card too, not as cards that come and go.
+  const folding = useMemo(() => foldCommands(absorbed.graph), [absorbed.graph]);
+  const host = useSameMap(useMemo(() => new Map([...absorbed.host, ...folding.host]), [absorbed.host, folding.host]));
+  const withCards = useMemo(() => (focused || !canvasShown ? folding.graph : withAccess(folding.graph, access.cards)), [folding.graph, access.cards, focused, canvasShown]);
   const graph = useMemo(() => (shaped.current = sameGraph(shaped.current, withCards)), [withCards]);
   const links = useMemo(() => access.links.filter((l) => graph.nodes.has(l.from) && graph.nodes.has(l.to)), [access.links, graph]);
   const inside = useMemo(() => insideRows(data, absorbed.inside), [data, absorbed.inside]);
@@ -1309,7 +1322,7 @@ function CanvasViewBody({
   useEffect(() => {
     const k = pendingFocus.current;
     if (!k || !visible) return;
-    if (!graph.nodes.has(k)) {
+    if (!graph.nodes.has(host.get(k) ?? k)) {
       // A project hidden by Display still opens when asked for explicitly.
       if (k.startsWith("p:") && display.hide?.includes("emptyProjects") && whole.nodes.has(k) && revealedProject !== k.slice(2)) {
         revealProject(k.slice(2));
@@ -1325,7 +1338,7 @@ function CanvasViewBody({
       return;
     }
     pendingFocus.current = null;
-    for (const ms of [60, 420]) setTimeout(() => canvasRef.current?.focus(k), ms);
+    for (const ms of [60, 420]) setTimeout(() => (host.has(k) ? canvasRef.current?.reveal(k) : canvasRef.current?.focus(k)), ms);
   });
   const { togglePin } = views;
   const toggle = useCallback(
@@ -1337,10 +1350,13 @@ function CanvasViewBody({
   // record renders its own card, and the canvas renders again only when the graph's shape changed:
   // rendering every card's slot on each batch was ~1,700 components (tasks of 20–40 ms at 1000 threads).
   const { resize } = views;
-  const inputs = useMemo<CardInputs>(() => ({ data, bots: visibleBots, facts, view, toggle, resize, folded: folds.folded, inside }), [data, visibleBots, facts, view, toggle, resize, folds.folded, inside]);
+  const commands = display.hide?.includes("terminals") ? null : folding.commands;
+  const inputs = useMemo<CardInputs>(() => ({ data, bots: visibleBots, facts, view, toggle, resize, folded: folds.folded, inside, commands }), [data, visibleBots, facts, view, toggle, resize, folds.folded, inside, commands]);
+
   const [cardStore] = useState(() => new CardStore(inputs));
   // Set while rendering, so cards rendering in this pass read it; the others hear of it below.
   cardStore.current = inputs;
+  const nameOf = useCallback((key: string) => cardStore.current.data.machines.get(key.slice(2))?.value.name, [cardStore]);
   useLayoutEffect(() => cardStore.notify(), [cardStore, inputs]);
   const render = useCallback((n: GraphNode) => <CanvasCard node={n} store={cardStore} />, [cardStore]);
   const sizeOf = useCallback(
@@ -1386,10 +1402,11 @@ function CanvasViewBody({
             selected={selected}
             highlighted={highlighted}
             matters={matters}
+            nameOf={nameOf}
             onLaunch={onLaunch}
             keepClear={keepClear}
             zoomBar={zoomBar}
-            host={absorbed.host}
+            host={host}
             links={links}
             onConnect={access.ctx.editable ? (m, card) => access.ctx.connect(m, card) : undefined}
             onDisconnect={access.ctx.editable ? access.onDisconnect : undefined}
@@ -1404,6 +1421,13 @@ function CanvasViewBody({
       </div>
     </div>
   );
+}
+
+/** `next`, or the one before while it says the same: the canvas renders again for another map. */
+function useSameMap(next: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+  const kept = useRef(next);
+  if (kept.current !== next && (kept.current.size !== next.size || [...next].some(([k, v]) => kept.current.get(k) !== v))) kept.current = next;
+  return kept.current;
 }
 
 const EMPTY_DATA = emptyData();

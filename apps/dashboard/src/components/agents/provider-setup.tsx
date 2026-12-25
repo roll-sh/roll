@@ -16,6 +16,7 @@ import { primary } from "../ui";
 import { useCanvasAccess } from "./access";
 import { OneClickLine } from "./model-access";
 import { SignInPanel, startSignIn, useSignIns } from "./sign-in";
+import { useTiled } from "./fleet-context";
 import { useAgents } from "./use-agents";
 
 /**
@@ -57,6 +58,7 @@ export const openRegistry = (machine: string) =>
  */
 export function ProviderSetup({ machine, className = "" }: { machine: Machine; className?: string }) {
   const { client, focus, readOnly } = useAgents();
+  const tiled = useTiled(`m:${machine.id}`);
   const access = useCanvasAccess();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -66,10 +68,13 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
   if (readOnly || (r.state !== "none" && r.state !== "login")) return null;
   if (r.state === "login" && access?.editable && access.planKnown && !alone && !signIns.length) {
     const machines = [...client.data.machines.values()].map((x) => x.value);
+    const offer = accessOffer(machine, access.plan, machines);
+    // Among many machines its mark in the header pulses while it joins (`ViaMarks`).
+    if (tiled && offer.kind === "joining") return null;
     return (
       <AccessOfferPanel
         machine={machine}
-        offer={accessOffer(machine, access.plan, machines)}
+        offer={offer}
         className={className}
         onSetUp={() => access.setUpAccess()}
         going={access.oneClick}

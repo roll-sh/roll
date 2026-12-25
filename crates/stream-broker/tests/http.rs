@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use stream_broker::partitioner::partition_for_key;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const T: Duration = Duration::from_secs(20);
 
@@ -432,6 +433,17 @@ async fn api_keys_guard_the_data_plane() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     let (st, _) = status(c.post(&url).bearer_auth(format!("{}:{osecret}", ocred.username)).json(&json!({ "value": 1 }))).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "keys only work for their own stream");
+    // A body is read once its key was checked: the answer doesn't wait for one that never comes.
+    for path in ["topics/sec/records", "groups/g/commit"] {
+        for key in ["", "Authorization: Bearer nobody:wrong\r\n"] {
+            let mut tcp = tokio::net::TcpStream::connect(tb.http.trim_start_matches("http://")).await.unwrap();
+            let head = format!("POST /v1/streams/test/{path} HTTP/1.1\r\nHost: roll\r\n{key}Content-Type: application/json\r\nContent-Length: 50000000\r\n\r\n");
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            let mut start = [0; 12];
+            tokio::time::timeout(T, tcp.read_exact(&mut start)).await.expect("an answer").unwrap();
+            assert_eq!(&start, b"HTTP/1.1 401", "{path} {key}");
+        }
+    }
     ok(c.post(&url).bearer_auth(format!("{}:{}", tb.username, tb.secret)).json(&json!({ "value": 1 }))).await;
     let r = ok(c.get(format!("{}/v1/streams/test/topics/sec/partitions/0/records", tb.http)).basic_auth(&tb.username, Some(&tb.secret))).await;
     assert_eq!(values(&r), vec![json!("1")]);
