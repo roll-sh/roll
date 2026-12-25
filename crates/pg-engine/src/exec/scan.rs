@@ -1413,13 +1413,20 @@ fn open_scan_as(
 /// Whether index scan `s` reads one key of a unique index: `=` on every key column of a valid
 /// btree index that a non-deferrable constraint (or none) keeps unique, plain integer columns
 /// compared with values of their own types. At an MVCC snapshot such a key has at most one
-/// visible row: the rows of its other entries are versions the snapshot doesn't see. An
+/// visible row: the rows of its other entries are versions the snapshot doesn't see (`one_a_key`). An
 /// UPDATE's or DELETE's rows (`with_key`) too: the newer version of the row found is followed
 /// after the scan, by the row lock (`Locked::Newer` and the plan's recheck), as
 /// ExecUpdate's EvalPlanQual is. Not under a row mark, nor where serializable reads take
 /// predicate locks.
 fn unique_point(s: &ScanPlan, ctx: &ExecCtx) -> bool {
-    ctx.snapshot().is_some() && !predicate_locked(&s.table, ctx) && unique_point_plan(s)
+    ctx.snapshot().is_some() && !predicate_locked(&s.table, ctx) && one_a_key(ctx) && unique_point_plan(s)
+}
+
+/// Whether the snapshot sees at most one row of a unique key. Not one a transaction keeps once it wrote
+/// something: it still sees the row another transaction has deleted since, or taken the key from, beside
+/// its own new one.
+fn one_a_key(ctx: &ExecCtx) -> bool {
+    ctx.txn.try_borrow().is_ok_and(|t| !(t.isolation.txn_snapshot() && t.has_writes()))
 }
 
 /// `unique_point`'s conditions on the plan alone.
@@ -9551,7 +9558,8 @@ impl Node for ScanNode {
             && !self.ios
             && snap
             && point
-            && !predicate_locked(&self.plan.table, ctx);
+            && !predicate_locked(&self.plan.table, ctx)
+            && one_a_key(ctx);
         Ok(())
     }
 

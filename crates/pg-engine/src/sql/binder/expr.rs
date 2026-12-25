@@ -8240,6 +8240,8 @@ impl Binder<'_, '_> {
             e.stacked = true;
             return Err(e);
         };
+        // (As a view's query: the scans of a body that reads tableoid, ctid, ... carry them.)
+        self.want_sys |= super::mentions_sys_column(&body, None);
         if let Some(NodeEnum::TransactionStmt(t)) = inner(&body) {
             let tag = crate::session::ddl::transaction_tag(t);
             return Err(Error::new(
