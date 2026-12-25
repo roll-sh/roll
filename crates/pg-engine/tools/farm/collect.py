@@ -5,6 +5,8 @@
     collect.py <dir> take <round.jsonl> <verdicts>    the judge's verdicts into groups.json, and found.md anew
     collect.py <dir> write                            found.md anew
     collect.py <dir> regroup                          groups.json and found.md anew from every verdict there is
+    collect.py <dir> again <round.jsonl> <commit>     every open entry's small case for judge.py, which says what the build still has
+    collect.py <dir> gone <round.jsonl> <verdicts> <commit>    what no build shows any more gets that commit in found.md
     collect.py <dir> hours                            what the machines did: queries an hour by area
 
 <dir>/finds/{finds,runs}.jsonl are the machines' lines (node.py). known.json beside this file lists what is accepted, each
@@ -145,6 +147,7 @@ def take(base, src, verdicts):
             e = g["groups"][sign] = dict(id=f"F{g['next']}", bucket=b, area=d["area"], first=d.get("commit"), found=time.strftime("%m-%d %H:%M"), n=0, builds=[], seeds=[], size=10 ** 9)
             g["next"] += 1
         e["n"] += 1
+        e.pop("gone", None)
         e["last"] = d.get("commit")
         for x in v.get("again") or ["as found, not repeated"]:
             if x not in e["builds"]:
@@ -156,6 +159,42 @@ def take(base, src, verdicts):
             e["case"] = {k: v.get(k) for k in ("ddl", "msgs", "want", "got", "plan", "pg_plan", "where", "kind")} if small else {k: d.get(k) for k in ("sql", "want", "got", "log", "activity", "what", "where", "waits", "index", "table", "mode", "settings")}
     json.dump(g, open(path, "w"), indent=1)
     write(base)
+
+
+def again(base, dst, commit):
+    """The open entries that weren't run on this build yet, as finds: `entry` is the id, a schedule of sessions is its steps in their order."""
+    g, notes = json.load(open(base + "/groups.json")), json.load(open(base + "/notes.json")) if os.path.exists(base + "/notes.json") else {}
+    out = []
+    for e in g["groups"].values():
+        c = e["case"]
+        if not c.get("msgs") or e.get("gone") or e.get("on") == commit or notes.get(e["id"], {}).get("fixed"):
+            continue
+        d = dict(entry=e["id"], area=e["area"], bucket=e["bucket"])
+        if e["area"] in SESSIONS:
+            steps = [(int(m[1]), m[2]) for m in (re.match(r"s(\d+): (.*)", q, re.S) for q in c["msgs"])]
+            d.update(sessions=[[q for i, q in steps if i == j] for j in range(max(i for i, _ in steps) + 1)], order=[i for i, _ in steps])
+        else:
+            d.update(ddl=c["ddl"], msgs=c["msgs"], changes=e["area"] == "kept", ordered=e["bucket"] == "order")
+        out.append(d)
+    out.sort(key=lambda d: (d["area"] in SESSIONS, RANK.get(d["bucket"], 9)))  # (Schedules take a minute each: those not reached stay open.)
+    with open(dst, "w") as f:
+        f.writelines(json.dumps(d) + "\n" for d in out)
+    print(f"{len(out)} entries")
+
+
+def gone(base, src, verdicts, commit):
+    g, finds, n = json.load(open(base + "/groups.json")), load(src), 0
+    by = {e["id"]: e for e in g["groups"].values()}
+    for v in load(verdicts):
+        if v.get("again") is not None:
+            e = by[finds[v["key"]]["entry"]]
+            e["on"] = commit
+            if not v["again"]:
+                e["gone"] = commit
+                n += 1
+    json.dump(g, open(base + "/groups.json", "w"), indent=1)
+    write(base)
+    print(f"{n} gone on {commit}, {sum(1 for v in load(verdicts) if v.get('again'))} still there")
 
 
 def text(v, n=900):
@@ -177,6 +216,9 @@ def write(base):
     for i, e in es.items():
         if e.get("same") in es:
             more[e["same"]].append(e)
+    for e in es.values():
+        if e.get("gone") and not e.get("fixed") and all(x.get("gone") for x in more[e["id"]]):
+            e["fixed"] = "gone on " + e["gone"]
     top = sorted((e for e in es.values() if e.get("same") not in es), key=lambda e: (bool(e.get("fixed")), RANK.get(e["bucket"], 9), "plain" not in e["builds"], int(e["id"][1:])))
     o = ["# What the farm found (engine against PostgreSQL 18.6)", "",
          f"Written by tools/farm/collect.py, {time.strftime('%m-%d %H:%M')}; worst first. Each case stands alone: run `ddl` in an empty database, then `run`, on both servers.",
@@ -235,6 +277,10 @@ def main():
         pick(base, a[2], int(a[3]) if len(a) > 3 else 60)
     elif cmd == "take":
         take(base, a[2], a[3])
+    elif cmd == "again":
+        again(base, a[2], a[3])
+    elif cmd == "gone":
+        gone(base, a[2], a[3], a[4])
     elif cmd == "write":
         write(base)
     elif cmd == "regroup":
