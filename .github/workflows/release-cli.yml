@@ -157,8 +157,8 @@ jobs:
           path: roll-${{ matrix.target }}.*
           if-no-files-found: error
 
-  # rolld for Linux and Apple silicon macOS: the same runners, toolchain and release profile as the
-  # CLI, no features. Its smoke test starts it as docs/secrets/getting-started.md's step 0 does.
+  # rolld for Linux and Apple silicon macOS: the same runners and toolchain as the CLI, the fleet's
+  # build profile, no features. Its smoke test starts it as docs/secrets/getting-started.md's step 0 does.
   # No Intel macOS build: on macos-15-intel the release build didn't finish in 150 minutes (rolld's
   # own crate alone ran past 100 minutes of thin LTO), so Intel Macs build it from a clone.
   rolld:
@@ -190,10 +190,12 @@ jobs:
       - name: cargo-auditable
         run: cargo install --locked cargo-auditable@${{ env.CARGO_AUDITABLE }}
       - name: Build
-        run: cargo auditable build --release --locked -p rolld --bin rolld --target ${{ matrix.target }}
+        # The `fleet` profile (Cargo.toml), as the cloud's own image: with `release`'s one codegen unit
+        # rustc outgrew the 16 GB runners (cli-v0.0.1's first run was cancelled 14 minutes in).
+        run: cargo auditable build --profile fleet --locked -p rolld --bin rolld --target ${{ matrix.target }}
       - name: Smoke test
         run: |
-          bin=target/${{ matrix.target }}/release/rolld
+          bin=target/${{ matrix.target }}/fleet/rolld
           "$bin" --version
           work=$(mktemp -d)
           token=$(openssl rand -hex 32)
@@ -212,7 +214,7 @@ jobs:
       - name: Package
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/rolld dist/rolld
+          cp target/${{ matrix.target }}/fleet/rolld dist/rolld
           strip dist/rolld || true
           tar -C dist -czf rolld-${{ matrix.target }}.tar.gz rolld
           ls -l rolld-${{ matrix.target }}.tar.gz
