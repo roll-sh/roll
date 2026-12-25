@@ -49331,11 +49331,11 @@ before it waits for the lock.
 **An index's order is a path's only where its entries are in the type's order** (a370-4, 2026-12-25; F170, F358). An enum is keyed
 by its label's text and jsonb by its text, but an index on one was taken for sorted: INTERSECT and EXCEPT [ALL] merged it with
 a sorted input and lost or kept rows (133,333 of 400,000 under default settings), an ORDER BY or DISTINCT of jsonb came in the text's
-order, an incremental sort kept an enum's first key as it came. The question is on the type now (`DataType::keyed_in_order`: enum and
+order, an incremental sort kept an enum's first key as it came. The question was put to the type first (`keyed_in_order`: enum and
 jsonb, bare or inside another type), asked in the places that give an order from an index: `paths::index_pathkeys`,
-`paths::index_order_collated`, `ScanNode::key_order`. No node asks it. Index key format 5 (a370-1b) keys both in the type's order: then
-the question goes, or answers yes.
-Checked builds have `widths::in_order` over every input a sorted INTERSECT / EXCEPT or an incremental sort takes as sorted already:
+`paths::index_order_collated`, `ScanNode::key_order`. No node asks it. Index key format 5 (a370-1b) keys both in the type's order, an
+enum's under a collation the path's key has to have too (`PathKey::coll`): the question went with it.
+Checked builds have `nodes::in_order` over every input a sorted INTERSECT / EXCEPT or an incremental sort takes as sorted already:
 only a merged UNION's arms were checked before, so F170 passed there.
 Until format 5 such an index gives no merge join or grouping its order either (they were right, equal values being together): a hash
 or a sort instead. 1,239 queries over plain, partitioned and inherited tables in seven settings equal 18.6 (63 differed), but for ORDER BY of an
@@ -49346,15 +49346,13 @@ table's index reads the whole partition (258 probes 2.9 s, with int 8 ms).
 asks an index scan for the columns it reads (`project_columns`); `ScanNode::key_order` went on naming the key by its place in the table, so
 `SELECT created, qty FROM i ORDER BY id` claimed the order by qty. The mapping of a projection was right and got a wrong number. Old
 (2026-11); a plain build asks before it narrows, so no wrong row was found, and the checked build's claims stopped at it. Golden a370_projected_order.
-array of enums (14; format 5's). Golden a370_index_order.
 
 **An index is probed by a value of any type** (a370-5, 2026-12-26). `probe_ok` listed the types a lookup reads a key range for. All
 others read the WHOLE index for `=`: enum, float4/8, inet, cidr, macaddr, interval, money, "char", timetz, bit, varbit, xid8, pg_lsn,
 arrays, ranges, composites, tsvector, hstore, ltree (30,000 rows: 20 to 50 ms, 18.6 0.2). It is the other way round now: equal values
-have equal keys (`DataType::equal_keys`), but jsonb's (keyed by its text: 1 and 1.0), a made base type's (its `=` is its own function), strings deeper in a
-nested type than its key's collation reaches, a bpchar without `KeyColl` (`paths::bpchar_range_ok`). Ranges (`DataType::range_keys`) also
-need the keys in order: not enum, jsonb, arrays (dimensions share a key). Index key format 5 lifts most of these. The scan still
-checks its condition on each row, so a key shared by different values is harmless.
+have equal keys (`DataType::equal_keys`), but a made base type's (its `=` is its own function) and a bpchar without `KeyColl`
+(`paths::bpchar_range_ok`). Ranges (`DataType::range_keys`) also need the keys in order: not oidvector's, not looked into for tsvector and
+extension types. The scan still checks its condition on each row, so a key shared by different values would be harmless.
 Planning a range asked for the column's real end (`column_end`) and read every ROW for a type not in another such list, uuid too
 (16 ms at 30,000 rows): it asks the type now (`end_type`).
 Foreign keys (`dml::scan_matching`, `find_parent`, `validate_fk`): the child's index was probed with the raw value, not as its entries are keyed, so ON DELETE /
@@ -49536,10 +49534,21 @@ the text: ORDER BY and merge joins wrong, `1` beside `1.0` in a unique index), R
 Format 5: an enum's label is keyed by its order key (`collation/labels.rs`), a byte string with room between any two, so ADD VALUE
 BEFORE / AFTER rewrites no index; bare enum indexes are in the type's order too and serve ORDER BY, ranges and min / max. The keys
 of a new type's labels are computed (`initial_keys`, never change it); ADD VALUE stores them (`EnumType::keys`). jsonb is keyed in
-jsonb_cmp's order. `Engine::reencoded_indexes` picks the indexes to rebuild at the first open, expression keys by their bound type.
+jsonb_cmp's order, an array with its dimensions and lower bounds after its elements (`{1,2}` and `[2:3]={1,2}` shared a key).
+The upgrade (`Engine::upgrade_index_keys`, at a database's first login; a370-1b after the review): every index of the catalog is
+asked, whatever its relation (tables, partitions, materialized views), but only those with entries in storage (`stores_entries`):
+rebuilt are those whose column types `collation::rekeyed` names and every partial index and index with an expression, which can
+build a nested value of anything. The first commit marks them all INVALID and raises CATALOG_FORMAT to 6, so an older build refuses
+the database; each rebuild is a commit, the format the last. A rebuild that fails leaves that index INVALID with a WARNING, the
+login goes on (but no room on disk, an I/O error or a shutdown stop it, to go on at the next login). A lock per database
+(`Database::upgrading`), a lock_timeout of 10 s, no role's or database's settings, no event triggers; autovacuum leaves a database
+alone until then. A database with ANY prepared transaction is refused (55000, naming them) with nothing written: the build before
+must finish them, and it opens each such database as it starts, so none of those may be upgraded, and an upgraded one leaves
+`Registry::prepared_dbs` first. What the upgrade asks of the default collation it asks of the catalog: no statement runs.
 Partitioned tables: rows could be in another partition than the type's order says (an enum key whose labels don't sort as text).
 `check_partition_order` evaluates each leaf's partition constraint; a table with misplaced rows or crossed bounds stays on the order
 before (`Catalog::partition_old_order`, a warning names it), unpruned and never read as ordered; the others follow the new one.
 Open: composites with a made default btree operator class compare by record_cmp, bare and nested (generator's `sub`); enum hash
 partitions and stored expression texts (views, defaults, predicates) don't follow a RENAME VALUE; hash_record and friends hash under no
-collation; CHECKs and stored generated columns over nested values keep what they computed; generator: ~/.cache/a370/gen.py, shards.sh.
+collation; CHECKs and stored generated columns over nested values keep what they computed; REINDEX doesn't check an
+exclusion constraint's rows again (18.6 does); `--downgrade-catalog` leaves format 5 indexes, which an older build misreads; generator: ~/.cache/a370/gen.py, shards.sh.

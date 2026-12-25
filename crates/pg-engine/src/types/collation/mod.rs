@@ -718,12 +718,7 @@ pub fn cmp_values(c: &Collation, a: &Value, b: &Value) -> Ordering {
                     return o;
                 }
             }
-            x.items.len().cmp(&y.items.len()).then_with(|| {
-                x.dims
-                    .iter()
-                    .map(|d| (d.0, d.1))
-                    .cmp(y.dims.iter().map(|d| (d.0, d.1)))
-            })
+            x.items.len().cmp(&y.items.len()).then_with(|| x.cmp_shape(y))
         }
         _ => a.cmp_total(b),
     }
@@ -782,7 +777,7 @@ fn for_type_at(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, depth
         }
         T::Array(e) if e.collatable() => for_strings(default_for(cat), ty),
         T::Array(e) => for_type_at(cat, e, depth + 1),
-        T::Range(r) | T::Multirange(r) if r.subtype.collatable() => r.coll(),
+        T::Range(r) | T::Multirange(r) if r.subtype.collatable() => r.coll_in(cat),
         T::Range(r) | T::Multirange(r) => for_type_at(cat, &r.subtype, depth + 1),
         _ => None,
     }
@@ -1069,19 +1064,18 @@ pub fn equality(cat: &crate::catalog::Catalog, c: &crate::catalog::Column) -> Op
     k.filter(|k| !k.deterministic)
 }
 
-/// Whether index key format 5 changed how a key of type `ty` is encoded: jsonb, an enum, and
-/// what holds one, bpchar values, a range of strings under a collation, or a field under its
-/// domain's collation. (An array of bpchar was keyed without trailing spaces since format 4.)
-pub fn rekeyed(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, from: u32) -> bool {
+/// Whether index key format 5 changed how a key of type `ty` is encoded: jsonb, an enum, an
+/// array (its dimensions), and what holds one, bpchar values, a range of strings, or a field
+/// under its domain's collation.
+pub fn rekeyed(cat: &crate::catalog::Catalog, ty: &crate::types::DataType) -> bool {
     use crate::types::DataType as T;
     fn inside(cat: &crate::catalog::Catalog, ty: &T, depth: usize) -> bool {
         if depth > 32 {
             return false;
         }
         match ty {
-            T::Jsonb | T::Enum(..) | T::Bpchar(_) => true,
-            T::Array(e) => inside(cat, e, depth + 1),
-            T::Range(r) | T::Multirange(r) => r.coll().is_some() || inside(cat, &r.subtype, depth + 1),
+            T::Jsonb | T::Enum(..) | T::Bpchar(_) | T::Array(_) | T::OidVector | T::Int2Vector => true,
+            T::Range(r) | T::Multirange(r) => r.subtype.collatable() || inside(cat, &r.subtype, depth + 1),
             T::Row(rt) => {
                 cat.composite_domains
                     .get(&rt.oid)
@@ -1093,7 +1087,6 @@ pub fn rekeyed(cat: &crate::catalog::Catalog, ty: &crate::types::DataType, from:
     }
     match ty {
         T::Bpchar(_) => false,
-        T::Array(e) if matches!(**e, T::Bpchar(_)) => from < 4,
         T::Range(r) | T::Multirange(r) if !matches!(r.subtype, T::Bpchar(_)) => inside(cat, &r.subtype, 0),
         ty => inside(cat, ty, 0),
     }

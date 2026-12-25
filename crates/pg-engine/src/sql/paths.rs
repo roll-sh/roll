@@ -3457,9 +3457,6 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
         if eq_const(rel, k) {
             continue;
         }
-        if !k.ty().keyed_in_order() {
-            break;
-        }
         let c = &ii.ix.columns[i];
         let pk = PathKey {
             expr: k.clone(),
@@ -7554,7 +7551,7 @@ pub(crate) fn plan_order_cols(p: &Plan) -> Vec<usize> {
                 .columns
                 .iter()
                 .map_while(|c| match &c.key {
-                    crate::catalog::IndexKey::Column(j) => Some(*j).filter(|j| s.table.columns.get(*j).is_some_and(|c| c.ty.keyed_in_order())),
+                    crate::catalog::IndexKey::Column(j) => Some(*j),
                     _ => None,
                 })
                 .collect(),
@@ -8573,9 +8570,6 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
     for (i, k) in b.keys.iter().enumerate() {
         if const_equated(&rel, k) {
             continue;
-        }
-        if !k.ty().keyed_in_order() {
-            break;
         }
         let c = &ix.columns[i];
         let coll = derived_collation(&s.table, k).map(|d| c.collation.clone().unwrap_or(d));

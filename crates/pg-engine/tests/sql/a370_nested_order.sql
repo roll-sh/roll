@@ -103,3 +103,24 @@ create type sc as (r tr, d td);
 select row('[a,b]', 'x')::sc < row('[B,C]', 'x')::sc, row(null, 'a')::sc < row(null, 'B')::sc, '[a,B]'::tr;
 create type sn as (x text collate ci);
 select row('A')::sn = row('a')::sn, count(*) from (select row('A')::sn union select row('a')::sn) x;
+-- arrays of the same elements and other dimensions or lower bounds are other values, in array_cmp's order
+create table ad (id int, v int[], e e[]);
+insert into ad values (1, '{1,2}', '{z,m}'), (2, '[2:3]={1,2}', '[2:3]={z,m}'), (3, '{{1,2}}', '{{z,m}}'), (4, '{{1},{2}}', '{{z},{m}}'), (5, '[-1:0]={1,2}', '[0:1]={z,m}'), (6, '{1,2,0}', '{z,m,z}'), (7, '{}', '{}');
+select id from ad order by v; select id from ad order by e;
+create unique index on ad (v); create unique index on ad (e);
+insert into ad values (8, '[2:3]={1,2}', null);
+set enable_seqscan = off; set enable_sort = off; set enable_bitmapscan = off;
+select id from ad order by v; select id from ad order by e desc;
+select id from ad where v = '[2:3]={1,2}'; select id from ad where v > '{1,2}' and v < '{{1},{2}}' order by v;
+reset all;
+-- a set operation over an enum's index reads it in the type's order
+create type mood as enum ('low', 'ok', 'high');
+create table md (rid int primary key, m mood);
+insert into md values (16, 'high'), (19, 'low');
+create index on md (m);
+analyze md;
+set enable_seqscan = off;
+select distinct m from md except select m from md;
+select m from md intersect select distinct m from md order by m;
+select m from md union select 'ok' order by m;
+reset all;
