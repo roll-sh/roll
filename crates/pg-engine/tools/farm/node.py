@@ -239,6 +239,12 @@ def shard(k, once):
                 counts = {}
                 if not late and not stopping.is_set():
                     note("finds.jsonl", bucket="broke", area=area, seed=seed, shard=k, rc=p.returncode, log=text[-3000:])
+            # A turn that compared next to nothing finds nothing: that must be seen. (unique and writers have no 18.6 beside them.)
+            c = counts.get("counts") or {}
+            asked, full = c.get("queries", 0) + c.get("pg-gone", 0), c.get("compared", 0 if area not in ("unique", "writers") else c.get("queries", 0))
+            short = bool(counts) and not stopping.is_set() and (not full or 2 * full < asked or "dead" in c)
+            if short:
+                note("finds.jsonl", bucket="broke", area=area, seed=seed, shard=k, what="a turn that compared less than half of its queries", log=f"{full} of {asked}: {json.dumps(c)}\n{text[-2000:]}")
             for l in open(out, errors="replace"):
                 try:
                     d = json.loads(l)
@@ -248,7 +254,7 @@ def shard(k, once):
             if area in ONCE and counts:
                 open(f"{FARM}/{area}-{COMMIT}", "w").close()
             after = dict(area=area, seed=seed)
-            note("runs.jsonl", area=area, seed=seed, shard=k, secs=round(time.time() - t0 - asleep), rss=eng.rss(), **{x: counts[x] for x in ("counts", "tags", "next") if x in counts})
+            note("runs.jsonl", area=area, seed=seed, shard=k, secs=round(time.time() - t0 - asleep), rss=eng.rss(), **({"short": True} if short else {}), **{x: counts[x] for x in ("counts", "tags", "next") if x in counts})
             n += 1
     except Exception as e:  # (A shard that ends must be seen.)
         note("finds.jsonl", bucket="broke", area="node", shard=k, log=repr(e))

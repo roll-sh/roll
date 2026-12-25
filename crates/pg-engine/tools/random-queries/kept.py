@@ -173,6 +173,7 @@ def turns(port, seed, end, n, out):
                     break
                 n["with-rows"] += bool(w[1])
                 n["pg-errors"] += bool(w[0])
+                n["compared"] += not w[0]
                 if w[0] == "57014" or k == 0 and kind != "simple" and w[0] and g[0]:
                     break
                 b = "crash" if g[0] == "GONE" else "slow" if g[0] == "57014" else judge(w, g, ordered)

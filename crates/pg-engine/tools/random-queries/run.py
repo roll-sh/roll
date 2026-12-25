@@ -231,6 +231,7 @@ def turns(kind, port, area, seed, end, per, n, tags, out):
                 continue
             n["with-rows"] += bool(want[0][1])
             n["pg-errors"] += bool(want[0][0])
+            n["compared"] += not want[0][0]
             tags.update(q.tags)
             seen = set()
             for mode, st, msgs in modes(q, rm):

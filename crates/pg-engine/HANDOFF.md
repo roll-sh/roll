@@ -8366,6 +8366,8 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
   own catalog), `nodes` (what coverage.py says no other area plans); sessions (`random-sessions/run.py`): `ddl`, `beside`, `unique`,
   `writers`, `policies`. One schedule again: `run.py <port> again <area> <seed> <n>`.
 - `random-joins.py` and `random-queries.py` take `--ports <18.6's>,<the engine's>`. 18.6 itself crashes on some queries: they say so and go on.
+  A seed or shard that compared less than half of its queries fails (exit status 1, `FAILS: only ..`): two servers that give nothing
+  differ nowhere. On the farm such a turn is a find (`broke`), and `collect.py <dir> hours` counts them by machine.
 - When a find is fixed, take its line out of `farm/known.json` and `random-queries/known-functions.txt`; `farm/functions.py` lists the
   built-in functions the engine lacks (169, most of them internal).
 

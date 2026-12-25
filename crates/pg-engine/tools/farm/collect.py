@@ -14,9 +14,9 @@ hand: {"F12": {"cause": .., "owner": .., "same": "F3", "fixed": "<commit>"}}; wh
 import collections, json, os, re, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RANK = {"died": 0, "crash": 0, "damage": 1, "hang": 2, "rows": 3, "state": 4, "internal": 5, "diverge": 6, "order": 7, "error": 8, "slow": 9}
+RANK = {"died": 0, "crash": 0, "damage": 1, "hang": 2, "broke": 2, "rows": 3, "state": 4, "internal": 5, "diverge": 6, "order": 7, "error": 8, "slow": 9}
 WORD = {"died": "server dies", "crash": "connection lost", "damage": "catalog or index broken", "hang": "hang", "rows": "wrong rows", "state": "another state after", "internal": "internal error (XX000)",
-        "diverge": "another answer or wait", "order": "wrong order", "error": "error", "slow": "slow"}
+        "diverge": "another answer or wait", "order": "wrong order", "error": "error", "slow": "slow", "broke": "a turn ended early or compared too little"}
 SESSIONS = ("ddl", "beside")
 
 
@@ -221,6 +221,8 @@ def hours(base):
         print(f"{a:11} {c['queries']:8} queries {100 * c['with-rows'] // max(1, c['queries']):3}% with rows {secs[a] / 3600:6.1f} shard hours {c['queries'] / max(1, secs[a]) * 3600:8.0f} an hour and shard   {rest}")
     for m, t in sorted(ms.items()):
         print(f"machine {m}: {(max(t) - min(t)) / 3600:.1f} h")
+    runs = [d for d in load(base + "/finds/runs.jsonl") if "counts" in d]
+    print(f"turns that compared less than half of their queries: {sum(1 for d in runs if d.get('short'))} of {len(runs)}", collections.Counter(d["machine"] for d in runs if d.get("short")) or "")
     print("all:", sum(c["queries"] for c in by.values()), "queries")
 
 

@@ -181,6 +181,7 @@ def main():
                         b = ("GONE", str(x))
                     n["queries"] += 1
                     n["pg-errors"] += isinstance(a, tuple)
+                    n["compared"] += isinstance(a, list)
                     if a == b:
                         continue
                     if a and b and isinstance(a, list) and isinstance(b, list) and [(t, sorted(r)) for t, r in a] == [(t, sorted(r)) for t, r in b]:
