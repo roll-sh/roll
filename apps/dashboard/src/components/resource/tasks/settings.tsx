@@ -38,7 +38,7 @@ const because = (e: unknown) => {
 export function Settings() {
   const { base } = useTasks();
   const { card, can, close } = useOpenCard();
-  const { services } = useConnected(can.manage ? base : null);
+  const { services, others } = useConnected(can.manage ? base : null);
   const about = useAbout(card.ref);
   // The one a roll comes with is the operator's: it has no name of its own and is never deleted.
   const own = card.ref !== "default";
@@ -86,7 +86,7 @@ export function Settings() {
             <>
               {own && counts && <Heard of={about} what="whether it's protected">{(server) => <Protected kept={kept} server={server} />}</Heard>}
               <WhoCan name="See what runs and messages hold" others="its functions, when they ran and how it went" />
-              <AppsThatCan />
+              <AppsThatCan more={others} />
               {counts && <KeysThatCan />}
               {counts === false && <p className="tk-quiet">Whoever has one of its API keys can too, and so can a token of roll&apos;s that reads Tasks.</p>}
             </>
@@ -453,14 +453,17 @@ function useConnected(base: string | null) {
   const { usedBy } = useOpenCard();
   const keys = useKeys(base);
   const ids = [...new Set(keys.value?.flatMap((k) => k.service ?? keyOf(k.name, []).service ?? []))].filter((id) => !usedBy.some((s) => s.id === id)).sort();
-  const others = useKnown<Connected[]>(ids.length ? `${base}/api-keys?of=${ids}` : null, {
+  const named = useKnown<Connected[]>(ids.length ? `${base}/api-keys?of=${ids}` : null, {
     every: 30_000,
     read: () => Promise.all(ids.map((id) => appsApi.service(id).then(({ name }) => ({ id, name }), () => ({ id, name: id })))),
   });
+  const others = named.value ?? ids.map((id) => ({ id, name: id }));
   return {
-    services: [...usedBy, ...(others.value ?? ids.map((id) => ({ id, name: id })))],
+    services: [...usedBy, ...others],
+    /** Those the project's canvas doesn't show. */
+    others,
     unread: !keys.value,
-    ready: !!(keys.value || keys.error) && (!ids.length || !!(others.value || others.error)),
+    ready: !!(keys.value || keys.error) && (!ids.length || !!(named.value || named.error)),
   };
 }
 
@@ -645,6 +648,7 @@ function Signing({ kept }: { kept: Kept }) {
               : `Deploy ${lateNames} so that ${late.length === 1 ? "it has" : "they have"} the new ones and no longer ${late.length === 1 ? "takes" : "take"} calls signed with an old one.`}
           </p>
           <Lines>{rows}</Lines>
+          {!made && <small>This list is only here until you leave or reload the page.</small>}
         </div>
       )}
       <Lines>

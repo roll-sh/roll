@@ -20,16 +20,20 @@ const lists = new Intl.ListFormat("en-US");
 const FOLD = 6;
 const productOf = (kind: CardKind) => (kind === "secrets" ? "secrets" : KIND_PRODUCT[kind]);
 /** Everybody and everything that may do it, as rolld decides it: the people and the keys are one answer. */
-export function useReach(action: Action, environment?: string) {
+export function useReach(action: Action, environment?: string, asks = true) {
   const { card } = useOpenCard();
   const q = new URLSearchParams({ product: productOf(card.kind), resource: card.ref, action, ...(environment && { environment }), limit: "500" });
-  return useKnown<Reach>(`/v1/access/reach?${q}`);
+  return useKnown<Reach>(asks ? `/v1/access/reach?${q}` : null);
 }
 
 /** Whether a role in the project lets anybody into this kind yet. Undefined until it's read. */
 export function useRolesCount() {
+  return useRoles().count;
+}
+function useRoles() {
   const { kind } = useOpenCard().card;
-  return useKnown<RoleRules>("/v1/workspace/roles").value?.products.includes(productOf(kind));
+  const { value, error } = useKnown<RoleRules>("/v1/workspace/roles");
+  return { count: value?.products.includes(productOf(kind)), error };
 }
 
 type Props = {
@@ -45,9 +49,10 @@ type Props = {
 export function WhoCan({ name, others, right = "contents", environment }: Props) {
   const { card, project } = useOpenCard();
   const { people, unseen, error, again } = useProjectPeople(project);
-  const reach = useReach(ACTIONS[right], environment);
   // Where a role in a project counts for nothing yet, everyone else in it sees nothing, and its admins can't either.
-  const counts = useRolesCount();
+  const { count: counts, error: unsure } = useRoles();
+  // Then roll has no answer to who may, so it isn't asked.
+  const reach = useReach(ACTIONS[right], environment, counts ?? !!unsure);
   const session = useSession();
   const me = session.status === "signed_in" ? session.user.id : undefined;
   const [all, setAll] = useState(false);
@@ -184,9 +189,9 @@ export function KeysThatCan({ name = "Keys and agents that can too", action = "r
 }
 
 /** The apps that have what's needed to connect. Nothing where none does. */
-export function AppsThatCan({ name = "Apps that use it" }: { name?: string }) {
+export function AppsThatCan({ name = "Apps that use it", more = [] }: { name?: string; /** Those the project's canvas doesn't show. */ more?: { id: string; name: string }[] }) {
   const { usedBy } = useOpenCard();
-  if (!usedBy.length) return null;
+  if (!usedBy.length && !more.length) return null;
   return (
     <Setting name={name}>
       <Lines>
@@ -195,6 +200,13 @@ export function AppsThatCan({ name = "Apps that use it" }: { name?: string }) {
             <AppLink {...app} />
             <span className="ls-gap" />
             <span>{app.environment.replace(/^./, (c) => c.toUpperCase())}</span>
+          </Line>
+        ))}
+        {more.map((app) => (
+          <Line key={app.id}>
+            <b data-wide>{app.name}</b>
+            <span className="ls-gap" />
+            <span>Has a key here</span>
           </Line>
         ))}
       </Lines>

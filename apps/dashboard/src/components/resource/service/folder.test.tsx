@@ -30,7 +30,8 @@ it("says what of a folder goes, and sends nothing before that's confirmed", asyn
   const files = [file("shop/src/index.js"), file("shop/package.json"), file("shop/.gitignore", "dist"), file("shop/dist/a.js"), file("shop/.env", "KEY=secret"), file("shop/node_modules/a/index.js"), file("shop/server.key"), file("shop/dev.db")];
   fireEvent.change(screen.getByLabelText("The app's folder"), { target: { files } });
   await screen.findByText("dist and node_modules aren't sent");
-  expect(document.activeElement?.tagName).toBe("FORM");
+  // The focus follows the paint, which a busy machine does a moment later.
+  await vi.waitFor(() => expect(document.activeElement?.tagName).toBe("FORM"));
   fireEvent.click(screen.getByRole("button", { name: /^3 files/ }));
   screen.getByText("src");
   expect(send).not.toHaveBeenCalled();

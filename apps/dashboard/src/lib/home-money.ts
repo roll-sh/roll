@@ -213,6 +213,12 @@ export function moneyInParts(ws: Months, projects: readonly WorkspaceProject[], 
 /** Whether something's month is still on its way, of what isn't in the one answer. */
 const reading = (ws: WorkspaceState, projects: readonly WorkspaceProject[]) => projects.some((p) => p.resources.some((r) => askedAlone(ws.days ?? null)(r.kind) && coming(ws, r)));
 
+/** What a figure is without: what couldn't be read, then what only the people who run this roll see for now (`closed`). */
+export function without(unread: readonly string[], closed?: ReadonlySet<ResourceKind>) {
+  const theirs = new Set([...(closed ?? [])].map((k) => KIND_LABEL[k]));
+  return [false, true].map((is) => unread.filter((name) => theirs.has(name) === is));
+}
+
 /** One project's part of the month, as Home says it. Undefined until all of it is known, `lost` when it couldn't be read. `unread` isn't in it. */
 export function moneyOf(ws: WorkspaceState, project: WorkspaceProject): { cents: number; ends: number | null; unread: string[] } | "lost" | undefined {
   if (ws.days) {

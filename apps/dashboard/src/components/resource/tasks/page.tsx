@@ -75,7 +75,7 @@ function Page({ card, project }: PageProps) {
   const look = fns && lookOf(fns);
   // Only whoever runs this roll gets an answer from it.
   if ((functions.error instanceof ApiError && functions.error.status === 401) || notOpen(functions.error))
-    return <ResourcePage state="Not open to you" tone="quiet" places={{ overview: <Say title={`You can't open ${card.name}`}>Only the people who run this roll can open this one.{noRole(project)}</Say> }} />;
+    return <ResourcePage state="Not open to you" tone="quiet" places={{ overview: <Say title={`You can't open ${card.ref === "default" ? "this Tasks" : card.name}`}>Only the people who run this roll can open this one.{noRole(project)}</Say> }} />;
   const page = (
     <ResourcePage
       where={whereOf(base)}

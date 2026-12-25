@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useSyncExternalStore } from "react";
 import { subscribeToken } from "./code-token";
-import { inTime, looks } from "./in-time";
+import { inTime, lookAgain, looks } from "./in-time";
 import { ApiError, call, callQuiet } from "./roll-api";
 
 /**
@@ -60,8 +60,7 @@ async function listen(path: string, read: Read, long?: boolean) {
   }
 }
 
-/** Everything heard so far is dropped, also what's still on its way. */
-export function forgetKnown() {
+function drop() {
   era++;
   waiting.length = 0;
   running.clear();
@@ -72,7 +71,13 @@ export function forgetKnown() {
   }
 }
 // Somebody else may look now.
-if (typeof window !== "undefined") subscribeToken(forgetKnown);
+if (typeof window !== "undefined") subscribeToken(drop);
+/** Everything heard so far is dropped, also what's still on its way, and what's on screen is asked for again at once. */
+export function forgetKnown() {
+  drop();
+  // Once the page is drawn for whoever looks now: what goes with it isn't asked for. A hidden tab asks when somebody comes back to it.
+  if (looks.size) setTimeout(() => document.hidden || lookAgain());
+}
 
 const changed = (path: string) => void changes.set(path, (changes.get(path) ?? 0) + 1);
 /** Sends a change that's shown already. What's asked for in the meantime may not know of it, and isn't shown over it: ask again after. */

@@ -1,7 +1,7 @@
 import { useRef, type CSSProperties } from "react";
 import { ArrowRight, ArrowUpRight, Laptop } from "lucide-react";
 import { Link } from "@/components/link";
-import { inCents, kindOfProduct, productSaid, type Money } from "@/lib/home-money";
+import { inCents, kindOfProduct, productSaid, type Money, without } from "@/lib/home-money";
 import { fleet, mapBox, tally, viewsOf, type Tally } from "@/lib/home-overview";
 import { NOTHING, type Waiting } from "@/lib/home-waiting";
 import type { Logo } from "@/lib/logos";
@@ -203,8 +203,7 @@ export function MonthPanel({ spent, billing, personal, bills, closed }: { spent:
   const costs = new Map(spent?.products.map((p) => [p.product, p.cents]));
   const products = waited.current ? [...new Set([...shown.current, ...PRODUCTS.filter((p) => costs.has(p) || late?.products.includes(p)), ...costs.keys()])] : [...costs.keys()];
   shown.current = products;
-  const shut = new Set([...(closed ?? [])].map((k) => KIND_LABEL[k]));
-  const [failed, theirs] = [false, true].map((is) => (late ? [] : (spent?.unread ?? []).filter((name) => shut.has(name) === is)));
+  const [failed, theirs] = without(late ? [] : (spent?.unread ?? []), closed);
   return (
     <Section title={`${month.label} spend`} order="-order-1 @4xl:order-none" aside={`Day ${month.elapsed} of ${month.days}`}>
       <div className="flex flex-wrap items-baseline gap-x-3">

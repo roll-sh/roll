@@ -71,6 +71,7 @@ function One({ row: r, run, taken, open }: { row: Row; run: Run; taken: readonly
     say(not ?? "");
     if (!not) void stepRow(c.id, r, what, { key, since: what === "catch_up" ? since.trim() : "" }).then(() => type(""));
   };
+  const moves = (from: string[]) => confirmAction(`Let ${name.trim()} lead to ${r.dest}? It leads to ${from.join(", ")} now. Apps that ask for it get what was copied from then on.`, { action: "Let it lead here" });
   const remove = async () => {
     if (await confirmAction(`Delete ${r.dest}? The ${docs(r.at?.copied ?? 0)} that came go with it. Nothing changes where they came from.`, { action: "Delete", danger: true })) await deleteRow(c.id, r);
   };
@@ -120,7 +121,7 @@ function One({ row: r, run, taken, open }: { row: Row; run: Run; taken: readonly
           <p>{`Apps that ask for ${r.index} find it here too, if that name leads to it.`}</p>
           <div>
             <input className="ls-text" aria-label="The name that leads to it" spellCheck={false} autoCapitalize="none" autoComplete="off" value={name} onChange={(e) => call(e.target.value)} />
-            <Button disabled={busy || !name.trim()} onClick={() => void nameRow(c.id, r, name.trim(), (from) => confirmAction(`Let ${name.trim()} lead to ${r.dest}? It leads to ${from.join(", ")} now. Apps that ask for it get what was copied from then on.`, { action: "Let it lead here" }))}>
+            <Button disabled={busy || !name.trim()} onClick={() => void nameRow(c.id, r, name.trim(), moves)}>
               Let it lead here
             </Button>
           </div>
@@ -141,7 +142,7 @@ function One({ row: r, run, taken, open }: { row: Row; run: Run; taken: readonly
           {next === "after" && (
             <div>
               <input className="ls-text" aria-label="The name that leads to it" placeholder={same ? "Another name for it, if apps ask for one" : undefined} spellCheck={false} autoCapitalize="none" autoComplete="off" value={name} onChange={(e) => call(e.target.value)} />
-              <Button disabled={busy || !name.trim()} onClick={() => void stepRow(c.id, r, "cutover", { alias: name.trim() })}>
+              <Button disabled={busy || !name.trim()} onClick={() => void stepRow(c.id, r, "cutover", { alias: name.trim(), moves })}>
                 Let it lead here
               </Button>
             </div>
