@@ -2,7 +2,7 @@
 //! unique and primary keys, index maintenance, foreign keys (both sides, with referential
 //! actions), ON CONFLICT, row locking with READ COMMITTED re-checks, and RETURNING.
 
-use super::ri::{self, Does};
+use super::ri::{self, Asked, Does, Query};
 use super::scan::{
     Locked, NUM_SYS_COLS, data_key, decode_table_row, index_entry_key,
     index_value_prefix, lock_row, lock_row_mode, sys_values, Xltw,
@@ -2171,7 +2171,7 @@ fn check_fk(
     // names it.)
     let query = |cat: &crate::catalog::Catalog| ri_check_query(cat, &parent, t, columns, ref_columns);
     let found = {
-        let _owner = ri::as_owner(&parent, ref_columns, Does::Lock, query, ctx)?;
+        let _owner = ri::as_owner(Asked(con.oid, Query::Check), &parent, ref_columns, Does::Lock, query, ctx)?;
         let look = || {
             for (leaf, cols) in &parents {
                 if find_parent(leaf, cols, &vals, xact_snapshot, ctx)? {
@@ -2194,7 +2194,7 @@ fn check_fk(
 /// Whether the owner of `parent` may look a key of `t` up: what each row of a new key asks when it can't be
 /// checked at once (`ri::may_check_at_once`).
 pub(crate) fn fk_lookup_allowed(t: &Table, parent: &Table, columns: &[usize], ref_columns: &[usize], ctx: &ExecCtx) -> Result<()> {
-    ri::as_owner(parent, ref_columns, Does::Lock, |cat| ri_check_query(cat, parent, t, columns, ref_columns), ctx).map(drop)
+    ri::as_owner(Asked(0, Query::Check), parent, ref_columns, Does::Lock, |cat| ri_check_query(cat, parent, t, columns, ref_columns), ctx).map(drop)
 }
 
 fn child_violation(
@@ -2403,7 +2403,7 @@ pub fn check_fk_period(
     }
     let period = &vals[vals.len() - 1];
     let covered = {
-        let _owner = ri::as_owner(parent, ref_columns, Does::Lock, |cat| ri_check_period_query(cat, parent, ref_columns), ctx)?;
+        let _owner = ri::as_owner(Asked(0, Query::Check), parent, ref_columns, Does::Lock, |cat| ri_check_period_query(cat, parent, ref_columns), ctx)?;
         period_agg(parent, ref_columns, &vals, period, ctx)?.is_some_and(|agg| period_within(period, &agg))
     };
     if !covered {
@@ -2444,8 +2444,8 @@ fn fk_parent_period(
     let mut replacement = None;
     // (One query, of both tables.)
     let query = |cat: &crate::catalog::Catalog| ri_restrict_period_query(cat, t, child, columns, ref_columns);
-    let owner = ri::as_owner(child, columns, Does::Lock, query, ctx)?;
-    ri::require(child.owner, t, ref_columns, Does::Lock, query, ctx)?;
+    let owner = ri::as_owner(Asked(con.oid, Query::Referenced), child, columns, Does::Lock, query, ctx)?;
+    ri::require(Asked(con.oid, Query::Covered), child.owner, t, ref_columns, Does::Lock, query, ctx)?;
     for (_, lcols, rows) in scan_tree(child, columns, &oldvals[..n - 1], ctx, false)? {
         for (_, crow) in rows {
             let p = &crow[lcols[n - 1]];
@@ -3019,14 +3019,14 @@ fn fk_parent_action(
     // ri_restrict: whether a row references the key still.
     let referenced = |child: &Arc<Table>, action: FkAction| -> Result<bool> {
         if action == FkAction::NoAction && let Some(parent) = cat.tables.get(ref_table) {
-            let _owner = ri::as_owner(t, ref_columns, Does::Lock, |cat| ri_check_query(cat, t, child, columns, ref_columns), ctx)?;
+            let _owner = ri::as_owner(Asked(con.oid, Query::Again), t, ref_columns, Does::Lock, |cat| ri_check_query(cat, t, child, columns, ref_columns), ctx)?;
             if find_parent_tree(parent, ref_columns, &oldvals, false, ctx)? {
                 // Another row has the key now (ri_Check_Pk_Match).
                 return Ok(false);
             }
         }
         let query = |cat: &crate::catalog::Catalog| ri_query(cat, t, child, columns, ref_columns, action, true, &[]);
-        let _owner = ri::as_owner(child, columns, Does::Lock, query, ctx)?;
+        let _owner = ri::as_owner(Asked(con.oid, Query::Referenced), child, columns, Does::Lock, query, ctx)?;
         Ok(!scan_tree(child, columns, &oldvals, ctx, true)?.is_empty())
     };
     if matches!(action, FkAction::NoAction | FkAction::Restrict) {
@@ -3056,8 +3056,12 @@ fn fk_parent_action(
     let child = child.clone();
     let query = |cat: &crate::catalog::Catalog| ri_query(cat, t, &child, columns, ref_columns, action, new.is_none(), &set_pos);
     let set: Vec<usize> = set_pos.iter().map(|p| columns[*p]).collect();
-    let does = if new.is_none() && action == FkAction::Cascade { Does::Delete } else { Does::Update(&set) };
-    let owner = ri::as_owner(&child, columns, does, query, ctx)?;
+    let (does, which) = match (new, action) {
+        (None, FkAction::Cascade) => (Does::Delete, Query::Delete),
+        (None, _) => (Does::Update(&set), Query::Unset),
+        _ => (Does::Update(&set), Query::Update),
+    };
+    let owner = ri::as_owner(Asked(con.oid, which), &child, columns, does, query, ctx)?;
     let found = scan_tree(&child, columns, &oldvals, ctx, false)?;
     // The query runs (its statement triggers fire) even when no row references the key.
     ctx.sess.framed(

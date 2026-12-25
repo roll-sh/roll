@@ -22,17 +22,62 @@ pub(super) enum Does<'a> {
     Update(&'a [usize]),
 }
 
+/// One query of a foreign key: the constraint (0: one that isn't kept), and which of its queries it is. The two
+/// decide which columns it reads and sets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Asked(pub u32, pub Query);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Query {
+    /// A referencing row's key.
+    Check,
+    /// NO ACTION's look for another row that has the key now.
+    Again,
+    /// The rows that reference a key.
+    Referenced,
+    /// NO ACTION with PERIOD: the referenced table's part.
+    Covered,
+    /// ON DELETE CASCADE.
+    Delete,
+    /// ON DELETE SET NULL or DEFAULT, of some of the columns maybe.
+    Unset,
+    /// ON UPDATE's.
+    Update,
+}
+
+/// A query found allowed: by the catalog of this version (which has every role, membership and ACL; versions are
+/// never used twice), for the role, of the table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Allowed {
+    version: u64,
+    role: u32,
+    table: u32,
+    asked: Asked,
+}
+
+/// The queries a session keeps as allowed: a statement's rows ask the same few again.
+const KEPT: usize = 4;
+
 /// Be the owner of `t` until the guard goes, once the owner is found to have the rights to `query`, which
 /// reads the key columns `key`.
-pub(super) fn as_owner<'a>(t: &Table, key: &[usize], does: Does, query: impl FnOnce(&Catalog) -> Frame, ctx: &'a ExecCtx) -> Result<Acting<'a>> {
-    require(t.owner, t, key, does, query, ctx)?;
+pub(super) fn as_owner<'a>(asked: Asked, t: &Table, key: &[usize], does: Does, query: impl FnOnce(&Catalog) -> Frame, ctx: &'a ExecCtx) -> Result<Acting<'a>> {
+    require(asked, t.owner, t, key, does, query, ctx)?;
     Ok(ctx.sess.acting_for_key(t.owner))
 }
 
-/// What `as_owner` asks of `role`.
-pub(super) fn require(role: u32, t: &Table, key: &[usize], does: Does, query: impl FnOnce(&Catalog) -> Frame, ctx: &ExecCtx) -> Result<()> {
+/// What `as_owner` asks of `role`: once for the rows of a statement, and again when the catalog changed.
+pub(super) fn require(asked: Asked, role: u32, t: &Table, key: &[usize], does: Does, query: impl FnOnce(&Catalog) -> Frame, ctx: &ExecCtx) -> Result<()> {
+    let now = Allowed { version: ctx.catalog_version(), role, table: t.oid, asked };
+    if asked.0 != 0 && ctx.sess.keys_allowed.borrow().contains(&now) {
+        return Ok(());
+    }
     match ctx.with_catalog(|cat| denied(role, t, key, does, cat, ctx).map(|e| (e, query(cat)))) {
-        None => Ok(()),
+        None => {
+            let mut kept = ctx.sess.keys_allowed.borrow_mut();
+            kept.truncate(KEPT - 1);
+            kept.insert(0, now);
+            Ok(())
+        }
         Some(((e, named), frame)) => {
             // (A schema is denied where the query names it, which is the first thing it names.)
             let at = match &frame {
@@ -83,7 +128,7 @@ pub(crate) fn may_check_at_once(t: &Table, key: &[usize], ctx: &ExecCtx) -> bool
     })
 }
 
-/// USAGE of a schema. (The usual one, `public`, is everybody's: asked for each row, so without the role's memberships.)
+/// USAGE of a schema. (The usual one, `public`, is everybody's.)
 fn uses_schema(cat: &Catalog, schema: u32, role: u32, ctx: &ExecCtx) -> bool {
     let everybody = cat.acl(ObjKind::Schema, schema, 0).is_some_and(|a| a.iter().any(|i| i.grantee == 0 && i.privs & acl::USAGE != 0));
     everybody || cat.obj_mask(ObjKind::Schema, schema, role, ctx.sess.db_owner(cat)).0 & acl::USAGE != 0

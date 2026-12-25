@@ -49180,7 +49180,8 @@ ones at COMMIT, a partition's) is the owner's of the table it reads or changes, 
 SELECT and UPDATE to look a key up, DELETE or UPDATE to act, USAGE of the schema (`exec/ri.rs` `as_owner`). SET ROLE is refused
 inside, names are found by the owner's path, FORCE ROW LEVEL SECURITY doesn't bind the owner there (`SessionState::rls_unforced`,
 part of PL/pgSQL's plan keys). AFTER events and deferred rechecks remember the role that queued them and run as it. A new key's rows
-are checked at once if the caller may read both tables, else each is looked up as the owner (RI_Initial_Check). Golden
+are checked at once if the caller may read both tables, else each is looked up as the owner (RI_Initial_Check). The rights are asked for once per query
+and catalog version, not per row (`SessionState::keys_allowed`: +0.5 % instructions a row; without it +2 %, with a GRANT +9 %). Golden
 `a369_foreign_key_owner`. Differs on purpose: 18.6 keeps a plan made without FORCE for the owner's next statement of the same
 function, so their policies are skipped there too; ours are not.
 

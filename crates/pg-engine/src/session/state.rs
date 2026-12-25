@@ -458,6 +458,8 @@ pub struct SessionState {
     pub definer: RefCell<Vec<u32>>,
     /// See `acting_for_key`.
     pub rls_unforced: Cell<bool>,
+    /// The foreign keys' queries found allowed last (`exec::ri::require`).
+    pub(crate) keys_allowed: RefCell<Vec<crate::exec::ri::Allowed>>,
     /// `shared_search_path`'s last answer, with what decided it: the database's catalog
     /// generation, the settings' generation and the innermost SECURITY DEFINER owner.
     path_memo: RefCell<Option<(PathKey, crate::catalog::names::SearchPath)>>,
@@ -625,6 +627,7 @@ impl SessionState {
             portal_seq: Cell::new(0),
             definer: RefCell::new(Vec::new()),
             rls_unforced: Cell::new(false),
+            keys_allowed: RefCell::default(),
             path_memo: RefCell::new(None),
             sro: Cell::new(0),
             frames: RefCell::new(Vec::new()),
