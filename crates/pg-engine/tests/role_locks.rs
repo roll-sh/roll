@@ -200,6 +200,33 @@ fn role_locks_of_prepared_transactions_and_savepoints() {
     e.shutdown();
 }
 
+/// Who refers to a role may still drop it, ahead of another's DROP ROLE that waits for the reference to go:
+/// that one holds the role's lock nowhere while it waits. (It held it in the databases it had come to
+/// first, and the two were a deadlock.)
+#[test]
+fn a_waiting_drop_role_is_in_nobodys_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let a = Client::new(&e, 1, "postgres");
+    a.q("CREATE DATABASE one; CREATE DATABASE two");
+    // (The user of the role in the database looked at last, and in the first.)
+    for (user, dropper) in [("two", "one"), ("one", "two"), ("two", "two"), ("postgres", "two")] {
+        a.q("CREATE ROLE gone");
+        let (u, d, o) = (Client::new(&e, 2, user), Client::new(&e, 3, dropper), Client::new(&e, 4, "one"));
+        assert_eq!(u.q("DROP TABLE IF EXISTS t; CREATE TABLE t(a int); BEGIN; GRANT SELECT ON t TO gone"), "");
+        d.send("DROP ROLE gone");
+        d.waits("dropping a role in use");
+        // (Elsewhere the waiting one isn't in the way either: a new reference goes through.)
+        if user != "one" {
+            assert_eq!(o.q("DROP SCHEMA IF EXISTS s; BEGIN; CREATE SCHEMA s AUTHORIZATION gone; ROLLBACK"), "", "{user} {dropper}");
+        }
+        assert_eq!(u.q("REVOKE SELECT ON t FROM gone; DROP ROLE gone; COMMIT"), "", "{user} {dropper}");
+        assert_eq!(d.get(), "42704", "{user} {dropper}");
+    }
+    drop(a);
+    e.shutdown();
+}
+
 /// Waits in a circle through two databases end by themselves: neither database's locks show one.
 #[test]
 fn a_deadlock_across_databases_is_found() {
