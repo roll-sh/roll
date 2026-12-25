@@ -297,8 +297,8 @@ export function knowEarly(early: WorkspaceProject) {
   set({ early });
 }
 
-/** How long everything waits for the products' lists once the projects are here (ms). After that it goes on without the ones that aren't. */
-const LATE_MS = 1_000;
+/** How long everything waits for the products' lists once the projects are here (ms), so most come in one go. After that it goes on without the ones that aren't. */
+const LATE_MS = 250;
 const lists = ({ views, kinds, refused, unread, off, coming }: Inventory) => ({ inventory: views, kinds, refused: refused ?? new Set<ResourceKind>(), unread: unread ?? new Set<ResourceKind>(), off, coming });
 
 /** More of the lists are here. What was heard of a resource meanwhile is newer than they are. */

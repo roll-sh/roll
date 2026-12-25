@@ -1678,10 +1678,10 @@ export interface TokenQuery {
   after?: string;
 }
 
-/** What the access page's token list shows (revoked and expired ones are in its fold). */
+/** What the Connections page lists (revoked and expired ones are in its fold). */
 export const ACTIVE_TOKENS: TokenState[] = ["live", "suspended"];
 
-/** The token list's path for `q`, as the access page asks it (and prefetches it). */
+/** The token list's path for `q`, as the Connections page asks it (and prefetches it). */
 export function tokenListPath(q: TokenQuery = {}): string {
   return `/v1/access/tokens${query({ ...q, status: q.status?.join(",") })}`;
 }

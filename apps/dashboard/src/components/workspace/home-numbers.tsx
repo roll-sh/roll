@@ -5,6 +5,7 @@ import { colorVars, useBotColor } from "@/lib/bot-color";
 import { botAppHref } from "@/lib/bots-panel";
 import { productSaid, type ByDay, type useMoney } from "@/lib/home-money";
 import { METRICS, SPAN, sum, valueOf, weekChange, type BotDays, type Metric, type Numbers } from "@/lib/home-numbers";
+import { usePlace } from "@/lib/kept-place";
 import type { Heard } from "@/lib/known";
 import { dayLabel, percent, plural, tokens } from "@/lib/profile";
 import { Chart, type Follow, type Reading } from "../resource/chart";
@@ -12,7 +13,7 @@ import type { Series } from "../resource/numbers";
 import { money } from "../resource/spend";
 import { RosterHead } from "../bots/sidebar-bots";
 import { RowLine, stepAt } from "./charts";
-import { Again, NumbersSkeleton, Part, Section } from "./home-parts";
+import { Again, daysOf, NumbersSkeleton, Part, Section } from "./home-parts";
 import { few } from "./settings/words";
 
 const DAY = 86_400;
@@ -61,26 +62,33 @@ function drawn(n: Numbers | null | undefined, spend: ByDay | null | undefined): 
 /**
  * The last 30 days, a day at a time: money first, then what the agents got done and what landed. A
  * number with nothing in it isn't there, and without any the whole part isn't. When they can't be
- * read it's a line that says so.
+ * read it says so in the same place, so trying again moves nothing.
  */
-export function NumbersPanel({ numbers: n, money: spend, fresh }: { numbers: Heard<Numbers | null>; money: ReturnType<typeof useMoney>; /** Nothing was made here yet. */ fresh: boolean }) {
+export function NumbersPanel({ numbers: n, money: spend, fresh, used, scope }: { numbers: Heard<Numbers | null>; money: ReturnType<typeof useMoney>; /** Nothing was made here yet. */ fresh: boolean; /** Whether anything was used, as far as a plan says so. */ used: boolean; scope: string }) {
   const [picked, pick] = useState<string | null>(null);
   const follow: Follow = useRef(() => {});
   const { series, readings } = useMemo(() => drawn(n.value, spend.byDay), [n.value, spend.byDay]);
   // Together, so no number comes in before the one being read.
-  if ((n.value === undefined && !n.error) || (spend.byDay === undefined && !spend.lost)) return fresh ? null : <NumbersSkeleton />;
+  const waits = (n.value === undefined && !n.error) || (spend.byDay === undefined && !spend.lost);
   const noMoney = spend.lost;
   const lost = [...(n.error && !n.value ? [n] : []), ...(noMoney ? [spend] : [])];
+  // Nobody did anything, so there's most likely nothing to wait for.
+  const none = fresh || (!used && !!n.value && !readings.length);
+  const place = usePlace(daysOf(scope), waits ? (none ? "none" : "grey") : lost.length ? "lost" : readings.length ? "here" : "none");
+  if (waits) return none ? null : <NumbersSkeleton ref={place} readings={1 + (n.value ? readings.filter((r) => r.key !== "spend").length : 0)} payers={spend.expects.whose ? spend.expects.split : []} />;
   const again = () => Promise.all(lost.map((h) => h.again())).then(() => {});
   if (!readings.length)
-    return lost.length && !fresh ? (
-      <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted" role="status">
-        The last 30 days couldn't be read. <Again run={again} />
-      </p>
+    return lost.length && !none ? (
+      <section ref={place} aria-label="Last 30 days" className="flex flex-col">
+        <h2 className="mb-3 flex min-h-8 items-center text-[15px] font-[555] tracking-[-0.025em]">Last {SPAN} days</h2>
+        <p role="status" className="flex flex-1 items-center justify-center gap-2 text-[13px] text-muted">
+          Couldn&apos;t be read. <Again run={again} />
+        </p>
+      </section>
     ) : null;
   const open = readings.find((r) => r.key === picked) ?? readings[0];
   return (
-    <section aria-label="Last 30 days" className="[container:rb/inline-size] [--kind:var(--accent)] [&_.rc-chart]:min-h-0! @max-[675px]:[&_.rc-chart]:grid-rows-[auto_180px]! @max-[675px]:[&_.rc-readings]:grid-cols-2! @min-[676px]:[&_.rc-chart]:h-[236px]">
+    <section ref={place} aria-label="Last 30 days" className="[container:rb/inline-size] [--kind:var(--accent)] [&_.rc-chart]:min-h-0! @max-[675px]:[&_.rc-chart]:grid-rows-[auto_180px]! @max-[675px]:[&_.rc-readings]:grid-cols-2! @min-[676px]:[&_.rc-chart]:h-[236px]">
       <div className="mb-3 flex min-h-8 flex-wrap items-center gap-x-6 gap-y-1">
         <h2 className="flex flex-wrap items-baseline gap-x-2.5 text-[15px] font-[555] tracking-[-0.025em]">
           Last {SPAN} days {open.of && <span className="text-[12.5px] font-normal tracking-normal text-muted">{open.of}</span>}
@@ -91,7 +99,14 @@ export function NumbersPanel({ numbers: n, money: spend, fresh }: { numbers: Hea
               {noMoney ? "Spend" : "What agents did"} couldn't be read. <Again run={again} />
             </>
           ) : (
-            open.week !== null && open.week !== 0 && `This week ${Math.min(999, Math.abs(open.week))}% ${open.week > 0 ? "more" : "less"} than the week before`
+            open.week !== null &&
+            open.week !== 0 && (
+              <span>
+                This week {Math.min(999, Math.abs(open.week))}% {open.week > 0 ? "more" : "less"}
+                {/* On a phone it would be a line of its own, which nobody can keep a place for. */}
+                <span className="@max-[675px]:sr-only"> than the week before</span>
+              </span>
+            )
           )}
         </span>
       </div>

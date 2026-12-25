@@ -12,6 +12,7 @@ import { ProofMark } from "./proof-mark";
 import { SignInCrew, type CrewStep } from "./signin-crew";
 import { forgetOperatorToken } from "@/lib/code-token";
 import { peekReturn, safeReturn } from "@/lib/return-to";
+import { loadAnew } from "@/lib/whose-tab";
 import { credentialJSON, passkeyAutofillSupported, passkeyProblem, passkeysSupported, requestOptions } from "@/lib/webauthn";
 
 const ERRORS: Record<string, string> = {
@@ -163,13 +164,14 @@ export function SignInPage({ invite, link, step, returnTo, error }: { invite?: s
   const done = (a: SignInAnswer) => {
     if (a.status === "mfa_required") {
       setCurrent({ kind: "mfa", recovery: false });
-      return acceptSignIn(a);
+      acceptSignIn(a);
+      return;
     }
     arriving.current = true;
     play([["success", 900]], "idle");
     setCurrent({ kind: "done" });
-    acceptSignIn(a);
-    window.setTimeout(() => void navigate({ href: dest.current }), reduced ? 0 : ARRIVE_MS);
+    const other = acceptSignIn(a);
+    window.setTimeout(() => (other ? loadAnew(dest.current) : void navigate({ href: dest.current })), reduced ? 0 : ARRIVE_MS);
   };
   // A sign-in mail's link. The browser that asked for the mail is signed in at once; any other is
   // told whose sign-in it is and asked first (a link someone else sent never signs you in unseen).

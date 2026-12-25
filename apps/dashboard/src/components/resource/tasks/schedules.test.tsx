@@ -69,21 +69,23 @@ it("changes when a schedule runs and sends nothing else, so that what it starts 
   expect(await sent()).toEqual(["PATCH", "/t/tsk_1/v1/tasks/schedules/nightly", { cron: "0 5 * * *" }]);
 });
 
-it.each(["Show what it sends", "Open and change it"])("drops contents that come after somebody left, also when they're back by then: %s", async (name) => {
-  for (const back of [false, true]) {
-    let answer = (_: unknown) => {};
-    vi.mocked(callQuiet).mockReturnValue(new Promise((done) => (answer = done)));
-    const { rerender, unmount } = open(true);
-    fireEvent.click(screen.getByRole("button", { name }));
-    rerender(page(true, false));
-    if (back) rerender(page(true));
-    await act(async () => answer({ id: s.id, target: { type: "publish", request: { url: "https://example.com/cron?key=1", body: "a customer's" } } }));
-    rerender(page(true));
-    // It asks again, and nothing of the late answer is there.
-    expect(screen.getByRole("button", { name })).toBeEnabled();
-    expect(document.body.innerHTML).not.toMatch(/key=1|a customer's/);
-    unmount();
-  }
+it.each([
+  ["Show what it sends", false],
+  ["Show what it sends", true],
+  ["Open and change it", false],
+  ["Open and change it", true],
+])("drops contents that come after somebody left: %s, back by then: %s", async (name, back) => {
+  let answer = (_: unknown) => {};
+  vi.mocked(callQuiet).mockReturnValue(new Promise((done) => (answer = done)));
+  const { rerender } = open(true);
+  fireEvent.click(screen.getByRole("button", { name }));
+  rerender(page(true, false));
+  if (back) rerender(page(true));
+  await act(async () => answer({ id: s.id, target: { type: "publish", request: { url: "https://example.com/cron?key=1", body: "a customer's" } } }));
+  rerender(page(true));
+  // It asks again, and nothing of the late answer is there.
+  expect(screen.getByRole("button", { name })).toBeEnabled();
+  expect(document.body.innerHTML).not.toMatch(/key=1|a customer's/);
 });
 
 it("keeps nothing that was opened in the form once the schedule starts something else", async () => {

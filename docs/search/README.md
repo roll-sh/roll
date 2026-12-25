@@ -1375,7 +1375,7 @@ don't wake together), each kept `--search-backup-days` (14) with at least one ke
 a minute later (`slm.retention_schedule`), so one load does both. On an OpenSearch-flavor cluster it's the same
 policy in `_plugins/_sm`. It's an ordinary policy: listed, changed, run or deleted through `_slm`
 (or `_plugins/_sm`), paused on branches as every inherited policy is; `backups: false` (`roll search
-clusters create --no-backups`, the create form's checkbox) makes a cluster without it. Clusters
+clusters create --no-backups`, the switch when it's made on a project's canvas) makes a cluster without it. Clusters
 made before this keep what they have: nothing is added to them (put the policy yourself, or `GET
 /_slm/policy` to see whether one runs). A sleeping cluster is woken once a day for it (the wake
 takes about 20 ms) and stays loaded until its idle timeout: about 5 billed loaded minutes a day at

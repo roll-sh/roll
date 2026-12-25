@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { LET_GO } from "./whose-tab";
 
 /**
  * What a person typed and hasn't saved, kept for the tab's life by a key (Railway keeps staged
  * changes): a tab or an environment switched away and back finds it as it was. Memory only, never
- * storage, so a value typed here goes nowhere but its Save.
+ * storage, so a value typed here goes nowhere but its Save. It's one person's: gone when they sign
+ * out or somebody else signs in (`whose-tab.ts`).
  */
 const drafts = new Map<string, unknown>();
+if (typeof window !== "undefined") window.addEventListener(LET_GO, () => drafts.clear());
 
 /** `useState` whose value outlives the component, under `key`. */
 export function useDraft<T>(key: string, initial: () => T): [T, Dispatch<SetStateAction<T>>] {

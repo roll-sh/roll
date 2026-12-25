@@ -1,13 +1,14 @@
 import { ArrowRight, Check } from "lucide-react";
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import { Link } from "@/components/link";
 import type { Step } from "@/lib/home-overview";
+import { usePlace } from "@/lib/kept-place";
 import { Skeleton } from "../loading";
 
 /** A part of Home: its name, something beside it, and its rows straight on the page. */
-export function Section({ title, aside, order = "", children }: { title: string; aside?: ReactNode; /** Its place where the page is one column: an `order-…`. */ order?: string; children: ReactNode }) {
+export function Section({ title, aside, order = "", ref, children }: { title: string; aside?: ReactNode; /** Its place where the page is one column: an `order-…`. */ order?: string; ref?: Ref<HTMLElement>; children: ReactNode }) {
   return (
-    <section className={`arrive min-w-0 ${order}`}>
+    <section ref={ref} className={`arrive min-w-0 ${order}`}>
       <div className="mb-2 flex min-h-8 items-center gap-4">
         <h2 className="text-[15px] font-[555] tracking-[-0.025em] whitespace-nowrap">{title}</h2>
         <span className="ml-auto flex min-w-0 items-center gap-2 text-[12.5px] text-muted">{aside}</span>
@@ -17,11 +18,11 @@ export function Section({ title, aside, order = "", children }: { title: string;
   );
 }
 
-/** How much of the largest one it is. `kind`: in its colour. */
+/** How much of the largest one it is: nothing of nothing, and else enough to be seen. `color`: its kind's. */
 export function Part({ part, color = "var(--fg)" }: { part: number; color?: string }) {
   return (
     <span aria-hidden className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-fg/[0.07]">
-      <i className="block h-full rounded-full" style={{ width: `${Math.max(1.5, part * 100)}%`, background: `color-mix(in oklab, ${color} 70%, transparent)` }} />
+      <i className="block h-full rounded-full" style={{ width: `${part && Math.max(1.5, part * 100)}%`, background: `color-mix(in oklab, ${color} 70%, transparent)` }} />
     </span>
   );
 }
@@ -34,23 +35,43 @@ export function Again({ run }: { run: () => Promise<void> }) {
   );
 }
 
-/** Home's numbers while they, or their code (`home-numbers.tsx`, loaded on its own), are read. */
-export function NumbersSkeleton() {
+/** The numbers' place in one Home, by whose it is. */
+export const daysOf = (scope: string) => `${scope}/days`;
+/** Home's numbers while they, or their code (`home-numbers.tsx`, loaded on its own), are read: as high as they'll be. `payers`: who the first of them is split by. */
+export function NumbersSkeleton({ ref, readings = 1, payers = [] }: { ref?: Ref<HTMLElement>; readings?: number; payers?: readonly string[] }) {
   return (
-    <div aria-hidden className="flex h-[302px] gap-12 pt-12">
-      <div className="hidden w-[200px] shrink-0 flex-col gap-5 @2xl:flex">
-        {[120, 150, 110, 160].map((w) => (
-          <Skeleton key={w} className="h-4" style={{ width: w }} />
-        ))}
+    <section ref={ref} aria-label="Last 30 days" aria-busy className="[container:rb/inline-size]">
+      <h2 className="mb-3 flex min-h-8 items-center text-[15px] font-[555] tracking-[-0.025em]">Last 30 days</h2>
+      <div className="grid grid-cols-1 gap-6 pb-[26px] @min-[676px]:h-[236px] @min-[676px]:grid-cols-[clamp(204px,17.2cqw,258px)_minmax(0,1fr)] @min-[676px]:gap-[clamp(30px,3.6cqw,66px)] @min-[676px]:pt-2.5 @min-[676px]:pr-13 @min-[676px]:pb-[31px]">
+        <div className="grid grid-cols-2 content-start gap-x-[3px] gap-y-2 @min-[676px]:-mt-2 @min-[676px]:grid-cols-1 @min-[676px]:gap-1">
+          {Array.from({ length: readings }, (_, i) => (
+            <span key={i} className="flex h-[52px] flex-col justify-center gap-2 @min-[676px]:h-10 @min-[676px]:flex-row @min-[676px]:items-center @min-[676px]:justify-between">
+              <Skeleton className="h-3 w-16" />
+              <Skeleton className="h-3.5 w-12" />
+            </span>
+          ))}
+        </div>
+        <div aria-hidden className="mr-[41px] flex h-[180px] flex-col justify-between @min-[676px]:mr-0 @min-[676px]:h-auto">
+          {[0, 1, 2, 3, 4].map((i) => (
+            <i key={i} className="h-px bg-line" />
+          ))}
+        </div>
       </div>
-      <div className="flex flex-1 flex-col justify-between pb-16">
-        {[0, 1, 2, 3, 4].map((i) => (
-          <i key={i} className="h-px bg-line" />
+      <p aria-hidden className="mt-4 flex flex-wrap gap-x-6 gap-y-1 text-[12.5px] text-muted">
+        {payers.map((label) => (
+          <span key={label}>
+            {label} <Skeleton className="ml-1 inline-block h-3 w-10 align-[-1px]" />
+          </span>
         ))}
-      </div>
-    </div>
+        <span className="ml-auto max-sm:ml-0">
+          <Skeleton className="inline-block h-3 w-[227px] align-[-1px]" />
+        </span>
+      </p>
+    </section>
   );
 }
+/** Those, before the code that draws the real ones is here. */
+export const NumbersComing = ({ scope }: { scope: string }) => <NumbersSkeleton ref={usePlace(daysOf(scope), "grey")} />;
 
 type Act = { label: string; href?: string; run?: () => void };
 const Do = ({ act: a, className, children }: { act: Act; className: string; children: ReactNode }) =>

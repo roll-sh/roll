@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
-import { billedByDay, moneyByDay, moneyInParts, moneyOf, type Billed } from "./home-money";
+import type { ContextBilling } from "./billing-summary";
+import { billedByDay, expected, mayHaveCost, moneyByDay, moneyInParts, moneyOf, type Billed } from "./home-money";
 import { SPAN, sum } from "./home-numbers";
 import type { SpendDays, WorkspaceProject } from "./workspace-api";
 import type { ResourceView } from "./workspace-resources";
@@ -32,6 +33,17 @@ test("Home's projects, products and accounts each add up to the month's total, t
   expect(m.projects.get("prj_shop")).toBe(1049);
   expect(m.outside).toEqual({ cents: 2974, products: ["machines"] });
   expect(m.unread).toEqual(["NoSQL"]);
+});
+
+test("the chart keeps its place for costs that no plan has counted yet", () => {
+  const plan = (usd: string) => ({ status: "ready", summary: { usage_usd: usd } }) as ContextBilling;
+  const has = (...kinds: string[]) => [{ id: "prj_shop", resources: kinds.map((kind) => ({ kind, ref: "a" })) }] as unknown as WorkspaceProject[];
+  // Only databases: their plan has counted nothing, and what they cost is on its way.
+  expect(mayHaveCost(undefined, has("postgres"), plan("0"))).toBe(true);
+  expect(mayHaveCost(undefined, has("repo"), plan("0"))).toBe(false);
+  // A server that says only what plans count by day.
+  expect(mayHaveCost(null, has("postgres"), plan("0"))).toBe(false);
+  expect(mayHaveCost(null, has("postgres"), plan("0.5"))).toBe(true);
 });
 
 test("the chart and the month say whose they are, split the same way, and only where that has to be said", () => {
@@ -102,4 +114,12 @@ test("on a server without days for everything, the projects' months and what bil
   expect(billedByDay([mine], "personal", label).payers).toMatchObject([{ label: "You", cents: 300 }]);
   // Billing off: no days, and the rest as it was.
   expect(moneyInParts(ws, [project("shop", ["a"])], null, "personal", label)).toMatchObject({ month: 101, payers: null });
+});
+
+test("what stands on Home until the costs are known is what the projects say: what has a bill, who pays, and what this person isn't told", () => {
+  const p = (owner: string, ...kinds: string[]) => ({ id: owner, owner, resources: kinds.map((kind) => ({ kind, ref: kind })) }) as unknown as WorkspaceProject;
+  const ws = { off: new Set(["search"]), refused: new Set(["bucket"]), spend: new Map(), inventory: new Map() } as unknown as WorkspaceState;
+  const named = (a: string) => (a === "usr_a" ? "You" : "acme");
+  expect(expected(ws, [p("usr_a", "postgres", "repo", "search"), p("org_b", "postgres", "bucket")], "personal", named)).toEqual({ products: ["postgres"], whose: "you and your teams", split: ["You", "acme"], outside: [], unread: ["Bucket"] });
+  expect(expected(ws, [p("usr_a", "repo")], "personal", named, "usr_a")).toEqual({ products: ["machines"], whose: null, split: ["You"], outside: ["machines"], unread: [] });
 });

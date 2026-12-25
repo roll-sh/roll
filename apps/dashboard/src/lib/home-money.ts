@@ -52,6 +52,8 @@ export interface Money {
   unread: string[];
   /** The projects some of that is in. */
   unsure: ReadonlySet<string>;
+  /** And the products it's of. */
+  blank: ReadonlySet<string>;
 }
 export interface Cell {
   account: string;
@@ -110,14 +112,24 @@ function whoPays(accounts: ReadonlyMap<string, number>, payers: Payer[] | null, 
 type Months = Pick<WorkspaceState, "spend" | "forecast" | "inventory" | "off" | "refused">;
 /** Whether anything in them has a bill of its own. */
 export const billable = (projects: readonly WorkspaceProject[]) => projects.some((p) => p.resources.some((r) => metered(r.kind)));
+/**
+ * Whether the days can have costs in them, before they're here: a plan counted something, or what's in a
+ * project has a bill, which no plan counts yet. Without the one answer (`days` null) only a plan's are known by day.
+ */
+export const mayHaveCost = (days: SpendDays | null | undefined, projects: readonly WorkspaceProject[], billing: ContextBilling) =>
+  billing.status !== "ready" || !!inCents(Number(billing.summary.usage_usd)) || (days !== null && billable(projects));
+type Placed = { kind: ResourceKind; ref: string };
+/** Whether what it costs is asked for here. */
+const costs = (ws: Months, r: Placed) => metered(r.kind) && !ws.off?.has(r.kind) && !ws.refused?.has(r.kind);
 /** Whether its month is on its way still. */
-const coming = (ws: Months, r: { kind: ResourceKind; ref: string }) => metered(r.kind) && !ws.off?.has(r.kind) && !ws.refused?.has(r.kind) && !ws.spend.has(resourceKey(r));
+const coming = (ws: Months, r: Placed) => costs(ws, r) && !ws.spend.has(resourceKey(r));
 const plus = (a: number | null, b: number | null) => (a === null || b === null ? null : a + b);
 /** What's in these projects, by what its own page says of the month: of all kinds, or only of some. */
 function ownMonths(ws: Months, projects: readonly WorkspaceProject[], of: (kind: ResourceKind) => boolean = () => true) {
   const cells: Cell[] = [];
   const unread: string[] = [];
   const unsure = new Set<string>();
+  const blank = new Set<string>();
   const now = monthOf(new Date());
   let ends: number | null = 0;
   for (const p of projects)
@@ -132,9 +144,28 @@ function ownMonths(ws: Months, projects: readonly WorkspaceProject[], of: (kind:
       } else {
         unread.push(ws.inventory.get(resourceKey(r))?.name ?? KIND_LABEL[r.kind]);
         unsure.add(p.id);
+        blank.add(KIND_PRODUCT[r.kind]);
       }
     }
-  return { cells, unread: [...new Set(unread)], unsure, ends };
+  return { cells, unread: [...new Set(unread)], unsure, blank, ends };
+}
+
+/** What the month will be of, as far as the projects say it: its products, who pays, and what it's without. */
+export interface Expected {
+  products: string[];
+  whose: string | null;
+  split: string[];
+  /** The products of what's in no project. */
+  outside: string[];
+  unread: string[];
+}
+/** That, before anything of what it costs is known. `computers`: the account whose agents' computers cost something. */
+export function expected(ws: Months, projects: readonly WorkspaceProject[], scope: Scope, label: Label, computers?: string | null): Expected {
+  const all = projects.flatMap((p) => p.resources.map((r) => ({ p, r })));
+  // Each as if it cost a cent: who they are is all that's said of them.
+  const sums = added([...all.flatMap(({ p, r }) => (costs(ws, r) ? [{ account: p.owner ?? "", project: p.id, product: KIND_PRODUCT[r.kind], cents: 1 }] : [])), ...(computers ? [{ account: computers, project: null, product: "machines", cents: 1 }] : [])]);
+  const { split, whose } = whoPays(sums.accounts, null, scope, label);
+  return { products: sums.products.map((p) => p.product), whose, split: split.map((s) => s.label), outside: sums.outside.products, unread: [...new Set(all.flatMap(({ r }) => (metered(r.kind) && ws.refused?.has(r.kind) ? [KIND_LABEL[r.kind]] : [])))] };
 }
 
 /** From the one answer: this month's part of its days, and the last 30 of them. `own`: what it's without for now. */
@@ -151,6 +182,8 @@ export function moneyByDay(spend: SpendDays, scope: Scope, label: Label, own?: R
   const all = added([...cells, ...(own?.cells ?? [])]);
   const ends = plus(monthEnds(added(cells).month, monthOf(new Date((spend.start + DAYS - 1) * 86_400_000))), own ? own.ends && own.ends * 100 : 0);
   const alone = askedAlone(spend);
+  // What nobody is billed for isn't missing, nor a product that's off here.
+  const unread = spend.unread.filter((p) => !KIND[p] || (metered(KIND[p]) && !off?.has(KIND[p]) && !(own && alone(KIND[p]))));
   const payers = paid([...by].map(([label, { account, days }]) => ({ account, label, days, cents: inCents(sum(days)) })));
   return {
     ...all,
@@ -159,9 +192,9 @@ export function moneyByDay(spend: SpendDays, scope: Scope, label: Label, own?: R
     ...whoPays(all.accounts, payers, scope, label),
     partly: false,
     undated: [...new Set(own?.cells.flatMap((c) => (c.cents ? [productSaid(c.product)] : [])))],
-    // What nobody is billed for isn't missing, nor a product that's off here.
-    unread: [...spend.unread.filter((p) => !KIND[p] || (metered(KIND[p]) && !off?.has(KIND[p]) && !(own && alone(KIND[p])))).map(productSaid), ...(own?.unread ?? [])],
+    unread: [...unread.map(productSaid), ...(own?.unread ?? [])],
     unsure: own?.unsure ?? new Set(),
+    blank: new Set([...unread, ...(own?.blank ?? [])]),
   };
 }
 
@@ -187,7 +220,7 @@ export function billedByDay(billed: Bills, scope: Scope, label: Label): ByDay {
 export function moneyInParts(ws: Months, projects: readonly WorkspaceProject[], billed: Bills, scope: Scope, label: Label): Money {
   const waits = projects.flatMap((p) => p.resources.flatMap((r) => (coming(ws, r) ? [{ project: p.id, product: KIND_PRODUCT[r.kind], key: resourceKey(r) }] : [])));
   const late = new Set(waits.map((w) => w.key));
-  const { cells, unread, unsure, ends: end } = ownMonths(ws, late.size ? projects.map((p) => ({ ...p, resources: p.resources.filter((r) => !late.has(resourceKey(r))) })) : projects);
+  const { cells, unread, unsure, blank, ends: end } = ownMonths(ws, late.size ? projects.map((p) => ({ ...p, resources: p.resources.filter((r) => !late.has(resourceKey(r))) })) : projects);
   let ends = end;
   const all = billed === "lost" ? null : billed;
   if (billed === "lost") unread.push(COMPUTERS);
@@ -207,6 +240,7 @@ export function moneyInParts(ws: Months, projects: readonly WorkspaceProject[], 
     late: waits.length ? { products: [...new Set<string>(waits.map((w) => w.product))], projects: new Set(waits.map((w) => w.project)) } : undefined,
     unread,
     unsure,
+    blank,
   };
 }
 
@@ -247,8 +281,8 @@ type Of = {
   me: string | null;
   billing: ContextBilling;
 };
-/** Null when there's nothing to say of money here at all. `byDay`: the chart's, which can be here before the rest. `lost`: it couldn't be read. */
-export function useMoney({ ws, projects, scope, account, orgs, owners, me, billing }: Of): Pick<Heard<Money | null>, "value" | "at" | "again"> & { byDay: ByDay | null | undefined; lost: boolean } {
+/** Null when there's nothing to say of money here at all. `expects`: what stands there until it's known. `byDay`: the chart's, which can be here before the rest. `lost`: it couldn't be read. */
+export function useMoney({ ws, projects, scope, account, orgs, owners, me, billing }: Of): Pick<Heard<Money | null>, "value" | "at" | "again"> & { byDay: ByDay | null | undefined; lost: boolean; expects: Expected } {
   const { days } = ws;
   // Not after billing has said that it's on: where it's off, this says so too.
   const on = days === null && !(billing.status === "none" && billing.why === "off");
@@ -285,7 +319,12 @@ export function useMoney({ ws, projects, scope, account, orgs, owners, me, billi
     // With nothing left to ask a product for, the days are all there is to it.
     return days && !KINDS.some(askedAlone(days)) ? moneyByDay(days, scope, label) : value;
   }, [days, value, billed, owners.length, scope, label]);
+  // What a plan counts is the agents' computers alone, on a server without the one answer.
+  const computers = days === null && billing.status === "ready" && inCents(Number(billing.summary.usage_usd)) ? billing.summary.account : null;
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- as for `value`
+  const expects = useMemo(() => expected(ws, projects, scope, label, computers), [ws, scope, label, computers]);
   return {
+    expects,
     value: value && (value.month || value.payers?.length || value.unread.length || value.late) ? value : value && null,
     byDay,
     at: days ? (days.start + DAYS) * 86_400_000 : parts.at,

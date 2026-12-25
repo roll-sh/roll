@@ -1,13 +1,11 @@
-import { useRouter } from "@tanstack/react-router";
 import { Building2, LayoutGrid, LogOut, Plus, Rss, Settings, UserRound } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "@/components/link";
-import { signOut } from "@/lib/accounts-session";
 import { appHref } from "@/lib/app-path";
-import { getToken, setToken } from "@/lib/code-token";
 import type { Org } from "@/lib/orgs-api";
 import type { Viewer } from "@/lib/viewer";
 import { useDismiss, walkArrows } from "../menu-keys";
+import { signOutHere } from "../sign-out-here";
 import { Portrait } from "./avatar";
 
 const FOCUS = "outline-none focus-visible:ring-2 focus-visible:ring-accent/70";
@@ -15,7 +13,6 @@ const item = `flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-lef
 
 /** The public header's portrait and its menu, for someone signed in (header-account.tsx loads it). */
 export function AvatarMenu({ viewer }: { viewer: Extract<Viewer, { status: "signed_in" }> }) {
-  const router = useRouter();
   const [open, setOpen] = useState(false);
   const [orgs, setOrgs] = useState<Org[] | null>(null);
   const ref = useRef<HTMLDivElement>(null);
@@ -95,12 +92,9 @@ export function AvatarMenu({ viewer }: { viewer: Extract<Viewer, { status: "sign
         </Link>
         <button
           type="button"
-          onClick={async () => {
+          onClick={() => {
             close();
-            if (getToken()) setToken(null);
-            await signOut();
-            // What was read as them (a private repo, their actions) goes with them.
-            await router.invalidate();
+            void signOutHere();
           }}
           className={item}
         >

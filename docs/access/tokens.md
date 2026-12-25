@@ -21,7 +21,8 @@ roll token create migrate --product postgres --resource prj_… --allow read,wri
 
 `roll token presets` lists the presets, products and actions. Useful flags: `--env` (only these
 environments), `--ip` (only from these addresses), `--rate` (requests a minute), `--starts` (not
-before), `--ask-otherwise` (what the rules don't allow asks you). In the dashboard: **New token**.
+before), `--ask-otherwise` (what the rules don't allow asks you). In the dashboard: **Connections** →
+**Make a key**.
 
 Rules: [permissions.md, "Presets"](../permissions.md#presets) and
 ["The grant"](../permissions.md#the-grant).
@@ -102,8 +103,8 @@ roll access policy
 roll access policy --max-days 90 --max-idle-days 60
 ```
 
-`roll access policy` alone shows the policy. In the dashboard: the **Token policy** panel on
-**Connect & tokens**. Rules: [permissions.md, "Managing grants"](../permissions.md#managing-grants).
+`roll access policy` alone shows the policy. In the dashboard: **Connections** →
+**Rules for your team**. Rules: [permissions.md, "Managing grants"](../permissions.md#managing-grants).
 
 ## Machine clients and enterprise sign-in
 

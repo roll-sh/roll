@@ -142,7 +142,7 @@ export function KeysThatCan({ name = "Keys and agents that can too", action = "r
     },
   });
   return (
-    <Setting name={name} control={<a className="ls-button" {...go(ACCESS)}>Keys</a>}>
+    <Setting name={name} control={<a className="ls-button" {...go(ACCESS)}>Connections</a>}>
       <Lines>
         {(all ? keys : keys.slice(0, FOLD)).map((k) => {
           const Icon = KEYS[k.kind];

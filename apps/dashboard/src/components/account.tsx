@@ -10,6 +10,7 @@ import { onlyMine } from "@/lib/only-mine";
 import { toDo } from "@/lib/reauth";
 import { addPasskeyHere, browserName } from "@/lib/passkey-here";
 import { passkeyProblem, passkeysSupported } from "@/lib/webauthn";
+import { loadAnew } from "@/lib/whose-tab";
 import { Link } from "./link";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { onDemand } from "./on-demand";
@@ -252,7 +253,7 @@ function DeleteAccount({ user }: { user: User }) {
           setError(null);
           try {
             await accountsApi.deleteMe(typed.trim());
-            window.location.assign("/signin");
+            loadAnew("/signin");
           } catch (err) {
             setError(errorText(err));
             setBusy(false);

@@ -2,12 +2,15 @@ import { KeyRound } from "lucide-react";
 import { Suspense, useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { showAgents } from "@/lib/agents-surface";
-import { type Attention, changePills, nextSteps } from "@/lib/home-overview";
+import { type Attention, changePills, headline, KIND_ORDER, nextSteps } from "@/lib/home-overview";
 import { approvalPills, invitePills, NOTHING, pills, reviewPills, useInviteAsks, useNeedsYou, useReviewAsks } from "@/lib/home-waiting";
 import type { ProjectFindings } from "@roll/secrets/types";
 import { toFix } from "@/lib/secrets-health";
 import { loadWorkspace, useWorkspace } from "@/lib/workspace-store";
+import { useInPlace, usePlace } from "@/lib/kept-place";
 import { inContext, projectInScope, useOrgs } from "@/lib/org-scope";
+import { productName } from "@/lib/access-approvals";
+import { KIND_PRODUCT } from "@/lib/workspace-resources";
 import { useContextBilling } from "@/lib/billing-summary";
 import { askHref, useCounted } from "../access/waiting";
 import { AppShell } from "../app-shell";
@@ -17,15 +20,15 @@ import { fixPills, useFindings, useToFix } from "./to-fix";
 import { LoadFailed } from "../loading";
 import { threadsOf, useAgents } from "./agents";
 import { HomeActions, HomeCrumb } from "./home-bar";
-import { NextSteps, NumbersSkeleton } from "./home-parts";
+import { NextSteps, NumbersComing } from "./home-parts";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE, resetAt } from "@/lib/secrets-issues";
 import { useBotDays, useNumbers } from "@/lib/home-numbers";
-import { billable, useMoney } from "@/lib/home-money";
+import { billable, mayHaveCost, useMoney } from "@/lib/home-money";
 import { useRoster } from "@/lib/bots-roster";
 import { useProjectList } from "@/lib/project-list";
 import { useViewer } from "@/lib/viewer";
-import { takeReturn } from "@/lib/return-to";
+import { peekReturn } from "@/lib/return-to";
 
 // They show only once their data is here, so their code isn't in the page's first load.
 const NumbersPanel = onDemand(() => import("./home-numbers").then((m) => m.NumbersPanel));
@@ -56,9 +59,9 @@ function useAskLine(waits: boolean) {
  */
 export function Home() {
   // Signed in through GitHub, Google or SSO from an OAuth client's or a device's page, whose long
-  // address the provider's return couldn't carry: back to it.
+  // address the provider's return couldn't carry: back to it, which takes the address as it opens.
   useEffect(() => {
-    const to = takeReturn();
+    const to = peekReturn();
     if (to) window.location.replace(to);
   }, []);
   const ws = useWorkspace();
@@ -81,8 +84,10 @@ export function Home() {
   const money = useMoney({ ws, projects, scope: orgs.scope, account: viewer.status === "signed_in" ? (viewer.user?.id ?? null) : null, orgs: orgs.orgs, owners, me, billing });
   const roster = useRoster().bots;
   const bots = useBotDays(personal ? roster : roster.filter((r) => r.bot.owner === org));
-  // All of it: what's said here is counted from everything there is.
-  const known = ws.status === "ready" && !ws.coming;
+  const known = ws.status === "ready";
+  /** The products in these projects that haven't answered yet, and those that couldn't be read: nothing here speaks for them. */
+  const silent = (late: boolean) => (known ? [...new Set(KIND_ORDER.flatMap((k) => (ws.unread?.has(k) && !!ws.coming?.has(k) === late && projects.some((p) => p.resources.some((r) => r.kind === k)) ? [productName(KIND_PRODUCT[k])] : [])))] : []);
+  const [late, lost] = [silent(true), silent(false)];
   const needs = useNeedsYou();
   const reviews = useReviewAsks();
   const invites = useInviteAsks();
@@ -93,17 +98,19 @@ export function Home() {
   // The same ones a project's header and its row in the sidebar count.
   const fixes = useToFix();
   // What's broken, then what waits for a yes, then the rest: a stable sort keeps each project's order.
-  const wants = !known
-    ? []
-    : [
-        ...projects.flatMap((p) => fixPills(p, fixes(p.id))),
-        ...leakedPills(secrets),
-        ...changePills(projects, inventory),
-        ...approvalPills(asks.map((a) => ({ id: a.id, text: line?.(a, ws) ?? `${a.grant_name} needs your approval`, href: askHref(a) }))),
-        ...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)),
-        ...reviewPills(reviews),
-        ...invitePills(invites),
-      ].sort((a, b) => ORDER[a.tone] - ORDER[b.tone]);
+  const wants = useInPlace(
+    !known
+      ? []
+      : [
+          ...projects.flatMap((p) => fixPills(p, fixes(p.id))),
+          ...leakedPills(secrets),
+          ...changePills(projects, inventory),
+          ...approvalPills(asks.map((a) => ({ id: a.id, text: line?.(a, ws) ?? `${a.grant_name} needs your approval`, href: askHref(a) }))),
+          ...projects.flatMap((p) => pills(p, needs.get(p.id) ?? NOTHING)),
+          ...reviewPills(reviews),
+          ...invitePills(invites),
+        ].sort((a, b) => ORDER[a.tone] - ORDER[b.tone]),
+  );
   const threads = agents ? threadsOf(agents) : [];
   const waiting = threads.filter((t) => t.status === "waiting").length;
   const worked = !!agents && (agents.machines.size > 0 || agents.threads.size > 0);
@@ -114,10 +121,13 @@ export function Home() {
   const watched = new Set(projects.flatMap((p) => (p.role === "viewer" ? [`fix:${p.id}`] : [])));
   const theirWants = wants.filter((w) => !watched.has(w.key));
   const needed = waiting > 0 || theirWants.length > 0;
+  const settled = useSettled(known && !ws.coming);
+  const lines = usePlace<HTMLUListElement>(`${orgs.scope}/wants`, wants.length || waiting ? (settled ? "here" : "partly") : settled ? "none" : "grey");
   const counted = needed ? theirWants : wants;
   const steps = nextSteps(projects, inventory, worked || bots.length > 0 || !!numbers.value?.days.some((d) => d.runs > 0), ws.kinds.has("service"));
   // Only once it's known what's there, so no step that's done stands there open for a moment.
-  const setUp = useSetUp(orgs.scope, known && (numbers.value !== undefined || fresh || worked || !owners.length) ? steps.every((s) => s.done) : undefined);
+  const code = steps.some((s) => s.key === "repo" && s.done) || !(ws.coming?.has("repo") || ws.coming?.has("service"));
+  const setUp = useSetUp(orgs.scope, known && code && (numbers.value !== undefined || fresh || worked || !owners.length) ? steps.every((s) => s.done) : undefined);
   // An empty project is where the next thing goes.
   const emptiest = theirs.find((p) => !p.resources.length) ?? theirs[0];
   // With nothing else on the page yet, each step says what it is, where the projects go.
@@ -137,11 +147,21 @@ export function Home() {
   return (
     <AppShell wide crumb={<HomeCrumb />} actions={<HomeActions connected={!known || !projects.length || steps.some((s) => s.key === "agent" && s.done)} />}>
       <div className="@container flex flex-col gap-7">
-        <h1 className="mt-2 min-h-[35px] text-[28px] leading-tight font-semibold tracking-[-0.045em] text-balance">{known ? headline(counted.reduce((n, w) => n + (w.n ?? 1), waiting), counted.some((w) => w.more), whole, needed) : <span className="sr-only">Home</span>}</h1>
-        {(wants.length > 0 || waiting > 0) && (
-          <ul className="arrive mb-1 flex flex-wrap gap-2">
+        <div>
+          <h1 className="mt-2 min-h-[35px] text-[28px] leading-tight font-semibold tracking-[-0.045em] text-balance">
+            {!known ? (
+              <span className="sr-only">Home</span>
+            ) : (
+              // Most products answer before anybody could read that they haven't.
+              <span key={String(!!late.length)} className={late.length ? "arrive" : ""} style={{ animationDelay: "0.6s" }}>
+                {headline(counted.reduce((n, w) => n + (w.n ?? 1), waiting), { more: counted.some((w) => w.more), fresh: whole, needed, late, lost })}
+              </span>
+            )}
+          </h1>
+          {/* As high as the last time until everything has answered, so nothing under it moves when it has. */}
+          <ul ref={lines} className="flex flex-wrap content-start gap-2 not-empty:pt-7 not-empty:pb-1">
             {waiting > 0 && (
-              <li>
+              <li className="arrive">
                 <button onClick={() => showAgents({ kind: "canvas" })} className={`${PILL} border-accent/35 text-accent`}>
                   <i aria-hidden className="size-1.5 rounded-full shadow-[inset_0_0_0_1.5px_var(--accent)]" />
                   {waiting} {waiting === 1 ? "agent is" : "agents are"} waiting for you
@@ -149,7 +169,7 @@ export function Home() {
               </li>
             )}
             {wants.map((w) => (
-              <li key={w.key} className="min-w-0">
+              <li key={w.key} className="arrive min-w-0">
                 <Link href={w.href} className={`${PILL} ${TONE[w.tone][0]}`}>
                   <i aria-hidden className={`size-1.5 shrink-0 rounded-full ${TONE[w.tone][1]}`} />
                   {w.text}
@@ -157,12 +177,12 @@ export function Home() {
               </li>
             ))}
           </ul>
-        )}
+        </div>
 
         {/* An open daemon has nobody whose numbers these would be. */}
         {(me || org || viewer.status === "checking") && (
-          <Suspense fallback={!fresh && <NumbersSkeleton />}>
-            <NumbersPanel numbers={numbers} money={money} fresh={fresh} />
+          <Suspense fallback={!fresh && <NumbersComing scope={orgs.scope} />}>
+            <NumbersPanel numbers={numbers} money={money} fresh={fresh} used={mayHaveCost(ws.days, projects, billing)} scope={orgs.scope} />
           </Suspense>
         )}
 
@@ -174,14 +194,16 @@ export function Home() {
           <div data-read={(money.lost || money.value !== undefined) && (numbers.value !== undefined || numbers.error) && billing.status !== "loading" ? "" : undefined} className="grid gap-x-14 gap-y-10 border-t border-line pt-7 empty:hidden @4xl:grid-cols-[minmax(0,1fr)_minmax(0,340px)] @4xl:data-read:has-[>:last-child:empty]:grid-cols-1">
             <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:@container @4xl:flex">
               {whole && first}
-              {known && <ProjectsPanel listed={listed} needs={needs} ws={ws} spent={money.value} />}
-              {bots.length > 0 && <BotsPanel bots={bots} />}
-              {known && inventory.size > 0 && <FleetPanel ws={ws} inventory={inventory} branches={context.branches} />}
-              {known && context.loose.length > 0 && <LoosePanel loose={context.loose} />}
+              {known && <ProjectsPanel key={orgs.scope} listed={listed} needs={needs} ws={ws} spent={money.lost ? (money.value ?? null) : money.value} lost={money.lost} expects={money.expects} scope={orgs.scope} />}
+              {/* These two come later than the rest, which stays while their code is on its way. */}
+              <Suspense>{bots.length > 0 && <BotsPanel bots={bots} />}</Suspense>
+              {known && <FleetPanel key={`all ${orgs.scope}`} ws={ws} projects={projects} inventory={inventory} branches={ws.coming ? 0 : context.branches} scope={orgs.scope} />}
+              {known && <LoosePanel key={`loose ${orgs.scope}`} loose={context.loose} coming={!!ws.coming} scope={orgs.scope} />}
             </div>
             <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:flex">
-              <MonthPanel key={orgs.scope} spent={money.lost ? (money.value ?? null) : money.value} billing={billing} personal={personal} bills={(!money.lost || !!money.value) && billable(projects)} closed={ws.refused} />
-              {numbers.value && <ModelsPanel models={numbers.value.models} />}
+              {/* With the projects, which stand above it where there's one column. */}
+              {known && <MonthPanel key={orgs.scope} spent={money.lost ? (money.value ?? null) : money.value} lost={money.lost} again={money.again} expects={money.expects} asked={ws.days !== undefined} billing={billing} scope={orgs.scope} bills={billable(projects)} closed={ws.refused} />}
+              <Suspense>{numbers.value && <ModelsPanel models={numbers.value.models} />}</Suspense>
             </div>
           </div>
         </Suspense>
@@ -221,11 +243,14 @@ function useSetUp(scope: string, done: boolean | undefined): boolean {
   return done !== false || over.includes(scope);
 }
 
-/** How things are, in a sentence. */
-function headline(wants: number, /** Not everything was asked yet, so another number would come after this one. */ more: boolean, fresh: boolean, /** Else it's broken where they may only look. */ needed: boolean): string {
-  if (wants === 1) return `${more ? "Something" : "One thing"} ${needed ? "needs you" : "is broken"}`;
-  if (wants) return `${more ? "At least " : ""}${wants} things ${needed ? "need you" : "are broken"}`;
-  return fresh ? "Welcome to roll" : "Everything is working";
+/** Whether what's asked for once `all` is there has had its time too. */
+function useSettled(all: boolean) {
+  const [settled, set] = useState(all);
+  useEffect(() => {
+    const id = all && !settled && setTimeout(() => set(true), 2_000);
+    return () => void (id && clearTimeout(id));
+  }, [all, settled]);
+  return settled;
 }
 
 const ORDER = { danger: 0, accent: 1, plain: 2 };

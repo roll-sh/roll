@@ -28,7 +28,7 @@ sends with `roll token whoami`.
 | --- | --- |
 | the token isn't valid: it was revoked, expired, or never existed | Make a new token, or `roll login` again. `roll token show tok_…` says when it was revoked or expired (an admin who cut you off says why there: [Cutting a person off](../permissions.md#cutting-a-person-off)). |
 | this token is for roll's MCP server (/v1/mcp) only: call the API with a token made for it | A client's OAuth token works on `/v1/mcp` only. Use a scoped token (`roll token create`) for the API. |
-| roll's policy doesn't let this client connect: an admin lists the clients that may (the access page's policy, OAuth clients) | An admin adds the client to the policy's OAuth clients (**Token policy** panel). |
+| roll's policy doesn't let this client connect: an admin lists the clients that may (the access page's policy, OAuth clients) | An admin adds the client under **Rules for your team**, "Apps that may connect". |
 
 An MCP client that gets `invalid_token` signs in again by itself.
 
@@ -58,7 +58,7 @@ It was made with `--starts`. Wait, or `roll token edit` it.
 > this token waits for an admin's approval
 
 A person's token past the policy's `approve_people` waits for an admin: `roll token approve tok_…`,
-or the token's row on **Connect & tokens**. Rules:
+or the token's row on **Connections**. Rules:
 [permissions.md, "Users' own tokens"](../permissions.md#users-own-tokens).
 
 ### `rotated_secret`
@@ -199,7 +199,7 @@ The policy's `max_days` or `require_expiry`. Give the token an expiry (`--expire
 
 > waiting for a person to approve this request: <url>. Send it again with X-Roll-Approval: <apr_…> to wait more, or run it once approved
 
-Not an error: a person decides. Approve it at the link, on **Approvals**, or `roll mcp approve
+Not an error: a person decides. Approve it at the link, on **Connections**, or `roll mcp approve
 apr_…`. The CLI waits and sends it again by itself. Over MCP, the tool answers
 `{"status": "approval_pending", …}` and the agent calls it again. See [Approvals](approvals.md).
 

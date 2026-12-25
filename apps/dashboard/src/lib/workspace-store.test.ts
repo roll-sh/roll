@@ -218,6 +218,20 @@ describe("moving cards", () => {
     expect(at()).toEqual([["rdb_1", 40], ["rdb_2", 600]]);
     expect(workspaceState().projects[0].secrets_at ?? null).toBeNull();
   });
+
+  it("sends a move though the page is left right after it, and a picture too large for that as always", async () => {
+    const rolld = fakeRolld();
+    vi.stubGlobal("fetch", rolld.fetch);
+    rolld.placed.push({ kind: "redis", ref: "rdb_1", x: 10, y: 10 });
+    const { loadWorkspace, workspace } = await import("./workspace-store");
+    await loadWorkspace();
+    await workspace.arrange("prj_a", { "redis:rdb_1": { x: 40, y: 10 } });
+    await workspace.update("prj_a", { icon: { kind: "image", url: `data:image/png;base64,${"A".repeat(200_000)}` } }).catch(() => {});
+    const outlasts = (path: string) => rolld.fetch.mock.calls.filter(([url, init]) => init?.method === "PATCH" && new URL(url).pathname === path).map(([, init]) => !!init?.keepalive);
+    expect(outlasts("/v1/workspace/projects/prj_a/canvas")).toEqual([true]);
+    expect(outlasts("/v1/workspace/projects/prj_a")).toEqual([false]);
+    expect(rolld.fetch.mock.calls.some(([, init]) => !init?.method && init?.keepalive)).toBe(false);
+  });
 });
 
 describe("keeping up", () => {

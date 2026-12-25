@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { emptyDraft, type QueryRule } from "@/lib/search-relevance";
-import { missing, readersOf, readsOf, sides, whenOf, withRule } from "./words";
+import { missing, nameProblem, readersOf, readsOf, sides, whenOf, withRule } from "./words";
 
 const rule = (rule_id: string, more: Partial<QueryRule> = {}): QueryRule => ({ rule_id, type: "pinned", criteria: [{ type: "exact", metadata: "query_string", values: ["raincoat"] }], actions: { ids: ["p-1"] }, ...more });
 
@@ -35,4 +35,10 @@ it("a rule isn't sent before it says for what and what", () => {
   d.criteria[0].values = "raincoat";
   expect(missing(d)).toMatch(/comes first/);
   expect(missing({ ...d, ids: "p-1" })).toBeUndefined();
+});
+
+it("a new list never takes a name that's there, or one that apps couldn't write in an address", () => {
+  expect(nameProblem("best", ["best", "summer"])).toBe("There's already one called best.");
+  expect(nameProblem("Best of", [])).toMatch(/Small letters/);
+  expect(nameProblem("winter", ["best", "summer"])).toBeUndefined();
 });

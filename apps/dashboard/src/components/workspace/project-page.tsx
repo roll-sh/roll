@@ -261,6 +261,10 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   /** The one of them that's asked for. The router hears of that a while later, so this asks the page's own address. */
   const asksSilent = () => project.resources.map(resourceKey).find((key) => key === address.card() && silent(key));
   const unsaid = useSyncExternalStore(address.subscribe, asksSilent, asksSilent);
+  // Closed again it's here still, so its page can go back into its card.
+  const wasUnsaid = useRef(unsaid);
+  if (unsaid) wasUnsaid.current = unsaid;
+  const unheard = project.resources.map(resourceKey).find((key) => key === wasUnsaid.current && silent(key));
   // How those stand whose product's list doesn't say: asked again when an opened one closes.
   const looks = useLooks(useMemo(() => (tab === "canvas" && ready ? toAsk(project.resources.map((r) => ws.inventory.get(resourceKey(r)))) : ""), [tab, ready, project.resources, ws.inventory]), askedCard && opensPage(kindOf(askedCard)) ? askedCard : undefined);
   const resourceCards: Card[] = useMemo(() => {
@@ -571,10 +575,12 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     const all = new Map(resourceCards.flatMap((c): [string, PageCard][] => (c.type === "placed" && (!coming?.has(c.view.kind) || ws.inventory.has(c.key)) ? [[c.key, { ...c.view, key: c.key, spent: ws.spend.get(c.key) }]] : [])));
     if (secrets.summary) all.set(SECRETS, { kind: SECRETS, key: SECRETS, ref: project.id, name: "Secrets", ...secretsSay(secrets.summary), meta: "", stats: [], facts: [], spent: null });
     // What the address asks for opens before the canvas knows what its card says.
-    const early = cardOfAddress(unsaid ?? (askedCard === SECRETS && !all.has(SECRETS) && secrets.reading ? SECRETS : undefined), project.id);
-    if (early) all.set(early.key, early);
+    for (const key of [unheard, askedCard === SECRETS && !all.has(SECRETS) && secrets.reading ? SECRETS : undefined]) {
+      const early = cardOfAddress(key, project.id);
+      if (early) all.set(early.key, early);
+    }
     return all;
-  }, [resourceCards, ws.spend, secrets.summary, secrets.reading, project.id, askedCard, unsaid, coming, ws.inventory]);
+  }, [resourceCards, ws.spend, secrets.summary, secrets.reading, project.id, askedCard, unheard, coming, ws.inventory]);
   // Add is gone once the popup it asked for is open: closed with nothing made, the keyboard goes back to where Add was asked from.
   const wayBack = useRef<{ from?: string; go: boolean }>({ go: false });
   const closeMaking = () => {

@@ -1,6 +1,7 @@
 import { useState, type ComponentProps, type ReactNode } from "react";
 import { Eye, EyeOff } from "lucide-react";
-import type { SearchClusterPatch } from "@/lib/search-api";
+import { dropPassword, useNewPassword } from "@/lib/new-password";
+import type { SearchCluster, SearchClusterPatch } from "@/lib/search-api";
 import { CopyButton } from "../copy";
 import { useCovered } from "../covered";
 import { refusal, type Refusal } from "../doing";
@@ -164,5 +165,23 @@ export function ShownOnce({ title, says, all, children, done }: { title: string;
         </button>
       </footer>
     </div>
+  );
+}
+/** The password the cluster was made with, for whoever made it a moment ago. Not once it has another one. */
+export function useMadeWith(c: Pick<SearchCluster, "id" | "password_rotated_at">) {
+  const made = useNewPassword(c.id);
+  return c.password_rotated_at ? undefined : made;
+}
+export function MadeWith({ of: c }: { of: SearchCluster }) {
+  const made = useMadeWith(c);
+  return (
+    made && (
+      <ShownOnce
+        title="Its password"
+        says="Copy it now. It's gone once this page is loaded again, and roll can't show it after that."
+        all={[{ name: "User", value: c.username, open: true }, { name: "Password", value: made }]}
+        done={() => dropPassword(c.id)}
+      />
+    )
   );
 }

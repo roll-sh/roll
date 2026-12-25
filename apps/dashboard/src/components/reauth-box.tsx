@@ -1,13 +1,14 @@
 import { HorizonMark } from "@roll/brand";
 import { Building2, Fingerprint, Mail, Smartphone, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { accountsApi, signOut, type ReauthMethod } from "@/lib/accounts-api";
+import { accountsApi, type ReauthMethod } from "@/lib/accounts-api";
 import { useSession } from "@/lib/accounts-session";
 import { credentialJSON, passkeyProblem, passkeysSupported, requestOptions } from "@/lib/webauthn";
 import { AnimatedHeight } from "./agents/animated-height";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
 import { DialogSheet } from "./agents/ui/dialog";
 import { ProofMark } from "./proof-mark";
+import { signOutHere } from "./sign-out-here";
 import type { Asked } from "./reauth-dialog";
 
 const primary = "flex h-11 w-full items-center justify-center gap-2.5 rounded-xl bg-fg px-4 text-[14px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50";
@@ -205,8 +206,7 @@ export function ReauthBox({ pending, onGone }: { pending: Asked; onGone: () => v
   const signInAgain = () =>
     step(async () => {
       const here = window.location.pathname + window.location.search;
-      await signOut();
-      window.location.assign(`/signin?return_to=${encodeURIComponent(here)}`);
+      await signOutHere(`/signin?return_to=${encodeURIComponent(here)}`);
     });
 
   const ways = Array.isArray(methods) ? methods : [];

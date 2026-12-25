@@ -16,7 +16,8 @@ import { Long } from "./long";
 /** One document with every value whole, and what can be done with it. */
 export function One({ hit: listed, saved, close, around, narrow }: { hit: Hit; saved: () => void; close: () => void; /** Shows what came just before and after it. */ around?: () => void; /** How to look for a value, or for everything but it, where that can be done. */ narrow?: (name: string, value: string) => ((not: boolean) => void) | undefined }) {
   const { cluster: c, can } = useSearch();
-  const [writing, write] = useState(false);
+  /** What somebody is changing, as it was when they began: the list may be read again meanwhile, and what others changed since isn't written over. */
+  const [writing, write] = useState<Hit>();
   const [wrong, say] = useState("");
   // Read again after somebody else changed it, until the list has that one too.
   const [newer, renew] = useState<Hit>();
@@ -42,9 +43,9 @@ export function One({ hit: listed, saved, close, around, narrow }: { hit: Hit; s
     return (
       <DocumentEditor
         title={hit._id}
-        text={formatJson(source!)}
+        text={formatJson(writing.source!)}
         close={() => {
-          write(false);
+          write(undefined);
           // Somebody else's change is known by now, so the list has it too.
           if (version.current !== undefined) saved();
         }}
@@ -53,12 +54,12 @@ export function One({ hit: listed, saved, close, around, narrow }: { hit: Hit; s
           return version.current && (version.current.source ?? "{}");
         }}
         save={async (_, text) => {
-          const now = version.current === undefined ? hit : version.current;
+          const now = version.current === undefined ? writing : version.current;
           const r = writeRequest(hit._index, hit._id, { routing: hit._routing, create: !now });
           await esJson(c.id, r.method, r.path + (now ? of(now) : ""), text).catch((e) => {
             throw told(e);
           });
-          write(false);
+          write(undefined);
           saved();
         }}
       />
@@ -71,7 +72,7 @@ export function One({ hit: listed, saved, close, around, narrow }: { hit: Hit; s
         reached && (
           <>
             {can.change && (
-              <button className="rp-place rp-more" title="Change it" aria-label="Change it" onClick={() => ((version.current = undefined), say(""), write(true))}>
+              <button className="rp-place rp-more" title="Change it" aria-label="Change it" onClick={() => ((version.current = undefined), say(""), write(hit))}>
                 <Pencil />
               </button>
             )}

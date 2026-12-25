@@ -3,7 +3,7 @@ import { LoadFailed } from "../loading";
 import { Mail } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "@/components/link";
-import { accountsApi, signOut, useSession } from "@/lib/accounts-api";
+import { accountsApi, useSession } from "@/lib/accounts-api";
 import { orgsApi, type OrgInvite, type OrgRole } from "@/lib/orgs-api";
 import { addOrg, loadOrgs } from "@/lib/org-scope";
 import { useKnown } from "@/lib/known";
@@ -12,6 +12,7 @@ import { workspaceApi, type Invite, type RoleRules } from "@/lib/workspace-api";
 import { loadWorkspace, workspaceState } from "@/lib/workspace-store";
 import { Portrait } from "../repo/avatar";
 import { envName } from "../resource/service/words";
+import { signOutHere } from "../sign-out-here";
 import { btn, Connecting, EmptyPanel, ErrorNote, panel, primary } from "../ui";
 import { list as listed, repoName, youMay } from "./team/words";
 
@@ -156,8 +157,7 @@ export function Invites({ token: linked, orgToken: orgLinked }: { token?: string
   const another = async () => {
     setBusy("another");
     stashLink({ token, orgToken });
-    await signOut();
-    void navigate({ href: signIn(token ? await sha256(token).catch(() => null) : null) });
+    if (!(await signOutHere(signIn(token ? await sha256(token).catch(() => null) : null)))) setBusy(null);
   };
 
   const unread = list === null || orgList === null;

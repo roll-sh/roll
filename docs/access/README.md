@@ -53,7 +53,7 @@ This adds roll's server to each client it finds on this machine (Claude Code, Cu
 Codex), with OAuth, so no token is written to a file. Add `--dry-run` to see the changes first.
 Each client then opens roll's consent screen the first time it connects.
 
-In the dashboard: **Connect & tokens** → **Connect an MCP client**, then pick your client's tab.
+In the dashboard: **Connections** → **Set it up by hand**, then pick your client's tab.
 
 Every client starts in search mode (`?tools=search`). Details and other clients:
 [Connect clients](connect-clients.md).
@@ -66,8 +66,8 @@ For a CI job or a script that only reads:
 roll token create ci-reader --preset read-only --expires 30d
 ```
 
-The token is shown once. Give it to the job as `ROLL_TOKEN`. In the dashboard: **New token** (top
-right of the access page), then the **Read only** preset.
+The token is shown once. Give it to the job as `ROLL_TOKEN`. In the dashboard: **Connections** →
+**Make a key**, then the **Read only** preset.
 
 See its rules, expiry and last use:
 
@@ -85,7 +85,7 @@ Make a token that may change an app but asks you before each deploy:
 roll token create deployer --product apps --allow read,write --ask deploy --expires 30d
 ```
 
-When the token deploys, the request waits for you. Approve it on the **Approvals** tab, or:
+When the token deploys, the request waits for you. Approve it under **Connections**, or:
 
 ```sh
 roll mcp approvals
@@ -106,7 +106,7 @@ roll mcp upstream connect linear
 ```
 
 The last command is for an upstream that signs each person in (`oauth`): it prints where you sign
-in. In the dashboard: **Connect & tokens** → **MCP servers** → **Add a server**.
+in. In the dashboard: **Connections** → **MCP servers and machines** → **Add a server**.
 
 Rules: [mcp.md, "Gateway"](../mcp.md#gateway). More: [The gateway](gateway.md).
 
@@ -117,7 +117,7 @@ roll access audit --limit 20
 roll access audit --token tok_…
 ```
 
-In the dashboard: the **Audit log** tab. Check that nobody edited the log:
+In the dashboard: **Connections** → **Everything they did**. Check that nobody edited the log:
 
 ```sh
 roll access audit verify

@@ -1,10 +1,12 @@
 /**
  * The clipboard for roll secrets' pages: a copied value is cleared `CLIPBOARD_MS` later
  * (1Password's 90 seconds), or when the page has the focus again after that, wherever it was copied (a reveal, a TOTP code, a share, a token or a
- * signing secret just made). No imports: the public share page uses it without the dashboard's
+ * signing secret just made), and at once when its person signs out. Nothing heavy imported: the public share page uses it without the dashboard's
  * shell. Every copy on those pages goes through here (`secrets-clipboard.test.ts` holds them to
  * it): `copySecret` for a value, `copyText` for what isn't one (a `${env.KEY}` reference).
  */
+
+import { LET_GO } from "./whose-tab";
 
 /** How long a copied value stays on the clipboard (1Password's 90 seconds). */
 export const CLIPBOARD_MS = 90_000;
@@ -24,7 +26,7 @@ let pending: (() => void) | null = null;
 export async function copySecret(value: string | Promise<string>): Promise<void> {
   const copied = await write(value);
   pending?.();
-  const due = Date.now() + CLIPBOARD_MS;
+  let due = Date.now() + CLIPBOARD_MS;
   let done = false;
   const stop = () => {
     done = true;
@@ -32,13 +34,14 @@ export async function copySecret(value: string | Promise<string>): Promise<void>
     window.removeEventListener("focus", tryNow);
     document.removeEventListener("visibilitychange", tryNow);
     document.removeEventListener("copy", stop);
+    window.removeEventListener(LET_GO, now);
     if (pending === stop) pending = null;
   };
   async function attempt() {
     if (done || Date.now() < due || document.visibilityState === "hidden" || !document.hasFocus()) return;
-    const now = await readBack();
+    const there = await readBack();
     if (done) return;
-    if (now !== null && now !== copied) return stop();
+    if (there !== null && there !== copied) return stop();
     try {
       await navigator.clipboard.writeText("");
       stop();
@@ -49,11 +52,17 @@ export async function copySecret(value: string | Promise<string>): Promise<void>
   function tryNow() {
     void attempt();
   }
+  // The page goes, and this timer with it.
+  function now() {
+    due = 0;
+    tryNow();
+  }
   const timer = setTimeout(tryNow, CLIPBOARD_MS);
   window.addEventListener("focus", tryNow);
   document.addEventListener("visibilitychange", tryNow);
   // A copy in the page since (some other text): clearing would wipe that.
   document.addEventListener("copy", stop);
+  window.addEventListener(LET_GO, now);
   pending = stop;
 }
 

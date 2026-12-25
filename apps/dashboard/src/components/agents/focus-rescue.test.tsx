@@ -29,8 +29,8 @@ it("goes on to the next line when one is taken away with the keyboard, after a q
         </div>
         {asked && (
           <div role="dialog">
-            {/* The line goes at once, and the question has its way out. */}
-            <button autoFocus onClick={() => (drop(asked), setTimeout(ask, 100, undefined))}>
+            {/* The line goes at once, and the question has its way out, a longer one on a busy computer. */}
+            <button autoFocus onClick={() => (drop(asked), setTimeout(ask, asked === "api" ? 100 : 500, undefined))}>
               Delete it
             </button>
           </div>

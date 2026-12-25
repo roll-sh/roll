@@ -119,8 +119,8 @@ function Hook({ of, hook, kept, put, drop, shown }: Hook) {
     };
     void kept.save(() => send(patch), { say, undo: () => send(was), back: () => put(hook) });
   };
-  const secret = async (value: string) => {
-    if (!(await confirmAction(`Replace the secret of ${hostIn(hook.url)}? Its messages are signed with the new one from now on, and are refused there until it knows it.`, { action: "Replace it" }))) return;
+  const secret = async (value: string): Promise<void | false> => {
+    if (!(await confirmAction(`Replace the secret of ${hostIn(hook.url)}? Its messages are signed with the new one from now on, and are refused there until it knows it.`, { action: "Replace it" }))) return false;
     void kept.save(() => codeApi.updateWebhook(of, hook.id, { secret: value }).then(() => shown(value)), { say: "The old secret no longer signs" });
   };
   return (

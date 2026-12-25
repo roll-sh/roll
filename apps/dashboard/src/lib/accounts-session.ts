@@ -8,11 +8,12 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { SessionState, SignInAnswer } from "./accounts-api";
-import { forgetOperatorToken, getToken, notifyTokenChanged, operatorHeaders, setCsrf, setSignedInCheck, withSession, setSessionLoader } from "./code-token";
+import { forgetOperatorToken, getToken, notifyTokenChanged, operatorHeaders, setCsrf, setSignedInCheck, setToken, withSession, setSessionLoader } from "./code-token";
 import { writeHint } from "./signed-in-hint";
 import { withReauth } from "./reauth";
 import { apiUrl } from "./roll-api";
 import { forgetSeqs } from "./secrets-seq";
+import { arrives, isLeaving, letGo, loadAnew, onOtherTab, tabOf } from "./whose-tab";
 
 /** An error from the accounts API, with its `code` (`bad_code`, `invite_invalid`, `csrf`…). */
 export class AccountsError extends Error {
@@ -85,6 +86,8 @@ export function refreshSession(): Promise<void> {
     .then(
       (s) => {
         const was = whoOf(state);
+        // Somebody else: nothing here goes on as them, with what it remembers of the last one.
+        if (s.status === "signed_in" && arrives(s.user.id)) return loadAnew();
         set(s);
         // The agents, the owner and roll code resolve the caller again when it changed, and the
         // read-your-writes seqs the last account kept go with it (lib/secrets-seq.ts).
@@ -113,20 +116,45 @@ setSessionLoader(() => (state.status === "loading" ? refreshSession() : Promise.
 setSignedInCheck(() => refreshSession().then(() => state.status === "signed_in"));
 
 /** Take an answer from a sign-in route as the session now. A person's own sign-in replaces an
- *  operator token this browser kept: from now on it acts as them. */
-export function acceptSignIn(answer: SignInAnswer) {
+ *  operator token this browser kept: from now on it acts as them. True: the tab was somebody
+ *  else's, so where they go next is loaded anew (`loadAnew`). */
+export function acceptSignIn(answer: SignInAnswer): boolean {
+  const operator = Boolean(operatorHeaders().authorization);
+  const other = answer.status === "signed_in" && (arrives(answer.user.id) || operator);
+  if (other) letGo();
   forgetOperatorToken();
+  if (other) {
+    writeHint(true);
+    return true;
+  }
   if (whoOf(state) !== whoOf(answer)) forgetSeqs();
   set(answer);
   notifyTokenChanged();
+  return false;
 }
 
-/** Sign out: the session ends, and so does what this tab kept for it (lib/secrets-seq.ts). */
-export async function signOut() {
+/** Sign out: the session and the token this browser kept both end, and `to` (this page without it) is
+ *  loaded with nothing of theirs left in the tab. A sign-in only half made has nothing here yet, and
+ *  its page goes on. Pressed by a person: `signOutHere`, which asks when something isn't saved. */
+export async function signOut(to?: string) {
+  const half = state.status === "mfa_required";
+  if (!half) letGo();
+  if (getToken()) setToken(null);
   await sessionApi.signout().catch(() => {});
   forgetSeqs();
   set({ status: "anonymous" });
   notifyTokenChanged();
+  if (!half) loadAnew(to);
+}
+
+if (typeof window !== "undefined") {
+  // Back to a page the browser held on to as it was, with who was signed in then.
+  window.addEventListener("pageshow", (e) => {
+    if (!e.persisted || !tabOf()) return;
+    if (isLeaving()) return loadAnew();
+    void refreshSession().then(() => whoOf(state) !== tabOf() && state.status !== "offline" && loadAnew());
+  });
+  onOtherTab(() => loadAnew());
 }
 
 const subscribe = (l: () => void) => {

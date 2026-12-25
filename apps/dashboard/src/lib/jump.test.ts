@@ -45,7 +45,7 @@ it("⌘K finds a project's own pages and the shell's actions, and a project's na
   expect(hrefs("previews")).toEqual(["/dashboard/previews", "/dashboard/projects/prj_1/previews"]);
   expect(hrefs("settings")).toEqual(["action:agent-settings", "/dashboard/projects/prj_1?place=settings", `${card}&place=settings`]);
   expect(hrefs("new")).toEqual(["action:new-project", "/dashboard/access/new", "/dashboard/orgs/new"]);
-  expect(hrefs("token")).toEqual(["/dashboard/access/new", "/dashboard/access"]);
+  expect(hrefs("token")).toEqual(["/dashboard/access", "/dashboard/access/new"]);
   expect(hrefs("sign out")).toEqual(["action:sign-out"]);
 });
 
@@ -69,6 +69,13 @@ it("⌘K shows everything of a name before the places of any one of them", () =>
   expect(found("shop").slice(0, 5)).toEqual(["shop", "shop secrets", "cache-1", "cache-2", "cache-3"]);
 });
 
+it("⌘K shows a page known by a word before that place of every resource, however many there are", () => {
+  const many = { ...project, resources: Array.from({ length: 9 }, (_, i) => ({ ...project.resources[0], ref: `db_${i}` })) };
+  const all = new Map(many.resources.map(({ ref }) => [`redis:${ref}`, { ...cache, ref, name: `cache-${ref.slice(3)}` }]));
+  const found = findJumps(jumpTargets([many], all, new Set(["redis"])), "keys").map((j) => j.label);
+  expect(found.slice(0, 2)).toEqual(["Connections", "cache-0 Keys"]);
+});
+
 /** A page is found by the words a person would type for it, not only its name: "tokens", "billing",
  *  "passkeys", a project's "flows" and "alerts". A page's name still ranks first. */
 it("⌘K finds a page by other words it's known by", () => {
@@ -76,6 +83,8 @@ it("⌘K finds a page by other words it's known by", () => {
   const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : "action" in j ? `action:${j.action}` : j.id));
 
   expect(hrefs("tokens")).toEqual(["/dashboard/access"]);
+  // The words the pages of Connections had before, and still have in the CLI and the API.
+  expect(["new token", "audit log", "approvals", "connect a site"].map(hrefs)).toEqual(["new", "audit", "approvals", "site"].map((page) => [`/dashboard/access/${page}`]));
   expect(hrefs("billing")).toEqual(["/dashboard/settings/billing"]);
   expect(hrefs("passkeys")).toEqual(["/dashboard/account"]);
   expect(hrefs("invite")).toEqual(["/dashboard/invites", "/dashboard/people", "/dashboard/projects/prj_1/members"]);

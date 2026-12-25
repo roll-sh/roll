@@ -70,6 +70,18 @@ export interface Attention {
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
+/**
+ * How things are, in a sentence. While a product in these projects is `late` no number is said, or another
+ * one would come after it, and one that couldn't be read (`lost`) isn't called working.
+ */
+export function headline(n: number, { more, fresh, needed, late, lost }: { /** Not everything was asked yet, so another number would come after this one. */ more: boolean; fresh: boolean; /** Else it's broken where they may only look. */ needed: boolean; late: readonly string[]; lost: readonly string[] }): string {
+  if (n === 1 || (n && late.length)) return `${more || late.length ? "Something" : "One thing"} ${needed ? "needs you" : "is broken"}`;
+  if (n) return `${more ? "At least " : ""}${n} things ${needed ? "need you" : "are broken"}`;
+  if (late.length) return `Still reading ${late.length > 1 ? "the rest" : late[0]}`;
+  if (lost.length) return `${lost.length > 1 ? "Some of it" : lost[0]} couldn't be read`;
+  return fresh ? "Welcome to roll" : "Everything is working";
+}
+
 /** What waits for a deploy, project by project. What's broken is components/workspace/to-fix.ts. */
 export const changePills = (projects: WorkspaceProject[], inventory: Inventory): Attention[] =>
   projects.flatMap((p) => {
@@ -104,16 +116,19 @@ export interface Step {
   done: boolean;
 }
 
+const isCode = ({ kind }: { kind: ResourceKind }) => kind === "repo" || kind === "service";
+
 /**
  * The first things a workspace does, each ticked from what exists (never from a click): Home shows
  * them until they're all done. `agents`: whether a machine is connected or an agent ever ran. Code
- * is there with a repository, and with an app, which has its own from somewhere. A project somebody
+ * is there with a repository, and with an app, which has its own from somewhere: one in a project is
+ * known from the project, before its product's list is here. A project somebody
  * may only look at is another's: neither it nor what's in it is a step of theirs.
  */
 export function nextSteps(all: WorkspaceProject[], inventory: Inventory, agents: boolean, /** This roll runs apps. */ apps = true): Step[] {
   const projects = all.filter((p) => p.role !== "viewer");
   const others = new Set(all.flatMap((p) => (p.role === "viewer" ? p.resources.map(resourceKey) : [])));
-  const code = [...inventory].some(([key, v]) => (v.kind === "repo" || v.kind === "service") && !others.has(key));
+  const code = projects.some((p) => p.resources.some((r) => isCode(r) && !r.deleted)) || [...inventory].some(([key, v]) => isCode(v) && !others.has(key));
   return [
     { key: "project", title: "Make a project", detail: "A canvas for one app and everything it needs.", done: projects.length > 0 },
     { key: "repo", title: "Bring your code", detail: apps ? "A repository from GitHub, a link or a folder. roll runs it, with the database it needs." : "Connect a repository from GitHub, or start one on roll.", done: code },
