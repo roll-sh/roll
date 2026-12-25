@@ -9,7 +9,7 @@ import { Choice, Folded, Pick } from "../settings";
 import { Button } from "../states";
 import { BEGINS, canTell, changedBy, choices, DAILY, EACH_MINUTE, free, HOURLY, isIndexName, lookedAt, partsOf, slug, wakesIt, type Connector } from "./connectors";
 import { useIndexes, useSearch, why } from "./data";
-import { gathered } from "./indexes";
+import { gathered, type Held } from "./indexes";
 import { PgTables } from "./pg-tables";
 import { parsed } from "./requests";
 import { forget, useTyped } from "./typed";
@@ -77,10 +77,18 @@ function useMaking({ all, made }: New, kind: string) {
     if (!isIndexName(rest)) return say("The index's name has small letters, digits, dots, dashes and underscores, and begins with a letter or a digit.");
     const other = all.find((o) => o.index_name === name);
     if (other) return say(`${other.name || other.id} fills ${name} already, and an index takes one connector.`);
-    const there = held.find((h) => h.name === name);
-    if (there?.docs && clears && !(await confirmAction(`Fill ${name}? It's there already with ${formatCount(there.docs)} ${there.docs === 1 ? "document" : "documents"}. Whatever this connector doesn't bring is deleted from it.`, { action: "Fill it anyway", danger: true }))) return;
     work(true);
     say("");
+    let there: Held | undefined;
+    try {
+      there = gathered(await searchApi.indices(c.id)).find((h) => h.name === name);
+    } catch {
+      say("Couldn't read which indexes are there, so nothing was begun. Try again.");
+      return work(false);
+    }
+    // One that's closed doesn't say how many it has.
+    const has = there?.parts.some((p) => p.docs === null) ? "" : there?.docs ? ` with ${formatCount(there.docs)} ${there.docs === 1 ? "document" : "documents"}` : undefined;
+    if (clears && has !== undefined && !(await confirmAction(`Fill ${name}? It's there already${has}. Whatever this connector doesn't bring is deleted from it.`, { action: "Fill it anyway", danger: true }))) return work(false);
     try {
       const id = await act(name, free(rest, (n) => all.some((o) => o.id === n)));
       forget(c.id, kind);
