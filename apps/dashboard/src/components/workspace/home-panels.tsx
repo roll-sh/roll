@@ -1,14 +1,14 @@
-import type { CSSProperties } from "react";
+import { useRef, type CSSProperties } from "react";
 import { ArrowRight, ArrowUpRight, Laptop } from "lucide-react";
 import { Link } from "@/components/link";
-import { inCents, kindOfProduct, productSaid, type Money } from "@/lib/home-money";
+import { inCents, kindOfProduct, productSaid, type Money, without } from "@/lib/home-money";
 import { fleet, mapBox, tally, viewsOf, type Tally } from "@/lib/home-overview";
 import { NOTHING, type Waiting } from "@/lib/home-waiting";
 import type { Logo } from "@/lib/logos";
 import type { ListedProject } from "@/lib/project-list";
 import { isViewerAdmin, useViewer } from "@/lib/viewer";
-import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
-import { CARD_H, CARD_W, KIND_LABEL, missing, monthOf, resourceKey, type ResourceState, type ResourceView } from "@/lib/workspace-resources";
+import { RESOURCE_KINDS, type ResourceKind, type WorkspaceProject } from "@/lib/workspace-api";
+import { CARD_H, CARD_W, KIND_LABEL, KIND_PRODUCT, missing, monthOf, resourceKey, type ResourceState, type ResourceView } from "@/lib/workspace-resources";
 import type { WorkspaceState } from "@/lib/workspace-store";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import type { ContextBilling } from "@/lib/billing-summary";
@@ -23,6 +23,7 @@ import { Part, Section } from "./home-parts";
 import { ProjectIcon } from "./project-icon";
 import { ProjectState } from "./project-row";
 import { few } from "./settings/words";
+import { Skeleton } from "../loading";
 import { useToFix } from "./to-fix";
 
 const DOT: Record<keyof Omit<Tally, "total">, string> = { running: "bg-ok", asleep: "bg-subtle", failing: "bg-danger" };
@@ -73,9 +74,10 @@ function Signs({ project, staged, waits }: { project: WorkspaceProject; staged: 
 
 /** Every project there is, in the sidebar's order: what's in it, how that is and what it cost this month. What cost something in none of them is the last row, so the rows are the month's total. */
 export function ProjectsPanel({ listed, needs, ws, spent }: { listed: ListedProject[]; needs: ReadonlyMap<string, Waiting>; ws: WorkspaceState; spent: Money | null | undefined }) {
+  const toFix = useToFix();
   if (!listed.length) return null;
   return (
-    <Section title="Projects" order="-order-2" aside={spent?.month ? "This month so far" : undefined}>
+    <Section title="Projects" order="-order-2" aside={spent?.month || spent?.late ? "This month so far" : undefined}>
       <ul style={asWide([...(spent?.projects.values() ?? []), spent?.outside.cents ?? 0])}>
         {listed.map(({ project: p, whose }) => {
           const t = tally(viewsOf(p, ws.inventory));
@@ -102,10 +104,10 @@ export function ProjectsPanel({ listed, needs, ws, spent }: { listed: ListedProj
                   <span className="flex items-center gap-1.5">
                     <Signs project={p} staged={(ws.staged[p.id] ?? []).length} waits={needs.get(p.id) ?? NOTHING} />
                   </span>
-                  {p.resources.length === 0 ? <span className="text-subtle">Empty</span> : t.total > 0 && <span className="max-sm:hidden"><TallyWords t={t} /></span>}
+                  {p.resources.length === 0 ? <span className="text-subtle">Empty</span> : t.total > 0 && <span className="max-sm:hidden"><TallyWords t={toFix(p.id).list.length ? { ...t, failing: 0 } : t} /></span>}
                 </span>
                 <span className="w-[max(62px,var(--sum))] shrink-0 text-right tabular-nums">
-                  {cents ? amount(cents) : spent?.unsure.has(p.id) && <span title="What it cost couldn't be read" className="text-subtle">–</span>}
+                  {spent?.late?.projects.has(p.id) ? <Skeleton className="ml-auto h-3.5 w-12" /> : cents ? amount(cents) : spent?.unsure.has(p.id) && <span title="What it cost isn't known here" className="text-subtle">–</span>}
                 </span>
               </Link>
             </li>
@@ -164,6 +166,9 @@ export function MiniMap({ project, ws, className = "relative h-[108px] rounded-l
 
 // ── this month ──
 
+/** The order they stand in while some of them are on their way. */
+const PRODUCTS: string[] = [...RESOURCE_KINDS.map((k) => KIND_PRODUCT[k]), "machines"];
+
 /** The days of the month as dots: gone, today, still to come. */
 function MonthDots({ elapsed, days }: { elapsed: number; days: number }) {
   return (
@@ -178,20 +183,33 @@ function MonthDots({ elapsed, days }: { elapsed: number; days: number }) {
 /**
  * The month's spend: so far and where it's heading, then where it goes by product, then what a plan
  * says to it. It's of the same figures as the projects beside it (`home-money.ts`), so either list adds
- * up to it. Nothing until something was spent or billing needs someone.
+ * up to it. Not there while nothing was spent, nothing in a project has a bill (`bills`) and billing
+ * needs nobody. Where each product says its own month, each stands there as soon as it does, and keeps
+ * its place; the total waits for all of them. What's in it of a product that's only roll's admins' for
+ * now (`closed`) isn't a failure, and is said on its own.
  */
-export function MonthPanel({ spent, billing, personal }: { spent: Money | null | undefined; billing: ContextBilling; personal: boolean }) {
+export function MonthPanel({ spent, billing, personal, bills, closed }: { spent: Money | null | undefined; billing: ContextBilling; personal: boolean; bills: boolean; closed?: ReadonlySet<ResourceKind> }) {
+  const shown = useRef<string[]>([]);
+  const waited = useRef(false);
   if (spent === undefined || billing.status === "loading") return null;
   const plan = billing.status === "ready" ? billing.summary : null;
   const total = spent?.month ?? 0;
-  if (!total && !plan?.capped && plan?.past_due_since == null) return null;
+  const late = spent?.late;
+  if (late) waited.current = true;
+  if (!total && !bills && !plan?.capped && plan?.past_due_since == null) return null;
   const month = monthOf(new Date());
-  const ends = spent?.ends ?? 0;
+  const ends = (!late && spent?.ends) || 0;
   const most = spent?.products[0]?.cents ?? 0;
+  const costs = new Map(spent?.products.map((p) => [p.product, p.cents]));
+  const products = waited.current ? [...new Set([...shown.current, ...PRODUCTS.filter((p) => costs.has(p) || late?.products.includes(p)), ...costs.keys()])] : [...costs.keys()];
+  shown.current = products;
+  const [failed, theirs] = without(late ? [] : (spent?.unread ?? []), closed);
   return (
     <Section title={`${month.label} spend`} order="-order-1 @4xl:order-none" aside={`Day ${month.elapsed} of ${month.days}`}>
       <div className="flex flex-wrap items-baseline gap-x-3">
-        <span className="text-[26px] leading-[34px] font-[530] tracking-[-0.04em] tabular-nums">{amount(total)}</span>
+        <span aria-busy={!!late} className="text-[26px] leading-[34px] font-[530] tracking-[-0.04em] tabular-nums">
+          {late ? <Skeleton className="my-1 h-[26px] w-24" /> : amount(total)}
+        </span>
         {spent?.whose && <span className="self-center text-[12.5px] text-muted">{spent.whose}</span>}
         {ends > total && (
           <span className="flex items-center gap-1.5 self-center text-[12.5px] text-muted tabular-nums">
@@ -206,32 +224,34 @@ export function MonthPanel({ spent, billing, personal }: { spent: Money | null |
         <p className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-[12.5px] text-muted tabular-nums">
           {spent.split.map((w) => (
             <span key={w.label}>
-              {w.label} <b className="ml-1 text-[13px] font-[480] text-soft">{amount(w.cents)}</b>
+              {w.label} <b className="ml-1 text-[13px] font-[480] text-soft">{late ? <Skeleton className="inline-block h-3 w-10 align-[-1px]" /> : amount(w.cents)}</b>
             </span>
           ))}
         </p>
       )}
-      {!!spent?.products.length && (
+      {products.length > 0 && (
         <>
           <h3 className="sr-only">By product</h3>
-          <ul className="mt-5 space-y-3" style={asWide(spent.products.map((p) => p.cents))}>
-            {spent.products.map(({ product, cents }) => {
+          <ul className="mt-5 space-y-3" style={asWide([0, ...costs.values()])}>
+            {products.map((product) => {
+              const cents = costs.get(product) ?? 0;
               const kind = kindOfProduct(product);
               return (
                 <li key={product} className="flex items-center gap-3 text-[13px]">
                   {kind ? <Face kind={kind} size={17} /> : <Laptop aria-hidden className="size-[17px] shrink-0 text-muted" strokeWidth={1.5} />}
                   <span className="w-[116px] shrink-0 truncate">{productSaid(product)}</span>
-                  <Part part={cents / most} color={kind && colourOf(kind)} />
-                  <span className="w-[max(52px,var(--sum))] shrink-0 text-right tabular-nums">{amount(cents)}</span>
+                  <Part part={late ? 0 : cents / (most || 1)} color={kind && colourOf(kind)} />
+                  <span className="w-[max(52px,var(--sum))] shrink-0 text-right tabular-nums">{late?.products.includes(product) ? <Skeleton className="ml-auto h-3.5 w-10" /> : amount(cents)}</span>
                 </li>
               );
             })}
           </ul>
         </>
       )}
-      {!!spent?.unread.length && (
+      {failed.length > 0 && <p className="mt-4 text-[12.5px] leading-relaxed text-muted">Without {few(failed)}, which couldn&apos;t be read.</p>}
+      {theirs.length > 0 && (
         <p className="mt-4 text-[12.5px] leading-relaxed text-muted">
-          Without {few(spent.unread)}, which couldn&apos;t be read.
+          Without {few(theirs)}. Only the people who run this roll see what {theirs.length > 1 ? "they cost" : "it costs"}.
         </p>
       )}
       {billing.status === "ready" && <Plan summary={billing.summary} href={billing.href} spent={spent} personal={personal} />}
@@ -245,7 +265,7 @@ function Plan({ summary: s, href, spent, personal }: { summary: BillingSummary; 
   const [internal, whose] = [isInternal(s), personal ? "Your" : "The"];
   const says = [
     // Not everything is billed yet, and the two are read a few minutes apart.
-    Math.abs(mine - used) > Math.max(1, mine / 100) && `${whose} plan has counted ${amount(used)} so far.`,
+    !spent?.late && Math.abs(mine - used) > Math.max(1, mine / 100) && `${whose} plan has counted ${amount(used)} so far.`,
     internal ? "It's never charged." : over > 0 ? `${spent?.whose ? "Yours is" : "That's"} ${amount(over)} past the ${formatUsd(s.included_usd)} included.` : `${formatUsd(s.included_usd)} a month is included.`,
   ].filter(Boolean);
   return (

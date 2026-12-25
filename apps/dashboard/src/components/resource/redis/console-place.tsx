@@ -49,8 +49,8 @@ function In() {
     let args: string[];
     try {
       args = splitArgs(text);
-    } catch {
-      return say({ failed: "A quote is open. Close it and send it again." });
+    } catch (e) {
+      return say({ failed: why(e) });
     }
     const verb = args[0]?.toUpperCase() ?? "";
     if (STREAMS.includes(verb)) {

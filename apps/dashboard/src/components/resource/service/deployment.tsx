@@ -148,7 +148,8 @@ function Why({ desk, d }: { desk: Desk; d: Deployment }) {
     <section className="ap-why">
       {why && <strong>{why}</strong>}
       {fix && <p>{fix}</p>}
-      {d.error_detail && <pre>{d.error_detail}</pre>}
+      {/* Node signs off with its version after every error, which says nothing of why. */}
+      {d.error_detail && !/^its last output: Node\.js v\S+$/.test(d.error_detail) && <pre>{d.error_detail}</pre>}
       {says && (
         <>
           <strong>{says.summary}</strong>

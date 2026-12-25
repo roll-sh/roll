@@ -14,11 +14,12 @@ use bytes::{Bytes, BytesMut};
 use redis_engine::commands::eq;
 use redis_engine::rdb::{self, LoadItem, RdbError, RdbWriter};
 use redis_proto::Reply;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 pub use redis_engine::commands::replication::{ReplicaConf, replconf};
 
@@ -212,19 +213,49 @@ pub struct MasterConf {
     pub pass: Option<String>,
     /// Ours, for `REPLCONF listening-port` (the primary lists it in INFO and ROLE).
     pub listening_port: u16,
+    /// Addresses the link may not reach ([`redis_engine::Config::refused_addr`]).
+    pub refused_addr: Option<fn(IpAddr) -> bool>,
+}
+
+/// A primary none of whose addresses the link may reach. It names no address: what a name
+/// resolves to here is nobody's to read.
+#[derive(Debug)]
+struct NotPublic;
+
+impl std::fmt::Display for NotPublic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the primary's host has to be a public address")
+    }
+}
+
+impl std::error::Error for NotPublic {}
+
+impl MasterConf {
+    /// Connect to the primary, on every connect and reconnect: its name is looked up once, and
+    /// only the addresses that were checked are tried.
+    async fn connect(&self) -> anyhow::Result<TcpStream> {
+        let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((self.host.as_str(), self.port)).await?.collect();
+        if let Some(refused) = self.refused_addr {
+            addrs.retain(|a| !refused(a.ip()));
+            if addrs.is_empty() {
+                return Err(NotPublic.into());
+            }
+        }
+        Ok(TcpStream::connect(&addrs[..]).await?)
+    }
 }
 
 /// Follow a Redis primary (REPLICAOF host port, or FAILOVER handing over to `host`): the
 /// database becomes a read-only replica whose link reconnects until promoted or stopped.
 pub fn follow(db: &Arc<Database>, host: String, port: u16, listening_port: u16) -> Arc<Follower> {
-    let (user, pass) = {
+    let (user, pass, refused_addr) = {
         let eng = db.engine(0);
         let c = &eng.cfg;
-        (Some(c.masteruser.clone()).filter(|s| !s.is_empty()), Some(c.masterauth.clone()).filter(|s| !s.is_empty()))
+        (Some(c.masteruser.clone()).filter(|s| !s.is_empty()), Some(c.masterauth.clone()).filter(|s| !s.is_empty()), c.refused_addr)
     };
     let f = Follower::new(db.clone());
     *db.upstream.lock() = Some(Upstream { host: host.clone(), port, follower: Arc::downgrade(&f), user: true });
-    tokio::spawn(f.clone().follow_redis(MasterConf { host, port, user, pass, listening_port }));
+    tokio::spawn(f.clone().follow_redis(MasterConf { host, port, user, pass, listening_port, refused_addr }));
     f
 }
 
@@ -346,7 +377,15 @@ impl Follower {
 
     async fn redis_link(&self, conf: &MasterConf) -> anyhow::Result<()> {
         self.set_state("connecting");
-        let sock = tokio::time::timeout(Duration::from_secs(60), tokio::net::TcpStream::connect((conf.host.as_str(), conf.port))).await??;
+        let sock = match tokio::time::timeout(Duration::from_secs(60), conf.connect()).await? {
+            Ok(s) => s,
+            // It would never take over: go back to being the primary.
+            Err(e) if e.is::<NotPublic>() && self.db.failover.lock().as_ref().is_some_and(|f| f.in_progress) => {
+                abort_failover(&self.db, "Failover target isn't at a public address");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         sock.set_nodelay(true)?;
         let (mut rd, mut wr) = sock.into_split();
         let mut buf = BytesMut::with_capacity(64 << 10);

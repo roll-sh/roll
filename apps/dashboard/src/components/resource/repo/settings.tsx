@@ -147,20 +147,30 @@ function General({ repo, builds, kept, change }: { repo: Repo; builds: boolean; 
   const main = repo.default_branch;
   const names = [main, ...(branches.value ?? []).map((b) => b.name).filter((b) => b !== main)];
 
-  const rename = (name: string) =>
-    kept.save(
+  const rename = (name: string) => {
+    let left = "";
+    return kept.save(
       async () => {
         const r = await codeApi.updateRepo(repo.full_name, { name });
         const spot = project.resources.find((x) => x.kind === "repo" && x.ref === at);
         if (project.id && !spot) return setRepo(at, () => r);
         // The card is known by the old name, so it's put down again under the new one, where it was.
         workspace.added(project.id, cardOf(r), spot?.x ?? 0, spot?.y ?? 0);
-        if (spot) await workspaceApi.place(project.id, "repo", r.full_name, spot.x, spot.y);
+        // It has its new name by now: a card that can't follow is no reason to say that it wasn't saved.
+        try {
+          if (spot) await workspaceApi.place(project.id, "repo", r.full_name, spot.x, spot.y);
+        } catch {
+          workspace.forget("repo", r.full_name);
+          setRepo(at, () => r);
+          left = ". Only its card in this project still has the old name";
+          return;
+        }
         go({ card: "repo:" + r.full_name }, true);
-        if (spot) await workspace.unplace(project.id, "repo", at);
+        if (spot) await workspace.unplace(project.id, "repo", at).catch(() => void (left = ". Its card with the old name is still in this project too"));
       },
-      { say: `It's ${name} now. Links to the old name still work` },
+      { say: () => `It's ${name} now. Links to the old name still work${left}` },
     );
+  };
   const seen = async (visibility: Repo["visibility"]) => {
     if (visibility === "public" && !(await confirmAction(`Make ${repo.full_name} public? Anyone on the internet can read and clone its code, its history, its pull requests and its issues.`, { action: "Make it public" }))) return;
     change({ visibility }, visibility === "public" ? "Anyone can read it now" : "Only people with access can read it now");
@@ -251,7 +261,8 @@ function Elsewhere({ repo, at, kept }: { repo: Repo; at: string; kept: Kept }) {
       hint={says}
       control={
         <>
-          {!fixed && r.connected && state === "paused" && (
+          {/* The server refuses another look for GitHub's App, which has no connection here. */}
+          {!fixed && r.connected && state === "paused" && !(r.kind === "github" && !r.connection) && (
             <button className="ls-button" disabled={asking} onClick={() => void again()}>
               {asking ? "Looking…" : "Look again"}
             </button>

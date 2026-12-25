@@ -3,7 +3,7 @@ import { Link } from "@/components/link";
 import { duration, modelName } from "@/lib/bot-state";
 import { colorVars, useBotColor } from "@/lib/bot-color";
 import { botAppHref } from "@/lib/bots-panel";
-import { productSaid, type Money, type useMoney } from "@/lib/home-money";
+import { productSaid, type ByDay, type useMoney } from "@/lib/home-money";
 import { METRICS, SPAN, sum, valueOf, weekChange, type BotDays, type Metric, type Numbers } from "@/lib/home-numbers";
 import type { Heard } from "@/lib/known";
 import { dayLabel, percent, plural, tokens } from "@/lib/profile";
@@ -25,7 +25,7 @@ const brief = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD
 const SAY: Record<Metric | "spend", (n: number) => string> = { spend: money, runs: (n) => whole.format(n), tokens, landed: (n) => whole.format(n) };
 
 /** The last 30 days as the chart takes them, a step each, and what there's something to show of. */
-function drawn(n: Numbers | null | undefined, spend: Money | null | undefined): { series: Series; readings: Open[] } {
+function drawn(n: Numbers | null | undefined, spend: ByDay | null | undefined): { series: Series; readings: Open[] } {
   const all: Record<string, number[]> = {};
   const payers = spend?.payers;
   if (payers) all.spend = Array.from({ length: SPAN }, (_, i) => sum(payers.map((p) => p.days[i])));
@@ -66,9 +66,9 @@ function drawn(n: Numbers | null | undefined, spend: Money | null | undefined): 
 export function NumbersPanel({ numbers: n, money: spend, fresh }: { numbers: Heard<Numbers | null>; money: ReturnType<typeof useMoney>; /** Nothing was made here yet. */ fresh: boolean }) {
   const [picked, pick] = useState<string | null>(null);
   const follow: Follow = useRef(() => {});
-  const { series, readings } = useMemo(() => drawn(n.value, spend.value), [n.value, spend.value]);
+  const { series, readings } = useMemo(() => drawn(n.value, spend.byDay), [n.value, spend.byDay]);
   // Together, so no number comes in before the one being read.
-  if ((n.value === undefined && !n.error) || (spend.value === undefined && !spend.lost)) return fresh ? null : <NumbersSkeleton />;
+  if ((n.value === undefined && !n.error) || (spend.byDay === undefined && !spend.lost)) return fresh ? null : <NumbersSkeleton />;
   const noMoney = spend.lost;
   const lost = [...(n.error && !n.value ? [n] : []), ...(noMoney ? [spend] : [])];
   const again = () => Promise.all(lost.map((h) => h.again())).then(() => {});

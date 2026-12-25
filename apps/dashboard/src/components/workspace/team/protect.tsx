@@ -12,20 +12,20 @@ import { list } from "./words";
 export function useProtect(project: WorkspaceProject) {
   const { said, again } = useProjectCan(project);
   const [asking, set] = useState<Marked>();
-  /** What was protected here, by card: it and the branches that went with it. Empty once it's taken back. */
-  const [done, setDone] = useState<Record<string, string[]>>({});
+  /** What was protected here, by card. False once it's taken back. */
+  const [done, setDone] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [wrong, setWrong] = useState<{ key: string; says: string }>();
   /** Whose question was put away, so its button has the focus again. */
   const [last, setLast] = useState("");
-  const change = async (card: Marked, ids: string[], to: boolean) => {
+  const change = async (card: Marked, to: boolean) => {
     setBusy(true);
     setWrong(undefined);
-    const { went, why } = await mark(card.kind, ids, to);
-    if (why) setWrong({ key: card.key, says: `${went.length ? `${card.name} is ${to ? "protected" : "open again"}, but not all of its branches.` : `${card.name} is still ${to ? "open" : "protected"}.`} ${why}` });
-    if (went.length || !why) set(undefined);
-    if (went.length) {
-      setDone((was) => ({ ...was, [card.key]: to ? went : (was[card.key] ?? []).filter((id) => !went.includes(id)) }));
+    const why = await mark(card.kind, card.ref, to);
+    if (why) setWrong({ key: card.key, says: `${card.name} is still ${to ? "open" : "protected"}. ${why}` });
+    else {
+      set(undefined);
+      setDone((was) => ({ ...was, [card.key]: to }));
       again();
     }
     setLast(card.key);
@@ -37,8 +37,8 @@ export function useProtect(project: WorkspaceProject) {
     wrong,
     last,
     /** `undefined`: rolld didn't say. */
-    is: (key: string) => (done[key] ? done[key].length > 0 : (said?.resources[key]?.protected ?? undefined)),
-    here: (key: string) => !!done[key]?.length,
+    is: (key: string) => done[key] ?? said?.resources[key]?.protected ?? undefined,
+    here: (key: string) => !!done[key],
     /** Whether the project's people reach it by their role. `undefined`: the server didn't say. */
     members: (key: string) => said?.resources[key]?.members,
     /** Whether whoever looks may. `undefined` until it's known. */
@@ -46,8 +46,8 @@ export function useProtect(project: WorkspaceProject) {
     ask: (card?: Marked) => (card || setLast(asking?.key ?? last), setWrong(undefined), set(card)),
     /** Somebody else is let in now. */
     fresh: () => (setLast(""), setWrong(undefined), set(undefined)),
-    protect: (card: Marked, branches: string[]) => change(card, [card.ref, ...branches], true),
-    undo: (card: Marked) => change(card, done[card.key], false),
+    protect: (card: Marked) => change(card, true),
+    undo: (card: Marked) => change(card, false),
   };
 }
 export type Protect = ReturnType<typeof useProtect>;
@@ -62,14 +62,13 @@ function Others({ card }: { card: Marked }) {
 
 function Question({ card, project, people, of, called }: { card: Marked; project: WorkspaceProject; people: readonly Person[]; of: Protect; called: (slug: string) => string }) {
   const cost = useCost(card, project, people);
-  const [too, take] = useState(false);
   return (
     <div className="tw-sure tw-protect" role="group" aria-label={`Protect ${card.name}`}>
-      <CostOf cost={cost} kind={card.kind} project={project.id} called={called} first={onlyAdmins(card.kind)} too={too} take={take} />
+      <CostOf cost={cost} kind={card.kind} project={project.id} called={called} first={onlyAdmins(card.kind)} />
       <button type="button" className="tw-small" onClick={() => of.ask()} autoFocus>
         Cancel
       </button>
-      <button type="button" className="tw-small tw-solid" disabled={!cost.heard && !cost.failed} aria-disabled={of.busy || undefined} onClick={() => !of.busy && void of.protect(card, too ? cost.heard!.branches.map((b) => b.id) : [])}>
+      <button type="button" className="tw-small tw-solid" disabled={!cost.heard && !cost.failed} aria-disabled={of.busy || undefined} onClick={() => !of.busy && void of.protect(card)}>
         {of.busy ? "Protecting…" : "Protect"}
       </button>
     </div>

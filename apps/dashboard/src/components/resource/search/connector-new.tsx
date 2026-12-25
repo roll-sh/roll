@@ -3,7 +3,7 @@ import { ChevronRight } from "lucide-react";
 import { confirmAction } from "@/components/confirm-dialog";
 import { formatCount } from "@/lib/format-count";
 import { api, streams, type PgSchemaTable, type Project, type StreamInfo, type TopicSummary } from "@/lib/roll-api";
-import { esJson, searchApi, type CrawlTest } from "@/lib/search-api";
+import { esJson, esReason, searchApi, type CrawlTest } from "@/lib/search-api";
 import { useOpenCard } from "../open";
 import { Choice, Folded, Pick } from "../settings";
 import { Button } from "../states";
@@ -11,6 +11,7 @@ import { BEGINS, canTell, changedBy, choices, DAILY, EACH_MINUTE, free, HOURLY, 
 import { useIndexes, useSearch, why } from "./data";
 import { gathered } from "./indexes";
 import { PgTables } from "./pg-tables";
+import { parsed } from "./requests";
 import { forget, useTyped } from "./typed";
 
 type New = { all: readonly Connector[]; made: (id: string) => Promise<void> };
@@ -138,6 +139,7 @@ async function make(c: string, id: string, of: { name: string; index_name: strin
   const path = `/_connector/${encodeURIComponent(id)}`;
   // Putting one that's there would replace it.
   const there = await searchApi.request(c, "GET", path);
+  if (there.status >= 400 && there.status !== 404) throw new Error(esReason(parsed(there.body), there.status));
   if (there.status !== 404) throw new Error(`There's already a connector called ${id}. Give the index another name.`);
   await esJson(c, "PUT", path, { ...of, is_native: true });
   try {

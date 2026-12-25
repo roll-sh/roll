@@ -74,12 +74,12 @@ it("protects a database before somebody is let in, says what that costs, and tak
   expect(asked).not.toHaveTextContent("CACHE_HOST");
   expect(asked).not.toHaveTextContent("REDIS_URL");
   expect(screen.queryByRole("button", { name: "Send invite" })).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("checkbox", { name: /^Protect try too/ }));
+  // A branch is never protected, so that's said and not offered.
+  expect(asked).toHaveTextContent("Its branch try holds a copy of it and stays open to developers.");
   await userEvent.click(screen.getByRole("button", { name: "Protect" }));
   await userEvent.click(await screen.findByRole("button", { name: "Undo" }));
   await screen.findByRole("button", { name: /^Protect / });
-  const mark = (id: string, to: boolean) => `PATCH /v1/redis/databases/${id} {"protected":${to}}`;
-  expect(calls).toEqual([mark("rdb_1", true), mark("rdb_2", true), mark("rdb_1", false), mark("rdb_2", false)]);
+  expect(calls).toEqual([true, false].map((to) => `PATCH /v1/redis/databases/rdb_1 {"protected":${to}}`));
 });
 
 it("names who can protect it to somebody who can't", async () => {

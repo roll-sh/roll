@@ -4,9 +4,11 @@
 //! - one principal revealing `VOLUME` values of an environment within an hour.
 //!
 //! The sweep walks the audit log after a cursor. Advancing the cursor, recording what was seen
-//! and queueing the notices are one write, so two nodes never both alert.
+//! and queueing the notices are one write, so two nodes never both alert. The cursor follows
+//! behind, so a row is looked at again for a while: `read_addresses` and `read_bursts` keep what
+//! was told, so nothing is told twice.
 
-use crate::{Result, Secrets, from_json, names};
+use crate::{Result, Secrets, from_json, names, sinks::SETTLE_MS};
 use code_sql::{OptionalExtension, params};
 use serde_json::json;
 
@@ -52,7 +54,8 @@ impl Secrets {
             return Ok(0);
         }
         self.db.write(|c| {
-            c.execute("DELETE FROM read_bursts WHERE hour < ?", [now / HOUR_MS - 2])?;
+            // Kept a week: a read region's rows can come in long after their reads.
+            c.execute("DELETE FROM read_bursts WHERE hour < ?", [now / HOUR_MS - 24 * 7])?;
             let cursor: Option<i64> = c.query_row("SELECT audit_id FROM alert_cursor WHERE name = 'reads'", (), |r| r.get(0)).optional()?;
             let Some(cursor) = cursor else {
                 // The first sweep starts from now: history isn't alerted on.
@@ -66,11 +69,22 @@ impl Secrets {
                 params![cursor, BATCH],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )?;
-            let top = match rows.last() {
-                Some(r) => r.0,
-                // Nothing read: jump over the other rows.
-                None => c.query_row("SELECT COALESCE(MAX(id), ?) FROM audit", [cursor], |r| r.get(0))?,
-            };
+            let newest: i64 = c.query_row("SELECT COALESCE(MAX(id), ?) FROM audit", [cursor], |r| r.get(0))?;
+            // A full batch ends at its last read; else the rows after it, no reads, are jumped over.
+            let looked = rows.last().filter(|_| rows.len() as i64 == BATCH).map_or(newest, |r| r.0);
+            // On Postgres an id is given out when a row is written, before it commits: another
+            // project's row can come in behind the newest one. So the cursor only moves up to the
+            // newest row of a sweep SETTLE_MS ago (`mark`, seen at `mark_at`): whatever was being
+            // written then is in. By the sweep's clock, not the rows': a read region's carry the
+            // time of the read.
+            let kept = |name: &str| Ok::<_, crate::Error>(c.query_row("SELECT audit_id FROM alert_cursor WHERE name = ?", [name], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0));
+            let (mark, settled) = (kept("mark")?, kept("mark_at")? <= now - SETTLE_MS);
+            let top = if settled { looked.min(mark).max(cursor) } else { cursor };
+            if settled && top >= mark {
+                for (name, v) in [("mark", newest), ("mark_at", now)] {
+                    c.execute("INSERT INTO alert_cursor (name, audit_id) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET audit_id = excluded.audit_id", params![name, v])?;
+                }
+            }
             if c.execute("UPDATE alert_cursor SET audit_id = ? WHERE name = 'reads' AND audit_id = ?", params![top, cursor])? != 1 {
                 return Ok(0);
             }

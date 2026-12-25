@@ -10,7 +10,7 @@ export function Again({ at, read }: { at: number; read: () => Promise<unknown> }
   useEffect(() => {
     const tell = () => {
       const s = (Date.now() - at) / 1000;
-      text.current!.textContent = !at ? "" : s < 10 ? "Just read" : `Read ${lasted(Math.floor(s / 10) * 10)} ago`;
+      text.current!.textContent = !at ? "" : s < 60 ? "Just read" : `Read ${lasted(Math.floor(s / 60) * 60)} ago`;
     };
     tell();
     const id = setInterval(tell, 2000);

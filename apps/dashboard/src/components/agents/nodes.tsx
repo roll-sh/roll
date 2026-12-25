@@ -1,7 +1,7 @@
 import { ArrowUpRight, CircleAlert, CornerDownRight, FolderGit2, FolderPlus, GitBranch, GitFork, GitPullRequest, LogIn, MoreHorizontal, Plus, RefreshCw, Settings2, SquareTerminal } from "lucide-react";
-import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useToolsArmed } from "./card-tools";
-import { cloneLabel, coming, isBusy, isRunning, machineState, osName, reachable, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Thread } from "@/lib/agents-api";
+import { cloneLabel, coming, isBusy, isRunning, machineState, osName, reachable, type Machine, type Node, type Project, type ProviderInfo, type Request, type Run, type Terminal, type Thread } from "@/lib/agents-api";
 import { newestRuns, projectStats, type ProjectStats } from "@/lib/agents-graph";
 import { providersFor, waitingOnYou, type AgentsData } from "@/lib/agents-store";
 import { setAgentsView } from "@/lib/agents-surface";
@@ -37,6 +37,7 @@ import { Tip } from "./ui/tooltip";
 import { CardAccountNeeded, connectEntries, MachinePort, useCanvasAccess, ViaChips, ViaMarks } from "./access";
 import { useTiled } from "./fleet-context";
 import { MachineUsage } from "./machine-usage";
+import { CommandsRow } from "./commands";
 import { Link } from "@/components/link";
 import { rollProjectOf, useRollProjects } from "./roll-projects";
 import { ProjectIcon as RollProjectIcon } from "../workspace/project-icon";
@@ -182,8 +183,18 @@ function useRun() {
 
 // ── machine ──
 
+/** `on`, once it has been for `ms` (from the start when it's on as this mounts). */
+function useLasting(on: boolean, ms: number): boolean {
+  const [since, setSince] = useState(on);
+  useEffect(() => {
+    if (!on) return setSince(false);
+    const t = setTimeout(() => setSince(true), ms);
+    return () => clearTimeout(t);
+  }, [on, ms]);
+  return since || (on && !ms);
+}
 
-export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: readonly TeamRow[] }) {
+export function MachineNode({ machine, bots = [], commands }: { machine: Machine; bots?: readonly TeamRow[]; commands?: { terminals: readonly Terminal[]; onPin?: (terminal: string) => void } }) {
   const { client, busy, error, run } = useRun();
   const { focus, startNew } = useAgents();
   // Adding a project is one dialog everywhere (project-new.tsx), never a form growing the card.
@@ -204,14 +215,17 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
   // Two chips, the rest one "+4" (to the Providers settings: three names truncated on a card); a login to do or a probe going always shows.
   const chips = listed.length > 4 ? listed.filter((p, i) => i < 2 || p.auth === "missing" || p.checking) : listed;
   const more = listed.filter((p) => !chips.includes(p));
+  // Among many machines its card is short: what's `data-spare` isn't shown (globals.css, `data-tiled`).
+  const tiled = useTiled(`m:${machine.id}`);
   // Can't run an agent yet (no provider installed, or none logged in): the next step comes first.
   const ready = readiness(machine);
-  const setup = machine.online && (ready.state === "none" || ready.state === "login");
+  const unready = machine.online && (ready.state === "none" || ready.state === "login");
+  // A sandbox that just came up says so for the moment it takes to get its model access.
+  const lasting = useLasting(unready, tiled ? 6000 : 0);
+  const setup = unready && lasting;
   const login = (p: ProviderInfo) => run(`login:${p.id}`, () => startSignIn(client, machine, p));
   // A sign-in started from a chip (another provider on a machine that can already run agents).
   const signIns = useSignIns().filter((s) => s.machine === machine.id);
-  // Among many machines its card is short: what's `data-spare` isn't shown (globals.css, `data-tiled`).
-  const tiled = useTiled(`m:${machine.id}`);
   const bare = true;
   const openTerminal = () =>
     run("term", async () => {
@@ -274,7 +288,7 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
           </p>
         )}
         {sandbox && <SandboxPanel machine={machine} botHome={botHome} tiled={tiled} />}
-        <MachineUsage machine={machine} />
+        <MachineUsage machine={machine} tiled={tiled} />
         <LifetimeLine machine={machine} />
         {setup ? (
           // No provider, or none logged in: an agent can't run here yet; say what to do next.
@@ -333,6 +347,8 @@ export function MachineNode({ machine, bots = [] }: { machine: Machine; bots?: r
         <div data-spare={bare} className="empty:hidden">
           <ViaChips machine={machine} />
         </div>
+        {/* A sandbox always has the row (agents run commands on it all day): its card doesn't grow with the first. */}
+        {commands && (commands.terminals.length > 0 || (sandbox && !botHome)) && <CommandsRow machine={machine} terminals={commands.terminals} onPin={commands.onPin} />}
         {!setup && <CardAccountNeeded machine={machine} />}
         {!setup && signIns.map((s) => <SignInPanel key={s.key} s={s} client={client} focus={focus} />)}
         {!botHome && reachable(machine) && projects === 0 && (

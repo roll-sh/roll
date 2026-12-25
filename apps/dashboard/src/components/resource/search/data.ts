@@ -192,7 +192,8 @@ export type Draft = { from: SearchCluster; at?: number };
 
 /** Each branch is protected or open by itself, so what somebody may do is the one's that's picked. */
 export const markOf = (c: SearchCluster) => ({ name: c.protected ? "protected" : "open" });
-export const rightsOf = (can: Can, c: SearchCluster): Can => can.in(markOf(c));
+/** Whoever sees a cluster may read what's in it: the server asks no more for it. Its keys and passwords are an admin's (`manage`). */
+export const rightsOf = (can: Can, c: SearchCluster): Can => ({ ...can.in(markOf(c)), contents: true });
 
 /** What people typed, once somebody asked for it. It stays open in every place of the page, and is gone with it. */
 export type Typed = {

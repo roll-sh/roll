@@ -101,11 +101,14 @@ pub struct NodeConfig {
     /// A database moving to another node closes its connections over this long, each at its own
     /// moment, so its clients don't all reconnect at once.
     pub handoff_spread: Duration,
+    /// MIGRATE, REPLICAOF and FAILOVER connect to public addresses only (`roll_net::private_ip`):
+    /// on servers that others' databases run on.
+    pub public_only: bool,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
-        Self { idle_timeout: Some(Duration::from_secs(300)), domain: None, snapshots: SnapshotPolicy::default(), handoff_spread: Duration::from_secs(2) }
+        Self { idle_timeout: Some(Duration::from_secs(300)), domain: None, snapshots: SnapshotPolicy::default(), handoff_spread: Duration::from_secs(2), public_only: false }
     }
 }
 
@@ -400,7 +403,11 @@ impl Node {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let db = Database::new(spec.id.clone(), spec.config.clone(), spec.shards);
+            let mut config = spec.config.clone();
+            if self.cfg.public_only {
+                config.refused_addr = Some(roll_net::private_ip);
+            }
+            let db = Database::new(spec.id.clone(), config, spec.shards);
             // Never a password-less default user: it logs in with the platform's secret (checked
             // against the catalog on every AUTH) or a password the tenant gives it.
             db.acl.write().remove_default_password();

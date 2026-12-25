@@ -50,9 +50,12 @@ function useForAgents(repo: Repo, info: CodeInfo | null, manages: boolean): Way 
           Keep what outsiders wrote away from it
         </label>
         {!open && !token && manages && (
-          <Button disabled={state.busy} onClick={() => void make()}>
-            {state.busy ? "Making it…" : "Make a token for it"}
-          </Button>
+          <>
+            <Button disabled={state.busy} onClick={() => void make()}>
+              {state.busy ? "Making it…" : "Make a token for it"}
+            </Button>
+            <p className="rr-quiet">It will work on everything of {repo.owner}&apos;s, not only on this repository.</p>
+          </>
         )}
         {state.wrong && (
           <p className="rr-wrong" role="alert">

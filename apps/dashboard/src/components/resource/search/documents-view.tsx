@@ -220,9 +220,11 @@ export function Documents({ of: h, made }: { of: Held; made: Made }) {
         {read?.more && count >= MOST && <span>Search to find the others</span>}
         {read && error && <span data-bad="" title={error}>{error}</span>}
         <span className="ns-kept">{recorded}</span>
-        <button className="rp-place rp-more" title="Write this search in Console" aria-label="Write this search in Console" onClick={() => write(searchText(h.name, asked))}>
-          <SquareTerminal />
-        </button>
+        {can.manage && (
+          <button className="rp-place rp-more" title="Write this search in Console" aria-label="Write this search in Console" onClick={() => write(searchText(h.name, asked))}>
+            <SquareTerminal />
+          </button>
+        )}
         <button className="rp-place rp-more" title={asleep ? "Read again. Wakes it" : "Read again"} aria-label="Read again" disabled={asking} onClick={() => void again()}>
           <RefreshCw data-turning={asking || undefined} />
         </button>

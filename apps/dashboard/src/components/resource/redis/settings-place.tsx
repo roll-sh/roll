@@ -263,6 +263,7 @@ function Protected({ kept }: { kept: Kept }) {
   // The people below and the keys: one answer, and another one once this is changed or taken back.
   const { again } = useReach("reveal");
   const change = useChange(kept, again);
+  if (db.parent_id && !db.protected) return <Setting name="Protected" hint="A branch never is. Developers get its password and change it, also when what it's a copy of is protected." />;
   return (
     <>
       <Setting
@@ -275,7 +276,7 @@ function Protected({ kept }: { kept: Kept }) {
             aria-label="Protected"
             onCheckedChange={async (v) => {
               if (v) return ask(true);
-              if (await confirmAction(`Open ${db.name} to developers? They get its password and can change it.`, { action: "Open it", danger: false })) change({ protected: false }, `Developers can change ${db.name} now`);
+              if (await confirmAction(`Open ${db.name} to developers? They get its password and can change it.${db.parent_id ? " A branch can't be protected again." : ""}`, { action: "Open it", danger: false })) change({ protected: false }, `Developers can change ${db.name} now`, !!db.parent_id);
             }}
           />
         }
@@ -290,16 +291,15 @@ function ProtectingIt({ open, close, kept, again }: { open: boolean; close: () =
   const { db, change } = useRedis();
   const [renew, setRenew] = useState(false);
   const [cut, setCut] = useState(false);
-  const protect = (along: (to: boolean) => Promise<void>) => {
+  const protect = () => {
     void kept.save(
       async () => {
         await change({ protected: true });
-        await along(true);
         // After it, so nobody who may not have it any more can look the new one up.
         if (renew) await newPassword(db.id, cut).catch((e: Error) => Promise.reject(reworded(e, `It's protected. ${e.message}`)));
         await again();
       },
-      renew ? { say: `Only admins get its password and change ${db.name} now. The password is new, and Connect has it` } : { say: `Only admins get its password and change ${db.name} now`, undo: () => change({ protected: false }).then(() => along(false)).then(again) },
+      renew ? { say: `Only admins get its password and change ${db.name} now. The password is new, and Connect has it` } : { say: `Only admins get its password and change ${db.name} now`, undo: () => change({ protected: false }).then(again) },
     );
   };
   return (

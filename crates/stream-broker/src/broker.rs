@@ -8,6 +8,7 @@ use crate::error::KafkaError;
 use crate::fleet::{Fleet, Tenure};
 use crate::groups::Groups;
 use crate::ids::{new_id, new_uuid, now, now_ms};
+use crate::sign_in::SignIns;
 use crate::store::{Credential, Settings, StorageSample, Store, StreamRow, TopicRow, UsageRow};
 use crate::topic_config::{self, Effective};
 use crate::txn::Txns;
@@ -32,6 +33,8 @@ pub struct Broker {
     pub groups: Groups,
     pub txns: Txns,
     pub plain: PlainCache,
+    /// Connections that haven't signed in yet.
+    pub(crate) sign_ins: Arc<SignIns>,
     pub(crate) remote: RemoteCache,
     /// Memory for the tail caches of every open partition.
     pub tail_budget: Arc<TailBudget>,
@@ -341,6 +344,7 @@ impl Broker {
             groups: Groups::default(),
             txns: Txns::default(),
             plain: PlainCache::default(),
+            sign_ins: Arc::default(),
             streams: RwLock::default(),
             flush_tx,
             flush_rx: Mutex::new(Some(flush_rx)),

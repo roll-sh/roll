@@ -15,6 +15,7 @@ pub mod ids;
 pub mod partitioner;
 pub mod records;
 pub mod server;
+pub mod sign_in;
 pub mod store;
 pub mod tls;
 pub mod topic_config;

@@ -413,7 +413,9 @@ export function dataApi(conn: Pick<RedisConnection, "rest_url" | "rest_token">) 
   };
 }
 
-/** Split a command line like redis-cli: whitespace, "double quotes" with escapes, 'single quotes'. */
+/** Split a command line like redis-cli: whitespace, "double quotes" with escapes, 'single quotes'. A
+ *  command is sent as text, so bytes written as `\xc3\xa9` are the text they spell, and ones that spell
+ *  none are refused rather than sent as something else. */
 export function splitArgs(line: string): string[] {
   const out: string[] = [];
   let i = 0;
@@ -429,9 +431,10 @@ export function splitArgs(line: string): string[] {
         while (i < line.length && line[i] !== q) {
           if (q === '"' && line[i] === "\\" && i + 1 < line.length) {
             const n = line[i + 1];
-            if (n === "x" && /^[0-9a-fA-F]{2}$/.test(line.slice(i + 2, i + 4))) {
-              cur += String.fromCharCode(parseInt(line.slice(i + 2, i + 4), 16));
-              i += 4;
+            const bytes = /^(\\x[0-9a-fA-F]{2})+/.exec(line.slice(i))?.[0];
+            if (bytes) {
+              cur += spelled(bytes);
+              i += bytes.length;
               continue;
             }
             cur += ({ n: "\n", r: "\r", t: "\t", b: "\b", a: "\x07" } as Record<string, string>)[n] ?? n;
@@ -445,7 +448,7 @@ export function splitArgs(line: string): string[] {
           }
           cur += line[i++];
         }
-        if (i >= line.length) throw new Error("unbalanced quotes");
+        if (i >= line.length) throw new Error("A quote is open. Close it and send it again.");
         i++;
       } else {
         cur += c;
@@ -455,6 +458,16 @@ export function splitArgs(line: string): string[] {
     out.push(cur);
   }
   return out;
+}
+
+/** The text a run of `\xNN` spells. */
+function spelled(run: string) {
+  const bytes = Uint8Array.from(run.split("\\x").slice(1), (h) => parseInt(h, 16));
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error("Bytes that aren't text, like \\xff, can't be sent from here, so nothing was sent. Use redis-cli for them.");
+  }
 }
 
 /** Quote a value like redis-cli does for bulk strings. */

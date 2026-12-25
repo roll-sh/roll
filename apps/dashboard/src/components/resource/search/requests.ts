@@ -97,7 +97,7 @@ const word = (part: string) => {
     return part;
   }
 };
-const parsed = (text: string | undefined): unknown => {
+export const parsed = (text: string | undefined): unknown => {
   try {
     return text && JSON.parse(text);
   } catch {

@@ -44,7 +44,7 @@ export function RecentlyDeleted({ scope }: { scope: Scope }) {
             face={<ProjectIcon project={{ id: p.project, name: p.name, icon: null }} className="size-7 text-[11px]" />}
             name={p.name}
             says={`Deleted ${who(p.deleted_by)}${near(p.deleted_at)}. Gone for good ${near(p.purge_at)}.`}
-            more="Comes back with its canvas, its people and its Secrets. Databases that were deleted don't. An app that was deleted can be brought back after that, for 48 hours."
+            more="Comes back with its people, its Secrets and the cards that were still on its canvas. Databases that were deleted don't. An app that was deleted can be brought back after that, for 48 hours."
             back={async () => {
               await bringProjectBack({ id: p.project, name: p.name }, (href) => void navigate({ href }), { old: true });
               await secrets.again();

@@ -4,7 +4,7 @@ import { appLogo } from "@/lib/app-logo";
 import { appsApi, type NotifyTarget, type ProjectUsage, type Service, type SpendLimits, type UsageRow } from "@/lib/apps-api";
 import { saving, setKnown, useKnown } from "@/lib/known";
 import { toDo } from "@/lib/reauth";
-import { moneyOf } from "@/lib/home-money";
+import { moneyOf, without } from "@/lib/home-money";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { metered, resourceKey } from "@/lib/workspace-resources";
 import { loadSpend, refreshInventory, useWorkspace } from "@/lib/workspace-store";
@@ -76,13 +76,14 @@ function Whole({ project, capped }: { project: WorkspaceProject } & Capped) {
   const ws = useWorkspace();
   const m = moneyOf(ws, project);
   if (m === "lost") return <Unread name="This month so far" again={() => void loadSpend(true)} />;
+  const [failed, theirs] = without(m?.unread ?? [], ws.refused);
   return (
     <Setting
       name="This month so far"
       hint={
         m &&
         (m.unread.length
-          ? `What ${few(m.unread)} cost couldn't be read, so it isn't in this.`
+          ? [failed.length && `What ${few(failed)} cost couldn't be read, so it isn't in this.`, theirs.length && `Without ${few(theirs)}. Only the people who run this roll see what ${theirs.length > 1 ? "they cost" : "it costs"}.`].filter(Boolean).join(" ")
           : !m.cents
             ? project.resources.some((r) => ws.spend.get(resourceKey(r)))
               ? "Less than a cent."

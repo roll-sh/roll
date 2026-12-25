@@ -458,8 +458,7 @@ export function tasksServer({ id, name, path, parent }: TasksServer): ResourceVi
     stateLabel: "Ready",
     meta: "",
     stats: [],
-    // The old page is the default one's.
-    href: id === "default" ? "/dashboard/tasks" : undefined,
+    href: openHref(`tasks:${id}`),
     facts: [["api", path]],
   };
 }
@@ -580,19 +579,25 @@ export function withProvisioning(view: ResourceView | undefined, r: PlacedResour
   return p.state === "creating" ? { ...base, state: "starting", stateLabel: "Creating" } : { ...base, state: "failed", stateLabel: "Failed", attached: p.error ?? base.attached };
 }
 
-/** Every resource of every product this rolld runs. Off products are skipped. */
-export async function loadInventory(): Promise<Inventory> {
-  const products = await api.info().then(
-    (i) => new Set(i.products),
-    () => null,
+/** The kinds whose product this rolld doesn't run. None while it doesn't say. */
+export const kindsOff = () =>
+  api.info().then(
+    (i) => {
+      const on = new Set<string>(i.products).add("mcp");
+      return new Set(RESOURCE_KINDS.filter((k) => !on.has(KIND_PRODUCT[k])));
+    },
+    () => new Set<ResourceKind>(),
   );
-  const on = (k: ResourceKind) => !products || KIND_PRODUCT[k] === "mcp" || products.has(KIND_PRODUCT[k] as Product);
+
+/** Every resource of every product this rolld runs. Off products are skipped. */
+export async function loadInventory(asked = kindsOff()): Promise<Inventory> {
+  const off = new Set(await asked);
+  const on = (k: ResourceKind) => !off.has(k);
   // An MCP server is registered with its own form (the Add list's, for a project's admins), never
   // staged on a canvas: it counts as a kind only where a project has one.
   const kinds = new Set(RESOURCE_KINDS.filter((k) => on(k) && k !== "mcp_upstream"));
   const refused = new Set<ResourceKind>();
   const unread = new Set<ResourceKind>();
-  const off = new Set(RESOURCE_KINDS.filter((k) => !on(k)));
   // A product answers a signed-in person who isn't an admin 403 (`operator_only`; roll apps, the
   // data products): none for them, not none at all. A 404 is a product that's off. Any other
   // failure is not knowing.
@@ -601,12 +606,15 @@ export async function loadInventory(): Promise<Inventory> {
     (status === 403 ? refused : status === 404 ? off : unread).add(k);
     return [];
   };
+  // Asked beside the lists: every page waits for all of this.
+  const previews = on("repo") && callQuiet<{ id: string; resources?: { kind: string; parent: string; ref: string | null }[] }[]>("/v1/previews").catch(() => null);
   const lists = await Promise.all(RESOURCE_KINDS.map((k) => (on(k) ? listOf(k).catch(failed(k)) : [])));
   const views = lists.flat();
   // Previews' own copies of a project's resources, of every kind: a preview lists its copies with
   // their parents, and an earlier push's copy carries the preview's name (`pv-<id>-<revision>`).
   // Only the previews the caller reads; a list refused or off says nothing.
-  if (on("repo")) await callQuiet<{ id: string; resources?: { kind: string; parent: string; ref: string | null }[] }[]>("/v1/previews").then((list) => copiesOf(views, list), () => {});
+  const copies = await previews;
+  if (copies) copiesOf(views, copies);
   // What this person may make: a kind they're refused, or that's off, isn't offered (Add, the canvas's bar, a new project).
   for (const k of [...refused, ...off]) kinds.delete(k);
   return { views: new Map(views.map((v) => [resourceKey(v), v])), kinds, refused, unread, off };
@@ -771,24 +779,29 @@ export interface Spent {
   ends?: number | null;
 }
 
-/** What a thing's own page says it cost this month (docs/numbers.md, "Spend"), so its card says the same. A server without that answer has it in its `usage`. */
-async function billed(of: string, usage: () => Promise<number>): Promise<Spent> {
+/**
+ * What a thing's own page says it cost this month (docs/numbers.md, "Spend"), so its card says the same. A server without that
+ * answer has it in its `usage`, asked for at the same time where that's likely (`older`).
+ */
+async function billed(of: string, usage: () => Promise<number>, older?: boolean): Promise<Spent> {
+  const used = older ? usage() : undefined;
+  used?.catch(() => {});
   const spend = await callQuiet<Spend<string> | NotMetered>(`${of}/spend`).catch((e: unknown) => {
     // Without the route a signed-in person hears 403, only an admin 404.
     if (!(e instanceof ApiError && [403, 404].includes(e.status))) throw e;
   });
-  if (!spend) return { usd: await usage() };
+  if (!spend) return { usd: await (used ?? usage()) };
   return spend.metered ? { usd: spend.total_usd, ends: spend.projected_usd } : { usd: 0, ends: 0 };
 }
 
 /** This month's spend so far on one resource (0 for kinds without a bill). A service's is
  *  every environment's and its previews' (what its bill counts), read from its project's month;
- *  without the project, its production's. */
-export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, project?: string): Promise<Spent> {
+ *  without the project, its production's. `older`: the server has no answer for everything at once. */
+export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, project?: string, older?: boolean): Promise<Spent> {
   const days = m.elapsed;
   switch (kind) {
     case "postgres":
-      return billed(`/v1/projects/${encodeURIComponent(ref)}`, async () => (await api.usage(ref, days)).total_usd);
+      return billed(`/v1/projects/${encodeURIComponent(ref)}`, async () => (await api.usage(ref, days)).total_usd, older);
     case "redis":
       return { usd: (await redisDatabasesApi.usage(ref, days)).cost.total_usd };
     case "nosql":
@@ -796,7 +809,7 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month, 
     case "search":
       return { usd: (await clustersApi.usage(ref, days)).month_usd };
     case "bucket":
-      return billed(`/v1/storage/buckets/${encodeURIComponent(ref)}`, async () => (await bucketsApi.usage(ref, days)).cost.total_usd);
+      return billed(`/v1/storage/buckets/${encodeURIComponent(ref)}`, async () => (await bucketsApi.usage(ref, days)).cost.total_usd, older);
     case "stream": {
       // Streams estimate a month from recent traffic; the part of it this month has used.
       const u = await streams.usage(ref, days * 24);

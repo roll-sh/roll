@@ -51,7 +51,8 @@ export function Remove({ project, address }: Props) {
   const half = job ? undefined : cutOff(project, ws.inventory);
   /** Those that only go when somebody says so. What was ticked before the page was closed still is. */
   const [ticked, tick] = useState<ReadonlySet<string>>(() => new Set([...(half?.meant ?? []), ...(job?.things.flatMap((t) => (t.stays ? [] : [t.key])) ?? [])]));
-  const things = useMemo(() => found.map((t) => (t.ask && ticked.has(t.key) ? { ...t, stays: undefined } : t)), [found, ticked]);
+  // Nothing goes along with a project on an older server, so there it isn't asked.
+  const things = useMemo(() => found.map((t) => (!t.ask ? t : old ? { ...t, ask: undefined } : ticked.has(t.key) ? { ...t, stays: undefined } : t)), [found, ticked, old]);
 
   const navigate = useNavigate();
   const open = (href: string) => void navigate({ href });
@@ -147,7 +148,7 @@ function Everything({ project, address, job, half, things, turn, days, done, ope
   useEffect(() => {
     if (!asking || !box.current) return;
     box.current.closest(".ls-setting")?.scrollIntoView({ block: "start" });
-    const field = matchMedia("(pointer: fine)").matches && box.current.querySelector("input");
+    const field = matchMedia("(pointer: fine)").matches && box.current.querySelector<HTMLElement>(".ls-typing input");
     (field || box.current).focus({ preventScroll: true });
   }, [asking]);
   const close = () => {

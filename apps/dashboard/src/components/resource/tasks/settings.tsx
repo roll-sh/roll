@@ -37,11 +37,12 @@ const because = (e: unknown) => {
 };
 export function Settings() {
   const { base } = useTasks();
-  const { card, can, close, usedBy } = useOpenCard();
+  const { card, can, close } = useOpenCard();
+  const { services, others } = useConnected(can.manage ? base : null);
   const about = useAbout(card.ref);
   // The one a roll comes with is the operator's: it has no name of its own and is never deleted.
   const own = card.ref !== "default";
-  // Until a role in the project counts here, protecting it changes nothing for anybody.
+  // Until a role in the project counts here, and it's known to, protecting it changes nothing for anybody.
   const counts = useRolesCount();
   const viewer = useViewer();
   const all = useKept();
@@ -83,10 +84,11 @@ export function Settings() {
           title: "Who can use it",
           children: (
             <>
-              {own && counts !== false && <Heard of={about} what="whether it's protected">{(server) => <Protected kept={kept} server={server} />}</Heard>}
+              {own && counts && <Heard of={about} what="whether it's protected">{(server) => <Protected kept={kept} server={server} />}</Heard>}
               <WhoCan name="See what runs and messages hold" others="its functions, when they ran and how it went" />
-              <AppsThatCan />
-              <KeysThatCan />
+              <AppsThatCan more={others} />
+              {counts && <KeysThatCan />}
+              {counts === false && <p className="tk-quiet">Whoever has one of its API keys can too, and so can a token of roll&apos;s that reads Tasks.</p>}
             </>
           ),
         },
@@ -111,7 +113,7 @@ export function Settings() {
                   <DeleteForGood
                     name={card.name}
                     what="Tasks"
-                    says={`Its functions stop, runs that aren't over end where they are, and its schedules, messages, keys and history go with it.${usedBy.length ? ` ${new Intl.ListFormat("en-US").format(usedBy.map((u) => u.name))} ${usedBy.length === 1 ? "connects" : "connect"} to it, and can't any more.` : ""}`}
+                    says={`Its functions stop, runs that aren't over end where they are, and its schedules, messages, keys and history go with it.${services.length ? ` ${listed(services.map((u) => u.name))} ${services.length === 1 ? "connects" : "connect"} to it, and can't any more.` : ""}`}
                     done={async () => {
                       await tasksServersApi.remove(card.ref).catch(because);
                       close();
@@ -266,6 +268,7 @@ function Apps({ kept }: { kept: Kept }) {
                 </span>
                 <span className="ls-gap" />
                 <span className="ls-less">
+                  {a.sdk && `${a.sdk}, `}
                   {fns(a.functions)}, read {since(a.synced_at)}
                 </span>
                 {can.change && (
@@ -300,7 +303,8 @@ function Apps({ kept }: { kept: Kept }) {
 }
 
 /** Made by connecting a service: a full one, until services got smaller keys. */
-const ofService = (k: Key) => k.kind === "service" || !!k.service;
+/** A server from before keys said so only has it in the name. */
+const ofService = (k: Key) => k.kind === "service" || !!k.service || !!keyOf(k.name, []).service;
 const usedWhen = (k: Key) => (k.last_used_at ? `Used ${since(k.last_used_at)}` : `Never used, made ${dated(k.created_at)}`);
 async function dropKey(base: string, id: string) {
   await call("DELETE", `${base}/api-keys/${encodeURIComponent(id)}`);
@@ -320,6 +324,7 @@ async function revoke(kept: Kept, base: string, k: Key, name: string) {
 function ServiceKeys({ kept }: { kept: Kept }) {
   const { base, schedules } = useTasks();
   const { card, usedBy } = useOpenCard();
+  const { services } = useConnected(base);
   const keys = useKeys(base);
   const queues = useQueues(base, 30_000);
   // Until this roll opens Tasks to a project's people, a service gets a full key each time.
@@ -356,7 +361,7 @@ function ServiceKeys({ kept }: { kept: Kept }) {
     >
       <Lines>
         {all.map((k) => {
-          const name = keyOf(k.name, usedBy).service ?? k.name;
+          const name = keyOf(k.name, services).service ?? k.name;
           return (
             <Line key={k.id} remove={() => void revoke(kept, base, k, `the key of ${name}`)} label={`Revoke the key of ${name}`}>
               <b data-wide>{name}</b>
@@ -439,14 +444,46 @@ function Once({ name, value, done }: { name: string; value: string; done: () => 
   );
 }
 
+type Connected = Pick<User, "id" | "name">;
+/**
+ * The services connected here, also another project's: each has a key named after it. One that can't be read
+ * goes by its id. `unread`: nothing says which there are.
+ */
+function useConnected(base: string | null) {
+  const { usedBy } = useOpenCard();
+  const keys = useKeys(base);
+  const ids = [...new Set(keys.value?.flatMap((k) => k.service ?? keyOf(k.name, []).service ?? []))].filter((id) => !usedBy.some((s) => s.id === id)).sort();
+  const named = useKnown<Connected[]>(ids.length ? `${base}/api-keys?of=${ids}` : null, {
+    every: 30_000,
+    read: () => Promise.all(ids.map((id) => appsApi.service(id).then(({ name }) => ({ id, name }), () => ({ id, name: id })))),
+  });
+  const others = named.value ?? ids.map((id) => ({ id, name: id }));
+  return {
+    services: [...usedBy, ...others],
+    /** Those the project's canvas doesn't show. */
+    others,
+    unread: !keys.value,
+    ready: !!(keys.value || keys.error) && (!ids.length || !!(named.value || named.error)),
+  };
+}
+
 /** The live deployments of the services here from before a moment: the last change of the keys, so they don't have the new ones. */
-type Behind = User & { envs: EnvironmentSummary[]; going: boolean };
+type Behind = Connected & { envs: EnvironmentSummary[]; going: boolean };
 const goes = ["queued", "building", "deploying"];
-const useBehind = (base: string, services: readonly User[], before: number | undefined) =>
+const useBehind = (base: string, services: readonly Connected[], before: number | undefined) =>
   useKnown<Behind[]>(before && services.length ? `${base}/stats?behind=${before},${services.map((s) => s.id)}` : null, {
     every: 5000,
     read: async () => {
-      const all = await Promise.all(services.map(async (s) => ({ s, envs: (await appsApi.service(s.id)).environments.filter((e) => !e.ephemeral && e.active && e.active.created_at < before!) })));
+      const all = await Promise.all(
+        services.map(async (s) => {
+          // Gone, or in a project this person can't open: not theirs to deploy.
+          const environments = await appsApi.service(s.id).then((it) => it.environments, (e) => {
+            if (e instanceof ApiError && (e.status === 404 || e.status === 403)) return [];
+            throw e;
+          });
+          return { s, envs: environments.filter((e) => !e.ephemeral && e.active && e.active.created_at < before!) };
+        }),
+      );
       return all.filter(({ envs }) => envs.length).map(({ s, envs }) => ({ ...s, envs, going: envs.some((e) => goes.includes(e.latest?.status ?? "")) }));
     },
   });
@@ -455,6 +492,7 @@ const useBehind = (base: string, services: readonly User[], before: number | und
 function Signing({ kept }: { kept: Kept }) {
   const { base } = useTasks();
   const { usedBy } = useOpenCard();
+  const { services, unread, ready } = useConnected(base);
   const path = `${base}/keys`;
   const [shown, show] = useState<{ which: keyof SigningKeys; key: string }>();
   useCovered(shown, () => show(undefined));
@@ -463,15 +501,24 @@ function Signing({ kept }: { kept: Kept }) {
   const [copied, mark] = useState<string>();
   const [why, ask] = useState(false);
   const signed = useSigned(base);
-  const { made, runs, changed, again = false } = signed.value ?? {};
+  const { made, runs, again = false } = signed.value ?? {};
+  /** When they were changed here, for a server that doesn't keep it. */
+  const [here, changedHere] = useState<number>();
+  const changed = signed.value?.changed ?? here;
   /** Not known to have changed yet: a service that wasn't deployed for long may only have the first. */
   const first = !!made && !changed;
   const viewer = useViewer();
   /** Somebody else changed them while this was open: who, and `null` when nothing says. */
   const [other, meanwhile] = useState<string | null>();
-  const behind = useBehind(base, usedBy, changed ?? (made && runs));
+  const behind = useBehind(base, services, changed ?? (made && runs));
   const late = behind.value ?? [];
   const lateNames = listed(late.map((s) => s.name));
+  /** Such a server gives a service only the current one, so after a change each refuses its calls until it's deployed. */
+  const cut = made ? [] : services;
+  const all = !made && unread;
+  const cuts = all || cut.length > 0;
+  const cutNames = all ? "every service that's connected" : listed(cut.map((s) => s.name));
+  const one = all || cut.length === 1;
   const read = async (which: "current" | "next") => (await callQuiet<SigningKeys>(path))[which];
   const reveal = (which: "current" | "next") => {
     const theirs = asked();
@@ -480,8 +527,10 @@ function Signing({ kept }: { kept: Kept }) {
   /** `twice`: whoever knew both knows the current one after a change, so there's one more once the apps have the new ones. */
   const change = async (twice: boolean) => {
     // Whoever has neither of the two there are now has none after another change.
-    const breaks = late.length > 0;
-    const question = first && breaks
+    const breaks = late.length > 0 || cuts;
+    const question = !made
+      ? `Change the signing keys? ${cuts ? `${all ? "Every service that's connected" : cutNames} ${one ? "refuses" : "refuse"} roll's calls from then on, until ${one ? "it's" : "they're"} deployed again. ` : ""}An app that ${cuts ? "runs elsewhere and " : ""}only has the current key refuses roll's calls until it has both new ones. If somebody else has the keys, change them a second time once your apps have the new ones. This can't be undone.`
+      : first && breaks
       ? `Change them now? ${lateNames} may only have the current one, and then ${late.length === 1 ? "refuses" : "refuse"} roll's calls until ${late.length === 1 ? "it's" : "they're"} deployed. This can't be undone.`
       : breaks
       ? `Change them now? ${lateNames} ${late.length === 1 ? "hasn't" : "haven't"} been deployed since the last change, and ${late.length === 1 ? "refuses" : "refuse"} roll's calls until ${late.length === 1 ? "it is" : "they are"}. This can't be undone.`
@@ -498,10 +547,10 @@ function Signing({ kept }: { kept: Kept }) {
           if (!taken) throw e;
         });
         show(undefined);
+        if (!made) changedHere(Date.now());
         await signed.again();
       },
-      // An older server doesn't keep that there's a second time.
-      { say: !twice ? "The signing keys were changed" : made ? "Changed the first time" : "Changed the first time. Deploy your apps, then change them once more" },
+      { say: cuts ? `The signing keys were changed. Deploy ${cutNames} now` : twice ? "Changed the first time" : "The signing keys were changed" },
     );
     if (!taken) return;
     kept.done();
@@ -533,7 +582,8 @@ function Signing({ kept }: { kept: Kept }) {
       control={
         !again &&
         !why && (
-          <button className="ls-button" onClick={() => ask(true)}>
+          // Only a server that keeps when they changed can lead through a second time.
+          <button className="ls-button" disabled={!ready || (!signed.value && !signed.error)} onClick={() => (made ? ask(true) : void change(false))}>
             Change them
           </button>
         )
@@ -574,10 +624,10 @@ function Signing({ kept }: { kept: Kept }) {
           <p>Whoever had the old keys can still call your apps as if they were roll. It takes two changes to end that.</p>
           <ol>
             <li data-done="">Changed the first time {since(changed!)}</li>
-            <li data-done={usedBy.length > 0 && behind.value && !late.length ? "" : undefined}>
-              {late.length ? `Deploy ${lateNames}, then come back` : usedBy.length && behind.value ? `${listed(usedBy.map((s) => s.name))} ${usedBy.length === 1 ? "has" : "have"} the new keys` : "Give your apps both new keys, then come back"}
+            <li data-done={services.length > 0 && behind.value && !late.length ? "" : undefined}>
+              {late.length ? `Deploy ${lateNames}, then come back` : services.length && behind.value ? `${listed(services.map((s) => s.name))} ${services.length === 1 ? "has" : "have"} the new keys` : "Give your apps both new keys, then come back"}
               {late.length > 0 && <Lines>{rows}</Lines>}
-              {usedBy.length > 0 && <small>An app that runs elsewhere gets both by hand.</small>}
+              {services.length > 0 && <small>An app that runs elsewhere gets both by hand.</small>}
             </li>
             <li>
               Change them the second time
@@ -592,9 +642,13 @@ function Signing({ kept }: { kept: Kept }) {
       {!again && !first && late.length > 0 && (
         <div className="tk-task">
           <p>
-            The keys were changed {since(changed!)}. Deploy {lateNames} so that {late.length === 1 ? "it has" : "they have"} the new ones and no longer {late.length === 1 ? "takes" : "take"} calls signed with an old one.
+            The keys were changed {since(changed!)}.{" "}
+            {cut.length > 0
+              ? `${lateNames} ${late.length === 1 ? "refuses" : "refuse"} roll's calls until ${late.length === 1 ? "it's" : "they're"} deployed.`
+              : `Deploy ${lateNames} so that ${late.length === 1 ? "it has" : "they have"} the new ones and no longer ${late.length === 1 ? "takes" : "take"} calls signed with an old one.`}
           </p>
           <Lines>{rows}</Lines>
+          {!made && <small>This list is only here until you leave or reload the page.</small>}
         </div>
       )}
       <Lines>
@@ -612,7 +666,7 @@ function Signing({ kept }: { kept: Kept }) {
           </Line>
         ))}
       </Lines>
-      <p className="tk-quiet tk-none">In your code they are ROLL_TASKS_SIGNING_KEY and ROLL_TASKS_SIGNING_KEY_NEXT. {usedBy.length > 0 && "A service that's connected gets them when it's deployed."}</p>
+      <p className="tk-quiet tk-none">In your code they are ROLL_TASKS_SIGNING_KEY and ROLL_TASKS_SIGNING_KEY_NEXT. {services.length > 0 && `A service that's connected gets ${made ? "them" : "the current one"} when it's deployed.`}</p>
       <p className="tk-quiet tk-none">
         @roll/tasks checks every call. Without it, any{" "}
         <a href="https://www.standardwebhooks.com/" target="_blank" rel="noreferrer">

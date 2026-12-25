@@ -1,11 +1,10 @@
 import { useCopy } from "../ui";
-import { HorizonMark, type MarkState } from "@roll/brand";
+import { HorizonMark } from "@roll/brand";
 import { Check, Copy, X } from "lucide-react";
-import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useId, useRef, type ReactNode } from "react";
 import { useModal } from "../use-modal";
-import { prettyBody, prettyJson, type MsgState, type RunStatus } from "@/lib/tasks-api";
 import { SkeletonLines } from "../loading";
-import { useMarkActions, useMarkBusy } from "../mark-state";
+import { useMarkBusy } from "../mark-state";
 
 // Same control styles as databases.tsx.
 export const btn =
@@ -19,107 +18,6 @@ export const iconBtn =
 export const dangerLink = "inline-flex items-center gap-1.5 text-[12px] text-subtle transition hover:text-danger disabled:opacity-40";
 
 export const ICON = { className: "size-3.5", strokeWidth: 1.5 } as const;
-
-// --- actions: one busy key, one error banner, the shared mark reflects progress ---
-
-interface ActionsContext {
-  busy: string | null;
-  error: string | null;
-  setError: (e: string | null) => void;
-  /**
-   * Run a mutation. The logo plays `mark` (deploying by default) and then success / error.
-   * Returns the result, or undefined when it failed (the error is shown in the banner).
-   */
-  run: <T>(key: string, fn: () => Promise<T>, mark?: MarkState) => Promise<T | undefined>;
-}
-
-const Actions = createContext<ActionsContext | null>(null);
-
-export function ActionsProvider({ children }: { children: ReactNode }) {
-  const { play, setState } = useMarkActions();
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const run = useCallback(
-    async <T,>(key: string, fn: () => Promise<T>, mark: MarkState = "deploying") => {
-      setBusy(key);
-      setError(null);
-      setState(mark);
-      try {
-        const out = await fn();
-        play([["success", 1200]]);
-        return out;
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-        play([["error", 1400]]);
-        return undefined;
-      } finally {
-        setBusy(null);
-      }
-    },
-    [play, setState],
-  );
-
-  return <Actions.Provider value={{ busy, error, setError, run }}>{children}</Actions.Provider>;
-}
-
-export function useActions() {
-  const ctx = useContext(Actions);
-  if (!ctx) throw new Error("useActions must be used inside <ActionsProvider>");
-  return ctx;
-}
-
-// --- polling ---
-
-/**
- * Load `fn` now and every `ms` while mounted and the page is visible. Changing `key` reloads
- * at once. Only the visible tab is mounted, so only it polls.
- */
-export function usePoll<T>(fn: () => Promise<T>, ms: number, key = "") {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [tick, setTick] = useState(0);
-  const ref = useRef(fn);
-  useEffect(() => {
-    ref.current = fn;
-  });
-
-  useEffect(() => {
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const loop = async () => {
-      if (!document.hidden) {
-        try {
-          const v = await ref.current();
-          if (!alive) return;
-          setData(v);
-          setError(null);
-        } catch (e) {
-          if (alive) setError(e instanceof Error ? e.message : String(e));
-        }
-      }
-      if (alive) timer = setTimeout(loop, ms);
-    };
-    loop();
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [ms, key, tick]);
-
-  const reload = useCallback(() => setTick((t) => t + 1), []);
-  return { data, error, reload, setData };
-}
-
-/** Re-render every `ms` so relative times stay fresh between polls. */
-export function useNow(ms = 1000) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), ms);
-    return () => clearInterval(t);
-  }, [ms]);
-  return now;
-}
 
 /** The shell's copy hook: "Copied" only once it was (the tasks key is shown once). */
 export { useCopy };
@@ -153,21 +51,6 @@ export function Panel({
       {children}
     </section>
   );
-}
-
-/** Message and run states. Accent for live work, muted for done, red only for failures. */
-export function StateDot({ state, title }: { state: MsgState | RunStatus | "paused" | "live"; title?: string }) {
-  const cls =
-    state === "active" || state === "running" || state === "live"
-      ? "bg-accent animate-pulse motion-reduce:animate-none"
-      : state === "pending" || state === "queued" || state === "waiting"
-        ? "bg-accent/60"
-        : state === "failed"
-          ? "bg-danger/80"
-          : state === "delivered" || state === "completed"
-            ? "bg-muted"
-            : "border border-line-2 bg-transparent";
-  return <span title={title ?? state} className={`inline-block size-2 shrink-0 rounded-full ${cls}`} />;
 }
 
 export function Chip({ children, title, tone = "default" }: { children: ReactNode; title?: string; tone?: "default" | "accent" | "danger" }) {
@@ -204,31 +87,6 @@ export function CopyButton({ text, id, label }: { text: string; id?: string; lab
   );
 }
 
-/** JSON (or text) in a mono block; JSON strings are pretty-printed. */
-export function CodeBlock({ value, raw, max = "max-h-72" }: { value?: unknown; raw?: string; max?: string }) {
-  const text = raw !== undefined ? prettyBody(raw).text : prettyJson(value);
-  if (!text) return <p className="font-mono text-[11px] text-subtle">empty</p>;
-  return (
-    <div className="group relative">
-      <pre className={`${max} overflow-auto rounded-lg border border-line bg-bg px-3 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all`}>
-        {text}
-      </pre>
-      <span className="absolute top-1 right-1 opacity-0 transition group-hover:opacity-100">
-        <CopyButton text={text} />
-      </span>
-    </div>
-  );
-}
-
-export function Empty({ title, children }: { title: string; children?: ReactNode }) {
-  return (
-    <div className="px-5 py-10 text-center">
-      <p className="text-[13px] text-muted">{title}</p>
-      {children && <div className="mx-auto mt-1 max-w-sm text-[12px] text-subtle">{children}</div>}
-    </div>
-  );
-}
-
 /** A panel's rows while they load (components/loading.tsx); `label` is what a screen reader hears. */
 export function Loading({ label = "Loading…" }: { label?: string }) {
   useMarkBusy(true);
@@ -240,11 +98,6 @@ export function Loading({ label = "Loading…" }: { label?: string }) {
       <SkeletonLines />
     </div>
   );
-}
-
-export function InlineError({ error }: { error: string | null }) {
-  if (!error) return null;
-  return <p className="rise px-5 py-2 font-mono text-[11px] text-danger">{error}</p>;
 }
 
 /** Segmented control for filters. */
@@ -325,45 +178,5 @@ export function LoadMore({ cursor, onMore, loading }: { cursor: string | null | 
         {loading ? <span className="shimmer">Loading…</span> : "Load more"}
       </button>
     </div>
-  );
-}
-
-/** Parse a JSON text field; empty is undefined. Throws a readable error. */
-export function parseJsonInput(text: string, what = "data"): unknown {
-  const t = text.trim();
-  if (!t) return undefined;
-  try {
-    return JSON.parse(t);
-  } catch {
-    throw new Error(`${what} isn't valid JSON`);
-  }
-}
-
-// --- detail drawers (messages, runs, events) can be opened from any tab ---
-
-export type Detail = { kind: "message" | "run" | "event"; id: string };
-
-const DetailCtx = createContext<(d: Detail | null) => void>(() => {});
-export const DetailProvider = DetailCtx.Provider;
-
-/** Open the message / run / event drawer. */
-export function useOpenDetail() {
-  return useContext(DetailCtx);
-}
-
-/** A mono id that opens its drawer. */
-export function IdLink({ kind, id, className = "" }: Detail & { className?: string }) {
-  const open = useOpenDetail();
-  return (
-    <button title={id}
-      type="button"
-      onClick={(e) => {
-        e.stopPropagation();
-        open({ kind, id });
-      }}
-      className={`truncate font-mono text-[11px] text-accent hover:underline ${className}`}
-    >
-      {id}
-    </button>
   );
 }

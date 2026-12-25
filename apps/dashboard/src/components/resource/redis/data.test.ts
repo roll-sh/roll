@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { redisApi, type RedisDb } from "@/lib/redis-api";
+import { redisApi, splitArgs, type RedisDb } from "@/lib/redis-api";
 import type { ProjectCan } from "@/lib/workspace-api";
 import { canOf, type Can } from "../page";
 import { asClient, familyOf, keysOf, rightsOf, type Db } from "./data";
@@ -45,6 +45,10 @@ describe("a card's database and its branches", () => {
     expect(familyOf(all, "cache").map((d) => d.id)).toEqual(["cache", "a", "b"]);
     expect(familyOf(all, "a").map((d) => d.id)).toEqual(["a", "b"]);
     expect(familyOf(all, "gone")).toEqual([]);
+  });
+  it("sends bytes typed in the console as the text they spell, and nothing where they spell none", () => {
+    expect(splitArgs(String.raw`SET odd "caf\xc3\xa9\x00é" 'a\xff'`)).toEqual(["SET", "odd", "café\0é", "a\\xff"]);
+    expect(() => splitArgs(String.raw`SET odd "\xff\xfea"`)).toThrow("nothing was sent");
   });
   it("lets a developer open and change only the branches that aren't protected", () => {
     const looks = { protected: true, can: ["read" as const], ask: [] };
