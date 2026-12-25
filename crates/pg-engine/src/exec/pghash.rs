@@ -896,7 +896,7 @@ pub fn setop_order(
     let key = std::sync::Arc::as_ptr(setop) as usize;
     let top = ABOVE.with_borrow(|m| m.get(&key).filter(|a| a.agg.strong_count() > 0).and_then(|a| a.top.as_ref()?.upgrade()));
     if let Some(top) = top {
-        match crate::sql::explain::setop_below(&top, key, ctx) {
+        match kept(Asked::SetOpBelow, setop, &top, ctx, || crate::sql::explain::setop_below(&top, key, ctx)) {
             Some(form) => return form,
             // (That node's level shows none of it: remembered for the plan.)
             None => ABOVE.with_borrow_mut(|m| {
@@ -906,7 +906,7 @@ pub fn setop_order(
             }),
         }
     }
-    crate::sql::explain::setop_order(setop, ctx)
+    kept(Asked::SetOpOrder, setop, setop, ctx, || crate::sql::explain::setop_order(setop, ctx))
 }
 
 /// A grouping and the node above it whose plan decides its form (`note_order_grouping`).
@@ -934,18 +934,18 @@ pub fn note_limit_distinct(
     if ctx.agg_estimates.borrow().contains_key(&key) {
         return;
     }
-    let own = crate::sql::explain::estimate(distinct, ctx);
     // (A Unique already, or one beside the hashed form that the LIMIT takes.)
-    let e = if own.unique_keys.is_some() {
-        own
-    } else if own.has_alt {
-        match crate::sql::explain::grouping_under_limit(limit, ctx) {
-            Some(under) => under,
-            None => return,
+    let e = kept(Asked::DistinctUnderLimit, limit, distinct, ctx, || {
+        let own = crate::sql::explain::estimate(distinct, ctx);
+        if own.unique_keys.is_some() {
+            Some(own)
+        } else if own.has_alt {
+            crate::sql::explain::grouping_under_limit(limit, ctx)
+        } else {
+            None
         }
-    } else {
-        return;
-    };
+    });
+    let Some(e) = e else { return };
     let Some(cols) = e.unique_keys.clone() else { return };
     let sorted: Vec<(usize, bool, bool)> = cols.into_iter().map(|c| (c, false, false)).collect();
     let made = AggEstimate {
@@ -1078,6 +1078,157 @@ impl GroupOrder {
         self.lookups.clear();
         self.seen = 0;
     }
+}
+
+/// What a node asks of its own plan each time it is opened (`kept`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Asked {
+    DistinctOrder,
+    DistinctSort,
+    DistinctUnderLimit,
+    SortIsUnique,
+    SetOpShape(bool),
+    SetOpOrder,
+    SetOpBelow,
+    AggSplit,
+    RedundantKeys,
+    SetsSorted,
+    SetsStrategy,
+    SetsTables,
+    SetGroups,
+    InputRows,
+}
+
+/// An answer of `kept`: the plan nodes it is of, the settings' generation it was made under.
+struct Answer {
+    of: [std::sync::Weak<crate::sql::plan::Plan>; 2],
+    settings: u64,
+    value: Box<dyn std::any::Any>,
+}
+
+thread_local! {
+    /// `kept`'s answers (the nodes held weakly, as in `PRESORTED`).
+    static KEPT: std::cell::RefCell<std::collections::HashMap<(Asked, usize, usize), Answer>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The answer of `make`, which builds an EXPLAIN tree of plan node `a` (or `a` and `b`; else
+/// `a` twice), made once for the plan under the settings it is asked in: the nodes of a
+/// sub-select run for each row of the query around it are opened for each, and a kept plan's
+/// at every execution.
+fn kept<T: Clone + 'static>(
+    asked: Asked,
+    a: &std::sync::Arc<crate::sql::plan::Plan>,
+    b: &std::sync::Arc<crate::sql::plan::Plan>,
+    ctx: &super::ExecCtx,
+    make: impl FnOnce() -> T,
+) -> T {
+    use std::sync::Arc;
+    let key = (asked, Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+    let settings = ctx.sess.settings.borrow().generation();
+    if let Some(v) = KEPT.with_borrow(|m| m.get(&key).filter(|e| e.settings == settings).and_then(|e| e.value.downcast_ref::<T>().cloned())) {
+        return v;
+    }
+    let v = make();
+    if !ctx.estimates_settled() {
+        return v;
+    }
+    KEPT.with_borrow_mut(|m| {
+        if m.len() >= PRESORTED_MAX {
+            m.retain(|_, e| e.of.iter().all(|w| w.strong_count() > 0));
+            if m.len() >= PRESORTED_MAX {
+                m.clear();
+            }
+        }
+        m.insert(key, Answer { of: [Arc::downgrade(a), Arc::downgrade(b)], settings, value: Box::new(v.clone()) });
+    });
+    v
+}
+
+/// `explain::distinct_order` of the DISTINCT `plan`.
+pub fn distinct_order(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> Option<Vec<usize>> {
+    kept(Asked::DistinctOrder, plan, plan, ctx, || crate::sql::explain::distinct_order(plan, ctx))
+}
+
+/// The sort EXPLAIN shows below the DISTINCT `plan`'s Unique: None when it shows none, else
+/// the keys an Incremental Sort has presorted (0: a Sort).
+pub fn distinct_sort(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> Option<usize> {
+    kept(Asked::DistinctSort, plan, plan, ctx, || {
+        let e = crate::sql::explain::estimate(plan, ctx);
+        match e.input_type {
+            "Sort" => Some(0),
+            "Incremental Sort" => Some(e.input_presorted),
+            _ => None,
+        }
+    })
+}
+
+/// `explain::sort_is_unique` of the Sort `plan`.
+pub fn sort_is_unique(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> bool {
+    kept(Asked::SortIsUnique, plan, plan, ctx, || crate::sql::explain::sort_is_unique(plan, ctx))
+}
+
+/// `explain::setop_shape` of a set operation's inputs.
+pub fn setop_shape(
+    left: &std::sync::Arc<crate::sql::plan::Plan>,
+    right: &std::sync::Arc<crate::sql::plan::Plan>,
+    intersect: bool,
+    ctx: &super::ExecCtx,
+) -> (bool, f64) {
+    kept(Asked::SetOpShape(intersect), left, right, ctx, || crate::sql::explain::setop_shape(left, right, intersect, ctx))
+}
+
+/// `explain::agg_split` of the grouping `plan`.
+pub fn agg_split(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> bool {
+    kept(Asked::AggSplit, plan, plan, ctx, || crate::sql::explain::agg_split(plan, ctx))
+}
+
+/// `explain::agg_redundant_keys` of the grouping `plan` (empty: none, or no grouping).
+pub fn redundant_keys(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> std::rc::Rc<Vec<bool>> {
+    kept(Asked::RedundantKeys, plan, plan, ctx, || {
+        std::rc::Rc::new(match &**plan {
+            crate::sql::plan::Plan::Agg { input, groups, sets, .. } => crate::sql::explain::agg_redundant_keys(input, groups, sets.as_deref(), ctx),
+            _ => Vec::new(),
+        })
+    })
+}
+
+/// `explain::sets_sorted` of the grouping sets `plan`.
+pub fn sets_sorted(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> bool {
+    kept(Asked::SetsSorted, plan, plan, ctx, || crate::sql::explain::sets_sorted(plan, ctx))
+}
+
+/// `explain::sets_strategy` of the grouping sets `plan`.
+pub fn sets_strategy(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> (bool, f64) {
+    kept(Asked::SetsStrategy, plan, plan, ctx, || crate::sql::explain::sets_strategy(plan, ctx))
+}
+
+/// `explain::sets_tables` of the grouping sets `plan` over `input`, its node's `groups` and
+/// `sets`.
+pub fn sets_tables(
+    plan: &std::sync::Arc<crate::sql::plan::Plan>,
+    input: &std::sync::Arc<crate::sql::plan::Plan>,
+    groups: &[crate::sql::expr::Expr],
+    sets: &[Vec<usize>],
+    ctx: &super::ExecCtx,
+) -> (Vec<f64>, Vec<bool>) {
+    kept(Asked::SetsTables, plan, input, ctx, || crate::sql::explain::sets_tables(input, groups, sets, ctx))
+}
+
+/// `explain::set_group_estimates` of the grouping sets `plan` over `input`, its node's
+/// `groups` and `sets`.
+pub fn set_group_estimates(
+    plan: &std::sync::Arc<crate::sql::plan::Plan>,
+    input: &std::sync::Arc<crate::sql::plan::Plan>,
+    groups: &[crate::sql::expr::Expr],
+    sets: &[Vec<usize>],
+    ctx: &super::ExecCtx,
+) -> Vec<f64> {
+    kept(Asked::SetGroups, plan, input, ctx, || crate::sql::explain::set_group_estimates(input, groups, sets, ctx))
+}
+
+/// The rows `plan`, a grouping's input, is estimated at.
+pub fn input_rows(plan: &std::sync::Arc<crate::sql::plan::Plan>, ctx: &super::ExecCtx) -> f64 {
+    kept(Asked::InputRows, plan, plan, ctx, || crate::sql::explain::estimate(plan, ctx).rows)
 }
 
 /// How many leading keys of Sort node `plan` its input is already sorted on, when the

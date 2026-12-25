@@ -708,14 +708,17 @@ fn compiled_signature(ctx: &ExecCtx, f: &Function, version: u64) -> String {
 }
 
 /// A SECURITY DEFINER function runs as its owner until it returns.
-struct DefinerGuard<'a>(Option<&'a std::cell::RefCell<Vec<u32>>>);
+pub(crate) struct DefinerGuard<'a>(Option<&'a std::cell::RefCell<Vec<u32>>>);
 
 impl<'a> DefinerGuard<'a> {
     fn enter(ctx: &'a ExecCtx, f: &Function) -> DefinerGuard<'a> {
-        if !f.security_definer {
-            return DefinerGuard(None);
-        }
-        ctx.sess.definer.borrow_mut().push(f.owner);
+        DefinerGuard::of(ctx, f.security_definer.then_some(f.owner))
+    }
+
+    /// `role` is the session's user until the guard goes (None: who it is).
+    pub(crate) fn of(ctx: &'a ExecCtx, role: Option<u32>) -> DefinerGuard<'a> {
+        let Some(role) = role else { return DefinerGuard(None) };
+        ctx.sess.definer.borrow_mut().push(role);
         DefinerGuard(Some(&ctx.sess.definer))
     }
 }
@@ -770,21 +773,44 @@ fn call_function_in(
         }
         // LANGUAGE internal: prosrc names the built-in function to run.
         if f.language == "internal" {
-            let n = f.all_params().len();
-            let call = Function {
-                language: "sql".into(),
-                body: format!(
-                    "SELECT pg_catalog.{}({})",
-                    crate::catalog::quote_ident(f.body.trim()),
-                    (1..=n).map(|i| format!("${i}")).collect::<Vec<_>>().join(", ")
-                ),
-                ..f.clone()
-            };
-            return call_sql(ctx, &call, args);
+            return call_internal(ctx, f, args);
         }
         mark_loaded(ctx);
         call_routine(ctx, f, args, true, coll)
     })
+}
+
+/// Run the built-in LANGUAGE internal function `f` names (prosrc) over `args`.
+fn call_internal(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
+    let _d = DefinerGuard::enter(ctx, f);
+    let caller = ctx;
+    let resynced = ctx.path_stale().then(|| ctx.resynced());
+    let ctx = resynced.as_ref().unwrap_or(ctx);
+    // (By its SQL name: more than one can share a C function.)
+    let symbol = f.body.trim();
+    let sigs = crate::catalog::system::builtin_proc_sigs();
+    let name = crate::catalog::system::builtin_by_prosrc(symbol)
+        .and_then(|oid| sigs.iter().find(|s| s.oid == oid))
+        .map_or(symbol, |s| s.name);
+    let one = Function {
+        language: "sql".into(),
+        body: format!(
+            "SELECT pg_catalog.{}({})",
+            crate::catalog::quote_ident(name),
+            (1..=args.len()).map(|i| format!("${i}")).collect::<Vec<_>>().join(", ")
+        ),
+        ..f.clone()
+    };
+    let consts: Vec<Expr> = args.iter().zip(&f.args).map(|(v, (_, t))| Expr::Const(v.clone(), t.clone())).collect();
+    let mut b = Binder::new(ctx, Vec::new());
+    b.sql_fn_statement = true;
+    let (plan, cols) = crate::sql::scs::quietly(|| b.bind_user_body(&one, &consts))?;
+    let (plan, cols) = sql_result_plan(&mut b, f, Arc::new(plan), cols)?;
+    let rows = ctx.with_outer(Rc::new(args), || collect(&plan, ctx, None));
+    if let Some(c) = &resynced {
+        caller.notices.borrow_mut().extend(c.notices.borrow_mut().drain(..));
+    }
+    sql_result(ctx, f, (rows?, cols))
 }
 
 /// Run `run` with a function's SET clauses in effect (and a context seeing them); `run` gets
@@ -1011,7 +1037,7 @@ pub(crate) fn sql_fn_context_plan(
 }
 
 /// The arguments of the call whose statement `c` is: the innermost outer row.
-fn sql_fn_args(ctx: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> Result<Vec<Value>> {
+pub(crate) fn sql_fn_args(ctx: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> Result<Vec<Value>> {
     (0..c.arg_types.len()).map(|i| ctx.outer_value(1, i)).collect()
 }
 
@@ -1100,7 +1126,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                                 let rtes = b.hidden_rtes;
                                 Ok((b, plan, cols, rtes))
                             };
-                            let ((mut b, plan, cols), before) = sql_fn_planned(ctx, f, i, &args, bind)?;
+                            let ((mut b, mut plan, mut cols), before) = sql_fn_planned(ctx, f, i, &args, bind)?;
                             b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
                             if !crate::sql::binder::perms::lock(&b.perms, ctx)? {
                                 sql_fn_uncounted(ctx, f, i, before);
@@ -1115,6 +1141,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                                     f,
                                     Some(&cols),
                                 )?;
+                                (plan, cols) = sql_result_plan(&mut b, f, plan, cols)?;
                             }
                             if f.volatility != 'v' && let Some(tag) = b.perms.not_read_only() {
                                 return Err(crate::session::cmdtag::not_allowed(tag));
@@ -1338,57 +1365,147 @@ fn sql_fn_call(
             _ => crate::sql::expr::eval(e, &[], &child),
         })
         .collect::<Result<Vec<_>>>()?;
-    call_procedure(&child, &p, values, true)?;
-    Ok(())
+    let r = call_procedure(&child, &p, values, true);
+    ctx.notices.borrow_mut().extend(child.notices.borrow_mut().drain(..));
+    r.map(|_| ())
 }
 
-/// A SQL function's result from its final statement's rows, shaped like `call_function`'s.
+/// The composite type SQL function `f` returns: its OUT parameters', or the declared one.
+fn result_row(f: &Function) -> Option<DataType> {
+    match &f.ret {
+        _ if f.out_cols.len() > 1 => {
+            let mut ty = DataType::row(f.out_cols.clone());
+            if let DataType::Row(r) = &mut ty {
+                Arc::make_mut(r).domains = Some(f.out_domains.clone().into());
+            }
+            Some(ty)
+        }
+        DataType::Row(_) if f.out_cols.is_empty() => Some(f.ret.clone()),
+        _ => None,
+    }
+}
+
+/// Whether `cols`, a final statement's, are one column with the whole row `ret` as its value.
+fn returns_whole(ret: &DataType, cols: &[OutCol]) -> bool {
+    let (DataType::Row(r), [c]) = (ret, cols) else {
+        return false;
+    };
+    matches!(c.ty, DataType::Row(_) | DataType::Record) && !matches!(&r.fields[..], [(_, t)] if c.ty.same_base(t))
+}
+
+/// The final statement of SQL function `f` with its columns coerced to the result's
+/// (check_sql_fn_retval, which has let them pass), checked against its domains. A whole row
+/// converts when it is returned.
+fn sql_result_plan(b: &mut Binder, f: &Function, plan: Arc<Plan>, cols: Vec<OutCol>) -> Result<(Arc<Plan>, Vec<OutCol>)> {
+    let want: Vec<DataType> = match result_row(f) {
+        Some(ret) if returns_whole(&ret, &cols) => return Ok((plan, cols)),
+        Some(DataType::Row(r)) => r.fields.iter().map(|(_, t)| t.clone()).collect(),
+        _ => match f.out_cols.first() {
+            Some((_, t)) => vec![t.clone()],
+            None => vec![f.ret.clone()],
+        },
+    };
+    if matches!(want[..], [DataType::Void | DataType::Record]) || want.len() != cols.len() {
+        return Ok((plan, cols));
+    }
+    let mut exprs = Vec::with_capacity(cols.len());
+    for (i, (c, t)) in cols.iter().zip(&want).enumerate() {
+        let e = b.coerce_assign(Expr::Col(i, c.ty.clone()), t, &c.name)?;
+        exprs.push(b.result_domain(f, i, cols.len(), e)?);
+    }
+    if exprs.iter().all(|e| matches!(e, Expr::Col(..))) {
+        return Ok((plan, cols));
+    }
+    let cols = cols.into_iter().zip(want).map(|(c, t)| OutCol { ty: t, ..c }).collect();
+    Ok((Arc::new(Plan::Project { input: plan, exprs }), cols))
+}
+
+/// A SQL function's result from its final statement's rows (`sql_result_plan`), shaped like
+/// `call_function`'s: an empty row for a NULL composite.
 fn sql_result(
     ctx: &ExecCtx,
     f: &Function,
-    (rows, cols): (Vec<Row>, Vec<OutCol>),
+    (mut rows, cols): (Vec<Row>, Vec<OutCol>),
 ) -> Result<Vec<Row>> {
-    if f.returns_set {
-        return Ok(rows);
+    if !f.returns_set {
+        rows.truncate(1);
     }
     if f.ret == DataType::Void {
-        return Ok(vec![vec![Value::Null]]);
+        return Ok(if f.returns_set { rows } else { vec![vec![Value::Null]] });
     }
-    if let DataType::Row(r) = &f.ret
-        && f.out_cols.is_empty()
-        && let [c] = cols.as_slice()
-        && matches!(c.ty, DataType::Row(_) | DataType::Record)
+    let ret = result_row(f);
+    if rows.is_empty() && !f.returns_set {
+        return Ok(vec![if ret.is_some() { Vec::new() } else { vec![Value::Null] }]);
+    }
+    if let Some(ret) = &ret
+        && returns_whole(ret, &cols)
     {
         // The whole row as one composite column: its fields are the result's.
-        let v = match rows.into_iter().next().and_then(|r| r.into_iter().next()) {
-            Some(v) => crate::types::cast::cast_value(v, &c.ty, &f.ret, ctx.fmt(), false)?,
-            None => Value::Null,
-        };
-        return Ok(vec![match v {
-            Value::Record(fields) => fields.to_vec(),
-            _ => vec![Value::Null; r.fields.len()],
-        }]);
-    }
-    let want: Vec<DataType> = if !f.out_cols.is_empty() {
-        f.out_cols.iter().map(|(_, t)| t.clone()).collect()
-    } else {
-        match &f.ret {
-            DataType::Row(r) if cols.len() != 1 => {
-                r.fields.iter().map(|(_, t)| t.clone()).collect()
-            }
-            t => vec![t.clone()],
-        }
-    };
-    let row = match rows.into_iter().next() {
-        Some(r) => r
+        let domains = if cols[0].ty == *ret { None } else { Binder::new(ctx, Vec::new()).composite_coerce(ret)? };
+        return rows
             .into_iter()
-            .zip(&cols)
-            .zip(&want)
-            .map(|((v, c), t)| crate::types::cast::cast_value(v, &c.ty, t, ctx.fmt(), false))
-            .collect::<Result<Row>>()?,
-        None => vec![Value::Null; want.len()],
-    };
-    Ok(vec![row])
+            .map(|r| {
+                let v = r.into_iter().next().unwrap_or(Value::Null);
+                let v = crate::types::cast::cast_value(v, &cols[0].ty, ret, ctx.fmt(), false)?;
+                if let Some(d) = &domains {
+                    d.check(&v, ctx)?;
+                }
+                Ok(match v {
+                    Value::Record(fields) => fields.to_vec(),
+                    _ => Vec::new(),
+                })
+            })
+            .collect();
+    }
+    if f.ret == DataType::Record
+        && f.out_cols.is_empty()
+        && !matches!(&cols[..], [c] if matches!(c.ty, DataType::Row(_) | DataType::Record))
+    {
+        // RECORD of no known columns: each row one value.
+        return Ok(rows.into_iter().map(|r| vec![Value::Record(Arc::new(r))]).collect());
+    }
+    Ok(rows)
+}
+
+/// The row type of the final statement of `f`, a SQL function returning RECORD that runs when
+/// called: PostgreSQL's record carries it (its fields' names), here the call's type does. None
+/// when it can't be known before the call. `bodies`: those being bound around it.
+pub(crate) fn sql_record_type(ctx: &ExecCtx, f: &Function, bodies: &[u32]) -> Option<DataType> {
+    let said = ctx.notices.borrow().len();
+    let ty = with_config(ctx, f, |ctx, f| {
+        let _d = DefinerGuard::enter(ctx, f);
+        let resynced = (ctx.path_stale() || ctx.names_stale()).then(|| ctx.resynced());
+        let ctx = resynced.as_ref().unwrap_or(ctx);
+        crate::sql::scs::quietly(|| {
+            let stmts = crate::sql::parse::parse_body(f)?;
+            let Some(last) = stmts.iter().rfind(|s| s.stmt.is_some()) else {
+                return Ok(None);
+            };
+            let one = Function {
+                body: crate::sql::parse::stmt_text(&f.body, last).trim_end_matches(';').to_string(),
+                ..f.clone()
+            };
+            let args: Vec<Expr> = f.args.iter().enumerate().map(|(i, (_, t))| Expr::Outer(1, i, t.clone())).collect();
+            let mut b = Binder::new(ctx, Vec::new());
+            b.sql_fn_statement = true;
+            b.skip_procs = true;
+            b.bodies = bodies.to_vec();
+            let (_, cols) = b.bind_sql_fn_statement(&one, &args)?;
+            Ok(match &cols[..] {
+                [] => None,
+                // (A row as one value: without domains, by which `coldef_fn_body` tells it from
+                // a query's columns.)
+                [OutCol { ty: DataType::Row(r), .. }] => Some(match r.oid {
+                    0 => DataType::row(r.fields.clone()),
+                    _ => cols[0].ty.clone(),
+                }),
+                [c] if c.ty == DataType::Record => None,
+                _ => Some(record_type(&cols)),
+            })
+        })
+    });
+    ctx.notices.borrow_mut().truncate(said);
+    ty.ok().flatten()
 }
 
 /// Run a procedure (CALL) with `args` for all its parameters (those for OUT parameters are
@@ -1438,17 +1555,24 @@ fn call_procedure_in(
             f.ret.clone()
         };
         let rows = call_sql(ctx, &fx, inputs)?;
-        return Ok((!f.out_cols.is_empty()).then(|| rows.into_iter().next().unwrap_or_default()));
+        return Ok((!f.out_cols.is_empty()).then(|| match rows.into_iter().next() {
+            Some(r) if !r.is_empty() => r,
+            _ => vec![Value::Null; f.out_cols.len()],
+        }));
     }
+    // (Bound, locked and checked as its owner too, in the owner's search path.)
+    let _d = DefinerGuard::enter(ctx, f);
+    let caller = ctx;
+    let resynced = (f.security_definer && caller.path_stale()).then(|| caller.resynced());
+    let ctx = resynced.as_ref().unwrap_or(caller);
     let frame = crate::sql::binder::sql_fn_frame(f, crate::error::SqlFnAt::Statement(1));
-    ctx.sess.framed(frame, |_| {
+    let r = ctx.sess.framed(frame, |_| {
         let consts: Vec<Expr> = inputs
             .into_iter()
             .zip(&f.args)
             .map(|(v, (_, t))| Expr::Const(v, t.clone()))
             .collect();
         let (plan, cols, _) = body_locked(ctx, |b| b.bind_user_body(f, &consts))?;
-        let _d = DefinerGuard::enter(ctx, f);
         let values: Vec<Value> = consts
             .iter()
             .map(|e| match e {
@@ -1477,7 +1601,11 @@ fn call_procedure_in(
             )?);
         }
         Ok(Some(out))
-    })
+    });
+    if let Some(c) = &resynced {
+        caller.notices.borrow_mut().extend(c.notices.borrow_mut().drain(..));
+    }
+    r
 }
 
 fn call_routine(
@@ -1655,7 +1783,8 @@ fn run_routine(
         (DataType::Row(fields), Value::Record(items)) if items.len() == fields.len() => {
             items.to_vec()
         }
-        (DataType::Row(fields), Value::Null) => vec![Value::Null; fields.len()],
+        // (A NULL composite: an empty row, as from a SQL function.)
+        (DataType::Row(_), Value::Null) => Vec::new(),
         (_, v) => vec![v],
     }])
 }
@@ -2002,15 +2131,19 @@ struct Place {
 
 /// What a routine's statements' names and formatting depend on besides the caller's
 /// context: the session's settings (their generation), the catalog's version and the
-/// current role (schemas the role may not use are left out of the path).
-fn sync_key(ctx: &ExecCtx) -> (u64, u64, u32) {
+/// current role (schemas the role may not use are left out of the path), and whether FORCE ROW
+/// LEVEL SECURITY binds it.
+fn sync_key(ctx: &ExecCtx) -> SyncKey {
     let cat = ctx.txn.borrow().catalog();
     (
         ctx.sess.settings.borrow().generation(),
         cat.version,
         ctx.sess.current_role(&cat),
+        ctx.sess.rls_unforced.get(),
     )
 }
+
+type SyncKey = (u64, u64, u32, bool);
 
 /// The context a routine's statements run in (`Interp::cx`): its caller's, or one seeing the
 /// session's search path and settings as a statement of the routine changed them.
@@ -2037,7 +2170,7 @@ struct Interp<'c, 'a> {
     /// Set once they changed: a context seeing them.
     resynced: RefCell<Option<Rc<ExecCtx<'c>>>>,
     /// What `resync` last saw (`sync_key`); None before the routine's first statement.
-    synced: Cell<Option<(u64, u64, u32)>>,
+    synced: Cell<Option<SyncKey>>,
     body_key: String,
     /// A DO block's statements' plan counters (its plans live for its run).
     do_plans: RefCell<HashMap<(u32, u64, usize), crate::session::state::PlPlans>>,
@@ -2648,7 +2781,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             .collect();
         let pl_vars: Vec<_> = self.vars.iter().map(|v| (&v.coll, v.declared_domain())).collect();
         let key = format!(
-            "{}#{:?}#{:?}#{}#{}#{}#{:?}#{:?}#{:?}#{:?}#{}#{:?}#{:?}#{:?}",
+            "{}#{:?}#{:?}#{}#{}#{}#{:?}#{:?}#{:?}#{:?}#{}#{:?}#{:?}#{:?}#{}",
             self.body_key,
             // (A DO block's expressions are scanned under the setting it runs with: see
             // `lexed`.)
@@ -2665,7 +2798,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             self.cx().current_user(),
             row_security,
             enrs,
-            pl_vars
+            pl_vars,
+            self.cx().sess.rls_unforced.get()
         );
         if keep && let Some(c) = PLANS.with(|p| p.borrow().get(&key).cloned()) {
             return Ok(c);
@@ -2932,6 +3066,15 @@ impl<'c, 'a> Interp<'c, 'a> {
             },
             |_| cleanup.statement(|| f(self)),
         )
+    }
+
+    /// exec_init_tuple_store: a set of records of no known columns (a call in a select list) has
+    /// nowhere to go.
+    fn can_store(&self) -> Result<()> {
+        if self.ret == DataType::Record && self.out_slots.is_empty() {
+            return Err(Error::new(code::FEATURE_NOT_SUPPORTED, "materialize mode required, but it is not allowed in this context"));
+        }
+        Ok(())
     }
 
     /// An untyped record was compared by base types only. Still check
@@ -3934,6 +4077,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         "cannot use RETURN NEXT in a non-SETOF function",
                     ));
                 }
+                self.can_store()?;
                 let row = match e {
                     None => {
                         if self.out_slots.is_empty() {
@@ -4014,6 +4158,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         "cannot use RETURN QUERY in a non-SETOF function",
                     ));
                 }
+                self.can_store()?;
                 let (rows, cols, text) = match q {
                     QuerySrc::Static(q) => {
                         let c =
@@ -5841,6 +5986,7 @@ fn returns_tuples(ctx: &ExecCtx, c: &Compiled) -> bool {
 
 /// Run a utility statement through SPI: nested in what is running (PROCESS_UTILITY_QUERY).
 fn spi_utility(ctx: &ExecCtx, n: &NodeEnum) -> Result<()> {
+    crate::session::maintain::check_utility(ctx.sess, n)?;
     crate::session::ddl::run_nested(|| {
         // PreventInTransactionBlock (VACUUM, not ANALYZE alone).
         if matches!(n, NodeEnum::VacuumStmt(v) if v.is_vacuumcmd) {

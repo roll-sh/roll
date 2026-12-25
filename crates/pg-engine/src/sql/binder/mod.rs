@@ -122,19 +122,20 @@ pub struct Procs {
     pub calls: Option<Arc<ProcCalls>>,
 }
 
-/// The immutable PL/pgSQL calls a binding ran while planning: (function, arguments, value).
+/// The immutable PL/pgSQL calls a binding ran while planning: (function, the SECURITY DEFINER
+/// owner it ran as, arguments, value).
 #[derive(Clone, Default, Debug)]
 pub struct ProcCalls {
-    pub calls: Vec<(u32, Vec<Value>, Value)>,
+    pub calls: Vec<(u32, Option<u32>, Vec<Value>, Value)>,
     /// What its plan depended on (plancache's invalidation items) when it was bound, set by
     /// the prepared statement keeping it (`session::plandeps`).
     pub deps: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl ProcCalls {
-    /// The value an earlier planning got for `func` over `args`.
-    pub fn value(&self, func: u32, args: &[Value]) -> Option<&Value> {
-        self.calls.iter().find(|(f, a, _)| *f == func && a.as_slice() == args).map(|(.., v)| v)
+    /// The value an earlier planning got for `func` over `args`, run as `definer`.
+    pub fn value(&self, func: u32, definer: Option<u32>, args: &[Value]) -> Option<&Value> {
+        self.calls.iter().find(|(f, d, a, _)| *f == func && *d == definer && a.as_slice() == args).map(|(.., v)| v)
     }
 }
 
@@ -936,6 +937,9 @@ pub struct Binder<'b, 'a> {
     /// Binding the body of a SQL function the planner runs: it is planned again when it
     /// runs, its PL/pgSQL calls are run then.
     pub(crate) skip_procs: bool,
+    /// How the call whose body is bound next takes a composite result, when it runs its
+    /// function (`bind_user_body` takes it).
+    pub(crate) call_row: crate::sql::plan::CallRow,
     pub(crate) procs: Procs,
     /// Values an earlier planning of the statement got for its PL/pgSQL calls, still valid
     /// (`Procs::calls`): taken instead of running them.
@@ -1139,6 +1143,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             defer_fold: false,
             defer_procs: false,
             skip_procs: false,
+            call_row: Default::default(),
             procs: Procs::default(),
             proc_memo: None,
             from_stmt: None,
@@ -1300,7 +1305,8 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// Planning ran immutable PL/pgSQL call `func` over `args`, which gave `value`.
     pub(crate) fn note_proc_call(&mut self, func: u32, args: Vec<Value>, value: Value) {
-        Arc::make_mut(self.procs.calls.get_or_insert_default()).calls.push((func, args, value));
+        let definer = self.definer;
+        Arc::make_mut(self.procs.calls.get_or_insert_default()).calls.push((func, definer, args, value));
     }
 
     pub(crate) fn clause(&self) -> Clause {

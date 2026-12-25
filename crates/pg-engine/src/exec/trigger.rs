@@ -530,6 +530,9 @@ pub struct Pending {
     trans: Rc<Vec<(u16, Rc<TransData>)>>,
     /// Per row event: the triggers whose WHEN condition, checked as it was queued, failed.
     when_failed: Vec<Vec<u32>>,
+    /// The role that queued them, which the triggers run as (ats_rolid): a referential action's is the changed
+    /// table's owner.
+    role: u32,
 }
 
 /// AFTER triggers: the queued row events (`rows`), then the statement's (`stmt`), whose
@@ -698,6 +701,7 @@ pub fn queue_after(
     let trans = Rc::new(trans);
     let trigs = Rc::new(trigs.to_vec());
     let table = Arc::new(t.clone());
+    let role = ctx.with_catalog(|cat| ctx.sess.current_role(cat));
     {
         let mut q = ctx.after_queue.borrow_mut();
         if rows {
@@ -709,6 +713,7 @@ pub fn queue_after(
                 set_cols: set_cols.to_vec(),
                 trans: trans.clone(),
                 when_failed,
+                role,
             });
         }
         if stmt {
@@ -735,6 +740,7 @@ pub fn queue_after(
                 set_cols: set_cols.to_vec(),
                 trans,
                 when_failed: Vec::new(),
+                role,
             });
         }
     }
@@ -781,7 +787,13 @@ pub fn run_queue(ctx: &ExecCtx) -> Result<()> {
     r.and_then(|()| super::dml::check_statement_rechecks(ctx))
 }
 
+/// The role queued AFTER events run as, when it isn't the current user.
+pub(super) fn as_queued<'a>(role: u32, ctx: &'a ExecCtx) -> Option<crate::session::state::Acting<'a>> {
+    (ctx.with_catalog(|cat| ctx.sess.current_role(cat)) != role).then(|| ctx.sess.acting(role))
+}
+
 fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
+    let _role = as_queued(p.role, ctx);
     let (trigs, t, set_cols) = (&p.trigs, &*p.table, &p.set_cols[..]);
     // (A trigger with transition tables reading them closes them.)
     let trans_of = |e: u16, bt: &BoundTrigger| {
@@ -821,7 +833,7 @@ fn fire_pending(p: &Pending, ctx: &ExecCtx) -> Result<()> {
                         event,
                         old: ev.old.clone(),
                         new: ev.new.clone(),
-                        role: 0,
+                        role: ctx.sess.current_role(&ctx.catalog()),
                         set_cols: set_cols.to_vec(),
                     };
                     ctx.txn.borrow_mut().deferred_triggers.push(d);
@@ -917,6 +929,8 @@ pub fn fire_deferred(ctx: &ExecCtx, only: Option<&std::collections::HashSet<u32>
             let Some(bt) = trigs.iter().find(|b| b.trig.oid == d.trigger) else {
                 continue;
             };
+            // (It runs as the role that queued it.)
+            let _role = as_queued(d.role, ctx);
             if let Some(ri) = bt.ri {
                 let Some(fk) = super::dml::RiCon::of(&bt.trig, ri, ctx) else {
                     continue;
@@ -930,14 +944,8 @@ pub fn fire_deferred(ctx: &ExecCtx, only: Option<&std::collections::HashSet<u32>
                 fk.fire(t, d.event, &ev, ctx)?;
                 continue;
             }
-            // (It runs as the role that queued it.)
-            ctx.sess.definer.borrow_mut().push(d.role);
-            let r = {
-                let _g = crate::scoped::set_ref(&UPDATED_COLS, d.set_cols, "trigger::UPDATED_COLS");
-                call(bt, t, false, true, d.event, d.old, d.new, ctx)
-            };
-            ctx.sess.definer.borrow_mut().pop();
-            r?;
+            let _g = crate::scoped::set_ref(&UPDATED_COLS, d.set_cols, "trigger::UPDATED_COLS");
+            call(bt, t, false, true, d.event, d.old, d.new, ctx)?;
         }
         // The AFTER events of rows they change.
         run_queue(ctx)?;

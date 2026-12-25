@@ -33,7 +33,7 @@ fn def_qualified(d: &pb::DefElem) -> Vec<String> {
 }
 
 /// defGetString.
-fn def_string(d: &pb::DefElem) -> String {
+pub(super) fn def_string(d: &pb::DefElem) -> String {
     match d.arg.as_deref().and_then(inner) {
         Some(NodeEnum::TypeName(tn)) => names(&tn.names).join("."),
         Some(NodeEnum::List(l)) => names(&l.items).join("."),
@@ -596,6 +596,31 @@ impl Ddl<'_, '_> {
         let (t, dom) = crate::sql::binder::resolve_type_name_shell(&self.cat, self.search_path(), &tn)?;
         let shown = names(&s.type_name).join(".");
         let oid = dom.unwrap_or_else(|| crate::catalog::system::type_oid(&self.cat, &t));
+        let base = self.cat.base_types.get(&oid).filter(|b| !b.is_shell()).cloned();
+        // (AlterType's options come before the owner. What makes the type call another function, or keep its
+        // values out of line that it didn't, is the superuser's word.)
+        let mut unsafe_change = false;
+        for d in super::def_elems(&s.options) {
+            match d.defname.as_str() {
+                "storage" => {
+                    let new = storage_letter(&def_string(d))?;
+                    let Some(b) = &base else { continue };
+                    let invalid = |why: &str| Err(Error::new(code::INVALID_OBJECT_DEFINITION, why));
+                    if new != 'p' && b.ty.len != -1 {
+                        return invalid("fixed-size types must have storage PLAIN");
+                    }
+                    if new == 'p' && b.storage != 'p' {
+                        return invalid("cannot change type's storage to PLAIN");
+                    }
+                    unsafe_change |= new != 'p' && b.storage == 'p';
+                }
+                "receive" | "send" | "typmod_in" | "typmod_out" | "analyze" | "analyse" | "subscript" => unsafe_change = true,
+                _ => return Err(fixed_attribute(&d.defname)),
+            }
+        }
+        if unsafe_change {
+            self.require_superuser("must be superuser to alter a type")?;
+        }
         let owner = self
             .cat
             .obj_owner(crate::catalog::acl::ObjKind::Type, oid, self.db_owner())
@@ -622,18 +647,6 @@ impl Ddl<'_, '_> {
             match d.defname.as_str() {
                 "storage" => {
                     let st = storage_letter(&def_string(d))?;
-                    if st != 'p' && ty.len != -1 {
-                        return Err(Error::new(
-                            code::INVALID_OBJECT_DEFINITION,
-                            "fixed-size types must have storage PLAIN",
-                        ));
-                    }
-                    if st == 'p' && def.storage != 'p' && ty.len == -1 {
-                        return Err(Error::new(
-                            code::INVALID_OBJECT_DEFINITION,
-                            "cannot change type's storage to PLAIN",
-                        ));
-                    }
                     new.storage = st;
                     ty.storage = st;
                 }
@@ -697,12 +710,7 @@ impl Ddl<'_, '_> {
                         )?
                     }
                 }
-                other => {
-                    return Err(Error::new(
-                        code::SYNTAX_ERROR,
-                        format!("type attribute \"{other}\" cannot be changed"),
-                    ));
-                }
+                other => return Err(fixed_attribute(other)),
             }
         }
         let ty = Arc::new(ty);
@@ -713,6 +721,16 @@ impl Ddl<'_, '_> {
         self.save()?;
         Ok(TAG.into())
     }
+}
+
+/// An option ALTER TYPE .. SET doesn't take: one of CREATE TYPE's, or none.
+fn fixed_attribute(name: &str) -> Error {
+    const CREATED: [&str; 12] = [
+        "input", "output", "internallength", "passedbyvalue", "alignment", "like", "category", "preferred", "delimiter", "element", "default",
+        "collatable",
+    ];
+    let why = if CREATED.contains(&name) { "cannot be changed" } else { "not recognized" };
+    Error::new(code::SYNTAX_ERROR, format!("type attribute \"{name}\" {why}"))
 }
 
 /// A typstorage name.

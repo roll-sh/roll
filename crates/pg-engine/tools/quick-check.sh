@@ -220,6 +220,8 @@ if [ $ENGINE = 0 ]; then
   line diff ok "$t" "$(wc -l <"$D/changed") files changed, none in crates/pg-engine: nothing to check"
   exit 0
 fi
+# (No tool takes the host's processes or full privileges; the batch train asks the same first.)
+[ ! -f "$TOOLS/test-containers.py" ] || python3 "$TOOLS/test-containers.py" >"$D/diff.log" 2>&1 || fail diff "$t" "tools/test-containers.py"
 CRASH=0
 case " $SEL " in *" CRASH "*) skip crash || CRASH=1 ;; esac
 PGOCFG= CR=crash_random
@@ -296,8 +298,9 @@ BUILD=$!; KILLGRPS="$KILLGRPS $BUILD"
 # A step's start as `line` wants it, for a step that ended at $1 (a file with the time) and not
 # now: a wait for the train may lie between.
 ended() { echo $(( $2 + $(now) - $(cat "$1" 2>/dev/null || now) )); }
-# The binaries built so far.
-built() { artifacts "" <"$D/build.json" >"$D/bins"; }
+# The binaries built so far. (Moved into place: the reference suites read the list while the build
+# goes on, and one just emptied had them stop with "no binary built".)
+built() { artifacts "" <"$D/build.json" >"$D/bins.new" && mv "$D/bins.new" "$D/bins"; }
 if [ $REF = 1 ]; then
   harnesses() { built; [ -n "$(bin pg_regress)" ] && [ -n "$(bin pg_isolation)" ] && [ -n "$(bin pg_dump)" ]; }
   until harnesses; do

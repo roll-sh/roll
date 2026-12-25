@@ -1191,6 +1191,8 @@ pub struct DeferredFk {
     pub recheck: Option<Vec<u8>>,
     /// The command that must recheck this row at statement end. None while deferred.
     pub stmt_cid: Option<u32>,
+    /// The role that queued it, which the recheck runs as.
+    pub role: u32,
 }
 
 /// A heavyweight lock key as a transaction keeps it: inline up to 24 bytes (a relation's,
@@ -4877,7 +4879,7 @@ impl TxnState {
                 self.xact_locks.push(holder);
             }
         }
-        let kh = locks::KeyHolder { holder, xid, token, row, row_key: row_key.map(<[u8]>::to_vec) };
+        let kh = locks::KeyHolder { holder, xid, token, row, stored: None, row_key: row_key.map(<[u8]>::to_vec) };
         self.table_used = true;
         self.db.locks.set_key_holder(key, self.id, kh);
     }
@@ -4903,7 +4905,7 @@ impl TxnState {
                 self.xact_locks.push(holder);
             }
         }
-        let kh = locks::KeyHolder { holder, xid, token, row: Some(row), row_key: Some(row_key.to_vec()) };
+        let kh = locks::KeyHolder { holder, xid, token, row: Some(row), stored: None, row_key: Some(row_key.to_vec()) };
         self.table_used = true;
         self.db.locks.add_excl_entry(con, &key, row_key, self.id, kh);
         Ok(())
@@ -4915,10 +4917,10 @@ impl TxnState {
         self.db.locks.settle_excl_entry(con, &locks::excl_entry_key(con, row_key));
     }
 
-    /// The entries of exclusion constraint `con` other backends are writing: (row key,
+    /// The entries of exclusion constraint `con` other transactions are writing: (row key,
     /// writer).
     pub fn exclusion_entries(&self, con: u32) -> Vec<(Vec<u8>, locks::KeyHolder)> {
-        self.db.locks.excl_entries(con, self.lock_proc())
+        self.db.locks.excl_entries(con, self.id)
     }
 
     /// Wait for the writer of an in-progress index entry: its speculative insertion to

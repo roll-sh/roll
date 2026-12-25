@@ -213,7 +213,7 @@ impl Lazy {
     /// scanning back and forth); a query that writes runs to completion at the first fetch
     /// instead.
     pub fn for_cursor(mut self, ctx: &ExecCtx, scroll: bool) -> Result<Lazy> {
-        if self.plan.writes() {
+        if self.plan.modifies() {
             self.fill = true;
         } else if scroll {
             let (plan, exprs) = match split_target(&self.plan) {
@@ -2155,7 +2155,7 @@ pub fn spi_cursor_stmt(
             let types: Vec<_> = params.iter().map(|p| p.1.clone()).collect();
             let bind = |ctx: &ExecCtx| crate::sql::binder::Binder::new(ctx, types.clone()).bind_statement(q);
             let bq = crate::sql::binder::perms::locked(ctx, bind(ctx)?, |b| &b.perms, bind)?;
-            if bq.plan.writes() {
+            if bq.plan.modifies() {
                 return Err(Error::new(
                     code::FEATURE_NOT_SUPPORTED,
                     "DECLARE CURSOR must not contain data-modifying statements in WITH",

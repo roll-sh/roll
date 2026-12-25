@@ -2,6 +2,7 @@
 //! function (a user one or a built-in like int4eq).
 
 use super::Ddl;
+use super::rights::Done;
 use crate::catalog::Operator;
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{self, inner, names};
@@ -90,20 +91,7 @@ impl Ddl<'_, '_> {
                     && same(&f.args.iter().map(|a| a.1.clone()).collect::<Vec<_>>())
             })
         }) {
-            if !self.is_superuser() {
-                let (p, _) = self.cat.obj_mask(
-                    crate::catalog::acl::ObjKind::Function,
-                    f.oid,
-                    self.me(),
-                    self.db_owner(),
-                );
-                if p & crate::catalog::acl::EXECUTE == 0 {
-                    return Err(Error::new(
-                        code::INSUFFICIENT_PRIVILEGE,
-                        format!("permission denied for function {}", f.name),
-                    ));
-                }
-            }
+            self.require_execute(f.oid, &f.name)?;
             return Ok((f.oid, f.ret.clone()));
         }
         let builtin = parts.len() == 1 || parts.len() == 2 && parts[0] == "pg_catalog";
@@ -779,38 +767,19 @@ impl Ddl<'_, '_> {
         Ok(TAG.into())
     }
 
-    pub(super) fn operator_owner(&mut self, owa: &pb::ObjectWithArgs, new: u32) -> Result<()> {
-        let Some(o) = self.operator_object(owa, false)? else {
-            return Ok(());
-        };
-        if o.owner != new {
-            self.require_owner(o.owner, "operator", &o.name)?;
-            self.check_new_owner(new, Some(o.schema))?;
-            self.cat.operators.insert(
-                o.oid,
-                Arc::new(Operator {
-                    owner: new,
-                    ..(*o).clone()
-                }),
-            );
-        }
-        Ok(())
-    }
-
     pub(super) fn operator_set_schema(
         &mut self,
         owa: &pb::ObjectWithArgs,
         schema: &str,
-    ) -> Result<()> {
+    ) -> Result<Done> {
+        const TAG: &str = "ALTER OPERATOR";
         let Some(o) = self.operator_object(owa, false)? else {
-            return Ok(());
+            return Ok(Done::unchanged(TAG));
         };
-        self.require_owner(o.owner, "operator", &o.name)?;
-        let sc = self.cat.schema_oid(schema)?;
-        if sc == o.schema {
-            return Ok(());
-        }
-        self.require_schema_create(sc)?;
+        let owns = |d: &Self| d.require_owner(o.owner, "operator", &o.name);
+        let Some((sc, may)) = self.may_move(o.schema, schema, owns)? else {
+            return Ok(Done::unchanged(TAG));
+        };
         if self
             .cat
             .find_operator(&[sc], &o.name, o.left.as_ref(), &o.right)
@@ -834,6 +803,6 @@ impl Ddl<'_, '_> {
                 ..(*o).clone()
             }),
         );
-        Ok(())
+        Ok(may.done(TAG))
     }
 }

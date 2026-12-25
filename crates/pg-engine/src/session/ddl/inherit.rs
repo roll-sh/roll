@@ -831,14 +831,15 @@ impl Ddl<'_, '_> {
             {
                 // (find_all_inheritors leaves out a partition pending detach, and what is below it.)
                 for oid in self.cat.inheritors(t.oid).into_iter().skip(1) {
-                    let Some(child) = self.cat.table(oid).map(|c| (**c).clone()) else {
+                    let Some(child) = self.cat.table(oid).cloned() else {
                         continue;
                     };
                     if child.column_index(&cmd.name).is_none() || self.below_pending_detach(oid, t.oid) {
                         continue;
                     }
+                    let child = self.mine(&child)?;
                     let child = self.alter_cmd(child, cmd)?;
-                    self.cat.put_table(child);
+                    self.cat.put_table(child.into_table());
                 }
             }
             A::AtSetNotNull if recurse => {
@@ -940,7 +941,8 @@ impl Ddl<'_, '_> {
                         continue;
                     };
                     if child.constraints.iter().any(|c| c.name == cmd.name) {
-                        let child = self.alter_cmd(child, cmd)?;
+                        // (QueueCheckConstraintValidation asks nobody: only the rows are read.)
+                        let child = self.alter_cmd_unasked(child, cmd)?;
                         self.cat.put_table(child);
                     }
                 }
@@ -989,9 +991,10 @@ impl Ddl<'_, '_> {
         let child_oids: Vec<u32> = self.cat.children(parent.oid).iter().copied().filter(|c| !self.pending_detach(*c)).collect();
         for coid in child_oids {
             // (As it is now: a diamond's child may have got the column on the way.)
-            let Some(mut child) = self.cat.table(coid).map(|t| Table::clone(t)) else {
+            let Some(child) = self.cat.table(coid).cloned() else {
                 continue;
             };
+            let mut child = self.mine(&child)?;
             if let Some(i) = child.column_index(&pcol.name) {
                 if child.columns[i].ty != pcol.ty || child.columns[i].domain != pcol.domain {
                     return Err(Error::new(
@@ -1011,7 +1014,7 @@ impl Ddl<'_, '_> {
                 // it has).
                 for pc in new_cons.iter().filter(|c| matches!(c.kind, ConstraintKind::Check { .. })) {
                     let ConstraintKind::Check { expr, .. } = &pc.kind else { continue };
-                    let tc = Arc::new(child.clone());
+                    let tc = Arc::new(Table::clone(&child));
                     let same = child.constraints.iter().find(|c| c.name == pc.name).is_some_and(|c| {
                         matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if self.same_check(&tc, e, expr))
                     });
@@ -1036,7 +1039,7 @@ impl Ddl<'_, '_> {
                     c.islocal = false;
                     child.constraints.push(c);
                 }
-                self.cat.put_table(child);
+                self.cat.put_table(child.into_table());
                 continue;
             }
             let old = child.clone();
@@ -1058,12 +1061,12 @@ impl Ddl<'_, '_> {
                     _ => false,
                 });
                 if let Some(p) = from {
-                    c.name = p.name.clone();
+                    c.name.clone_from(&p.name);
                 }
                 c.inhcount = 1;
                 c.islocal = false;
             }
-            self.cat.put_table(child.clone());
+            self.cat.put_table(Table::clone(&child));
             if !self.cat.children(child.oid).is_empty() {
                 self.add_column_children(&old, &child, &ccmd)?;
             }
@@ -1112,9 +1115,10 @@ impl Ddl<'_, '_> {
         let kids: Vec<u32> = self.child_tables(parent).iter().map(|c| c.oid).collect();
         for oid in kids {
             // Fresh: an earlier child's recursion may have reached it (multiple inheritance).
-            let Some(mut child) = self.cat.table(oid).map(|c| (**c).clone()) else {
+            let Some(child) = self.cat.table(oid).cloned() else {
                 continue;
             };
+            let mut child = self.mine(&child)?;
             let Some(i) = child.column_index(col) else {
                 continue;
             };
@@ -1133,7 +1137,7 @@ impl Ddl<'_, '_> {
                     });
                 }
                 c.inhcount += 1;
-                self.cat.put_table(child);
+                self.cat.put_table(child.into_table());
                 continue;
             }
             if valid {
@@ -1151,7 +1155,7 @@ impl Ddl<'_, '_> {
             c.validated = valid;
             child.constraints.push(c);
             let oid = child.oid;
-            self.cat.put_table(child);
+            self.cat.put_table(child.into_table());
             self.not_null_children_valid(oid, col, name, valid, hint)?;
         }
         Ok(())
@@ -1162,8 +1166,10 @@ impl Ddl<'_, '_> {
         let ConstraintKind::Check { expr, .. } = &con.kind else {
             return Ok(());
         };
-        for mut child in self.child_tables(parent) {
-            let tc = Arc::new(child.clone());
+        for child in self.child_tables(parent) {
+            let mut child = self.mine(&child)?;
+            let tc = Arc::new(Table::clone(&child));
+            let partition = child.partbound.is_some();
             let same = child.constraints.iter().find(|c| c.name == con.name).is_some_and(|c| {
                 matches!(&c.kind, ConstraintKind::Check { expr: e, .. } if self.same_check(&tc, e, expr))
             });
@@ -1185,7 +1191,7 @@ impl Ddl<'_, '_> {
                                 code::INVALID_OBJECT_DEFINITION,
                                 format!(
                                     "constraint \"{}\" conflicts with {what} constraint on relation \"{}\"",
-                                    con.name, child.name
+                                    con.name, tc.name
                                 ),
                             ));
                         }
@@ -1195,11 +1201,11 @@ impl Ddl<'_, '_> {
                         ));
                         c.inhcount += 1;
                         // A partition's constraint is inherited once and never local.
-                        if child.partbound.is_some() {
+                        if partition {
                             c.inhcount = 1;
                             c.islocal = false;
                         }
-                        self.cat.put_table(child);
+                        self.cat.put_table(child.into_table());
                         continue;
                     }
                     _ => {
@@ -1207,7 +1213,7 @@ impl Ddl<'_, '_> {
                             code::DUPLICATE_OBJECT,
                             format!(
                                 "constraint \"{}\" for relation \"{}\" already exists",
-                                con.name, child.name
+                                con.name, tc.name
                             ),
                         ));
                     }
@@ -1228,7 +1234,7 @@ impl Ddl<'_, '_> {
             c.islocal = false;
             child.constraints.push(c);
             let oid = child.oid;
-            self.cat.put_table(child);
+            self.cat.put_table(child.into_table());
             self.check_children(oid, con)?;
         }
         Ok(())
@@ -1257,14 +1263,13 @@ impl Ddl<'_, '_> {
             };
             if recurse && child.constraints[i].inhcount == 1 && !child.constraints[i].islocal {
                 // (dropconstraint_internal checks a child it drops from, when recursing.)
-                let kind = if child.is_foreign() { "foreign table" } else { "table" };
-                self.require_owner(child.owner, kind, &child.name)?;
+                let mut child = self.mine(&child)?;
                 if let ConstraintKind::NotNull { column } = child.constraints[i].kind {
                     child.columns[column].not_null = false;
                 }
-                let child = self.drop_constraint(child, name, false, cascade)?;
+                let child = child.change(|t| self.drop_constraint(t, name, false, cascade))?;
                 let oid = child.oid;
-                self.cat.put_table(child);
+                self.cat.put_table(child.into_table());
                 self.drop_constraint_children(oid, name, true, cascade)?;
                 continue;
             }

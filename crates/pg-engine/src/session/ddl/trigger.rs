@@ -1,6 +1,7 @@
 //! CREATE / DROP / ALTER TRIGGER.
 
 use super::Ddl;
+use super::rights::{Done, Droppable};
 use crate::catalog::{Relation, Table, Trigger, trigger_type as tt};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{self, inner, names};
@@ -224,6 +225,22 @@ impl Ddl<'_, '_> {
             }
             None => None,
         };
+        // FROM: the table a constraint trigger's constraint refers to.
+        let constr_rel = match &s.constrrel {
+            Some(rv) if s.isconstraint => match self.open_rel_locked(rv, super::table::lockmode::ACCESS_SHARE)? {
+                Some(r) => {
+                    self.require_rel_priv(r.oid(), crate::catalog::acl::TRIGGER, false)?;
+                    r.oid()
+                }
+                None => {
+                    return Err(crate::catalog::no_such_relation(
+                        Self::rv_schema(rv),
+                        &rv.relname,
+                    ));
+                }
+            },
+            _ => 0,
+        };
         // The function: no declared arguments, returns trigger.
         let parts = names(&s.funcname);
         let fname = parts.last().cloned().unwrap_or_default();
@@ -261,20 +278,7 @@ impl Ddl<'_, '_> {
                     format!("function {}() does not exist", parts.join(".")),
                 )
             })?;
-        if !self.is_superuser() {
-            let (p, _) = self.cat.obj_mask(
-                crate::catalog::acl::ObjKind::Function,
-                func.oid,
-                self.me(),
-                self.db_owner(),
-            );
-            if p & crate::catalog::acl::EXECUTE == 0 {
-                return Err(Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("permission denied for function {}", func.name),
-                ));
-            }
-        }
+        self.require_execute(func.oid, &parts.join("."))?;
         if func.ret != DataType::Trigger {
             return Err(Error::new(
                 code::INVALID_OBJECT_DEFINITION,
@@ -357,19 +361,6 @@ impl Ddl<'_, '_> {
             }
             None => self.cat.alloc_oid(),
         };
-        // FROM: the table a constraint trigger's constraint refers to.
-        let constr_rel = match &s.constrrel {
-            Some(rv) if s.isconstraint => match self.open_rel_locked(rv, super::table::lockmode::ACCESS_SHARE)? {
-                Some(r) => r.oid(),
-                None => {
-                    return Err(crate::catalog::no_such_relation(
-                        Self::rv_schema(rv),
-                        &rv.relname,
-                    ));
-                }
-            },
-            _ => 0,
-        };
         let con_oid = if s.isconstraint {
             self.cat.alloc_oid()
         } else {
@@ -424,6 +415,9 @@ impl Ddl<'_, '_> {
         part: &Table,
         replace: bool,
     ) -> Result<()> {
+        // (CreateTriggerFiringOn runs for each partition, with the function's oid alone: no name in the error.)
+        self.require_rel_priv(part.oid, crate::catalog::acl::TRIGGER, false)?;
+        self.require_execute(trig.function, "")?;
         let oid = match self
             .cat
             .triggers
@@ -523,7 +517,7 @@ impl Ddl<'_, '_> {
         &mut self,
         parts: &[String],
         missing_ok: bool,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<Droppable>> {
         let (name, rel) = (
             parts.last().cloned().unwrap_or_default(),
             &parts[..parts.len().saturating_sub(1)],
@@ -551,21 +545,14 @@ impl Ddl<'_, '_> {
             .cloned()
         {
             Some(x) => {
-                // RemoveObjects' check_object_ownership: owner of the table (or its schema).
-                if self
-                    .require_owner_or_schema(t.owner, t.schema, "relation", &t.name)
-                    .is_err()
-                {
-                    return Err(Error::new(
-                        code::INSUFFICIENT_PRIVILEGE,
-                        format!("must be owner of relation {}", t.name),
-                    ));
-                }
-                Ok(Some(x.oid))
+                // (RemoveObjects: a trigger has no schema of its own, whose owner could drop it.)
+                let may = self.require_owner(t.owner, "relation", &t.name)?;
+                Ok(Some(may.drops(crate::catalog::depend::TRIGGER, x.oid)))
             }
             None if missing_ok => {
                 self.notice(format!(
-                    "trigger \"{name}\" for relation \"{table}\" does not exist, skipping"
+                    "trigger \"{name}\" for relation \"{}\" does not exist, skipping",
+                    rel.join(".")
                 ));
                 Ok(None)
             }
@@ -577,7 +564,7 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER TRIGGER name ON table RENAME TO new.
-    pub(super) fn rename_trigger(&mut self, s: &pb::RenameStmt) -> Result<String> {
+    pub(super) fn rename_trigger(&mut self, s: &pb::RenameStmt) -> Result<Done> {
         let rv = s
             .relation
             .as_ref()
@@ -585,9 +572,10 @@ impl Ddl<'_, '_> {
         const AEL: i32 = super::table::lockmode::ACCESS_EXCLUSIVE;
         let found = self.open_locked(rv, |_| AEL, |d, r| {
             let t = d.as_table(rv, Some(r.clone()))?;
-            d.require_owner(t.owner, "table", &t.name)
+            d.require_owner(t.owner, "table", &t.name).map(drop)
         })?;
         let t = self.as_table(rv, found)?;
+        let may = self.require_owner(t.owner, "table", &t.name)?;
         // (renametrig: the partitions' clones are renamed with it.)
         if t.partkey.is_some() {
             self.lock_inheritors(t.oid, AEL)?;
@@ -628,7 +616,7 @@ impl Ddl<'_, '_> {
         }
         self.rename_trigger_tree(&trig, &s.newname)?;
         self.save()?;
-        Ok("ALTER TRIGGER".into())
+        Ok(may.done("ALTER TRIGGER"))
     }
 
     fn rename_trigger_tree(&mut self, trig: &Trigger, new: &str) -> Result<()> {

@@ -357,13 +357,13 @@ fn open_append(inputs: &[Arc<Plan>], inh: bool, ctx: &ExecCtx) -> BoxNode {
     let dml = inh && inputs.first().is_some_and(|p| matches!(&**p, Plan::Update(_) | Plan::Delete(_)));
     // (A UNION ALL's members that are partitions are pruned too: make_partition_pruneinfo
     // for an appendrel of several partitioned tables.)
-    let inputs = if (inh && !dml) || (!inh && !inputs.iter().any(|p| p.writes())) {
+    let inputs = if (inh && !dml) || (!inh && !inputs.iter().any(|p| p.modifies())) {
         runtime_pruned(inputs, crate::sql::binder::partition::Known::Exec, ctx)
     } else {
         inputs.to_vec()
     };
     // The statements a rule made of one: separate commands.
-    let commands = !inh && inputs.iter().any(|p| p.writes());
+    let commands = !inh && inputs.iter().any(|p| p.modifies());
     // (Async Foreign Scans: the synchronous members' rows come first.)
     let (inputs, first_async) = if dml || commands { (inputs, None) } else { crate::ext::postgres_fdw::scan::async_order(inputs, ctx) };
     Box::new(AppendNode {
@@ -466,19 +466,30 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             ncols,
             coll,
             scan,
+            row,
         } => {
             let vals = eval_all(args, &[], ctx)?;
             let _frame = scan.then(|| crate::stack::FnFrame::hold(crate::stack::PG_FUNCSCAN_FRAME));
-            let rows = if func.strict && vals.iter().any(Value::is_null) {
+            let mut rows = if func.strict && vals.iter().any(Value::is_null) {
                 // STRICT: NULL in → NULL out, without running the body.
                 if func.returns_set {
                     Vec::new()
                 } else {
-                    vec![vec![Value::Null; *ncols]]
+                    vec![Vec::new()]
                 }
             } else {
                 crate::plpgsql::call_function_coll(ctx, func, vals, coll.as_deref())?
             };
+            // (An empty row: a NULL result.)
+            use crate::sql::plan::CallRow;
+            match row {
+                CallRow::Value => rows.iter_mut().for_each(|r| {
+                    let v = if r.is_empty() { Value::Null } else { Value::Record(Arc::new(std::mem::take(r))) };
+                    *r = vec![v];
+                }),
+                CallRow::OrNone => rows.retain(|r| !r.is_empty()),
+                CallRow::Columns => rows.iter_mut().filter(|r| r.is_empty()).for_each(|r| r.resize(*ncols, Value::Null)),
+            }
             Box::new(VecNode::new(rows))
         }
         // (A subquery read by one of its sorted paths: its rows in that path's order, as
@@ -506,7 +517,20 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             volatile,
             scan,
             custom,
+            definer,
         } => {
+            // STRICT: over a NULL a function in FROM isn't called. (A select list's call has seen to
+            // it.)
+            if let Some(c) = custom
+                && c.func.strict
+                && matches!(c.place, crate::sql::plan::SqlFnPlace::From { .. } | crate::sql::plan::SqlFnPlace::FromCols { .. })
+                && crate::plpgsql::sql_fn_args(ctx, c)?.iter().any(Value::is_null)
+            {
+                return Ok(Box::new(VecNode::new(Vec::new())));
+            }
+            // (The statement is planned, its relations locked and its privileges checked as its owner, the
+            // second time too; its arguments are values already.)
+            let as_owner = crate::plpgsql::DefinerGuard::of(ctx, *definer);
             let pg_frame = sql_fn_frame(*scan);
             // auto_explain.log_nested_statements: the statement is an executor run of its
             // own in PostgreSQL (fmgr_sql's), its plan logged when it ends.
@@ -580,7 +604,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             if let Some(outer) = outer_instr {
                 *ctx.instr.borrow_mut() = outer;
             }
+            drop(as_owner);
             let input = opened?;
+            let whole = ran.as_ref().is_some_and(|p| p.modifies());
             let explain = match (explain.take(), ran) {
                 (Some((run, instr)), Some(plan)) => {
                     let params = custom.as_ref().map_or_else(Vec::new, |c| {
@@ -607,6 +633,9 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 snap,
                 pg_frame,
                 explain,
+                definer: *definer,
+                whole,
+                rest: None,
             })
         }
         // create_gating_plan: the quals that read no column of the row (pseudoconstant) run
@@ -891,7 +920,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             with_ties: with_ties.clone(),
             state: None,
             last: None,
-            drain: input.writes(),
+            drain: input.modifies(),
         }),
         // (Rows a nondeterministic collation finds equal: never a Unique comparing bytes.)
         Plan::Distinct { input, on, hashed, nondet, .. } => {
@@ -1069,7 +1098,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             let mut dml = Vec::new();
             for (id, p) in ctes {
                 ctx.cte_plans.borrow_mut().insert(*id, Rc::new(crate::sql::explain::CtePlan::of(p)));
-                let state = if p.writes() {
+                let state = if p.modifies() {
                     let st = Rc::new(RefCell::new(CteState {
                         node: None,
                         store: CteState::store(p, ctx),
@@ -4154,6 +4183,12 @@ pub fn start_srf(call: &SrfCall, row: &[Value], scan: bool, ctx: &ExecCtx) -> Re
                 Err(_) => true,
             },
         };
+        // (A CREATE FUNCTION one that isn't SETOF: `user_from_function` joined its row to one.)
+        if let Some(Plan::Join { kind: JoinKind::Left, left, .. }) = call.body.as_deref()
+            && matches!(**left, Plan::One)
+        {
+            return Ok(Box::new(std::iter::once(Ok(vec![Value::Null; call.ncols]))));
+        }
         if retset || call.body.is_some() {
             return Ok(Box::new(std::iter::empty()));
         }
@@ -6091,7 +6126,7 @@ fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
     let Plan::Distinct { input: below, on: None, nondet, .. } = &**input else { return None };
     let types = row_types(below);
     // (Values a nondeterministic collation finds equal differ as much as `1.0` and `1.00`.)
-    if (nondet.is_empty() && types.iter().all(equal_is_identical)) || !crate::sql::explain::sort_is_unique(plan, ctx) {
+    if (nondet.is_empty() && types.iter().all(equal_is_identical)) || !super::pghash::sort_is_unique(plan, ctx) {
         return None;
     }
     let mut all = keys.clone();
@@ -6585,7 +6620,7 @@ impl Node for DistinctNode {
             // one kept is the first of its run in that order, so all rows are sorted first.)
             // (Over the ORDER BY's own Sort: in its order, whatever an estimate of the DISTINCT
             // alone makes of it.)
-            } else if let Some(cols) = if matches!(&*input, Plan::Sort { .. }) { Some(Vec::new()) } else { crate::sql::explain::distinct_order(&plan, ctx) } {
+            } else if let Some(cols) = if matches!(&*input, Plan::Sort { .. }) { Some(Vec::new()) } else { super::pghash::distinct_order(&plan, ctx) } {
                 let ties = !self.nondet.is_empty() || row_types(&input).iter().any(|t| !equal_is_identical(t));
                 let mut seen: HashMap<Row, ()> = HashMap::default();
                 let mut out: Vec<Row> = Vec::new();
@@ -6692,7 +6727,7 @@ impl UniqueNode {
         let noted = ctx.agg_estimates.borrow().get(&(Arc::as_ptr(plan) as usize)).cloned();
         let cols = match noted.as_ref().and_then(|e| e.sorted.as_ref()) {
             Some(s) => s.iter().map(|k| k.0).collect(),
-            None => match crate::sql::explain::distinct_order(plan, ctx) {
+            None => match super::pghash::distinct_order(plan, ctx) {
                 Some(cols) => cols,
                 None => return Ok(None),
             },
@@ -6730,14 +6765,7 @@ impl UniqueNode {
         let below = match &noted {
             Some(e) if e.incr > 0 => Some(e.incr),
             Some(e) => e.presort.as_ref().map(|_| 0),
-            None => {
-                let e = crate::sql::explain::estimate(plan, ctx);
-                match e.input_type {
-                    "Sort" => Some(0),
-                    "Incremental Sort" => Some(e.input_presorted),
-                    _ => None,
-                }
-            }
+            None => super::pghash::distinct_sort(plan, ctx),
         };
         let counted = ctx.instrumented().then(|| shown_key(input));
         let early = noted.as_ref().is_some_and(|e| e.under_limit);
@@ -6939,7 +6967,7 @@ impl SortedSetOpNode {
     #[inline(never)]
     fn start(&mut self, ctx: &ExecCtx) -> Result<()> {
         let (mut first, mut second) = (self.first.take().unwrap(), self.second.take().unwrap());
-        self.swapped = self.kind == SetOpKind::Intersect && crate::sql::explain::setop_shape(&first, &second, true, ctx).0;
+        self.swapped = self.kind == SetOpKind::Intersect && super::pghash::setop_shape(&first, &second, true, ctx).0;
         if self.swapped {
             std::mem::swap(&mut first, &mut second);
         }
@@ -7359,7 +7387,7 @@ impl SetOpNode {
     fn hashed_groups(&self, first: &Arc<Plan>, second: &Arc<Plan>, ctx: &ExecCtx) -> Result<Vec<(Row, usize)>> {
         let colls = self.key_norms(ctx);
         let key = |r: &Row| -> Row { super::agg::group_key(r, &colls) };
-        let est = crate::sql::explain::setop_shape(&self.left, &self.right, self.kind == SetOpKind::Intersect, ctx).1;
+        let est = super::pghash::setop_shape(&self.left, &self.right, self.kind == SetOpKind::Intersect, ctx).1;
         let mut table = HashedSetOp::new(est, ctx);
         let mut n = 0usize;
         super::for_rows(first, ctx, |node| {
@@ -7429,7 +7457,7 @@ impl SetOpNode {
             // generate_nonunion_paths) being empty, the other one is never read (nor what
             // evaluating it would raise).
             let swapped = self.kind == SetOpKind::Intersect
-                && crate::sql::explain::setop_shape(&self.left, &self.right, true, ctx).0;
+                && super::pghash::setop_shape(&self.left, &self.right, true, ctx).0;
             let (first, second) = if swapped { (&self.right, &self.left) } else { (&self.left, &self.right) };
             // (What `SortedSetOpNode` leaves to this node, composites and a SQL function's
             // statement: a hashed one's inputs are read into its table as they come.)
@@ -7511,7 +7539,7 @@ impl SetOpNode {
                 // read first, in its Sort's order.)
                 if let (Some(o), Some(plan), true) = (self.order(ctx), self.plan.as_ref(), self.ties_differ()) {
                     let intersect = self.kind == SetOpKind::Intersect;
-                    let swapped = intersect && crate::sql::explain::setop_shape(&self.left, &self.right, true, ctx).0;
+                    let swapped = intersect && super::pghash::setop_shape(&self.left, &self.right, true, ctx).0;
                     let (first, second) = if swapped { (right, left) } else { (left, right) };
                     let order = super::setop_sorted::Order::new(&o.cols, &self.col_types(), plan, ctx);
                     let mut second = second.into_iter();
@@ -7579,7 +7607,7 @@ impl SetOpNode {
         ctx: &ExecCtx,
     ) -> Result<Vec<Row>> {
         let intersect = self.kind == SetOpKind::Intersect;
-        let (swapped, est) = crate::sql::explain::setop_shape(&self.left, &self.right, intersect, ctx);
+        let (swapped, est) = super::pghash::setop_shape(&self.left, &self.right, intersect, ctx);
         let (left, right, lplan) = if swapped {
             (right, left, &self.right)
         } else {
@@ -11781,6 +11809,12 @@ struct ContextNode {
     pg_frame: usize,
     /// auto_explain's nested statement, logged when its rows are done.
     explain: Option<Box<NestedExplain>>,
+    definer: Option<u32>,
+    /// The statement writes: it runs to its end once its first row is asked for (init_execution_state's
+    /// lazyEval, of a SELECT only).
+    whole: bool,
+    /// Its rows not given yet, once it ran.
+    rest: Option<std::vec::IntoIter<Row>>,
 }
 
 struct NestedExplain {
@@ -11816,6 +11850,24 @@ fn sql_fn_frame(scan: bool) -> usize {
 
 impl Node for ContextNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        if !self.whole {
+            return self.step(ctx);
+        }
+        if self.rest.is_none() {
+            let mut all = Vec::new();
+            while let Some(r) = self.step(ctx)? {
+                all.push(r);
+            }
+            self.rest = Some(all.into_iter());
+        }
+        Ok(self.rest.as_mut().and_then(Iterator::next))
+    }
+}
+
+impl ContextNode {
+    /// The next row of the function's statement, run as the function.
+    fn step(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let _as_owner = crate::plpgsql::DefinerGuard::of(ctx, self.definer);
         let input = &mut self.input;
         let frame = &self.frame;
         let pg_frame = self.pg_frame;

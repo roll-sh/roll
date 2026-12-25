@@ -44,14 +44,9 @@ pub trait Cluster: Send + Sync {
     fn command_line(&self) -> Vec<(String, String)> {
         Vec::new()
     }
-    fn drop_database(
-        &self,
-        name: &str,
-        if_exists: bool,
-        force: bool,
-        current: &str,
-    ) -> Result<bool>;
-    fn rename_database(&self, from: &str, to: &str) -> Result<()>;
+    /// (Both take the database the caller's rights were checked on: another may have its name by now.)
+    fn drop_database(&self, oid: u32, force: bool, current: u32) -> Result<()>;
+    fn rename_database(&self, oid: u32, to: &str) -> Result<()>;
     /// Microseconds since 2000-01-01 when the server started.
     fn start_time(&self) -> i64;
     fn database_size(&self, name: &str) -> Option<i64>;
@@ -325,10 +320,10 @@ impl Cluster for SingleCluster {
     ) -> Result<()> {
         Err(crate::error::unsupported("CREATE DATABASE"))
     }
-    fn drop_database(&self, _: &str, _: bool, _: bool, _: &str) -> Result<bool> {
+    fn drop_database(&self, _: u32, _: bool, _: u32) -> Result<()> {
         Err(crate::error::unsupported("DROP DATABASE"))
     }
-    fn rename_database(&self, _: &str, _: &str) -> Result<()> {
+    fn rename_database(&self, _: u32, _: &str) -> Result<()> {
         Err(crate::error::unsupported("ALTER DATABASE RENAME"))
     }
     fn start_time(&self) -> i64 {
@@ -461,6 +456,8 @@ pub struct SessionState {
     pub copy_progress: RefCell<Option<CopyProgress>>,
     /// Owners of the SECURITY DEFINER functions running (innermost last): the current user.
     pub definer: RefCell<Vec<u32>>,
+    /// See `acting_for_key`.
+    pub rls_unforced: Cell<bool>,
     /// `shared_search_path`'s last answer, with what decided it: the database's catalog
     /// generation, the settings' generation and the innermost SECURITY DEFINER owner.
     path_memo: RefCell<Option<(PathKey, crate::catalog::names::SearchPath)>>,
@@ -627,6 +624,7 @@ impl SessionState {
             copy_progress: RefCell::new(None),
             portal_seq: Cell::new(0),
             definer: RefCell::new(Vec::new()),
+            rls_unforced: Cell::new(false),
             path_memo: RefCell::new(None),
             sro: Cell::new(0),
             frames: RefCell::new(Vec::new()),
@@ -706,6 +704,7 @@ impl SessionState {
     /// use, the COPY's progress).
     pub(crate) fn clear_running(&self) {
         self.definer.borrow_mut().clear();
+        self.rls_unforced.set(false);
         self.sro.set(0);
         self.settings.borrow_mut().clear_restricted();
         self.frames.borrow_mut().clear();
@@ -722,6 +721,7 @@ impl SessionState {
         let mut out = Vec::new();
         for (name, set) in [
             ("definer", !self.definer.borrow().is_empty()),
+            ("rls_unforced", self.rls_unforced.get()),
             ("sro", self.sro.get() != 0),
             ("frames", !self.frames.borrow().is_empty()),
             ("in_use", !self.in_use.borrow().is_empty()),
@@ -770,6 +770,26 @@ impl SessionState {
         }
         let role = self.settings.borrow().acting_as(super::identity::Identity::Role);
         role.unwrap_or_else(|| self.session_role(cat))
+    }
+
+    /// The current user is `role` until the guard goes (SetUserIdAndSecContext with
+    /// SECURITY_LOCAL_USERID_CHANGE).
+    pub fn acting(&self, role: u32) -> Acting<'_> {
+        self.definer.borrow_mut().push(role);
+        Acting { state: self, unforced: self.rls_unforced.get() }
+    }
+
+    /// `acting` for a foreign key's query (SECURITY_NOFORCE_RLS besides): FORCE ROW LEVEL SECURITY doesn't keep
+    /// the owner from their rows, in what the query runs either.
+    pub fn acting_for_key(&self, role: u32) -> Acting<'_> {
+        let acting = self.acting(role);
+        self.rls_unforced.set(true);
+        acting
+    }
+
+    /// Whether a table's policies are its owner's too.
+    pub fn forces_rls(&self, t: &crate::catalog::Table) -> bool {
+        t.rls_force && !self.rls_unforced.get()
     }
 
     /// The current database's owner.
@@ -998,6 +1018,23 @@ impl Drop for SessionState {
             r.origins.backend_exit(self.pid);
         }
         crate::exec::pgstat::session_ends(self);
+    }
+}
+
+/// See `SessionState::acting`.
+pub struct Acting<'a> {
+    state: &'a SessionState,
+    /// `rls_unforced` as it was.
+    unforced: bool,
+}
+
+impl Drop for Acting<'_> {
+    fn drop(&mut self) {
+        self.state.rls_unforced.set(self.unforced);
+        // (Borrowed only when a panic unwinds; `clear_running` clears it then.)
+        if let Ok(mut d) = self.state.definer.try_borrow_mut() {
+            d.pop();
+        }
     }
 }
 

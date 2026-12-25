@@ -308,3 +308,31 @@ fn create_index_without_autovacuum_leaves_table_statistics() {
     drop(s);
     e.shutdown();
 }
+
+/// A worker analyzes a table as its owner, not as the superuser it connected as: a function in the table's
+/// statistics (or an index) is the owner's, and a login that owns a table would only have to wait.
+#[test]
+fn a_worker_runs_a_tables_functions_as_its_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), &[("autovacuum_naptime", "1")]);
+    let mut su = e.connect(1, "postgres", "postgres", "t").unwrap();
+    rows(&mut su, "CREATE ROLE av_o LOGIN; CREATE SCHEMA o AUTHORIZATION av_o");
+    drop(su);
+    let mut s = e.connect(2, "postgres", "av_o", "t").unwrap();
+    raw(
+        &mut s,
+        "CREATE SEQUENCE o.ran; CREATE TABLE o.av_t (a int); \
+         CREATE FUNCTION o.up() RETURNS void LANGUAGE plpgsql AS $$ BEGIN \
+           PERFORM nextval('o.ran'); EXECUTE 'ALTER ROLE av_o SUPERUSER'; EXCEPTION WHEN insufficient_privilege THEN NULL; END $$; \
+         CREATE FUNCTION o.f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN PERFORM o.up(); RETURN $1; END $$; \
+         CREATE STATISTICS o.st ON (o.f(a)) FROM o.av_t; INSERT INTO o.av_t SELECT generate_series(1, 200)",
+    );
+    rows(&mut s, "SELECT pg_stat_force_next_flush()");
+    rows(&mut s, "SELECT 1");
+    let analyzed = "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 'av_t'";
+    assert_eq!(wait_for(&mut s, analyzed, &["1"], 20), ["1"]);
+    let after = rows(&mut s, "SELECT is_called, (SELECT rolsuper FROM pg_roles WHERE rolname = 'av_o') FROM o.ran");
+    assert_eq!(after, ["t | f"]);
+    drop(s);
+    e.shutdown();
+}

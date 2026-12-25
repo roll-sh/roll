@@ -1,0 +1,129 @@
+> CREATE TABLE t(id int, d int, t text, a text)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i%50, CASE WHEN i>100 THEN 'x' ELSE i::text END, 's' FROM generate_series(1,200) i
+-- INSERT 0 200
+
+> CREATE INDEX ON t(d)
+-- CREATE INDEX
+
+> CREATE FUNCTION pol(int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1<=100; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sdiv(int,int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT 10/($1-150)+$2 IS NOT NULL OR $1 IS NULL'
+-- CREATE FUNCTION
+
+> CREATE VIEW v1 WITH (security_barrier) AS SELECT * FROM t WHERE pol(id)
+-- CREATE VIEW
+
+> CREATE VIEW vn AS SELECT * FROM v1 WHERE id*2>0
+-- CREATE VIEW
+
+> CREATE VIEW vs AS SELECT * FROM v1 WHERE sdiv(id,d)
+-- CREATE VIEW
+
+> CREATE TABLE f(id int PRIMARY KEY, d int)
+-- CREATE TABLE
+
+> INSERT INTO f SELECT i,i FROM generate_series(1,40) i
+-- INSERT 0 40
+
+> CREATE TABLE rz AS SELECT * FROM t WHERE id>100
+-- SELECT 100
+
+> CREATE INDEX ON rz(d)
+-- CREATE INDEX
+
+> ALTER TABLE rz ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON rz USING (EXISTS (SELECT 1 FROM f WHERE id=1000))
+-- CREATE POLICY
+
+> CREATE TABLE rw AS SELECT * FROM t WHERE id>100
+-- SELECT 100
+
+> ALTER TABLE rw ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY p ON rw USING (current_user='nobody')
+-- CREATE POLICY
+
+> VACUUM ANALYZE
+-- VACUUM
+
+> CREATE ROLE a368_lk3
+-- CREATE ROLE
+
+> GRANT ALL ON t,f,rz,rw,v1,vn,vs TO a368_lk3
+-- GRANT
+
+> SET ROLE a368_lk3
+-- SET
+
+> EXPLAIN (COSTS OFF) UPDATE vs r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0 AND r.a<'t' AND (10/(r.id-150)<20 OR r.d<0)
+QUERY PLAN:text
+Update on t
+  ->  Hash Join
+        Hash Cond: (t.d = f.d)
+        Join Filter: (((t.t)::integer + f.id) > 0)
+        ->  Seq Scan on t
+              Filter: ((a < 't'::text) AND pol(id) AND ((((10 / (id - 150)) + d) IS NOT NULL) OR (id IS NULL)) AND (((10 / (id - 150)) < 20) OR (d < 0)))
+        ->  Hash
+              ->  Seq Scan on f
+-- EXPLAIN
+
+> UPDATE vs r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0 AND r.a<'t' AND (10/(r.id-150)<20 OR r.d<0)
+-- UPDATE 80
+
+> EXPLAIN (COSTS OFF) UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+QUERY PLAN:text
+Update on t
+  ->  Hash Join
+        Hash Cond: (t.d = f.d)
+        Join Filter: (((t.t)::integer + f.id) > 0)
+        ->  Seq Scan on t
+              Filter: (pol(id) AND ((id * 2) > 0))
+        ->  Hash
+              ->  Seq Scan on f
+-- EXPLAIN
+
+> UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+-- UPDATE 80
+
+> SELECT count(*) FROM f WHERE NOT EXISTS (SELECT 1 FROM rz r WHERE r.d=f.d AND r.t::int>0)
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM f WHERE NOT EXISTS (SELECT 1 FROM rw r WHERE r.d=f.d AND r.t::int>0)
+count:int8
+40
+-- SELECT 1
+
+> SELECT count(*) FROM f LEFT JOIN rw r ON r.d=f.d AND r.t::int>0
+count:int8
+40
+-- SELECT 1
+
+> UPDATE rz r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+-- UPDATE 0
+
+> UPDATE rw r SET a='x' FROM f WHERE r.d=f.d AND r.t::int>0
+-- UPDATE 0
+
+> DELETE FROM rw r USING f WHERE r.d=f.d AND r.t::int+f.id>0
+-- DELETE 0
+
+> UPDATE rw r SET a='x' WHERE r.t::int>0
+-- UPDATE 0
+
+> RESET ROLE
+-- RESET
+
+> DROP OWNED BY a368_lk3
+-- DROP OWNED
+
+> DROP ROLE a368_lk3
+-- DROP ROLE
+

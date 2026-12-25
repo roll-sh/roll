@@ -41,10 +41,12 @@ D=${3:?dir}; IREF=${4:?isolation reference port}
 docker image inspect "$IMG" >/dev/null 2>&1 || docker build -q -t "$IMG" "$(dirname "$0")/refimage" >/dev/null
 mkdir -p "$D/pgr" "$D/pgdump" "$D/iso"
 if [ ! -f "$D/pgr/src-repo/src/bin/pg_dump/t/002_pg_dump.pl" ]; then
-  rm -rf "$D/pgr/src-repo"
+  # (Made beside its place and moved there whole: a run stopped halfway leaves none that looks made.)
+  rm -rf "$D/pgr/src-repo" "$D/pgr/src-repo.part"
   git clone -q --depth 1 --filter=blob:none --sparse --branch REL_18_6 \
-    https://github.com/postgres/postgres.git "$D/pgr/src-repo"
-  git -C "$D/pgr/src-repo" sparse-checkout set src/test/regress src/bin/pg_dump
+    https://github.com/postgres/postgres.git "$D/pgr/src-repo.part"
+  git -C "$D/pgr/src-repo.part" sparse-checkout set src/test/regress src/bin/pg_dump
+  mv "$D/pgr/src-repo.part" "$D/pgr/src-repo"
 fi
 U=$(id -u):$(id -g)
 have() { docker inspect -f '{{.Name}}' "$1" >/dev/null 2>&1; }

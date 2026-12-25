@@ -216,6 +216,12 @@ pub fn excl_entry_key(con: u32, row: &[u8]) -> Vec<u8> {
     k
 }
 
+/// The constraint and row key of lock `key`, if it is an `excl_entry_key`.
+pub fn excl_entry_of(key: &[u8]) -> Option<(u32, &[u8])> {
+    let rest = key.strip_prefix(&prefixed(EXCL_ENTRY)[..])?;
+    Some((u32::from_be_bytes(*rest.first_chunk()?), &rest[4..]))
+}
+
 /// A logical replication parallel apply lock (LOCKTAG_APPLY_TRANSACTION) on remote
 /// transaction `xid` of subscription `sub`: `objid` 0 the leader's stream lock, 1 the
 /// parallel apply worker's transaction lock (applyparallelworker.c's PARALLEL_APPLY_LOCK_*).
@@ -261,6 +267,9 @@ pub struct KeyHolder {
     pub xid: u64,
     pub token: Option<u32>,
     pub row: Option<Arc<Vec<crate::types::Value>>>,
+    /// Of a prepared transaction's exclusion entry after a restart, in place of `row`: the row as stored,
+    /// whose key values a check works out.
+    pub stored: Option<bytes::Bytes>,
     /// The row's storage key (its heap tuple, which a wait for it names in its CONTEXT).
     pub row_key: Option<Vec<u8>>,
 }
@@ -410,13 +419,22 @@ fn describe(tag: &Tag, db: u32) -> String {
     }
 }
 
-/// One backend's exclusion constraint entries in progress (`State::excl`): (lock key, row
+/// One transaction's exclusion constraint entries in progress (`State::excl`): (lock key, row
 /// key, writer, its place among all entries), and the length at which its ended ones are dropped
 /// next.
 #[derive(Default)]
 struct ExclList {
     entries: Vec<(Vec<u8>, Vec<u8>, KeyHolder, u64)>,
     prune_at: usize,
+}
+
+/// Whether `owner`'s entry with lock `key` is still in progress: `owner` itself holds the lock, not a
+/// later writer of the row, and the subtransaction that made it wasn't rolled back. (An ended one is a
+/// wait that ends at once, again and again: a check spun on it for as long as another transaction
+/// wrote the row.)
+fn excl_alive(locks: &crate::exec::fasthash::HashMap<Vec<u8>, Entry>, owner: u64, key: &[u8], kh: &KeyHolder) -> bool {
+    let held = |k: &[u8]| locks.get(k).is_some_and(|e| e.holds.iter().any(|h| h.owner == owner));
+    held(key) && (kh.holder == owner || held(&xact_key(kh.holder)))
 }
 
 /// A granted hold: one owner's (a transaction's or a session's) hold of one mode.
@@ -640,9 +658,9 @@ struct State {
     /// Transactions' compact row and unique-key locks (`bulklocks`), by transaction: what
     /// `rows` and the unique keys of `locks` would otherwise hold for them.
     bulk: crate::exec::fasthash::HashMap<u64, BulkLocks>,
-    /// Exclusion constraints' entries in progress, by constraint and writing backend: their
-    /// lock (`EXCL_ENTRY`), row key and writer. An entry whose lock is no longer held is gone
-    /// (dropped lazily). By backend, so a check reads only the other backends' entries: a
+    /// Exclusion constraints' entries in progress, by constraint and writing transaction (its lock
+    /// owner): their lock (`EXCL_ENTRY`), row key and writer. An ended one (`excl_alive`) is gone
+    /// (dropped lazily). By transaction, so a check reads only the others' entries: a
     /// statement's own thousands of new rows used to be filtered for each of them.
     excl: HashMap<u32, HashMap<u64, ExclList>>,
     /// How many entries were made so far.
@@ -797,7 +815,7 @@ impl State {
         if let Some((owner, proc, holder, xid, row_key)) = found {
             let e = self.locks.entry(key.to_vec()).or_default();
             e.holds.push(Hold::new(owner, proc, LockMode::Exclusive, false));
-            e.key_holder = Some((owner, KeyHolder { holder, xid, token: None, row: None, row_key }));
+            e.key_holder = Some((owner, KeyHolder { holder, xid, token: None, row: None, stored: None, row_key }));
         }
     }
 
@@ -1781,16 +1799,17 @@ impl LockManager {
     /// taken by `owner`, stands for it until its writer `kh` ends.
     pub fn add_excl_entry(&self, con: u32, key: &[u8], row: &[u8], owner: u64, kh: KeyHolder) {
         let mut s = self.state.lock();
-        let Some(proc) = s.locks.get(key).and_then(|e| e.holds.iter().find(|h| h.owner == owner)).map(|h| h.proc) else {
-            return;
-        };
         let State { locks, excl, excl_made, .. } = &mut *s;
         *excl_made += 1;
-        let list = excl.entry(con).or_default().entry(proc).or_default();
+        let list = excl.entry(con).or_default().entry(owner).or_default();
+        // (An earlier try of the row's speculative insertion, given up.)
+        if let Some(i) = list.entries.iter().rposition(|(k, ..)| k == key).filter(|&i| list.entries[i].2.token.is_some()) {
+            list.entries.remove(i);
+        }
         list.entries.push((key.to_vec(), row.to_vec(), kh, *excl_made));
         // (Its ended entries dropped as the list doubles: amortized, not per entry.)
         if list.entries.len() >= list.prune_at {
-            list.entries.retain(|(k, ..)| locks.get(k).is_some_and(|e| !e.holds.is_empty()));
+            list.entries.retain(|(k, _, kh, _)| excl_alive(locks, owner, k, kh));
             list.prune_at = (list.entries.len() * 2).max(64);
         }
     }
@@ -1799,10 +1818,10 @@ impl LockManager {
     /// stands for its (sub)transaction from now on.
     pub fn settle_excl_entry(&self, con: u32, key: &[u8]) {
         let mut s = self.state.lock();
-        let procs: Vec<u64> = s.locks.get(key).map(|e| e.holds.iter().map(|h| h.proc).collect()).unwrap_or_default();
+        let owners: Vec<u64> = s.locks.get(key).map(|e| e.holds.iter().map(|h| h.owner).collect()).unwrap_or_default();
         if let Some(by) = s.excl.get_mut(&con) {
-            for p in procs {
-                let Some(list) = by.get_mut(&p) else { continue };
+            for o in owners {
+                let Some(list) = by.get_mut(&o) else { continue };
                 // (The entry just added is the last one, or near it.)
                 for (_, _, kh, _) in list.entries.iter_mut().rev().filter(|(k, ..)| k == key) {
                     kh.token = None;
@@ -1811,26 +1830,22 @@ impl LockManager {
         }
     }
 
-    /// The entries in progress of exclusion constraint `con` that backends other than `proc`
-    /// are writing: (row key, writer). (Ended writers' entries go.) In the order they were made,
+    /// The entries in progress of exclusion constraint `con` that transactions other than `me`
+    /// are writing: (row key, writer). (A prepared one's too, for the session that prepared it as for any;
+    /// ended writers' entries go.) In the order they were made,
     /// as an index scan meets them: of two that conflict with a new row its writer waits for the
     /// first. (By backend, it waited for the later one, whose session could be waiting for it.)
-    pub fn excl_entries(&self, con: u32, proc: u64) -> Vec<(Vec<u8>, KeyHolder)> {
+    pub fn excl_entries(&self, con: u32, me: u64) -> Vec<(Vec<u8>, KeyHolder)> {
         let mut s = self.state.lock();
         let State { locks, excl, .. } = &mut *s;
         let Some(by) = excl.get_mut(&con) else { return Vec::new() };
         let mut out = Vec::new();
-        by.retain(|p, list| {
-            if *p == proc {
+        by.retain(|&owner, list| {
+            if owner == me {
                 return true;
             }
-            list.entries.retain(|(k, ..)| locks.get(k).is_some_and(|e| !e.holds.is_empty()));
-            out.extend(
-                list.entries
-                    .iter()
-                    .filter(|(k, ..)| locks.get(k).is_some_and(|e| e.holds.iter().any(|h| h.proc != proc)))
-                    .map(|(_, row, kh, n)| (*n, (row.clone(), kh.clone()))),
-            );
+            list.entries.retain(|(k, _, kh, _)| excl_alive(locks, owner, k, kh));
+            out.extend(list.entries.iter().map(|(_, row, kh, n)| (*n, (row.clone(), kh.clone()))));
             !list.entries.is_empty()
         });
         if by.is_empty() {
@@ -1854,6 +1869,7 @@ impl LockManager {
                         xid: g.xid,
                         token: None,
                         row: None,
+                        stored: None,
                         row_key: compact_row_key(key, row_key),
                     })
                 })
@@ -1864,7 +1880,7 @@ impl LockManager {
             Some((owner, kh)) if e.holds.iter().any(|h| h.owner == *owner && h.proc != proc) => {
                 Some(kh.clone())
             }
-            _ => Some(KeyHolder { holder: h.owner, xid: 0, token: None, row: None, row_key: None }),
+            _ => Some(KeyHolder { holder: h.owner, xid: 0, token: None, row: None, stored: None, row_key: None }),
         }
     }
 
@@ -2232,7 +2248,7 @@ impl LockManager {
                 let e = s.locks.entry(k.to_vec()).or_default();
                 e.holds.push(Hold::new(owner, b.proc, LockMode::Exclusive, false));
                 let row_key = compact_row_key(k, row_key);
-                e.key_holder = Some((owner, KeyHolder { holder: g.holder, xid: g.xid, token: None, row: None, row_key }));
+                e.key_holder = Some((owner, KeyHolder { holder: g.holder, xid: g.xid, token: None, row: None, stored: None, row_key }));
                 keys.push(k.to_vec());
             }
             keys.extend(g.moved);

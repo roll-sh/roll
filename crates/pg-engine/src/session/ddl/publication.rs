@@ -4,7 +4,8 @@
 //! \dRp and \d show, and whose replica identity rules UPDATE and DELETE check.
 
 use super::Ddl;
-use crate::catalog::acl::{self, ObjKind};
+use super::rights::{Checked, Done, Droppable};
+use crate::catalog::acl;
 use crate::catalog::pubsub::{PubRel, PubSchema, Publication};
 use crate::catalog::{Relation, Table};
 use crate::error::{Error, Result, code};
@@ -822,7 +823,7 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    fn require_publication_owner(&self, p: &Publication) -> Result<()> {
+    fn require_publication_owner(&self, p: &Publication) -> Result<Checked> {
         self.require_owner(p.owner, "publication", &p.name)
     }
 
@@ -1056,11 +1057,10 @@ impl Ddl<'_, '_> {
     }
 
     /// DROP PUBLICATION: the publication to drop (None: missing, IF EXISTS).
-    pub(super) fn publication_to_drop(&self, name: &str, missing_ok: bool) -> Result<Option<u32>> {
+    pub(super) fn publication_to_drop(&self, name: &str, missing_ok: bool) -> Result<Option<Droppable>> {
         match self.cat.publications.values().find(|p| p.name == name) {
             Some(p) => {
-                self.require_publication_owner(p)?;
-                Ok(Some(p.oid))
+                Ok(Some(self.require_publication_owner(p)?.drops(crate::catalog::depend::PUBLICATION, p.oid)))
             }
             None if missing_ok => {
                 self.notice(format!("publication \"{name}\" does not exist, skipping"));
@@ -1074,9 +1074,9 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER PUBLICATION ... RENAME TO.
-    pub(super) fn rename_publication(&mut self, old: &str, new: &str) -> Result<String> {
+    pub(super) fn rename_publication(&mut self, old: &str, new: &str) -> Result<Done> {
         let p = self.publication_named(old)?;
-        self.require_publication_owner(&p)?;
+        let may = self.require_publication_owner(&p)?;
         if self.cat.publications.values().any(|x| x.name == new) {
             return Err(Error::new(
                 code::DUPLICATE_OBJECT,
@@ -1087,56 +1087,7 @@ impl Ddl<'_, '_> {
         p.name = new.to_string();
         self.cat.publications.insert(p.oid, Arc::new(p));
         self.save()?;
-        Ok("ALTER PUBLICATION".into())
-    }
-
-    /// ALTER PUBLICATION ... OWNER TO (AlterPublicationOwner_internal).
-    pub(super) fn owner_publication(&mut self, name: &str, new: u32) -> Result<()> {
-        let p = self.publication_named(name)?;
-        if p.owner == new {
-            return Ok(());
-        }
-        if !self.is_superuser() {
-            self.require_publication_owner(&p)?;
-            self.check_new_owner(new, None)?;
-            // The new owner needs CREATE on the database.
-            let db = self.ctx.sess.database.clone();
-            if let Some((oid, _, _)) = self
-                .ctx
-                .sess
-                .cluster
-                .databases()
-                .into_iter()
-                .find(|d| d.1 == db)
-            {
-                let (privs, _) = self.cat.obj_mask(ObjKind::Database, oid, new, self.db_owner());
-                if privs & acl::CREATE == 0 && !self.cat.is_superuser(new) {
-                    return Err(Error::new(
-                        code::INSUFFICIENT_PRIVILEGE,
-                        format!("permission denied for database {db}"),
-                    ));
-                }
-            }
-            let denied = |hint: &str| {
-                Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("permission denied to change owner of publication \"{}\"", p.name),
-                )
-                .hint(hint.to_string())
-            };
-            if p.all_tables && !self.cat.is_superuser(new) {
-                return Err(denied("The owner of a FOR ALL TABLES publication must be a superuser."));
-            }
-            if !p.schemas.is_empty() && !self.cat.is_superuser(new) {
-                return Err(denied(
-                    "The owner of a FOR TABLES IN SCHEMA publication must be a superuser.",
-                ));
-            }
-        }
-        let mut p = (*p).clone();
-        p.owner = new;
-        self.cat.publications.insert(p.oid, Arc::new(p));
-        Ok(())
+        Ok(may.done("ALTER PUBLICATION"))
     }
 
     /// deleteOneObject for a publication, one of its tables or one of its schemas.

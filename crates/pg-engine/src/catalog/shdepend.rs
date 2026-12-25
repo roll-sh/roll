@@ -110,6 +110,12 @@ impl Catalog {
         for o in self.operators.values() {
             owner(&mut out, OPERATOR, o.oid, o.owner);
         }
+        for c in self.collations.values() {
+            owner(&mut out, super::depend::COLLATION, c.oid, c.owner);
+        }
+        for (oid, x) in &self.extension_info {
+            owner(&mut out, super::depend::EXTENSION, *oid, x.owner);
+        }
         for s in self.statistics.values() {
             owner(&mut out, STATEXT, s.oid, s.owner);
         }

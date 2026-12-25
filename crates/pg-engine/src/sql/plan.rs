@@ -1718,6 +1718,19 @@ pub enum SqlFnPlace {
     FromCols { cols: Vec<OutCol>, record: bool },
 }
 
+/// What a call that runs its function (`Plan::PlCall`) gives for a composite result: its
+/// columns are not enough where a NULL one is not a row of NULLs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallRow {
+    /// Its columns (FROM): NULL's are NULL.
+    #[default]
+    Columns,
+    /// Its columns, and no row for NULL (a scalar call: a sub-select without a row).
+    OrNone,
+    /// One column, the row value.
+    Value,
+}
+
 #[derive(Clone, Debug)]
 pub enum Plan {
     /// One row with no columns (SELECT without FROM).
@@ -1772,6 +1785,7 @@ pub enum Plan {
         coll: Option<String>,
         /// A FROM item's call (a function scan), like `Context::scan`.
         scan: bool,
+        row: CallRow,
     },
     /// A security_barrier view's query (or a subquery planned apart): the statement's
     /// quals that may leak its rows' values stay above it; EXPLAIN shows a Subquery Scan
@@ -1816,6 +1830,8 @@ pub enum Plan {
         /// How to plan the statement again over the call's argument values (a custom plan,
         /// GetCachedPlan): `input` is its generic plan. None: always `input`.
         custom: Option<Arc<SqlFnCustom>>,
+        /// A SECURITY DEFINER function's owner: the session's user while it runs, for all it calls too.
+        definer: Option<u32>,
     },
     Filter {
         input: Arc<Plan>,
@@ -1973,6 +1989,28 @@ pub enum Plan {
 impl Plan {
     pub fn arc(self) -> Arc<Plan> {
         Arc::new(self)
+    }
+
+    /// Whether the statement itself writes (in WITH: query.hasModifyingCTE), not a function it calls.
+    pub fn modifies(&self) -> bool {
+        match self {
+            Plan::With { ctes, body, .. } => ctes.iter().any(|(_, p)| p.modifies()) || body.modifies(),
+            Plan::Context { .. } => false,
+            Plan::Filter { input, .. }
+            | Plan::Project { input, .. }
+            | Plan::ProjectSet { input, .. }
+            | Plan::Agg { input, .. }
+            | Plan::Window { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::Distinct { input, .. }
+            | Plan::LockRows { input, .. }
+            | Plan::Barrier { input, .. } => input.modifies(),
+            Plan::SetOp { left, right, .. } | Plan::Join { left, right, .. } => left.modifies() || right.modifies(),
+            Plan::Append { inputs, .. } => inputs.iter().any(|p| p.modifies()),
+            Plan::Recursive { base, recursive, .. } => base.modifies() || recursive.modifies(),
+            _ => self.writes(),
+        }
     }
 
     /// Whether running this plan writes.

@@ -26,6 +26,7 @@ mod basetype;
 mod opclass;
 mod operator;
 mod policy;
+mod rights;
 mod rule;
 pub(crate) mod event_trigger;
 pub(crate) mod extension;
@@ -37,6 +38,7 @@ mod userobj;
 mod fdw;
 pub(crate) use fdw::closest_match;
 mod foreign;
+mod give;
 mod publication;
 mod subscription;
 mod tblspc;
@@ -61,6 +63,7 @@ use crate::exec::{ExecCtx, Row};
 use crate::sql::binder::Binder;
 use crate::sql::binder::ast::inner;
 use crate::storage::keys::{index_prefix, prefix_end};
+use crate::session::maintain::AsOwner;
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 use std::sync::Arc;
@@ -126,6 +129,7 @@ pub(crate) fn prevent_in_block(what: &str) -> Result<()> {
 /// Run one DDL (or other utility) statement; returns the command tag.
 /// `sql` is the statement's text, for positions inside function bodies ("" when unknown).
 pub fn execute(ctx: &ExecCtx, node: &NodeEnum, sql: &str) -> Result<String> {
+    crate::session::maintain::check_utility(ctx.sess, node)?;
     match node {
         NodeEnum::NotifyStmt(s) => {
             crate::notify::check(&s.conditionname, &s.payload)?;
@@ -449,6 +453,18 @@ impl<'c, 'a> Ddl<'c, 'a> {
             && names_temp
             && self.cat.schema_by_name("pg_temp").is_none()
         {
+            // (LookupCreationNamespace: made for whoever may. A command on what is there just doesn't find it.)
+            if matches!(
+                node,
+                N::CreateFunctionStmt(_)
+                    | N::CreateEnumStmt(_)
+                    | N::CompositeTypeStmt(_)
+                    | N::CreateRangeStmt(_)
+                    | N::CreateDomainStmt(_)
+                    | N::DefineStmt(_)
+            ) {
+                self.require_temp()?;
+            }
             self.temp_schema()?;
         }
         Ok(match node {
@@ -526,8 +542,8 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 }
                 self.alter_table(s)?
             }
-            N::RenameStmt(s) => self.rename(s)?,
-            N::AlterObjectSchemaStmt(s) => self.set_schema(s)?,
+            N::RenameStmt(s) => self.rename(s)?.tag(),
+            N::AlterObjectSchemaStmt(s) => self.set_schema(s)?.tag(),
             N::IndexStmt(s) => self.create_index(s)?,
             N::ViewStmt(s) => self.create_view(s)?,
             N::RefreshMatViewStmt(s) => self.refresh_matview(s)?,
@@ -546,7 +562,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             N::CreateExtensionStmt(s) => self.create_extension(s)?,
             N::AlterExtensionStmt(s) => self.alter_extension(s)?,
             N::AlterExtensionContentsStmt(s) => self.alter_extension_contents(s)?,
-            N::CommentStmt(s) => self.comment(s)?,
+            N::CommentStmt(s) => self.comment(s)?.tag(),
             N::DropStmt(s) => self.drop(s)?,
             N::TruncateStmt(s) => self.truncate(s)?,
             N::CreateRoleStmt(s) => self.create_role(s)?,
@@ -556,7 +572,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             N::GrantStmt(g) => self.grant(g)?,
             N::GrantRoleStmt(g) => self.grant_role(g)?,
             N::AlterDefaultPrivilegesStmt(s) => self.alter_default_privileges(s)?,
-            N::AlterOwnerStmt(s) => self.alter_owner(s)?,
+            N::AlterOwnerStmt(s) => self.alter_owner(s)?.tag(),
             N::ReassignOwnedStmt(s) => self.reassign_owned(s)?,
             N::DropOwnedStmt(s) => self.drop_owned(s)?,
             N::AlterDatabaseSetStmt(s) => self.alter_database_set(s)?,
@@ -1567,13 +1583,19 @@ impl<'c, 'a> Ddl<'c, 'a> {
         let temp = rv.relpersistence == "t";
         let name = crate::catalog::truncate_ident(&rv.relname);
         if temp {
-            if !rv.schemaname.is_empty() && !rv.schemaname.starts_with("pg_temp") {
-                return Err(Error::new(
-                    code::INVALID_TABLE_DEFINITION,
-                    "cannot create temporary relation in non-temporary schema",
-                ));
+            if !rv.schemaname.is_empty() && rv.schemaname != "pg_temp" {
+                let schema = self.cat.schema_oid(&rv.schemaname)?;
+                if !self.own_temp(schema) {
+                    self.require_schema_create(schema)?;
+                    self.not_others_temp(schema)?;
+                    return Err(Error::new(
+                        code::INVALID_TABLE_DEFINITION,
+                        "cannot create temporary relation in non-temporary schema",
+                    ));
+                }
             }
             self.require_temp_create()?;
+            crate::session::maintain::check_temp(self.ctx.sess)?;
             return Ok((self.temp_schema()?, name));
         }
         let schema = if rv.schemaname.is_empty() {
@@ -1611,16 +1633,25 @@ impl<'c, 'a> Ddl<'c, 'a> {
             )
             .detail("System catalog modifications are currently disallowed."));
         }
-        if self
-            .cat
-            .schemas
-            .get(&schema)
-            .is_some_and(|s| s.name.starts_with("pg_temp"))
-        {
+        if self.own_temp(schema) {
             self.require_temp_create()?;
+            crate::session::maintain::check_temp(self.ctx.sess)?;
         }
         self.require_schema_create(schema)?;
+        self.not_others_temp(schema)?;
         Ok((schema, name))
+    }
+
+    /// RangeVarAdjustRelationPersistence: no relation goes into another session's temporary schema.
+    fn not_others_temp(&self, schema: u32) -> Result<()> {
+        let name = self.cat.schema_name(schema);
+        if (name.starts_with("pg_temp_") || name.starts_with("pg_toast_temp_")) && !self.own_temp(schema) {
+            return Err(Error::new(
+                code::INVALID_TABLE_DEFINITION,
+                "cannot create relations in temporary schemas of other sessions",
+            ));
+        }
+        Ok(())
     }
 
     /// This session's temporary schema, created on first use together with the schema of
@@ -1647,6 +1678,11 @@ impl<'c, 'a> Ddl<'c, 'a> {
             found = found.or(Some(oid));
         }
         Ok(found.unwrap())
+    }
+
+    /// See `session::maintain`.
+    fn as_owner_of(&self, t: &Table) -> AsOwner<'a> {
+        AsOwner::new(self.ctx.sess, t.owner)
     }
 
     fn rv_schema(rv: &pb::RangeVar) -> Option<&str> {

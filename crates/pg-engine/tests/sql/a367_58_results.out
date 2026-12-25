@@ -1,0 +1,1580 @@
+> create type gxc as (a int, b text)
+-- CREATE TYPE
+
+> create type g1 as (a int)
+-- CREATE TYPE
+
+> create table src(x int, y text)
+-- CREATE TABLE
+
+> insert into src values (1, 'p'), (2, null)
+-- INSERT 0 2
+
+> create function p1() returns gxc language plpgsql as $$ begin return null; end $$
+-- CREATE FUNCTION
+
+> create function p2() returns gxc language plpgsql as $$ begin return row(null, null); end $$
+-- CREATE FUNCTION
+
+> create function p3() returns setof gxc language plpgsql as $$ begin return next null::gxc; return next row(1, 'a')::gxc; end $$
+-- CREATE FUNCTION
+
+> create function s1() returns gxc language sql stable as $$ select null::gxc $$
+-- CREATE FUNCTION
+
+> create function s2() returns gxc language sql stable as $$ select null::int, null::text $$
+-- CREATE FUNCTION
+
+> create function s3() returns setof gxc language sql stable as $$ select null::gxc union all select row(1, 'a')::gxc $$
+-- CREATE FUNCTION
+
+> create function s4() returns record language sql stable as $$ select 1 as one, 'a'::text as two $$
+-- CREATE FUNCTION
+
+> create function s5() returns setof record language sql stable as $$ select x as one, y as two from src $$
+-- CREATE FUNCTION
+
+> create function s6() returns record language sql stable as $$ select null::record $$
+-- CREATE FUNCTION
+
+> create function s7() returns gxc language sql stable as $$ select x, y from src where false $$
+-- CREATE FUNCTION
+
+> create function s8() returns g1 language sql stable as $$ select 5 $$
+-- CREATE FUNCTION
+
+> create function s9() returns record language sql stable as $$ select row(1, 'z'::text) $$
+-- CREATE FUNCTION
+
+> create function s10() returns setof src language sql stable as $$ select * from src $$
+-- CREATE FUNCTION
+
+> create function s11() returns src language sql stable as $$ select s from src s $$
+-- CREATE FUNCTION
+
+> do $$ declare n text; b text; begin for n, b in select proname, prosrc from pg_proc where proname ~ '^s[0-9]+$' loop execute format('create function c%s() returns %s language sql stable set work_mem = %L as %L', n, pg_get_function_result(n::regproc), '1MB', b); end loop; end $$
+-- DO
+
+> select p1(), p1() is null as n, row_to_json(p1())
+p1:user | n:bool | row_to_json:json
+NULL | t | NULL
+-- SELECT 1
+
+> select p2(), p2() is null
+ERROR 42804: returned record type does not match expected record type
+DETAIL: Returned type unknown does not match expected type integer in column "a" (position 1).
+CONTEXT: PL/pgSQL function p2() while casting return value to function's return type
+
+> select p3()
+p3:user
+(,)
+(1,a)
+-- SELECT 2
+
+> select * from p1()
+a:int4 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select * from p3()
+a:int4 | b:text
+1 | a
+NULL | NULL
+-- SELECT 2
+
+> select (p1()).a
+a:int4
+NULL
+-- SELECT 1
+
+> select s1(), s1() is null as n, row_to_json(s1())
+s1:user | n:bool | row_to_json:json
+NULL | t | NULL
+-- SELECT 1
+
+> select s2(), s2() is null as n
+s2:user | n:bool
+(,) | t
+-- SELECT 1
+
+> select s3()
+s3:user
+(1,a)
+NULL
+-- SELECT 2
+
+> select s4(), row_to_json(s4())
+s4:record | row_to_json:json
+(1,a) | {"one":1,"two":"a"}
+-- SELECT 1
+
+> select s5()
+s5:record
+(1,p)
+(2,)
+-- SELECT 2
+
+> select row_to_json(s5())
+row_to_json:json
+{"one":1,"two":"p"}
+{"one":2,"two":null}
+-- SELECT 2
+
+> select s6(), s6() is null as n
+s6:record | n:bool
+NULL | t
+-- SELECT 1
+
+> select s7(), s7() is null as n
+s7:user | n:bool
+NULL | t
+-- SELECT 1
+
+> select s8(), (s8()).a
+s8:user | a:int4
+(5) | 5
+-- SELECT 1
+
+> select s9()
+s9:record
+(1,z)
+-- SELECT 1
+
+> select row_to_json(s9())
+row_to_json:json
+{"f1":1,"f2":"z"}
+-- SELECT 1
+
+> select s10()
+s10:user
+(1,p)
+(2,)
+-- SELECT 2
+
+> select s11(), (s11()).y
+s11:user | y:text
+(1,p) | p
+-- SELECT 1
+
+> select * from s1()
+a:int4 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select * from s3()
+a:int4 | b:text
+1 | a
+NULL | NULL
+-- SELECT 2
+
+> select * from s4() as (a int, b text)
+a:int4 | b:text
+1 | a
+-- SELECT 1
+
+> select * from s5() as (a int, b text)
+a:int4 | b:text
+1 | p
+2 | NULL
+-- SELECT 2
+
+> select * from s5() as (a int)
+ERROR 42P13: return type mismatch in function declared to return record
+DETAIL: Final statement returns too many columns.
+CONTEXT: SQL function "s5" during inlining
+
+> select * from s5() as (a text, b text)
+a:text | b:text
+1 | p
+2 | NULL
+-- SELECT 2
+
+> select * from s7()
+a:int4 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select * from s8()
+a:int4
+5
+-- SELECT 1
+
+> select * from s9() as (a int, b text)
+a:int4 | b:text
+1 | z
+-- SELECT 1
+
+> select * from s10()
+x:int4 | y:text
+1 | p
+2 | NULL
+-- SELECT 2
+
+> select * from s11()
+x:int4 | y:text
+1 | p
+-- SELECT 1
+
+> select x, s11() from src
+x:int4 | s11:user
+1 | (1,p)
+2 | (1,p)
+-- SELECT 2
+
+> select count(*) from s5() as (a int, b text) where a > 1
+count:int8
+1
+-- SELECT 1
+
+> select pg_typeof(s4()), pg_typeof(s1())
+pg_typeof:regtype | pg_typeof:regtype
+record | gxc
+-- SELECT 1
+
+> select q from s10() q
+q:user
+(1,p)
+(2,)
+-- SELECT 2
+
+> select s4() = row(1, 'a'::text) as eq
+eq:bool
+t
+-- SELECT 1
+
+> select cs1(), cs1() is null as n, row_to_json(cs1())
+cs1:user | n:bool | row_to_json:json
+NULL | t | NULL
+-- SELECT 1
+
+> select cs2(), cs2() is null as n
+cs2:user | n:bool
+(,) | t
+-- SELECT 1
+
+> select cs3()
+cs3:user
+(1,a)
+NULL
+-- SELECT 2
+
+> select cs4(), row_to_json(cs4())
+cs4:record | row_to_json:json
+(1,a) | {"one":1,"two":"a"}
+-- SELECT 1
+
+> select cs5()
+cs5:record
+(1,p)
+(2,)
+-- SELECT 2
+
+> select row_to_json(cs5())
+row_to_json:json
+{"one":1,"two":"p"}
+{"one":2,"two":null}
+-- SELECT 2
+
+> select cs6(), cs6() is null as n
+cs6:record | n:bool
+NULL | t
+-- SELECT 1
+
+> select cs7(), cs7() is null as n
+cs7:user | n:bool
+NULL | t
+-- SELECT 1
+
+> select cs8(), (cs8()).a
+cs8:user | a:int4
+(5) | 5
+-- SELECT 1
+
+> select cs9()
+cs9:record
+(1,z)
+-- SELECT 1
+
+> select row_to_json(cs9())
+row_to_json:json
+{"f1":1,"f2":"z"}
+-- SELECT 1
+
+> select cs10()
+cs10:user
+(1,p)
+(2,)
+-- SELECT 2
+
+> select cs11(), (cs11()).y
+cs11:user | y:text
+(1,p) | p
+-- SELECT 1
+
+> select * from cs1()
+a:int4 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select * from cs3()
+a:int4 | b:text
+1 | a
+NULL | NULL
+-- SELECT 2
+
+> select * from cs4() as (a int, b text)
+a:int4 | b:text
+1 | a
+-- SELECT 1
+
+> select * from cs5() as (a int, b text)
+a:int4 | b:text
+1 | p
+2 | NULL
+-- SELECT 2
+
+> select * from cs5() as (a int)
+ERROR 42P13: return type mismatch in function declared to return record
+DETAIL: Final statement returns too many columns.
+CONTEXT: SQL function "cs5" statement 1
+
+> select * from cs5() as (a text, b text)
+a:text | b:text
+1 | p
+2 | NULL
+-- SELECT 2
+
+> select * from cs7()
+a:int4 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select * from cs8()
+a:int4
+5
+-- SELECT 1
+
+> select * from cs9() as (a int, b text)
+a:int4 | b:text
+1 | z
+-- SELECT 1
+
+> select * from cs10()
+x:int4 | y:text
+1 | p
+2 | NULL
+-- SELECT 2
+
+> select * from cs11()
+x:int4 | y:text
+1 | p
+-- SELECT 1
+
+> select x, cs11() from src
+x:int4 | cs11:user
+1 | (1,p)
+2 | (1,p)
+-- SELECT 2
+
+> select count(*) from cs5() as (a int, b text) where a > 1
+count:int8
+1
+-- SELECT 1
+
+> select pg_typeof(cs4()), pg_typeof(cs1())
+pg_typeof:regtype | pg_typeof:regtype
+record | gxc
+-- SELECT 1
+
+> select q from cs10() q
+q:user
+(1,p)
+(2,)
+-- SELECT 2
+
+> select cs4() = row(1, 'a'::text) as eq
+eq:bool
+t
+-- SELECT 1
+
+> create function q1() returns record language plpgsql as $$ declare r record; begin select 1 as one, 'a'::text as two into r; return r; end $$
+-- CREATE FUNCTION
+
+> create function q2() returns setof record language plpgsql as $$ declare r record; begin for r in select g as one, 'a'::text as two from generate_series(1,2) g loop return next r; end loop; end $$
+-- CREATE FUNCTION
+
+> create function q3() returns record language plpgsql as $$ begin return null; end $$
+-- CREATE FUNCTION
+
+> create function q4() returns record language plpgsql as $$ begin return row(1,2); end $$
+-- CREATE FUNCTION
+
+> create function q5() returns record language plpgsql as $$ begin return row(1,'x')::gxc; end $$
+-- CREATE FUNCTION
+
+> create function q6(out a int, out b text) language plpgsql as $$ begin end $$
+-- CREATE FUNCTION
+
+> create function q7(out a int, out b text) returns setof record language plpgsql as $$ begin return next; a := 3; return next; end $$
+-- CREATE FUNCTION
+
+> create function q8() returns setof record language plpgsql as $$ begin return query select 1 as uno, 2 as dos; end $$
+-- CREATE FUNCTION
+
+> select row_to_json(q2())
+ERROR 0A000: materialize mode required, but it is not allowed in this context
+CONTEXT: PL/pgSQL function q2() line 1 at RETURN NEXT
+
+> select q3(), q3() is null
+q3:record | ?column?:bool
+NULL | t
+-- SELECT 1
+
+> select row_to_json(q4())
+row_to_json:json
+{"f1":1,"f2":2}
+-- SELECT 1
+
+> select q6(), q6() is null, row_to_json(q6())
+q6:record | ?column?:bool | row_to_json:json
+(,) | t | {"a":null,"b":null}
+-- SELECT 1
+
+> select q7(), row_to_json(q7())
+q7:record | row_to_json:json
+(,) | {"a":null,"b":null}
+(3,) | {"a":3,"b":null}
+-- SELECT 2
+
+> select row_to_json(q8())
+ERROR 0A000: materialize mode required, but it is not allowed in this context
+CONTEXT: PL/pgSQL function q8() line 1 at RETURN QUERY
+
+> select r from (select q1() r) s
+r:record
+(1,a)
+-- SELECT 1
+
+> select array[q1()]
+array:2287
+{"(1,a)"}
+-- SELECT 1
+
+> drop table src cascade
+NOTICE 00000: drop cascades to 4 other objects
+DETAIL: drop cascades to function s10()
+DETAIL: drop cascades to function s11()
+DETAIL: drop cascades to function cs10()
+DETAIL: drop cascades to function cs11()
+-- DROP TABLE
+
+> create table t(x int)
+-- CREATE TABLE
+
+> insert into t values (1), (null), (3)
+-- INSERT 0 3
+
+> create function a1(int) returns int language sql strict as $$ select 5 $$
+-- CREATE FUNCTION
+
+> create function a2(int) returns setof int language sql strict as $$ select 5 $$
+-- CREATE FUNCTION
+
+> create function a3(int) returns int language sql strict stable as $$ select 5 $$
+-- CREATE FUNCTION
+
+> create function a4(int) returns setof int language sql strict stable as $$ select 5 $$
+-- CREATE FUNCTION
+
+> create function a5(int, out a int, out b text) language sql strict stable as $$ select 5, 'x' $$
+-- CREATE FUNCTION
+
+> create function a6(int, out a int, out b text) returns setof record language sql strict stable as $$ select 5, 'x'::text $$
+-- CREATE FUNCTION
+
+> create function a7(int) returns record language sql strict stable as $$ select 5, 'x'::text $$
+-- CREATE FUNCTION
+
+> create function a8(int) returns int language plpgsql strict as $$ begin return 5; end $$
+-- CREATE FUNCTION
+
+> create function a9(int) returns setof int language plpgsql strict as $$ begin return next 5; end $$
+-- CREATE FUNCTION
+
+> create function b1(int) returns void language sql strict as $$ insert into t values (99) $$
+-- CREATE FUNCTION
+
+> create function b2(int) returns int language sql strict security definer as $$ select 5 $$
+-- CREATE FUNCTION
+
+> create function b3(int) returns int language sql strict stable security definer as $$ select 5 $$
+-- CREATE FUNCTION
+
+> create function b4(int) returns setof int language sql strict stable security definer as $$ select 5 $$
+-- CREATE FUNCTION
+
+> create function b5(int) returns int language sql strict set work_mem = '1MB' as $$ select 5 $$
+-- CREATE FUNCTION
+
+> select * from a1(null)
+a1:int4
+NULL
+-- SELECT 1
+
+> select * from a2(null)
+a2:int4
+-- SELECT 0
+
+> select * from a3(null)
+a3:int4
+NULL
+-- SELECT 1
+
+> select * from a4(null)
+a4:int4
+-- SELECT 0
+
+> select * from a5(null)
+a:int4 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select * from a6(null)
+a:int4 | b:text
+-- SELECT 0
+
+> select * from a7(null) as (a int, b text)
+a:int4 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select * from a8(null)
+a8:int4
+NULL
+-- SELECT 1
+
+> select * from a9(null)
+a9:int4
+-- SELECT 0
+
+> select * from b1(null)
+b1:void
+NULL
+-- SELECT 1
+
+> select * from b2(null)
+b2:int4
+NULL
+-- SELECT 1
+
+> select * from b3(null)
+b3:int4
+NULL
+-- SELECT 1
+
+> select * from b4(null)
+b4:int4
+-- SELECT 0
+
+> select * from b5(null)
+b5:int4
+NULL
+-- SELECT 1
+
+> select count(*) from t
+count:int8
+3
+-- SELECT 1
+
+> select x, f from t, a1(x) f order by 1
+x:int4 | f:int4
+1 | 5
+3 | 5
+NULL | NULL
+-- SELECT 3
+
+> select x, f from t, a2(x) f order by 1
+x:int4 | f:int4
+1 | 5
+3 | 5
+-- SELECT 2
+
+> select x, f from t, a3(x) f order by 1
+x:int4 | f:int4
+1 | 5
+3 | 5
+NULL | NULL
+-- SELECT 3
+
+> select x, f from t, a4(x) f order by 1
+x:int4 | f:int4
+1 | 5
+3 | 5
+-- SELECT 2
+
+> select x, f from t, a5(x) f order by 1
+x:int4 | f:record
+1 | (5,x)
+3 | (5,x)
+NULL | (,)
+-- SELECT 3
+
+> select x, f from t, a6(x) f order by 1
+x:int4 | f:record
+1 | (5,x)
+3 | (5,x)
+-- SELECT 2
+
+> select x, a, b from t, a7(x) as (a int, b text) order by 1
+x:int4 | a:int4 | b:text
+1 | 5 | x
+3 | 5 | x
+NULL | NULL | NULL
+-- SELECT 3
+
+> select x, f from t, a8(x) f order by 1
+x:int4 | f:int4
+1 | 5
+3 | 5
+NULL | NULL
+-- SELECT 3
+
+> select x, f from t, b3(x) f order by 1
+x:int4 | f:int4
+1 | 5
+3 | 5
+NULL | NULL
+-- SELECT 3
+
+> select x, f from t, b4(x) f order by 1
+x:int4 | f:int4
+1 | 5
+3 | 5
+-- SELECT 2
+
+> select x, f from t, b1(x) f order by 1
+x:int4 | f:void
+1 | NULL
+3 | NULL
+NULL | NULL
+-- SELECT 3
+
+> select count(*) from t
+count:int8
+5
+-- SELECT 1
+
+> select a1(x), a3(x), a5(x), a7(x), a8(x), b2(x), b3(x) from t
+a1:int4 | a3:int4 | a5:record | a7:record | a8:int4 | b2:int4 | b3:int4
+5 | 5 | (5,x) | (5,x) | 5 | 5 | 5
+5 | 5 | (5,x) | (5,x) | 5 | 5 | 5
+5 | 5 | (5,x) | (5,x) | 5 | 5 | 5
+5 | 5 | (5,x) | (5,x) | 5 | 5 | 5
+NULL | NULL | NULL | NULL | NULL | NULL | NULL
+-- SELECT 5
+
+> select x, a2(x) from t
+x:int4 | a2:int4
+1 | 5
+3 | 5
+99 | 5
+99 | 5
+-- SELECT 4
+
+> select x, a4(x), a6(x), a9(x), b4(x) from t
+x:int4 | a4:int4 | a6:record | a9:int4 | b4:int4
+1 | 5 | (5,x) | 5 | 5
+3 | 5 | (5,x) | 5 | 5
+99 | 5 | (5,x) | 5 | 5
+99 | 5 | (5,x) | 5 | 5
+-- SELECT 4
+
+> select * from rows from (a1(null), a2(null), a4(1))
+a1:int4 | a2:int4 | a4:int4
+NULL | NULL | 5
+-- SELECT 1
+
+> select * from a1(null) with ordinality
+a1:int4 | ordinality:int8
+NULL | 1
+-- SELECT 1
+
+> select * from a2(null) with ordinality
+a2:int4 | ordinality:int8
+-- SELECT 0
+
+> prepare p(int) as select * from a1($1)
+-- PREPARE
+
+> execute p(null)
+a1:int4
+NULL
+-- SELECT 1
+
+> execute p(1)
+a1:int4
+5
+-- SELECT 1
+
+> prepare p2(int) as select * from a4($1)
+-- PREPARE
+
+> execute p2(null)
+a4:int4
+-- SELECT 0
+
+> execute p2(1)
+a4:int4
+5
+-- SELECT 1
+
+> set plan_cache_mode = force_generic_plan
+-- SET
+
+> execute p(null)
+a1:int4
+NULL
+-- SELECT 1
+
+> execute p(1)
+a1:int4
+5
+-- SELECT 1
+
+> execute p2(null)
+a4:int4
+-- SELECT 0
+
+> execute p2(1)
+a4:int4
+5
+-- SELECT 1
+
+> do $$ declare n int; begin select * into n from a1(n); raise notice '%', n; end $$
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> explain (costs off) select * from a1(null)
+QUERY PLAN:text
+Result
+-- EXPLAIN
+
+> explain (costs off) select * from a4(null)
+QUERY PLAN:text
+Function Scan on a4
+-- EXPLAIN
+
+> explain (costs off) select x, f from t, a4(x) f
+QUERY PLAN:text
+Nested Loop
+  ->  Seq Scan on t
+  ->  Function Scan on a4 f
+-- EXPLAIN
+
+> create function i1() returns name language internal security definer stable as 'current_user'
+-- CREATE FUNCTION
+
+> create function i2() returns name language internal stable as 'current_user'
+-- CREATE FUNCTION
+
+> create function i3(text, text, bool) returns text language internal security definer as 'set_config_by_name'
+-- CREATE FUNCTION
+
+> create function i4(int, int) returns setof int language internal security definer as 'generate_series_int4'
+-- CREATE FUNCTION
+
+> create function i5(int, int) returns int language internal security definer immutable strict as 'int4pl'
+-- CREATE FUNCTION
+
+> create role a58res login
+-- CREATE ROLE
+
+> set role a58res
+-- SET
+
+> select i1(), i2()
+i1:name | i2:name
+postgres | a58res
+-- SELECT 1
+
+> select * from i1()
+i1:name
+postgres
+-- SELECT 1
+
+> select * from i2()
+i2:name
+a58res
+-- SELECT 1
+
+> select i3('work_mem', '2MB', false)
+i3:text
+2MB
+-- SELECT 1
+
+> select i4(1, 2)
+i4:int4
+1
+2
+-- SELECT 2
+
+> select * from i4(1, 2)
+i4:int4
+1
+2
+-- SELECT 2
+
+> select i5(1, 2), i5(null, 1)
+i5:int4 | i5:int4
+3 | NULL
+-- SELECT 1
+
+> select * from i5(null, 1)
+i5:int4
+NULL
+-- SELECT 1
+
+> select * from i5(2, 1)
+i5:int4
+3
+-- SELECT 1
+
+> explain (verbose, costs off) select i5(1, 2), i1()
+QUERY PLAN:text
+Result
+  Output: 3, i1()
+-- EXPLAIN
+
+> reset role
+-- RESET
+
+> drop role a58res
+-- DROP ROLE
+
+> create table src(x int, y text)
+-- CREATE TABLE
+
+> insert into src values (1, 'p'), (2, null)
+-- INSERT 0 2
+
+> create type two as (a int, b text)
+-- CREATE TYPE
+
+> create type one as (a int)
+-- CREATE TYPE
+
+> create domain pos as int check (value > 0)
+-- CREATE DOMAIN
+
+> create type dd as (p pos, q text)
+-- CREATE TYPE
+
+> create function f1() returns record language sql stable as $$ select row(1, 'z'::text) $$
+-- CREATE FUNCTION
+
+> create function f2() returns setof record language sql stable as $$ select src from src $$
+-- CREATE FUNCTION
+
+> create function f3() returns setof record language sql stable as $$ select x, y from src $$
+-- CREATE FUNCTION
+
+> create function f4() returns record language sql stable as $$ select null::record $$
+-- CREATE FUNCTION
+
+> create function f5() returns setof record language sql as $$ insert into src values (3, 'n') returning x, y $$
+-- CREATE FUNCTION
+
+> create function f6() returns record language sql stable as $$ select 5 $$
+-- CREATE FUNCTION
+
+> create function f7() returns record language sql stable as $$ select now()::date - now()::date as d, 1.5 as n $$
+-- CREATE FUNCTION
+
+> create function g1() returns void language sql as $$ insert into src values (9, 'void') $$
+-- CREATE FUNCTION
+
+> create function g2() returns setof void language sql as $$ insert into src values (8, 'void') $$
+-- CREATE FUNCTION
+
+> create function g3(int) returns void language sql as $$ insert into src values ($1, 'void') $$
+-- CREATE FUNCTION
+
+> create function g4() returns void language sql as $$ select x from src $$
+-- CREATE FUNCTION
+
+> create function h1() returns dd language sql stable as $$ select 1, 'a'::text $$
+-- CREATE FUNCTION
+
+> create function h2() returns dd language sql stable as $$ select -1, 'a'::text $$
+-- CREATE FUNCTION
+
+> create function h3() returns setof dd language sql stable as $$ select x - 2, y from src $$
+-- CREATE FUNCTION
+
+> create function h4() returns dd language sql stable as $$ select null::dd $$
+-- CREATE FUNCTION
+
+> create function h5(out a pos, out b text) language sql stable as $$ select -5, 'a'::text $$
+-- CREATE FUNCTION
+
+> create function h6() returns one language sql stable as $$ select row(7)::one $$
+-- CREATE FUNCTION
+
+> create function h7() returns bigint language sql stable as $$ select 7 $$
+-- CREATE FUNCTION
+
+> create function h8() returns setof bigint language sql stable as $$ select x from src $$
+-- CREATE FUNCTION
+
+> create function h9() returns numeric language sql stable as $$ select 7 $$
+-- CREATE FUNCTION
+
+> create function h10(out a bigint, out b numeric) returns setof record language sql stable as $$ select x, x from src $$
+-- CREATE FUNCTION
+
+> create function h11(out a bigint, out b text) language sql stable as $$ select x, y from src where false $$
+-- CREATE FUNCTION
+
+> create function h12(out a int, out b text) language sql stable as $$ select (1, 'r'::text) $$
+-- CREATE FUNCTION
+
+> create function h13() returns two language sql stable as $$ select 1::int2, 'v'::varchar $$
+-- CREATE FUNCTION
+
+> create function h14() returns pos language sql stable as $$ select -1 $$
+-- CREATE FUNCTION
+
+> create function h15() returns varchar language sql stable as $$ select 'uu' $$
+-- CREATE FUNCTION
+
+> create function r0(int) returns record language sql stable set work_mem = '1MB' as $$ select case when $1 = 0 then 'end' else (select r::text from r0($1 - 1) as r(a text, n int)) end as txt, $1 as lvl $$
+-- CREATE FUNCTION
+
+> do $$ declare n text; b text; r text; a text; v "char"; begin for n, b, r, a, v in select proname, prosrc, pg_get_function_result(oid), pg_get_function_arguments(oid), provolatile from pg_proc where proname ~ '^[fgh][0-9]+$' order by proname loop execute format('create function c%s(%s) returns %s language sql %s set work_mem = %L as %L', n, a, r, case v when 's' then 'stable' else '' end, '1MB', b); end loop; end $$
+-- DO
+
+> select * from f1() as (a int, b text)
+a:int4 | b:text
+1 | z
+-- SELECT 1
+
+> select * from f1() as (a text, b text)
+ERROR 42804: function return row and query-specified return row do not match
+DETAIL: Returned type integer at ordinal position 1, but query expects text.
+
+> select * from f1() as (a int)
+ERROR 42804: function return row and query-specified return row do not match
+DETAIL: Returned row contains 2 attributes, but query expects 1.
+
+> select * from f1() as (a int, b text, c int)
+ERROR 42804: function return row and query-specified return row do not match
+DETAIL: Returned row contains 2 attributes, but query expects 3.
+
+> select * from f2() as (a int, b text)
+a:int4 | b:text
+1 | p
+2 | NULL
+-- SELECT 2
+
+> select * from f3() as (a text, b text)
+a:text | b:text
+1 | p
+2 | NULL
+-- SELECT 2
+
+> select * from f3() as (a int, b int)
+ERROR 42P13: return type mismatch in function declared to return record
+DETAIL: Final statement returns text instead of integer at column 2.
+CONTEXT: SQL function "f3" during inlining
+
+> select * from f3() as (a bigint, b varchar(3))
+a:int8 | b:varchar
+1 | p
+2 | NULL
+-- SELECT 2
+
+> select * from f3() as (a smallint, b text)
+a:int2 | b:text
+1 | p
+2 | NULL
+-- SELECT 2
+
+> select * from f4() as (a int, b text)
+a:int4 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select f4()
+f4:record
+NULL
+-- SELECT 1
+
+> select * from f5() as (a int, b text)
+a:int4 | b:text
+3 | n
+-- SELECT 1
+
+> select f5()
+f5:record
+(3,n)
+-- SELECT 1
+
+> select f6(), row_to_json(f6())
+f6:record | row_to_json:json
+(5) | {"?column?":5}
+-- SELECT 1
+
+> select * from f6() as (a int)
+a:int4
+5
+-- SELECT 1
+
+> select f7(), row_to_json(f7())
+f7:record | row_to_json:json
+(0,1.5) | {"d":0,"n":1.5}
+-- SELECT 1
+
+> select row_to_json(f2()), pg_typeof(f2())
+row_to_json:json | pg_typeof:regtype
+{"x":1,"y":"p"} | record
+{"x":2,"y":null} | record
+{"x":3,"y":"n"} | record
+{"x":3,"y":"n"} | record
+-- SELECT 4
+
+> select * from f3() with ordinality as (a int, b text)
+ERROR 42601: WITH ORDINALITY cannot be used with a column definition list (at 40)
+HINT: Put the column definition list inside ROWS FROM().
+
+> select * from rows from (f3() as (a int, b text), f1() as (c int, d text))
+a:int4 | b:text | c:int4 | d:text
+1 | p | 1 | z
+2 | NULL | NULL | NULL
+3 | n | NULL | NULL
+3 | n | NULL | NULL
+-- SELECT 4
+
+> select * from g1()
+g1:void
+NULL
+-- SELECT 1
+
+> select g1()
+g1:void
+NULL
+-- SELECT 1
+
+> select * from g3(1)
+g3:void
+NULL
+-- SELECT 1
+
+> select x, g from (values (20), (21)) v(x), g3(x) g
+x:int4 | g:void
+20 | NULL
+21 | NULL
+-- SELECT 2
+
+> select * from g4()
+g4:void
+NULL
+-- SELECT 1
+
+> select y, count(*) from src group by 1 order by 1
+y:text | count:int8
+n | 2
+p | 1
+void | 5
+NULL | 1
+-- SELECT 4
+
+> select h1(), h1() is null
+h1:user | ?column?:bool
+(1,a) | f
+-- SELECT 1
+
+> select h2()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "h2" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from h2()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "h2" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select h3()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "h3" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from h3()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select h4(), h4() is null
+h4:user | ?column?:bool
+NULL | t
+-- SELECT 1
+
+> select h5()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "h5" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from h5()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "h5" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select h6(), (h6()).a
+h6:user | a:int4
+(7) | 7
+-- SELECT 1
+
+> select * from h6()
+a:int4
+7
+-- SELECT 1
+
+> select h7(), pg_typeof(h7())
+h7:int8 | pg_typeof:regtype
+7 | bigint
+-- SELECT 1
+
+> select sum(h) from h8() h
+sum:numeric
+69
+-- SELECT 1
+
+> select h8() from src limit 1
+h8:int8
+1
+-- SELECT 1
+
+> select h9() / 2
+?column?:numeric
+3.5000000000000000
+-- SELECT 1
+
+> select sum(a), sum(b) / 7 from h10()
+sum:numeric | ?column?:numeric
+69 | 9.8571428571428571
+-- SELECT 1
+
+> select h10() limit 1
+h10:record
+(1,1)
+-- SELECT 1
+
+> select h11(), h11() is null
+h11:record | ?column?:bool
+NULL | t
+-- SELECT 1
+
+> select * from h11()
+a:int8 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select h12()
+h12:record
+(1,r)
+-- SELECT 1
+
+> select * from h12()
+a:int4 | b:text
+1 | r
+-- SELECT 1
+
+> select h13(), (h13()).a + 1
+h13:user | ?column?:int4
+(1,v) | 2
+-- SELECT 1
+
+> select * from h13()
+a:int4 | b:text
+1 | v
+-- SELECT 1
+
+> select h14()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from h14()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select length(h15())
+length:int4
+2
+-- SELECT 1
+
+> delete from src where x > 2
+-- DELETE 6
+
+> select * from cf1() as (a int, b text)
+a:int4 | b:text
+1 | z
+-- SELECT 1
+
+> select * from cf1() as (a text, b text)
+ERROR 42804: function return row and query-specified return row do not match
+DETAIL: Returned type integer at ordinal position 1, but query expects text.
+
+> select * from cf1() as (a int)
+ERROR 42804: function return row and query-specified return row do not match
+DETAIL: Returned row contains 2 attributes, but query expects 1.
+
+> select * from cf1() as (a int, b text, c int)
+ERROR 42804: function return row and query-specified return row do not match
+DETAIL: Returned row contains 2 attributes, but query expects 3.
+
+> select * from cf2() as (a int, b text)
+a:int4 | b:text
+1 | p
+1 | void
+2 | NULL
+-- SELECT 3
+
+> select * from cf3() as (a text, b text)
+a:text | b:text
+1 | p
+1 | void
+2 | NULL
+-- SELECT 3
+
+> select * from cf3() as (a int, b int)
+ERROR 42P13: return type mismatch in function declared to return record
+DETAIL: Final statement returns text instead of integer at column 2.
+CONTEXT: SQL function "cf3" statement 1
+
+> select * from cf3() as (a bigint, b varchar(3))
+ERROR 22001: value too long for type character varying(3)
+CONTEXT: SQL function "cf3" statement 1
+
+> select * from cf3() as (a smallint, b text)
+a:int2 | b:text
+1 | p
+1 | void
+2 | NULL
+-- SELECT 3
+
+> select * from cf4() as (a int, b text)
+a:int4 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select cf4()
+cf4:record
+NULL
+-- SELECT 1
+
+> select * from cf5() as (a int, b text)
+a:int4 | b:text
+3 | n
+-- SELECT 1
+
+> select cf5()
+cf5:record
+(3,n)
+-- SELECT 1
+
+> select cf6(), row_to_json(cf6())
+cf6:record | row_to_json:json
+(5) | {"?column?":5}
+-- SELECT 1
+
+> select * from cf6() as (a int)
+a:int4
+5
+-- SELECT 1
+
+> select cf7(), row_to_json(cf7())
+cf7:record | row_to_json:json
+(0,1.5) | {"d":0,"n":1.5}
+-- SELECT 1
+
+> select row_to_json(cf2()), pg_typeof(cf2())
+row_to_json:json | pg_typeof:regtype
+{"x":1,"y":"p"} | record
+{"x":1,"y":"void"} | record
+{"x":2,"y":null} | record
+{"x":3,"y":"n"} | record
+{"x":3,"y":"n"} | record
+-- SELECT 5
+
+> select * from cf3() with ordinality as (a int, b text)
+ERROR 42601: WITH ORDINALITY cannot be used with a column definition list (at 41)
+HINT: Put the column definition list inside ROWS FROM().
+
+> select * from rows from (cf3() as (a int, b text), cf1() as (c int, d text))
+a:int4 | b:text | c:int4 | d:text
+1 | p | 1 | z
+1 | void | NULL | NULL
+2 | NULL | NULL | NULL
+3 | n | NULL | NULL
+3 | n | NULL | NULL
+-- SELECT 5
+
+> select * from cg1()
+cg1:void
+NULL
+-- SELECT 1
+
+> select cg1()
+cg1:void
+NULL
+-- SELECT 1
+
+> select * from cg3(1)
+cg3:void
+NULL
+-- SELECT 1
+
+> select x, g from (values (20), (21)) v(x), cg3(x) g
+x:int4 | g:void
+20 | NULL
+21 | NULL
+-- SELECT 2
+
+> select * from cg4()
+cg4:void
+NULL
+-- SELECT 1
+
+> select y, count(*) from src group by 1 order by 1
+y:text | count:int8
+n | 2
+p | 1
+void | 6
+NULL | 1
+-- SELECT 4
+
+> select ch1(), ch1() is null
+ch1:user | ?column?:bool
+(1,a) | f
+-- SELECT 1
+
+> select ch2()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "ch2" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from ch2()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "ch2" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select ch3()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "ch3" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from ch3()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "ch3" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select ch4(), ch4() is null
+ch4:user | ?column?:bool
+NULL | t
+-- SELECT 1
+
+> select ch5()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "ch5" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from ch5()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "ch5" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select ch6(), (ch6()).a
+ch6:user | a:int4
+(7) | 7
+-- SELECT 1
+
+> select * from ch6()
+a:int4
+7
+-- SELECT 1
+
+> select ch7(), pg_typeof(ch7())
+ch7:int8 | pg_typeof:regtype
+7 | bigint
+-- SELECT 1
+
+> select sum(h) from ch8() h
+sum:numeric
+70
+-- SELECT 1
+
+> select ch8() from src limit 1
+ch8:int8
+1
+-- SELECT 1
+
+> select ch9() / 2
+?column?:numeric
+3.5000000000000000
+-- SELECT 1
+
+> select sum(a), sum(b) / 7 from ch10()
+sum:numeric | ?column?:numeric
+70 | 10.0000000000000000
+-- SELECT 1
+
+> select ch10() limit 1
+ch10:record
+(1,1)
+-- SELECT 1
+
+> select ch11(), ch11() is null
+ch11:record | ?column?:bool
+NULL | t
+-- SELECT 1
+
+> select * from ch11()
+a:int8 | b:text
+NULL | NULL
+-- SELECT 1
+
+> select ch12()
+ch12:record
+(1,r)
+-- SELECT 1
+
+> select * from ch12()
+a:int4 | b:text
+1 | r
+-- SELECT 1
+
+> select ch13(), (ch13()).a + 1
+ch13:user | ?column?:int4
+(1,v) | 2
+-- SELECT 1
+
+> select * from ch13()
+a:int4 | b:text
+1 | v
+-- SELECT 1
+
+> select ch14()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "ch14" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from ch14()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "ch14" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select length(ch15())
+length:int4
+2
+-- SELECT 1
+
+> delete from src where x > 2
+-- DELETE 6
+
+> select r0(2)
+r0:record
+("(""(end,0)"",1)",2)
+-- SELECT 1
+
+> select row_to_json(r0(1))
+row_to_json:json
+{"txt":"(end,0)","lvl":1}
+-- SELECT 1
+
+> prepare q as select row_to_json(cf3())
+-- PREPARE
+
+> execute q
+row_to_json:json
+{"x":1,"y":"p"}
+{"x":1,"y":"void"}
+{"x":1,"y":"void"}
+{"x":2,"y":null}
+-- SELECT 4
+
+> alter table src rename y to why
+-- ALTER TABLE
+
+> execute q
+ERROR 42703: column "y" does not exist
+QUERY:  select x, y from src  (at 12)
+CONTEXT: SQL function "cf3" statement 1
+
+> create or replace function cf3() returns setof record language sql stable set work_mem = '1MB' as 'select x as xx, why, 1 as more from src'
+-- CREATE FUNCTION
+
+> execute q
+row_to_json:json
+{"xx":1,"why":"p","more":1}
+{"xx":1,"why":"void","more":1}
+{"xx":1,"why":"void","more":1}
+{"xx":2,"why":null,"more":1}
+-- SELECT 4
+
+> select row_to_json(cf2())
+row_to_json:json
+{"x":1,"why":"p"}
+{"x":1,"why":"void"}
+{"x":1,"why":"void"}
+{"x":2,"why":null}
+-- SELECT 4
+
+> create function k5(out a pos, out b text) language sql stable set work_mem = '1MB' as $$ select -5, 'a'::text $$
+-- CREATE FUNCTION
+
+> select pg_get_function_arguments('k5'::regproc), pg_get_function_result('k5'::regproc)
+pg_get_function_arguments:text | pg_get_function_result:text
+OUT a pos, OUT b text | record
+-- SELECT 1
+
+> select k5()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "k5" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from k5()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "k5" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create function k6(a pos, inout b pos) language sql stable set work_mem = '1MB' as $$ select -5 $$
+-- CREATE FUNCTION
+
+> select pg_get_function_arguments('k6'::regproc), pg_get_functiondef('k6'::regproc)
+pg_get_function_arguments:text | pg_get_functiondef:text
+a pos, INOUT b pos | CREATE OR REPLACE FUNCTION public.k6(a pos, INOUT b pos)
+ RETURNS pos
+ LANGUAGE sql
+ STABLE
+ SET work_mem TO '1MB'
+AS $function$ select -5 $function$
+
+-- SELECT 1
+
+> select k6(1, 2)
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "k6" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from k6(1, 2)
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "k6" statement 1
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create function k7() returns table(p pos, q text) language sql as $$ select 1, 'b'::text $$
+-- CREATE FUNCTION
+
+> select pg_get_function_result('k7'::regproc)
+pg_get_function_result:text
+TABLE(p pos, q text)
+-- SELECT 1
+

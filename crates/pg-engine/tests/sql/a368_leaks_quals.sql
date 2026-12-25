@@ -1,0 +1,25 @@
+-- Policies and barrier views whose condition reads no column, and those beside a join.
+CREATE TABLE t(id int, d int, t text, a text); INSERT INTO t SELECT i, i%50, CASE WHEN i>100 THEN 'x' ELSE i::text END, 's' FROM generate_series(1,200) i; CREATE INDEX ON t(d);
+CREATE FUNCTION pol(int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1<=100; END';
+CREATE FUNCTION sdiv(int,int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT 10/($1-150)+$2 IS NOT NULL OR $1 IS NULL';
+CREATE VIEW v1 WITH (security_barrier) AS SELECT * FROM t WHERE pol(id);
+CREATE VIEW vn AS SELECT * FROM v1 WHERE id*2>0;
+CREATE VIEW vs AS SELECT * FROM v1 WHERE sdiv(id,d);
+CREATE TABLE f(id int PRIMARY KEY, d int); INSERT INTO f SELECT i,i FROM generate_series(1,40) i;
+CREATE TABLE rz AS SELECT * FROM t WHERE id>100; CREATE INDEX ON rz(d); ALTER TABLE rz ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON rz USING (EXISTS (SELECT 1 FROM f WHERE id=1000));
+CREATE TABLE rw AS SELECT * FROM t WHERE id>100; ALTER TABLE rw ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON rw USING (current_user='nobody');
+VACUUM ANALYZE;
+CREATE ROLE a368_lk3; GRANT ALL ON t,f,rz,rw,v1,vn,vs TO a368_lk3; SET ROLE a368_lk3;
+EXPLAIN (COSTS OFF) UPDATE vs r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0 AND r.a<'t' AND (10/(r.id-150)<20 OR r.d<0);
+UPDATE vs r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0 AND r.a<'t' AND (10/(r.id-150)<20 OR r.d<0);
+EXPLAIN (COSTS OFF) UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0;
+UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0;
+SELECT count(*) FROM f WHERE NOT EXISTS (SELECT 1 FROM rz r WHERE r.d=f.d AND r.t::int>0);
+SELECT count(*) FROM f WHERE NOT EXISTS (SELECT 1 FROM rw r WHERE r.d=f.d AND r.t::int>0);
+SELECT count(*) FROM f LEFT JOIN rw r ON r.d=f.d AND r.t::int>0;
+UPDATE rz r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0;
+UPDATE rw r SET a='x' FROM f WHERE r.d=f.d AND r.t::int>0;
+DELETE FROM rw r USING f WHERE r.d=f.d AND r.t::int+f.id>0;
+UPDATE rw r SET a='x' WHERE r.t::int>0;
+RESET ROLE;
+DROP OWNED BY a368_lk3; DROP ROLE a368_lk3;

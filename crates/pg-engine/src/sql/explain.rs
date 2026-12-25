@@ -4048,7 +4048,7 @@ fn assign_refnames_skip(
             }
             if let (Some(ctx), Plan::Append { inputs: all, inh, .. }) = (ctx, p)
                 && !matches!(all.first().map(|i| &**i), Some(Plan::Update(_) | Plan::Delete(_)))
-                && (inh.is_some() || !all.iter().any(|i| i.writes()))
+                && (inh.is_some() || !all.iter().any(|i| i.modifies()))
             {
                 let kept = crate::exec::nodes::runtime_pruned(
                     all,
@@ -5954,6 +5954,7 @@ impl Builder<'_, '_> {
 
     /// A query level (the statement, a CTE or a subquery): its root carries its InitPlans.
     fn level(&mut self, p: &Arc<Plan>) -> ExNode {
+        LEVELS_MADE.set(LEVELS_MADE.get() + 1);
         self.level_in(p, false)
     }
 
@@ -10053,7 +10054,7 @@ impl Builder<'_, '_> {
                 crate::scoped::checkpoint("explain::INH_SCANS");
                 // Partitions pruned when the executor starts aren't shown (a UNION ALL's
                 // too).
-                let kept = if inh.is_some() || !inputs.iter().any(|i| i.writes()) {
+                let kept = if inh.is_some() || !inputs.iter().any(|i| i.modifies()) {
                     crate::exec::nodes::runtime_pruned(
                         inputs,
                         crate::sql::binder::partition::Known::Start,
@@ -21505,7 +21506,8 @@ impl PlanEstimate {
 }
 
 /// cost_subplan for the sub-selects in `exprs`: (startup, per evaluation). A hashed one
-/// builds its table once; a correlated one runs each time (an EXISTS to its first row).
+/// builds its table once; a correlated one runs each time (an EXISTS to its first row), and an
+/// uncorrelated ANY or ALL that can't hash reads its rows each time.
 pub(crate) fn subplan_costs(exprs: &[Expr], ctx: &ExecCtx) -> (f64, f64) {
     use crate::sql::expr::SubqueryKind as K;
     let (mut startup, mut per) = (0.0, 0.0);
@@ -21535,6 +21537,14 @@ pub(crate) fn subplan_costs(exprs: &[Expr], ctx: &ExecCtx) -> (f64, f64) {
                         _ => run,
                     }
                     + est.startup;
+            } else if matches!(s.kind, K::Any | K::All) {
+                // (An uncorrelated `> ALL` or `<> ANY`: no InitPlan. build_subplan puts a Materialize
+                // over a plan that doesn't keep its rows; each test reads half of them again.)
+                let est = estimate_subquery(&s.plan, ctx);
+                let keeps = matches!(&*s.plan, Plan::Sort { .. } | Plan::CteScan { .. } | Plan::FunctionScan { .. });
+                let store = if keeps || !crate::sql::joins::JoinGucs::read(ctx).material { 0.0 } else { 2.0 * costs::CPU_OPERATOR_COST * est.rows };
+                startup += est.startup;
+                per += ops + 0.5 * (est.total - est.startup + store) + 0.5 * est.rows * costs::CPU_OPERATOR_COST;
             }
         });
     }
@@ -23117,6 +23127,16 @@ impl KeptSlot {
             *ctx.kept_level.borrow_mut() = Some(k);
         }
     }
+}
+
+thread_local! {
+    /// The query levels' trees this thread has built, for tests.
+    static LEVELS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `LEVELS_MADE`: a run builds as many however many rows its sub-selects run for.
+pub fn levels_made() -> u64 {
+    LEVELS_MADE.get()
 }
 
 /// Questions answered from a kept tree (`KeptLevel`), for tests.

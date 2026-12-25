@@ -33,6 +33,7 @@ pub mod skipcount;
 pub mod spill;
 mod storedrow;
 pub mod replication;
+pub(crate) mod ri;
 pub mod rowsize;
 pub mod toast;
 pub mod trigger;
@@ -810,6 +811,8 @@ pub struct ExecCtx<'a> {
     /// The partitions rows were routed to that had changed by the time they were locked (`dml::route_row`).
     /// (None: none had, as in most statements.)
     pub routes_now: RefCell<Option<Box<RoutesNow>>>,
+    /// A routing (`PartRouting::id`) and which of its first 64 leaves the statement has locked and looked at.
+    pub leaves_held: Cell<(u64, u64)>,
     /// EvalPlanQual: while a LockRows rechecks a row a concurrent update changed, the test
     /// row each of its level's scans returns instead of reading its table (by the scan's
     /// address; None: no row).
@@ -1411,6 +1414,7 @@ impl<'a> ExecCtx<'a> {
             sys_cols: RefCell::default(),
             gone_rels: RefCell::default(),
             routes_now: RefCell::default(),
+            leaves_held: Cell::default(),
             epq: RefCell::new(None),
             sys_rescans: RefCell::default(),
             sys_rel_scans: Default::default(),
@@ -1556,6 +1560,7 @@ impl<'a> ExecCtx<'a> {
             sys_cols: RefCell::default(),
             gone_rels: RefCell::default(),
             routes_now: RefCell::default(),
+            leaves_held: Cell::default(),
             epq: RefCell::new(None),
             sys_rescans: RefCell::default(),
             sys_rel_scans: Default::default(),
@@ -2513,7 +2518,7 @@ pub fn collect(plan: &Arc<Plan>, ctx: &ExecCtx, limit: Option<usize>) -> Result<
             out.push(r);
             if limit.is_some_and(|l| out.len() >= l) {
                 // A data-modifying query runs to completion all the same.
-                if plan.writes() {
+                if plan.modifies() {
                     while node.next(ctx)?.is_some() {}
                 }
                 break;

@@ -1068,7 +1068,7 @@ impl Session {
         };
         // (As parse analysis and PerformCursorOpen refuse it: before it is planned.)
         let refused = |me: &Self, bq: &crate::sql::binder::BoundQuery| {
-            if bq.plan.writes() {
+            if bq.plan.modifies() {
                 return Err(Error::new(
                     code::FEATURE_NOT_SUPPORTED,
                     "DECLARE CURSOR must not contain data-modifying statements in WITH",

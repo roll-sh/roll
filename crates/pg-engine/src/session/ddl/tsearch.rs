@@ -2,6 +2,7 @@
 //! (Postgres's tsearchcmds.c), and their RENAME, SET SCHEMA and OWNER TO.
 
 use super::Ddl;
+use super::rights::{Checked, Done};
 use crate::catalog::tsearch::{TsCatalog, TsKind};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{self, inner, names};
@@ -261,33 +262,22 @@ impl Ddl<'_, '_> {
 
     /// Ownership of a configuration or dictionary; parsers and templates are superuser
     /// business (`check_object_ownership`).
-    pub(super) fn ts_require_owner(&self, kind: TsKind, oid: u32, shown: &str) -> Result<()> {
+    pub(super) fn ts_require_owner(&self, kind: TsKind, oid: u32, shown: &str) -> Result<Checked> {
         match kind {
             TsKind::Parser | TsKind::Template => {
-                if self.is_superuser() {
-                    Ok(())
-                } else {
-                    Err(Error::new(
-                        code::INSUFFICIENT_PRIVILEGE,
-                        "must be superuser",
-                    ))
-                }
+                self.require_superuser("must be superuser")
             }
             _ => self.require_owner(self.cat.ts_owner(kind, oid), kind.noun(), shown),
         }
     }
 
     /// DROP's check: the owner, or the owner of the object's schema.
-    pub(super) fn ts_require_drop(&self, kind: TsKind, oid: u32, shown: &str) -> Result<()> {
+    pub(super) fn ts_require_drop(&self, kind: TsKind, oid: u32, shown: &str) -> Result<Checked> {
         let schema = self.cat.ts_ident(kind, oid).map_or(0, |o| o.0);
-        if let Some(s) = self.cat.schemas.get(&schema)
-            && self
-                .cat
-                .has_privs_of_role(self.me(), s.owner, self.db_owner())
-        {
-            return Ok(());
+        match self.cat.schemas.get(&schema).map(|s| self.require_owner(s.owner, "schema", &s.name)) {
+            Some(Ok(may)) => Ok(may),
+            _ => self.ts_require_owner(kind, oid, shown),
         }
-        self.ts_require_owner(kind, oid, shown)
     }
 
     pub(super) fn create_ts(&mut self, kind: TsKind, s: &pb::DefineStmt) -> Result<String> {
@@ -761,7 +751,7 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER TEXT SEARCH ... RENAME TO (`AlterObjectRename_internal`).
-    pub(super) fn rename_ts(&mut self, kind: TsKind, s: &pb::RenameStmt) -> Result<String> {
+    pub(super) fn rename_ts(&mut self, kind: TsKind, s: &pb::RenameStmt) -> Result<Done> {
         let tag = format!("ALTER {}", kind.noun().to_uppercase());
         let parts = match s.object.as_deref().and_then(inner) {
             Some(NodeEnum::List(l)) => names(&l.items),
@@ -770,20 +760,12 @@ impl Ddl<'_, '_> {
         let oid = self.ts_object(kind, &parts, false)?.unwrap_or(0);
         let (namespace, old) = self.cat.ts_ident(kind, oid).unwrap_or_default();
         let newname = crate::catalog::truncate_ident(&s.newname);
-        if !self.is_superuser() {
-            if matches!(kind, TsKind::Parser | TsKind::Template) {
-                let what = self
-                    .cat
-                    .ts_qualified(kind, oid, self.search_path())
-                    .unwrap_or_default();
-                return Err(Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("must be superuser to rename {} {what}", kind.noun()),
-                ));
-            }
-            self.require_owner(self.cat.ts_owner(kind, oid), kind.noun(), &old)?;
-            self.require_schema_create(namespace)?;
-        }
+        let may = if matches!(kind, TsKind::Parser | TsKind::Template) {
+            let what = self.cat.ts_qualified(kind, oid, self.search_path()).unwrap_or_default();
+            self.require_superuser(format!("must be superuser to rename {} {what}", kind.noun()))?
+        } else {
+            self.may_rename(self.cat.ts_owner(kind, oid), Some(namespace), kind.noun(), &old)?
+        };
         if self.cat.ts_oid_in(kind, namespace, &newname).is_some() {
             return Err(Error::new(
                 code::DUPLICATE_OBJECT,
@@ -796,7 +778,7 @@ impl Ddl<'_, '_> {
         }
         self.cat.ts_set_name(kind, oid, namespace, newname);
         self.save()?;
-        Ok(tag)
+        Ok(may.done(tag))
     }
 
     /// ALTER TEXT SEARCH ... SET SCHEMA (`AlterObjectNamespace_internal`).
@@ -804,39 +786,24 @@ impl Ddl<'_, '_> {
         &mut self,
         kind: TsKind,
         s: &pb::AlterObjectSchemaStmt,
-    ) -> Result<String> {
+    ) -> Result<Done> {
         let tag = format!("ALTER {}", kind.noun().to_uppercase());
         let parts = match s.object.as_deref().and_then(inner) {
             Some(NodeEnum::List(l)) => names(&l.items),
             _ => Vec::new(),
         };
         let oid = self.ts_object(kind, &parts, false)?.unwrap_or(0);
-        let new_schema = self.cat.schema_oid(&s.newschema)?;
-        self.require_schema_create(new_schema)?;
         let (old_schema, name) = self.cat.ts_ident(kind, oid).unwrap_or_default();
-        if old_schema == new_schema {
-            return Ok(tag);
-        }
-        let temp = |o: u32| self.cat.schema_name(o).starts_with("pg_temp");
-        if temp(old_schema) || temp(new_schema) {
-            return Err(Error::new(
-                code::FEATURE_NOT_SUPPORTED,
-                "cannot move objects into or out of temporary schemas",
-            ));
-        }
-        if !self.is_superuser() {
+        let owns = |d: &Self| {
             if matches!(kind, TsKind::Parser | TsKind::Template) {
-                let what = self
-                    .cat
-                    .ts_qualified(kind, oid, self.search_path())
-                    .unwrap_or_default();
-                return Err(Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("must be superuser to set schema of {} {what}", kind.noun()),
-                ));
+                let what = d.cat.ts_qualified(kind, oid, d.search_path()).unwrap_or_default();
+                return d.require_superuser(format!("must be superuser to set schema of {} {what}", kind.noun()));
             }
-            self.require_owner(self.cat.ts_owner(kind, oid), kind.noun(), &name)?;
-        }
+            d.require_owner(d.cat.ts_owner(kind, oid), kind.noun(), &name)
+        };
+        let Some((new_schema, may)) = self.may_move(old_schema, &s.newschema, owns)? else {
+            return Ok(Done::unchanged(tag));
+        };
         if self.cat.ts_oid_in(kind, new_schema, &name).is_some() {
             return Err(Error::new(
                 code::DUPLICATE_OBJECT,
@@ -849,45 +816,9 @@ impl Ddl<'_, '_> {
         }
         self.cat.ts_set_name(kind, oid, new_schema, name);
         self.save()?;
-        Ok(tag)
+        Ok(may.done(tag))
     }
 
-    /// ALTER TEXT SEARCH DICTIONARY / CONFIGURATION ... OWNER TO.
-    pub(super) fn owner_ts(
-        &mut self,
-        kind: TsKind,
-        obj: Option<&pb::Node>,
-        new: u32,
-    ) -> Result<()> {
-        let parts = match obj.and_then(inner) {
-            Some(NodeEnum::List(l)) => names(&l.items),
-            _ => Vec::new(),
-        };
-        let oid = self.ts_object(kind, &parts, false)?.unwrap_or(0);
-        let (schema, name) = self.cat.ts_ident(kind, oid).unwrap_or_default();
-        let owner = self.cat.ts_owner(kind, oid);
-        if owner == new {
-            return Ok(());
-        }
-        if !self.is_superuser() {
-            self.require_owner(owner, kind.noun(), &name)?;
-        }
-        self.check_new_owner(new, Some(schema))?;
-        match kind {
-            TsKind::Config => {
-                if let Some(c) = self.cat.ts_config(oid) {
-                    self.cat.ts_put_config(TsConfigDef { owner: new, ..c });
-                }
-            }
-            TsKind::Dict => {
-                if let Some(d) = self.cat.ts_dict(oid) {
-                    self.cat.ts_put_dict(TsDictDef { owner: new, ..d });
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

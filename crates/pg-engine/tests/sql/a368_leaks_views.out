@@ -1,0 +1,103 @@
+> CREATE TABLE t(id int, d int, t text, a text)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT i, i%500, CASE WHEN i>2500 THEN 'x' ELSE i::text END, 's' FROM generate_series(1,5000) i
+-- INSERT 0 5000
+
+> CREATE INDEX ON t(d)
+-- CREATE INDEX
+
+> CREATE FUNCTION pol(int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1<=2500; END'
+-- CREATE FUNCTION
+
+> CREATE VIEW v1 WITH (security_barrier) AS SELECT * FROM t WHERE pol(id)
+-- CREATE VIEW
+
+> CREATE VIEW vn AS SELECT * FROM v1
+-- CREATE VIEW
+
+> CREATE VIEW vs WITH (security_barrier) AS SELECT * FROM t WHERE id IN (SELECT generate_series(1,2500))
+-- CREATE VIEW
+
+> CREATE VIEW vsn AS SELECT * FROM vs
+-- CREATE VIEW
+
+> CREATE TABLE f(id int, d int)
+-- CREATE TABLE
+
+> INSERT INTO f SELECT i,i*97 FROM generate_series(1,5) i
+-- INSERT 0 5
+
+> CREATE TABLE rt(id int)
+-- CREATE TABLE
+
+> CREATE RULE r AS ON INSERT TO rt DO ALSO UPDATE vn r SET a='r' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+-- CREATE RULE
+
+> VACUUM ANALYZE
+-- VACUUM
+
+> CREATE ROLE a368_lk2
+-- CREATE ROLE
+
+> GRANT ALL ON ALL TABLES IN SCHEMA public TO a368_lk2
+-- GRANT
+
+> SET ROLE a368_lk2
+-- SET
+
+> EXPLAIN (COSTS OFF) UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+QUERY PLAN:text
+Update on t
+  ->  Nested Loop
+        ->  Seq Scan on f
+        ->  Bitmap Heap Scan on t
+              Recheck Cond: (d = f.d)
+              Filter: (pol(id) AND (((t)::integer + f.id) > 0))
+              ->  Bitmap Index Scan on t_d_idx
+                    Index Cond: (d = f.d)
+-- EXPLAIN
+
+> UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+-- UPDATE 25
+
+> UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND 1/(CASE WHEN r.id>2500 THEN 0 ELSE f.id END)>=0
+-- UPDATE 25
+
+> DELETE FROM vn r USING f WHERE r.d=f.d AND r.t::int+f.id>100000
+-- DELETE 0
+
+> MERGE INTO vn r USING f ON r.d=f.d AND r.t::int+f.id>0 WHEN MATCHED THEN UPDATE SET a='y'
+-- MERGE 25
+
+> UPDATE vsn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+-- UPDATE 25
+
+> UPDATE v1 r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0
+-- UPDATE 25
+
+> MERGE INTO v1 r USING f ON r.d=f.d AND r.t::int+f.id>0 WHEN MATCHED THEN UPDATE SET a='y'
+-- MERGE 25
+
+> SELECT count(*) FROM vn r, f WHERE r.d=f.d AND r.t::int+f.id>0
+count:int8
+25
+-- SELECT 1
+
+> WITH u AS (UPDATE vn r SET a='x' FROM f WHERE r.d=f.d AND r.t::int+f.id>0 RETURNING 1) SELECT count(*) FROM u
+count:int8
+25
+-- SELECT 1
+
+> INSERT INTO rt VALUES (1)
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> DROP OWNED BY a368_lk2
+-- DROP OWNED
+
+> DROP ROLE a368_lk2
+-- DROP ROLE
+

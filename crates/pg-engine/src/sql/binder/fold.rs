@@ -58,7 +58,7 @@ fn proc_fn(s: &Subquery) -> Option<&crate::catalog::Function> {
     }
     s.call.as_ref()?;
     let f = body(&s.plan)?;
-    (f.language == "plpgsql"
+    (matches!(f.language.as_str(), "plpgsql" | "internal")
         && f.volatility == 'i'
         && !f.returns_set
         && !f.procedure

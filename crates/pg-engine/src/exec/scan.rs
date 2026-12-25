@@ -1413,13 +1413,21 @@ fn open_scan_as(
 /// Whether index scan `s` reads one key of a unique index: `=` on every key column of a valid
 /// btree index that a non-deferrable constraint (or none) keeps unique, plain integer columns
 /// compared with values of their own types. At an MVCC snapshot such a key has at most one
-/// visible row: the rows of its other entries are versions the snapshot doesn't see. An
+/// visible row: the rows of its other entries are versions the snapshot doesn't see (`one_a_key`). An
 /// UPDATE's or DELETE's rows (`with_key`) too: the newer version of the row found is followed
 /// after the scan, by the row lock (`Locked::Newer` and the plan's recheck), as
 /// ExecUpdate's EvalPlanQual is. Not under a row mark, nor where serializable reads take
 /// predicate locks.
 fn unique_point(s: &ScanPlan, ctx: &ExecCtx) -> bool {
-    ctx.snapshot().is_some() && !predicate_locked(&s.table, ctx) && unique_point_plan(s)
+    ctx.snapshot().is_some() && !predicate_locked(&s.table, ctx) && one_a_key(ctx) && unique_point_plan(s)
+}
+
+/// Whether the snapshot sees at most one row of a unique key. Not one a transaction keeps once it has put
+/// a row under a unique key: it still sees the row another transaction has deleted since, or taken the key
+/// from, beside its own new one. (Nor after its own DDL: the index may be newer than such a row.)
+fn one_a_key(ctx: &ExecCtx) -> bool {
+    let entered = |t: &crate::txn::Txn| t.unique_keys_taken() > 0 || t.changed_catalog().is_some();
+    ctx.txn.try_borrow().is_ok_and(|t| !(t.isolation.txn_snapshot() && entered(&t)))
 }
 
 /// `unique_point`'s conditions on the plan alone.
@@ -9551,7 +9559,8 @@ impl Node for ScanNode {
             && !self.ios
             && snap
             && point
-            && !predicate_locked(&self.plan.table, ctx);
+            && !predicate_locked(&self.plan.table, ctx)
+            && one_a_key(ctx);
         Ok(())
     }
 
@@ -11281,6 +11290,8 @@ fn gist_point_scan(
     let mut none = false;
     for q in quals {
         match &q.expr {
+            // (Another type's key isn't a point's box: it would read as NULL in every row.)
+            Expr::IsNull(x, _) if !matches!(x.ty(), DataType::Point) => return Ok(None),
             Expr::IsNull(_, not) => conds.push(PointCond::Null(!*not)),
             Expr::Call(def, args, ty) if args.len() == 2 => {
                 if !matches!(args[0].ty(), DataType::Point) {

@@ -251,7 +251,15 @@ fn ensure_suite(cfg: &Config) {
         return;
     }
     std::fs::create_dir_all(&cfg.root).unwrap();
-    let repo = cfg.root.join("src-repo");
+    // (Made beside its place and moved there whole. A clone without the schedule is what a run
+    // stopped halfway left: made again.)
+    let (place, repo) = (cfg.root.join("src-repo"), cfg.root.join("src-repo.part"));
+    for left in [&place, &repo] {
+        match std::fs::remove_dir_all(left) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{}: {e}", left.display()),
+            _ => {}
+        }
+    }
     let ok = sh(Command::new("git").args([
         "clone",
         "-q",
@@ -266,7 +274,8 @@ fn ensure_suite(cfg: &Config) {
     ])) && sh(Command::new("git")
         .current_dir(&repo)
         .args(["sparse-checkout", "set", "src/test/isolation"]));
-    assert!(ok, "could not fetch the isolation suite");
+    assert!(ok && repo.join("src/test/isolation/isolation_schedule").exists(), "could not fetch the isolation suite");
+    std::fs::rename(&repo, &place).unwrap();
 }
 
 fn sh(cmd: &mut Command) -> bool {

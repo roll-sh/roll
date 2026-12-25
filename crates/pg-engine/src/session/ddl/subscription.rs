@@ -4,6 +4,7 @@
 //! outbound allow-list; the apply workers (`repl::apply`) do the replicating.
 
 use super::Ddl;
+use super::rights::Done;
 use crate::catalog::acl;
 use crate::catalog::{SubRel, Subscription};
 use crate::remote::conn::Conn;
@@ -424,7 +425,7 @@ fn publication_names(list: &[pb::Node]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn superuser_only() -> Error {
+pub(super) fn superuser_only() -> Error {
     Error::new(
         code::INSUFFICIENT_PRIVILEGE,
         "password_required=false is superuser-only",
@@ -548,7 +549,7 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    fn database_oid(&self) -> u32 {
+    pub(super) fn database_oid(&self) -> u32 {
         let db = &self.ctx.sess.database;
         self.ctx
             .sess
@@ -1075,10 +1076,10 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER SUBSCRIPTION ... RENAME TO (AlterObjectRename_internal).
-    pub(super) fn rename_subscription(&mut self, old: &str, new: &str) -> Result<String> {
+    pub(super) fn rename_subscription(&mut self, old: &str, new: &str) -> Result<Done> {
         let mut x = self.subscription_named(old)?;
+        let may = self.require_owner(x.owner, "subscription", old)?;
         if !self.is_superuser() {
-            self.require_owner(x.owner, "subscription", old)?;
             self.require_database_priv(acl::CREATE)?;
             if !x.password_required {
                 return Err(superuser_only());
@@ -1093,28 +1094,7 @@ impl Ddl<'_, '_> {
         x.name = new.to_string();
         self.cat.subscriptions.insert(x.oid, x);
         self.save()?;
-        Ok("ALTER SUBSCRIPTION".into())
+        Ok(may.done("ALTER SUBSCRIPTION"))
     }
 
-    /// ALTER SUBSCRIPTION ... OWNER TO (AlterSubscriptionOwner_internal).
-    pub(super) fn owner_subscription(&mut self, name: &str, new: u32) -> Result<()> {
-        let mut x = self.subscription_named(name)?;
-        if x.owner == new {
-            return Ok(());
-        }
-        self.require_owner(x.owner, "subscription", name)?;
-        if !x.password_required && !self.is_superuser() {
-            return Err(superuser_only());
-        }
-        if !self.cat.can_set_role(self.me(), new) {
-            return Err(Error::new(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("must be able to SET ROLE \"{}\"", self.role_name(new)),
-            ));
-        }
-        self.require_database_priv(acl::CREATE)?;
-        x.owner = new;
-        self.cat.subscriptions.insert(x.oid, x);
-        Ok(())
-    }
 }

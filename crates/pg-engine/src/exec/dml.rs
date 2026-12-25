@@ -2,6 +2,7 @@
 //! unique and primary keys, index maintenance, foreign keys (both sides, with referential
 //! actions), ON CONFLICT, row locking with READ COMMITTED re-checks, and RETURNING.
 
+use super::ri::{self, Does};
 use super::scan::{
     Locked, NUM_SYS_COLS, data_key, decode_table_row, index_entry_key,
     index_value_prefix, lock_row, lock_row_mode, sys_values, Xltw,
@@ -460,7 +461,6 @@ impl std::ops::Deref for RouterRef<'_> {
 /// waited for takes no row. A row that goes to a default partition is checked against its constraint as
 /// it is by now: one attached meanwhile may take it (PostgreSQL doesn't route it again).
 pub fn route_row(routing: &PartRouting, row: &[Value], ctx: &ExecCtx) -> Result<usize> {
-    let before = ctx.catalog_version();
     let mut at = RouterRef::Planned(&routing.router);
     loop {
         let r = &*at;
@@ -471,12 +471,19 @@ pub fn route_row(routing: &PartRouting, row: &[Value], ctx: &ExecCtx) -> Result<
         };
         let Some(i) = found else { return Err(no_partition(r, &key, ctx)) };
         let (bound, target) = &r.parts[i];
-        let moved_to_default = |part: u32| match matches!(bound, crate::catalog::PartBound::Default) && ctx.catalog_version() != before {
+        // (By now: since the statement was bound. An earlier row's wait, or a pause, lets it in too.)
+        let moved_to_default = |part: u32| match matches!(bound, crate::catalog::PartBound::Default) && ctx.catalog_version() != routing.over {
             true => recheck_default_partition(routing, r, &key, part, row, ctx),
             false => Ok(()),
         };
         let next = match target {
             PartTarget::Leaf(l) => {
+                // (A leaf locked for an earlier row of the statement: nothing it was looked at for has changed.)
+                let bit = 1u64.checked_shl(*l as u32).unwrap_or(0);
+                let (id, held) = ctx.leaves_held.get();
+                if id == routing.id && held & bit != 0 {
+                    return Ok(*l);
+                }
                 lock_leaf(routing, *l, ctx)?;
                 let leaf = leaf_of(routing, *l, ctx);
                 // A foreign partition's wrapper would take the row (ExecInitRoutingInfo).
@@ -486,6 +493,10 @@ pub fn route_row(routing: &PartRouting, row: &[Value], ctx: &ExecCtx) -> Result<
                     return Err(e);
                 }
                 moved_to_default(leaf.rules.table.oid)?;
+                // (Not a default one, whose rows are each looked at.)
+                if !matches!(bound, crate::catalog::PartBound::Default) {
+                    ctx.leaves_held.set((routing.id, if id == routing.id { held | bit } else { bit }));
+                }
                 return Ok(*l);
             }
             PartTarget::Sub(s) => {
@@ -1337,7 +1348,7 @@ pub enum ExclWait {
 }
 
 /// Look for a row other than `own` whose key values conflict with `vals` under an exclusion
-/// constraint (every operator true). Returns the conflicting row's key values.
+/// constraint (every operator true). Returns the conflicting row's storage key and key values.
 /// check_exclusion_or_unique_constraint over a dirty snapshot: `entering` (the row's storage
 /// key) puts the row's entry in first (`Txn::hold_exclusion_entry`, as Postgres inserts its
 /// index tuple before checking), so concurrent conflicting writers always see each other;
@@ -1352,7 +1363,7 @@ pub fn exclusion_conflict(
     entering: Option<(&[u8], Option<u32>)>,
     mode: ExclWait,
     ctx: &ExecCtx,
-) -> Result<Option<Vec<Value>>> {
+) -> Result<Option<(Vec<u8>, Vec<Value>)>> {
     let Some(con) = &bix.constraint else {
         return Ok(None);
     };
@@ -1452,7 +1463,7 @@ pub fn exclusion_conflict(
             let modifier = ctx.txn.borrow().row_modifier(&dkey);
             match modifier.filter(|_| mode == ExclWait::Wait) {
                 Some(h) => modified = modified.or(Some((dkey, h))),
-                None => return Ok(Some(other)),
+                None => return Ok(Some((dkey, other))),
             }
         }
         if let Some((dkey, h)) = modified {
@@ -1461,7 +1472,11 @@ pub fn exclusion_conflict(
             continue 'retry;
         }
         for (dkey, kh) in pending {
-            let Some(other) = kh.row.as_deref() else { continue };
+            let recovered = match &kh.stored {
+                Some(row) => index_values(bix, &decode_table_row(t, row)?, ctx)?,
+                None => None,
+            };
+            let Some(other) = kh.row.as_deref().or(recovered.as_ref()) else { continue };
             if own != Some(dkey.as_slice()) && conflicts(other)? {
                 let wait = match mode {
                     ExclWait::Wait => true,
@@ -1471,7 +1486,8 @@ pub fn exclusion_conflict(
                     ExclWait::Livelock => kh.token.is_some() && ctx.txn.borrow_mut().cur_xid() < kh.xid,
                 };
                 if !wait {
-                    return Ok(Some(other.to_vec()));
+                    let other = other.to_vec();
+                    return Ok(Some((dkey, other)));
                 }
                 let line = wait_context(&dkey);
                 ctx.txn.borrow_mut().wait_for_key_holder(&kh, line)?;
@@ -1560,7 +1576,7 @@ fn index_conflict(
         Dirty::Partial => ExclWait::NoWait,
     };
     let entering = entering.and_then(|e| e.key).map(|k| (k, None));
-    Ok(exclusion_conflict(t, bix, vals, own, entering, mode, ctx)?.map(|o| (Vec::new(), Some(o))))
+    Ok(exclusion_conflict(t, bix, vals, own, entering, mode, ctx)?.map(|(k, o)| (k, Some(o))))
 }
 
 fn index_violation(
@@ -1602,6 +1618,7 @@ fn defer_recheck(
     if index_conflict(t, bix, vals, exclude, Some(&Entering { token: None, row: None, key: Some(dkey), fresh: None }), Dirty::Partial, false, ctx)?.is_none() {
         return Ok(true);
     }
+    let role = ctx.with_catalog(|cat| ctx.sess.current_role(cat));
     let mut txn = ctx.txn.borrow_mut();
     let deferred = txn.is_deferred(con.oid, con.deferral);
     let item = DeferredFk {
@@ -1611,6 +1628,7 @@ fn defer_recheck(
         values: Vec::new(),
         recheck: Some(dkey.to_vec()),
         stmt_cid: (!deferred).then_some(txn.write_cid()),
+        role,
     };
     txn.deferred.push(item);
     Ok(true)
@@ -2107,10 +2125,15 @@ fn check_fk(
         }
         return Ok(());
     }
-    // (Its query locks the referenced table and its partitions, then looks.)
+    // (Its query locks the referenced table and the partition the key belongs to, then looks.)
     let parent = |ctx: &ExecCtx| ctx.with_catalog(|cat| cat.tables.get(ref_table).cloned());
     let Some(before) = parent(ctx) else { return Ok(()) };
-    lock_fk_table(&before, ref_columns, crate::txn::locks::LockMode::RowShare, ctx)?;
+    let same = columns.iter().zip(ref_columns).all(|(c, r)| t.columns[*c].ty == before.columns[*r].ty);
+    let parents = {
+        // (A partition key's operator class may have functions of its own. The rights are asked for once it's locked.)
+        let _owner = before.partkey.is_some().then(|| ctx.sess.acting_for_key(before.owner));
+        fk_parents(&before, ref_columns, &vals, same, ctx)?
+    };
     let cat = ctx.catalog();
     let Some(parent) = parent(ctx) else { return Ok(()) };
     // RI_FKey_check: over the transaction snapshot in REPEATABLE READ unless the referenced
@@ -2118,17 +2141,32 @@ fn check_fk(
     let xact_snapshot = parent.partkey.is_none() && ctx.txn.borrow().isolation.txn_snapshot();
     // (Its query, made only for an error while it looks, such as its lock wait's: the error
     // names it.)
-    let found = match find_parent_tree(&parent, ref_columns, &vals, xact_snapshot, ctx) {
-        Ok(found) => found,
-        Err(e) => {
-            let frame = ri_check_query(&cat, &parent, t, columns, ref_columns);
-            return ctx.sess.framed(frame, |_| Err(e));
+    let query = |cat: &crate::catalog::Catalog| ri_check_query(cat, &parent, t, columns, ref_columns);
+    let found = {
+        let _owner = ri::as_owner(&parent, ref_columns, Does::Lock, query, ctx)?;
+        let look = || {
+            for (leaf, cols) in &parents {
+                if find_parent(leaf, cols, &vals, xact_snapshot, ctx)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        match look() {
+            Ok(found) => found,
+            Err(e) => return ctx.sess.framed(query(&cat), |_| Err(e)),
         }
     };
     if !found {
         return Err(child_violation(t, con, &parent, &vals, ctx));
     }
     Ok(())
+}
+
+/// Whether the owner of `parent` may look a key of `t` up: what each row of a new key asks when it can't be
+/// checked at once (`ri::may_check_at_once`).
+pub(crate) fn fk_lookup_allowed(t: &Table, parent: &Table, columns: &[usize], ref_columns: &[usize], ctx: &ExecCtx) -> Result<()> {
+    ri::as_owner(parent, ref_columns, Does::Lock, |cat| ri_check_query(cat, parent, t, columns, ref_columns), ctx).map(drop)
 }
 
 fn child_violation(
@@ -2336,8 +2374,10 @@ pub fn check_fk_period(
         return Ok(());
     }
     let period = &vals[vals.len() - 1];
-    let covered = period_agg(parent, ref_columns, &vals, period, ctx)?
-        .is_some_and(|agg| period_within(period, &agg));
+    let covered = {
+        let _owner = ri::as_owner(parent, ref_columns, Does::Lock, |cat| ri_check_period_query(cat, parent, ref_columns), ctx)?;
+        period_agg(parent, ref_columns, &vals, period, ctx)?.is_some_and(|agg| period_within(period, &agg))
+    };
     if !covered {
         return Err(child_violation_of(t, columns, conname, parent, &vals, ctx));
     }
@@ -2374,6 +2414,10 @@ fn fk_parent_period(
     let _coll = crate::types::range::under(rt.coll());
     let old_period = &oldvals[n - 1];
     let mut replacement = None;
+    // (One query, of both tables.)
+    let query = |cat: &crate::catalog::Catalog| ri_restrict_period_query(cat, t, child, columns, ref_columns);
+    let owner = ri::as_owner(child, columns, Does::Lock, query, ctx)?;
+    ri::require(child.owner, t, ref_columns, Does::Lock, query, ctx)?;
     for (_, lcols, rows) in scan_tree(child, columns, &oldvals[..n - 1], ctx, false)? {
         for (_, crow) in rows {
             let p = &crow[lcols[n - 1]];
@@ -2389,6 +2433,7 @@ fn fk_parent_period(
                 .and_then(|r| r.as_ref())
                 .is_some_and(|agg| period_within(&part, agg));
             if !ok {
+                drop(owner);
                 return Err(parent_violation(t, child, con, oldvals, false, ctx));
             }
         }
@@ -2470,6 +2515,7 @@ fn run_deferred(ctx: &ExecCtx, due: &dyn Fn(&DeferredFk) -> bool, undoable: bool
                 e.insert(bix);
             }
             if let Some(Some(bix)) = bound.get(&d.constraint) {
+                let _role = trigger::as_queued(d.role, ctx);
                 recheck_row(&t, bix, dkey, ctx)?;
             }
         }
@@ -2498,14 +2544,47 @@ fn fk_leaves(t: &Arc<Table>, cols: &[usize], ctx: &ExecCtx) -> Vec<(Arc<Table>, 
         .collect()
 }
 
+/// The partitions of referenced table `parent` (itself when it isn't partitioned) that can hold the row
+/// with key `vals`, locked as the check's query locks them: the tree is gone down by the key, which has
+/// every partition key's columns, and what it doesn't pass isn't locked (the query's plan prunes it).
+/// `same`: the values are of the referenced columns' own types, by which the bounds compare.
+fn fk_parents(parent: &Arc<Table>, cols: &[usize], vals: &[Value], same: bool, ctx: &ExecCtx) -> Result<Vec<(Arc<Table>, Vec<usize>)>> {
+    use crate::types::DataType;
+    let mode = crate::txn::locks::LockMode::RowShare;
+    let lock = |t: &Table| ctx.txn.borrow_mut().lock_relation(t.oid, mode, WaitPolicy::Block, &|| t.name.clone()).map(|_| ());
+    let now = |oid: u32| ctx.txn.borrow().catalog_latest().tables.get(&oid).cloned();
+    lock(parent)?;
+    let mut at = now(parent.oid).unwrap_or_else(|| parent.clone());
+    while let Some(part) = &at.partkey {
+        let cat = ctx.txn.borrow().catalog_latest();
+        // (A partition's columns by the referenced ones' names. Keys of expressions and of made operator
+        // classes: every partition.)
+        let key: Option<Vec<Value>> = (part.cols.iter())
+            .map(|k| {
+                let name = &at.columns[k.col.filter(|_| same && k.opclass.is_none())?].name;
+                cols.iter().position(|c| parent.columns[*c].name == *name).map(|i| vals[i].clone())
+            })
+            .collect();
+        let Some(key) = key else {
+            lock_fk_table(&at, mode, ctx)?;
+            return Ok(fk_leaves(parent, cols, ctx).into_iter().filter(|(l, _)| cat.expansion(at.oid).contains(&l.oid)).collect());
+        };
+        let types: Vec<DataType> = part.cols.iter().map(|k| k.ty.clone()).collect();
+        let parts: Vec<Arc<Table>> = cat.partitions(at.oid).into_iter().filter_map(|o| cat.tables.get(&o).cloned()).collect();
+        let found = {
+            let _g = crate::catalog::partition::under(crate::catalog::partition::key_collations(&cat, &at));
+            crate::catalog::partition::route(parts.iter().filter_map(|p| p.partbound.as_ref()), &key, &types)
+        };
+        let Some(i) = found else { return Ok(Vec::new()) };
+        lock(&parts[i])?;
+        at = now(parts[i].oid).unwrap_or_else(|| parts[i].clone());
+    }
+    let own: Option<Vec<usize>> = cols.iter().map(|c| at.column_index(&parent.columns[*c].name)).collect();
+    Ok(own.map(|m| (at, m)).into_iter().collect())
+}
+
 /// find_parent over a partitioned table's partitions.
-fn find_parent_tree(
-    parent: &Arc<Table>,
-    cols: &[usize],
-    vals: &[Value],
-    xact_snapshot: bool,
-    ctx: &ExecCtx,
-) -> Result<bool> {
+fn find_parent_tree(parent: &Arc<Table>, cols: &[usize], vals: &[Value], xact_snapshot: bool, ctx: &ExecCtx) -> Result<bool> {
     for (leaf, lcols) in fk_leaves(parent, cols, ctx) {
         if find_parent(&leaf, &lcols, vals, xact_snapshot, ctx)? {
             return Ok(true);
@@ -2853,14 +2932,16 @@ fn scan_matching(
     Ok(out)
 }
 
-/// The lock a foreign key's query takes of the table it reads, `t`, and of its partitions.
-fn lock_fk_table(t: &Arc<Table>, cols: &[usize], mode: crate::txn::locks::LockMode, ctx: &ExecCtx) -> Result<()> {
+/// The lock a foreign key's query takes of the table it reads, `t`, and of all that is under it.
+fn lock_fk_table(t: &Arc<Table>, mode: crate::txn::locks::LockMode, ctx: &ExecCtx) -> Result<()> {
     let lock = |t: &Table| ctx.txn.borrow_mut().lock_relation(t.oid, mode, WaitPolicy::Block, &|| t.name.clone()).map(|_| ());
     lock(t)?;
     if t.partkey.is_some() {
-        let now = ctx.catalog();
-        for (leaf, _) in fk_leaves(now.tables.get(&t.oid).unwrap_or(t), cols, ctx) {
-            lock(&leaf)?;
+        let now = ctx.txn.borrow().catalog_latest();
+        for oid in now.expansion(t.oid) {
+            if let Some(p) = now.tables.get(&oid).filter(|p| p.oid != t.oid) {
+                lock(p)?;
+            }
         }
     }
     Ok(())
@@ -2892,7 +2973,7 @@ fn fk_parent_action(
         FkAction::NoAction | FkAction::Restrict => crate::txn::locks::LockMode::RowShare,
         _ => crate::txn::locks::LockMode::RowExclusive,
     };
-    lock_fk_table(child, columns, mode, ctx)?;
+    lock_fk_table(child, mode, ctx)?;
     let cat = ctx.catalog();
     let child = cat.tables.get(&child.oid).unwrap_or(child);
     // (What the child's rules name may have been made while it was waited for.)
@@ -2902,22 +2983,21 @@ fn fk_parent_action(
     if con.is_period() {
         return fk_parent_period(t, child, con, &oldvals, ctx);
     }
-    if action == FkAction::NoAction
-        && let Some(parent) = cat.tables.get(ref_table)
-        && find_parent_tree(parent, ref_columns, &oldvals, false, ctx)?
-    {
-        // Another row has the key now (ri_Check_Pk_Match).
-        return Ok(());
-    }
-    let found = scan_tree(
-        child,
-        columns,
-        &oldvals,
-        ctx,
-        matches!(action, FkAction::NoAction | FkAction::Restrict),
-    )?;
+    // ri_restrict: whether a row references the key still.
+    let referenced = |child: &Arc<Table>, action: FkAction| -> Result<bool> {
+        if action == FkAction::NoAction && let Some(parent) = cat.tables.get(ref_table) {
+            let _owner = ri::as_owner(t, ref_columns, Does::Lock, |cat| ri_check_query(cat, t, child, columns, ref_columns), ctx)?;
+            if find_parent_tree(parent, ref_columns, &oldvals, false, ctx)? {
+                // Another row has the key now (ri_Check_Pk_Match).
+                return Ok(false);
+            }
+        }
+        let query = |cat: &crate::catalog::Catalog| ri_query(cat, t, child, columns, ref_columns, action, true, &[]);
+        let _owner = ri::as_owner(child, columns, Does::Lock, query, ctx)?;
+        Ok(!scan_tree(child, columns, &oldvals, ctx, true)?.is_empty())
+    };
     if matches!(action, FkAction::NoAction | FkAction::Restrict) {
-        if found.is_empty() {
+        if !referenced(child, action)? {
             return Ok(());
         }
         return Err(parent_violation(
@@ -2940,10 +3020,15 @@ fn fk_parent_action(
     } else {
         (0..columns.len()).collect()
     };
-    // The query runs (its statement triggers fire) even when no row references the key.
     let child = child.clone();
+    let query = |cat: &crate::catalog::Catalog| ri_query(cat, t, &child, columns, ref_columns, action, new.is_none(), &set_pos);
+    let set: Vec<usize> = set_pos.iter().map(|p| columns[*p]).collect();
+    let does = if new.is_none() && action == FkAction::Cascade { Does::Delete } else { Does::Update(&set) };
+    let owner = ri::as_owner(&child, columns, does, query, ctx)?;
+    let found = scan_tree(&child, columns, &oldvals, ctx, false)?;
+    // The query runs (its statement triggers fire) even when no row references the key.
     ctx.sess.framed(
-        ri_query(&cat, t, &child, columns, ref_columns, action, new.is_none(), &set_pos),
+        query(&cat),
         |_| {
             // The referential action runs like its own DELETE / UPDATE on the child, so the
             // child's triggers fire around it: its BEFORE STATEMENT ones once per statement, its
@@ -3079,17 +3164,11 @@ fn fk_parent_action(
             Ok(())
         },
     )?;
+    drop(owner);
     // SET DEFAULT may have set a row back to the very key that went: ri_set then runs the
     // NO ACTION check (ri_restrict).
-    if action == FkAction::SetDefault {
-        if let Some(parent) = cat.tables.get(ref_table)
-            && find_parent_tree(parent, ref_columns, &oldvals, false, ctx)?
-        {
-            return Ok(());
-        }
-        if !scan_tree(&child, columns, &oldvals, ctx, true)?.is_empty() {
-            return Err(parent_violation(t, &child, con, &oldvals, false, ctx));
-        }
+    if action == FkAction::SetDefault && referenced(&child, FkAction::NoAction)? {
+        return Err(parent_violation(t, &child, con, &oldvals, false, ctx));
     }
     Ok(())
 }
@@ -3154,6 +3233,7 @@ fn ri_query(
         format!(" WHERE {}", parts.join(" AND "))
     };
     let text = match (action, delete) {
+        (FkAction::NoAction | FkAction::Restrict, _) => format!("SELECT 1 FROM {only}{rel} x{} FOR KEY SHARE OF x", qual(1)),
         (FkAction::Cascade, true) => format!("DELETE FROM {only}{rel}{}", qual(1)),
         (FkAction::Cascade, false) => {
             let sets: Vec<String> = columns
@@ -3221,6 +3301,48 @@ fn ri_check_query(
         text: format!("SELECT 1 FROM {only}{rel} x WHERE {} FOR KEY SHARE OF x", quals.join(" AND ")),
         shift: 0,
     }
+}
+
+/// The parts of a key using PERIOD in the queries' text: the comparison of each column but the last, and of the last.
+fn period_quals(t: &Table, cols: &[usize], params_first: bool) -> (String, String) {
+    let quote = |c: &usize| format!("\"{}\"", t.columns[*c].name.replace('"', "\"\""));
+    let any = "::pg_catalog.anyrange";
+    let qual = |(i, c): (usize, &usize)| {
+        let last = i + 1 == cols.len();
+        let (op, cast) = if last { ("&&", any) } else { ("=", "") };
+        let (col, param) = (format!("{}{cast}", quote(c)), format!("${}{cast}", i + 1));
+        let (a, b) = if params_first { (param, col) } else { (col, param) };
+        format!("{a} OPERATOR(pg_catalog.{op}) {b}")
+    };
+    let quals: Vec<String> = cols.iter().enumerate().map(qual).collect();
+    (quals.join(" AND "), quote(&cols[cols.len() - 1]))
+}
+
+fn quoted_rel(cat: &crate::catalog::Catalog, t: &Table) -> String {
+    let quote = |s: &str| s.replace('"', "\"\"");
+    let only = if t.partkey.is_some() { "" } else { "ONLY " };
+    format!("{only}\"{}\".\"{}\"", quote(cat.schema_name(t.schema)), quote(&t.name))
+}
+
+/// `ri_check_query` with PERIOD.
+fn ri_check_period_query(cat: &crate::catalog::Catalog, parent: &Table, ref_columns: &[usize]) -> Frame {
+    let (quals, period) = period_quals(parent, ref_columns, false);
+    let n = ref_columns.len();
+    let rel = quoted_rel(cat, parent);
+    let text = format!("SELECT 1 FROM (SELECT {period} AS r FROM {rel} x WHERE {quals} FOR KEY SHARE OF x) x1 HAVING   ${n}::pg_catalog.anyrange OPERATOR(pg_catalog.<@) pg_catalog.range_agg(x1.r)");
+    Frame::Query { kind: "SQL statement", text, shift: 0 }
+}
+
+/// ri_restrict's query with PERIOD: the rows whose part of the old period nothing covers.
+fn ri_restrict_period_query(cat: &crate::catalog::Catalog, parent: &Table, child: &Table, columns: &[usize], ref_columns: &[usize]) -> Frame {
+    let (any, n) = ("::pg_catalog.anyrange", columns.len());
+    let (quals, period) = period_quals(child, columns, true);
+    let (of_key, key_period) = period_quals(parent, ref_columns, true);
+    let (fk, pk) = (quoted_rel(cat, child), quoted_rel(cat, parent));
+    let part = format!("(  {period}{any} OPERATOR(pg_catalog.*) ${n}{any}){any}");
+    let covered = format!("(SELECT pg_catalog.range_agg(r) FROM (SELECT y.{key_period} r FROM {pk} y WHERE {of_key} FOR KEY SHARE OF y) y2)");
+    let text = format!("SELECT 1 FROM {fk} x WHERE {quals} AND NOT coalesce(  {part} OPERATOR(pg_catalog.<@) {covered}, false) FOR KEY SHARE OF x");
+    Frame::Query { kind: "SQL statement", text, shift: 0 }
 }
 
 /// Delete one row (already locked): data and index entries. (Referential actions are AFTER

@@ -9,6 +9,7 @@ use crate::sql::expr::{BoolTest, Expr, Subquery, SubqueryKind, eval};
 use crate::sql::func::{
     self, FuncDef, Resolved, resolve_binop, resolve_function, resolve_prefix, select_candidate,
 };
+use crate::sql::plan::CallRow;
 use crate::sql::plan::{
     AggCall, Frame, FrameBound, FrameExclude, FrameUnit, OutCol, Plan, SortKey, SrfCall, WinFunc,
     WinKind, WindowCall,
@@ -2514,7 +2515,7 @@ impl Binder<'_, '_> {
             }
             // An internal-language function runs the built-in, a C one its native code, shown
             // as the operator.
-            if f.language == "internal" || (f.language == "c" && Self::native_def(&f).is_some() && !f.returns_set) {
+            if f.is_builtin() || (f.language == "c" && Self::native_def(&f).is_some() && !f.returns_set) {
                 let call = if f.language == "c" {
                     self.native_call(&f, args, loc)?
                 } else {
@@ -8176,6 +8177,17 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// Whether the search path is another one for the owner of `fdef`, whose body is then bound when it is
+    /// called (schemas are filtered by USAGE, `"$user"` is theirs).
+    fn owner_path_differs(&self, fdef: &crate::catalog::Function) -> bool {
+        let theirs = {
+            let _as_owner = crate::plpgsql::DefinerGuard::of(self.ctx, Some(fdef.owner));
+            self.ctx.path_unsure().then(|| self.ctx.session_path())
+        };
+        // (By the schemas there are: nobody has one of the user's name, as a rule.)
+        theirs.is_some_and(|p| p != self.ctx.search_path && self.cat.effective_path(&p) != self.cat.effective_path(&self.ctx.search_path))
+    }
+
     /// Bind a SQL function's body with `args` as its parameters: it sees them as $1.. and by
     /// name, and nothing else from the calling query. The plan reads the arguments as
     /// Outer(1, i).
@@ -8188,13 +8200,33 @@ impl Binder<'_, '_> {
         // So do functions with SET clauses, which hold while they run.
         let by_statement = std::mem::take(&mut self.sql_fn_statement);
         let inline = std::mem::take(&mut self.inline_body);
+        let row = std::mem::take(&mut self.call_row);
         if fdef.language == "plpgsql"
+            || fdef.language == "internal"
             || !fdef.config.is_empty()
+            || (fdef.security_definer && !by_statement && self.owner_path_differs(fdef))
             || (fdef.language == "sql" && crate::sql::parse::body_runs_by_statement(fdef))
             || (!by_statement && fdef.language == "sql" && self.body_writes_ruled_table(fdef))
             || (fdef.language == "sql" && !inline && self.bodies.contains(&fdef.oid))
         {
             // Interpreted at run time; the arguments arrive as the outer row.
+            let mut func = fdef.clone();
+            if fdef.language == "sql"
+                && fdef.ret == DataType::Record
+                && fdef.out_cols.is_empty()
+                && self.deps.is_none()
+                && !self.bodies.contains(&fdef.oid)
+                && let Some(ty) = crate::plpgsql::sql_record_type(self.ctx, fdef, &self.bodies)
+            {
+                func.ret = ty;
+            }
+            let fdef = &func;
+            let whole = row != CallRow::Columns && fdef.out_cols.is_empty() && matches!(fdef.ret, DataType::Row(_));
+            let row = match row {
+                _ if whole => CallRow::Value,
+                CallRow::Value => CallRow::Columns,
+                r => r,
+            };
             let cols: Vec<OutCol> = if !fdef.out_cols.is_empty() {
                 fdef.out_cols
                     .iter()
@@ -8202,7 +8234,9 @@ impl Binder<'_, '_> {
                     // (An unnamed OUT parameter's column: `columnN`.)
                     .map(|(i, (n, t))| OutCol::new(out_col_name(n, i), t.clone()))
                     .collect()
-            } else if let DataType::Row(fields) = &fdef.ret {
+            } else if let DataType::Row(fields) = &fdef.ret
+                && !whole
+            {
                 fields
                     .iter()
                     .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
@@ -8223,6 +8257,7 @@ impl Binder<'_, '_> {
                 ncols: cols.len(),
                 coll,
                 scan: false,
+                row,
             };
             return Ok((plan, cols));
         }
@@ -8240,6 +8275,8 @@ impl Binder<'_, '_> {
             e.stacked = true;
             return Err(e);
         };
+        // (As a view's query: the scans of a body that reads tableoid, ctid, ... carry them.)
+        self.want_sys |= super::mentions_sys_column(&body, None);
         if let Some(NodeEnum::TransactionStmt(t)) = inner(&body) {
             let tag = crate::session::ddl::transaction_tag(t);
             return Err(Error::new(
@@ -8264,9 +8301,15 @@ impl Binder<'_, '_> {
         let saved_ctes = std::mem::take(&mut self.ctes);
         // A SECURITY DEFINER body reads tables with its owner's privileges.
         let (saved_as, saved_definer) = (self.check_as, self.definer);
+        let ctx = self.ctx;
+        // (What planning it runs, runs as its owner.)
+        let as_owner = crate::plpgsql::DefinerGuard::of(ctx, fdef.security_definer.then_some(fdef.owner));
         if fdef.security_definer {
             self.check_as = Some(fdef.owner);
             self.definer = Some(fdef.owner);
+        } else {
+            // (Another one as whoever calls it: not as the owner of the view that does.)
+            self.check_as = self.definer;
         }
         // Positions are in the body: `in_sql_fn` makes them the internal query's. A statement
         // run on its own that writes a relation with rules is rewritten by them, as a
@@ -8297,6 +8340,7 @@ impl Binder<'_, '_> {
             }
         }
         self.bodies.pop();
+        drop(as_owner);
         (self.check_as, self.definer) = (saved_as, saved_definer);
         self.ctes = saved_ctes;
         self.fn_levels.pop();
@@ -8422,6 +8466,7 @@ impl Binder<'_, '_> {
                     .map(|c| (c.name.clone(), c.ty.clone()))
                     .collect(),
             ),
+            DataType::Record => record_of(&cols[0].ty),
             _ => cols[0].ty.clone(),
         };
         let def = func::display_def(fdef);
@@ -8718,7 +8763,7 @@ impl Binder<'_, '_> {
         if fdef.language == "c" && !self.deparse {
             return self.native_call(&fdef, coerced, loc);
         }
-        if fdef.language == "internal" && !self.deparse {
+        if fdef.is_builtin() && !self.deparse {
             // It runs the built-in, but plans show the function as called.
             return Ok(match self.internal_call(&fdef, coerced, loc)? {
                 Expr::Call(d, a, t) if d.name != fdef.name => Expr::Call(
@@ -8823,6 +8868,8 @@ impl Binder<'_, '_> {
                         .collect(),
                 )
             }
+        } else if ret == DataType::Record && cols.len() == 1 {
+            record_of(&cols[0].ty)
         } else {
             ret
         };
@@ -8899,7 +8946,7 @@ impl Binder<'_, '_> {
                     _ => Value::Null,
                 });
                 let oid = fdef.oid;
-                if let Some(v) = self.proc_memo.as_ref().and_then(|m| m.value(oid, &args().collect::<Vec<_>>()).cloned()) {
+                if let Some(v) = self.proc_memo.as_ref().and_then(|m| m.value(oid, self.definer, &args().collect::<Vec<_>>()).cloned()) {
                     self.note_proc_call(oid, args().collect(), v.clone());
                     return Ok(Expr::Const(v, ret));
                 }
@@ -9034,6 +9081,7 @@ impl Binder<'_, '_> {
         args: &[Expr],
     ) -> Result<(Plan, Vec<OutCol>)> {
         let b = self;
+        b.call_row = CallRow::Value;
         let (body, bcols) = b.bind_user_body(fdef, args)?;
         if fdef.language == "sql" {
             check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&bcols))?;
@@ -9075,6 +9123,11 @@ impl Binder<'_, '_> {
             let e = b.coerce_assign(Expr::Col(i, bc.ty.clone()), &c.ty, &c.name)?;
             exprs.push(b.result_domain(fdef, i, cols.len(), e)?);
         }
+        let mut cols = cols;
+        if let Some(ty) = one_column_record(fdef, &cols) {
+            exprs = vec![Expr::Row(exprs, ty.clone())];
+            cols[0].ty = ty;
+        }
         Ok((
             Plan::Project {
                 input: Arc::new(body),
@@ -9093,7 +9146,8 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, Vec<OutCol>)> {
         let b = self;
         let ret = fdef.ret.clone();
-        let (plan, cols) = b.bind_user_body(fdef, coerced)?;
+        b.call_row = CallRow::OrNone;
+        let (plan, mut cols) = b.bind_user_body(fdef, coerced)?;
         if fdef.language == "sql" {
             check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&cols))?;
         }
@@ -9173,6 +9227,10 @@ impl Binder<'_, '_> {
                     let (name, fty) = &r.fields[0];
                     let f = b.coerce_assign(e, fty, name)?;
                     Expr::Row(vec![f], ret.clone())
+                }
+                _ if let Some(ty) = one_column_record(fdef, &cols) => {
+                    cols[0].ty = ty.clone();
+                    Expr::Row(vec![e], ty)
                 }
                 _ => b.coerce_assign(e, &ret, "result")?,
             };
@@ -9361,6 +9419,7 @@ impl Binder<'_, '_> {
                     volatile: f.volatility == 'v',
                     scan: false,
                     custom,
+                    definer: f.security_definer.then_some(f.owner),
                 }
             }
             _ => plan,
@@ -9440,6 +9499,24 @@ pub(crate) fn sql_fn_frame(f: &crate::catalog::Function, at: SqlFnAt) -> crate::
         name: Arc::from(f.name.as_str()),
         src: Arc::from(f.body.as_str()),
         at,
+    }
+}
+
+/// The row type of a function returning RECORD whose rows are one column, not a row itself.
+fn one_column_record(f: &crate::catalog::Function, cols: &[OutCol]) -> Option<DataType> {
+    match cols {
+        [c] if f.ret == DataType::Record && f.out_cols.is_empty() && !matches!(c.ty, DataType::Row(_) | DataType::Record) => {
+            Some(DataType::row(vec![(c.name.clone(), c.ty.clone())]))
+        }
+        _ => None,
+    }
+}
+
+/// The type of a RECORD result whose rows are of type `ty`: its fields, not its name.
+fn record_of(ty: &DataType) -> DataType {
+    match ty {
+        DataType::Row(r) => DataType::row(r.fields.clone()),
+        _ => DataType::Record,
     }
 }
 

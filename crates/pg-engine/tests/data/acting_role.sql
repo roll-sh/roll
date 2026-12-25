@@ -23,6 +23,7 @@ do $$ begin perform set_config('role', 'postgres', false); end $$; do $$ begin s
 do $$ begin begin perform set_config('role', 'mem', false); raise exception 'x'; exception when others then raise notice '%', current_user; end; end $$; select current_user;
 create function c.g1() returns text language sql as $$ select set_config('role', 'postgres', false) $$; select c.g1(); create function c.g2() returns text language sql as $$ set role postgres; select current_user::text $$; select c.g2(); create function c.g3() returns text language sql as $$ set role mem; select current_user::text $$; select c.g3(); select current_user; reset role; create function c.g4() returns text language plpgsql as $$ begin set role mem; return current_user; end $$; select c.g4(); select current_user; reset role; create function c.g5() returns text language plpgsql set role = mem as $$ begin set role own; return current_user; end $$; select c.g5(); select current_user; reset role; create procedure c.q1() language plpgsql as $$ begin set role mem; commit; raise notice '%', current_user; set local role own; raise notice '%', current_user; commit; raise notice '%', current_user; end $$; call c.q1(); select current_user; reset role; create procedure c.q2() language sql as $$ set role mem $$; call c.q2(); select current_user; reset role;
 -- definer
+create function c.d1() returns text language sql security definer as $$ select set_config('role', 'mem', false) $$; select c.d1(); create function c.d1s() returns text language sql stable security definer as $$ select set_config('session_authorization', 'cal', false) $$; select c.d1s(); select * from c.d1s(); select current_user; 
 create function c.d2() returns text language plpgsql security definer as $$ begin set role mem; return current_user; end $$; select c.d2(); create function c.d3() returns text language plpgsql security definer set role = mem as $$ begin return current_user; end $$; select c.d3(); create function c.d4() returns text language plpgsql security definer as $$ begin reset role; return current_user; end $$; select c.d4(); create function c.d5() returns text language plpgsql security definer as $$ begin perform set_config('session_authorization', 'cal', false); return current_user; end $$; select c.d5(); create function c.d6() returns text language plpgsql security definer as $$ begin perform set_config('role', 'none', false); return current_user; end $$; select c.d6(); create function c.d7() returns text language plpgsql security definer as $$ begin reset all; return current_user; end $$; select c.d7(); select current_user; create function c.d8() returns text language sql security definer set role = mem as $$ select current_user::text $$; select c.d8(); create function c.d9() returns text language plpgsql security definer as $$ begin return c.g4(); end $$; select c.d9(); select current_user;
 -- transactions
 begin; set role mem; savepoint a; set role own; select current_user; rollback to a; select current_user, current_setting('is_superuser'); rollback; select current_user; begin; select set_config('role', 'mem', true); commit; select current_user; begin; set role mem; select 1/0; rollback; select current_user; begin; set role mem; commit; select current_user; reset role; begin; set role mem; select set_config('role', 'postgres', false); rollback; select current_user;
@@ -50,10 +51,10 @@ create function c.a1() returns text language sql set session_replication_role = 
 create function c.sd() returns text language plpgsql security definer as $$ declare r text := ''; begin begin set session_replication_role = replica; r := r || 'set '; exception when others then r := r || sqlerrm; end; begin perform set_config('log_statement', 'all', false); r := r || 'conf '; exception when others then r := r || sqlerrm; end; begin perform current_setting('data_directory'); r := r || 'show '; exception when others then r := r || sqlerrm; end; return r || (select count(*) from pg_settings where name = 'data_directory') || current_setting('is_superuser') || current_user; end $$; create function c.sds() returns text language sql security definer as $$ select set_config('session_replication_role', 'replica', false) $$; create function c.sdc() returns text language sql security definer set session_replication_role = replica as 'select 1::text'; grant execute on all functions in schema c to public; grant usage on schema c to public; select c.sd();
 \login su
 -- superuser calls ordinary definer
-select c.sd(); set role cal; set session_replication_role = replica; show data_directory; select current_setting('is_superuser'); reset role; begin; set local role cal; select set_config('log_statement', 'all', true); rollback; create function c.up() returns text language plpgsql security definer as $$ begin set local session_replication_role = replica; return current_setting('session_replication_role') || (current_setting('data_directory') <> '') || current_setting('is_superuser') || current_user; end $$; create function c.upc() returns text language sql security definer set session_replication_role = replica as $$ select current_setting('session_replication_role') $$; create function c.ups() returns text language sql security definer as $$ select set_config('session_replication_role', 'replica', true) $$; create function c.nod() returns text language sql set session_replication_role = replica as $$ select current_setting('session_replication_role') $$;
+select c.sd(); select c.sds(); select * from c.sds(); select c.sdc(); set role cal; set session_replication_role = replica; show data_directory; select current_setting('is_superuser'); reset role; begin; set local role cal; select set_config('log_statement', 'all', true); rollback; create function c.up() returns text language plpgsql security definer as $$ begin set local session_replication_role = replica; return current_setting('session_replication_role') || (current_setting('data_directory') <> '') || current_setting('is_superuser') || current_user; end $$; create function c.upc() returns text language sql security definer set session_replication_role = replica as $$ select current_setting('session_replication_role') $$; create function c.ups() returns text language sql security definer as $$ select set_config('session_replication_role', 'replica', true) $$; create function c.nod() returns text language sql set session_replication_role = replica as $$ select current_setting('session_replication_role') $$;
 \login cal
 -- ordinary calls superuser definer
-select c.up(); select c.upc(); select c.nod(); show session_replication_role; show data_directory;
+select c.up(); select c.upc(); select c.ups(); select * from c.ups(); select c.nod(); show session_replication_role; show data_directory;
 \login gr
 -- granted
 set session_replication_role = replica; show session_replication_role; reset session_replication_role; select set_config('session_replication_role', 'replica', false); reset session_replication_role; alter role gr set session_replication_role = 'replica'; create function g1() returns text language sql set session_replication_role = replica as 'select current_setting(''session_replication_role'')'; select g1(); do $$ begin set local session_replication_role = replica; raise notice '%', current_setting('session_replication_role'); end $$; 
@@ -180,3 +181,28 @@ create function d1() returns void language plpgsql security definer as $$ begin 
 create role cal login password 'pw';
 \login postgres
 set session authorization cal; set auto_explain.log_level = 'notice'; reset session authorization; begin; set local auto_explain.log_level = 'debug1'; commit; set auto_explain.log_nested_statements = on; load 'auto_explain'; show auto_explain.log_level; show auto_explain.log_nested_statements;
+\login cal auto_explain.log_min_duration=7
+load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+reset auto_explain.log_min_duration; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+set auto_explain.log_min_duration = 9; reset auto_explain.log_min_duration; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+set auto_explain.log_min_duration = 9; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+\second alter role cal superuser
+set auto_explain.log_min_duration = 9;
+\second alter role cal nosuperuser
+load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+reset auto_explain.log_min_duration; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+\second alter role cal superuser
+set auto_explain.log_min_duration = 9; reset auto_explain.log_min_duration;
+\second alter role cal nosuperuser
+load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal
+set auto_explain.log_min_duration = 9; reset auto_explain.log_min_duration; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal
+begin; set auto_explain.log_min_duration = 9; commit; begin; reset auto_explain.log_min_duration; rollback; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+reset all; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;

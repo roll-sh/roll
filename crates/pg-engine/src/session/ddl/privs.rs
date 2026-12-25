@@ -1,6 +1,9 @@
 //! Roles, role membership, GRANT / REVOKE, default privileges and object ownership
 //! (Postgres's user.c and aclchk.c).
 
+use super::rights::Done;
+use crate::catalog::depend;
+use crate::catalog::shdepend::{DATABASE, DEFACL, TABLESPACE};
 use super::{Ddl, def_elems};
 use crate::catalog::acl::{self, Acl, AclItem, AuthMember, DefaultAcl, ObjKind};
 use crate::catalog::{BOOTSTRAP_SUPERUSER_OID, PG_DATABASE_OWNER_OID, Relation, Role};
@@ -879,31 +882,6 @@ impl Ddl<'_, '_> {
         Ok(out)
     }
 
-    /// Text search configurations and dictionaries with their owners (the bootstrap
-    /// superuser's aren't recorded).
-    fn owned_ts(&self) -> Vec<(crate::catalog::tsearch::TsKind, u32, u32)> {
-        use crate::catalog::tsearch::TsKind;
-        let mut out = Vec::new();
-        for k in [TsKind::Config, TsKind::Dict] {
-            for (oid, _, _) in self.cat.ts_objects(k) {
-                let owner = self.cat.ts_owner(k, oid);
-                if owner != crate::catalog::BOOTSTRAP_SUPERUSER_OID {
-                    out.push((k, oid, owner));
-                }
-            }
-        }
-        out
-    }
-
-    fn ts_description(&self, kind: crate::catalog::tsearch::TsKind, oid: u32) -> String {
-        crate::catalog::depend::describe(
-            &self.cat,
-            self.search_path(),
-            (crate::catalog::depend::ts_class(kind), oid, 0),
-        )
-        .unwrap_or_default()
-    }
-
     /// Every object with an owner: (kind, oid, owner).
     fn owned_objects(&self) -> Vec<(ObjKind, u32, u32)> {
         let c = &self.cat;
@@ -939,75 +917,6 @@ impl Ddl<'_, '_> {
         out.extend(c.ranges.values().map(|e| (ObjKind::Type, e.oid, e.owner)));
         out.sort_by_key(|o| o.1);
         out
-    }
-
-    /// "table t", "column a of table t", "schema s" (getObjectDescription).
-    fn describe(&self, kind: ObjKind, oid: u32, sub: i32) -> String {
-        let c = &self.cat;
-        match kind {
-            ObjKind::Table | ObjKind::Sequence => {
-                let (word, schema, name) = if let Some(t) = c.tables.get(&oid) {
-                    ("table", t.schema, t.name.clone())
-                } else if let Some(v) = c.views.get(&oid) {
-                    (
-                        if v.materialized {
-                            "materialized view"
-                        } else {
-                            "view"
-                        },
-                        v.schema,
-                        v.name.clone(),
-                    )
-                } else if let Some(q) = c.sequences.get(&oid) {
-                    ("sequence", q.schema, q.name.clone())
-                } else {
-                    return format!("relation {oid}");
-                };
-                let rel = self.qualified(schema, &name);
-                if sub > 0
-                    && let Some(t) = c.tables.get(&oid)
-                    && let Some(col) = t.columns.get(sub as usize - 1)
-                {
-                    return format!("column {} of {word} {rel}", col.name);
-                }
-                format!("{word} {rel}")
-            }
-            ObjKind::Schema => format!("schema {}", c.schema_name(oid)),
-            ObjKind::Function => match c.functions.get(&oid) {
-                Some(f) => format!(
-                    "{} {}({})",
-                    if f.procedure { "procedure" } else { "function" },
-                    {
-                        // format_procedure: qualified unless the path finds this function first.
-                        let first = c.effective_path(self.search_path()).into_iter().find(|sc| {
-                            c.functions
-                                .values()
-                                .any(|g| g.schema == *sc && g.name == f.name && g.same_params(f))
-                        });
-                        if first == Some(f.schema) {
-                            crate::catalog::quote_ident(&f.name)
-                        } else {
-                            format!(
-                                "{}.{}",
-                                crate::catalog::quote_ident(c.schema_name(f.schema)),
-                                crate::catalog::quote_ident(&f.name)
-                            )
-                        }
-                    },
-                    c.param_type_names(f, self.search_path()).join(",")
-                ),
-                None => format!("function {oid}"),
-            },
-            ObjKind::Type => {
-                let name = (c.user_type_name(oid).map(|(s, n, _)| (s, n)))
-                    .or_else(|| c.domains.get(&oid).map(|d| (d.schema, d.name.as_str())))
-                    .map(|(s, n)| self.qualified(s, n))
-                    .unwrap_or_else(|| oid.to_string());
-                format!("type {name}")
-            }
-            ObjKind::Database => format!("database {}", self.ctx.sess.database),
-            k => format!("{} {oid}", k.word()),
-        }
     }
 
     // ── GRANT / REVOKE role ──
@@ -2552,70 +2461,6 @@ impl Ddl<'_, '_> {
 
     // ── ownership ──
 
-    /// Fail unless the current user owns (is a member of the owner of) the object.
-    pub(super) fn require_owner(&self, owner: u32, what: &str, name: &str) -> Result<()> {
-        let me = self.me();
-        if self.cat.has_privs_of_role(me, owner, self.db_owner()) {
-            return Ok(());
-        }
-        Err(Error::new(
-            code::INSUFFICIENT_PRIVILEGE,
-            format!("must be owner of {what} {name}"),
-        ))
-    }
-
-    /// Ownership of an object or of its schema: what DROP needs.
-    pub(super) fn require_owner_or_schema(
-        &self,
-        owner: u32,
-        schema: u32,
-        what: &str,
-        name: &str,
-    ) -> Result<()> {
-        if let Some(s) = self.cat.schemas.get(&schema)
-            && self
-                .cat
-                .has_privs_of_role(self.me(), s.owner, self.db_owner())
-        {
-            return Ok(());
-        }
-        self.require_owner(owner, what, name)
-    }
-
-    /// Ownership of a relation (an index's table), or of its schema: what DROP needs.
-    pub(super) fn require_rel_owner_or_schema(
-        &self,
-        oid: u32,
-        what: &str,
-        name: &str,
-    ) -> Result<()> {
-        let Some((owner, _)) = self.cat.rel_owner(oid) else {
-            return Ok(());
-        };
-        let me = self.me();
-        if self.cat.has_privs_of_role(me, owner, self.db_owner()) {
-            return Ok(());
-        }
-        let schema = self.rel_schema(oid);
-        if let Some(s) = schema.and_then(|s| self.cat.schemas.get(&s))
-            && self.cat.has_privs_of_role(me, s.owner, self.db_owner())
-        {
-            return Ok(());
-        }
-        Err(Error::new(
-            code::INSUFFICIENT_PRIVILEGE,
-            format!("must be owner of {what} {name}"),
-        ))
-    }
-
-    /// Ownership of a relation (an index's table): what ALTER, RENAME, … need.
-    pub(super) fn require_rel_owner(&self, oid: u32, what: &str, name: &str) -> Result<()> {
-        match self.cat.rel_owner(oid) {
-            Some((owner, _)) => self.require_owner(owner, what, name),
-            None => Ok(()),
-        }
-    }
-
     pub(super) fn rel_schema(&self, oid: u32) -> Option<u32> {
         if let Some(t) = self.cat.tables.get(&oid) {
             return Some(t.schema);
@@ -2633,7 +2478,13 @@ impl Ddl<'_, '_> {
             .map(|t| t.schema)
     }
 
-    /// CREATE on a schema (to create objects in it).
+    /// isTempNamespace: the session's own temporary schema, which it may use whatever the ACL says
+    /// (pg_namespace_aclmask). Another session's is a schema like any other.
+    pub(super) fn own_temp(&self, schema: u32) -> bool {
+        let sess = self.ctx.sess;
+        sess.temp_ns.get() && self.cat.schemas.get(&schema).is_some_and(|s| s.name == sess.temp_schema())
+    }
+
     /// LookupExplicitNamespace: names qualified with a schema need USAGE on it.
     pub(super) fn require_schema_usage(&self, schema: &str) -> Result<()> {
         let me = self.me();
@@ -2643,7 +2494,7 @@ impl Ddl<'_, '_> {
         let Some(s) = self.cat.schema_by_name(schema) else {
             return Ok(());
         };
-        if s.name.starts_with("pg_temp") {
+        if self.own_temp(s.oid) {
             return Ok(());
         }
         let (p, _) = self
@@ -2658,6 +2509,7 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// CREATE on a schema (to create objects in it).
     pub(super) fn require_schema_create(&self, schema: u32) -> Result<()> {
         let me = self.me();
         if self.cat.is_superuser(me) {
@@ -2666,13 +2518,12 @@ impl Ddl<'_, '_> {
         let Some(s) = self.cat.schemas.get(&schema) else {
             return Ok(());
         };
-        if s.name.starts_with("pg_temp") {
-            return Ok(());
-        }
-        let (p, _) = self
-            .cat
-            .obj_mask(ObjKind::Schema, schema, me, self.db_owner());
-        if p & acl::CREATE == 0 {
+        let may = if self.own_temp(schema) {
+            self.require_temp().is_ok()
+        } else {
+            self.cat.obj_mask(ObjKind::Schema, schema, me, self.db_owner()).0 & acl::CREATE != 0
+        };
+        if !may {
             return Err(Error::new(
                 code::INSUFFICIENT_PRIVILEGE,
                 format!("permission denied for schema {}", s.name),
@@ -2733,6 +2584,22 @@ impl Ddl<'_, '_> {
                 ),
             )
         })
+    }
+
+    /// EXECUTE on a function, called `shown` in the error.
+    pub(super) fn require_execute(&self, oid: u32, shown: &str) -> Result<()> {
+        if self.is_superuser() || self.cat.obj_mask(ObjKind::Function, oid, self.me(), self.db_owner()).0 & acl::EXECUTE != 0 {
+            return Ok(());
+        }
+        Err(Error::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for function {shown}")))
+    }
+
+    /// USAGE on a trusted language; an untrusted one is the superusers'.
+    pub(super) fn require_language_usage(&self, l: &crate::catalog::userobj::Language) -> Result<()> {
+        if self.is_superuser() || l.trusted && self.cat.obj_mask(ObjKind::Language, l.oid, self.me(), self.db_owner()).0 & acl::USAGE != 0 {
+            return Ok(());
+        }
+        Err(Error::new(code::INSUFFICIENT_PRIVILEGE, format!("permission denied for language {}", l.name)))
     }
 
     /// Privileges on a relation, as the current user (all of them, or `any` one).
@@ -2799,128 +2666,58 @@ impl Ddl<'_, '_> {
         }
     }
 
-    fn set_database_owner(&mut self, oid: u32, old: u32, new: u32) {
+    pub(super) fn set_database_owner(&mut self, oid: u32, old: u32, new: u32) {
         self.reown_acls(ObjKind::Database, oid, old, new);
         self.cat.databases.entry(oid).or_default().owner = Some(new);
     }
 
     /// ALTER <object> OWNER TO for everything but tables (ALTER TABLE handles those).
-    pub(super) fn alter_owner(&mut self, s: &pb::AlterOwnerStmt) -> Result<String> {
+    pub(super) fn alter_owner(&mut self, s: &pb::AlterOwnerStmt) -> Result<Done> {
         use pb::ObjectType as O;
         let kind = O::try_from(s.object_type).unwrap_or(O::ObjectTable);
         let tag = format!("ALTER {}", super::object_type_word(kind));
         let new = self.role_oid(s.newowner.as_ref().unwrap())?;
         let obj = s.object.as_deref();
-        match kind {
-            O::ObjectEventTrigger => {
-                let name = obj.and_then(const_str).unwrap_or_default();
-                return self.event_trigger_owner(&name, new);
-            }
+        let name = || obj.and_then(const_str).unwrap_or_default();
+        let list = || match obj.and_then(inner) {
+            Some(NodeEnum::List(l)) => names(&l.items),
+            _ => Vec::new(),
+        };
+        let (class, oid) = match kind {
+            O::ObjectEventTrigger => (depend::EVENT_TRIGGER, self.event_trigger_named(&name())?.oid),
             O::ObjectSchema => {
-                let name = obj.and_then(const_str).unwrap_or_default();
-                let sc = self.cat.schema_by_name(&name).cloned().ok_or_else(|| {
-                    Error::new(
-                        code::UNDEFINED_SCHEMA,
-                        format!("schema \"{name}\" does not exist"),
-                    )
-                })?;
-                if sc.owner != new {
-                    self.require_owner(sc.owner, "schema", &name)?;
-                    self.check_new_owner(new, None)?;
-                    if !self.is_superuser() {
-                        // The new owner needs CREATE on the database.
-                    }
-                    self.reown_acls(ObjKind::Schema, sc.oid, sc.owner, new);
-                    self.cat.schemas.get_mut(&sc.oid).unwrap().owner = new;
-                }
+                let name = name();
+                let found = self.cat.schema_by_name(&name).map(|s| s.oid);
+                (depend::NAMESPACE, found.ok_or_else(|| Error::new(code::UNDEFINED_SCHEMA, format!("schema \"{name}\" does not exist")))?)
             }
             O::ObjectOperator => {
                 let Some(NodeEnum::ObjectWithArgs(owa)) = obj.and_then(inner) else {
-                    return Ok(tag);
+                    return Ok(Done::unchanged(tag));
                 };
-                self.operator_owner(owa, new)?;
-            }
-            O::ObjectTsconfiguration | O::ObjectTsdictionary => {
-                self.owner_ts(super::tsearch::ts_kind(kind).unwrap(), obj, new)?;
-            }
-            O::ObjectCollation => {
-                let parts = match obj.and_then(inner) {
-                    Some(NodeEnum::List(l)) => names(&l.items),
-                    _ => Vec::new(),
-                };
-                self.collation_owner(&parts, new)?;
-            }
-            O::ObjectStatisticExt => {
-                let parts = match obj.and_then(inner) {
-                    Some(NodeEnum::List(l)) => names(&l.items),
-                    _ => Vec::new(),
-                };
-                let Some(st) = self.statistics_object(&parts, false)? else {
-                    return Ok(tag);
-                };
-                if st.owner != new {
-                    self.require_owner(st.owner, "statistics object", &st.name)?;
-                    self.check_new_owner(new, Some(st.schema))?;
-                    let mut x = (*st).clone();
-                    x.owner = new;
-                    self.cat.statistics.insert(x.oid, Arc::new(x));
+                match self.operator_object(owa, false)? {
+                    Some(o) => (depend::OPERATOR, o.oid),
+                    None => return Ok(Done::unchanged(tag)),
                 }
             }
+            O::ObjectTsconfiguration | O::ObjectTsdictionary => {
+                let k = super::tsearch::ts_kind(kind).unwrap();
+                (depend::ts_class(k), self.ts_object(k, &list(), false)?.unwrap_or(0))
+            }
+            O::ObjectCollation => match self.collation_object(&list(), false)? {
+                Some(d) => (depend::COLLATION, d.oid),
+                None => return Ok(Done::unchanged(tag)),
+            },
+            O::ObjectStatisticExt => match self.statistics_object(&list(), false)? {
+                Some(st) => (depend::STATEXT, st.oid),
+                None => return Ok(Done::unchanged(tag)),
+            },
             O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate => {
                 let Some(NodeEnum::ObjectWithArgs(owa)) = obj.and_then(inner) else {
-                    return Ok(tag);
+                    return Ok(Done::unchanged(tag));
                 };
-                let Some(f) = self.find_routine(owa, kind)? else {
-                    // A built-in one (AlterFunctionOwner works on initdb's routines too):
-                    // pg_proc.proowner, and its ACL's owner entries.
-                    let def = match self.builtin_function(owa)? {
-                        Some(d) => Some((d.oid, d.name.to_string())),
-                        None => self.builtin_proc(owa)?,
-                    };
-                    let Some((oid, name)) = def else {
-                        return Err(Error::new(
-                            code::UNDEFINED_FUNCTION,
-                            format!(
-                                "{} {} does not exist",
-                                super::object_type_word(kind).to_lowercase(),
-                                self.function_sig(owa)
-                            ),
-                        ));
-                    };
-                    let old = self
-                        .cat
-                        .builtin_proc_owners
-                        .get(&oid)
-                        .copied()
-                        .unwrap_or(BOOTSTRAP_SUPERUSER_OID);
-                    if old != new {
-                        self.require_owner(old, "function", &name)?;
-                        self.check_new_owner(new, Some(crate::catalog::PG_CATALOG_OID))?;
-                        let stored = self.cat.acl(ObjKind::Function, oid, 0).cloned();
-                        if let Some(acl) = stored.or_else(|| acl::builtin_proc_acl(oid)) {
-                            let acl = new_owner_acl(&acl, old, new);
-                            self.cat.set_acl(ObjKind::Function, oid, 0, Some(acl));
-                        }
-                        if new == BOOTSTRAP_SUPERUSER_OID {
-                            self.cat.builtin_proc_owners.remove(&oid);
-                        } else {
-                            self.cat.builtin_proc_owners.insert(oid, new);
-                        }
-                    }
-                    self.save()?;
-                    return Ok(tag);
-                };
-                if f.owner != new {
-                    self.require_owner(
-                        f.owner,
-                        if f.procedure { "procedure" } else { "function" },
-                        &f.name,
-                    )?;
-                    self.check_new_owner(new, Some(f.schema))?;
-                    self.reown_acls(ObjKind::Function, f.oid, f.owner, new);
-                    let mut nf = (*f).clone();
-                    nf.owner = new;
-                    self.cat.functions.insert(f.oid, Arc::new(nf));
+                match self.find_routine(owa, kind)? {
+                    Some(f) => (depend::PROC, f.oid),
+                    None => return self.builtin_function_owner(kind, owa, new, tag),
                 }
             }
             O::ObjectType | O::ObjectDomain => {
@@ -2931,7 +2728,7 @@ impl Ddl<'_, '_> {
                         ..Default::default()
                     },
                     Some(NodeEnum::TypeName(tn)) => tn.clone(),
-                    _ => return Ok(tag),
+                    _ => return Ok(Done::unchanged(tag)),
                 };
                 // A multirange goes with its range type (AlterTypeOwner).
                 if let Ok((DataType::Multirange(rt), None)) =
@@ -2946,117 +2743,76 @@ impl Ddl<'_, '_> {
                         rt.name
                     )));
                 }
-                let t = self.grant_type_target(&tn, kind == O::ObjectDomain)?;
+                let t = self.grant_type_target(&tn, false)?;
+                self.require_domain(kind, t.oid)?;
                 if t.relkind == 'b' {
                     return Err(Error::new(
                         code::INSUFFICIENT_PRIVILEGE,
                         format!("must be owner of type {}", t.name),
                     ));
                 }
-                if t.owner != new {
-                    self.require_owner(t.owner, t.what, &t.name)?;
-                    let schema = self.cat.user_type_name(t.oid).map(|(s, _, _)| s);
-                    self.check_new_owner(new, schema)?;
-                    self.reown_acls(ObjKind::Type, t.oid, t.owner, new);
-                    if let Some(e) = self.cat.enums.get(&t.oid).cloned() {
-                        self.cat.enums.insert(
-                            t.oid,
-                            Arc::new(crate::catalog::EnumType {
-                                owner: new,
-                                ..(*e).clone()
-                            }),
-                        );
-                    } else if let Some(c) = self.cat.composites.get(&t.oid).cloned() {
-                        self.cat.composites.insert(
-                            t.oid,
-                            Arc::new(crate::catalog::CompositeType {
-                                owner: new,
-                                ..(*c).clone()
-                            }),
-                        );
-                    } else if let Some(d) = self.cat.domains.get(&t.oid).cloned() {
-                        self.cat.domains.insert(
-                            t.oid,
-                            Arc::new(crate::catalog::Domain {
-                                owner: new,
-                                ..(*d).clone()
-                            }),
-                        );
-                    } else if let Some(r) = self.cat.ranges.get(&t.oid).cloned() {
-                        self.cat.ranges.insert(
-                            t.oid,
-                            Arc::new(crate::catalog::RangeDef {
-                                owner: new,
-                                ..(*r).clone()
-                            }),
-                        );
-                    }
-                }
+                (depend::TYPE, t.oid)
             }
             O::ObjectOpclass | O::ObjectOpfamily => {
-                self.owner_opc(kind == O::ObjectOpfamily, obj, new)?;
+                let family = kind == O::ObjectOpfamily;
+                let class = if family { depend::OPFAMILY } else { depend::OPCLASS };
+                (class, self.opc_lookup(family, &Self::object_list(obj))?.oid)
             }
-            O::ObjectConversion | O::ObjectLanguage => {
-                self.owner_misc(kind, obj, new)?;
-            }
-            O::ObjectFdw | O::ObjectForeignServer => {
-                self.owner_fdw(kind == O::ObjectForeignServer, obj, new)?;
-            }
-            O::ObjectPublication => {
-                let name = obj.and_then(const_str).unwrap_or_default();
-                self.owner_publication(&name, new)?;
-            }
-            O::ObjectSubscription => {
-                let name = obj.and_then(const_str).unwrap_or_default();
-                self.owner_subscription(&name, new)?;
-            }
-            O::ObjectTablespace => {
-                let name = obj.and_then(const_str).unwrap_or_default();
-                let oid = self.tablespace_named(&name)?;
-                let owner = self.cat.tablespace_owner(oid);
-                if owner != new {
-                    self.require_owner(owner, "tablespace", &name)?;
-                    self.check_new_owner(new, None)?;
-                    self.set_tablespace_owner(oid, new);
-                }
-            }
-            O::ObjectLargeobject => {
-                let oid = node_oid(obj, self.ctx.fmt())?;
-                let mut m = self.lo_meta(oid)?;
-                if m.owner != new {
-                    self.require_owner(m.owner, "large object", &oid.to_string())?;
-                    self.check_new_owner(new, None)?;
-                    m.acl = m.acl.map(|a| new_owner_acl(&a, m.owner, new));
-                    m.owner = new;
-                    self.lo_put(oid, &m)?;
-                }
-            }
+            O::ObjectConversion => (depend::CONVERSION, self.conversion_named(&Self::object_list(obj))?.oid),
+            O::ObjectLanguage => (depend::LANGUAGE, self.language_named(&name())?.oid),
+            O::ObjectFdw => (depend::FDW, self.fdw_named(&name())?.oid),
+            O::ObjectForeignServer => (depend::SERVER, self.server_named(&name())?.oid),
+            O::ObjectPublication => (depend::PUBLICATION, self.publication_named(&name())?.oid),
+            O::ObjectSubscription => (depend::SUBSCRIPTION, self.subscription_named(&name())?.oid),
+            O::ObjectTablespace => (TABLESPACE, self.tablespace_named(&name())?),
+            O::ObjectLargeobject => (crate::largeobj::CLASS_OID, node_oid(obj, self.ctx.fmt())?),
             O::ObjectDatabase => {
-                let name = obj.and_then(const_str).unwrap_or_default();
-                let Some((oid, _, owner)) = self.ctx.sess.databases(&self.cat).into_iter().find(|d| d.1 == name) else {
-                    return Err(Error::new(
-                        code::UNDEFINED_DATABASE,
-                        format!("database \"{name}\" does not exist"),
-                    ));
-                };
-                if owner != new {
-                    self.require_owner(owner, "database", &name)?;
-                    self.check_new_owner(new, None)?;
-                    if !self.is_superuser()
-                        && !self.cat.roles.get(&self.me()).is_some_and(|r| r.create_db)
-                    {
-                        return Err(Error::new(
-                            code::INSUFFICIENT_PRIVILEGE,
-                            "permission denied to change owner of database",
-                        ));
-                    }
-                    self.set_database_owner(oid, owner, new);
-                }
+                let name = name();
+                let found = self.ctx.sess.databases(&self.cat).into_iter().find(|d| d.1 == name);
+                (DATABASE, found.ok_or_else(|| Error::new(code::UNDEFINED_DATABASE, format!("database \"{name}\" does not exist")))?.0)
             }
-            _ => {}
+            _ => return Err(crate::error::unsupported("this ALTER ... OWNER TO")),
+        };
+        // (None: it is the owner already, which takes no right.)
+        let Some(may) = self.give(class, oid, new)? else {
+            return Ok(Done::unchanged(tag));
+        };
+        if class == DATABASE && !self.may_create_db() {
+            return Err(Error::new(code::INSUFFICIENT_PRIVILEGE, "permission denied to change owner of database"));
         }
         self.save()?;
-        Ok(tag)
+        Ok(may.done(tag))
+    }
+
+    /// AlterFunctionOwner of a routine initdb made: pg_proc.proowner, and its ACL's owner entries.
+    fn builtin_function_owner(&mut self, kind: pb::ObjectType, owa: &pb::ObjectWithArgs, new: u32, tag: String) -> Result<Done> {
+        let def = match self.builtin_function(owa)? {
+            Some(d) => Some((d.oid, d.name.to_string())),
+            None => self.builtin_proc(owa)?,
+        };
+        let Some((oid, name)) = def else {
+            return Err(Error::new(
+                code::UNDEFINED_FUNCTION,
+                format!("{} {} does not exist", super::object_type_word(kind).to_lowercase(), self.function_sig(owa)),
+            ));
+        };
+        let old = self.cat.builtin_proc_owners.get(&oid).copied().unwrap_or(BOOTSTRAP_SUPERUSER_OID);
+        if old == new {
+            return Ok(Done::unchanged(tag));
+        }
+        let may = self.may_give(old, new, Some(crate::catalog::PG_CATALOG_OID), "function", &name)?;
+        let stored = self.cat.acl(ObjKind::Function, oid, 0).cloned();
+        if let Some(acl) = stored.or_else(|| acl::builtin_proc_acl(oid)) {
+            let acl = new_owner_acl(&acl, old, new);
+            self.cat.set_acl(ObjKind::Function, oid, 0, Some(acl));
+        }
+        if new == BOOTSTRAP_SUPERUSER_OID {
+            self.cat.builtin_proc_owners.remove(&oid);
+        } else {
+            self.cat.builtin_proc_owners.insert(oid, new);
+        }
+        self.save()?;
+        Ok(may.done(tag))
     }
 
     /// Change a relation's owner (ALTER TABLE / VIEW / SEQUENCE … OWNER TO).
@@ -3095,6 +2851,16 @@ impl Ddl<'_, '_> {
 
     // ── REASSIGN OWNED / DROP OWNED ──
 
+    /// (IsPinnedObject: initdb's roles own what the system is made of.)
+    fn not_pinned(&self, roles: &[u32], cannot: &str) -> Result<()> {
+        let Some(r) = roles.iter().find(|r| **r < 12000) else { return Ok(()) };
+        let name = self.role_name(*r);
+        Err(Error::new(
+            code::DEPENDENT_OBJECTS_STILL_EXIST,
+            format!("{cannot} objects owned by role {name} because they are required by the database system"),
+        ))
+    }
+
     pub(super) fn reassign_owned(&mut self, s: &pb::ReassignOwnedStmt) -> Result<String> {
         let me = self.me();
         let db_owner = self.db_owner();
@@ -3122,6 +2888,7 @@ impl Ddl<'_, '_> {
                 self.role_name(new)
             )));
         }
+        self.not_pinned(&old, "cannot reassign ownership of")?;
         // (shdepReassignOwned's ATExecChangeOwner: each relation with its indexes and sequences,
         // and what others committed while one was waited for.)
         for (kind, oid, owner) in self.owned_objects() {
@@ -3130,131 +2897,33 @@ impl Ddl<'_, '_> {
             }
         }
         self.refresh_catalog()?;
-        for (kind, oid, owner) in self.owned_objects() {
-            if !old.contains(&owner) {
-                continue;
-            }
-            self.reown_acls(kind, oid, owner, new);
-            self.set_owner(kind, oid, new);
-        }
-        for (kind, oid, owner) in self.owned_ts() {
-            if old.contains(&owner) {
-                self.set_ts_owner(kind, oid, new);
-            }
-        }
-        // Foreign servers and wrappers (user mappings stay with their user).
-        let servers: Vec<_> = self
-            .cat
-            .servers
-            .values()
-            .filter(|x| old.contains(&x.owner))
-            .cloned()
-            .collect();
-        for x in servers {
-            self.reown_acls(ObjKind::ForeignServer, x.oid, x.owner, new);
-            let mut x = (*x).clone();
-            x.owner = new;
-            self.cat.servers.insert(x.oid, Arc::new(x));
-        }
-        let fdws: Vec<_> = self
-            .cat
-            .fdws
-            .values()
-            .filter(|x| old.contains(&x.owner))
-            .cloned()
-            .collect();
-        for x in fdws {
-            self.reown_acls(ObjKind::ForeignDataWrapper, x.oid, x.owner, new);
-            let mut x = (*x).clone();
-            x.owner = new;
-            self.cat.fdws.insert(x.oid, Arc::new(x));
-        }
-        // Databases, tablespaces, subscriptions (shared) and publications.
-        for (oid, _, owner) in self.ctx.sess.databases(&self.cat) {
-            if old.contains(&owner) {
-                self.set_database_owner(oid, owner, new);
-            }
-        }
-        let spcs: Vec<u32> = self
-            .cat
-            .tablespaces
-            .values()
-            .filter(|t| old.contains(&t.owner))
-            .map(|t| t.oid)
-            .collect();
-        for oid in spcs {
-            self.set_tablespace_owner(oid, new);
-        }
-        for x in self.cat.subscriptions.values_mut() {
-            if old.contains(&x.owner) {
-                x.owner = new;
-            }
-        }
-        let pubs: Vec<_> = self
-            .cat
-            .publications
-            .values()
-            .filter(|p| old.contains(&p.owner))
-            .cloned()
-            .collect();
-        for p in pubs {
-            let mut p = (*p).clone();
-            p.owner = new;
-            self.cat.publications.insert(p.oid, Arc::new(p));
-        }
-        // Owned sequences follow their tables.
-        for q in self
-            .cat
-            .sequences
-            .values()
-            .filter(|q| q.owned_by.is_some() && old.contains(&q.owner))
-            .map(|q| q.oid)
-            .collect::<Vec<_>>()
-        {
-            self.set_owner(ObjKind::Sequence, q, new);
-        }
-        // (Default privileges stay: DROP OWNED handles them, not REASSIGN OWNED.)
-        for (oid, mut m) in self.large_objects()? {
-            if old.contains(&m.owner) {
-                m.acl = m.acl.map(|a| new_owner_acl(&a, m.owner, new));
-                m.owner = new;
-                self.lo_put(oid, &m)?;
+        // shdepReassignOwned: what pg_shdepend says they own, in this database and shared. (Default privileges
+        // and user mappings stay: DROP OWNED handles them.)
+        let los = self.large_objects()?;
+        let los: Vec<_> = los.iter().map(|(oid, m)| (*oid, m.owner, None)).collect();
+        let owned = self.cat.shdepends(&crate::catalog::shdepend::databases(self.ctx.sess, &self.cat), &los);
+        for d in owned.into_iter().filter(|d| d.deptype == crate::catalog::shdepend::OWNER && old.contains(&d.role)) {
+            match d.classid {
+                depend::REL | depend::TYPE => {
+                    // (ATExecChangeOwner and AlterTypeOwner_oid ask for no more than the roles above.)
+                    let kind = if d.classid == depend::REL { ObjKind::Table } else { ObjKind::Type };
+                    self.reown_acls(kind, d.objid, d.role, new);
+                    self.set_owner(kind, d.objid, new);
+                }
+                DEFACL | depend::USER_MAPPING => {}
+                class => {
+                    self.give(class, d.objid, new)?;
+                }
             }
         }
         self.save()?;
         Ok("REASSIGN OWNED".into())
     }
 
-    fn set_ts_owner(&mut self, kind: crate::catalog::tsearch::TsKind, oid: u32, new: u32) {
-        use crate::catalog::tsearch::TsKind;
-        match kind {
-            TsKind::Config => {
-                if let Some(c) = self.cat.ts_config(oid) {
-                    self.cat
-                        .ts_put_config(crate::types::tsearch::config::TsConfigDef {
-                            owner: new,
-                            ..c
-                        });
-                }
-            }
-            TsKind::Dict => {
-                if let Some(d) = self.cat.ts_dict(oid) {
-                    self.cat
-                        .ts_put_dict(crate::types::tsearch::config::TsDictDef { owner: new, ..d });
-                }
-            }
-            _ => {}
-        }
-    }
-
+    /// A relation's or a type's owner, nobody asked (`reassign_owned`).
     fn set_owner(&mut self, kind: ObjKind, oid: u32, new: u32) {
         let c = &mut self.cat;
         match kind {
-            ObjKind::Schema => {
-                if let Some(s) = c.schemas.get_mut(&oid) {
-                    s.owner = new;
-                }
-            }
             ObjKind::Table | ObjKind::Sequence => {
                 if let Some(t) = c.tables.get(&oid).cloned() {
                     let mut t = (*t).clone();
@@ -3278,52 +2947,7 @@ impl Ddl<'_, '_> {
                     );
                 }
             }
-            ObjKind::Function => {
-                if let Some(f) = c.functions.get(&oid).cloned() {
-                    c.functions.insert(
-                        oid,
-                        Arc::new(crate::catalog::Function {
-                            owner: new,
-                            ..(*f).clone()
-                        }),
-                    );
-                }
-            }
-            ObjKind::Type => {
-                if let Some(e) = c.enums.get(&oid).cloned() {
-                    c.enums.insert(
-                        oid,
-                        Arc::new(crate::catalog::EnumType {
-                            owner: new,
-                            ..(*e).clone()
-                        }),
-                    );
-                } else if let Some(e) = c.composites.get(&oid).cloned() {
-                    c.composites.insert(
-                        oid,
-                        Arc::new(crate::catalog::CompositeType {
-                            owner: new,
-                            ..(*e).clone()
-                        }),
-                    );
-                } else if let Some(e) = c.domains.get(&oid).cloned() {
-                    c.domains.insert(
-                        oid,
-                        Arc::new(crate::catalog::Domain {
-                            owner: new,
-                            ..(*e).clone()
-                        }),
-                    );
-                } else if let Some(e) = c.ranges.get(&oid).cloned() {
-                    c.ranges.insert(
-                        oid,
-                        Arc::new(crate::catalog::RangeDef {
-                            owner: new,
-                            ..(*e).clone()
-                        }),
-                    );
-                }
-            }
+            ObjKind::Type => self.set_type_owner(oid, new),
             _ => {}
         }
     }
@@ -3344,6 +2968,7 @@ impl Ddl<'_, '_> {
                 )));
             }
         }
+        self.not_pinned(&roles, "cannot drop")?;
         const SP: &str = "\0drop_owned";
         // shdepDropOwned: each role membership they granted is locked for its deletion
         // (AcquireDeletionLock) and looked for again once that is held: one another DROP
@@ -3358,6 +2983,14 @@ impl Ddl<'_, '_> {
         for oid in grants {
             self.lock_object(super::AUTH_MEMBERS_CLASS, oid, crate::txn::locks::LockMode::AccessExclusive)?;
         }
+        // Likewise each object of theirs: what others dropped or gave away meanwhile isn't theirs any more.
+        for (class, oid, _) in self.owned_here(&roles) {
+            if class == depend::REL {
+                self.lock_for_owner(oid)?;
+            } else {
+                self.lock_object(class, oid, crate::txn::locks::LockMode::AccessExclusive)?;
+            }
+        }
         self.reload_after_wait();
         self.ctx.txn.borrow_mut().savepoint(SP);
         let r = self.drop_owned_inner(&roles, s.behavior == pb::DropBehavior::DropCascade as i32);
@@ -3371,6 +3004,14 @@ impl Ddl<'_, '_> {
             self.reload_catalog();
         }
         r
+    }
+
+    /// What pg_shdepend says `roles` own in this database: not the shared objects, a database or a tablespace.
+    /// (Nor default privileges, which go as rights do.)
+    fn owned_here(&self, roles: &[u32]) -> Vec<depend::Addr> {
+        let all = self.cat.shdepends(&[], &[]).into_iter();
+        let theirs = all.filter(|x| x.local && x.deptype == crate::catalog::shdepend::OWNER && roles.contains(&x.role));
+        theirs.filter(|x| x.classid != DEFACL).map(|x| (x.classid, x.objid, 0)).collect()
     }
 
     fn drop_owned_inner(&mut self, roles: &[u32], cascade: bool) -> Result<String> {
@@ -3427,305 +3068,15 @@ impl Ddl<'_, '_> {
                 self.cat.policies.insert(p.oid, Arc::new(p));
             }
         }
-        // Then the objects they own, as DROP … CASCADE would; without CASCADE, nothing else may
-        // depend on them.
-        let owned: Vec<(ObjKind, u32, u32)> = self
-            .owned_objects()
-            .into_iter()
-            .filter(|o| roles.contains(&o.2))
-            .collect();
-        let mut stmts = Vec::new();
-        let owned_ts: Vec<(crate::catalog::tsearch::TsKind, u32, u32)> = self
-            .owned_ts()
-            .into_iter()
-            .filter(|o| roles.contains(&o.2))
-            .collect();
-        for (kind, oid, _) in &owned_ts {
-            let (ns, name) = self.cat.ts_ident(*kind, *oid).unwrap_or_default();
-            let sql = format!(
-                "DROP {} IF EXISTS {}.{} CASCADE",
-                kind.noun().to_uppercase(),
-                crate::catalog::quote_ident(self.cat.schema_name(ns)),
-                crate::catalog::quote_ident(&name)
-            );
-            stmts.push((*oid, sql, self.ts_description(*kind, *oid)));
-        }
-        for (kind, oid, _) in owned.iter().rev() {
-            let c = &self.cat;
-            let sql = match kind {
-                ObjKind::Table => {
-                    if let Some(t) = c.tables.get(oid) {
-                        format!(
-                            "DROP {}TABLE IF EXISTS {}.{}",
-                            if t.is_foreign() { "FOREIGN " } else { "" },
-                            crate::catalog::quote_ident(c.schema_name(t.schema)),
-                            crate::catalog::quote_ident(&t.name)
-                        )
-                    } else if let Some(v) = c.views.get(oid) {
-                        format!(
-                            "DROP {}VIEW IF EXISTS {}.{}",
-                            if v.materialized { "MATERIALIZED " } else { "" },
-                            crate::catalog::quote_ident(c.schema_name(v.schema)),
-                            crate::catalog::quote_ident(&v.name)
-                        )
-                    } else {
-                        continue;
-                    }
-                }
-                ObjKind::Sequence => match c.sequences.get(oid) {
-                    Some(q) => format!(
-                        "DROP SEQUENCE IF EXISTS {}.{}",
-                        crate::catalog::quote_ident(c.schema_name(q.schema)),
-                        crate::catalog::quote_ident(&q.name)
-                    ),
-                    None => continue,
-                },
-                ObjKind::Function => match c.functions.get(oid) {
-                    Some(f) => format!(
-                        "DROP {} IF EXISTS {}.{}({})",
-                        if f.procedure {
-                            "PROCEDURE"
-                        } else if f.agg.is_some() {
-                            "ROUTINE"
-                        } else {
-                            "FUNCTION"
-                        },
-                        crate::catalog::quote_ident(c.schema_name(f.schema)),
-                        crate::catalog::quote_ident(&f.name),
-                        c.param_type_names(f, self.search_path()).join(", ")
-                    ),
-                    None => continue,
-                },
-                ObjKind::Type => match c.user_type_name(*oid).or_else(|| {
-                    c.domains
-                        .get(oid)
-                        .map(|d| (d.schema, d.name.as_str(), false))
-                }) {
-                    Some((s, n, _)) => format!(
-                        "DROP {} IF EXISTS {}.{}",
-                        if c.domains.contains_key(oid) {
-                            "DOMAIN"
-                        } else {
-                            "TYPE"
-                        },
-                        crate::catalog::quote_ident(c.schema_name(s)),
-                        crate::catalog::quote_ident(n)
-                    ),
-                    None => continue,
-                },
-                ObjKind::Schema => match c.schemas.get(oid) {
-                    Some(s) => format!(
-                        "DROP SCHEMA IF EXISTS {}",
-                        crate::catalog::quote_ident(&s.name)
-                    ),
-                    None => continue,
-                },
-                _ => continue,
-            };
-            stmts.push((
-                *oid,
-                format!("{sql} CASCADE"),
-                self.describe(*kind, *oid, 0),
-            ));
-        }
-        // Operators and extended statistics.
-        let sp = self.search_path().to_vec();
-        let mut others = Vec::new();
-        for o in self
-            .cat
-            .operators
-            .values()
-            .filter(|o| roles.contains(&o.owner))
-        {
-            let ty = |t: Option<&DataType>| {
-                t.map_or("NONE".to_string(), |t| self.cat.format_type(t, None, &sp))
-            };
-            let sql = format!(
-                "DROP OPERATOR IF EXISTS {}.{}({}, {}) CASCADE",
-                crate::catalog::quote_ident(self.cat.schema_name(o.schema)),
-                o.name,
-                ty(o.left.as_ref()),
-                ty(Some(&o.right))
-            );
-            others.push((
-                o.oid,
-                sql,
-                crate::catalog::depend::describe(
-                    &self.cat,
-                    &sp,
-                    (crate::catalog::depend::OPERATOR, o.oid, 0),
-                )
-                .unwrap_or_default(),
-            ));
-        }
-        for x in self
-            .cat
-            .statistics
-            .values()
-            .filter(|x| roles.contains(&x.owner))
-        {
-            let sql = format!(
-                "DROP STATISTICS IF EXISTS {}.{}",
-                crate::catalog::quote_ident(self.cat.schema_name(x.schema)),
-                crate::catalog::quote_ident(&x.name)
-            );
-            others.push((
-                x.oid,
-                sql,
-                crate::catalog::depend::describe(
-                    &self.cat,
-                    &sp,
-                    (crate::catalog::depend::STATEXT, x.oid, 0),
-                )
-                .unwrap_or_default(),
-            ));
-        }
-        // Foreign servers, wrappers and the roles' user mappings.
-        for x in self.cat.servers.values().filter(|x| roles.contains(&x.owner)) {
-            others.push((
-                x.oid,
-                format!(
-                    "DROP SERVER IF EXISTS {} CASCADE",
-                    crate::catalog::quote_ident(&x.name)
-                ),
-                format!("server {}", x.name),
-            ));
-        }
-        for x in self.cat.fdws.values().filter(|x| roles.contains(&x.owner)) {
-            others.push((
-                x.oid,
-                format!(
-                    "DROP FOREIGN DATA WRAPPER IF EXISTS {} CASCADE",
-                    crate::catalog::quote_ident(&x.name)
-                ),
-                format!("foreign-data wrapper {}", x.name),
-            ));
-        }
-        for m in self
-            .cat
-            .user_mappings
-            .values()
-            .filter(|m| roles.contains(&m.user))
-        {
-            let Some(srv) = self.cat.servers.get(&m.server) else {
-                continue;
-            };
-            let user = self.role_name(m.user);
-            others.push((
-                m.oid,
-                format!(
-                    "DROP USER MAPPING IF EXISTS FOR {} SERVER {}",
-                    crate::catalog::quote_ident(&user),
-                    crate::catalog::quote_ident(&srv.name)
-                ),
-                format!("user mapping for {user} on server {}", srv.name),
-            ));
-        }
-        // Publications (tablespaces and subscriptions are shared objects: they stay).
-        for p in self
-            .cat
-            .publications
-            .values()
-            .filter(|p| roles.contains(&p.owner))
-        {
-            others.push((
-                p.oid,
-                format!(
-                    "DROP PUBLICATION IF EXISTS {}",
-                    crate::catalog::quote_ident(&p.name)
-                ),
-                format!("publication {}", p.name),
-            ));
-        }
-        // Newest first.
-        stmts.extend(others.iter().cloned());
-        stmts.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let mut mine: Vec<String> = owned
-            .iter()
-            .map(|(k, o, _)| self.describe(*k, *o, 0))
-            .collect();
-        mine.extend(owned_ts.iter().map(|(k, o, _)| self.ts_description(*k, *o)));
-        mine.extend(others.into_iter().map(|o| o.2));
+        // Then what pg_shdepend says they own in this database, in one deletion (performMultipleDeletions). A
+        // shared object, a database or a tablespace, stays.
         self.save()?;
-        let mut outside = Vec::new();
-        for (_, sql, what) in stmts {
-            let parsed = crate::sql::parse::parse(&sql)?;
-            for st in parsed {
-                if let Some(n) = st.stmt.as_deref().and_then(|n| n.node.as_ref()) {
-                    self.reload_catalog();
-                    let before = self.ctx.notices.borrow().len();
-                    let hold = self.ctx.sess.hold_notices();
-                    self.run(n)?;
-                    drop(hold);
-                    let notices: Vec<_> = self.ctx.notices.borrow_mut().drain(before..).collect();
-                    for nt in notices {
-                        if !nt.message.starts_with("drop cascades to ") {
-                            continue;
-                        }
-                        // One dependent in the message, or several in the detail.
-                        let deps: Vec<String> = match nt.message.ends_with(" other objects") {
-                            true => nt
-                                .detail
-                                .iter()
-                                .flat_map(|d| d.lines())
-                                .filter_map(|l| l.strip_prefix("drop cascades to "))
-                                .map(str::to_string)
-                                .collect(),
-                            false => nt
-                                .message
-                                .strip_prefix("drop cascades to ")
-                                .map(str::to_string)
-                                .into_iter()
-                                .collect(),
-                        };
-                        // (A part of an object of theirs, a trigger on their table, say, goes
-                        // with it. Another role's user mapping on their server is no part of
-                        // it.)
-                        let deps: Vec<String> = deps
-                            .into_iter()
-                            .filter(|d| {
-                                !mine.iter().any(|m| {
-                                    d == m
-                                        || !d.starts_with("user mapping for ")
-                                            && (d.ends_with(&format!(" on {m}"))
-                                                || d.ends_with(&format!(" of {m}")))
-                                })
-                            })
-                            .collect();
-                        if deps.is_empty() {
-                            continue;
-                        }
-                        if !cascade {
-                            outside.extend(deps.iter().map(|d| format!("{d} depends on {what}")));
-                        } else {
-                            self.ctx.notice(match deps.len() {
-                                1 => super::super::notice(format!("drop cascades to {}", deps[0])),
-                                n => super::super::notice(format!(
-                                    "drop cascades to {n} other objects"
-                                ))
-                                .detail(
-                                    deps.iter()
-                                        .map(|d| format!("drop cascades to {d}"))
-                                        .collect::<Vec<_>>()
-                                        .join("\n"),
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if !outside.is_empty() {
-            // (reportDependentObjects: one object to drop is named.)
-            return Err(Error::new(
-                code::DEPENDENT_OBJECTS_STILL_EXIST,
-                match mine.as_slice() {
-                    [one] => format!("cannot drop {one} because other objects depend on it"),
-                    _ => "cannot drop desired object(s) because other objects depend on them".into(),
-                },
-            )
-            .detail(outside.join("\n"))
-            .hint("Use DROP ... CASCADE to drop the dependent objects too."));
+        let mut roots = self.owned_here(roles);
+        // (Newest first, as they are found in pg_shdepend's order reversed: what the error names.)
+        roots.sort_by_key(|r| std::cmp::Reverse(r.1));
+        if !roots.is_empty() {
+            self.drop_objects(&roots, cascade)?;
+            self.save()?;
         }
         Ok("DROP OWNED".into())
     }

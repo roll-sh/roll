@@ -2,8 +2,9 @@
 //! renamed, replaced, dropped or given away while a command waits for its lock (`names.txt`),
 //! commands of users without rights, and of owners who lose the table meanwhile (`rights.txt`),
 //! the locks each command holds (`locks.txt`), drops' cascades (`drops.txt`),
-//! foreign keys' actions (`actions.txt`), DDL that a command's functions run (`nested.txt`), and
-//! what statements of every kind do once they have the locks they waited for (`bound.txt`).
+//! foreign keys' actions (`actions.txt`), DDL that a command's functions run (`nested.txt`),
+//! what statements of every kind do once they have the locks they waited for (`bound.txt`), and
+//! as whom SECURITY DEFINER functions do it (`definer.txt`).
 //! The files, in `ddl_scenarios/`, each with its
 //! transcript recorded from 18.6 (`.out`):
 //!
@@ -12,7 +13,7 @@
 //!     == <name>
 //!     s1: <sql>         a step of session s1 (`s1@role`: as that role)
 //!     s1: +<sql>        likewise, waited for until it ends (a lock_timeout's)
-//!     s1: <copy> <- <line>    COPY FROM STDIN and its data
+//!     s1: <copy> <- <line>    COPY FROM STDIN and its data (\n between its lines)
 //!     LK                the locks the sessions hold on what was there before
 //!     F: <query>        one more at the end
 //!
@@ -189,7 +190,7 @@ fn transcript(srv: &Server, ctl: &mut PgClient, db: &str, finals: &[String], ste
             continue;
         }
         // (COPY FROM STDIN <- its line.)
-        let copy = sql.split_once(" <- ").map(|(copy, data)| format!("{copy}\n\\copy-data\n{data}\n"));
+        let copy = sql.split_once(" <- ").map(|(copy, data)| format!("{copy}\n\\copy-data\n{}\n", data.replace("\\n", "\n")));
         sessions.get_mut(s).unwrap().send_query(copy.as_deref().unwrap_or(sql)).unwrap();
         waiting.push(s.into());
         // Every session has answered or is blocked, twice in a row (one that was woken may
@@ -294,7 +295,7 @@ fn unpacked(text: &str) -> BTreeMap<String, String> {
     all
 }
 
-const FILES: [&str; 7] = ["locks", "names", "rights", "drops", "actions", "nested", "bound"];
+const FILES: [&str; 8] = ["locks", "names", "rights", "drops", "actions", "nested", "bound", "definer"];
 
 /// Refused with 40001 where 18.6 goes on: a transaction that ran DDL keeps the catalog it began with,
 /// and what another session did to the table's columns since can't be told from it (`catmerge`).

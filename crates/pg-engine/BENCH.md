@@ -28453,8 +28453,8 @@ Use the checked campaign above for claims about the current scan and index chang
   server (`engine-start`), runs pgbench from the pinned image on the host network, the
   bench client, the in-process runs, disk and memory probes. `tools/bench/suite.sh <pg|engine|inproc>
   <label>` runs everything; `tools/bench/report.py <dir> <labels...>` makes the tables
-  below. `tools/bench/perf.sh` profiles a running engine with perf from a privileged
-  helper container (the host has no perf and keeps perf_event from users).
+  below. `tools/bench/perf.sh` profiles a running engine in its container with perf on
+  the host, on that one process (`tools/bench/eperf`).
 - Workloads:
   - **pgbench** (PostgreSQL's own client): TPC-B-like read/write and select-only (`-S`),
     scale 1 (100k accounts) and 10 (1M), 1 / 8 / 32 clients, `-M prepared`, 15 s each,
@@ -38331,3 +38331,43 @@ The same binaries, client ms a query, best of 2, B/N/B/N, the machine shared:
 | running sum by partition, 300,000 rows | 288 / 246 | 269 / 242 |
 | the same, partitions descending | 314 / 315 | 289 / 302 |
 | `array_agg` over 50 preceding, 40,000 rows | 114 / 107 | 117 / 116 |
+
+## Sub-selects ask the planner about their own nodes once (cand/a368-1, 2026-12-25)
+
+Plain dist, base b209ce5fba, lane C, serial, 5,000 outer rows over 500 keys, 40 rows a run; ms, the least of three; foreign
+load 0.9 cores. User instructions B/N/N/B: `in distinct` -41.2%, `exists except` -31.6%; the shapes with none of these
+nodes (count distinct, order limit, group per row, distinct on, union all) within 0.0%.
+
+| correlated sub-select | 18.6 | base | now |
+|---|---|---|---|
+| count(*) over DISTINCT of two columns | 126 | 612 | 224 |
+| IN (SELECT DISTINCT ..) | 24 | 568 | 223 |
+| IN (SELECT DISTINCT .. LIMIT 5) | 23 | 586 | 211 |
+| IN (.. INTERSECT ..) | 41 | 1050 | 393 |
+| EXISTS (.. UNION ..) | 251 | 164 | 80 |
+| EXISTS (.. EXCEPT ..) | 267 | 81 | 40 |
+| GROUP BY two keys | 128 | 49 | 31 |
+| GROUP BY ROLLUP | 157 | 69 | 35 |
+
+The five of the full suite's slow list, 18.6 / base / now: classes-1798180002/0 18 / 178 / 14; dml-1798180202/143 32 / 2532 /
+432; dml-1798180207/204 24 / 2920 / 1639; classes-1798180007/123 and dml-1798180203/242 have other causes (plans).
+
+## Quals are checked in 18.6's order (cand/a368-2, 2026-12-25)
+
+Plain dist, base 39426d0719, lane C, serial, three tables of 300 to 400 rows; the dear qual written before the cheap one; ms, the least
+of three; foreign load 1.0 cores.
+
+| query | 18.6 | base | now |
+|---|---|---|---|
+| key join + NOT IN (correlated), nested loops only | 26 | > 6000 | 241 |
+| range join + NOT IN | 14 | > 6000 | 111 |
+| key join + scalar sub-select, nested loops only | 29 | 62 | 50 |
+| hash join, NOT IN, a cheap qual | 9.6 | 238 | 54 |
+| hash join, scalar sub-select, a cheap qual | 7.8 | 34 | 21 |
+| LEFT JOIN, both in its filter | 6.5 | 34 | 22 |
+| HAVING, both | 0.8 | 44 | 7.3 |
+| DELETE USING, both | 1.3 | 37 | 7.4 |
+
+The slow list, 18.6 / base / now: dml-1798180203/242 139 / 9044 / 1205; dml-1798180207/204 23 / 1851 / 79; dml-1798180202/143 29 / 466 /
+299; the two `classes` as before. app.py's 50 queries: plans and rows the same; 12 counted, instructions within 1.0% (0.6 M a run) and 0.3%.
+What is left of the 241 ms: a SubPlan's filtered Seq Scan makes and checks its rows one at a time (91% of it).

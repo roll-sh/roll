@@ -330,7 +330,7 @@ impl Ddl<'_, '_> {
         let Some(st) = self.statistics_object(&names(&s.defnames), s.missing_ok)? else {
             return Ok("ALTER STATISTICS".into());
         };
-        self.require_owner(st.owner, "statistics object", &st.name)?;
+        self.require_owner(st.owner, "statistics object", &names(&s.defnames).join("."))?;
         let target = self.stat_target(s.stxstattarget.as_deref())?;
         self.cat.statistics.insert(
             st.oid,

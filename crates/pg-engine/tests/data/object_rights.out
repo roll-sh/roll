@@ -1,0 +1,906 @@
+alter table sc.t rename to z
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: 42501 permission denied for schema sc
+alter foreign table sc.ft rename to z
+    lo cr noi so: 42501 must be owner of foreign table ft
+    ow mem: 42501 permission denied for schema sc
+alter view sc.v rename to z
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: 42501 permission denied for schema sc
+alter materialized view sc.mv rename to z
+    lo cr noi so: 42501 must be owner of materialized view mv
+    ow mem: 42501 permission denied for schema sc
+alter sequence sc.sq rename to z
+    lo cr noi so: 42501 must be owner of sequence sq
+    ow mem: 42501 permission denied for schema sc
+alter index sc.ix rename to z
+    lo cr noi so: 42501 must be owner of index ix
+    ow mem: 42501 permission denied for schema sc
+alter type sc.ty rename to z
+    lo cr noi so: 42501 must be owner of type sc.ty
+    ow mem: ALTER TYPE
+alter type sc.en rename to z
+    lo cr noi so: 42501 must be owner of type sc.en
+    ow mem: ALTER TYPE
+alter type sc.rg rename to z
+    lo cr noi so: 42501 must be owner of type sc.rg
+    ow mem: ALTER TYPE
+alter type sc.rg_multirange rename to z
+    lo cr noi so: 42501 must be owner of type sc.rg_multirange
+    ow mem: ALTER TYPE
+alter type sc.bt rename to z
+    lo cr noi so: 42501 must be owner of type sc.bt
+    ow mem: ALTER TYPE
+alter domain sc.dm rename to z
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: ALTER DOMAIN
+alter type sc.dm rename to z
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: ALTER TYPE
+alter function sc.f() rename to z
+    lo cr noi so: 42501 must be owner of function f
+    ow mem: 42501 permission denied for schema sc
+alter procedure sc.pr() rename to z
+    lo cr noi so: 42501 must be owner of function pr
+    ow mem: 42501 permission denied for schema sc
+alter routine sc.f() rename to z
+    lo cr noi so: 42501 must be owner of function f
+    ow mem: 42501 permission denied for schema sc
+alter aggregate sc.agg(int) rename to z
+    lo cr noi so: 42501 must be owner of function agg
+    ow mem: 42501 permission denied for schema sc
+alter function sc.agg(int) rename to z
+    lo cr noi so: 42501 must be owner of function agg
+    ow mem: 42501 permission denied for schema sc
+alter collation sc.co rename to z
+    lo cr noi so: 42501 must be owner of collation co
+    ow mem: 42501 permission denied for schema sc
+alter conversion sc.cv rename to z
+    lo cr noi so: 42501 must be owner of conversion cv
+    ow mem: 42501 permission denied for schema sc
+alter text search dictionary sc.di rename to z
+    lo cr noi so: 42501 must be owner of text search dictionary di
+    ow mem: 42501 permission denied for schema sc
+alter text search configuration sc.cf rename to z
+    lo cr noi so: 42501 must be owner of text search configuration cf
+    ow mem: 42501 permission denied for schema sc
+alter text search parser sc.pa rename to z
+    lo cr ow mem noi so: 42501 must be superuser to rename text search parser sc.pa
+alter text search template sc.tt rename to z
+    lo cr ow mem noi so: 42501 must be superuser to rename text search template sc.tt
+alter operator family sc.of using btree rename to z
+    lo cr noi so: 42501 must be owner of operator family of
+    ow mem: 42501 permission denied for schema sc
+alter operator class sc.oc using btree rename to z
+    lo cr noi so: 42501 must be owner of operator class oc
+    ow mem: 42501 permission denied for schema sc
+alter statistics sc.st rename to z
+    lo cr noi so: 42501 must be owner of statistics object st
+    ow mem: 42501 permission denied for schema sc
+alter schema s1 rename to z
+    lo cr noi so: 42501 must be owner of schema s1
+    ow mem: 42501 permission denied for database object_rights
+alter schema public rename to z
+    lo cr ow mem noi so: 42501 must be owner of schema public
+alter foreign data wrapper fd rename to z
+    lo cr ow mem noi so: 42501 must be owner of foreign-data wrapper fd
+alter server se rename to z
+    lo cr noi so: 42501 must be owner of foreign server se
+    ow mem: ALTER SERVER
+alter language la rename to z
+    lo cr noi so: 42501 must be owner of language la
+    ow mem: ALTER LANGUAGE
+alter publication pu rename to z
+    lo cr noi so: 42501 must be owner of publication pu
+    ow mem: ALTER PUBLICATION
+alter event trigger et rename to z
+    lo cr ow mem noi so: 42501 must be owner of event trigger et
+alter access method am rename to z
+    lo cr ow mem noi so: 42601 syntax error at or near "access"
+alter extension plpgsql rename to z
+    lo cr ow mem noi so: 42601 syntax error at or near "rename"
+alter table sc.t rename a to z
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER TABLE
+alter view sc.v rename x to z
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: ALTER VIEW
+alter materialized view sc.mv rename y to z
+    lo cr noi so: 42501 must be owner of materialized view mv
+    ow mem: ALTER MATERIALIZED VIEW
+alter foreign table sc.ft rename a to z
+    lo cr noi so: 42501 must be owner of foreign table ft
+    ow mem: ALTER FOREIGN TABLE
+alter type sc.ty rename attribute a to z
+    lo cr noi so: 42501 must be owner of table ty
+    ow mem: ALTER TYPE
+alter type sc.en rename value 'a' to 'z'
+    lo cr noi so: 42501 must be owner of type sc.en
+    ow mem: ALTER TYPE
+alter table sc.t rename constraint ck to z
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER TABLE
+alter domain sc.dm rename constraint dck to z
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: ALTER DOMAIN
+alter trigger tr on sc.t rename to z
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER TRIGGER
+alter rule ru on sc.t rename to z
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER RULE
+alter policy po on sc.t rename to z
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER POLICY
+alter role nw rename to z
+    lo cr ow mem noi so: 42501 permission denied to rename role
+alter table sc.v rename to z
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: 42501 permission denied for schema sc
+alter table sc.ix rename to z
+    lo cr noi so: 42501 must be owner of index ix
+    ow mem: 42501 permission denied for schema sc
+alter table sc.sq rename to z
+    lo cr noi so: 42501 must be owner of sequence sq
+    ow mem: 42501 permission denied for schema sc
+alter table if exists sc.nono rename to z
+    lo cr ow mem noi so: ALTER TABLE
+alter type sc.nono rename to z
+    lo cr ow mem noi so: 42704 type "sc.nono" does not exist
+alter table sc.t rename to v
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: 42501 permission denied for schema sc
+alter schema s1 rename to sc
+    lo cr ow mem noi so: 42P06 schema "sc" already exists
+alter schema s1 rename to pg_x
+    lo cr noi so: 42501 must be owner of schema s1
+    ow mem: 42501 permission denied for database object_rights
+alter type sc.ty rename to en
+    lo cr noi so: 42501 must be owner of type sc.ty
+    ow mem: 42710 type "en" already exists
+alter function sc.f() rename to f
+    lo cr noi so: 42501 must be owner of function f
+    ow mem: 42501 permission denied for schema sc
+alter database db1 rename to postgres
+    lo cr noi so: 42501 must be owner of database db1
+    ow mem: 42501 permission denied to rename database
+alter schema nono rename to z
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter schema sc rename to z
+    lo cr ow mem noi: 42501 must be owner of schema sc
+    so: 42501 permission denied for database object_rights
+alter database nono rename to z
+    lo cr ow mem noi so: 3D000 database "nono" does not exist
+alter schema pg_catalog rename to z
+    lo cr ow mem noi so: 42501 must be owner of schema pg_catalog
+alter database db1 rename to z
+    lo cr noi so: 42501 must be owner of database db1
+    ow mem: 42501 permission denied to rename database
+alter table sc.t set schema sp
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER TABLE
+alter foreign table sc.ft set schema sp
+    lo cr noi so: 42501 must be owner of foreign table ft
+    ow mem: ALTER FOREIGN TABLE
+alter view sc.v set schema sp
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: ALTER VIEW
+alter materialized view sc.mv set schema sp
+    lo cr noi so: 42501 must be owner of materialized view mv
+    ow mem: ALTER MATERIALIZED VIEW
+alter sequence sc.sq set schema sp
+    lo cr noi so: 42501 must be owner of sequence sq
+    ow mem: ALTER SEQUENCE
+alter index sc.ix set schema sp
+    lo cr ow mem noi so: 42601 syntax error at or near "schema"
+alter type sc.ty set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of type sc.ty
+    ow mem: ALTER TYPE
+alter type sc.en set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of type sc.en
+    ow mem: ALTER TYPE
+alter type sc.rg set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of type sc.rg
+    ow mem: ALTER TYPE
+alter type sc.rg_multirange set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of type sc.rg_multirange
+    ow mem: ALTER TYPE
+alter type sc.bt set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of type sc.bt
+    ow mem: ALTER TYPE
+alter domain sc.dm set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of type sc.dm
+    ow mem: ALTER DOMAIN
+alter type sc.dm set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of type sc.dm
+    ow mem: ALTER TYPE
+alter function sc.f() set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of function f
+    ow mem: ALTER FUNCTION
+alter procedure sc.pr() set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of function pr
+    ow mem: ALTER PROCEDURE
+alter routine sc.f() set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of function f
+    ow mem: ALTER ROUTINE
+alter aggregate sc.agg(int) set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of function agg
+    ow mem: ALTER AGGREGATE
+alter function sc.agg(int) set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of function agg
+    ow mem: ALTER FUNCTION
+alter operator sc.===(int, int) set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of operator ===
+    ow mem: ALTER OPERATOR
+alter collation sc.co set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of collation co
+    ow mem: ALTER COLLATION
+alter conversion sc.cv set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of conversion cv
+    ow mem: ALTER CONVERSION
+alter text search dictionary sc.di set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of text search dictionary di
+    ow mem: ALTER TEXT SEARCH DICTIONARY
+alter text search configuration sc.cf set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of text search configuration cf
+    ow mem: ALTER TEXT SEARCH CONFIGURATION
+alter text search parser sc.pa set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr ow mem so: 42501 must be superuser to set schema of text search parser sc.pa
+alter text search template sc.tt set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr ow mem so: 42501 must be superuser to set schema of text search template sc.tt
+alter operator family sc.of using btree set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of operator family of
+    ow mem: ALTER OPERATOR FAMILY
+alter operator class sc.oc using btree set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of operator class oc
+    ow mem: ALTER OPERATOR CLASS
+alter statistics sc.st set schema sp
+    lo noi: 42501 permission denied for schema sp
+    cr so: 42501 must be owner of statistics object st
+    ow mem: ALTER STATISTICS
+alter table sc.t set schema sc
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: 42501 permission denied for schema sc
+alter foreign table sc.ft set schema sc
+    lo cr noi so: 42501 must be owner of foreign table ft
+    ow mem: 42501 permission denied for schema sc
+alter view sc.v set schema sc
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: 42501 permission denied for schema sc
+alter materialized view sc.mv set schema sc
+    lo cr noi so: 42501 must be owner of materialized view mv
+    ow mem: 42501 permission denied for schema sc
+alter sequence sc.sq set schema sc
+    lo cr noi so: 42501 must be owner of sequence sq
+    ow mem: 42501 permission denied for schema sc
+alter index sc.ix set schema sc
+    lo cr ow mem noi so: 42601 syntax error at or near "schema"
+alter type sc.ty set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: 42501 must be owner of type sc.ty
+alter type sc.en set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: 42501 must be owner of type sc.en
+alter type sc.rg set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: 42501 must be owner of type sc.rg
+alter type sc.rg_multirange set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: 42501 must be owner of type sc.rg_multirange
+alter type sc.bt set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: 42501 must be owner of type sc.bt
+alter domain sc.dm set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: 42501 must be owner of type sc.dm
+alter type sc.dm set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: 42501 must be owner of type sc.dm
+alter function sc.f() set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER FUNCTION
+alter procedure sc.pr() set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER PROCEDURE
+alter routine sc.f() set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER ROUTINE
+alter aggregate sc.agg(int) set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER AGGREGATE
+alter function sc.agg(int) set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER FUNCTION
+alter operator sc.===(int, int) set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER OPERATOR
+alter collation sc.co set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER COLLATION
+alter conversion sc.cv set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER CONVERSION
+alter text search dictionary sc.di set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER TEXT SEARCH DICTIONARY
+alter text search configuration sc.cf set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER TEXT SEARCH CONFIGURATION
+alter text search parser sc.pa set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER TEXT SEARCH PARSER
+alter text search template sc.tt set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER TEXT SEARCH TEMPLATE
+alter operator family sc.of using btree set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER OPERATOR FAMILY
+alter operator class sc.oc using btree set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER OPERATOR CLASS
+alter statistics sc.st set schema sc
+    lo ow mem noi: 42501 permission denied for schema sc
+    cr so: ALTER STATISTICS
+alter table sc.t set schema nono
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: 3F000 schema "nono" does not exist
+alter foreign table sc.ft set schema nono
+    lo cr noi so: 42501 must be owner of foreign table ft
+    ow mem: 3F000 schema "nono" does not exist
+alter view sc.v set schema nono
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: 3F000 schema "nono" does not exist
+alter materialized view sc.mv set schema nono
+    lo cr noi so: 42501 must be owner of materialized view mv
+    ow mem: 3F000 schema "nono" does not exist
+alter sequence sc.sq set schema nono
+    lo cr noi so: 42501 must be owner of sequence sq
+    ow mem: 3F000 schema "nono" does not exist
+alter index sc.ix set schema nono
+    lo cr ow mem noi so: 42601 syntax error at or near "schema"
+alter type sc.ty set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter type sc.en set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter type sc.rg set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter type sc.rg_multirange set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter type sc.bt set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter domain sc.dm set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter type sc.dm set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter function sc.f() set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter procedure sc.pr() set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter routine sc.f() set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter aggregate sc.agg(int) set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter function sc.agg(int) set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter operator sc.===(int, int) set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter collation sc.co set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter conversion sc.cv set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter text search dictionary sc.di set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter text search configuration sc.cf set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter text search parser sc.pa set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter text search template sc.tt set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter operator family sc.of using btree set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter operator class sc.oc using btree set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter statistics sc.st set schema nono
+    lo cr ow mem noi so: 3F000 schema "nono" does not exist
+alter table sc.t owner to nw
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER TABLE
+alter foreign table sc.ft owner to nw
+    lo cr noi so: 42501 must be owner of foreign table ft
+    ow mem: ALTER FOREIGN TABLE
+alter view sc.v owner to nw
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: ALTER VIEW
+alter materialized view sc.mv owner to nw
+    lo cr noi so: 42501 must be owner of materialized view mv
+    ow mem: ALTER MATERIALIZED VIEW
+alter sequence sc.sq owner to nw
+    lo cr noi so: 42501 must be owner of sequence sq
+    ow mem: ALTER SEQUENCE
+alter type sc.ty owner to nw
+    lo cr noi so: 42501 must be owner of type sc.ty
+    ow mem: ALTER TYPE
+alter type sc.en owner to nw
+    lo cr noi so: 42501 must be owner of type sc.en
+    ow mem: ALTER TYPE
+alter type sc.rg owner to nw
+    lo cr noi so: 42501 must be owner of type sc.rg
+    ow mem: ALTER TYPE
+alter type sc.bt owner to nw
+    lo cr noi so: 42501 must be owner of type sc.bt
+    ow mem: ALTER TYPE
+alter type sc.sh owner to nw
+    lo cr noi so: 42501 must be owner of type sc.sh
+    ow mem: ALTER TYPE
+alter domain sc.dm owner to nw
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: ALTER DOMAIN
+alter type sc.dm owner to nw
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: ALTER TYPE
+alter function sc.f() owner to nw
+    lo cr noi so: 42501 must be owner of function f
+    ow mem: ALTER FUNCTION
+alter procedure sc.pr() owner to nw
+    lo cr noi so: 42501 must be owner of function pr
+    ow mem: ALTER PROCEDURE
+alter routine sc.f() owner to nw
+    lo cr noi so: 42501 must be owner of function f
+    ow mem: ALTER ROUTINE
+alter aggregate sc.agg(int) owner to nw
+    lo cr noi so: 42501 must be owner of function agg
+    ow mem: ALTER AGGREGATE
+alter function sc.agg(int) owner to nw
+    lo cr noi so: 42501 must be owner of function agg
+    ow mem: ALTER FUNCTION
+alter operator sc.===(int, int) owner to nw
+    lo cr noi so: 42501 must be owner of operator ===
+    ow mem: ALTER OPERATOR
+alter collation sc.co owner to nw
+    lo cr noi so: 42501 must be owner of collation co
+    ow mem: ALTER COLLATION
+alter conversion sc.cv owner to nw
+    lo cr noi so: 42501 must be owner of conversion cv
+    ow mem: ALTER CONVERSION
+alter text search dictionary sc.di owner to nw
+    lo cr noi so: 42501 must be owner of text search dictionary di
+    ow mem: ALTER TEXT SEARCH DICTIONARY
+alter text search configuration sc.cf owner to nw
+    lo cr noi so: 42501 must be owner of text search configuration cf
+    ow mem: ALTER TEXT SEARCH CONFIGURATION
+alter operator family sc.of using btree owner to nw
+    lo cr noi so: 42501 must be owner of operator family of
+    ow mem: ALTER OPERATOR FAMILY
+alter operator class sc.oc using btree owner to nw
+    lo cr noi so: 42501 must be owner of operator class oc
+    ow mem: ALTER OPERATOR CLASS
+alter statistics sc.st owner to nw
+    lo cr noi so: 42501 must be owner of statistics object st
+    ow mem: ALTER STATISTICS
+alter schema s1 owner to nw
+    lo cr noi so: 42501 must be owner of schema s1
+    ow mem: 42501 permission denied for database object_rights
+alter schema public owner to nw
+    lo cr ow mem noi so: 42501 must be owner of schema public
+alter foreign data wrapper fd owner to nw
+    lo cr ow mem noi so: 42501 permission denied to change owner of foreign-data wrapper "fd"
+alter server se owner to nw
+    lo cr noi so: 42501 must be owner of foreign server se
+    ow mem: 42501 permission denied for foreign-data wrapper fd
+alter language la owner to nw
+    lo cr noi so: 42501 must be owner of language la
+    ow mem: ALTER LANGUAGE
+alter publication pu owner to nw
+    lo cr noi so: 42501 must be owner of publication pu
+    ow mem: 42501 permission denied for database object_rights
+alter event trigger et owner to nw
+    lo cr ow mem noi so: 42501 must be owner of event trigger et
+alter database db1 owner to nw
+    lo cr noi so: 42501 must be owner of database db1
+    ow mem: 42501 permission denied to change owner of database
+alter large object 4711 owner to nw
+    lo cr noi so: 42501 must be owner of large object 4711
+    ow mem: ALTER LARGE OBJECT
+alter tablespace pg_default owner to nw
+    lo cr ow mem noi so: 42501 must be owner of tablespace pg_default
+alter event trigger et owner to su
+    lo cr ow mem noi so: 42501 must be owner of event trigger et
+alter foreign data wrapper fd owner to su
+    lo cr ow mem noi so: 42501 permission denied to change owner of foreign-data wrapper "fd"
+alter table sc.t owner to ow
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER TABLE
+alter foreign table sc.ft owner to ow
+    lo cr noi so: 42501 must be owner of foreign table ft
+    ow mem: ALTER FOREIGN TABLE
+alter view sc.v owner to ow
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: ALTER VIEW
+alter materialized view sc.mv owner to ow
+    lo cr noi so: 42501 must be owner of materialized view mv
+    ow mem: ALTER MATERIALIZED VIEW
+alter sequence sc.sq owner to ow
+    lo cr noi so: 42501 must be owner of sequence sq
+    ow mem: ALTER SEQUENCE
+alter type sc.ty owner to ow
+    lo cr ow mem noi so: ALTER TYPE
+alter type sc.en owner to ow
+    lo cr ow mem noi so: ALTER TYPE
+alter type sc.rg owner to ow
+    lo cr ow mem noi so: ALTER TYPE
+alter type sc.bt owner to ow
+    lo cr ow mem noi so: ALTER TYPE
+alter type sc.sh owner to ow
+    lo cr ow mem noi so: ALTER TYPE
+alter domain sc.dm owner to ow
+    lo cr ow mem noi so: ALTER DOMAIN
+alter type sc.dm owner to ow
+    lo cr ow mem noi so: ALTER TYPE
+alter function sc.f() owner to ow
+    lo cr ow mem noi so: ALTER FUNCTION
+alter procedure sc.pr() owner to ow
+    lo cr ow mem noi so: ALTER PROCEDURE
+alter routine sc.f() owner to ow
+    lo cr ow mem noi so: ALTER ROUTINE
+alter aggregate sc.agg(int) owner to ow
+    lo cr ow mem noi so: ALTER AGGREGATE
+alter function sc.agg(int) owner to ow
+    lo cr ow mem noi so: ALTER FUNCTION
+alter operator sc.===(int, int) owner to ow
+    lo cr ow mem noi so: ALTER OPERATOR
+alter collation sc.co owner to ow
+    lo cr ow mem noi so: ALTER COLLATION
+alter conversion sc.cv owner to ow
+    lo cr ow mem noi so: ALTER CONVERSION
+alter text search dictionary sc.di owner to ow
+    lo cr ow mem noi so: ALTER TEXT SEARCH DICTIONARY
+alter text search configuration sc.cf owner to ow
+    lo cr ow mem noi so: ALTER TEXT SEARCH CONFIGURATION
+alter operator family sc.of using btree owner to ow
+    lo cr ow mem noi so: ALTER OPERATOR FAMILY
+alter operator class sc.oc using btree owner to ow
+    lo cr ow mem noi so: ALTER OPERATOR CLASS
+alter statistics sc.st owner to ow
+    lo cr ow mem noi so: ALTER STATISTICS
+alter schema s1 owner to ow
+    lo cr ow mem noi so: ALTER SCHEMA
+alter schema public owner to su
+    lo cr ow mem noi so: 42501 must be owner of schema public
+alter foreign data wrapper fd owner to su
+    lo cr ow mem noi so: 42501 permission denied to change owner of foreign-data wrapper "fd"
+alter server se owner to ow
+    lo cr ow mem noi so: ALTER SERVER
+alter language la owner to ow
+    lo cr ow mem noi so: ALTER LANGUAGE
+alter publication pu owner to ow
+    lo cr ow mem noi so: ALTER PUBLICATION
+alter event trigger et owner to su
+    lo cr ow mem noi so: 42501 must be owner of event trigger et
+alter database db1 owner to ow
+    lo cr ow mem noi so: ALTER DATABASE
+alter large object 4711 owner to ow
+    lo cr ow mem noi so: ALTER LARGE OBJECT
+drop table sc.t cascade
+    lo cr noi: 42501 must be owner of table t
+    ow mem so: DROP TABLE
+drop foreign table sc.ft cascade
+    lo cr noi: 42501 must be owner of foreign table ft
+    ow mem so: DROP FOREIGN TABLE
+drop view sc.v cascade
+    lo cr noi: 42501 must be owner of view v
+    ow mem so: DROP VIEW
+drop materialized view sc.mv cascade
+    lo cr noi: 42501 must be owner of materialized view mv
+    ow mem so: DROP MATERIALIZED VIEW
+drop sequence sc.sq cascade
+    lo cr noi: 42501 must be owner of sequence sq
+    ow mem so: DROP SEQUENCE
+drop index sc.ix cascade
+    lo cr noi: 42501 must be owner of index ix
+    ow mem so: DROP INDEX
+drop type sc.ty cascade
+    lo cr noi: 42501 must be owner of type sc.ty
+    ow mem so: DROP TYPE
+drop type sc.en cascade
+    lo cr noi: 42501 must be owner of type sc.en
+    ow mem so: DROP TYPE
+drop type sc.rg cascade
+    lo cr noi: 42501 must be owner of type sc.rg
+    ow mem so: DROP TYPE
+drop type sc.bt cascade
+    lo cr noi: 42501 must be owner of type sc.bt
+    ow mem so: DROP TYPE
+drop type sc.sh cascade
+    lo cr noi: 42501 must be owner of type sc.sh
+    ow mem so: DROP TYPE
+drop domain sc.dm cascade
+    lo cr noi: 42501 must be owner of type sc.dm
+    ow mem so: DROP DOMAIN
+drop type sc.dm cascade
+    lo cr noi: 42501 must be owner of type sc.dm
+    ow mem so: DROP TYPE
+drop function sc.f() cascade
+    lo cr noi: 42501 must be owner of function sc.f
+    ow mem so: DROP FUNCTION
+drop procedure sc.pr() cascade
+    lo cr noi: 42501 must be owner of procedure sc.pr
+    ow mem so: DROP PROCEDURE
+drop routine sc.f() cascade
+    lo cr noi: 42501 must be owner of routine sc.f
+    ow mem so: DROP ROUTINE
+drop aggregate sc.agg(int) cascade
+    lo cr noi: 42501 must be owner of aggregate sc.agg
+    ow mem so: DROP AGGREGATE
+drop operator sc.===(int, int) cascade
+    lo cr noi: 42501 must be owner of operator sc.===
+    ow mem so: DROP OPERATOR
+drop collation sc.co cascade
+    lo cr noi: 42501 must be owner of collation sc.co
+    ow mem so: DROP COLLATION
+drop conversion sc.cv cascade
+    lo cr noi: 42501 must be owner of conversion sc.cv
+    ow mem so: DROP CONVERSION
+drop text search dictionary sc.di cascade
+    lo cr noi: 42501 must be owner of text search dictionary sc.di
+    ow mem so: DROP TEXT SEARCH DICTIONARY
+drop text search configuration sc.cf cascade
+    lo cr noi: 42501 must be owner of text search configuration sc.cf
+    ow mem so: DROP TEXT SEARCH CONFIGURATION
+drop text search parser sc.pa cascade
+    lo cr ow mem noi: 42501 must be superuser
+    so: DROP TEXT SEARCH PARSER
+drop text search template sc.tt cascade
+    lo cr ow mem noi: 42501 must be superuser
+    so: DROP TEXT SEARCH TEMPLATE
+drop statistics sc.st cascade
+    lo cr noi: 42501 must be owner of statistics object sc.st
+    ow mem so: DROP STATISTICS
+drop schema s1 cascade
+    lo cr noi so: 42501 must be owner of schema s1
+    ow mem: DROP SCHEMA
+drop schema public cascade
+    lo cr ow mem noi so: 42501 must be owner of schema public
+drop foreign data wrapper fd cascade
+    lo cr ow mem noi so: 42501 must be owner of foreign-data wrapper fd
+drop server se cascade
+    lo cr noi so: 42501 must be owner of foreign server se
+    ow mem: DROP SERVER
+drop language la cascade
+    lo cr noi so: 42501 must be owner of language la
+    ow mem: DROP LANGUAGE
+drop publication pu cascade
+    lo cr noi so: 42501 must be owner of publication pu
+    ow mem: DROP PUBLICATION
+drop event trigger et cascade
+    lo cr ow mem noi so: 42501 must be owner of event trigger et
+drop access method am cascade
+    lo cr ow mem noi so: 42501 must be superuser
+alter table sc.t drop b
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER TABLE
+drop trigger tr on sc.t
+    lo cr noi so: 42501 must be owner of relation t
+    ow mem: DROP TRIGGER
+drop rule ru on sc.t
+    lo cr noi so: 42501 must be owner of relation t
+    ow mem: DROP RULE
+drop policy po on sc.t
+    lo cr noi so: 42501 must be owner of relation t
+    ow mem: DROP POLICY
+alter table sc.t drop constraint ck
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: ALTER TABLE
+drop cast (sc.en as int)
+    lo cr noi so: 42501 must be owner of type sc.en or type integer
+    ow mem: DROP CAST
+drop transform for sc.ty language plpgsql
+    lo cr noi so: 42501 must be owner of type sc.ty
+    ow mem: DROP TRANSFORM
+drop user mapping for public server se
+    lo cr noi so: 42501 must be owner of foreign server se
+    ow mem: DROP USER MAPPING
+drop role nw
+    lo cr ow mem noi so: 42501 permission denied to drop role
+reassign owned by ow to nw
+    lo cr ow mem noi so: 42501 permission denied to reassign objects
+alter domain sc.dm drop constraint dck
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: ALTER DOMAIN
+select lo_unlink(4711)
+    lo cr noi so: 42501 must be owner of large object 4711
+    ow mem: SELECT 1
+drop table if exists sc.not
+    lo cr ow mem noi so: DROP TABLE
+drop type if exists sc.noty
+    lo cr ow mem noi so: DROP TYPE
+drop function if exists sc.nof()
+    lo cr ow mem noi so: DROP FUNCTION
+drop aggregate if exists sc.noagg(int)
+    lo cr ow mem noi so: DROP AGGREGATE
+drop operator if exists sc.no===(int, int)
+    lo cr ow mem noi so: 42601 syntax error at or near "==="
+drop collation if exists sc.noco
+    lo cr ow mem noi so: DROP COLLATION
+drop conversion if exists sc.nocv
+    lo cr ow mem noi so: DROP CONVERSION
+drop text search dictionary if exists sc.nodi
+    lo cr ow mem noi so: DROP TEXT SEARCH DICTIONARY
+drop operator class if exists sc.nooc using btree
+    lo cr ow mem noi so: DROP OPERATOR CLASS
+drop statistics if exists sc.nost
+    lo cr ow mem noi so: DROP STATISTICS
+comment on table sc.t is 'x'
+    lo cr noi so: 42501 must be owner of table t
+    ow mem: COMMENT
+comment on foreign table sc.ft is 'x'
+    lo cr noi so: 42501 must be owner of foreign table ft
+    ow mem: COMMENT
+comment on view sc.v is 'x'
+    lo cr noi so: 42501 must be owner of view v
+    ow mem: COMMENT
+comment on materialized view sc.mv is 'x'
+    lo cr noi so: 42501 must be owner of materialized view mv
+    ow mem: COMMENT
+comment on sequence sc.sq is 'x'
+    lo cr noi so: 42501 must be owner of sequence sq
+    ow mem: COMMENT
+comment on index sc.ix is 'x'
+    lo cr noi so: 42501 must be owner of index ix
+    ow mem: COMMENT
+comment on type sc.ty is 'x'
+    lo cr noi so: 42501 must be owner of type sc.ty
+    ow mem: COMMENT
+comment on type sc.en is 'x'
+    lo cr noi so: 42501 must be owner of type sc.en
+    ow mem: COMMENT
+comment on type sc.rg is 'x'
+    lo cr noi so: 42501 must be owner of type sc.rg
+    ow mem: COMMENT
+comment on type sc.rg_multirange is 'x'
+    lo cr noi so: 42501 must be owner of type sc.rg_multirange
+    ow mem: COMMENT
+comment on type sc.bt is 'x'
+    lo cr noi so: 42501 must be owner of type sc.bt
+    ow mem: COMMENT
+comment on type sc.sh is 'x'
+    lo cr noi so: 42501 must be owner of type sc.sh
+    ow mem: COMMENT
+comment on domain sc.dm is 'x'
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: COMMENT
+comment on type sc.dm is 'x'
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: COMMENT
+comment on function sc.f() is 'x'
+    lo cr noi so: 42501 must be owner of function sc.f
+    ow mem: COMMENT
+comment on procedure sc.pr() is 'x'
+    lo cr noi so: 42501 must be owner of procedure sc.pr
+    ow mem: COMMENT
+comment on routine sc.f() is 'x'
+    lo cr noi so: 42501 must be owner of routine sc.f
+    ow mem: COMMENT
+comment on aggregate sc.agg(int) is 'x'
+    lo cr noi so: 42501 must be owner of aggregate sc.agg
+    ow mem: COMMENT
+comment on function sc.agg(int) is 'x'
+    lo cr noi so: 42501 must be owner of function sc.agg
+    ow mem: COMMENT
+comment on operator sc.===(int, int) is 'x'
+    lo cr noi so: 42501 must be owner of operator sc.===
+    ow mem: COMMENT
+comment on collation sc.co is 'x'
+    lo cr noi so: 42501 must be owner of collation sc.co
+    ow mem: COMMENT
+comment on conversion sc.cv is 'x'
+    lo cr noi so: 42501 must be owner of conversion sc.cv
+    ow mem: COMMENT
+comment on text search dictionary sc.di is 'x'
+    lo cr noi so: 42501 must be owner of text search dictionary sc.di
+    ow mem: COMMENT
+comment on text search configuration sc.cf is 'x'
+    lo cr noi so: 42501 must be owner of text search configuration sc.cf
+    ow mem: COMMENT
+comment on text search parser sc.pa is 'x'
+    lo cr ow mem noi so: 42501 must be superuser
+comment on text search template sc.tt is 'x'
+    lo cr ow mem noi so: 42501 must be superuser
+comment on operator family sc.of using btree is 'x'
+    lo cr noi so: 42501 must be owner of operator family btree.sc.of
+    ow mem: COMMENT
+comment on operator class sc.oc using btree is 'x'
+    lo cr noi so: 42501 must be owner of operator class btree.sc.oc
+    ow mem: COMMENT
+comment on statistics sc.st is 'x'
+    lo cr noi so: 42501 must be owner of statistics object sc.st
+    ow mem: COMMENT
+comment on schema s1 is 'x'
+    lo cr noi so: 42501 must be owner of schema s1
+    ow mem: COMMENT
+comment on schema public is 'x'
+    lo cr ow mem noi so: 42501 must be owner of schema public
+comment on foreign data wrapper fd is 'x'
+    lo cr ow mem noi so: 42501 must be owner of foreign-data wrapper fd
+comment on server se is 'x'
+    lo cr noi so: 42501 must be owner of foreign server se
+    ow mem: COMMENT
+comment on language la is 'x'
+    lo cr noi so: 42501 must be owner of language la
+    ow mem: COMMENT
+comment on publication pu is 'x'
+    lo cr noi so: 42501 must be owner of publication pu
+    ow mem: COMMENT
+comment on event trigger et is 'x'
+    lo cr ow mem noi so: 42501 must be owner of event trigger et
+comment on database db1 is 'x'
+    lo cr noi so: 42501 must be owner of database db1
+    ow mem: COMMENT
+comment on access method am is 'x'
+    lo cr ow mem noi so: 42501 must be superuser
+comment on extension plpgsql is 'x'
+    lo cr ow mem noi so: 42501 must be owner of extension plpgsql
+comment on large object 4711 is 'x'
+    lo cr noi so: 42501 must be owner of large object 4711
+    ow mem: COMMENT
+comment on column sc.t.a is 'x'
+    lo cr noi so: 42501 must be owner of relation t
+    ow mem: COMMENT
+comment on column sc.ty.a is 'x'
+    lo cr noi so: 42501 must be owner of relation ty
+    ow mem: COMMENT
+comment on trigger tr on sc.t is 'x'
+    lo cr noi so: 42501 must be owner of relation t
+    ow mem: COMMENT
+comment on rule ru on sc.t is 'x'
+    lo cr noi so: 42501 must be owner of relation t
+    ow mem: COMMENT
+comment on policy po on sc.t is 'x'
+    lo cr noi so: 42501 must be owner of relation t
+    ow mem: COMMENT
+comment on constraint ck on sc.t is 'x'
+    lo cr noi so: 42501 must be owner of relation t
+    ow mem: COMMENT
+comment on constraint dck on domain sc.dm is 'x'
+    lo cr noi so: 42501 must be owner of type sc.dm
+    ow mem: COMMENT
+comment on cast (sc.en as int) is 'x'
+    lo cr noi so: 42501 must be owner of type sc.en or type integer
+    ow mem: COMMENT
+comment on transform for sc.ty language plpgsql is 'x'
+    lo cr noi so: 42501 must be owner of type sc.ty
+    ow mem: COMMENT
+comment on role nw is 'x'
+    lo cr ow mem noi so: 42501 permission denied
+comment on role su is 'x'
+    lo cr ow mem noi so: 42501 permission denied
+comment on tablespace pg_default is 'x'
+    lo cr ow mem noi so: 42501 must be owner of tablespace pg_default
+comment on function pg_catalog.now() is 'x'
+    lo cr ow mem noi so: 42501 must be owner of function pg_catalog.now
+comment on schema pg_catalog is 'x'
+    lo cr ow mem noi so: 42501 must be owner of schema pg_catalog
+comment on language plpgsql is 'x'
+    lo cr ow mem noi so: 42501 must be owner of language plpgsql
+comment on subscription nono is 'x'
+    lo cr ow mem noi so: 42704 subscription "nono" does not exist

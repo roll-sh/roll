@@ -2486,9 +2486,7 @@ impl Binder<'_, '_> {
         let view_filter = updatable.and_then(|v| v.filter());
         if let Some(v) = updatable {
             let (secure, plain) = v.filters_by_security();
-            if let Some(f) = secure {
-                plan = super::optimize::add_filter(&self.cat, plan, f);
-            }
+            plan = super::optimize::add_view_security(&self.cat, plan, secure);
             if let Some(f) = plain {
                 plan = self.dml_where(plan, f);
             }
@@ -2856,14 +2854,18 @@ impl Binder<'_, '_> {
                 }
             }
         };
-        if let Some(f) = view.and_then(|v| v.filter()) {
-            tp = super::optimize::add_filter(&self.cat, tp, f);
+        if let Some(v) = view {
+            let (secure, plain) = v.filters_by_security();
+            tp = super::optimize::add_view_security(&self.cat, tp, secure);
+            if let Some(f) = plain {
+                tp = super::optimize::add_filter(&self.cat, tp, f);
+            }
         }
         let rls = self.rls_enabled(t)?;
         self.rls_sys = trel.sys_col;
         if rls && let Some(q) = self.rls_using(t, super::rls::SELECT)? {
-            // Rows the user can't see never match.
-            tp = super::optimize::add_filter(&self.cat, tp, q);
+            // Rows the user can't see never match. (Ahead of a view's quals.)
+            tp = super::optimize::add_security_filter(&self.cat, tp, q);
         }
         let nt = super::optimize::width(&tp);
         let trel = Scope { rels: vec![trel] }.shifted(off).rels.pop().unwrap();

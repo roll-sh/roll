@@ -22,7 +22,8 @@ with BT_DRY=1 (nothing is pushed) and BT_RUN set (in this process, not a systemd
   ($BT_HOME/landed/<head>: the base and each candidate's commits);
 - the caps lines "nice N" and "incremental 1" reach the train (HEAVY_NICE, TRAIN_INCREMENTAL),
   and with "incremental 1" the worktree's build is still there after the batch; "weight N" sets
-  the unit's CPUWeight (a stand-in systemctl), and nothing is asked without it.
+  the unit's CPUWeight (a stand-in systemctl), and nothing is asked without it;
+- a candidate that tools/test-containers.py refuses is left out before anything is built.
 A few seconds.
 """
 import os
@@ -99,6 +100,8 @@ def batch(script, cands, caps='', stages=None, measuring=None, waiting=None, ful
                 # (Its own line of a file that is there, 10 lines from the next candidate's.)
                 lines[n * 10:n * 10 + 1] = [f'// {name}']
                 f.write_text('\n'.join(lines) + '\n')
+                if f.name == 'host.sh':
+                    f.write_text('docker run --pid' + '=host x\n')
             sh(*git, 'add', '-A', cwd=co)
             sh(*git, 'commit', '-q', '-m', name, cwd=co)
             sh(*git, 'push', '-q', 'origin', f'HEAD:refs/heads/cand/{name}', cwd=co)
@@ -426,6 +429,12 @@ def check(script, other=None):
         assert all(len(l.split()) == 2 for l in more['landed'][0]), more['landed']
     stages = set(tiers['TIER_GATE'].split(',')) | set(tiers['TIER_FULL'].split(','))
     expect(stages, set('build,clippy,tests,checked,crash,power,regress,iso,dump'.split(',')), 'the stages of the two tiers together')
+    # A tool that takes the host's processes: left out before anything is built, the rest lands.
+    result, ran, _, _ = batch(script, {'c0': ['marks/NAME'], 'c1': ['marks/NAME', 'crates/pg-engine/tools/host.sh'], 'c2': ['marks/NAME']})
+    expect([l for l in result if l.startswith('candidate ')],
+           ['candidate cand/c1 failed containers tools/test-containers.py refuses it', 'candidate cand/c0 green-not-pushed', 'candidate cand/c2 green-not-pushed'],
+           'a tool with the host\'s processes: the candidates')
+    expect([sorted(r) for r in ran], [['c0', 'c2']], 'a tool with the host\'s processes: what was built')
     # Another gate for one batch; the caps.
     cands = SCENARIOS['green'][0]
     _, _, _, more = batch(script, cands, stages='build,tests')

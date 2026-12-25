@@ -1264,6 +1264,9 @@ impl Ddl<'_, '_> {
         nt.partbound = None;
         self.cat.put_table(nt.clone());
         for c in own_fks {
+            if let ConstraintKind::ForeignKey { ref_table, .. } = c.kind {
+                self.lock_referenced(ref_table)?;
+            }
             self.fk_ref_parts(&mut nt, &c)?;
         }
         for ix in self.table_index_list(&nt) {
@@ -1879,6 +1882,10 @@ impl Ddl<'_, '_> {
             }
             oid
         } else {
+            // (Of a partition made or attached, the parent's owner has the say.)
+            if attach && !attaching {
+                self.require_schema_create(part.schema)?;
+            }
             let primary = pix.primary;
             // DefineIndex on the partition: one primary key, and on a partitioned
             // partition, a unique or exclusion key covering its own partition key.
@@ -2513,6 +2520,9 @@ impl Ddl<'_, '_> {
                     ),
                 ));
             }
+            if let ConstraintKind::ForeignKey { ref_table, .. } = c.kind {
+                self.lock_referenced(ref_table)?;
+            }
             self.clone_fk(parent, &c, part, attach)?;
         }
         for (ft, con) in self.cat.referencing_fks(parent.oid) {
@@ -2530,17 +2540,24 @@ impl Ddl<'_, '_> {
                 self.fk_ref_part(part, &con, parent, &part.clone(), &con.name)?;
                 continue;
             }
-            let mut ftt = self
-                .cat
-                .tables
-                .get(&ft.oid)
-                .map(|t| (**t).clone())
-                .unwrap_or_else(|| (*ft).clone());
-            // (CloneFkReferenced: named after the key referencing the parent.)
+            // CloneFkReferenced's table_open: nobody writes a row that refers to the table while its
+            // partitions change (a check that looks into one partition alone would miss its row).
+            let mut ftt = (*self.lock_and_reread(ft.oid, super::table::lockmode::SHARE_ROW_EXCLUSIVE)?).clone();
+            if !ftt.constraints.iter().any(|c| c.oid == con.oid) {
+                continue; // (dropped while the lock was waited for)
+            }
+            // (Named after the key referencing the parent.)
             self.fk_ref_part(&mut ftt, &con, parent, part, &con.name)?;
             self.cat.put_table(ftt);
         }
         Ok(())
+    }
+
+    /// The table that a partition's foreign key refers to, and all that is under it, as a key made for
+    /// a partition locks them (CloneFkReferencing, DetachPartitionFinalize).
+    fn lock_referenced(&mut self, oid: u32) -> Result<()> {
+        self.note_lock(oid, super::table::lockmode::SHARE_ROW_EXCLUSIVE)?;
+        self.lock_inheritors(oid, super::table::lockmode::SHARE_ROW_EXCLUSIVE)
     }
 
     /// The derived constraints of `t`'s key `con` for each partition of the referenced table.

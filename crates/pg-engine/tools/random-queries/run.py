@@ -12,12 +12,12 @@ to <out.jsonl> with everything to repeat it, in a bucket:
 server's log names the statement. A server that doesn't come back within 30 s ends the shard (`dead`).
 """
 import collections, json, os, random, re, sys, time
-import ctes, gen, passed, wider
+import ctes, gen, leaks, passed, wider
 from gen import settings, quote
 from pgc import Conn, Gone
 
 PG = int(os.environ["RANDOM_QUERIES_PG"])
-KINDS = {"passed": passed, "nested": passed, "ctes": ctes, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
+KINDS = {"passed": passed, "nested": passed, "ctes": ctes, "leaks": leaks, "types": wider, "nodes": wider}  # (Any other area is gen.py's.)
 NUM = re.compile(r"-?\d+\.\d*?0*$")
 PGSETS = ["SET enable_self_join_elimination = off", "SET enable_hashjoin = off; SET enable_hashagg = off", "SET enable_mergejoin = off; SET enable_sort = off", "SET enable_nestloop = off; SET enable_indexscan = off",
           "SET enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off"]
@@ -262,6 +262,9 @@ def turns(kind, port, area, seed, end, per, n, tags, out):
                         except Gone:
                             n["pg-gone"] += 1
                             pg.open()
+                    # (leaks.py: only the engine fails, on a row it had to hide.)
+                    if b == "error" and area == "leaks" and not want[which][0]:
+                        b = "rows"
                     if b and b not in seen:
                         seen.add(b)
                         n[b] += 1

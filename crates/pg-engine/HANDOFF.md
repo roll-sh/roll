@@ -8319,11 +8319,14 @@ max_prepared_transactions=5`): use a private container of the pinned image, not 
 - A full run outlives a tool's 2-hour background limit: start it detached (`setsid nohup ... &`)
   and poll its log. A run killed midway leaves its `PGREGRESS_DB` on the reference (drop it)
   and skips the cleanup of the roles / tablespaces it made.
-- Stacks of a running engine (no gdb on the host): a container sharing the host's pid
-  namespace, e.g. `docker run -d --name x --pid=host --cap-add=SYS_PTRACE --security-opt
-  seccomp=unconfined -v <dir of the engine binary>:<same>:ro -v /lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro
-  -v /lib64:/lib64:ro nginx:alpine sleep infinity`, `apk add gdb` in it, then
-  `docker exec x gdb <binary> -p <pid> -batch -ex 'thread apply all bt 60'` a few times.
+- Stacks of a running engine (no gdb on the host): run the engine in a container, and gdb in a second one that
+  shares that container's processes: `docker run -d --name x --pid=container:<engine container> --cap-add=SYS_PTRACE
+  --security-opt seccomp=unconfined -v <dir of the engine binary>:<same>:ro nginx:alpine sleep infinity`, `apk add
+  gdb` in it, then `docker exec x gdb <binary> -p 1 -batch -ex 'thread apply all bt 60'` a few times.
+- **Never `--pid=host`, never `--privileged`.** A script signalled the children of process 1 from such a container to
+  stop its perf: the host's systemd, and the server was down for 2.5 hours (2026-12-25). Counts and profiles come from
+  `tools/bench/eperf` (perf on the host, on one process of ours, for a fixed time; nothing signals it), in scripts
+  through `tools/bench/count.sh`. `tools/test-containers.py` refuses both options in tools/.
 
 **Probing PostgreSQL directly:**
 `docker exec -i roll-engine-ref psql -U postgres -d <scratch_db> -At < file.sql 2>&1`.
@@ -8345,6 +8348,28 @@ of `tools/bench/lsm-states.sh` (b: one small L0 file of another table, a restart
 and in state d too when it changes how the sources above the last level are asked; `run tpch
 <bin dir> <label> <out> a b` is about 90 seconds an arm, one lane hold for the pair. HANDOFF "Reads
 on a database that is not freshly compacted" has the seven states and what they cost.
+
+**Random tests without end** (`tools/farm`, agent 371, 2026-12-25). `node.py` keeps PostgreSQL 18.6 and one checked engine a
+shard running on any Linux machine, without Docker, takes fresh seeds and writes each difference as a line of JSON:
+
+```sh
+tools/farm/bundle.sh ~/farm                       # 18.6 with its libraries out of the pinned image (Docker here, once; it runs
+                                                  # only at that path: a second argument is the path on another host)
+mkdir -p ~/farm/eng/<commit>; cp <verify-checked roll-engine> ~/farm/eng/<commit>/checked; ln -s $PWD/tools ~/farm/tools
+FARM_SHARDS=4 FARM_MIN_FREE_GB=90 python3 tools/farm/node.py run 1 <commit>    # stop | status; settings: its first lines
+tools/farm/collect.py <dir> pick r.jsonl          # <dir>/finds/finds.jsonl is the machines' out/finds.jsonl; a few of each kind, not what known.json has
+tools/farm/judge.py <commit> r.jsonl v.jsonl 600  # again, alone, on the checked and the plain build, and made small
+tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
+```
+
+- Areas beside random-joins.py's and gen.py's: `ctes`, `kept` (kept plans with other values), `types` (every common type through 18.6's
+  own catalog), `nodes` (what coverage.py says no other area plans); sessions (`random-sessions/run.py`): `ddl`, `beside`, `unique`,
+  `writers`, `policies`. One schedule again: `run.py <port> again <area> <seed> <n>`.
+- `random-joins.py` and `random-queries.py` take `--ports <18.6's>,<the engine's>`. 18.6 itself crashes on some queries: they say so and go on.
+  A seed or shard that compared less than half of its queries fails (exit status 1, `FAILS: only ..`): two servers that give nothing
+  differ nowhere. On the farm such a turn is a find (`broke`), and `collect.py <dir> hours` counts them by machine.
+- When a find is fixed, take its line out of `farm/known.json` and `random-queries/known-functions.txt`; `farm/functions.py` lists the
+  built-in functions the engine lacks (169, most of them internal).
 
 ## Machine rules (learned the hard way)
 
@@ -48976,5 +49001,151 @@ A parameter nobody knows yet (a library's, before LOAD) is stored only by who ma
 library is loaded doesn't count if it is one (`Settings::doubtful`). SHOW from code goes through `SessionState::show`.
 With it: SET ROLE and SET SESSION AUTHORIZATION in functions and procedures; a stored role that isn't allowed is a
 NOTICE when stored and a WARNING at login, which goes on (the login failed); settings of ALTER ROLE / DATABASE apply the
-most specific first. Test: `tests/acting_role.rs`, 2,471 lines recorded from 18.6, with logins and startup parameters.
+most specific first. Test: `tests/acting_role.rs`, 2,638 lines recorded from 18.6, with logins and startup parameters.
 Open until a367-58b: inside a LANGUAGE sql definer function the role in force is still the caller's.
+
+## Sub-selects ask the planner about their own nodes once (agent 368, cand/a368-1, 2026-12-25)
+
+A DISTINCT, a set operation and a grouping take their form (sorted or hashed, its order, its table's size) from an EXPLAIN tree
+of their plan node, and built it at every open: a correlated sub-select's for each outer row, one or two trees a run
+(40-50% of such a query), and a kept plan's at every execution. `presorted_keys` and `sort_elided` kept theirs. Now all
+of them do: `exec/pghash.rs` `kept`, by plan node (held weakly) and settings generation, not while estimates are
+unsettled; also the answer "no" of `note_limit_distinct`, a set operation's form under the ORDER BY above it, a grouping's
+redundant keys and the grouping sets' estimates. An estimate a node makes as it opens goes through it.
+`explain::levels_made` counts the trees a thread builds: `kept_plans::a_sub_select_asks_its_plan_once` runs 13 shapes, with
+and without enable_hashagg, over 20 and 200 outer rows and wants as many trees (without `kept` it fails). Golden
+`a368_sub_select_once`. No plan changes (app.py's 50 and lat.py's 7 queries identical). Numbers: BENCH, same title.
+Left: a DISTINCT, a set operation or a grouping with keys still can't rescan (`Node::rescan`): opened again per outer row; `x IN
+(SELECT DISTINCT ..)` runs per row where 18.6 joins (9x). A grouping's `agg_estimate` is kept for one statement only.
+
+**Every ALTER .. RENAME, SET SCHEMA, OWNER TO, COMMENT and DROP asks who may** (a369-0, 2026-12-25). SECURITY: any login
+could rename any schema, database, type and domain: rename `sc` away, one's own schema to `sc`, and the next superuser who
+calls `sc.f()` runs one's code. Found by a table of (command, kind of object) x role against 18.6: 3,384 cases, 151 of them
+allowed here and refused there. Besides those four: owners renamed relations and functions without CREATE on the schema, a
+schema's owner renamed it or gave it away without CREATE on the database, COMMENT ON EXTENSION and DROP of a simple
+extension asked nobody, a schema's owner dropped triggers and commented on conversions in it. Now 0.
+`session/ddl/rights.rs` has the checks, and they alone make a `Checked`. The four commands end in a `Done`, DROP deletes
+`Droppable`s, and both come only from a `Checked` (`Done::unchanged` is for IF EXISTS and for what is so already): an arm
+that forgets to ask doesn't compile, and a kind without an arm is an error (OWNER TO and COMMENT said it was done).
+SET SCHEMA asks for CREATE on the new schema first, then says "done" to anybody if the object is there already, as 18.6.
+Test: `tests/object_rights.rs`, 330 commands from six logins recorded from 18.6. Open (a369-0b; 46 commands that answer
+otherwise, none of them allowing what 18.6 refuses for want of a right): renaming a base
+or shell type says it did and doesn't; row and array types, system objects, ALTER EXTENSION plpgsql, DEPENDS ON EXTENSION;
+ALTER DATABASE .. RENAME isn't undone by ROLLBACK.
+
+**A null test alone through a GiST index reads the right rows** (a370-2, 2026-12-25; farm find F28). A plain scan of a one-column GiST
+index whose only conditions were null tests ran as a point_ops scan (`scan::gist_point_scan`) whatever the key's type: every key read as
+NULL, so IS NULL gave every row and IS NOT NULL none. Now only for points. Bitmap scans, more columns, SP-GiST, GIN, BRIN, btree
+and hash were right (205 cases against 18.6, ~/.cache/a370/nul.py). Golden a370_gist_null.
+most specific first. Test: `tests/acting_role.rs`, 2,683 lines recorded from 18.6, with logins and startup parameters.
+
+**A SECURITY DEFINER SQL function runs as its owner, also what it calls** (a367-58b, 2026-12-25). Its body was
+bound into the caller's query with the owner's privileges, but the session's user stayed the caller: a
+PL/pgSQL function, a trigger or a procedure under it ran as whoever called it, a superuser included. Its
+plan's `Plan::Context` holds the owner now, the session's user (`sess.definer`) while the statement is bound (a
+second time too, after a lock let a change in), locked, checked, opened and gives rows; its arguments are the
+caller's. When the owner's search path is another one (`"$user"`, schemas without USAGE) it runs as a call.
+What a call returns (`Plan::PlCall`, also functions with SET clauses): a NULL composite is an empty row from
+`call_function` and NULL in an expression (`CallRow`), not a row of NULLs; a SQL function returning RECORD has its
+statement's column names (`sql_record_type`: PostgreSQL's record carries them, `Value::Record` has none, so a
+PL/pgSQL function's record is still `f1`, `f2` to `row_to_json`). A folded call is remembered with the role it ran as.
+With it: a STRICT SQL function in FROM ran over a NULL; LANGUAGE internal functions in FROM (a syntax error) and
+SECURITY DEFINER ones (ran as the caller); a CALL in a SQL body lost its notices in an embedded session.
+An invoker's body is bound as the current user (`check_as` = the definer's owner or nobody) wherever the call stands: in a
+view or a rule it had the view owner's rights, so whoever could replace a function a view calls read and wrote what
+the view's owner may. What binds under `check_as` is the view's or rule's own text only.
+`Plan::modifies` is the statement's own writing (WITH, a rule's commands), `Plan::writes` a called function's too: a
+cursor may call a function that writes, a CTE nobody reads doesn't run one, and one that starts runs to its end
+(`ContextNode::whole`).
+Goldens `a367_58_{definer,results,rights,calls}.sql`, `tests/ddl_scenarios/definer.txt`.
+
+**A row never stays in a default partition that lost its range, and exclusion constraints wait for whom they must**
+(a364-62d, 2026-12-25). Each of these was wrong before -62b too. A row for a default partition is checked against its
+constraint whenever the catalog has moved since the statement was bound (`route_row`, `routing.over`), not only when its
+own lock waited: after an earlier row's wait or a pause it stayed there beside the ATTACHed partition that owns it.
+An exclusion constraint's entry belongs to its transaction (`locks.rs` `excl_alive`), not to whoever holds the row's lock: an
+ended writer's entry came back when another wrote the row, and a check waited for it without end; a session that had
+PREPAREd a value could insert it again; after a restart a prepared transaction's entries were gone (`twophase::recover`).
+ON CONFLICT DO NOTHING on one is 40001 where the snapshot doesn't see the row, as on a unique index.
+A REPEATABLE READ transaction that entered a unique key can see two rows of one unique value (another's old one, its own new
+one): its point reads by a unique key don't stop after one row (`scan.rs` `one_a_key`).
+The foreign key check into a partitioned table locks and reads only the partition the key belongs to (`fk_parents`). That
+is right only because ATTACH and CREATE .. PARTITION OF now lock the tables that refer to the parent, SHARE ROW EXCLUSIVE
+(`partition_fks`, as CloneFkReferenced): keep the two together. tableoid and ctid in a SQL function's body are the row's own.
+
+**Maintenance of a table runs as its owner** (a369-0e, 2026-12-25). SECURITY: any login could become a superuser by waiting:
+a table with `CREATE STATISTICS ON (own_function(a))` was analyzed by autovacuum's worker, which connects as the bootstrap
+superuser and ran the function as that. Also a superuser's ANALYZE of such a table, and VACUUM FULL of one with an exclusion
+constraint on an expression. `session/maintain.rs` `AsOwner` is the one switch now: the table's owner, security-restricted,
+search_path `pg_catalog, pg_temp`, for the WHOLE operation on a table, and the caller's again however it ends. ANALYZE, VACUUM,
+CLUSTER, REINDEX, REFRESH and an index's build hold one; what computes the owner's expressions takes it as an argument.
+`exec/sizing.rs` (an index's size model) and `exec/search.rs` (a GIN or GiST search structure) compute an index's expressions for
+whichever statement comes first, so they switch as well. Tests: golden
+`a369_maintenance_as_owner` (`w` notes in sequences who ran it), autovacuum.rs `a_worker_runs_a_tables_functions_as_its_owner`.
+Compared too, and as 18.6: ALTER TABLE's rewrite (defaults and USING are the caller's, the indexes the owner's), a trigger's
+WHEN, policies, views, logical apply's switch (read, not run). Open: foreign keys' queries (a369-0d); CREATE MATERIALIZED VIEW's restriction.
+
+**The tools' perf runs on the host, on one process, for a fixed time** (a364-65, 2026-12-25; tools only). perf.sh,
+lsm-states.sh, l0probe.sh, xml.sh and repl/{apply,pubn}.sh gave a container the host's processes and full privileges; that
+took the server down (Testing, "Never `--pid=host`"). A read's window is now set before it starts and has to outlast it,
+else the run fails (`count_close`). l0probe and lsm-states count the engine's process, not its cgroup, and the window's idle
+rest with it: compare arms measured the same way, not with older numbers. L0P_PROF samples cycles, not instructions.
+(With kernel.perf_event_paranoid=3 a container with CAP_PERFMON alone can't use perf.)
+
+**A command asks for everything it changes** (a369-0c, 2026-12-25). SECURITY, a369-0's review. (1) A member of a superuser role
+WITH SET FALSE gave it functions by REASSIGN OWNED, which asked only for the privileges of both roles (151 of 769 cases):
+`ddl/give.rs` `Ddl::give` is now the one way to give an object away, for OWNER TO too, and REASSIGN and DROP OWNED take their
+objects from `Catalog::shdepends`. (2) Any schema called `pg_temp..` passed as one's own, so SET SCHEMA put a view before a
+superuser's table in their session: only the session's own passes (`own_temp`). (3) ALTER TABLE, RENAME COLUMN / CONSTRAINT,
+CREATE TRIGGER and ALTER TYPE .. CASCADE asked for the parent's owner alone (90 of 1,026 cases): `alter_cmd` takes a `Mine`,
+a table whose owner was asked, which only rights.rs makes; VALIDATE asks nobody for the children, as 18.6. (4) Nobody was asked
+for: ALTER TYPE SET (receive, ..) and SUPPORT (superuser), an index's schema, a transform's functions, a constraint trigger's
+FROM, a new partition's trigger function, CHECKPOINT, ALTER DATABASE .. SET TABLESPACE. DROP and RENAME DATABASE looked the
+name up again after the check: they take the oid. Tests: `tests/data/{reassign,ddl}_rights.sql`, recorded from 18.6.
+Open: shell, row and array types, ALTER EXTENSION (none allows more); a table called as an existing type is made; a superuser
+reads another session's temporary table.
+
+**A restricted operation leaves nothing in the session** (a369-0d, 2026-12-25). SECURITY: the owner's function that a superuser's
+ANALYZE runs (as the owner, since a369-0e) could make a temporary view in the superuser's session, in front of their own table:
+their next SELECT ran the owner's code as them. `session/maintain.rs` refuses what 18.6 refuses there: temporary relations
+(`check_temp`), PREPARE, DEALLOCATE, CLOSE, LISTEN, UNLISTEN, DISCARD (`check_utility`); WITH HOLD, deferred triggers and SET ROLE
+were refused already. CREATE MATERIALIZED VIEW's first contents are restricted too. Golden `a369_restricted_operation`, with what may
+stay behind (advisory locks, currval) and what may not (settings).
+
+**A foreign key's queries run as the table's owner** (a369-0d, 2026-12-25). SECURITY: CASCADE, SET NULL and SET DEFAULT ran as whoever
+changed the referenced table, so with REFERENCES on a superuser's table alone, a login's trigger on its child ran as the superuser
+who deleted a row there. Now as ri_PerformCheck: every query of a foreign key (the check, NO ACTION / RESTRICT, the actions, deferred
+ones at COMMIT, a partition's) is the owner's of the table it reads or changes, and the owner's rights are the ones asked for:
+SELECT and UPDATE to look a key up, DELETE or UPDATE to act, USAGE of the schema (`exec/ri.rs` `as_owner`). SET ROLE is refused
+inside, names are found by the owner's path, FORCE ROW LEVEL SECURITY doesn't bind the owner there (`SessionState::rls_unforced`,
+part of PL/pgSQL's plan keys). AFTER events and deferred rechecks remember the role that queued them and run as it. A new key's rows
+are checked at once if the caller may read both tables, else each is looked up as the owner (RI_Initial_Check). Golden
+`a369_foreign_key_owner`. Differs on purpose: 18.6 keeps a plan made without FORCE for the owner's next statement of the same
+function, so their policies are skipped there too; ours are not.
+
+## Quals are checked in 18.6's order (agent 368, cand/a368-2, 2026-12-25)
+
+order_qual_clauses was there for scans only. A nested loop sorted its quals by a cost that left sub-selects out, so the sub-select
+ran first, for every pair of rows; hash and merge joins, the filter over an outer join, HAVING and a scan a join passes
+values to kept the order written. `optimize::order_qual_clauses` now orders all of them: cost_qual_eval's cost, a SubPlan's
+run and a function's COST counted, stable; under row security a cheap leakproof qual first (18.6's level 0), not in a HAVING.
+**Results change, to 18.6's**: `ON a.d = b.d WHERE 10 / (a.id - b.id) > 0 AND a.id < b.id`, `HAVING 10 / (count(*) - 6) > 0 AND
+count(*) <> 6` were 22012 here and rows there. COALESCE counts as leaky (contain_leaked_vars doesn't know it): it is no longer
+pushed below a security barrier view. MERGE's policy quals are marked as such (`add_rls_filter`).
+**A policy's quals stay first in their scan** (`order_scan_quals`): sorted by cost with the join's, `1 / (CASE WHEN r.hidden ..)`
+moved into the inner scan ran before a policy that calls a function, and its error told of hidden rows. No row test sees that.
+**What may run before a policy** (cand/a368-2b, with the review's fix; all but the first were on the head before):
+- A write through a plain view over a security barrier view: the barrier's condition is a security qual now, a level a view, the
+  innermost first (`add_view_security`); it was a qual of the statement's like any.
+- `leaks` said no to what it didn't know: casts to `numeric(3,0)`, also of an array's elements, and to domains, `op ANY / ALL (array)`, IN lists, NULLIF,
+  IS DISTINCT FROM, GREATEST, XMLPARSE showed hidden values by their error in a plain SELECT. It names what is safe now, as
+  contain_leaked_vars does, in a match without `_` (`leaks_itself`): a new kind of expression doesn't compile until it is placed.
+- A policy that reads no column (`USING (is_member())`) in UPDATE .. FROM, DELETE .. USING and under NOT EXISTS was a clause of the join, checked last.
+`tools/random-queries.py --areas leaks` (in the default areas): conditions that fail on hidden rows only, over policies and barrier views;
+an error only the engine gives counts as other rows. 236 of 3,031 queries on cand/a368-2. Goldens `a368_leaks_*`: 18.6 fails in none.
+An uncorrelated `> ALL (SELECT ..)` costs its rows read again (cost_subplan with build_subplan's Materialize); it cost nothing and ran first.
+Golden `a368_qual_order`. Plans: only the quals' order.
+Left: 18.6 moves a join clause with a sub-select or a user function into the inner index scan too; here it stays the join's
+filter, costed on fewer rows, so ours takes some nested loops 18.6 hashes. Two sub-selects of one scan's WHERE cost the same.
+A NOT EXISTS over a relation under a volatile policy stays a SubPlan (18.6: an anti join); a policy
+that reads no column gates its scan (One-Time Filter) where 18.6 has it in the scan's filter; a scan's EXPLAIN total leaves an uncorrelated ALL's out.

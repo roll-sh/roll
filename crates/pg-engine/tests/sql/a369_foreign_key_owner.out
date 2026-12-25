@@ -1,0 +1,1347 @@
+> create role a369_o1
+-- CREATE ROLE
+
+> create role a369_o2
+-- CREATE ROLE
+
+> create schema s
+-- CREATE SCHEMA
+
+> grant all on schema s to public
+-- GRANT
+
+> create function s.who() returns trigger language plpgsql as 'begin raise notice ''% % % user %'', tg_table_name, tg_op, tg_when, current_user; if tg_op = ''DELETE'' then return old; end if; return new; end'
+-- CREATE FUNCTION
+
+> create function s.chk(int) returns boolean language plpgsql as 'begin raise notice ''check user %'', current_user; return true; end'
+-- CREATE FUNCTION
+
+> create function s.def() returns int language plpgsql as 'begin raise notice ''default user %'', current_user; return 0; end'
+-- CREATE FUNCTION
+
+> create table s.pk(a int primary key)
+-- CREATE TABLE
+
+> create table s.fk(a int default s.def() check (s.chk(a)) references s.pk on delete cascade on update cascade)
+-- CREATE TABLE
+
+> create table s.fd(a int default s.def() check (s.chk(a)) references s.pk on delete set default)
+-- CREATE TABLE
+
+> create table s.fr(a int references s.pk)
+-- CREATE TABLE
+
+> create trigger t1 before delete or update on s.fk for each row execute function s.who()
+-- CREATE TRIGGER
+
+> create trigger t2 after delete or update on s.fk for each row execute function s.who()
+-- CREATE TRIGGER
+
+> create trigger t3 before delete or update on s.fk for each statement execute function s.who()
+-- CREATE TRIGGER
+
+> create trigger t4 after delete or update on s.fk for each statement execute function s.who()
+-- CREATE TRIGGER
+
+> alter table s.fk owner to a369_o1
+-- ALTER TABLE
+
+> alter table s.fd owner to a369_o1
+-- ALTER TABLE
+
+> alter table s.fr owner to a369_o1
+-- ALTER TABLE
+
+> alter table s.pk owner to a369_o2
+-- ALTER TABLE
+
+> insert into s.pk values (0),(1),(2),(3),(4)
+-- INSERT 0 5
+
+> insert into s.fk values (1),(2),(3)
+NOTICE 00000: check user postgres
+CONTEXT: PL/pgSQL function s.chk(integer) line 1 at RAISE
+NOTICE 00000: check user postgres
+CONTEXT: PL/pgSQL function s.chk(integer) line 1 at RAISE
+NOTICE 00000: check user postgres
+CONTEXT: PL/pgSQL function s.chk(integer) line 1 at RAISE
+-- INSERT 0 3
+
+> insert into s.fd values (3)
+NOTICE 00000: check user postgres
+CONTEXT: PL/pgSQL function s.chk(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> insert into s.fr values (4)
+-- INSERT 0 1
+
+> update s.pk set a = 11 where a = 1
+NOTICE 00000: fk UPDATE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fk" SET "a" = $1 WHERE $2 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: fk UPDATE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fk" SET "a" = $1 WHERE $2 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: check user a369_o1
+CONTEXT: PL/pgSQL function s.chk(integer) line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fk" SET "a" = $1 WHERE $2 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: fk UPDATE AFTER user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+NOTICE 00000: fk UPDATE AFTER user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+-- UPDATE 1
+
+> delete from s.pk where a = 2
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: fk DELETE AFTER user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+NOTICE 00000: fk DELETE AFTER user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+-- DELETE 1
+
+> delete from s.pk where a = 3
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: default user a369_o1
+CONTEXT: PL/pgSQL function s.def() line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fd" SET "a" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: check user a369_o1
+CONTEXT: PL/pgSQL function s.chk(integer) line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fd" SET "a" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: fk DELETE AFTER user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+NOTICE 00000: fk DELETE AFTER user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+-- DELETE 1
+
+> revoke delete on s.fk from a369_o1
+-- REVOKE
+
+> delete from s.pk where a = 11
+ERROR 42501: permission denied for table fk
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+
+> grant delete on s.fk to a369_o1
+-- GRANT
+
+> revoke select on s.fk from a369_o1
+-- REVOKE
+
+> delete from s.pk where a = 11
+ERROR 42501: permission denied for table fk
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+
+> grant select on s.fk to a369_o1
+-- GRANT
+
+> revoke update on s.fk from a369_o1
+-- REVOKE
+
+> update s.pk set a = 12 where a = 11
+ERROR 42501: permission denied for table fk
+CONTEXT: SQL statement "UPDATE ONLY "s"."fk" SET "a" = $1 WHERE $2 OPERATOR(pg_catalog.=) "a""
+
+> grant update on s.fk to a369_o1
+-- GRANT
+
+> revoke update on s.fr from a369_o1
+-- REVOKE
+
+> delete from s.pk where a = 4
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+ERROR 42501: permission denied for table fr
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."fr" x WHERE $1 OPERATOR(pg_catalog.=) "a" FOR KEY SHARE OF x"
+
+> grant update on s.fr to a369_o1
+-- GRANT
+
+> revoke select on s.fr from a369_o1
+-- REVOKE
+
+> delete from s.pk where a = 4
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+ERROR 42501: permission denied for table fr
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."fr" x WHERE $1 OPERATOR(pg_catalog.=) "a" FOR KEY SHARE OF x"
+
+> grant select on s.fr to a369_o1
+-- GRANT
+
+> delete from s.pk where a = 4
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+ERROR 23503: update or delete on table "pk" violates foreign key constraint "fr_a_fkey" on table "fr"
+DETAIL: Key (a)=(4) is still referenced from table "fr".
+OBJECTS: schema=s table=fr constraint=fr_a_fkey
+
+> revoke update on s.fr from a369_o1
+-- REVOKE
+
+> delete from s.pk where a = 0
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: default user a369_o1
+CONTEXT: PL/pgSQL function s.def() line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fd" SET "a" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: check user a369_o1
+CONTEXT: PL/pgSQL function s.chk(integer) line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fd" SET "a" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "a""
+ERROR 23503: update or delete on table "pk" violates foreign key constraint "fd_a_fkey" on table "fd"
+DETAIL: Key (a)=(0) is still referenced from table "fd".
+OBJECTS: schema=s table=fd constraint=fd_a_fkey
+
+> insert into s.pk values (0)
+ERROR 23505: duplicate key value violates unique constraint "pk_pkey"
+DETAIL: Key (a)=(0) already exists.
+OBJECTS: schema=s table=pk constraint=pk_pkey
+
+> grant update on s.fr to a369_o1
+-- GRANT
+
+> revoke all on s.fr from a369_o1
+-- REVOKE
+
+> insert into s.pk values (77)
+-- INSERT 0 1
+
+> insert into s.fr values (77)
+-- INSERT 0 1
+
+> update s.pk set a = 78 where a = 77
+NOTICE 00000: fk UPDATE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fk" SET "a" = $1 WHERE $2 OPERATOR(pg_catalog.=) "a""
+ERROR 42501: permission denied for table fr
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."fr" x WHERE $1 OPERATOR(pg_catalog.=) "a" FOR KEY SHARE OF x"
+
+> update s.pk set a = a where a = 77
+-- UPDATE 1
+
+> delete from s.pk where a = 0
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: default user a369_o1
+CONTEXT: PL/pgSQL function s.def() line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fd" SET "a" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: check user a369_o1
+CONTEXT: PL/pgSQL function s.chk(integer) line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fd" SET "a" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "a""
+ERROR 23503: update or delete on table "pk" violates foreign key constraint "fd_a_fkey" on table "fd"
+DETAIL: Key (a)=(0) is still referenced from table "fd".
+OBJECTS: schema=s table=fd constraint=fd_a_fkey
+
+> grant all on s.fr to a369_o1
+-- GRANT
+
+> revoke select on s.fr from a369_o1
+-- REVOKE
+
+> grant select (a) on s.fr to a369_o1
+-- GRANT
+
+> delete from s.pk where a = 4
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+ERROR 23503: update or delete on table "pk" violates foreign key constraint "fr_a_fkey" on table "fr"
+DETAIL: Key (a)=(4) is still referenced from table "fr".
+OBJECTS: schema=s table=fr constraint=fr_a_fkey
+
+> revoke update on s.fr from a369_o1
+-- REVOKE
+
+> grant update (a) on s.fr to a369_o1
+-- GRANT
+
+> delete from s.pk where a = 4
+NOTICE 00000: fk DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+ERROR 23503: update or delete on table "pk" violates foreign key constraint "fr_a_fkey" on table "fr"
+DETAIL: Key (a)=(4) is still referenced from table "fr".
+OBJECTS: schema=s table=fr constraint=fr_a_fkey
+
+> grant all on s.fr to a369_o1
+-- GRANT
+
+> revoke update on s.pk from a369_o2
+-- REVOKE
+
+> insert into s.fr values (11)
+ERROR 42501: permission denied for table pk
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> insert into s.fr values (null)
+-- INSERT 0 1
+
+> update s.fr set a = a
+-- UPDATE 3
+
+> update s.fr set a = 11
+ERROR 42501: permission denied for table pk
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> grant update on s.pk to a369_o2
+-- GRANT
+
+> revoke select on s.pk from a369_o2
+-- REVOKE
+
+> insert into s.fr values (11)
+ERROR 42501: permission denied for table pk
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> grant select (a) on s.pk to a369_o2
+-- GRANT
+
+> insert into s.fr values (11)
+-- INSERT 0 1
+
+> grant select on s.pk to a369_o2
+-- GRANT
+
+> create schema h
+-- CREATE SCHEMA
+
+> create table h.pk(a int primary key)
+-- CREATE TABLE
+
+> create table h.fk(a int references h.pk on delete cascade)
+-- CREATE TABLE
+
+> alter table h.pk owner to a369_o1
+-- ALTER TABLE
+
+> alter table h.fk owner to a369_o1
+-- ALTER TABLE
+
+> insert into h.pk values (1), (2)
+-- INSERT 0 2
+
+> insert into h.fk values (1)
+ERROR 42501: permission denied for schema h
+QUERY: SELECT 1 FROM ONLY "h"."pk" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x (at 20)
+
+> delete from h.pk
+ERROR 42501: permission denied for schema h
+QUERY: DELETE FROM ONLY "h"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a" (at 18)
+
+> grant usage on schema h to a369_o1
+-- GRANT
+
+> insert into h.fk values (1)
+-- INSERT 0 1
+
+> delete from h.pk
+-- DELETE 2
+
+> create table s.p2(a int primary key)
+-- CREATE TABLE
+
+> create table s.c2(a int)
+-- CREATE TABLE
+
+> insert into s.p2 values (1)
+-- INSERT 0 1
+
+> insert into s.c2 values (1)
+-- INSERT 0 1
+
+> alter table s.p2 owner to a369_o2
+-- ALTER TABLE
+
+> alter table s.c2 owner to a369_o1
+-- ALTER TABLE
+
+> revoke all on s.p2 from a369_o2
+-- REVOKE
+
+> alter table s.c2 add constraint k1 foreign key (a) references s.p2
+-- ALTER TABLE
+
+> alter table s.c2 drop constraint k1
+-- ALTER TABLE
+
+> grant references on s.p2 to a369_o1
+-- GRANT
+
+> set role a369_o1
+-- SET
+
+> alter table s.c2 add constraint k1 foreign key (a) references s.p2
+ERROR 42501: permission denied for table p2
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."p2" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> reset role
+-- RESET
+
+> grant select on s.p2 to a369_o1
+-- GRANT
+
+> set role a369_o1
+-- SET
+
+> alter table s.c2 add constraint k1 foreign key (a) references s.p2
+-- ALTER TABLE
+
+> reset role
+-- RESET
+
+> insert into s.c2 values (1)
+ERROR 42501: permission denied for table p2
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."p2" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> alter table s.c2 drop constraint k1
+-- ALTER TABLE
+
+> revoke select on s.p2 from a369_o1
+-- REVOKE
+
+> grant select, update on s.p2 to a369_o2
+-- GRANT
+
+> set role a369_o1
+-- SET
+
+> alter table s.c2 add constraint k1 foreign key (a) references s.p2
+-- ALTER TABLE
+
+> insert into s.c2 values (1)
+-- INSERT 0 1
+
+> insert into s.c2 values (2)
+ERROR 23503: insert or update on table "c2" violates foreign key constraint "k1"
+DETAIL: Key (a)=(2) is not present in table "p2".
+OBJECTS: schema=s table=c2 constraint=k1
+
+> reset role
+-- RESET
+
+> truncate s.c2
+-- TRUNCATE TABLE
+
+> revoke all on s.p2 from a369_o2
+-- REVOKE
+
+> alter table s.c2 drop constraint k1
+-- ALTER TABLE
+
+> set role a369_o1
+-- SET
+
+> alter table s.c2 add constraint k1 foreign key (a) references s.p2
+-- ALTER TABLE
+
+> reset role
+-- RESET
+
+> create table s.pp(a int primary key) partition by range(a)
+-- CREATE TABLE
+
+> create table s.pp1 partition of s.pp for values from (0) to (10)
+-- CREATE TABLE
+
+> create table s.cc(a int references s.pp on delete cascade) partition by range(a)
+-- CREATE TABLE
+
+> create table s.cc1 partition of s.cc for values from (0) to (10)
+-- CREATE TABLE
+
+> alter table s.pp owner to a369_o1
+-- ALTER TABLE
+
+> alter table s.pp1 owner to a369_o2
+-- ALTER TABLE
+
+> alter table s.cc owner to a369_o1
+-- ALTER TABLE
+
+> alter table s.cc1 owner to a369_o2
+-- ALTER TABLE
+
+> insert into s.pp values (1), (2)
+-- INSERT 0 2
+
+> insert into s.cc values (1), (2)
+-- INSERT 0 2
+
+> create trigger w before delete on s.cc for each row execute function s.who()
+-- CREATE TRIGGER
+
+> delete from s.pp where a = 1
+NOTICE 00000: cc1 DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM "s"."cc" WHERE $1 OPERATOR(pg_catalog.=) "a""
+-- DELETE 1
+
+> revoke all on s.cc1 from a369_o2
+-- REVOKE
+
+> delete from s.pp where a = 2
+NOTICE 00000: cc1 DELETE BEFORE user a369_o1
+CONTEXT: PL/pgSQL function s.who() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM "s"."cc" WHERE $1 OPERATOR(pg_catalog.=) "a""
+-- DELETE 1
+
+> revoke all on s.cc from a369_o1
+-- REVOKE
+
+> insert into s.pp values (3)
+-- INSERT 0 1
+
+> delete from s.pp where a = 3
+ERROR 42501: permission denied for table cc
+CONTEXT: SQL statement "DELETE FROM "s"."cc" WHERE $1 OPERATOR(pg_catalog.=) "a""
+
+> grant all on s.cc to a369_o1
+-- GRANT
+
+> revoke all on s.pp1 from a369_o2
+-- REVOKE
+
+> insert into s.pp values (4)
+-- INSERT 0 1
+
+> insert into s.cc values (4)
+-- INSERT 0 1
+
+> revoke all on s.pp from a369_o1
+-- REVOKE
+
+> insert into s.cc values (4)
+ERROR 42501: permission denied for table pp
+CONTEXT: SQL statement "SELECT 1 FROM "s"."pp" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> insert into s.cc1 values (4)
+ERROR 42501: permission denied for table pp
+CONTEXT: SQL statement "SELECT 1 FROM "s"."pp" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> create table s.rp(a int primary key)
+-- CREATE TABLE
+
+> create table s.rc(a int references s.rp on delete cascade)
+-- CREATE TABLE
+
+> alter table s.rp owner to a369_o1
+-- ALTER TABLE
+
+> alter table s.rc owner to a369_o1
+-- ALTER TABLE
+
+> alter table s.rp enable row level security
+-- ALTER TABLE
+
+> alter table s.rp force row level security
+-- ALTER TABLE
+
+> alter table s.rc enable row level security
+-- ALTER TABLE
+
+> alter table s.rc force row level security
+-- ALTER TABLE
+
+> insert into s.rp values (1)
+-- INSERT 0 1
+
+> insert into s.rc values (1)
+-- INSERT 0 1
+
+> set role a369_o1
+-- SET
+
+> insert into s.rc values (1)
+ERROR 42501: new row violates row-level security policy for table "rc"
+
+> reset role
+-- RESET
+
+> delete from s.rp
+-- DELETE 1
+
+> select count(*) from s.rc
+count:int8
+0
+-- SELECT 1
+
+> create table s.dp(a int primary key)
+-- CREATE TABLE
+
+> create table s.dc(a int references s.dp deferrable initially deferred)
+-- CREATE TABLE
+
+> alter table s.dp owner to a369_o2
+-- ALTER TABLE
+
+> revoke all on s.dp from a369_o2
+-- REVOKE
+
+> begin
+-- BEGIN
+
+> insert into s.dc values (1)
+-- INSERT 0 1
+
+> insert into s.dp values (1)
+-- INSERT 0 1
+
+> commit
+ERROR 42501: permission denied for table dp
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."dp" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> create view s.v as select * from s.fr
+-- CREATE VIEW
+
+> insert into s.v values (11)
+-- INSERT 0 1
+
+> begin
+-- BEGIN
+
+> set local role a369_o1
+-- SET
+
+> insert into s.fk values (11)
+NOTICE 00000: check user a369_o1
+CONTEXT: PL/pgSQL function s.chk(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> rollback
+-- ROLLBACK
+
+> create table s.self(a int primary key, b int references s.self)
+-- CREATE TABLE
+
+> alter table s.self owner to a369_o1
+-- ALTER TABLE
+
+> revoke update on s.self from a369_o1
+-- REVOKE
+
+> insert into s.self values (1, 1)
+ERROR 42501: permission denied for table self
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."self" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> insert into s.self values (2, 1)
+ERROR 42501: permission denied for table self
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."self" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> delete from s.self where a = 2
+-- DELETE 0
+
+> drop schema s cascade
+NOTICE 00000: drop cascades to 17 other objects
+DETAIL: drop cascades to function s.who()
+DETAIL: drop cascades to function s.chk(integer)
+DETAIL: drop cascades to function s.def()
+DETAIL: drop cascades to table s.pk
+DETAIL: drop cascades to table s.fk
+DETAIL: drop cascades to table s.fd
+DETAIL: drop cascades to table s.fr
+DETAIL: drop cascades to table s.p2
+DETAIL: drop cascades to table s.c2
+DETAIL: drop cascades to table s.pp
+DETAIL: drop cascades to table s.cc
+DETAIL: drop cascades to table s.rp
+DETAIL: drop cascades to table s.rc
+DETAIL: drop cascades to table s.dp
+DETAIL: drop cascades to table s.dc
+DETAIL: drop cascades to view s.v
+DETAIL: drop cascades to table s.self
+-- DROP SCHEMA
+
+> drop schema h cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to table h.pk
+DETAIL: drop cascades to table h.fk
+-- DROP SCHEMA
+
+> create schema s
+-- CREATE SCHEMA
+
+> grant all on schema s to public
+-- GRANT
+
+> create role a369_u
+-- CREATE ROLE
+
+> create table s.secret(a int)
+-- CREATE TABLE
+
+> insert into s.secret values (1), (2)
+-- INSERT 0 2
+
+> alter table s.secret owner to a369_o1
+-- ALTER TABLE
+
+> alter table s.secret enable row level security
+-- ALTER TABLE
+
+> alter table s.secret force row level security
+-- ALTER TABLE
+
+> create function s.see() returns trigger language plpgsql as 'begin raise notice ''% % sees % as %'', tg_when, tg_level, (select count(*) from s.secret), current_user; begin perform set_config(''role'', ''none'', true); exception when others then raise notice ''%'', sqlerrm; end; begin execute ''set role a369_o2''; exception when others then raise notice ''%'', sqlerrm; end; if tg_op = ''DELETE'' then return old; end if; return new; end'
+-- CREATE FUNCTION
+
+> create function s.seedef() returns bigint language sql security definer as 'select count(*) from s.secret'
+-- CREATE FUNCTION
+
+> alter function s.seedef() owner to a369_o1
+-- ALTER FUNCTION
+
+> create table s.pk(a int primary key)
+-- CREATE TABLE
+
+> create table s.fk(a int references s.pk on delete cascade, b int default 5)
+-- CREATE TABLE
+
+> alter table s.fk owner to a369_o1
+-- ALTER TABLE
+
+> grant all on s.pk, s.fk to a369_u
+-- GRANT
+
+> insert into s.pk values (1), (2), (3), (4), (5)
+-- INSERT 0 5
+
+> insert into s.fk values (1), (2), (3), (4), (5)
+-- INSERT 0 5
+
+> create trigger b before delete on s.fk for each row execute function s.see()
+-- CREATE TRIGGER
+
+> create trigger a after delete on s.fk for each row execute function s.see()
+-- CREATE TRIGGER
+
+> create trigger st after delete on s.fk for each statement execute function s.see()
+-- CREATE TRIGGER
+
+> create constraint trigger ct after delete on s.fk deferrable initially deferred for each row execute function s.see()
+-- CREATE TRIGGER
+
+> delete from s.pk where a = 1
+NOTICE 00000: BEFORE ROW sees 2 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: AFTER ROW sees 0 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: AFTER STATEMENT sees 0 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: AFTER ROW sees 0 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+-- DELETE 1
+
+> set role a369_u
+-- SET
+
+> delete from s.pk where a = 2
+NOTICE 00000: BEFORE ROW sees 2 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: AFTER ROW sees 0 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: AFTER STATEMENT sees 0 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: AFTER ROW sees 0 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+-- DELETE 1
+
+> reset role
+-- RESET
+
+> create function s.boom() returns trigger language plpgsql as 'begin raise exception ''boom as %'', current_user; end'
+-- CREATE FUNCTION
+
+> create trigger z before delete on s.fk for each row execute function s.boom()
+-- CREATE TRIGGER
+
+> insert into s.pk values (7), (5) on conflict do nothing
+-- INSERT 0 1
+
+> insert into s.fk values (7)
+-- INSERT 0 1
+
+> do $$ begin begin delete from s.pk where a = 7; exception when others then raise notice '% / now %', sqlerrm, current_user; end; raise notice 'then %', current_user; end $$
+NOTICE 00000: BEFORE ROW sees 2 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+CONTEXT: SQL statement "delete from s.pk where a = 7"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+CONTEXT: SQL statement "delete from s.pk where a = 7"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+CONTEXT: SQL statement "delete from s.pk where a = 7"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+NOTICE 00000: boom as a369_o1 / now postgres
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: then postgres
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> delete from s.pk where a = 7
+NOTICE 00000: BEFORE ROW sees 2 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+ERROR P0001: boom as a369_o1
+CONTEXT: PL/pgSQL function s.boom() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+
+> select current_user
+current_user:name
+postgres
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> savepoint x
+-- SAVEPOINT
+
+> delete from s.pk where a = 7
+NOTICE 00000: BEFORE ROW sees 2 as a369_o1
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: cannot set parameter "role" within security-definer function
+CONTEXT: PL/pgSQL function s.see() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+ERROR P0001: boom as a369_o1
+CONTEXT: PL/pgSQL function s.boom() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+
+> rollback to x
+-- ROLLBACK
+
+> select current_user
+current_user:name
+postgres
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> drop trigger z on s.fk
+-- DROP TRIGGER
+
+> drop trigger a on s.fk
+-- DROP TRIGGER
+
+> drop trigger b on s.fk
+-- DROP TRIGGER
+
+> drop trigger st on s.fk
+-- DROP TRIGGER
+
+> drop trigger ct on s.fk
+-- DROP TRIGGER
+
+> create sequence s.ran_owner
+-- CREATE SEQUENCE
+
+> create sequence s.ran_other
+-- CREATE SEQUENCE
+
+> grant all on all sequences in schema s to a369_o1
+-- GRANT
+
+> create function s.who(int) returns int language plpgsql immutable as 'begin perform nextval(case current_user when ''a369_o1'' then ''s.ran_owner'' else ''s.ran_other'' end::regclass); return 1; end'
+-- CREATE FUNCTION
+
+> create function s.ran() returns text language sql as $$ select concat_ws(' ', (select 'owner' from s.ran_owner where is_called), (select 'other' from s.ran_other where is_called)) || left(concat(setval('s.ran_owner', 1, false), setval('s.ran_other', 1, false)), 0) $$
+-- CREATE FUNCTION
+
+> create table s.g(a int references s.pk on update cascade on delete set default, d int default s.who(1), c int generated always as (s.who(a)) stored, constraint k check (s.who(a) = 1))
+-- CREATE TABLE
+
+> alter table s.g owner to a369_o1
+-- ALTER TABLE
+
+> delete from s.fk
+-- DELETE 4
+
+> insert into s.g(a) values (7)
+-- INSERT 0 1
+
+> select s.ran()
+ran:text
+other
+-- SELECT 1
+
+> update s.pk set a = 8 where a = 7
+-- UPDATE 1
+
+> select s.ran()
+ran:text
+owner
+-- SELECT 1
+
+> delete from s.pk where a = 8
+-- DELETE 1
+
+> select s.ran()
+ran:text
+owner
+-- SELECT 1
+
+> create table s.p3(a int primary key)
+-- CREATE TABLE
+
+> create table s.c3(a int references s.p3 deferrable initially deferred)
+-- CREATE TABLE
+
+> alter table s.p3 owner to a369_o2
+-- ALTER TABLE
+
+> alter table s.c3 owner to a369_o1
+-- ALTER TABLE
+
+> revoke select on s.p3 from a369_o2
+-- REVOKE
+
+> begin
+-- BEGIN
+
+> insert into s.c3 values (1)
+-- INSERT 0 1
+
+> insert into s.p3 values (1)
+-- INSERT 0 1
+
+> set constraints all immediate
+ERROR 42501: permission denied for table p3
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."p3" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into s.c3 values (1)
+-- INSERT 0 1
+
+> insert into s.p3 values (1)
+-- INSERT 0 1
+
+> commit
+ERROR 42501: permission denied for table p3
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."p3" x WHERE "a" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"
+
+> select count(*) from s.c3
+count:int8
+0
+-- SELECT 1
+
+> create extension if not exists btree_gist
+-- CREATE EXTENSION
+
+> create table s.pp(id int, v int4range, primary key (id, v without overlaps))
+-- CREATE TABLE
+
+> create table s.cp(id int, v int4range, foreign key (id, period v) references s.pp)
+-- CREATE TABLE
+
+> alter table s.pp owner to a369_o2
+-- ALTER TABLE
+
+> alter table s.cp owner to a369_o1
+-- ALTER TABLE
+
+> insert into s.pp values (1, '[1,10)')
+-- INSERT 0 1
+
+> insert into s.cp values (1, '[2,5)')
+-- INSERT 0 1
+
+> revoke update on s.pp from a369_o2
+-- REVOKE
+
+> insert into s.cp values (1, '[3,5)')
+ERROR 42501: permission denied for table pp
+CONTEXT: SQL statement "SELECT 1 FROM (SELECT "v" AS r FROM ONLY "s"."pp" x WHERE "id" OPERATOR(pg_catalog.=) $1 AND "v"::pg_catalog.anyrange OPERATOR(pg_catalog.&&) $2::pg_catalog.anyrange FOR KEY SHARE OF x) x1 HAVING   $2::pg_catalog.anyrange OPERATOR(pg_catalog.<@) pg_catalog.range_agg(x1.r)"
+
+> grant update on s.pp to a369_o2
+-- GRANT
+
+> delete from s.pp
+ERROR 42501: permission denied for table pp
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."cp" x WHERE $1 OPERATOR(pg_catalog.=) "id" AND $2::pg_catalog.anyrange OPERATOR(pg_catalog.&&) "v"::pg_catalog.anyrange AND NOT coalesce(  (  "v"::pg_catalog.anyrange OPERATOR(pg_catalog.*) $2::pg_catalog.anyrange)::pg_catalog.anyrange OPERATOR(pg_catalog.<@) (SELECT pg_catalog.range_agg(r) FROM (SELECT y."v" r FROM ONLY "s"."pp" y WHERE $1 OPERATOR(pg_catalog.=) "id" AND $2::pg_catalog.anyrange OPERATOR(pg_catalog.&&) "v"::pg_catalog.anyrange FOR KEY SHARE OF y) y2), false) FOR KEY SHARE OF x"
+
+> grant select, update on s.pp to a369_o1
+-- GRANT
+
+> delete from s.pp
+ERROR 23503: update or delete on table "pp" violates foreign key constraint "cp_id_v_fkey" on table "cp"
+DETAIL: Key (id, v)=(1, [1,10)) is still referenced from table "cp".
+OBJECTS: schema=s table=cp constraint=cp_id_v_fkey
+
+> revoke update on s.pp from a369_o1
+-- REVOKE
+
+> delete from s.pp
+ERROR 42501: permission denied for table pp
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."cp" x WHERE $1 OPERATOR(pg_catalog.=) "id" AND $2::pg_catalog.anyrange OPERATOR(pg_catalog.&&) "v"::pg_catalog.anyrange AND NOT coalesce(  (  "v"::pg_catalog.anyrange OPERATOR(pg_catalog.*) $2::pg_catalog.anyrange)::pg_catalog.anyrange OPERATOR(pg_catalog.<@) (SELECT pg_catalog.range_agg(r) FROM (SELECT y."v" r FROM ONLY "s"."pp" y WHERE $1 OPERATOR(pg_catalog.=) "id" AND $2::pg_catalog.anyrange OPERATOR(pg_catalog.&&) "v"::pg_catalog.anyrange FOR KEY SHARE OF y) y2), false) FOR KEY SHARE OF x"
+
+> revoke all on s.cp from a369_o1
+-- REVOKE
+
+> delete from s.pp
+ERROR 42501: permission denied for table cp
+CONTEXT: SQL statement "SELECT 1 FROM ONLY "s"."cp" x WHERE $1 OPERATOR(pg_catalog.=) "id" AND $2::pg_catalog.anyrange OPERATOR(pg_catalog.&&) "v"::pg_catalog.anyrange AND NOT coalesce(  (  "v"::pg_catalog.anyrange OPERATOR(pg_catalog.*) $2::pg_catalog.anyrange)::pg_catalog.anyrange OPERATOR(pg_catalog.<@) (SELECT pg_catalog.range_agg(r) FROM (SELECT y."v" r FROM ONLY "s"."pp" y WHERE $1 OPERATOR(pg_catalog.=) "id" AND $2::pg_catalog.anyrange OPERATOR(pg_catalog.&&) "v"::pg_catalog.anyrange FOR KEY SHARE OF y) y2), false) FOR KEY SHARE OF x"
+
+> create sequence s.as_u
+-- CREATE SEQUENCE
+
+> create sequence s.as_other
+-- CREATE SEQUENCE
+
+> grant all on all sequences in schema s to a369_u
+-- GRANT
+
+> create table s.dq(a int, u int)
+-- CREATE TABLE
+
+> create function s.wu(int) returns int language plpgsql immutable as 'begin perform nextval(case current_user when ''a369_u'' then ''s.as_u'' else ''s.as_other'' end::regclass); return $1; end'
+-- CREATE FUNCTION
+
+> alter table s.dq add constraint dx exclude (s.wu(a) with =) deferrable initially deferred
+-- ALTER TABLE
+
+> grant all on s.dq to a369_u
+-- GRANT
+
+> begin
+-- BEGIN
+
+> set local role a369_u
+-- SET
+
+> insert into s.dq values (2, 2)
+-- INSERT 0 1
+
+> insert into s.dq values (2, 3)
+-- INSERT 0 1
+
+> delete from s.dq where u = 3
+-- DELETE 1
+
+> insert into s.dq values (3, 4)
+-- INSERT 0 1
+
+> insert into s.dq values (3, 5)
+-- INSERT 0 1
+
+> reset role
+-- RESET
+
+> select setval('s.as_u', 1, false), setval('s.as_other', 1, false)
+setval:int8 | setval:int8
+1 | 1
+-- SELECT 1
+
+> commit
+ERROR 23P01: conflicting key value violates exclusion constraint "dx"
+DETAIL: Key (s.wu(a))=(3) conflicts with existing key (s.wu(a))=(3).
+OBJECTS: schema=s table=dq constraint=dx
+
+> select (select is_called from s.as_u) as as_u, (select is_called from s.as_other) as as_other
+as_u:bool | as_other:bool
+t | f
+-- SELECT 1
+
+> drop schema s cascade
+NOTICE 00000: drop cascades to 19 other objects
+DETAIL: drop cascades to table s.secret
+DETAIL: drop cascades to function s.see()
+DETAIL: drop cascades to function s.seedef()
+DETAIL: drop cascades to table s.pk
+DETAIL: drop cascades to table s.fk
+DETAIL: drop cascades to function s.boom()
+DETAIL: drop cascades to sequence s.ran_owner
+DETAIL: drop cascades to sequence s.ran_other
+DETAIL: drop cascades to function s.who(integer)
+DETAIL: drop cascades to function s.ran()
+DETAIL: drop cascades to table s.g
+DETAIL: drop cascades to table s.p3
+DETAIL: drop cascades to table s.c3
+DETAIL: drop cascades to table s.pp
+DETAIL: drop cascades to table s.cp
+DETAIL: drop cascades to sequence s.as_u
+DETAIL: drop cascades to sequence s.as_other
+DETAIL: drop cascades to table s.dq
+DETAIL: drop cascades to function s.wu(integer)
+-- DROP SCHEMA
+
+> drop extension btree_gist
+-- DROP EXTENSION
+
+> drop role a369_o1
+-- DROP ROLE
+
+> drop role a369_o2
+-- DROP ROLE
+
+> drop role a369_u
+-- DROP ROLE
+
+> create role a369_o1
+-- CREATE ROLE
+
+> create role a369_o2
+-- CREATE ROLE
+
+> create schema a369_o1 authorization a369_o1
+-- CREATE SCHEMA
+
+> create schema s
+-- CREATE SCHEMA
+
+> grant all on schema s to a369_o1, a369_o2
+-- GRANT
+
+> create schema hid
+-- CREATE SCHEMA
+
+> create table public.me(t text)
+-- CREATE TABLE
+
+> insert into public.me values ('public')
+-- INSERT 0 1
+
+> grant select on public.me to public
+-- GRANT
+
+> create table a369_o1.me(t text)
+-- CREATE TABLE
+
+> insert into a369_o1.me values ('owner''s')
+-- INSERT 0 1
+
+> grant select on a369_o1.me to public
+-- GRANT
+
+> create table hid.me(t text)
+-- CREATE TABLE
+
+> insert into hid.me values ('hidden')
+-- INSERT 0 1
+
+> grant select on hid.me to public
+-- GRANT
+
+> create function public.fme() returns text language sql as 'select ''public''::text'
+-- CREATE FUNCTION
+
+> create function a369_o1.fme() returns text language sql as 'select ''owner''''s''::text'
+-- CREATE FUNCTION
+
+> alter function a369_o1.fme() owner to a369_o1
+-- ALTER FUNCTION
+
+> create function s.sq() returns text language sql as 'select t from me limit 1'
+-- CREATE FUNCTION
+
+> create function s.inl() returns text language sql stable as 'select t from me'
+-- CREATE FUNCTION
+
+> create function s.tg() returns trigger language plpgsql as $$ begin raise notice '% %: % % % % %', tg_when, tg_table_name, (select t from me), fme(), s.sq(), s.inl(), current_schemas(false); return old; end $$
+-- CREATE FUNCTION
+
+> create function s.dflt() returns int language plpgsql as $$ begin raise notice 'default: % %', (select t from me), fme(); return null; end $$
+-- CREATE FUNCTION
+
+> create table s.pk(a int primary key)
+-- CREATE TABLE
+
+> insert into s.pk values (1), (2), (3), (4), (5), (6)
+-- INSERT 0 6
+
+> create table s.fk(a int references s.pk on delete cascade)
+-- CREATE TABLE
+
+> insert into s.fk values (1), (2), (3), (4), (5), (6)
+-- INSERT 0 6
+
+> create table s.fd(a int default s.dflt() references s.pk on delete set default)
+-- CREATE TABLE
+
+> insert into s.fd values (3), (5)
+-- INSERT 0 2
+
+> create trigger b before delete on s.fk for each row execute function s.tg()
+-- CREATE TRIGGER
+
+> create trigger a after delete on s.fk for each row execute function s.tg()
+-- CREATE TRIGGER
+
+> create constraint trigger c after delete on s.fk deferrable initially deferred for each row execute function s.tg()
+-- CREATE TRIGGER
+
+> alter table s.fk owner to a369_o1
+-- ALTER TABLE
+
+> alter table s.fd owner to a369_o1
+-- ALTER TABLE
+
+> delete from s.pk where a = 1
+NOTICE 00000: BEFORE fk: owner's owner's owner's owner's {a369_o1,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: AFTER fk: owner's owner's owner's owner's {a369_o1,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+NOTICE 00000: AFTER fk: owner's owner's owner's owner's {a369_o1,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+-- DELETE 1
+
+> delete from s.fk where a = 2
+NOTICE 00000: BEFORE fk: public public public public {public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+NOTICE 00000: AFTER fk: public public public public {public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+NOTICE 00000: AFTER fk: public public public public {public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+-- DELETE 1
+
+> delete from s.pk where a = 2
+-- DELETE 1
+
+> delete from s.pk where a = 3
+NOTICE 00000: BEFORE fk: owner's owner's owner's owner's {a369_o1,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: default: owner's owner's
+CONTEXT: PL/pgSQL function s.dflt() line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fd" SET "a" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: AFTER fk: owner's owner's owner's owner's {a369_o1,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+NOTICE 00000: AFTER fk: owner's owner's owner's owner's {a369_o1,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+-- DELETE 1
+
+> set search_path = hid, "$user", public
+-- SET
+
+> delete from s.pk where a = 4
+NOTICE 00000: BEFORE fk: owner's owner's owner's owner's {a369_o1,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+CONTEXT: SQL statement "DELETE FROM ONLY "s"."fk" WHERE $1 OPERATOR(pg_catalog.=) "a""
+NOTICE 00000: AFTER fk: owner's owner's owner's owner's {a369_o1,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+NOTICE 00000: AFTER fk: owner's owner's owner's owner's {a369_o1,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+-- DELETE 1
+
+> delete from s.fk where a = 5
+NOTICE 00000: BEFORE fk: hidden public hidden hidden {hid,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+NOTICE 00000: AFTER fk: hidden public hidden hidden {hid,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+NOTICE 00000: AFTER fk: hidden public hidden hidden {hid,public}
+CONTEXT: PL/pgSQL function s.tg() line 1 at RAISE
+-- DELETE 1
+
+> delete from s.pk where a = 5
+NOTICE 00000: default: owner's owner's
+CONTEXT: PL/pgSQL function s.dflt() line 1 at RAISE
+CONTEXT: SQL statement "UPDATE ONLY "s"."fd" SET "a" = DEFAULT WHERE $1 OPERATOR(pg_catalog.=) "a""
+-- DELETE 1
+
+> reset search_path
+-- RESET
+
+> drop schema s cascade
+NOTICE 00000: drop cascades to 7 other objects
+DETAIL: drop cascades to function s.sq()
+DETAIL: drop cascades to function s.inl()
+DETAIL: drop cascades to function s.tg()
+DETAIL: drop cascades to function s.dflt()
+DETAIL: drop cascades to table s.pk
+DETAIL: drop cascades to table s.fk
+DETAIL: drop cascades to table s.fd
+-- DROP SCHEMA
+
+> drop schema hid cascade
+NOTICE 00000: drop cascades to table hid.me
+-- DROP SCHEMA
+
+> drop schema a369_o1 cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to table a369_o1.me
+DETAIL: drop cascades to function a369_o1.fme()
+-- DROP SCHEMA
+
+> drop table public.me
+-- DROP TABLE
+
+> drop function public.fme()
+-- DROP FUNCTION
+
+> drop role a369_o1
+-- DROP ROLE
+
+> drop role a369_o2
+-- DROP ROLE
+

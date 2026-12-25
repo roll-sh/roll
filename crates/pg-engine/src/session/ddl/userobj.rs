@@ -3,6 +3,7 @@
 //! transforms (CreateTransform).
 
 use super::Ddl;
+use super::rights::{Done, Droppable};
 use crate::catalog::userobj::{AccessMethod, Cast, Conversion, Language, Transform};
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{inner, names};
@@ -298,7 +299,7 @@ impl Ddl<'_, '_> {
     }
 
     /// The cast a DROP CAST names, checked droppable; None when missing with IF EXISTS.
-    pub(super) fn cast_to_drop(&self, o: &pb::Node, missing_ok: bool) -> Result<Option<u32>> {
+    pub(super) fn cast_to_drop(&self, o: &pb::Node, missing_ok: bool) -> Result<Option<Droppable>> {
         let tns: Vec<&pb::TypeName> = match inner(o) {
             Some(NodeEnum::List(l)) => l
                 .items
@@ -340,17 +341,13 @@ impl Ddl<'_, '_> {
             .find(|c| c.source == src && c.target == dst)
         {
             Some(c) => {
-                if !self.owns(self.type_owner(src)) && !self.owns(self.type_owner(dst)) {
-                    return Err(Error::new(
+                let may = self.require_type_owner(src).or_else(|_| self.require_type_owner(dst)).map_err(|_| {
+                    Error::new(
                         code::INSUFFICIENT_PRIVILEGE,
-                        format!(
-                            "must be owner of type {} or type {}",
-                            self.type_text(src),
-                            self.type_text(dst)
-                        ),
-                    ));
-                }
-                Ok(Some(c.oid))
+                        format!("must be owner of type {} or type {}", self.type_text(src), self.type_text(dst)),
+                    )
+                })?;
+                Ok(Some(may.drops(crate::catalog::depend::CAST, c.oid)))
             }
             None if missing_ok => {
                 self.notice(format!(
@@ -679,17 +676,21 @@ impl Ddl<'_, '_> {
             }
             _ => {}
         }
-        if !self.owns(self.type_owner(ty)) {
-            return Err(Error::new(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("must be owner of type {}", self.type_text(ty)),
-            ));
-        }
+        self.require_type_owner(ty)?;
+        self.require_type_usage(&crate::types::DataType::Unknown, Some(ty))?;
         let Some(lang) = self.cat.language_by_name(&s.lang) else {
             return Err(Error::new(
                 code::UNDEFINED_OBJECT,
                 format!("language \"{}\" does not exist", s.lang),
             ));
+        };
+        self.require_language_usage(&lang)?;
+        // (The function runs in others' calls: its owner's say, and the right to call it.)
+        let may = |d: &Ddl, p: &super::opclass::ProcInfo, owa: &pb::ObjectWithArgs| -> Result<()> {
+            let shown = names(&owa.objname).join(".");
+            let owner = d.cat.obj_owner(crate::catalog::acl::ObjKind::Function, p.oid, d.db_owner()).unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID);
+            d.require_owner(owner, "function", &shown)?;
+            d.require_execute(p.oid, &shown)
         };
         let check = |d: &Ddl, p: &super::opclass::ProcInfo| -> Result<()> {
             if let Some(f) = d.cat.functions.get(&p.oid) {
@@ -729,6 +730,7 @@ impl Ddl<'_, '_> {
         let fromsql = match &s.fromsql {
             Some(owa) => {
                 let p = self.lookup_proc(owa)?;
+                may(self, &p, owa)?;
                 if p.ret != INTERNAL {
                     return Err(Error::new(
                         code::INVALID_OBJECT_DEFINITION,
@@ -743,6 +745,7 @@ impl Ddl<'_, '_> {
         let tosql = match &s.tosql {
             Some(owa) => {
                 let p = self.lookup_proc(owa)?;
+                may(self, &p, owa)?;
                 if p.ret != ty {
                     return Err(Error::new(
                         code::INVALID_OBJECT_DEFINITION,
@@ -795,10 +798,10 @@ impl Ddl<'_, '_> {
         kind: pb::ObjectType,
         o: &pb::Node,
         missing_ok: bool,
-    ) -> Result<Option<(u32, u32, i32)>> {
+    ) -> Result<Option<Droppable>> {
         use crate::catalog::depend::{AM, CONVERSION, LANGUAGE, TRANSFORM};
         use pb::ObjectType as O;
-        let skip = |d: &Ddl, msg: String| -> Result<Option<(u32, u32, i32)>> {
+        let skip = |d: &Ddl, msg: String| -> Result<Option<Droppable>> {
             d.notice(format!("{msg}, skipping"));
             Ok(None)
         };
@@ -807,13 +810,7 @@ impl Ddl<'_, '_> {
                 let name = crate::sql::binder::ast::sval(o).unwrap_or_default().to_string();
                 match self.cat.access_method_by_name(&name) {
                     Some(a) => {
-                        if !self.is_superuser() {
-                            return Err(Error::new(
-                                code::INSUFFICIENT_PRIVILEGE,
-                                format!("must be owner of access method {name}"),
-                            ));
-                        }
-                        Ok(Some((AM, a.oid, 0)))
+                        Ok(Some(self.require_superuser("must be superuser")?.drops(AM, a.oid)))
                     }
                     None if missing_ok => skip(self, format!("access method \"{name}\" does not exist")),
                     None => Err(Error::new(
@@ -826,13 +823,7 @@ impl Ddl<'_, '_> {
                 let name = crate::sql::binder::ast::sval(o).unwrap_or_default().to_string();
                 match self.cat.language_by_name(&name) {
                     Some(l) => {
-                        if !self.owns(l.owner) {
-                            return Err(Error::new(
-                                code::INSUFFICIENT_PRIVILEGE,
-                                format!("must be owner of language {name}"),
-                            ));
-                        }
-                        Ok(Some((LANGUAGE, l.oid, 0)))
+                        Ok(Some(self.require_owner(l.owner, "language", &name)?.drops(LANGUAGE, l.oid)))
                     }
                     None if missing_ok => skip(self, format!("language \"{name}\" does not exist")),
                     None => Err(Error::new(
@@ -854,8 +845,8 @@ impl Ddl<'_, '_> {
                 };
                 match found {
                     Some(c) => {
-                        self.require_owner_or_schema(c.owner, c.schema, "conversion", &c.name)?;
-                        Ok(Some((CONVERSION, c.oid, 0)))
+                        let may = self.require_owner_or_schema(c.owner, c.schema, "conversion", &parts.join("."))?;
+                        Ok(Some(may.drops(CONVERSION, c.oid)))
                     }
                     None if missing_ok => skip(
                         self,
@@ -905,13 +896,7 @@ impl Ddl<'_, '_> {
                 };
                 match self.cat.transforms.values().find(|t| t.ty == ty && t.lang == l.oid) {
                     Some(t) => {
-                        if !self.owns(self.type_owner(ty)) {
-                            return Err(Error::new(
-                                code::INSUFFICIENT_PRIVILEGE,
-                                format!("must be owner of type {}", self.type_text(ty)),
-                            ));
-                        }
-                        Ok(Some((TRANSFORM, t.oid, 0)))
+                        Ok(Some(self.require_type_owner(ty)?.drops(TRANSFORM, t.oid)))
                     }
                     None if missing_ok => skip(
                         self,
@@ -934,17 +919,14 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER CONVERSION / LANGUAGE ... RENAME TO.
-    pub(super) fn rename_misc(&mut self, kind: pb::ObjectType, s: &pb::RenameStmt) -> Result<String> {
+    pub(super) fn rename_misc(&mut self, kind: pb::ObjectType, s: &pb::RenameStmt) -> Result<Done> {
         use pb::ObjectType as O;
         let newname = crate::catalog::truncate_ident(&s.newname);
         match kind {
             O::ObjectConversion => {
                 let parts = Self::object_list(s.object.as_deref());
                 let c = self.conversion_named(&parts)?;
-                if !self.is_superuser() {
-                    self.require_owner(c.owner, "conversion", &c.name)?;
-                    self.require_schema_create(c.schema)?;
-                }
+                let may = self.may_rename(c.owner, Some(c.schema), "conversion", &c.name)?;
                 if self
                     .cat
                     .conversions_all()
@@ -961,7 +943,7 @@ impl Ddl<'_, '_> {
                 }
                 self.update_conversion(c.oid, |x| x.name = newname)?;
                 self.save()?;
-                Ok("ALTER CONVERSION".into())
+                Ok(may.done("ALTER CONVERSION"))
             }
             _ => {
                 let name = s.subname.clone();
@@ -975,9 +957,7 @@ impl Ddl<'_, '_> {
                     name
                 };
                 let l = self.language_named(&name)?;
-                if !self.is_superuser() {
-                    self.require_owner(l.owner, "language", &l.name)?;
-                }
+                let may = self.may_rename(l.owner, None, "language", &l.name)?;
                 if self.cat.language_by_name(&newname).is_some() {
                     return Err(Error::new(
                         code::DUPLICATE_OBJECT,
@@ -986,12 +966,12 @@ impl Ddl<'_, '_> {
                 }
                 self.update_language(l.oid, |x| x.name = newname)?;
                 self.save()?;
-                Ok("ALTER LANGUAGE".into())
+                Ok(may.done("ALTER LANGUAGE"))
             }
         }
     }
 
-    fn conversion_named(&self, parts: &[String]) -> Result<Conversion> {
+    pub(super) fn conversion_named(&self, parts: &[String]) -> Result<Conversion> {
         self.cat
             .find_conversion(parts, self.search_path())?
             .ok_or_else(|| {
@@ -1002,7 +982,7 @@ impl Ddl<'_, '_> {
             })
     }
 
-    fn language_named(&self, name: &str) -> Result<Language> {
+    pub(super) fn language_named(&self, name: &str) -> Result<Language> {
         self.cat.language_by_name(name).ok_or_else(|| {
             Error::new(
                 code::UNDEFINED_OBJECT,
@@ -1011,7 +991,7 @@ impl Ddl<'_, '_> {
         })
     }
 
-    fn update_conversion(&mut self, oid: u32, f: impl FnOnce(&mut Conversion)) -> Result<()> {
+    pub(super) fn update_conversion(&mut self, oid: u32, f: impl FnOnce(&mut Conversion)) -> Result<()> {
         let Some(c) = self.cat.conversions.get(&oid).cloned() else {
             return Err(Error::new(
                 code::INSUFFICIENT_PRIVILEGE,
@@ -1024,7 +1004,7 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    fn update_language(&mut self, oid: u32, f: impl FnOnce(&mut Language)) -> Result<()> {
+    pub(super) fn update_language(&mut self, oid: u32, f: impl FnOnce(&mut Language)) -> Result<()> {
         let Some(l) = self.cat.languages.get(&oid).cloned() else {
             return Err(Error::new(
                 code::INSUFFICIENT_PRIVILEGE,
@@ -1037,47 +1017,13 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// ALTER CONVERSION / LANGUAGE ... OWNER TO.
-    pub(super) fn owner_misc(&mut self, kind: pb::ObjectType, obj: Option<&pb::Node>, new: u32) -> Result<()> {
-        use pb::ObjectType as O;
-        if kind == O::ObjectConversion {
-            let c = self.conversion_named(&Self::object_list(obj))?;
-            if c.owner == new {
-                return Ok(());
-            }
-            if !self.is_superuser() {
-                self.require_owner(c.owner, "conversion", &c.name)?;
-                self.check_new_owner(new, Some(c.schema))?;
-            }
-            return self.update_conversion(c.oid, |x| x.owner = new);
-        }
-        let name = obj
-            .and_then(crate::sql::binder::ast::sval)
-            .unwrap_or_default()
-            .to_string();
-        let l = self.language_named(&name)?;
-        if l.owner == new {
-            return Ok(());
-        }
-        if !self.is_superuser() {
-            self.require_owner(l.owner, "language", &l.name)?;
-            self.check_new_owner(new, None)?;
-        }
-        self.update_language(l.oid, |x| x.owner = new)
-    }
-
     /// ALTER CONVERSION ... SET SCHEMA.
-    pub(super) fn set_schema_conversion(&mut self, s: &pb::AlterObjectSchemaStmt) -> Result<String> {
+    pub(super) fn set_schema_conversion(&mut self, s: &pb::AlterObjectSchemaStmt) -> Result<Done> {
         let c = self.conversion_named(&Self::object_list(s.object.as_deref()))?;
-        let nsp = self.cat.schema_oid(&s.newschema)?;
-        self.check_set_namespace(c.schema, nsp)?;
-        if c.schema == nsp {
-            return Ok("ALTER CONVERSION".into());
-        }
-        if !self.is_superuser() {
-            self.require_owner(c.owner, "conversion", &c.name)?;
-            self.require_schema_create(nsp)?;
-        }
+        let owns = |d: &Self| d.require_owner(c.owner, "conversion", &c.name);
+        let Some((nsp, may)) = self.may_move(c.schema, &s.newschema, owns)? else {
+            return Ok(Done::unchanged("ALTER CONVERSION"));
+        };
         if self
             .cat
             .conversions_all()
@@ -1095,6 +1041,6 @@ impl Ddl<'_, '_> {
         }
         self.update_conversion(c.oid, |x| x.schema = nsp)?;
         self.save()?;
-        Ok("ALTER CONVERSION".into())
+        Ok(may.done("ALTER CONVERSION"))
     }
 }

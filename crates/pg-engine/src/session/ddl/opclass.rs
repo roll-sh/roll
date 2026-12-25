@@ -3,6 +3,7 @@
 //! (pg_amproc).
 
 use super::Ddl;
+use super::rights::{Done, Droppable};
 use crate::catalog::PG_CATALOG_OID;
 use crate::catalog::userobj::{AmInfo, ClassInfo, FamilyInfo, OpClass, OpFamily, OpMember, am_traits};
 use crate::error::{Error, Result, code};
@@ -1023,7 +1024,7 @@ impl Ddl<'_, '_> {
         family: bool,
         list: &[String],
         missing_ok: bool,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<Droppable>> {
         let (am, parts) = self.opc_object(list)?;
         let what = if family { "operator family" } else { "operator class" };
         let found = if family {
@@ -1047,8 +1048,8 @@ impl Ddl<'_, '_> {
         };
         match found {
             Some((oid, owner, schema, name)) => {
-                self.require_owner_or_schema(owner, schema, what, &name)?;
-                Ok(Some(oid))
+                let class = if family { crate::catalog::depend::OPFAMILY } else { crate::catalog::depend::OPCLASS };
+                Ok(Some(self.require_owner_or_schema(owner, schema, what, &name)?.drops(class, oid)))
             }
             None if missing_ok => {
                 self.notice(format!(
@@ -1077,7 +1078,7 @@ impl Ddl<'_, '_> {
         }
     }
 
-    fn opc_lookup(&self, family: bool, list: &[String]) -> Result<ClassOrFamily> {
+    pub(super) fn opc_lookup(&self, family: bool, list: &[String]) -> Result<ClassOrFamily> {
         let (am, parts) = self.opc_object(list)?;
         Ok(if family {
             let f = self.opfamily_named(&am, &parts)?;
@@ -1126,7 +1127,7 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    fn opc_update(&mut self, family: bool, oid: u32, f: impl FnOnce(&mut String, &mut u32, &mut u32)) -> Result<()> {
+    pub(super) fn opc_update(&mut self, family: bool, oid: u32, f: impl FnOnce(&mut String, &mut u32, &mut u32)) -> Result<()> {
         if family {
             let Some(x) = self.cat.opfamilies.get(&oid).cloned() else {
                 return Err(builtin_alter());
@@ -1146,58 +1147,38 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER OPERATOR CLASS / FAMILY ... RENAME TO (AlterObjectRename_internal).
-    pub(super) fn rename_opc(&mut self, family: bool, s: &pb::RenameStmt) -> Result<String> {
+    pub(super) fn rename_opc(&mut self, family: bool, s: &pb::RenameStmt) -> Result<Done> {
         let x = self.opc_lookup(family, &Self::object_list(s.object.as_deref()))?;
         let what = if family { "operator family" } else { "operator class" };
         let newname = crate::catalog::truncate_ident(&s.newname);
-        if !self.is_superuser() {
-            self.require_owner(x.owner, what, &x.name)?;
-            self.require_schema_create(x.schema)?;
-        }
+        let may = self.may_rename(x.owner, Some(x.schema), what, &x.name)?;
         self.opc_conflict(family, &x, &newname, x.schema)?;
         self.opc_update(family, x.oid, |n, _, _| *n = newname)?;
         self.save()?;
-        Ok(format!("ALTER {}", what.to_uppercase()))
-    }
-
-    /// ALTER OPERATOR CLASS / FAMILY ... OWNER TO (AlterObjectOwner_internal).
-    pub(super) fn owner_opc(&mut self, family: bool, obj: Option<&pb::Node>, new: u32) -> Result<()> {
-        let x = self.opc_lookup(family, &Self::object_list(obj))?;
-        let what = if family { "operator family" } else { "operator class" };
-        if x.owner == new {
-            return Ok(());
-        }
-        if !self.is_superuser() {
-            self.require_owner(x.owner, what, &x.name)?;
-            self.check_new_owner(new, Some(x.schema))?;
-        }
-        self.opc_update(family, x.oid, |_, _, o| *o = new)
+        Ok(may.done(format!("ALTER {}", what.to_uppercase())))
     }
 
     /// ALTER OPERATOR CLASS / FAMILY ... SET SCHEMA (AlterObjectNamespace_internal).
-    pub(super) fn set_schema_opc(&mut self, family: bool, s: &pb::AlterObjectSchemaStmt) -> Result<String> {
+    pub(super) fn set_schema_opc(&mut self, family: bool, s: &pb::AlterObjectSchemaStmt) -> Result<Done> {
         let what = if family { "operator family" } else { "operator class" };
         let tag = format!("ALTER {}", what.to_uppercase());
         let x = self.opc_lookup(family, &Self::object_list(s.object.as_deref()))?;
-        let nsp = self.cat.schema_oid(&s.newschema)?;
-        self.check_set_namespace(x.schema, nsp)?;
-        if x.schema == nsp {
-            return Ok(tag);
-        }
-        if !self.is_superuser() {
-            self.require_owner(x.owner, what, &x.name)?;
-            self.require_schema_create(nsp)?;
-        }
+        let owns = |d: &Self| d.require_owner(x.owner, what, &x.name);
+        let Some((nsp, may)) = self.may_move(x.schema, &s.newschema, owns)? else {
+            return Ok(Done::unchanged(tag));
+        };
         self.opc_conflict(family, &x, &x.name.clone(), nsp)?;
         self.opc_update(family, x.oid, |_, sc, _| *sc = nsp)?;
         self.save()?;
-        Ok(tag)
+        Ok(may.done(tag))
     }
 
     /// CheckSetNamespace.
     pub(super) fn check_set_namespace(&self, old: u32, new: u32) -> Result<()> {
+        // (0: `schema_to_create_in`.)
         let temp = |o: u32| {
-            self.cat
+            o == 0
+                || self.cat
                 .schemas
                 .get(&o)
                 .is_some_and(|s| s.name.starts_with("pg_temp") || s.name.starts_with("pg_toast_temp"))
@@ -1219,8 +1200,8 @@ impl Ddl<'_, '_> {
 }
 
 /// An operator class or family being altered.
-struct ClassOrFamily {
-    oid: u32,
+pub(super) struct ClassOrFamily {
+    pub(super) oid: u32,
     am: AmInfo,
     name: String,
     schema: u32,

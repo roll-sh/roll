@@ -4,6 +4,7 @@
 //! values of the type are rewritten to the new layout.
 
 use super::Ddl;
+use super::rights::Done;
 use crate::catalog::CompositeType;
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::inner;
@@ -52,7 +53,8 @@ impl Ddl<'_, '_> {
         use pb::AlterTableType as A;
         let rv = s.relation.as_ref().unwrap();
         let comp = self.composite(rv)?;
-        self.require_owner(comp.owner, "type", &comp.name)?;
+        // (Its relation's owner: ATSimplePermissions.)
+        self.require_owner(comp.owner, "table", &comp.name)?;
         let cmds: Vec<&pb::AlterTableCmd> = s
             .cmds
             .iter()
@@ -242,7 +244,8 @@ impl Ddl<'_, '_> {
                 return Err(typed_table_error(&comp.name));
             }
             for t in typed {
-                let mut nt = (*t).clone();
+                // (ATTypedTableRecursion prepares the commands for each: ATSimplePermissions.)
+                let mut nt = self.mine(&t)?;
                 self.typed_cascade = true;
                 let r = (|| -> Result<()> {
                     for pass in [A::AtDropColumn, A::AtAlterColumnType, A::AtAddColumn] {
@@ -251,7 +254,7 @@ impl Ddl<'_, '_> {
                             .filter(|c| A::try_from(c.subtype).ok() == Some(pass))
                         {
                             let before = nt.clone();
-                            nt = self.alter_table_cmd(nt.clone(), cmd)?;
+                            nt = self.alter_cmd(nt.clone(), cmd)?;
                             // (A new attribute reaches the typed table's inheritors too.)
                             if pass == A::AtAddColumn {
                                 self.inh_recurse(&before, &nt, cmd, true)?;
@@ -264,7 +267,7 @@ impl Ddl<'_, '_> {
                 r?;
                 self.flush_type_rebuilds(Some(&mut nt))?;
                 self.flush_stat_rebuilds();
-                self.cat.put_table(nt);
+                self.cat.put_table(nt.into_table());
             }
             // Then the typed tables' new TOAST tables and rewrites (ATRewriteTables).
             for oid in std::mem::take(&mut self.rewrites) {
@@ -436,10 +439,11 @@ impl Ddl<'_, '_> {
         &mut self,
         s: &pb::RenameStmt,
         newname: String,
-    ) -> Result<String> {
+    ) -> Result<Done> {
         let rv = s.relation.as_ref().unwrap();
         let comp = self.composite(rv)?;
-        self.require_owner(comp.owner, "type", &comp.name)?;
+        // (RangeVarCallbackForRenameAttribute: a relation's, to it.)
+        let may = self.require_owner(comp.owner, "table", &comp.name)?;
         let mut fields = comp.fields.clone();
         let Some(i) = fields.iter().position(|(n, _)| *n == s.subname) else {
             return Err(Error::new(
@@ -499,7 +503,7 @@ impl Ddl<'_, '_> {
             layout,
         )?;
         self.save()?;
-        Ok("ALTER TYPE".into())
+        Ok(may.done("ALTER TYPE"))
     }
 
     /// A table column whose type holds composite `oid` (directly, in an array or nested in

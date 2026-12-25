@@ -248,13 +248,16 @@ fn reads_outer(e: &Expr) -> bool {
 /// A correlated sublink's quals as the join's (`corr`) and its right side's (`local`): for
 /// an anti join a variable-free one (an InitPlan's value) is the join's too, a join filter,
 /// as distribute_qual_to_rels places a pseudoconstant qual of an outer join's ON clause at
-/// its scope, not as a gating qual of the right side.
+/// its scope, not as a gating qual of the right side. (Not a policy that reads no column,
+/// `USING (is_member())`: a security qual of its relation, checked before the join's clauses.)
 fn joined_quals((mut corr, local): (Vec<Expr>, Vec<Expr>), anti: bool) -> (Vec<Expr>, Vec<Expr>) {
     if corr.is_empty() || !anti {
         return (corr, local);
     }
     let (free, local): (Vec<Expr>, Vec<Expr>) =
-        local.into_iter().partition(|e| e.columns().is_empty() && !e.has_outer_refs() && !crate::sql::explain::expr_volatile_deep(e));
+        local.into_iter().partition(|e| {
+            e.columns().is_empty() && !e.has_outer_refs() && !crate::sql::explain::expr_volatile_deep(e) && !super::optimize::security_qual(e)
+        });
     corr.extend(free);
     (corr, local)
 }

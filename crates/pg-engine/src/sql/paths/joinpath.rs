@@ -7618,7 +7618,7 @@ impl Search<'_, '_, '_> {
                     for q in &mut all {
                         *q = deepen_outer(q).expect("checked by shallow_param");
                     }
-                    all.extend(extra);
+                    let mut all = crate::sql::binder::optimize::order_scan_quals(all, extra, self.secured(), self.pl.ctx);
                     s.filter = Some(if all.len() == 1 {
                         all.pop().unwrap()
                     } else {
@@ -7685,7 +7685,7 @@ impl Search<'_, '_, '_> {
                         for q in &mut all {
                             *q = deepen_outer(q).expect("checked by shallow_param");
                         }
-                        all.extend(extra);
+                        let mut all = crate::sql::binder::optimize::order_scan_quals(all, extra, self.secured(), self.pl.ctx);
                         s.filter = Some(if all.len() == 1 {
                             all.pop().unwrap()
                         } else {
@@ -8172,7 +8172,7 @@ impl Search<'_, '_, '_> {
                         .map(|&c| remap(&self.clauses[c].expr, &both))
                         .collect();
                     // (build_joinrel_restrictlist: an inner join's equivalence class clauses
-                    // come first; then order_qual_clauses, cheapest first, stable.)
+                    // come first.)
                     if *jt == Jt::Inner {
                         let rest = std::mem::take(&mut cond);
                         cond = ks;
@@ -8180,7 +8180,6 @@ impl Search<'_, '_, '_> {
                     } else {
                         cond.extend(ks);
                     }
-                    cond.sort_by(|a, b| costs::qual_cost(a).total_cmp(&costs::qual_cost(b)));
                 } else {
                     let (mut lk, mut rk) = (Vec::new(), Vec::new());
                     for &c in keys {
@@ -8211,6 +8210,8 @@ impl Search<'_, '_, '_> {
                         hash = Some((lk, rk));
                     }
                 }
+                // (Every join method's create function orders them.)
+                cond = crate::sql::binder::optimize::order_qual_clauses(cond, Some(self.secured()), self.pl.ctx);
                 // The columns of the clauses a parameterized inner scan enforces stay in
                 // the join's row (their attr_needed).
                 let mut kept = Vec::new();
@@ -8435,10 +8436,11 @@ impl Search<'_, '_, '_> {
                 let plan = if post.is_empty() {
                     plan
                 } else {
-                    let mut f: Vec<Expr> = post
+                    let f: Vec<Expr> = post
                         .iter()
                         .map(|&c| remap(&self.clauses[c].expr, &layout))
                         .collect();
+                    let mut f = crate::sql::binder::optimize::order_qual_clauses(f, Some(self.secured()), self.pl.ctx);
                     Plan::Filter {
                         input: Arc::new(plan),
                         pred: if f.len() == 1 { f.pop().unwrap() } else { Expr::And(f) },
@@ -8468,6 +8470,14 @@ impl Search<'_, '_, '_> {
                 (plan, layout)
             }
         }
+    }
+
+    /// Whether a relation of the level has row-level security quals (its qual_security_level).
+    fn secured(&self) -> bool {
+        self.leaves.iter().any(|l| {
+            let own = l.scan.as_ref().and_then(|(s, _)| s.filter.as_ref()).is_some_and(crate::sql::binder::optimize::holds_security_quals);
+            own || l.scan.is_none() && crate::sql::binder::optimize::level_secured(&l.plan)
+        })
     }
 
     fn col_type(&self, g: usize) -> DataType {

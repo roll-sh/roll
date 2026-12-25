@@ -1,6 +1,7 @@
 //! CREATE / ALTER / DROP COLLATION (collationcmds.c, pg_collation.c).
 
 use super::Ddl;
+use super::rights::{Checked, Done};
 use crate::error::{Error, Result, code};
 use crate::session::{notice, warning};
 use crate::sql::binder::ast::{self, inner, names, with_pos};
@@ -449,7 +450,7 @@ impl Ddl<'_, '_> {
                     .hint("Use ALTER DATABASE ... REFRESH COLLATION VERSION instead."),
             );
         }
-        self.require_owner(d.owner, "collation", &d.name)?;
+        self.require_owner(d.owner, "collation", &parts.join("."))?;
         let new = coll::actual_version(d.provider, d.locale_str())?;
         match (&d.version, &new) {
             (None, Some(_)) | (Some(_), None) => {
@@ -471,47 +472,34 @@ impl Ddl<'_, '_> {
     }
 
     /// ALTER COLLATION ... RENAME TO.
-    pub(super) fn rename_collation(&mut self, parts: &[String], newname: &str) -> Result<()> {
+    pub(super) fn rename_collation(&mut self, parts: &[String], newname: &str) -> Result<Checked> {
         let d = self
             .collation_object(parts, false)?
             .ok_or_else(|| coll::no_such_collation(parts))?;
-        self.require_owner(d.owner, "collation", &d.name)?;
+        let may = self.may_rename(d.owner, Some(d.namespace), "collation", &d.name)?;
         self.collation_name_free(newname, d.namespace)?;
-        self.require_schema_create(d.namespace)?;
         self.put_collation(CollationDef {
             name: newname.to_string(),
             ..d
-        })
+        })?;
+        Ok(may)
     }
 
     /// ALTER COLLATION ... SET SCHEMA.
-    pub(super) fn collation_set_schema(&mut self, parts: &[String], schema: &str) -> Result<()> {
+    pub(super) fn collation_set_schema(&mut self, parts: &[String], schema: &str) -> Result<Done> {
         let d = self
             .collation_object(parts, false)?
             .ok_or_else(|| coll::no_such_collation(parts))?;
-        let ns = self.cat.schema_oid(schema)?;
-        self.require_owner(d.owner, "collation", &d.name)?;
-        self.require_schema_create(ns)?;
-        if ns != d.namespace {
-            self.collation_name_free(&d.name, ns)?;
-        }
+        let owns = |x: &Self| x.require_owner(d.owner, "collation", &d.name);
+        let Some((ns, may)) = self.may_move(d.namespace, schema, owns)? else {
+            return Ok(Done::unchanged("ALTER COLLATION"));
+        };
+        self.collation_name_free(&d.name, ns)?;
         self.put_collation(CollationDef {
             namespace: ns,
             ..d
-        })
-    }
-
-    /// ALTER COLLATION ... OWNER TO.
-    pub(super) fn collation_owner(&mut self, parts: &[String], new: u32) -> Result<()> {
-        let d = self
-            .collation_object(parts, false)?
-            .ok_or_else(|| coll::no_such_collation(parts))?;
-        if d.owner == new {
-            return Ok(());
-        }
-        self.require_owner(d.owner, "collation", &d.name)?;
-        self.check_new_owner(new, Some(d.namespace))?;
-        self.put_collation(CollationDef { owner: new, ..d })
+        })?;
+        Ok(may.done("ALTER COLLATION"))
     }
 
     fn put_collation(&mut self, d: CollationDef) -> Result<()> {

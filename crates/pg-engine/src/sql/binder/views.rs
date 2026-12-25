@@ -124,9 +124,10 @@ impl ViewBase {
 
     /// The views' WHERE conditions split as rewriteTargetView adds them: a security barrier
     /// view's become security quals of the base relation (sublinks in them stay
-    /// SubPlans), the others the statement's quals (pull_up_sublinks sees them). Each
-    /// ANDed, the outer view's first.
-    pub fn filters_by_security(&self) -> (Option<Expr>, Option<Expr>) {
+    /// SubPlans), one level a view, the innermost view's first (rewriteTargetView puts each at
+    /// the head of securityQuals as it gets to it, the outermost first); the others the
+    /// statement's quals (pull_up_sublinks sees them), ANDed, the outer view's first.
+    pub fn filters_by_security(&self) -> (Vec<Expr>, Option<Expr>) {
         let secure = |name: &str| {
             std::iter::once(&self.view)
                 .chain(self.layers.iter().map(|l| &l.0))
@@ -134,7 +135,7 @@ impl ViewBase {
         };
         let and = |v: Vec<Expr>| (!v.is_empty()).then(|| Expr::And(v));
         let (s, p): (Vec<_>, Vec<_>) = self.conds.iter().rev().partition(|c| secure(&c.0));
-        (and(s.into_iter().map(|c| c.1.clone()).collect()), and(p.into_iter().map(|c| c.1.clone()).collect()))
+        (s.into_iter().rev().map(|c| c.1.clone()).collect(), and(p.into_iter().map(|c| c.1.clone()).collect()))
     }
 
     /// All the views' WHERE conditions, ANDed.

@@ -4189,7 +4189,7 @@ impl Planner<'_, '_> {
             let rls = top.rls
                 && !cat.is_superuser(me)
                 && !cat.roles.get(&me).is_some_and(|r| r.bypass_rls)
-                && (top.rls_force || !cat.has_privs_of_role(me, top.owner, dbo));
+                && (self.ctx.sess.forces_rls(&top) || !cat.has_privs_of_role(me, top.owner, dbo));
             let table = !rls
                 && cat
                     .rel_mask(top.oid, me, dbo)
@@ -5759,10 +5759,16 @@ impl Planner<'_, '_> {
             return;
         }
         // (A filter over an outer join that stays above it: its cost is the join's.)
-        if let Plan::Filter { input, pred } = &*p
+        if let Plan::Filter { input, pred } = p
             && matches!(&**input, Plan::Join { params, kind, .. } if params.is_empty() && *kind != JoinKind::Inner)
         {
             self.post_cost.set(costs::qual_cost(pred));
+            if matches!(pred, Expr::And(_)) {
+                let mut parts = Vec::new();
+                crate::sql::binder::optimize::conjuncts(pred.clone(), &mut parts);
+                let secured = Some(crate::sql::binder::optimize::level_secured(input));
+                *pred = Expr::And(crate::sql::binder::optimize::order_qual_clauses(parts, secured, self.ctx));
+            }
         }
         // A Sort over a scan may read an index in order instead.
         if matches!(p, Plan::Sort { .. }) {

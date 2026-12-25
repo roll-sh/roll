@@ -11,8 +11,8 @@
 # <bin dir> holds `roll-engine` and the `bench` example of one build (tools/dist.sh --example
 # bench). `load` makes the data set's directory once (LS_W/data-<set>), closed cleanly with
 # nothing in L0. `run` takes a copy of it per state, puts it into the state, and appends one
-# line per read to <out file>: user instructions and cycles of the server's cgroup (perf stat
-# over the read's window), the result's hash. Run it under tools/lane.sh, one arm and a few
+# line per read to <out file>: user instructions and cycles of the server's process (perf stat
+# over the read's window, count.sh), the result's hash. Run it under tools/lane.sh, one arm and a few
 # states a hold. `table` prints the states side by side (several labels: one block each, and
 # each label's state a as its 100%).
 #
@@ -37,11 +37,11 @@
 # (state c's rows are its first 2,000).
 #
 # Environment: LS_W (work directory, default ~/.cache/lsm-states), LS_NAME (prefix of its
-# containers and its perf image, default lsm), LS_PORT (the server's port: tools/ports.sh),
+# containers, default lsm), LS_PORT (the server's port: tools/ports.sh),
 # LANE (a|b|c: default c for tpch, a for oltp), LS_SCALE (10), LS_CLIENTS (4), LS_SECS (3),
 # LS_QS (the tpch queries, default all 22), LS_KEYED (the keyed forms, default all four; "-" none).
-# Containers: <name>-srv (removed after each state), <name>-cli and <name>-perf (kept, label
-# keep=true: remove them by name when done).
+# Containers: <name>-srv (removed after each state), <name>-cli (kept, label keep=true: remove
+# it by name when done).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=${LS_W:-$HOME/.cache/lsm-states}
@@ -118,21 +118,15 @@ esac
 PORT=${LS_PORT:?LS_PORT: the port of the server (tools/ports.sh take)}
 [ -x "$BIN/roll-engine" ] && [ -x "$BIN/bench" ] || { echo "no roll-engine and bench in $BIN" >&2; exit 1; }
 mkdir -p "$W/perf" "$W/logs" "$W/sql"
-SRV=$N-srv; CLI=$N-cli; PERF=$N-perf
+SRV=$N-srv; CLI=$N-cli
+. "$HERE/count.sh"
 P=$W/data-$SET
 
-# The clients' container (psql, pgbench) on the lane's client CPUs, and perf's.
+# The clients' container (psql, pgbench) on the lane's client CPUs.
 helpers() {
   docker start $CLI >/dev/null 2>&1 || docker run -d --label keep=true --name $CLI --cpuset-cpus $CCPU --network host --user 1000:1000 \
     -v "$W:$W" -e PGPASSWORD=pw --entrypoint sleep "$PGIMG" infinity >/dev/null || exit 1
   docker update --cpuset-cpus $CCPU $CLI >/dev/null
-  if ! docker image inspect $N-perf-img:1 >/dev/null 2>&1; then
-    printf '%s\n' 'FROM debian:trixie-slim' \
-      'RUN apt-get update && apt-get install -y --no-install-recommends linux-perf libcap2-bin procps && rm -rf /var/lib/apt/lists/* && setcap cap_perfmon,cap_sys_admin,cap_sys_ptrace,cap_ipc_lock,cap_syslog,cap_dac_override,cap_dac_read_search+ep $(readlink -f $(command -v perf))' \
-      | docker build -q -t $N-perf-img:1 - >/dev/null || exit 1
-  fi
-  docker start $PERF >/dev/null 2>&1 || docker run -d --label keep=true --name $PERF --privileged --pid=host --cgroupns host --user 1000:1000 \
-    -v "$W/perf:/p" --entrypoint sleep $N-perf-img:1 infinity >/dev/null || exit 1
 }
 psqlc() { docker exec $CLI psql -X -q -At -v ON_ERROR_STOP=1 -h 127.0.0.1 -p $PORT -U postgres -d "${PSQL_DB:-$DB}" -c "$1"; }
 ready() { docker exec $CLI psql -X -q -At -h 127.0.0.1 -p $PORT -U postgres -d postgres -c 'select 1' >/dev/null 2>&1; }
@@ -145,7 +139,7 @@ srv_start() {
     -v "$BIN:$BIN:ro" -v "$data:$data" -v /usr/share/zoneinfo:/usr/share/zoneinfo:ro -e TMPDIR="$data" -e RUST_LOG=warn "$DEB" \
     "$BIN/roll-engine" --data "$data" --listen 127.0.0.1:$PORT --password pw --cache-mb 2048 "$@" >/dev/null || return 1
   until ready; do sleep 0.3; i=$((i + 1)); [ $i -lt 400 ] || { echo "server not up" >&2; return 1; }; done
-  CGN=system.slice/docker-$(docker inspect -f '{{.Id}}' $SRV).scope
+  SPID=$(engine_pid $SRV)
 }
 srv_stop() {
   docker inspect $SRV >/dev/null 2>&1 || return 0
@@ -168,17 +162,6 @@ _, d, db = best
 wal = len(glob.glob(db + '/*.wal'))
 print('l0=%d %s l1=%d wal=%d' % (len(d.get('l0', [])), '[' + ','.join('%dkB/%d' % (x['size'] >> 10, x['entries']) for x in d.get('l0', [])) + ']', len(d.get('l1', [])), wal))
 EOF
-}
-perf_start() { # perf stat over the server's cgroup on its CPUs until perf_stop
-  rm -f "$W/perf/$N.stat" "$W/perf/$N.pid"
-  docker exec -d $PERF sh -c "perf stat -a -C $SCPU -x, -e instructions:u,cycles:u -G $CGN,$CGN -o /p/$N.stat & echo \$! > /p/$N.pid; wait"
-  local i=0; until [ -s "$W/perf/$N.pid" ] || [ $i -ge 100 ]; do sleep 0.05; i=$((i + 1)); done; sleep 0.3
-}
-perf_stop() {
-  local p; p=$(cat "$W/perf/$N.pid"); case $p in ''|*[!0-9]*) echo "no perf pid" >&2; return 1 ;; esac
-  docker exec $PERF kill -INT "$p"
-  local i=0; until grep -q cycles "$W/perf/$N.stat" 2>/dev/null || [ $i -ge 100 ]; do sleep 0.05; i=$((i + 1)); done
-  INSTR=$(awk -F, '$3 == "instructions:u" {print $1}' "$W/perf/$N.stat"); CYC=$(awk -F, '$3 == "cycles:u" {print $1}' "$W/perf/$N.stat")
 }
 
 if [ "$what" = load ]; then
@@ -243,6 +226,8 @@ K[batch_io]="SELECT count(*) FROM supplier JOIN partsupp ON ps_suppkey = s_suppk
 K[single]="SELECT sum(ps_supplycost) FROM lineitem JOIN partsupp ON ps_partkey = l_partkey AND ps_suppkey = l_suppkey WHERE l_orderkey BETWEEN 100000 AND 140000"
 K[single_io]="SELECT count(*) FROM lineitem JOIN partsupp ON ps_partkey = l_partkey AND ps_suppkey = l_suppkey WHERE l_orderkey BETWEEN 100000 AND 140000"
 KREPS=3
+# window <start of the warm-up>: the seconds to count the same read for, half as long again as that took.
+window() { echo $(((SECONDS - $1 + 1) * 3 / 2 + 2)); }
 
 for state in "$@"; do
   rm -rf "$R"; cp -a "$P" "$R"
@@ -270,28 +255,30 @@ for state in "$@"; do
   if [ $SET = tpch ]; then
     b() { taskset -c $CCPU "$BIN/bench" --target wire --label "$LABEL" --port $PORT --db bench --password pw "$@"; }
     for q in ${LS_QS:-q01 q02 q03 q04 q05 q06 q07 q08 q09 q10 q11 q12 q13 q14 q15 q16 q17 q18 q19 q20 q21 q22}; do
+      t0=$SECONDS
       b tpch --reps 1 --only $q > /dev/null 2>&1
-      perf_start
+      count_open $SPID "$W/perf/$N" $(window $t0) || exit 1
       res=$(b tpch --reps 1 --only $q)
-      perf_stop || exit 1
+      count_close "$W/perf/$N" || exit 1
       f() { echo "$res" | tr '\t' '\n' | grep "^$1=" | head -1; }
       echo "R $LABEL $state $q instr=$INSTR cycles=$CYC $(f rows) $(f hash)" >> "$OUT"
     done
     for k in ${LS_KEYED:-batch batch_io single single_io}; do
       [ "$k" = - ] && break
       sql="$KSET"; for _ in $(seq $KREPS); do sql="$sql ${K[$k]};"; done
+      t0=$SECONDS
       psqlc "$sql" > /dev/null || exit 1
-      perf_start
+      count_open $SPID "$W/perf/$N" $(window $t0) || exit 1
       h=$(psqlc "$sql" | md5sum | cut -c1-16)
-      perf_stop || exit 1
+      count_close "$W/perf/$N" || exit 1
       echo "R $LABEL $state keyed_$k instr=$((INSTR / KREPS)) cycles=$((CYC / KREPS)) hash=$h" >> "$OUT"
     done
   else
     for r in point_simple:point:simple point:point:prepared range100:range100:prepared range1k:range1k:prepared; do
       IFS=: read -r name file mode <<< "$r"
-      perf_start
+      count_open $SPID "$W/perf/$N" $((${LS_SECS:-3} + 3)) || exit 1
       docker exec $CLI pgbench -h 127.0.0.1 -p $PORT -U postgres -n -f "$W/sql/$file.sql" -M $mode -c ${LS_CLIENTS:-4} -j ${LS_CLIENTS:-4} -T ${LS_SECS:-3} bench > "$W/logs/pgbench-$N.log" 2>&1
-      perf_stop || exit 1
+      count_close "$W/perf/$N" || exit 1
       n=$(grep -o 'actually processed: [0-9]*' "$W/logs/pgbench-$N.log" | grep -o '[0-9]*$')
       [ -n "$n" ] && [ "$n" -gt 0 ] || { echo "pgbench $name failed" >&2; tail -3 "$W/logs/pgbench-$N.log" >&2; exit 1; }
       echo "R $LABEL $state $name instr=$((INSTR / n)) cycles=$((CYC / n)) reads=$n" >> "$OUT"
