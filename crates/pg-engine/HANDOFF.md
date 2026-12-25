@@ -8365,6 +8365,14 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
 - Areas beside random-joins.py's and gen.py's: `ctes`, `kept` (kept plans with other values), `types` (every common type through 18.6's
   own catalog), `nodes` (what coverage.py says no other area plans); sessions (`random-sessions/run.py`): `ddl`, `beside`, `unique`,
   `writers`, `policies`. One schedule again: `run.py <port> again <area> <seed> <n>`.
+- `everyday` (random-queries/everyday.py, a371-3): queries as people and ORMs write them, on a small shop's tables, under the default
+  settings, very many; two of random-queries.py's default shards. A column a query has already comes up again half of the time, and four of
+  ten are one LEFT JOIN with its ON and WHERE over the same three columns: `r LEFT JOIN t ON x = id AND id > a WHERE x = a` had lost
+  `x = id` since before November (F383), and no generator compared two columns after an outer join. It shows that bug within 100 queries.
+- `owners` (random-queries/owners.py): parent, child and grandchild by foreign keys with different owners, random grants, policies, views,
+  owner's-rights functions, functions with EXECUTE revoked in defaults, checks, indexes, trigger conditions and policies, maintenance,
+  a reader's own temporary tables and schema in front; the answer, an error's text and every row are compared after each step.
+- `collect.py <dir> again` / `gone`: the judge runs every open find on a new build, and found.md says what is gone.
 - `random-joins.py` and `random-queries.py` take `--ports <18.6's>,<the engine's>`. 18.6 itself crashes on some queries: they say so and go on.
   A seed or shard that compared less than half of its queries fails (exit status 1, `FAILS: only ..`): two servers that give nothing
   differ nowhere. On the farm such a turn is a find (`broke`), and `collect.py <dir> hours` counts them by machine.

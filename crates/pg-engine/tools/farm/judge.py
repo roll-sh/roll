@@ -7,7 +7,7 @@ On a machine that runs no shards: 18.6 and, a worker, the checked and the plain 
 stands alone (tables, settings, messages), is run on all three, and is then cut while 18.6 and the engine still differ in
 the same way. A line a find: the find's `key` (its place in the file), `again` (which builds still differ; none: it was the
 load), `ddl`, `msgs`, both answers, both plans. Finds not reached in time are left out. What takes too long (`slow`,
-`hang`) is run by itself after the others. FARM_DIR as for node.py; JUDGE_TMP (/tmp/judge) for data, JUDGE_PORT (6100) and the
+`hang`) is run by itself after the others. An entry of found.md (collect.py again) is only run, not cut. FARM_DIR as for node.py; JUDGE_TMP (/tmp/judge) for data, JUDGE_PORT (6100) and the
 2 x <workers> ports after it.
 """
 import json, os, random, re, sys, threading, time
@@ -61,7 +61,10 @@ def case(d):
         last = [[sql, bind.rsplit(" \\g", 1)[0].split()]] if bind else statements(sql)
         return [q.rstrip(";") for q in ddl], [d["settings"].rstrip(";"), *last], False
     if a == "policies":
-        return d["ddl"], d["history"], False
+        # (Its tables are in a schema of their own, and a script begins with RESET ALL.)
+        return d["ddl"], [q for q in d["ddl"] if q.startswith("SET search_path")] + d["history"], False
+    if a == "owners":
+        return d["ddl"], d["history"], True
     if a == "kept":
         # The tables carry what the seed's sessions before this one did, and the server's plans are as old as they are.
         r, msgs = random.Random(f"kept-{d['seed']}"), []
@@ -378,8 +381,36 @@ def sessions(d, port, plain, end):
     return dict(kind=[kind, ""], where=v[1], ddl=[], msgs=[f"s{i}: {q}" for i, q in steps], want=pg[0][-30:], got=en[0][-30:], again=again, tries=tried)
 
 
+def still(d, w, builds):
+    """Which builds still show an entry of found.md (collect.py again): its small case once more, twice where it's gone."""
+    if "sessions" in d:
+        rs = module("sessions_run", TOOLS + "/random-sessions/run.py")
+        ports, tag = {b: p for b, p in builds.items()}, f"j{w}a"
+        for p in (PG, *ports.values()):
+            rs.base(p, tag)
+        test = lambda b: rs.verdict(*rs.both(ports[b], tag, d["sessions"], d["order"], d["bucket"] in ("damage", "state")))[0] not in (None, "", "oracle")
+        return dict(again=[b for b in builds if test(b) or test(b)])
+    pg, again = Side(PG, f"j{w}"), []
+    try:
+        for b, port in builds.items():
+            en = Side(port, f"j{w}")
+            try:
+                test = lambda: differ(pg.script(d["ddl"], d["msgs"], d["changes"]), en.script(d["ddl"], d["msgs"], d["changes"]), d["ordered"])
+                if test() or test():
+                    again.append(b)
+            finally:
+                en.c and en.c.close()
+                en.admin(f"DROP DATABASE IF EXISTS {en.db} WITH (FORCE)")
+        return dict(again=again)
+    finally:
+        pg.c and pg.c.close()
+        pg.admin(f"DROP DATABASE IF EXISTS {pg.db} WITH (FORCE)")
+
+
 def one(d, w, end):
     a, builds = d["area"], {"checked": node.PG_PORT + 1 + 2 * w, "plain": node.PG_PORT + 2 + 2 * w}
+    if "entry" in d:
+        return still(d, w, builds)
     if d["bucket"] in ("died", "hang", "broke", "pg-died") and "sessions" not in d:
         return dict(again=None)
     if "sessions" in d:
