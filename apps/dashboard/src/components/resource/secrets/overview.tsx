@@ -15,7 +15,7 @@ import { One } from "./one";
 import { Side } from "./side";
 import { isWay, WayIn } from "./ways-in";
 
-export function Overview({ of, project, can, find }: Omit<PageProps, "card"> & { of: Project; find: RefObject<HTMLInputElement | null> }) {
+export function Overview({ of, whole = of, project, can, find }: Omit<PageProps, "card"> & { of: Project; /** What leaked is replaced in all of it, also while one preview is looked at. */ whole?: Project; find: RefObject<HTMLInputElement | null> }) {
   const { asked, go } = usePageAddress();
   /** The environment whose value is being typed. */
   const [edit, setEdit] = useState<string>();
@@ -35,7 +35,7 @@ export function Overview({ of, project, can, find }: Omit<PageProps, "card"> & {
   }, [go]);
   const s = of.secrets.find((s) => s.id === asked.item);
   const a = of.asks.value?.find((a) => askId(a) === asked.ask);
-  const folder = !asked.add && can.manage && asked.folder ? ["/", ...of.folders].find((f) => f === (asked.folder === "/" ? "/" : "/" + asked.folder)) : undefined;
+  const folder = !asked.add && can.manage && !of.reads && asked.folder ? ["/", ...of.folders].find((f) => f === (asked.folder === "/" ? "/" : "/" + asked.folder)) : undefined;
   const wide = can.anywhere.change && asked.everywhere && SECRET_KEY.test(asked.everywhere) ? asked.everywhere : undefined;
   const beside = asked.add && can.anywhere.change ? "add" : wide || s || a || folder ? "item" : "rest";
   /** The list's own: what's picked, or what's being typed over it. */
@@ -55,7 +55,7 @@ export function Overview({ of, project, can, find }: Omit<PageProps, "card"> & {
     return () => window.removeEventListener("keydown", key, true);
   }, [beside, close]);
 
-  const add = isWay(asked.add, can) ? <WayIn key={asked.add} way={asked.add} of={of} project={project} can={can} close={close} /> : <Add key={asked.folder} of={of} project={project} can={can} text={text} setText={setText} close={close} />;
+  const add = isWay(asked.add, can) ? <WayIn key={asked.add} way={asked.add} of={of} whole={whole} project={project} can={can} close={close} /> : <Add key={asked.folder} of={of} project={project} can={can} text={text} setText={setText} close={close} />;
   // Nothing here yet, and that's known: a folder that couldn't be read isn't an empty one.
   if (!of.secrets.length && !of.folders.length)
     return (
@@ -84,9 +84,9 @@ export function Overview({ of, project, can, find }: Omit<PageProps, "card"> & {
           {beside === "add" ? (
             add
           ) : wide ? (
-            <Everywhere key={wide} name={wide} of={of} project={project} back={s && (() => go({ everywhere: null }, true))} close={close} />
+            <Everywhere key={wide} name={wide} of={whole} project={project} back={s && (() => go({ everywhere: null }, true))} close={close} />
           ) : s ? (
-            <One key={s.id} of={of} project={project} can={can} s={s} editing={edit} edit={setEdit} close={close} />
+            <One key={s.id} of={of.within?.(s.path) ?? of} project={project} can={can} s={s} editing={edit} edit={setEdit} close={close} />
           ) : a ? (
             <AskView key={asked.ask} of={of} project={project} can={can} a={a} close={close} />
           ) : folder ? (

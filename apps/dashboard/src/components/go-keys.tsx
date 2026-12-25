@@ -1,3 +1,4 @@
+import { cardHref } from "@/components/resource/address";
 import { useNavigate, useLocation } from "@tanstack/react-router";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -17,7 +18,7 @@ const PLACES: { key: string; label: string; href: (project: string | null) => st
   { key: "n", label: "Inbox", href: () => "/dashboard/inbox" },
   { key: "a", label: "Connections", href: () => "/dashboard/access" },
   { key: "p", label: "The project's canvas", href: (p) => p && `/dashboard/projects/${p}` },
-  { key: "s", label: "The project's secrets", href: (p) => p && `/dashboard/projects/${p}/secrets` },
+  { key: "s", label: "The project's secrets", href: (p) => p && cardHref(p, "secrets") },
   { key: "v", label: "Previews", href: (p) => (p ? `/dashboard/projects/${p}/previews` : "/dashboard/previews") },
   { key: "l", label: "The project's logs", href: (p) => p && `/dashboard/projects/${p}/logs` },
   { key: "m", label: "The project's metrics", href: (p) => p && `/dashboard/projects/${p}/metrics` },

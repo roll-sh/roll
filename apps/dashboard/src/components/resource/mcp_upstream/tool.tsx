@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
 import { Check } from "lucide-react";
 import { Switch } from "@/components/agents/ui/switch";
-import { actionOf, constraintsField, constraintsText, definitionText, diffLines, needsAcknowledgement, NO_CURATION, rowKey, seen, stricterThan, type ReviewRow, type ToolAction } from "@/lib/mcp-gateway-api";
+import { actionOf, constraintsField, constraintsText, definitionText, diffLines, needsAcknowledgement, NO_CURATION, refusedRow, rowKey, seen, stricterThan, type ReviewRow, type ToolAction } from "@/lib/mcp-gateway-api";
 import { usePageAddress } from "../address";
 import { Beside } from "../beside";
 import { useOpenCard } from "../open";
@@ -27,6 +27,8 @@ export function Tool({ row }: { row: ReviewRow }) {
   const wait = busy === key;
   const decide = row.state === "new" || (row.state === "changed" && (undecided(row) || manages));
   const read = needsAcknowledgement(row);
+  /** It was allowed with what roll found in it: still said, to whoever comes later too. */
+  const known = row.state === "offered" && !refusedRow(row);
   // What the server says it does, as it is now: an admin may have it count as more.
   const its = row.state === "changed" && row.kind === "tool" ? actionOf(row.now) : row.pinnedAction;
   return (
@@ -61,9 +63,9 @@ export function Tool({ row }: { row: ReviewRow }) {
             </dl>
           </>
         )}
-        {!!row.findings?.length && (row.state !== "offered" || unusable(row)) && (
-          <div className="mu-found">
-            <h3>Look at this first</h3>
+        {!!row.findings?.length && (
+          <div className="mu-found" data-known={known || undefined}>
+            <h3>{known ? "What roll found in it" : "Look at this first"}</h3>
             <ul>
               {row.findings.map((f, i) => (
                 <li key={i}>

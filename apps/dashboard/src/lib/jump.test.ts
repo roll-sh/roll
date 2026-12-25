@@ -5,6 +5,7 @@ import type { ResourceView } from "./workspace-resources";
 
 const project = { id: "prj_1", name: "shop", description: "", icon: null, created_at: 0, resources: [{ kind: "redis", ref: "db_1", x: 0, y: 0, added_at: 0 }] } as WorkspaceProject;
 const card = "/dashboard/projects/prj_1?card=redis:db_1";
+const secrets = "/dashboard/projects/prj_1?card=secrets";
 const cache = { kind: "redis", ref: "db_1", name: "shop-cache", href: "/dashboard/redis/db_1" } as ResourceView;
 
 it("⌘K finds a project, its secrets, a resource and a page by the start of any word", () => {
@@ -12,7 +13,7 @@ it("⌘K finds a project, its secrets, a resource and a page by the start of any
   const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : "action" in j ? `action:${j.action}` : j.id));
 
   expect(hrefs("shop")[0]).toBe("/dashboard/projects/prj_1");
-  expect(hrefs("shop sec")).toEqual(["/dashboard/projects/prj_1/secrets"]);
+  expect(hrefs("shop sec")).toEqual([secrets]);
   expect(hrefs("cache")[0]).toBe(card);
   expect(hrefs("cache settings")).toEqual([`${card}&place=settings`]);
   expect(findJumps(targets, "cache")[0].hint).toBe("Redis · shop");
@@ -39,7 +40,7 @@ it("⌘K finds a project's own pages and the shell's actions, and a project's na
   const targets = jumpTargets([withApp], new Map([["redis:db_1", cache]]), everything);
   const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : "action" in j ? `action:${j.action}` : j.id));
 
-  expect(hrefs("shop").slice(0, 3)).toEqual(["/dashboard/projects/prj_1", "/dashboard/projects/prj_1/secrets", card]);
+  expect(hrefs("shop").slice(0, 3)).toEqual(["/dashboard/projects/prj_1", secrets, card]);
   expect(hrefs("shop logs")).toEqual(["/dashboard/projects/prj_1/logs", "/dashboard/projects/prj_1?place=settings&item=logs"]);
   expect(hrefs("previews")).toEqual(["/dashboard/previews", "/dashboard/projects/prj_1/previews"]);
   expect(hrefs("settings")).toEqual(["action:agent-settings", "/dashboard/projects/prj_1?place=settings", `${card}&place=settings`]);
@@ -53,9 +54,9 @@ it("⌘K finds a project's environments by the names last seen, after the projec
   const targets = jumpTargets([project], new Map([["redis:db_1", cache]]), new Set(["redis"]), envs);
   const hrefs = (q: string) => findJumps(targets, q).map((j) => ("href" in j ? j.href : "action" in j ? `action:${j.action}` : j.id));
 
-  expect(hrefs("production")).toEqual(["/dashboard/projects/prj_1/secrets?env=production"]);
-  expect(hrefs("shop stag")).toEqual(["/dashboard/projects/prj_1/secrets?env=staging"]);
-  expect(hrefs("shop").slice(0, 3)).toEqual(["/dashboard/projects/prj_1", "/dashboard/projects/prj_1/secrets", card]);
+  expect(hrefs("production")).toEqual([`${secrets}&env=production`]);
+  expect(hrefs("shop stag")).toEqual([`${secrets}&env=staging`]);
+  expect(hrefs("shop").slice(0, 3)).toEqual(["/dashboard/projects/prj_1", secrets, card]);
   // None seen yet: nothing listed (⌘K fetches nothing to search).
   expect(findJumps(jumpTargets([project], new Map(), new Set()), "production")).toEqual([]);
 });
@@ -85,9 +86,9 @@ it("⌘K finds a page by other words it's known by", () => {
 
 it("⌘K has no page of what this rolld doesn't run, and none about apps for a project without one", () => {
   const paths = (p: WorkspaceProject, kinds: Set<ResourceView["kind"]>) => jumpTargets([p], new Map(), kinds).flatMap((j) => ("href" in j && j.href.startsWith("/dashboard/projects/prj_1") ? [j.href.slice(25)] : []));
-  const always = ["", "/secrets", "/members", "?place=settings"];
+  const always = ["", "?card=secrets", "/members", "?place=settings"];
   expect(paths(withApp, new Set(["redis"]))).toEqual(always);
-  expect(paths(project, everything)).toEqual(["", "/secrets", "/previews", "/members", "?place=settings"]);
+  expect(paths(project, everything)).toEqual(["", "?card=secrets", "/previews", "/members", "?place=settings"]);
 });
 
 /** ⌘K reaches an organisation (Linear's Switch workspace): its page, settings, members and billing

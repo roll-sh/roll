@@ -27,8 +27,8 @@ export function Side({ of, project, can, pick }: Pick<PageProps, "project" | "ca
     <div className="sk-rest">
       <Asks of={of} project={project} />
       <ToFix of={of} project={project} can={can} pick={pick} />
-      {can.manage && <Unlinked of={of} project={project} />}
-      {of.envs.some((e) => of.opens(e.slug)) && <Yours />}
+      {can.manage && !of.reads && <Unlinked of={of} project={project} />}
+      {of.envs.some((e) => of.opens(e.slug)) && <Yours of={of} />}
     </div>
   );
 }
@@ -239,9 +239,11 @@ export function Unlinked({ of, project, title = "Not linked yet" }: { of: Projec
   );
 }
 
-function Yours() {
+function Yours({ of }: { of: Project }) {
   const { asked } = usePageAddress();
-  const line = `roll run ${asked.env ? `-e ${asked.env} ` : ""}-- npm start`;
+  // It's copied into a terminal, and anybody can write an address: only an environment that's here gets in.
+  const env = of.envs.find((e) => e.slug === asked.env)?.slug;
+  const line = `roll run ${env ? `-e ${env} ` : ""}-- npm start`;
   return (
     <section>
       <h2>On your machine</h2>

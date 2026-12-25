@@ -19,7 +19,7 @@ type Tick = (id: string, through: boolean) => void;
 
 const DAY = 86_400_000;
 /** One value as a bar over the environments that share it; a gap where there's none. */
-function Bar({ s, run: { envs, cell }, all, may, came, pick }: { s: Secret; run: Run; all: number; may: Project["may"]; came: Came; /** Not while several are being picked: then a click anywhere in the row picks it. */ pick?: Pick }) {
+function Bar({ s, run: { envs, cell }, all, may, came, pick, reads }: { s: Secret; reads?: string; run: Run; all: number; may: Project["may"]; came: Came; /** Not while several are being picked: then a click anywhere in the row picks it. */ pick?: Pick }) {
   const where = listed(envs.map((e) => e.name));
   const style = { gridColumn: "span " + envs.length };
   if (cell === undefined)
@@ -29,7 +29,7 @@ function Bar({ s, run: { envs, cell }, all, may, came, pick }: { s: Secret; run:
       </span>
     );
   if (!cell) {
-    const word = s.required ? "Missing" : "Not set";
+    const word = reads ? `${reads}'s` : s.required ? "Missing" : "Not set";
     const to = envs.filter((e) => may(e.slug));
     return (
       <button
@@ -37,7 +37,7 @@ function Bar({ s, run: { envs, cell }, all, may, came, pick }: { s: Secret; run:
         style={style}
         data-bad={s.required || undefined}
         disabled={!to.length}
-        title={to.length && pick ? `Add it in ${listed(to.map((e) => e.name))}` : `${word} in ${where}`}
+        title={to.length && pick ? `${reads ? "Give it its own" : "Add it"} in ${listed(to.map((e) => e.name))}` : `${word} in ${where}`}
         onClick={(e) => {
           if (!pick) return;
           e.stopPropagation();
@@ -76,7 +76,7 @@ function Bar({ s, run: { envs, cell }, all, may, came, pick }: { s: Secret; run:
   );
 }
 
-const Row = memo(function Row({ s, envs, depth = 0, folder, open, may, came, pick, on, choosing, tick }: { s: Secret; envs: readonly Environment[]; depth?: number; /** Its folder is named too: the row isn't under it. */ folder?: boolean; open: boolean; may: Project["may"]; came: Came; pick: Pick; on: boolean; choosing: boolean; /** Nothing can be done with several, so none is picked. */ tick?: Tick }) {
+const Row = memo(function Row({ s, envs, reads, depth = 0, folder, open, may, came, pick, on, choosing, tick }: { s: Secret; envs: readonly Environment[]; reads?: string; depth?: number; /** Its folder is named too: the row isn't under it. */ folder?: boolean; open: boolean; may: Project["may"]; came: Came; pick: Pick; on: boolean; choosing: boolean; /** Nothing can be done with several, so none is picked. */ tick?: Tick }) {
   const last = lastChange(s, envs);
   const by = useWho();
   const mine = envs.filter((e) => s.cells[e.slug]?.personal);
@@ -103,7 +103,7 @@ const Row = memo(function Row({ s, envs, depth = 0, folder, open, may, came, pic
         </button>
       </span>
       {runs(s, envs).map((run) => (
-        <Bar key={run.envs[0].slug} s={s} run={run} all={envs.length} may={may} came={came} pick={choosing ? undefined : pick} />
+        <Bar key={run.envs[0].slug} s={s} reads={reads} run={run} all={envs.length} may={may} came={came} pick={choosing ? undefined : pick} />
       ))}
       <span role="cell" className="sk-last" title={last && `Changed in ${last.envs}${last.by ? ` by ${by(last.by)}` : ""}, ${new Date(last.at).toLocaleString()}`}>
         {last && when(last.at)}
@@ -135,7 +135,7 @@ function branches(folders: readonly string[], secrets: readonly Secret[], envs: 
 }
 const above = (path: string) => path.split("/").slice(1, -1).map((_, i, parts) => "/" + parts.slice(0, i + 1).join("/"));
 
-const filters = { gaps: "Not everywhere", unread: "Not used in 90 days", differs: "Not the same everywhere" };
+const filters = { own: "Its own", gaps: "Not everywhere", unread: "Not used in 90 days", differs: "Not the same everywhere" };
 type Only = keyof typeof filters;
 const none: readonly string[] = [];
 
@@ -148,9 +148,11 @@ export function List({ room, find, pick, escape }: { room: Room; find: RefObject
   const { asked, go } = usePageAddress();
   const came = useCame(project.id, secrets);
   const [query, setQuery] = useState("");
-  const [filter, setOnly] = useState<Only>();
+  // A preview has a few of its own among everything it reads.
+  const [filter, setOnly] = useState<Only | undefined>(of.reads && "own");
   // Which ones aren't everywhere is only said once all of them are known.
   const only = half ? undefined : filter;
+  const first: Only = of.reads ? "own" : "gaps";
   const [ids, setIds] = useState(none);
   const [choosing, choose] = useState(false);
   const [bar, setBar] = useState<{ what: "folder" | "download"; at: string }>();
@@ -163,14 +165,16 @@ export function List({ room, find, pick, escape }: { room: Room; find: RefObject
   const found = useMemo((): Record<Only, Secret[]> => {
     const unused = new Set((of.health.value ?? []).filter((f) => f.issue === "unread" && !f.dismissed).map((f) => (f.path === "/" ? "" : f.path) + "/" + f.key));
     return {
+      own: of.reads ? secrets.filter((s) => envs.some((e) => s.cells[e.slug])) : [],
       gaps: envs.length > 1 ? secrets.filter((s) => lacks(s, envs)) : [],
       unread: secrets.filter((s) => unused.has(s.id)),
       differs: secrets.filter((s) => runs(s, envs.filter((e) => of.opens(e.slug) && s.cells[e.slug])).length > 1),
     };
-  }, [secrets, envs, of.health.value, of.opens]);
+  }, [secrets, envs, of.reads, of.health.value, of.opens]);
   const shown = useMemo(() => {
     const words = text.split(/\s+/);
-    return (only ? found[only] : secrets).filter((s) => words.every((w) => s.id.toLowerCase().includes(w)));
+    // Whoever types a name looks for it among all of them.
+    return (only && !(only === "own" && text) ? found[only] : secrets).filter((s) => words.every((w) => s.id.toLowerCase().includes(w)));
   }, [only, found, secrets, text]);
   const tree = useMemo(() => branches(folders, secrets, envs), [folders, secrets, envs]);
   const picked = useMemo(() => new Set(ids), [ids]);
@@ -227,7 +231,7 @@ export function List({ room, find, pick, escape }: { room: Room; find: RefObject
   useEffect(() => {
     if (wanted) wanted.split(",").forEach((f) => read(f));
   }, [wanted, read]);
-  const row = (s: Secret, depth = 0, folder = false) => <Row key={s.id} s={s} envs={envs} depth={depth} folder={folder} open={open === s.id} may={of.may} came={came} pick={pick} on={picked.has(s.id)} choosing={choosing} tick={may || reads ? tick : undefined} />;
+  const row = (s: Secret, depth = 0, folder = false) => <Row key={s.id} s={s} envs={envs} reads={of.reads?.name} depth={depth} folder={folder} open={open === s.id} may={of.may} came={came} pick={pick} on={picked.has(s.id)} choosing={choosing} tick={may || reads ? tick : undefined} />;
 
   // Up and down go through the list, and what's beside it follows.
   const keys = (e: KeyboardEvent) => {
@@ -289,9 +293,9 @@ export function List({ room, find, pick, escape }: { room: Room; find: RefObject
               <kbd>/</kbd>
             )}
           </label>
-          {!half && (found.gaps.length > 0 || only) && (
-            <button className="sk-button" aria-pressed={!!only} onClick={() => setOnly(only ? undefined : "gaps")}>
-              {filters[only ?? "gaps"]} {only && only !== "gaps" ? <X aria-label="Show all" /> : <small>{found.gaps.length}</small>}
+          {!half && (found[first].length > 0 || only) && (
+            <button className="sk-button" aria-pressed={!!only} onClick={() => setOnly(only ? undefined : first)}>
+              {filters[only ?? first]} {only && only !== first ? <X aria-label="Show all" /> : <small>{found[first].length}</small>}
             </button>
           )}
           <span className="sk-end" />
@@ -306,7 +310,7 @@ export function List({ room, find, pick, escape }: { room: Room; find: RefObject
               <Ellipsis />
             </MenuTrigger>
             <MenuPopup align="end">
-              {!half && (Object.keys(filters) as Only[]).map((f) => (
+              {!half && (Object.keys(filters) as Only[]).filter((f) => (f === "own") === !!of.reads).map((f) => (
                 <MenuCheckboxItem key={f} checked={only === f} disabled={!found[f].length && only !== f} onCheckedChange={(on) => setOnly(on ? f : undefined)}>
                   {filters[f]}
                 </MenuCheckboxItem>
@@ -315,7 +319,7 @@ export function List({ room, find, pick, escape }: { room: Room; find: RefObject
               {(may || reads) && <MenuItem onClick={() => choose(true)}>Pick several</MenuItem>}
               {may && <MenuItem onClick={() => ask("folder", "/")}>New folder</MenuItem>}
               {reads && <MenuItem onClick={() => ask("download", "/")}>Download</MenuItem>}
-              {room.can.manage && <MenuItem onClick={() => go({ folder: "/", item: null, add: null, ask: null })}>Approval and sharing</MenuItem>}
+              {room.can.manage && !of.reads && <MenuItem onClick={() => go({ folder: "/", item: null, add: null, ask: null })}>Approval and sharing</MenuItem>}
               {envs.length > 1 && !half && <MenuItem onClick={() => go({ place: "compare" })}>Compare environments</MenuItem>}
             </MenuPopup>
           </Menu>
@@ -396,7 +400,7 @@ export function List({ room, find, pick, escape }: { room: Room; find: RefObject
             {half && <p className="sk-none">Not every folder was read. Open one to see what's in it, or type a name.</p>}
           </>
         )}
-        {text ? <InOthers query={query} of={of} project={project.id} none={!shown.length} /> : searching && !shown.length && <p className="sk-none">Nothing matches</p>}
+        {text ? <InOthers query={query} of={of} project={project.id} none={!shown.length} /> : searching && !shown.length && <p className="sk-none">{only === "own" ? `Nothing of its own. It reads everything from ${of.reads?.name}` : "Nothing matches"}</p>}
       </div>
     </section>
   );

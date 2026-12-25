@@ -79,9 +79,6 @@ const ON_DEMAND = [Add, AccessOf, ResourcePages, MakePopup, NewServiceSheet, New
 
 export type ProjectTab = "canvas" | "previews" | "logs" | "metrics" | "members";
 
-/** The secrets editor: most of a page's code, loaded when its card is first opened. */
-const SecretsCanvasPanel = onDemand(() => import("../secrets/canvas-panel").then((m) => m.SecretsCanvasPanel));
-
 type ToDoNow = typeof import("../resource/secrets/syncs").toDoNow;
 /** How the Secrets page counts what's wrong; its code comes with the page's. */
 const counting = () => import("../resource/secrets/syncs").then((m) => m.toDoNow);
@@ -295,8 +292,6 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   // project's canvas stays the list of what it could run.
   const secrets = useSecretsSummary(project.id);
   const [spot, setSpot] = useState(() => secretsSpot(project.id));
-  /** What the secrets panel opens on (an environment, the add form or the paste dialog); `n` makes each opening a new one. */
-  const [secretsAt, setSecretsAt] = useState<{ search: Search; n: number }>({ search: {}, n: 0 });
   const held = secrets.summary?.envs.reduce((n, e) => n + e.secrets, 0) ?? 0;
   const showSecrets = stands && !!secrets.summary && (held > 0 || resourceCards.length > 0 || askedCard === SECRETS);
   const secretsXY = useMemo(() => project.secrets_at ?? spot ?? secretsBeside(resourceCards), [project.secrets_at, spot, resourceCards]);
@@ -490,12 +485,10 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   if (promote.open && !asksPromote) setAsksPromote(true);
   // Another project's, or none.
   useEffect(() => () => (closeEnvironment(), closePromote()), [project.id]);
-  /** Opens the secrets, on an environment (`env`) or with the form to add one up (`add`): their page, or the editor beside the canvas. */
+  /** Opens the secrets, on an environment (`env`) or with the form to add one up (`add`). */
   const openSecrets = (search: Search = {}) => {
     only();
-    if (opensPage(SECRETS)) return address.open(SECRETS, search.add === "secret" ? { ...search, add: "one" } : search);
-    setSecretsAt((s) => ({ search, n: s.n + 1 }));
-    setSelected(SECRETS);
+    address.open(SECRETS, search.add === "secret" ? { ...search, add: "one" } : search);
   };
   const writesSecrets = !!secrets.summary && [undefined, ...secrets.summary.envs.map((e) => e.slug)].some((env) => may.on(SECRETS, "write", env));
   const addSecret = writesSecrets ? () => openSecrets({ add: "secret" }) : undefined;
@@ -589,7 +582,6 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     setAsking(null);
     if (current?.type === "staged") setSelected(null);
   };
-  const secretsOpen = canvas && current?.type === "secrets";
   const reveal = (key: string) => setSeen((was) => ({ key, n: (was?.n ?? 0) + 1 }));
   /** It was made, and rolld couldn't put it in the project: its card says why, and puts it here when that's pressed. */
   const outside = (kind: ResourceKind, ref: string, made: { name: string }, at: Spot) => {
@@ -653,7 +645,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     },
   };
   // What exists opens in the side sheet; what's still to be made, in the popup.
-  const sheetOpen = canvas && !!current && current.type !== "staged";
+  const sheetOpen = canvas && current?.type === "placed";
   const toMake = useMemo<Making | null>(() => {
     if (!canvas) return null;
     if (asking || current?.type !== "staged") return asking;
@@ -661,7 +653,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     return { what: "staged", staged, linked: staged.link && ws.inventory.get(`service:${staged.link.service}`)?.name };
   }, [canvas, asking, current, ws.inventory]);
   const popup = useKept(toMake);
-  const sheet = sheetOpen ? (secretsOpen ? 760 : 340) + 16 : 0;
+  const sheet = sheetOpen ? 340 + 16 : 0;
   const covered = Math.max(sheet, news ? COLUMN : 0);
 
   /** What stands beside the canvas is under whatever is open over it. */
@@ -756,8 +748,6 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
     setNote(undefined);
     if (key === SECRETS) {
       if (more?.place) return address.open(SECRETS, { place: more.place });
-      // Its editor keeps where it is when its card is clicked again.
-      if (!more?.env && !more?.add && !opensPage(SECRETS) && selected === SECRETS) return;
       return openSecrets(more?.add ? { add: "secret" } : more?.env ? { env: more.env } : {});
     }
     only();
@@ -986,7 +976,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
             </Suspense>
           )}
           {over && <div className="pointer-events-none absolute inset-2 z-40 grid place-items-center rounded-xl border-[1.5px] border-dashed border-accent text-[13px] text-accent">Drop it to add it</div>}
-          <Inspector open={sheetOpen} wide={secretsOpen} onClose={closeSheet}>
+          <Inspector open={sheetOpen} onClose={closeSheet}>
             {current?.type === "placed" ? (
               <ResourceSheet
                 key={current.key}
@@ -1008,10 +998,6 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
                     : undefined
                 }
               />
-            ) : secretsOpen ? (
-              <Suspense fallback={<div aria-busy="true" className="skeleton-in p-4"><SkeletonList rows={5} tile={false} /></div>}>
-                <SecretsCanvasPanel key={secretsAt.n} project={project} initial={secretsAt.search} onClose={closeSheet} onWrite={secrets.reload} />
-              </Suspense>
             ) : null}
           </Inspector>
         </div>

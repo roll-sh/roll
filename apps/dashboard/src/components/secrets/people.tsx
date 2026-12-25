@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { accountsApi, useSession, type User } from "@/lib/accounts-api";
 import { secretsApi } from "@/lib/secrets-api";
-import { actorLabel, directory, type Directory } from "@/lib/secrets-people";
+import { directory, type Directory } from "@/lib/secrets-people";
 import { workspaceApi, type Member } from "@/lib/workspace-api";
 import type { PickerOption } from "../agents/ui/picker";
 
@@ -50,12 +50,6 @@ export function usePeople(): { dir: Directory | null; me?: string } {
   const user = scope?.user;
   const dir = useMemo(() => (got ? directory(got.members, got.users, got.tokens, user) : null), [got, user]);
   return { dir, me: user?.id };
-}
-
-/** An actor's name (the id on hover). */
-export function useActorLabel(who: string) {
-  const { dir, me } = usePeople();
-  return actorLabel(who, dir, me);
 }
 
 /** Picker rows for actors: the operator, then the project's people, then its tokens. */

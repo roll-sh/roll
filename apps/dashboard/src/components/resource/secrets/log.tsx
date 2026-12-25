@@ -27,6 +27,8 @@ import { brokenSays } from "./reason";
 import { fromWhere, hasMoved, listed, many, upper } from "./words";
 
 const PAGE = 100;
+/** A kind is looked for among the lines here (`Rows`), so more of them are read at once. */
+const PAGE_OF_KIND = 500;
 const DAY = 86_400_000;
 const times = { "": "Any time", "1": "Last day", "7": "Last 7 days", "30": "Last 30 days" } as const;
 type Time = keyof typeof times;
@@ -40,7 +42,7 @@ export function Log({ of, project, can }: Room) {
   const cut = asked.item?.lastIndexOf("/") ?? -1;
   const item = asked.item ? { path: asked.item.slice(0, cut) || "/", key: asked.item.slice(cut + 1) } : undefined;
   const env = of.envs.find((e) => e.slug === asked.env)?.slug;
-  const filter: AuditFilter = { env, key: item?.key, actor: asked.who, action: kind && kinds[kind][1] };
+  const filter: AuditFilter = { env, key: item?.key, actor: asked.who };
   const whose = useWhose(of, project, can);
   const narrowed = !!(kind || time || item || env || asked.who);
   return (
@@ -51,10 +53,10 @@ export function Log({ of, project, can }: Room) {
         <Picker className="sk-by" label="Secret" placeholder="Any secret" searchPlaceholder="Find a secret" options={of.secrets.map((s) => ({ id: s.id, label: s.key, ...(s.path !== "/" && { hint: s.path.slice(1) }) }))} value={asked.item ?? null} clearable onChange={(item) => go({ item })} />
         <Pick label="Environment" value={env ?? ""} options={[["", "Everywhere"], ...of.envs.map((e) => [e.slug, e.name] as const)]} onChange={(e) => go({ env: e || null })} />
         <Pick<Time> label="When" value={time} options={Object.entries(times) as [Time, string][]} onChange={(since) => go({ since: since || null })} />
-        <Take of={of} project={project} filter={filter} time={time} />
+        <Take of={of} project={project} filter={filter} time={time} every={!!kind} />
       </Firsts>
       <Whole project={project.id} />
-      <Rows key={JSON.stringify([filter, time])} room={{ of, project, can }} filter={filter} time={time} path={item?.path} clear={narrowed ? () => go({ show: null, who: null, item: null, env: null, since: null }, true) : undefined} />
+      <Rows key={JSON.stringify([filter, time, kind])} room={{ of, project, can }} filter={filter} kind={kind} time={time} path={item?.path} clear={narrowed ? () => go({ show: null, who: null, item: null, env: null, since: null }, true) : undefined} />
     </div>
   );
 }
@@ -80,12 +82,12 @@ function useWhose(of: Project, project: PageProps["project"], can: PageProps["ca
 }
 
 /** The rows of these filters as a file, for whoever has to keep them. */
-function Take({ of, project, filter, time }: { of: Project; project: PageProps["project"]; filter: AuditFilter; time: Time }) {
+function Take({ of, project, filter, time, every }: { of: Project; project: PageProps["project"]; filter: AuditFilter; time: Time; /** One kind is looked at, and the file has them all. */ every: boolean }) {
   const api = useApi(project.id);
   const save = async (format: "csv" | "jsonl") => {
     try {
       saveText(`${project.name}-secrets-activity.${format}`, await api.auditText({ ...filter, since: sinceOf(time) }, format), format === "csv" ? "text/csv" : "application/x-ndjson");
-      showNotice({ text: "Downloaded what's listed here, up to 10,000 lines" });
+      showNotice({ text: every ? "Downloaded up to 10,000 lines, of every kind" : "Downloaded what's listed here, up to 10,000 lines" });
     } catch (e) {
       noticeFailed("Couldn't download it", e);
     }
@@ -117,11 +119,12 @@ function Whole({ project }: { project: string }) {
   );
 }
 
-type RowsProps = { room: Room; filter: AuditFilter; time: Time; path?: string; clear?: () => void };
-function Rows({ room, filter, time, path, clear }: RowsProps) {
+type RowsProps = { room: Room; filter: AuditFilter; time: Time; kind?: Kind; path?: string; clear?: () => void };
+function Rows({ room, filter, time, kind, path, clear }: RowsProps) {
   const { project, of } = room;
-  const ask = (more: AuditFilter) => read<AuditEntry[]>(auditPath(project.id) + qs({ ...filter, since: sinceOf(time), limit: PAGE, digests: false, ...more }));
-  const first = useKnown<AuditEntry[]>(`${auditPath(project.id)}${qs({ ...filter })}#${time}`, { every: 30_000, read: () => ask({}) });
+  const page = kind ? PAGE_OF_KIND : PAGE;
+  const ask = (more: AuditFilter) => read<AuditEntry[]>(auditPath(project.id) + qs({ ...filter, since: sinceOf(time), limit: page, digests: false, ...more }));
+  const first = useKnown<AuditEntry[]>(`${auditPath(project.id)}${qs({ ...filter, limit: page })}#${time}`, { every: 30_000, read: () => ask({}) });
   const [older, setOlder] = useState<{ rows: AuditEntry[]; end?: boolean; wrong?: Error; busy?: boolean }>({ rows: [] });
   // What was read stays when newer lines push it off the first page.
   const seen = useRef<AuditEntry[]>([]);
@@ -131,17 +134,20 @@ function Rows({ room, filter, time, path, clear }: RowsProps) {
     const known = new Set(now.map((r) => r.id));
     const kept = seen.current.filter((r) => !known.has(r.id));
     // More came at once than one page holds: what's between isn't known, so it starts over.
-    const gap = kept.length === seen.current.length && now.length === PAGE && kept.length > 0 && now.at(-1)!.id > kept[0].id + 1;
+    const gap = kept.length === seen.current.length && now.length === page && kept.length > 0 && now.at(-1)!.id > kept[0].id + 1;
     seen.current = gap ? now : [...now, ...kept, ...older.rows.filter((r) => !known.has(r.id) && !kept.some((k) => k.id === r.id))].sort((a, b) => b.id - a.id);
     return seen.current;
   }, [first.value, older.rows]);
-  const rows = useMemo(() => folded((all ?? []).filter((r) => !path || r.path === path || r.path === null || (!!seqOf(r) && path.startsWith(r.path!)))), [all, path]);
-  const end = older.end ?? (first.value ? first.value.length < PAGE : false);
+  const rows = useMemo(() => {
+    const starts = kind && kinds[kind][1].split(",");
+    return folded((all ?? []).filter((r) => (!starts || starts.some((s) => r.action.startsWith(s))) && (!path || r.path === path || r.path === null || (!!seqOf(r) && path.startsWith(r.path!)))));
+  }, [all, kind, path]);
+  const end = older.end ?? (first.value ? first.value.length < page : false);
   const before = async () => {
     setOlder((o) => ({ ...o, busy: true, wrong: undefined }));
     try {
       const next = await ask({ before: all!.at(-1)!.id });
-      setOlder({ rows: next, end: next.length < PAGE });
+      setOlder({ rows: next, end: next.length < page });
     } catch (e) {
       setOlder((o) => ({ ...o, busy: false, wrong: e as Error }));
     }
@@ -176,6 +182,7 @@ function Rows({ room, filter, time, path, clear }: RowsProps) {
           );
         })}
       </ol>
+      {!rows.length && <p className="sk-none">Nothing like that in the last {many(all.length, "line")}</p>}
       {older.wrong && <Unread what="what came before" error={older.wrong} again={before} />}
       {!end && !older.wrong && (
         <button className="sk-button sk-outline sk-before" disabled={older.busy} onClick={() => void before()}>

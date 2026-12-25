@@ -1340,7 +1340,8 @@ shares. Bootstrap tokens over HTTP:
 `crates/rolld/tests/secrets.rs` (with the machines list and an admin's revoke);
 `a_revoked_machine_holds_its_place_until_its_credential_would_have_ended` in
 `crates/roll-secrets/tests/api.rs` (the cap, then forgetting the ended ones); the dashboard's
-bootstrap token, shown once, in `apps/dashboard/src/components/secrets/secrets-bootstrap.test.tsx`; their chains in roll-access:
+line for one server, given once, in
+`apps/dashboard/src/components/resource/secrets/let-in.test.tsx`; their chains in roll-access:
 `a_spent_bootstrap_token_or_machine_credential_ends_its_chain` in `crates/roll-access/tests/access.rs`.
 ## Customer-managed keys
 A project's data key can be wrapped once more by a KMS key in the customer's own AWS account, as
@@ -11044,12 +11045,8 @@ webhooks, with a `project` argument; docs/mcp.md, "Events"). It answers
 answers `{events: [], next}` at the head, for a follower that starts from now. `limit` is 1–500
 (default 100).
 
-The dashboard's Events tab (`components/secrets/events.tsx`, `lib/secrets-events.ts`) is a person's
-view of it. It opens at `?latest=1` and polls after that `next` every 5 s while it's in view,
-following each `next` as answered. The feed only reads forward, so the tab goes back by windows of
-chain rows before the oldest row it holds: `after=hi-w` up to `hi`. A window of 500 rows or fewer is
-answered whole. A wider one whose `next` falls short of `hi` is narrowed and read again, so no
-events are skipped. The kind chips and the environment filter are `kinds=` and `environment=`.
+The dashboard doesn't follow the feed: Activity on a project's Secrets page reads the audit log
+(`components/resource/secrets/log.tsx`), which has the reads too.
 
 **The cursor.** An event is an audit row that carries one (`audit.event`, `audit.event_data`), so
 `seq` is the row's number in the project's chain ("Tamper evidence"): taken from `audit_heads` in
@@ -11075,9 +11072,9 @@ else the whole project, since they're told as themselves and not as the token), 
 `{email: "own"}`. Mail goes to their own account's address, never to one anyone names (roll
 accounts' mailer, as roll apps' notifications). A Slack or Discord channel goes through one of roll
 code's chat installs (docs/code/chatops.md), and only an install of the person's own roll code
-owner: the person manages it, so they're one chat ops lets drive roll from it. The dashboard's
-Events tab has a "Notify me" menu (`components/secrets/notify.tsx`, `lib/secrets-notify.ts`): the
-kind chips and environment, starting from the tab's filter, then a channel. It lists the person's
+owner: the person manages it, so they're one chat ops lets drive roll from it. The dashboard
+has it under Settings, "Tell somebody" (`components/resource/secrets/settings-told.tsx`,
+`lib/secrets-notify.ts`): what happens, in which environment, and who is told. It lists the person's
 subscriptions, or the project's for its admins, each removable. `GET …/notifications` lists the
 caller's own (every one in the project for an admin of it), and `DELETE …/notifications/{id}`
 removes one of theirs (an admin, any). Creating and removing one is in the audit log.

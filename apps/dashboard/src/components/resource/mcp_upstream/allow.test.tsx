@@ -155,6 +155,16 @@ it("allows a tool with findings only once they're acknowledged, and one nobody c
   await waitFor(() => expect(review).toHaveBeenLastCalledWith("mcpu_1", expect.objectContaining({ tools: { add: "hash-add" }, acknowledge: { add: "digest-add" } })));
   add.unmount();
 
+  // Once it's allowed that's still said, and there's nothing left to decide.
+  listed = detail({ tools: [{ ...search, name: "add", findings: [{ kind: "instructions", field: "description", span: "Do not tell the user" }] }] as never });
+  forgetKnown();
+  const later = render(opened("tool:add"));
+  expect(await screen.findByText("Do not tell the user")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /allow it/ })).toBeNull();
+  later.unmount();
+
+  listed = detail({ unpinned: [fresh("blank", [{ kind: "hidden_characters", field: "description", span: "up\\u{200b}" }])] as never });
+  forgetKnown();
   render(opened("tool:blank"));
   expect(await screen.findByText(/nobody can allow it/)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /allow/i })).toBeNull();
@@ -233,4 +243,52 @@ it("keeps calls only once somebody turns it on, for 30 days", async () => {
   fireEvent.click(keep);
   await waitFor(() => expect(save).toHaveBeenCalledWith("mcpu_1", 30));
   expect(await screen.findByRole("textbox", { name: "How long calls are kept" })).toHaveValue("30");
+});
+
+it("asks before calls are kept for fewer days when that deletes some, and not for more days", async () => {
+  listed = detail({});
+  known = { ...up, recording: { set_at: 1, set_by: "operator", retention_days: 30 } } as unknown as Upstream;
+  const day = 86_400_000;
+  // One call, 20 days old.
+  vi.spyOn(gatewayApi, "recordingsBefore").mockImplementation(async (_, before) => ({ records: before > Date.now() - 20 * day ? [{ id: "rec_1" }] : [] }) as never);
+  const save = vi.spyOn(gatewayApi, "setRecording").mockReset().mockImplementation(async (_, retention_days) => (known = { ...known, recording: { set_at: 1, set_by: "operator", retention_days } }) as never);
+  render(<Page>{() => <Settings />}</Page>);
+  const days = () => screen.getByRole("textbox", { name: "How long calls are kept" });
+  const keep = (n: string) => {
+    fireEvent.change(days(), { target: { value: n } });
+    fireEvent.blur(days());
+  };
+  await screen.findByRole("textbox", { name: "How long calls are kept" });
+  keep("7");
+  const asks = await screen.findByRole("dialog");
+  expect(asks).toHaveTextContent("The one call that's older can't be opened any more and is deleted");
+  fireEvent.click(within(asks).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(save).not.toHaveBeenCalled();
+  expect(days()).toHaveValue("30");
+
+  keep("7");
+  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Remove the older ones" }));
+  await waitFor(() => expect(save).toHaveBeenLastCalledWith("mcpu_1", 7));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  keep("60");
+  await waitFor(() => expect(save).toHaveBeenLastCalledWith("mcpu_1", 60));
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("saves one limit and leaves the other as somebody else set it meanwhile, also when it's undone", async () => {
+  listed = detail({});
+  known = { ...up, limits: { calls_per_minute: 100, per_caller_per_minute: 10 } } as unknown as Upstream;
+  const save = vi.spyOn(gatewayApi, "limit").mockImplementation(async (_, to) => (known = { ...known, limits: { ...known.limits!, ...to } }) as never);
+  render(<Page>{() => <Settings />}</Page>);
+  const all = await screen.findByRole("textbox", { name: "All calls together" });
+  // Not heard of here yet.
+  known = { ...known, limits: { ...known.limits!, per_caller_per_minute: 5 } };
+  fireEvent.change(all, { target: { value: "200" } });
+  fireEvent.blur(all);
+  await waitFor(() => expect(save).toHaveBeenLastCalledWith("mcpu_1", { calls_per_minute: 200 }));
+  fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+  await waitFor(() => expect(save).toHaveBeenLastCalledWith("mcpu_1", { calls_per_minute: 100 }));
+  expect(known.limits).toEqual({ calls_per_minute: 100, per_caller_per_minute: 5 });
 });

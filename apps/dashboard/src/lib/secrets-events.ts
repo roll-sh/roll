@@ -1,4 +1,4 @@
-import type { EventPage, EventsQuery, SecretsEvent, SecretsEventKind } from "@roll/secrets/types";
+import type { EventPage, EventsQuery, SecretsEvent } from "@roll/secrets/types";
 
 /** The feed's call (`SecretsApi.events`). */
 export type EventsFetch = (q: EventsQuery) => Promise<EventPage>;
@@ -18,10 +18,6 @@ export const FAMILIES = [
   { id: "syncs", label: "Syncs", kinds: ["sync.failed", "maker.unreachable"] },
 ] as const satisfies readonly { id: string; label: string; kinds: Kinds }[];
 export type Family = (typeof FAMILIES)[number]["id"];
-
-/** The family a kind's chip is. */
-export const familyOf = (kind: SecretsEventKind): Family =>
-  FAMILIES.find((f) => (f.kinds as readonly string[]).some((k) => k === kind || (k.endsWith(".*") && kind.startsWith(k.slice(0, -1)))))?.id ?? "secrets";
 
 /** What the server filters by: no chip on is every kind (no `kinds=`). */
 export type EventsFilter = { families: Family[]; environment?: string };
@@ -80,26 +76,4 @@ export async function open(fetch: EventsFetch, f: EventsFilter): Promise<{ event
   const head = await fetch({ ...query(f), latest: true });
   const { events, lo } = await older(fetch, f, head.next);
   return { events, lo, cursor: head.next };
-}
-
-/** One live poll: events after `cursor`, newest first, and the cursor to ask with next (`next`, exactly as the API answers it). */
-export async function poll(fetch: EventsFetch, f: EventsFilter, cursor: number): Promise<{ events: SecretsEvent[]; cursor: number; more: boolean }> {
-  const page = await fetch({ ...query(f), after: cursor, limit: LIMIT });
-  return { events: [...page.events].reverse(), cursor: page.next, more: page.events.length === LIMIT };
-}
-
-/** An event's key names (one `key`, `keys`, `deleted`, or by folder), never a value. */
-export function eventKeys(e: SecretsEvent): { folder?: string; keys: string[] }[] {
-  const d = e.data;
-  const names = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
-  if (d.folders && typeof d.folders === "object" && !Array.isArray(d.folders)) return Object.entries(d.folders as Record<string, unknown>).map(([folder, keys]) => ({ folder, keys: names(keys) }));
-  const keys = [...(e.key ? [e.key] : names(d.keys)), ...names(d.deleted).filter((k) => k !== e.key && !names(d.keys).includes(k))];
-  const path = typeof d.path === "string" && d.path !== "/" ? d.path : undefined;
-  return keys.length || path ? [{ folder: path, keys }] : [];
-}
-
-/** How it came about (`via`), or why (`reason`), or where a request ended up (`state`). */
-export function eventDetail(e: SecretsEvent): string | undefined {
-  for (const k of ["via", "reason", "state", "what", "repo"] as const) if (typeof e.data[k] === "string" && e.data[k]) return e.data[k] as string;
-  return undefined;
 }

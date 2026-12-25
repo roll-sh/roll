@@ -3,8 +3,8 @@
  * `${env.folder.sub.KEY}`, and `$${` for a literal `${`. Anything else between `${` and `}` is
  * literal text. `parse` mirrors crates/roll-secrets/src/refs.rs exactly; change both together.
  *
- * On top of it, what the value editors need: where a reference is being typed (`typing`), what it
- * could complete to (`suggest`), and which references point at nothing (`check`).
+ * On top of it, what the field for a value needs: where a reference is being typed (`typing`) and
+ * what it could complete to (`suggest`). Which ones point at nothing is said by the page (`wrongRefs`).
  */
 
 import { ENV_SLUG, SECRET_KEY } from "./secrets-api";
@@ -17,11 +17,6 @@ export type Ref = { env: string | null; path: string; key: string };
 
 /** `brace`: a `${…}` that isn't a reference, kept as text. */
 export type Part = { kind: "text"; text: string; brace?: true } | { kind: "escaped" } | { kind: "ref"; ref: Ref; raw: string };
-
-export function display(r: Ref): string {
-  if (r.env === null) return r.key;
-  return r.path === "/" ? `${r.env}.${r.key}` : `${r.env}.${r.path.slice(1).replace(/\//g, ".")}.${r.key}`;
-}
 
 function reference(inner: string): Ref | null {
   const segs = inner.split(".");
@@ -53,13 +48,6 @@ export function parse(v: string): Part[] {
     rest = rest.slice(end + 1);
   }
   if (rest) out.push({ kind: "text", text: rest });
-  return out;
-}
-
-/** The references in a value, in order, without repeats. */
-export function refs(v: string): Ref[] {
-  const out: Ref[] = [];
-  for (const p of parse(v)) if (p.kind === "ref" && !out.some((r) => display(r) === display(p.ref))) out.push(p.ref);
   return out;
 }
 
@@ -122,27 +110,4 @@ export function accept(v: string, caret: number, s: Suggestion): { value: string
   const head = `${v.slice(0, t.start)}\${${s.insert}`;
   if (s.kind !== "key") return { value: head + after, caret: head.length };
   return after.startsWith("}") ? { value: head + after, caret: head.length + 1 } : { value: `${head}}${after}`, caret: head.length + 1 };
-}
-
-/**
- * Warnings before saving: references to keys that aren't there, a key referring to itself, and a
- * `${…}` that isn't a reference (it stays text). `need` are the folders to load to check the rest.
- */
-export function check(v: string, self: string, here: Set<string>, listing: Lookup): { warnings: string[]; need: { env: string; path: string }[] } {
-  const warnings: string[] = [];
-  const need: { env: string; path: string }[] = [];
-  for (const p of parse(v)) {
-    if (p.kind === "text" && p.brace) warnings.push(`${p.text} isn't a reference, so it stays text (write $\${ for a literal \${)`);
-    if (p.kind !== "ref") continue;
-    const r = p.ref;
-    if (r.env === null) {
-      if (r.key === self) warnings.push(`${self} references itself`);
-      else if (!here.has(r.key)) warnings.push(`\${${r.key}}: ${r.key} isn't in this folder`);
-      continue;
-    }
-    const l = listing(r.env, r.path);
-    if (!l) need.push({ env: r.env, path: r.path });
-    else if (!l.keys.includes(r.key)) warnings.push(`\${${display(r)}}: ${r.env}${r.path === "/" ? "" : r.path} has no ${r.key}`);
-  }
-  return { warnings: [...new Set(warnings)], need };
 }

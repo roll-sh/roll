@@ -13,26 +13,22 @@ import { Label, Rows } from "./sheet-rows";
 
 /** How big it is: as what it shows, but a preview's goes down to the foot. */
 const SHAPE = {
-  wide: "max-h-[calc(100%-1rem)] min-h-[min(460px,calc(100%-1rem))] w-[760px]",
   peek: "bottom-2 w-[522px]",
   summary: "max-h-[calc(100%-1rem)] min-h-24 w-[340px]",
 };
 
 /**
  * The sheet that slides in over the canvas's right side for the selected card, as tall as what it
- * shows: a resource's address and figures, a preview (`peek`), or (`wide`) the project's secrets,
- * edited there. What isn't made yet is made in a popup (`make-popup.tsx`).
+ * shows: a resource's address and figures, or a preview (`peek`). What isn't made yet is made in a
+ * popup (`make-popup.tsx`).
  */
 export function Inspector({
   open,
-  wide = false,
   peek = false,
   onClose,
   children,
 }: {
   open: boolean;
-  /** Room for an editor (the project's secrets), not a summary. */
-  wide?: boolean;
   /** Room to look inside a preview. */
   peek?: boolean;
   onClose: () => void;
@@ -41,7 +37,7 @@ export function Inspector({
   const el = useRef<HTMLElement>(null);
   // While it slides away it keeps the shape it had: what it showed is gone by then.
   const shape = useRef<keyof typeof SHAPE>("summary");
-  if (open) shape.current = wide ? "wide" : peek ? "peek" : "summary";
+  if (open) shape.current = peek ? "peek" : "summary";
   const close = useRef(onClose);
   close.current = onClose;
   // Escape closes it from wherever the keyboard is: the card that opened it keeps the focus, not the panel.
@@ -50,14 +46,13 @@ export function Inspector({
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       const from = e.target as HTMLElement | null;
-      // A field being typed in, a dialog and a menu have their own Escape: anywhere outside the panel, and in
-      // the editor (its form closes itself first; the panel closes on the next).
-      if ((wide || !el.current?.contains(from)) && from?.closest?.("input, textarea, select, [contenteditable], [role=dialog], [role=menu]")) return;
+      // A field being typed in, a dialog and a menu outside the panel have their own Escape.
+      if (!el.current?.contains(from) && from?.closest?.("input, textarea, select, [contenteditable], [role=dialog], [role=menu]")) return;
       close.current();
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [open, wide]);
+  }, [open]);
   // On a phone the sheet covers the page: a modal dialog there (focus in and kept, given back).
   const narrow = useNarrow();
   return (

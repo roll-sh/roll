@@ -8,12 +8,12 @@ import { NoSuchProject, WhatBecame } from "./missing-project";
 
 const project = (id: string): WorkspaceProject => ({ id, name: id, description: "", icon: null, created_at: 0, resources: [] });
 const ready = (projects: WorkspaceProject[]): WorkspaceState => ({ status: "ready", projects, inventory: new Map(), kinds: new Set(), spend: new Map(), staged: {} });
-const secrets = (id: string) => `/dashboard/projects/${id}/secrets`;
+const secrets = (id: string) => `/dashboard/projects/${id}?card=secrets`;
 
 describe("a link to a project that isn't there", () => {
   it("offers the person's own projects, all of them, and a new one", () => {
     render(<NoSuchProject ws={ready(["shop", "blog", "a", "b", "c", "d"].map(project))} to={secrets} />);
-    expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/dashboard/projects/shop/secrets");
+    expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/dashboard/projects/shop?card=secrets");
     expect(screen.queryByRole("link", { name: "d" })).toBeNull();
     expect(screen.getByRole("link", { name: "All 6 projects" })).toHaveAttribute("href", "/dashboard");
     expect(screen.getByRole("button", { name: "New project" })).toBeInTheDocument();

@@ -191,9 +191,9 @@ export function jumpTargets(
   const views: Jump[] = [];
   for (const p of projects) {
     out.push({ id: `project:${p.id}`, label: p.name, hint: "Project", href: `/dashboard/projects/${p.id}` });
-    out.push({ id: `secrets:${p.id}`, label: `${p.name} secrets`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets` });
+    out.push({ id: `secrets:${p.id}`, label: `${p.name} secrets`, hint: "Project · Secrets", href: cardHref(p.id, "secrets") });
     for (const e of envs[p.id] ?? [])
-      views.push({ id: `env:${p.id}:${e.slug}`, label: `${p.name} ${e.name}`, hint: "Project · Secrets", href: `/dashboard/projects/${p.id}/secrets?env=${encodeURIComponent(e.slug)}`, of: p.name });
+      views.push({ id: `env:${p.id}:${e.slug}`, label: `${p.name} ${e.name}`, hint: "Project · Secrets", href: cardHref(p.id, "secrets", { env: e.slug }), of: p.name });
     const apps = kinds.has("service") && p.resources.some((r) => r.kind === "service");
     for (const v of PROJECT_PAGES.filter((v) => (!v.kind || kinds.has(v.kind)) && (!v.apps || apps)))
       views.push({ id: `project${v.path}:${p.id}`, label: `${p.name} ${v.label.toLowerCase()}`, hint: `Project · ${v.label}`, href: `/dashboard/projects/${p.id}${v.path}`, also: v.also, of: p.name });

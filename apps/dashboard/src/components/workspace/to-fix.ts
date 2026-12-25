@@ -1,3 +1,4 @@
+import { cardHref } from "@/components/resource/address";
 import type { ProjectFindings } from "@roll/secrets/types";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useSession } from "@/lib/accounts-session";
@@ -60,7 +61,7 @@ export function toFix(p: WorkspaceProject, ws: Said, waits: Waiting, looks: Retu
   });
   // An app that's down before the rest.
   cards.sort((a, b) => Number(b.app) - Number(a.app) || Number(b.bad) - Number(a.bad));
-  return [...cards.map(({ app: _, bad: __, ...fix }) => fix), ...(secrets.n ? [{ key: "secrets", name: "Secrets", says: secrets.all ? `${secrets.n} to fix` : UNCOUNTED, href: `/dashboard/projects/${p.id}/secrets?view=health` }] : [])];
+  return [...cards.map(({ app: _, bad: __, ...fix }) => fix), ...(secrets.n ? [{ key: "secrets", name: "Secrets", says: secrets.all ? `${secrets.n} to fix` : UNCOUNTED, href: cardHref(p.id, "secrets") }] : [])];
 }
 
 /** Home's line for a project: what it is when it's one thing, else how many, on the canvas that has them. */

@@ -123,7 +123,7 @@ const loads: Partial<Record<CardKind, Load>> = {
   tasks: () => import("./tasks/page"),
 };
 /** Pages that do everything the sheet and the old page did. The rest open only while they're being made. */
-const ready: CardKind[] = ["redis", "mcp_upstream", "stream", "queue", "search", "nosql", "bucket", "service", "repo", "tasks"];
+const ready: CardKind[] = ["redis", "mcp_upstream", "stream", "queue", "search", "nosql", "bucket", "service", "repo", "tasks", "secrets"];
 export const opensPage = (kind: CardKind) => !!loads[kind] && (import.meta.env.DEV || ready.includes(kind));
 
 const code = new Map<CardKind, KindPage>();

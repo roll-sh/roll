@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Ellipsis, Eye, EyeOff, X } from "lucide-react";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "@/components/agents/ui/menu";
 import { confirmAction } from "@/components/confirm-dialog";
@@ -6,13 +6,15 @@ import { refreshNeedsYou } from "@/lib/home-waiting";
 import { noticeFailed, showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
 import { openTeam } from "@/components/workspace/team";
-import type { Environment, Item, LastingTrust, RevealRequest, Review } from "@/lib/secrets-api";
+import { ApiError } from "@/lib/roll-api";
+import type { Environment, Item, Lasting, LastingTrust, RevealRequest, Review } from "@/lib/secrets-api";
 import { agoMs } from "@/lib/time";
 import { usePageAddress } from "../address";
 import type { PageProps } from "../page";
+import { Lost } from "../states";
 import { Fact, Panel, ShownValue, Unread, useShown } from "../values";
 import { sayWaits, useWaitsFor, useWhoCould } from "./approvers";
-import { idOf, useApi, type Ask, type Project } from "./data";
+import { askNow, asksBefore, idOf, useApi, useOldAsk, type Ask, type Project } from "./data";
 import { useServices } from "./used";
 import { Takes } from "./takes";
 import { replaces } from "./round";
@@ -36,7 +38,7 @@ const again = (i: Item) => i.what.length === 1 && i.what[0] === "relinked";
 function wants(a: Ask, env: string): { name: string; code: boolean; wish: string } {
   if (a.look) {
     const { keys, path, kind, lasting } = a.look;
-    if (kind === "lasting") return { name: lasting?.name ?? "Lasting access", code: false, wish: once(a.look) ? `use ${env} for it once` : `let it keep reading ${env}` };
+    if (kind === "lasting") return { name: lasting?.name ?? "Lasting access", code: false, wish: lasting && once(lasting) ? `use ${env} for it once` : `let it keep reading ${env}` };
     return keys?.length === 1 ? { name: keys[0], code: true, wish: `see it in ${env}` } : { name: keys ? many(keys.length, "secret") : path === "/" ? "Every secret" : path.slice(1), code: false, wish: `see ${keys ? "them" : "what's in it"} in ${env}` };
   }
   const { items, action } = a.change;
@@ -46,7 +48,7 @@ function wants(a: Ask, env: string): { name: string; code: boolean; wish: string
   return { name: one ? items[0].key : many(items.length, "secret"), code: one, wish: does === "again" ? `link ${it} again in ${env}` : `${does} ${it} in ${env}` };
 }
 /** What's made with it is made and done; everything else goes on reading. */
-const once = (l: RevealRequest) => l.lasting?.registration === "bootstrap" || l.lasting?.registration === "promote";
+export const once = (l: Lasting) => l.registration === "bootstrap" || l.registration === "promote";
 /** Who's asking, short enough for a button. */
 const short = (who: string) => who.split("@")[0];
 const now = (a: Ask, waitsFor: ReturnType<typeof useWaitsFor>) => {
@@ -273,7 +275,7 @@ export function AskView({ of, project, can, a, close }: Room & { a: Ask; close: 
               Refuse
             </button>
             <button className="sk-button sk-primary" disabled={busy} onClick={() => void act(() => api.decideReveal(a.env, a.id, "approve"), l.kind === "look" ? `${first(who(l.person))} can see ${what} once now, within an hour` : `${first(who(l.person))} can set it up now, within an hour`, "Couldn't allow it")}>
-              {l.kind === "look" ? `Let ${short(who(l.person))} see ${what}` : once(l) ? "Let it, once" : "Let it keep reading"}
+              {l.kind === "look" ? `Let ${short(who(l.person))} see ${what}` : l.lasting && once(l.lasting) ? "Let it, once" : "Let it keep reading"}
             </button>
           </div>
         ) : (
@@ -308,6 +310,21 @@ export function AskView({ of, project, can, a, close }: Room & { a: Ask; close: 
     </Panel>
   );
 }
+/** What goes on reading, what it reads and where that goes. `what`: the server's sentence for it, where there is one. */
+export function Keeps({ lasting, where, name, what }: { lasting: Lasting; where: string; /** Who asks. */ name: string; what?: string }) {
+  const reads = [...lasting.paths.map((p) => (p === "/" ? where : `${p.slice(1)} in ${where}`)), ...(lasting.keys ?? [])].join(", ");
+  return (
+    <div className="sk-facts">
+      {what && !lasting.trust && <p>{upper(what)}</p>}
+      {!what && lasting.name && <Fact name={KEEPS[lasting.registration] ?? "For"}><b>{lasting.name}</b></Fact>}
+      {reads && <Fact name="Reads"><b>{reads}</b></Fact>}
+      {lasting.to && (["identity", "bootstrap"].includes(lasting.registration) ? <Fact name="Can"><b>{may(lasting.to)}</b></Fact> : <Fact name="Goes to"><b>{lasting.to}</b></Fact>)}
+      {lasting.trust && <Trust of={lasting.trust} />}
+      {lasting.bound && <p className="sk-note">Not all of it is shown here, because an address can hold a password. A yes counts only for exactly what {name} asked for.</p>}
+    </div>
+  );
+}
+const KEEPS: Partial<Record<Lasting["registration"], string>> = { sync: "Sync", identity: "Signs in", bootstrap: "Machine for", backup: "Backup", gateway: "Gateway", hosts: "Secret", promote: "Copies", base: "Preview", preview: "Rule for previews" };
 /** What a yes lets happen, and for how long: read before the button is pressed. */
 function Looks({ l, where, lasts }: { l: RevealRequest; where: string; lasts?: number }) {
   const who = useWho();
@@ -315,7 +332,6 @@ function Looks({ l, where, lasts }: { l: RevealRequest; where: string; lasts?: n
   const { lasting } = l;
   const open = l.state === "open";
   if (!lasting && l.keys?.length === 1 && !open && l.state !== "approved" && !l.by.startsWith("token:")) return null;
-  const reads = lasting && [...lasting.paths.map((p) => (p === "/" ? where : `${p.slice(1)} in ${where}`)), ...(lasting.keys ?? [])].join(", ");
   return (
     <div>
       {!lasting && l.keys && l.keys.length > 1 && (
@@ -328,22 +344,14 @@ function Looks({ l, where, lasts }: { l: RevealRequest; where: string; lasts?: n
         </ul>
       )}
       {!lasting && !l.keys && <p className="sk-note">That's every secret in {l.path === "/" ? where : l.path.slice(1)}, and in the folders in it.</p>}
-      {lasting && (
-        <div className="sk-facts">
-          {!lasting.trust && <p>{upper(l.what)}</p>}
-          {reads && <Fact name="Reads"><b>{reads}</b></Fact>}
-          {lasting.to && (["identity", "bootstrap"].includes(lasting.registration) ? <Fact name="Can"><b>{may(lasting.to)}</b></Fact> : <Fact name="Goes to"><b>{lasting.to}</b></Fact>)}
-          {lasting.trust && <Trust of={lasting.trust} />}
-          {lasting.bound && <p className="sk-note">Not all of it is shown here, because an address can hold a password. A yes counts only for exactly what {name} asked for.</p>}
-        </div>
-      )}
+      {lasting && <Keeps lasting={lasting} where={where} name={name} what={l.what} />}
       {(open || l.state === "approved") && (
         <p className="sk-note">
           {l.held_by
             ? "A change waits for this. It counts until that's applied, 14 days at most."
             : !lasting
               ? `${open ? `Say yes, and ${name}` : first(name)} can open ${l.keys?.length === 1 ? "it" : "them"} one time, within an hour${open ? "" : ` of the yes, until ${new Date(l.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`}. After that it takes a new yes.`
-              : `${open ? `Say yes, and ${name}` : first(name)} can set this up one time, within an hour. ${once(l) ? "It can't be done again without a new yes." : lasts ? `Then it reads ${where} for ${lasts} days, and has to ask again.` : `Then it reads ${where} until somebody removes it.`}`}
+              : `${open ? `Say yes, and ${name}` : first(name)} can set this up one time, within an hour. ${once(lasting) ? "It can't be done again without a new yes." : lasts ? `Then it reads ${where} for ${lasts} days, and has to ask again.` : `Then it reads ${where} until somebody removes it.`}`}
         </p>
       )}
       {l.by.startsWith("token:") && <p className="sk-note">Asked with a token of theirs, {who(l.by)}. Only that token can use it.</p>}
@@ -379,22 +387,69 @@ function Said({ r, name, old }: { r: Review; name: string; old: boolean }) {
 export function Approvals({ of, project, can }: Room) {
   const { asked, go } = usePageAddress();
   const { value, error } = of.asks;
+  /** What was read from before the newest, and how it goes on in each environment. */
+  const [before, setBefore] = useState<{ rows: readonly Ask[]; next: Readonly<Record<string, string | undefined>>; busy?: boolean; wrong?: Error }>({ rows: [], next: {} });
   const all = value ?? [];
-  const live = all.filter(waiting).sort((a, b) => Number(forYou(b)) - Number(forYou(a)) || b.at - a.at);
-  const done = all.filter((a) => !waiting(a));
-  const open = all.find((a) => askId(a) === asked.ask);
+  const known = new Set(all.map(askId));
+  // One that was here stays when it's no longer among what's read each time: the newest, and what waits.
+  const seen = useRef(new Map<string, Ask>()).current;
+  all.forEach((a) => seen.set(askId(a), a));
+  const [now, setNow] = useState<ReadonlyMap<string, Ask>>(new Map());
+  // A mail's link names one that may be older than all of these.
+  const old = useOldAsk(project.id, value && asked.ask && !known.has(asked.ask) ? asked.ask : undefined);
+  const past = new Map<string, Ask>();
+  for (const a of [...before.rows, ...seen.values(), ...now.values()]) {
+    const was = past.get(askId(a));
+    // The latest that was read counts, but one that's done isn't undone by an older answer.
+    if (!known.has(askId(a)) && !(was && !waiting(was) && waiting(a))) past.set(askId(a), a);
+  }
+  if (old.value && past.has(askId(old.value))) past.set(askId(old.value), old.value);
+  // One that waited and isn't read with the others any more was most likely decided: it's read again, and isn't shown as waiting before that says so.
+  const unsure = [...past.values()].filter(waiting);
+  useEffect(() => {
+    let gone = false;
+    unsure.forEach((a) => void askNow(project.id, a.env, a.id).then((a) => !gone && setNow((m) => new Map(m).set(askId(a), a)), () => {}));
+    return () => void (gone = true);
+  }, [project.id, of.asks.at]); // eslint-disable-line react-hooks/exhaustive-deps
+  const list = [...all, ...[...past].filter(([id, a]) => !waiting(a) || now.has(id) || !seen.has(id)).map(([, a]) => a)].sort((a, b) => b.at - a.at);
+  const live = list.filter(waiting).sort((a, b) => Number(forYou(b)) - Number(forYou(a)));
+  const done = list.filter((a) => !waiting(a));
+  const open = list.find((a) => askId(a) === asked.ask) ?? old.value ?? (old.error ? undefined : past.get(asked.ask ?? ""));
+  const more = of.envs.flatMap(({ slug: env }) => {
+    const next = env in before.next ? before.next[env] : all.find((a) => a.env === env && a.next)?.next;
+    return next ? [{ env, next }] : [];
+  });
+  const older = async () => {
+    setBefore((b) => ({ ...b, busy: true, wrong: undefined }));
+    try {
+      const pages = await Promise.all(more.map((m) => asksBefore(project.id, m.env, m.next)));
+      setBefore((b) => ({ rows: [...b.rows, ...pages.flatMap((p) => p.asks)], next: { ...b.next, ...Object.fromEntries(pages.map((p) => [p.env, p.next])) } }));
+    } catch (e) {
+      setBefore((b) => ({ ...b, busy: false, wrong: e as Error }));
+    }
+  };
   const pick = (ask: string) => go({ ask: asked.ask === ask ? null : ask }, !!asked.ask);
   if (!value) return error ? <Unread className="sk-none sk-middle" what="what's asked for" error={error} again={of.asks.again} /> : null;
-  if (!all.length) return <Nobody of={of} project={project} can={can} />;
+  if (!all.length && !asked.ask) return <Nobody of={of} project={project} can={can} />;
   return (
     <div className="sk-overview" data-beside={open ? "item" : "rest"}>
       <section className="sk-list sk-asks" aria-label="Approvals">
+        {!open && old.error && (old.error instanceof ApiError && old.error.status === 404 ? <Lost clear={() => go({ ask: null }, true)}>There's no such request here.</Lost> : <Unread what="this request" error={old.error} again={old.again} />)}
         {live.map((a) => <AskLine key={askId(a)} of={of} project={project.id} a={a} open={a === open} pick={pick} />)}
         {!live.length && <p className="sk-quiet">Nothing is waiting</p>}
         {done.length > 0 && <h2>Done</h2>}
         {done.map((a) => <AskLine key={askId(a)} of={of} project={project.id} a={a} open={a === open} pick={pick} />)}
+        {before.wrong ? (
+          <Unread what="what came before" error={before.wrong} again={older} />
+        ) : (
+          more.length > 0 && (
+            <button className="sk-button sk-outline sk-before" disabled={before.busy} onClick={() => void older()}>
+              {before.busy ? "Reading…" : "Show older"}
+            </button>
+          )
+        )}
       </section>
-      <aside className="sk-side">{open && <AskView key={askId(open)} of={of} project={project} can={can} a={open} close={() => go({ ask: null }, true)} />}</aside>
+      <aside className="sk-side">{open && <AskView key={askId(open)} of={{ ...of, changed: () => (of.changed(), void old.again()) }} project={project} can={can} a={open} close={() => go({ ask: null }, true)} />}</aside>
     </div>
   );
 }

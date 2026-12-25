@@ -17,6 +17,7 @@ import { Why } from "./takes";
 import { useServices } from "./used";
 import { listed, many } from "./words";
 import { OtherWays } from "./ways-in";
+import { TakesIn } from "./refs";
 import { useWrite, type Part } from "./write";
 
 /** One typed in, or a whole .env pasted into either field. */
@@ -184,7 +185,9 @@ export function Add({ of, project, can, text, setText, close }: Pick<PageProps, 
             </div>
             <div className="sk-field">
               <span>Value</span>
-              <Typed value={value} set={setValue} label="Value" paste={paste} bad={bad} enter={() => void save()} />
+              <TakesIn of={of} path={path} into={into} self={name} value={value} set={setValue}>
+                <Typed value={value} set={setValue} label="Value" placeholder={"Or take one in: ${OTHER_NAME}"} paste={paste} bad={bad} enter={() => void save()} />
+              </TakesIn>
               {/* After the field, so Tab from the name lands in it. */}
               <button type="button" className="sk-button sk-random" onClick={() => setValue(generateValue(48, rule?.password))}>
                 <Dices />
