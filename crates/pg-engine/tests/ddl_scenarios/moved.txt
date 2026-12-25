@@ -520,6 +520,7 @@ s4@rvs: BEGIN; CREATE TABLE z4(i int)
 s5@rvm: BEGIN; CREATE TABLE z5(i int)
 s1: REVOKE rvg FROM rvm; ALTER ROLE rvs NOSUPERUSER
 s2@rvm: SELECT count(*) FROM sec
+s3@rvs: SELECT count(*) FROM z3
 s3@rvs: CREATE ROLE rvn SUPERUSER
 s4@rvs: ALTER TABLE t RENAME TO tt
 s5@rvm: ALTER TABLE own RENAME TO own2
