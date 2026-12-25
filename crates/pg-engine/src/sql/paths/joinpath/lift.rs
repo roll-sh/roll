@@ -131,56 +131,7 @@ fn subst_outer(e: Expr, params: &[Expr]) -> Expr {
 /// Whether the plan reads any value of an enclosing level (a LATERAL join's parameters
 /// included).
 pub(super) fn reads_outer(p: &Plan) -> bool {
-    // (A nested loop passing its inner side parameters: the inner side's `Outer(1, …)`
-    // are those, values of its outer side; the level's own come in through them.)
-    if let Plan::Join {
-        left, right, params, cond, hash, ..
-    } = p
-        && !params.is_empty()
-    {
-        let mut deeper = false;
-        let mut exprs = Vec::new();
-        let mut stack: Vec<&Plan> = vec![right];
-        while let Some(q) = stack.pop() {
-            exprs.clear();
-            crate::sql::explain::node_exprs(q, &mut exprs);
-            if let Plan::Scan(sp) = q {
-                exprs.extend(sp.written.iter());
-                exprs.extend(sp.phv_quals.iter());
-            }
-            for e in &exprs {
-                e.walk(&mut |x| deeper |= matches!(x, Expr::Outer(d, ..) if *d != 1));
-            }
-            stack.extend(crate::sql::explain::plan_inputs(q).into_iter().map(|a| &**a));
-        }
-        return deeper
-            || params.iter().chain(cond.iter()).any(|e| e.has_outer_refs())
-            || hash.as_ref().is_some_and(|(l, r)| l.iter().chain(r).any(|e| e.has_outer_refs()))
-            || reads_outer(left);
-    }
-    let mut exprs = Vec::new();
-    crate::sql::explain::node_exprs(p, &mut exprs);
-    if let Plan::Scan(sp) = p {
-        exprs.extend(sp.written.iter());
-        exprs.extend(sp.phv_quals.iter());
-        exprs.extend(sp.current_of.iter());
-    }
-    if exprs.iter().any(|e| e.has_outer_refs()) {
-        return true;
-    }
-    // (A sub-select without parameters of its own, a planner-made MIN / MAX InitPlan's,
-    // reads the level's outer values as its own `Outer(1, …)`.)
-    let mut framed = false;
-    for e in &exprs {
-        e.walk(&mut |x| {
-            if let Expr::Subquery(s) = x
-                && s.params.is_empty()
-            {
-                framed |= reads_outer(&s.plan);
-            }
-        });
-    }
-    framed || crate::sql::explain::plan_inputs(p).into_iter().any(|c| reads_outer(c))
+    crate::exec::reads_enclosing(p, 0)
 }
 
 /// Whether a join tree as bound reads a value of an enclosing level, its semi / anti joins'
@@ -1105,6 +1056,12 @@ fn lift(
                 if std::ptr::eq(side, &l2) && lmerged || std::ptr::eq(side, &r2) && rmerged {
                     return e;
                 }
+                // (A LATERAL item's expressions read this join's values by their numbers among
+                // its parameters. Those of the queries around are put in; an item's beside it is
+                // a PlaceHolderVar's, left to it: `put_in`.)
+                let lat_side = std::ptr::eq(side, &r2);
+                let own_values = lat_side && !flat && !params2.is_empty();
+                let around = |y: &Expr| lateral.is_none() && outer_refs(y).iter().all(|&i| params2.get(i).is_some_and(|p| p.columns().is_empty()));
                 // (A subquery over a join: its PlaceHolderVars' expressions over its row.)
                 let side = match side {
                     Plan::Filter { input, .. } if crate::sql::plan::phv_projection(input).is_some() => &**input,
@@ -1148,12 +1105,12 @@ fn lift(
                 if wk == JoinKind::Full {
                     inline.iter_mut().for_each(|x| *x = x.take().filter(|y| !y.columns().is_empty()));
                 }
+                if own_values {
+                    inline.iter_mut().for_each(|x| *x = x.take().filter(|y| outer_refs(y).is_empty() || around(y)));
+                }
                 if inline.iter().all(Option::is_none) {
                     return e;
                 }
-                // (A LATERAL subquery pulled up: its expressions' lateral references are
-                // this join's values.)
-                let lat_side = flat && std::ptr::eq(side, &r2);
                 let e = e
                     .transform(&mut |x| {
                         Ok(match x {
@@ -1301,6 +1258,10 @@ fn lift(
             meta2.on_written = meta.on_written.iter().map(|e| subst(e, &map)).collect();
             meta2.lateral_quals = meta.lateral_quals.iter().map(|e| subst(e, &map)).collect();
             meta2.lateral_quals.extend(own_quals);
+            // (A Memoize it was planned with looks up by the outer row's columns as they are now.)
+            if let Some(m) = &mut meta2.memoize {
+                m.keys.iter_mut().for_each(|e| *e = subst(e, &ml));
+            }
             // (Its relations the group's now; a LATERAL subquery pulled up into the right
             // side, whose values its relations still read.)
             meta2.lateral_sub = false;
@@ -2253,7 +2214,7 @@ fn filter_lateral_quals(
 
 /// Whether a plan's inputs (not the node itself) read the LATERAL values.
 fn reads_outer_below(p: &Plan) -> bool {
-    crate::sql::explain::plan_inputs(p).into_iter().any(|c| reads_outer(c))
+    crate::sql::explain::plan_children(p).into_iter().any(|c| reads_outer(c))
 }
 
 /// A LATERAL scan's clauses over a pulled-up subquery's PlaceHolderVar that reads only the

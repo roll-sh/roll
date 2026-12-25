@@ -6578,7 +6578,9 @@ impl Node for DistinctNode {
             // (Shown as a Unique over its input sorted: the rows in that order. With values
             // that compare equal but differ (`'1 mon'` / `'30 days'`, `1.0` / `1.00`), the
             // one kept is the first of its run in that order, so all rows are sorted first.)
-            } else if let Some(cols) = crate::sql::explain::distinct_order(&plan, ctx) {
+            // (Over the ORDER BY's own Sort: in its order, whatever an estimate of the DISTINCT
+            // alone makes of it.)
+            } else if let Some(cols) = if matches!(&*input, Plan::Sort { .. }) { Some(Vec::new()) } else { crate::sql::explain::distinct_order(&plan, ctx) } {
                 let ties = !self.nondet.is_empty() || row_types(&input).iter().any(|t| !equal_is_identical(t));
                 let mut seen: HashMap<Row, ()> = HashMap::default();
                 let mut out: Vec<Row> = Vec::new();
@@ -6697,6 +6699,14 @@ impl UniqueNode {
             }
         }
         if covered.contains(&false) {
+            return Ok(None);
+        }
+        // (Over the ORDER BY's own Sort its rows keep that one's order: only one this node's is
+        // the same as.)
+        if let Plan::Sort { keys, .. } = &**input
+            && !(keys.len() <= cols.len()
+                && keys.iter().zip(&cols).all(|(k, c)| matches!(k.expr, Expr::Col(i, _) if i == *c) && !k.desc && !k.nulls_first))
+        {
             return Ok(None);
         }
         // (The comparisons `sort_rows_by` makes: each column under its collation, an enum by

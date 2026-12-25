@@ -60,7 +60,7 @@ pub(super) fn passed_as_named(plan: &Arc<Plan>, params: &[Expr], ctx: &ExecCtx) 
         e.walk(&mut |x| match x {
             Expr::Outer(l, k, t) if *l == depth => {
                 let p = params.get(*k);
-                assert!(p.is_some_and(|p| Expr::stands_for(p, t)), "value {k} ({t:?}) of the row outside is {p:?} ({:?}): {e:?} of {params:?}", p.map(Expr::ty));
+                assert!(p.is_some_and(|p| Expr::stands_for(p, t) && same_column(&p.ty(), t)), "value {k} ({t:?}) of the row outside is {p:?} ({:?}): {e:?} of {params:?}", p.map(Expr::ty));
             }
             Expr::Subquery(s) => go(&s.plan, depth + usize::from(!s.params.is_empty()), params),
             _ => {}
@@ -68,6 +68,10 @@ pub(super) fn passed_as_named(plan: &Arc<Plan>, params: &[Expr], ctx: &ExecCtx) 
     }
     #[track_caller]
     fn go(p: &Plan, depth: usize, params: &[Expr]) {
+        // (Of no row at all: never computed.)
+        if matches!(p, Plan::Project { input, .. } if matches!(**input, Plan::Empty { .. })) {
+            return;
+        }
         let mut es = Vec::new();
         crate::sql::explain::node_exprs(p, &mut es);
         if let Plan::Scan(s) = p {
@@ -84,12 +88,62 @@ pub(super) fn passed_as_named(plan: &Arc<Plan>, params: &[Expr], ctx: &ExecCtx) 
                 go(left, depth, params);
                 go(right, depth + usize::from(!own.is_empty()), params);
             }
-            Plan::With { ctes, body, .. } => ctes.iter().map(|(_, c)| c).chain([body]).for_each(|c| go(c, depth, params)),
-            _ => crate::sql::explain::plan_inputs(p).into_iter().for_each(|c| go(c, depth, params)),
+            _ => crate::sql::explain::plan_children(p).into_iter().for_each(|c| go(c, depth, params)),
         }
     }
     if cfg!(debug_assertions) && !params.is_empty() && ctx.named.borrow_mut().insert(Arc::as_ptr(plan) as usize, ()).is_none() {
         go(plan, 1, params);
+    }
+}
+
+/// Whether a value named as of type `t` can be a column of type `had`: two length limits say
+/// two columns. (A schema whose every column has a precision of its own, `numeric(p, 0)`, so
+/// tells apart all of them: tools/random-queries.py, areas `passed` and `nested`.)
+fn same_column(had: &crate::types::DataType, t: &crate::types::DataType) -> bool {
+    had.typmod() < 0 || t.typmod() < 0 || !had.same_base(t) || had.typmod() == t.typmod()
+}
+
+/// Checked builds: each column `plan`'s node reads of its input is of the length limit it names.
+/// A clause moved over another row by position reads another column otherwise.
+#[track_caller]
+fn columns_as_named(plan: &Arc<Plan>, ctx: &ExecCtx) {
+    use crate::sql::paths::analyzejoins::col_types;
+    if ctx.named.borrow_mut().insert(Arc::as_ptr(plan) as usize | 1, ()).is_some() {
+        return;
+    }
+    #[track_caller]
+    fn over<'e>(es: impl IntoIterator<Item = &'e Expr>, row: &[crate::types::DataType], plan: &Plan) {
+        for e in es {
+            e.walk(&mut |x| {
+                if let Expr::Col(c, t) = x {
+                    let had = row.get(*c);
+                    assert!(had.is_some_and(|h| same_column(h, t)), "column {c} ({t:?}) of the row below is {had:?}: {e:?} of {plan:?}");
+                }
+            });
+        }
+    }
+    match &**plan {
+        Plan::Filter { input, pred } => over([pred], &col_types(input), plan),
+        Plan::Project { input, exprs } => over(exprs, &col_types(input), plan),
+        Plan::Sort { input, keys } => over(keys.iter().map(|k| &k.expr), &col_types(input), plan),
+        Plan::Distinct { input, on: Some(on), .. } => over(on, &col_types(input), plan),
+        Plan::Agg { input, groups, aggs, .. } => {
+            let row = col_types(input);
+            over(groups, &row, plan);
+            over(aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter).chain(a.order_by.iter().map(|k| &k.expr))), &row, plan);
+        }
+        Plan::Scan(s) => over(&s.filter, &col_types(plan), plan),
+        Plan::Join { left, right, cond, hash, params, meta, .. } => {
+            let (l, r) = (col_types(left), col_types(right));
+            over(params, &l, plan);
+            over(meta.memoize.iter().flat_map(|m| &m.keys), &l, plan);
+            if let Some((a, b)) = hash {
+                over(a, &l, plan);
+                over(b, &r, plan);
+            }
+            over(cond, &[l, r].concat(), plan);
+        }
+        _ => {}
     }
 }
 
@@ -124,6 +178,9 @@ impl Width {
         }
         if let Plan::Join { right, params, .. } = &**plan {
             passed_as_named(right, params, ctx);
+        }
+        if cfg!(debug_assertions) {
+            columns_as_named(plan, ctx);
         }
         let orders = ctx.expected.borrow().get(&(Arc::as_ptr(plan) as usize)).cloned().into_iter().collect();
         Box::new(Width { inner: node, width: crate::sql::binder::plan_width(plan), extra: 0, plan: plan.clone(), orders, claims: true, need })

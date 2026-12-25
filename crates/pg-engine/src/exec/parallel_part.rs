@@ -273,7 +273,8 @@ pub fn unsorted(p: &Arc<Plan>) -> &Arc<Plan> {
 /// hashing, their rows come out in no order.
 fn merge_hashes(p: &Arc<Plan>, free: bool, ph: &[crate::sql::explain::ParallelHash], ctx: &ExecCtx, out: &mut Vec<usize>) {
     match &**p {
-        Plan::Sort { input, .. } => merge_hashes(input, true, ph, ctx, out),
+        // (An Incremental Sort reads the order of what is below it.)
+        Plan::Sort { input, .. } => merge_hashes(input, super::pghash::presorted_keys(p, ctx) == 0, ph, ctx, out),
         Plan::Agg { input, groups, sets: None, aggs } => {
             // (count, exact sums and averages, min / max: the same whatever order the rows
             // come in; groups put out sorted on their keys, distinct, a GroupAggregate's.)

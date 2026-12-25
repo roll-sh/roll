@@ -1017,7 +1017,7 @@ impl Expr {
                     && a.params.iter().zip(&b.params).all(|(x, y)| x.same_query_as(y))
                     && a.left.len() == b.left.len()
                     && a.left.iter().zip(&b.left).all(|(x, y)| x.same_query_as(y))
-                    && format!("{:?}", a.plan) == format!("{:?}", b.plan)
+                    && as_written(&a.plan) == as_written(&b.plan)
             }
             // (Sublinks below a call or a cast: `abs((SELECT 1))`.)
             (Expr::Call(d, a, t), Expr::Call(e, b, u)) => {
@@ -1026,8 +1026,34 @@ impl Expr {
                     && a.iter().zip(b).all(|(x, y)| x.same_query_as(y))
             }
             (Expr::Cast(x, f, t, k), Expr::Cast(y, g, u, l)) => f == g && t == u && k == l && x.same_query_as(y),
-            _ => false,
+            // (Anywhere in another one: `CASE WHEN a < (SELECT 5) THEN 1 END`.)
+            _ if std::mem::discriminant(self) != std::mem::discriminant(other) || !self.has_query() => false,
+            _ => {
+                let (a, xs) = self.without_queries();
+                let (b, ys) = other.without_queries();
+                !xs.is_empty() && xs.len() == ys.len() && a.same_as(&b) && xs.iter().zip(&ys).all(|(x, y)| x.same_query_as(y))
+            }
         }
+    }
+
+    fn has_query(&self) -> bool {
+        let mut any = false;
+        self.walk(&mut |x| any |= matches!(x, Expr::Subquery(_)));
+        any
+    }
+
+    /// The expression with a NULL in each sublink's place, and the sublinks.
+    fn without_queries(&self) -> (Expr, Vec<Expr>) {
+        let mut out = Vec::new();
+        let e = self.clone().rewrite(&mut |x| match x {
+            x @ Expr::Subquery(_) => {
+                let t = x.ty();
+                out.push(x);
+                Expr::Const(Value::Null, t)
+            }
+            x => x,
+        });
+        (e, out)
     }
 
     /// Shift column references by `delta` (when an expression moves over a join's right side).
@@ -1051,6 +1077,45 @@ impl Expr {
         })
         .unwrap()
     }
+}
+
+/// A query's plan as text, with those of the sublinks in it: the numbers sublinks and CTEs are
+/// told apart by, which differ each time a query is bound, in the order they are met.
+fn as_written(p: &crate::sql::plan::Plan) -> Vec<String> {
+    use crate::sql::plan::Plan;
+    fn go(p: &mut Plan, ctes: &mut Vec<usize>, out: &mut Vec<String>) {
+        let mut renumber = |id: &mut usize| {
+            *id = ctes.iter().position(|x| x == id).unwrap_or_else(|| {
+                ctes.push(*id);
+                ctes.len() - 1
+            })
+        };
+        match p {
+            Plan::With { ctes, .. } => ctes.iter_mut().for_each(|(id, _)| renumber(id)),
+            Plan::CteScan { id, .. } | Plan::Recursive { id, .. } | Plan::WorkScan { id, .. } => renumber(id),
+            _ => {}
+        }
+        crate::sql::nodeexprs::each_expr_mut(p, true, &mut |e| {
+            if !e.has_query() {
+                return;
+            }
+            *e = std::mem::replace(e, Expr::Const(Value::Null, DataType::Unknown)).rewrite(&mut |x| match x {
+                Expr::Subquery(mut s) => {
+                    let q = std::sync::Arc::make_mut(&mut s.plan);
+                    go(q, ctes, out);
+                    out.push(format!("{:?} {:?} {:?} {q:?}", s.kind, s.params, s.left));
+                    s.id = 0;
+                    Expr::Subquery(s)
+                }
+                x => x,
+            });
+        });
+        crate::sql::explain::plan_inputs_mut(p).into_iter().for_each(|c| go(std::sync::Arc::make_mut(c), ctes, out));
+    }
+    let (mut p, mut out) = (p.clone(), Vec::new());
+    go(&mut p, &mut Vec::new(), &mut out);
+    out.push(format!("{p:?}"));
+    out
 }
 
 /// `same_as`. (Every kind is named, with every field it holds: a new one doesn't compile

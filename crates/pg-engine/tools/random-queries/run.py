@@ -10,7 +10,8 @@ to <out.jsonl> with everything to repeat it, in a bucket:
   slow     the engine passes 2.5 s where 18.6 answers
 """
 import collections, json, os, random, re, sys, time
-from gen import G, Schema, settings, quote
+import gen, passed
+from gen import settings, quote
 from pgc import Conn, Gone
 
 PG = int(os.environ["RANDOM_QUERIES_PG"])
@@ -145,13 +146,14 @@ def got_of(e, mode, msg):
 def main():
     port, area, seed, secs, path = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
     per = int(sys.argv[6]) if len(sys.argv) > 6 else 250
+    kind = passed if area in ("passed", "nested") else gen
     end = time.time() + secs
     n = collections.Counter()
     tags = collections.Counter()
     out = open(path, "a")
     while time.time() < end:
         r = random.Random(f"{area}-{seed}")
-        sc = Schema(r)
+        sc = kind.Schema(r)
         db = f"rv_{area}_{seed}"
         pg, en = Side(PG, db, sc.tz, 1), Side(port, db + "e", sc.tz, 1)
         pg.c.simple("SET statement_timeout = 0")
@@ -163,7 +165,7 @@ def main():
                 n["ddl"] += 1
                 out.write(json.dumps(dict(bucket="ddl", area=area, seed=seed, sql=q[:400], want=a, got=b)) + "\n")
         pg.open(), en.open()
-        g = G(r, sc)
+        g = kind.G(r, sc)
         for i in range(per):
             if time.time() > end:
                 break

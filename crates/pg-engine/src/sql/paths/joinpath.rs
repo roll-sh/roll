@@ -3113,8 +3113,10 @@ impl Search<'_, '_, '_> {
             {
                 continue;
             }
+            // (A PlaceHolderVar the outer side doesn't compute: evaluated in the scan.)
+            let cexpr = self.inline_phvs_by(&c.expr, &|p| p.eval_at & !req == 0);
             let mut plain = true;
-            c.expr.walk(&mut |e| {
+            cexpr.walk(&mut |e| {
                 if matches!(e, Expr::Outer(..) | Expr::Subquery(_) | Expr::Param(..)) {
                     plain = false;
                 }
@@ -3122,8 +3124,6 @@ impl Search<'_, '_, '_> {
             if !plain {
                 continue;
             }
-            // (A PlaceHolderVar the outer side doesn't compute: evaluated in the scan.)
-            let cexpr = self.inline_phvs_by(&c.expr, &|p| p.eval_at & !req == 0);
             let Ok(q) = cexpr.transform(&mut |e| {
                 Ok(match e {
                     Expr::Col(g, t) if self.leaf_of.get(g) == Some(&l) => Expr::Col(g - leaf.off, t),
@@ -3874,7 +3874,9 @@ impl Search<'_, '_, '_> {
                         {
                             continue;
                         }
-                        mine.clone().shift_cols(-(leaf.off as isize))
+                        // (Its values of the queries around: past the row of the loop that will
+                        // pass the other side.)
+                        super::deepen::expr(mine.clone().shift_cols(-(leaf.off as isize)))
                     }
                 };
                 cands.push((local, other.clone(), *ol, ci));
@@ -6232,10 +6234,14 @@ impl Search<'_, '_, '_> {
         }
         // (A join path parameterized by an outer join's left side checks the join clauses
         // movable into it from there: get_joinrel_parampathinfo.)
+        // (Not one of a class with a semi join's right side made in it: that side's columns
+        // aren't in its rows, and the class's equality with the left side's is checked.)
         if !star {
+            let unseen = semi_hidden(op) | semi_hidden(ip);
             for (ci, c) in self.clauses.iter().enumerate() {
                 if quals.contains(&ci)
                     || enforced.contains(&ci)
+                    || c.leaves & unseen != 0 && self.clause_ec(c).is_some()
                     || c.leaves & !(set | req_all) != 0
                     || c.leaves & req_all == 0
                     || c.leaves & set == 0
@@ -8107,13 +8113,18 @@ impl Search<'_, '_, '_> {
                             !post_join(c)
                                 && self.clauses[c].leaves & inner.set != 0
                                 && self.clauses[c].leaves & !(inner.set | src) == 0
+                                && self.clauses[c].expr.columns().iter().all(|&g| {
+                                    self.phv(g).is_none_or(|p| p.eval_at & !inner.set == 0 || p.eval_at & inner.set == 0)
+                                })
                         })
                         .collect();
                     if !movable.is_empty() {
                         let mut ps = lparams.clone();
                         let mut moved = Vec::new();
                         for &c in &movable {
-                            let e = crate::sql::binder::optimize::enclosed(self.clauses[c].expr.clone()).transform(&mut |x| {
+                            // (A PlaceHolderVar computed at the item: over the item's own row.)
+                            let e = self.inline_phvs_by(&self.clauses[c].expr, &|p| p.eval_at & inner.set == 0);
+                            let e = crate::sql::binder::optimize::enclosed(e).transform(&mut |x| {
                                 Ok(match x {
                                     Expr::Col(g, t) if g >= lf.off && g < lf.off + lf.ncols => {
                                         Expr::Col(g - lf.off, t)
@@ -10535,6 +10546,12 @@ impl Planner<'_, '_> {
             for (k, x) in lneed.iter_mut().enumerate() {
                 *x = s.needed_above_in(off + k, set, Some(&leaf_reads));
             }
+            // (What it reads itself: also the columns of a PlaceHolderVar computed at it, which
+            // its target list has in their place.)
+            let mut lread = lneed.clone();
+            for p in s.phvs.iter().filter(|p| p.eval_at == set && s.needed_above_in(p.col, set, Some(&leaf_reads))) {
+                p.expr.columns().into_iter().filter(|c| (off..off + n).contains(c)).for_each(|c| lread[c - off] = true);
+            }
             // A pulled-up subquery's scan, planned for itself before: the join's paths are
             // chosen again (parameterized ones too), as for any base relation.
             if let Plan::Scan(sp) = &mut plan
@@ -10559,7 +10576,7 @@ impl Planner<'_, '_> {
                 for (ci, q) in s.or_restrictions(i) {
                     let local = q.shift_cols(-(off as isize));
                     let Plan::Scan(sp) = &plan else { break };
-                    let Some(r) = self.rel(sp, &lneed) else { break };
+                    let Some(r) = self.rel(sp, &lread) else { break };
                     let or_sel = self.sel(&r, std::slice::from_ref(&local));
                     if or_sel > 0.9 {
                         continue;
@@ -10586,7 +10603,7 @@ impl Planner<'_, '_> {
                 _ if own_lateral => None,
                 Plan::Scan(sp) if plannable(sp) => {
                     let sp = (**sp).clone();
-                    self.rel(&sp, &lneed).map(|r| (sp, r))
+                    self.rel(&sp, &lread).map(|r| (sp, r))
                 }
                 // (A catalog with indexes: its stand-in table's paths, parameterized ones
                 // too.)
@@ -10595,7 +10612,7 @@ impl Planner<'_, '_> {
                 {
                     match super::syscat::sys_leaf_scan(*table, filter.as_ref()) {
                         Some(sp) => {
-                            let r = self.rel(&sp, &lneed).map(|r| (sp, r));
+                            let r = self.rel(&sp, &lread).map(|r| (sp, r));
                             if r.is_some() {
                                 sys = Some((*table, alias.clone()));
                             }
@@ -10607,7 +10624,7 @@ impl Planner<'_, '_> {
                 p => match virtual_proj(p) {
                     Some((sp, exprs)) if plannable(sp) => {
                         let sp = sp.clone();
-                        let r = self.rel(&sp, &lneed).map(|r| (sp, r));
+                        let r = self.rel(&sp, &lread).map(|r| (sp, r));
                         if r.is_some() {
                             proj = Some(exprs.clone());
                         }
@@ -10622,13 +10639,13 @@ impl Planner<'_, '_> {
                 if let Some(ps) = &lat {
                     crate::sql::binder::optimize::lateral_push(ps);
                 }
-                self.walk(&mut plan, &lneed, None);
+                self.walk(&mut plan, &lread, None);
                 if lat.is_some() {
                     crate::sql::binder::optimize::lateral_pop();
                 }
             }
             let members = match (&scan, &plan) {
-                (None, Plan::Append { inputs, .. }) if !own_lateral => self.members(inputs, &lneed),
+                (None, Plan::Append { inputs, .. }) if !own_lateral => self.members(inputs, &lread),
                 _ => None,
             };
             let est = match &scan {

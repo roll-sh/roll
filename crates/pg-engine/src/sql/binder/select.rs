@@ -6523,7 +6523,16 @@ impl Binder<'_, '_> {
             self.unscanned += lnever as u32;
             let l = self.bind_from_item(j.larg.as_deref().unwrap(), locking);
             self.unscanned -= lnever as u32;
-            let (lp, lscope, lparams) = l?;
+            let (mut lp, lscope, mut lparams) = l?;
+            // (Values of the queries around only: read as they are, as the ON clause reads its.)
+            let around = |e: &Expr| {
+                let mut fine = true;
+                e.walk(&mut |x| fine &= !matches!(x, Expr::Col(..) | Expr::Subquery(_)) && !matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
+                fine && !e.is_volatile()
+            };
+            if !self.deparse && !lparams.is_empty() && lparams.iter().all(around) && !crate::sql::plan::deferred_lateral(&lp) {
+                crate::sql::paths::deepen::without(&mut lp, &std::mem::take(&mut lparams));
+            }
             let mut visible = lscope.clone();
             // (A RIGHT / FULL join's right side can't reference its left one.)
             if matches!(kind, JoinKind::Right | JoinKind::Full) {
@@ -6561,36 +6570,31 @@ impl Binder<'_, '_> {
                 e.walk(&mut |x| hit |= matches!(x, Expr::Outer(1, k, _) if *k >= OUTER_ITEM_MARK));
                 hit
             });
-            let (rparams, lparams) = if reads_items {
-                let mut item_params = lparams;
-                let slot = |v: Expr, item_params: &mut Vec<Expr>| -> usize {
-                    match item_params.iter().position(|x| x.same_as(&v)) {
-                        Some(i) => i,
-                        None => {
-                            item_params.push(v);
-                            item_params.len() - 1
+            // (Where the item has parameters, whatever it reads of the enclosing query comes
+            // through them, its ON clause's values too, below.)
+            fn slotted(e: Expr, params: &mut Vec<Expr>, outer_vals: &[Expr]) -> Expr {
+                e.transform(&mut |x| {
+                    Ok(match x {
+                        Expr::Outer(1, k, t) => {
+                            let v = match k.checked_sub(OUTER_ITEM_MARK) {
+                                Some(i) => outer_vals[i].clone(),
+                                None => Expr::Outer(1, k, t.clone()),
+                            };
+                            let i = params.iter().position(|x| x.same_as(&v)).unwrap_or_else(|| {
+                                params.push(v);
+                                params.len() - 1
+                            });
+                            Expr::Outer(1, i, t)
                         }
-                    }
-                };
-                let rparams: Vec<Expr> = rparams
-                    .into_iter()
-                    .map(|e| {
-                        e.transform(&mut |x| {
-                            Ok(match x {
-                                Expr::Outer(1, k, t) if k >= OUTER_ITEM_MARK => {
-                                    let v = outer_vals[k - OUTER_ITEM_MARK].clone();
-                                    Expr::Outer(1, slot(v, &mut item_params), t)
-                                }
-                                Expr::Outer(1, k, t) => Expr::Outer(1, slot(Expr::Outer(1, k, t.clone()), &mut item_params), t),
-                                x => x,
-                            })
-                        })
-                        .unwrap()
+                        x => x,
                     })
-                    .collect();
-                (rparams, item_params)
+                })
+                .unwrap()
+            }
+            let rparams: Vec<Expr> = if reads_items || !lparams.is_empty() {
+                rparams.into_iter().map(|e| slotted(e, &mut lparams, &outer_vals)).collect()
             } else {
-                (rparams, lparams)
+                rparams
             };
             // (Only a reference to the left side's columns: an enclosing query's values
             // are fixed for the join.)
@@ -6833,6 +6837,7 @@ impl Binder<'_, '_> {
                 1 => conds.pop(),
                 _ => Some(Expr::And(conds)),
             };
+            let cond = if lparams.is_empty() { cond } else { cond.map(|c| slotted(c, &mut lparams, &outer_vals)) };
             // A join alias hides the inner names.
             if let Some(a) = &j.alias {
                 if self.deparse {
@@ -7196,22 +7201,6 @@ fn row_sources(p: &Plan) -> Vec<Option<(crate::sql::plan::Rti, usize)>> {
     v
 }
 
-/// Whether the plan of a FROM item reads any value of its query level's outer row (the
-/// parameters of the join it is the right side of).
-fn reads_level_outer(p: &Plan) -> bool {
-    let mut exprs = Vec::new();
-    crate::sql::explain::node_exprs(p, &mut exprs);
-    if let Plan::Scan(sp) = p {
-        exprs.extend(sp.written.iter());
-        exprs.extend(sp.phv_quals.iter());
-        exprs.extend(sp.current_of.iter());
-    }
-    if exprs.iter().any(|e| e.has_outer_refs()) {
-        return true;
-    }
-    crate::sql::explain::plan_inputs(p).into_iter().any(|c| reads_level_outer(c))
-}
-
 /// `left` joined to a join item `L ⋈ R` (inner or left) whose LATERAL references read
 /// `left`'s values (`params`, over `left`'s row, which the item reads as `Outer(1, k)`):
 /// reassociated, `(left ⨯ L) ⋈ R`, its right side reading `left`'s values directly, so no
@@ -7240,7 +7229,7 @@ fn reassociate_lateral(left: Plan, item: Plan, params: Vec<Expr>) -> std::result
         )));
     }
     let na = width(&left);
-    let lp = if reads_level_outer(&l) { params.clone() } else { Vec::new() };
+    let lp = if crate::exec::reads_enclosing(&l, 0) { params.clone() } else { Vec::new() };
     let inner = Plan::Join {
         kind: JoinKind::Inner,
         left: Arc::new(left),

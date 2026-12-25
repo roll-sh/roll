@@ -1198,7 +1198,7 @@ fn memo_safe(p: &Plan) -> bool {
         _ => return false,
     }
     crate::sql::explain::node_exprs(p, &mut es);
-    es.iter().all(|e| memo_expr(e)) && crate::sql::explain::plan_inputs(p).into_iter().all(|c| memo_safe(c))
+    es.iter().all(|e| memo_expr(e)) && crate::sql::explain::plan_children(p).into_iter().all(|c| memo_safe(c))
 }
 
 /// `memo_safe`'s expressions.
@@ -1240,45 +1240,29 @@ pub struct Enr {
     pub rows: Rc<Vec<Row>>,
 }
 
-/// Whether `p` (run `depth` correlated subqueries deep) reads a value of a query level
-/// enclosing it (`Expr::Outer` past its own levels).
+/// Whether `p` (run `depth` rows deep) reads a value of a query level enclosing it
+/// (`Expr::Outer` past its own levels): in any field of any node, a CTE's too. A join that
+/// passes values in, and a sub-select with parameters, put a row between.
 pub(crate) fn reads_enclosing(p: &crate::sql::plan::Plan, depth: usize) -> bool {
-    fn expr(e: &crate::sql::expr::Expr, depth: usize) -> bool {
-        let mut found = false;
-        e.walk(&mut |x| match x {
-            crate::sql::expr::Expr::Outer(l, ..) if *l > depth => found = true,
-            crate::sql::expr::Expr::Subquery(s) => {
-                let d = if s.params.is_empty() { depth } else { depth + 1 };
-                found |= reads_enclosing(&s.plan, d);
-            }
-            _ => {}
-        });
-        found
-    }
-    let mut es = Vec::new();
-    crate::sql::explain::node_exprs(p, &mut es);
-    // (A scan's index conditions and bounds too.)
-    if let crate::sql::plan::Plan::Scan(sc) = p {
-        if let Some((_, b)) = &sc.index {
-            es.extend(b.eq.iter().chain(&b.any));
-            es.extend(b.lower.iter().chain(&b.upper).map(|x| &x.0));
+    use crate::sql::plan::Plan;
+    let mut found = false;
+    crate::sql::nodeexprs::each_expr(p, true, &mut |e| found = found || expr_reads_enclosing(e, depth));
+    found
+        || match p {
+            Plan::Join { left, right, params, .. } => reads_enclosing(left, depth) || reads_enclosing(right, depth + usize::from(!params.is_empty())),
+            _ => crate::sql::explain::plan_children(p).into_iter().any(|c| reads_enclosing(c, depth)),
         }
-        if let crate::sql::plan::Access::Index { quals, .. } = &sc.access {
-            es.extend(quals.iter().map(|q| &q.expr));
-        }
-        if matches!(sc.access, crate::sql::plan::Access::Bitmap(..) | crate::sql::plan::Access::Tid { .. } | crate::sql::plan::Access::TidRange(_)) {
-            // (Conservatively: their conditions came from the filter or a join.)
-            return true;
-        }
-    }
-    // (A WITH's CTEs, which `plan_inputs` leaves out.)
-    if let crate::sql::plan::Plan::With { ctes, .. } = p
-        && ctes.iter().any(|(_, c)| reads_enclosing(c, depth))
-    {
-        return true;
-    }
-    es.iter().any(|e| expr(e, depth))
-        || crate::sql::explain::plan_inputs(p).into_iter().any(|c| reads_enclosing(c, depth))
+}
+
+pub(crate) fn expr_reads_enclosing(e: &crate::sql::expr::Expr, depth: usize) -> bool {
+    use crate::sql::expr::Expr;
+    let mut found = false;
+    e.walk(&mut |x| match x {
+        Expr::Outer(l, ..) if *l > depth => found = true,
+        Expr::Subquery(s) => found = found || reads_enclosing(&s.plan, depth + usize::from(!s.params.is_empty())),
+        _ => {}
+    });
+    found
 }
 
 /// A statement starts: its waits' limits from the session's settings (lock_timeout,

@@ -1502,17 +1502,25 @@ impl Search<'_, '_, '_> {
                 .ok()?;
             ok.then_some(out)
         };
-        // (Its clauses as written: no outer join's, none needing items outside it.)
+        // (Its clauses: no outer join's, none needing items outside it. Beside the first of a
+        // class, those the class implies: a join above it checks one equality of the class, so
+        // one its equalities with an item outside imply is checked nowhere else.)
         let mut conds = Vec::new();
-        for c in self.clauses.iter().filter(|c| !c.derived) {
-            if c.leaves & !set != 0 || c.req & !set != 0 {
-                continue;
+        let mut classes = Vec::new();
+        for (i, c) in self.clauses.iter().enumerate().filter(|(_, c)| !c.derived) {
+            let implied = self.clause_ec(c).filter(|e| !classes.contains(e));
+            classes.extend(implied);
+            let of_class = |d: &Clause| d.derived && implied.is_some() && self.clause_ec(d) == implied;
+            for (j, c) in self.clauses.iter().enumerate().filter(|(j, d)| *j == i || of_class(d)) {
+                if c.leaves & !set != 0 || c.req & !set != 0 {
+                    continue;
+                }
+                if j == i && (c.on || c.sj.is_some()) {
+                    return;
+                }
+                let Some(e) = mapped(&c.expr) else { return };
+                conds.push(e);
             }
-            if c.on || c.sj.is_some() {
-                return;
-            }
-            let Some(e) = mapped(&c.expr) else { return };
-            conds.push(e);
         }
         let mut it = inside.iter().map(|&l| self.leaves[l].plan.clone());
         let mut sub = it.next().unwrap();
