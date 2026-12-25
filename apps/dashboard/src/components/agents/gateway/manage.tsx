@@ -16,6 +16,8 @@
  *   sandbox (the current roll), saying first what else runs on the old one (only the gateway
  *   moves), then counting what didn't move and offering the old sandbox for deletion. On the
  *   person's own machine, the command that updates roll there: its tiles unlock once it reports.
+ *   A gateway that has every sign-in but whose sandbox has a newer image says that instead: roll
+ *   updates it in place while it sleeps, and "Update now" does it at once.
  *
  * Nothing secret passes through here: a move's accounts and keys go sealed from the old machine to
  * the new one through the relay (`POST …/gateway/move`).
@@ -31,6 +33,7 @@ import { copyPlain } from "@/lib/clipboard";
 import { deleteOldQuestion, moveGateway, movedNotes, moveTargets, moveWords, otherWork, removeModelAccess, removeQuestion, rentedForIt, updateQuestion, updateRoute, type MoveDeps } from "@/lib/gateway-move";
 import { useInstallLine } from "@/lib/install-line";
 import { gatewayBehind, ONE_CLICK_LINE } from "@/lib/model-access";
+import { sandboxUpdateNote, sandboxUpdateStatus } from "@/lib/sandboxes-api";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Menu, type MenuItem } from "../menu";
 import { openSettings } from "../provider-setup";
@@ -274,7 +277,8 @@ const quietLink = "text-[12px] text-accent underline-offset-2 hover:underline";
  */
 export function UpdateGatewayLine({ host, className }: { host: Machine | undefined; className?: string }) {
   const m = useGatewayManage();
-  if (!host || !gatewayBehind(host) || m.state.phase !== "idle") return null;
+  if (!host || m.state.phase !== "idle") return null;
+  if (!gatewayBehind(host)) return <NewerGatewayLine host={host} className={className} />;
   const route = updateRoute(host);
   if (route.kind === "machine") return <UpdateCommand name={route.name} className={className} />;
   return (
@@ -285,6 +289,43 @@ export function UpdateGatewayLine({ host, className }: { host: Machine | undefin
       </button>
       <span className="text-[11.5px]">A new sandbox, billed to you.</span>
     </p>
+  );
+}
+
+/** A newer image for the gateway's own sandbox: it updates itself while it sleeps, or now. */
+function NewerGatewayLine({ host, className }: { host: Machine; className?: string }) {
+  const { owner, services, sandboxes, readOnly } = useAgents();
+  const [error, setError] = useState<string | null>(null);
+  const sb = host.sandbox ? sandboxes?.byMachine.get(host.id) : undefined;
+  const status = sb && sandboxUpdateStatus(sb);
+  if (!sb || !status) return null;
+  const note = sandboxUpdateNote(sb);
+  const update = async () => {
+    if (!services || !(await confirmAction(`Update the gateway now? ${note}`, { action: "Update", keep: "Not now" }))) return;
+    setError(null);
+    try {
+      await services.sandboxes.update(owner, sb.id);
+      sandboxes?.reload();
+    } catch (e) {
+      setError(message(e));
+    }
+  };
+  return (
+    <div data-nodrag className={cn("min-w-0 space-y-1 text-[12px] text-subtle", className)}>
+      <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+        <span>{sb.image_failed || sb.image_pending ? status : "Update available. It installs by itself while the gateway sleeps."}</span>
+        {note && services && !readOnly && (
+          <button type="button" onClick={() => void update()} className={quietLink}>
+            {sb.image_failed ? "Try again" : "Update now"}
+          </button>
+        )}
+      </p>
+      {error && (
+        <p role="alert" className="text-danger">
+          {error}
+        </p>
+      )}
+    </div>
   );
 }
 

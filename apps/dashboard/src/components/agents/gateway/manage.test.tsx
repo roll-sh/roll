@@ -13,6 +13,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Command, GatewayInfo, GatewayMoved, GatewayPlan } from "@/lib/agents-api";
 import type { GatewayApi } from "@/lib/agents-gateway-api";
 import { MOVE_OLD_KEY } from "@/lib/gateway-move";
+import { MODEL_PROVIDERS } from "@/lib/model-access";
+import type { Sandbox } from "@/lib/sandboxes-api";
 import { machine, machineConfig, mirrored, provider, SEAL_KEY, thread } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, SIZE } from "@/test/agents-render";
 import { GatewayMenu, ManageLine, resetGatewayManage, UpdateGatewayLine } from "./manage";
@@ -148,6 +150,23 @@ describe("the gateway card's menu", () => {
     expect(screen.getByText("2 API keys need adding again: Anthropic and OpenAI.")).toBeInTheDocument();
     await waitFor(() => expect(remove).toHaveBeenCalledWith("acme", "sbx_1"));
     expect(asked[1]).toMatch(/^Delete the sandbox model-access too\? .*its 1 thread goes with it/);
+  });
+
+  it("says a newer gateway is out, and updates it in place when asked", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const current = { ...HOST, info: info("model-access", { ...running, signins: MODEL_PROVIDERS.map((p) => p.id) }) };
+    const sb = { id: "sbx_1", machine: HOST.id, name: "model-access", status: "running", desired: "running", update_available: true, image_pending: false, image_failed: false } as Sandbox;
+    const update = vi.fn(async () => sb);
+    const reload = vi.fn();
+    const h = agentsHarness({
+      machines: [current],
+      ctx: { services: fakeServices({ sandboxes: { update } }), sandboxes: { list: null, error: null, byMachine: new Map([[HOST.id, sb]]), usage: new Map(), reload } as never },
+    });
+    renderAgents(<UpdateGatewayLine host={current} />, h);
+    expect(screen.getByText(/installs by itself while the gateway sleeps/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Update now" }));
+    await waitFor(() => expect(update).toHaveBeenCalledWith("acme", "sbx_1"));
+    expect(reload).toHaveBeenCalled();
   });
 
   it("moves an old sandbox's gateway to a new sandbox as the update", async () => {

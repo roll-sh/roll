@@ -505,6 +505,39 @@ impl Code {
             None => {}
         }
         self.note(&s, status, error.or(moved), None, false).await;
+        if s.desired == Desired::Asleep && status == SandboxStatus::Stopped {
+            self.update_asleep_gateway(b, &mut s, &backend_id).await;
+        }
+    }
+
+    /// Move an asleep sandbox that runs its owner's model gateway to the current image. A wake
+    /// resumes the old process from saved memory, so without this a gateway would never take a
+    /// newer roll. It isn't woken: the next request boots the new image. Not while its saved
+    /// memory holds someone's work, nor again to an image that failed to load there (Update
+    /// retries). Runs under the sandbox's lock, so a wake comes before or after it.
+    async fn update_asleep_gateway(&self, b: &dyn SandboxBackend, s: &mut SandboxRow, backend_id: &str) {
+        if !s.update_available(b) || s.image_target.as_deref() == b.image().as_deref() {
+            return;
+        }
+        let db = self.db.sql();
+        match crate::agents::gateway::plan(db, &s.owner_id) {
+            Ok(Some(p)) if p.host.0 == s.machine_id => {}
+            Ok(_) => return,
+            Err(e) => return tracing::warn!(sandbox = %s.id, error = %e, "reading whether a sandbox runs the gateway"),
+        }
+        if crate::agents::store::machine_memory_matters(db, &s.machine_id).unwrap_or(true) {
+            return;
+        }
+        match b.update_image(backend_id, &s.spec(), false).await {
+            Ok(image) => {
+                tracing::info!(sandbox = %s.id, image = %image.name, "updating an asleep gateway's sandbox");
+                if let Err(e) = self.save_sandbox_image(s, image).await {
+                    tracing::warn!(sandbox = %s.id, error = %e, "recording a gateway's sandbox update");
+                }
+            }
+            // Its memory may still be being saved: the next look tries again.
+            Err(e) => tracing::info!(sandbox = %s.id, error = %e, "an asleep gateway's sandbox couldn't update yet"),
+        }
     }
 
     /// Whether a machine's daemon has never said hello (unknown is `false`).
