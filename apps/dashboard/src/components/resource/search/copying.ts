@@ -10,7 +10,9 @@ export type Row = MigrateStarted & {
   /** What's being done with it now. */
   busy?: "stop" | "step" | "delete" | "name";
   wrong?: string;
-  /** The half of it that came was deleted. */
+  /** The index this copy made and hasn't finished, as the cluster tells it from any other. Only that one may be deleted from here. */
+  own?: string;
+  /** Its index was deleted from here. */
   deleted?: boolean;
   /** Its old name leads to it too. */
   named?: string;
@@ -73,6 +75,22 @@ export async function lookedAt(rows: readonly Row[], ask: Ask): Promise<Map<stri
   return out;
 }
 
+const MADE = `?filter_path=${encodeURIComponent("*.settings.index.uuid,*.aliases,*.mappings._meta.roll_import.copy")}`;
+type Made = { settings?: { index?: { uuid?: string } }; aliases?: object; mappings?: { _meta?: { roll_import?: { copy?: { state?: string; started_ms?: number } } } } };
+/** What tells the index of an unfinished copy from any other of its name. Nothing where it was finished meanwhile, or a name leads to it that the copy didn't bring. */
+async function markOf(id: string, r: Row): Promise<string | undefined> {
+  const { status, body } = await searchApi.request(id, "GET", indexPath(r.dest) + MADE);
+  if (status !== 200) return undefined;
+  const all = JSON.parse(body) as Record<string, Made>;
+  const is = all[r.dest];
+  const uuid = is?.settings?.index?.uuid;
+  const copy = is?.mappings?._meta?.roll_import?.copy;
+  if (Object.keys(all).length !== 1 || !uuid || copy?.state === "done" || Object.keys(is!.aliases ?? {}).some((a) => !r.aliases?.includes(a))) return undefined;
+  return `${uuid} ${copy?.started_ms ?? ""}`;
+}
+/** Whether its index may be deleted from here: the copy was begun on this page, made the index itself and has never finished. Where that isn't known, it stays. */
+export const canGo = (r: Row) => !!r.own && !r.step && !r.deleted && ["cancelled", "failed"].includes(stateOf(r));
+
 // --- The copies of each cluster, whichever page is open -------------------------------------------
 
 const runs = new Map<string, Run>();
@@ -109,8 +127,18 @@ function follow(id: string) {
   const look = async () => {
     const run = runs.get(id);
     if (!run) return;
+    // With a note, the copy into it was somebody else's.
+    for (const r of run.rows)
+      if (r.task && r.created && !r.note && !r.step && !r.own && stateOf(r) === "running") {
+        const own = await markOf(id, r).catch(() => undefined);
+        if (own) one(id, r.dest, { own });
+      }
     try {
       const at = await lookedAt(run.rows, (path) => searchApi.request(id, "GET", path));
+      for (const [task, { state }] of at) {
+        const r = runs.get(id)?.rows.find((o) => o.task === task);
+        if (r?.own && state !== "running" && (state === "done" || state === "lost" || (await markOf(id, r).catch(() => undefined)) !== r.own)) one(id, r.dest, { own: undefined });
+      }
       if (at.size) change(id, (r) => ({ ...r, rows: r.rows.map((o) => (o.task && at.has(o.task) ? { ...o, at: at.get(o.task) } : o)) }));
     } catch {
       // The next look asks again.
@@ -168,8 +196,20 @@ export const stopRow = (id: string, r: Row) =>
     await esJson(id, "POST", `/_tasks/${encodeURIComponent(r.task!)}/_cancel`);
     return {};
   });
-export const deleteRow = (id: string, r: Row) =>
+/** How many documents go with its index, unless that isn't what this copy left any more. */
+async function goesWith(id: string, r: Row): Promise<number> {
+  if (!canGo(r) || (await markOf(id, r)) !== r.own) throw new Error("The index isn't as this copy left it, so nothing was deleted. Look at it under Indexes.");
+  const { nodes } = await esJson<Listed>(id, "GET", RUNNING);
+  if (Object.values(nodes ?? {}).some((n) => Object.values(n.tasks ?? {}).some((t) => t.description?.endsWith(` to [${r.dest}]`)))) throw new Error("Something is still being copied into it. Try again once that has ended.");
+  await esJson(id, "POST", `${indexPath(r.dest)}/_refresh`);
+  return (await esJson<{ count: number }>(id, "GET", `${indexPath(r.dest)}/_count`)).count;
+}
+export const deleteRow = (id: string, r: Row, sure: (docs: number) => Promise<boolean>) =>
   doing(id, r, "delete", async () => {
+    const docs = await goesWith(id, r);
+    if (!(await sure(docs))) return {};
+    // The question may have stood there for a while.
+    if ((await goesWith(id, r)) !== docs) throw new Error("Its documents changed meanwhile, so nothing was deleted. Look at it again first.");
     await esJson(id, "DELETE", indexPath(r.dest));
     return { deleted: true };
   });
@@ -206,7 +246,7 @@ export const stepRow = (id: string, r: Row, step: "copy" | "catch_up" | "cutover
     const now = indices[0];
     if (!now) throw new Error("Nothing was said about it. Try again.");
     if (now.error) throw new Error(now.error);
-    change(id, (o) => ({ ...o, rows: replaceRow(o.rows, now) }));
+    change(id, (o) => ({ ...o, rows: replaceRow(o.rows, { ...now, ...(now.resumed && { own: r.own }) }) }));
     if (now.task) {
       change(id, (o) => ({ ...o, seen: false }));
       follow(id);

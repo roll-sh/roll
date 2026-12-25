@@ -4,7 +4,7 @@ import { formatCount } from "@/lib/format-count";
 import { aliasOffer, droppedByReason, isSaas, nextSteps, sinceProblem, type SaasPlan, type TaskState } from "@/lib/search-migrate";
 import { Folded } from "../settings";
 import { Button } from "../states";
-import { deleteRow, farOf, forgetRun, nameRow, sawRun, stateOf, stepRow, stopRow, under, type Row, type Run } from "./copying";
+import { canGo, deleteRow, farOf, forgetRun, nameRow, sawRun, stateOf, stepRow, stopRow, under, type Row, type Run } from "./copying";
 import { useSearch, why } from "./data";
 import { Far } from "./file-new";
 
@@ -56,7 +56,6 @@ function One({ row: r, run, taken, open }: { row: Row; run: Run; taken: readonly
   const { cluster: c } = useSearch();
   const state = stateOf(r);
   const busy = !!r.busy;
-  const half = !!r.task && ["cancelled", "lost", "failed"].includes(state);
   const next = run.form && !r.deleted ? nextSteps(r, state === "waiting" ? undefined : state) : null;
   const offer = state === "done" && !r.plan && !r.step && !r.named ? aliasOffer(r.index, r.dest, new Set(taken)) : null;
   const same = r.dest === r.index;
@@ -72,9 +71,7 @@ function One({ row: r, run, taken, open }: { row: Row; run: Run; taken: readonly
     if (!not) void stepRow(c.id, r, what, { key, since: what === "catch_up" ? since.trim() : "" }).then(() => type(""));
   };
   const moves = (from: string[]) => confirmAction(`Let ${name.trim()} lead to ${r.dest}? It leads to ${from.join(", ")} now. Apps that ask for it get what was copied from then on.`, { action: "Let it lead here" });
-  const remove = async () => {
-    if (await confirmAction(`Delete ${r.dest}? The ${docs(r.at?.copied ?? 0)} that came go with it. Nothing changes where they came from.`, { action: "Delete", danger: true })) await deleteRow(c.id, r);
-  };
+  const remove = () => deleteRow(c.id, r, (n) => confirmAction(`Delete ${r.dest}? ${n ? `The whole index goes, with the ${n.toLocaleString("en-US")} ${n === 1 ? "document" : "documents"} in it.` : "The whole index goes. It's empty."} Nothing changes where they came from.`, { action: "Delete", danger: true }));
   const says = r.deleted ? "Deleted" : r.step === "cutover" ? `${r.alias ?? r.index} leads to it now` : r.step === "catch_up" && state === "done" ? "Here, with what changed since" : SAYS[state];
   const error = r.error ?? (state === "lost" ? "The cluster started again while it was copied, so only a part of it came." : r.at?.error);
   const dropped = droppedByReason(r.dropped ?? []);
@@ -93,9 +90,9 @@ function One({ row: r, run, taken, open }: { row: Row; run: Run; taken: readonly
             {r.busy === "stop" ? "Stopping" : "Stop"}
           </Button>
         )}
-        {half && !r.deleted && (
+        {canGo(r) && (
           <Button disabled={busy} onClick={() => void remove()}>
-            Delete what came
+            Delete the index
           </Button>
         )}
         {state === "done" && <Button onClick={open}>Open it</Button>}
