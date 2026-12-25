@@ -460,9 +460,13 @@ pub struct Settings {
     /// The client is connected over TCP (not a Unix socket or embedded): the keepalive
     /// settings at 0 show the socket's own values.
     pub tcp: bool,
-    /// Placeholders with a value, or one to go back to, of who may not set superusers' parameters: the library
-    /// that defines one as such doesn't take it (`reserve_prefix`; a placeholder's own scontext and srole).
+    /// Placeholders with a value, or one a transaction's end goes back to, of who may not set superusers'
+    /// parameters: the library that defines one as such doesn't take it (`reserve_prefix`; a placeholder's
+    /// scontext and srole).
     doubtful: std::collections::HashSet<String>,
+    /// Likewise those whose default, which RESET goes back to, is such a value: a startup option (reset_scontext,
+    /// reset_srole).
+    doubtful_defaults: std::collections::HashSet<String>,
     /// Security-restricted operations under way (`restrict_search_path`).
     restricted: usize,
 }
@@ -502,6 +506,7 @@ impl Default for Settings {
             order: Vec::new(),
             tcp: false,
             doubtful: Default::default(),
+            doubtful_defaults: Default::default(),
             restricted: 0,
         }
     }
@@ -1652,6 +1657,11 @@ impl Settings {
         let canon = canonical_name(name);
         if let Some(v) = self.values.remove(&canon) {
             self.defaults.insert(canon.clone(), v);
+            if self.doubtful.remove(&canon) {
+                self.doubtful_defaults.insert(canon.clone());
+            } else {
+                self.doubtful_defaults.remove(&canon);
+            }
         }
         self.touched(&canon);
         self.stats_fetch_assigned();
@@ -2030,15 +2040,23 @@ impl Settings {
         defined.sort_by(|a, b| a.0.cmp(&b.0));
         defined.dedup_by(|a, b| a.0 == b.0);
         for (n, d) in defined {
-            if self.doubtful.remove(&n) && matches!(d.context, Context::Superuser | Context::SuBackend) {
-                self.values.remove(&n);
-                self.defaults.remove(&n);
+            let superusers = matches!(d.context, Context::Superuser | Context::SuBackend);
+            let refused = superusers && self.doubtful.remove(&n);
+            let default_refused = superusers && self.doubtful_defaults.remove(&n);
+            if refused {
                 self.stack.remove(&n);
-                warnings.push(denied(d.name).at_severity(crate::error::Severity::Warning));
-                continue;
             }
-            for map in [&mut self.values, &mut self.defaults] {
+            // (The default first, as define_custom_variable takes them.)
+            // (One that has none, a placeholder's that was reset, isn't taken.)
+            if self.defaults.get(&n).is_some_and(String::is_empty) {
+                self.defaults.remove(&n);
+            }
+            for (map, refused) in [(&mut self.defaults, default_refused), (&mut self.values, refused)] {
                 let Some(v) = map.remove(&n) else { continue };
+                if refused {
+                    warnings.push(denied(d.name).at_severity(crate::error::Severity::Warning));
+                    continue;
+                }
                 match normalize(d, &v) {
                     Ok(v) => {
                         map.insert(d.name.to_string(), v);
@@ -2086,7 +2104,7 @@ impl Settings {
     pub fn add_placeholder(&mut self, name: &str) {
         let canon = canonical_name(name);
         if canon.contains('.') && self.def(&canon).is_none() && !self.values.contains_key(&canon) && !self.defaults.contains_key(&canon) {
-            self.values.insert(canon, String::new());
+            self.bare(canon);
         }
     }
 
@@ -2293,7 +2311,7 @@ impl Settings {
                     self.values.remove(&canon);
                     self.order.retain(|n| *n != canon);
                 } else {
-                    self.values.insert(canon.clone(), String::new());
+                    self.bare(canon.clone());
                 }
             }
         }
@@ -2463,9 +2481,7 @@ impl Settings {
                 },
                 // A placeholder (custom) parameter stays once made, at its empty reset
                 // value.
-                None if self.def(&name).is_none() && !self.defaults.contains_key(&name) => {
-                    self.values.insert(name.clone(), String::new());
-                }
+                None if self.def(&name).is_none() && !self.defaults.contains_key(&name) => self.bare(name.clone()),
                 None => {
                     self.values.remove(&name);
                     self.order.retain(|n| *n != name);
@@ -2597,11 +2613,16 @@ impl Settings {
             if self.def(&n).is_some() || self.defaults.contains_key(&n) {
                 self.values.remove(&n);
             } else {
-                // A placeholder stays, empty.
-                self.values.insert(n, String::new());
+                self.bare(n);
             }
         }
         self.stats_fetch_assigned();
+    }
+
+    /// A placeholder without a value stays: its default, which is none (`reserve_prefix`), shows as empty.
+    fn bare(&mut self, name: String) {
+        self.values.remove(&name);
+        self.defaults.insert(name, String::new());
     }
 
     /// A session SET of `name`: at guc_nondef_list's tail unless it is there already.

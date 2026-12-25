@@ -180,3 +180,28 @@ create function d1() returns void language plpgsql security definer as $$ begin 
 create role cal login password 'pw';
 \login postgres
 set session authorization cal; set auto_explain.log_level = 'notice'; reset session authorization; begin; set local auto_explain.log_level = 'debug1'; commit; set auto_explain.log_nested_statements = on; load 'auto_explain'; show auto_explain.log_level; show auto_explain.log_nested_statements;
+\login cal auto_explain.log_min_duration=7
+load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+reset auto_explain.log_min_duration; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+set auto_explain.log_min_duration = 9; reset auto_explain.log_min_duration; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+set auto_explain.log_min_duration = 9; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+\second alter role cal superuser
+set auto_explain.log_min_duration = 9;
+\second alter role cal nosuperuser
+load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+reset auto_explain.log_min_duration; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+\second alter role cal superuser
+set auto_explain.log_min_duration = 9; reset auto_explain.log_min_duration;
+\second alter role cal nosuperuser
+load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal
+set auto_explain.log_min_duration = 9; reset auto_explain.log_min_duration; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal
+begin; set auto_explain.log_min_duration = 9; commit; begin; reset auto_explain.log_min_duration; rollback; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;
+\login cal auto_explain.log_min_duration=7
+reset all; load '$libdir/plugins/auto_explain'; show auto_explain.log_min_duration;

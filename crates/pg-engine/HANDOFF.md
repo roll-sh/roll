@@ -48976,7 +48976,7 @@ A parameter nobody knows yet (a library's, before LOAD) is stored only by who ma
 library is loaded doesn't count if it is one (`Settings::doubtful`). SHOW from code goes through `SessionState::show`.
 With it: SET ROLE and SET SESSION AUTHORIZATION in functions and procedures; a stored role that isn't allowed is a
 NOTICE when stored and a WARNING at login, which goes on (the login failed); settings of ALTER ROLE / DATABASE apply the
-most specific first. Test: `tests/acting_role.rs`, 2,471 lines recorded from 18.6, with logins and startup parameters.
+most specific first. Test: `tests/acting_role.rs`, 2,638 lines recorded from 18.6, with logins and startup parameters.
 Open until a367-58b: inside a LANGUAGE sql definer function the role in force is still the caller's.
 
 **Rows find their partition, and domains their tables, under the locks 18.6 takes** (a364-62b, 2026-12-25). An INSERT, COPY

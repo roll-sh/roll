@@ -2,7 +2,8 @@
 //! `tests/data/acting_role.sql` (its head says how it reads), its transcript recorded from 18.6 beside it.
 //! From logins that aren't superusers, and with startup parameters, which the goldens' one session can't
 //! have. Record it again from a reference (user postgres, password `pw`, max_prepared_transactions > 0; it
-//! makes and drops the database `acting_role` and the roles of `ROLES` there):
+//! makes and drops the database `acting_role` and the roles of `ROLES` there; `plugins/auto_explain.so` in its
+//! library directory, which the image doesn't have, a link to `../auto_explain.so`):
 //!
 //!     ACTING_ROLE_REF=127.0.0.1:<port> cargo test -p pg-engine --test acting_role
 

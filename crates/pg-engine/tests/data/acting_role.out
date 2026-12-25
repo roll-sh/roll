@@ -2469,3 +2469,170 @@ auto_explain.log_nested_statements:text
 on
 -- SHOW
 
+\login cal auto_explain.log_min_duration=7
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+> reset auto_explain.log_min_duration
+-- RESET
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+> reset auto_explain.log_min_duration
+-- RESET
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+\second alter role cal superuser
+-- ALTER ROLE
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+\second alter role cal nosuperuser
+-- ALTER ROLE
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+9ms
+-- SHOW
+
+> reset auto_explain.log_min_duration
+ERROR 42501: permission denied to set parameter "auto_explain.log_min_duration"
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+9ms
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+\second alter role cal superuser
+-- ALTER ROLE
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+> reset auto_explain.log_min_duration
+-- RESET
+
+\second alter role cal nosuperuser
+-- ALTER ROLE
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+> reset auto_explain.log_min_duration
+-- RESET
+
+> load '$libdir/plugins/auto_explain'
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal
+
+> begin
+-- BEGIN
+
+> set auto_explain.log_min_duration = 9
+-- SET
+
+> commit
+-- COMMIT
+
+> begin
+-- BEGIN
+
+> reset auto_explain.log_min_duration
+-- RESET
+
+> rollback
+-- ROLLBACK
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
+\login cal auto_explain.log_min_duration=7
+
+> reset all
+-- RESET
+
+> load '$libdir/plugins/auto_explain'
+WARNING 42501: permission denied to set parameter "auto_explain.log_min_duration"
+-- LOAD
+
+> show auto_explain.log_min_duration
+auto_explain.log_min_duration:text
+-1
+-- SHOW
+
