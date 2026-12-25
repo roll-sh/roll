@@ -1910,12 +1910,12 @@ impl<'a> ExecCtx<'a> {
     ) -> Result<Rc<Vec<Row>>> {
         // A STABLE call a scan bound as a run-time key (`bind_call`): the value it was run for,
         // as PostgreSQL's scan key holds it, on each row the scan checks its conditions on.
-        // (Only for the arguments it was run with: the same call evaluated for another outer
+        // (Only for the very arguments it was run with, `1` not being `1.0`: the same call evaluated for another outer
         // row, by the scan before it binds again or by another node, runs.)
         let bound = if s.func == Some('s') { self.bound_calls.borrow().get(&s.id).cloned() } else { None };
         if let Some((args, rows)) = bound
             && args.len() == s.params.len()
-            && s.params.iter().zip(&args).try_fold(true, |same, (p, a)| Ok::<_, Error>(same && eval(p, row, self)? == *a))?
+            && s.params.iter().zip(&args).try_fold(true, |same, (p, a)| Ok::<_, Error>(same && eval(p, row, self)?.same_image(a)))?
         {
             return Ok(rows);
         }
