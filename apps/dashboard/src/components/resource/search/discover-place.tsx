@@ -6,6 +6,7 @@ import { useLiveTail } from "@/components/search/discover-live";
 import { useDraft } from "@/lib/drafts";
 import { formatCount } from "@/lib/format-count";
 import { copyOrSay, showNotice } from "@/lib/notice";
+import { ApiError } from "@/lib/roll-api";
 import { esJson, type SavedSearch } from "@/lib/search-api";
 import { addFilter, dateFields, fromSpec, initialState, keepZone, localTime, MODES, piped, pipedTable, requestText, shownZone, stateToHash, viewerZone, viewFields, viewRequest, viewSearch, withFilter, type DiscoverMode, type DiscoverState, type ViewField } from "@/lib/search-discover";
 import { cellText, formatJson, nextSort, sortField, timeBuckets, timeFieldOf, toggleColumn, type TimeBucket, type TimeRange } from "@/lib/search-docs";
@@ -66,8 +67,9 @@ function Here() {
   const { cluster: c, can, write, again: heard } = useSearch();
   const awake = c.status.state === "loaded";
   const flavor = c.flavor === "opensearch" ? "opensearch" : "elasticsearch";
-  // PPL goes through a request only admins may send.
-  const modes = MODES[flavor].filter((m) => m.value !== "ppl" || can.manage);
+  // ES|QL and PPL go through a request only admins may send.
+  const modes = MODES[flavor].filter((m) => !piped(m.value) || can.manage);
+  const every = MODES[flavor].map((m) => m.value);
   const [state, setState] = useDraft<DiscoverState>("discover:" + c.id, () => initialState(flavor));
   const [opened, keep] = useDraft<SavedSearch | undefined>("discover-saved:" + c.id, () => undefined);
   /** Somebody asked for documents since the place was opened. Coming back shows what was looked for, and reads nothing. */
@@ -81,7 +83,7 @@ function Here() {
   const table = piped(state.mode);
 
   // The fields first: they say which one is the time.
-  const [fields, setFields] = useState<{ of: string; all?: ViewField[]; wrong?: string }>();
+  const [fields, setFields] = useState<{ of: string; all?: ViewField[]; wrong?: string; refused?: boolean }>();
   const [tries, retry] = useState(0);
   useEffect(() => {
     if (!on || !awake || !state.view) return;
@@ -93,7 +95,7 @@ function Here() {
         setFields({ of: state.view, all });
         setState((s) => (s.view === state.view && s.timeField === undefined ? { ...s, timeField: timeFieldOf(all) } : s));
       },
-      (e) => here && setFields({ of: state.view, wrong: why(e) }),
+      (e) => here && setFields({ of: state.view, wrong: why(e), refused: e instanceof ApiError && e.status === 403 }),
     );
     return () => {
       here = false;
@@ -102,7 +104,8 @@ function Here() {
   const known = fields?.of === state.view ? fields : undefined;
   const all = useMemo(() => known?.all ?? [], [known]);
   const time = state.timeField ?? null;
-  const ready = on && !!known?.all?.length && state.timeField !== undefined;
+  // Only admins may list the fields. Everybody else reads all the same, once a link or a saved search says which one is the time.
+  const ready = on && (!!known?.refused || !!all.length) && state.timeField !== undefined && (!table || can.manage);
   const following = live && ready && !liveProblem(state);
 
   // What was asked before stays, dimmed, until the next is here.
@@ -242,7 +245,7 @@ function Here() {
             opened={opened}
             keep={keep}
             open={(s) => {
-              const next = fromSpec(s.search, modes.map((m) => m.value));
+              const next = fromSpec(s.search, every);
               keep(s);
               type(next.query);
               follow(false);
@@ -252,7 +255,7 @@ function Here() {
         )}
       </PlaceTools>
       {!state.view ? (
-        awake ? <Begin visit={visit} saved={<Saved state={state} opened={opened} keep={keep} open={(s) => (keep(s), type(s.search.query), change(fromSpec(s.search, modes.map((m) => m.value))))} />} /> : <Asleep>Its documents can be read while it&apos;s awake.</Asleep>
+        awake ? <Begin visit={visit} saved={<Saved state={state} opened={opened} keep={keep} open={(s) => (keep(s), type(s.search.query), change(fromSpec(s.search, every)))} />} /> : <Asleep>Its documents can be read while it&apos;s awake.</Asleep>
       ) : (
         <>
           <div className="ap-tools se-looking">
@@ -302,10 +305,12 @@ function Here() {
                 <Ellipsis />
               </MenuTrigger>
               <MenuPopup align="end" className="w-60">
-                <MenuItem onClick={() => write(requestText(viewRequest(state, Date.now(), 0, zone)))}>
-                  <SquareTerminal />
-                  Write this search in Console
-                </MenuItem>
+                {can.manage && (
+                  <MenuItem onClick={() => write(requestText(viewRequest(state, Date.now(), 0, zone)))}>
+                    <SquareTerminal />
+                    Write this search in Console
+                  </MenuItem>
+                )}
                 <MenuItem disabled={private_} onClick={() => void copyOrSay(link()).then((did) => did && showNotice({ text: "Copied. It holds what you search for, and opens it for whoever may read this cluster." }))}>
                   <Link2 />
                   {private_ ? "No link: it looks like a key" : "Copy a link to this search"}
@@ -394,7 +399,15 @@ function Here() {
               ) : (
                 <Asleep>Its documents can be read while it&apos;s awake.</Asleep>
               )
-            ) : known?.wrong || (known && !all.length) ? (
+            ) : table && !can.manage ? (
+              <Say title={`This search is in ${state.mode === "ppl" ? "PPL" : "ES|QL"}`} action={<Button onClick={() => (type(""), change({ mode: modes[0].value, query: "" }))}>Show the documents</Button>}>
+                Only an admin can run that here. You can look through the documents without it.
+              </Say>
+            ) : known?.refused && !ready ? (
+              <Say title="Open a saved search instead" action={<Button onClick={() => visit("")}>Choose another</Button>}>
+                {`Only an admin can start with an index. A saved search or a service's logs also open ${state.view} for you, because they say which field is the time.`}
+              </Say>
+            ) : !ready && (known?.wrong || (known && !all.length)) ? (
               <Say title={known.wrong ? `Couldn't read ${state.view}` : `Nothing is called ${state.view}`} action={<Button onClick={() => (known.wrong ? retry(tries + 1) : visit(""))}>{known.wrong ? "Try again" : "Choose another"}</Button>}>
                 {known.wrong ?? "Or it's there and has no fields yet. Fields come with its first document."}
               </Say>
@@ -406,7 +419,7 @@ function Here() {
               </Say>
             ) : (
               <>
-                {known && <FieldList fields={all} shown={answered ? [] : names} current={one && "field" in one ? one.field : undefined} open={(field) => open(one && "field" in one && one.field === field ? undefined : { field })} toggle={(n) => choose(toggleColumn(names, n))} />}
+                {!!all.length && <FieldList fields={all} shown={answered ? [] : names} current={one && "field" in one ? one.field : undefined} open={(field) => open(one && "field" in one && one.field === field ? undefined : { field })} toggle={(n) => choose(toggleColumn(names, n))} />}
                 {now || following || around ? (
                   <div className="se-grid" onScrollCapture={(e) => {
                       scrolls.current = e.target as HTMLElement;

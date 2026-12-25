@@ -56,7 +56,7 @@ it("still brings one back on a server that doesn't know /v1/workspace/deleted, t
     "POST /v1/secrets/projects/prj_1/recover": () => ((left = []), { body: { project: "prj_1", name: "shop", recovered_at: Date.now(), rotated: 0, rotation_failed: [] } }),
   });
   render(<RecentlyDeleted scope="personal" />);
-  expect(await screen.findByText(/Gone for good in 4 days\. Comes back with its canvas, its people and its Secrets\./)).toBeInTheDocument();
+  expect(await screen.findByText(/Gone for good in 4 days\. Comes back with its people, its Secrets and the cards that were still on its canvas\./)).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Bring it back" }));
   await waitFor(() => expect(screen.queryByText("Recently deleted")).toBeNull());
   expect(wrote).toEqual(["POST /v1/secrets/projects/prj_1/recover"]);

@@ -21,7 +21,7 @@ import { NextSteps, NumbersSkeleton } from "./home-parts";
 import { openNewProject } from "./new-project-open";
 import { ISSUE_TITLE, resetAt } from "@/lib/secrets-issues";
 import { useBotDays, useNumbers } from "@/lib/home-numbers";
-import { useMoney } from "@/lib/home-money";
+import { billable, useMoney } from "@/lib/home-money";
 import { useRoster } from "@/lib/bots-roster";
 import { useProjectList } from "@/lib/project-list";
 import { useViewer } from "@/lib/viewer";
@@ -179,7 +179,7 @@ export function Home() {
               {known && context.loose.length > 0 && <LoosePanel loose={context.loose} />}
             </div>
             <div className="contents min-w-0 flex-col gap-10 empty:hidden @4xl:flex">
-              <MonthPanel spent={money.lost ? (money.value ?? null) : money.value} billing={billing} personal={personal} />
+              <MonthPanel key={orgs.scope} spent={money.lost ? (money.value ?? null) : money.value} billing={billing} personal={personal} bills={(!money.lost || !!money.value) && billable(projects)} closed={ws.refused} />
               {numbers.value && <ModelsPanel models={numbers.value.models} />}
             </div>
           </div>

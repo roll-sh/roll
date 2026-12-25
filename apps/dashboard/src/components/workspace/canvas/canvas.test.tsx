@@ -309,9 +309,8 @@ describe("the project's canvas", () => {
     fireEvent.contextMenu(face("redis:rdb_cache"));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Take off the canvas" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Take off" }));
-    await screen.findByRole("button", { name: "Undo" });
-    back();
-    expect(vi.mocked(workspace.place)).toHaveBeenCalledTimes(2);
+    // The first notice may still be on its way out, so its Undo says nothing about the second.
+    await waitFor(() => (back(), expect(vi.mocked(workspace.place)).toHaveBeenCalledTimes(2)));
   });
 
   it("lists on a phone what's wrong before everything else", () => {

@@ -240,8 +240,8 @@ function Protected({ kept }: { kept: Kept }) {
         of={{ kind: "nosql", ref: db.id, name: db.name }}
         open={asking}
         close={() => ask(false)}
-        protect={(along) => {
-          const set = (to: boolean) => change(db, { protected: to }).then(() => along(to)).finally(() => void again());
+        protect={() => {
+          const set = (to: boolean) => change(db, { protected: to }).finally(() => void again());
           void kept.save(() => set(true), { say: `Only admins change ${name} now`, undo: () => set(false) });
         }}
       />

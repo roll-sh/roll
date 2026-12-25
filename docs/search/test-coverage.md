@@ -353,6 +353,8 @@ pages is tested in `src/lib/search-*.test.ts`.
 | Delete a cluster: only once its name is typed | `settings.test.tsx` › deletes the cluster only once its name is typed |
 | Restore to a moment in place: only once its name is typed | `settings.test.tsx` › goes back in time only once its name is typed |
 | A list of ratings and a watch: deleted only after a yes | `settings.test.tsx` › deletes ${what} only once somebody says so |
+| Discover for developers and viewers, who may not list the fields: a logs link reads its documents, and only once somebody says so; without a time field it says what to open | `discover-place.test.tsx` › a developer / a viewer reads what a service's logs link looks for, also when the fields are refused; says what to open when nothing says which field is the time |
+| Viewers, and developers where it's protected: they read documents once they ask for them, and are offered no change, no Console and no tool the server refuses them | `readers.test.tsx` › a viewer reads an index's documents once they ask for them, and is offered nothing the server refuses; a viewer finds Compare under Tools, and neither the tools nor the Console that only admins may use |
 | Restore a snapshot: beside today's indexes, never over them | `copied.test.ts` › brings indexes of a copy back beside today's, never over them |
 | Import a file: sent in pieces, the refused documents named | `file.test.ts` › documents go in pieces, and each that was refused is named by where it stands |
 | Discover: a link's filters, or the saved search it names | `came.test.tsx` › fills in what a link to Discover looks for and takes it out of the address |

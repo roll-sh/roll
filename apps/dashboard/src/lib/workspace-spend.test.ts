@@ -10,6 +10,24 @@ it("tells a spend it couldn't read from one it hasn't read yet", () => {
   expect(spendOf(ws, [{ kind: "bucket", ref: "b_1" }])).toEqual({ usd: 0, pending: true, unread: false });
 });
 
+/** On a server without the one answer Home stood still until every list was there, and only then asked what each thing cost. */
+it("asks what things cost beside the products' lists, not after them", async () => {
+  const asked: string[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = new URL(url, "http://x").pathname;
+    asked.push(path);
+    if (path === "/v1/workspace/projects") return Response.json([{ id: "prj_a", name: "a", resources: [{ kind: "bucket", ref: "files", x: 0, y: 0 }] }]);
+    if (path === "/v1/storage/buckets/files/usage") return Response.json({ cost: { total_usd: 3 } });
+    if (path === "/v1/storage/buckets") await vi.waitFor(() => expect(asked).toContain("/v1/storage/buckets/files/usage"));
+    return new Response(null, { status: 404 });
+  });
+  vi.resetModules();
+  const store = await import("./workspace-store");
+  await store.loadWorkspace();
+  await vi.waitFor(() => expect(store.workspaceState().spend.get("bucket:files")).toBe(3));
+  vi.unstubAllGlobals();
+});
+
 /** One answer has what everything cost: a card's month is this month's part of it, and nothing asks per resource. */
 it("takes every card's month from the one answer, what it's without for now from its own page, and asks each product only where there is none", async () => {
   vi.useFakeTimers({ now: Date.UTC(2026, 11, 3, 12), toFake: ["Date"] });

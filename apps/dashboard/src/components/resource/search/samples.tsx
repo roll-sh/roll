@@ -145,7 +145,7 @@ export function Samples({ names, changed, open }: { names: string[]; changed: ()
 }
 
 function Ready({ of: q }: { of: SampleQuery }) {
-  const { cluster: c, write } = useSearch();
+  const { cluster: c, can, write } = useSearch();
   const [open, show] = useState(false);
   const [has, set] = useState<{ value?: object; wrong?: string }>();
   const { method, path, body } = q.request;
@@ -171,10 +171,12 @@ function Ready({ of: q }: { of: SampleQuery }) {
           <Ellipsis />
         </MenuTrigger>
         <MenuPopup align="end">
-          <MenuItem onClick={() => write(`${method} ${path}\n${JSON.stringify(body, null, 2)}`)}>
-            <SquareTerminal />
-            Write it in Console
-          </MenuItem>
+          {can.manage && (
+            <MenuItem onClick={() => write(`${method} ${path}\n${JSON.stringify(body, null, 2)}`)}>
+              <SquareTerminal />
+              Write it in Console
+            </MenuItem>
+          )}
           {SNIPPET_LANGUAGES.map((l) => (
             <MenuItem key={l} onClick={() => void copyOrSay(sql ? esqlSnippet(l, sql, c.url) : copyAs(l, { method, path, body: JSON.stringify(body) }, { url: c.url, flavor: c.flavor }))}>
               <Copy />

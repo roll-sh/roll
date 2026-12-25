@@ -9,7 +9,7 @@ import type { MsgState, Queue, QueueUpdate, Topic } from "@/lib/tasks-api";
 import { usePageAddress } from "../address";
 import { Beside } from "../beside";
 import { useOpenCard } from "../open";
-import { Chart, type Reading } from "../chart";
+import { as, Chart, type Reading } from "../chart";
 import { AddLine, Amount, Folded, Line, Lines, Pick, TextField } from "../settings";
 import { Button, Heard } from "../states";
 import { contentsOf, messageContents, plain, read, useDays, useLetter, useMade, usePages, useQueues, useTasks, useTopics, type Letter, type OpenLetter } from "./data";
@@ -18,7 +18,7 @@ import { Chip, Choose, Find } from "./pick";
 import { CopyId, Fact, Held } from "./run";
 import { Older } from "./runs";
 import { blank } from "./start";
-import { behindOf, endpointsOf, lasted, ledOf, movedOf, rateOf, stillOf, until, when, whenExactly } from "./words";
+import { behindOf, endpointsOf, lasted, ledOf, movedOf, rateOf, stillOf, until, waitsOf, when, whenExactly } from "./words";
 
 const kinds: readonly (readonly [MsgState | "", string])[] = [
   ["", "All"],
@@ -41,7 +41,7 @@ function howOf(l: Letter) {
 }
 const count = (n: number, one: string) => `${formatCount(n)} ${n === 1 ? one : one + "s"}`;
 
-const readings: readonly Reading[] = [daily("delivered", "Delivered"), daily("failed_tries", "Failed tries"), daily("given_up", "Given up")];
+const readings: readonly Reading[] = [daily("delivered", "Delivered"), daily("failed_tries", "Failed tries"), daily("given_up", "Given up"), daily("tries", "Tries"), daily("came", "Data in", as.bytes), daily("went", "Data out", as.bytes)];
 /** How sending went over the last 30 days, all queues together. */
 function Sending() {
   const { base } = useTasks();
@@ -73,8 +73,9 @@ export function Messages() {
   const mine = (queues.value ?? []).filter((q) => !q.name.startsWith("fn:"));
   const whose = [queue && `in ${queue}`, topic && `from the topic ${topic}`, label && `with the label ${label}`].filter(Boolean).join(" ");
   const cancel = async () => {
-    if (!(await confirmAction(`Cancel every message that waits ${whose}? They aren't sent. Each can be sent again by hand while it's kept.`, { action: "Cancel them all", keep: "Go back" }))) return;
-    const done = await act("cancel-all", "They weren't canceled", () => call<{ canceled: number }>("POST", `${base}/messages/cancel`, { queue, label, topic }));
+    const says = `Cancel every message that waits ${whose || "here, in every queue and out of one"}? They aren't sent. Those being sent now may still arrive, but aren't tried again. Each can be sent again by hand while it's kept.`;
+    if (!(await confirmAction(says, { action: "Cancel them all", keep: "Go back", word: whose ? undefined : "cancel" }))) return;
+    const done = await act("cancel-all", "They weren't canceled", () => call<{ canceled: number }>("POST", `${base}/messages/cancel`, whose ? { queue, label, topic } : { all: true }));
     if (!done) return;
     showNotice({ text: done.got.canceled ? `${count(done.got.canceled, "message")} canceled` : "None was waiting" });
     void first.again();
@@ -89,7 +90,7 @@ export function Messages() {
         <h2>Messages</h2>
         {can.change && (
           <div className="tk-filters">
-            {can.manage && (queue || label || topic) && (
+            {can.manage && (
               <Button disabled={busy === "cancel-all"} onClick={() => void cancel()}>
                 <Ban />
                 Cancel all that wait
@@ -170,14 +171,16 @@ function depthOf(q: Queue) {
   return says || "Empty";
 }
 const queueOf = (base: string, name: string) => `${base}/queues/${encodeURIComponent(name)}`;
-function useQueue() {
+/** As a queue is called where it's spoken of: a function's own by its function. */
+const called = (q: Queue) => q.name.replace(/^fn:/, "");
+export function useQueue() {
   const { base, act } = useTasks();
   const list = `${base}/queues`;
   const show = (name: string, to: Partial<Queue>) => setKnown<Queue[]>(list, (all) => all.map((q) => (q.name === name ? { ...q, ...to } : q)));
   const pause = async (q: Queue, paused: boolean, undone = false) => {
     show(q.name, { paused });
-    if (!(await act(q.name, `${q.name} wasn't ${paused ? "paused" : "resumed"}`, () => saving(list, () => call("POST", `${queueOf(base, q.name)}/${paused ? "pause" : "resume"}`))))) return show(q.name, { paused: !paused });
-    showNotice({ text: paused ? `${q.name} is paused. Its messages wait.` : `${q.name} is on again`, action: undone ? undefined : { label: "Undo", run: () => void pause(q, !paused, true) } });
+    if (!(await act(q.name, `${called(q)} wasn't ${paused ? "paused" : "resumed"}`, () => saving(list, () => call("POST", `${queueOf(base, q.name)}/${paused ? "pause" : "resume"}`))))) return show(q.name, { paused: !paused });
+    showNotice({ text: paused ? `${called(q)} is paused. Its messages wait.` : `${called(q)} is on again`, action: undone ? undefined : { label: "Undo", run: () => void pause(q, !paused, true) } });
   };
   const change = async (name: string, to: QueueUpdate, back?: QueueUpdate) => {
     const done = await act(name, "It wasn't changed", () => saving(list, () => call<Queue>("PUT", queueOf(base, name), to)));
@@ -200,7 +203,7 @@ function Queues() {
   const [every, all] = useState(false);
   const known = queues.value ?? [];
   const mine = known.filter((q) => !q.name.startsWith("fn:")).sort((a, b) => waiting(b) - waiting(a) || a.name.localeCompare(b.name));
-  const own = known.filter((q) => q.name.startsWith("fn:") && waiting(q) + (q.stats?.active ?? 0));
+  const own = known.filter((q) => q.name.startsWith("fn:") && (q.paused || waiting(q) + (q.stats?.active ?? 0))).sort((a, b) => Number(b.paused) - Number(a.paused));
   const add = async (name: string) => {
     if (!(await act("new-queue", `${name} wasn't made`, () => call("PUT", queueOf(base, name), {})))) return;
     await queues.again();
@@ -247,7 +250,18 @@ function Queues() {
                 Show {mine.length - some} more
               </button>
             )}
-            {own.length > 0 && <p className="tk-quiet tk-none">Functions have queues of their own: {own.map((q) => `${q.name.slice(3)} ${depthOf(q).toLowerCase()}`).slice(0, 4).join("; ")}.</p>}
+            {own.length > 0 && (
+              <p className="tk-quiet tk-none">
+                Functions have queues of their own:{" "}
+                {own.slice(0, 4).map((q, i) => (
+                  <span key={q.name}>
+                    {i > 0 && "; "}
+                    <To change={{ place: "functions", item: called(q) }}>{called(q)}</To> {[q.paused && "paused", depthOf(q).toLowerCase()].filter(Boolean).join(", ")}
+                  </span>
+                ))}
+                {own.length > 4 && `; and ${own.length - 4} more`}.
+              </p>
+            )}
             {can.change && (
               <AddLine hint="emails" check={(v) => (known.some((q) => q.name === v) ? "There is one with that name." : named(v))} add={(v) => void add(v)}>
                 New queue
@@ -433,13 +447,14 @@ function OneTopic({ name }: { name: string }) {
     if (await act(key, "It wasn't added", () => call("POST", `${path}/endpoints`, { endpoints: [{ url, ...(as.length && { name: as.join(" ") }) }] }))) await topics.again();
   };
   const drop = async (i: number, shown: string) => {
-    const { id, name: as, url } = t!.endpoints[i];
+    const was = t!.endpoints;
+    const { id } = was[i];
     if (!(await confirmAction(`Stop sending ${name} to ${shown}? Messages on their way there still go out.`, { action: "Stop sending" }))) return;
     await act(key, "It's still there", async () => {
       // A server from before they had ids takes the whole address, which this page doesn't keep.
-      const now = id ? undefined : (await callQuiet<Topic>(path)).endpoints[i];
-      if (!id && (!now || now.name !== as || plain(now.url) !== url)) throw new Error("Its addresses changed meanwhile. Try again.");
-      return call("DELETE", `${path}/endpoints`, { urls: [id ?? now!.url] });
+      const now = id ? [] : (await callQuiet<Topic>(path)).endpoints;
+      if (!id && (now.length !== was.length || now.some((e, n) => e.name !== was[n].name || plain(e.url) !== was[n].url))) throw new Error("Its addresses changed meanwhile. Try again.");
+      return call("DELETE", `${path}/endpoints`, { urls: [id ?? now[i].url] });
     });
     await topics.again();
   };
@@ -681,6 +696,8 @@ function Facts({ l }: { l: OpenLetter }) {
       <Fact name="Tries">
         {l.tries} of {l.retries + 1}
       </Fact>
+      {l.kind === "http" && l.retries > 0 && <Fact name="Between tries">{waitsOf(l.backoff)}</Fact>}
+      {l.kept > 0 && <Fact name="Held back">{l.kept === 1 ? "Once" : `${l.kept} times`}</Fact>}
       {l.kind === "http" && <Fact name="Waits for an answer">{lasted(l.timeout)}</Fact>}
       {limits.length > 0 && <Fact name="Shared limits">{limits.join(", ")}</Fact>}
       {l.grouped && <Fact name="In order">After the others of its group</Fact>}

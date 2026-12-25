@@ -1,40 +1,52 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { MarkStateProvider } from "@/components/mark-state";
-import { FunctionsTab } from "./functions";
-import { ActionsProvider } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
+import { OpenCard } from "@/components/resource/open";
+import { OpenTasks } from "@/components/resource/tasks/data";
+import { Settings } from "@/components/resource/tasks/settings";
+import { ApiError, call, callQuiet } from "@/lib/roll-api";
 
-/** A copy of an app (staging's) says the same id: adding it asks first, and only a yes moves it. */
-it("asks before an app that's at another address moves", async () => {
-  const sent: unknown[] = [];
-  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
-  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
-    if (init?.method !== "POST") return json(url.includes("/runs") ? { items: [] } : []);
-    const body = JSON.parse(String(init.body));
-    sent.push(body);
-    if (body.move) return json({ id: "shop", url: body.url, functions: [], synced_at: 0 });
-    return json({ error: "shop is at another address", code: "app_elsewhere", id: "shop", from: "https://shop.example.com", to: "https://staging.example.com", functions: ["refund"], schedules: [{ function: "report", cron: "0 3 * * *" }] }, 409);
-  });
-  const asked = vi.spyOn(window, "confirm").mockReturnValue(false);
-  render(
-    <MarkStateProvider>
-      <ActionsProvider>
-        <FunctionsTab />
-      </ActionsProvider>
-    </MarkStateProvider>,
-  );
+vi.mock("@/lib/roll-api", async (whole) => ({ ...(await whole<object>()), call: vi.fn(), callQuiet: vi.fn() }));
+vi.mock("@/components/confirm-dialog", async (whole) => ({ ...(await whole<object>()), confirmAction: vi.fn() }));
+vi.mock("@/components/resource/who-can", async (whole) => ({ ...(await whole<object>()), WhoCan: () => null, AppsThatCan: () => null, KeysThatCan: () => null }));
+vi.mock("@/components/resource/address", async (whole) => ({ ...(await whole<object>()), usePageAddress: () => ({ asked: {}, go: () => {}, link: () => "#" }) }));
+
+/** A copy of an app (staging's) says the same id. */
+it("asks before an app that's at another address moves, says what goes, and only a yes moves it", async () => {
+  Element.prototype.scrollTo = () => {};
+  vi.mocked(callQuiet).mockResolvedValue([]);
   const url = "https://staging.example.com/api/roll";
-  const field = screen.getByPlaceholderText<HTMLInputElement>("https://app.example.com/api/roll");
-  fireEvent.change(field, { target: { value: url } });
-  const add = () => act(async () => void fireEvent.click(screen.getByRole("button", { name: "Sync" })));
+  const elsewhere = { code: "app_elsewhere", id: "shop", from: "https://shop.example.com", to: "https://staging.example.com", functions: ["refund"], schedules: [{ function: "report", cron: "0 3 * * *" }] };
+  vi.mocked(call).mockImplementation(async (_, __, body) => {
+    if ((body as { move?: boolean }).move) return { id: "shop", url, functions: [], synced_at: 0 };
+    throw new ApiError("shop is at another address", 409, "app_elsewhere", elsewhere);
+  });
+  const again = async () => {};
+  const tasks = { base: "/v1/tasks", fns: [], busy: null, functions: { value: [], again }, schedules: { value: [], again } };
+  render(
+    <OpenCard value={{ card: { ref: "default", name: "Tasks" }, can: { change: true, manage: false, contents: true }, usedBy: [], close: () => {} } as never}>
+      <OpenTasks value={tasks as never}>
+        <Settings />
+      </OpenTasks>
+    </OpenCard>,
+  );
+  const add = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Add an app" }));
+    const field = screen.getByPlaceholderText("https://my-app.example.com/api/tasks");
+    fireEvent.change(field, { target: { value: url } });
+    await act(async () => void fireEvent.submit(field.closest("form")!));
+  };
+  const sent = () => vi.mocked(call).mock.calls.flatMap(([method, , body]) => (method === "POST" ? [body] : []));
 
+  vi.mocked(confirmAction).mockResolvedValue(false);
   await add();
-  await waitFor(() => expect(asked).toHaveBeenCalledTimes(1));
-  expect(asked.mock.calls[0]![0]).toBe("shop is at shop.example.com today. Move it to staging.example.com? Its functions run there from then on. These schedules go: report (0 3 * * *). These functions stop: refund.");
-  expect([sent, field.value]).toEqual([[{ url, move: false }], url]);
+  await waitFor(() => expect(confirmAction).toHaveBeenCalledTimes(1));
+  const [said, how] = vi.mocked(confirmAction).mock.calls[0]!;
+  expect(said).toMatch(/^shop is at shop\.example\.com today\. Move it to staging\.example\.com\?.*This schedule goes: report \(.*It doesn't have refund, so that stops/);
+  expect(how).toMatchObject({ danger: true });
+  expect(sent()).toEqual([{ url, move: false }]);
 
-  asked.mockReturnValue(true);
+  vi.mocked(confirmAction).mockResolvedValue(true);
   await add();
-  await waitFor(() => expect(sent).toEqual([{ url, move: false }, { url, move: false }, { url, move: true }]));
-  await waitFor(() => expect(field.value).toBe(""));
+  await waitFor(() => expect(sent()).toEqual([{ url, move: false }, { url, move: false }, { url, move: true }]));
 });

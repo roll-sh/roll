@@ -12,6 +12,7 @@ import type { FileAccess } from "./linkable";
 import { operatorHeaders } from "./code-token";
 import { inWords } from "./error-text";
 import { listed, NoAnswer } from "./in-time";
+import { noRoute } from "./not-open";
 import { ApiError, ROLL_API } from "./roll-api";
 import { monthIn } from "./spend-days";
 import { streamSse } from "./sse";
@@ -24,6 +25,7 @@ import {
   freeSpot,
   KIND_BLURB,
   KIND_PRODUCT,
+  kindsOff,
   loadInventory,
   loadKinds,
   monthOf,
@@ -231,44 +233,47 @@ function flushSpend() {
   set({ spend, forecast });
 }
 
-let askingDays: Promise<void> | undefined;
-/** What everything cost in one answer. Null on a server without it, which isn't asked again. */
-function loadDays(): Promise<void> {
+let askingDays: Promise<SpendDays | void> | undefined;
+/** What everything cost, in one answer. A server without it isn't asked again (`days` is null then). */
+function askDays() {
   askingDays ??= workspaceApi
     .spend()
-    .then(
-      (days) => {
-        const from = monthIn(days);
-        const cost = new Map<string, number>();
-        for (const r of days.rows) if (r.ref) cost.set(`${r.product}:${r.ref}`, (cost.get(`${r.product}:${r.ref}`) ?? 0) + r.usd.slice(from).reduce((a, b) => a + b, 0));
-        const alone = askedAlone(days);
-        const month = (r: PlacedResource) => cost.get(`${KIND_PRODUCT[r.kind]}:${r.ref}`) ?? (days.unread.includes(KIND_PRODUCT[r.kind]) ? null : 0);
-        // What it's without and is asked for alone keeps what was read of it until that's here.
-        const placed = state.projects.flatMap((p) => p.resources).filter((r) => !alone(r.kind) || state.spend.has(resourceKey(r)));
-        set({ days, daysFailed: false, spend: new Map(placed.map((r) => [resourceKey(r), alone(r.kind) ? state.spend.get(resourceKey(r))! : month(r)])) });
-      },
-      (e) => {
-        const none = e instanceof ApiError && [403, 404].includes(e.status);
-        set(none ? { days: null, daysFailed: false } : { daysFailed: true });
-      },
-    )
+    .catch((e) => {
+      const none = e instanceof ApiError && [403, 404].includes(e.status);
+      set(none ? { days: null, daysFailed: false } : { daysFailed: true });
+    })
     .finally(() => (askingDays = undefined));
   return askingDays;
 }
+async function loadDays(projects: readonly WorkspaceProject[], asked = askDays()) {
+  const days = await asked;
+  if (!days) return;
+  const from = monthIn(days);
+  const cost = new Map<string, number>();
+  for (const r of days.rows) if (r.ref) cost.set(`${r.product}:${r.ref}`, (cost.get(`${r.product}:${r.ref}`) ?? 0) + r.usd.slice(from).reduce((a, b) => a + b, 0));
+  const alone = askedAlone(days);
+  const month = (r: PlacedResource) => cost.get(`${KIND_PRODUCT[r.kind]}:${r.ref}`) ?? (days.unread.includes(KIND_PRODUCT[r.kind]) ? null : 0);
+  // What it's without and is asked for alone keeps what was read of it until that's here.
+  const placed = projects.flatMap((p) => p.resources).filter((r) => !alone(r.kind) || state.spend.has(resourceKey(r)));
+  set({ days, daysFailed: false, spend: new Map(placed.map((r) => [resourceKey(r), alone(r.kind) ? state.spend.get(resourceKey(r))! : month(r)])) });
+}
 
-/** `again`: every placed resource's, not only those not read yet (the month goes on). */
-export async function loadSpend(again = false) {
+/** `again`: every placed resource's, not only those not read yet (the month goes on). `first`: what's known before the products' lists are. */
+export async function loadSpend(again = false, first?: { projects: readonly WorkspaceProject[]; off: ReadonlySet<ResourceKind>; days?: ReturnType<typeof askDays> }) {
+  const { projects, off } = first ?? state;
   if (state.days !== null) {
-    if (!again && state.days && state.projects.every((p) => p.resources.every((r) => state.spend.has(resourceKey(r))))) return;
-    await loadDays();
+    if (!again && state.days && projects.every((p) => p.resources.every((r) => state.spend.has(resourceKey(r))))) return;
+    await loadDays(projects, first?.days);
     if (state.days === undefined) return;
   }
   const month = monthOf(new Date());
   const alone = askedAlone(state.days);
-  const placed = state.projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => alone(r.kind) && !state.off?.has(r.kind) && !state.refused?.has(r.kind) && (again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)))));
+  const placed = projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => alone(r.kind) && !off?.has(r.kind) && !state.refused?.has(r.kind) && (again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)))));
   await Promise.all(
     placed.map(async (r) => {
-      const v = await spentThisMonth(r.kind, r.ref, month, r.project).catch(() => null);
+      // Before the lists are here, a product that's off or refuses this person isn't one that failed.
+      const v = await spentThisMonth(r.kind, r.ref, month, r.project, !state.days).catch((e) => (first && noRoute(e) ? undefined : null));
+      if (v === undefined) return;
       arrivedSpend.set(resourceKey(r), v);
       spendFlush ??= setTimeout(flushSpend, 50);
     }),
@@ -300,18 +305,23 @@ export function loadWorkspace(): Promise<void> {
       lastRead = Date.now();
       // The live feed's head before the projects are read: whatever's written after it is applied
       // on top, so nothing between the read and the stream is missed.
-      const inventory = loadInventory();
+      const off = kindsOff();
+      const inventory = loadInventory(off);
+      const days = state.days === undefined ? askDays() : undefined;
       const head = await workspaceApi.feed({ latest: true }).then(
         (p) => p.next,
         () => null,
       );
-      const [projects, inv] = await Promise.all([workspaceApi.projects(), inventory]);
+      const placed = workspaceApi.projects();
+      // What it all cost is asked for beside the products' lists, not after them.
+      const spent = Promise.all([placed, off]).then(([projects, off]) => loadSpend(false, { projects, off, days })).catch(() => {});
+      const [projects, inv] = await Promise.all([placed, inventory]);
       if (head !== null && cursor === null) cursor = head;
       const ids = new Set(projects.map((p) => p.id));
       const staged = Object.fromEntries(Object.entries(state.staged).filter(([id]) => ids.has(id)));
       set({ status: "ready", error: undefined, projects, early: undefined, ended: undefined, inventory: inv.views, kinds: inv.kinds, refused: inv.refused ?? new Set(), unread: inv.unread ?? new Set(), off: inv.off, staged });
       for (const [id, list] of Object.entries(staged)) for (const s of list) if (s.lost && s.phase === "staged" && [...inv.views.values()].some((v) => v.kind === s.kind && v.name === s.name)) void workspace.deploy(id, s.id);
-      void loadSpend();
+      void spent.then(() => loadSpend());
       if (listeners.size) follow();
     } catch (e) {
       set({ status: "error", error: errorText(e) });

@@ -127,12 +127,13 @@ export function thingsOf(project: WorkspaceProject, { projects, inventory, off, 
       ...(cardless.includes(r) && { note: "It isn't on the canvas" }),
     };
     const not = whose(r, others, told);
+    // Nobody can delete or move what's gone, so it holds nothing up.
+    if (!here && !homed(key) && !off?.has(r.kind) && !unread?.has(r.kind) && (!not?.stays || not.ask)) return { ...thing, stays: "Isn't there any more, or you can't see it", lone: not?.lone };
     if (not && !not.ask) {
       const homes = not.held && here ? homesFor(project, r, inToo(r, others), { said, admin: true }) : [];
       return { ...thing, ...not, ...(homes.length > 0 && (admin ? { homes } : { held: `${not.held}. Only roll's admins can move it for now` })) };
     }
-    if (!here && homed(key) && !off?.has(r.kind) && !unread?.has(r.kind)) return { ...thing, ...unseen };
-    if (!here && !off?.has(r.kind) && !unread?.has(r.kind)) return { ...thing, stays: "Isn't there any more, or you can't see it", lone: not?.lone };
+    if (!here && !off?.has(r.kind) && !unread?.has(r.kind)) return { ...thing, ...unseen };
     if (r.kind === "tasks" && r.ref === "default") return { ...thing, stays: "Stays, it's the one roll came with" };
     const cant = () => {
       if (off?.has(r.kind)) return "This roll doesn't run it now";

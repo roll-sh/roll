@@ -181,7 +181,7 @@ export function Run({ asked, ask }: { asked: Draft | null; ask: (d: Draft | null
       const what = sentOf(draft);
       work(true);
       if (what.function) {
-        const { run_id } = await call<{ run_id: string }>("POST", `${base}/functions/${encodeURIComponent(what.function)}/invoke`, { data: what.data ?? null });
+        const { run_id } = await call<{ run_id: string }>("POST", `${base}/functions/${encodeURIComponent(what.function)}/invoke`, { data: what.data ?? {} });
         go({ place: "runs", item: run_id });
       } else if (what.event) {
         const { ids } = await call<{ ids: string[] }>("POST", `${base}/events`, { ...what.event, id: draft.id.trim() || undefined });

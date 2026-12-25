@@ -1,6 +1,6 @@
 import { ApiError } from "@/lib/roll-api";
 import { cronHint } from "@/lib/tasks-api";
-import type { Rate, Stopped } from "@/lib/tasks-api";
+import type { Backoff, Rate, Stopped } from "@/lib/tasks-api";
 import type { Went } from "./went";
 import { over, type Fn, type Run, type Schedule, type Starts, type Waits } from "./data";
 
@@ -123,13 +123,21 @@ export function keyOf(name: string, services: readonly { id: string; name: strin
   return id ? { service: services.find((s) => s.id === id)?.name ?? id } : { name };
 }
 
+/** How long roll waits before it sends one again. */
+export function waitsOf({ strategy, base_ms, max_ms }: Backoff) {
+  if (strategy === "fixed" || max_ms <= base_ms) return lasted(base_ms);
+  return `${lasted(base_ms)}, then ${strategy === "linear" ? "that much longer" : "twice as long"} each time, up to ${lasted(max_ms)}`;
+}
+
 const units: Readonly<Record<number, string>> = { 1000: "a second", 60_000: "a minute", 3_600_000: "an hour", 86_400_000: "a day" };
 /** "20 a minute", "100 in 2m". */
 export const rateOf = (r: Rate) => `${r.limit.toLocaleString("en-US")} ${units[r.period_ms] ?? `in ${lasted(r.period_ms)}`}`;
 /** What a function's code says about when it may run and how often it's tried. */
 export function rulesOf(f: Fn): string[] {
   const per = (key: string | undefined) => (key ? ` for each ${key}` : "");
+  const only = (c: string | undefined) => (c ? `, only if ${c}` : "");
   return [
+    ...f.triggers.flatMap((t) => (t.event && t.if ? [`On ${t.event}${only(t.if)}`] : [])),
     ...(f.concurrency ?? []).map((c) => `At most ${c.limit} at once${per(c.key)}`),
     f.throttle && `Starts at most ${rateOf(f.throttle)}${per(f.throttle.key)}, the rest wait`,
     f.rate_limit && `Runs at most ${rateOf(f.rate_limit)}${per(f.rate_limit.key)}, the rest are left out`,
@@ -137,7 +145,7 @@ export function rulesOf(f: Fn): string[] {
     f.batch && `Takes up to ${f.batch.max_size} events in one run, or what came in ${lasted(f.batch.timeout_ms)}${per(f.batch.key)}`,
     f.singleton && `One at a time${per(f.singleton.key)}, ${f.singleton.mode === "skip" ? "others are left out" : "a newer one ends it"}`,
     f.idempotency && `Once for each ${f.idempotency}`,
-    ...(f.cancel_on ?? []).map((c) => `Canceled by ${c.event}${c.match ? ` with the same ${c.match}` : ""}`),
+    ...(f.cancel_on ?? []).map((c) => `Canceled by ${c.event}${c.match ? ` with the same ${c.match}` : ""}${only(c.if)}`),
     f.priority && `Its turn comes by ${f.priority}`,
     f.timeouts?.start_ms && `Given up when it can't start in ${lasted(f.timeouts.start_ms)}`,
     f.timeouts?.finish_ms && `Stopped after ${lasted(f.timeouts.finish_ms)}`,

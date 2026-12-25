@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Check, Status } from "./code-api";
+import { WEBHOOK_EVENTS, type Check, type Status } from "./code-api";
 import { CI_SYSTEMS, checkRows, emptyWebhookForm, mcpCommand, mcpJson, statusCurl, statusScript, statusToCheck, webhookBody, webhookErrors, webhookForm } from "./ci";
 
 describe("webhook forms", () => {
@@ -23,6 +23,10 @@ describe("webhook forms", () => {
 
   it("reads an existing webhook back into the form", () => {
     expect(webhookForm({ url: "https://x.dev", events: ["*"], active: false })).toEqual({ url: "https://x.dev", all: true, events: [], secret: "", active: false });
+    // The server keeps `*` as every name, in its own order.
+    const all = { url: "u", events: [...WEBHOOK_EVENTS].sort(), active: true };
+    expect(webhookForm(all).all).toBe(true);
+    expect(webhookBody(webhookForm(all), all)).toEqual({});
     // Events it doesn't know (a newer server) are dropped from the checkboxes.
     expect(webhookForm({ url: "u", events: ["landed", "deploy"], active: true }).events).toEqual(["landed"]);
   });

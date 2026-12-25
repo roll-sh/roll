@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { moneyByDay, moneyInParts, moneyOf, type Billed } from "./home-money";
+import { billedByDay, moneyByDay, moneyInParts, moneyOf, type Billed } from "./home-money";
 import { SPAN, sum } from "./home-numbers";
 import type { SpendDays, WorkspaceProject } from "./workspace-api";
 import type { ResourceView } from "./workspace-resources";
@@ -68,6 +68,8 @@ test("a project's settings say what Home does, and what of it couldn't be read",
   expect(moneyOf(ws({ ...read, forecast: new Map([["postgres:a", 9.25]]) }), shop)).toEqual({ cents: 150, ends: 925, unread: ["NoSQL"] });
   // Nor does it guess the month's end, or leave out in silence what this person may not read.
   expect(moneyOf(ws({ days: null, refused: new Set(["nosql"]), spend: new Map([["postgres:a", 1.5]]) }), shop)).toEqual({ cents: 150, ends: null, unread: ["NoSQL"] });
+  // Nothing is missing of a product that's off here.
+  expect(moneyOf(ws({ days: null, off: new Set(["nosql"]), spend: new Map([["postgres:a", 1.5]]) }), shop)).toMatchObject({ cents: 150, unread: [] });
   // Stopped by its limit: it ends at what it has cost.
   const web = { id: "prj_shop", resources: [{ kind: "service", ref: "w" }] } as unknown as WorkspaceProject;
   const stopped = { days: null, spend: new Map([["service:w", 11.82]]), forecast: new Map([["service:w", 15.27]]), inventory: new Map([["service:w", { capped: true } as ResourceView]]) };
@@ -94,6 +96,10 @@ test("on a server without days for everything, the projects' months and what bil
   expect(add(m.projects.values()) + m.outside.cents).toBe(m.month);
   expect(m.partly).toBe(true);
   expect([m.unread, [...m.unsure]]).toEqual([["crm", "acme's agents' computers"], ["sales"]]);
+  // What's still on its way is in no sum, and the chart doesn't wait for it.
+  const soon = moneyInParts({ ...ws, spend: new Map([["postgres:a", 1]]) }, [project("shop", ["a"]), project("sales", ["b"])], [mine], "personal", label);
+  expect([soon.month, soon.unread, soon.late]).toEqual([400, [], { products: ["postgres"], projects: new Set(["sales"]) }]);
+  expect(billedByDay([mine], "personal", label).payers).toMatchObject([{ label: "You", cents: 300 }]);
   // Billing off: no days, and the rest as it was.
   expect(moneyInParts(ws, [project("shop", ["a"])], null, "personal", label)).toMatchObject({ month: 101, payers: null });
 });

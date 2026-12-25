@@ -1913,14 +1913,16 @@ export interface LeakScan {
 
 // ── webhooks and commit statuses ──
 
-export const WEBHOOK_EVENTS = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking", "release"] as const;
+export const WEBHOOK_EVENTS = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking", "comment", "bot", "bot_request", "release"] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
+/** `*` is every event there is on the day it's set: the server keeps their names and answers those. */
+export const hearsAll = (events: readonly string[]) => events.includes("*") || WEBHOOK_EVENTS.every((e) => events.includes(e));
 
 export interface Webhook {
   id: string;
   /** Scheme and host only (`https://hooks.example.com`): the URL is kept sealed and never returned. */
   url: string;
-  /** Event names, or `["*"]` for all of them. */
+  /** Event names. `["*"]` sent is kept and answered as all their names. */
   events: string[];
   active: boolean;
   created_by: string;

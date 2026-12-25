@@ -91,7 +91,7 @@ function Who({ kept }: { kept: Kept }) {
     <>
       <OfThis>
         <Protected kept={kept} />
-        <WhoCan name="Change documents and use Console" />
+        <WhoCan name="Change its documents" />
       </OfThis>
       <AppsThatCan />
       <OfThis>
@@ -111,6 +111,8 @@ function Protected({ kept }: { kept: Kept }) {
   const { again } = useReach("reveal");
   const name = calledIn(all, c);
   const [asking, ask] = useState(false);
+  // One from before that was a rule can be opened, and not closed again.
+  if (c.parent_id && !c.protected) return <Setting name="Protected" hint="A branch never is. Developers change its documents, also when what it's a copy of is protected." />;
   return (
     <>
       <Setting
@@ -123,8 +125,10 @@ function Protected({ kept }: { kept: Kept }) {
             aria-label="Protected"
             onCheckedChange={async (v) => {
               if (v) return ask(true);
-              if (!(await confirmAction(`Let developers change ${inFull(all, c)}? They can change its documents then, and use Console.`, { action: "Let them", danger: false }))) return;
-              void save({ protected: false }, `Developers can change ${name} now`, () => void again());
+              if (!(await confirmAction(`Let developers change ${inFull(all, c)}? They can change its documents then.${c.parent_id ? " A branch can't be protected again." : ""}`, { action: "Let them", danger: false }))) return;
+              const say = `Developers can change ${name} now`;
+              if (c.parent_id) return void kept.save(() => change(c, { protected: false }).finally(() => void again()), { say });
+              void save({ protected: false }, say, () => void again());
             }}
           />
         }
@@ -133,8 +137,8 @@ function Protected({ kept }: { kept: Kept }) {
         of={{ kind: "search", ref: c.id, name: c.name }}
         open={asking}
         close={() => ask(false)}
-        protect={(along) => {
-          const set = (to: boolean) => change(c, { protected: to }).then(() => along(to)).finally(() => void again());
+        protect={() => {
+          const set = (to: boolean) => change(c, { protected: to }).finally(() => void again());
           void kept.save(() => set(true), { say: `Only admins change ${name} now`, undo: () => set(false) });
         }}
       />

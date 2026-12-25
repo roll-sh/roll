@@ -1,10 +1,8 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { Tasks } from "@/components/tasks/tasks";
-import { pageHead } from "@/lib/head";
-import { prefetchVia } from "@/lib/prefetch";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
+/** The address the Tasks this roll came with had before it was a card's page. */
 export const Route = createFileRoute("/dashboard/tasks")({
-  head: () => pageHead({ title: "Tasks" }),
-  loader: () => prefetchVia(() => import("@/lib/tasks-api"), (m) => m.prefetchTasks("/health")),
-  component: Tasks,
+  beforeLoad: async () => {
+    throw redirect({ href: (await import("@/components/resource/address")).openHref("tasks:default"), replace: true });
+  },
 });

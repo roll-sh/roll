@@ -392,7 +392,7 @@ function One({ slow: s, text, asking, read, close }: { slow: Slow; text: boolean
             {asking ? "Reading" : "Show the text"}
           </Button>
         )}
-        {back && (
+        {back && can.manage && (
           <Button title="It's only written there. You run it" onClick={() => write(back)}>
             <SquareTerminal />
             {s.phase === "index" ? "Look at it in Console" : "Write it in Console"}

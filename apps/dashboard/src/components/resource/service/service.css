@@ -2479,6 +2479,16 @@ pre.ap-rules {
   color: var(--muted);
   font-size: 12.5px;
 }
+/* As in Settings, which has a container of its own for it: on a phone the box goes under its name. */
+@container rb (max-width: 675px) {
+  .ap-page .ls-setting:has(.ls-text) {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 8px;
+  }
+  .ap-page :is(.ls-control:has(.ls-text), .ls-field, .ls-text) {
+    width: 100%;
+  }
+}
 /* What an app names stands over the apps that do. */
 .ls-setting .ls-copy + .ls-lines {
   margin-top: 6px;

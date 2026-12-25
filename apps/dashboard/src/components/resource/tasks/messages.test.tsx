@@ -38,6 +38,7 @@ it("cancels only what waits in the chosen queue, topic or label, and only after 
     const shown = open(of);
     fireEvent.click(await button());
     expect(await screen.findByText(new RegExp(`Cancel every message that waits ${whose}\\?`))).toBeInTheDocument();
+    expect(screen.getByText(/Those being sent now may still arrive/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Go back" }));
     await waitFor(() => expect(screen.queryByText(/Cancel every message/)).toBeNull());
     expect(sent()).toEqual([]);
@@ -46,8 +47,13 @@ it("cancels only what waits in the chosen queue, topic or label, and only after 
     await waitFor(() => expect(sent()).toEqual([["POST", "/t/tsk_1/v1/tasks/messages/cancel", of]]));
     shown.unmount();
   }
-  // With nothing chosen it would be all of them: that isn't offered.
+  // With nothing chosen it's all of them, which takes the typed word.
+  vi.mocked(call).mockClear();
   open({});
-  expect(await screen.findByRole("button", { name: "Send one" })).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Cancel all that wait" })).toBeNull();
+  fireEvent.click(await button());
+  const yes = await screen.findByRole("button", { name: "Cancel them all" });
+  expect(yes).toBeDisabled();
+  fireEvent.change(screen.getByRole("textbox", { name: /Type cancel/ }), { target: { value: "cancel" } });
+  fireEvent.click(yes);
+  await waitFor(() => expect(sent()).toEqual([["POST", "/t/tsk_1/v1/tasks/messages/cancel", { all: true }]]));
 });

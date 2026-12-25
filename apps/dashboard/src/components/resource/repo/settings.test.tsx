@@ -2,6 +2,8 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { codeApi } from "@/lib/code-api";
 import { callQuiet } from "@/lib/roll-api";
+import { workspaceApi } from "@/lib/workspace-api";
+import { workspace } from "@/lib/workspace-store";
 import { OpenCard } from "../open";
 import { Settings } from "./settings";
 
@@ -56,6 +58,25 @@ it("never makes a repository public with an Undo", async () => {
   // Everything else still has its way back.
   fireEvent.click(screen.getByRole("radio", { name: "At once" }));
   expect(await screen.findByRole("button", { name: "Undo" })).toBeInTheDocument();
+});
+
+it("says that it's renamed where only its card couldn't follow", async () => {
+  vi.mocked(callQuiet).mockImplementation(async (path: string) => answers[path.split("/").pop()!] as never);
+  vi.spyOn(codeApi, "updateRepo").mockImplementation(async (_, patch) => ({ ...repo, ...patch, full_name: `maya/${patch.name}`, stats: { open_changes: 0, open_work: 0 } }) as never);
+  vi.spyOn(workspaceApi, "place").mockRejectedValue(new Error("your role here doesn't allow it"));
+  vi.spyOn(workspace, "added").mockImplementation(() => {});
+  const forget = vi.spyOn(workspace, "forget").mockImplementation(() => {});
+  render(
+    <OpenCard value={{ card: { ref: "maya/web", name: "web" }, project: { id: "prj_1", resources: [{ kind: "repo", ref: "maya/web", x: 1, y: 2 }] }, can: { change: true, manage: true, contents: true }, usedBy: [], close: () => {} } as never}>
+      <Settings repo={repo as never} all={{ ci: {} } as never} builds manages />
+    </OpenCard>,
+  );
+  const name = await screen.findByRole("textbox", { name: "Name" });
+  fireEvent.change(name, { target: { value: "shop" } });
+  fireEvent.keyDown(name, { key: "Enter" });
+  expect(await screen.findByText(/^It's shop now.*Only its card in this project still has the old name/)).toBeInTheDocument();
+  expect(forget).toHaveBeenCalledWith("repo", "maya/shop");
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
 });
 
 it("offers no delete while nobody knows which apps are built from it", async () => {
