@@ -1080,6 +1080,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     pub fn new(ctx: &'b ExecCtx<'a>, params: Vec<DataType>) -> Self {
         let cat = ctx.catalog();
         note_catalog(&cat);
+        ctx.follow_names(&cat);
         partition::set_pruning(
             ctx.sess
                 .settings
