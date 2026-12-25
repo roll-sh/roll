@@ -8349,6 +8349,26 @@ and in state d too when it changes how the sources above the last level are aske
 <bin dir> <label> <out> a b` is about 90 seconds an arm, one lane hold for the pair. HANDOFF "Reads
 on a database that is not freshly compacted" has the seven states and what they cost.
 
+**Random tests without end** (`tools/farm`, agent 371, 2026-12-25). `node.py` keeps PostgreSQL 18.6 and one checked engine a
+shard running on any Linux machine, without Docker, takes fresh seeds and writes each difference as a line of JSON:
+
+```sh
+tools/farm/bundle.sh ~/farm                       # 18.6 with its libraries out of the pinned image (Docker here, once; it runs
+                                                  # only at that path: a second argument is the path on another host)
+mkdir -p ~/farm/eng/<commit>; cp <verify-checked roll-engine> ~/farm/eng/<commit>/checked; ln -s $PWD/tools ~/farm/tools
+FARM_SHARDS=4 FARM_MIN_FREE_GB=90 python3 tools/farm/node.py run 1 <commit>    # stop | status; settings: its first lines
+tools/farm/collect.py <dir> pick r.jsonl          # <dir>/finds/finds.jsonl is the machines' out/finds.jsonl; a few of each kind, not what known.json has
+tools/farm/judge.py <commit> r.jsonl v.jsonl 600  # again, alone, on the checked and the plain build, and made small
+tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
+```
+
+- Areas beside random-joins.py's and gen.py's: `ctes`, `kept` (kept plans with other values), `types` (every common type through 18.6's
+  own catalog), `nodes` (what coverage.py says no other area plans); sessions (`random-sessions/run.py`): `ddl`, `beside`, `unique`,
+  `writers`, `policies`. One schedule again: `run.py <port> again <area> <seed> <n>`.
+- `random-joins.py` and `random-queries.py` take `--ports <18.6's>,<the engine's>`. 18.6 itself crashes on some queries: they say so and go on.
+- When a find is fixed, take its line out of `farm/known.json` and `random-queries/known-functions.txt`; `farm/functions.py` lists the
+  built-in functions the engine lacks (169, most of them internal).
+
 ## Machine rules (learned the hard way)
 
 - **Verification: quick-check, then the batch train (since 2026-11-16, agent 242).** An agent

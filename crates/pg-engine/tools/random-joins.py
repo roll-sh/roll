@@ -2,6 +2,7 @@
 """Random joins on PostgreSQL 18.6 and an engine: the same rows, or it says which not.
 
     tools/random-joins.py <roll-engine binary> [<seed>[-<seed>]] [--n <queries a seed>] [--cpus <list>] [--shapes wide]
+    tools/random-joins.py --ports <18.6's>,<the engine's> [<seed>[-<seed>]] [--n ..] [--shapes ..] [--seconds <n>] [--keep <file>]
 
 Each query joins two to five small tables: inner, outer, LATERAL, semi and anti joins, views,
 sub-selects, a partitioned table, constants on keys (some as parameters), under random planner
@@ -21,8 +22,12 @@ A seed of 2,500 queries takes about 40 s. `tests/random_joins.rs` is the small f
 gate runs, which needs no PostgreSQL. With a checked build (`--profile verify-checked`) the
 engine's own assertions count too: every plan node's rows are as wide as its plan says
 (`exec/widths.rs`).
+
+--ports: on two servers that run already and take postgres without a password, each seed in a database of its own, with
+the psql on the PATH (16 or newer); no Docker. --seconds: no new seed after that long. --keep: every difference as a
+line of JSON.
 """
-import collections, os, random, re, subprocess as sp, sys, tempfile, time
+import collections, json, os, random, re, subprocess as sp, sys, tempfile, time
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 PG = "postgres@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873"
@@ -386,7 +391,15 @@ def sh(*args):
 
 
 def answers(binary, text, cpus):
-    """The rows each query gives on a server of its own: `binary`, or PostgreSQL (None)."""
+    """The rows each query gives on a server of its own: `binary`, or PostgreSQL (None); or on the one on port `binary`."""
+    if isinstance(binary, int):
+        psql = ["psql", "-X", "-qAt", "-F", "|", "-P", "null=\\N", "-v", "VERBOSITY=sqlstate", "-h", "127.0.0.1", "-p", str(binary), "-U", "postgres"]
+        db = f"rj_{os.getpid()}"
+        sh(*psql, "-c", f"DROP DATABASE IF EXISTS {db}", "-c", f"CREATE DATABASE {db}")
+        try:
+            return parse(sp.run([*psql, "-d", db], input=text, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, errors="replace").stdout)
+        finally:
+            sh(*psql, "-c", f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
     port = sh(TOOLS + "/ports.sh", "take", str(os.getpid()), "1").stdout.strip()
     name = f"random-joins-{port}"
     base = ["docker", "run", "--network", "host", "--cpuset-cpus", cpus]
@@ -417,6 +430,10 @@ def answers(binary, text, cpus):
         finally:
             sh("docker", "rm", "-f", "-v", name)
             sh(TOOLS + "/ports.sh", "release", port)
+    return parse(out)
+
+
+def parse(out):
     found, at = {}, None
     for line in out.split("\n"):
         if line.startswith("@@"):
@@ -429,29 +446,55 @@ def answers(binary, text, cpus):
 
 def main():
     args = sys.argv[1:]
-    opts = {"--n": "2500", "--cpus": "0-5,18-23", "--shapes": "joins"}
+    opts = {"--n": "2500", "--cpus": "0-5,18-23", "--shapes": "joins", "--ports": "", "--seconds": "", "--keep": ""}
     for o in opts:
         if o in args:
             i = args.index(o)
             opts[o] = args[i + 1]
             del args[i:i + 2]
-    if not args or not os.access(args[0], os.X_OK):
+    if opts["--ports"]:
+        one, two = map(int, opts["--ports"].split(","))
+        args.insert(0, "")
+    elif args and os.access(args[0], os.X_OK):
+        one, two = None, os.path.realpath(args[0])
+    else:
         sys.exit(__doc__)
     lo, _, hi = (args[1] if len(args) > 1 else str(int(time.time()) % 1000000)).partition("-")
-    different = 0
-    for seed in range(int(lo), int(hi or lo) + 1):
+    end = time.time() + float(opts["--seconds"] or "inf")
+    keep = open(opts["--keep"], "a") if opts["--keep"] else None
+    counts, seed = collections.Counter(), int(lo)
+    while seed <= int(hi or lo) and time.time() < end:
         queries, text = script(seed, int(opts["--n"]), opts["--shapes"])
-        want = answers(None, text, opts["--cpus"])
-        got = answers(os.path.realpath(args[0]), text, opts["--cpus"])
+        want = answers(one, text, opts["--cpus"])
+        got = answers(two, text, opts["--cpus"])
         slow = {i for i in range(len(queries)) if any("57014" in x for x in want.get(i, []) + got.get(i, []))}
+        # 18.6 can crash, too: what comes after it has no answer to compare with.
+        gone = lambda x: x is None or any("server closed the connection" in y or "connection to server was lost" in y for y in x)
+        there = next((i for i in range(len(queries)) if gone(want.get(i))), len(queries))
+        if there < len(queries):
+            print(f"18.6 lost the connection at query {there} of seed {seed}; those after it are not compared:\n" + "\n".join(queries[there][0]) + f"\n{queries[there][1]}", flush=True)
+            counts["pg-gone"] += 1
         same = lambda i, a, b: a == b if queries[i][2] else sorted(a) == sorted(b)
-        bad = [i for i in range(len(queries)) if i not in slow and not same(i, want.get(i, ["none"]), got.get(i, ["none"]))]
+        bad = [i for i in range(there) if i not in slow and not same(i, want.get(i, ["none"]), got.get(i, ["none"]))]
         rows = sum(bool(want.get(i)) for i in range(len(queries)))
         print(f"seed {seed}: {len(queries)} queries, {rows} with rows, {len(slow)} left out as slow, {len(bad)} different", flush=True)
         for i in bad:
             print(f"-- query {i}\n" + "\n".join(queries[i][0]) + f"\n{queries[i][1]}\n--   18.6   {want.get(i, [])[:4]}\n--   engine {got.get(i, [])[:4]}")
-        different += len(bad)
-    sys.exit(1 if different else 0)
+        counts.update({"queries": len(queries), "with-rows": rows, "different": len(bad), "pg-slow": sum("57014" in str(want.get(i)) for i in slow)})
+        if keep:
+            late = [i for i in sorted(slow) if "57014" not in str(want.get(i))]
+            lost = [i for i in bad if gone(got.get(i))]
+            for i in late + [i for i in bad if i not in lost] + lost[:1]:  # (After a lost connection nothing answers.)
+                w, g = want.get(i, []), got.get(i, [])
+                b = "slow" if i in late else "crash" if i in lost else "error" if any("ERROR:" in x for x in w + g) else "order" if sorted(w) == sorted(g) else "rows"
+                counts[b] += 1
+                keep.write(json.dumps(dict(bucket=b, area=opts["--shapes"], seed=seed, i=i, settings=" ".join(queries[i][0]), sql=queries[i][1], ordered=queries[i][2], want=[len(w), w[:40]], got=[len(g), g[:40]])) + "\n")
+            keep.flush()
+        seed += 1
+    if opts["--ports"]:
+        print(json.dumps(dict(area=opts["--shapes"], next=seed, counts=counts)))
+    sys.exit(1 if counts["different"] else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()
