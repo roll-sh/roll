@@ -2195,7 +2195,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/tasks/events/{id}", "tasks", R, Tgt::Product),
     row("POST", "/v1/tasks/e/{*name}", "tasks", W, Tgt::Product),
     row("GET", "/v1/tasks/apps", "tasks", R, Tgt::Product),
-    row("POST", "/v1/tasks/apps", "tasks", W, Tgt::Product),
+    row("POST", "/v1/tasks/apps", "tasks", W, Tgt::Product).capable(&[Action::Read]),
     row("DELETE", "/v1/tasks/apps/{id}", "tasks", D, Tgt::Product),
     row("GET", "/v1/tasks/functions", "tasks", R, list_of("tasks-function", "id")),
     row("GET", "/v1/tasks/functions/{id}", "tasks", R, one(&["id"], "tasks-function")),
@@ -2206,6 +2206,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/tasks/runs/{id}/wait", "tasks", R, Tgt::Product).reveals(TASKS_SECRETS),
     row("POST", "/v1/tasks/runs/{id}/cancel", "tasks", D, Tgt::Product),
     row("POST", "/v1/tasks/runs/{id}/rerun", "tasks", W, Tgt::Product),
+    row("POST", "/v1/tasks/runs/{id}/retry", "tasks", W, Tgt::Product),
     row("GET", "/v1/tasks/keys", "tasks", REVEAL, Tgt::Product),
     // New signing keys for every receiver: admin, with reveal for the answer (`capable`; roll
     // tasks checks it on the node the request came in on, where the gate's mark is).

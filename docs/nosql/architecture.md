@@ -301,10 +301,24 @@ deletes objects that no manifest, including retained history, references.
 take the last manifest version flushed before T and replay frames up to T. Restore runs in
 place, archiving the replaced state, or into a new database.
 
+The roles go back too, so a password that was changed since would be valid again. The manifest of a
+state made from an earlier one therefore carries the initial superuser's login of now (its hash,
+`Manifest::login`), written in the same swap. The next open, on whichever node, stores it in the
+roles and flushes that before anybody gets in; if the node dies first, the open after it does.
+
 **Branches.** A branch is a new database whose first manifest is its parent's state at T: the
 parent's SSTables by reference, plus the parent's frames up to T to replay. Nothing is copied.
 The branch writes only its own objects. Schema, roles and grants come along, because they are
 data in the system keyspaces.
+
+A structure-only branch (`schema_only`) starts with the schema, roles and grants alone: its first
+manifest names no SSTable of any other table and replays none of their frames. So it never holds
+a row of its parent's, not while it's made and not in its history. Views, indexes, change logs,
+traces and the audit log start empty too. A reset makes it the same way.
+
+Its manifests say since when that's known (`structure`), and it goes back in time no further. One
+made before branches were made this way was a whole copy first; its history begins with the
+last state a server without the mark wrote, and nothing from before that can be restored or branched.
 
 ## Engine
 

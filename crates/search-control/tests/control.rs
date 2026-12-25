@@ -1005,6 +1005,68 @@ async fn a_refused_batch_holds_its_stream_until_an_admin_skips_it() {
     assert_eq!(e.get(&path).await["export"]["status"], "ok");
 }
 
+/// On Postgres a line's number is handed out before its write commits, so a later number could be
+/// read first and the export would move past the earlier one. The trimming in `record_slowlog`
+/// reads what the other write adds: of two that overlap, one runs again and takes new numbers. Each
+/// line goes out once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_log_line_written_beside_a_later_one_is_exported() {
+    use reqwest::Method;
+    let (base, seen, _) = collector().await;
+    let e = env_with(|c| c.exports_allow_private = true).await;
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(e.home.join("search.db")), "search").unwrap();
+    if db.pg_schema().is_none() {
+        eprintln!("skipped: SQLite has one writer");
+        return;
+    }
+    let c = e.post("/v1/search/clusters", json!({ "name": "overlap" })).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    // One line short of what a cluster keeps, before the export starts: never sent.
+    let old = later_ms() - 700_000;
+    let lines: Vec<_> = (1..search_es::slowlog::MAX_ENTRIES as i64).map(|n| (old + n, slow_entry("old"))).collect();
+    e.control.store.record_slowlog(&id, &lines).await.unwrap();
+    let set = json!({ "url": base, "streams": ["slowlog"] });
+    assert_eq!(e.call(Method::PUT, &format!("/v1/search/clusters/{id}/export"), Some(set)).await.0, 200);
+
+    // The oldest line is held: the first write, two lines, has its numbers and waits to trim it.
+    let (held, holding) = std::sync::mpsc::channel::<i64>();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (db2, id2) = (db.clone(), id.clone());
+    let holder = std::thread::spawn(move || {
+        db2.write(|x| {
+            x.execute("UPDATE search_slowlog SET data = data WHERE cluster_id = ?1 AND at = ?2", code_sql::params![id2, old + 1])?;
+            held.send(x.query_row("SELECT CAST(pg_backend_pid() AS BIGINT)", (), |r| r.get(0))?).unwrap();
+            wait.recv().unwrap();
+            // Undone, so it's in nobody's way.
+            Err::<(), _>(code_sql::Error::Other("let go".into()))
+        })
+    });
+    let pid = tokio::task::spawn_blocking(move || holding.recv().unwrap()).await.unwrap();
+    let (control, id2) = (e.control.clone(), id.clone());
+    let first = tokio::spawn(async move { control.store.record_slowlog(&id2, &[(later_ms() - 600_000, slow_entry("1ms")), (later_ms() - 600_000, slow_entry("2ms"))]).await });
+    let waits = || db.read(|x| x.query_row("SELECT COUNT(*) FROM pg_stat_activity WHERE CAST(?1 AS INTEGER) = ANY(pg_blocking_pids(pid))", code_sql::params![pid], |r| r.get::<_, i64>(0))).unwrap();
+    for n in 0.. {
+        if waits() > 0 {
+            break;
+        }
+        assert!(n < 500, "the first write never waited");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The second, a later number, is there and sent before the first one ends.
+    e.control.store.record_slowlog(&id, &[(later_ms() - 600_000, slow_entry("3ms"))]).await.unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    let sent = || otlp_logs(&seen, "roll.search.slowlog").iter().map(|r| r["body"]["stringValue"].as_str().unwrap().replace("[logs][0] took ", "")).collect::<Vec<_>>();
+    assert_eq!(sent(), ["3ms"]);
+    assert!(!first.is_finished());
+
+    go.send(()).unwrap();
+    assert!(holder.join().unwrap().is_err());
+    first.await.unwrap().unwrap();
+    e.control.deliver_exports_at(later_ms()).await;
+    e.control.deliver_exports_at(later_ms()).await;
+    assert_eq!(sent(), ["3ms", "1ms", "2ms"], "every line, once");
+}
+
 /// A skip moves past the batch the collector refused, not the bigger one built now from the
 /// same position: entries recorded after the refusal were never sent, so they aren't the admin's
 /// to lose (review r2 of #1972).

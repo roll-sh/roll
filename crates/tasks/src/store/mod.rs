@@ -111,6 +111,8 @@ pub enum Write {
     Msg { message: Message, body: Vec<u8> },
     /// As [`Store::run_put`] with [`Expect::Absent`].
     NewRun(Run),
+    /// As [`Store::run_put`] with [`Expect::Version`].
+    Run { run: Run, version: u64 },
     Step(Step),
     Event(Event),
     Wait(Wait),

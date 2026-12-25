@@ -25,10 +25,10 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use nosql_engine as eng;
-use nosql_storage::log::Durability;
+use nosql_storage::log::{Durability, to_its_end};
 use nosql_storage::store::Store;
 use parking_lot::Mutex;
-use tokio::sync::OnceCell;
+use tokio::sync::OwnedMutexGuard;
 
 use crate::conn::{Accepted, Io};
 use crate::directory::{Directory, Lease, Loaded, Metrics, MetricsSnapshot, OpenError, ServerSettings, ct_eq};
@@ -68,6 +68,10 @@ pub struct DbSpec {
     pub read_only: bool,
     /// Cap on the database's memtables (its plan; `None`: the node's per-database default).
     pub memtable_space: Option<u64>,
+    /// A structure-only branch ([`nosql_storage::db::DbConfig::structure_only`]).
+    pub structure_only: bool,
+    /// Why nobody may open it now, as its clients are told.
+    pub closed: Option<String>,
 }
 
 impl DbSpec {
@@ -84,6 +88,8 @@ impl DbSpec {
             idle_timeout: None,
             read_only: false,
             memtable_space: None,
+            structure_only: false,
+            closed: None,
         }
     }
 
@@ -93,6 +99,7 @@ impl DbSpec {
             durability: self.durability,
             history_retention_ms: self.history_retention.as_millis() as i64,
             memtable_space_bytes: self.memtable_space,
+            structure_only: self.structure_only,
         }
     }
 
@@ -168,13 +175,11 @@ impl Default for NodeConfig {
     }
 }
 
-type Slot = Arc<OnceCell<Arc<Loaded>>>;
-
 pub struct Node {
     pub catalog: Arc<dyn Catalog>,
     pub store: Arc<Store>,
     pub cfg: NodeConfig,
-    dbs: Mutex<HashMap<String, Slot>>,
+    dbs: Mutex<HashMap<String, Arc<Loaded>>>,
     metrics: Mutex<HashMap<String, Arc<Metrics>>>,
     /// Serialises loads and unloads of the same database.
     transitions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -256,6 +261,10 @@ impl Node {
             let id = l.spec.id.clone();
             let lock = self.transition_lock(&id);
             let _g = lock.lock().await;
+            // Unloaded while this waited, and maybe loaded again.
+            if !self.get_loaded(&id).is_some_and(|c| Arc::ptr_eq(&c, &l)) {
+                continue;
+            }
             l.kick();
             self.store.abandon(&id).await;
             self.dbs.lock().remove(&id);
@@ -348,11 +357,11 @@ impl Node {
     }
 
     pub fn loaded(&self) -> Vec<Arc<Loaded>> {
-        self.dbs.lock().values().filter_map(|s| s.get().cloned()).collect()
+        self.dbs.lock().values().cloned().collect()
     }
 
     pub fn get_loaded(&self, id: &str) -> Option<Arc<Loaded>> {
-        self.dbs.lock().get(id).and_then(|s| s.get().cloned())
+        self.dbs.lock().get(id).cloned()
     }
 
     /// The counters of a database this node has served.
@@ -411,68 +420,105 @@ impl Node {
     /// The database, loading it from object storage if it isn't in memory.
     pub async fn open(&self, spec: &Arc<DbSpec>) -> anyhow::Result<Arc<Loaded>> {
         loop {
-            let slot = self.dbs.lock().entry(spec.id.clone()).or_default().clone();
-            let loaded = slot
-                .get_or_try_init(|| async {
-                    let lock = self.transition_lock(&spec.id);
-                    let _g = lock.lock().await;
-                    let residence = match self.fleet() {
-                        None => None,
-                        Some(f) => match f.locate(&spec.id).await {
-                            Located::Here(r) => Some(r),
-                            Located::Elsewhere(_) | Located::Unavailable => return Err(NotHere.into()),
-                        },
-                    };
-                    let started = std::time::Instant::now();
-                    let storage = self.store.open(&spec.id, spec.storage_config()).await?;
-                    let db = match eng::Database::open(spec.config.clone(), storage).await {
-                        Ok(db) => db,
-                        Err(e) => {
-                            let _ = self.store.unload(&spec.id).await;
-                            return Err(e);
-                        }
-                    };
-                    db.set_read_only(spec.read_only);
-                    self.set_idle_timeout(&spec.id, spec.idle_timeout);
-                    let metrics = self.metrics_of(&spec.id);
-                    Metrics::add(&metrics.loads, 1);
-                    tracing::info!(db = spec.id, ms = started.elapsed().as_millis() as u64, "nosql database ready");
-                    let loaded = Loaded::new(spec.clone(), db, metrics);
-                    if let Some(r) = residence {
-                        self.watch_residence(&loaded, r.ending());
-                        loaded.set_residence(r);
-                    }
-                    anyhow::Ok(loaded)
-                })
-                .await?
-                .clone();
+            let loaded = match self.get_loaded(&spec.id) {
+                Some(l) => l,
+                None => {
+                    let turn = self.transition_lock(&spec.id).lock_owned().await;
+                    let Some(node) = self.me.upgrade() else { anyhow::bail!("this node is stopping") };
+                    to_its_end(format!("loading nosql database {}", spec.id), node.load(spec.id.clone(), turn)).await?
+                }
+            };
             if !loaded.is_closed() {
                 return Ok(loaded);
             }
             // Unloading right now: wait for it to finish, then load again.
             // (A failed unload reopens it; a finished one removes the slot.)
             let lock = self.transition_lock(&spec.id);
-            drop(lock.lock().await);
+            let _g = lock.lock().await;
+            if loaded.is_closed() && self.get_loaded(&spec.id).is_some_and(|l| Arc::ptr_eq(&l, &loaded)) {
+                // It failed, and storage didn't let the database take writes again: now, or it's
+                // this caller's error.
+                let storage = self.store.open(&spec.id, spec.storage_config()).await?;
+                anyhow::ensure!(Arc::ptr_eq(&storage, loaded.db.store()), "database {} is closing; retry", spec.id);
+                loaded.reopen();
+            }
         }
+    }
+
+    /// Loads a database, unless somebody did while this waited for its turn. Runs to its end whatever
+    /// becomes of the caller: beginning again with each, a load that takes longer than its callers
+    /// wait would never end.
+    async fn load(self: Arc<Self>, id: String, _turn: OwnedMutexGuard<()>) -> anyhow::Result<Arc<Loaded>> {
+        if let Some(l) = self.get_loaded(&id) {
+            return Ok(l);
+        }
+        // It may have been changed, or deleted, while this waited.
+        let Some(spec) = self.lookup(&id).await else { anyhow::bail!("database {id} doesn't exist") };
+        if let Some(why) = &spec.closed {
+            anyhow::bail!("database {id} is closed: {why}");
+        }
+        let residence = match self.fleet() {
+            None => None,
+            Some(f) => match f.locate(&spec.id).await {
+                Located::Here(r) => Some(r),
+                Located::Elsewhere(_) | Located::Unavailable => return Err(NotHere.into()),
+            },
+        };
+        let started = std::time::Instant::now();
+        // Left by a load that failed: another node may have had the database since.
+        self.store.clear(&spec.id).await?;
+        let storage = self.store.open(&spec.id, spec.storage_config()).await?;
+        let db = match eng::Database::open(spec.config.clone(), storage).await {
+            Ok(db) => db,
+            Err(e) => {
+                let _ = self.store.unload(&spec.id).await;
+                return Err(e);
+            }
+        };
+        db.set_read_only(spec.read_only);
+        self.set_idle_timeout(&spec.id, spec.idle_timeout);
+        let metrics = self.metrics_of(&spec.id);
+        Metrics::add(&metrics.loads, 1);
+        tracing::info!(db = spec.id, ms = started.elapsed().as_millis() as u64, "nosql database ready");
+        let loaded = Loaded::new(spec.clone(), db, metrics);
+        if let Some(r) = residence {
+            self.watch_residence(&loaded, r.ending());
+            loaded.set_residence(r);
+        }
+        self.dbs.lock().insert(spec.id.clone(), loaded.clone());
+        Ok(loaded)
     }
 
     /// Flush a database to object storage and drop it from memory, unless it is in use.
     /// Returns whether it was unloaded.
     pub async fn unload(&self, id: &str) -> anyhow::Result<bool> {
-        self.unload_inner(id, false).await
+        Ok(self.unload_inner(id, false).await?.0)
     }
 
     /// Unload even if clients are connected: they are disconnected first (registered ones get
-    /// `STATUS_CHANGE DOWN`) and reconnect to the reloaded database. Used for deletes, in-place
-    /// restores and moves.
+    /// `STATUS_CHANGE DOWN`) and reconnect to the reloaded database.
     pub async fn evict(&self, id: &str) -> anyhow::Result<bool> {
-        self.unload_inner(id, true).await
+        Ok(self.unload_inner(id, true).await?.0)
     }
 
-    async fn unload_inner(&self, id: &str, force: bool) -> anyhow::Result<bool> {
-        let lock = self.transition_lock(id);
-        let _g = lock.lock().await;
-        let Some(l) = self.get_loaded(id) else { return Ok(false) };
+    /// [`Node::evict`], for whoever changes what's stored next (a delete, a reset, an in-place
+    /// restore): nobody loads the database before the guard is dropped. Opening it with the guard in
+    /// hand waits for ever.
+    pub async fn evict_held(&self, id: &str) -> anyhow::Result<OwnedMutexGuard<()>> {
+        Ok(self.unload_inner(id, true).await?.1)
+    }
+
+    /// Runs to its end whatever becomes of the caller: stopped halfway, the database would stay
+    /// closed. The database's turn comes back with the answer.
+    async fn unload_inner(&self, id: &str, force: bool) -> anyhow::Result<(bool, OwnedMutexGuard<()>)> {
+        let turn = self.transition_lock(id).lock_owned().await;
+        let Some(node) = self.me.upgrade() else { return Ok((false, turn)) };
+        to_its_end(format!("unloading nosql database {id}"), node.unload_now(id.to_string(), force, turn)).await
+    }
+
+    async fn unload_now(self: Arc<Self>, id: String, force: bool, turn: OwnedMutexGuard<()>) -> anyhow::Result<(bool, OwnedMutexGuard<()>)> {
+        let id = id.as_str();
+        let Some(l) = self.get_loaded(id) else { return Ok((false, turn)) };
         if force {
             l.announce(eng::Event::StatusChange { change: "DOWN", address: l.address() });
             // Let the event reach the connections before they close.
@@ -492,10 +538,13 @@ impl Node {
             if force {
                 anyhow::bail!("database {id} still has clients after disconnecting them");
             }
-            return Ok(false);
+            return Ok((false, turn));
         }
         if let Err(e) = self.store.unload(id).await {
-            l.reopen();
+            // Closed still: until it can take writes ([`Node::open`]).
+            if !l.db.store().is_closed() {
+                l.reopen();
+            }
             return Err(e);
         }
         self.dbs.lock().remove(id);
@@ -506,7 +555,7 @@ impl Node {
         drop(l);
         nosql_storage::memory::release_to_os();
         tracing::info!(db = id, "nosql database unloaded");
-        Ok(true)
+        Ok((true, turn))
     }
 
     /// Sends a topology or status event to a loaded database's registered connections.

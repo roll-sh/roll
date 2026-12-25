@@ -131,6 +131,18 @@ fn json_map(r: &Row, i: usize) -> code_sql::Result<Map<String, Value>> {
     Ok(serde_json::from_str(&s).unwrap_or_default())
 }
 
+/// The stored masks as they apply: `mask_hash`, saved before it was refused, is `mask_default()`
+/// (`nosql_engine::masking::MASKING_FUNCTIONS` says why). Read here, so that what's served, shown,
+/// inherited by a branch and saved again is the same rule.
+fn masks(mut m: Map<String, Value>) -> Map<String, Value> {
+    for f in m.values_mut() {
+        if f.as_str().is_some_and(nosql_engine::masking::is_hash) {
+            *f = "mask_default()".into();
+        }
+    }
+    m
+}
+
 fn db_row(r: &Row) -> code_sql::Result<NosqlDb> {
     Ok(NosqlDb {
         id: r.get(0)?,
@@ -144,7 +156,7 @@ fn db_row(r: &Row) -> code_sql::Result<NosqlDb> {
         idle_timeout_s: r.get(8)?,
         history_retention_s: r.get(9)?,
         read_only: r.get(10)?,
-        masking: json_map(r, 11)?,
+        masking: masks(json_map(r, 11)?),
         expires_at: r.get(12)?,
         parent_id: r.get(13)?,
         parent_at: r.get(14)?,

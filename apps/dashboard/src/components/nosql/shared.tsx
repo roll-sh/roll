@@ -21,7 +21,7 @@ export const POLL_MS = 2500;
 export function NosqlStateDot({ state }: { state: NosqlDb["state"] | undefined }) {
   return (
     <span
-      title={state === "running" ? "loaded" : "scaled to zero"}
+      title={stateLabel(state)}
       className={`inline-block size-2 shrink-0 rounded-full ${
         state === "running" ? "bg-accent" : "border border-line-2 bg-transparent"
       }`}
@@ -30,7 +30,7 @@ export function NosqlStateDot({ state }: { state: NosqlDb["state"] | undefined }
 }
 
 export function stateLabel(state: NosqlDb["state"] | undefined) {
-  return state === "running" ? "loaded" : "scaled to zero";
+  return state === "running" ? "loaded" : state === "closed" ? "closed" : "scaled to zero";
 }
 
 export function DialectBadge({ dialect }: { dialect: Dialect }) {

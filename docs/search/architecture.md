@@ -435,8 +435,9 @@ Lucene can (the FSTs, smartcn's serialized tables), the FSTs are rebuilt with th
   job scheduler while it is loaded, and keep their schedule in the cluster state. When a cluster
   unloads, its earliest due time goes in the catalog (`search_clusters.wake_at`); every
   `job_wake_interval` (15 s) the node a due cluster's lease is placed on loads it, the scheduler
-  runs what came due, and the idle unload puts it back to sleep, billed as loaded time. A
-  cluster without jobs is never woken: the only standing cost is one catalog query per node.
+  runs what came due, and the idle unload puts it back to sleep, billed as loaded time. A wake
+  refused because the cluster is moving between nodes leaves it due for the next look; one that
+  fails is tried again a minute later. A cluster without jobs is never woken: the only standing cost is one catalog query per node.
 - **Search analytics** (README, "Search analytics") cost a search one relaxed load while no index
   has them on. Recorded buckets wait on the cluster (`search_es::analytics`) for the 60 s metering
   pass, which already runs, with the request metrics and slow logs (`Node::take_observations`);
@@ -461,6 +462,13 @@ copied: live-docs objects are immutable and uniquely keyed, so a side that delet
 writes a new generation and the other keeps reading its own. Point-in-time
 branches (`at`) replay the parent's WAL up to that time into new segments for the child. Garbage
 collection deletes a segment object only when no manifest of any cluster references it.
+
+The branch's row takes the name before anything is written under it, hidden from every lookup
+(`deleting`, with its own name in `stored_as`) and claimed as a delete claims its cluster
+([Deleting and restoring](#deleting-and-restoring)). It's shown once the copy is whole, in one write
+that checks the claim and the owner's caps. So two that want one name never write over each other,
+and whoever doesn't get it clears nothing there. A branch that fails goes at once with what it
+copied; one whose node died goes with the sweep, once the claim lapsed.
 
 Branches nest: a branch of a branch is the same manifest copy, its `parent_id` the middle branch,
 and deleting any cluster in the line leaves the others working (their manifests and pins are their
@@ -497,17 +505,23 @@ indices from the copy. A failure before the record changes nothing and removes t
 ## Deleting and restoring
 
 A cluster's storage is keyed by its name (`search/c/<name>/`), and a deleted cluster's name is
-free at once, so a delete moves the storage aside (`search-control` `Control::delete`):
+free once the delete is done, so a delete moves the storage aside (`search-control` `Control::delete`):
 
-1. **Delete.** The cluster is hidden, locked out and unloaded (flushed) as before. Its storage
+1. **Delete.** The cluster is claimed by this delete (`claim`, renewed while it runs), hidden,
+   locked out and unloaded (flushed). Its storage
    is branched to a name no cluster can have, `deleted_<id>_<random>` (new commit points naming
    the same segments, plus its pins and state; nothing is copied). Then, in one catalog
-   transaction, its row becomes deleted: `name` takes the kept name (which frees the real one),
-   with `deleted_name`, `deleted_at` and `purge_at` (`--search-deleted-retention-days`, 7). Then
-   the commit points under the old name are removed. The row flip is the commit point: before it
-   the cluster still exists and the copy is removed; after it, leftovers under the old name only
-   keep the name from being reused (`check_free`). With a window of 0 the delete is today's:
-   storage and row go at once.
+   transaction, its row becomes deleted, with `deleted_name`, `deleted_at` and `purge_at`
+   (`--search-deleted-retention-days`, 7), if the claim still holds. Then the commit points under
+   the old name are removed, and only then does the row's `name` take the kept name, which frees
+   the real one: nothing made, branched or restored under it, on whichever node, can go with
+   them. The row flip is the commit point: before it the cluster still exists and the copy is
+   removed; after it, leftovers under the old name keep the name taken until the sweep below
+   has cleared them. With a window of 0 nothing is copied: the row flips, due to be purged, and
+   the purge follows at once. So a hidden row that isn't deleted has lost nothing yet: when the
+   node died there, a sweep shows the cluster again as it was (`Control::sweep_hidden`), once the
+   claim lapsed and no node has its lease. It says so (`delete_stopped`), and its storage costs
+   nothing for the time it was hidden.
 2. **Meanwhile** the row and its storage log stay, so the kept bytes are billed as storage;
    lookups, lists, wakes and the always-on loop see only live rows. Branches keep working: they
    name segments, not the parent.
@@ -536,9 +550,14 @@ free at once, so a delete moves the storage aside (`search-control` `Control::de
 
 Restore and purge never run on one cluster at once: each needs the claim, taken by a
 conditional update in a serializable catalog transaction shared by every node, and each
-finishes only while its claim holds. A claim lapses after 15 minutes (its node died); a
-restore that crashed after reserving a name leaves storage only under that name, which the next
-restore or the purge removes.
+finishes only while its claim holds. A claim lapses after 15 minutes (its node died). While
+the work runs its node renews the claim every minute; when the claim is somebody else's, or no
+renewal worked for 5 minutes, it stops, asked before each object it deletes or writes too, and
+clears nothing more (`search-control/src/claims.rs`). So one that hung never touches what a second
+one made live. A
+delete or a restore that crashed leaves storage only under the name its row still reserves. The
+sweep clears it once the claim lapsed and frees the name (`Control::clear_left_names`), and so does
+a restore before it copies.
 
 ## Multi-tenancy and authentication
 

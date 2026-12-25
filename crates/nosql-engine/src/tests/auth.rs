@@ -440,6 +440,94 @@ async fn roles_grants_and_levels_survive_a_reopen() {
     }
 }
 
+/// A state put back opens with the login it was given, also when a server died in the middle of
+/// that open, and a password set later isn't undone by the next one.
+#[tokio::test]
+async fn a_state_put_back_opens_with_the_login_it_was_given() {
+    use nosql_storage::manifest::Login;
+    for d in BOTH {
+        let mut cfg = auth_config("db", d);
+        cfg.superuser = Some(crate::config::Superuser {
+            name: "roll".into(),
+            password: "leaked".into(),
+        });
+        let (db, store) = open(cfg.clone()).await;
+        // Written by a node whose clock was an hour ahead.
+        let ks = auth::tables::names(d).keyspace;
+        let leaked = auth::salted_hash(&db, "roll").await.unwrap().unwrap();
+        let ahead = db.clock.now_micros() + 3_600_000_000;
+        let write = format!("UPDATE {ks}.roles SET salted_hash = '{leaked}' WHERE role = 'roll'");
+        auth::store::apply(
+            &db,
+            vec![auth::store::Write::new(write, vec![])],
+            Some(ahead),
+        )
+        .await
+        .unwrap();
+        db.flush().await.unwrap();
+        let pause = || tokio::time::sleep(Duration::from_millis(20));
+        pause().await;
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        pause().await;
+        assert!(auth::set_password(&db, "roll", "now").await.unwrap());
+        let now = Login {
+            role: "roll".into(),
+            hash: auth::salted_hash(&db, "roll").await.unwrap().unwrap(),
+        };
+        assert_ne!(
+            now.hash, leaked,
+            "{d}: a new password counts, whatever the clock said"
+        );
+        drop(db);
+        store.unload("db").await.unwrap();
+
+        let reopened = async || {
+            let handle = store
+                .open("db", nosql_storage::db::DbConfig::default())
+                .await
+                .unwrap();
+            Database::open(cfg.clone(), handle).await.unwrap()
+        };
+        let only = async |db: &Arc<Database>, new: &str, old: &str, when: &str| {
+            login(db, "roll", new).await;
+            assert!(
+                db.connect(Default::default())
+                    .authenticate(&plain("roll", old))
+                    .await
+                    .is_err(),
+                "{d}, {when}"
+            );
+        };
+        store
+            .restore_with("db", before, Some(now.clone()))
+            .await
+            .unwrap();
+        // One server opened it and died before the roles were read, the next right after that.
+        let half = store
+            .open("db", nosql_storage::db::DbConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(half.login(), Some(now), "{d}");
+        drop(half);
+        assert!(store.abandon("db").await);
+        let db = reopened().await;
+        assert_eq!(db.store().login(), None, "{d}");
+        only(&db, "now", "leaked", "put back").await;
+        drop(db);
+        assert!(store.abandon("db").await);
+        let db = reopened().await;
+        only(&db, "now", "leaked", "after a server died").await;
+
+        assert!(auth::set_password(&db, "roll", "later").await.unwrap());
+        drop(db);
+        store.unload("db").await.unwrap();
+        only(&reopened().await, "later", "now", "a password set since").await;
+    }
+}
+
 #[tokio::test]
 async fn cassandra_permission_cache_delays_changes() {
     let mut cfg = auth_config("db", Dialect::Cassandra);

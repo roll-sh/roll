@@ -644,6 +644,50 @@ async fn due_jobs_run_once_on_the_next_owner() {
     assert_eq!(times.len(), all, "a scheduled run ran twice: {after:?}");
 }
 
+/// A cluster that's due while another node still has it (it's moving) stays due: it wakes where
+/// it's placed as soon as the other one lets go, not a minute later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_refused_while_a_cluster_moves_is_tried_again_at_the_next_look() {
+    let leases = MemoryStore::new();
+    let objects = search_store::test_objects("fleet-refused");
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let often = |c: &mut SearchConfig| c.job_wake_interval = Some(Duration::from_millis(200));
+    let a = node_with("a", &leases, &objects, &catalog, often).await;
+    let b = node_with("b", &leases, &objects, &catalog, often).await;
+    eventually(20, async || (a.cluster.nodes().len() == 2 && b.cluster.nodes().len() == 2, ())).await.expect("the nodes see each other");
+    let (s, c) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "jobs"}))).await;
+    assert_eq!(s, 200, "{c}");
+    let key = search_control::cluster::key("jobs");
+    let (placed, other) = if a.cluster.preferred(&key).unwrap().id == a.cluster.node_id() { (&a, &b) } else { (&b, &a) };
+    let loaded = || [&a, &b].map(|n| n.control.node.loaded().len());
+
+    // The other node has it. A lease nobody uses goes back at the next look, so it's asked for until
+    // it's held with something under way.
+    let mut guard = None;
+    for _ in 0..100 {
+        let (cluster, k) = (other.cluster.clone(), key.clone());
+        tokio::task::spawn_blocking(move || cluster.acquire(&k)).await.unwrap().unwrap();
+        guard = other.cluster.guard(&key);
+        if guard.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let guard = guard.expect("the other node has the cluster");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    catalog.set_wake_at("jobs", Some(now)).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(loaded(), [0, 0], "loaded although another node has it");
+
+    drop(guard);
+    eventually(30, async || {
+        let l = placed.control.node.loaded();
+        (!l.is_empty(), l)
+    })
+    .await
+    .expect("it wakes once the other node has let go");
+}
+
 /// ES|QL across clusters owned by two nodes (the remote's part runs on its owner), and a
 /// migration copying when its cluster's owner drains is reported on the next owner as stopped by
 /// the handover, never a task that just vanished.
@@ -1289,4 +1333,534 @@ async fn a_reseal_wakes_only_the_clusters_placed_on_the_node() {
     placed.control.reseal_sleeping(&mut String::new()).await.unwrap();
     assert_eq!(pending(), 0);
     assert!(placed.control.node.loaded().is_empty(), "asleep again");
+}
+
+/// Object storage in memory that holds one request up.
+#[derive(Clone, Debug, Default)]
+struct Slow {
+    inner: Arc<object_store::memory::InMemory>,
+    hold: Arc<parking_lot::Mutex<Option<Hold>>>,
+}
+
+/// The first `put` (or delete) of a key with `part` in it says so on `arrived` and waits for `go`,
+/// before it's carried out, or (`done`) before it's answered.
+#[derive(Clone, Debug)]
+struct Hold {
+    put: bool,
+    part: String,
+    done: bool,
+    arrived: Arc<tokio::sync::Notify>,
+    go: Arc<tokio::sync::Notify>,
+}
+
+impl Slow {
+    fn objects(&self) -> search_store::Objects {
+        search_store::Objects::over(Arc::new(self.clone()), "in memory")
+    }
+
+    fn hold(&self, put: bool, part: &str, done: bool) -> Hold {
+        let h = Hold { put, part: part.into(), done, arrived: Default::default(), go: Default::default() };
+        *self.hold.lock() = Some(h.clone());
+        h
+    }
+
+    async fn pass(&self, put: bool, key: &object_store::path::Path, done: bool) {
+        let held = self.hold.lock().take_if(|h| h.put == put && h.done == done && key.as_ref().contains(&h.part));
+        if let Some(h) = held {
+            h.arrived.notify_one();
+            h.go.notified().await;
+        }
+    }
+}
+
+impl std::fmt::Display for Slow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Slow")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for Slow {
+    async fn put_opts(&self, at: &object_store::path::Path, data: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+        self.pass(true, at, false).await;
+        let r = self.inner.put_opts(at, data, opts).await;
+        self.pass(true, at, true).await;
+        r
+    }
+
+    async fn put_multipart_opts(&self, at: &object_store::path::Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(at, opts).await
+    }
+
+    async fn get_opts(&self, at: &object_store::path::Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(at, opts).await
+    }
+
+    fn delete_stream(&self, all: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        use futures::StreamExt;
+        let s = self.clone();
+        all.then(move |at| {
+            let s = s.clone();
+            async move {
+                let at = at?;
+                s.pass(false, &at, false).await;
+                object_store::ObjectStoreExt::delete(&*s.inner, &at).await?;
+                s.pass(false, &at, true).await;
+                Ok(at)
+            }
+        })
+        .boxed()
+    }
+
+    fn list(&self, prefix: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &object_store::path::Path, to: &object_store::path::Path, opts: object_store::CopyOptions) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+/// Two nodes on storage that can be held up, each with clocks of its own for its claims, which only
+/// [`minutes`] moves: however long a test machine stands still, no claim lapses by itself.
+async fn two_on_slow() -> (Slow, Arc<search_control::store::Store>, Node, Node) {
+    let slow = Slow::default();
+    let (leases, objects) = (MemoryStore::new(), slow.objects());
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let quick = |c: &mut SearchConfig| {
+        c.purge_interval = None;
+        c.claim_clock = search_control::Clock::by_hand();
+    };
+    let a = node_with("a", &leases, &objects, &catalog, quick).await;
+    let b = node_with("b", &leases, &objects, &catalog, quick).await;
+    (slow, catalog, a, b)
+}
+
+/// `n` minutes go by for the claims of `node`, and for no other: whoever hangs meanwhile hasn't
+/// noticed yet. What `node` renews by then is renewed.
+async fn minutes(node: &Node, n: u64) {
+    node.control.cfg.claim_clock.pass(Duration::from_secs(60 * n)).await;
+}
+
+/// Makes cluster `name` with one document, and with `delete` deletes it. Its id and password.
+async fn with_a_document(n: &Node, name: &str, text: &str, delete: bool) -> (String, String) {
+    use reqwest::Method;
+    let http = reqwest::Client::new();
+    let (s, c) = call(&http, Method::POST, format!("{}/v1/search/clusters", n.api), None, Some(json!({"name": name}))).await;
+    assert_eq!(s, 200, "{c}");
+    let (id, pw) = (c["id"].as_str().unwrap().to_string(), c["password"].as_str().unwrap().to_string());
+    put_document(n, name, &pw, "1", text).await;
+    if delete {
+        let (s, v) = call(&http, Method::DELETE, format!("{}/v1/search/clusters/{id}", n.api), None, None).await;
+        assert_eq!(s, 200, "{v}");
+    }
+    (id, pw)
+}
+
+async fn put_document(n: &Node, name: &str, pw: &str, id: &str, text: &str) {
+    let url = format!("{}/docs/_doc/{id}?refresh=true", n.rest);
+    let (s, v) = call(&reqwest::Client::new(), reqwest::Method::PUT, url, Some((name, pw)), Some(json!({"text": text}))).await;
+    assert_eq!(s, 201, "{v}");
+}
+
+/// Cluster `name` still has its document, read from object storage.
+async fn still_there(n: &Node, name: &str, pw: &str, text: &str, when: &str) {
+    use reqwest::Method;
+    let http = reqwest::Client::new();
+    let (s, v) = call(&http, Method::POST, format!("{}/v1/search/clusters/{name}/unload", n.api), None, Some(json!({}))).await;
+    assert_eq!(s, 200, "{when}: {v}");
+    let (s, v) = call(&http, Method::GET, format!("{}/docs/_doc/1", n.rest), Some((name, pw)), None).await;
+    assert_eq!((s, &v["_source"]["text"]), (200, &json!(text)), "{when}: {v}");
+}
+
+/// A restore that hangs until its claim is taken over touches nothing any more: the second one
+/// made the search live, under the same name, and the kept copy is gone. Held up in the middle of
+/// copying, and right before it would be done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_whose_claim_was_taken_over_leaves_the_live_search_alone() {
+    for done in [false, true] {
+        let when = if done { "held before it was done" } else { "held while copying" };
+        let (slow, _, a, b) = two_on_slow().await;
+        let (id, pw) = with_a_document(&a, "shop", "kept", true).await;
+        let hold = slow.hold(true, if done { "search/c/shop/state/" } else { "search/c/shop/" }, done);
+        let mut first = tokio::spawn({
+            let (c, id) = (a.control.clone(), id.clone());
+            async move { c.restore(&id, None, search_control::store::Caps::NONE).await.map(|c| c.name) }
+        });
+        tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect(when);
+        // Its server stands still. After 15 minutes the second try may take the claim over.
+        minutes(&b, 16).await;
+        b.control.restore(&id, None, search_control::store::Caps::NONE).await.unwrap();
+        // It's live, and people write to it.
+        put_document(&b, "shop", &pw, "2", "new").await;
+        // It goes on, and stops as soon as it hears of it, not when the storage answers.
+        minutes(&a, 1).await;
+        let gave_up = tokio::time::timeout(Duration::from_secs(20), &mut first).await.ok();
+        hold.go.notify_one();
+        let after = if gave_up.is_none() { Some(first.await.unwrap()) } else { None };
+        still_there(&b, "shop", &pw, "kept", when).await;
+        let (s, v) = call(&reqwest::Client::new(), reqwest::Method::GET, format!("{}/docs/_doc/2", b.rest), Some(("shop", &pw)), None).await;
+        assert_eq!((s, &v["_source"]["text"]), (200, &json!("new")), "{when}: {v}");
+        assert!(matches!(gave_up, Some(Ok(Err(search_control::ControlError::Conflict(_))))), "{when}: {gave_up:?}, {after:?}");
+    }
+}
+
+/// One that is only slow keeps its claim: a second try is told to wait, and the first one brings
+/// the search back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_restore_keeps_its_claim() {
+    let (slow, _, a, b) = two_on_slow().await;
+    let (id, pw) = with_a_document(&a, "shop", "kept", true).await;
+    let hold = slow.hold(true, "search/c/shop/", false);
+    let first = tokio::spawn({
+        let (c, id) = (a.control.clone(), id.clone());
+        async move { c.restore(&id, None, search_control::store::Caps::NONE).await.map(|c| c.name) }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.unwrap();
+    // Longer than a claim holds, renewed every minute.
+    for _ in 0..20 {
+        minutes(&a, 1).await;
+        minutes(&b, 1).await;
+    }
+    let second = b.control.restore(&id, None, search_control::store::Caps::NONE).await;
+    assert!(matches!(second, Err(search_control::ControlError::Conflict(_))), "{second:?}");
+    hold.go.notify_one();
+    assert_eq!(first.await.unwrap().unwrap(), "shop");
+    still_there(&b, "shop", &pw, "kept", "slow").await;
+}
+
+/// A purge that hangs until another node took it over doesn't clear the name a crashed restore had
+/// reserved: somebody else may have a search with it by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_whose_claim_was_taken_over_leaves_a_new_search_alone() {
+    let (slow, catalog, a, b) = two_on_slow().await;
+    let (id, _) = with_a_document(&a, "shop", "old", true).await;
+    let kept = catalog.get_deleted(&id).await.unwrap().unwrap().stored_as;
+    // A restore as "store" died, long ago.
+    catalog.claim_deleted(&id, "crashed", Some("store"), 0, i64::MAX).await.unwrap();
+    let later = search_control::control::now() + 8 * 86_400;
+    let hold = slow.hold(false, &format!("/{kept}/"), false);
+    let first = tokio::spawn({
+        let c = a.control.clone();
+        async move { c.purge_deleted(later).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.unwrap();
+    minutes(&b, 16).await;
+    assert_eq!(b.control.purge_deleted(later).await.unwrap(), 1);
+    let (_, pw) = with_a_document(&b, "store", "new", false).await;
+    minutes(&a, 16).await;
+    hold.go.notify_one();
+    assert_eq!(first.await.unwrap().unwrap(), 0);
+    still_there(&b, "store", &pw, "new", "a purge").await;
+}
+
+/// A name that is placed on node `n`.
+fn placed_on(n: &Node, start: &str) -> String {
+    let here = |name: &String| n.cluster.preferred(&search_control::cluster::key(name)).is_some_and(|o| o.id == n.cluster.node_id());
+    (0..64).map(|i| format!("{start}-{i}")).find(here).unwrap()
+}
+
+async fn unload(n: &Node, name: &str) {
+    let (s, v) = call(&reqwest::Client::new(), reqwest::Method::POST, format!("{}/v1/search/clusters/{name}/unload", n.api), None, Some(json!({}))).await;
+    assert_eq!(s, 200, "{v}");
+}
+
+/// Deletes cluster `id`, named `name`, on node `n`, held up when its state is gone but nothing after
+/// it: the name looks free, and the rest under it isn't listed yet.
+async fn held_delete(slow: &Slow, n: &Node, id: &str, name: &str) -> (Hold, tokio::task::JoinHandle<Result<(), search_control::ControlError>>) {
+    let state = format!("search/c/{name}/state/");
+    let hold = slow.hold(false, &state, true);
+    let run = tokio::spawn({
+        let (c, id) = (n.control.clone(), id.to_string());
+        async move { c.delete(&id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect("the delete clears its name");
+    let gone = async {
+        while !slow.objects().list(&state).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone).await.expect("its state goes first");
+    (hold, run)
+}
+
+/// Until a delete has cleared what was stored under its name, nothing can be made, branched or
+/// brought back under it, on another node either: it would be cleared too. Then the name is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletes_name_is_taken_until_its_storage_is_gone() {
+    use search_control::store::Caps;
+    let (slow, _, a, b) = two_on_slow().await;
+    // Both are `b`'s; `a` had the lease of the one it deletes, and gave it up when it unloaded it.
+    let (shop, other) = (placed_on(&b, "shop"), placed_on(&b, "other"));
+    let (other, _) = with_a_document(&b, &other, "copied", false).await;
+    let (id, pw) = with_a_document(&b, &shop, "kept", false).await;
+    unload(&b, &shop).await;
+    let (hold, run) = held_delete(&slow, &a, &id, &shop).await;
+    let other = b.control.get(&other).await.unwrap();
+    let made = b.control.create(&shop, Default::default(), None, Caps::NONE).await;
+    let branched = b.control.branch(&other, &shop, None, Default::default(), None, Caps::NONE).await;
+    let restored = b.control.restore(&id, None, Caps::NONE).await;
+    hold.go.notify_one();
+    run.await.unwrap().unwrap();
+    for (what, r) in [("made", made), ("branched", branched), ("restored", restored)] {
+        assert!(matches!(&r, Err(search_control::ControlError::Conflict(why)) if what == "restored" || why.contains("try again in a moment")), "{what}: {:?}", r.map(|c| c.name));
+    }
+    let why = b.control.create(&other.name, Default::default(), None, Caps::NONE).await.unwrap_err().to_string();
+    assert!(why.contains("already exists"), "{why}");
+    assert!(slow.objects().list(&format!("search/c/{shop}/")).await.unwrap().is_empty());
+    // Free now, and each works.
+    b.control.restore(&id, None, Caps::NONE).await.unwrap();
+    still_there(&b, &shop, &pw, "kept", "restored").await;
+    b.control.delete(&id).await.unwrap();
+    let c = b.control.branch(&other, &shop, None, Default::default(), None, Caps::NONE).await.unwrap();
+    still_there(&b, &shop, &c.password, "copied", "branched").await;
+    b.control.delete(&c.id).await.unwrap();
+    let (_, pw) = with_a_document(&b, &shop, "new", false).await;
+    still_there(&b, &shop, &pw, "new", "made").await;
+}
+
+/// A delete that hangs until another node took its claim over clears nothing any more, whatever has
+/// the name by then: the search brought back, or a new one after the sweep freed the name. The
+/// deleted one can still be brought back under another name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_hung_leaves_what_has_its_name_now_alone() {
+    use search_control::store::Caps;
+    for back in [true, false] {
+        let when = if back { "brought back" } else { "a new one" };
+        let (slow, _, a, b) = two_on_slow().await;
+        let shop = placed_on(&b, "shop");
+        let (id, old) = with_a_document(&b, &shop, "kept", false).await;
+        unload(&b, &shop).await;
+        let (hold, run) = held_delete(&slow, &a, &id, &shop).await;
+        // Its server stands still for longer than a claim holds.
+        minutes(&b, 16).await;
+        let (pw, text) = if back {
+            b.control.restore(&id, None, Caps::NONE).await.unwrap();
+            (old.clone(), "kept")
+        } else {
+            assert_eq!(b.control.clear_left_names().await.unwrap(), 1);
+            (with_a_document(&b, &shop, "new", false).await.1, "new")
+        };
+        put_document(&b, &shop, &pw, "2", "later").await;
+        // Asleep, so what it has is what is stored.
+        unload(&b, &shop).await;
+        minutes(&a, 16).await;
+        hold.go.notify_one();
+        tokio::time::timeout(Duration::from_secs(20), run).await.unwrap().unwrap().unwrap();
+        for (doc, text) in [("1", text), ("2", "later")] {
+            let (s, v) = call(&reqwest::Client::new(), reqwest::Method::GET, format!("{}/docs/_doc/{doc}", b.rest), Some((&shop, &pw)), None).await;
+            assert_eq!((s, &v["_source"]["text"]), (200, &json!(text)), "{when}: {v}");
+        }
+        if !back {
+            b.control.restore(&id, Some("shop-old"), Caps::NONE).await.unwrap();
+            still_there(&b, "shop-old", &old, "kept", when).await;
+        }
+    }
+}
+
+/// Two that want one name at the same time: the second is refused while the first still copies,
+/// and nobody clears what isn't its own. The one that got the name keeps all it holds, whether the
+/// other was a branch or a new search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_never_clears_a_name_somebody_else_has() {
+    use search_control::store::Caps;
+    for branched in [true, false] {
+        let (slow, _, a, b) = two_on_slow().await;
+        let (one, two) = (placed_on(&a, "one"), placed_on(&b, "two"));
+        let (one, _) = with_a_document(&a, &one, "first", false).await;
+        let (two, _) = with_a_document(&b, &two, "second", false).await;
+        let (one, two) = (a.control.get(&one).await.unwrap(), b.control.get(&two).await.unwrap());
+        let hold = slow.hold(true, "search/c/copy/", false);
+        let first = tokio::spawn({
+            let c = a.control.clone();
+            async move { c.branch(&one, "copy", None, Default::default(), None, Caps::NONE).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect("the first copies");
+        assert!(b.control.list().await.unwrap().iter().all(|c| c.name != "copy") && b.control.get("copy").await.is_err(), "half made");
+        let second = if branched {
+            b.control.branch(&two, "copy", None, Default::default(), None, Caps::NONE).await
+        } else {
+            b.control.create("copy", Default::default(), None, Caps::NONE).await
+        };
+        // Whoever has it is used at once, and asleep again when the first goes on.
+        if let Ok(c) = &second {
+            if !branched {
+                put_document(&b, "copy", &c.password, "1", "made").await;
+            }
+            put_document(&b, "copy", &c.password, "2", "later").await;
+            unload(&b, "copy").await;
+        }
+        hold.go.notify_one();
+        let first = tokio::time::timeout(Duration::from_secs(20), first).await.unwrap().unwrap();
+        let (c, text, lost) = match (first, second) {
+            (Ok(c), Err(e)) => (c, "first", e),
+            (Err(e), Ok(c)) => (c, if branched { "second" } else { "made" }, e),
+            (f, s) => panic!("one gets it: {:?}, {:?}", f.map(|c| c.id), s.map(|c| c.id)),
+        };
+        assert!(matches!(&lost, search_control::ControlError::Conflict(_)), "{lost}");
+        assert_eq!(b.control.get("copy").await.unwrap().id, c.id);
+        still_there(&b, "copy", &c.password, text, "the one that got the name").await;
+    }
+}
+
+/// A branch that can't be finished goes again with what it copied, and its name is free: at once
+/// when it's refused at the end, by the sweep when its server stopped. A server that only hung
+/// clears nothing any more once the sweep had it, whatever has the name by then. A request that
+/// went away stops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_half_made_branch_goes_and_its_name_is_free() {
+    use search_control::store::Caps;
+    for how in ["went away", "refused", "hung"] {
+        let (slow, catalog, a, b) = two_on_slow().await;
+        let (id, _) = with_a_document(&a, &placed_on(&a, "one"), "first", false).await;
+        let one = a.control.get(&id).await.unwrap();
+        let hold = slow.hold(true, "search/c/copy/state/", true);
+        let caps = if how == "refused" { Caps { clusters: 1, ..Caps::NONE } } else { Caps::NONE };
+        let first = tokio::spawn({
+            let c = a.control.clone();
+            async move { c.branch(&one, "copy", None, Default::default(), Some("usr_one"), caps).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect(how);
+        assert_eq!(b.control.sweep_hidden().await.unwrap(), 0, "{how}: it's still being made");
+        match how {
+            "went away" => {
+                first.abort();
+                assert!(first.await.unwrap_err().is_cancelled());
+                hold.go.notify_one();
+                let made = eventually(20, async || {
+                    let c = b.control.get("copy").await;
+                    (c.is_ok(), c.map(|c| c.password).unwrap_or_default())
+                });
+                still_there(&b, "copy", &made.await.expect(how), "first", how).await;
+                continue;
+            }
+            "refused" => {
+                // Its maker is at their limit by the time it's whole.
+                b.control.create("whole", Default::default(), Some("usr_one"), Caps::NONE).await.unwrap();
+                hold.go.notify_one();
+                let r = tokio::time::timeout(Duration::from_secs(20), first).await.unwrap().unwrap();
+                assert!(matches!(&r, Err(search_control::ControlError::Conflict(_))), "{:?}", r.map(|c| c.id));
+                assert!(catalog.name_holder("copy").await.unwrap().is_none() && slow.objects().list("search/c/copy/").await.unwrap().is_empty());
+                continue;
+            }
+            _ => {}
+        }
+        // Its server stands still for longer than a claim holds.
+        minutes(&b, 16).await;
+        assert_eq!(catalog.left_hidden(i64::MAX).await.unwrap().iter().map(|(c, _)| c.name.as_str()).collect::<Vec<_>>(), ["copy"]);
+        assert_eq!(b.control.sweep_hidden().await.unwrap(), 1);
+        assert!(slow.objects().list("search/c/copy/").await.unwrap().is_empty());
+        let (_, pw) = with_a_document(&b, "copy", "new", false).await;
+        unload(&b, "copy").await;
+        minutes(&a, 16).await;
+        hold.go.notify_one();
+        let r = tokio::time::timeout(Duration::from_secs(20), first).await.unwrap().unwrap();
+        assert!(matches!(&r, Err(search_control::ControlError::Conflict(_))), "{:?}", r.map(|c| c.id));
+        still_there(&b, "copy", &pw, "new", how).await;
+        let one = a.control.get(&id).await.unwrap();
+        still_there(&a, &one.name, &one.password, "first", how).await;
+    }
+}
+
+/// A search whose delete broke off never stays out of sight: before it counts as deleted it's back
+/// in the list as it was, from then on it's under Recently deleted. Also one an older server left,
+/// without a claim. It says so, and the time it was hidden costs nothing. A delete that only hung
+/// does nothing more once the search is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_broke_off_ends_in_the_list_or_under_deleted() {
+    let (slow, catalog, a, b) = two_on_slow().await;
+    let shop = placed_on(&b, "shop");
+    let (id, pw) = with_a_document(&b, &shop, "kept", false).await;
+    unload(&b, &shop).await;
+    let listed = async || b.control.list().await.unwrap().iter().any(|c| c.id == id);
+    let copies = async || slow.objects().list("search/c/").await.unwrap().into_iter().filter(|(k, _)| k.contains("/deleted_")).count();
+
+    // Hidden, and nothing else yet.
+    let hold = slow.hold(true, "search/c/deleted_", true);
+    let run = tokio::spawn({
+        let (c, id) = (a.control.clone(), id.clone());
+        async move { c.delete(&id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect("the delete copies");
+    assert!(!listed().await && b.control.list_deleted(None).await.unwrap().is_empty() && copies().await > 0);
+    assert_eq!(b.control.sweep_hidden().await.unwrap(), 0, "the delete still runs");
+    // Its server stands still for a day.
+    minutes(&b, 24 * 60).await;
+    assert_eq!(b.control.sweep_hidden().await.unwrap(), 1);
+    assert!(listed().await, "in the list again");
+    let (_, v) = call(&reqwest::Client::new(), reqwest::Method::GET, format!("{}/v1/search/clusters/{id}", b.api), None, None).await;
+    let (began, shown) = (v["delete_stopped"]["began_at"].as_i64().unwrap(), v["delete_stopped"]["shown_at"].as_i64().unwrap());
+    assert!(shown - began >= 24 * 3600, "{v}");
+    // Its clock stood still from its start, a little before the documents were put.
+    let paid = async |until: i64| catalog.storage_byte_seconds(&id, began + 600, until).await.unwrap();
+    assert!(paid(shown).await == 0.0 && paid(shown + 60).await > 0.0, "a day nobody pays for");
+    still_there(&b, &shop, &pw, "kept", "shown again").await;
+    assert_eq!(copies().await, 0);
+    put_document(&b, &shop, &pw, "2", "later").await;
+    unload(&b, &shop).await;
+    minutes(&a, 24 * 60).await;
+    hold.go.notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(20), run).await.unwrap().unwrap();
+    assert!(matches!(&r, Err(search_control::ControlError::Conflict(_))), "{r:?}");
+    assert!(listed().await && copies().await == 0);
+    let (s, v) = call(&reqwest::Client::new(), reqwest::Method::GET, format!("{}/docs/_doc/2", b.rest), Some((&shop, &pw)), None).await;
+    assert_eq!((s, &v["_source"]["text"]), (200, &json!("later")), "{v}");
+
+    // An older server's: nobody can say since when, so it's given the time from now.
+    assert!(catalog.hide(&id, "old", None, 0, true).await.unwrap());
+    catalog.drop_claim(&id, "old").await.unwrap();
+    assert_eq!(b.control.sweep_hidden().await.unwrap(), 0);
+    assert!(!listed().await);
+    minutes(&b, 16).await;
+    assert_eq!(b.control.sweep_hidden().await.unwrap(), 1);
+    still_there(&b, &shop, &pw, "kept", "an older server's").await;
+
+    // Counted as deleted, not cleared yet.
+    unload(&b, &shop).await;
+    let (hold, run) = held_delete(&slow, &a, &id, &shop).await;
+    let deleted = b.control.list_deleted(None).await.unwrap();
+    assert_eq!(deleted.iter().map(|d| d.cluster.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+    assert!(!listed().await);
+    hold.go.notify_one();
+    run.await.unwrap().unwrap();
+    // The next delete says nothing of the one that broke off.
+    assert!(b.control.get_deleted(&id).await.unwrap().cluster.delete_stopped.is_none());
+}
+
+/// Without a window nothing is kept, and a delete still counts before anything is cleared: the purge
+/// finishes one that broke off, and one that hung leaves what has the name by then alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_without_a_window_is_finished_by_the_purge() {
+    let slow = Slow::default();
+    let (leases, objects) = (MemoryStore::new(), slow.objects());
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let quick = |c: &mut SearchConfig| {
+        c.purge_interval = None;
+        c.claim_clock = search_control::Clock::by_hand();
+        c.deleted_retention = Duration::ZERO;
+    };
+    let a = node_with("a", &leases, &objects, &catalog, quick).await;
+    let b = node_with("b", &leases, &objects, &catalog, quick).await;
+    let shop = placed_on(&b, "shop");
+    let (id, _) = with_a_document(&b, &shop, "old", false).await;
+    unload(&b, &shop).await;
+    let (hold, run) = held_delete(&slow, &a, &id, &shop).await;
+    assert!(b.control.get(&id).await.is_err());
+    let later = search_control::control::now() + 1;
+    assert_eq!(b.control.purge_deleted(later).await.unwrap(), 0, "the delete still runs");
+    minutes(&b, 16).await;
+    assert_eq!(b.control.purge_deleted(later).await.unwrap(), 1);
+    let (_, pw) = with_a_document(&b, &shop, "new", false).await;
+    unload(&b, &shop).await;
+    minutes(&a, 16).await;
+    hold.go.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), run).await.unwrap().unwrap().unwrap();
+    still_there(&b, &shop, &pw, "new", "made since").await;
+    let (id, name) = (b.control.get(&shop).await.unwrap().id, shop);
+    b.control.delete(&id).await.unwrap();
+    assert!(b.control.list_deleted(None).await.unwrap().is_empty() && slow.objects().list(&format!("search/c/{name}/")).await.unwrap().is_empty());
 }

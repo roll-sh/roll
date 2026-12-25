@@ -1049,8 +1049,16 @@ fn search_rule(what: Personal, c: &Column) -> String {
     .into()
 }
 
+/// Whether a NoSQL rule is Cassandra's `mask_hash`, which roll nosql refuses as a mask: its digest
+/// tells a value to whoever hashes a guess. One saved before that is read as `mask_default()`
+/// ([`crate::Settings::parse`]).
+pub fn nosql_hash(rule: &str) -> bool {
+    let name = rule.split('(').next().unwrap_or_default().trim().to_ascii_lowercase();
+    name.strip_prefix("system.").unwrap_or(&name).trim_matches('"') == "mask_hash"
+}
+
 /// The rule a NoSQL column holding `what` takes: a Cassandra mask function, which any column's
-/// type takes (`mask_hash` isn't suggested: it changes the type a client reads).
+/// type takes.
 fn nosql_rule(what: Personal) -> String {
     match what {
         Personal::Secret => "mask_null()",

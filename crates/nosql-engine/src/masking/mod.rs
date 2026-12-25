@@ -360,9 +360,36 @@ pub fn describe(m: &ColumnMask, k: &crate::schema::Keyspace, d: Dialect) -> Stri
     )
 }
 
-/// Parses a platform call (`mask_inner(1, 1)`, `system.mask_hash('MD5')`, `mask_default`,
-/// `DEFAULT`).
+/// Parses a platform call (`mask_inner(1, 1)`, `system.mask_null()`, `mask_default`, `DEFAULT`).
 pub fn parse_call(text: &str) -> std::result::Result<MaskCall, String> {
+    let (text, function, m) = named_call(text)?;
+    if function == "mask_hash" {
+        return Err("mask_hash can't be a rule: anyone can hash a value they guess and compare. Use mask_default() or mask_null()".into());
+    }
+    if !MASKING_FUNCTIONS.contains(&function.as_str()) {
+        return Err(format!(
+            "{function} is not a masking function (one of {})",
+            MASKING_FUNCTIONS.join(", ")
+        ));
+    }
+    let mut args = Vec::with_capacity(m.args.len());
+    for a in &m.args {
+        if !matches!(a, ast::Term::Literal(_) | ast::Term::Null) {
+            return Err(format!("{text}: arguments must be literals"));
+        }
+        args.push(a.to_string());
+    }
+    Ok(MaskCall { function, args })
+}
+
+/// Whether a platform call saved before it was refused is `mask_hash`: it stands for
+/// `mask_default()` now.
+pub fn is_hash(text: &str) -> bool {
+    named_call(text).is_ok_and(|(_, function, _)| function == "mask_hash")
+}
+
+/// A platform call as written, its function's name (lower case, without `system.`) and the call.
+fn named_call(text: &str) -> std::result::Result<(String, String, ast::Masking<'static>), String> {
     let text = text.trim();
     let text = if text.contains('(') || text.eq_ignore_ascii_case("default") {
         text.to_string()
@@ -383,30 +410,18 @@ pub fn parse_call(text: &str) -> std::result::Result<MaskCall, String> {
             f.resolved().to_ascii_lowercase()
         }
     };
-    if !MASKING_FUNCTIONS.contains(&function.as_str()) {
-        return Err(format!(
-            "{function} is not a masking function (one of {})",
-            MASKING_FUNCTIONS.join(", ")
-        ));
-    }
-    let mut args = Vec::with_capacity(m.args.len());
-    for a in &m.args {
-        if !matches!(a, ast::Term::Literal(_) | ast::Term::Null) {
-            return Err(format!("{text}: arguments must be literals"));
-        }
-        args.push(a.to_string());
-    }
-    Ok(MaskCall { function, args })
+    Ok((text, function, m))
 }
 
-/// The masking functions a platform call may use.
+/// The masking functions a platform call may use: Cassandra's but `mask_hash`. Its digest has no
+/// secret in it, so whoever reads it finds a value (a phone number, an email address) by hashing
+/// guesses.
 pub const MASKING_FUNCTIONS: &[&str] = &[
     "mask_null",
     "mask_default",
     "mask_replace",
     "mask_inner",
     "mask_outer",
-    "mask_hash",
 ];
 
 fn parse_masking(text: &str) -> std::result::Result<ast::Masking<'static>, String> {

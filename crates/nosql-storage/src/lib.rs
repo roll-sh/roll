@@ -87,6 +87,44 @@ pub(crate) mod failpoint {
             None => Ok(()),
         }
     }
+
+    /// Manifest writes that wait, as when storage doesn't answer.
+    #[derive(Default)]
+    pub struct Held {
+        came: std::sync::atomic::AtomicUsize,
+        go: tokio::sync::Notify,
+        open: std::sync::atomic::AtomicBool,
+    }
+
+    static HELD: parking_lot::Mutex<Vec<(String, std::sync::Arc<Held>)>> = parking_lot::Mutex::new(Vec::new());
+
+    /// Writes of `key` wait from now on, until [`Held::let_all`].
+    pub fn hold(key: &str) -> std::sync::Arc<Held> {
+        let held = std::sync::Arc::new(Held::default());
+        HELD.lock().push((key.to_string(), held.clone()));
+        held
+    }
+
+    pub async fn turn(key: &str) {
+        let Some(held) = HELD.lock().iter().find(|(k, _)| k == key).map(|(_, h)| h.clone()) else { return };
+        let go = held.go.notified();
+        held.came.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !held.open.load(std::sync::atomic::Ordering::SeqCst) {
+            go.await;
+        }
+    }
+
+    impl Held {
+        /// How many writes came so far, let through or not.
+        pub fn count(&self) -> usize {
+            self.came.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub fn let_all(&self) {
+            self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.go.notify_waiters();
+        }
+    }
 }
 
 #[cfg(test)]

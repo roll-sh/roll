@@ -20,7 +20,7 @@
 //! and failover come from the delivery engine. One call per run is queued or in flight at a time.
 
 use crate::dispatch::{Done, json_body};
-use crate::engine::{KIND_APP, NewMessage, QueueUpdate, Result, TaskError, Tasks, invalid};
+use crate::engine::{KIND_APP, NewMessage, OWN_IDS, Once, QueueUpdate, Result, TaskError, Tasks, invalid, own_id};
 use crate::expr::{self, key_string};
 use crate::ids::new_id;
 use crate::model::*;
@@ -37,6 +37,9 @@ pub const EVENT_FAILED: &str = "roll/function.failed";
 pub const EVENT_CANCELED: &str = "roll/function.canceled";
 pub const EVENT_INVOKED: &str = "roll/function.invoked";
 const DAY: i64 = 86_400_000;
+/// How the ids start of the schedules functions bring (`fn-<function>-<n>`): a sync makes and
+/// deletes them, so nobody else takes one.
+pub(crate) const FUNCTION_SCHEDULES: &str = "fn-";
 
 #[derive(Default)]
 pub struct Registry {
@@ -97,7 +100,9 @@ pub struct EventIn {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct SyncRequest {
-    pub url: String,
+    /// Without one, the address the app `id` was synced from.
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(default)]
     pub id: Option<String>,
     /// Without functions, they're fetched from `GET url`.
@@ -105,6 +110,62 @@ pub struct SyncRequest {
     pub functions: Option<Vec<FunctionDef>>,
     #[serde(default)]
     pub sdk: Option<String>,
+    /// An app that's already here may move to `url` (`true`), or whoever asks is asked first
+    /// (`false`). Left out, somebody signed in is asked, and a key or a token isn't.
+    #[serde(default, rename = "move")]
+    pub move_: Option<bool>,
+}
+
+/// An app of this id is at another address, and nobody said it moves.
+#[derive(Debug)]
+pub struct Elsewhere {
+    pub id: String,
+    /// Scheme and host, both.
+    pub from: String,
+    pub to: String,
+    /// What the app at the new address no longer has: functions, and the schedules of any.
+    pub functions: Vec<String>,
+    pub schedules: Vec<GoneSchedule>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GoneSchedule {
+    pub function: String,
+    pub cron: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+}
+
+impl std::fmt::Display for Elsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is at {} today. To move it to {}, sync it again and say it moves (\"move\": true, or roll tasks sync --move)", self.id, self.from, self.to)
+    }
+}
+
+/// The same address, whatever login or query goes with it.
+fn same_address(a: &str, b: &str) -> bool {
+    let at = |u: &str| reqwest::Url::parse(u).ok().map(|u| (u.scheme().to_string(), u.host_str().map(str::to_string), u.port_or_known_default(), u.path().trim_end_matches('/').to_string()));
+    a == b || at(a).is_some_and(|x| at(b) == Some(x))
+}
+
+/// Scheme and host: a login, a path and a query can each be a key.
+pub(crate) fn plain(url: &str) -> String {
+    reqwest::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default()
+}
+
+/// What goes when `now` takes the place of `before`.
+fn gone(before: &App, now: &[FunctionDef]) -> (Vec<String>, Vec<GoneSchedule>) {
+    let crons = |f: &FunctionDef| f.triggers.iter().filter_map(|t| Some((t.cron.clone()?, t.tz.clone()))).collect::<Vec<_>>();
+    let mut out = (Vec::new(), Vec::new());
+    for f in &before.functions {
+        let new = now.iter().find(|n| n.id == f.id);
+        if new.is_none() {
+            out.0.push(f.id.clone());
+        }
+        let kept = new.map(crons).unwrap_or_default();
+        out.1.extend(crons(f).into_iter().filter(|c| !kept.contains(c)).map(|(cron, tz)| GoneSchedule { function: f.id.clone(), cron, tz }));
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -196,21 +257,49 @@ impl Tasks {
     }
 
     pub async fn sync_app(&self, req: SyncRequest) -> Result<App> {
-        crate::engine::check_url(&req.url, self.config.block_private_urls)?;
+        Ok(self.sync_app_as(req, false).await?.0)
+    }
+
+    /// Production and a copy of it say the same id, and only one of them is meant: somebody
+    /// `signed_in` who brings an id at a new address is told where it is now ([`Elsewhere`]) unless
+    /// they said it moves. No key's or token's sync (a deploy, CI, the SDK) is asked unless it says
+    /// so itself: an app that moved says it did this way. With the host it was at, when it moved.
+    pub(crate) async fn sync_app_as(&self, req: SyncRequest, signed_in: bool) -> Result<(App, Option<String>)> {
+        for _ in 0..5 {
+            if let Some(app) = self.sync_once(req.clone(), signed_in).await? {
+                return Ok(app);
+            }
+        }
+        Err(TaskError::Conflict(format!("app {} is moving; try again", req.id.unwrap_or_default())))
+    }
+
+    /// `None`: read again by its id, the app moved while it was asked for its functions. What was
+    /// read is the old address's, so nothing was written.
+    async fn sync_once(&self, req: SyncRequest, signed_in: bool) -> Result<Option<(App, Option<String>)>> {
+        let by_id = req.url.is_none();
+        let asks = req.move_.map_or(signed_in, |go| !go);
+        let url = match (req.url, &req.id) {
+            (Some(url), _) => url,
+            (None, Some(id)) => store::get_doc::<App>(&*self.store, KIND_APP, id).await?.ok_or_else(|| TaskError::NotFound(format!("app {id}")))?.value.url,
+            (None, None) => return invalid("give the app's url, or the id of one synced before"),
+        };
+        crate::engine::check_url(&url, self.config.block_private_urls)?;
+        // Whoever syncs it again needn't know the rest of the address.
+        let said = plain(&url);
         let (id, functions, sdk) = match req.functions {
             Some(f) => (req.id.ok_or_else(|| TaskError::Invalid("give the app id".into()))?, f, req.sdk),
             None => {
                 let body = b"";
-                let mut r = self.http.get(&req.url).timeout(std::time::Duration::from_secs(15)).header("roll-sync", "1");
+                let mut r = self.http.get(&url).timeout(std::time::Duration::from_secs(15)).header("roll-sync", "1");
                 for (k, v) in self.sign_headers(&new_id("sync"), body) {
                     r = r.header(k, v);
                 }
-                let resp = r.send().await.map_err(|e| TaskError::Invalid(format!("couldn't reach {}: {}", req.url, crate::dispatch::why(&e))))?;
+                let resp = r.send().await.map_err(|e| TaskError::Invalid(format!("couldn't reach {said}: {}", crate::dispatch::why(&e.without_url()))))?;
                 if !resp.status().is_success() {
-                    return invalid(format!("{} answered {}", req.url, resp.status()));
+                    return invalid(format!("{said} answered {}", resp.status()));
                 }
                 let intro: Introspection =
-                    resp.json().await.map_err(|e| TaskError::Invalid(format!("{} didn't describe its functions: {e}", req.url)))?;
+                    resp.json().await.map_err(|e| TaskError::Invalid(format!("{said} didn't describe its functions: {}", e.without_url())))?;
                 (req.id.unwrap_or(intro.id), intro.functions, intro.sdk.or(req.sdk))
             }
         };
@@ -220,27 +309,57 @@ impl Tasks {
         let mut seen = std::collections::HashSet::new();
         for f in &functions {
             validate_function(f)?;
-            if !seen.insert(&f.id) {
+            if !seen.insert(f.id.as_str()) {
                 return invalid(format!("function {} is defined twice", f.id));
             }
         }
-        let others: Vec<App> = store::list_docs(&*self.store, KIND_APP).await?;
-        for other in others.iter().filter(|a| a.id != id) {
-            if let Some(f) = other.functions.iter().find(|f| seen.contains(&f.id)) {
-                return Err(TaskError::Conflict(format!("function {} belongs to app {}", f.id, other.id)));
+        let mut tries = 0;
+        let (app, previous) = loop {
+            let before = store::get_doc::<App>(&*self.store, KIND_APP, &id).await?;
+            let expect = before.as_ref().map_or(Expect::Absent, |b| Expect::Version(b.version));
+            let previous = before.map(|b| b.value);
+            if by_id {
+                match &previous {
+                    None => return Err(TaskError::NotFound(format!("app {id}"))),
+                    Some(p) if p.url != url => return Ok(None),
+                    _ => {}
+                }
             }
-        }
-        let now = now_ms();
-        let previous = others.into_iter().find(|a| a.id == id);
-        let app = App {
-            id: id.clone(),
-            url: req.url,
-            functions,
-            sdk,
-            synced_at: now,
-            created_at: previous.as_ref().map(|a| a.created_at).unwrap_or(now),
+            if let Some(p) = previous.as_ref().filter(|p| asks && !same_address(&p.url, &url)) {
+                let (functions, schedules) = gone(p, &functions);
+                return Err(TaskError::Elsewhere(Box::new(Elsewhere { id, from: plain(&p.url), to: said, functions, schedules })));
+            }
+            let others: Vec<App> = store::list_docs(&*self.store, KIND_APP).await?;
+            for other in others.iter().filter(|a| a.id != id) {
+                if let Some(f) = other.functions.iter().find(|f| seen.contains(f.id.as_str())) {
+                    return Err(TaskError::Conflict(format!("function {} belongs to app {}", f.id, other.id)));
+                }
+            }
+            let now = now_ms();
+            let mut by_hand = previous.as_ref().map(|p| p.by_hand.clone()).unwrap_or_default();
+            by_hand.retain(|f, _| seen.contains(f.as_str()));
+            let mut functions = functions.clone();
+            for f in &mut functions {
+                f.paused = by_hand.get(&f.id).copied().unwrap_or(f.paused);
+            }
+            let app = App {
+                id: id.clone(),
+                url: url.clone(),
+                functions,
+                sdk: sdk.clone(),
+                synced_at: now,
+                created_at: previous.as_ref().map(|a| a.created_at).unwrap_or(now),
+                by_hand,
+            };
+            if store::put_doc(&*self.store, KIND_APP, &id, &app, expect).await? {
+                break (app, previous);
+            }
+            tries += 1;
+            if tries == 10 {
+                return Err(TaskError::Conflict(format!("app {id} is changing; try again")));
+            }
         };
-        store::put_doc(&*self.store, KIND_APP, &id, &app, Expect::Any).await?;
+        let from = previous.as_ref().filter(|p| !same_address(&p.url, &app.url)).map(|p| plain(&p.url));
         for f in &app.functions {
             self.apply_function_queue(f).await?;
         }
@@ -269,7 +388,7 @@ impl Tasks {
                 }
             }
         }
-        Ok(app)
+        Ok(Some((app, from)))
     }
 
     async fn apply_function_queue(&self, f: &FunctionDef) -> Result<()> {
@@ -299,10 +418,7 @@ impl Tasks {
                 let _ = self.delete_schedule(&format!("fn-{}-{i}", f.id)).await;
             }
             // Runs in progress are canceled with their queue.
-            let runs = self.store.run_list(&RunQuery { function_id: Some(f.id.clone()), limit: 1000, ..Default::default() }).await?;
-            for r in runs.items.into_iter().filter(|r| !r.status.is_final()) {
-                let _ = self.cancel_run(&r.id, "app removed").await;
-            }
+            self.cancel_runs(&f.id, None, "app removed").await?;
             let _ = self.delete_queue(&fn_queue(&f.id), true).await;
         }
         self.store.doc_delete(KIND_APP, id).await?;
@@ -327,6 +443,7 @@ impl Tasks {
             };
             f.paused = paused;
             let f = f.clone();
+            app.by_hand.insert(f.id.clone(), paused);
             if store::put_doc(&*self.store, KIND_APP, &app_id, &app, Expect::Version(v.version)).await? {
                 self.apply_function_queue(&f).await?;
                 for (i, t) in f.triggers.iter().enumerate() {
@@ -339,6 +456,12 @@ impl Tasks {
             }
         }
         Err(TaskError::Conflict(format!("function {function_id} is changing; try again")))
+    }
+
+    /// The function a run goes on in: its own app's. Another app that has taken the name since gets
+    /// nothing of the run.
+    fn def_of(&self, run: &Run) -> Option<(App, FunctionDef)> {
+        self.function_def(&run.function_id).filter(|(app, _)| app.id == run.app_id)
     }
 
     fn function_def(&self, id: &str) -> Option<(App, FunctionDef)> {
@@ -368,7 +491,7 @@ impl Tasks {
         }
         let now = now_ms();
         let id = new_id("evt");
-        let key = e.id.as_ref().map(|d| format!("evdedup:{d}"));
+        let key = e.id.as_ref().map(|d| Once::Event.key(d));
         let ev = Event {
             id: id.clone(),
             name: e.name,
@@ -456,10 +579,24 @@ impl Tasks {
     /// Run a function directly (API, schedules, `step.invoke` from outside).
     pub async fn invoke_function(&self, function_id: &str, event: EventIn) -> Result<String> {
         let (app, def) = self.function_def(function_id).ok_or_else(|| TaskError::NotFound(format!("function {function_id}")))?;
+        let asked = event.clone();
         let (mut ev, fresh) = self.store_event(event).await?;
         if !fresh {
-            if let Some(run) = ev.runs.first() {
-                return Ok(run.clone());
+            // What was kept under this id may be anybody's: it's this function's start asked for
+            // again, or nothing of it is told or run.
+            let used = || TaskError::Conflict(format!("the id {:?} was used before, for something else", asked.id.as_deref().unwrap_or_default()));
+            if ev.name != asked.name {
+                return Err(used());
+            }
+            if let Some(id) = ev.runs.first() {
+                return match self.store.run_get(id).await? {
+                    Some(run) if run.function_id == function_id => Ok(run.id),
+                    _ => Err(used()),
+                };
+            }
+            // No run yet, so it isn't known which function it was for: this one gets only its own data.
+            if ev.data != asked.data || ev.user != asked.user {
+                return Err(used());
             }
             if self.is_dispatching(&ev.id) {
                 return Err(TaskError::Conflict(format!("event {} is starting its run; try again", ev.id)));
@@ -710,7 +847,13 @@ impl Tasks {
             version: 0,
             expires_at: None,
             followups: false,
+            stopped: None,
+            retry_of: opts.retry_of,
+            goes_on: opts.goes_on,
+            invoked: opts.invoked,
+            replaced_by: None,
         };
+        let mut extra = opts.extra;
 
         if let Some(s) = &def.singleton {
             let key = format!(
@@ -726,13 +869,18 @@ impl Tasks {
                     Some(v) => {
                         let holder = v.value.as_str().unwrap_or_default().to_string();
                         let alive = self.store.run_get(&holder).await?.is_some_and(|r| !r.status.is_final());
-                        if alive && s.mode == SingletonMode::Skip {
+                        // What goes on never takes the place of one that's running: that one is newer.
+                        if alive && (s.mode == SingletonMode::Skip || opts.goes_on) {
+                            // Somebody asked for this one: they hear it, instead of a run that never was.
+                            if run.retry_of.is_some() {
+                                return Err(TaskError::Conflict(format!("{} runs one at a time, and {holder} is running", def.id)));
+                            }
                             run.status = RunStatus::Canceled;
                             run.error = Some(json!({ "name": "Skipped", "message": "a run is already in progress" }));
                             run.ended_at = Some(now);
                             run.expires_at = Some(now + self.config.retention_ms);
                             let mut writes = vec![Write::NewRun(run.clone())];
-                            writes.extend(opts.extra.iter().cloned());
+                            writes.extend(extra.iter().cloned());
                             if !self.store.write_all(&writes).await? {
                                 return self.store.run_get(&run.id).await.map_err(Into::into);
                             }
@@ -741,9 +889,19 @@ impl Tasks {
                         if alive {
                             let _ = self.cancel_run(&holder, "replaced by a newer run").await;
                         }
+                        if opts.goes_on {
+                            extra.push(Write::Kv { key: key.clone(), value: json!(run.id), expect: Expect::Version(v.version), expires_at: None });
+                            break;
+                        }
                         if self.store.kv_put(&key, &json!(run.id), Expect::Version(v.version), None).await? {
                             break;
                         }
+                    }
+                    // Taken with the run, in one write: two who press at once can't hold it for a
+                    // run that never starts.
+                    None if opts.goes_on => {
+                        extra.push(Write::claim(&key, json!(run.id), None));
+                        break;
                     }
                     None => {
                         if self.store.kv_put(&key, &json!(run.id), Expect::Absent, None).await? {
@@ -803,7 +961,7 @@ impl Tasks {
                 }
             }
         }
-        writes.extend(opts.extra);
+        writes.extend(extra);
         if !self.store.write_all(&writes).await? {
             return self.store.run_get(&run.id).await.map_err(Into::into);
         }
@@ -913,7 +1071,7 @@ impl Tasks {
         // First resolver wins (event vs timeout).
         let claim = format!("resolved:{run_id}:{step_id}");
         let data = if error.is_some() { None } else { Some(data.unwrap_or(Value::Null)) };
-        let step = Step { run_id: run_id.into(), id: step_id.into(), name: None, op: op.op.clone(), data, error, at: now_ms(), attempts: 1 };
+        let step = Step { run_id: run_id.into(), id: step_id.into(), name: None, op: op.op.clone(), data, error, at: now_ms(), attempts: 1, kept: false };
         // The claim and the step land together: a resolved claim always has its step.
         let writes = [Write::claim(claim, json!(true), Some(now_ms() + self.config.retention_ms)), Write::Step(step)];
         if !self.store.write_all(&writes).await? {
@@ -946,6 +1104,14 @@ impl Tasks {
         Ok(true)
     }
 
+    /// What an invoked run ended with, to the step that waits for it.
+    async fn hand_over(&self, ended: &Run, parent: &str, step: &str) -> Result<bool> {
+        match ended.status {
+            RunStatus::Completed => self.resume(parent, step, Some(ended.output.clone().unwrap_or(Value::Null)), None).await,
+            _ => self.resume(parent, step, None, Some(ended.error.clone().unwrap_or(json!({ "name": "InvokeFailed" })))).await,
+        }
+    }
+
     /// Apply a change to a run and make sure it's invoked if needed.
     async fn mutate_run(&self, run_id: &str, f: impl Fn(&mut Run)) -> Result<Option<Run>> {
         let mut pre: Option<Message> = None;
@@ -960,7 +1126,7 @@ impl Tasks {
                 run.dirty = true;
             } else {
                 if pre.is_none() {
-                    let def = self.function_def(&run.function_id).map(|(_, d)| d).unwrap_or_default();
+                    let def = self.def_of(&run).map(|(_, d)| d).unwrap_or_default();
                     let flows: Vec<Flow> = run.keys.get("flows").and_then(|f| serde_json::from_str(f).ok()).unwrap_or_default();
                     pre = Some(self.new_invocation(&run, &FunctionDef { id: run.function_id.clone(), ..def }, now_ms(), flows).await?);
                 }
@@ -1046,15 +1212,244 @@ impl Tasks {
         }
     }
 
-    /// Start a new run with the same events.
+    /// Start a new run with the same events, from the beginning.
     pub async fn rerun(&self, id: &str) -> Result<Run> {
         let old = self.run(id).await?;
-        let (app, def) = self.function_def(&old.function_id).ok_or_else(|| TaskError::NotFound(format!("function {}", old.function_id)))?;
-        self.start_run(&app, &def, old.events, StartOpts::default()).await
+        self.replace(old, new_id("run"), StartOpts::default(), vec![]).await
+    }
+
+    /// Go on from where a failed or canceled run stopped: a new run with the same events and
+    /// what the old one finished, so nothing that was done is done twice. The step it failed at
+    /// is tried again, and the runs it had invoked go on the same way. A run goes on once: the old
+    /// one names the run that took its place.
+    pub async fn retry_run(&self, id: &str) -> Result<Run> {
+        let old = self.run(id).await?;
+        let left = self.left_off(&old).await?;
+        for child in left.1.values() {
+            let Some(child) = self.latest(child).await? else { continue };
+            match child.status {
+                RunStatus::Completed => {}
+                RunStatus::Failed | RunStatus::Canceled => self.has_answered(&child).await?,
+                _ => return Err(TaskError::Conflict(format!("run {id} had started {} ({}), which is still running. Go on once that one has ended", child.id, child.function_id))),
+            }
+        }
+        self.go_on(old, new_id("run"), None, left).await
+    }
+
+    async fn go_on(&self, old: Run, run_id: String, parent: Option<(String, String)>, (steps, invoked): (Vec<Step>, BTreeMap<String, String>)) -> Result<Run> {
+        self.replace(old, run_id, StartOpts { goes_on: true, invoked, parent, ..Default::default() }, steps).await
+    }
+
+    /// Where a failed or canceled run left off: the steps that count as done, and the runs it had
+    /// invoked at the others.
+    async fn left_off(&self, old: &Run) -> Result<(Vec<Step>, BTreeMap<String, String>)> {
+        match (old.status, &old.replaced_by) {
+            (RunStatus::Failed | RunStatus::Canceled, None) => {}
+            (RunStatus::Failed | RunStatus::Canceled, Some(by)) => return Err(TaskError::Conflict(format!("{by} took the place of run {} already", old.id))),
+            (status, _) => return Err(TaskError::Conflict(format!("run {} is {}; only a failed or canceled one goes on", old.id, status.as_str()))),
+        }
+        self.has_answered(old).await?;
+        // Worked out here and not read from `stopped`: runs that ended before it was kept have none,
+        // and an app that was gone for the last call may have failed at a step before.
+        let stopped = self.stopped(&old.id, old.error.as_ref().unwrap_or(&Value::Null)).await?;
+        let steps = self.store.steps(&old.id).await?;
+        let failed = match &stopped {
+            Stopped::Step { id, .. } => steps.iter().find(|s| s.id == *id).map(|s| s.at),
+            _ => None,
+        };
+        // An error the function went on from stays, with what it did about it. What failed
+        // together with the step that ended the run is tried again with it.
+        let (steps, again): (Vec<_>, Vec<_>) = steps.into_iter().partition(|s| s.error.is_none() || failed.is_none_or(|at| s.at < at));
+        let mut invoked = old.invoked.clone();
+        for s in again.into_iter().filter(|s| s.op == "invoke") {
+            let child = child_of(&old.id, &s.id);
+            if self.store.run_get(&child).await?.is_some() {
+                invoked.insert(s.id, child);
+            } else if let Some(earlier) = old.retry_of.as_ref().filter(|_| old.goes_on) {
+                // It couldn't go on there, so what the run before had started is still the one.
+                let child = child_of(earlier, &s.id);
+                invoked.entry(s.id).or_insert(child);
+            }
+        }
+        invoked.retain(|step, _| !steps.iter().any(|s| s.id == *step));
+        Ok((steps, invoked))
+    }
+
+    /// Canceling doesn't stop a call that's under way: until the app has answered it, the step it's
+    /// at isn't among those that are done, and would be done twice.
+    async fn has_answered(&self, old: &Run) -> Result<()> {
+        if old.status == RunStatus::Canceled
+            && let Some(call) = old.keys.get(END_INVOCATION)
+            && self.store.msg_get(call).await?.is_some_and(|m| m.state == MsgState::Active)
+        {
+            return Err(TaskError::Conflict(format!("run {} was canceled while its app was working on a step, and the app hasn't answered yet. Try again in a moment", old.id)));
+        }
+        Ok(())
+    }
+
+    /// The run itself, or the last of those that took its place, up to one that completed.
+    async fn latest(&self, id: &str) -> Result<Option<Run>> {
+        let mut run = self.store.run_get(id).await?;
+        while let Some(by) = run.as_ref().filter(|r| r.status != RunStatus::Completed).and_then(|r| r.replaced_by.clone()) {
+            match self.store.run_get(&by).await? {
+                Some(next) => run = Some(next),
+                None => break,
+            }
+        }
+        Ok(run)
+    }
+
+    /// What a run that goes on from another does at a step where that one had invoked `function`:
+    /// the invoked run goes on too, as `child_id`. `None`: it never had.
+    async fn invoke_again(&self, run: &Run, step: &str, function: &str, child_id: &str) -> Result<Option<Again>> {
+        let Some(earlier) = run.retry_of.as_ref().filter(|_| run.goes_on) else { return Ok(None) };
+        let before = run.invoked.get(step).cloned().unwrap_or_else(|| child_of(earlier, step));
+        let parent = Some((run.id.clone(), step.to_string()));
+        let mut refused = None;
+        for _ in 0..20 {
+            let Some(mut child) = self.latest(&before).await?.filter(|c| c.function_id == function) else { return Ok(None) };
+            match child.status {
+                RunStatus::Completed => return Ok(Some(Again::Done(child.output.unwrap_or(Value::Null)))),
+                RunStatus::Failed | RunStatus::Canceled => {
+                    let read = Some((child.id.clone(), child.version));
+                    let on = async {
+                        let left = self.left_off(&child).await?;
+                        self.go_on(child, child_id.into(), parent.clone(), left).await
+                    };
+                    match on.await {
+                        Ok(on) => return Ok(Some(Again::Runs(on.id))),
+                        // Somebody went on with it since it was read. When nothing changed, what's
+                        // in the way stays there.
+                        Err(TaskError::Conflict(_)) if refused != read => refused = read,
+                        Err(e) => return Err(e),
+                    }
+                }
+                // Somebody was faster and went on with it: this run waits for that one.
+                _ => {
+                    let version = child.version;
+                    child.parent = parent.clone();
+                    if self.store.run_put(&child, Expect::Version(version)).await? {
+                        return Ok(Some(Again::Runs(child.id)));
+                    }
+                }
+            }
+        }
+        Err(TaskError::Conflict(format!("the run {step} had started is changing; try again")))
+    }
+
+    /// Go on with every failed run of a function that nothing took the place of, the oldest
+    /// first, at most `limit` of them. The new runs, and whether there are more to go. Those of
+    /// another app, which had a function of this name before, aren't its.
+    pub async fn retry_runs(&self, function_id: &str, limit: usize) -> Result<(Vec<String>, bool)> {
+        let (app, _) = self.function_def(function_id).ok_or_else(|| TaskError::NotFound(format!("function {function_id}")))?;
+        let mut q = RunQuery { function_id: Some(function_id.into()), status: Some(RunStatus::Failed), limit: 500, ..Default::default() };
+        let mut ids = Vec::new();
+        loop {
+            let page = self.store.run_list(&q).await?;
+            ids.extend(page.items.into_iter().filter(|r| r.replaced_by.is_none() && r.app_id == app.id).map(|r| r.id));
+            match page.cursor {
+                Some(c) => q.cursor = Some(c),
+                None => break,
+            }
+        }
+        // Each is written without waiting for its own commit, and all are durable before the answer.
+        let mut on = Vec::new();
+        store::relaxed(async {
+            for id in ids.iter().rev().take(limit) {
+                match self.retry_run(id).await {
+                    Ok(r) => on.push(r.id),
+                    // Somebody was faster, or it runs one at a time: the others still go on.
+                    Err(TaskError::Conflict(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        self.store.sync().await?;
+        let more = ids.len() > on.len();
+        Ok((on, more))
+    }
+
+    /// Start a run in `old`'s place with these steps done already. The two name each other in
+    /// one write, so there is never a second one by accident.
+    async fn replace(&self, mut old: Run, run_id: String, opts: StartOpts, steps: Vec<Step>) -> Result<Run> {
+        let (app, def) = self
+            .def_of(&old)
+            .ok_or_else(|| TaskError::Conflict(format!("the app run {} began in ({}) doesn't have the function {} any more", old.id, old.app_id, old.function_id)))?;
+        let bytes: usize = steps.iter().flat_map(|s| [&s.data, &s.error]).flatten().map(|v| json_body(v).len()).sum();
+        let mut kept: Vec<Write> = steps.into_iter().map(|s| Write::Step(Step { run_id: run_id.clone(), kept: true, ..s })).collect();
+        if kept.len() > GROUP_STEPS || bytes > GROUP_BYTES {
+            // More than a group takes: written first, where nothing reads them until their run is there.
+            for w in kept.drain(..) {
+                if let Write::Step(s) = w {
+                    store::relaxed(self.store.step_put(&s)).await?;
+                }
+            }
+        }
+        for _ in 0..5 {
+            let mut opts = StartOpts { run_id: Some(run_id.clone()), retry_of: Some(old.id.clone()), extra: kept.clone(), ..opts.clone() };
+            let before = old.replaced_by.clone();
+            if old.status.is_final() {
+                let version = old.version;
+                opts.extra.push(Write::Run { run: Run { replaced_by: Some(run_id.clone()), ..old.clone() }, version });
+            }
+            if let Some(run) = self.start_run_with(&app, &def, old.events.clone(), opts).await? {
+                return Ok(run);
+            }
+            // It changed since it was read: what follows its end was still going on, or somebody
+            // else started one in its place.
+            old = self.run(&old.id).await?;
+            if let Some(by) = old.replaced_by.as_ref().filter(|by| Some(*by) != before.as_ref()) {
+                return Err(TaskError::Conflict(format!("{by} took the place of run {} already", old.id)));
+            }
+        }
+        Err(TaskError::Conflict(format!("run {} is changing; try again", old.id)))
+    }
+
+    /// How a function's last run ended: the newest that completed, or failed with nothing in its
+    /// place. Canceled ones say nothing about the function. `None` too when none of its last
+    /// thousand runs says it.
+    pub async fn last_run(&self, function_id: &str) -> Result<Option<Run>> {
+        let mut q = RunQuery { function_id: Some(function_id.into()), ..Default::default() };
+        for limit in [5, 100, 900] {
+            q.limit = limit;
+            let page = self.store.run_list(&q).await?;
+            let says = |r: &Run| r.status == RunStatus::Completed || (r.status == RunStatus::Failed && r.replaced_by.is_none());
+            if let Some(r) = page.items.into_iter().find(says) {
+                return Ok(Some(r));
+            }
+            let Some(c) = page.cursor else { break };
+            q.cursor = Some(c);
+        }
+        Ok(None)
+    }
+
+    /// Where a run that ended with `error` stopped: at the step the error names (the SDK says it),
+    /// else at the last thing it did when that failed, else in the function's own code.
+    async fn stopped(&self, id: &str, error: &Value) -> Result<Stopped> {
+        let mut steps = self.store.steps(id).await?;
+        steps.sort_by_key(|s| s.at);
+        let failed = match error["step"].as_str() {
+            Some(step) => steps.iter().find(|s| s.id == step && s.error.is_some()),
+            None => steps.last().filter(|s| s.error.is_some()),
+        };
+        Ok(match failed {
+            Some(s) => Stopped::Step { id: s.id.clone(), name: s.name.clone(), tries: s.attempts },
+            None => Stopped::Code { after: steps.iter().filter(|s| s.error.is_none()).count() },
+        })
     }
 
     /// Put a run in a final state, clean up after it, and tell whoever is waiting.
     async fn end_run(&self, id: &str, status: RunStatus, output: Option<Value>, error: Option<Value>) -> Result<Run> {
+        let stopped = match &error {
+            Some(e) if status == RunStatus::Failed => Some(self.stopped(id, e).await?),
+            _ => None,
+        };
+        self.end_run_at(id, status, output, error, stopped).await
+    }
+
+    async fn end_run_at(&self, id: &str, status: RunStatus, output: Option<Value>, error: Option<Value>, stopped: Option<Stopped>) -> Result<Run> {
         let mut ended: Option<Run> = None;
         for _ in 0..20 {
             let mut run = self.run(id).await?;
@@ -1067,9 +1462,12 @@ impl Tasks {
             run.status = status;
             run.output = output.clone();
             run.error = error.clone();
+            run.stopped = stopped.clone();
             run.ended_at = Some(now);
             run.expires_at = Some(now + self.config.retention_ms);
             let pending = std::mem::take(&mut run.pending);
+            // Who goes on from here goes on with these.
+            run.invoked.extend(pending.iter().filter_map(|p| Some((p.step_id.clone(), p.child_run.clone()?))));
             let invocation = run.invocation.take();
             run.dirty = false;
             // What follows the end goes with it, so whoever sees the run next can finish it.
@@ -1118,7 +1516,7 @@ impl Tasks {
                 let _ = self.store.wait_delete(&wait_ref(&format!("{id}:{}", p.step_id), event, p.key.clone(), id)).await;
             }
         }
-        let def = self.function_def(&run.function_id).map(|(_, d)| d);
+        let def = self.def_of(&run).map(|(_, d)| d);
         if let Some(def) = &def {
             for (i, c) in def.cancel_on.iter().enumerate() {
                 let key = c.match_.as_ref().and_then(|m| match_key(m, run.events.first().unwrap_or(&Value::Null)));
@@ -1132,10 +1530,7 @@ impl Tasks {
             let _ = self.store.kv_delete(key, Expect::Version(v.version)).await;
         }
         if let Some((parent, step)) = &run.parent {
-            match status {
-                RunStatus::Completed => Box::pin(self.resume(parent, step, Some(run.output.clone().unwrap_or(Value::Null)), None)).await?,
-                _ => Box::pin(self.resume(parent, step, None, Some(run.error.clone().unwrap_or(json!({ "name": "InvokeFailed" }))))).await?,
-            };
+            Box::pin(self.hand_over(&run, parent, step)).await?;
         }
         let name = match status {
             RunStatus::Completed => EVENT_FINISHED,
@@ -1146,6 +1541,7 @@ impl Tasks {
         if !(status == RunStatus::Failed && triggered_by_failure) {
             let data = json!({
                 "function_id": run.function_id,
+                "app_id": run.app_id,
                 "run_id": run.id,
                 "output": run.output,
                 "error": run.error,
@@ -1168,7 +1564,10 @@ impl Tasks {
             let v = cur.version;
             cur.followups = false;
             cur.keys.remove(END_PENDING);
-            cur.keys.remove(END_INVOCATION);
+            // A canceled run's call may still be under way ([`Tasks::has_answered`]).
+            if cur.status != RunStatus::Canceled {
+                cur.keys.remove(END_INVOCATION);
+            }
             if store::relaxed(self.store.run_put(&cur, Expect::Version(v))).await? {
                 cur.version = v + 1;
                 return Ok(cur);
@@ -1178,14 +1577,37 @@ impl Tasks {
     }
 }
 
+/// Steps written in one group with their run (DynamoDB takes 100 writes and 4 MB in one, and the
+/// run and its events are in it too).
+const GROUP_STEPS: usize = 60;
+const GROUP_BYTES: usize = 1 << 20;
+
+/// A step's invoked run: the same whenever the step is reported, so it's never started twice.
+fn child_of(run: &str, step: &str) -> String {
+    format!("run_{}", &crate::sign::sha256_hex(format!("{run}:{step}").as_bytes())[..26])
+}
+
+/// An invoked run of the run this one goes on from.
+enum Again {
+    /// It goes on, or did already: this one waits for it.
+    Runs(String),
+    /// It finished meanwhile, with this.
+    Done(Value),
+}
+
 /// `Run::keys` of an ended run whose follow-ups are due: its pending operations and its last
 /// invocation, as they were when it ended.
 const END_PENDING: &str = "end.pending";
 const END_INVOCATION: &str = "end.invocation";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct StartOpts {
     run_id: Option<String>,
+    /// Somebody started it again from this run.
+    retry_of: Option<String>,
+    /// It goes on from where that one stopped, and with what that one had invoked.
+    goes_on: bool,
+    invoked: BTreeMap<String, String>,
     parent: Option<(String, String)>,
     delay_ms: i64,
     /// Written with the run, or the run doesn't start.
@@ -1312,7 +1734,7 @@ pub(crate) async fn invoke(t: &Arc<Tasks>, cell: &Arc<Mutex<Message>>) -> anyhow
         }
     };
 
-    let Some((app, def)) = t.function_def(&run.function_id) else {
+    let Some((app, def)) = t.def_of(&run) else {
         t.end_run(&run.id, RunStatus::Failed, None, Some(json!({ "name": "FunctionNotFound", "message": "the function is no longer registered" })))
             .await?;
         return Ok(Done::Skip("function not registered".into()));
@@ -1352,10 +1774,9 @@ pub(crate) async fn invoke(t: &Arc<Tasks>, cell: &Arc<Mutex<Message>>) -> anyhow
     for (k, v) in t.sign_headers(&c.id, &body) {
         req = req.header(k, v);
     }
-    t.count(|u| {
-        u.deliveries += 1;
-        u.bytes_out += body.len() as u64;
-    });
+    if !crate::dispatch::calling(t, &c.id, c.timeout_ms.max(1000), body.len()) {
+        return Ok(Done::Deferred(0));
+    }
     let started = std::time::Instant::now();
     let resp = match req.body(body).send().await {
         Ok(r) => r,
@@ -1363,6 +1784,7 @@ pub(crate) async fn invoke(t: &Arc<Tasks>, cell: &Arc<Mutex<Message>>) -> anyhow
     };
     let status = resp.status();
     let bytes = resp.bytes().await.unwrap_or_default();
+    crate::dispatch::called(t, &c.id);
     let duration_ms = started.elapsed().as_millis() as i64;
     if !status.is_success() {
         let outcome = Outcome {
@@ -1392,7 +1814,7 @@ pub(crate) async fn invoke(t: &Arc<Tasks>, cell: &Arc<Mutex<Message>>) -> anyhow
         }
         "error" => {
             let error = reply.error.unwrap_or(json!({ "name": "Error", "message": "the function failed" }));
-            if reply.retriable.unwrap_or(true) && c.attempts <= c.retries {
+            if reply.retriable.unwrap_or(true) && c.tries() <= c.retries {
                 let msg = error["message"].as_str().unwrap_or("the function failed").to_string();
                 Ok(Done::Failed { outcome: Outcome { error: Some(msg), ..summary }, after_ms: None, retryable: true })
             } else {
@@ -1441,6 +1863,7 @@ async fn apply_ops(t: &Arc<Tasks>, run: &mut Run, def: &FunctionDef, c: &Message
             error,
             at: now_ms(),
             attempts,
+            kept: false,
         };
         match op.op.as_str() {
             "run" | "step" => {
@@ -1524,8 +1947,7 @@ async fn apply_ops(t: &Arc<Tasks>, run: &mut Run, def: &FunctionDef, c: &Message
                         continue;
                     }
                 };
-                // Deterministic child id: re-reported invokes don't start twice.
-                let child_id = format!("run_{}", &crate::sign::sha256_hex(format!("{}:{}", run.id, op.id).as_bytes())[..26]);
+                let mut child_id = child_of(&run.id, &op.id);
                 let event = json!({
                     "id": new_id("evt"),
                     "name": EVENT_INVOKED,
@@ -1533,14 +1955,32 @@ async fn apply_ops(t: &Arc<Tasks>, run: &mut Run, def: &FunctionDef, c: &Message
                     "ts": now,
                     "user": Value::Null,
                 });
-                if t.store.run_get(&child_id).await?.is_none() {
-                    t.start_run(
+                let again = match t.store.run_get(&child_id).await? {
+                    Some(_) => Some(Again::Runs(child_id.clone())),
+                    None => match t.invoke_again(run, &op.id, &fid, &child_id).await {
+                        // This step's error alone: what was finished beside it is kept.
+                        Err(TaskError::Conflict(why)) => {
+                            t.store.step_put(&step(None, Some(json!({ "name": "InvokeConflict", "message": why })), 1)).await?;
+                            progressed = true;
+                            continue;
+                        }
+                        again => again?,
+                    },
+                };
+                match again {
+                    Some(Again::Done(output)) => {
+                        t.store.step_put(&step(Some(output), None, 1)).await?;
+                        progressed = true;
+                        continue;
+                    }
+                    Some(Again::Runs(id)) => child_id = id,
+                    None => _ = t.start_run(
                         &app,
                         &child_def,
                         vec![event],
                         StartOpts { run_id: Some(child_id.clone()), parent: Some((run.id.clone(), op.id.clone())), ..Default::default() },
                     )
-                    .await?;
+                    .await?,
                 }
                 if let Some(ms) = op.timeout_ms {
                     t.timer(&run.id, &op.id, TimerKind::InvokeTimeout, now + ms).await?;
@@ -1557,7 +1997,13 @@ async fn apply_ops(t: &Arc<Tasks>, run: &mut Run, def: &FunctionDef, c: &Message
             "send_event" => {
                 let mut events = op.events.clone().unwrap_or_default();
                 for (i, e) in events.iter_mut().enumerate() {
-                    e.id.get_or_insert_with(|| format!("{}:{}:{i}", run.id, op.id));
+                    e.id = Some(match e.id.take() {
+                        // One that looks like roll's fails no run that's going: it's kept apart from
+                        // roll's, unless something was sent by it before.
+                        Some(id) if own_id(&id) && t.store.kv_get(&Once::Event.key(&id)).await?.is_none() => format!("{OWN_IDS}app:{id}"),
+                        Some(id) => id,
+                        None => format!("{OWN_IDS}{}:{}:{i}", run.id, op.id),
+                    });
                 }
                 let ids = Box::pin(t.send_events(events)).await?;
                 t.store.step_put(&step(Some(json!({ "ids": ids })), None, 1)).await?;
@@ -1618,6 +2064,15 @@ async fn apply_ops(t: &Arc<Tasks>, run: &mut Run, def: &FunctionDef, c: &Message
                 let _ = t.cancel(&m.id, "not needed").await;
             }
             *run = fresh;
+            // One that had ended before this run was waiting for it told nobody. All of them are
+            // looked at: a call that comes again after a crash finds its own among the pending.
+            for p in &run.pending {
+                if let Some(child) = &p.child_run
+                    && let Some(child) = t.store.run_get(child).await?.filter(|c| c.status.is_final())
+                {
+                    t.hand_over(&child, &run.id, &p.step_id).await?;
+                }
+            }
             return Ok(());
         }
     }
@@ -1706,7 +2161,8 @@ pub(crate) async fn on_dead(t: &Arc<Tasks>, m: &Message) -> anyhow::Result<()> {
         } else if let Some(run) = t.store.run_get(run_id).await?
             && run.invocation.as_deref() == Some(m.id.as_str())
         {
-            t.end_run(run_id, RunStatus::Failed, None, Some(json!({ "name": "Error", "message": message, "attempts": m.attempts })))
+            let stopped = Stopped::App { status: m.last.as_ref().and_then(|o| o.status), tries: m.attempts };
+            t.end_run_at(run_id, RunStatus::Failed, None, Some(json!({ "name": "Error", "message": message, "attempts": m.attempts })), Some(stopped))
                 .await?;
         }
     }

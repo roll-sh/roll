@@ -17,8 +17,26 @@ use crate::options::TableOptions;
 use crate::read::{Partition, PartitionRead, RangeRead};
 use crate::table::{Clock, Env, Table};
 use bytes::Bytes;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::task::Poll;
+
+/// Polls `f` until it has waited more than `n` times, then drops it, as the request of a client
+/// that hung up is. True: it ended before that.
+pub(crate) async fn cut_off<F: Future>(f: F, n: usize) -> bool {
+    let mut f = std::pin::pin!(f);
+    let mut left = n;
+    std::future::poll_fn(|cx| match f.as_mut().poll(cx) {
+        Poll::Ready(_) => Poll::Ready(true),
+        Poll::Pending if left == 0 => Poll::Ready(false),
+        Poll::Pending => {
+            left -= 1;
+            Poll::Pending
+        }
+    })
+    .await
+}
 
 /// A settable clock (ms).
 pub(crate) struct TestClock(pub AtomicI64);

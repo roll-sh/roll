@@ -1,5 +1,8 @@
 //! roll tasks in rolld: the API (`/v1/tasks`, hosted tenants at `/t/<tenant>/v1/tasks`, their
-//! management at `/_roll/tenants`) on every node, and the edge's tasks host.
+//! management at `/v1/tasks/servers` and `/_roll/tenants`) on every node, and the edge's tasks host.
+//!
+//! What each server is called (`tasks::servers`) is in the system database's `tasks` schema, or in
+//! `<home>/tasks/servers.db` on a node alone.
 //!
 //! The data is a log store cell (`tasks::store::log`) in the node's object storage under
 //! `tasks/`; its leader is the holder of the lease `tasks:cell:default` and the other nodes
@@ -8,6 +11,7 @@
 //! SQLite database earlier versions kept (`<home>/tasks.db`) once, on its first start.
 
 use ::tasks::fleet::{NodeConfig, TasksNode};
+use ::tasks::servers::Servers;
 use ::tasks::store::log::{LogConfig, import_sqlite};
 use clap::Args;
 use object_store::ObjectStore;
@@ -82,10 +86,20 @@ fn log_objects(storage: &StorageConfig) -> anyhow::Result<(Arc<dyn ObjectStore>,
     })
 }
 
+/// The list of servers.
+pub fn servers(args: &crate::Args, home: &Path) -> anyhow::Result<Servers> {
+    let Some(url) = args.code.cluster.system_database.as_deref().filter(|u| !u.is_empty()) else {
+        return Servers::sqlite(&home.join("tasks").join("servers.db"));
+    };
+    let pg = code_sql::PgOptions { max_connections: args.db_budget()?.tasks, ca: args.code.code_db_ca.clone(), ..Default::default() };
+    // Opening blocks on the database.
+    tokio::task::block_in_place(|| Servers::open(code_sql::Db::connect(url, "tasks", pg)?))
+}
+
 /// Take part in serving roll tasks on `cluster`: on a node alone the cell is open when this
 /// returns (and an error opening it fails startup); in a cluster it opens whenever this node gets
 /// the cell's lease.
-pub async fn start(args: &TasksArgs, auth: &crate::auth::Auth, home: &Path, storage: &StorageConfig, cluster: Arc<roll_cluster::Cluster>) -> anyhow::Result<Tasks> {
+pub async fn start(args: &TasksArgs, auth: &crate::auth::Auth, home: &Path, storage: &StorageConfig, cluster: Arc<roll_cluster::Cluster>, servers: Servers) -> anyhow::Result<Tasks> {
     let single = cluster.backend_name() == "memory";
     let local = matches!(storage, StorageConfig::Local(_));
     if !single && local {
@@ -127,7 +141,7 @@ pub async fn start(args: &TasksArgs, auth: &crate::auth::Auth, home: &Path, stor
         }
     }
 
-    let mut cfg = NodeConfig::new(log, engine);
+    let mut cfg = NodeConfig::new(log, engine, Arc::new(servers));
     cfg.single = single;
     cfg.operator = auth.token();
     let node = TasksNode::start(cluster, cfg).await?;

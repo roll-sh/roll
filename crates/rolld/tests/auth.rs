@@ -586,6 +586,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
     const UNSCOPED: &[(&str, &str)] = &[
         ("/t/", "hosted tasks tenants: their own API keys"),
         ("/_roll/tenants", "hosted tasks tenants: the tasks token"),
+        ("/v1/tasks/servers", "the list of Tasks servers: the tasks token"),
         ("/kafka/v3", "Confluent REST: stream API keys"),
         ("/internal", "signed hops between nodes"),
         ("/v1/code/chat/slack/", "Slack: signed by the platform"),

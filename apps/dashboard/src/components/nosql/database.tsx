@@ -178,6 +178,7 @@ export function NosqlDatabase({ id }: { id: string }) {
           <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
             <NosqlStateDot state={db.state} />
             <span>{stateLabel(db.state)}</span>
+            {db.closed && <span className="text-danger">{db.closed}</span>}
             <span className="text-subtle">·</span>
             <span className="font-mono text-[12px] text-subtle">{db.id}</span>
             {db.parent_id && (

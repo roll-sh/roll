@@ -72,12 +72,16 @@ async fn mcp_mark(mut req: axum::extract::Request, next: axum::middleware::Next)
 /// Called with each new owner's node id and server (to set an event sink, say).
 pub type OnOwner = Arc<dyn Fn(&str, Arc<Server>) + Send + Sync>;
 
+/// How long a request waits for its owner's store to open.
+pub const OPEN_WAIT: Duration = Duration::from_secs(3);
+
 pub struct Fleet {
     pub nodes: Vec<Node>,
     pub backend: Arc<dyn s3_store::Backend>,
     leases: Leases,
     tweak: Arc<dyn Fn(&mut Config) + Send + Sync>,
     deliver: Option<OnOwner>,
+    waits: Option<(Duration, Duration)>,
     pub dir: tempfile::TempDir,
 }
 
@@ -96,6 +100,13 @@ impl Fleet {
         Self::start_with(kind, name, n, |_| {}, None).await
     }
 
+    /// On a backend made by `wrap` from the test's (to hold what it does), with handoffs that
+    /// wait up to `waits.0` for requests in flight, and requests up to `waits.1` for their owner's
+    /// store to open.
+    pub async fn start_held(kind: Kind, name: &str, n: usize, waits: (Duration, Duration), wrap: impl FnOnce(Arc<dyn s3_store::Backend>) -> Arc<dyn s3_store::Backend>) -> Option<Fleet> {
+        Self::launch(kind, name, n, Arc::new(|_| {}), None, Some(waits), wrap).await
+    }
+
     /// `deliver`: called with each new owner's id and server (to set an event sink).
     pub async fn start_with(
         kind: Kind,
@@ -103,6 +114,18 @@ impl Fleet {
         n: usize,
         tweak: impl Fn(&mut Config) + Send + Sync + 'static,
         deliver: Option<OnOwner>,
+    ) -> Option<Fleet> {
+        Self::launch(kind, name, n, Arc::new(tweak), deliver, None, |b| b).await
+    }
+
+    async fn launch(
+        kind: Kind,
+        name: &str,
+        n: usize,
+        tweak: Arc<dyn Fn(&mut Config) + Send + Sync>,
+        deliver: Option<OnOwner>,
+        waits: Option<(Duration, Duration)>,
+        wrap: impl FnOnce(Arc<dyn s3_store::Backend>) -> Arc<dyn s3_store::Backend>,
     ) -> Option<Fleet> {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "s3_server=info,s3_store=info,roll_cluster=info".into()))
@@ -116,8 +139,8 @@ impl Fleet {
                 Leases::Dynamo { endpoint: dynamodb_endpoint()?, table: format!("s3-{name}-{}", hex::encode(r)) }
             }
         };
-        let backend = s3_store::test_backend(&format!("cluster-{name}")).await;
-        let mut f = Fleet { nodes: Vec::new(), backend, leases, tweak: Arc::new(tweak), deliver, dir: tempfile::tempdir().unwrap() };
+        let backend = wrap(s3_store::test_backend(&format!("cluster-{name}")).await);
+        let mut f = Fleet { nodes: Vec::new(), backend, leases, tweak, deliver, waits, dir: tempfile::tempdir().unwrap() };
         for _ in 0..n {
             f.add().await;
         }
@@ -140,7 +163,9 @@ impl Fleet {
                 Box::new(tokio::task::block_in_place(|| DynamoDb::connect(c)).unwrap())
             }
         };
-        let cfg = ClusterConfig::for_tests(id.clone(), url, CLUSTER_SECRET);
+        let mut cfg = ClusterConfig::for_tests(id.clone(), url, CLUSTER_SECRET);
+        let (handoff, open_wait) = self.waits.unwrap_or((cfg.handoff_timeout, OPEN_WAIT));
+        cfg.handoff_timeout = handoff;
         let cluster = tokio::task::block_in_place(|| Cluster::join(backend, cfg)).unwrap();
         let mut store = s3_store::StoreConfig::new(self.dir.path().join(&id)).manual();
         store.node = id.clone();
@@ -149,7 +174,7 @@ impl Fleet {
         let mut ncfg = NodeConfig::new(store);
         ncfg.follow_every = Duration::from_millis(50);
         ncfg.check_every = Duration::from_millis(500);
-        ncfg.open_wait = Duration::from_secs(3);
+        ncfg.open_wait = open_wait;
         let mut scfg = Config { spool_dir: self.dir.path().to_path_buf(), ..Config::default() };
         (self.tweak)(&mut scfg);
         let deliver = self.deliver.clone();

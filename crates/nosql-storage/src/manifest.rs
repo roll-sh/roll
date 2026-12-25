@@ -177,6 +177,17 @@ pub struct BaseLog {
     /// Tables whose frames of this stream are all in the referenced SSTables.
     #[serde(default)]
     pub skip: BTreeSet<TableId>,
+    /// The only tables whose frames count (a structure-only branch): the stream's frames of any
+    /// other belong to rows left out, also of a table the manifest doesn't list yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<BTreeSet<TableId>>,
+}
+
+impl BaseLog {
+    /// Whether this stream may hold frames of `table` to replay.
+    pub fn replays(&self, table: &TableId) -> bool {
+        !self.skip.contains(table) && self.only.as_ref().is_none_or(|o| o.contains(table))
+    }
 }
 
 /// Where a database came from (informational).
@@ -221,6 +232,31 @@ pub struct Manifest {
     /// which tenure wrote this.
     #[serde(default)]
     pub fence: u64,
+    /// Since when a structure-only branch is known to be without its parent's rows: when it was
+    /// made without them, or for one from before this mark, when a server that didn't know it
+    /// last wrote. An older state of it may have the rows, so it never goes back to one. Every
+    /// later manifest carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<i64>,
+    /// The login a role still has to be given: this state was made from an earlier one, whose
+    /// roles may have a password that was changed since. It's written with the state itself, so
+    /// whoever opens it next, on any node, stores it in the roles before anybody gets in, and only
+    /// then is it gone from here ([`Database::login_stored`](crate::db::Database::login_stored)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<Login>,
+}
+
+/// A role and the hash of the password it signs in with.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    pub role: String,
+    pub hash: String,
+}
+
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Login").field("role", &self.role).finish_non_exhaustive()
+    }
 }
 
 /// Another node (or process) opened the database after this writer did: its manifest moved on,
@@ -307,11 +343,21 @@ pub async fn swap_manifest(objects: &Objects, db: &str, m: &Manifest, history: b
     #[cfg(test)]
     crate::failpoint::check(&manifest_key(db))?;
     let key = manifest_key(db);
-    let Some(v) = objects.put_if(&key, raw.clone(), expected).await? else { return Err(Fenced { db: db.to_string() }.into()) };
+    #[cfg(test)]
+    crate::failpoint::turn(&key).await;
+    let Some(v) = objects.put_if(&key, raw, expected).await? else { return Err(Fenced { db: db.to_string() }.into()) };
     if history {
-        objects.put(&version_key(db, m.version), raw).await?;
+        put_version(objects, db, m).await?;
     }
     Ok(v)
+}
+
+/// Keep `m`, stored as the current manifest, as a numbered version too.
+pub(crate) async fn put_version(objects: &Objects, db: &str, m: &Manifest) -> Result<()> {
+    let key = version_key(db, m.version);
+    #[cfg(test)]
+    crate::failpoint::check(&key)?;
+    objects.put(&key, Bytes::from(serde_json::to_vec(m)?)).await
 }
 
 /// Numbered versions of a database's manifest, ascending.
@@ -327,7 +373,9 @@ pub async fn list_versions(objects: &Objects, db: &str) -> Result<Vec<(u64, Stri
 }
 
 /// The newest state of `db` written at or before `at_ms`: the current manifest if it is that
-/// old, else the newest numbered version that is (binary search, `O(log n)` reads).
+/// old, else the newest numbered version that is (binary search, `O(log n)` reads). Of a database
+/// with a [`Manifest::structure`] none with another, or without one: a delete that was cut off
+/// leaves versions of an earlier life beside it, with higher numbers, and they may have the rows.
 pub async fn manifest_at(objects: &Objects, db: &str, current: &Manifest, at_ms: i64) -> Result<Option<Manifest>> {
     if current.written_ms <= at_ms {
         return Ok(Some(current.clone()));
@@ -349,7 +397,7 @@ pub async fn manifest_at(objects: &Objects, db: &str, current: &Manifest, at_ms:
             }
         }
     }
-    Ok(best)
+    Ok(best.filter(|m| current.structure.is_none() || m.structure == current.structure))
 }
 
 #[cfg(test)]

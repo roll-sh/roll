@@ -29,10 +29,11 @@ pub(crate) mod rows_data;
 pub mod schema_tables;
 pub mod views;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use nosql_storage::manifest::TableId;
 use nosql_types::{CqlType, Dialect};
 
 use crate::config::DbConfig;
@@ -227,6 +228,21 @@ pub fn builtin_keyspaces(cfg: &DbConfig) -> Vec<Keyspace> {
         }
     }
     kss.into_values().collect()
+}
+
+/// The tables that make up a database's structure: its schema, its roles and their grants. A
+/// structure-only branch keeps their contents and no other table's. The other stored system
+/// tables aren't among them: traces and the audit log quote statements, values included.
+pub fn structure_tables(d: Dialect) -> BTreeSet<TableId> {
+    builtin_keyspaces(&DbConfig::new("", d))
+        .iter()
+        .flat_map(|ks| ks.tables.values())
+        .filter(|t| {
+            t.kind == TableKind::SchemaTable
+                || crate::auth::tables::is_auth_table(d, &t.keyspace, &t.name)
+        })
+        .map(|t| t.table_id())
+        .collect()
 }
 
 /// What a generated table can see.

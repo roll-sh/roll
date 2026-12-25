@@ -284,6 +284,74 @@ async fn deduplicates_by_id_and_content() {
     assert_eq!(recv.hits("/c").len(), 2);
 }
 
+/// roll sends its own things once by an id too. Somebody who took one first would silence a schedule,
+/// or keep a function from hearing how a run ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_takes_an_id_of_rolls_own() {
+    let env = env().await;
+    for id in ["sched:nightly:1", "roll:run_x:step:0", "run_x:roll/function.failed"] {
+        let publish = json!({ "queue": "q", "dedup_id": id });
+        for (path, body) in [
+            ("/publish", publish.clone()),
+            ("/events", json!([{ "name": "fine" }, { "name": "e", "id": id }])),
+            ("/schedules", json!({ "cron": "@yearly", "publish": publish })),
+        ] {
+            let (s, v) = env.call(Method::POST, path, Some(body)).await;
+            assert!(s == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains(&format!("such as \"app:{id}\"")), "{path} {id}: {s} {v}");
+        }
+        assert!(env.post("/batch", json!([publish])).await[0]["error"].as_str().unwrap().contains("roll's own"));
+        for (path, header) in [("publish/https://x.example/a", "roll-deduplication-id"), ("e/order.paid", "idempotency-key")] {
+            let r = env.http.post(format!("{}/v1/tasks/{path}", env.api)).header(header, id).send().await.unwrap();
+            assert_eq!(r.status(), 400, "{path} {id}");
+        }
+    }
+    assert_eq!(env.get("/events").await["items"], json!([]));
+    env.publish(json!({ "queue": "q", "dedup_id": "run_x:charged" })).await;
+}
+
+/// What was sent, started or made under such an id before roll refused them goes on: asked for again,
+/// it answers the first time's, and never happens a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_like_rolls_own_that_was_used_before_goes_on() {
+    let env = env().await;
+    let app = MockApp::start("app").await;
+    app.function(json!({ "id": "charge", "triggers": [] }), |_| Ok(json!(1)));
+    app.function(json!({ "id": "tells", "triggers": [] }), |ctx| {
+        let sent = ctx.send_event("tell", json!([{ "name": "e", "id": "sched:e" }, { "name": "e", "id": "sched:new" }]))?;
+        ctx.effect(sent["ids"][0].as_str().unwrap());
+        Ok(json!(1))
+    });
+    app.sync(&env).await;
+    // As an earlier version took them.
+    let publish = json!({ "queue": "q", "dedup_id": "sched:mail" });
+    let sent = env.tasks.publish(serde_json::from_value(publish.clone()).unwrap()).await.unwrap().remove(0).message_id;
+    let event: tasks::workflow::EventIn = serde_json::from_value(json!({ "name": "e", "id": "sched:e" })).unwrap();
+    let told = env.tasks.send_events(vec![event]).await.unwrap().remove(0);
+    let start = tasks::workflow::EventIn { name: "roll/function.invoked".into(), id: Some("roll:order-7".into()), ..Default::default() };
+    let run = env.tasks.invoke_function("charge", start).await.unwrap();
+    let hourly = json!({ "id": "fn-hourly", "cron": "@yearly", "publish": publish });
+    env.tasks.create_schedule(serde_json::from_value(hourly.clone()).unwrap()).await.unwrap();
+
+    let again = env.post("/publish", publish.clone()).await;
+    assert!(again["message_id"] == json!(sent) && again["messages"][0]["deduplicated"] == true, "{again}");
+    assert_eq!(env.post("/events", json!({ "name": "e", "id": "sched:e" })).await["ids"], json!([told]));
+    assert_eq!(env.post("/functions/charge/invoke", json!({ "id": "roll:order-7" })).await["run_id"], json!(run));
+    env.wait_run(&run, 5000).await;
+    assert_eq!(app.calls("charge").len(), 1);
+    // The schedule is here, as for any id that is, and it can be changed and paused.
+    assert_eq!(env.call(Method::POST, "/schedules", Some(hourly)).await.0, StatusCode::CONFLICT);
+    let (s, v) = env.call(Method::PATCH, "/schedules/fn-hourly", Some(json!({ "cron": "@monthly", "publish": publish }))).await;
+    assert!(s == StatusCode::OK && v["cron"] == "@monthly", "{s} {v}");
+    env.post("/schedules/fn-hourly/pause", json!({})).await;
+    let other = json!({ "publish": { "queue": "q", "dedup_id": "sched:other" } });
+    assert_eq!(env.call(Method::PATCH, "/schedules/fn-hourly", Some(other)).await.0, StatusCode::BAD_REQUEST);
+    // No run fails over one: what a step sends by it is kept apart from roll's.
+    let tells = env.post("/functions/tells/invoke", json!({})).await;
+    let ended = env.wait_run(tells["run_id"].as_str().unwrap(), 5000).await;
+    assert_eq!((ended["status"].as_str(), app.effects(&told)), (Some("completed"), 1), "{ended}");
+    assert!(env.store.kv_get("evdedup:sched:new").await.unwrap().is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn topics_fan_out_with_independent_retries() {
     let env = env().await;

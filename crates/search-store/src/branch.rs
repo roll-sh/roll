@@ -32,7 +32,7 @@
 use crate::keys::{self, ShardId};
 use crate::manifest::{BranchBase, ClusterState, ShardManifest, successor_cap};
 use crate::wal::{Listings, WalSource};
-use crate::{Store, now_ms};
+use crate::{Still, Store, now_ms};
 use anyhow::bail;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -49,6 +49,12 @@ impl Store {
     /// [`Store::branch`]; with `new_history` the child starts a history of its own (a restore
     /// of a deleted cluster), otherwise it continues its parent's.
     pub async fn branch_with(&self, parent: &str, child: &str, at_ms: Option<u64>, new_history: bool) -> anyhow::Result<()> {
+        self.branch_while(parent, child, at_ms, new_history, &crate::always()).await
+    }
+
+    /// [`Store::branch_with`], asking `still` before each object of `child` it deletes or writes,
+    /// its state last of all. Where it stops there's no cluster `child` yet, only leftovers.
+    pub async fn branch_while(&self, parent: &str, child: &str, at_ms: Option<u64>, new_history: bool, still: &Still) -> anyhow::Result<()> {
         keys::validate_cluster(parent)?;
         keys::validate_cluster(child)?;
         anyhow::ensure!(parent != child, "a cluster can't be branched into itself");
@@ -78,7 +84,7 @@ impl Store {
         };
 
         // Leftovers of an earlier attempt that died before writing the state.
-        self.objects().delete_prefix(&keys::cluster_prefix(child)).await?;
+        self.clear(&keys::cluster_prefix(child), still).await?;
         let cur = self.wal().current_file();
         let epoch = self.epoch(child);
         let listings = Listings::default();
@@ -108,6 +114,7 @@ impl Store {
             if new_history {
                 m.history = history.clone();
             }
+            still()?;
             self.objects().put(&keys::manifest_key(child, &shard, keys::Version::fresh(epoch, 1)), Bytes::from(m.to_json())).await?;
             Ok(())
         }))
@@ -115,8 +122,8 @@ impl Store {
         .try_collect::<Vec<()>>()
         .await?;
         // Snapshot contents the branch's metadata may name.
-        self.copy_pins(parent, child, point).await?;
-        self.write_cluster(child, &ClusterState::of_history(state.json.clone(), history.clone())).await?;
+        self.copy_pins(parent, child, point, still).await?;
+        self.write_cluster_while(child, &ClusterState::of_history(state.json.clone(), history.clone()), still).await?;
         self.inner.counters.branches.fetch_add(1, Relaxed);
         Ok(())
     }

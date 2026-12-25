@@ -4004,7 +4004,7 @@ classify, so the check skips them):
 
 | routes | why |
 | --- | --- |
-| `/t/…`, `/_roll/tenants` | hosted tasks tenants: their own API keys and the tasks token |
+| `/t/…`, `/v1/tasks/servers`, `/_roll/tenants` | every Tasks server but the default one, and the list of them: their own API keys and the tasks token |
 | `/kafka/v3` | Confluent REST: stream API keys |
 | `/git` | git smart HTTP: roll code tokens |
 | `/internal/…` | signed hops between nodes |

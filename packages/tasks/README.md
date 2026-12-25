@@ -72,6 +72,24 @@ How your response steers retries:
 - **489** stops retries: the message goes straight to the dead-letter queue. The `roll-non-retryable: true` header does the same.
 - `Retry-After` (seconds or an HTTP date) sets the delay before the next attempt.
 
+### When a message arrives twice
+
+Every message is delivered at least once, so now and then one arrives again although the first call did its work: your answer got lost, the call timed out, or roll moved to another server while it ran. A release of roll waits 5 seconds for running calls, so calls that take longer are the ones it can cut.
+
+roll doesn't send a call it cut again at once, because the first one may still be running. A message is sent again when its own `timeout` is over (30 seconds unless you set it), a function is called again after up to 5 minutes, and nothing waits longer than that. Whatever is behind it in the same group, or under the same limit, waits too. So a function that runs one at a time can stand still for up to 5 minutes after a release. The run and the message say until when. For a shorter wait, give the message a shorter `timeout`.
+
+The message id stays the same every time (`messageId`, also sent as `webhook-id`). Go by the id, not by `retried`: the first call may still be running, and `retried` can be 0 on a repeat. Give the id to whatever must happen only once:
+
+```ts
+const { messageId } = deliveryInfo(req.headers);
+await stripe.paymentIntents.create(
+  { amount: 4200, currency: "eur", customer, payment_method: card, off_session: true, confirm: true },
+  { idempotencyKey: messageId }, // a repeat gets the first charge back and makes no second one
+);
+```
+
+For work in your own database, insert the id into a table where it's unique, in the same transaction as the work. If it's there already, the work is done: answer 200.
+
 ## Queues
 
 ```ts
@@ -162,10 +180,22 @@ How steps run:
 - The function runs from the top on every call. Finished steps return their recorded results instead of running again, so put side effects inside `step.run`.
 - `Promise.all([step.run(...), step.run(...)])` runs the steps in parallel and reports them in one call.
 - Step ids must be unique and stable. Repeating an id in a loop is allowed: repeats become `id:1`, `id:2`, … in order.
+- A step whose result reached roll never runs again. One can run twice when its call was cut before that (see below).
 - A step that throws is retried with backoff, using the function's `retries`. Once its retries run out, `step.run` throws a `StepError` you can catch.
 - Throw `NonRetriableError` to skip retries, from a step or from the whole function.
 - `step.invoke` throws a `StepError` if the child run fails or times out.
 - Results go through JSON, and `undefined` becomes `null`.
+
+**A step that must not happen twice** needs a key that is the same each time. A call can be cut after a step did its work and before roll got the result, for the reasons under [When a message arrives twice](#when-a-message-arrives-twice), and the step then runs again. Take the key from your own data, not from `runId`, which is a new one when you run it again:
+
+```ts
+await step.run("charge", () =>
+  stripe.paymentIntents.create(
+    { amount: order.total, currency: "eur", customer: order.customer, payment_method: order.card, off_session: true, confirm: true },
+    { idempotencyKey: `order-${order.id}` }, // the same order is never charged twice
+  ),
+);
+```
 
 Calls from roll are verified against `signingKeys` (default: `ROLL_TASKS_SIGNING_KEY` and `ROLL_TASKS_SIGNING_KEY_NEXT`). Unsigned or forged calls get a 401. Pass `verify: false` for local development without keys.
 
@@ -189,8 +219,12 @@ await tasks.runs.list({ function: "onboarding", status: "failed" });
 await tasks.runs.get(runId);        // with steps
 await tasks.runs.wait(runId, { timeout: "1m" });
 await tasks.runs.cancel(runId);
-await tasks.runs.rerun(runId);
+await tasks.runs.retry(runId);      // a failed one goes on from the step it stopped at
+await tasks.runs.rerun(runId);      // start over: every step runs again
+await tasks.functions.retryRuns("onboarding"); // every failed run of a function goes on
 ```
+
+A run that goes on keeps the result of every finished step, and what it had invoked goes on with it, with the input it was given the first time: only `rerun` gives an invoked run a new one. An error your code caught is kept too. So when your code catches a step's error and throws its own later on, the run stops there each time: start it over with `rerun`.
 
 There are also `apps.list/delete`, `apiKeys.list/create/delete`, `usage(days)`, `stats()` and `health()`. `tasks.request(method, path, { query, body })` calls any other endpoint.
 

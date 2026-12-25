@@ -105,8 +105,10 @@ export interface NosqlDb {
   parent_at: number | null;
   schema_only: boolean;
   created_at: number;
-  /** Loaded ("running") or scaled to zero ("idle"). */
-  state: "running" | "idle";
+  /** Loaded ("running"), scaled to zero ("idle"), or open to nobody ("closed"). */
+  state: "running" | "idle" | "closed";
+  /** Why nobody can open it, and what to do about it. */
+  closed: string | null;
   endpoints: NosqlEndpoints;
   tls: boolean;
   /** SNI name when hosted with TLS. */

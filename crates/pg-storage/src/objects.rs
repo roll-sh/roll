@@ -82,6 +82,12 @@ impl Objects {
         Self::open(config, true)
     }
 
+    /// Over an object store of the caller's own, whose writes are durable when they return (tests
+    /// that hold a request up).
+    pub fn over(store: Arc<dyn ObjectStore>, description: &str) -> Self {
+        Self { store, signer: None, description: description.into(), durable: true, local: false }
+    }
+
     /// Whether a write is on stable storage when it returns.
     pub fn durable(&self) -> bool {
         self.durable

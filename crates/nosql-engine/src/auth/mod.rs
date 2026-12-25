@@ -29,7 +29,9 @@
 //!
 //! # Bootstrap
 //!
-//! At open, the initial superuser is created when missing; then, in the Cassandra dialect and
+//! At open, a database put back to an earlier state stores the login it was given for its superuser
+//! first (`nosql_storage::manifest::Manifest::login`): nobody gets in with the one of then. The
+//! initial superuser is created when missing; then, in the Cassandra dialect and
 //! only when no role exists, the default `cassandra`/`cassandra` superuser
 //! (`CassandraRoleManager.setupDefaultRole`, written at timestamp 0, also with
 //! `AllowAllAuthenticator` as on the image). ScyllaDB has no default superuser; its `driver`
@@ -66,7 +68,7 @@ pub use store::{Snapshot, State};
 
 use crate::Database;
 use crate::config::DbConfig;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::hooks::{Hooks, WriteObserver};
 use crate::schema::Table;
 use crate::session::{AuthStep, SessionState};
@@ -110,28 +112,47 @@ pub async fn set_password(db: &Arc<Database>, role: &str, password: &str) -> Res
         return Ok(false);
     }
     let h = hash_password(db, password).await;
-    let ks = tables::names(db.dialect()).keyspace;
-    store::apply(
-        db,
-        vec![Write::new(
-            format!("UPDATE {ks}.roles SET salted_hash = ? WHERE role = ?"),
-            vec![p_text(&h), p_text(role)],
-        )],
-        None,
-    )
-    .await?;
+    store_hash(db, &s, role, &h).await?;
     store::reload(db).await?;
     db.auth.caches.invalidate(role);
     Ok(true)
 }
 
+/// Stores the password hash of `role`, a superuser when it's missing: over the stored one, also
+/// one a node whose clock was ahead wrote.
+async fn store_hash(db: &Arc<Database>, s: &Snapshot, role: &str, hash: &str) -> Result<()> {
+    let ks = tables::names(db.dialect()).keyspace;
+    let write = match s.roles.get(role) {
+        Some(r) => {
+            db.clock.advance_past(r.hash_written.unwrap_or(0));
+            Write::new(
+                format!("UPDATE {ks}.roles SET salted_hash = ? WHERE role = ?"),
+                vec![p_text(hash), p_text(role)],
+            )
+        }
+        None => Write::new(
+            format!(
+                "INSERT INTO {ks}.roles (role, is_superuser, can_login, salted_hash) VALUES (?, ?, ?, ?)"
+            ),
+            vec![p_text(role), p_bool(true), p_bool(true), p_text(hash)],
+        ),
+    };
+    store::apply(db, vec![write], Some(db.clock.now_micros())).await
+}
+
 /// A new hash of `password` in the dialect's format, computed off the async workers.
 pub(crate) async fn hash_password(db: &Database, password: &str) -> String {
-    let (pw, d, cost) = (
-        password.to_string(),
+    new_hash(
+        password,
         db.dialect(),
         db.settings().auth_bcrypt_log2_rounds,
-    );
+    )
+    .await
+}
+
+/// A new hash of `password` for a database that isn't open.
+pub async fn new_hash(password: &str, d: Dialect, cost: u32) -> String {
+    let pw = password.to_string();
     tokio::task::spawn_blocking(move || hash::hash(&pw, d, cost))
         .await
         .unwrap_or_default()
@@ -150,6 +171,22 @@ pub async fn bootstrap(db: &Arc<Database>) -> Result<()> {
     let insert_role = format!(
         "INSERT INTO {ks}.roles (role, is_superuser, can_login, salted_hash) VALUES (?, ?, ?, ?)"
     );
+    if let Some(login) = db.store().login() {
+        store_hash(db, &s, &login.role, &login.hash).await?;
+        let stored = async {
+            let roles = db
+                .schema()
+                .table(ks, "roles")
+                .and_then(|t| db.store().get_table(t.table_id()));
+            db.store()
+                .login_stored(&*roles.ok_or_else(|| anyhow::anyhow!("no roles table"))?)
+                .await
+        };
+        stored
+            .await
+            .map_err(|e| Error::server(format!("storing the superuser's login: {e:#}")))?;
+        s = store::reload(db).await?;
+    }
     let mut changed = false;
     if let Some(su) = &db.cfg.superuser
         && !s.exists(&su.name)

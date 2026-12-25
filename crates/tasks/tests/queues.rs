@@ -273,6 +273,9 @@ async fn cron_schedules_fire_and_can_be_managed() {
         .await;
     assert_eq!(s["id"], "heartbeat");
     assert_eq!(s["upcoming"].as_array().unwrap().len(), 5);
+    // Whoever took a tick's id first would have it never sent.
+    let early = json!({ "url": recv.url("/early"), "dedup_id": format!("sched:heartbeat:{}", s["upcoming"][1]) });
+    assert_eq!(env.call(Method::POST, "/publish", Some(early)).await.0, StatusCode::BAD_REQUEST);
     let hits = recv.wait("/tick", 2, 5000).await;
     assert_eq!(hits[0].json(), json!({"ping": true}));
     assert_eq!(hits[0].header("x-from").as_deref(), Some("cron"));
@@ -282,6 +285,10 @@ async fn cron_schedules_fire_and_can_be_managed() {
     assert!((700..=1400).contains(&gap), "fires every second, got {gap}ms");
     let s = env.get("/schedules/heartbeat").await;
     assert!(s["last_at"].is_i64() && s["last_message_id"].is_string());
+    // The id a tick is sent once by is the same in every version: while servers are being replaced,
+    // an old leader and a new one never both send it.
+    let sent = env.store.kv_get(&format!("dedup:sched:heartbeat:{}", s["last_at"])).await.unwrap().expect("the tick's claim");
+    assert_eq!(sent.value[0], s["last_message_id"]);
     let listed = env.get("/messages?schedule_id=heartbeat").await;
     assert!(!listed["items"].as_array().unwrap().is_empty());
 

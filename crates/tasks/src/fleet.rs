@@ -16,8 +16,9 @@
 //!   down" (a write the log refused because this node stopped leading; nothing was committed).
 //! - **Handoff** (a drain, rebalancing): roll-cluster stops granting guards, so new requests
 //!   wait at the node they reached; long polls and run waits are sent on; deliveries in flight
-//!   finish (up to the engine's `drain_ms`) or are handed back; usage is recorded; the log
-//!   commits everything, relaxed writes included, and closes; then the lease goes. Nothing
+//!   finish (up to the engine's `drain_ms`) or are cut, and a cut one is sent again only when
+//!   its timeout is over, or for a timeout over five minutes its lease (`dispatch::drain`); usage is
+//!   recorded; the log commits everything, relaxed writes included, and closes; then the lease goes. Nothing
 //!   acknowledged is lost and no request fails.
 //! - **Crash.** The lease runs out and a standby takes over from its copy. Everything the dead
 //!   leader acknowledged is there. Its relaxed bookkeeping of the last `relaxed_ms` (delivery
@@ -31,6 +32,7 @@
 //! or followed.
 
 use crate::engine::Config;
+use crate::servers::{self, Servers};
 use crate::store::log::{Follower, Log, LogConfig};
 use crate::tenants::Cell;
 use axum::Router;
@@ -63,6 +65,8 @@ pub struct NodeConfig {
     /// Every tenant's engine settings. Keep `drain_ms` well under the cluster's
     /// `handoff_timeout`: a handoff waits for deliveries in flight that long.
     pub tasks: Config,
+    /// What each server is called ([`crate::servers`]), the same list on every node.
+    pub servers: Arc<Servers>,
     /// How often a standby looks for new log entries.
     pub follow_every: Duration,
     /// How often it also checks the log wasn't pruned past its copy.
@@ -83,11 +87,12 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
-    pub fn new(log: LogConfig, tasks: Config) -> Self {
+    pub fn new(log: LogConfig, tasks: Config, servers: Arc<Servers>) -> Self {
         let max_request = tasks.max_body_bytes + (1 << 20);
         Self {
             log,
             tasks,
+            servers,
             follow_every: Duration::from_millis(500),
             check_every: Duration::from_secs(30),
             open_wait: Duration::from_secs(10),
@@ -223,14 +228,20 @@ impl TasksNode {
         self.live.borrow().as_ref().map(|t| t.cell.clone())
     }
 
+    /// The list of servers.
+    pub fn servers(&self) -> &Arc<Servers> {
+        &self.cfg.servers
+    }
+
     /// The log's numbers, while this node leads the cell.
     pub fn log_stats(&self) -> Option<crate::store::log::LogStats> {
         self.live.borrow().as_ref().map(|t| t.log.stats())
     }
 
-    /// Every tasks request on any node (`/v1/tasks/…`, `/t/<tenant>/v1/tasks/…`,
-    /// `/_roll/tenants…`), run on the leader: for the edge's tasks host. Real routes rather than
-    /// a fallback, so an access gate in front sees which API a request is for.
+    /// Every tasks request on any node (`/v1/tasks/…`, `/v1/tasks/servers…`,
+    /// `/t/<tenant>/v1/tasks/…`, `/_roll/tenants…`), run on the leader: for the edge's tasks host.
+    /// Real routes rather than a fallback, so an access gate in front sees which API a request is
+    /// for.
     pub fn router(self: &Arc<Self>) -> Router {
         let h = |node: Arc<Self>| {
             any(move |req: Request| {
@@ -239,7 +250,7 @@ impl TasksNode {
             })
         };
         let mut r = Router::new();
-        for path in ["/v1/tasks/health", "/v1/tasks/{*rest}", "/t/{tenant}/v1/tasks/{*rest}", "/_roll/tenants", "/_roll/tenants/{*rest}"] {
+        for path in ["/v1/tasks/health", "/v1/tasks/servers", "/v1/tasks/servers/{id}", "/v1/tasks/{*rest}", "/t/{tenant}/v1/tasks/{*rest}", "/_roll/tenants", "/_roll/tenants/{*rest}"] {
             r = r.route(path, h(self.clone()));
         }
         r
@@ -422,7 +433,7 @@ impl TasksNode {
         }
         let tenure = Arc::new(Tenure {
             epoch: guard.epoch(),
-            router: cell.clone().router(),
+            router: cell.clone().router().merge(servers::router(cell.clone(), self.cfg.servers.clone())),
             log,
             cell,
             inflight: AtomicUsize::new(0),
@@ -438,8 +449,22 @@ impl TasksNode {
             s.tenures += 1;
         }
         info!(epoch = tenure.epoch, standby = hot, took_ms = started.elapsed().as_millis() as u64, stats = ?tenure.log.stats(), "tasks: this node leads the cell");
+        // Serving doesn't wait for the list: it only says what the servers are called.
+        tokio::spawn(self.clone().settle(tenure.clone(), Duration::ZERO));
         tokio::spawn(self.clone().hold(tenure, guard));
         Ok(())
+    }
+
+    /// Put the list of servers right by what the cell has, trying again until it is, while this
+    /// node leads. It counts as a request in flight, so the cell doesn't move under it.
+    async fn settle(self: Arc<Self>, t: Arc<Tenure>, mut wait: Duration) {
+        loop {
+            tokio::time::sleep(wait).await;
+            let (Some(_running), Some(_lease)) = (t.enter(), self.cluster.guard(KEY).filter(|g| g.epoch() == t.epoch)) else { return };
+            let Err(e) = self.cfg.servers.settle(&t.cell).await else { return };
+            warn!(error = format!("{e:#}"), "tasks: putting the list of servers right failed; trying again");
+            wait = Duration::from_secs(10);
+        }
     }
 
     /// Hold the lease's guard for the tenure, so a handoff waits for the log to close. Ends
@@ -567,6 +592,7 @@ impl TasksNode {
         {
             req.extensions_mut().insert(roll_auth::Operator);
         }
+        let unsettles = servers::unsettles(req.method(), req.uri().path());
         let resp = match t.router.clone().oneshot(req).await {
             Ok(r) => r,
             Err(never) => match never {},
@@ -575,6 +601,10 @@ impl TasksNode {
         // node was fenced): nothing was committed, so the request may run again elsewhere.
         if resp.headers().contains_key(crate::cluster::NOT_LEADER) {
             return roll_cluster::unavailable(retry);
+        }
+        if unsettles && let Err(e) = self.cfg.servers.settle(&t.cell).await {
+            warn!(error = format!("{e:#}"), "tasks: putting the list of servers right failed; trying again");
+            tokio::spawn(self.clone().settle(t.clone(), Duration::from_secs(1)));
         }
         drop(entered);
         drop(guard);

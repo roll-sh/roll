@@ -196,6 +196,110 @@ async fn failed_sstable_uploads_keep_data_and_the_database() {
     assert!(db.get_table(T1).unwrap().memtables_empty());
 }
 
+/// A copy that can't be written out is dropped only for what the log and the manifest have: rows of
+/// every kind and way in are there afterwards, what was thrown away isn't. If the log can't be
+/// stored, or another node has the database, nothing is dropped, or nothing written.
+#[tokio::test]
+async fn a_copy_dropped_for_its_log_had_every_row_there() {
+    use crate::ingest::Ingested;
+    const T3: TableId = TableId(0x3333);
+    const T4: TableId = TableId(0x4444);
+    const T5: TableId = TableId(0x5555);
+    const T6: TableId = TableId(0x6666);
+    let objects = crate::test_objects("life-clear");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, &clock).await;
+    let up = async |s: &Store, id: &str| {
+        let db = s.open(id, DbConfig::default()).await.unwrap();
+        for t in [T1, T2, T4, T5, T6] {
+            db.table(t, TableOptions::default()).await.unwrap();
+        }
+        db
+    };
+    let all = async |db: &Database| {
+        let mut out = Vec::new();
+        for t in [T1, T2, T4, T5] {
+            out.push(values(db, t).await);
+        }
+        let counted = scan_all(&db.get_table(T6).unwrap(), NOW).await;
+        out.push(counted.iter().map(|p| format!("{:?}", p.rows[0].cell(1).unwrap().counter_parts())).collect());
+        out
+    };
+    // A branch: its parent's rows come from the parent's log, before any of its own.
+    let parent = up(&s, "whence").await;
+    fill(&parent, T1, 0..3, "parent").await;
+    s.branch("whence", "stuck", None).await.unwrap();
+    let db = up(&s, "stuck").await;
+    db.table(T3, TableOptions::default()).await.unwrap();
+    fill(&db, T4, 0..3, "written out").await;
+    db.get_table(T4).unwrap().flush().await.unwrap();
+    let t5 = db.get_table(T5).unwrap();
+    fill(&db, T5, 0..3, "replaced").await;
+    let mut w = t5.ingest_writer(1).unwrap();
+    w.write_update(PartitionUpdate::new(key(9)).with_row(row(1, 1, "imported"))).unwrap();
+    let sst = t5.ingest_upload(w).await.unwrap().unwrap();
+
+    let armed = "nosql/db/stuck/sst/";
+    failpoint::arm(armed);
+    // Flushes that are cut off, between writes.
+    for n in 0..4 {
+        fill(&db, T1, 10 + n..11 + n, "own").await;
+        cut_off(s.shipper.flush(), n as usize).await;
+    }
+    fill(&db, T2, 0..3, "truncated").await;
+    db.truncate(T2).await.unwrap();
+    fill(&db, T2, 5..6, "after the truncate").await;
+    fill(&db, T3, 0..3, "dropped").await;
+    db.drop_table(T3).await.unwrap();
+    db.apply_batch(vec![(T1, PartitionUpdate::new(key(20)).with_row(row(1, 1, "batch"))), (T4, PartitionUpdate::new(key(20)).with_row(row(1, 1, "batch")))]).await.unwrap();
+    db.ingest(vec![Ingested { table: T5, sstables: vec![sst], replace: true }]).await.unwrap();
+    fill(&db, T5, 30..31, "after the import").await;
+    for (clock, total) in [(1, 5), (2, 7)] {
+        let counted = Row::new(ck(1)).with_cell(1, Cell::counter(clock, clock, total));
+        db.get_table(T6).unwrap().apply(PartitionUpdate::new(key(1)).with_row(counted)).await.unwrap();
+    }
+    // A flush that failed halfway, and writes since.
+    assert!(db.flush().await.is_err());
+    fill(&db, T4, 40..41, "last").await;
+    let want = all(&db).await;
+    assert_eq!(want[0].len(), 3 + 4 + 1);
+
+    s.shipper.fail.store(true, Ordering::SeqCst);
+    assert!(s.clear("stuck").await.is_err(), "the log isn't stored");
+    assert_eq!(all(&s.get("stuck").expect("thrown away")).await, want);
+    s.shipper.fail.store(false, Ordering::SeqCst);
+
+    // What's stored by then, and a row that isn't.
+    s.shipper.flush().await.unwrap();
+    fill(&db, T1, 60..61, "not stored yet").await;
+    let want = all(&db).await;
+    drop((t5, db));
+    s.clear("stuck").await.unwrap();
+    assert!(s.get("stuck").is_none());
+    let db = up(&s, "stuck").await;
+    assert_eq!(all(&db).await, want);
+    assert!(db.table(T3, TableOptions::default()).await.is_err(), "dropped");
+    failpoint::disarm(armed);
+    drop(db);
+    s.unload("stuck").await.unwrap();
+    let db = up(&s, "stuck").await;
+    assert_eq!(all(&db).await, want);
+    drop(db);
+
+    // Another node has had it since: the copy goes, and what's stored stays as it is.
+    failpoint::arm(armed);
+    fill(&s.get("stuck").unwrap(), T1, 50..51, "stale").await;
+    let cfg = StoreConfig { node: "n2".into(), auto_compaction: false, clock: Some(clock.clock()), ..Default::default() };
+    let elsewhere = Store::start(objects.clone(), cfg).await.unwrap();
+    up(&elsewhere, "stuck").await;
+    s.clear("stuck").await.unwrap();
+    failpoint::disarm(armed);
+    assert!(s.get("stuck").is_none());
+    let owner = elsewhere.get("stuck").unwrap();
+    owner.checkpoint().await.expect("its own still");
+    assert_eq!(all(&owner).await, want);
+}
+
 #[tokio::test]
 async fn failed_manifest_writes_are_retried_and_ddl_survives_a_crash() {
     let objects = crate::test_objects("life-manifest-fail");
@@ -237,10 +341,19 @@ async fn failed_manifest_writes_are_retried_and_ddl_survives_a_crash() {
     assert!(s.get("mfail").is_some());
     fill(&db, T1, 10..20, "again").await;
     failpoint::disarm(&armed);
+    // The same with nothing left to write out: the stored manifest may be the unload's, which names
+    // no node, so the database takes no writes until one that does is stored.
+    db.flush().await.unwrap();
+    failpoint::arm(&armed);
+    assert!(s.unload("mfail").await.is_err());
+    assert!(s.open("mfail", DbConfig::default()).await.is_err());
+    failpoint::disarm(&armed);
+    assert!(Arc::ptr_eq(&db, &s.open("mfail", DbConfig::default()).await.unwrap()));
+    fill(&db, T1, 20..30, "again").await;
     assert!(s.unload("mfail").await.unwrap());
     let db = s.open("mfail", DbConfig::default()).await.unwrap();
     db.table(T1, TableOptions::default()).await.unwrap();
-    assert_eq!(values(&db, T1).await.len(), 20);
+    assert_eq!(values(&db, T1).await.len(), 30);
 }
 
 #[tokio::test]
@@ -285,7 +398,7 @@ async fn garbage_collection_ages_candidates_and_keeps_unlisted_log_segments() {
     s.unload("g").await.unwrap();
     assert!(s.delete_database("g").await.unwrap() >= 2);
     assert!(manifest::read_manifest(&objects, "g").await.unwrap().is_none());
-    assert_eq!(crate::gc::expire_versions(&objects, "nope", i64::MAX).await.unwrap(), (0, None));
+    assert_eq!(crate::gc::expired_versions(&objects, "nope", i64::MAX).await.unwrap(), (Vec::new(), None));
     // A corrupt pending-state file starts the aging over instead of failing.
     objects.put("nosql/gc/pending.json", Bytes::from_static(b"{oops")).await.unwrap();
     s.collect_garbage(Duration::ZERO).await.unwrap();

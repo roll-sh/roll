@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tasks::fleet::{KEY, NodeConfig, TasksNode};
+use tasks::servers::Servers;
 use tasks::store::log::LogConfig;
 
 const SECRET: &[u8] = b"tasks cluster test secret 012345";
@@ -98,6 +99,8 @@ struct Fleet {
     leases: Leases,
     objects: Arc<dyn ObjectStore>,
     prefix: String,
+    /// The list of servers, as the system database has it for every node.
+    servers: Arc<Servers>,
     dir: tempfile::TempDir,
 }
 
@@ -118,7 +121,9 @@ impl Fleet {
             }
         };
         let (objects, prefix) = bucket();
-        let mut f = Fleet { nodes: Vec::new(), leases, objects, prefix, dir: tempfile::tempdir().unwrap() };
+        let dir = tempfile::tempdir().unwrap();
+        let servers = Arc::new(Servers::sqlite(&dir.path().join("servers.db")).unwrap());
+        let mut f = Fleet { nodes: Vec::new(), leases, objects, prefix, servers, dir };
         for _ in 0..n {
             f.add().await;
         }
@@ -153,7 +158,7 @@ impl Fleet {
         engine.drain_ms = 300;
         // As rolld runs it with the operator's token required.
         engine.require_auth = true;
-        let mut cfg = NodeConfig::new(self.log_config(self.dir.path().join(&id)), engine);
+        let mut cfg = NodeConfig::new(self.log_config(self.dir.path().join(&id)), engine, self.servers.clone());
         cfg.operator = Some(roll_auth::AdminToken::new(OPERATOR).unwrap());
         cfg.follow_every = Duration::from_millis(50);
         cfg.check_every = Duration::from_millis(500);
@@ -412,7 +417,7 @@ async fn a_node_alone_imports_its_old_database() {
     log.shards = 4;
     assert!(tasks::store::log::import_sqlite(&log, "default", &old).await.unwrap());
     let cluster = tokio::task::block_in_place(|| Cluster::join(Box::new(Memory::solo()), ClusterConfig::for_tests("solo", "http://127.0.0.1:9", SECRET))).unwrap();
-    let mut cfg = NodeConfig::new(log.clone(), fast_config());
+    let mut cfg = NodeConfig::new(log.clone(), fast_config(), Arc::new(Servers::sqlite(&dir.path().join("servers.db")).unwrap()));
     cfg.single = true;
     let node = TasksNode::start(cluster, cfg).await.unwrap();
     let cell = node.cell().unwrap();
@@ -421,4 +426,140 @@ async fn a_node_alone_imports_its_old_database() {
     assert_eq!(resp.status(), StatusCode::OK);
     node.shutdown().await;
     assert!(!tasks::store::log::import_sqlite(&log, "default", &old).await.unwrap(), "only into a new log");
+}
+
+/// A server exists while its data does, whatever the list says: one that a leader of the version
+/// before made or deleted, a list that was lost or couldn't be written. The list follows, the data
+/// is never touched for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_exists_while_its_data_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let (objects, prefix) = bucket();
+    let list_file = dir.path().join("servers.db");
+    let servers = Arc::new(Servers::sqlite(&list_file).unwrap());
+    let gone = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let told = gone.clone();
+    servers.on_deleted(Box::new(move |id| told.lock().unwrap().push(id.to_string())));
+    let open = async |n: u32| {
+        let mut log = LogConfig::new(objects.clone(), prefix.clone(), dir.path().join(format!("node-{n}")));
+        log.shards = 4;
+        log.commit_ms = 5;
+        let cluster = tokio::task::block_in_place(|| Cluster::join(Box::new(Memory::solo()), ClusterConfig::for_tests("solo", "http://127.0.0.1:9", SECRET))).unwrap();
+        let mut engine = fast_config();
+        engine.require_auth = true;
+        let mut cfg = NodeConfig::new(log, engine, servers.clone());
+        cfg.single = true;
+        cfg.operator = Some(roll_auth::AdminToken::new(OPERATOR).unwrap());
+        let node = TasksNode::start(cluster, cfg).await.unwrap();
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", api.local_addr().unwrap());
+        let router = node.router();
+        tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
+        (node, base)
+    };
+    let list = async |base: &str| {
+        let v = call(base, Method::GET, "/v1/tasks/servers", None, None).await.1;
+        v.as_array().unwrap_or_else(|| panic!("{v}")).iter().map(|s| (s["id"].as_str().unwrap().to_string(), s["name"].as_str().unwrap().to_string())).collect::<Vec<_>>()
+    };
+    let listed = async |base: &str, want: &[(&str, &str)]| {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let got = list(base).await;
+            if got.iter().map(|(i, n)| (i.as_str(), n.as_str())).eq(want.iter().copied()) {
+                return;
+            }
+            assert!(Instant::now() < until, "{got:?} isn't {want:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let queue = async |base: &str, id: &str, name: &str| {
+        let (s, v) = call(base, Method::PUT, &format!("/t/{id}/v1/tasks/queues/{name}"), None, Some(json!({}))).await;
+        assert!(s.is_success(), "{v}");
+    };
+    let holds = async |base: &str, id: &str, name: &str| {
+        let (s, v) = call(base, Method::GET, &format!("/t/{id}/v1/tasks/queues"), None, None).await;
+        assert!(s.is_success() && v.to_string().contains(name), "{id}: {s} {v}");
+    };
+
+    // Two from before the list: a leader of the version before makes and deletes in the cell alone.
+    let (node, base) = open(0).await;
+    for id in ["jobs", "mail"] {
+        node.cell().unwrap().create(id).await.unwrap();
+    }
+    queue(&base, "jobs", "first").await;
+    node.shutdown().await;
+
+    let (node, base) = open(1).await;
+    listed(&base, &[("default", "default"), ("jobs", "jobs"), ("mail", "mail")]).await;
+    let (s, v) = call(&base, Method::GET, "/v1/tasks/servers/jobs", None, None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({ "id": "jobs", "name": "jobs", "protected": true, "path": "/t/jobs/v1/tasks" })));
+    let (s, v) = call(&base, Method::PATCH, "/v1/tasks/servers/mail", None, Some(json!({ "name": " Mail ", "protected": false }))).await;
+    assert_eq!((s, &v["name"], &v["protected"]), (StatusCode::OK, &json!("Mail"), &json!(false)), "{v}");
+    // A new one has an id nobody chose, no key, and its own data.
+    let (s, new) = call(&base, Method::POST, "/v1/tasks/servers", None, Some(json!({ "name": "jobs" }))).await;
+    let id = new["id"].as_str().unwrap_or_else(|| panic!("{new}")).to_string();
+    assert!(s == StatusCode::CREATED && id.starts_with("tsk_") && new["path"] == format!("/t/{id}/v1/tasks") && new.get("token").is_none(), "{new}");
+    queue(&base, &id, "orders").await;
+    let (s, k) = call(&base, Method::POST, &format!("/t/{id}/v1/tasks/api-keys"), None, Some(json!({ "name": "app" }))).await;
+    assert!(s.is_success(), "{k}");
+    let key = k["token"].as_str().unwrap();
+    assert_eq!(call(&base, Method::GET, &format!("/t/{id}/v1/tasks/queues"), Some(key), None).await.0, StatusCode::OK);
+    // Its key opens its API and never the list; nobody chooses an id.
+    for (m, p) in [(Method::GET, "/v1/tasks/servers".to_string()), (Method::DELETE, format!("/v1/tasks/servers/{id}"))] {
+        assert_eq!(call(&base, m, &p, Some(key), None).await.0, StatusCode::UNAUTHORIZED, "{p}");
+    }
+    assert_eq!(call(&base, Method::POST, "/v1/tasks/servers", None, Some(json!({ "name": "x", "id": "x" }))).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(call(&base, Method::POST, "/_roll/tenants", None, Some(json!({ "id": id.replace("tsk_0", "tsk_1") }))).await.0, StatusCode::BAD_REQUEST);
+    for name in ["", "  ", "a\nb", &"x".repeat(65)] {
+        assert_eq!(call(&base, Method::POST, "/v1/tasks/servers", None, Some(json!({ "name": name }))).await.0, StatusCode::BAD_REQUEST, "{name:?}");
+    }
+    for (m, body) in [(Method::DELETE, None), (Method::PATCH, Some(json!({ "name": "x" })))] {
+        assert_eq!(call(&base, m, "/v1/tasks/servers/default", None, body).await.0, StatusCode::BAD_REQUEST);
+    }
+    // What `/_roll/tenants` makes and deletes is in the list and off it by its answer.
+    assert_eq!(call(&base, Method::POST, "/_roll/tenants", None, Some(json!({ "id": "pv-1" }))).await.0, StatusCode::CREATED);
+    assert_eq!(list(&base).await.len(), 5);
+    assert_eq!(call(&base, Method::DELETE, "/_roll/tenants/pv-1", None, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&base, Method::DELETE, "/v1/tasks/servers/jobs", None, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(list(&base).await, [("default".into(), "default".into()), ("mail".into(), "Mail".into()), (id.clone(), "jobs".into())]);
+    assert_eq!(call(&base, Method::DELETE, "/v1/tasks/servers/jobs", None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(std::mem::take(&mut *gone.lock().unwrap()), ["pv-1", "jobs"]);
+
+    // The version before leads again: it deletes one, and makes one under a name that was deleted.
+    node.cell().unwrap().delete("mail").await.unwrap();
+    node.cell().unwrap().create("jobs").await.unwrap();
+    queue(&base, "jobs", "second").await;
+    node.shutdown().await;
+    // And a crash left one in the list that was never made.
+    let list_db = || rusqlite::Connection::open(&list_file).unwrap();
+    list_db().execute("INSERT INTO tasks_servers (id, name, protected) VALUES ('tsk_half', 'half', 0)", []).unwrap();
+    let (node, base) = open(2).await;
+    listed(&base, &[("default", "default"), ("jobs", "jobs"), (&id, "jobs")]).await;
+    holds(&base, "jobs", "second").await;
+    holds(&base, &id, "orders").await;
+    let mut left = std::mem::take(&mut *gone.lock().unwrap());
+    left.sort();
+    assert_eq!(left, ["mail", "tsk_half"], "the deleted one stays deleted");
+    node.shutdown().await;
+
+    // The list lost: every server is still there, and written down again by its id.
+    list_db().execute("DELETE FROM tasks_servers", []).unwrap();
+    let (node, base) = open(3).await;
+    listed(&base, &[("default", "default"), ("jobs", "jobs"), (&id, &id)]).await;
+    holds(&base, &id, "orders").await;
+    // Nor does one look deleted while the list is behind.
+    list_db().execute("DELETE FROM tasks_servers", []).unwrap();
+    assert_eq!(call(&base, Method::GET, "/v1/tasks/servers/jobs", None, None).await.0, StatusCode::OK);
+    list_db().execute("DELETE FROM tasks_servers", []).unwrap();
+    assert_eq!(list(&base).await, [("default".into(), "default".into()), ("jobs".into(), "jobs".into()), (id.clone(), id.clone())]);
+    node.shutdown().await;
+
+    // The list can't be read at all: the servers run without it.
+    list_db().execute("DROP TABLE tasks_servers", []).unwrap();
+    let (node, base) = open(4).await;
+    assert_eq!(call(&base, Method::GET, "/v1/tasks/servers", None, None).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    holds(&base, "jobs", "second").await;
+    holds(&base, &id, "orders").await;
+    assert_eq!(*gone.lock().unwrap(), Vec::<String>::new());
+    node.shutdown().await;
 }

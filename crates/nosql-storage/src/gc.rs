@@ -88,13 +88,13 @@ pub async fn collect_garbage(objects: &Objects, min_age: Duration, now_ms: i64) 
     Ok(st)
 }
 
-/// Delete a database's manifest versions written before `horizon_ms`, except the newest of
-/// them. Returns how many were deleted and the oldest kept version's smallest flushed position
-/// (frames above it may still be replayed by a restore).
-pub async fn expire_versions(objects: &Objects, db: &str, horizon_ms: i64) -> Result<(usize, Option<u64>)> {
+/// The keys of a database's manifest versions written before `horizon_ms`, except the newest of
+/// them, and the oldest kept version's smallest flushed position (frames above it may still be
+/// replayed by a restore).
+pub async fn expired_versions(objects: &Objects, db: &str, horizon_ms: i64) -> Result<(Vec<String>, Option<u64>)> {
     let versions = manifest::list_versions(objects, db).await?;
     if versions.is_empty() {
-        return Ok((0, None));
+        return Ok((Vec::new(), None));
     }
     // First version written at or after the horizon (versions are written in order).
     let (mut lo, mut hi) = (0usize, versions.len());
@@ -106,13 +106,9 @@ pub async fn expire_versions(objects: &Objects, db: &str, horizon_ms: i64) -> Re
         }
     }
     let keep_from = lo.saturating_sub(1);
-    let mut deleted = 0;
-    for (_, key) in &versions[..keep_from] {
-        objects.delete(key).await?;
-        deleted += 1;
-    }
     let floor = manifest::read_json(objects, &versions[keep_from].1).await?.map(|m| m.min_flushed());
-    Ok((deleted, floor))
+    let expired = versions.into_iter().take(keep_from).map(|(_, key)| key).collect();
+    Ok((expired, floor))
 }
 
 /// Delete a database's manifests (current, versions, snapshots). Its objects become
