@@ -53,6 +53,8 @@ pub struct RedisConfig {
     pub gc_interval: Option<Duration>,
     /// A database moving to another node closes its connections over this long.
     pub handoff_spread: Duration,
+    /// Commands that connect out reach public addresses only ([`NodeConfig::public_only`]).
+    pub public_only: bool,
     pub defaults: Defaults,
     pub pricing: Pricing,
 }
@@ -99,6 +101,7 @@ impl RedisConfig {
             flush_interval: Duration::from_secs(1),
             gc_interval: Some(Duration::from_secs(3600)),
             handoff_spread: Duration::from_secs(2),
+            public_only: false,
             defaults: Defaults {
                 max_memory_mb: 256,
                 eviction_policy: "noeviction".into(),
@@ -258,6 +261,7 @@ impl Control {
                 idle_timeout: Some(Duration::from_secs(cfg.defaults.idle_timeout_s as u64)),
                 domain: cfg.domain.clone(),
                 handoff_spread: cfg.handoff_spread,
+                public_only: cfg.public_only,
                 ..Default::default()
             },
         );

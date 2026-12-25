@@ -22,7 +22,12 @@ struct H {
 }
 
 impl H {
+    /// Webhooks may reach the tests' own receivers on loopback.
     async fn start() -> H {
+        H::start_with(true).await
+    }
+
+    async fn start_with(webhooks_allow_private: bool) -> H {
         let _ = tracing_subscriber::fmt().with_env_filter("mq_http=debug,mq_core=info").with_test_writer().try_init();
         let dir = tempfile::tempdir().unwrap();
         let meta = SqliteMeta::open(&dir.path().join("meta.db")).unwrap();
@@ -30,7 +35,7 @@ impl H {
         let broker = Broker::start(BrokerConfig::default(), meta, logs).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let api = HttpApi::start(broker.clone(), Config { listen: addr, ..Config::default() }).await.unwrap();
+        let api = HttpApi::start(broker.clone(), Config { listen: addr, webhooks_allow_private, ..Config::default() }).await.unwrap();
         tokio::spawn(mq_http::serve_api(api.clone(), listener));
         let amqp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let amqp_addr = amqp_listener.local_addr().unwrap();
@@ -950,7 +955,7 @@ async fn webhook_dead_letters_after_retries_and_survives_restart() {
     h.api.shutdown();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
-    let api2 = HttpApi::start(h.broker.clone(), Config::default()).await.unwrap();
+    let api2 = HttpApi::start(h.broker.clone(), Config { webhooks_allow_private: true, ..Config::default() }).await.unwrap();
     tokio::spawn(mq_http::serve_api(api2, l));
     let mut st = Value::Null;
     for _ in 0..100 {
@@ -962,6 +967,139 @@ async fn webhook_dead_letters_after_retries_and_survives_restart() {
     }
     assert_eq!(st["status"]["state"], "running", "{st}");
     assert_eq!(st["retry"]["max_attempts"], 3);
+}
+
+/// A webhook's URL is somebody else's choice: a private address is refused written out, by name
+/// and in one kept from before, whose messages stay in their queue; and no redirect is followed.
+#[tokio::test]
+async fn webhooks_only_reach_public_addresses() {
+    use mq_core::meta::{self, kind};
+    let h = H::start_with(false).await;
+    h.queue("kept", json!({})).await;
+    let (url, mut hits) = receiver(0, false).await;
+    let port = url.rsplit(':').next().unwrap().to_string();
+    for to in [url.clone(), format!("http://localhost:{port}"), format!("http://[::ffff:127.0.0.1]:{port}"), "http://169.254.169.254/latest/meta-data/".into(), "http://10.0.0.8/".into()] {
+        let (s, v) = h.put("/v1/vhosts/%2F/webhooks/inside", json!({"queue": "kept", "url": to})).await;
+        assert_eq!((s, v["error"]["message"].as_str()), (StatusCode::BAD_REQUEST, Some("url must be a public address")), "{to}: {v}");
+    }
+
+    // One kept from before, written out.
+    let (s, _) = h.put("/v1/vhosts/%2F/webhooks/old", json!({"queue": "kept", "url": "https://hooks.example.com/x"})).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let k = meta::key(&["/", "old"]);
+    let mut row = h.broker.meta.get(kind::WEBHOOK, &k).await.unwrap().unwrap();
+    row["spec"]["url"] = url.clone().into();
+    h.broker.meta.put(kind::WEBHOOK, &k, &row).await.unwrap();
+    h.broker.apply_change(kind::WEBHOOK, &k).await.unwrap();
+    let mut st = Value::Null;
+    for _ in 0..100 {
+        st = h.get("/v1/vhosts/%2F/webhooks/old").await.1;
+        if st["status"]["state"] == "refused" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((st["status"]["state"].as_str(), st["status"]["last_error"].as_str()), (Some("refused"), Some("the url isn't a public address")), "{st}");
+    h.post("/v1/vhosts/%2F/queues/kept/messages", json!({"body": "one"})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.depth("kept").await, (1, 0), "it takes nothing");
+    assert!(hits.try_recv().is_err());
+}
+
+/// A 303 says the message was taken: it counts as delivered, once, and nobody asks where it leads.
+#[tokio::test]
+async fn a_webhook_answered_with_see_other_is_delivered() {
+    let h = H::start().await;
+    h.queue("done", json!({})).await;
+    let (to, mut hits) = receiver(0, false).await;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = asked.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || async move {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::response::Redirect::to(&to)
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    for body in ["one", "two"] {
+        h.post("/v1/vhosts/%2F/queues/done/messages", json!({"body": body})).await;
+    }
+    let (s, v) = h.put("/v1/vhosts/%2F/webhooks/done", json!({"queue": "done", "url": url})).await;
+    assert!(s.is_success(), "{v}");
+    let mut st = Value::Null;
+    for _ in 0..200 {
+        st = h.get("/v1/vhosts/%2F/webhooks/done").await.1["status"].take();
+        if st["delivered"] == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((st["delivered"].as_u64(), st["failed"].as_u64(), st["state"].as_str()), (Some(2), Some(0), Some("running")), "{st}");
+    h.wait_depth("done", (0, 0)).await;
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(hits.try_recv().is_err(), "nothing was sent on");
+}
+
+/// A URL that redirects gets nothing more and nothing is sent on. The messages stay in their queue, no
+/// attempt and no delivery counted, however often the webhook starts again, and go once the URL is right.
+#[tokio::test]
+async fn a_webhook_whose_url_redirects_keeps_its_messages() {
+    let h = H::start().await;
+    h.queue("moved", json!({"type": "quorum", "arguments": {"x-delivery-limit": 1}})).await;
+    let (url, mut hits) = receiver(0, false).await;
+    let to = format!("{url}?key=secret");
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = asked.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || async move {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::response::Redirect::temporary(&to)
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let from = format!("http://{}/", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    for body in ["one", "two", "three"] {
+        h.post("/v1/vhosts/%2F/queues/moved/messages", json!({"body": body})).await;
+    }
+
+    let why = format!("the url redirects to {} (HTTP 307)", url.trim_end_matches("/hook"));
+    // Each change starts it again: more often than the queue lets a message come back.
+    for ms in [1000, 1001, 1002, 1003] {
+        let before = asked.load(std::sync::atomic::Ordering::SeqCst);
+        let (s, v) = h.put("/v1/vhosts/%2F/webhooks/moved", json!({"queue": "moved", "url": from, "timeout_ms": ms, "retry": {"max_attempts": 1}})).await;
+        assert!(s.is_success(), "{v}");
+        let mut st = Value::Null;
+        for _ in 0..200 {
+            st = h.get("/v1/vhosts/%2F/webhooks/moved").await.1["status"].take();
+            if st["state"] == "redirects" && st["in_flight"] == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!((st["state"].as_str(), st["last_error"].as_str()), (Some("redirects"), Some(why.as_str())), "{st}");
+        assert_eq!((st["failed"].as_u64(), st["retries"].as_u64()), (Some(0), Some(0)), "{st}");
+        h.wait_depth("moved", (3, 0)).await;
+        let asked = asked.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert!((1..=3).contains(&asked), "it stops asking: {asked}");
+    }
+    assert!(hits.try_recv().is_err(), "nothing was sent on");
+
+    let (s, v) = h.put("/v1/vhosts/%2F/webhooks/moved", json!({"queue": "moved", "url": url})).await;
+    assert!(s.is_success(), "{v}");
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        let hit = tokio::time::timeout(Duration::from_secs(5), hits.recv()).await.unwrap().unwrap();
+        let m: Value = serde_json::from_str(&hit.body).unwrap();
+        assert_eq!(m["delivery_count"], 0, "{m}");
+        got.push(m["body"].as_str().unwrap().to_string());
+    }
+    got.sort();
+    assert_eq!(got, ["one", "three", "two"]);
 }
 
 #[tokio::test]

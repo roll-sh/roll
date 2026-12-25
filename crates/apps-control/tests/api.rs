@@ -6051,8 +6051,9 @@ async fn a_private_previews_services_reach_each_other() {
     struct Shared;
     #[async_trait]
     impl apps_control::integrations::PreviewShares for Shared {
-        async fn live(&self, _service: &str, _env: &str, token: &str, _followed: bool) -> Option<apps_control::integrations::Share> {
-            (token == "share-1").then_some(apps_control::integrations::Share { ends_ms: i64::MAX / 2, notes: true })
+        async fn live(&self, _service: &str, _env: &str, token: &str, _followed: bool) -> anyhow::Result<Option<apps_control::integrations::Share>> {
+            anyhow::ensure!(token != "share-unread", "its maker couldn't be looked up");
+            Ok((token == "share-1").then_some(apps_control::integrations::Share { ends_ms: i64::MAX / 2, notes: true }))
         }
         async fn note(&self, _service: &str, _env: &str, _token: &str, _body: &[u8]) -> Result<String, (u16, String)> {
             Err((404, String::new()))
@@ -6069,6 +6070,8 @@ async fn a_private_previews_services_reach_each_other() {
     assert_eq!(ask("GET", &api_h, "/?roll_share=share-1", &image).await.0, StatusCode::FORBIDDEN, "nor the share link itself");
     let (st, hd, _) = ask("GET", &api_h, &shared, &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]).await;
     assert!(st == StatusCode::FOUND && hd["set-cookie"].to_str().unwrap().starts_with("roll_share_pv-1=share-1;"), "{st} {hd:?}");
+    let (st, hd, _) = ask("GET", &api_h, &shared.replace("share-1", "share-unread"), &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]).await;
+    assert!(st == StatusCode::SERVICE_UNAVAILABLE && hd.get("set-cookie").is_none(), "one that couldn't be asked about isn't one that ended: {st} {hd:?}");
     // 4. A cookie's request another site's page made (its Origin): 403, never the app's; the
     // preview's own page's goes on, and one without the cookie reads why.
     let (st, hd, _) = ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", "http://shop-pv-2.apps.localhost:7080")]).await;
@@ -9283,19 +9286,21 @@ async fn a_previews_share_link_lets_its_guest_in_until_it_ends() {
     #[derive(Default)]
     struct Links {
         revoked: std::sync::atomic::AtomicBool,
+        unread: std::sync::atomic::AtomicBool,
         followed: Mutex<Vec<String>>,
         posted: Mutex<Vec<(String, String, String)>>,
     }
     #[async_trait]
     impl PreviewShares for Links {
-        async fn live(&self, _service: &str, env: &str, token: &str, followed: bool) -> Option<Share> {
+        async fn live(&self, _service: &str, env: &str, token: &str, followed: bool) -> anyhow::Result<Option<Share>> {
+            anyhow::ensure!(!self.unread.load(Ordering::SeqCst), "its maker couldn't be looked up");
             if env != "pv-abc" || token != "share-1" || self.revoked.load(Ordering::SeqCst) {
-                return None;
+                return Ok(None);
             }
             if followed {
                 self.followed.lock().push(token.into());
             }
-            Some(Share { ends_ms: i64::MAX / 2, notes: true })
+            Ok(Some(Share { ends_ms: i64::MAX / 2, notes: true }))
         }
         async fn note(&self, _service: &str, env: &str, token: &str, body: &[u8]) -> Result<String, (u16, String)> {
             self.posted.lock().push((env.into(), token.into(), String::from_utf8_lossy(body).into()));
@@ -9340,6 +9345,14 @@ async fn a_previews_share_link_lets_its_guest_in_until_it_ends() {
     assert_eq!(r.status(), StatusCode::CREATED);
     assert_eq!(*links.posted.lock(), [("pv-abc".to_string(), "share-1".to_string(), r#"{"name":"Ada","path":"/pricing","note":"Hi"}"#.to_string())]);
     assert_eq!(send("POST", "/__roll/notes", jar, Some("https://evil.example".into()), "{}").await.unwrap().status(), StatusCode::FORBIDDEN, "from the preview's own pages only");
+    // Whether it still works couldn't be read: try again, by the link and by its cookie, and in
+    // again once it can be.
+    links.unread.store(true, Ordering::SeqCst);
+    for (path, jar) in [("/pricing", jar), ("/pricing?roll_share=share-1", None)] {
+        assert_eq!(send("GET", path, jar, None, "").await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+    }
+    links.unread.store(false, Ordering::SeqCst);
+    assert_eq!(send("GET", "/pricing", jar, None, "").await.unwrap().status(), StatusCode::OK);
     // Revoked: out at the next request.
     links.revoked.store(true, Ordering::SeqCst);
     assert_eq!(send("GET", "/pricing", jar, None, "").await.unwrap().status(), StatusCode::UNAUTHORIZED);

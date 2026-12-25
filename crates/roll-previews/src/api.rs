@@ -254,6 +254,7 @@ impl IntoResponse for Error {
             Error::Conflict(_) | Error::RulesUnread { .. } => StatusCode::CONFLICT,
             Error::Forbidden(_) | Error::ApprovalRequired(_) => StatusCode::FORBIDDEN,
             Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
+            Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let mut answer = json!({ "error": self.to_string() });
@@ -2852,7 +2853,8 @@ async fn unsubscribe(AxState(e): S, Query(q): Query<UnsubscribeQuery>) -> Respon
 }
 
 /// A deploy hook fired: 202 `{rebuilt: [preview ids], coalesced}`; anything but a live hook is
-/// a 404. The body is ignored (a CMS sends its own payload).
+/// a 404, and a 503 (nothing done) when whether its maker still may couldn't be read. The body is
+/// ignored (a CMS sends its own payload).
 async fn run_hook(AxState(e): S, Path(secret): Path<String>, req: axum::extract::Request) -> crate::Result<Response> {
     let from = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string());
     let (rebuilt, coalesced) = blocking(e, move |e| e.run_hook(&secret, from.as_deref())).await?;

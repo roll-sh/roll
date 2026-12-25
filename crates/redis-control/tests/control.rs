@@ -15,6 +15,10 @@ struct Env {
 }
 
 async fn env() -> Env {
+    env_with(|_| {}).await
+}
+
+async fn env_with(set: impl FnOnce(&mut RedisConfig)) -> Env {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let i = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -25,6 +29,7 @@ async fn env() -> Env {
     let mut cfg = RedisConfig::local(home);
     cfg.resp_port = resp.port();
     cfg.flush_interval = Duration::from_millis(20);
+    set(&mut cfg);
     let control = Control::new(cfg, objects).await.unwrap();
     let dir: Arc<dyn redis_server::Directory> = control.node.clone();
     tokio::spawn(redis_server::serve_tcp(listener, dir));
@@ -246,4 +251,21 @@ async fn branches_restore_and_replicas() {
     assert!(e.post(&format!("/v1/redis/databases/{bid}/unload"), json!({})).await["unloaded"].as_bool().unwrap());
     let mut b = e.connect(&token(&br)).await;
     assert_eq!(b.cmd(["GET", "v"]).await.unwrap(), Reply::bulk(b"branch"));
+}
+
+/// A node told to let commands reach public addresses only says so to every database it loads,
+/// whichever way the command comes; one that isn't connects.
+#[tokio::test]
+async fn commands_reach_public_addresses_only() {
+    for (public_only, answer) in [(true, "IOERR error or timeout connecting to the client: its host has to be a public address"), (false, "IOERR error or timeout writing to target instance")] {
+        let e = env_with(|c| c.public_only = public_only).await;
+        let db = e.post("/v1/redis/databases", json!({"name": "moving"})).await;
+        let mut c = e.connect(&token(&db)).await;
+        assert_eq!(c.cmd(["SET", "k", "v"]).await.unwrap(), Reply::Ok);
+        // Nothing listens on port 1.
+        let args = ["MIGRATE", "127.0.0.1", "1", "k", "0", "300"];
+        assert_eq!(c.cmd(args).await.unwrap(), Reply::Error(answer.into()));
+        let (_, v) = e.call(reqwest::Method::POST, &format!("/v1/redis/databases/{}/command", db["id"].as_str().unwrap()), Some(json!({ "command": args }))).await;
+        assert_eq!(v["error"], answer, "{v}");
+    }
 }

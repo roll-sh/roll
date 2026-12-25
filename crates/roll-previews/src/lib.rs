@@ -70,6 +70,9 @@ pub enum Error {
     /// Too many at once (roll code's comments a minute, when a person asks a bot): a 429.
     #[error("{0}")]
     TooMany(String),
+    /// Something this needs couldn't be read just now, and nothing was changed: a 503.
+    #[error("{0}")]
+    Unavailable(String),
     /// 403 with roll secrets' code (and a lasting approval's registration): what a person asks
     /// for before saving again (docs/previews.md, "Secrets"). Boxed: the error stays small.
     #[error("{}", .0.why)]

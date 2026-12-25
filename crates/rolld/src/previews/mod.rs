@@ -95,7 +95,7 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
     }
 
     fn may_open(&self, user: &str, session: &str, project: &str) -> bool {
-        self.accounts.session_live(user, session).unwrap_or(false) && self.maker_reaches(user, project)
+        self.accounts.session_live(user, session).unwrap_or(false) && self.maker_reaches(user, project).unwrap_or(false)
     }
 
     fn account(&self, handle: &str) -> anyhow::Result<Option<String>> {
@@ -155,12 +155,15 @@ impl roll_previews::ports::Visitors for AccountsVisitors {
     }
 
     /// A share link's maker: an account that still signs in (not disabled or deleted) and is an
-    /// admin or still has a role that reveals the project's previews.
-    fn maker_reaches(&self, user: &str, project: &str) -> bool {
-        match self.accounts.user(user) {
-            Ok(u) if !u.disabled => u.admin || self.workspace.memberships_of(user).is_ok_and(|m| opens_team_previews(&m, project)),
-            _ => false,
-        }
+    /// admin or still has a role that reveals the project's previews. Only a deleted account or
+    /// what was read says no; a lookup that failed is an error.
+    fn maker_reaches(&self, user: &str, project: &str) -> anyhow::Result<bool> {
+        let u = match self.accounts.user(user) {
+            Ok(u) => u,
+            Err(roll_accounts::Error::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(!u.disabled && (u.admin || opens_team_previews(&self.workspace.memberships_of(user)?, project)))
     }
 }
 
@@ -218,6 +221,48 @@ mod team_access_tests {
         // Whose visit wakes a preview asleep for a spent budget: who can write it.
         let writes = |ms: Vec<Membership>| super::writes_previews(&ms, "prj_a");
         assert!(!writes(m(Role::Viewer, None)) && writes(m(Role::Developer, None)) && writes(m(Role::Admin, None)) && !super::writes_previews(&m(Role::Owner, None), "prj_b"));
+    }
+
+    /// Whether somebody who made a share link may still open the project: no only where roll's
+    /// accounts or the project's members say so (no such account, a disabled one, no role), since
+    /// a no ends the link for good. What couldn't be read, either of them, is an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_makers_lookup_that_failed_isnt_a_no() {
+        use roll_previews::ports::Visitors;
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join(format!("{name}.db"))), name).unwrap();
+        let config = roll_accounts::Config {
+            api_url: "http://api.example.com".into(),
+            web_url: "http://roll.example.com".into(),
+            mail: roll_accounts::MailConfig::Off,
+            github: None,
+            google: None,
+            secret_key: None,
+            open: false,
+            sso_allow_private: false,
+        };
+        let db = open("accounts");
+        let accounts = std::sync::Arc::new(roll_accounts::Accounts::new(db.clone(), config, None).await.unwrap());
+        let (_, invite, _) = accounts.invite("operator", "dev@example.com", false, None).unwrap();
+        let mail = accounts.email_start("chal-test", "dev@example.com", Some(&invite), None, None).unwrap().unwrap();
+        let (user, _) = accounts.email_verify("chal-test", mail.subject.split(' ').next().unwrap()).unwrap();
+        let members = open("workspace");
+        let workspace = std::sync::Arc::new(roll_workspace::Workspace::new(members.clone()).unwrap());
+        let project = workspace.create(&user, "shop", "", None).unwrap().id;
+        let who = super::AccountsVisitors { accounts: accounts.clone(), workspace };
+        assert!(who.maker_reaches(&user, &project).unwrap());
+        assert!(!who.maker_reaches(&user, "prj_elsewhere").unwrap() && !who.maker_reaches("usr_gone", &project).unwrap());
+        accounts.update_user(&user, None, Some(true)).unwrap();
+        assert!(!who.maker_reaches(&user, &project).unwrap(), "a disabled account");
+        accounts.update_user(&user, None, Some(false)).unwrap();
+        // The members' tables away, then the accounts': neither is an answer about them.
+        let rename = |db: &code_sql::Db, from: &str, to: &str| db.write::<_, code_sql::Error>(|c| c.execute(&format!("ALTER TABLE {from} RENAME TO {to}"), ())).unwrap();
+        rename(&members, "members", "members_away");
+        assert!(who.maker_reaches(&user, &project).is_err());
+        rename(&members, "members_away", "members");
+        assert!(who.maker_reaches(&user, &project).unwrap());
+        rename(&db, "users", "users_away");
+        assert!(who.maker_reaches(&user, &project).is_err() && !who.may_open(&user, "ses_1", &project));
     }
 
     /// A tenant's `@ops-alice` reaches nobody who isn't the project's: roll's admin with no role in

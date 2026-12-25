@@ -130,6 +130,10 @@ pub fn replicaof(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if master.as_ref().is_some_and(|m| m.host.eq_ignore_ascii_case(&host) && m.port as i64 == port) {
         return Ok(R::status("OK Already connected to specified master"));
     }
+    // A name is only looked up when the link connects, which checks what it resolves to.
+    if host.parse::<std::net::IpAddr>().is_ok_and(|ip| !cx.eng.cfg.may_connect(ip)) {
+        return Err(Error::new("ERR the primary's host has to be a public address"));
+    }
     // Redis' disconnectAllBlockedClients: blocked commands end, their clients close.
     cx.eng.unblock_all_for_role_change();
     cx.eng.server_actions.push(ServerAction::ReplicaOf { host, port: port as u16 });
