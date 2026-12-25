@@ -1041,161 +1041,161 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
         // takes lets in what changed its relations.
         let again = Cell::new(false);
         let r = loop {
-        again.set(false);
-        let resynced = (caller.path_stale() || caller.names_stale()).then(|| caller.resynced());
-        let ctx = resynced.as_ref().unwrap_or(caller);
-        let text = crate::sql::parse::stmt_text(&f.body, raw)
-            .trim_end_matches(';')
-            .to_string();
-        // Where the statement starts in the body: positions in it are the body's.
-        let off = crate::sql::parse::stmt_offset(&f.body, raw);
-        let at = crate::error::SqlFnAt::Statement(i + 1);
-        let final_stmt = i + 1 == stmts.len();
-        let r = ctx.sess.framed(sql_fn_frame(f, at), |_| {
-            let r = (|| -> Result<Option<Vec<Row>>> {
-                let _frame = crate::stack::FnFrame::enter(crate::stack::PG_SQL_FN_FRAME)?;
-                let ctas = crate::sql::binder::ast::select_into_as_ctas(node);
-                match ctas.as_ref().unwrap_or(node).node.as_ref() {
-                    Some(
-                        NodeEnum::SelectStmt(_)
-                        | NodeEnum::InsertStmt(_)
-                        | NodeEnum::UpdateStmt(_)
-                        | NodeEnum::DeleteStmt(_)
-                        | NodeEnum::MergeStmt(_),
-                    ) => {
-                        let one = Function {
-                            body: text.clone(),
-                            ..f.clone()
-                        };
-                        let bind = |custom: bool| {
-                            let mut b = Binder::new(ctx, Vec::new());
-                            b.sql_fn_statement = true;
-                            // A custom plan: the arguments are constants, folded while
-                            // planning (and while inlining the calls over them).
-                            b.fold_args = custom;
-                            let (plan, cols) =
-                                crate::sql::scs::quietly(|| b.bind_sql_fn_statement(&one, &consts))?;
-                            let rtes = b.hidden_rtes;
-                            Ok((b, plan, cols, rtes))
-                        };
-                        let (mut b, plan, cols) = sql_fn_planned(ctx, f, i, &args, bind)?;
-                        b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
-                        if !crate::sql::binder::perms::lock(&b.perms, ctx)? {
-                            again.set(true);
-                            return Ok(None);
-                        }
-                        // check_sql_fn_retval, as the function's statements are planned.
-                        if final_stmt {
-                            crate::sql::binder::check_sql_retval(
-                                &b.cat,
-                                &ctx.search_path,
-                                f,
-                                Some(&cols),
-                            )?;
-                        }
-                        if f.volatility != 'v' && let Some(tag) = b.perms.not_read_only() {
-                            return Err(crate::session::cmdtag::not_allowed(tag));
-                        }
-                        crate::sql::binder::perms::check(&b.perms, ctx)?;
-                        let run = || {
-                            ctx.with_outer(Rc::new(args.clone()), || collect(&plan, ctx, None))
-                        };
-                        // auto_explain.log_nested_statements: the statement's own executor
-                        // run (an inlined call has none).
-                        let ae = if crate::log::logs_nested() {
-                            crate::ext::auto_explain::start(&ctx.sess.settings.borrow(), true)
-                        } else {
-                            None
-                        };
-                        let ae_instr = ae.as_ref().filter(|a| a.opts.analyze).map(|_| {
-                            let i = Rc::new(crate::exec::Instr::default());
-                            (ctx.instr.replace(Some(i.clone())), i)
-                        });
-                        // Each statement of a volatile function is a command of its own.
-                        let started = std::time::Instant::now();
-                        let rows = ctx.temp_cleanup.statement(|| {
-                            if f.volatility == 'v' {
-                                ctx.routine_command(|| ctx.new_statement(run))
+            again.set(false);
+            let resynced = (caller.path_stale() || caller.names_stale()).then(|| caller.resynced());
+            let ctx = resynced.as_ref().unwrap_or(caller);
+            let text = crate::sql::parse::stmt_text(&f.body, raw)
+                .trim_end_matches(';')
+                .to_string();
+            // Where the statement starts in the body: positions in it are the body's.
+            let off = crate::sql::parse::stmt_offset(&f.body, raw);
+            let at = crate::error::SqlFnAt::Statement(i + 1);
+            let final_stmt = i + 1 == stmts.len();
+            let r = ctx.sess.framed(sql_fn_frame(f, at), |_| {
+                let r = (|| -> Result<Option<Vec<Row>>> {
+                    let _frame = crate::stack::FnFrame::enter(crate::stack::PG_SQL_FN_FRAME)?;
+                    let ctas = crate::sql::binder::ast::select_into_as_ctas(node);
+                    match ctas.as_ref().unwrap_or(node).node.as_ref() {
+                        Some(
+                            NodeEnum::SelectStmt(_)
+                            | NodeEnum::InsertStmt(_)
+                            | NodeEnum::UpdateStmt(_)
+                            | NodeEnum::DeleteStmt(_)
+                            | NodeEnum::MergeStmt(_),
+                        ) => {
+                            let one = Function {
+                                body: text.clone(),
+                                ..f.clone()
+                            };
+                            let bind = |custom: bool| {
+                                let mut b = Binder::new(ctx, Vec::new());
+                                b.sql_fn_statement = true;
+                                // A custom plan: the arguments are constants, folded while
+                                // planning (and while inlining the calls over them).
+                                b.fold_args = custom;
+                                let (plan, cols) =
+                                    crate::sql::scs::quietly(|| b.bind_sql_fn_statement(&one, &consts))?;
+                                let rtes = b.hidden_rtes;
+                                Ok((b, plan, cols, rtes))
+                            };
+                            let (mut b, plan, cols) = sql_fn_planned(ctx, f, i, &args, bind)?;
+                            b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
+                            if !crate::sql::binder::perms::lock(&b.perms, ctx)? {
+                                again.set(true);
+                                return Ok(None);
+                            }
+                            // check_sql_fn_retval, as the function's statements are planned.
+                            if final_stmt {
+                                crate::sql::binder::check_sql_retval(
+                                    &b.cat,
+                                    &ctx.search_path,
+                                    f,
+                                    Some(&cols),
+                                )?;
+                            }
+                            if f.volatility != 'v' && let Some(tag) = b.perms.not_read_only() {
+                                return Err(crate::session::cmdtag::not_allowed(tag));
+                            }
+                            crate::sql::binder::perms::check(&b.perms, ctx)?;
+                            let run = || {
+                                ctx.with_outer(Rc::new(args.clone()), || collect(&plan, ctx, None))
+                            };
+                            // auto_explain.log_nested_statements: the statement's own executor
+                            // run (an inlined call has none).
+                            let ae = if crate::log::logs_nested() {
+                                crate::ext::auto_explain::start(&ctx.sess.settings.borrow(), true)
                             } else {
-                                ctx.statement(run)
+                                None
+                            };
+                            let ae_instr = ae.as_ref().filter(|a| a.opts.analyze).map(|_| {
+                                let i = Rc::new(crate::exec::Instr::default());
+                                (ctx.instr.replace(Some(i.clone())), i)
+                            });
+                            // Each statement of a volatile function is a command of its own.
+                            let started = std::time::Instant::now();
+                            let rows = ctx.temp_cleanup.statement(|| {
+                                if f.volatility == 'v' {
+                                    ctx.routine_command(|| ctx.new_statement(run))
+                                } else {
+                                    ctx.statement(run)
+                                }
+                            });
+                            let instr = ae_instr.map(|(outer, i)| {
+                                *ctx.instr.borrow_mut() = outer;
+                                i
+                            });
+                            let rows = rows?;
+                            if let Some(a) = &ae {
+                                sql_fn_explain(ctx, f, a, &plan, b.hidden_rtes, &args, instr.as_deref(), started);
                             }
-                        });
-                        let instr = ae_instr.map(|(outer, i)| {
-                            *ctx.instr.borrow_mut() = outer;
-                            i
-                        });
-                        let rows = rows?;
-                        if let Some(a) = &ae {
-                            sql_fn_explain(ctx, f, a, &plan, b.hidden_rtes, &args, instr.as_deref(), started);
+                            sql_fn_pgss(ctx, f, &text, rows.len() as u64, started);
+                            if final_stmt {
+                                last = (rows, cols);
+                                return sql_result(ctx, f, std::mem::take(&mut last)).map(Some);
+                            }
                         }
-                        sql_fn_pgss(ctx, f, &text, rows.len() as u64, started);
-                        if final_stmt {
-                            last = (rows, cols);
-                            return sql_result(ctx, f, std::mem::take(&mut last)).map(Some);
+                        Some(NodeEnum::TransactionStmt(t)) => {
+                            let tag = crate::session::ddl::transaction_tag(t);
+                            return Err(Error::new(
+                                code::FEATURE_NOT_SUPPORTED,
+                                format!("{tag} is not allowed in an SQL function"),
+                            ));
                         }
-                    }
-                    Some(NodeEnum::TransactionStmt(t)) => {
-                        let tag = crate::session::ddl::transaction_tag(t);
-                        return Err(Error::new(
-                            code::FEATURE_NOT_SUPPORTED,
-                            format!("{tag} is not allowed in an SQL function"),
-                        ));
-                    }
-                    // (init_execution_state, once the statement is planned.)
-                    Some(n) if f.volatility != 'v' && !client_copy(n) => {
-                        return Err(crate::session::cmdtag::not_allowed(&crate::session::cmdtag::command_tag(n)));
-                    }
-                    Some(NodeEnum::DoStmt(d)) => run_do(ctx, &do_body(d)?, true)?,
-                    Some(NodeEnum::CallStmt(c)) => sql_fn_call(ctx, f, c, &consts, &args)?,
-                    // DECLARE: its query reads the arguments as parameters.
-                    Some(n @ NodeEnum::DeclareCursorStmt(_)) => {
-                        let params: Vec<(Value, DataType)> = args
-                            .iter()
-                            .cloned()
-                            .zip(f.args.iter().map(|a| a.1.clone()))
-                            .collect();
-                        if let Some(r) =
-                            crate::session::cursor::spi_cursor_stmt(ctx, n, &f.body, &params)
-                        {
-                            r?;
+                        // (init_execution_state, once the statement is planned.)
+                        Some(n) if f.volatility != 'v' && !client_copy(n) => {
+                            return Err(crate::session::cmdtag::not_allowed(&crate::session::cmdtag::command_tag(n)));
                         }
-                    }
-                    // SHOW: the setting is read (its row goes nowhere in a procedure).
-                    Some(NodeEnum::VariableShowStmt(v)) => {
-                        let started = std::time::Instant::now();
-                        ctx.sess.settings.borrow().show(&v.name)?;
-                        sql_fn_pgss(ctx, f, &text, 0, started);
-                    }
-                    Some(n) => {
-                        let started = std::time::Instant::now();
-                        crate::session::ddl::run_nested(|| {
-                            // PreventInTransactionBlock (VACUUM, not ANALYZE alone).
-                            if let NodeEnum::VacuumStmt(v) = n
-                                && v.is_vacuumcmd
+                        Some(NodeEnum::DoStmt(d)) => run_do(ctx, &do_body(d)?, true)?,
+                        Some(NodeEnum::CallStmt(c)) => sql_fn_call(ctx, f, c, &consts, &args)?,
+                        // DECLARE: its query reads the arguments as parameters.
+                        Some(n @ NodeEnum::DeclareCursorStmt(_)) => {
+                            let params: Vec<(Value, DataType)> = args
+                                .iter()
+                                .cloned()
+                                .zip(f.args.iter().map(|a| a.1.clone()))
+                                .collect();
+                            if let Some(r) =
+                                crate::session::cursor::spi_cursor_stmt(ctx, n, &f.body, &params)
                             {
-                                crate::session::ddl::prevent_in_block("VACUUM")?;
+                                r?;
                             }
-                            crate::session::ddl::execute(ctx, n, &text)
-                        })?;
-                        sql_fn_pgss(ctx, f, &text, 0, started);
+                        }
+                        // SHOW: the setting is read (its row goes nowhere in a procedure).
+                        Some(NodeEnum::VariableShowStmt(v)) => {
+                            let started = std::time::Instant::now();
+                            ctx.sess.settings.borrow().show(&v.name)?;
+                            sql_fn_pgss(ctx, f, &text, 0, started);
+                        }
+                        Some(n) => {
+                            let started = std::time::Instant::now();
+                            crate::session::ddl::run_nested(|| {
+                                // PreventInTransactionBlock (VACUUM, not ANALYZE alone).
+                                if let NodeEnum::VacuumStmt(v) = n
+                                    && v.is_vacuumcmd
+                                {
+                                    crate::session::ddl::prevent_in_block("VACUUM")?;
+                                }
+                                crate::session::ddl::execute(ctx, n, &text)
+                            })?;
+                            sql_fn_pgss(ctx, f, &text, 0, started);
+                        }
+                        None => {}
                     }
-                    None => {}
-                }
-                Ok(None)
-            })();
-            r.map_err(|mut e| {
-                if !e.stacked {
-                    e.position = e.position.map(|p| p + off as u32);
-                }
-                e
-            })
-        });
-        if let Some(c) = &resynced {
-            caller.notices.borrow_mut().extend(c.notices.borrow_mut().drain(..));
-        }
-        if !again.get() {
-            break r;
-        }
+                    Ok(None)
+                })();
+                r.map_err(|mut e| {
+                    if !e.stacked {
+                        e.position = e.position.map(|p| p + off as u32);
+                    }
+                    e
+                })
+            });
+            if let Some(c) = &resynced {
+                caller.notices.borrow_mut().extend(c.notices.borrow_mut().drain(..));
+            }
+            if !again.get() {
+                break r;
+            }
         };
         if let Some(rows) = r? {
             result = Some(rows);
