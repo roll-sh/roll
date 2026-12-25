@@ -848,9 +848,6 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             let need = nd::add(need.map(<[bool]>::to_vec), nd::keys(keys));
             let mut presorted = super::pghash::presorted_keys(plan, ctx).min(keys.len());
             let sorted = presorted > 0 && comes_sorted(input, ctx);
-            if sorted {
-                super::widths::expect(input, "an Incremental Sort's input", keys[..presorted].to_vec(), &[], ctx);
-            }
             let node = open_need(input, need.clone(), ctx)?;
             // (As `sorted_for`: all of it sorted, not each run of what isn't in runs.)
             if presorted > 0 && !sorted && !comes_by(&node, &keys[..presorted], ctx) {
@@ -880,8 +877,12 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             limit,
             offset,
             with_ties,
+            sorted,
         } => Box::new(LimitNode {
             input: {
+                if *sorted {
+                    super::widths::still_sorted(input, ctx);
+                }
                 // (A grouping right below runs in the form the LIMIT's plan has of it.)
                 {
                     let mut q = input;
@@ -2436,15 +2437,13 @@ fn sys_kernel(f: &Expr) -> Option<SysKernel> {
 }
 
 /// Whether row `r` passes `f`, the filter (through `kernel`, its compiled form, as far as
-/// it tells: the rest is evaluated after a compiled part that isn't false, as `eval` of the
-/// conjunction would).
+/// it tells: the rest is evaluated after a compiled part that is true, `eval_bool`).
 fn sys_passes(kernel: Option<&SysKernel>, f: &Expr, r: &Row, ctx: &ExecCtx) -> Result<bool> {
     let Some(k) = kernel else { return eval_bool(f, r, ctx) };
     match (k.kernel.truth(r), &k.rest) {
         (None, _) => eval_bool(f, r, ctx),
-        (Some(Some(false)), _) => Ok(false),
-        (Some(t), None) => Ok(t == Some(true)),
-        (Some(t), Some(rest)) => Ok(eval_bool(rest, r, ctx)? && t == Some(true)),
+        (Some(Some(true)), Some(rest)) => eval_bool(rest, r, ctx),
+        (Some(t), _) => Ok(t == Some(true)),
     }
 }
 
@@ -5483,48 +5482,12 @@ impl Node for PrefixNode {
     }
 }
 
-/// `input`, which the plan reads in the order of `keys` with no sort: a build with assertions
-/// checks that its rows come so, as `keys` compare them.
-pub(super) fn in_order(input: BoxNode, keys: &[SortKey]) -> BoxNode {
-    #[cfg(debug_assertions)]
-    let input = Box::new(InOrder { input, keys: keys.to_vec(), last: None });
-    #[cfg(not(debug_assertions))]
-    let _ = keys;
-    input
-}
-
-#[cfg(debug_assertions)]
-struct InOrder {
-    input: BoxNode,
-    keys: Vec<SortKey>,
-    last: Option<Vec<Value>>,
-}
-
-#[cfg(debug_assertions)]
-impl Node for InOrder {
-    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
-        let Some(r) = self.input.next(ctx)? else { return Ok(None) };
-        let vals = self.keys.iter().map(|k| eval(&k.expr, &r, ctx)).collect::<Result<Vec<_>>>()?;
-        if let Some(last) = &self.last {
-            for ((a, b), k) in last.iter().zip(&vals).zip(&self.keys) {
-                let o = compare_values(a, b, k, ctx)?;
-                assert!(o != Ordering::Greater, "rows read as ordered by {:?} aren't: {a:?} before {b:?}", k.expr);
-                if o == Ordering::Less {
-                    break;
-                }
-            }
-        }
-        self.last = Some(vals);
-        Ok(Some(r))
-    }
-}
-
 /// `input`'s rows, sorted on its first `presorted` keys already, sorted on `keys` as an
 /// Incremental Sort sorts them (`IncrSortNode`), not counted for EXPLAIN ANALYZE: a window's
 /// past work_mem (`window::Chain`).
 pub(super) fn incremental_sort(input: BoxNode, keys: Vec<SortKey>, presorted: usize) -> BoxNode {
     Box::new(IncrSortNode {
-        input: in_order(input, &keys[..presorted]),
+        input: super::widths::in_order(input, "an Incremental Sort's input", &keys[..presorted]),
         keys,
         presorted,
         key: 0,
@@ -5639,7 +5602,7 @@ impl SortNode {
             })
         });
         Box::new(IncrSortNode {
-            input: in_order(self.input.expect("a sort not yet run"), &self.keys[..self.presorted]),
+            input: super::widths::in_order(self.input.expect("a sort not yet run"), "an Incremental Sort's input", &self.keys[..self.presorted]),
             keys: self.keys,
             presorted: self.presorted,
             key: self.key,
@@ -6968,7 +6931,7 @@ impl SortedSetOpNode {
     /// (`presorted`), else sorted (`sorted`).
     fn input(&self, plan: &Arc<Plan>, presorted: bool, ctx: &ExecCtx) -> Result<BoxNode> {
         match presorted {
-            true => Ok(in_order(open(plan, ctx)?, &self.keys)),
+            true => Ok(super::widths::in_order(open(plan, ctx)?, "a set operation's input", &self.keys)),
             false => self.sorted(plan, ctx),
         }
     }

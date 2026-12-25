@@ -11,7 +11,8 @@
 //! And rows come in the order their reader counts on, or their node claims. A merge join ends at
 //! the first outer row past the inner side's last, and an Incremental Sort sorts within runs: an
 //! input the planner took for sorted that isn't lost rows (a grouping planned sorted and run
-//! hashed). A reader notes the order it needs (`expect`) before it opens its input.
+//! hashed). A reader notes the order it needs (`expect`) before it opens its input, or reads that through
+//! `in_order`, which takes every row as values, however the input would hand them up.
 
 use super::*;
 use crate::sql::plan::SortKey;
@@ -41,12 +42,177 @@ pub struct Order {
     last: Option<Vec<Value>>,
 }
 
+/// Whose order it is that a LIMIT over a join counts on (`still_sorted`).
+const LIMIT: &str = "a LIMIT over a join";
+
 /// The rows of `plan`, opened next, must come sorted by `keys` (their values compared as
 /// `norms` make them).
 pub(super) fn expect(plan: &Arc<Plan>, whose: &'static str, keys: Vec<SortKey>, norms: &[pipe::Norm], ctx: &ExecCtx) {
     if cfg!(debug_assertions) && !keys.is_empty() {
         let order = Order { whose, keys, norms: norms.to_vec(), last: None };
         ctx.expected.borrow_mut().insert(Arc::as_ptr(plan) as usize, order);
+    }
+}
+
+/// `input`, whose rows its reader takes for sorted by `keys` with no sort: checked builds test each.
+pub(super) fn in_order(input: BoxNode, whose: &'static str, keys: &[SortKey]) -> BoxNode {
+    if !cfg!(debug_assertions) || keys.is_empty() {
+        return input;
+    }
+    Box::new(InOrder { input, order: Order { whose, keys: keys.to_vec(), norms: Vec::new(), last: None } })
+}
+
+struct InOrder {
+    input: BoxNode,
+    order: Order,
+}
+
+impl Node for InOrder {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let r = self.input.next(ctx)?;
+        if let Some(r) = &r {
+            self.order.check(r, None, ctx)?;
+        }
+        Ok(r)
+    }
+}
+
+/// Checked builds: `p`'s rows can come sorted by their column `c`, as far as its joins go: a hash join has
+/// no order, a nested loop its outer side's, so a column of the inner side only where a clause equates it
+/// with one of the outer's. Stops at the first node where that isn't told by the plan alone.
+#[track_caller]
+fn may_order(p: &Plan, c: usize) {
+    use crate::sql::plan::{Access, JoinMethod};
+    let equal = |e: &Expr, is: &mut dyn FnMut(&Expr, &Expr)| {
+        e.walk(&mut |x| {
+            if let Expr::Call(d, args, _) = x
+                && d.name == "="
+                && let [a, b] = &args[..]
+            {
+                is(a, b);
+                is(b, a);
+            }
+        })
+    };
+    match p {
+        Plan::Project { input, exprs } => {
+            if let Some(Expr::Col(c, _)) = exprs.get(c) {
+                may_order(input, *c);
+            }
+        }
+        Plan::Filter { input, .. } | Plan::Barrier { input, .. } => may_order(input, c),
+        Plan::Join { left, right, cond, hash, params, nleft, meta, .. } => {
+            assert!(meta.method != Some(JoinMethod::Hash), "a hash join taken for one in an order: {p:?}");
+            if meta.method != Some(JoinMethod::NestLoop) {
+                return;
+            }
+            if c < *nleft {
+                return may_order(left, c);
+            }
+            // The outer side's columns the inner one equals.
+            let mut outer = Vec::new();
+            let mut known = true;
+            for (l, r) in hash.iter().flat_map(|(l, r)| l.iter().zip(r)) {
+                if let (Expr::Col(l, _), Expr::Col(r, _)) = (l, r)
+                    && r + nleft == c
+                {
+                    outer.push(*l);
+                }
+            }
+            if let Some(e) = cond {
+                equal(e, &mut |a, b| match (a, b) {
+                    (Expr::Col(a, _), Expr::Col(b, _)) if *a == c && b < nleft => outer.push(*b),
+                    (Expr::Col(a, _), b) if *a == c && b.columns().is_empty() => known = false,
+                    _ => {}
+                });
+            }
+            // (One it is passed, or a constant, in a scan's own clauses: not followed into other nodes.)
+            let (mut q, mut at) = (&**right, c - nleft);
+            loop {
+                match q {
+                    Plan::Project { input, exprs } if matches!(exprs.get(at), Some(Expr::Col(..))) => {
+                        if let Expr::Col(i, _) = &exprs[at] {
+                            at = *i;
+                        }
+                        q = input;
+                    }
+                    Plan::Scan(s) => {
+                        let mut es: Vec<&Expr> = s.filter.iter().collect();
+                        if let Some((_, b)) = &s.index {
+                            known &= b.eq.is_empty();
+                        }
+                        match &s.access {
+                            Access::Index { quals, .. } => es.extend(quals.iter().map(|q| &q.expr)),
+                            Access::Unplanned | Access::Seq => {}
+                            _ => known = false,
+                        }
+                        for e in es {
+                            equal(e, &mut |a, b| {
+                                if matches!(a, Expr::Col(a, _) if *a == at) && b.columns().is_empty() {
+                                    match b {
+                                        Expr::Outer(1, k, _) if matches!(params.get(*k), Some(Expr::Col(..))) => {
+                                            if let Some(Expr::Col(l, _)) = params.get(*k) {
+                                                outer.push(*l);
+                                            }
+                                        }
+                                        _ => known = false,
+                                    }
+                                }
+                            });
+                        }
+                        break;
+                    }
+                    _ => {
+                        known = params.is_empty() && !matches!(q, Plan::Join { .. });
+                        break;
+                    }
+                }
+            }
+            match outer.first() {
+                Some(l) => may_order(left, *l),
+                None => assert!(!known, "column {c} of a nested loop's inner side taken for its order: {p:?}"),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Checked builds: something below a LIMIT whose query has an ORDER BY makes that order (`input`: the
+/// LIMIT's). Planning a level leaves out a Sort over a join or a scan that comes in its order, and may
+/// plan it again: a plan that lost the Sort then keeps other rows, by luck perhaps the right ones.
+#[track_caller]
+pub(super) fn still_sorted(input: &Arc<Plan>, ctx: &ExecCtx) {
+    use crate::sql::plan::Access;
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let mut p = input;
+    loop {
+        p = match &**p {
+            Plan::Project { input, .. }
+            | Plan::Filter { input, .. }
+            | Plan::LockRows { input, .. }
+            | Plan::ProjectSet { input, .. }
+            | Plan::Barrier { input, .. }
+            | Plan::Context { input, .. } => input,
+            Plan::With { body, .. } => body,
+            Plan::Join { meta, .. } => {
+                let keys = meta.sort_left_out.clone();
+                assert!(!keys.is_empty(), "a LIMIT's ORDER BY is lost over a join: {p:?}");
+                for k in &keys {
+                    if let Expr::Col(c, _) = &k.expr {
+                        may_order(p, *c);
+                    }
+                }
+                return expect(p, LIMIT, keys, &[], ctx);
+            }
+            Plan::Scan(s) => {
+                assert!(matches!(s.access, Access::Index { ordered: true, .. }) || s.index.is_some() || s.fdw.is_some(), "a LIMIT's ORDER BY is lost over a scan: {p:?}");
+                return;
+            }
+            // (A Sort, or what comes in an order of its own: a Merge Append, a grouping, a window.)
+            _ => return,
+        };
     }
 }
 
@@ -149,7 +315,7 @@ fn columns_as_named(plan: &Arc<Plan>, ctx: &ExecCtx) {
 
 impl Order {
     #[track_caller]
-    fn check(&mut self, row: &Row, plan: &Plan, ctx: &ExecCtx) -> Result<()> {
+    fn check(&mut self, row: &Row, plan: Option<&Plan>, ctx: &ExecCtx) -> Result<()> {
         let vals = self.keys.iter().enumerate().map(|(i, k)| {
             let v = eval(&k.expr, row, ctx)?;
             Ok(self.norms.get(i).map_or(v.clone(), |n| pipe::norm(v, *n)))
@@ -160,7 +326,7 @@ impl Order {
                 match nodes::compare_values(&last[i], &vals[i], k, ctx)? {
                     Ordering::Less => break,
                     Ordering::Equal => {}
-                    Ordering::Greater => panic!("{}: {vals:?} after {last:?}, not sorted by {:?}: {plan:?}", self.whose, self.keys),
+                    Ordering::Greater => panic!("{}: {vals:?} after {last:?}, not sorted by {:?}{}", self.whose, self.keys, plan.map_or(String::new(), |p| format!(": {p:?}"))),
                 }
             }
         }
@@ -182,7 +348,15 @@ impl Width {
         if cfg!(debug_assertions) {
             columns_as_named(plan, ctx);
         }
-        let orders = ctx.expected.borrow().get(&(Arc::as_ptr(plan) as usize)).cloned().into_iter().collect();
+        let mut orders: Vec<Order> = ctx.expected.borrow().get(&(Arc::as_ptr(plan) as usize)).cloned().into_iter().collect();
+        // (A LIMIT reads no key: one nothing above reads may be NULL.)
+        if let Some(n) = &need {
+            for o in orders.iter_mut().filter(|o| o.whose == LIMIT) {
+                let read = o.keys.iter().take_while(|k| k.expr.columns().iter().all(|c| n.get(*c).copied().unwrap_or(false))).count();
+                o.keys.truncate(read);
+            }
+            orders.retain(|o| !o.keys.is_empty());
+        }
         Box::new(Width { inner: node, width: crate::sql::binder::plan_width(plan), extra: 0, plan: plan.clone(), orders, claims: true, need })
     }
 
@@ -220,7 +394,7 @@ impl Width {
     #[track_caller]
     fn ordered(&mut self, r: &Row, ctx: &ExecCtx) -> Result<()> {
         self.check(r.len());
-        self.orders.iter_mut().try_for_each(|o| o.check(r, &self.plan, ctx))
+        self.orders.iter_mut().try_for_each(|o| o.check(r, Some(&self.plan), ctx))
     }
 
     fn again(&mut self) {

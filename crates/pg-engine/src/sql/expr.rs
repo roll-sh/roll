@@ -1947,7 +1947,22 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
     }
 }
 
+/// Whether a row passes the quals `e`: conjunct by conjunct up to the first that isn't true. A NULL ends
+/// it as false does, and what follows isn't evaluated (ExecQual), as it is of an AND's value.
 pub fn eval_bool(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<bool> {
+    if let Expr::And(quals) = e {
+        for q in quals {
+            if !eval_bool(q, row, ctx)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    Ok(truthy(&eval(e, row, ctx)?) == Some(true))
+}
+
+/// Whether the value of `e` is true, a FILTER's: one expression, no list of quals.
+pub fn eval_true(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<bool> {
     Ok(truthy(&eval(e, row, ctx)?) == Some(true))
 }
 

@@ -1051,12 +1051,14 @@ fn exists_join(
                 limit: None,
                 offset: None,
                 with_ties: None,
+                sorted: _,
             } => p = input,
             Plan::Limit {
                 input,
                 limit: Some(l),
                 offset: None,
                 with_ties: None,
+                sorted: _,
             } if {
                 // (Through the coercion to bigint of `LIMIT NULL`.)
                 let mut c = l;
@@ -1620,7 +1622,8 @@ fn params_in_place(p: &Plan, params: &[Expr]) -> Option<Plan> {
                 .map(|k| Some(SortKey { expr: fix(&k.expr)?, ..k.clone() }))
                 .collect::<Option<_>>()?,
         },
-        Plan::Limit { input, limit, offset, with_ties: None } => Plan::Limit {
+        Plan::Limit { input, limit, offset, with_ties: None, sorted } => Plan::Limit {
+            sorted: *sorted,
             input: Arc::new(params_in_place(input, params)?),
             limit: match limit {
                 Some(e) => Some(fix(e)?),

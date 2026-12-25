@@ -42245,6 +42245,13 @@ From its review (cand/a365-28c):
 - **`SELECT y FROM (SELECT y FROM (SELECT .. JOIN .. ORDER BY 1 LIMIT 2) x) l` gave 1, 1 for 0, 0** (old, default settings): x is planned with l
   and again with the query l is pulled up into, the second time without the Sort the first had left out for an index's order. The
   join keeps the keys (`JoinMeta::sort_left_out`), `sorts_again` puts the Sort back first. 3,000 nested orders and 2,400 random ones as 18.6.
+  Since cand/a365-33 anywhere in the level (under a WITH, four finds of the farm: `left_out` at the start of `plan_level_ordered`), and a checked
+  build stops a LIMIT whose query has an ORDER BY (`Plan::Limit::sorted`) when nothing below makes an order, or a join is
+  taken for ordered by its inner side (`widths::still_sorted`, `may_order`), whatever the data.
+  Never planning such a level by itself would end the family: tried (`~/.cache/a365/33-plan-once.patch`), 3 of 913 goldens change, all
+  plan shape: the passes for IN / EXISTS (`pull_up_semi_trees`) and constant sub-selects (`pull_up_consts`) look at planned levels only.
+- **Quals went on after a NULL** (cand/a365-33): `u < $1 AND 1 / (id - id) = 1` with $1 NULL failed where 18.6 has no rows. `eval_bool` ends at the
+  first conjunct that isn't true (ExecQual); a FILTER is one expression and doesn't (`eval_true`).
 - Golden cases for the mutants of the Incremental Sort and of the semi join's unseen side; `movable` alone makes no difference any more
   (`inline_phvs_by` covers it; 9,000 aimed queries).
 Open: a statement whose values are all of the queries around plans a Memoize where 18.6 has a Materialize (rows right);
@@ -42323,6 +42330,11 @@ Tests: golden `a365_ctid_kept`, `big_tables` `alters_without_a_rewrite_keep_the_
 UPDATE and CURRENT OF find rows by key, not ctid; the last two are in the golden with MERGE.
 `tools/full-suite.sh` runs `tools/random-joins.py` on each head: 5,000 queries, new seeds, about two minutes. What
 differs is in the result's first line and `random-joins.tsv`. It reverts nothing: a new seed finds old bugs too.
+A query whose answer 18.6 gives itself under another plan is listed as "also" and not counted. The list is still
+to be read: a difference of ours can be there too (18.6 raises an error only under the other plan).
+**18.6 is wrong here, don't follow it** (random joins 1798217662 query 308; right in 18.7): `SELECT r2.v FROM t2 r0 RIGHT JOIN t4 r1 ON r1.id = r0.id
+LEFT JOIN vw r2 ON r2.id = r0.id AND r2.u = 3 AND r2.w > r0.w AND (..) WHERE r1.id = 68`, vw a view over a LEFT JOIN: 18.6 gives r2.v = 'v3_t1' with r2.id,
+k, u and w of the same row NULL. With join_collapse_limit = 1, enable_nestloop = off or an OFFSET 0 it gives NULL, as we do.
 From its review (cand/a365-27b; 145,580 random statements, no row or NULL lost): an index with an expression or a
 predicate over the column is built again (CheckIndexCompatible), and USING isn't evaluated for a partitioned table.
 The `stay` path (int4 to oid, ADD of a virtual column) takes 3 times as long as storing the rows anew did (no bulk
@@ -49260,7 +49272,7 @@ order, an incremental sort kept an enum's first key as it came. The question is 
 jsonb, bare or inside another type), asked in the places that give an order from an index: `paths::index_pathkeys`,
 `paths::index_order_collated`, `ScanNode::key_order`. No node asks it. Index key format 5 (a370-1b) keys both in the type's order: then
 the question goes, or answers yes.
-Checked builds have `nodes::in_order` over every input a sorted INTERSECT / EXCEPT or an incremental sort takes as sorted already:
+Checked builds have `widths::in_order` over every input a sorted INTERSECT / EXCEPT or an incremental sort takes as sorted already:
 only a merged UNION's arms were checked before, so F170 passed there.
 Until format 5 such an index gives no merge join or grouping its order either (they were right, equal values being together): a hash
 or a sort instead. 1,239 queries over plain, partitioned and inherited tables in seven settings equal 18.6 (63 differed), but for ORDER BY of an

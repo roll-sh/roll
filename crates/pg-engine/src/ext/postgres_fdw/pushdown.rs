@@ -79,7 +79,7 @@ pub fn push(cat: &Catalog, fmt: &crate::types::text::FormatCtx, p: &mut Plan) {
     match p {
         Plan::Update(up) => mark_target(cat, &mut up.source, up.rules.table.oid, true),
         Plan::Delete(dp) => mark_target(cat, &mut dp.source, dp.table.oid, false),
-        Plan::Limit { input, limit, offset, with_ties: None } if matches!(&**input, Plan::Sort { .. }) => {
+        Plan::Limit { input, limit, offset, with_ties: None, .. } if matches!(&**input, Plan::Sort { .. }) => {
             if let Plan::Sort { input: sin, keys } = &**input
                 && let Some((order, path)) = order_for(cat, fmt, sin, keys)
             {
@@ -99,13 +99,13 @@ pub fn push(cat: &Catalog, fmt: &crate::types::text::FormatCtx, p: &mut Plan) {
                 *p = if lim {
                     sin
                 } else {
-                    Plan::Limit { input: Arc::new(sin), limit: limit.clone(), offset: offset.clone(), with_ties: None }
+                    Plan::Limit { input: Arc::new(sin), limit: limit.clone(), offset: offset.clone(), with_ties: None, sorted: false }
                 };
                 return;
             }
         }
         // (A LIMIT right over the scan: add_foreign_final_paths without an ordering.)
-        Plan::Limit { input, limit, offset, with_ties: None } if !matches!(&**input, Plan::Sort { .. }) => {
+        Plan::Limit { input, limit, offset, with_ties: None, .. } if !matches!(&**input, Plan::Sort { .. }) => {
             if let Some((_, path)) = order_for(cat, fmt, input, &[]) {
                 let mut inp = (**input).clone();
                 if let Some(s) = scan_at(&mut inp, &path) {
@@ -588,7 +588,7 @@ fn put_foreign(p: &mut Plan, f: crate::sql::plan::ForeignRel) {
 /// in the level's target list order when it is the level's scan/join relation.
 fn push_foreign(cat: &Catalog, fmt: &crate::types::text::FormatCtx, p: &mut Plan) -> bool {
     let (sort, limit, below): (Option<&Vec<SortKey>>, Option<(&Option<Expr>, &Option<Expr>)>, &Plan) = match &*p {
-        Plan::Limit { input, limit, offset, with_ties: None } => match &**input {
+        Plan::Limit { input, limit, offset, with_ties: None, sorted: _ } => match &**input {
             Plan::Sort { input: s, keys } => (Some(keys), Some((limit, offset)), &**s),
             i => (None, Some((limit, offset)), i),
         },
@@ -657,7 +657,7 @@ fn push_foreign(cat: &Catalog, fmt: &crate::types::text::FormatCtx, p: &mut Plan
     put_foreign(&mut inner, nf);
     *p = match (limit, lim) {
         (Some(_), Some(_)) | (None, _) => inner,
-        (Some((l, o)), None) => Plan::Limit { input: Arc::new(inner), limit: l.clone(), offset: o.clone(), with_ties: None },
+        (Some((l, o)), None) => Plan::Limit { input: Arc::new(inner), limit: l.clone(), offset: o.clone(), with_ties: None, sorted: false },
     };
     true
 }
@@ -708,6 +708,6 @@ fn push_grouped_tail(
     put_foreign(&mut inner, nf);
     Some(match (limit, lim) {
         (Some(_), Some(_)) | (None, _) => inner,
-        (Some((l, o)), None) => Plan::Limit { input: Arc::new(inner), limit: l.clone(), offset: o.clone(), with_ties: None },
+        (Some((l, o)), None) => Plan::Limit { input: Arc::new(inner), limit: l.clone(), offset: o.clone(), with_ties: None, sorted: false },
     })
 }

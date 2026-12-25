@@ -9213,6 +9213,7 @@ impl Binder<'_, '_> {
                     limit: Some(Expr::Const(Value::Int8(1), DataType::Int8)),
                     offset: None,
                     with_ties: None,
+                    sorted: false,
                 }),
                 exprs: vec![row],
             }
@@ -9246,6 +9247,7 @@ impl Binder<'_, '_> {
                     limit: Some(Expr::Const(Value::Int8(1), DataType::Int8)),
                     offset: None,
                     with_ties: None,
+                    sorted: false,
                 }),
                 exprs: vec![e],
             }

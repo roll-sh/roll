@@ -486,6 +486,7 @@ fn key(p: &Plan) -> Option<Keyed> {
             limit,
             offset,
             with_ties,
+            sorted,
         } => {
             let (i, map, keys) = key(input)?;
             (
@@ -494,6 +495,7 @@ fn key(p: &Plan) -> Option<Keyed> {
                     limit: limit.clone(),
                     offset: offset.clone(),
                     with_ties: with_ties.as_ref().map(|k| remap_keys(k, &map)),
+                    sorted: *sorted,
                 },
                 map,
                 keys,

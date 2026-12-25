@@ -2229,6 +2229,8 @@ struct Planner<'c, 'a> {
     /// its order) and has this LIMIT above it: the grouping's input path is chosen for the
     /// rows the LIMIT reads of the sorted groups (`hinted_scan`).
     group_sort_lim: std::cell::Cell<Option<Option<(f64, f64)>>>,
+    /// A Sort went as redundant (its keys one value, `redundant_sort_keys`): no order is asked for.
+    sort_redundant: std::cell::Cell<bool>,
     /// Planning a join group under a grouping that may go partitionwise.
     pw_agg_join: std::cell::Cell<bool>,
     /// Planning a join group under a grouping a LIMIT reads (tuple_fraction > 0: the join
@@ -2298,6 +2300,7 @@ impl<'c, 'a> Planner<'c, 'a> {
             post_cost: Default::default(),
             group_dirs: Default::default(),
             group_sort_lim: Default::default(),
+            sort_redundant: Default::default(),
             pw_agg_join: Default::default(),
             group_limit: Default::default(),
             pw_retry: Default::default(),
@@ -5733,6 +5736,17 @@ impl Planner<'_, '_> {
     }
 
     fn walk(&self, p: &mut Plan, needed: &[bool], lim: Option<(f64, f64)>) {
+        if !matches!(p, Plan::Limit { sorted: true, .. }) {
+            return self.walk_node(p, needed, lim);
+        }
+        self.sort_redundant.set(false);
+        self.walk_node(p, needed, lim);
+        if let Plan::Limit { sorted, .. } = p {
+            *sorted = !self.sort_redundant.get();
+        }
+    }
+
+    fn walk_node(&self, p: &mut Plan, needed: &[bool], lim: Option<(f64, f64)>) {
         // (A filter's cost is for the join right under it only.)
         if !matches!(p, Plan::Join { .. }) {
             self.post_cost.set(0.0);
@@ -5746,6 +5760,7 @@ impl Planner<'_, '_> {
         if matches!(p, Plan::Sort { .. }) {
             self.redundant_sort_keys(p);
             if !matches!(p, Plan::Sort { .. }) {
+                self.sort_redundant.set(true);
                 return self.walk(p, needed, lim);
             }
         }
@@ -6070,7 +6085,6 @@ impl Planner<'_, '_> {
         if let Plan::Barrier { input, secure: false, .. } = p {
             let dirs = self.group_dirs.take();
             self.group_sort_lim.take();
-            sorts_again(take(input));
             let removed = plan_level_ordered(self.ctx, take(input), needed, lim, dirs);
             self.removed.set(self.removed.get() + removed);
             return;
@@ -7937,14 +7951,23 @@ fn note_left_out(p: &mut Plan, mut keys: Vec<SortKey>) {
     }
 }
 
+/// Whether a join anywhere in the level comes in the order of a Sort left out above it. (Another level's, a
+/// subquery planned apart, is asked when it is planned.)
+fn left_out(p: &Plan) -> bool {
+    match p {
+        Plan::Join { meta, .. } if !meta.sort_left_out.is_empty() => true,
+        Plan::Barrier { secure: false, .. } => false,
+        _ => crate::sql::explain::plan_children(p).into_iter().any(|c| left_out(c)),
+    }
+}
+
 /// The Sorts a level's planning left out over joins that come in their order, back in place: the
-/// level is planned again (a subquery planned apart, inside one that was planned and then
-/// pulled up), and its joins with it, in the order they are asked for only.
+/// level is planned again (a subquery inside one that was planned and then pulled up, or a CTE's
+/// query there), and its joins with it, in the order they are asked for only.
 fn sorts_again(p: &mut Plan) {
     /// The keys over `p`'s row, where the Sort goes above it (above the select lists that have them).
     fn found(p: &mut Plan) -> Option<Vec<SortKey>> {
         match p {
-            Plan::Join { meta, .. } if !meta.sort_left_out.is_empty() => Some(std::mem::take(&mut meta.sort_left_out)),
             Plan::Project { input, exprs } => {
                 let keys = found(Arc::make_mut(input))?;
                 let above = keys.iter().map(|k| {
@@ -7959,34 +7982,23 @@ fn sorts_again(p: &mut Plan) {
                     }
                 }
             }
-            Plan::Filter { input, .. } => {
-                let keys = found(Arc::make_mut(input))?;
-                sort(Arc::make_mut(input), keys);
-                None
-            }
+            Plan::Barrier { secure: false, .. } => None,
             _ => {
-                below(p);
-                None
+                for c in crate::sql::explain::plan_inputs_mut(p) {
+                    if left_out(c) {
+                        sorts_again(Arc::make_mut(c));
+                    }
+                }
+                match p {
+                    Plan::Join { meta, .. } if !meta.sort_left_out.is_empty() => Some(std::mem::take(&mut meta.sort_left_out)),
+                    _ => None,
+                }
             }
         }
     }
     fn sort(p: &mut Plan, keys: Vec<SortKey>) {
         let input = Arc::new(std::mem::replace(p, Plan::One));
         *p = Plan::Sort { input, keys };
-    }
-    fn below(p: &mut Plan) {
-        match p {
-            // (Another level's: when it is planned again.)
-            Plan::Barrier { .. } | Plan::Context { .. } => {}
-            Plan::Sort { input, .. }
-            | Plan::Limit { input, .. }
-            | Plan::LockRows { input, .. }
-            | Plan::Window { input, .. }
-            | Plan::Agg { input, .. }
-            | Plan::Distinct { input, .. }
-            | Plan::ProjectSet { input, .. } => sorts_again(Arc::make_mut(input)),
-            _ => {}
-        }
     }
     if let Some(keys) = found(p) {
         sort(p, keys);
@@ -8007,6 +8019,9 @@ fn plan_level_ordered(
     lim: Option<(f64, f64)>,
     dirs: Option<GroupDirs>,
 ) -> usize {
+    if left_out(plan) {
+        sorts_again(plan);
+    }
     let p = Planner::new(ctx);
     p.group_dirs.replace(dirs);
     #[cfg(debug_assertions)]
@@ -8460,6 +8475,7 @@ impl Planner<'_, '_> {
                 limit: Some(Expr::Const(Value::Int8(1), DataType::Int8)),
                 offset: None,
                 with_ties: None,
+                sorted: true,
             };
             plan_query(self.ctx, &mut lim);
             which.push(cands.len());

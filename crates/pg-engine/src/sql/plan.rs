@@ -1870,6 +1870,9 @@ pub enum Plan {
         limit: Option<Expr>,
         offset: Option<Expr>,
         with_ties: Option<Vec<SortKey>>,
+        /// Its query has an ORDER BY: which rows it keeps is for that order to say. (Checked builds ask
+        /// that something below makes one: `exec::widths::still_sorted`.)
+        sorted: bool,
     },
     /// DISTINCT (all columns) or DISTINCT ON (exprs; input sorted by them first).
     Distinct {
