@@ -8,6 +8,7 @@ use wkey::{WK, WKey};
 pub mod locks;
 pub mod multixact;
 pub mod procs;
+pub mod sharedlocks;
 mod sink;
 pub(crate) mod spill;
 pub mod ssi;
@@ -751,6 +752,7 @@ impl Database {
             locks_held: room.held,
             table_used: false,
             lock_journal: room.journal,
+            shared_holds: Vec::new(),
             fast_slot: std::sync::OnceLock::new(),
             row_locks: room.rows,
             unique_keys_taken: 0,
@@ -1365,6 +1367,8 @@ pub struct TxnState {
     table_used: bool,
     /// The order they were taken in (released by ROLLBACK TO in reverse).
     lock_journal: Vec<HeldLock>,
+    /// Those on shared objects that the other databases' lock managers hold for it.
+    pub shared_holds: Vec<sharedlocks::SharedHold>,
     /// Its backend's fast-path slot for weak relation locks (`locks::FastSlot`), once looked up.
     fast_slot: std::sync::OnceLock<Option<Arc<locks::FastSlot>>>,
     /// Rows locked (or written) here, with the depth that locked them.
@@ -4563,6 +4567,11 @@ impl TxnState {
         self.locks_held.contains_key(&HeldKey(key, mode))
     }
 
+    /// How many subtransactions it is in.
+    fn depth(&self) -> usize {
+        self.savepoints.len()
+    }
+
     /// The backend this transaction's locks belong to.
     pub fn lock_proc(&self) -> u64 {
         locks::proc_of(self.id, self.lock_peer)
@@ -5360,6 +5369,7 @@ impl TxnState {
         for d in self.locks_held.values_mut() {
             *d = (*d).min(i);
         }
+        self.shared_holds.iter_mut().for_each(|h| h.depth = h.depth.min(i));
         for (_, d) in &mut self.row_locks {
             *d = (*d).min(i);
         }
@@ -5862,6 +5872,7 @@ impl TxnState {
     /// journal held `journal_len`): heavyweight ones, then their row locks and transaction
     /// locks.
     fn release_locks_above(&mut self, i: usize, journal_len: usize) {
+        self.shared_holds.retain(|h| h.depth <= i);
         while self.lock_journal.len() > journal_len {
             let k = self.lock_journal.pop().unwrap();
             self.locks_held.remove(&k);
@@ -5944,6 +5955,7 @@ impl TxnState {
         let mut keys: smallvec::SmallVec<[LockKey; 8]> = self.locks_held.drain().map(|((k, _), _)| k).collect();
         keys.extend(self.xact_locks.drain(..).map(|x| LockKey::from_slice(&locks::xact_key_bytes(x))));
         self.lock_journal.clear();
+        self.shared_holds.clear();
         self.db.locks.release_with_rows(self.id, keys, self.row_locks.drain(..).map(|(k, _)| k));
     }
 
