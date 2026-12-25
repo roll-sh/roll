@@ -883,6 +883,11 @@ impl Engine {
         self.me.upgrade().expect("engine dropped")
     }
 
+    fn entry_of(&self, oid: u32) -> Result<DbEntry> {
+        let found = self.registry.lock().databases.iter().find(|d| d.oid == oid).cloned();
+        found.ok_or_else(|| Error::new(code::INVALID_CATALOG_NAME, format!("database with OID {oid} does not exist")))
+    }
+
     fn entry(&self, name: &str) -> Option<DbEntry> {
         self.registry
             .lock()
@@ -3017,22 +3022,9 @@ impl Cluster for Engine {
         self.argv.clone()
     }
 
-    fn drop_database(
-        &self,
-        name: &str,
-        if_exists: bool,
-        force: bool,
-        current: &str,
-    ) -> Result<bool> {
-        let Some(entry) = self.entry(name) else {
-            if if_exists {
-                return Ok(false);
-            }
-            return Err(Error::new(
-                code::INVALID_CATALOG_NAME,
-                format!("database \"{name}\" does not exist"),
-            ));
-        };
+    fn drop_database(&self, oid: u32, force: bool, current: u32) -> Result<()> {
+        let entry = self.entry_of(oid)?;
+        let name = entry.name.as_str();
         // dropDatabaseDependencies, DeleteSharedComments: what refers to it goes from the
         // cluster-wide catalogs too, last.
         let forget = |s: &mut SharedCatalog| {
@@ -3053,7 +3045,7 @@ impl Cluster for Engine {
                 "cannot drop a template database",
             ));
         }
-        if name == current {
+        if oid == current {
             return Err(Error::new(
                 code::OBJECT_IN_USE,
                 "cannot drop the currently open database",
@@ -3088,18 +3080,13 @@ impl Cluster for Engine {
         self.open.lock().kept.remove(&entry.oid);
         let _ = crate::storage::durable::remove_dir_all(&self.db_dir(entry.oid));
         drop(closed);
-        self.publish(forget)?;
-        Ok(true)
+        self.publish(forget)
     }
 
-    fn rename_database(&self, from: &str, to: &str) -> Result<()> {
+    fn rename_database(&self, oid: u32, to: &str) -> Result<()> {
         self.changeable(None)?;
-        let entry = self.entry(from).ok_or_else(|| {
-            Error::new(
-                code::INVALID_CATALOG_NAME,
-                format!("database \"{from}\" does not exist"),
-            )
-        })?;
+        let entry = self.entry_of(oid)?;
+        let from = entry.name.as_str();
         if self.entry(to).is_some() {
             return Err(Error::new(
                 code::DUPLICATE_DATABASE,

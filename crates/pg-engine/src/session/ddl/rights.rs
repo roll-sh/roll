@@ -6,6 +6,7 @@
 //! doesn't compile, and a kind without an arm is an error.
 
 use super::Ddl;
+use crate::catalog::Table;
 use crate::catalog::acl::{self, ObjKind};
 use crate::error::{Error, Result, code};
 
@@ -54,6 +55,38 @@ impl Droppable {
     }
 }
 
+/// The command's own copy of a table whose owner the role was found to be. ALTER TABLE's subcommands take one, so
+/// that one which recurses to the children (each may be somebody else's) asks for each of them.
+#[derive(Clone, Debug)]
+pub(super) struct Mine(Table);
+
+impl Mine {
+    /// The table changed by `f`, which gives the same one back.
+    pub(super) fn change(self, f: impl FnOnce(Table) -> Result<Table>) -> Result<Mine> {
+        let oid = self.0.oid;
+        let t = f(self.0)?;
+        debug_assert_eq!(t.oid, oid);
+        Ok(Mine(t))
+    }
+
+    pub(super) fn into_table(self) -> Table {
+        self.0
+    }
+}
+
+impl std::ops::Deref for Mine {
+    type Target = Table;
+    fn deref(&self) -> &Table {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Mine {
+    fn deref_mut(&mut self) -> &mut Table {
+        &mut self.0
+    }
+}
+
 fn denied(message: impl Into<String>) -> Error {
     Error::new(code::INSUFFICIENT_PRIVILEGE, message.into())
 }
@@ -94,10 +127,24 @@ impl Ddl<'_, '_> {
         }
     }
 
+    /// ATSimplePermissions: the table, once the role is found to own it.
+    pub(super) fn mine(&self, t: &Table) -> Result<Mine> {
+        self.require_owner(t.owner, if t.is_foreign() { "foreign table" } else { "table" }, &t.name)?;
+        Ok(Mine(t.clone()))
+    }
+
     /// Ownership of a type, named as aclcheck_error_type does (a domain is a type there).
     pub(super) fn require_type_owner(&self, oid: u32) -> Result<Checked> {
         let owner = self.cat.obj_owner(ObjKind::Type, oid, self.db_owner()).unwrap_or(crate::catalog::BOOTSTRAP_SUPERUSER_OID);
         self.require_owner(owner, "type", &self.type_text(oid))
+    }
+
+    /// ALTER DOMAIN of a type of another kind.
+    pub(super) fn require_domain(&self, kind: pg_query::protobuf::ObjectType, oid: u32) -> Result<()> {
+        if kind == pg_query::protobuf::ObjectType::ObjectDomain && !self.cat.domains.contains_key(&oid) {
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("{} is not a domain", self.type_text(oid))));
+        }
+        Ok(())
     }
 
     /// superuser(), or `message`.
@@ -184,11 +231,21 @@ impl Ddl<'_, '_> {
         Ok(owns)
     }
 
+    /// LookupCreationNamespace. (0: the session's own temporary schema, not made yet, which nothing moves to.)
+    pub(super) fn schema_to_create_in(&self, name: &str) -> Result<u32> {
+        if name == "pg_temp" && self.cat.schema_by_name(name).is_none_or(|s| !self.own_temp(s.oid)) {
+            self.require_temp()?;
+            return Ok(0);
+        }
+        let schema = self.cat.schema_oid(name)?;
+        self.require_schema_create(schema)?;
+        Ok(schema)
+    }
+
     /// ALTER .. SET SCHEMA (LookupCreationNamespace, then AlterObjectNamespace_internal): CREATE on the new
     /// schema first; None when the object, of schema `from`, is there already, whoever asks; then `owns`.
     pub(super) fn may_move(&self, from: u32, to: &str, owns: impl FnOnce(&Self) -> Result<Checked>) -> Result<Option<(u32, Checked)>> {
-        let schema = self.cat.schema_oid(to)?;
-        self.require_schema_create(schema)?;
+        let schema = self.schema_to_create_in(to)?;
         if schema == from {
             return Ok(None);
         }

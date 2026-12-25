@@ -5,7 +5,7 @@
 
 use super::Ddl;
 use super::rights::{Checked, Done, Droppable};
-use crate::catalog::acl::{self, ObjKind};
+use crate::catalog::acl;
 use crate::catalog::pubsub::{PubRel, PubSchema, Publication};
 use crate::catalog::{Relation, Table};
 use crate::error::{Error, Result, code};
@@ -1088,54 +1088,6 @@ impl Ddl<'_, '_> {
         self.cat.publications.insert(p.oid, Arc::new(p));
         self.save()?;
         Ok(may.done("ALTER PUBLICATION"))
-    }
-
-    /// ALTER PUBLICATION ... OWNER TO (AlterPublicationOwner_internal).
-    pub(super) fn owner_publication(&mut self, name: &str, new: u32) -> Result<Option<Checked>> {
-        let p = self.publication_named(name)?;
-        if p.owner == new {
-            return Ok(None);
-        }
-        let may = self.may_give(p.owner, new, None, "publication", &p.name)?;
-        if !self.is_superuser() {
-            // The new owner needs CREATE on the database.
-            let db = self.ctx.sess.database.clone();
-            if let Some((oid, _, _)) = self
-                .ctx
-                .sess
-                .cluster
-                .databases()
-                .into_iter()
-                .find(|d| d.1 == db)
-            {
-                let (privs, _) = self.cat.obj_mask(ObjKind::Database, oid, new, self.db_owner());
-                if privs & acl::CREATE == 0 && !self.cat.is_superuser(new) {
-                    return Err(Error::new(
-                        code::INSUFFICIENT_PRIVILEGE,
-                        format!("permission denied for database {db}"),
-                    ));
-                }
-            }
-            let denied = |hint: &str| {
-                Error::new(
-                    code::INSUFFICIENT_PRIVILEGE,
-                    format!("permission denied to change owner of publication \"{}\"", p.name),
-                )
-                .hint(hint.to_string())
-            };
-            if p.all_tables && !self.cat.is_superuser(new) {
-                return Err(denied("The owner of a FOR ALL TABLES publication must be a superuser."));
-            }
-            if !p.schemas.is_empty() && !self.cat.is_superuser(new) {
-                return Err(denied(
-                    "The owner of a FOR TABLES IN SCHEMA publication must be a superuser.",
-                ));
-            }
-        }
-        let mut p = (*p).clone();
-        p.owner = new;
-        self.cat.publications.insert(p.oid, Arc::new(p));
-        Ok(Some(may))
     }
 
     /// deleteOneObject for a publication, one of its tables or one of its schemas.

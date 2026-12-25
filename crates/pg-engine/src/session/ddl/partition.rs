@@ -1882,6 +1882,10 @@ impl Ddl<'_, '_> {
             }
             oid
         } else {
+            // (Of a partition made or attached, the parent's owner has the say.)
+            if attach && !attaching {
+                self.require_schema_create(part.schema)?;
+            }
             let primary = pix.primary;
             // DefineIndex on the partition: one primary key, and on a partitioned
             // partition, a unique or exclusion key covering its own partition key.

@@ -251,7 +251,7 @@ impl Ddl<'_, '_> {
                 ));
             }
         };
-        let may = self.require_owner(t.owner, "relation", &t.name)?;
+        // (Its owner is asked for once it is found.)
         match self
             .cat
             .policies
@@ -259,11 +259,11 @@ impl Ddl<'_, '_> {
             .find(|p| p.table == t.oid && p.name == name)
             .map(|p| p.oid)
         {
-            Some(oid) => Ok(Some(may.drops(crate::catalog::depend::POLICY, oid))),
+            Some(oid) => Ok(Some(self.require_owner(t.owner, "relation", &t.name)?.drops(crate::catalog::depend::POLICY, oid))),
             None if missing_ok => {
                 self.notice(format!(
                     "policy \"{name}\" for relation \"{}\" does not exist, skipping",
-                    t.name
+                    rel.join(".")
                 ));
                 Ok(None)
             }

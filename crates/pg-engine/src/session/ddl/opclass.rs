@@ -3,7 +3,7 @@
 //! (pg_amproc).
 
 use super::Ddl;
-use super::rights::{Checked, Done, Droppable};
+use super::rights::{Done, Droppable};
 use crate::catalog::PG_CATALOG_OID;
 use crate::catalog::userobj::{AmInfo, ClassInfo, FamilyInfo, OpClass, OpFamily, OpMember, am_traits};
 use crate::error::{Error, Result, code};
@@ -1078,7 +1078,7 @@ impl Ddl<'_, '_> {
         }
     }
 
-    fn opc_lookup(&self, family: bool, list: &[String]) -> Result<ClassOrFamily> {
+    pub(super) fn opc_lookup(&self, family: bool, list: &[String]) -> Result<ClassOrFamily> {
         let (am, parts) = self.opc_object(list)?;
         Ok(if family {
             let f = self.opfamily_named(&am, &parts)?;
@@ -1127,7 +1127,7 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    fn opc_update(&mut self, family: bool, oid: u32, f: impl FnOnce(&mut String, &mut u32, &mut u32)) -> Result<()> {
+    pub(super) fn opc_update(&mut self, family: bool, oid: u32, f: impl FnOnce(&mut String, &mut u32, &mut u32)) -> Result<()> {
         if family {
             let Some(x) = self.cat.opfamilies.get(&oid).cloned() else {
                 return Err(builtin_alter());
@@ -1158,18 +1158,6 @@ impl Ddl<'_, '_> {
         Ok(may.done(format!("ALTER {}", what.to_uppercase())))
     }
 
-    /// ALTER OPERATOR CLASS / FAMILY ... OWNER TO (AlterObjectOwner_internal).
-    pub(super) fn owner_opc(&mut self, family: bool, obj: Option<&pb::Node>, new: u32) -> Result<Option<Checked>> {
-        let x = self.opc_lookup(family, &Self::object_list(obj))?;
-        let what = if family { "operator family" } else { "operator class" };
-        if x.owner == new {
-            return Ok(None);
-        }
-        let may = self.may_give(x.owner, new, Some(x.schema), what, &x.name)?;
-        self.opc_update(family, x.oid, |_, _, o| *o = new)?;
-        Ok(Some(may))
-    }
-
     /// ALTER OPERATOR CLASS / FAMILY ... SET SCHEMA (AlterObjectNamespace_internal).
     pub(super) fn set_schema_opc(&mut self, family: bool, s: &pb::AlterObjectSchemaStmt) -> Result<Done> {
         let what = if family { "operator family" } else { "operator class" };
@@ -1187,8 +1175,10 @@ impl Ddl<'_, '_> {
 
     /// CheckSetNamespace.
     pub(super) fn check_set_namespace(&self, old: u32, new: u32) -> Result<()> {
+        // (0: `schema_to_create_in`.)
         let temp = |o: u32| {
-            self.cat
+            o == 0
+                || self.cat
                 .schemas
                 .get(&o)
                 .is_some_and(|s| s.name.starts_with("pg_temp") || s.name.starts_with("pg_toast_temp"))
@@ -1210,8 +1200,8 @@ impl Ddl<'_, '_> {
 }
 
 /// An operator class or family being altered.
-struct ClassOrFamily {
-    oid: u32,
+pub(super) struct ClassOrFamily {
+    pub(super) oid: u32,
     am: AmInfo,
     name: String,
     schema: u32,

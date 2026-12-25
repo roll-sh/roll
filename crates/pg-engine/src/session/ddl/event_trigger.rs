@@ -5,7 +5,7 @@
 //! pg_event_trigger_table_rewrite_oid() / _reason() report.
 
 use super::Ddl;
-use super::rights::{Checked, Done, Droppable};
+use super::rights::{Done, Droppable};
 use crate::catalog::depend::Addr;
 use crate::catalog::{Catalog, EventTrigger, quote_ident};
 use crate::error::{Error, Result, code};
@@ -1258,7 +1258,7 @@ impl Ddl<'_, '_> {
         Ok("CREATE EVENT TRIGGER".into())
     }
 
-    fn event_trigger_named(&self, name: &str) -> Result<Arc<EventTrigger>> {
+    pub(super) fn event_trigger_named(&self, name: &str) -> Result<Arc<EventTrigger>> {
         self.cat
             .event_triggers
             .values()
@@ -1298,25 +1298,6 @@ impl Ddl<'_, '_> {
         self.cat.event_triggers.insert(e.oid, Arc::new(e));
         self.save()?;
         Ok(may.done("ALTER EVENT TRIGGER"))
-    }
-
-    pub(super) fn event_trigger_owner(&mut self, name: &str, new: u32) -> Result<Option<Checked>> {
-        let e = self.event_trigger_named(name)?;
-        if e.owner == new {
-            return Ok(None);
-        }
-        let may = self.require_owner(e.owner, "event trigger", &quote_ident(&e.name))?;
-        if !self.cat.is_superuser(new) {
-            return Err(Error::new(
-                code::INSUFFICIENT_PRIVILEGE,
-                format!("permission denied to change owner of event trigger \"{}\"", e.name),
-            )
-            .hint("The owner of an event trigger must be a superuser."));
-        }
-        let mut e = (*e).clone();
-        e.owner = new;
-        self.cat.event_triggers.insert(e.oid, Arc::new(e));
-        Ok(Some(may))
     }
 
     /// The event trigger a DROP EVENT TRIGGER names. None: missing, IF EXISTS.

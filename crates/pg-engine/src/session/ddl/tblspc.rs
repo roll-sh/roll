@@ -133,6 +133,11 @@ impl Ddl<'_, '_> {
         if spc == 0 || spc == DEFAULT_TABLESPACE {
             return Ok(());
         }
+        self.require_tablespace_acl(spc)
+    }
+
+    /// CREATE on a tablespace, the default one too.
+    pub(super) fn require_tablespace_acl(&self, spc: u32) -> Result<()> {
         let (p, _) = self
             .cat
             .obj_mask(ObjKind::Tablespace, spc, self.me(), self.db_owner());

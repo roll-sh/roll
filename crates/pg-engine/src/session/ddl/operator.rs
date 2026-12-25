@@ -2,7 +2,7 @@
 //! function (a user one or a built-in like int4eq).
 
 use super::Ddl;
-use super::rights::{Checked, Done};
+use super::rights::Done;
 use crate::catalog::Operator;
 use crate::error::{Error, Result, code};
 use crate::sql::binder::ast::{self, inner, names};
@@ -91,20 +91,7 @@ impl Ddl<'_, '_> {
                     && same(&f.args.iter().map(|a| a.1.clone()).collect::<Vec<_>>())
             })
         }) {
-            if !self.is_superuser() {
-                let (p, _) = self.cat.obj_mask(
-                    crate::catalog::acl::ObjKind::Function,
-                    f.oid,
-                    self.me(),
-                    self.db_owner(),
-                );
-                if p & crate::catalog::acl::EXECUTE == 0 {
-                    return Err(Error::new(
-                        code::INSUFFICIENT_PRIVILEGE,
-                        format!("permission denied for function {}", f.name),
-                    ));
-                }
-            }
+            self.require_execute(f.oid, &f.name)?;
             return Ok((f.oid, f.ret.clone()));
         }
         let builtin = parts.len() == 1 || parts.len() == 2 && parts[0] == "pg_catalog";
@@ -778,21 +765,6 @@ impl Ddl<'_, '_> {
         }
         self.save()?;
         Ok(TAG.into())
-    }
-
-    pub(super) fn operator_owner(&mut self, owa: &pb::ObjectWithArgs, new: u32) -> Result<Option<Checked>> {
-        let Some(o) = self.operator_object(owa, false)?.filter(|o| o.owner != new) else {
-            return Ok(None);
-        };
-        let may = self.may_give(o.owner, new, Some(o.schema), "operator", &o.name)?;
-        self.cat.operators.insert(
-            o.oid,
-            Arc::new(Operator {
-                owner: new,
-                ..(*o).clone()
-            }),
-        );
-        Ok(Some(may))
     }
 
     pub(super) fn operator_set_schema(
