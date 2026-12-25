@@ -1662,6 +1662,12 @@ impl Function {
             })
     }
 
+    /// A LANGUAGE internal function that runs as the caller: its built-in in its place. (One
+    /// that is SECURITY DEFINER is a call.)
+    pub fn is_builtin(&self) -> bool {
+        self.language == "internal" && !self.security_definer
+    }
+
     /// COST as pg_proc has it.
     pub fn procost(&self) -> f32 {
         match self.cost {

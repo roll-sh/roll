@@ -49026,3 +49026,18 @@ ALTER DATABASE .. RENAME isn't undone by ROLLBACK.
 index whose only conditions were null tests ran as a point_ops scan (`scan::gist_point_scan`) whatever the key's type: every key read as
 NULL, so IS NULL gave every row and IS NOT NULL none. Now only for points. Bitmap scans, more columns, SP-GiST, GIN, BRIN, btree
 and hash were right (205 cases against 18.6, ~/.cache/a370/nul.py). Golden a370_gist_null.
+most specific first. Test: `tests/acting_role.rs`, 2,683 lines recorded from 18.6, with logins and startup parameters.
+
+**A SECURITY DEFINER SQL function runs as its owner, also what it calls** (a367-58b, 2026-12-25). Its body was
+bound into the caller's query with the owner's privileges, but the session's user stayed the caller: a
+PL/pgSQL function, a trigger or a procedure under it ran as whoever called it, a superuser included. Its
+plan's `Plan::Context` holds the owner now, the session's user (`sess.definer`) while the statement is bound (a
+second time too, after a lock let a change in), locked, checked, opened and gives rows; its arguments are the
+caller's. When the owner's search path is another one (`"$user"`, schemas without USAGE) it runs as a call.
+What a call returns (`Plan::PlCall`, also functions with SET clauses): a NULL composite is an empty row from
+`call_function` and NULL in an expression (`CallRow`), not a row of NULLs; a SQL function returning RECORD has its
+statement's column names (`sql_record_type`: PostgreSQL's record carries them, `Value::Record` has none, so a
+PL/pgSQL function's record is still `f1`, `f2` to `row_to_json`). A folded call is remembered with the role it ran as.
+With it: a STRICT SQL function in FROM ran over a NULL; LANGUAGE internal functions in FROM (a syntax error) and
+SECURITY DEFINER ones (ran as the caller); a CALL in a SQL body lost its notices in an embedded session.
+Goldens `a367_58_{definer,results}.sql`, `tests/ddl_scenarios/definer.txt`.

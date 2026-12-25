@@ -2,8 +2,9 @@
 //! renamed, replaced, dropped or given away while a command waits for its lock (`names.txt`),
 //! commands of users without rights, and of owners who lose the table meanwhile (`rights.txt`),
 //! the locks each command holds (`locks.txt`), drops' cascades (`drops.txt`),
-//! foreign keys' actions (`actions.txt`), DDL that a command's functions run (`nested.txt`), and
-//! what statements of every kind do once they have the locks they waited for (`bound.txt`).
+//! foreign keys' actions (`actions.txt`), DDL that a command's functions run (`nested.txt`),
+//! what statements of every kind do once they have the locks they waited for (`bound.txt`), and
+//! as whom SECURITY DEFINER functions do it (`definer.txt`).
 //! The files, in `ddl_scenarios/`, each with its
 //! transcript recorded from 18.6 (`.out`):
 //!
@@ -294,7 +295,7 @@ fn unpacked(text: &str) -> BTreeMap<String, String> {
     all
 }
 
-const FILES: [&str; 7] = ["locks", "names", "rights", "drops", "actions", "nested", "bound"];
+const FILES: [&str; 8] = ["locks", "names", "rights", "drops", "actions", "nested", "bound", "definer"];
 
 /// Refused with 40001 where 18.6 goes on: a transaction that ran DDL keeps the catalog it began with,
 /// and what another session did to the table's columns since can't be told from it (`catmerge`).

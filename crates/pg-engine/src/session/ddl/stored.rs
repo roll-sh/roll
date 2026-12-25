@@ -1700,6 +1700,7 @@ impl Ddl<'_, '_> {
                 let one = crate::catalog::Function {
                     body: text.to_string(),
                     config: Vec::new(),
+                    security_definer: false,
                     ..(**f).clone()
                 };
                 let mut b = recorder(self.ctx, before);
@@ -2366,6 +2367,7 @@ impl Ddl<'_, '_> {
             let one = crate::catalog::Function {
                 body: text.to_string(),
                 config: Vec::new(),
+                security_definer: false,
                 ..f.clone()
             };
             let mut b = recorder(self.ctx, &cat);

@@ -466,19 +466,30 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             ncols,
             coll,
             scan,
+            row,
         } => {
             let vals = eval_all(args, &[], ctx)?;
             let _frame = scan.then(|| crate::stack::FnFrame::hold(crate::stack::PG_FUNCSCAN_FRAME));
-            let rows = if func.strict && vals.iter().any(Value::is_null) {
+            let mut rows = if func.strict && vals.iter().any(Value::is_null) {
                 // STRICT: NULL in → NULL out, without running the body.
                 if func.returns_set {
                     Vec::new()
                 } else {
-                    vec![vec![Value::Null; *ncols]]
+                    vec![Vec::new()]
                 }
             } else {
                 crate::plpgsql::call_function_coll(ctx, func, vals, coll.as_deref())?
             };
+            // (An empty row: a NULL result.)
+            use crate::sql::plan::CallRow;
+            match row {
+                CallRow::Value => rows.iter_mut().for_each(|r| {
+                    let v = if r.is_empty() { Value::Null } else { Value::Record(Arc::new(std::mem::take(r))) };
+                    *r = vec![v];
+                }),
+                CallRow::OrNone => rows.retain(|r| !r.is_empty()),
+                CallRow::Columns => rows.iter_mut().filter(|r| r.is_empty()).for_each(|r| r.resize(*ncols, Value::Null)),
+            }
             Box::new(VecNode::new(rows))
         }
         // (A subquery read by one of its sorted paths: its rows in that path's order, as
@@ -506,7 +517,20 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             volatile,
             scan,
             custom,
+            definer,
         } => {
+            // STRICT: over a NULL a function in FROM isn't called. (A select list's call has seen to
+            // it.)
+            if let Some(c) = custom
+                && c.func.strict
+                && matches!(c.place, crate::sql::plan::SqlFnPlace::From { .. } | crate::sql::plan::SqlFnPlace::FromCols { .. })
+                && crate::plpgsql::sql_fn_args(ctx, c)?.iter().any(Value::is_null)
+            {
+                return Ok(Box::new(VecNode::new(Vec::new())));
+            }
+            // (The statement is planned, its relations locked and its privileges checked as its owner, the
+            // second time too; its arguments are values already.)
+            let as_owner = crate::plpgsql::DefinerGuard::of(ctx, *definer);
             let pg_frame = sql_fn_frame(*scan);
             // auto_explain.log_nested_statements: the statement is an executor run of its
             // own in PostgreSQL (fmgr_sql's), its plan logged when it ends.
@@ -580,6 +604,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             if let Some(outer) = outer_instr {
                 *ctx.instr.borrow_mut() = outer;
             }
+            drop(as_owner);
             let input = opened?;
             let explain = match (explain.take(), ran) {
                 (Some((run, instr)), Some(plan)) => {
@@ -607,6 +632,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 snap,
                 pg_frame,
                 explain,
+                definer: *definer,
             })
         }
         // create_gating_plan: the quals that read no column of the row (pseudoconstant) run
@@ -4154,6 +4180,12 @@ pub fn start_srf(call: &SrfCall, row: &[Value], scan: bool, ctx: &ExecCtx) -> Re
                 Err(_) => true,
             },
         };
+        // (A CREATE FUNCTION one that isn't SETOF: `user_from_function` joined its row to one.)
+        if let Some(Plan::Join { kind: JoinKind::Left, left, .. }) = call.body.as_deref()
+            && matches!(**left, Plan::One)
+        {
+            return Ok(Box::new(std::iter::once(Ok(vec![Value::Null; call.ncols]))));
+        }
         if retset || call.body.is_some() {
             return Ok(Box::new(std::iter::empty()));
         }
@@ -11774,6 +11806,7 @@ struct ContextNode {
     pg_frame: usize,
     /// auto_explain's nested statement, logged when its rows are done.
     explain: Option<Box<NestedExplain>>,
+    definer: Option<u32>,
 }
 
 struct NestedExplain {
@@ -11809,6 +11842,7 @@ fn sql_fn_frame(scan: bool) -> usize {
 
 impl Node for ContextNode {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let _as_owner = crate::plpgsql::DefinerGuard::of(ctx, self.definer);
         let input = &mut self.input;
         let frame = &self.frame;
         let pg_frame = self.pg_frame;

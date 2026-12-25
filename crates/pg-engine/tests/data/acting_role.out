@@ -572,6 +572,29 @@ mem
 > reset role
 -- RESET
 
+> create function c.d1() returns text language sql security definer as $$ select set_config('role', 'mem', false) $$
+-- CREATE FUNCTION
+
+> select c.d1()
+ERROR 42501: cannot set parameter "role" within security-definer function
+CONTEXT: SQL function "d1" statement 1
+
+> create function c.d1s() returns text language sql stable security definer as $$ select set_config('session_authorization', 'cal', false) $$
+-- CREATE FUNCTION
+
+> select c.d1s()
+ERROR 42501: cannot set parameter "session_authorization" within security-definer function
+CONTEXT: SQL function "d1s" statement 1
+
+> select * from c.d1s()
+ERROR 42501: cannot set parameter "session_authorization" within security-definer function
+CONTEXT: SQL function "d1s" statement 1
+
+> select current_user
+current_user:name
+cal
+-- SELECT 1
+
 > create function c.d2() returns text language plpgsql security definer as $$ begin set role mem; return current_user; end $$
 -- CREATE FUNCTION
 
@@ -1069,6 +1092,18 @@ sd:text
 permission denied to set parameter "session_replication_role"permission denied to set parameter "log_statement"permission denied to examine "data_directory"0oncal
 -- SELECT 1
 
+> select c.sds()
+ERROR 42501: permission denied to set parameter "session_replication_role"
+CONTEXT: SQL function "sds" statement 1
+
+> select * from c.sds()
+ERROR 42501: permission denied to set parameter "session_replication_role"
+CONTEXT: SQL function "sds" statement 1
+
+> select c.sdc()
+ERROR 42883: function c.sdc() does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
 > set role cal
 -- SET
 
@@ -1120,6 +1155,16 @@ replicatrueoffsu
 
 > select c.upc()
 upc:text
+replica
+-- SELECT 1
+
+> select c.ups()
+ups:text
+replica
+-- SELECT 1
+
+> select * from c.ups()
+ups:text
 replica
 -- SELECT 1
 

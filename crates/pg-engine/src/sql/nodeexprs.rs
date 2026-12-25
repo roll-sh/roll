@@ -140,7 +140,7 @@ macro_rules! node_walker {
                 | Plan::With { ctes: _, body: _, names: _ }
                 | Plan::Append { inputs: _, inh: _, alias: _, pw: _ }
                 | Plan::SetOp { kind: _, all: _, left: _, right: _, nondet: _, sub: _ }
-                | Plan::Context { input: _, frame: _, perms: _, volatile: _, scan: _, custom: _ }
+                | Plan::Context { input: _, frame: _, perms: _, volatile: _, scan: _, custom: _, definer: _ }
                 | Plan::LockRows { input: _, marks: _, width: _ }
                 | Plan::Foreign(_) => {}
                 Plan::Empty { ncols: _, cols: _, info } => {
@@ -160,7 +160,7 @@ macro_rules! node_walker {
                     }
                 }
                 Plan::FunctionScan { calls, ordinality: _, alias: _, cols: _, rti: _ } => srfs(calls, f),
-                Plan::PlCall { func: _, args, ncols: _, coll: _, scan: _ } => args.into_iter().for_each(f),
+                Plan::PlCall { func: _, args, ncols: _, coll: _, scan: _, row: _ } => args.into_iter().for_each(f),
                 Plan::Barrier { input: _, alias: _, cols: _, secure: _, sorted: _, path: _, rti: _, copies: own } => {
                     if held == Held::All {
                         own.into_iter().for_each(f);

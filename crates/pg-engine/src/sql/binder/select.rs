@@ -10,7 +10,7 @@ use crate::error::{Error, Result, code};
 use crate::sql::expr::Expr;
 use crate::sql::func::FuncDef;
 use crate::sql::plan::{
-    JoinKind, OutCol, Plan, RowMark, ScanPlan, SetOpKind, SortKey, SrfCall, Wait, WinFunc, WindowCall,
+    CallRow, JoinKind, OutCol, Plan, RowMark, ScanPlan, SetOpKind, SortKey, SrfCall, Wait, WinFunc, WindowCall,
 };
 use crate::types::{DataType, Value};
 use pg_query::NodeEnum;
@@ -5590,6 +5590,32 @@ impl Binder<'_, '_> {
             }
             Ok(())
         })?;
+        // transformRangeFunction: a column definition list of the whole item.
+        if let Some(first) = rf.coldeflist.first() {
+            let at = match inner(first) {
+                Some(NodeEnum::ColumnDef(c)) => c.location,
+                _ => -1,
+            };
+            let no = |msg: &str, hint: &str| Err(with_pos(Error::new(code::SYNTAX_ERROR, msg).hint(hint), at));
+            if calls.len() != 1 {
+                return match rf.is_rowsfrom {
+                    true => no(
+                        "ROWS FROM() with multiple functions cannot have a column definition list",
+                        "Put a separate column definition list for each function inside ROWS FROM().",
+                    ),
+                    false => no(
+                        "UNNEST() with multiple arguments cannot have a column definition list",
+                        "Use separate UNNEST() calls inside ROWS FROM(), and attach a column definition list to each one.",
+                    ),
+                };
+            }
+            if rf.ordinality {
+                return no(
+                    "WITH ORDINALITY cannot be used with a column definition list",
+                    "Put the column definition list inside ROWS FROM().",
+                );
+            }
+        }
         if rf.ordinality {
             cols.push(OutCol::new("ordinality", DataType::Int8));
         }
@@ -5781,8 +5807,10 @@ impl Binder<'_, '_> {
             }
             // pull_up_constant_function: a scalar function of constants that folds to a
             // constant (immutable, or an inlined SQL function) is a one-row FROM item of it.
+            // (A strict one over a NULL is NULL whatever it is: evaluate_function.)
+            let null = fdef.strict && args.iter().any(|a| matches!(a, Expr::Const(Value::Null, _)));
             if !fdef.returns_set
-                && (fdef.volatility == 'i' || (fdef.language == "sql" && fdef.volatility == 's'))
+                && (null || fdef.volatility == 'i' || (fdef.language == "sql" && fdef.volatility == 's'))
                 && fdef.out_cols.is_empty()
                 && !matches!(fdef.ret, DataType::Record | DataType::Row(_))
                 && args.iter().all(|a| matches!(a, Expr::Const(..)))
@@ -9015,14 +9043,8 @@ impl Binder<'_, '_> {
             let plan = if fdef.returns_set {
                 Plan::Empty { ncols: 1, cols: None, info: None }
             } else {
-                // A body run when called (PL/pgSQL, statements) still runs.
-                let input = if matches!(body, Plan::PlCall { .. }) {
-                    body
-                } else {
-                    Plan::One
-                };
                 Plan::Project {
-                    input: Arc::new(input),
+                    input: Arc::new(body),
                     exprs: vec![Expr::Const(Value::Null, DataType::Void)],
                 }
             };
@@ -9135,6 +9157,21 @@ impl Binder<'_, '_> {
             return Ok((body, cols));
         }
         let (body, bcols) = b.bind_user_body(fdef, args)?;
+        // A SQL one that runs when called: its rows are the column definitions' too.
+        if record && let Plan::PlCall { func, args, coll, scan, row, .. } = &body {
+            let mut f = (**func).clone();
+            // (A record returned as one value: checked outside the function, as below. The rows
+            // of a query's columns have those columns' domains with them.)
+            if matches!(&f.ret, DataType::Row(r) if r.domains.is_none()) {
+                let whole = OutCol::new(fdef.name.clone(), f.ret.clone());
+                let call = Plan::PlCall { func: func.clone(), args: args.clone(), ncols: 1, coll: coll.clone(), scan: *scan, row: CallRow::Value };
+                *expand = Some(cols);
+                return Ok((call, vec![whole]));
+            }
+            f.ret = crate::plpgsql::record_type(&cols);
+            let call = Plan::PlCall { func: Arc::new(f), args: args.clone(), ncols: cols.len(), coll: coll.clone(), scan: *scan, row: *row };
+            return Ok((call, cols));
+        }
         if fdef.language == "sql" {
             super::check_sql_retval(&b.cat, &b.ctx.search_path, fdef, Some(&bcols))?;
         }
@@ -9215,6 +9252,12 @@ impl Binder<'_, '_> {
             )
             .detail(d)
         };
+        // A record returned as one value: its fields are the columns, checked against them when it
+        // runs.
+        if record && matches!(&bcols[..], [c] if matches!(c.ty, DataType::Record | DataType::Row(_))) {
+            *expand = Some(cols);
+            return Ok((body, bcols));
+        }
         if bcols.len() != cols.len() {
             return Err(mismatch(format!(
                 "Final statement returns too {} columns.",
@@ -9228,7 +9271,7 @@ impl Binder<'_, '_> {
         let mut exprs = Vec::new();
         for (i, (c, bc)) in cols.iter().zip(&bcols).enumerate() {
             let e = if record {
-                b.coerce_implicit(Expr::Col(i, bc.ty.clone()), &c.ty)
+                b.coerce_assign(Expr::Col(i, bc.ty.clone()), &c.ty, &c.name)
                     .map_err(|_| {
                         mismatch(format!(
                             "Final statement returns {} instead of {} at column {}.",

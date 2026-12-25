@@ -406,6 +406,7 @@ fn key(p: &Plan) -> Option<Keyed> {
             perms,
             volatile,
             scan,
+            definer,
             ..
         } => {
             let (i, map, keys) = key(input)?;
@@ -418,6 +419,7 @@ fn key(p: &Plan) -> Option<Keyed> {
                     volatile: *volatile,
                     scan: *scan,
                     custom: None,
+                    definer: *definer,
                 },
                 map,
                 keys,

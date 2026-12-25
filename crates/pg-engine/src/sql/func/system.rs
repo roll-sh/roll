@@ -2233,6 +2233,8 @@ fn function_arguments(
     }
     let mut parts: Vec<String> = Vec::new();
     let mut input = 0;
+    // (An OUT parameter's domain is with the output columns, INOUT ones among them.)
+    let mut outs = f.out_domains.iter().copied();
     for (k, (name, ty, mode)) in params.into_iter().enumerate() {
         if order_by == Some(k) {
             let s = format!(
@@ -2250,6 +2252,7 @@ fn function_arguments(
             input += 1;
             continue;
         }
+        let domain = if matches!(mode, 'o' | 'b' | 't') { outs.next().flatten() } else { None };
         let prefix = match mode {
             't' => continue,
             'i' if f.procedure => "IN ",
@@ -2259,7 +2262,7 @@ fn function_arguments(
             _ => "",
         };
         let ty = if mode == 'o' {
-            cat.format_type(&ty, None, search_path)
+            cat.format_type(&ty, domain, search_path)
         } else {
             cat.param_type_name(f, input, search_path)
         };
@@ -2282,11 +2285,12 @@ fn function_arguments(
 fn function_result(cat: &Catalog, f: &crate::catalog::Function, search_path: &[String]) -> String {
     let cols = |c: &[(String, T)]| {
         c.iter()
-            .map(|(n, t)| {
+            .enumerate()
+            .map(|(i, (n, t))| {
                 format!(
                     "{} {}",
                     quote_ident(n),
-                    cat.format_type(t, None, search_path)
+                    cat.format_type(t, f.out_domains.get(i).copied().flatten(), search_path)
                 )
             })
             .collect::<Vec<_>>()
@@ -2296,7 +2300,7 @@ fn function_result(cat: &Catalog, f: &crate::catalog::Function, search_path: &[S
     // is the OUT parameter's type when there is just one.
     let table = f.modes.is_empty() || f.modes.contains(&'t');
     let out_type = || match f.out_cols.as_slice() {
-        [(_, t)] => cat.format_type(t, None, search_path),
+        [(_, t)] => cat.format_type(t, f.out_domains.first().copied().flatten(), search_path),
         _ => "record".to_string(),
     };
     match (f.returns_set, f.out_cols.is_empty()) {

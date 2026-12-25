@@ -1,0 +1,602 @@
+> create role mal58x login
+-- CREATE ROLE
+
+> create role ali58x login
+-- CREATE ROLE
+
+> grant all on schema public to ali58x, mal58x
+-- GRANT
+
+> set role ali58x
+-- SET
+
+> create function who() returns text language plpgsql stable as 'begin return current_user::text; end'
+-- CREATE FUNCTION
+
+> create function whov() returns text language plpgsql volatile as 'begin return current_user::text; end'
+-- CREATE FUNCTION
+
+> create function whos() returns text language sql stable as 'select current_user::text'
+-- CREATE FUNCTION
+
+> create function d1() returns text language sql security definer as $$ select who() $$
+-- CREATE FUNCTION
+
+> create function d2() returns text language sql security definer as $$ select whov() $$
+-- CREATE FUNCTION
+
+> create function d3() returns text language sql security definer as $$ select whos() $$
+-- CREATE FUNCTION
+
+> create function d4() returns text language sql security definer as $$ select who() || ' ' || current_user $$
+-- CREATE FUNCTION
+
+> create function d5() returns setof text language sql security definer as $$ select who() $$
+-- CREATE FUNCTION
+
+> create function d6(int) returns text language sql security definer begin atomic select who() || $1; end
+-- CREATE FUNCTION
+
+> create function d7() returns text language plpgsql security definer as $$ begin return who(); end $$
+-- CREATE FUNCTION
+
+> create function d8() returns text language sql stable security definer as $$ select who() $$
+-- CREATE FUNCTION
+
+> create procedure public.p1(inout x text) language sql security definer as $$ select who() || ' ' || current_user $$
+-- CREATE PROCEDURE
+
+> create procedure p2(inout x text) language sql security definer as $$ select who(); select who() || x $$
+-- CREATE PROCEDURE
+
+> create procedure p3(x text) language plpgsql as $$ begin raise notice '% %', x, current_user; end $$
+-- CREATE PROCEDURE
+
+> create function d9() returns void language sql security definer as $$ call p3(who() || current_user) $$
+-- CREATE FUNCTION
+
+> create function whoi() returns text language plpgsql immutable as 'begin return current_user::text; end'
+-- CREATE FUNCTION
+
+> create function d11() returns text language sql stable security definer as $$ select whoi() $$
+-- CREATE FUNCTION
+
+> create table own58(x text)
+-- CREATE TABLE
+
+> create table three(x int)
+-- CREATE TABLE
+
+> insert into three values (1), (2), (3)
+-- INSERT 0 3
+
+> analyze three
+-- ANALYZE
+
+> create function whon(int) returns text language plpgsql immutable as $$ begin perform set_config('a58.who', current_setting('a58.who', true) || ' ' || $1 || current_user, false); return current_user::text; end $$
+-- CREATE FUNCTION
+
+> create function d14() returns setof text language sql security definer as $$ select whov() || x from three order by x $$
+-- CREATE FUNCTION
+
+> create function d15() returns setof int language sql stable security definer as $$ select x from three where whon(1) = 'ali58x' and x > 1 $$
+-- CREATE FUNCTION
+
+> create function d16() returns text language sql stable security definer as $$ select whon(2) $$
+-- CREATE FUNCTION
+
+> create function d17(int) returns text language sql stable security definer as $$ select whon($1) || (select count(*) from three where x < $1) $$
+-- CREATE FUNCTION
+
+> create function ins() returns text language plpgsql as $$ begin insert into own58 values (current_user); return 'in'; end $$
+-- CREATE FUNCTION
+
+> create function d10() returns text language sql security definer as $$ select ins() $$
+-- CREATE FUNCTION
+
+> create view v as select who() as w, whos() s, current_user u, d1() d
+-- CREATE VIEW
+
+> grant select on v to mal58x
+-- GRANT
+
+> reset role
+-- RESET
+
+> set role mal58x
+-- SET
+
+> select d1(), d2(), d3(), d4(), d5(), d6(1), d7(), d8()
+d1:text | d2:text | d3:text | d4:text | d5:text | d6:text | d7:text | d8:text
+ali58x | ali58x | ali58x | ali58x ali58x | ali58x | ali58x1 | ali58x | ali58x
+-- SELECT 1
+
+> select * from d1()
+d1:text
+ali58x
+-- SELECT 1
+
+> select * from d5()
+d5:text
+ali58x
+-- SELECT 1
+
+> select * from v
+w:text | s:text | u:name | d:text
+mal58x | mal58x | mal58x | ali58x
+-- SELECT 1
+
+> select d1() from generate_series(1, 2)
+d1:text
+ali58x
+ali58x
+-- SELECT 2
+
+> call p1('a')
+x:text
+ali58x ali58x
+-- CALL
+
+> call p2('b')
+x:text
+ali58xb
+-- CALL
+
+> select d11()
+d11:text
+ali58x
+-- SELECT 1
+
+> select * from d14()
+d14:text
+ali58x1
+ali58x2
+ali58x3
+-- SELECT 3
+
+> select d14()
+d14:text
+ali58x1
+ali58x2
+ali58x3
+-- SELECT 3
+
+> set a58.who = ''
+-- SET
+
+> select * from d15()
+d15:int4
+2
+3
+-- SELECT 2
+
+> show a58.who
+a58.who:text
+ 1ali58x
+-- SHOW
+
+> select d16()
+d16:text
+ali58x
+-- SELECT 1
+
+> show a58.who
+a58.who:text
+ 1ali58x 2ali58x
+-- SHOW
+
+> set a58.who = ''
+-- SET
+
+> select d16() from generate_series(1, 2)
+d16:text
+ali58x
+ali58x
+-- SELECT 2
+
+> select d17(3)
+d17:text
+ali58x2
+-- SELECT 1
+
+> select d17(g) from generate_series(1, 2) g
+d17:text
+ali58x0
+ali58x1
+-- SELECT 2
+
+> explain (costs off) select d16()
+QUERY PLAN:text
+Result
+-- EXPLAIN
+
+> explain (costs off) select * from d15()
+QUERY PLAN:text
+Function Scan on d15
+-- EXPLAIN
+
+> prepare q as select d16(), d17(1)
+-- PREPARE
+
+> execute q
+d16:text | d17:text
+ali58x | ali58x0
+-- SELECT 1
+
+> execute q
+d16:text | d17:text
+ali58x | ali58x0
+-- SELECT 1
+
+> set plan_cache_mode = force_generic_plan
+-- SET
+
+> execute q
+d16:text | d17:text
+ali58x | ali58x0
+-- SELECT 1
+
+> reset plan_cache_mode
+-- RESET
+
+> select replace(current_setting('a58.who'), 'ali58x', '') ~ '[a-z]' as another_user
+another_user:bool
+f
+-- SELECT 1
+
+> select d2(), whov() from generate_series(1, 2)
+d2:text | whov:text
+ali58x | mal58x
+ali58x | mal58x
+-- SELECT 2
+
+> create temp table n58(x int)
+-- CREATE TABLE
+
+> insert into n58 values (1), (2), (3)
+-- INSERT 0 3
+
+> select d2(), x from n58 where d2() = 'ali58x' order by x
+d2:text | x:int4
+ali58x | 1
+ali58x | 2
+ali58x | 3
+-- SELECT 3
+
+> explain (costs off) select d2() from n58
+QUERY PLAN:text
+Seq Scan on n58
+-- EXPLAIN
+
+> select d9()
+NOTICE 00000: ali58xali58x ali58x
+CONTEXT: PL/pgSQL function p3(text) line 1 at RAISE
+CONTEXT: SQL function "d9" statement 1
+d9:void
+NULL
+-- SELECT 1
+
+> select d10()
+d10:text
+in
+-- SELECT 1
+
+> select ins()
+ERROR 42501: permission denied for table own58
+CONTEXT: SQL statement "insert into own58 values (current_user)"
+CONTEXT: PL/pgSQL function ins() line 1 at SQL statement
+
+> select d1() where d1() = 'ali58x'
+d1:text
+ali58x
+-- SELECT 1
+
+> do $$ begin raise notice '%', d1(); end $$
+NOTICE 00000: ali58x
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> begin
+-- BEGIN
+
+> declare c cursor for select d1()
+-- DECLARE CURSOR
+
+> fetch c
+d1:text
+ali58x
+-- FETCH 1
+
+> commit
+-- COMMIT
+
+> set role ali58x
+-- SET
+
+> set role mal58x
+-- SET
+
+> prepare p as select d1(), d4()
+-- PREPARE
+
+> execute p
+d1:text | d4:text
+ali58x | ali58x ali58x
+-- SELECT 1
+
+> execute p
+d1:text | d4:text
+ali58x | ali58x ali58x
+-- SELECT 1
+
+> set role ali58x
+-- SET
+
+> execute p
+d1:text | d4:text
+ali58x | ali58x ali58x
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> execute p
+d1:text | d4:text
+ali58x | ali58x ali58x
+-- SELECT 1
+
+> create function dset() returns text language sql stable set search_path = public as $$ select who() $$
+-- CREATE FUNCTION
+
+> select dset()
+dset:text
+postgres
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create schema ali58x authorization ali58x
+-- CREATE SCHEMA
+
+> create schema mal58x authorization mal58x
+-- CREATE SCHEMA
+
+> create function mal58x.loc() returns text language sql stable as $$ select 'of mal' $$
+-- CREATE FUNCTION
+
+> set role ali58x
+-- SET
+
+> create function ali58x.loc() returns text language sql stable as $$ select 'of ali' $$
+-- CREATE FUNCTION
+
+> create function public.d12() returns text language sql stable security definer as $$ select loc() || current_schema() || whoi() $$
+-- CREATE FUNCTION
+
+> create function public.d13() returns text language sql stable as $$ select loc() || current_schema() $$
+-- CREATE FUNCTION
+
+> reset role
+-- RESET
+
+> set role mal58x
+-- SET
+
+> select d12(), d13()
+d12:text | d13:text
+of aliali58xali58x | of malmal58x
+-- SELECT 1
+
+> select * from d12()
+d12:text
+of aliali58xali58x
+-- SELECT 1
+
+> set role ali58x
+-- SET
+
+> select d12(), d13()
+d12:text | d13:text
+of aliali58xali58x | of aliali58x
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop owned by mal58x, ali58x cascade
+-- DROP OWNED
+
+> drop role mal58x, ali58x
+-- DROP ROLE
+
+> reset client_min_messages
+-- RESET
+
+> create role gx1 login
+-- CREATE ROLE
+
+> create role gx2 login
+-- CREATE ROLE
+
+> grant all on schema public to gx1
+-- GRANT
+
+> create table gx3(x int)
+-- CREATE TABLE
+
+> insert into gx3 values (1), (2), (3)
+-- INSERT 0 3
+
+> grant select on gx3 to public
+-- GRANT
+
+> create table gxp(x int)
+-- CREATE TABLE
+
+> alter table gxp owner to gx1
+-- ALTER TABLE
+
+> create type gxc as (a int, b text)
+-- CREATE TYPE
+
+> set role gx1
+-- SET
+
+> create function gxboom() returns text language plpgsql as $$ begin raise exception 'as %', current_user; end $$
+-- CREATE FUNCTION
+
+> create function gxn() returns int language plpgsql stable as $$ begin raise notice 'limit as %', current_user; return 2; end $$
+-- CREATE FUNCTION
+
+> create function gxi() returns text language plpgsql immutable as $$ begin return current_user; end $$
+-- CREATE FUNCTION
+
+> create function gxe() returns text language sql security definer as $$ select gxboom() $$
+-- CREATE FUNCTION
+
+> create function gxl() returns setof int language sql stable security definer as $$ select x from gx3 limit gxn() $$
+-- CREATE FUNCTION
+
+> create function gxl2() returns setof int language sql stable security definer as $$ select x from gx3 limit gxn() $$
+-- CREATE FUNCTION
+
+> create function gxm() returns text language sql stable security definer as $$ select gxi() $$
+-- CREATE FUNCTION
+
+> create function gxr() returns setof record language sql stable security definer as $$ select x, 'a'::text from gx3 $$
+-- CREATE FUNCTION
+
+> create function gxr1() returns record language sql security definer as $$ select 1, 'a'::text $$
+-- CREATE FUNCTION
+
+> create function gxs() returns setof gxc language sql stable security definer as $$ select row(x, 'b')::gxc from gx3 $$
+-- CREATE FUNCTION
+
+> reset role
+-- RESET
+
+> set role gx2
+-- SET
+
+> select gxe()
+ERROR P0001: as gx1
+CONTEXT: PL/pgSQL function gxboom() line 1 at RAISE
+CONTEXT: SQL function "gxe" statement 1
+
+> select current_user
+current_user:name
+gx2
+-- SELECT 1
+
+> select * from gxp
+ERROR 42501: permission denied for table gxp
+
+> select gxl()
+NOTICE 00000: limit as gx1
+CONTEXT: PL/pgSQL function gxn() line 1 at RAISE
+CONTEXT: SQL function "gxl" statement 1
+NOTICE 00000: limit as gx1
+CONTEXT: PL/pgSQL function gxn() line 1 at RAISE
+CONTEXT: SQL function "gxl" statement 1
+gxl:int4
+1
+2
+-- SELECT 2
+
+> select * from gxl2()
+NOTICE 00000: limit as gx1
+CONTEXT: PL/pgSQL function gxn() line 1 at RAISE
+CONTEXT: SQL function "gxl2" statement 1
+NOTICE 00000: limit as gx1
+CONTEXT: PL/pgSQL function gxn() line 1 at RAISE
+CONTEXT: SQL function "gxl2" statement 1
+gxl2:int4
+1
+2
+-- SELECT 2
+
+> prepare gxq as select gxm(), gxi()
+-- PREPARE
+
+> execute gxq
+gxm:text | gxi:text
+gx1 | gx2
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create table gxun(x int)
+-- CREATE TABLE
+
+> set role gx2
+-- SET
+
+> execute gxq
+gxm:text | gxi:text
+gx1 | gx2
+-- SELECT 1
+
+> reset role
+-- RESET
+
+> create schema gx2 authorization gx2
+-- CREATE SCHEMA
+
+> set role gx2
+-- SET
+
+> select gxr()
+gxr:record
+(1,a)
+(2,a)
+(3,a)
+-- SELECT 3
+
+> select * from gxr() as (a int, b text)
+a:int4 | b:text
+1 | a
+2 | a
+3 | a
+-- SELECT 3
+
+> select gxr1()
+gxr1:record
+(1,a)
+-- SELECT 1
+
+> select * from gxr1() as (a int, b text)
+a:int4 | b:text
+1 | a
+-- SELECT 1
+
+> select gxs()
+gxs:user
+(1,b)
+(2,b)
+(3,b)
+-- SELECT 3
+
+> select * from gxs()
+a:int4 | b:text
+1 | b
+2 | b
+3 | b
+-- SELECT 3
+
+> reset role
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop owned by gx1, gx2 cascade
+-- DROP OWNED
+
+> drop role gx1, gx2
+-- DROP ROLE
+

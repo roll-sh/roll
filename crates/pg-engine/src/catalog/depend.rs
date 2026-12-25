@@ -1840,6 +1840,7 @@ pub fn sql_body_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, f: &super::Function) -> 
             let one = super::Function {
                 body: text,
                 config: Vec::new(),
+                security_definer: false,
                 ..f.clone()
             };
             let mut b = dep_binder(ctx, cat);

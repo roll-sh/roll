@@ -4323,6 +4323,7 @@ impl Ddl<'_, '_> {
                     let one = Function {
                         body: text,
                         config: Vec::new(),
+                        security_definer: false,
                         ..f.clone()
                     };
                     let args: Vec<crate::sql::expr::Expr> = f
