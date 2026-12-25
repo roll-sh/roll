@@ -1,0 +1,581 @@
+# A transaction that ran DDL ("pinned", s2) goes on with what others commit from its next statement or lock on.
+S: CREATE TABLE t(a int, b int); INSERT INTO t VALUES (1,1),(2,2); CREATE TABLE u(a int, b int, c int); INSERT INTO u VALUES (7,7,7)
+S: CREATE TABLE w(i int); CREATE TABLE g(i int); CREATE TABLE pk(x int PRIMARY KEY); INSERT INTO pk VALUES (1),(2); CREATE SEQUENCE q
+S: CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TYPE e AS ENUM ('a'); CREATE VIEW v AS SELECT 1 AS one; GRANT ALL ON t, u, w TO rvo
+S: CREATE FUNCTION nt() RETURNS bigint LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT sum(a) FROM t); END'; GRANT CREATE ON SCHEMA public TO rvo
+F: SELECT string_agg(relname, ' ' ORDER BY relname COLLATE "C") FROM pg_class WHERE relkind IN ('r','i','S') AND oid >= 16384 AND relnamespace <> 'pg_toast'::regnamespace
+F: SELECT * FROM t ORDER BY 1, 2
+F: SELECT * FROM t_old ORDER BY 1, 2
+== read committed: the name's new table is written
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+s2: INSERT INTO t VALUES (1,2,3)
+s2: UPDATE t SET a = a + 10
+s2: DELETE FROM t WHERE a = 17
+s2: COMMIT
+== while the statement waits for its lock
+s1: BEGIN
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s2: INSERT INTO t VALUES (1,2)
+s1: COMMIT
+s2: COMMIT
+== repeatable read: the catalog is newer than the snapshot
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ
+s2: SELECT count(*) FROM t
+s2: CREATE TABLE z(i int)
+s1: BEGIN; INSERT INTO u VALUES (8,8,8); CREATE TABLE late(x int); INSERT INTO late VALUES (1); COMMIT
+s2: SELECT count(*) FROM u
+s2: SELECT count(*) FROM late
+s1: ALTER TABLE w ADD c int DEFAULT 5; ALTER TABLE w RENAME TO w2; INSERT INTO w2 VALUES (5,5)
+s2: SELECT * FROM w2
+s2: INSERT INTO w2 VALUES (6,6)
+s2: SELECT * FROM w2
+s2: COMMIT
+== an index, a constraint, a trigger and a foreign key made meanwhile
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: CREATE INDEX ti ON t(a); ALTER TABLE t ADD CHECK (b < 100)
+s1: CREATE FUNCTION tw() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO w VALUES (NEW.a); RETURN NEW; END'; CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION tw()
+s2: INSERT INTO t VALUES (50,50)
+s2: SAVEPOINT s
+s2: INSERT INTO t VALUES (51,100)
+s2: ROLLBACK TO s
+s1: ALTER TABLE g ADD UNIQUE (i); ALTER TABLE g ADD FOREIGN KEY (i) REFERENCES pk
+s2: INSERT INTO g VALUES (1)
+s2: INSERT INTO g VALUES (1)
+s2: ROLLBACK TO s
+s2: INSERT INTO g VALUES (3)
+s2: ROLLBACK TO s
+s2: COMMIT
+s3: SET enable_seqscan = off
+s3: SELECT b FROM t WHERE a = 50
+F: SELECT * FROM w
+F: SELECT * FROM g
+== savepoint: others' changes stay, its own go
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s2: SAVEPOINT s
+s2: CREATE TABLE y(i int)
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t; CREATE TABLE o(i int)
+s2: ALTER TABLE t ADD d int
+s2: ROLLBACK TO s
+s2: SELECT * FROM o
+s2: INSERT INTO t VALUES (1,2,3)
+s2: SELECT * FROM y
+s2: ROLLBACK TO s
+s2: CREATE TABLE y(i int, j int)
+s2: COMMIT
+== savepoint: with no DDL before it
+s2: BEGIN
+s2: SAVEPOINT s
+s2: CREATE TABLE y(i int)
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+s2: ROLLBACK TO s
+s2: INSERT INTO t VALUES (1,2,3)
+s2: COMMIT
+== savepoint: a failed statement, then the block goes on
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s2: SAVEPOINT s
+s2: SELECT 1/0
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+s2: ROLLBACK TO s
+s2: ALTER TABLE t ADD d int
+s2: RELEASE s
+s2: INSERT INTO t VALUES (1,2,3,4)
+s2: COMMIT
+== savepoint: another's new table truncated, then rolled back
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s2: SAVEPOINT s
+s1: CREATE TABLE o(i int); INSERT INTO o VALUES (1),(2),(3)
+s2: TRUNCATE o
+s2: SELECT count(*) FROM o
+s2: ROLLBACK TO s
+s2: SELECT count(*) FROM o
+s2: COMMIT
+F: SELECT count(*) FROM o
+== exception block
+s1: BEGIN
+s1: LOCK TABLE g; ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+s2: DO $$BEGIN CREATE TABLE z(i int); BEGIN CREATE TABLE y(i int); PERFORM count(*) FROM g; RAISE EXCEPTION 'x'; EXCEPTION WHEN raise_exception THEN NULL; END; INSERT INTO t VALUES (1,2,3); END$$
+s1: COMMIT
+== a cursor keeps its plan and locks
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s2: DECLARE c CURSOR FOR SELECT a, f() FROM t
+s2: FETCH 1 FROM c
+s1: CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'
+s1: SET lock_timeout = '100ms'
+s1: +ALTER TABLE t RENAME TO t_old
+s2: FETCH 1 FROM c
+s2: SELECT f(), count(*) FROM g
+s2: FETCH 1 FROM c
+s2: COMMIT
+== prepared statements, PL/pgSQL, views and types
+s2: PREPARE p AS SELECT sum(a) FROM t
+s2: EXECUTE p
+s2: SELECT nt()
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+s2: EXECUTE p
+s2: SELECT nt()
+s1: CREATE OR REPLACE VIEW v AS SELECT 2 AS one; ALTER TYPE e ADD VALUE 'b'
+s2: SELECT * FROM v
+s2: SELECT 'b'::e
+s2: COMMIT
+== a function another replaced first
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 3'
+s2: SELECT f()
+s2: CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'
+s2: COMMIT
+F: SELECT f()
+== a sequence another altered
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s2: SELECT nextval('q')
+s2: COMMIT
+s2: BEGIN
+s2: CREATE TABLE y(i int DEFAULT nextval('q'))
+s1: ALTER SEQUENCE q INCREMENT 10
+s2: INSERT INTO y DEFAULT VALUES
+s2: SELECT nextval('q')
+s2: ROLLBACK
+s1: BEGIN
+s1: ALTER SEQUENCE q INCREMENT 100 RESTART 1000
+s2: BEGIN
+s2: CREATE TABLE y(i int)
+s2: SELECT nextval('q'), nextval('q')
+s1: COMMIT
+s2: ALTER SEQUENCE q CYCLE
+s2: COMMIT
+F: SELECT seqincrement, seqcycle FROM pg_sequence
+F: SELECT nextval('q')
+== a sequence whose change it waits for, drawn once
+s2: SELECT nextval('q')
+s1: BEGIN
+s1: ALTER SEQUENCE q INCREMENT 100
+s2: BEGIN
+s2: CREATE TABLE y(i int)
+s2: SELECT nextval('q')
+s1: COMMIT
+s2: COMMIT
+== a sequence of its own beside another's changes
+s2: BEGIN
+s2: CREATE TABLE y(i serial, j int)
+s2: INSERT INTO y(j) VALUES (1)
+s2: SAVEPOINT s
+s2: ALTER SEQUENCE y_i_seq INCREMENT 5
+s1: ALTER SEQUENCE q INCREMENT 10; CREATE TABLE o(i int)
+s2: INSERT INTO y(j) VALUES (2)
+s2: ROLLBACK TO s
+s2: INSERT INTO y(j) VALUES (3)
+s2: COMMIT
+F: SELECT * FROM y
+F: SELECT nextval('y_i_seq')
+== where rows go
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s2: INSERT INTO t VALUES (3,3)
+s1: ALTER TABLE t SET (fillfactor = 10)
+s2: INSERT INTO t SELECT g, g FROM generate_series(4, 40) g
+s2: SELECT count(DISTINCT (ctid::text::point)[0]) FROM t
+s2: COMMIT
+== a temporary table
+s2: BEGIN
+s2: CREATE TEMP TABLE tt(i int) ON COMMIT DROP
+s2: INSERT INTO tt VALUES (1)
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t; CREATE TEMP TABLE tt(j int); CREATE TABLE o(i int)
+s2: INSERT INTO tt SELECT c FROM t
+s2: SELECT * FROM tt
+s2: COMMIT
+s2: SELECT * FROM tt
+s1: DROP TABLE tt
+== rights taken away, and row security
+s2@rvo: BEGIN
+s2@rvo: CREATE TABLE z(i int)
+s1: REVOKE ALL ON t FROM rvo
+s2@rvo: SAVEPOINT s
+s2@rvo: SELECT * FROM t
+s2@rvo: ROLLBACK TO s
+s1: ALTER TABLE u ENABLE ROW LEVEL SECURITY
+s2@rvo: SELECT * FROM u
+s2@rvo: COMMIT
+== a role each
+s2: BEGIN
+s2: ALTER ROLE rvo CONNECTION LIMIT 70
+s1: ALTER ROLE rvp CONNECTION LIMIT 80
+s2: SELECT rolname, rolconnlimit FROM pg_roles WHERE rolname IN ('rvo', 'rvp') ORDER BY 1
+s2: COMMIT
+F: SELECT rolname, rolconnlimit FROM pg_roles WHERE rolname IN ('rvo', 'rvp') ORDER BY 1
+== one table, one after the other
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: ALTER TABLE t ADD c int DEFAULT 9; COMMENT ON COLUMN t.a IS 'theirs'; CREATE STATISTICS st ON a, b FROM t
+s2: ALTER TABLE t ADD d int DEFAULT 8
+s2: COMMENT ON COLUMN t.d IS 'ours'
+s2: INSERT INTO t VALUES (5,5,5,5)
+s2: COMMIT
+F: SELECT attname, col_description(attrelid, attnum) FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum
+== partitions another attaches
+s0: CREATE TABLE p(a int, b int) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)
+s2: INSERT INTO p VALUES (1,1),(2,2)
+s2: CREATE INDEX pi ON p(b)
+s2: COMMIT
+F: SELECT tableoid::regclass, * FROM p ORDER BY 2
+== a name both take
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: CREATE TABLE z(i int, j int)
+s2: INSERT INTO z VALUES (1)
+s2: COMMIT
+F: SELECT * FROM z
+== a name both take, IF NOT EXISTS
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: CREATE TABLE IF NOT EXISTS z(i int, j int)
+s2: CREATE TABLE y(i int)
+s2: COMMIT
+== a name another took meanwhile
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: CREATE TABLE y(i int, j int); CREATE TABLE t_a_idx(i int); CREATE TYPE ty AS (i int); CREATE SCHEMA sc
+s2: CREATE INDEX ON t(a)
+s2: SAVEPOINT s
+s2: CREATE TABLE y(i int)
+s2: ROLLBACK TO s
+s2: CREATE TABLE ty(i int)
+s2: ROLLBACK TO s
+s2: CREATE SCHEMA sc
+s2: ROLLBACK TO s
+s2: ALTER TABLE z RENAME TO y
+s2: ROLLBACK TO s
+s2: CREATE TABLE IF NOT EXISTS y(i int)
+s2: COMMIT
+== the name of a table it dropped
+s2: BEGIN
+s2: DROP TABLE w
+s1: CREATE TABLE w(i int, j int)
+s2: CREATE TABLE o(i int)
+s2: CREATE TABLE w(k int)
+s2: INSERT INTO w VALUES (1)
+s2: COMMIT
+F: SELECT * FROM w
+== the name of a table it renamed
+s2: BEGIN
+s2: ALTER TABLE w RENAME TO w1
+s1: CREATE TABLE o(i int)
+s2: CREATE TABLE w(k int)
+s2: ALTER TABLE w1 RENAME TO w2
+s2: CREATE TABLE w1(k int)
+s2: COMMIT
+== what another dropped
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: DROP TABLE w; DROP VIEW v; DROP FUNCTION f(); DROP TYPE e; DROP SEQUENCE q
+s2: DROP TABLE IF EXISTS w
+s2: SAVEPOINT s
+s2: SELECT * FROM w
+s2: ROLLBACK TO s
+s2: SELECT f()
+s2: ROLLBACK TO s
+s2: SELECT nextval('q')
+s2: ROLLBACK TO s
+s2: CREATE TABLE y(x e)
+s2: ROLLBACK TO s
+s2: DROP VIEW v
+s2: ROLLBACK TO s
+s2: CREATE TABLE w(j int)
+s2: COMMIT
+== two that ran DDL, turn by turn
+s1: BEGIN
+s2: BEGIN
+s1: CREATE TABLE x1(i int)
+s2: CREATE TABLE y1(i int)
+s1: ALTER TABLE t ADD c int
+s2: ALTER TABLE u ADD d int
+s1: COMMIT
+s2: INSERT INTO t VALUES (3,3,3)
+s2: ALTER TABLE x1 ADD k int
+s2: CREATE INDEX ON x1(k)
+s1: BEGIN
+s1: CREATE TABLE x2(i int)
+s2: COMMIT
+s1: INSERT INTO x1 VALUES (1,1)
+s1: ALTER TABLE u DROP d
+s1: COMMIT
+F: SELECT * FROM x1
+F: SELECT * FROM u
+== serializable: what it read of the table that had the name still counts
+s2: BEGIN ISOLATION LEVEL SERIALIZABLE
+s2: CREATE TABLE z(i int)
+s2: SAVEPOINT s
+s2: SELECT count(*) FROM t
+s2: ROLLBACK TO s
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+s3: BEGIN ISOLATION LEVEL SERIALIZABLE
+s3: SELECT count(*) FROM w
+s3: INSERT INTO t_old VALUES (9,9)
+s3: COMMIT
+s2: SELECT count(*) FROM t
+s2: INSERT INTO w VALUES (1)
+s2: COMMIT
+== prepared after it moved on
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: ALTER TABLE t RENAME TO t_old; ALTER TABLE u RENAME TO t
+s2: ALTER TABLE t ADD d int
+s2: PREPARE TRANSACTION 'ddl_scenarios_moved'
+s1: CREATE TABLE o(i int)
+s1: COMMIT PREPARED 'ddl_scenarios_moved'
+F: SELECT attname FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum
+== no DDL before: CREATE TABLE AS is planned again after a wait below a view
+s0: CREATE TABLE big(a int, b int); INSERT INTO big SELECT g, g FROM generate_series(1, 20000) g; CREATE INDEX bi ON big(a); ANALYZE big; CREATE VIEW bv AS SELECT * FROM big WHERE a = 77
+s1: BEGIN
+s1: DROP INDEX bi
+s2: CREATE TABLE n AS SELECT * FROM bv
+s1: COMMIT
+F: SELECT * FROM n
+== no DDL before: a table that changes schema takes its indexes' names there
+s0: CREATE SCHEMA o; CREATE TABLE o.x(a int); CREATE INDEX ON o.x(a)
+s1: BEGIN
+s1: ALTER TABLE o.x SET SCHEMA public
+s2: CREATE INDEX x_a_idx ON w(i)
+s3: CREATE TABLE x(a int)
+s1: COMMIT
+== it reads a table another altered
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: ALTER TABLE t DROP b; ALTER TABLE t ADD b int DEFAULT 5; ALTER TABLE t ADD c text DEFAULT 'c'
+s2: SELECT * FROM t ORDER BY 1
+s1: ALTER TABLE t ALTER a TYPE text USING 'v' || a; ALTER TABLE t DROP c
+s2: SELECT * FROM t ORDER BY 1
+s2: CREATE TABLE cp AS SELECT * FROM t
+s2: COMMIT
+F: SELECT * FROM cp ORDER BY 1
+== it uses what another dropped
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s0: CREATE SCHEMA sc
+s1: DROP SCHEMA sc; DROP TYPE e; DROP FUNCTION f(); DROP SEQUENCE q
+s2: SAVEPOINT s
+s2: CREATE TABLE sc.n(i int)
+s2: ROLLBACK TO s
+s2: ALTER TABLE t ADD x e
+s2: ROLLBACK TO s
+s2: ALTER TABLE t ALTER b SET DEFAULT f()
+s2: ROLLBACK TO s
+s2: ALTER TABLE t ALTER b SET DEFAULT nextval('q')
+s2: ROLLBACK TO s
+s2: COMMIT
+== a table another made since the savepoint isn't one made in it: COPY FREEZE, TRUNCATE
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s2: SAVEPOINT a
+s1: CREATE TABLE late(i int); INSERT INTO late VALUES (1), (2)
+s2: COPY late FROM STDIN (FREEZE) <- 5
+s2: ROLLBACK TO a
+s2: TRUNCATE late
+s2: ROLLBACK TO a
+s2: SELECT * FROM late ORDER BY i
+s2: COMMIT
+== DDL over definitions that name what another made while it waited
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: ALTER TABLE t ADD z int DEFAULT (random() * 0)::int
+s3: ANALYZE t
+s4: CREATE TABLE lk (LIKE t INCLUDING ALL)
+s5: ALTER TABLE t ADD UNIQUE (a)
+s6: REINDEX TABLE t
+s7: CLUSTER t USING ti
+s8: ALTER TABLE t ALTER a TYPE bigint
+s9: CREATE TABLE made AS SELECT * FROM t
+s10: TRUNCATE t
+s1: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid IN ('t'::regclass, 'lk'::regclass)
+F: SELECT string_agg(pg_get_indexdef(indexrelid), ' ; ' ORDER BY indexrelid::regclass::text) FROM pg_index WHERE indrelid IN ('t'::regclass, 'lk'::regclass)
+== a transaction's ALTER TABLE t ADD z over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: ALTER TABLE t ADD z int DEFAULT (random() * 0)::int
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's ANALYZE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: ANALYZE t
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's CREATE TABLE lk over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: CREATE TABLE lk (LIKE t INCLUDING ALL)
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's ALTER TABLE t ADD UNIQUE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: ALTER TABLE t ADD UNIQUE (a)
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's REINDEX over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: REINDEX TABLE t
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's CLUSTER over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: CLUSTER t USING ti
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's ALTER TABLE t ALTER over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: ALTER TABLE t ALTER a TYPE bigint
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's CREATE TABLE made over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: CREATE TABLE made AS SELECT * FROM t
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a transaction's TRUNCATE over definitions that name what another made while it waited
+s2: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; LOCK TABLE t; CREATE TABLE nf(i int); CREATE SEQUENCE nq START 500; ALTER TABLE t ADD CONSTRAINT ck CHECK (a > 0 OR 'nf'::regclass::oid > 0), ALTER b SET DEFAULT nextval('nq'); CREATE INDEX ti ON t ((a + 'nf'::regclass::oid::int * 0)); CREATE POLICY po ON t USING ('nf'::regclass::oid > 0)
+s2: TRUNCATE t
+s1: COMMIT
+s2: COMMIT
+F: SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 't'::regclass
+== a name made by the transaction whose end a row waited for
+s2: BEGIN
+s2: CREATE TABLE z(i int)
+s1: BEGIN; INSERT INTO pk VALUES (9); CREATE TABLE nx(i int)
+s2: INSERT INTO pk VALUES (9) ON CONFLICT (x) DO UPDATE SET x = CASE WHEN ('n' || 'x')::regclass::oid > 0 THEN 90 END RETURNING x
+s1: COMMIT
+s2: COMMIT
+== repeatable read: a rewrite after a REINDEX over another's rows; an identity copied by LIKE
+s2: BEGIN ISOLATION LEVEL REPEATABLE READ
+s2: SELECT count(*) FROM pk
+s1: CREATE INDEX ta ON t (a); UPDATE t SET b = 9 WHERE a = 1
+s2: REINDEX TABLE t
+s2: ALTER TABLE t ALTER a TYPE bigint
+s2: CREATE TABLE idn(i int GENERATED ALWAYS AS IDENTITY); CREATE TABLE lk(LIKE idn INCLUDING IDENTITY)
+s2: SELECT seqtypid::regtype, seqmax FROM pg_sequence WHERE seqrelid = 'lk_i_seq'::regclass
+s2: COMMIT
+== rights taken away: a table's
+s1: CREATE TABLE sec(x int); INSERT INTO sec VALUES (1); GRANT ALL ON sec TO rvo
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+s2@rvo: SELECT * FROM sec
+s1: REVOKE ALL ON sec FROM rvo
+s2@rvo: SELECT * FROM sec
+s2@rvo: ROLLBACK
+s3@rvo: BEGIN; CREATE TABLE z3(i int)
+s1: GRANT SELECT ON sec TO rvo
+s3@rvo: SELECT * FROM sec
+s3@rvo: INSERT INTO sec VALUES (2)
+s3@rvo: ROLLBACK
+== rights taken away: an object given to someone else
+s1: CREATE SCHEMA so; GRANT ALL ON SCHEMA so TO rvo; CREATE FUNCTION gf() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION gf() OWNER TO rvo; CREATE TABLE gt(i int); ALTER TABLE gt OWNER TO rvo; CREATE TYPE gy AS ENUM ('a'); ALTER TYPE gy OWNER TO rvo; CREATE SCHEMA sg AUTHORIZATION rvo
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+s3@rvo: BEGIN; CREATE TABLE z3(i int)
+s4@rvo: BEGIN; CREATE TABLE z4(i int)
+s5@rvo: BEGIN; CREATE TABLE z5(i int)
+s6@rvo: BEGIN; CREATE TABLE z6(i int)
+s1: ALTER FUNCTION gf() OWNER TO rvp; ALTER TABLE gt OWNER TO rvp; ALTER TYPE gy OWNER TO rvp; ALTER SCHEMA sg OWNER TO rvp
+s2@rvo: ALTER FUNCTION gf() RENAME TO gz
+s3@rvo: ALTER TABLE gt SET SCHEMA so
+s4@rvo: ALTER TYPE gy RENAME TO gw
+s5@rvo: ALTER SCHEMA sg RENAME TO sh
+s6@rvo: ALTER FUNCTION gf() SET SCHEMA so
+s2@rvo: COMMIT
+s3@rvo: COMMIT
+s4@rvo: COMMIT
+s5@rvo: COMMIT
+s6@rvo: COMMIT
+F: SELECT (SELECT string_agg(proname || pronamespace::regnamespace || proowner::regrole, ' ') FROM pg_proc WHERE proname IN ('gf', 'gz')), (SELECT string_agg(relname || relnamespace::regnamespace || relowner::regrole, ' ') FROM pg_class WHERE relname = 'gt'), (SELECT string_agg(typname || typowner::regrole, ' ') FROM pg_type WHERE typname IN ('gy', 'gw')), (SELECT string_agg(nspname || nspowner::regrole, ' ') FROM pg_namespace WHERE nspname IN ('sg', 'sh'))
+== rights taken away: a membership, and being a superuser
+s1: CREATE ROLE rvg; CREATE ROLE rvm; CREATE ROLE rvs SUPERUSER; GRANT rvg TO rvm; CREATE TABLE sec(x int); GRANT SELECT ON sec TO rvg; GRANT CREATE ON SCHEMA public TO rvm; CREATE TABLE own(i int); ALTER TABLE own OWNER TO rvg
+s2@rvm: BEGIN; CREATE TABLE z(i int); SELECT count(*) FROM sec
+s3@rvs: BEGIN; CREATE TABLE z3(i int)
+s4@rvs: BEGIN; CREATE TABLE z4(i int)
+s5@rvm: BEGIN; CREATE TABLE z5(i int)
+s1: REVOKE rvg FROM rvm; ALTER ROLE rvs NOSUPERUSER
+s2@rvm: SELECT count(*) FROM sec
+s3@rvs: SELECT count(*) FROM z3
+s3@rvs: CREATE ROLE rvn SUPERUSER
+s4@rvs: ALTER TABLE t RENAME TO tt
+s5@rvm: ALTER TABLE own RENAME TO own2
+s2@rvm: COMMIT
+s3@rvs: COMMIT
+s4@rvs: COMMIT
+s5@rvm: COMMIT
+s1: SELECT string_agg(rolname || rolsuper, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('rvg', 'rvm', 'rvn', 'rvs')
+s1: DROP ROLE IF EXISTS rvn; DROP TABLE sec, own; REVOKE ALL ON SCHEMA public FROM rvm; DROP ROLE rvg, rvm, rvs
+== rights taken away: a table given to someone else while its owner has DDL of its own
+s1: CREATE SCHEMA sa; GRANT ALL ON SCHEMA sa TO rvo; CREATE TABLE sa.par(a int); CREATE TABLE sa.kid() INHERITS (sa.par); CREATE TYPE sa.ct AS (x int, y int); CREATE TABLE sa.typed OF sa.ct; CREATE FUNCTION sa.tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE FUNCTION sa.ev() RETURNS int LANGUAGE sql AS 'SELECT 1'
+s1: ALTER TABLE sa.par OWNER TO rvo; ALTER TABLE sa.kid OWNER TO rvo; ALTER TYPE sa.ct OWNER TO rvo; ALTER TABLE sa.typed OWNER TO rvo; ALTER FUNCTION sa.tf() OWNER TO rvo; ALTER FUNCTION sa.ev() OWNER TO rvo
+s2@rvo: BEGIN; CREATE TABLE z(i int)
+s3@rvo: BEGIN; CREATE TABLE z3(i int)
+s4@rvo: BEGIN; CREATE TABLE z4(i int)
+s5@rvo: BEGIN; CREATE TABLE z5(i int)
+s6@rvo: BEGIN; CREATE TABLE z6(i int)
+s7@rvo: BEGIN; CREATE TABLE z7(i int)
+s1: ALTER TABLE sa.kid OWNER TO rvp; ALTER TABLE sa.typed OWNER TO rvp
+s2@rvo: ALTER TABLE sa.par ALTER a SET DEFAULT sa.ev()
+s3@rvo: ALTER TYPE sa.ct DROP ATTRIBUTE y CASCADE
+s4@rvo: ALTER TYPE sa.ct RENAME ATTRIBUTE y TO yy CASCADE
+s2@rvo: ROLLBACK
+s3@rvo: ROLLBACK
+s4@rvo: ROLLBACK
+s1: ALTER TABLE sa.par OWNER TO rvp
+s5@rvo: CREATE TRIGGER tg BEFORE INSERT ON sa.par FOR EACH ROW EXECUTE FUNCTION sa.tf()
+s6@rvo: CREATE RULE ru AS ON INSERT TO sa.par DO ALSO SELECT sa.ev()
+s7@rvo: CREATE POLICY po ON sa.par USING (sa.ev() > 0)
+s5@rvo: COMMIT
+s6@rvo: COMMIT
+s7@rvo: COMMIT
+F: SELECT string_agg(attrelid::regclass || '.' || attname || atthasdef, ' ' ORDER BY attrelid::regclass::text, attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid IN ('sa.par'::regclass, 'sa.kid'::regclass, 'sa.typed'::regclass)
+== rights taken away: a typed table's owner changes while its type's change waits for it
+s1: CREATE SCHEMA sa; GRANT ALL ON SCHEMA sa TO rvo; CREATE TYPE sa.ct AS (x int, y int); CREATE TABLE sa.typed OF sa.ct; ALTER TYPE sa.ct OWNER TO rvo; ALTER TABLE sa.typed OWNER TO rvo
+s1: BEGIN; ALTER TABLE sa.typed OWNER TO rvp
+s2@rvo: ALTER TYPE sa.ct DROP ATTRIBUTE y CASCADE
+s1: COMMIT
+s3@rvo: BEGIN; CREATE TABLE z(i int)
+s1: BEGIN; ALTER TABLE sa.typed OWNER TO rvo
+s3@rvo: ALTER TYPE sa.ct ADD ATTRIBUTE w int CASCADE
+s1: COMMIT
+s3@rvo: COMMIT
+F: SELECT string_agg(attrelid::regclass || '.' || attname, ' ' ORDER BY attnum) FROM pg_attribute WHERE attnum > 0 AND attrelid = 'sa.typed'::regclass
+== two changes of one composite type
+s1: CREATE TYPE ct AS (x int, y int); CREATE TABLE typed1 OF ct; CREATE TABLE typed2 OF ct
+s2: BEGIN; CREATE TABLE z(i int)
+s3: BEGIN; CREATE TABLE z3(i int)
+s4: BEGIN; CREATE TABLE z4(i int)
+s2: ALTER TYPE ct ADD ATTRIBUTE w int CASCADE
+s3: ALTER TYPE ct DROP ATTRIBUTE y CASCADE
+s4: ALTER TYPE ct RENAME ATTRIBUTE x TO xx CASCADE
+LK
+s2: ALTER TYPE ct DROP ATTRIBUTE y CASCADE
+s2: COMMIT
+s3: ROLLBACK
+s4: COMMIT
+F: SELECT string_agg(attrelid::regclass || '.' || attname, ' ' ORDER BY attrelid::regclass::text, attnum) FROM pg_attribute WHERE attnum > 0 AND NOT attisdropped AND attrelid IN ('ct'::regclass, 'typed1'::regclass, 'typed2'::regclass)
