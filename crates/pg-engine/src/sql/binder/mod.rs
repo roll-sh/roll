@@ -996,6 +996,9 @@ pub struct Binder<'b, 'a> {
     /// Binding a call the executor makes through fmgr (a partition key's support
     /// function): a SQL function's body is never inlined into it.
     pub(crate) fmgr_call: bool,
+    /// Binding a view's query for a write through it: the level its relation is in scope at, and the
+    /// columns read of that relation.
+    pub(crate) view_reads: Option<(usize, std::collections::BTreeSet<i16>)>,
     /// Binding what PostgreSQL calls without asking for EXECUTE: `FnShow::asks`.
     pub(crate) unasked: bool,
     /// A custom plan: `$n` is its value.
@@ -1186,6 +1189,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             insert_locs: Vec::new(),
             fmgr_call: false,
             unasked: false,
+            view_reads: None,
             param_consts: false,
             kept_casts: false,
             keep_site: false,

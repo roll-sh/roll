@@ -440,9 +440,9 @@ fn command(n: &Node) -> char {
 /// Remove a DML statement's RETURNING (the triggering statement doesn't ask for one).
 fn strip_returning(n: &mut Node) {
     match n.node.as_mut() {
-        Some(NodeEnum::InsertStmt(s)) => s.returning_clause = None,
-        Some(NodeEnum::UpdateStmt(s)) => s.returning_clause = None,
-        Some(NodeEnum::DeleteStmt(s)) => s.returning_clause = None,
+        Some(NodeEnum::InsertStmt(s)) => ast::drop_returning(&mut s.returning_clause),
+        Some(NodeEnum::UpdateStmt(s)) => ast::drop_returning(&mut s.returning_clause),
+        Some(NodeEnum::DeleteStmt(s)) => ast::drop_returning(&mut s.returning_clause),
         _ => {}
     }
 }

@@ -1240,6 +1240,8 @@ pub struct TableRules {
     pub view: bool,
     /// WITH CHECK OPTION conditions of the updatable views written through, innermost first.
     pub view_checks: Vec<(String, Expr)>,
+    /// The columns whose default is one of those views', with the table's own.
+    pub of_views: Vec<(usize, Option<Expr>)>,
     /// A partition: its partition constraint (every level up to the root), checked on
     /// direct writes.
     pub part_check: Option<Arc<Vec<PartLevel>>>,

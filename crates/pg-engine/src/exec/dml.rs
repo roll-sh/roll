@@ -3852,6 +3852,22 @@ fn new_row_checked(
     Ok((row, true))
 }
 
+/// The values the statement gives the columns `cols` meet their domains as the row is formed, before a
+/// trigger sees it (`check_row_rls` asks again, of the row to be stored).
+pub(super) fn check_given(rules: &TableRules, cols: impl Iterator<Item = usize>, row: &[Value], ctx: &ExecCtx) -> Result<()> {
+    if rules.domain_checks.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    for i in cols {
+        if let Some(Some(d)) = rules.domain_checks.get(i)
+            && rules.table.columns[i].generated.is_none()
+        {
+            d.check(&row[i], ctx)?;
+        }
+    }
+    Ok(())
+}
+
 /// A row ready for its unique checks and its write (ExecInsert at its `vlock:` label):
 /// defaults, BEFORE ROW triggers, generated columns and checks done, its key chosen. An ON
 /// CONFLICT DO UPDATE whose conflicting row changed while it waited starts over from here.
@@ -3873,6 +3889,10 @@ fn prepare_insert(
 ) -> Result<std::result::Result<Prepared, Inserted>> {
     let t = &rules.table;
     let (mut row, checked) = new_row_checked(rules, target, src, given, ctx)?;
+    let before = trigger::any(&rules.triggers, true, true, tt::INSERT, ctx);
+    if rules.view || before {
+        check_given(rules, (0..row.len()).filter(|i| !checked || !target.contains(i)), &row, ctx)?;
+    }
     if rules.view {
         return Ok(Err(
             match trigger::instead(&rules.triggers, t, tt::INSERT, None, Some(row), ctx)? {
@@ -3884,7 +3904,7 @@ fn prepare_insert(
             },
         ));
     }
-    if trigger::any(&rules.triggers, true, true, tt::INSERT, ctx) {
+    if before {
         let fits = |r: &Row| partition_ok(rules, r, ctx);
         let fits: Option<&dyn Fn(&Row) -> Result<bool>> = if rules.part_check.is_some() {
             Some(&fits)
@@ -5805,6 +5825,10 @@ impl InsertNode {
                 };
                 if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
                     let cols: Vec<usize> = sets.iter().map(|(c, _)| *c).collect();
+                    match l {
+                        Some(l) => check_given(rules, cols.iter().filter_map(|c| l.map[*c]), &new, ctx)?,
+                        None => check_given(rules, cols.iter().copied(), &new, ctx)?,
+                    }
                     match trigger::before_row(
                         &rules.triggers,
                         t,
@@ -6723,6 +6747,7 @@ impl Node for UpdateNode {
                 let old: Row = src[..n].to_vec();
                 let mut new = old.clone();
                 assign(&mut new, &self.plan.sets, &src, ctx)?;
+                check_given(rules, self.plan.sets.iter().map(|s| s.0), &new, ctx)?;
                 let Some(stored) =
                     trigger::instead(&rules.triggers, &t, tt::UPDATE, Some(&old), Some(new), ctx)?
                 else {
@@ -6812,6 +6837,7 @@ impl Node for UpdateNode {
             let mut new = old.clone();
             assign(&mut new, msets, &src, ctx)?;
             if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
+                check_given(rules, msets.iter().map(|s| s.0), &new, ctx)?;
                 match trigger::before_row(
                     &rules.triggers,
                     &t,

@@ -1391,6 +1391,16 @@ impl Ddl<'_, '_> {
         }
     }
 
+    /// The text of a domain's default: none of a bare NULL, as a column's (`is_null_default`), but over a
+    /// domain it is that domain's value.
+    pub(super) fn domain_default(&self, e: &pb::Node, base: &DataType, over_domain: bool) -> Result<Option<String>> {
+        if !over_domain && self.is_null_default(e, base) {
+            return Ok(None);
+        }
+        let null = (!over_domain).then(|| null_default_text(e, base)).flatten();
+        null.map_or_else(|| ast::deparse_expr(e), Ok).map(Some)
+    }
+
     pub(super) fn check_default(&self, e: &pb::Node, ty: &DataType, colname: &str) -> Result<()> {
         // Over the catalog as the statement has it so far: names (regclass input) of a
         // relation being created resolve.

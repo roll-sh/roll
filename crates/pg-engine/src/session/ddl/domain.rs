@@ -201,7 +201,7 @@ impl Ddl<'_, '_> {
                     let mut b = self.storing();
                     let x = b.bind_scalar(e, Clause::Default)?;
                     b.coerce_default(x, &d.base, &d.name)?;
-                    nd.default = Some(ast::deparse_expr(e)?);
+                    nd.default = self.domain_default(e, &d.base, d.parent.is_some())?;
                 }
                 None => nd.default = None,
             },

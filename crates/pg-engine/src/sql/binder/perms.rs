@@ -347,6 +347,17 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// A column of `table` is read, of the relation in scope at level `lvl`: of the one under a view whose
+    /// query is being bound for a write, it is the view's to know (`view_reads`).
+    pub(crate) fn note_col_at(&mut self, lvl: usize, table: u32, attnum: i16) {
+        match &mut self.view_reads {
+            Some((at, reads)) if *at == lvl => {
+                reads.insert(attnum);
+            }
+            _ => self.note_col(table, attnum),
+        }
+    }
+
     /// `f`, with what it notes for dependencies dropped: expressions the rewriter or
     /// planner adds (generated columns, defaults), not part of the statement's query tree.
     pub(crate) fn unrecorded<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -840,13 +851,12 @@ pub(crate) fn check_privileges(perms: &Perms, cat: &crate::catalog::Catalog, ctx
                     .chain((1..=builtin).filter(|&c| crate::catalog::acl::sys_column_public(p.oid, c)))
                     .collect();
                 if all_cols {
-                    let n = cat
-                        .tables
-                        .get(&p.oid)
-                        .map_or(0, |t| t.columns.iter().filter(|c| !c.dropped).count());
-                    n > 0
-                        && (1..=n as i32)
-                            .all(|c| cat.col_mask(p.oid, c, user, db_owner).0 & bit != 0)
+                    let live: Vec<i32> = match (cat.tables.get(&p.oid), cat.views.get(&p.oid)) {
+                        (Some(t), _) => t.live_columns().map(|(i, _)| i as i32 + 1).collect(),
+                        (None, Some(v)) => (1..=v.columns.len() as i32).collect(),
+                        (None, None) => Vec::new(),
+                    };
+                    !live.is_empty() && live.iter().all(|c| cat.col_mask(p.oid, *c, user, db_owner).0 & bit != 0)
                 } else {
                     col_entries
                         .into_iter()

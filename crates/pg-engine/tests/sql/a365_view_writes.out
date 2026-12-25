@@ -1,0 +1,866 @@
+> CREATE SCHEMA a365w
+-- CREATE SCHEMA
+
+> SET search_path = a365w
+-- SET
+
+> CREATE TYPE ct AS (x int, y text)
+-- CREATE TYPE
+
+> CREATE TABLE t (id int PRIMARY KEY, b int[], a int[] DEFAULT '{1,2}', c ct, d int DEFAULT 5, e text DEFAULT 'e')
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, '{10,20,30}', '{1,2,3}', ROW(1,'p'), 1, 'z'), (2, '{40,50,60}', '{4,5,6}', ROW(2,'q'), 2, 'y')
+-- INSERT 0 2
+
+> CREATE VIEW v AS SELECT a, c, b, id, d, e FROM t
+-- CREATE VIEW
+
+> CREATE VIEW vv AS SELECT b AS a, id AS k, a AS b, e, c AS cc, d FROM v
+-- CREATE VIEW
+
+> CREATE VIEW vd AS SELECT id, d, e, a FROM t
+-- CREATE VIEW
+
+> ALTER VIEW vd ALTER d SET DEFAULT 77
+-- ALTER VIEW
+
+> ALTER VIEW vd ALTER e SET DEFAULT upper('vd')
+-- ALTER VIEW
+
+> BEGIN
+-- BEGIN
+
+> UPDATE v SET a[1] = 99
+-- UPDATE 2
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {99,2,3} | (1,p) | 1 | z
+2 | {40,50,60} | {99,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE v SET b[2:3] = '{7,8}' WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,7,8} | {1,2,3} | (1,p) | 1 | z
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE v SET c.y = 'new'
+-- UPDATE 2
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,new) | 1 | z
+2 | {40,50,60} | {4,5,6} | (2,new) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE v SET a[1] = 99, a[2] = 98, b[1] = a[1]
+-- UPDATE 2
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {1,20,30} | {99,98,3} | (1,p) | 1 | z
+2 | {4,50,60} | {99,98,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE vv SET a[1] = 99, cc.x = 5
+-- UPDATE 2
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {99,20,30} | {1,2,3} | (5,p) | 1 | z
+2 | {99,50,60} | {4,5,6} | (5,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE v SET (a[1], b[1]) = (SELECT 5, 6)
+-- UPDATE 2
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {6,20,30} | {5,2,3} | (1,p) | 1 | z
+2 | {6,50,60} | {5,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO v (a[1], id, c.y) VALUES (99, 9, 'ins')
+-- INSERT 0 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,p) | 1 | z
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+9 | NULL | {99} | (,ins) | 5 | e
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO vv (a[1], b[2], k) VALUES (99, 98, 9)
+-- INSERT 0 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,p) | 1 | z
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+9 | {99} | [2:2]={98} | NULL | 5 | e
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO v (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET a[1] = 99
+-- INSERT 0 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {99,2,3} | (1,p) | 1 | z
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO v (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET c.y = 'oc', b[1] = excluded.a[2]
+-- INSERT 0 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {2,20,30} | {1,2,3} | (1,oc) | 1 | z
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO v USING (VALUES (1)) s(k) ON v.id = s.k WHEN MATCHED THEN UPDATE SET a[1] = 99, c.x = 7
+-- MERGE 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {99,2,3} | (7,p) | 1 | z
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO v USING (VALUES (9)) s(k) ON v.id = s.k WHEN NOT MATCHED THEN INSERT (id, a[1], c.y) VALUES (9, 99, 'mi')
+-- MERGE 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,p) | 1 | z
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+9 | NULL | {99} | (,mi) | 5 | e
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE v SET d = DEFAULT, e = DEFAULT, a = DEFAULT WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | NULL | (1,p) | NULL | NULL
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE vd SET d = DEFAULT, e = DEFAULT, a = DEFAULT WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | NULL | (1,p) | 77 | VD
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE vd SET (d, e) = (DEFAULT, 'x') WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,p) | 77 | x
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE t SET d = DEFAULT, e = DEFAULT WHERE id = 1
+-- UPDATE 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,p) | 5 | e
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO vd (id) VALUES (9)
+-- INSERT 0 1
+
+> INSERT INTO vd VALUES (10, DEFAULT, DEFAULT)
+-- INSERT 0 1
+
+> INSERT INTO vd (id, d) VALUES (11, DEFAULT), (12, 3)
+-- INSERT 0 2
+
+> INSERT INTO v (id, d, e) VALUES (13, DEFAULT, DEFAULT)
+-- INSERT 0 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,p) | 1 | z
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+9 | NULL | {1,2} | NULL | 77 | VD
+10 | NULL | {1,2} | NULL | 77 | VD
+11 | NULL | {1,2} | NULL | 77 | VD
+12 | NULL | {1,2} | NULL | 3 | VD
+13 | NULL | {1,2} | NULL | 5 | e
+-- SELECT 7
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO vd (id) SELECT 9
+-- INSERT 0 1
+
+> INSERT INTO vd DEFAULT VALUES
+ERROR 23502: null value in column "id" of relation "t" violates not-null constraint
+DETAIL: Failing row contains (null, null, {1,2}, null, 77, VD).
+OBJECTS: schema=a365w table=t column=id
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO vd (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET d = DEFAULT, e = DEFAULT
+-- INSERT 0 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,p) | 77 | VD
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO v (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET d = DEFAULT, e = DEFAULT
+-- INSERT 0 1
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,p) | NULL | NULL
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO vd USING (VALUES (1), (9)) s(k) ON vd.id = s.k WHEN MATCHED THEN UPDATE SET d = DEFAULT, e = DEFAULT WHEN NOT MATCHED THEN INSERT (id, d) VALUES (k, DEFAULT)
+-- MERGE 2
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,p) | 77 | VD
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+9 | NULL | {1,2} | NULL | 77 | VD
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO v USING (VALUES (1), (9)) s(k) ON v.id = s.k WHEN MATCHED THEN UPDATE SET d = DEFAULT, e = DEFAULT WHEN NOT MATCHED THEN INSERT (id, d) VALUES (k, DEFAULT)
+-- MERGE 2
+
+> SELECT * FROM t ORDER BY id
+id:int4 | b:int4[] | a:int4[] | c:user | d:int4 | e:text
+1 | {10,20,30} | {1,2,3} | (1,p) | NULL | NULL
+2 | {40,50,60} | {4,5,6} | (2,q) | 2 | y
+9 | NULL | {1,2} | NULL | 5 | e
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE TABLE p (id int PRIMARY KEY, n int DEFAULT 7, v text DEFAULT 'dflt', nn int NOT NULL DEFAULT 5)
+-- CREATE TABLE
+
+> INSERT INTO p VALUES (1,1,'a',1),(2,2,'b',2)
+-- INSERT 0 2
+
+> CREATE VIEW w AS SELECT * FROM p
+-- CREATE VIEW
+
+> CREATE VIEW w2 AS SELECT * FROM w
+-- CREATE VIEW
+
+> CREATE VIEW wd AS SELECT * FROM p
+-- CREATE VIEW
+
+> ALTER VIEW wd ALTER v SET DEFAULT 'view'
+-- ALTER VIEW
+
+> BEGIN
+-- BEGIN
+
+> UPDATE w SET v = DEFAULT, n = DEFAULT RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+1 | NULL | NULL | 1
+2 | NULL | NULL | 2
+-- UPDATE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE w2 SET v = DEFAULT WHERE id = 1 RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+1 | 1 | NULL | 1
+-- UPDATE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE wd SET v = DEFAULT, n = DEFAULT RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+1 | NULL | view | 1
+2 | NULL | view | 2
+-- UPDATE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE w SET nn = DEFAULT
+ERROR 23502: null value in column "nn" of relation "p" violates not-null constraint
+DETAIL: Failing row contains (1, 1, a, null).
+OBJECTS: schema=a365w table=p column=nn
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE w SET (v, n) = ROW(DEFAULT, DEFAULT) WHERE id = 1 RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+1 | NULL | NULL | 1
+-- UPDATE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO w (id) VALUES (3) RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+3 | 7 | dflt | 5
+-- INSERT 0 1
+
+> INSERT INTO w VALUES (4, DEFAULT, DEFAULT, DEFAULT) RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+4 | 7 | dflt | 5
+-- INSERT 0 1
+
+> INSERT INTO wd (id) VALUES (5) RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+5 | 7 | view | 5
+-- INSERT 0 1
+
+> INSERT INTO w VALUES (6, DEFAULT, 'x', 1), (7, 1, DEFAULT, 2) RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+6 | 7 | x | 1
+7 | 1 | dflt | 2
+-- INSERT 0 2
+
+> INSERT INTO wd VALUES (8, DEFAULT, DEFAULT), (9, 1, DEFAULT) RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+8 | 7 | view | 5
+9 | 1 | view | 5
+-- INSERT 0 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO w VALUES (1, 1, 'z', 1) ON CONFLICT (id) DO UPDATE SET v = DEFAULT, n = DEFAULT RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+1 | NULL | NULL | 1
+-- INSERT 0 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO w USING (SELECT 1 k) s ON id = k WHEN MATCHED THEN UPDATE SET v = DEFAULT RETURNING w.*
+id:int4 | n:int4 | v:text | nn:int4
+1 | 1 | NULL | 1
+-- MERGE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO wd USING (SELECT 11 k) s ON id = k WHEN NOT MATCHED THEN INSERT VALUES (11, DEFAULT, DEFAULT, 1) RETURNING wd.*
+id:int4 | n:int4 | v:text | nn:int4
+11 | 7 | view | 1
+-- MERGE 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE p SET v = DEFAULT, n = DEFAULT RETURNING *
+id:int4 | n:int4 | v:text | nn:int4
+1 | 7 | dflt | 1
+2 | 7 | dflt | 2
+-- UPDATE 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE VIEW wk AS SELECT * FROM p WHERE n > 0 OR v IS NOT NULL WITH CHECK OPTION
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> UPDATE wk SET n = DEFAULT, v = DEFAULT WHERE id = 1
+ERROR 44000: new row violates check option for view "wk"
+DETAIL: Failing row contains (1, null, null, 1).
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP VIEW wk
+-- DROP VIEW
+
+> CREATE TABLE q (id int PRIMARY KEY, a int DEFAULT 1, b text DEFAULT 'tab', c int DEFAULT 9)
+-- CREATE TABLE
+
+> CREATE VIEW q1 AS SELECT c, b, a, id FROM q
+-- CREATE VIEW
+
+> ALTER VIEW q1 ALTER a SET DEFAULT 10
+-- ALTER VIEW
+
+> ALTER VIEW q1 ALTER b SET DEFAULT 'one'
+-- ALTER VIEW
+
+> CREATE VIEW q2 AS SELECT id AS i, a AS aa, b AS bb, c AS cc FROM q1
+-- CREATE VIEW
+
+> ALTER VIEW q2 ALTER aa SET DEFAULT 20
+-- ALTER VIEW
+
+> CREATE VIEW q3 AS SELECT i, bb FROM q2
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO q1 (id) VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO q1 (id) SELECT 2
+-- INSERT 0 1
+
+> INSERT INTO q2 (i) VALUES (3)
+-- INSERT 0 1
+
+> INSERT INTO q2 (i) SELECT 4
+-- INSERT 0 1
+
+> INSERT INTO q2 VALUES (5, DEFAULT, DEFAULT, DEFAULT)
+-- INSERT 0 1
+
+> INSERT INTO q2 (i, bb) VALUES (6, DEFAULT), (7, 'x')
+-- INSERT 0 2
+
+> INSERT INTO q3 VALUES (8)
+-- INSERT 0 1
+
+> INSERT INTO q3 (i) SELECT 9
+-- INSERT 0 1
+
+> INSERT INTO q3 VALUES (10, DEFAULT) RETURNING *
+i:int4 | bb:text
+10 | one
+-- INSERT 0 1
+
+> INSERT INTO q2 (i, bb) SELECT 11, NULL
+-- INSERT 0 1
+
+> INSERT INTO q (id) SELECT 12
+-- INSERT 0 1
+
+> MERGE INTO q2 USING (VALUES (20), (21)) s(k) ON i = k WHEN NOT MATCHED AND k = 20 THEN INSERT (i) VALUES (k) WHEN NOT MATCHED THEN INSERT VALUES (k, DEFAULT, DEFAULT)
+-- MERGE 2
+
+> SELECT * FROM q ORDER BY id
+id:int4 | a:int4 | b:text | c:int4
+1 | 10 | one | 9
+2 | 10 | one | 9
+3 | 20 | one | 9
+4 | 20 | one | 9
+5 | 20 | one | 9
+6 | 20 | one | 9
+7 | 20 | x | 9
+8 | 20 | one | 9
+9 | 20 | one | 9
+10 | 20 | one | 9
+11 | 20 | NULL | 9
+12 | 1 | tab | 9
+20 | 20 | one | 9
+21 | 20 | one | 9
+-- SELECT 14
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO q (id) VALUES (1)
+-- INSERT 0 1
+
+> UPDATE q2 SET aa = DEFAULT, bb = DEFAULT, cc = DEFAULT
+-- UPDATE 1
+
+> SELECT * FROM q
+id:int4 | a:int4 | b:text | c:int4
+1 | 20 | NULL | NULL
+-- SELECT 1
+
+> UPDATE q3 SET bb = DEFAULT
+-- UPDATE 1
+
+> SELECT * FROM q
+id:int4 | a:int4 | b:text | c:int4
+1 | 20 | NULL | NULL
+-- SELECT 1
+
+> INSERT INTO q2 (i) VALUES (1) ON CONFLICT (i) DO UPDATE SET aa = DEFAULT, bb = DEFAULT
+-- INSERT 0 1
+
+> SELECT * FROM q
+id:int4 | a:int4 | b:text | c:int4
+1 | 20 | NULL | NULL
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE TABLE qi (id int GENERATED ALWAYS AS IDENTITY, v int GENERATED BY DEFAULT AS IDENTITY, s int)
+-- CREATE TABLE
+
+> CREATE VIEW qiv AS SELECT * FROM qi
+-- CREATE VIEW
+
+> ALTER VIEW qiv ALTER v SET DEFAULT 77
+-- ALTER VIEW
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO qiv (s) VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO qiv (s) SELECT 2
+-- INSERT 0 1
+
+> INSERT INTO qiv DEFAULT VALUES
+-- INSERT 0 1
+
+> SELECT * FROM qi ORDER BY id
+id:int4 | v:int4 | s:int4
+1 | 77 | 1
+2 | 77 | 2
+3 | 77 | NULL
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> ALTER VIEW qiv ALTER id SET DEFAULT 5
+-- ALTER VIEW
+
+> INSERT INTO qiv (s) VALUES (1)
+ERROR 428C9: cannot insert a non-DEFAULT value into column "id"
+DETAIL: Column "id" is an identity column defined as GENERATED ALWAYS.
+HINT: Use OVERRIDING SYSTEM VALUE to override.
+
+> INSERT INTO qiv (s) SELECT 1
+ERROR 428C9: cannot insert a non-DEFAULT value into column "id"
+DETAIL: Column "id" is an identity column defined as GENERATED ALWAYS.
+HINT: Use OVERRIDING SYSTEM VALUE to override.
+
+> CREATE TABLE r (id int, w int, own text)
+-- CREATE TABLE
+
+> INSERT INTO r VALUES (1, 1, 'u'), (2, 2, 'o')
+-- INSERT 0 2
+
+> ALTER TABLE r ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE ROLE a365w_u
+-- CREATE ROLE
+
+> CREATE POLICY s ON r FOR SELECT USING (own = 'u')
+-- CREATE POLICY
+
+> CREATE POLICY d ON r FOR DELETE USING (true)
+-- CREATE POLICY
+
+> CREATE POLICY u ON r FOR UPDATE USING (true)
+-- CREATE POLICY
+
+> CREATE POLICY i ON r FOR INSERT WITH CHECK (true)
+-- CREATE POLICY
+
+> CREATE TABLE rt (id int)
+-- CREATE TABLE
+
+> INSERT INTO rt VALUES (1), (2)
+-- INSERT 0 2
+
+> CREATE RULE d AS ON DELETE TO rt DO INSTEAD DELETE FROM r RETURNING r.id
+-- CREATE RULE
+
+> CREATE RULE u AS ON UPDATE TO rt DO INSTEAD UPDATE r SET w = 9 RETURNING id
+-- CREATE RULE
+
+> CREATE RULE i AS ON INSERT TO rt DO INSTEAD INSERT INTO r VALUES (NEW.id, 1, 'o') RETURNING id
+-- CREATE RULE
+
+> GRANT USAGE ON SCHEMA a365w TO a365w_u
+-- GRANT
+
+> ALTER TABLE rt OWNER TO a365w_u
+-- ALTER TABLE
+
+> GRANT ALL ON r, rt TO a365w_u
+-- GRANT
+
+> SET ROLE a365w_u
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM rt
+-- DELETE 1
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM r ORDER BY id
+id:int4 | w:int4 | own:text
+2 | 2 | o
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SET ROLE a365w_u
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM rt RETURNING id
+id:int4
+1
+-- DELETE 1
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM r ORDER BY id
+id:int4 | w:int4 | own:text
+2 | 2 | o
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SET ROLE a365w_u
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> UPDATE rt SET id = 1
+-- UPDATE 1
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM r ORDER BY id
+id:int4 | w:int4 | own:text
+1 | 9 | u
+2 | 2 | o
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> SET ROLE a365w_u
+-- SET
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO rt VALUES (3)
+ERROR 42501: new row violates row-level security policy for table "r"
+
+> RESET ROLE
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM r ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> RESET ROLE
+-- RESET
+
+> REVOKE SELECT ON r FROM a365w_u
+-- REVOKE
+
+> SET ROLE a365w_u
+-- SET
+
+> DELETE FROM rt
+ERROR 42501: permission denied for table r
+
+> UPDATE rt SET id = 1
+ERROR 42501: permission denied for table r
+
+> INSERT INTO rt VALUES (3)
+ERROR 42501: permission denied for table r
+
+> RESET ROLE
+-- RESET
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP SCHEMA a365w CASCADE
+-- DROP SCHEMA
+
+> DROP ROLE a365w_u
+-- DROP ROLE
+

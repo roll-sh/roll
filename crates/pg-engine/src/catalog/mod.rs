@@ -953,6 +953,7 @@ impl ViewDef {
                 .map(|(i, (n, ty))| {
                     let mut c = Column::new(n.clone(), ty.clone());
                     c.default = self.defaults.get(i).cloned().flatten();
+                    c.domain = self.domains.get(i).copied().flatten();
                     c
                 })
                 .collect(),

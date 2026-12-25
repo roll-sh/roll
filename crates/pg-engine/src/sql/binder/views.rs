@@ -81,6 +81,13 @@ pub(crate) const NON_COLUMN: &str =
 const SYSTEM_COLUMN: &str = "View columns that refer to system columns are not updatable.";
 
 impl ViewBase {
+    /// What its columns `read` need, to `perms`.
+    fn add_needs(&self, read: &BTreeSet<i16>, perms: &mut Perms) {
+        for (_, c) in self.cols.iter().enumerate().filter(|(k, _)| read.contains(&(*k as i16 + 1))) {
+            perms.add(&c.needs);
+        }
+    }
+
     /// The view's columns as a FROM item named `alias` (expressions over the base row).
     pub fn scope_rel(&self, alias: &str) -> ScopeRel {
         let cols: Vec<OutCol> = self
@@ -108,10 +115,20 @@ impl ViewBase {
 
     /// `view_cols_are_auto_updatable` view by view, outermost first: the first of the
     /// `required` top-level columns a view doesn't have as a plain column of the relation
-    /// under it (in its column order): the view, its column, and why.
-    pub fn first_not_updatable(&self, required: &[usize]) -> Option<(String, String, &'static str)> {
+    /// under it (in its column order): the view, its column, and why. An INSERT writes the columns
+    /// a view has a default for, too (`has_default`).
+    pub fn first_not_updatable(
+        &self,
+        required: &[usize],
+        has_default: &dyn Fn(&ViewDef, usize) -> bool,
+    ) -> Option<(String, String, &'static str)> {
         let mut req = required.to_vec();
         for (view, map, why) in &self.layers {
+            for k in 0..map.len() {
+                if !req.contains(&k) && has_default(view, k) {
+                    req.push(k);
+                }
+            }
             for (k, m) in map.iter().enumerate() {
                 if m.is_none() && req.contains(&k) {
                     let name = view.columns.get(k).map_or_else(String::new, |c| c.0.clone());
@@ -160,7 +177,7 @@ impl ViewBase {
 
 /// Whether a select-list item names a system column of the base relation (`t`'s, when it
 /// has no user column of that name).
-fn system_column_ref(n: &pb::Node, t: &Table, alias: &str) -> Option<crate::types::DataType> {
+fn system_column_ref(n: &pb::Node, t: &Table, alias: &str) -> Option<(i16, crate::types::DataType)> {
     let Some(NodeEnum::ResTarget(rt)) = inner(n) else {
         return None;
     };
@@ -180,12 +197,13 @@ fn system_column_ref(n: &pb::Node, t: &Table, alias: &str) -> Option<crate::type
         return None;
     }
     if col == "tableoid" {
-        return Some(crate::types::DataType::Oid);
+        return Some((-6, crate::types::DataType::Oid));
     }
     crate::exec::scan::SYS_COLS
         .iter()
-        .find(|(n, _)| *n == col)
-        .map(|(_, ty)| ty.clone())
+        .zip(1i16..)
+        .find(|((n, _), _)| *n == col)
+        .map(|((_, ty), i)| (-i, ty.clone()))
 }
 
 impl Binder<'_, '_> {
@@ -287,6 +305,7 @@ impl Binder<'_, '_> {
         // they read, but can't be written.
         let mut targets_list = s.target_list.clone();
         let mut sys_cols: Vec<usize> = Vec::new();
+        let mut sys_reads: Vec<i16> = Vec::new();
         // Over a view: which of its columns each item names (a plain reference).
         let mut names_under: Vec<Option<usize>> = Vec::new();
         {
@@ -329,7 +348,7 @@ impl Binder<'_, '_> {
                     _ => None,
                 });
                 if inner_view.is_none()
-                    && system_column_ref(t, &base, &alias).is_some()
+                    && let Some((attnum, _)) = system_column_ref(t, &base, &alias)
                     && let Some(NodeEnum::ResTarget(rt)) = t.node.as_mut()
                 {
                     rt.val = Some(Box::new(ast::mk(NodeEnum::AConst(pb::AConst {
@@ -338,6 +357,7 @@ impl Binder<'_, '_> {
                         val: None,
                     }))));
                     sys_cols.push(pos);
+                    sys_reads.push(attnum);
                 }
                 pos += 1;
             }
@@ -346,7 +366,6 @@ impl Binder<'_, '_> {
         // reads don't count as SELECTs here (`require_view_reads`); what else each output and the
         // WHERE need is kept for the statement (`require_view_bodies`).
         let saved_perms = std::mem::take(&mut self.perms);
-        let base_oid = inner_view.as_ref().map_or(base.oid, |iv| iv.view.oid);
         let saved_as = self.check_as;
         self.check_as = if v.option("security_invoker") {
             self.definer
@@ -361,7 +380,7 @@ impl Binder<'_, '_> {
         let r = (|| -> Result<_> {
             let (mut targets, mut reads) = (Vec::new(), BTreeSet::new());
             for item in &targets_list {
-                let (bound, needs) = self.needing(base_oid, inner_view.as_ref(), &mut reads, |b| {
+                let (bound, needs) = self.needing(inner_view.as_ref(), &mut reads, |b| {
                     b.in_clause(super::Clause::Select, |b| b.bind_targets(std::slice::from_ref(item)))
                 })?;
                 let needs = Arc::new(needs);
@@ -369,12 +388,33 @@ impl Binder<'_, '_> {
             }
             let st = std::mem::take(&mut self.level().st);
             let cond = match s.where_clause.as_deref() {
-                Some(w) => Some(self.needing(base_oid, inner_view.as_ref(), &mut reads, |b| {
+                Some(w) => Some(self.needing(inner_view.as_ref(), &mut reads, |b| {
                     let e = b.in_clause(super::Clause::Where, |b| b.bind_expr(w))?;
                     b.coerce_bool(e, "WHERE")
                 })?),
                 None => None,
             };
+            // (Read though the write has no use for them: its system columns, and what ORDER BY names besides
+            // the outputs. One that can't be bound here is the reading statement's to report.)
+            reads.extend(&sys_reads);
+            for by in &s.sort_clause {
+                let Some(e) = (match inner(by) {
+                    Some(NodeEnum::SortBy(b)) => b.node.as_deref(),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let output = match inner(e) {
+                    Some(NodeEnum::AConst(_)) => true,
+                    Some(NodeEnum::ColumnRef(c)) => {
+                        matches!(c.fields.as_slice(), [f] if ast::sval(f).is_some_and(|n| v.columns.iter().any(|x| x.0 == n)))
+                    }
+                    _ => false,
+                };
+                if !output {
+                    let _ = self.needing(inner_view.as_ref(), &mut reads, |b| b.in_clause(super::Clause::OrderBy, |b| b.bind_expr(e)));
+                }
+            }
             Ok((targets, st, cond, reads))
         })();
         self.back_in_statement(saved_reach);
@@ -466,20 +506,18 @@ impl Binder<'_, '_> {
         }))
     }
 
-    /// Binds a part of a view's query over the relation under it, `oid`, with what it needs besides that
+    /// Binds a part of a view's query over the relation under it, with what it needs besides that
     /// relation, whose columns read go to `reads`. If that is a view, `under`: what each column of it
-    /// needs which is read, too. (Of a relation nothing is noted unless it is required: an entry for it
-    /// is put in to note its columns.)
-    fn needing<R>(&mut self, oid: u32, under: Option<&ViewBase>, reads: &mut BTreeSet<i16>, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<(R, Perms)> {
-        let outer = std::mem::take(&mut self.perms);
-        let at = self.require_rel(oid, 0);
+    /// needs which is read, too.
+    fn needing<R>(&mut self, under: Option<&ViewBase>, reads: &mut BTreeSet<i16>, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<(R, Perms)> {
+        let outer = (std::mem::take(&mut self.perms), self.view_reads.replace((self.levels.len() - 1, BTreeSet::new())));
         let r = f(self);
-        reads.extend(&self.perms.rels[at].select_cols);
+        let read = std::mem::replace(&mut self.view_reads, outer.1).map(|r| r.1).unwrap_or_default();
+        let mut needs = std::mem::replace(&mut self.perms, outer.0);
         if let Some(u) = under {
-            self.require_view_outputs(u);
+            u.add_needs(&read, &mut needs);
         }
-        self.perms.rels.retain(|p| p.privs != 0);
-        let needs = std::mem::replace(&mut self.perms, outer);
+        reads.extend(read);
         Ok((r?, needs))
     }
 
@@ -489,11 +527,7 @@ impl Binder<'_, '_> {
         let Some(read) = self.perms.rels.iter().find(|p| p.oid == vb.view.oid && p.as_user == as_user).map(|p| p.select_cols.clone()) else {
             return;
         };
-        for (k, c) in vb.cols.iter().enumerate() {
-            if read.contains(&(k as i16 + 1)) {
-                self.perms.add(&c.needs);
-            }
-        }
+        vb.add_needs(&read, &mut self.perms);
     }
 
     /// What a write through updatable view `vb`, all of it bound, needs of the views' queries, whose
@@ -518,84 +552,21 @@ impl Binder<'_, '_> {
     }
 }
 
-/// An INSERT ... VALUES on a view with column defaults, as `rewriteTargetListIU` makes it:
-/// DEFAULT items and the columns not given take the view's defaults. None: no change.
-pub(crate) fn with_view_defaults(s: &pb::InsertStmt, v: &ViewDef) -> Option<pb::InsertStmt> {
-    if v.defaults.iter().all(Option::is_none) {
-        return None;
-    }
-    let sel = match s.select_stmt.as_deref().and_then(inner) {
-        Some(NodeEnum::SelectStmt(sel)) if !sel.values_lists.is_empty() => sel,
-        _ => return None,
+/// Where a view's column has its default from: an expression, or a made base type's text.
+pub(crate) enum ViewDefault<'a> {
+    Sql(&'a str),
+    Text(&'a str),
+}
+
+/// The default of a view's column `k` (build_column_default): its own, else its type's.
+pub(crate) fn view_default<'a>(cat: &'a crate::catalog::Catalog, v: &'a ViewDef, k: usize) -> Option<ViewDefault<'a>> {
+    let own = v.defaults.get(k).and_then(|d| d.as_deref());
+    let of_domain = || cat.domains.get(&v.domains.get(k).copied().flatten()?)?.default.as_deref();
+    let of_type = || match &v.columns.get(k)?.1 {
+        crate::types::DataType::Base(b) => cat.base_types.get(&b.oid)?.default.as_deref(),
+        _ => None,
     };
-    let width = match sel.values_lists.first().and_then(inner) {
-        Some(NodeEnum::List(l)) => l.items.len(),
-        _ => return None,
-    };
-    // The columns given, and whether only part of each (a subscript or field).
-    let (given, partial): (Vec<usize>, Vec<bool>) = if s.cols.is_empty() {
-        (0..width.min(v.columns.len())).map(|k| (k, false)).unzip()
-    } else {
-        s.cols
-            .iter()
-            .map(|c| match inner(c) {
-                Some(NodeEnum::ResTarget(rt)) => v
-                    .columns
-                    .iter()
-                    .position(|x| x.0 == rt.name)
-                    .map(|k| (k, !rt.indirection.is_empty())),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()?
-            .into_iter()
-            .unzip()
-    };
-    let default = |k: usize| {
-        v.defaults
-            .get(k)
-            .cloned()
-            .flatten()
-            .and_then(|d| ast::parse_expr(&d).ok())
-    };
-    let missing: Vec<usize> = (0..v.columns.len())
-        .filter(|k| !given.contains(k) && default(*k).is_some())
-        .collect();
-    let mut ns = s.clone();
-    let Some(NodeEnum::SelectStmt(nsel)) = ns.select_stmt.as_deref_mut().and_then(|n| n.node.as_mut())
-    else {
-        return None;
-    };
-    for row in &mut nsel.values_lists {
-        let Some(NodeEnum::List(l)) = row.node.as_mut() else {
-            continue;
-        };
-        for (j, item) in l.items.iter_mut().enumerate() {
-            if matches!(inner(item), Some(NodeEnum::SetToDefault(_)))
-                && !partial.get(j).copied().unwrap_or(false)
-                && let Some(d) = given.get(j).and_then(|k| default(*k))
-            {
-                *item = d;
-            }
-        }
-        for k in &missing {
-            l.items.push(default(*k)?);
-        }
-    }
-    if !missing.is_empty() {
-        let target = |name: &str| {
-            ast::mk(NodeEnum::ResTarget(Box::new(pb::ResTarget {
-                name: name.to_string(),
-                location: -1,
-                ..Default::default()
-            })))
-        };
-        if ns.cols.is_empty() {
-            ns.cols = given.iter().map(|k| target(&v.columns[*k].0)).collect();
-        }
-        ns.cols
-            .extend(missing.iter().map(|k| target(&v.columns[*k].0)));
-    }
-    Some(ns)
+    own.or_else(of_domain).map(ViewDefault::Sql).or_else(|| of_type().map(ViewDefault::Text))
 }
 
 impl Binder<'_, '_> {

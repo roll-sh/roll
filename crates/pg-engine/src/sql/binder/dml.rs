@@ -383,6 +383,7 @@ impl Binder<'_, '_> {
             rls_checks: Vec::new(),
             view,
             view_checks: Vec::new(),
+            of_views: Vec::new(),
             part_check,
         })
     }
@@ -614,6 +615,24 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// The dropped RETURNING of a rule's action (`ast::drop_returning`): what it reads of the action's
+    /// own relations is needed all the same, so the target's SELECT policies apply; its sub-selects and calls
+    /// are gone. (An expression that can't be bound here reads the statement's row, not the target's.)
+    fn note_dropped_returning(&mut self, rc: &Option<pb::ReturningClause>, target: (&str, usize, usize, usize)) {
+        for one in crate::sql::binder::ast::dropped_returning(rc) {
+            let own = self.perms.clone();
+            let (scope, rtes) = (self.level().scope.clone(), self.hidden_rtes);
+            let _ = self.bind_returning(&Some(one), target);
+            self.level().scope = scope;
+            self.hidden_rtes = rtes;
+            for p in std::mem::replace(&mut self.perms, own).rels {
+                if let Some(q) = self.perms.rels.iter_mut().find(|q| q.oid == p.oid && q.as_user == p.as_user) {
+                    q.select_cols.extend(p.select_cols);
+                }
+            }
+        }
+    }
+
     /// RETURNING over the current scope.
     /// RETURNING. `target`: the target's scope entry name, the width of the row RETURNING
     /// sees, where the target's columns start in it and their count, for `old` / `new` (or
@@ -625,6 +644,7 @@ impl Binder<'_, '_> {
     ) -> Result<(Vec<Expr>, Vec<OutCol>, Option<OldNew>)> {
         let list = crate::sql::binder::ast::returning(rc);
         if list.is_empty() {
+            self.note_dropped_returning(rc, target);
             return Ok((Vec::new(), Vec::new(), None));
         }
         let taken = |b: &Self, n: &str| b.scope().rels.iter().any(|r| !r.anonymous && r.alias == n);
@@ -800,11 +820,6 @@ impl Binder<'_, '_> {
     fn bind_insert_body(&mut self, s: &pb::InsertStmt) -> Result<(Plan, Vec<OutCol>)> {
         let rv = s.relation.as_ref().unwrap();
         let (t, view) = self.dml_target(rv, &["insert"], false)?;
-        // Through an updatable view, the view's column defaults apply first.
-        let with_defaults = view
-            .as_ref()
-            .and_then(|v| super::views::with_view_defaults(s, &v.view));
-        let s = with_defaults.as_ref().unwrap_or(s);
         let alias = rv
             .alias
             .as_ref()
@@ -816,6 +831,7 @@ impl Binder<'_, '_> {
         let mut rules = self.table_rules(&t)?;
         if let Some(v) = &view {
             rules.view_checks = v.checks();
+            self.view_defaults(v, &mut rules)?;
         }
         let rules = rules;
         let overriding = pb::OverridingKind::try_from(s.r#override)
@@ -1132,6 +1148,11 @@ impl Binder<'_, '_> {
         if let Some(v) = &view {
             self.require_view_bodies(v, true);
         }
+        if let Some(v) = &view {
+            for (i, d) in self.values_of_views(v, &view_cols, &t, &rules, &target, (over_system, over_user))? {
+                rules.defaults[i] = Some(d);
+            }
+        }
         self.note_defaults(&rules, &target);
         let plan_checks = rules.view_checks.clone();
         let plan = InsertPlan {
@@ -1154,6 +1175,92 @@ impl Binder<'_, '_> {
             },
         };
         Ok((Plan::Insert(Box::new(plan)), cols))
+    }
+
+    /// The defaults of the views an INSERT goes through, in place of the table's (rewriteTargetListIU at each of
+    /// them, the outermost first): of a column any of them has one for.
+    fn view_defaults(&mut self, vb: &super::views::ViewBase, rules: &mut TableRules) -> Result<()> {
+        // (What one calls is asked for when it is used, as the table's: `note_defaults`.)
+        let saved = std::mem::take(&mut self.perms);
+        let r = self.view_defaults_inner(vb, rules);
+        self.perms = saved;
+        r
+    }
+
+    fn view_defaults_inner(&mut self, vb: &super::views::ViewBase, rules: &mut TableRules) -> Result<()> {
+        // (Each view's columns as the table's, from the innermost view up.)
+        let mut below: Option<Vec<Option<usize>>> = None;
+        for (view, map, _) in vb.layers.iter().rev() {
+            let base: Vec<Option<usize>> = match &below {
+                Some(b) => map.iter().map(|c| c.and_then(|c| b.get(c).copied().flatten())).collect(),
+                None => map.clone(),
+            };
+            for (k, b) in base.iter().enumerate() {
+                let Some(b) = *b else { continue };
+                let Some(e) = self.view_default(view, k)? else { continue };
+                let own = rules.defaults[b].replace(e);
+                if !rules.of_views.iter().any(|v| v.0 == b) {
+                    rules.of_views.push((b, own));
+                }
+            }
+            below = Some(base);
+        }
+        Ok(())
+    }
+
+    /// The default of a view's column `k` (build_column_default): its own, else its type's.
+    fn view_default(&mut self, view: &crate::catalog::ViewDef, k: usize) -> Result<Option<Expr>> {
+        use super::views::ViewDefault;
+        let cat = self.cat.clone();
+        let Some(d) = super::views::view_default(&cat, view, k) else { return Ok(None) };
+        let (name, ty) = &view.columns[k];
+        Ok(Some(match d {
+            ViewDefault::Sql(d) => {
+                let n = ast::parse_expr(d)?;
+                let defer = std::mem::replace(&mut self.defer_fold, true);
+                let e = self.asking(|b| {
+                    let e = b.apart(Scope::default(), |b| b.bind_scalar(&n, Clause::Default))?;
+                    b.coerce_assign(e, ty, name)
+                });
+                self.defer_fold = defer;
+                e?
+            }
+            ViewDefault::Text(d) => Expr::Const(crate::types::text::parse_value(d, ty, self.ctx.fmt())?, ty.clone()),
+        }))
+    }
+
+    /// The columns an INSERT through `vb` gives no value for (it names `given` of the view's, `target` of the
+    /// table's) but a view does, by its default: a value given like any other, so to columns that can be
+    /// written, and not to a generated one. The defaults that take the table's own instead (OVERRIDING USER VALUE).
+    fn values_of_views(
+        &mut self,
+        vb: &super::views::ViewBase,
+        given: &[usize],
+        t: &Table,
+        rules: &TableRules,
+        target: &[usize],
+        over: (bool, bool),
+    ) -> Result<Vec<(usize, Expr)>> {
+        let cat = self.cat.clone();
+        if let Some((view, col, why)) =
+            vb.first_not_updatable(given, &|v, k| super::views::view_default(&cat, v, k).is_some())
+        {
+            return Err(self.not_writable(&view, &col, why));
+        }
+        let mut own = Vec::new();
+        for (i, _) in rules.of_views.iter().filter(|v| !target.contains(&v.0)) {
+            let d = self.insert_value(Expr::Default(DataType::Unknown), t, rules, *i, over.0, over.1)?;
+            if over.1 && t.columns[*i].identity.is_some() {
+                own.push((*i, d));
+            }
+        }
+        Ok(own)
+    }
+
+    /// An INSERT (or MERGE's) of a view's column that is none of the relation under it (rewriteTargetView).
+    fn not_writable(&self, view: &str, col: &str, why: &'static str) -> Error {
+        let verb = if self.in_merge { "merge into" } else { "insert into" };
+        Error::new(code::FEATURE_NOT_SUPPORTED, format!("cannot {verb} column \"{col}\" of view \"{view}\"")).detail(why)
     }
 
     /// The columns an INSERT gives no value for (it gives `target`) take their defaults, which are set up
@@ -1185,11 +1292,6 @@ impl Binder<'_, '_> {
         // An updatable view's columns map onto base columns; computed ones can't be written.
         let mut view_cols: Vec<usize> = Vec::new();
         if let Some(v) = view {
-            let verb = if self.in_merge {
-                "merge into"
-            } else {
-                "insert into"
-            };
             // The columns written, checked view by view as `rewriteTargetView` does.
             let required: Vec<usize> = if cols.is_empty() {
                 (0..given.min(v.cols.len())).collect()
@@ -1203,15 +1305,12 @@ impl Binder<'_, '_> {
                     })
                     .collect()
             };
-            let nonupd = |name: &str| {
-                let (view, col, why) = v.first_not_updatable(&required).unwrap_or_else(|| {
+            let nonupd = |b: &Self, name: &str| {
+                let has = |v: &crate::catalog::ViewDef, k: usize| super::views::view_default(&b.cat, v, k).is_some();
+                let (view, col, why) = v.first_not_updatable(&required, &has).unwrap_or_else(|| {
                     (v.view.name.clone(), name.to_string(), super::views::NON_COLUMN)
                 });
-                Error::new(
-                    code::FEATURE_NOT_SUPPORTED,
-                    format!("cannot {verb} column \"{col}\" of view \"{view}\""),
-                )
-                .detail(why)
+                b.not_writable(&view, &col, why)
             };
             // Two view columns over one base column (`rewriteTargetListIU`).
             let twice = |b: usize| {
@@ -1231,7 +1330,7 @@ impl Binder<'_, '_> {
             if cols.is_empty() {
                 for (k, c) in v.cols.iter().enumerate().take(given.min(v.cols.len())) {
                     let Some(b) = c.base else {
-                        return Err(nonupd(&c.name));
+                        return Err(nonupd(self, &c.name));
                     };
                     if target.contains(&b) {
                         return Err(twice(b));
@@ -1260,7 +1359,7 @@ impl Binder<'_, '_> {
                         if given > 0 && given < cols.len() {
                             return Err(fewer());
                         }
-                        return Err(nonupd(&rt.name));
+                        return Err(nonupd(self, &rt.name));
                     };
                     if let Some(p) = target.iter().position(|c| *c == i)
                         && view_cols.get(p) != Some(&k)
@@ -1350,7 +1449,11 @@ impl Binder<'_, '_> {
         over_user: bool,
     ) -> Result<Expr> {
         let c = &t.columns[col];
-        let is_default = matches!(e, Expr::Default(_));
+        // (A view's default is a value given: rewriteTargetListIU at the view, then at the table.)
+        let of_view = rules.of_views.iter().find(|v| v.0 == col);
+        let of_view_given = of_view.is_some() && matches!(e, Expr::Default(_));
+        let own = of_view.map_or(&rules.defaults[col], |v| &v.1);
+        let is_default = matches!(e, Expr::Default(_)) && !of_view_given;
         if c.generated.is_some() {
             if !is_default {
                 return Err(Error::new(
@@ -1365,7 +1468,7 @@ impl Binder<'_, '_> {
             return Ok(Expr::null(c.ty.clone()));
         }
         if is_default || (over_user && c.identity.is_some()) {
-            let d = rules.defaults[col].clone().unwrap_or_else(|| Expr::null(c.ty.clone()));
+            let d = own.clone().unwrap_or_else(|| Expr::null(c.ty.clone()));
             self.note_asked(&d);
             return Ok(d);
         }
@@ -1383,6 +1486,13 @@ impl Binder<'_, '_> {
             ))
             .hint("Use OVERRIDING SYSTEM VALUE to override."));
         }
+        let e = match &rules.defaults[col] {
+            Some(d) if of_view_given => {
+                self.note_asked(d);
+                return Ok(d.clone());
+            }
+            _ => e,
+        };
         Self::record_to_composite(&e, &c.ty)?;
         let Some(domain) = c.domain else {
             return self.coerce_assign(e, &c.ty, &c.name);
@@ -1796,9 +1906,10 @@ impl Binder<'_, '_> {
             let Some(NodeEnum::ResTarget(rt)) = inner(item) else {
                 continue;
             };
+            let vcol = view.and_then(|v| v.cols.iter().position(|c| c.name == rt.name));
             let col = match view {
                 // An updatable view's column: the base column under it.
-                Some(v) => match v.cols.iter().position(|c| c.name == rt.name) {
+                Some(v) => match vcol {
                     Some(k) => v.cols[k].base.ok_or_else(|| {
                         let required: Vec<usize> = list
                             .iter()
@@ -1809,7 +1920,7 @@ impl Binder<'_, '_> {
                                 _ => None,
                             })
                             .collect();
-                        let (view, col, why) = v.first_not_updatable(&required).unwrap_or_else(
+                        let (view, col, why) = v.first_not_updatable(&required, &|_, _| false).unwrap_or_else(
                             || (v.view.name.clone(), rt.name.clone(), v.cols[k].why),
                         );
                         let verb = if self.in_merge {
@@ -2000,6 +2111,21 @@ impl Binder<'_, '_> {
                 }
                 _ => self.in_clause(Clause::UpdateSet, |b| b.bind_expr(val))?,
             };
+            // (rewriteTargetListIU, at the view first: its own column's default, else NULL; never
+            // the one of the table under it.)
+            let e = match (view, vcol) {
+                (Some(v), Some(k)) if matches!(e, Expr::Default(_)) && rt.indirection.is_empty() => {
+                    let view = v.view.clone();
+                    match self.view_default(&view, k)? {
+                        Some(d) => {
+                            self.note_asked(&d);
+                            d
+                        }
+                        None => Expr::null(DataType::Unknown),
+                    }
+                }
+                _ => e,
+            };
             let is_default = matches!(e, Expr::Default(_));
             if c.generated.is_some() && !is_default {
                 return Err(Error::new(
@@ -2066,7 +2192,8 @@ impl Binder<'_, '_> {
             } else {
                 let base = match prior {
                     Some(p) => sets.remove(p).1,
-                    None => self.level().scope.rels[tgt].cols[col].expr.clone(),
+                    // (Through a view the scope has the view's columns.)
+                    None => self.level().scope.rels[tgt].cols[vcol.unwrap_or(col)].expr.clone(),
                 };
                 self.in_clause(Clause::UpdateSet, |b| {
                     b.assign_path(base, &rt.indirection, e, &c.name, rt.location)
@@ -2710,46 +2837,6 @@ impl Binder<'_, '_> {
                 view.as_ref()
                     .map_or_else(|| t.name.clone(), |v| v.view.name.clone())
             });
-        // Through an updatable view, its column defaults apply to the INSERT actions first.
-        let with_defaults: Option<Vec<pb::MergeWhenClause>> = view.as_ref().and_then(|v| {
-            let mut changed = false;
-            let fixed = whens
-                .iter()
-                .map(|w| {
-                    let mut w = (*w).clone();
-                    if merge_cmd(&w) == pb::CmdType::CmdInsert
-                        && let Some(ns) = super::views::with_view_defaults(
-                            &pb::InsertStmt {
-                                cols: w.target_list.clone(),
-                                select_stmt: Some(Box::new(ast::mk(NodeEnum::SelectStmt(
-                                    Box::new(pb::SelectStmt {
-                                        values_lists: vec![ast::mk(NodeEnum::List(pb::List {
-                                            items: w.values.clone(),
-                                        }))],
-                                        ..Default::default()
-                                    }),
-                                )))),
-                                ..Default::default()
-                            },
-                            &v.view,
-                        )
-                        && let Some(NodeEnum::SelectStmt(sel)) =
-                            ns.select_stmt.as_deref().and_then(inner)
-                        && let Some(NodeEnum::List(l)) = sel.values_lists.first().and_then(inner)
-                    {
-                        w.target_list = ns.cols.clone();
-                        w.values = l.items.clone();
-                        changed = true;
-                    }
-                    w
-                })
-                .collect();
-            changed.then_some(fixed)
-        });
-        let whens: Vec<&pb::MergeWhenClause> = match &with_defaults {
-            Some(f) => f.iter().collect(),
-            None => whens,
-        };
         let saved = std::mem::take(&mut self.level().scope);
         let saved_unreachable = std::mem::take(&mut self.unreachable);
         let saved_merge = std::mem::replace(&mut self.in_merge, true);
@@ -2997,6 +3084,7 @@ impl Binder<'_, '_> {
         let mut rules = self.table_rules(t)?;
         if let Some(v) = view {
             rules.view_checks = v.checks();
+            self.view_defaults(v, &mut rules)?;
         }
         let mut actions = Vec::new();
         for w in whens {
@@ -3116,11 +3204,17 @@ impl Binder<'_, '_> {
                     if let Some((e, _)) = expanded {
                         vals = e;
                     }
-                    let (values, target) =
+                    let (mut values, mut target) =
                         self.insert_row(vals, &target, &paths, t, &rules, over_system, over_user)?;
                     match view {
                         Some(_) => self.note_merge_cols(t, view, &view_cols, true),
                         None => self.note_merge_cols(t, None, &target, true),
+                    }
+                    if let Some(v) = view {
+                        for (i, d) in self.values_of_views(v, &view_cols, t, &rules, &target, (over_system, over_user))? {
+                            target.push(i);
+                            values.push(d);
+                        }
                     }
                     self.note_defaults(&rules, &target);
                     let mut rls_new = Vec::new();

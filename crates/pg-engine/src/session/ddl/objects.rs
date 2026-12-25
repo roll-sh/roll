@@ -1564,10 +1564,13 @@ impl Ddl<'_, '_> {
                                 Some(d) => {
                                     // Checked as the column's type takes it.
                                     let ty = nv.columns[i].1.clone();
+                                    // (ATExecColumnDefault: cooked without the query text, a bare NULL not kept.)
                                     let mut b = self.storing();
-                                    let e = b.bind_scalar(d, crate::sql::binder::Clause::Default)?;
-                                    b.coerce_default(e, &ty, &cmd.name)?;
-                                    Some(ast::deparse_expr(d)?)
+                                    b.bind_scalar(d, crate::sql::binder::Clause::Default)
+                                        .and_then(|e| b.coerce_default(e, &ty, &cmd.name))
+                                        .map_err(|e| e.without_position())?;
+                                    let none = nv.domains.get(i).copied().flatten().is_none() && self.is_null_default(d, &ty);
+                                    (!none).then(|| ast::deparse_expr(d)).transpose()?
                                 }
                                 None => None,
                             };
@@ -3343,7 +3346,7 @@ impl Ddl<'_, '_> {
                     let e = c.raw_expr.as_deref().unwrap();
                     let x = b.bind_scalar(e, Clause::Default)?;
                     b.coerce_default(x, &base, &name)?;
-                    d.default = Some(ast::deparse_expr(e)?);
+                    d.default = self.domain_default(e, &base, d.parent.is_some())?;
                 }
                 C::ConstrCheck => {
                     if c.is_no_inherit {

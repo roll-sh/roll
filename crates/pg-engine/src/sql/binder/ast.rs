@@ -514,7 +514,30 @@ pub fn select_into_as_ctas(n: &Node) -> Option<Node> {
 
 /// A DML statement's RETURNING expressions.
 pub fn returning(rc: &Option<pg_query::protobuf::ReturningClause>) -> &[Node] {
-    rc.as_ref().map_or(&[], |r| &r.exprs[..])
+    rc.as_ref().filter(|r| !is_dropped(r)).map_or(&[], |r| &r.exprs[..])
+}
+
+/// Drops the RETURNING of a rule's action, whose statement has none (rewriteRuleAction). What the action
+/// needs was collected with it, though: that stays (`dropped_returning`).
+pub fn drop_returning(rc: &mut Option<pg_query::protobuf::ReturningClause>) {
+    if let Some(r) = rc.as_mut().filter(|r| !is_dropped(r)) {
+        let mark = pg_query::protobuf::ReturningOption { value: String::new(), location: -1, ..Default::default() };
+        r.options.push(mk(NodeEnum::ReturningOption(mark)));
+    }
+}
+
+/// (The mark: an option that names neither OLD nor NEW.)
+fn is_dropped(r: &pg_query::protobuf::ReturningClause) -> bool {
+    r.options.iter().any(|o| matches!(inner(o), Some(NodeEnum::ReturningOption(o)) if o.value.is_empty()))
+}
+
+/// A dropped RETURNING, one clause an expression.
+pub fn dropped_returning(rc: &Option<pg_query::protobuf::ReturningClause>) -> Vec<pg_query::protobuf::ReturningClause> {
+    let Some(r) = rc.as_ref().filter(|r| is_dropped(r)) else { return Vec::new() };
+    let mut own = r.clone();
+    own.options.retain(|o| !matches!(inner(o), Some(NodeEnum::ReturningOption(o)) if o.value.is_empty()));
+    let exprs = std::mem::take(&mut own.exprs);
+    exprs.into_iter().map(|e| pg_query::protobuf::ReturningClause { exprs: vec![e], ..own.clone() }).collect()
 }
 
 /// Whether `n` refers to the row of `table` as a whole (`table` or `table.*`).

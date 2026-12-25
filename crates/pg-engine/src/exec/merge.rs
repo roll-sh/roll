@@ -220,6 +220,7 @@ impl MergeNode {
                     MergeCmd::Update { sets, .. } => {
                         let mut new = old.clone();
                         super::dml::assign(&mut new, sets, &row, ctx)?;
+                        super::dml::check_given(rules, sets.iter().map(|s| s.0), &new, ctx)?;
                         (tt::UPDATE, Some(new))
                     }
                     _ => (tt::DELETE, None),
@@ -357,6 +358,7 @@ impl MergeNode {
                     super::dml::assign(&mut new, sets, &row, ctx)?;
                     if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
                         let cols: Vec<usize> = sets.iter().map(|(c, _)| *c).collect();
+                        super::dml::check_given(rules, cols.iter().copied(), &new, ctx)?;
                         match trigger::before_row(
                             &rules.triggers,
                             &t,

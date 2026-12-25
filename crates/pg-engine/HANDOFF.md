@@ -42185,6 +42185,25 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## What a write through a view or a rule stores and may read (agent 365, cand/a365-36, 2026-12-26)
+
+- **Wrong data: an element or a field assigned through a view** (`UPDATE v SET a[1] = 99`, `c.y = ..`, ON CONFLICT and MERGE too) took the value it changes from the view's
+  column at the table's column number: with the columns in another order, another column's array was stored. `bind_set_list` takes the view's column (`vcol`).
+- **SET col = DEFAULT through a view** is the view's own column's default, else NULL (rewriteTargetListIU at the view first); it was the table's. For a new row every
+  view's defaults count, the outermost that has one first (`view_defaults`): INSERT .. SELECT, DEFAULT VALUES and a view over the one with the default took the table's.
+  A view column's default is its own, **else its type's** (a domain's, a made base type's: build_column_default), before the table's own (`views::view_default`): INSERT,
+  UPDATE, MERGE, ON CONFLICT, rules and INSTEAD OF triggers took the table's or NULL. It is a value given (`TableRules::of_views`): refused for a computed column, a
+  GENERATED ALWAYS identity and a generated column, by DEFAULT VALUES and SELECT too; no privilege on the column is asked for; OVERRIDING USER VALUE takes the table's own.
+  `DEFAULT NULL` of a domain over a base type is none (and of a view's column).
+- **A column's domain is asked before a row trigger runs** (`check_given`: BEFORE and INSTEAD OF; INSERT, UPDATE, MERGE, ON CONFLICT), as the plan forms the row: a trigger saw, and could
+  repair, a value 18.6 refuses. Open: a rule's action reads NEW's values unchecked, and PL/pgSQL's `NEW.col := x` isn't checked when it is assigned (a table's row is, when it is stored).
+- **The RETURNING of a rule's action the statement has no use for** went with what it needs: a role changed rows its SELECT policies hide, and without SELECT. It is marked, not
+  dropped (`ast::drop_returning`), and what it reads of the action's own target stays (`note_dropped_returning`).
+- From the reviews of a365-34 and -34b: a view's reads are kept apart from its sub-selects' (`Binder::view_reads`, by the level the relation is in scope at), so one over the same table asks
+  for no more than it reads; the view's system columns and ORDER BY count; a whole row is all columns of a view too, and a dropped column isn't one; a row lock through a view asks for
+  UPDATE on what its FROM reads, not on its sub-links' and CTEs' relations.
+Goldens a365_view_writes, a365_view_columns, a365_view_defaults. Open: a system column in a view a write goes through: `ctid` in its WHERE is 42703, as an output it is NULL (18.6: the value).
+
 ## EXECUTE is asked for wherever an expression is set up (agent 365, cand/a365-35, 2026-12-25)
 
 **Whoever could create a table could run any function**, one of SECURITY DEFINER too: `CREATE TABLE mine (a int DEFAULT admin_fn(1), b int); INSERT INTO
