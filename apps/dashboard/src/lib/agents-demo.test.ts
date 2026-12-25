@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { type Published } from "./agents-api";
+import { type Machine, type Published } from "./agents-api";
 import { AgentsClient } from "./agents-client";
 import { DemoOwner } from "./agents-demo";
 import { busyThreads, pendingRequests, runsOf } from "./agents-store";
@@ -88,11 +88,15 @@ describe("agents demo", () => {
     expect(list.sizes.find((s) => s.name === "vm")).toMatchObject({ tier: "vm", hourly: { running: { price_usd: 0.0162 } } });
     expect(list.sandboxes.map((s) => s.machine)).toEqual(["mch_demo_box", "mch_demo_dock", "mch_demo_pool"]);
 
+    // All it's said to be, in order: the gateway takes it in once it's online, which gives Codex a login too, so a look at it later can find either.
+    const said: Machine[] = [];
+    const off = demo.stream([], () => 0, (ev) => void (ev.type === "machine" && ev.machine.name === "scratch" && said.push(ev.machine)), () => {});
     const { sandbox, machine } = await services.sandboxes.create("demo", { name: "scratch", env: { ANTHROPIC_API_KEY: "sk-test" } });
     expect(sandbox.status).toBe("creating");
-    await until("the sandbox machine", () => client.data.machines.get(machine.id)?.value.sandbox?.status === "creating");
+    expect(said[0]).toMatchObject({ id: machine.id, online: false, sandbox: { status: "creating" } });
     await until("it to boot", () => client.data.machines.get(machine.id)?.value.online === true);
-    const providers = client.data.machines.get(machine.id)!.value.info!.providers;
+    off();
+    const { providers } = said.find((m) => m.online)!.info!;
     // The key it was given logs Claude in; Codex waits for a login.
     expect(providers.map((p) => [p.id, p.auth])).toEqual([
       ["claude", "ready"],
