@@ -1236,6 +1236,7 @@ impl Session {
                     && t.columns[i].generated.is_none()
                 {
                     crate::sql::binder::check_folds(d, ctx)?;
+                    crate::sql::binder::perms::ask_now(d, ctx)?;
                 }
             }
             let copy = Arc::new(crate::sql::plan::CopyLines {

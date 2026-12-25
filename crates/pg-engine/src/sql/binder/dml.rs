@@ -38,7 +38,7 @@ pub fn partition_routing(
 }
 
 impl Binder<'_, '_> {
-    /// (Constraints and defaults run with no privilege checks of their own.)
+    /// (What an index needs is asked for where an entry of it is made: `BoundIndex::needs`.)
     pub(crate) fn bound_indexes(&mut self, t: &Arc<Table>) -> Result<Vec<BoundIndex>> {
         let saved = std::mem::take(&mut self.perms);
         let r = self.bound_indexes_inner(t, false);
@@ -55,6 +55,13 @@ impl Binder<'_, '_> {
     }
 
     fn bound_indexes_inner(&mut self, t: &Arc<Table>, invalid: bool) -> Result<Vec<BoundIndex>> {
+        let outer = std::mem::replace(&mut self.unasked, true);
+        let r = self.bound_indexes_unasked(t, invalid);
+        self.unasked = outer;
+        r
+    }
+
+    fn bound_indexes_unasked(&mut self, t: &Arc<Table>, invalid: bool) -> Result<Vec<BoundIndex>> {
         let mut ixs = self.cat.table_indexes(t);
         // Writers keep up every index that is ready (indisready), valid or not: a concurrent
         // build's once it is built and before it is validated. One a failed concurrent build
@@ -72,6 +79,7 @@ impl Binder<'_, '_> {
         ixs.sort_by_key(|i| (!i.primary, i.oid));
         let mut out = Vec::new();
         for ix in ixs {
+            self.perms.funcs.clear();
             let mut keys = Vec::new();
             for c in &ix.columns {
                 keys.push(match &c.key {
@@ -127,11 +135,13 @@ impl Binder<'_, '_> {
             };
             // (A clustered primary key's entries are its rows' data keys: by bytes.)
             let colls = if ix.id == 0 { Vec::new() } else { key_colls(&self.cat, t, &ix, &keys) };
+            let needs = self.perms.funcs.iter().copied().filter(|o| self.has_acl(*o)).collect();
             out.push(BoundIndex {
                 colls,
                 index: ix,
                 keys,
                 predicate,
+                needs,
                 constraint,
                 col_list: std::sync::OnceLock::new(),
             });
@@ -140,7 +150,7 @@ impl Binder<'_, '_> {
     }
 
     /// The table's triggers, by name, with WHEN conditions bound.
-    /// (Constraints and defaults run with no privilege checks of their own.)
+    /// (Those ask for what they call as they are evaluated: `asking`.)
     pub(crate) fn bound_triggers(&mut self, t: &Arc<Table>) -> Result<Vec<BoundTrigger>> {
         let saved = std::mem::take(&mut self.perms);
         let r = self.bound_triggers_inner(t);
@@ -169,7 +179,10 @@ impl Binder<'_, '_> {
                 continue;
             };
             let when = match &trig.when {
-                Some(w) => Some(self.bind_trigger_when_as(t, &ast::parse_expr(w)?, true)?),
+                Some(w) => {
+                    let n = ast::parse_expr(w)?;
+                    Some(self.asking(|b| b.bind_trigger_when_as(t, &n, true))?)
+                }
                 None => None,
             };
             out.push(BoundTrigger {
@@ -229,7 +242,7 @@ impl Binder<'_, '_> {
         r
     }
 
-    /// (Constraints and defaults run with no privilege checks of their own.)
+    /// (Its expressions ask for what they call as they are evaluated: `asking`.)
     pub(crate) fn table_rules(&mut self, t: &Arc<Table>) -> Result<TableRules> {
         let saved = std::mem::take(&mut self.perms);
         // (Nor are they part of the statement's query tree: what collects dependencies
@@ -287,9 +300,10 @@ impl Binder<'_, '_> {
                     // A default is simplified only when a statement uses it: what fails
                     // folding fails then.
                     let defer = std::mem::replace(&mut self.defer_fold, true);
-                    let e = self
-                        .apart(Scope::default(), |b| b.bind_scalar(&n, Clause::Default))
-                        .and_then(|e| self.coerce_assign(e, &c.ty, &c.name));
+                    let e = self.asking(|b| {
+                        let e = b.apart(Scope::default(), |b| b.bind_scalar(&n, Clause::Default))?;
+                        b.coerce_assign(e, &c.ty, &c.name)
+                    });
                     self.defer_fold = defer;
                     let e = e?;
                     // An identity column's sequence is read without privileges on it.
@@ -321,10 +335,13 @@ impl Binder<'_, '_> {
                 Some(sql) => {
                     let n = ast::parse_expr(sql)?;
                     let before = self.perms.funcs.len();
-                    let e = self.bind_over_table(t, &n, Clause::Generated)?;
+                    let e = self.asking(|b| {
+                        let e = b.bind_over_table(t, &n, Clause::Generated)?;
+                        b.coerce_assign(e, &c.ty, &c.name)
+                    })?;
                     let called: Vec<u32> = self.perms.funcs[before.min(self.perms.funcs.len())..].to_vec();
                     self.perms.gen_funcs.extend(called);
-                    Some(self.coerce_assign(e, &c.ty, &c.name)?)
+                    Some(e)
                 }
                 None => None,
             });
@@ -339,14 +356,18 @@ impl Binder<'_, '_> {
         let mut checks = Vec::new();
         for (name, sql) in t.enforced_checks() {
             let n = ast::parse_expr(sql)?;
-            let mut e = self.bind_over_table(t, &n, Clause::Check)?;
+            let mut e = self.asking(|b| {
+                let e = b.bind_over_table(t, &n, Clause::Check)?;
+                b.coerce_bool(e, "CHECK")
+            })?;
             if let Some(c) = t.constraints.iter().find(|c| c.name == name && !c.row_types.is_empty()) {
                 e = crate::sql::expr::with_row_type_check(e, &c.row_types);
             }
-            checks.push((name.to_string(), self.coerce_bool(e, "CHECK")?));
+            checks.push((name.to_string(), e));
         }
         // In name order (the relcache sorts them: CheckConstraintFetch).
         checks.sort_by(|a, b| a.0.cmp(&b.0));
+        Self::asking_together(&mut checks);
         let indexes = self.bound_indexes(t)?;
         let triggers = self.bound_triggers(t)?;
         let view = self.cat.views.contains_key(&t.oid);
@@ -1111,6 +1132,7 @@ impl Binder<'_, '_> {
         if let Some(v) = &view {
             self.require_view_bodies(v, true);
         }
+        self.note_defaults(&rules, &target);
         let plan_checks = rules.view_checks.clone();
         let plan = InsertPlan {
             rules,
@@ -1132,6 +1154,18 @@ impl Binder<'_, '_> {
             },
         };
         Ok((Plan::Insert(Box::new(plan)), cols))
+    }
+
+    /// The columns an INSERT gives no value for (it gives `target`) take their defaults, which are set up
+    /// whether or not a row comes.
+    fn note_defaults(&mut self, rules: &TableRules, target: &[usize]) {
+        for (i, d) in rules.defaults.iter().enumerate() {
+            if let Some(d) = d
+                && !target.contains(&i)
+            {
+                self.note_asked(d);
+            }
+        }
     }
 
     /// INSERT target columns: (columns, each one's subscripts / field names with its
@@ -1331,9 +1365,9 @@ impl Binder<'_, '_> {
             return Ok(Expr::null(c.ty.clone()));
         }
         if is_default || (over_user && c.identity.is_some()) {
-            return Ok(rules.defaults[col]
-                .clone()
-                .unwrap_or_else(|| Expr::null(c.ty.clone())));
+            let d = rules.defaults[col].clone().unwrap_or_else(|| Expr::null(c.ty.clone()));
+            self.note_asked(&d);
+            return Ok(d);
         }
         if c.identity == Some(Identity::Always) && !over_system {
             return Err(Error::new(
@@ -1992,9 +2026,9 @@ impl Binder<'_, '_> {
                 if rules.is_none() {
                     rules = Some(self.table_rules(t)?);
                 }
-                rules.as_ref().unwrap().defaults[col]
-                    .clone()
-                    .unwrap_or_else(|| Expr::null(c.ty.clone()))
+                let d = rules.as_ref().unwrap().defaults[col].clone().unwrap_or_else(|| Expr::null(c.ty.clone()));
+                self.note_asked(&d);
+                d
             } else if rt.indirection.is_empty() {
                 let lit = if c.domain.is_some() {
                     e.clone()
@@ -2722,6 +2756,7 @@ impl Binder<'_, '_> {
         // (Whether it reads its target, which decides if the SELECT policies apply, is known once all
         // of it is bound: a MERGE that doesn't after all, a rare one, is bound again.)
         let perms = self.perms.clone();
+        let calls = self.procs.calls.clone();
         let mut r = self.bind_merge_inner(s, &whens, &t, view.as_ref(), &alias, rv, true);
         let analyzed_only = self.deps.is_some() || self.refs.is_some() || self.unplanned || self.deparse;
         if r.is_ok() && !self.target_read && !analyzed_only && self.as_target_role(view.as_ref(), |b| b.rls_enabled(&t))? {
@@ -2729,7 +2764,12 @@ impl Binder<'_, '_> {
             self.unreachable = Vec::new();
             // (Nor what the SELECT policies read: no privilege on it is needed.)
             self.perms = perms;
+            // (Its calls that planning ran aren't run again: their values are the first bind's.)
+            let memo = self.proc_memo.clone();
+            self.proc_memo = self.procs.calls.clone().or_else(|| memo.clone());
+            self.procs.calls = calls;
             r = self.bind_merge_inner(s, &whens, &t, view.as_ref(), &alias, rv, false);
+            self.proc_memo = memo;
         }
         self.in_merge = saved_merge;
         self.level().scope = saved;
@@ -3082,6 +3122,7 @@ impl Binder<'_, '_> {
                         Some(_) => self.note_merge_cols(t, view, &view_cols, true),
                         None => self.note_merge_cols(t, None, &target, true),
                     }
+                    self.note_defaults(&rules, &target);
                     let mut rls_new = Vec::new();
                     if rls {
                         self.merge_rls(t, view, super::rls::INSERT, false, false, &mut rls_new)?;

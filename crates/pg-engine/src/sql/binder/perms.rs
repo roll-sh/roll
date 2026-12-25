@@ -5,9 +5,13 @@ use super::Binder;
 use crate::catalog::acl::{self, ObjKind};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
+use crate::sql::expr::Expr;
+use crate::sql::func::{FnCtx, FuncDef};
 use crate::sql::plan::Plan;
 use crate::txn::locks::{LockMode, WaitPolicy};
+use crate::types::{DataType, Value};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// What one relation reference needs.
 #[derive(Clone, Debug, Default)]
@@ -26,6 +30,9 @@ pub struct Perms {
     pub rels: Vec<RelPerm>,
     /// User functions called (EXECUTE).
     pub funcs: Vec<u32>,
+    /// The transition and final functions of the aggregates called, with the aggregate's owner, who is the
+    /// one asked for EXECUTE on them (ExecInitAgg).
+    pub agg_funcs: Vec<(u32, u32)>,
     /// Where each call being bound began noting `funcs`: EXECUTE is checked in the plan's
     /// expression order, a call before its arguments (ExecInitFunc), so a call's own
     /// function goes in ahead of what its arguments noted.
@@ -102,7 +109,7 @@ impl Perms {
         self.locks.iter().any(|l| l.1 >= LockMode::RowExclusive)
     }
     pub fn is_empty(&self) -> bool {
-        self.rels.is_empty() && self.funcs.is_empty() && self.locks.is_empty()
+        self.rels.is_empty() && self.funcs.is_empty() && self.agg_funcs.is_empty() && self.locks.is_empty()
     }
 
     /// The command's tag when it isn't read only (`CommandIsReadOnly`), which a non-volatile
@@ -130,6 +137,11 @@ impl Perms {
         for f in &other.funcs {
             if !self.funcs.contains(f) {
                 self.funcs.push(*f);
+            }
+        }
+        for f in &other.agg_funcs {
+            if !self.agg_funcs.contains(f) {
+                self.agg_funcs.push(*f);
             }
         }
         for (oid, mode) in &other.locks {
@@ -372,17 +384,48 @@ impl Binder<'_, '_> {
 
     /// A built-in function is called: its EXECUTE privilege is checked when it isn't PUBLIC's.
     pub(crate) fn note_builtin_call(&mut self, oid: u32) {
-        if acl::builtin_proc_acl(oid).is_some() || self.cat.acl(ObjKind::Function, oid, 0).is_some()
-        {
+        if self.has_acl(oid) {
             self.require_function(oid);
         }
     }
 
     /// `note_builtin_call` for the call being bound (ahead of its arguments' functions).
     pub(crate) fn note_builtin_call_first(&mut self, oid: u32) {
-        if acl::builtin_proc_acl(oid).is_some() || self.cat.acl(ObjKind::Function, oid, 0).is_some()
-        {
+        if self.has_acl(oid) {
             self.require_call(oid);
+        }
+    }
+
+    /// Whether not everybody may be able to call function `oid`: it has an ACL.
+    pub(crate) fn has_acl(&self, oid: u32) -> bool {
+        acl::builtin_proc_acl(oid).is_some() || self.cat.acl(ObjKind::Function, oid, 0).is_some()
+    }
+
+    /// An expression the statement's privileges don't cover, a table's: bound by `f`, it asks for
+    /// EXECUTE on what it calls when it is evaluated.
+    pub(crate) fn asking(&mut self, f: impl FnOnce(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        let outer = std::mem::take(&mut self.perms);
+        let r = f(self);
+        let own = std::mem::replace(&mut self.perms, outer);
+        self.perms.add(&own);
+        let oids: Vec<u32> = own.funcs.into_iter().filter(|o| self.has_acl(*o)).collect();
+        Ok(match r? {
+            e if oids.is_empty() || self.deparse || self.unplanned || self.deps.is_some() || self.refs.is_some() => e,
+            e => asking(e, &oids),
+        })
+    }
+
+    /// The statement uses `e`, a column's default (`asking`): it asks for what that calls before it runs.
+    pub(crate) fn note_asked(&mut self, e: &Expr) {
+        asked_by(e).into_iter().for_each(|oid| self.require_function(oid));
+    }
+
+    /// Checks of one row, set up together at the first one (ExecRelCheck): that asks for what all call.
+    pub(crate) fn asking_together(checks: &mut [(String, Expr)]) {
+        let all: Vec<u32> = checks.iter().flat_map(|c| asked_by(&c.1)).collect();
+        if checks.len() > 1 && !all.is_empty() {
+            let first = std::mem::replace(&mut checks[0].1, Expr::bool(true));
+            checks[0].1 = asking(first, &all);
         }
     }
 
@@ -659,6 +702,89 @@ pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     check_xact_read_only(perms, ctx)
 }
 
+/// ExecInitFunc: the current role may call functions `oids`. For the calls no statement's `check` has:
+/// what a table's defaults, checks, triggers' WHEN, indexes, domains and ALTER TABLE run, and what the
+/// planner runs (evaluate_function).
+pub fn may_execute(oids: &[u32], ctx: &ExecCtx) -> Result<()> {
+    let perms = Perms { funcs: oids.to_vec(), ..Default::default() };
+    ctx.with_catalog(|cat| check_privileges(&perms, cat, ctx))
+}
+
+/// The functions `e` asks for as it is evaluated (`asking`).
+fn asked_by(e: &Expr) -> Vec<u32> {
+    let mut out = Vec::new();
+    e.walk(&mut |x| {
+        if let Expr::Call(d, args, _) = x
+            && d.oid == 0
+            && d.name == MAY_EXECUTE
+        {
+            out.extend(args.iter().filter_map(|a| if let Expr::Const(Value::Oid(o), _) = a { Some(*o) } else { None }));
+        }
+    });
+    out
+}
+
+/// Asks for what `e` calls, before it is evaluated for any row: where PostgreSQL sets the expression up
+/// whatever rows there are.
+pub fn ask_now(e: &Expr, ctx: &ExecCtx) -> Result<()> {
+    match asked_by(e) {
+        oids if oids.is_empty() => Ok(()),
+        oids => may_execute(&oids, ctx),
+    }
+}
+
+/// Asks for the calls of `e` that planning it runs: IMMUTABLE ones over constants (evaluate_function).
+/// (Bound for a role that may run one, the call is its value already.)
+pub fn ask_planned(e: &Expr, ctx: &ExecCtx) -> Result<()> {
+    let mut oids = Vec::new();
+    e.walk(&mut |x| {
+        if let Expr::Subquery(s) = x
+            && s.func == Some('i')
+            && s.params.iter().all(|p| matches!(p, Expr::Const(..)))
+        {
+            oids.extend(s.call.as_ref().and_then(|c| c.asks));
+        }
+    });
+    if oids.is_empty() { Ok(()) } else { may_execute(&oids, ctx) }
+}
+
+const MAY_EXECUTE: &str = "may_execute";
+
+/// `e`, which asks whether the role may call functions `oids` whenever it is evaluated
+/// (`may_execute`).
+fn asking(e: Expr, oids: &[u32]) -> Expr {
+    fn ask(args: &[Value], c: &FnCtx) -> Result<Value> {
+        let oids: Vec<u32> = args.iter().filter_map(|a| if let Value::Oid(o) = a { Some(*o) } else { None }).collect();
+        may_execute(&oids, c.exec)?;
+        Ok(Value::Bool(true))
+    }
+    let def = FuncDef {
+        oid: 0,
+        name: MAY_EXECUTE,
+        args: vec![DataType::Oid; oids.len()],
+        variadic: false,
+        spread: false,
+        ret: crate::sql::func::Ret::Fixed(DataType::Bool),
+        strict: false,
+        volatility: 's',
+        imp: ask,
+        min_args: oids.len(),
+        srf: None,
+        out_cols: Vec::new(),
+        arg_names: Vec::new(),
+        defaults: Vec::new(),
+        coll: None,
+    };
+    let args = oids.iter().map(|o| Expr::Const(Value::Oid(*o), DataType::Oid)).collect();
+    let ty = e.ty();
+    Expr::Case {
+        operand: None,
+        whens: vec![(Expr::Call(Arc::new(def), args, DataType::Bool), e)],
+        else_: Some(Box::new(Expr::Const(Value::Null, ty.clone()))),
+        ty,
+    }
+}
+
 /// `check`'s privileges of the relations and functions, over `cat`.
 pub(crate) fn check_privileges(perms: &Perms, cat: &crate::catalog::Catalog, ctx: &ExecCtx) -> Result<()> {
     let me = ctx.sess.current_role(cat);
@@ -735,11 +861,12 @@ pub(crate) fn check_privileges(perms: &Perms, cat: &crate::catalog::Catalog, ctx
             }
         }
     }
-    for f in &perms.funcs {
-        if cat.is_superuser(me) {
-            break;
+    let called = perms.funcs.iter().map(|f| (f, me)).chain(perms.agg_funcs.iter().map(|(f, owner)| (f, *owner)));
+    for (f, who) in called {
+        if cat.is_superuser(who) {
+            continue;
         }
-        let (held, _) = cat.obj_mask(ObjKind::Function, *f, me, db_owner());
+        let (held, _) = cat.obj_mask(ObjKind::Function, *f, who, db_owner());
         if held & acl::EXECUTE == 0 {
             let (word, name) = match cat.functions.get(f) {
                 Some(f) => (

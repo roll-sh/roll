@@ -1273,6 +1273,9 @@ pub struct BoundIndex {
     /// Key expressions over the table row (plain columns become Col(i)).
     pub keys: Vec<Expr>,
     pub predicate: Option<Expr>,
+    /// The functions with an ACL its keys and predicate call: who makes an entry must hold EXECUTE on
+    /// them (`exec::dml::new_index_values`), who reads or drops one needn't.
+    pub needs: Vec<u32>,
     /// The primary key, unique or exclusion constraint the index enforces.
     pub constraint: Option<Arc<IndexConstraint>>,
     /// Per key column, the collation its entries are keyed under (`binder::key_colls`;

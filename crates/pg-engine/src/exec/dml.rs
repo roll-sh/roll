@@ -882,6 +882,14 @@ pub fn finish_routed(
     Ok(())
 }
 
+/// `index_values` of a row whose entry is about to be made (FormIndexDatum).
+pub fn new_index_values(ix: &BoundIndex, row: &[Value], ctx: &ExecCtx) -> Result<Option<Vec<Value>>> {
+    if !ix.needs.is_empty() {
+        crate::sql::binder::perms::may_execute(&ix.needs, ctx)?;
+    }
+    index_values(ix, row, ctx)
+}
+
 /// Index key values for a row, or None if the row isn't in the (partial) index.
 pub fn index_values(ix: &BoundIndex, row: &[Value], ctx: &ExecCtx) -> Result<Option<Vec<Value>>> {
     if let Some(p) = &ix.predicate
@@ -1724,7 +1732,7 @@ pub fn put_index_entries(
 ) -> Result<()> {
     let vals = indexes
         .iter()
-        .map(|bix| if bix.index.id == 0 { Ok(None) } else { index_values(bix, row, ctx) })
+        .map(|bix| if bix.index.id == 0 { Ok(None) } else { new_index_values(bix, row, ctx) })
         .collect::<Result<Vec<_>>>()?;
     put_index_entries_with(t, indexes, &vals, dkey, false, None, ctx)
 }
@@ -3630,7 +3638,7 @@ pub fn update_row_rls(
         if !changed[i] {
             continue;
         }
-        let nv = index_values(bix, &new, ctx)?;
+        let nv = new_index_values(bix, &new, ctx)?;
         new_vals[i] = Some(nv.clone());
         let oversized = super::rowsize::on_form(t, bix, nv.as_deref(), &new, ctx).inspect_err(|_| {
             dead();
@@ -3684,7 +3692,7 @@ pub fn update_row_rls(
         };
         let nv = match new_vals[i].take() {
             Some(v) => v,
-            None => index_values(bix, &new, ctx)?,
+            None => new_index_values(bix, &new, ctx)?,
         };
         let same = new_key == dkey
             && matches!((&ov, &nv), (Some(a), Some(b)) if super::agg::cmp_rows(a, b) == std::cmp::Ordering::Equal);
@@ -4015,7 +4023,7 @@ pub fn insert_prepared(
                     .table(ctx.catalog().schema_name(t.schema), &t.name)
                     .constraint(&c.name));
             }
-            let Some(vals) = index_values(bix, &p.row, ctx)? else {
+            let Some(vals) = new_index_values(bix, &p.row, ctx)? else {
                 continue;
             };
             check_without_overlaps(t, bix, &vals)?;
@@ -4142,7 +4150,7 @@ fn index_entries_checked(
         }
     };
     for bix in &rules.indexes {
-        let vals = index_values(bix, &p.row, ctx)?;
+        let vals = new_index_values(bix, &p.row, ctx)?;
         let oversized = super::rowsize::on_form(t, bix, vals.as_deref(), &p.row, ctx).inspect_err(|_| {
             dead(&out);
         })?;

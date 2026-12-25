@@ -793,6 +793,8 @@ impl Ddl<'_, '_> {
                         return Err(system_column_index());
                     }
                     let bx = b.bind_over_table(&ta, x, Clause::IndexExpr)?;
+                    // (Planned here, to know whether it is immutable: contain_mutable_functions_after_planning.)
+                    crate::sql::binder::perms::ask_planned(&bx, self.ctx)?;
                     if bx.columns().into_iter().any(virtual_col) {
                         return Err(virtual_err(false));
                     }
@@ -951,6 +953,7 @@ impl Ddl<'_, '_> {
                     return Err(system_column_index());
                 }
                 let e = b.bind_over_table(&ta, w, Clause::IndexPredicate)?;
+                crate::sql::binder::perms::ask_planned(&e, self.ctx)?;
                 if e.columns().into_iter().any(virtual_col) {
                     return Err(virtual_err(false));
                 }
@@ -1561,7 +1564,7 @@ impl Ddl<'_, '_> {
                                 Some(d) => {
                                     // Checked as the column's type takes it.
                                     let ty = nv.columns[i].1.clone();
-                                    let mut b = self.binder();
+                                    let mut b = self.storing();
                                     let e = b.bind_scalar(d, crate::sql::binder::Clause::Default)?;
                                     b.coerce_default(e, &ty, &cmd.name)?;
                                     Some(ast::deparse_expr(d)?)
@@ -3294,7 +3297,7 @@ impl Ddl<'_, '_> {
             }
             d.collation = cn.last().cloned();
         }
-        let mut b = self.binder();
+        let mut b = self.storing();
         let (mut saw_null, mut saw_not_null, mut saw_default) = (false, false, false);
         let mut pending_checks: Vec<(String, pb::Node)> = Vec::new();
         let syntax = |msg: &str, loc: i32| with_pos(Error::new(code::SYNTAX_ERROR, msg.to_string()), loc);
@@ -3642,7 +3645,7 @@ impl Ddl<'_, '_> {
                     }
                     match fp.defexpr.as_deref() {
                         Some(d) => {
-                            let mut b = self.binder();
+                            let mut b = self.storing();
                             let e = b.bind_scalar(d, Clause::Default)?;
                             b.coerce_assign(e, &ty, &fp.name)?;
                             // Kept as Postgres prints the stored expression (coerced to the

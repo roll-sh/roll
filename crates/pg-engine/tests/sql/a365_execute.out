@@ -1,0 +1,802 @@
+> CREATE ROLE a365e
+-- CREATE ROLE
+
+> CREATE ROLE a365f
+-- CREATE ROLE
+
+> CREATE SCHEMA a365e
+-- CREATE SCHEMA
+
+> GRANT ALL ON SCHEMA a365e TO a365e, a365f
+-- GRANT
+
+> SET search_path = a365e
+-- SET
+
+> CREATE TABLE log (a int)
+-- CREATE TABLE
+
+> CREATE FUNCTION rs(a int) RETURNS int LANGUAGE plpgsql VOLATILE SECURITY DEFINER AS 'BEGIN INSERT INTO a365e.log VALUES (a); RETURN a + 100; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION im(a int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RAISE NOTICE ''im %'', a; RETURN a + 100; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION st(a int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RAISE NOTICE ''st %'', a; RETURN a + 100; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl(a int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a + 100'
+-- CREATE FUNCTION
+
+> REVOKE ALL ON FUNCTION rs, im, st, inl FROM PUBLIC
+-- REVOKE
+
+> SET ROLE a365e
+-- SET
+
+> CREATE TABLE t1 (a int DEFAULT rs(1), b int)
+-- CREATE TABLE
+
+> INSERT INTO t1 (b) VALUES (1)
+ERROR 42501: permission denied for function rs
+
+> INSERT INTO t1 VALUES (DEFAULT, 1)
+ERROR 42501: permission denied for function rs
+
+> INSERT INTO t1 VALUES (1, 1)
+-- INSERT 0 1
+
+> UPDATE t1 SET a = DEFAULT
+ERROR 42501: permission denied for function rs
+
+> CREATE DOMAIN d1 AS int DEFAULT rs(2)
+-- CREATE DOMAIN
+
+> CREATE TABLE t2 (a d1, b int)
+-- CREATE TABLE
+
+> INSERT INTO t2 (b) VALUES (1)
+ERROR 42501: permission denied for function rs
+
+> CREATE VIEW v1 AS SELECT a, b FROM t1
+-- CREATE VIEW
+
+> ALTER VIEW v1 ALTER a SET DEFAULT rs(3)
+-- ALTER VIEW
+
+> INSERT INTO v1 (b) VALUES (1)
+ERROR 42501: permission denied for function rs
+
+> INSERT INTO v1 VALUES (2, 2)
+-- INSERT 0 1
+
+> CREATE TABLE t2c (a int DEFAULT inl(1), b int)
+-- CREATE TABLE
+
+> INSERT INTO t2c (b) VALUES (1)
+ERROR 42501: permission denied for function inl
+
+> CREATE TABLE t2d (a bool DEFAULT pg_reload_conf(), b int)
+-- CREATE TABLE
+
+> INSERT INTO t2d (b) VALUES (1)
+ERROR 42501: permission denied for function pg_reload_conf
+
+> INSERT INTO t1 (b) SELECT 1 WHERE false
+ERROR 42501: permission denied for function rs
+
+> INSERT INTO t1 (a, b) SELECT 1, 1 WHERE false
+-- INSERT 0 0
+
+> UPDATE t1 SET a = DEFAULT WHERE false
+ERROR 42501: permission denied for function rs
+
+> MERGE INTO t1 USING (SELECT 1 WHERE false) s ON false WHEN NOT MATCHED THEN INSERT (b) VALUES (1)
+ERROR 42501: permission denied for function rs
+
+> CREATE TABLE t2f (a text DEFAULT pg_read_file('/etc/passwd'), b oid DEFAULT lo_import('/etc/passwd'), c int)
+-- CREATE TABLE
+
+> INSERT INTO t2f (c) VALUES (1)
+ERROR 42501: permission denied for function pg_read_file
+
+> INSERT INTO t2f (a, c) VALUES ('x', 1)
+ERROR 42501: permission denied for function lo_import
+
+> INSERT INTO t2f VALUES ('x', 1, 1)
+-- INSERT 0 1
+
+> CREATE TABLE t3 (a int CHECK (rs(a) > 0))
+-- CREATE TABLE
+
+> UPDATE t3 SET a = 1
+-- UPDATE 0
+
+> INSERT INTO t3 VALUES (1)
+ERROR 42501: permission denied for function rs
+
+> CREATE TABLE t4 (a int CHECK (inl(a) > 0))
+-- CREATE TABLE
+
+> INSERT INTO t4 VALUES (1)
+ERROR 42501: permission denied for function inl
+
+> CREATE TABLE t4b (a int, CONSTRAINT a CHECK (a > 5), CONSTRAINT b CHECK (rs(a) > 0))
+-- CREATE TABLE
+
+> INSERT INTO t4b VALUES (1)
+ERROR 42501: permission denied for function rs
+
+> CREATE TABLE t5 (a int CHECK (pg_reload_conf()))
+-- CREATE TABLE
+
+> INSERT INTO t5 VALUES (1)
+ERROR 42501: permission denied for function pg_reload_conf
+
+> CREATE TABLE r (a int, b int)
+-- CREATE TABLE
+
+> INSERT INTO r VALUES (1, 1)
+-- INSERT 0 1
+
+> ALTER TABLE r ADD CHECK (rs(a) > 0)
+ERROR 42501: permission denied for function rs
+
+> ALTER TABLE r ADD CHECK (inl(a) > 0)
+ERROR 42501: permission denied for function inl
+
+> ALTER TABLE r ADD CHECK (rs(a) > 0) NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE r VALIDATE CONSTRAINT r_a_check
+ERROR 42501: permission denied for function rs
+
+> ALTER TABLE r DROP CONSTRAINT r_a_check
+-- ALTER TABLE
+
+> CREATE DOMAIN d2 AS int CHECK (rs(VALUE) > 0)
+-- CREATE DOMAIN
+
+> SELECT 1::d2
+ERROR 42501: permission denied for function rs
+
+> CREATE TABLE t6 (a d2)
+-- CREATE TABLE
+
+> INSERT INTO t6 VALUES (1)
+ERROR 42501: permission denied for function rs
+
+> CREATE DOMAIN d3 AS int
+-- CREATE DOMAIN
+
+> CREATE TABLE t7 (a d3)
+-- CREATE TABLE
+
+> INSERT INTO t7 VALUES (1)
+-- INSERT 0 1
+
+> ALTER DOMAIN d3 ADD CHECK (rs(VALUE) > 0)
+ERROR 42501: permission denied for function rs
+
+> ALTER TABLE r ADD c int DEFAULT rs(4)
+ERROR 42501: permission denied for function rs
+
+> ALTER TABLE r ALTER a TYPE int USING rs(5)
+ERROR 42501: permission denied for function rs
+
+> ALTER TABLE r ALTER a TYPE bigint USING inl(a)
+ERROR 42501: permission denied for function inl
+
+> ALTER TABLE r ADD g int GENERATED ALWAYS AS (im(b)) STORED
+ERROR 42501: permission denied for function im
+
+> ALTER TABLE r ADD e bool DEFAULT pg_reload_conf()
+ERROR 42501: permission denied for function pg_reload_conf
+
+> ALTER TABLE r ADD f text DEFAULT pg_read_file('/etc/passwd')
+ERROR 42501: permission denied for function pg_read_file
+
+> ALTER TABLE r ALTER b TYPE text USING pg_read_file('/etc/passwd')
+ERROR 42501: permission denied for function pg_read_file
+
+> SELECT * FROM r
+a:int4 | b:int4
+1 | 1
+-- SELECT 1
+
+> CREATE TABLE em (a int, b int)
+-- CREATE TABLE
+
+> ALTER TABLE em ADD c int DEFAULT rs(4)
+ERROR 42501: permission denied for function rs
+
+> ALTER TABLE em ADD CHECK (rs(a) > 0)
+ERROR 42501: permission denied for function rs
+
+> ALTER TABLE em ALTER a TYPE bigint USING im(a)
+ERROR 42501: permission denied for function im
+
+> ALTER TABLE em ADD g int GENERATED ALWAYS AS (im(b)) STORED
+ERROR 42501: permission denied for function im
+
+> CREATE INDEX ON em (im(b))
+-- CREATE INDEX
+
+> CREATE INDEX ON em (b) WHERE im(b) > 0
+ERROR 42501: permission denied for function im
+
+> CREATE TABLE t8 (a int, g int GENERATED ALWAYS AS (im(a)) STORED, v int GENERATED ALWAYS AS (inl(a)) STORED)
+-- CREATE TABLE
+
+> INSERT INTO t8 VALUES (1)
+ERROR 42501: permission denied for function im
+
+> CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE TABLE t9 (a int)
+-- CREATE TABLE
+
+> CREATE TRIGGER t BEFORE INSERT ON t9 FOR EACH ROW WHEN (rs(NEW.a) > 0) EXECUTE FUNCTION trg()
+-- CREATE TRIGGER
+
+> INSERT INTO t9 VALUES (1)
+ERROR 42501: permission denied for function rs
+
+> DELETE FROM t9
+-- DELETE 0
+
+> CREATE TABLE t9b (a int)
+-- CREATE TABLE
+
+> CREATE TRIGGER t BEFORE INSERT ON t9b FOR EACH ROW WHEN (pg_reload_conf()) EXECUTE FUNCTION trg()
+-- CREATE TRIGGER
+
+> INSERT INTO t9b VALUES (1)
+ERROR 42501: permission denied for function pg_reload_conf
+
+> CREATE TABLE p (a int) PARTITION BY RANGE (im(a))
+-- CREATE TABLE
+
+> CREATE TABLE p1 PARTITION OF p DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p VALUES (1)
+ERROR 42501: permission denied for function im
+
+> INSERT INTO p1 VALUES (1)
+-- INSERT 0 1
+
+> CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (500) TO (600)
+ERROR 42501: permission denied for function im
+
+> INSERT INTO p1 VALUES (1)
+-- INSERT 0 1
+
+> CREATE TABLE pi (a int) PARTITION BY RANGE (inl(a))
+-- CREATE TABLE
+
+> CREATE TABLE pi1 PARTITION OF pi FOR VALUES FROM (0) TO (1000)
+-- CREATE TABLE
+
+> INSERT INTO pi VALUES (1)
+ERROR 42501: permission denied for function inl
+
+> INSERT INTO pi1 VALUES (1)
+ERROR 42501: permission denied for function inl
+
+> CREATE INDEX ON r (im(b))
+ERROR 42501: permission denied for function im
+
+> CREATE INDEX ON r (b) WHERE im(b) > 0
+ERROR 42501: permission denied for function im
+
+> CREATE STATISTICS s ON (im(b)), b FROM r
+-- CREATE STATISTICS
+
+> ANALYZE r
+ERROR 42501: permission denied for function im
+
+> CREATE TABLE t10 (a int, EXCLUDE (im(a) WITH =))
+-- CREATE TABLE
+
+> INSERT INTO t10 VALUES (1)
+ERROR 42501: permission denied for function im
+
+> RESET ROLE
+-- RESET
+
+> CREATE FUNCTION qu(a int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN a + 100; END'
+-- CREATE FUNCTION
+
+> REVOKE ALL ON FUNCTION qu FROM PUBLIC
+-- REVOKE
+
+> CREATE TABLE i (a int, b int)
+-- CREATE TABLE
+
+> CREATE INDEX i_im ON i (qu(a))
+-- CREATE INDEX
+
+> SET client_min_messages = warning
+-- SET
+
+> INSERT INTO i SELECT g, g FROM generate_series(1, 5) g
+-- INSERT 0 5
+
+> RESET client_min_messages
+-- RESET
+
+> GRANT ALL ON i TO a365e
+-- GRANT
+
+> SET ROLE a365e
+-- SET
+
+> INSERT INTO i VALUES (6, 6)
+ERROR 42501: permission denied for function qu
+
+> SELECT count(*) FROM i WHERE a > 2
+count:int8
+3
+-- SELECT 1
+
+> DELETE FROM i WHERE a = 5
+-- DELETE 1
+
+> UPDATE i SET b = 0 WHERE a = 4
+-- UPDATE 1
+
+> RESET ROLE
+-- RESET
+
+> CREATE SCHEMA a365d AUTHORIZATION a365e
+-- CREATE SCHEMA
+
+> SET ROLE a365e
+-- SET
+
+> SET search_path = a365d, a365e
+-- SET
+
+> CREATE DOMAIN d1 AS int DEFAULT im(1)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN d2 AS int CHECK (VALUE > im(2))
+-- CREATE DOMAIN
+
+> CREATE DOMAIN d3 AS int DEFAULT inl(1) CHECK (VALUE > inl(2))
+-- CREATE DOMAIN
+
+> CREATE DOMAIN d4 AS int
+-- CREATE DOMAIN
+
+> ALTER DOMAIN d4 SET DEFAULT im(3)
+-- ALTER DOMAIN
+
+> ALTER DOMAIN d4 ADD CHECK (VALUE > im(4))
+ERROR 42501: permission denied for function im
+
+> ALTER DOMAIN d4 ADD CONSTRAINT nv CHECK (VALUE > im(5)) NOT VALID
+-- ALTER DOMAIN
+
+> CREATE TABLE t (a int DEFAULT im(6), b int DEFAULT inl(6), CHECK (a > im(7)), CHECK (a > inl(7)))
+-- CREATE TABLE
+
+> ALTER TABLE t ALTER a SET DEFAULT im(8)
+-- ALTER TABLE
+
+> ALTER TABLE t ADD CONSTRAINT nv CHECK (a > im(9)) NOT VALID
+-- ALTER TABLE
+
+> ALTER TABLE t ADD CONSTRAINT v CHECK (a > im(10))
+ERROR 42501: permission denied for function im
+
+> ALTER TABLE t ADD c int GENERATED ALWAYS AS (a + im(11)) STORED
+ERROR 42501: permission denied for function im
+
+> CREATE TABLE t1 (a int, c int GENERATED ALWAYS AS (a + im(12)) STORED)
+ERROR 42501: permission denied for function im
+
+> CREATE TABLE t2 (a int, c int GENERATED ALWAYS AS (a + im(13)) VIRTUAL)
+ERROR 42501: permission denied for function im
+
+> ALTER TABLE t1 ADD c2 int GENERATED ALWAYS AS (a + im(14)) VIRTUAL
+ERROR 42501: permission denied for function im
+
+> CREATE VIEW v AS SELECT a, im(15) x FROM t
+-- CREATE VIEW
+
+> CREATE VIEW v2 AS SELECT a, b FROM t WHERE a > im(16)
+-- CREATE VIEW
+
+> ALTER VIEW v2 ALTER a SET DEFAULT im(17)
+-- ALTER VIEW
+
+> CREATE RULE r AS ON UPDATE TO v DO INSTEAD UPDATE t SET a = im(18) WHERE b > im(19)
+-- CREATE RULE
+
+> CREATE FUNCTION h(a int DEFAULT im(20)) RETURNS int LANGUAGE sql AS 'SELECT a + im(21)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION h2() RETURNS int RETURN im(22)
+-- CREATE FUNCTION
+
+> CREATE FUNCTION h3() RETURNS int BEGIN ATOMIC SELECT im(23); END
+-- CREATE FUNCTION
+
+> CREATE POLICY p ON t USING (a > im(24)) WITH CHECK (a > im(25))
+-- CREATE POLICY
+
+> ALTER POLICY p ON t USING (a > im(26))
+-- ALTER POLICY
+
+> CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a > im(27)) EXECUTE FUNCTION trg()
+-- CREATE TRIGGER
+
+> CREATE INDEX i1 ON t (a) WHERE a > im(28)
+ERROR 42501: permission denied for function im
+
+> CREATE INDEX i2 ON t ((a + im(29)))
+ERROR 42501: permission denied for function im
+
+> CREATE STATISTICS s ON (a + im(30)), b FROM t
+-- CREATE STATISTICS
+
+> CREATE TABLE p (a int) PARTITION BY RANGE ((a + im(31)))
+ERROR 42501: permission denied for function im
+
+> CREATE TABLE p2 (a int) PARTITION BY RANGE (a)
+-- CREATE TABLE
+
+> CREATE TABLE p21 PARTITION OF p2 FOR VALUES FROM (im(32)) TO (im(33))
+ERROR 42501: permission denied for function im
+
+> CREATE TABLE p22 PARTITION OF p2 FOR VALUES FROM (inl(32)) TO (inl(33))
+ERROR 42501: permission denied for function inl
+
+> CREATE TABLE p23 (a int DEFAULT im(40))
+-- CREATE TABLE
+
+> ALTER TABLE p2 ATTACH PARTITION p23 FOR VALUES FROM (im(41)) TO (im(42))
+ERROR 42501: permission denied for function im
+
+> CREATE TABLE ex (a int, EXCLUDE (a WITH =) WHERE (a > im(34)))
+ERROR 42501: permission denied for function im
+
+> SET search_path = a365e
+-- SET
+
+> SELECT im(1)
+ERROR 42501: permission denied for function im
+
+> EXPLAIN (COSTS OFF) SELECT im(2)
+ERROR 42501: permission denied for function im
+
+> SELECT * FROM r WHERE a = im(3)
+ERROR 42501: permission denied for function im
+
+> EXPLAIN (COSTS OFF) SELECT * FROM r WHERE b = st(4)
+ERROR 42501: permission denied for function st
+
+> SELECT inl(6)
+ERROR 42501: permission denied for function inl
+
+> SELECT * FROM r LIMIT im(7)
+ERROR 42501: permission denied for function im
+
+> DO 'BEGIN PERFORM im(8); END'
+ERROR 42501: permission denied for function im
+CONTEXT: SQL statement "SELECT im(8)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at PERFORM
+
+> PREPARE q AS SELECT im(9)
+-- PREPARE
+
+> EXECUTE q
+ERROR 42501: permission denied for function im
+
+> COPY t1 (b) FROM stdin
+>> 1
+ERROR 42501: permission denied for function rs
+
+> COPY t3 FROM stdin
+>> 1
+ERROR 42501: permission denied for function rs
+CONTEXT: COPY t3, line 1: "1"
+
+> SELECT count(*) FROM t1
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM t3
+count:int8
+0
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> GRANT EXECUTE ON FUNCTION rs, im, st, inl, qu TO a365e
+-- GRANT
+
+> SET ROLE a365e
+-- SET
+
+> PREPARE i1 AS INSERT INTO t1 (b) VALUES ($1)
+-- PREPARE
+
+> EXECUTE i1(7)
+-- INSERT 0 1
+
+> PREPARE i3 AS INSERT INTO t3 VALUES ($1)
+-- PREPARE
+
+> EXECUTE i3(8)
+-- INSERT 0 1
+
+> INSERT INTO t4 VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO t6 VALUES (9)
+-- INSERT 0 1
+
+> INSERT INTO t8 VALUES (1)
+NOTICE 00000: im 1
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO t9 VALUES (10)
+-- INSERT 0 1
+
+> INSERT INTO p VALUES (1)
+NOTICE 00000: im 1
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO i VALUES (7, 7)
+-- INSERT 0 1
+
+> CREATE INDEX ON r (inl(b))
+-- CREATE INDEX
+
+> GRANT ALL ON t1, t3, t4 TO a365f
+-- GRANT
+
+> SET ROLE a365f
+-- SET
+
+> INSERT INTO t1 (b) VALUES (11)
+ERROR 42501: permission denied for function rs
+
+> INSERT INTO t3 VALUES (12)
+ERROR 42501: permission denied for function rs
+
+> INSERT INTO t4 VALUES (13)
+ERROR 42501: permission denied for function inl
+
+> RESET ROLE
+-- RESET
+
+> REVOKE ALL ON FUNCTION rs, im, st, inl, qu FROM a365e
+-- REVOKE
+
+> SET ROLE a365e
+-- SET
+
+> EXECUTE i1(14)
+ERROR 42501: permission denied for function rs
+
+> EXECUTE i3(15)
+ERROR 42501: permission denied for function rs
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM log
+a:int4
+1
+10
+8
+9
+-- SELECT 4
+
+> CREATE TABLE mt (a int)
+-- CREATE TABLE
+
+> INSERT INTO mt VALUES (1)
+-- INSERT 0 1
+
+> ALTER TABLE mt ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY s ON mt FOR SELECT USING (a > 0)
+-- CREATE POLICY
+
+> CREATE POLICY u ON mt FOR UPDATE USING (true)
+-- CREATE POLICY
+
+> GRANT ALL ON mt TO a365e
+-- GRANT
+
+> GRANT EXECUTE ON FUNCTION im TO a365e
+-- GRANT
+
+> SET ROLE a365e
+-- SET
+
+> MERGE INTO mt USING (SELECT im(40) k) q ON q.k > 0 WHEN MATCHED THEN UPDATE SET a = 3
+NOTICE 00000: im 40
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+-- MERGE 1
+
+> MERGE INTO mt USING (SELECT im(41) k) q ON mt.a = q.k WHEN MATCHED THEN DELETE
+NOTICE 00000: im 41
+CONTEXT: PL/pgSQL function im(integer) line 1 at RAISE
+-- MERGE 0
+
+> RESET ROLE
+-- RESET
+
+> REVOKE ALL ON FUNCTION im FROM a365e
+-- REVOKE
+
+> SET ROLE a365e
+-- SET
+
+> MERGE INTO mt USING (SELECT im(42) k) q ON q.k > 0 WHEN MATCHED THEN UPDATE SET a = 3
+ERROR 42501: permission denied for function im
+
+> RESET ROLE
+-- RESET
+
+> CREATE AGGREGATE ag (int) (SFUNC = int4pl, STYPE = int, FINALFUNC = inl)
+-- CREATE AGGREGATE
+
+> CREATE FUNCTION ad(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 + $2'
+-- CREATE FUNCTION
+
+> CREATE AGGREGATE at (int) (SFUNC = ad, STYPE = int, INITCOND = 0)
+-- CREATE AGGREGATE
+
+> CREATE OPERATOR ### (RIGHTARG = int, FUNCTION = inl)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR ### (LEFTARG = int, RIGHTARG = int, FUNCTION = ad)
+-- CREATE OPERATOR
+
+> CREATE TYPE en AS ENUM ('a', 'b')
+-- CREATE TYPE
+
+> CREATE FUNCTION en_int(en) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 7'
+-- CREATE FUNCTION
+
+> CREATE CAST (en AS int) WITH FUNCTION en_int(en) AS IMPLICIT
+-- CREATE CAST
+
+> REVOKE ALL ON FUNCTION ad, en_int FROM PUBLIC
+-- REVOKE
+
+> SET ROLE a365e
+-- SET
+
+> SELECT ag(b), at(b) FROM r
+ag:int4 | at:int4
+101 | 1
+-- SELECT 1
+
+> SELECT at(1) OVER ()
+at:int4
+1
+-- SELECT 1
+
+> SELECT ### 1
+ERROR 42501: permission denied for function inl
+
+> SELECT 1 ### 2
+ERROR 42501: permission denied for function ad
+
+> SELECT 'a'::en::int
+ERROR 42501: permission denied for function en_int
+
+> SELECT 'a'::en + 1
+ERROR 42501: permission denied for function en_int
+
+> EXPLAIN (COSTS OFF) SELECT 'b'::en::int
+ERROR 42501: permission denied for function en_int
+
+> RESET ROLE
+-- RESET
+
+> ALTER AGGREGATE at(int) OWNER TO a365f
+-- ALTER AGGREGATE
+
+> SELECT at(1)
+ERROR 42501: permission denied for function ad
+
+> SET ROLE a365e
+-- SET
+
+> SELECT at(1)
+ERROR 42501: permission denied for function ad
+
+> RESET ROLE
+-- RESET
+
+> GRANT EXECUTE ON FUNCTION ad TO a365f
+-- GRANT
+
+> SET ROLE a365e
+-- SET
+
+> SELECT at(1)
+at:int4
+1
+-- SELECT 1
+
+> SELECT at(1) OVER ()
+at:int4
+1
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> SET client_min_messages = warning
+-- SET
+
+> CREATE TABLE o (a int)
+-- CREATE TABLE
+
+> INSERT INTO o VALUES (1), (2)
+-- INSERT 0 2
+
+> CREATE INDEX oi ON o (im(a))
+-- CREATE INDEX
+
+> ALTER TABLE o OWNER TO a365e
+-- ALTER TABLE
+
+> REINDEX TABLE o
+ERROR 42501: permission denied for function im
+
+> REINDEX INDEX oi
+ERROR 42501: permission denied for function im
+
+> CLUSTER o USING oi
+ERROR 42501: permission denied for function im
+
+> VACUUM FULL o
+ERROR 42501: permission denied for function im
+
+> VACUUM o
+-- VACUUM
+
+> ANALYZE o
+ERROR 42501: permission denied for function im
+
+> CREATE INDEX ON o ((im(a) + 1))
+ERROR 42501: permission denied for function im
+
+> ALTER TABLE o ADD CHECK (im(a) > 0)
+-- ALTER TABLE
+
+> ALTER TABLE o ADD z int DEFAULT im(9)
+-- ALTER TABLE
+
+> INSERT INTO o VALUES (3)
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP SCHEMA a365e, a365d CASCADE
+-- DROP SCHEMA
+
+> DROP ROLE a365e, a365f
+-- DROP ROLE
+

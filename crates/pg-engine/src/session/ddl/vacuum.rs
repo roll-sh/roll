@@ -2363,7 +2363,7 @@ impl Ddl<'_, '_> {
         macro_rules! measure_indexes {
             ($dkey:expr, $row:expr, $tid:expr) => {
                 for ix in &mut ixs {
-                    let Some(mut vals) = super::table::index_values(&ix.bix, &$row, self)? else {
+                    let Some(mut vals) = super::table::index_values_read(&ix.bix, &$row, self)? else {
                         continue;
                     };
                     if let Some(f) = each.as_mut() {

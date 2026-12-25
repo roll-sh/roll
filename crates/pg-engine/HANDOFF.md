@@ -42185,6 +42185,30 @@ unit tests and `parallel_scan`, switch off and on: pass.
 with them (an encoder round, or where the rewrite encodes) is the coordinator's decision. The
 default stays off.
 
+## EXECUTE is asked for wherever an expression is set up (agent 365, cand/a365-35, 2026-12-25)
+
+**Whoever could create a table could run any function**, one of SECURITY DEFINER too: `CREATE TABLE mine (a int DEFAULT admin_fn(1), b int); INSERT INTO
+mine (b) VALUES (1)`. `table_rules`, `bound_indexes` and `bound_triggers` put the statement's privileges back after binding a table's expressions, as
+"constraints and defaults run with no privilege checks of their own". They do have them: ExecInitFunc asks the current role for EXECUTE as it sets up any
+FuncExpr or OpExpr, whoever wrote it and wherever it stands. ALTER TABLE's expressions never had a check, and an IMMUTABLE function over constants was run while
+planning, before the statement's own check: a plain EXPLAIN did.
+
+How it is asked now (`sql/binder/perms.rs`):
+- `Binder::asking` binds an expression a statement's privileges don't cover. Where it calls a function that has an ACL (`has_acl`: granted, revoked, or a built-in kept from
+  PUBLIC) it becomes `CASE WHEN may_execute(<oids>) THEN <it> END`. A function without an ACL, the usual one, leaves the expression as it is: nothing to do per row.
+- When, as in 18.6: a default for each column given no value, whatever rows come (`note_defaults`, COPY's start, SET .. = DEFAULT); a table's CHECKs all at its first row
+  (`asking_together`); ALTER TABLE's DEFAULT, USING and CHECK at the start, on an empty table too (`ask_now`); a WHEN when its trigger might fire.
+- An index (`BoundIndex::needs`): its expressions where an entry is made (`new_index_values`), its predicate at the start of a build. Not for DELETE, a HOT update, an estimate or a
+  plain VACUUM, which evaluate them here and not in 18.6.
+- A call of a user function carries the function (`FnShow::asks`): whatever evaluates it asks. One the role may not call is neither inlined nor folded. Where 18.6 plans an
+  expression as the object is made (a generated column, an index's expression and predicate, a partition key, a bound), its IMMUTABLE calls over constants are asked for then (`ask_planned`).
+- Who: the current role, so the table's owner in maintenance and in a foreign key's action. An aggregate's transition and final functions are asked of the aggregate's owner
+  (`Perms::agg_funcs`).
+- What a command only stores isn't run any more (`Ddl::storing`): CREATE DOMAIN .. DEFAULT im(1), a policy, a rule, a trigger's WHEN, a parameter's default ran their constant calls.
+- A cast's and an operator's function were never asked for when it was inlined, in a plain SELECT either.
+Golden a365_execute. Stricter than 18.6 still: a call that planning removes (`coalesce(1, f())`, a CASE arm never taken) is asked for. Not covered: a C function with an ACL in a
+partition key's expression.
+
 ## What a view's query reads is asked for when something is written through it (agent 365, cand/a365-34, 2026-12-25)
 
 **A write through an automatically updatable view read any table.** `CREATE VIEW mine.v AS SELECT id, (SELECT w FROM secret WHERE k = pub.b) w FROM pub;

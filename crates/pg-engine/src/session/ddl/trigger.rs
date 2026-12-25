@@ -219,7 +219,7 @@ impl Ddl<'_, '_> {
         let when = match s.when_clause.as_deref() {
             Some(w) => {
                 let sql = ast::deparse_expr(w)?;
-                self.binder().bind_trigger_when_node(&t, w)?;
+                self.storing().bind_trigger_when_node(&t, w)?;
                 self.check_when_refs(&t, w, s.row, s.timing, events)?;
                 Some(sql)
             }

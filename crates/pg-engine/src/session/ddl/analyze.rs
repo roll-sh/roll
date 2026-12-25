@@ -562,11 +562,7 @@ impl Ddl<'_, '_> {
                 .collect();
             for (i, e) in st.exprs.iter().enumerate() {
                 let n = crate::sql::binder::ast::parse_expr(e)?;
-                let ex = self.binder().bind_over_table(
-                    &ta,
-                    &n,
-                    crate::sql::binder::Clause::StatsExpr,
-                )?;
+                let ex = self.binder().asking(|b| b.bind_over_table(&ta, &n, crate::sql::binder::Clause::StatsExpr))?;
                 let values = sample
                     .iter()
                     .map(|r| crate::sql::expr::eval(&ex, r, self.ctx))

@@ -167,6 +167,8 @@ impl Ddl<'_, '_> {
                 let e = b
                     .bind_over_table(&ta, node, Clause::PartitionKey)
                     .map_err(|e| e.without_position())?;
+                // (It is planned here: ComputePartitionAttrs' expression_planner.)
+                crate::sql::binder::perms::ask_planned(&e, self.ctx)?;
                 // CheckAttributeType (CHKATYPE_IS_PARTKEY), before anything else.
                 let ety = e.ty();
                 if matches!(ety, DataType::Record | DataType::Unknown)
@@ -518,6 +520,7 @@ impl Ddl<'_, '_> {
             }
         })?;
         let before = self.ctx.catalog();
+        crate::sql::binder::perms::ask_planned(&e, self.ctx)?;
         let v = eval(&e, &[], self.ctx).map_err(|err| with_pos(err, ast::location(n)))?;
         // (A function the bound calls may run DDL: what it made stays.)
         self.absorb_nested(&before)?;

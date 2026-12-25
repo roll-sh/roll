@@ -996,6 +996,8 @@ pub struct Binder<'b, 'a> {
     /// Binding a call the executor makes through fmgr (a partition key's support
     /// function): a SQL function's body is never inlined into it.
     pub(crate) fmgr_call: bool,
+    /// Binding what PostgreSQL calls without asking for EXECUTE: `FnShow::asks`.
+    pub(crate) unasked: bool,
     /// A custom plan: `$n` is its value.
     pub param_consts: bool,
     /// A custom plan's value cast by a routine that isn't immutable was left to run
@@ -1183,6 +1185,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             persistent: false,
             insert_locs: Vec::new(),
             fmgr_call: false,
+            unasked: false,
             param_consts: false,
             kept_casts: false,
             keep_site: false,

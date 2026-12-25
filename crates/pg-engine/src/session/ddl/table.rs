@@ -1489,6 +1489,8 @@ impl Ddl<'_, '_> {
                 e
             }
         })?;
+        // (Planned here, to know whether it is immutable: contain_mutable_functions_after_planning.)
+        crate::sql::binder::perms::ask_planned(&e, self.ctx)?;
         for c in e.columns() {
             if t.columns[c].generated.is_some() {
                 return Err(Error::new(
@@ -2952,7 +2954,7 @@ impl Ddl<'_, '_> {
         // (IndexCheckExclusion is in index_build.)
         let _owner = self.as_owner_of(t);
         for (dkey, row) in self.table_rows(t)? {
-            let Some(vals) = crate::exec::dml::index_values(&bix, &row, self.ctx)? else {
+            let Some(vals) = crate::exec::dml::new_index_values(&bix, &row, self.ctx)? else {
                 continue;
             };
             crate::exec::dml::check_without_overlaps(t, &bix, &vals)?;
@@ -3005,7 +3007,7 @@ impl Ddl<'_, '_> {
         b.skip_procs = raw.is_some();
         let ta = Arc::new(t.clone());
         let e = b
-            .bind_over_table(&ta, n, Clause::Check)
+            .asking(|b| b.bind_over_table(&ta, n, Clause::Check))
             .map_err(|e| if raw.is_none() { e.without_position() } else { e })?;
         let mut sub = false;
         e.walk(&mut |x| {
@@ -3024,6 +3026,7 @@ impl Ddl<'_, '_> {
     }
 
     pub(super) fn validate_check(&self, t: &Table, name: &str, e: &Expr) -> Result<()> {
+        crate::sql::binder::perms::ask_now(e, self.ctx)?;
         for r in self.scan_rows(t) {
             self.ctx.check()?;
             let (_, row) = r?;
@@ -3778,6 +3781,10 @@ impl Ddl<'_, '_> {
         }
         crate::exec::pgstat::count_seqscan(self.ctx, t.oid);
         let scope = IndexScope::enter(&bix, self);
+        // (The predicate is set up for the scan, before any row: heapam_index_build_range_scan.)
+        if bix.predicate.is_some() && !bix.needs.is_empty() {
+            crate::sql::binder::perms::may_execute(&bix.needs, self.ctx)?;
+        }
         for dkey in changed {
             self.ctx.check()?;
             // (As the transaction's snapshot sees it: a version newer than that, the one before.)
@@ -3908,6 +3915,10 @@ impl Ddl<'_, '_> {
         // (A table too big to model is measured in the same pass: its rows read and its keys
         // computed once.)
         let scope = IndexScope::enter(&bix, self);
+        // (The predicate is set up for the scan, before any row: heapam_index_build_range_scan.)
+        if bix.predicate.is_some() && !bix.needs.is_empty() {
+            crate::sql::binder::perms::may_execute(&bix.needs, self.ctx)?;
+        }
         progress.scanning();
         // (With workers, as max_parallel_maintenance_workers has it: `parbuild`.)
         // The parallel build makes the btree model during the merge for integer
@@ -6853,6 +6864,9 @@ impl Ddl<'_, '_> {
             // (A virtual one is computed when read: an expression failing for some row fails
             // only the queries reading it, `exec::dml::generated_value`.)
             let virt = t.columns[idx].virtual_gen;
+            if !virt {
+                crate::sql::binder::perms::ask_now(&g, self.ctx)?;
+            }
             if has_rows {
                 self.rewrite(old, t, |mut r| {
                     r.resize(idx + 1, Value::Null);
@@ -6879,6 +6893,7 @@ impl Ddl<'_, '_> {
             }
             return Ok(());
         };
+        crate::sql::binder::perms::ask_now(&d, self.ctx)?;
         if !d.is_volatile() {
             let v = eval(&d, &[], self.ctx)?;
             if v.is_null() && t.columns[idx].not_null && has_rows {
@@ -7128,7 +7143,7 @@ impl Ddl<'_, '_> {
                     )
                     .detail("USING expression contains a whole-row table reference."));
                 }
-                let e = b.bind_over_table(&row_of, using, Clause::Other)?;
+                let e = b.asking(|b| b.bind_over_table(&row_of, using, Clause::Other))?;
                 b.coerce_assign(e, &ty, &colname).map_err(|e| {
                     if e.code == code::DATATYPE_MISMATCH {
                         Error::new(code::DATATYPE_MISMATCH, format!("result of USING clause for column \"{colname}\" cannot be cast automatically to type {}", ty.display()))
@@ -7308,6 +7323,7 @@ impl Ddl<'_, '_> {
         // its values (as the planner simplifies them) doesn't rewrite; a virtual generated
         // column has no values stored.
         let using_rewrites = cd.raw_default.is_some() && {
+            crate::sql::binder::perms::ask_now(&conv, self.ctx)?;
             let mut e = &conv;
             loop {
                 match e {
@@ -11159,11 +11175,22 @@ impl Drop for IndexScope<'_> {
     }
 }
 
+/// `index_values` where no entry is made (a plain VACUUM measures the index).
+pub(super) fn index_values_read(ix: &BoundIndex, row: &[Value], d: &Ddl) -> Result<Option<Vec<Value>>> {
+    if ix.needs.is_empty() {
+        return index_values(ix, row, d);
+    }
+    index_values(&BoundIndex { needs: Vec::new(), ..ix.clone() }, row, d)
+}
+
 pub(super) fn index_values(ix: &BoundIndex, row: &[Value], d: &Ddl) -> Result<Option<Vec<Value>>> {
     // Building an index runs its expressions as the table's owner (a security-restricted
     // operation), once for the build when it is in an `IndexScope`.
     let scoped = INDEX_SCOPE.with(|s| s.get()) == Some(ix.index.oid);
     let _owner = if scoped { None } else { index_restrict(ix, d) };
+    if !ix.needs.is_empty() {
+        crate::sql::binder::perms::may_execute(&ix.needs, d.ctx)?;
+    }
     if let Some(p) = &ix.predicate
         && eval(p, row, d.ctx)? != Value::Bool(true)
     {

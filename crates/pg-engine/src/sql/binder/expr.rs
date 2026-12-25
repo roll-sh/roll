@@ -1816,7 +1816,7 @@ impl Binder<'_, '_> {
         let mut checks = Vec::new();
         for (name, sql) in sqls {
             let node = ast::parse_expr(&sql)?;
-            checks.push((name, self.bind_domain_check(&node, &d.base)?));
+            checks.push((name, self.asking(|b| b.bind_domain_check(&node, &d.base))?));
         }
         let shown =
             crate::sql::func::system::format_type_oid(d.oid, -1, &self.cat, &self.ctx.search_path)
@@ -2520,6 +2520,7 @@ impl Binder<'_, '_> {
             // An internal-language function runs the built-in, a C one its native code, shown
             // as the operator.
             if f.is_builtin() || (f.language == "c" && Self::native_def(&f).is_some() && !f.returns_set) {
+                self.require_function(f.oid);
                 let call = if f.language == "c" {
                     self.native_call(&f, args, loc)?
                 } else {
@@ -2550,6 +2551,7 @@ impl Binder<'_, '_> {
                         pgss: c.pgss.clone(),
                         est: Default::default(),
                         oper: Some(display),
+                        asks: c.asks,
                     };
                     Expr::Subquery(Box::new(crate::sql::expr::Subquery { call: Some(Arc::new(shown)), ..(*sq).clone() }))
                 }
@@ -6386,6 +6388,12 @@ impl Binder<'_, '_> {
         }
         if let Some(u) = user {
             self.require_function(u.oid);
+            let own: Vec<u32> = u.agg.iter().flat_map(|a| [a.transfn, a.finalfn]).filter(|f| self.has_acl(*f)).collect();
+            for f in own {
+                if !self.perms.agg_funcs.contains(&(f, u.owner)) {
+                    self.perms.agg_funcs.push((f, u.owner));
+                }
+            }
             // (Transition and final functions that are a built-in aggregate's internal
             // ones run as that aggregate.)
             let (def, ua) = match self.internal_agg_impl(&u, &arg_types) {
@@ -6791,7 +6799,11 @@ impl Binder<'_, '_> {
             for (a, (_, t)) in args.into_iter().zip(&f.args) {
                 coerced.push(self.coerce_implicit(a, t)?);
             }
-            return Ok((self.user_call(f, coerced, loc)?, strict));
+            // (Asked of the aggregate's owner when it is started: AggCheckCall.)
+            let outer = std::mem::replace(&mut self.unasked, true);
+            let call = self.user_call(f, coerced, loc);
+            self.unasked = outer;
+            return Ok((call?, strict));
         }
         let def = func::def_by_oid(oid)
             .ok_or_else(|| crate::error::internal("aggregate support function"))?;
@@ -8763,6 +8775,10 @@ impl Binder<'_, '_> {
         coerced: Vec<Expr>,
         loc: i32,
     ) -> Result<Expr> {
+        // (An operator's and a cast's too: a FuncExpr like any other to ExecInitFunc.)
+        if !self.unasked {
+            self.require_function(fdef.oid);
+        }
         if fdef.language == "c" && !self.deparse {
             return self.native_call(&fdef, coerced, loc);
         }
@@ -8805,6 +8821,12 @@ impl Binder<'_, '_> {
         {
             return Ok(Expr::Const(Value::Null, ret));
         }
+        // (The calls in its body are its own.)
+        let unasked = std::mem::take(&mut self.unasked);
+        let asks = !unasked && self.has_acl(fdef.oid);
+        // (One the role may not call is neither inlined nor run while binding: it stays a call, which asks
+        // where it is evaluated, or its statement's privileges do before.)
+        let allowed = !asks || super::perms::may_execute(&[fdef.oid], self.ctx).is_ok();
         let at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
         let hidden_rtes = self.hidden_rtes;
         // (A body the planner runs (evaluate_function) is planned when it runs: the
@@ -8814,6 +8836,7 @@ impl Binder<'_, '_> {
         self.skip_procs |= evaluated;
         let bound = self.in_sql_fn(&fdef, at, |b| b.scalar_fn_body(&fdef, &coerced));
         self.skip_procs = skip;
+        self.unasked = unasked;
         let (plan, cols) = match bound {
             Ok(x) => x,
             // Postgres reads a SQL function's body only when it plans the call (inlining)
@@ -8842,6 +8865,7 @@ impl Binder<'_, '_> {
             && !context_dependent
             && !void_mismatch
             && at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining) && !c.fold)
+            && allowed
             && let Some(e) = inline_scalar(&plan, &coerced)
         {
             return Ok(e);
@@ -8888,6 +8912,7 @@ impl Binder<'_, '_> {
             call: Some(Arc::new(crate::sql::expr::FnShow {
                 est: Default::default(),
                 oper: None,
+                asks: asks.then_some(fdef.oid),
                 def: func::display_def(&fdef),
                 nargs,
                 cost: fdef.procost() as f64,
@@ -8901,6 +8926,7 @@ impl Binder<'_, '_> {
                     (Arc::from(fdef.body.trim().trim_end_matches(';').trim_end()), vars)
                 }),
                 inline: !void_mismatch
+                    && allowed
                     && at.is_some_and(|c| c.fold || matches!(c.at, SqlFnAt::Inlining)),
             })),
             test_op: None,
@@ -8913,6 +8939,8 @@ impl Binder<'_, '_> {
         // (Only a call the planner runs, not one it inlines over the constants; and not of
         // a domain, whose constant would lose it.)
         if at.is_some_and(|c| c.fold && matches!(c.at, SqlFnAt::Statement(_)))
+            && !skip
+            && allowed
             && fdef.ret_domain.is_none()
             && let Expr::Subquery(s) = &sub
             && s.params.iter().all(|p| matches!(p, Expr::Const(..)))
@@ -8936,6 +8964,7 @@ impl Binder<'_, '_> {
         // security-restricted operation, as it reads each row.)
         if !self.unplanned
             && !self.skip_procs
+            && allowed
             && !matches!(self.clause(), Clause::IndexExpr | Clause::IndexPredicate)
             && let Expr::Subquery(s) = &sub
             && super::fold::proc_call(s).is_some()

@@ -43,7 +43,9 @@ impl Binder<'_, '_> {
             let arg_ty = f.args.first().map(|a| a.1.clone()).unwrap_or_else(|| e.ty());
             let arg = self.coerce_implicit(e, &arg_ty)?;
             let prev = std::mem::replace(&mut self.fmgr_call, true);
+            let outer = std::mem::replace(&mut self.unasked, true);
             let r = self.user_call(f, vec![arg, seed], -1);
+            self.unasked = outer;
             self.fmgr_call = prev;
             return r.map(Some);
         }
@@ -568,7 +570,9 @@ pub fn check_levels(
     levels: &[PartLevel],
     key_of: &mut dyn FnMut(&[Expr]) -> Result<Vec<Value>>,
 ) -> Result<bool> {
-    for l in levels {
+    // (A DEFAULT partition alone has no constraint, get_qual_for_list / _range: its key isn't computed.)
+    let alone = |l: &PartLevel| matches!(l.bound, crate::catalog::partition::PartBound::Default) && l.siblings.is_empty();
+    for l in levels.iter().filter(|l| !alone(l)) {
         let key = key_of(&l.key)?;
         let _g = crate::catalog::partition::under(l.colls.clone());
         if !crate::catalog::partition::fits(&l.bound, &l.siblings, &key, &l.types) {

@@ -2088,7 +2088,8 @@ impl<'a> ExecCtx<'a> {
             self.est_defer.set((true, EstWaits { call: true, ..self.est_defer.get().1 }));
             return None;
         }
-        let v = match self.run_with_params(s, &[], Some(2)) {
+        let asked = call.asks.map_or(Ok(()), |oid| crate::sql::binder::perms::may_execute(&[oid], self));
+        let v = match asked.and_then(|()| self.run_with_params(s, &[], Some(2))) {
             Ok(rows) => match rows.as_slice() {
                 [] => Some(Value::Null),
                 [r] if r.len() == 1 => Some(r[0].clone()),
@@ -2327,6 +2328,9 @@ impl<'a> ExecCtx<'a> {
     }
 
     fn eval_subquery_here(&self, s: &Subquery, row: &[Value]) -> Result<Value> {
+        if let Some(oid) = s.call.as_ref().and_then(|c| c.asks) {
+            crate::sql::binder::perms::may_execute(&[oid], self)?;
+        }
         match s.kind {
             SubqueryKind::Scalar => {
                 let hashed = if !s.params.is_empty() && !self.instrumented() {

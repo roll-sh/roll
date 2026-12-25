@@ -90,6 +90,11 @@ pub struct FnShow {
     /// The call is a user-defined operator's (its name as shown): EXPLAIN shows `(a op b)`,
     /// an OpExpr, where the function isn't inlined.
     pub oper: Option<&'static str>,
+    /// The function, when it has an ACL: whoever evaluates the call must hold EXECUTE on it
+    /// (ExecInitFunc), whether or not a statement's privileges were checked for it. None too for a
+    /// call PostgreSQL makes without asking (an aggregate's support function, an index's
+    /// expression where no entry of it is made).
+    pub asks: Option<u32>,
 }
 
 /// The constructs a user routine's `=` is called in, written out (it has no function for a

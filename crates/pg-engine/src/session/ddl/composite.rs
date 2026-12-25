@@ -230,7 +230,7 @@ impl Ddl<'_, '_> {
                     // The stored (cooked) expression: its constants keep the types they got.
                     let cooked = crate::sql::ruleutils::domain_check(self.ctx, &d.base, sql, false);
                     let node = crate::sql::binder::ast::parse_expr(cooked.as_deref().unwrap_or(sql))?;
-                    self.binder()
+                    self.storing()
                         .bind_domain_check(&node, &new_base)
                         .map_err(|e| e.without_position())?;
                 }

@@ -77,7 +77,7 @@ impl Ddl<'_, '_> {
             e.position = None;
             e
         };
-        let mut b = self.binder();
+        let mut b = self.storing();
         // (Only analyzed: no row-level security of what it reads.)
         b.unplanned = true;
         let e = b.bind_over_table(t, n, Clause::Policy).map_err(unpos)?;

@@ -1534,6 +1534,14 @@ impl<'c, 'a> Ddl<'c, 'a> {
         b
     }
 
+    /// `binder` for an expression the command stores and doesn't run: parse analysis doesn't simplify it, so
+    /// none of its calls runs, or is asked for, now (cookDefault, transformRuleStmt, CreateTrigger, ..).
+    fn storing(&self) -> Binder<'c, 'a> {
+        let mut b = self.binder();
+        b.skip_procs = true;
+        b
+    }
+
     fn search_path(&self) -> &[String] {
         &self.ctx.search_path
     }

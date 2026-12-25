@@ -142,7 +142,7 @@ impl Ddl<'_, '_> {
                         .expr
                         .as_deref()
                         .ok_or_else(|| crate::error::internal("statistics element"))?;
-                    let mut b = self.binder();
+                    let mut b = self.storing();
                     let e = b.bind_over_table(&ta, x, Clause::StatsExpr)?;
                     if e.columns().into_iter().any(|i| t.columns.get(i).is_some_and(|c| c.virtual_gen)) {
                         return Err(virtual_stats());
