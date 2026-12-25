@@ -8319,11 +8319,14 @@ max_prepared_transactions=5`): use a private container of the pinned image, not 
 - A full run outlives a tool's 2-hour background limit: start it detached (`setsid nohup ... &`)
   and poll its log. A run killed midway leaves its `PGREGRESS_DB` on the reference (drop it)
   and skips the cleanup of the roles / tablespaces it made.
-- Stacks of a running engine (no gdb on the host): a container sharing the host's pid
-  namespace, e.g. `docker run -d --name x --pid=host --cap-add=SYS_PTRACE --security-opt
-  seccomp=unconfined -v <dir of the engine binary>:<same>:ro -v /lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro
-  -v /lib64:/lib64:ro nginx:alpine sleep infinity`, `apk add gdb` in it, then
-  `docker exec x gdb <binary> -p <pid> -batch -ex 'thread apply all bt 60'` a few times.
+- Stacks of a running engine (no gdb on the host): run the engine in a container, and gdb in a second one that
+  shares that container's processes: `docker run -d --name x --pid=container:<engine container> --cap-add=SYS_PTRACE
+  --security-opt seccomp=unconfined -v <dir of the engine binary>:<same>:ro nginx:alpine sleep infinity`, `apk add
+  gdb` in it, then `docker exec x gdb <binary> -p 1 -batch -ex 'thread apply all bt 60'` a few times.
+- **Never `--pid=host`, never `--privileged`.** A script signalled the children of process 1 from such a container to
+  stop its perf: the host's systemd, and the server was down for 2.5 hours (2026-12-25). Counts and profiles come from
+  `tools/bench/eperf` (perf on the host, on one process of ours, for a fixed time; nothing signals it), in scripts
+  through `tools/bench/count.sh`. `tools/test-containers.py` refuses both options in tools/.
 
 **Probing PostgreSQL directly:**
 `docker exec -i roll-engine-ref psql -U postgres -d <scratch_db> -At < file.sql 2>&1`.
@@ -49026,3 +49029,10 @@ ALTER DATABASE .. RENAME isn't undone by ROLLBACK.
 index whose only conditions were null tests ran as a point_ops scan (`scan::gist_point_scan`) whatever the key's type: every key read as
 NULL, so IS NULL gave every row and IS NOT NULL none. Now only for points. Bitmap scans, more columns, SP-GiST, GIN, BRIN, btree
 and hash were right (205 cases against 18.6, ~/.cache/a370/nul.py). Golden a370_gist_null.
+
+**The tools' perf runs on the host, on one process, for a fixed time** (a364-65, 2026-12-25; tools only). perf.sh,
+lsm-states.sh, l0probe.sh, xml.sh and repl/{apply,pubn}.sh gave a container the host's processes and full privileges; that
+took the server down (Testing, "Never `--pid=host`"). A read's window is now set before it starts and has to outlast it,
+else the run fails (`count_close`). l0probe and lsm-states count the engine's process, not its cgroup, and the window's idle
+rest with it: compare arms measured the same way, not with older numbers. L0P_PROF samples cycles, not instructions.
+(With kernel.perf_event_paranoid=3 a container with CAP_PERFMON alone can't use perf.)

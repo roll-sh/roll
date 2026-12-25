@@ -2,18 +2,18 @@
 # XML entry points against PostgreSQL 18.6: time, CPU and peak memory per entry point and
 # document size. See BENCH.md, "XML".
 #
-#   tools/bench/xml.sh engine-start | engine-stop     (the release engine, XB_BIN)
+#   tools/bench/xml.sh engine-start | engine-stop     (the release engine, XB_BIN, in a container)
 #   tools/bench/xml.sh setup <pg|engine>              (database xmlbench: documents, tables)
 #   tools/bench/xml.sh run <pg|engine> [case-regex] [size-regex]   (TSV on stdout)
 #   tools/bench/xml.sh compare <pg.tsv> <engine.tsv>  (one table)
 #   tools/bench/xml.sh psql <pg|engine>              (SQL on stdin, database xmlbench)
-#   tools/bench/xml.sh cleanup                        (removes the psql container)
+#   tools/bench/xml.sh cleanup                        (removes the engine's container)
 #
 # Each case runs in a fresh connection: once with the server process's peak RSS reset
 # (/proc/<pid>/clear_refs), reporting the peak over the RSS before it, then XB_REPS more times
 # for the time (the minimum, client-side, psql \timing) and the CPU per run (utime + stime of
 # the backend, or of the engine process). psql runs in a container of the pinned image on the
-# host network and pid namespace (xmlmem.sh). Every query returns one short row.
+# host network that sees the processes of the server's container, and no others (xmlmem.sh). Every query returns one short row.
 #
 # The engine: `XB_REPS=0 ... run engine` for peaks (a fresh engine per case, freed memory
 # returned at once), then `XB_RESTART=0 ... run engine` on an engine that has run a while for
@@ -32,21 +32,17 @@ PG=${XB_PG:-$P-ref}                 # a private reference container (HANDOFF rec
 PG_PORT=${XB_PG_PORT:-52140}         # its published port on 127.0.0.1
 ENGINE_PORT=${XB_ENGINE_PORT:-52141}
 BIN=${XB_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/roll-engine}
-HELPER=$P-xbpsql
+ENGINE=$P-xbengine
+ENGINE_IMAGE=debian@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 IMG=postgres@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873
 SIZES=${XB_SIZES:-1k 100k 1m 10m 50m}
 mkdir -p "$DATA"
 
 port() { if [ "$1" = pg ]; then echo "$PG_PORT"; else echo "$ENGINE_PORT"; fi; }
-helper() {
-  docker inspect "$HELPER" >/dev/null 2>&1 || docker run -d --name "$HELPER" --network host \
-    --pid host --user 0 -v "$HERE:/xb:ro" --entrypoint sleep "$IMG" infinity >/dev/null
-}
-psql_in() { # psql_in <pg|engine> <db>: stdin to psql in the helper
-  if [ "$1" = pg ]; then env="-e XB_PG_INIT=$(docker inspect -f '{{.State.Pid}}' "$PG")"
-  else env="-e XB_ENGINE_PID=$(cat "$DATA/engine.pid")"; fi
-  # shellcheck disable=SC2086
-  docker exec -i $env -e PGPASSWORD=pw "$HELPER" psql -X -q -At -v ON_ERROR_STOP=0 \
+psql_in() { # psql_in <pg|engine> <db>: stdin to psql, beside the server's processes
+  if [ "$1" = pg ]; then srv=$PG; else srv=$ENGINE; fi
+  docker run --rm -i --network host --pid="container:$srv" --user 0 -v "$HERE:/xb:ro" -e "XB_SIDE=$1" -e PGPASSWORD=pw \
+    --entrypoint psql "$IMG" -X -q -At -v ON_ERROR_STOP=0 \
     -h 127.0.0.1 -p "$(port "$1")" -U postgres -d "$2" 2>&1
 }
 # rows per size: each row is about 90 bytes
@@ -87,29 +83,29 @@ engine_start() {
   mkdir -p "$DATA/engine"
   # A memory pass (XB_REPS=0): mimalloc gives freed pages back at once, so RSS follows the
   # heap instead of staying at what earlier statements used.
-  if [ "${XB_REPS:-}" = 0 ]; then export MIMALLOC_PURGE_DELAY=0; fi
-  "$BIN" --data "$DATA/engine" --listen 127.0.0.1:$ENGINE_PORT --password pw >>"$DATA/engine.log" 2>&1 &
-  echo $! >"$DATA/engine.pid"
+  purge=; if [ "${XB_REPS:-}" = 0 ]; then purge="-e MIMALLOC_PURGE_DELAY=0"; fi
+  # shellcheck disable=SC2086
+  docker run -d --name "$ENGINE" --network host --memory 8g --memory-swap 8g --user "$(id -u):$(id -g)" $purge \
+    -v "$(dirname "$BIN"):$(dirname "$BIN"):ro" -v "$DATA:$DATA" -v /usr/share/zoneinfo:/usr/share/zoneinfo:ro \
+    "$ENGINE_IMAGE" "$BIN" --data "$DATA/engine" --listen 127.0.0.1:$ENGINE_PORT --password pw >/dev/null
   i=0; until ss -ltn | grep -q ":$ENGINE_PORT "; do sleep 0.2; i=$((i+1)); [ $i -lt 300 ]; done
 }
 engine_stop() {
-  if [ -f "$DATA/engine.pid" ]; then
-    kill "$(cat "$DATA/engine.pid")" 2>/dev/null || true
-    while kill -0 "$(cat "$DATA/engine.pid")" 2>/dev/null; do sleep 0.2; done
-    rm -f "$DATA/engine.pid"
-  fi
+  docker inspect "$ENGINE" >/dev/null 2>&1 || return 0
+  docker stop -t 60 "$ENGINE" >/dev/null
+  docker logs "$ENGINE" >>"$DATA/engine.log" 2>&1
+  docker rm -v "$ENGINE" >/dev/null
 }
 
 case ${1:-} in
 engine-start)
   engine_start
-  echo "engine pid $(cat "$DATA/engine.pid")"
+  echo "engine in container $ENGINE"
   ;;
 engine-stop)
   engine_stop
   ;;
 setup)
-  helper
   echo "drop database if exists xmlbench; create database xmlbench;" | psql_in "$2" postgres
   {
     echo "create extension xml2;"
@@ -127,7 +123,6 @@ setup)
   } | psql_in "$2" xmlbench
   ;;
 run)
-  helper
   side=$2; cre=${3:-.*}; sre=${4:-.*}
   cases | grep -E "^($cre)\|" | while IFS='|' read -r name q; do
     for s in $SIZES; do
@@ -174,11 +169,10 @@ compare)
     { k = $2 "\t" $3; printf "%s\t%s\t%s\t%s\t%s\n", k, pg[k], $4, $5, $6 }' "$2" "$3"
   ;;
 psql)
-  helper
   psql_in "$2" xmlbench
   ;;
 cleanup)
-  docker rm -f "$HELPER" >/dev/null 2>&1 || true
+  engine_stop
   ;;
 *) sed -n '2,15p' "$0"; exit 1 ;;
 esac

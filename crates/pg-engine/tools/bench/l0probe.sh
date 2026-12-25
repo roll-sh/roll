@@ -10,7 +10,7 @@
 # server is closed and the bench database's manifest read: while L0 holds a file, the server is
 # started, given a small write and closed again (a close that finds L0 at its trigger merges it
 # into the last level), at most 6 times, else the run fails. Three phases, each read under perf
-# stat over the server's cgroup on its CPUs (user instructions and cycles a read):
+# stat over the server's process (count.sh; user instructions and cycles a read):
 #   none   nothing above the last level (the manifest is checked: L0 empty, else the run fails)
 #   l0_30  30 of every 1,000 rows of the 1,000-row ranges and 3 of every 100 of the 100-row ones
 #          updated (evenly spread, none the range's first row; L0P_HEAD=1: the first on the first
@@ -33,16 +33,16 @@
 # A phase whose manifest is not what it says fails the run (exit 1): no cell is written from a
 # state other than its own. `table` prints the labels side by side (the first as 100%).
 #
-# L0P_PROF=<period>: each read also under perf record (instructions:u, one sample a <period>
-# instructions), kept as <W>/prof/<label>-<phase>-<read>.sym (by symbol) and .off (by symbol and
+# L0P_PROF=<period>: each read also sampled (cycles:u, one a <period> cycles, at least 4000003),
+# kept as <W>/prof/<label>-<phase>-<read>.sym (by symbol) and .off (by symbol and
 # offset: map the offsets with objdump of the binary).
 #
 # Environment: L0P_W (work directory, default ~/.cache/l0probe), L0P_NAME (prefix of its
-# containers and perf image, default l0probe), L0P_PORT (the server's port: tools/ports.sh),
+# containers, default l0probe), L0P_PORT (the server's port: tools/ports.sh),
 # LANE (a|b|c, default b), L0P_SCALE (32), L0P_SECS (3), L0P_WARM (10). Containers: <name>-srv
-# (removed at the end), <name>-cli and <name>-perf (kept, label keep=true: remove them by name
-# when done).
+# (removed at the end), <name>-cli (kept, label keep=true: remove it by name when done).
 set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
 W=${L0P_W:-$HOME/.cache/l0probe}
 N=${L0P_NAME:-l0probe}
 PGIMG=postgres@sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873
@@ -90,22 +90,14 @@ esac
 PORT=${L0P_PORT:?L0P_PORT: the port of the server (tools/ports.sh take)}
 [ -x "$BIN/roll-engine" ] || { echo "no roll-engine in $BIN" >&2; exit 1; }
 mkdir -p "$W/perf" "$W/prof" "$W/logs" "$W/sql"
-SRV=$N-srv; CLI=$N-cli; PERF=$N-perf
+SRV=$N-srv; CLI=$N-cli
+. "$HERE/count.sh"
 D=$W/data-$N
 
 helpers() {
   docker start $CLI >/dev/null 2>&1 || docker run -d --label keep=true --name $CLI --cpuset-cpus $CCPU --network host --user 1000:1000 \
     -v "$W:$W" -e PGPASSWORD=pw --entrypoint sleep "$PGIMG" infinity >/dev/null || exit 1
   docker update --cpuset-cpus $CCPU $CLI >/dev/null
-  if ! docker image inspect $N-perf-img:1 >/dev/null 2>&1; then
-    printf '%s\n' 'FROM debian:trixie-slim' \
-      'RUN apt-get update && apt-get install -y --no-install-recommends linux-perf libcap2-bin procps && rm -rf /var/lib/apt/lists/* && setcap cap_perfmon,cap_sys_admin,cap_sys_ptrace,cap_ipc_lock,cap_syslog,cap_dac_override,cap_dac_read_search+ep $(readlink -f $(command -v perf))' \
-      | docker build -q -t $N-perf-img:1 - >/dev/null || exit 1
-  fi
-  # (Made afresh each run: perf reads the server's binary at its own path, mounted here.)
-  docker rm -f $PERF >/dev/null 2>&1
-  docker run -d --label keep=true --name $PERF --privileged --pid=host --cgroupns host --user 1000:1000 \
-    -v "$W:$W" -v "$BIN:$BIN:ro" --entrypoint sleep $N-perf-img:1 infinity >/dev/null || exit 1
 }
 psqlc() { docker exec $CLI psql -X -q -At -v ON_ERROR_STOP=1 -h 127.0.0.1 -p $PORT -U postgres -d "${PSQL_DB:-bench}" -c "$1"; }
 ready() { docker exec $CLI psql -X -q -At -h 127.0.0.1 -p $PORT -U postgres -d postgres -c 'select 1' >/dev/null 2>&1; }
@@ -117,8 +109,7 @@ srv_start() {
     -v "$BIN:$BIN:ro" -v "$D:$D" -v /usr/share/zoneinfo:/usr/share/zoneinfo:ro -e TMPDIR="$D" -e RUST_LOG=warn "$DEB" \
     "$BIN/roll-engine" --data "$D" --listen 127.0.0.1:$PORT --password pw >/dev/null || return 1
   until ready; do sleep 0.3; i=$((i + 1)); [ $i -lt 400 ] || { echo "server not up" >&2; return 1; }; done
-  CGN=system.slice/docker-$(docker inspect -f '{{.Id}}' $SRV).scope
-  SPID=$(docker inspect -f '{{.State.Pid}}' $SRV)
+  SPID=$(engine_pid $SRV)
 }
 srv_stop() {
   docker inspect $SRV >/dev/null 2>&1 || return 0
@@ -148,27 +139,11 @@ print('l0=%d %s l1=%d wal=%d' % (len(d.get('l0', [])), '[' + ','.join('%dkB/%d' 
 EOF
 }
 l0() { manifest | sed -n 's/^l0=\([0-9]*\) .*/\1/p'; }
-perf_start() {
-  rm -f "$W/perf/$N.stat" "$W/perf/$N.pid" "$W/perf/$N.rpid"
-  docker exec -d $PERF sh -c "perf stat -a -C $SCPU -x, -e instructions:u,cycles:u -G $CGN,$CGN -o $W/perf/$N.stat & echo \$! > $W/perf/$N.pid; wait"
-  if [ -n "${L0P_PROF:-}" ]; then
-    docker exec -d $PERF sh -c "perf record -q -e instructions:u -c $L0P_PROF -p $SPID -o $W/perf/$N.data & echo \$! > $W/perf/$N.rpid; wait"
-  fi
-  local i=0; until [ -s "$W/perf/$N.pid" ] && { [ -z "${L0P_PROF:-}" ] || [ -s "$W/perf/$N.rpid" ]; } || [ $i -ge 100 ]; do sleep 0.05; i=$((i + 1)); done; sleep 0.3
-}
-perf_stop() { # perf_stop <prof name>
-  local p; p=$(cat "$W/perf/$N.pid"); case $p in ''|*[!0-9]*) echo "no perf pid" >&2; return 1 ;; esac
-  docker exec $PERF kill -INT "$p"
-  if [ -n "${L0P_PROF:-}" ]; then
-    local r; r=$(cat "$W/perf/$N.rpid"); case $r in ''|*[!0-9]*) echo "no perf record pid" >&2; return 1 ;; esac
-    docker exec $PERF kill -INT "$r"
-    local j=0; while docker exec $PERF kill -0 "$r" 2>/dev/null && [ $j -lt 200 ]; do sleep 0.1; j=$((j + 1)); done
-    docker exec $PERF sh -c "perf report -f -i $W/perf/$N.data --no-children --sort sym -g none --stdio -F period,sym 2>/dev/null | grep -v '^#' | grep -v '^\$'" | sort -rn > "$W/prof/$1.sym"
-    docker exec $PERF sh -c "perf script -f -i $W/perf/$N.data -F ip,sym,symoff 2>/dev/null" | awk '{print $2}' | sort | uniq -c | sort -rn > "$W/prof/$1.off"
-    docker exec $PERF rm -f "$W/perf/$N.data"
-  fi
-  local i=0; until grep -q cycles "$W/perf/$N.stat" 2>/dev/null || [ $i -ge 100 ]; do sleep 0.05; i=$((i + 1)); done
-  INSTR=$(awk -F, '$3 == "instructions:u" {print $1}' "$W/perf/$N.stat"); CYC=$(awk -F, '$3 == "cycles:u" {print $1}' "$W/perf/$N.stat")
+# profile <prof name>: the last read's, by symbol, and by symbol and offset.
+profile() {
+  "$EPERF" report "$W/perf/$N.data" --no-children --sort sym -g none -F period,sym 2>/dev/null | grep -v '^#' | grep -v '^$' | sort -rn > "$W/prof/$1.sym"
+  "$EPERF" report "$W/perf/$N.data" --no-children --sort symoff -g none -F period,symoff 2>/dev/null | grep -v '^#' | grep -v '^$' | sort -rn > "$W/prof/$1.off"
+  rm -f "$W/perf/$N.data"
 }
 
 helpers
@@ -201,10 +176,12 @@ run() { # run <read> <seconds>: pgbench of the read, its output on stdout
   docker exec $CLI pgbench -h 127.0.0.1 -p $PORT -U postgres -n -f "$W/sql/$1.sql" -M prepared -c 8 -j 4 -T "$2" bench 2>&1
 }
 cell() { # cell <phase> <read> <cell name>: the read measured, one R line
-  local n
-  perf_start
-  run "$2" ${L0P_SECS:-3} > "$W/logs/pgbench-$N.log"
-  perf_stop "$LABEL-$1-$3" || exit 1
+  local n secs=${L0P_SECS:-3}
+  # (Three seconds more than the read: pgbench's start and end. The server does nothing in the rest.)
+  count_open $SPID "$W/perf/$N" $((secs + 3)) "${L0P_PROF:-}" || exit 1
+  run "$2" "$secs" > "$W/logs/pgbench-$N.log"
+  count_close "$W/perf/$N" || exit 1
+  [ -z "${L0P_PROF:-}" ] || profile "$LABEL-$1-$3"
   n=$(grep -o 'actually processed: [0-9]*' "$W/logs/pgbench-$N.log" | grep -o '[0-9]*$')
   [ -n "$n" ] && [ "$n" -gt 0 ] || { echo "pgbench $2 failed" >&2; tail -3 "$W/logs/pgbench-$N.log" >&2; exit 1; }
   echo "R $LABEL $1 $3 instr=$((INSTR / n)) cycles=$((CYC / n)) reads=$n $(manifest)" >> "$OUT"
