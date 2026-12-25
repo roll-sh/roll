@@ -662,6 +662,17 @@ pub struct EstWaits {
     pub end: bool,
 }
 
+/// The partitions a statement routed rows to, as they are under their locks, by `PartRouting::id`.
+#[derive(Default)]
+pub struct RoutesNow {
+    /// The partitioned tables below the root that are locked, by oid (None: they are as they were bound).
+    pub routers: HashMap<(u64, u32), Option<Rc<crate::sql::plan::PartRouter>>>,
+    /// The leaves that had changed, by their place in the routing.
+    pub leaves: HashMap<(u64, usize), Rc<crate::sql::plan::PartLeaf>>,
+    /// Those that weren't there when the statement was bound: their places are after the planned ones'.
+    pub found: HashMap<u64, Vec<Rc<crate::sql::plan::PartLeaf>>>,
+}
+
 /// Everything a statement's execution needs.
 pub struct ExecCtx<'a> {
     pub txn: &'a RefCell<Txn>,
@@ -796,9 +807,8 @@ pub struct ExecCtx<'a> {
     /// Inheritance children the statement planned that were dropped while it waited for
     /// their locks (find_inheritance_children leaves them out): scanned as empty.
     pub gone_rels: RefCell<std::collections::HashSet<u32>>,
-    /// The leaf partitions rows were routed to that had changed by the time they were locked, as they
-    /// are since (`dml::leaf_of`), by their routing and place in it.
-    pub leaves_now: RefCell<HashMap<(u64, usize), Rc<crate::sql::plan::PartLeaf>>>,
+    /// The partitions rows were routed to that had changed by the time they were locked (`dml::route_row`).
+    pub routes_now: RefCell<RoutesNow>,
     /// EvalPlanQual: while a LockRows rechecks a row a concurrent update changed, the test
     /// row each of its level's scans returns instead of reading its table (by the scan's
     /// address; None: no row).
@@ -1387,7 +1397,7 @@ impl<'a> ExecCtx<'a> {
             scalar_hash: RefCell::default(),
             sys_cols: RefCell::default(),
             gone_rels: RefCell::default(),
-            leaves_now: RefCell::default(),
+            routes_now: RefCell::default(),
             epq: RefCell::new(None),
             sys_rescans: RefCell::default(),
             sys_rel_scans: Default::default(),
@@ -1532,7 +1542,7 @@ impl<'a> ExecCtx<'a> {
             scalar_hash: RefCell::default(),
             sys_cols: RefCell::default(),
             gone_rels: RefCell::default(),
-            leaves_now: RefCell::default(),
+            routes_now: RefCell::default(),
             epq: RefCell::new(None),
             sys_rescans: RefCell::default(),
             sys_rel_scans: Default::default(),
