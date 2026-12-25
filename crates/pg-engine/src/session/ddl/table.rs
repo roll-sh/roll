@@ -4799,11 +4799,9 @@ impl Ddl<'_, '_> {
         let rows = if into.skip_data || stream {
             Vec::new()
         } else if matview {
-            // (A security-restricted operation: RestrictSearchPath.)
-            let level = self.ctx.sess.settings.borrow_mut().restrict_search_path();
-            let r = self.run_query(&bq);
-            self.ctx.sess.settings.borrow_mut().pop_restricted(level);
-            r?
+            // (Its first contents are a REFRESH's, by its owner to be.)
+            let _owner = AsOwner::new(self.ctx.sess, self.me());
+            self.run_query(&bq)?
         } else {
             self.run_query(&bq)?
         };

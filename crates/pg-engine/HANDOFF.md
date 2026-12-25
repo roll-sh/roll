@@ -49082,3 +49082,10 @@ FROM, a new partition's trigger function, CHECKPOINT, ALTER DATABASE .. SET TABL
 name up again after the check: they take the oid. Tests: `tests/data/{reassign,ddl}_rights.sql`, recorded from 18.6.
 Open: shell, row and array types, ALTER EXTENSION (none allows more); a table called as an existing type is made; a superuser
 reads another session's temporary table; foreign keys' queries run as the caller, not the table's owner (a369-0d).
+
+**A restricted operation leaves nothing in the session** (a369-0d, 2026-12-25). SECURITY: the owner's function that a superuser's
+ANALYZE runs (as the owner, since a369-0e) could make a temporary view in the superuser's session, in front of their own table:
+their next SELECT ran the owner's code as them. `session/maintain.rs` refuses what 18.6 refuses there: temporary relations
+(`check_temp`), PREPARE, DEALLOCATE, CLOSE, LISTEN, UNLISTEN, DISCARD (`check_utility`); WITH HOLD, deferred triggers and SET ROLE
+were refused already. CREATE MATERIALIZED VIEW's first contents are restricted too. Golden `a369_restricted_operation`, with what may
+stay behind (advisory locks, currval) and what may not (settings).

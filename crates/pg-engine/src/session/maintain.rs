@@ -7,6 +7,7 @@
 //! (SetUserIdAndSecContext(relowner, SECURITY_RESTRICTED_OPERATION), NewGUCNestLevel, RestrictSearchPath). What
 //! computes the owner's expressions asks for one, so that a command can't forget it.
 
+use crate::error::{Error, Result, code};
 use crate::sql::expr::Expr;
 use crate::sql::plan::BoundIndex;
 use super::state::SessionState;
@@ -46,4 +47,35 @@ impl Drop for AsOwner<'_> {
             d.pop();
         }
     }
+}
+
+/// DefineRelation's: a security-restricted operation makes no temporary relation. It would stay in front of the
+/// caller's own tables in their search path.
+pub fn check_temp(sess: &SessionState) -> Result<()> {
+    if sess.security_restricted() {
+        return Err(refused("cannot create temporary table"));
+    }
+    Ok(())
+}
+
+/// CheckRestrictedOperation: nor does it touch what else is the session's.
+pub fn check_utility(sess: &SessionState, node: &pg_query::NodeEnum) -> Result<()> {
+    use pg_query::NodeEnum as N;
+    if !sess.security_restricted() {
+        return Ok(());
+    }
+    let what = match node {
+        N::PrepareStmt(_) => "PREPARE",
+        N::DeallocateStmt(_) => "DEALLOCATE",
+        N::ClosePortalStmt(_) => "CLOSE",
+        N::ListenStmt(_) => "LISTEN",
+        N::UnlistenStmt(_) => "UNLISTEN",
+        N::DiscardStmt(_) => "DISCARD",
+        _ => return Ok(()),
+    };
+    Err(refused(&format!("cannot execute {what}")))
+}
+
+fn refused(what: &str) -> Error {
+    Error::new(code::INSUFFICIENT_PRIVILEGE, format!("{what} within security-restricted operation"))
 }

@@ -129,6 +129,7 @@ pub(crate) fn prevent_in_block(what: &str) -> Result<()> {
 /// Run one DDL (or other utility) statement; returns the command tag.
 /// `sql` is the statement's text, for positions inside function bodies ("" when unknown).
 pub fn execute(ctx: &ExecCtx, node: &NodeEnum, sql: &str) -> Result<String> {
+    crate::session::maintain::check_utility(ctx.sess, node)?;
     match node {
         NodeEnum::NotifyStmt(s) => {
             crate::notify::check(&s.conditionname, &s.payload)?;
@@ -1594,6 +1595,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 }
             }
             self.require_temp_create()?;
+            crate::session::maintain::check_temp(self.ctx.sess)?;
             return Ok((self.temp_schema()?, name));
         }
         let schema = if rv.schemaname.is_empty() {
@@ -1633,6 +1635,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         }
         if self.own_temp(schema) {
             self.require_temp_create()?;
+            crate::session::maintain::check_temp(self.ctx.sess)?;
         }
         self.require_schema_create(schema)?;
         self.not_others_temp(schema)?;

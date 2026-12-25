@@ -5981,6 +5981,7 @@ fn returns_tuples(ctx: &ExecCtx, c: &Compiled) -> bool {
 
 /// Run a utility statement through SPI: nested in what is running (PROCESS_UTILITY_QUERY).
 fn spi_utility(ctx: &ExecCtx, n: &NodeEnum) -> Result<()> {
+    crate::session::maintain::check_utility(ctx.sess, n)?;
     crate::session::ddl::run_nested(|| {
         // PreventInTransactionBlock (VACUUM, not ANALYZE alone).
         if matches!(n, NodeEnum::VacuumStmt(v) if v.is_vacuumcmd) {
