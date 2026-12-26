@@ -60,8 +60,12 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `POST /v1/mysql/databases/{id}/query` | `Query` | `QueryAnswer` |
 | `GET /v1/mysql/databases/{id}/schema?schema=` | one schema, or all | `Schema` |
 
-**Users** are made here, not in SQL: `CREATE USER`, `GRANT` and their like answer an error that says
-so. Their names are 1–32 letters, digits, `-` or `_`. Passwords are always roll's own random ones
+**Users** are made here or in SQL (`CREATE USER`, `GRANT`, `DROP USER`…; docs/databases/mysql-users.md), and
+both kinds are in the list. One made here has `full` or `read_only` access, and what GRANT and REVOKE change
+of it; its name, password and end are only changed here. One made in SQL is called `name@host` in paths
+(`report@%25`) and may do what it was granted; here it can get a new password and be deleted, which drops it
+in the database. A name made here is 1–32 letters, digits, `-` or `_`, and not `roll`, which is what requests
+over this API run as. Passwords made here are always roll's own random ones
 (`rlmy_…`), and roll keeps only what is needed to check one, so a lost password is replaced, never
 read.
 
@@ -119,9 +123,11 @@ interface DatabaseDetail extends Database {
 }
 
 interface User {
-  name: string;                      // "app"
+  name: string;                      // "app"; "report@10.%" for one made in SQL
   login: string;                     // what a client gives as the user: "app" where the host names the database, else "app.my-…"
-  access: "full" | "read_only";
+  access: "full" | "read_only" | null; // null: made in SQL, it may do what it was granted
+  host: string;                      // where it may connect from; "%": anywhere
+  can_log_in: boolean;               // false: made in SQL without a password, or locked
   created_ms: number;
   password_ms: number;               // when its password was made
 }
@@ -251,5 +257,6 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | `read` | the lists, one database, its branches, users, usage and schema; `query` with `read_only: true` |
 | `write` | create, branch, change, undelete; any other `query` |
 | `delete` | delete, restore; a `query` that says `DROP`, `TRUNCATE`, `PREPARE`, `EXECUTE` or `CALL`, or has a comment MySQL runs (`/*!`) |
+| `admin`, beside the query's own | users and privileges in SQL (`CREATE USER`, `ALTER USER`, `GRANT`…): the engine refuses them (1227) in a `query` of a caller without it, also inside a stored program |
 | `reveal` | make a user (one with full access needs `write` too). Creating a database or a branch answers its user's password only to a caller who may `reveal` too: for another, `user.password` is `"[redacted]"`, and so is the password in `user.url` |
 | `admin` | a new password for a user, delete a user; `protected` |

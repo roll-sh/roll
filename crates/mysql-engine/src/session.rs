@@ -576,7 +576,7 @@ impl Session {
         let known = self.engine.accounts.known().await?;
         let who = self.login.who();
         let account = match &self.login.access {
-            Access::Full => Account { who, grants: full(), ..Account::default() }.into(),
+            Access::Full | Access::Data => Account { who, grants: full(), ..Account::default() }.into(),
             Access::ReadOnly => Account { who, grants: read_only(), ..Account::default() }.into(),
             Access::Account { id, .. } => {
                 let found = known.get(&who).filter(|a| a.managed.map_or(a.id, |at| at as u64) == *id);
@@ -601,6 +601,14 @@ impl Session {
         }
         if self.transaction.read_only && self.in_transaction() {
             return Err(Error::new(1792, "Cannot execute statement in a READ ONLY transaction."));
+        }
+        Ok(())
+    }
+
+    /// Before anything about accounts is changed, whoever's rights it is changed with.
+    pub(crate) fn may_change_accounts(&self) -> Result<()> {
+        if matches!(self.login.access, Access::Data | Access::ReadOnly) {
+            return Err(Error::new(1227, "Access denied; users and privileges are changed by who may administer the database"));
         }
         Ok(())
     }
