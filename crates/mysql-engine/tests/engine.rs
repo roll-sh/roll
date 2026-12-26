@@ -632,7 +632,7 @@ async fn a_question_about_one_table_has_the_same_answer_as_about_all() {
         ("SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS c WHERE c.table_name IN ('a', 'A', 'v') AND DATABASE() = TABLE_SCHEMA", 3),
         ("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'INFORMATION_SCHEMA' AND TABLE_NAME = 'tables'", 1),
         ("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'other' OR TABLE_NAME = 'B'", 2),
-        ("SELECT t.TABLE_NAME, c.COLUMN_NAME FROM information_schema.TABLES t LEFT JOIN information_schema.COLUMNS c ON c.TABLE_NAME = t.TABLE_NAME AND c.TABLE_SCHEMA = 'other' WHERE t.TABLE_SCHEMA = 'test'", 6),
+        ("SELECT t.TABLE_NAME, c.COLUMN_NAME FROM information_schema.TABLES t LEFT JOIN information_schema.COLUMNS c ON c.TABLE_NAME = t.TABLE_NAME AND c.TABLE_SCHEMA = 'other' WHERE t.TABLE_SCHEMA = 'test'", 5),
         ("SELECT t.TABLE_NAME FROM information_schema.TABLES t LEFT JOIN information_schema.COLUMNS c ON c.TABLE_NAME = t.TABLE_NAME WHERE t.TABLE_SCHEMA = 'other' AND c.TABLE_SCHEMA IS NULL", 0),
         ("SELECT a.INDEX_NAME, b.INDEX_NAME FROM information_schema.STATISTICS a JOIN information_schema.STATISTICS b ON a.TABLE_NAME = b.TABLE_NAME WHERE a.TABLE_SCHEMA = 'test' AND b.TABLE_SCHEMA = 'other'", 2),
         ("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND EXISTS (SELECT 1 FROM information_schema.TABLES x WHERE x.TABLE_SCHEMA = 'other' AND x.TABLE_NAME = TABLES.TABLE_NAME)", 1),

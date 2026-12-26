@@ -86,6 +86,13 @@ What differs from MySQL:
 In a release build on the machine below, a trigger that sets a column adds about 10 µs to a row, a function call
 takes 17 µs, and a turn of a `WHILE` loop with one `SET` 17 µs.
 
+## Better on purpose
+
+Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
+
+- `MATCH … AGAINST` finds the rows a transaction itself wrote. MySQL finds them after `COMMIT`.
+- A temporary table can be named twice in a query. MySQL answers 1137, "Can't reopen table".
+
 ## Transactions nobody uses
 
 An open transaction keeps its database loaded, and keeps others from changing its tables' definitions. MySQL lets
@@ -133,8 +140,13 @@ and about 7% of the 190 µs a client waits.
 
 A kept plan has to be right for other values too, and a constant means something in many places here: a date in a
 string, `LIKE`, a list of `IN`, `LIMIT`, a JSON path. Each would be a way to a wrong answer. It would also be memory
-that a sleeping session keeps, or loses. So it isn't done. What would reopen it: real statements whose planning alone
-takes milliseconds, once the planner itself has nothing slow left in it.
+that a sleeping session keeps, or loses. So it isn't done.
+
+Wide statements don't change that. `EXPLAIN` of the 665 SELECTs that fourteen applications' recordings have (Django,
+Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small tables, the best of five runs each) takes
+0.04 to 0.11 ms in the median of each application, and 1.4 ms at most: 5,900 characters of Connector/J's about
+`information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
+reopen it: real statements whose planning alone takes over about 5 ms.
 
 ## Tests
 
