@@ -215,7 +215,7 @@ pub(crate) struct DbInner {
     flush_running: AtomicBool,
     /// [`Levels::change`] of the manifest that was last stored.
     published: tokio::sync::Mutex<u64>,
-    merging: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    merging: Mutex<Merging>,
     /// Tables being merged.
     busy: Mutex<HashSet<u64>>,
     /// The objects that commits after [`Levels::covered`] name ([`DbInner::commit_tables`]), and
@@ -224,6 +224,15 @@ pub(crate) struct DbInner {
     is_gone: AtomicBool,
     gone: Mutex<Option<String>>,
     gone_now: Notify,
+}
+
+/// The task that merges tables, while there is one.
+#[derive(Default)]
+struct Merging {
+    task: Option<tokio::task::JoinHandle<()>>,
+    running: bool,
+    /// Something changed since the task last looked for work.
+    again: bool,
 }
 
 impl Drop for DbInner {
@@ -332,7 +341,7 @@ impl Db {
             db.is_gone.store(true, Release);
             *db.gone.lock() = Some("it was closed".into());
         }
-        let merge = db.merging.lock().take();
+        let merge = db.merging.lock().task.take();
         if let Some(m) = merge {
             m.abort();
             let _ = m.await;
@@ -684,23 +693,38 @@ impl DbInner {
     /// Merge tables in the background while there is something to merge.
     fn want_merge(self: &Arc<Self>) {
         let mut m = self.merging.lock();
-        if self.is_gone.load(Acquire) || m.as_ref().is_some_and(|m| !m.is_finished()) || self.tree().levels.pick(self.oldest(), self.store.options.table_bytes).is_none() {
+        m.again = true;
+        if m.running || self.is_gone.load(Acquire) || self.next_merge().is_none() {
             return;
         }
+        m.running = true;
         let db = self.clone();
-        *m = Some(tokio::spawn(async move {
-            while let Some(job) = db.tree().levels.pick(db.oldest(), db.store.options.table_bytes) {
-                let Ok(_turn) = db.store.merging.acquire().await else { return };
-                if let Err(e) = db.merge(job).await {
-                    db.busy.lock().clear();
-                    if !db.is_gone.load(Acquire) {
-                        // The next flush tries again.
-                        tracing::warn!(id = db.id, error = %e, "couldn't merge a database's tables");
+        m.task = Some(tokio::spawn(async move {
+            loop {
+                db.merging.lock().again = false;
+                while let Some(job) = db.next_merge() {
+                    let Ok(_turn) = db.store.merging.acquire().await else { return };
+                    if let Err(e) = db.merge(job).await {
+                        db.busy.lock().clear();
+                        if !db.is_gone.load(Acquire) {
+                            // The next flush tries again.
+                            tracing::warn!(id = db.id, error = %e, "couldn't merge a database's tables");
+                        }
+                        db.merging.lock().running = false;
+                        return;
                     }
+                }
+                let mut m = db.merging.lock();
+                if !m.again {
+                    m.running = false;
                     return;
                 }
             }
         }));
+    }
+
+    fn next_merge(&self) -> Option<Job> {
+        self.tree().levels.pick(self.oldest(), self.store.options.table_bytes)
     }
 
     async fn merge(&self, job: Job) -> Result<()> {

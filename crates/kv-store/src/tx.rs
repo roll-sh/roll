@@ -662,7 +662,8 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    /// The next rows, at least one; an empty batch is the end.
+    /// The next rows, at least one; an empty batch is the end. After an error the cursor is of no
+    /// more use.
     pub async fn next_batch(&mut self) -> Result<Batch> {
         let tx = self.tx.clone();
         let _call = tx.call()?;

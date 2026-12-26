@@ -53,6 +53,18 @@ impl OpenTx {
     }
 }
 
+/// However often it takes. `None`: the database is gone.
+async fn read_rows(tx: &Tx, range: KeyRange, options: ScanOptions) -> Option<Vec<(Bytes, Bytes)>> {
+    loop {
+        match try_rows(tx, range.clone(), options.clone()).await {
+            Ok(rows) => return Some(rows),
+            Err(Error::Storage(_)) => {}
+            Err(Error::Gone(_)) => return None,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
 /// However often it takes.
 async fn open(store: &Arc<Store>, id: &str) -> Db {
     for _ in 0..50 {
@@ -83,7 +95,7 @@ impl World {
         let bucket = Bucket::new(seed, Faults::default());
         let mut options = tiny(spill);
         if seed % 4 >= 2 {
-            // One write in fifty fails, half of them after it happened.
+            // One request in a hundred fails, and as many writes do after they happened.
             *bucket.faults.lock() = Faults { refused: 0.01, unanswered: 0.01, ..Default::default() };
         }
         if seed % 2 == 1 {
@@ -169,7 +181,7 @@ impl World {
                 t.own.insert(key, new);
             }
             Ok(None) => {}
-            Err(Error::LockWaitTimeout | Error::NoWait) => t.tx.rollback_to(start).unwrap(),
+            Err(Error::LockWaitTimeout | Error::NoWait | Error::Storage(_)) => t.tx.rollback_to(start).unwrap(),
             Err(Error::Deadlock) => {
                 self.open.swap_remove(i);
             }
@@ -187,13 +199,18 @@ impl World {
         let t = &mut self.open[i];
         let base = t.snapshot.get_or_insert(newest).clone();
         let view = t.view(&base);
-        assert_eq!(t.tx.get(&key).await.unwrap(), view.get(&key).cloned(), "{key:?}");
+        match t.tx.get(&key).await {
+            Ok(got) => assert_eq!(got, view.get(&key).cloned(), "{key:?}"),
+            Err(Error::Storage(_) | Error::Gone(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
         let mut want: Vec<_> = if range.from < range.to { view.range(range.from.clone()..range.to.clone()).map(|(k, v)| (k.clone(), v.clone())).collect() } else { Vec::new() };
         if direction == Direction::Backward {
             want.reverse();
         }
-        let got = rows(&t.tx, range, ScanOptions { direction, limit_hint, keys_only: false }).await;
-        assert_eq!(got, want);
+        if let Some(got) = read_rows(&t.tx, range, ScanOptions { direction, limit_hint, keys_only: false }).await {
+            assert_eq!(got, want);
+        }
     }
 
     /// Every row with a lock, unless somebody else has one.
@@ -210,7 +227,7 @@ impl World {
             match c.next().await {
                 Ok(Some(r)) => got.push((r.key, r.value)),
                 Ok(None) => break,
-                Err(Error::NoWait) => return,
+                Err(Error::NoWait | Error::Storage(_) | Error::Gone(_)) => return,
                 Err(e) => panic!("{e}"),
             }
         }
@@ -251,9 +268,13 @@ impl World {
             // If that fails it's a crash.
             let _ = self.db.close().await;
         }
-        self.db = open(&self.store, "mysql/m").await;
-        let tx = self.db.begin(TxOptions::default()).unwrap();
-        let got: Map = rows(&tx, KeyRange::new(vec![1], vec![255]), ScanOptions::default()).await.into_iter().collect();
+        let got: Map = loop {
+            self.db = open(&self.store, "mysql/m").await;
+            let Ok(tx) = self.db.begin(TxOptions::default()) else { continue };
+            if let Some(rows) = read_rows(&tx, KeyRange::new(vec![1], vec![255]), ScanOptions::default()).await {
+                break rows.into_iter().collect();
+            }
+        };
         if got != *self.newest() {
             assert_eq!(Some(&got), unknown.as_ref(), "after a crash");
             self.history.insert(self.db.version(), Arc::new(got));
@@ -272,15 +293,16 @@ impl World {
             }
         };
         let db = open(&self.store, &id).await;
-        let tx = db.begin(TxOptions::default()).unwrap();
-        let got: Map = rows(&tx, KeyRange::new(vec![1], vec![255]), ScanOptions::default()).await.into_iter().collect();
-        assert_eq!(got, *want, "the branch at {version}");
+        let Ok(tx) = db.begin(TxOptions::default()) else { return };
+        if let Some(rows) = read_rows(&tx, KeyRange::new(vec![1], vec![255]), ScanOptions::default()).await {
+            assert_eq!(rows.into_iter().collect::<Map>(), *want, "the branch at {version}");
+        }
     }
 
     async fn drop_all(&mut self) {
         // As DROP TABLE does: nobody uses it.
         self.open.clear();
-        let tx = self.db.begin(TxOptions::default()).unwrap();
+        let Ok(tx) = self.db.begin(TxOptions::default()) else { return };
         tx.drop_range(&self.span()).unwrap();
         self.prefix += 1;
         match tx.commit().await {
@@ -296,7 +318,7 @@ impl World {
         }
         if self.open.is_empty() || (what < 80 && self.open.len() < 4) {
             let isolation = if self.rng.gen_bool(0.7) { Isolation::RepeatableRead } else { Isolation::ReadCommitted };
-            let tx = self.db.begin(TxOptions { isolation, lock_wait: Duration::from_millis(1) }).unwrap();
+            let Ok(tx) = self.db.begin(TxOptions { isolation, lock_wait: Duration::from_millis(1) }) else { return };
             self.open.push(OpenTx { tx, isolation, snapshot: None, own: BTreeMap::new(), saves: Vec::new() });
             return;
         }
