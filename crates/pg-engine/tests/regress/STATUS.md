@@ -5857,7 +5857,7 @@ Recovered the saved OLTP batch onto `29e882c9` through cherry-pick. A private Po
 18.6 subset of test_setup, create_misc, create_table, create_index, select, subselect,
 prepare and plpgsql matches 2,640/2,640 statements. The pg_stat_statements and auto_explain
 contrib subsets match 1,025/1,025 statements, and the eight targeted isolation specs match
-343/343 permutations. Reports are under `/home/meszmate/.cache/a145-resume/` in
+343/343 permutations. Reports are under `~/.cache/a145-resume/` in
 `regress-report/`, `contrib-report/` and `isolation-report/`. No generated full-suite counts
 were changed. The focused `a145_oltp_plans` golden was recorded from PostgreSQL 18.6.
 
@@ -5874,7 +5874,7 @@ Fresh PostgreSQL 18.6 subset runs of base `daa881c7` and this logical-decoding
 batch match 2,884/2,884 units. The subset includes test_setup, create_misc,
 create_table, create_index, transactions, replica_identity, publication,
 subscription, and truncate. No unit became newly different. Reports are in
-`/home/meszmate/.cache/a152-resume/{regress-base,regress}/report/`.
+`~/.cache/a152-resume/{regress-base,regress}/report/`.
 These subset results leave the generated full-suite counts unchanged.
 
 Both binaries also match all 1,456 permutations and 15,927 steps of six targeted
@@ -5894,5 +5894,5 @@ specs. Contrib isolation still matches 29/35 steps, with identical twophase_snap
 hunks. A deterministic worker regression now reproduces the intermittent initial-copy
 failure on that parent and verifies its catalog merge-base correction, including rows
 and unique READY states after restart. Evidence is in
-`/home/meszmate/.cache/a152-r2-t3-c12518e0/verification.md`. Generated suite counts
+`~/.cache/a152-r2-t3-c12518e0/verification.md`. Generated suite counts
 remain unchanged.

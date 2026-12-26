@@ -1,0 +1,13 @@
+# Paths of the engine where main and docs/postgres-architecture-strategy may differ (sync-main.py).
+# "never <path>": it doesn't go to main. "differs <path>": main has a version of its own; what the branch
+# changes in it is merged into that. Take a line out when both are the same again.
+never crates/pg-engine/tools/bench/results
+# (3 MB: main's secret scan can't read it to the end.)
+never crates/pg-engine/BENCH.md
+# (It says there what main's copy leaves out.)
+differs crates/pg-engine/README.md
+# Until geqo and the BIG5 conversions are written anew (README.md, "On main"):
+differs crates/pg-engine/src/sql/paths/joinpath.rs
+differs crates/pg-engine/src/sql/paths/joinpath/geqo.rs
+differs crates/pg-engine/src/types/mbconv/direct.rs
+differs crates/pg-engine/tests/golden.rs

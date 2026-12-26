@@ -6370,7 +6370,7 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     The jemalloc diagnostic runs changed allocation scheduling and failed on both sides;
     they establish allocation sites, not production memory or throughput measurements.
     No saved throughput claims were revalidated. Logs, binaries and runners are in
-    `/home/meszmate/.cache/a145-resume/`; the old checkout and scratch data were read only.
+    `~/.cache/a145-resume/`; the old checkout and scratch data were read only.
   - Final checks pass: `cargo build -p pg-engine`, the complete `cargo test -p pg-engine
     --no-fail-fast`, and `cargo clippy -p pg-engine` (the baseline's ten warnings).
     `pnpm test:pg --unit` also ran and passed. The Docker portion was not repeated: the
@@ -6818,7 +6818,7 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
   and isolation specs `roll-backend-subxact` and `roll-backend-status`. Reference source
   is PostgreSQL `REL_18_6`, including backend_status.c, pgstatfuncs.c, pgstat.c, varsup.c,
   procarray.c, and xact.c. Local recovery and verification evidence is in
-  `/home/meszmate/.cache/subxact-finish/verification.md`.
+  `~/.cache/subxact-finish/verification.md`.
   Implementation commit `84c1a627` passes the full pg-engine build and test suite,
   Clippy, and `pnpm test:pg --unit`. Clippy's 11 warnings are identical to the parent.
   Parent and corrected builds both match PostgreSQL on all 561 units of test_setup and
@@ -26208,11 +26208,11 @@ unproven. A first live attempt exhausted the reference's default ten active
 origins. The corrected fixture allows eighty and the interrupted result is retained.
 
 Evidence, exact commands, failures, and cleanup are recorded in
-`/home/meszmate/.cache/a152-resume/verification.md`. The small debug tooling runs
+`~/.cache/a152-resume/verification.md`. The small debug tooling runs
 establish no throughput or speedup claim. The control-plane Docker e2e suite was
 not repeated under the user's override. Its parent baseline has twelve passes
 and four compute-to-host WAL HTTP timeouts in
-`/home/meszmate/.cache/pg-engine-sol-resume/postgres-check.log`.
+`~/.cache/pg-engine-sol-resume/postgres-check.log`.
 
 The apply and publisher fan-out scripts pass small checks with both publisher
 types, forty transactions, and identical row digests. The pgbench smoke run
@@ -26254,7 +26254,7 @@ monitoring commit `40f4554f` was excluded from that delivery and was later super
 by the corrected monitoring integration described above. The original completed
 worktree and saved evidence are read only. Commands, the red parent test, corrected test, fresh
 PostgreSQL comparisons, and cleanup are recorded in
-`/home/meszmate/.cache/a152-r2-t3-c12518e0/verification.md`.
+`~/.cache/a152-r2-t3-c12518e0/verification.md`.
 
 Build, full crate tests, Clippy, and `pnpm test:pg --unit` pass on the corrected
 source. Clippy reports eleven warnings in unchanged files. The prepared-block
@@ -26947,7 +26947,7 @@ at +3.5% and base-to-base at +3.1%, the difference spread over code this round d
 of the run order and the machine, not this change. Nothing on the point-read or short-write
 path runs any changed code (the new error sites are `#[cold]` constructors on the error side,
 the rest is DDL, COPY, EXPLAIN, catalog views and ON CONFLICT); the cycles' +2.2% with equal
-instructions is code placement (the JCC layout effect, `ai-server` Cascade Lake), not work.
+instructions is code placement (the JCC layout effect, the development server's Cascade Lake), not work.
 Short transactions (`gB-short`, `gD-short`): -3.5% at the median of five pairs under a core of
 foreign load (-7.5% to +12.7%; that pair's base run was 12% below every other base run), the
 other seven pairs flagged (1.3 to 3.7 cores).
@@ -49461,4 +49461,5 @@ roll's main (public, Apache-2.0) gets `crates/pg-engine`, `crates/pg-snowball`, 
   metaphone only the module says so). Both were deleted and written anew from roll search's port of Apache Commons Codec 1.15 (Apache-2.0); the differences to 18.6 come from the server's answers only.
   Compared with 18.6: dmetaphone on 1,105,168 words, metaphone on 1,558,921 (real, random, accented, non-Latin): none differs. Don't port from those files again.
 - Not on main, waiting for the same treatment: the direct conversions between BIG5 and EUC_TW / MULE_INTERNAL (big5.c is partly from lv, GPL) and geqo (Genitor's notice allows copies "for free distribution").
-- A compiled Python file is gone.
+- `tools/sync-main.py` carries the engine to main and main's own changes to it back here (its head says how; `test-sync-main.py`); `tools/main-differs.txt` lists where the two may differ.
+- The scripts remove containers with `docker rm -fv` (main's CI asks for it). The notes name no home directory; a compiled Python file is gone.
