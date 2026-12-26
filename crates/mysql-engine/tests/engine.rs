@@ -883,3 +883,18 @@ async fn windows_over_more_rows_than_fit_in_memory() {
         assert_eq!(c.run(q).await, is, "{q}");
     }
 }
+
+/// `max_execution_time` ends a SELECT, wherever it is at work, and nothing else.
+#[tokio::test]
+async fn a_query_ends_when_its_time_is_over() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t WITH RECURSIVE q AS (SELECT 1 n UNION ALL SELECT n + 1 FROM q WHERE n < 900) SELECT n FROM q").await;
+    let late = "3024 Query execution was interrupted, maximum statement execution time exceeded";
+    let long = "SELECT COUNT(*) FROM t a, t b, t c WHERE a.id + b.id + c.id = 1";
+    let began = std::time::Instant::now();
+    assert_eq!(c.run(&format!("SET max_execution_time = 50; {long}")).await, format!("ok 0\n{late}"));
+    assert_eq!(c.run(&format!("SET max_execution_time = 0; {}", long.replace("SELECT", "SELECT /*+ MAX_EXECUTION_TIME(50) */"))).await, format!("ok 0\n{late}"));
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(c.run("SET max_execution_time = 50; DO SLEEP(0.2); SELECT 1").await, "ok 0\nok 0\n1");
+}

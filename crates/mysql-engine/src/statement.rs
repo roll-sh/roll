@@ -548,7 +548,9 @@ impl Session {
 
     pub(crate) async fn select(&mut self, q: &ast::Query, params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         let mut env = self.env();
+        let limit = self.time_limit(q);
         let out = self.select_with(q, params, &mut env, sink).await;
+        drop(limit);
         self.keep_env(env);
         let ended = self.statement_ended(&out).await;
         // First: a row the statement failed on may be lost.
@@ -556,6 +558,16 @@ impl Session {
         self.found_rows = out?;
         self.row_count = -1;
         sink.done(&self.done(more)).await
+    }
+
+    /// `max_execution_time`, or the query's own hint: for a SELECT of a client's, not of a program.
+    fn time_limit(&self, q: &ast::Query) -> Option<crate::api::TimeLimit> {
+        let own = match &q.body {
+            ast::QueryBody::Select(s) => s.hints.iter().find_map(|h| if let ast::Hint::MaxExecutionTime(ms) = h { Some(*ms) } else { None }),
+            _ => None,
+        };
+        let ms = own.unwrap_or_else(|| self.vars.number("max_execution_time"));
+        (ms > 0 && self.programs.nested.is_none()).then(|| self.killer.limit(std::time::Duration::from_millis(ms)))
     }
 
     async fn select_with(&mut self, q: &ast::Query, params: &Params, env: &mut Env, sink: &mut dyn Sink) -> Result<u64> {
