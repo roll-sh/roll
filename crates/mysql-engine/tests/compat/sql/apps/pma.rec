@@ -53,8 +53,8 @@
   GRANT PROXY ON ``@`` TO `root`@`localhost` WITH GRANT OPTION
   rows 3
 >>> 89865378 s2 SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTIO
-# Charset var_string(256) charset 45 not_null unique_key no_default_value
-# Default collation var_string(256) charset 45 not_null unique_key no_default_value
+# Charset var_string(256) charset 45 not_null no_default_value
+# Default collation var_string(256) charset 45 not_null no_default_value
 # Description var_string(8192) charset 45 not_null no_default_value
 # Maxlen long(10) charset 63 not_null unsigned no_default_value
   = Charset | Default collation | Description | Maxlen
@@ -858,8 +858,8 @@
   utf8mb4_zh_0900_as_cs | utf8mb4 | 308 |  | Yes | 0
   rows 286
 >>> 58aae4c6 s4 SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTIO
-# Charset var_string(256) charset 45 not_null unique_key no_default_value
-# Default collation var_string(256) charset 45 not_null unique_key no_default_value
+# Charset var_string(256) charset 45 not_null no_default_value
+# Default collation var_string(256) charset 45 not_null no_default_value
 # Description var_string(8192) charset 45 not_null no_default_value
 # Maxlen long(10) charset 63 not_null unsigned no_default_value
   = Charset | Default collation | Description | Maxlen
@@ -915,7 +915,7 @@
   = 1
   rows 0
 >>> b4179ba9 s5 
-  has nothing to finish
+  left
 >>> bd9d2206 s4 
   left
 >>> 2068e53f s6 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -998,7 +998,7 @@
 >>> 06359a08 s6 USE `mysql`
   ok 0
 >>> 094d9b4b s7 
-  has nothing to finish
+  left
 >>> 886c2918 s6 
   left
 >>> e72a7a09 s8 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1010,7 +1010,7 @@
 >>> d977732a s8 USE `mysql`
   ok 0
 >>> 2d66f045 s9 
-  has nothing to finish
+  left
 >>> 71bdfa82 s8 
   left
 >>> 388dacb2 s10 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1022,7 +1022,7 @@
 >>> 3d7ee7ff s10 USE `mysql`
   ok 0
 >>> da730ed4 s11 
-  has nothing to finish
+  left
 >>> 685824c7 s10 
   left
 >>> 4f9e6810 s12 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1034,7 +1034,7 @@
 >>> 142fe9bd s12 USE `mysql`
   ok 0
 >>> 5a783c42 s13 
-  has nothing to finish
+  left
 >>> 67890905 s12 
   left
 >>> 1287736e s14 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1071,7 +1071,7 @@
   
   rows 1
 >>> e8a44ee0 s15 
-  has nothing to finish
+  left
 >>> 0d2e4893 s14 
   left
 >>> e92511fc s16 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1364,7 +1364,7 @@
   = Host | User | Select_priv | Insert_priv | Update_priv | Delete_priv | Create_priv | Drop_priv | Reload_priv | Shutdown_priv | Process_priv | File_priv | Grant_priv | References_priv | Index_priv | Alter_priv | Show_db_priv | Super_priv | Create_tmp_table_priv | Lock_tables_priv | Execute_priv | Repl_slave_priv | Repl_client_priv | Create_view_priv | Show_view_priv | Create_routine_priv | Alter_routine_priv | Create_user_priv | Event_priv | Trigger_priv | Create_tablespace_priv | ssl_type | ssl_cipher | x509_issuer | x509_subject | max_questions | max_updates | max_connections | max_user_connections | plugin | authentication_string | password_expired | password_last_changed | password_lifetime | account_locked | Create_role_priv | Drop_role_priv | Password_reuse_history | Password_reuse_time | Password_require_current | User_attributes
   rows 0
 >>> b5198d4e s17 
-  has nothing to finish
+  left
 >>> cef04191 s16 
   left
 >>> b93ac91a s18 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1384,7 +1384,7 @@
   test
   rows 6
 >>> 873dd56c s19 
-  has nothing to finish
+  left
 >>> 75367bdf s18 
   left
 >>> 379ed8b3 s20 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1473,7 +1473,7 @@
   2
   rows 1
 >>> a708a79f s20 SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'pma' LIMIT 1
-# DEFAULT_COLLATION_NAME var_string(256) charset 45 not_null unique_key no_default_value
+# DEFAULT_COLLATION_NAME var_string(256) charset 45 not_null no_default_value
   = DEFAULT_COLLATION_NAME
   utf8mb4_0900_ai_ci
   rows 1
@@ -1511,19 +1511,19 @@
 # Db var_string(256) charset 45 not_null binary no_default_value
 # Name var_string(256) charset 45 not_null no_default_value
 # Type string(36) charset 45 not_null binary enum no_default_value
-# Definer var_string(1152) charset 45 not_null multiple_key binary no_default_value
+# Definer var_string(1152) charset 45 not_null binary no_default_value
 # Modified timestamp(76) charset 45 not_null binary no_default_value
 # Created timestamp(76) charset 45 not_null binary no_default_value
 # Security_type string(28) charset 45 not_null binary enum no_default_value
 # Comment blob(262140) charset 45 not_null blob binary no_default_value
-# character_set_client var_string(256) charset 45 not_null unique_key no_default_value
-# collation_connection var_string(256) charset 45 not_null unique_key no_default_value
-# Database Collation var_string(256) charset 45 not_null unique_key no_default_value
+# character_set_client var_string(256) charset 45 not_null no_default_value
+# collation_connection var_string(256) charset 45 not_null no_default_value
+# Database Collation var_string(256) charset 45 not_null no_default_value
 # DTD_IDENTIFIER blob(201326580,31) charset 45 binary
   = Db | Name | Type | Definer | Modified | Created | Security_type | Comment | character_set_client | collation_connection | Database Collation | DTD_IDENTIFIER
   rows 0
 >>> 65754b4d s23 
-  has nothing to finish
+  left
 >>> 648988aa s22 
   left
 >>> 87225b2f s24 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1543,11 +1543,11 @@
 # ACTION_STATEMENT blob(4294967295) charset 45 not_null blob binary no_default_value
 # EVENT_OBJECT_SCHEMA var_string(256) charset 45 not_null binary no_default_value
 # EVENT_OBJECT_TABLE var_string(256) charset 45 not_null binary no_default_value
-# DEFINER var_string(1152) charset 45 not_null multiple_key binary no_default_value
+# DEFINER var_string(1152) charset 45 not_null binary no_default_value
   = TRIGGER_SCHEMA | TRIGGER_NAME | EVENT_MANIPULATION | EVENT_OBJECT_TABLE | ACTION_TIMING | ACTION_STATEMENT | EVENT_OBJECT_SCHEMA | EVENT_OBJECT_TABLE | DEFINER
   rows 0
 >>> b339fafb s25 
-  has nothing to finish
+  left
 >>> 389e3d48 s24 
   left
 >>> 1abbf42d s26 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1561,7 +1561,7 @@
 >>> aeacf921 s26 SELECT `EVENT_SCHEMA` AS `Db`, `EVENT_NAME` AS `Name`, `DEFINER` AS `Definer`, `TIME_ZONE` AS `Time 
 # Db var_string(256) charset 45 not_null binary no_default_value
 # Name var_string(256) charset 45 not_null no_default_value
-# Definer var_string(1152) charset 45 not_null multiple_key binary no_default_value
+# Definer var_string(1152) charset 45 not_null binary no_default_value
 # Time zone var_string(256) charset 45 not_null binary no_default_value
 # Type var_string(36,31) charset 45 not_null
 # Execute at datetime(76) charset 45 binary
@@ -1571,9 +1571,9 @@
 # Ends datetime(76) charset 45 binary
 # Status var_string(84,31) charset 45 not_null binary
 # Originator long(10) charset 63 not_null unsigned no_default_value
-# character_set_client var_string(256) charset 45 not_null unique_key no_default_value
-# collation_connection var_string(256) charset 45 not_null unique_key no_default_value
-# Database Collation var_string(256) charset 45 not_null unique_key no_default_value
+# character_set_client var_string(256) charset 45 not_null no_default_value
+# collation_connection var_string(256) charset 45 not_null no_default_value
+# Database Collation var_string(256) charset 45 not_null no_default_value
   = Db | Name | Definer | Time zone | Type | Execute at | Interval value | Interval field | Starts | Ends | Status | Originator | character_set_client | collation_connection | Database Collation
   rows 0
 >>> 1823f443 s26 SHOW GLOBAL VARIABLES LIKE 'event_scheduler'
@@ -1583,7 +1583,7 @@
   event_scheduler | ON
   rows 1
 >>> 508a3919 s27 
-  has nothing to finish
+  left
 >>> 19962476 s26 
   left
 >>> 16b12acb s28 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1645,7 +1645,7 @@
   def | pma | v | VIEW | \N | \N | \N | * | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW | pma | v | VIEW | \N | \N | \N | \N | \N | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW
   rows 3
 >>> 44b995b6 s28 SELECT *, `COLUMN_NAME` AS `Field`, `COLUMN_TYPE` AS `Type`, `COLLATION_NAME` AS `Collation`, `IS_NU
-# TABLE_CATALOG var_string(256) charset 45 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 45 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
 # COLUMN_NAME var_string(256,31) charset 45
@@ -1666,7 +1666,7 @@
 # PRIVILEGES var_string(616,31) charset 45
 # COLUMN_COMMENT var_string(8192,31) charset 45 not_null binary
 # GENERATION_EXPRESSION blob(4294967295,31) charset 45 not_null binary
-# SRS_ID long(10) charset 63 multiple_key unsigned
+# SRS_ID long(10) charset 63 unsigned
 # Field var_string(256,31) charset 45
 # Type blob(67108860) charset 45 not_null blob binary no_default_value
 # Collation var_string(256,31) charset 45
@@ -1681,7 +1681,7 @@
   def | pma | c | t_id | 2 | \N | YES | int | \N | \N | 10 | 0 | \N | \N | \N | int | MUL |  | select,insert,update,references |  |  | \N | t_id | int | \N | YES | MUL | \N |  | select,insert,update,references | 
   rows 2
 >>> 9ed0f23d s28 SELECT *, `COLUMN_NAME` AS `Field`, `COLUMN_TYPE` AS `Type`, `COLLATION_NAME` AS `Collation`, `IS_NU
-# TABLE_CATALOG var_string(256) charset 45 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 45 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
 # COLUMN_NAME var_string(256,31) charset 45
@@ -1702,7 +1702,7 @@
 # PRIVILEGES var_string(616,31) charset 45
 # COLUMN_COMMENT var_string(8192,31) charset 45 not_null binary
 # GENERATION_EXPRESSION blob(4294967295,31) charset 45 not_null binary
-# SRS_ID long(10) charset 63 multiple_key unsigned
+# SRS_ID long(10) charset 63 unsigned
 # Field var_string(256,31) charset 45
 # Type blob(67108860) charset 45 not_null blob binary no_default_value
 # Collation var_string(256,31) charset 45
@@ -1897,7 +1897,7 @@
   def | pma | v | VIEW | \N | \N | \N | * | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW | pma | v | VIEW | \N | \N | \N | \N | \N | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW
   rows 3
 >>> 1ecf0bf7 s29 
-  has nothing to finish
+  left
 >>> 494890c4 s28 
   left
 >>> 80712978 s30 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1909,12 +1909,12 @@
 >>> 240755c9 s30 USE `pma`
   ok 0
 >>> f37a116c s30 SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'pma' LIMIT 1
-# DEFAULT_COLLATION_NAME var_string(256) charset 45 not_null unique_key no_default_value
+# DEFAULT_COLLATION_NAME var_string(256) charset 45 not_null no_default_value
   = DEFAULT_COLLATION_NAME
   utf8mb4_0900_ai_ci
   rows 1
 >>> 17d535da s31 
-  has nothing to finish
+  left
 >>> eb6ecd3d s30 
   left
 >>> fda595fa s32 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -1926,10 +1926,10 @@
 >>> c0b1829f s32 USE `pma`
   ok 0
 >>> b13ecd08 s32 SELECT *, `TABLE_SCHEMA` AS `Db`, `TABLE_NAME` AS `Name`, `TABLE_TYPE` AS `TABLE_TYPE`, `ENGINE` AS 
-# TABLE_CATALOG var_string(256) charset 45 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 45 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
-# TABLE_TYPE string(44) charset 45 not_null multiple_key binary enum no_default_value
+# TABLE_TYPE string(44) charset 45 not_null binary enum no_default_value
 # ENGINE var_string(256,31) charset 45
 # VERSION longlong(3) charset 63 binary
 # ROW_FORMAT string(40) charset 45 binary enum
@@ -1943,13 +1943,13 @@
 # CREATE_TIME timestamp(76) charset 45 not_null binary no_default_value
 # UPDATE_TIME datetime(76) charset 45
 # CHECK_TIME datetime(76) charset 45
-# TABLE_COLLATION var_string(256) charset 45 unique_key no_default_value
+# TABLE_COLLATION var_string(256) charset 45 no_default_value
 # CHECKSUM longlong(21) charset 63 binary
 # CREATE_OPTIONS var_string(1024,31) charset 45
 # TABLE_COMMENT var_string(8192,31) charset 45
 # Db var_string(256) charset 45 not_null binary no_default_value
 # Name var_string(256) charset 45 not_null binary no_default_value
-# TABLE_TYPE string(44) charset 45 not_null multiple_key binary enum no_default_value
+# TABLE_TYPE string(44) charset 45 not_null binary enum no_default_value
 # Engine var_string(256,31) charset 45
 # Type var_string(256,31) charset 45
 # Version longlong(3) charset 63 binary
@@ -1964,7 +1964,7 @@
 # Create_time timestamp(76) charset 45 not_null binary no_default_value
 # Update_time datetime(76) charset 45
 # Check_time datetime(76) charset 45
-# Collation var_string(256) charset 45 unique_key no_default_value
+# Collation var_string(256) charset 45 no_default_value
 # Checksum longlong(21) charset 63 binary
 # Create_options var_string(1024,31) charset 45
 # Comment var_string(8192,31) charset 45
@@ -2017,10 +2017,10 @@
   t_id | int | YES | MUL | \N | 
   rows 2
 >>> e525472b s32 SELECT *, `TABLE_SCHEMA` AS `Db`, `TABLE_NAME` AS `Name`, `TABLE_TYPE` AS `TABLE_TYPE`, `ENGINE` AS 
-# TABLE_CATALOG var_string(256) charset 45 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 45 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
-# TABLE_TYPE string(44) charset 45 not_null multiple_key binary enum no_default_value
+# TABLE_TYPE string(44) charset 45 not_null binary enum no_default_value
 # ENGINE var_string(256,31) charset 45
 # VERSION longlong(3) charset 63 binary
 # ROW_FORMAT string(40) charset 45 binary enum
@@ -2034,13 +2034,13 @@
 # CREATE_TIME timestamp(76) charset 45 not_null binary no_default_value
 # UPDATE_TIME datetime(76) charset 45
 # CHECK_TIME datetime(76) charset 45
-# TABLE_COLLATION var_string(256) charset 45 unique_key no_default_value
+# TABLE_COLLATION var_string(256) charset 45 no_default_value
 # CHECKSUM longlong(21) charset 63 binary
 # CREATE_OPTIONS var_string(1024,31) charset 45
 # TABLE_COMMENT var_string(8192,31) charset 45
 # Db var_string(256) charset 45 not_null binary no_default_value
 # Name var_string(256) charset 45 not_null binary no_default_value
-# TABLE_TYPE string(44) charset 45 not_null multiple_key binary enum no_default_value
+# TABLE_TYPE string(44) charset 45 not_null binary enum no_default_value
 # Engine var_string(256,31) charset 45
 # Type var_string(256,31) charset 45
 # Version longlong(3) charset 63 binary
@@ -2055,7 +2055,7 @@
 # Create_time timestamp(76) charset 45 not_null binary no_default_value
 # Update_time datetime(76) charset 45
 # Check_time datetime(76) charset 45
-# Collation var_string(256) charset 45 unique_key no_default_value
+# Collation var_string(256) charset 45 no_default_value
 # Checksum longlong(21) charset 63 binary
 # Create_options var_string(1024,31) charset 45
 # Comment var_string(8192,31) charset 45
@@ -2133,7 +2133,7 @@
   a | varchar(20) | YES |  | \N | 
   rows 1
 >>> dd60178c s33 
-  has nothing to finish
+  left
 >>> 4f92b57f s32 
   left
 >>> 02672384 s34 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2209,7 +2209,7 @@
   b | decimal(5,2) | \N | YES |  | \N |  | select,insert,update,references | 
   rows 3
 >>> 3e87f6e6 s35 
-  has nothing to finish
+  left
 >>> ecfa4409 s34 
   left
 >>> 763bc2b6 s36 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2249,7 +2249,7 @@
   innodb_file_per_table | ON
   rows 1
 >>> 30eb4443 s36 SELECT * FROM `information_schema`.`PARTITIONS` WHERE `TABLE_SCHEMA` = 'pma' AND `TABLE_NAME` = 't'
-# TABLE_CATALOG var_string(256) charset 45 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 45 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 45 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 45 not_null binary no_default_value
 # PARTITION_NAME var_string(256) charset 45 no_default_value
@@ -2283,7 +2283,7 @@
   \N
   rows 1
 >>> adadee78 s37 
-  has nothing to finish
+  left
 >>> c30d662b s36 
   left
 >>> dec78670 s38 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2378,7 +2378,7 @@
   v | \N | \N | \N | \N | \N | \N | \N | \N | * | \N | * | * | \N | \N | \N | \N | VIEW
   rows 3
 >>> c73d7de2 s39 
-  has nothing to finish
+  left
 >>> f50b13a5 s38 
   left
 >>> 240e8e91 s40 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2397,7 +2397,7 @@
 >>> ebd91ad9 s40 USE `pma`
   ok 0
 >>> 724bc65d s41 
-  has nothing to finish
+  left
 >>> 9c970e7a s40 
   left
 >>> bbeeb083 s42 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2426,7 +2426,7 @@
   \N
   rows 1
 >>> d4548e1f s43 
-  has nothing to finish
+  left
 >>> 81a184ac s42 
   left
 >>> 0eeb9ebd s44 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2438,7 +2438,7 @@
 >>> d3308d0a s44 USE `pma`
   ok 0
 >>> cf76c3a9 s45 
-  has nothing to finish
+  left
 >>> d8fc4a06 s44 
   left
 >>> 108f5d3f s46 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2459,7 +2459,7 @@
 >>> 8c12ef03 s46 USE `pma`
   ok 0
 >>> 24acc34b s47 
-  has nothing to finish
+  left
 >>> a3cb5118 s46 
   left
 >>> d750f209 s48 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2471,7 +2471,7 @@
 >>> 57be06be s48 USE `pma`
   ok 0
 >>> 48c61845 s49 
-  has nothing to finish
+  left
 >>> 8d1d2282 s48 
   left
 >>> 19516086 s50 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2505,7 +2505,7 @@
   = TABLE_NAME
   rows 0
 >>> 80009648 s51 
-  has nothing to finish
+  left
 >>> fa9c53fb s50 
   left
 >>> ebf83954 s52 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2521,7 +2521,7 @@
 >>> 1849fea7 s52 UPDATE t SET b=3
   ok 2 Rows matched: 2  Changed: 2  Warnings: 0
 >>> 60f87d76 s53 
-  has nothing to finish
+  left
 >>> 97ec9219 s52 
   left
 >>> 12fac28a s54 SET NAMES 'utf8mb4' COLLATE 'utf8mb4_general_ci'
@@ -2531,6 +2531,6 @@
 >>> ab0de986 s54 SET collation_connection = 'utf8mb4_unicode_ci'
   ok 0
 >>> 70c65d1c s55 
-  has nothing to finish
+  left
 >>> 56f159cf s54 
   left

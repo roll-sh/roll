@@ -40,6 +40,8 @@ for a in apps:
             # What is true on one machine only, or of another application's database.
             others = "|".join(x for x in apps if x != a) or "-"
             if re.match(r"(?i)load data|show (/\*!\d+ global \*/ |global |session )?(status|variables)$", arg) or re.search(rf"from `({others})`\.", arg): skipped += 1; continue
+            if "authentication_string" in arg: hint += "-- volatile: password_last_changed\n"
+            if re.match(r"(?i)select @@socket", arg): hint += "-- volatile: @@socket\n"
             if re.match(r"(?i)show create trigger", arg): hint += "-- volatile: created\n"
             arg = re.sub(r"'(?:[^'\\]|\\.|'')*'", short, arg, flags=re.S)
             delimited = re.match(r"(?is)create\s.*\b(trigger|procedure|function|event)\b", arg)

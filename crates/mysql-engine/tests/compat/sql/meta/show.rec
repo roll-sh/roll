@@ -204,9 +204,9 @@
   utf8mb4_0900_bin | utf8mb4 | 309 |  | Yes | 1 | NO PAD
   rows 4
 >>> 3b7604c3 s1 SHOW CHARACTER SET LIKE 'utf8%'
-# Charset var_string(256) charset 255 not_null unique_key no_default_value
+# Charset var_string(256) charset 255 not_null no_default_value
 # Description var_string(8192) charset 255 not_null no_default_value
-# Default collation var_string(256) charset 255 not_null unique_key no_default_value
+# Default collation var_string(256) charset 255 not_null no_default_value
 # Maxlen long(10) charset 63 not_null unsigned no_default_value
   = Charset | Description | Default collation | Maxlen
   utf8mb3 | UTF-8 Unicode | utf8mb3_general_ci | 3
@@ -316,10 +316,10 @@
   root@localhost | root@localhost | test | test | 8.4.13
   rows 1
 >>> 14828053 s1 SELECT * FROM information_schema.schemata WHERE schema_name = 'test'
-# CATALOG_NAME var_string(256) charset 255 not_null unique_key binary no_default_value
+# CATALOG_NAME var_string(256) charset 255 not_null binary no_default_value
 # SCHEMA_NAME var_string(256) charset 255 not_null binary no_default_value
-# DEFAULT_CHARACTER_SET_NAME var_string(256) charset 255 not_null unique_key no_default_value
-# DEFAULT_COLLATION_NAME var_string(256) charset 255 not_null unique_key no_default_value
+# DEFAULT_CHARACTER_SET_NAME var_string(256) charset 255 not_null no_default_value
+# DEFAULT_COLLATION_NAME var_string(256) charset 255 not_null no_default_value
 # SQL_PATH null(0) binary
 # DEFAULT_ENCRYPTION string(12) charset 255 not_null binary enum no_default_value
   = CATALOG_NAME | SCHEMA_NAME | DEFAULT_CHARACTER_SET_NAME | DEFAULT_COLLATION_NAME | SQL_PATH | DEFAULT_ENCRYPTION
@@ -447,10 +447,10 @@
   def | test | PRIMARY | def | test | m | id | 1 | \N | \N | \N | \N
   rows 2
 >>> 0be70867 s1 SELECT * FROM information_schema.referential_constraints WHERE constraint_schema = 'test'
-# CONSTRAINT_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# CONSTRAINT_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # CONSTRAINT_NAME var_string(256,31) charset 255
-# UNIQUE_CONSTRAINT_CATALOG var_string(256) charset 255 not_null multiple_key binary no_default_value
+# UNIQUE_CONSTRAINT_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # UNIQUE_CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # UNIQUE_CONSTRAINT_NAME var_string(256) charset 255
 # MATCH_OPTION string(28) charset 255 not_null binary enum no_default_value
@@ -461,14 +461,14 @@
   = CONSTRAINT_CATALOG | CONSTRAINT_SCHEMA | CONSTRAINT_NAME | UNIQUE_CONSTRAINT_CATALOG | UNIQUE_CONSTRAINT_SCHEMA | UNIQUE_CONSTRAINT_NAME | MATCH_OPTION | UPDATE_RULE | DELETE_RULE | TABLE_NAME | REFERENCED_TABLE_NAME
   rows 0
 >>> 31accbae s1 SELECT * FROM information_schema.check_constraints WHERE constraint_schema = 'test'
-# CONSTRAINT_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# CONSTRAINT_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # CONSTRAINT_NAME var_string(256) charset 255 not_null no_default_value
 # CHECK_CLAUSE blob(4294967295) charset 255 not_null blob binary no_default_value
   = CONSTRAINT_CATALOG | CONSTRAINT_SCHEMA | CONSTRAINT_NAME | CHECK_CLAUSE
   rows 0
 >>> ef15f458 s1 SELECT * FROM information_schema.views WHERE table_schema = 'test'
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
 # VIEW_DEFINITION blob(4294967295,31) charset 255 binary
@@ -476,8 +476,8 @@
 # IS_UPDATABLE string(12) charset 255 binary enum
 # DEFINER var_string(1152) charset 255 binary
 # SECURITY_TYPE var_string(28,31) charset 255 binary
-# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null unique_key no_default_value
-# COLLATION_CONNECTION var_string(256) charset 255 not_null unique_key no_default_value
+# CHARACTER_SET_CLIENT var_string(256) charset 255 not_null no_default_value
+# COLLATION_CONNECTION var_string(256) charset 255 not_null no_default_value
   = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | VIEW_DEFINITION | CHECK_OPTION | IS_UPDATABLE | DEFINER | SECURITY_TYPE | CHARACTER_SET_CLIENT | COLLATION_CONNECTION
   def | test | mv | select `test`.`m`.`id` AS `id`,`test`.`m`.`email` AS `email` from `test`.`m` where (`test`.`m`.`n` > 1) | NONE | YES | root@localhost | DEFINER | utf8mb4 | utf8mb4_0900_ai_ci
   rows 1

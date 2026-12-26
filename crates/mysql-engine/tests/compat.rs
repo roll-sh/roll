@@ -5,15 +5,18 @@
 //! ```text
 //! ROLL_COMPAT=record ROLL_COMPAT_URL=mysql://root@127.0.0.1:3307   the real server: writes the records
 //! ROLL_COMPAT=verify ROLL_COMPAT_URL=…    the real server again: every answer as recorded
-//! ROLL_COMPAT=check  ROLL_COMPAT_URL=…    roll mysql: right, or in pending.txt
-//! ROLL_COMPAT=accept ROLL_COMPAT_URL=…    the same, then writes pending.txt and STATUS.md
+//! ROLL_COMPAT=check                       roll mysql, in this process: right, or in pending.txt
+//! ROLL_COMPAT=accept                      the same, then writes pending.txt and STATUS.md
+//! ROLL_COMPAT_URL=a,b,c                   several servers share the scripts: faster
 //! ROLL_COMPAT_ONLY=ddl/                   only scripts whose path contains this
 //! ```
 //!
-//! Each of these drops every database and user of that server.
+//! With an URL each of these drops every database and user of that server.
 //!
 //! Both servers are asked over MySQL's protocol, so that what is compared is what a client gets.
 
+#[path = "compat/ours.rs"]
+mod ours;
 #[path = "compat/script.rs"]
 mod script;
 #[path = "compat/target.rs"]
@@ -69,6 +72,10 @@ async fn play(url: &str, statements: &[Statement]) -> Vec<Reply> {
                 out.push(said("left"));
                 continue;
             }
+            (None, Kind::Leaves) => {
+                out.push(said("left"));
+                continue;
+            }
             (Some(Slot::Busy(job)), Kind::Finishes) => job,
             // The server let through what the script says has to wait, or the other way round.
             (Some(Slot::Busy(job)), _) => {
@@ -76,7 +83,7 @@ async fn play(url: &str, statements: &[Statement]) -> Vec<Reply> {
                 out.push(said("still waits for its last answer"));
                 continue;
             }
-            (slot, Kind::Finishes | Kind::Leaves) => {
+            (slot, Kind::Finishes) => {
                 sessions.extend(slot.map(|slot| (s.session.clone(), slot)));
                 out.push(said("has nothing to finish"));
                 continue;
@@ -193,7 +200,51 @@ fn the_parser_reads_what_the_server_reads() {
             }
         }
     }
+    assert!(read > 3_000 || std::env::var("ROLL_COMPAT_ONLY").is_ok(), "only {read} statements have a record");
     assert!(wrong.is_empty(), "{} of {read}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+type Played = (String, PathBuf, Vec<Statement>, Vec<Reply>);
+
+/// Every script's answers. Each server takes the next script when it is done with one; without
+/// servers each script gets an engine of its own.
+async fn played(urls: Option<&str>) -> Vec<Played> {
+    // The longest first, so that none is left to one server at the end.
+    let mut all = scripts();
+    all.sort_by_key(|(_, path)| std::fs::metadata(path).unwrap().len());
+    let all = std::sync::Arc::new(std::sync::Mutex::new(all));
+    let servers: Vec<Option<String>> = match urls {
+        Some(urls) => urls.split(',').map(|url| Some(url.to_string())).collect(),
+        None => vec![None; std::thread::available_parallelism().map_or(2, usize::from)],
+    };
+    let servers = servers.into_iter().map(|server| {
+        let all = all.clone();
+        tokio::spawn(async move {
+            let mut out = Vec::new();
+            loop {
+                let Some((name, path)) = all.lock().unwrap().pop() else { return out };
+                let statements = script::parse(&std::fs::read_to_string(&path).unwrap());
+                let replies = match &server {
+                    Some(url) => {
+                        target::reset(url).await.expect("an empty server");
+                        play(url, &statements).await
+                    }
+                    None => {
+                        let ours = ours::Server::start().await;
+                        play(&ours.url, &statements).await
+                    }
+                };
+                out.push((name, path, statements, replies));
+            }
+        })
+    });
+    let servers: Vec<_> = servers.collect();
+    let mut out: Vec<Played> = Vec::new();
+    for s in servers {
+        out.extend(s.await.expect("a server's scripts"));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// A wrong answer: `part` is `answer`, or `columns` when only their definitions differ.
@@ -234,12 +285,10 @@ impl Wrong {
 async fn answers_are_the_real_servers() {
     let Ok(mode) = std::env::var("ROLL_COMPAT") else { return };
     assert!(["record", "verify", "check", "accept"].contains(&mode.as_str()), "ROLL_COMPAT={mode}");
-    let url = std::env::var("ROLL_COMPAT_URL").expect("ROLL_COMPAT_URL");
+    let url = std::env::var("ROLL_COMPAT_URL").ok();
+    assert!(url.is_some() || mode == "check" || mode == "accept", "ROLL_COMPAT_URL: the real server");
     let (mut wrong, mut totals) = (Vec::new(), BTreeMap::new());
-    for (name, path) in scripts() {
-        let statements = script::parse(&std::fs::read_to_string(&path).unwrap());
-        target::reset(&url).await.expect("an empty server");
-        let replies = play(&url, &statements).await;
+    for (name, path, statements, replies) in played(url.as_deref()).await {
         if mode == "record" {
             std::fs::write(path.with_extension("rec"), write_record(&statements, &replies)).unwrap();
             continue;

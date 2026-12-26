@@ -65,8 +65,11 @@ s1: COMMIT;
 s1: START TRANSACTION WITH CONSISTENT SNAPSHOT;
 s2: UPDATE t SET k = 3 WHERE id = 30;
 s1: SELECT k FROM t WHERE id = 30;
+s1: COMMIT;
 -- A table that changed its definition since the snapshot.
-s2: ALTER TABLE t ADD COLUMN z INT DEFAULT 7;
+s1: START TRANSACTION WITH CONSISTENT SNAPSHOT;
+s2: ALTER TABLE t ADD COLUMN z INT DEFAULT 7, ALGORITHM=INPLACE;
+s1: SELECT k FROM t WHERE id = 30;
 s1: COMMIT;
 s1: SELECT * FROM t WHERE id = 30;
 -- DDL waits for a transaction that has used the table.

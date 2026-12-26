@@ -1,7 +1,9 @@
 CREATE DATABASE `prisma`;
 s1: USE `prisma`;
+-- volatile: @@socket
 s1: SELECT @@socket, @@max_allowed_packet, @@wait_timeout;
 s2: USE `prisma`;
+-- volatile: @@socket
 s2: SELECT @@socket, @@max_allowed_packet, @@wait_timeout;
 s1 leaves;
 s2: SELECT @@version, @@GLOBAL.version;
