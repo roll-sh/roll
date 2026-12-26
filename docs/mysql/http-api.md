@@ -1,0 +1,231 @@
+# roll mysql HTTP API
+
+The contract between `crates/mysql-control` and its clients: `apps/dashboard/src/lib/mysql-api.ts`,
+`roll mysql` (`crates/roll-cli/src/mysql.rs`) and the MCP tools. Change them together. The design
+both databases share is [docs/databases/README.md](../databases/README.md). It follows
+[roll sqlite's](../sqlite/http-api.md) wherever the two can be the same.
+
+- [Control API (`/v1/mysql`)](#control-api-v1mysql)
+- [Shapes](#shapes)
+- [SQL values](#sql-values)
+- [Connecting](#connecting)
+- [Who may do what](#who-may-do-what)
+
+## Control API (`/v1/mysql`)
+
+- JSON bodies and answers. Errors are `{"error": string, "code": string}`; codes below.
+  Moments are Unix milliseconds and their names end in `_ms`.
+- **A database here is what MySQL calls a server**: it has users, and holds any number of MySQL's own
+  databases (`CREATE DATABASE`), called *schemas* in this API. A new one has the schema `app`.
+- A database is named by its **id** (`my-` and 12 characters) in every path. Its `name` is a label:
+  1–63 letters, digits, `-` or `_`, and two databases may have the same one.
+- `POST /v1/mysql/databases` takes the header `X-Roll-Project: prj_…` to put the database in a
+  workspace project. A branch goes in its parent's project by itself.
+- Lists page with `?limit=` (1–200, default 100) and `?after=`. A page with more after it answers
+  `X-Roll-Next-After: <cursor>`. Page by the header, never by counting rows.
+- **Nothing here wakes a database** except `query` and `schema`. There is no on or off to show: an
+  unused database has nothing running, and `last_used_ms` says when it last had.
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `invalid` | 400 | a field that doesn't parse or is out of range; `error` says which |
+| `out_of_history` | 400 | a moment before `restorable_from_ms`, or in the future |
+| `sql` | 400 | MySQL refused the SQL ([SqlError](#shapes)) |
+| `forbidden` | 403 | the caller may not do this |
+| `not_found` | 404 | no such database (or none the caller can see) or user |
+| `deleted` | 409 | the database is deleted: undelete it first |
+| `not_deleted` | 409 | undeleting a database that isn't deleted |
+| `exists` | 409 | the database has a user of that name |
+| `too_large` | 413 | a body or an answer over its limit |
+| `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `GET /v1/mysql` | | `Info` |
+| `GET /v1/mysql/databases?q=&deleted=&limit=&after=` | | `Database[]`, newest first. `q`: in the name, or an id. `deleted=true`: the deleted ones instead |
+| `POST /v1/mysql/databases` | `{ name: string, history_days?: number, protected?: boolean }` | 201 `Database & { user: NewUser }`: its first user, `app`, with full access |
+| `GET /v1/mysql/databases/{id}` | | `DatabaseDetail` |
+| `PATCH /v1/mysql/databases/{id}` | `{ name?, history_days?, protected? }` | `Database` |
+| `DELETE /v1/mysql/databases/{id}` | | `Database` with `deleted_ms` and `purge_ms`. Its connections close; it can be undeleted until `purge_ms` |
+| `POST /v1/mysql/databases/{id}/undelete` | | `Database`; its users' passwords work again |
+| `GET /v1/mysql/databases/{id}/branches` | | `Database[]`: made from it, newest first (at most 200) |
+| `POST /v1/mysql/databases/{id}/branches` | `{ name?: string /* default "<name>-branch" */, at_ms?: number /* default now */ }` | 201 as creating one: a branch has a user `app` with a password of its own, and none of its parent's users. Nothing is copied, whatever its size |
+| `POST /v1/mysql/databases/{id}/restore` | `{ at_ms: number }` | `Restored`: the database is as it was then, at the same address, with today's users. Its connections close |
+| `GET /v1/mysql/databases/{id}/users` | | `User[]`, by name |
+| `POST /v1/mysql/databases/{id}/users` | `{ name: string, access?: "full" \| "read_only" /* default full */ }` | 201 `NewUser`: the only time its password is shown |
+| `POST /v1/mysql/databases/{id}/users/{user}/password` | | `NewUser` with a new password. The old one is refused from the next connection on; open connections stay |
+| `DELETE /v1/mysql/databases/{id}/users/{user}` | | `{ "deleted": name }`; its connections close |
+| `GET /v1/mysql/databases/{id}/usage?days=` | `days` 1–366, default 30 | `Usage` |
+| `POST /v1/mysql/databases/{id}/query` | `Query` | `QueryAnswer` |
+| `GET /v1/mysql/databases/{id}/schema?schema=` | one schema, or all | `Schema` |
+
+**Users** are made here, not in SQL: `CREATE USER`, `GRANT` and their like answer an error that says
+so. Their names are 1–32 letters, digits, `-` or `_`. Passwords are always roll's own random ones
+(`rlmy_…`), and roll keeps only what is needed to check one, so a lost password is replaced, never
+read.
+
+**Restoring** keeps what the database held before as a deleted database of its own, named
+`<name>-before-restore`: undelete it within its days to look at it or go back.
+
+## Shapes
+
+TypeScript notation; `?` marks a field that may be absent, `| null` one that is present and null.
+
+```ts
+interface Info {
+  mysql_version: string;             // what a client is told: "8.4.13"
+  region: string;
+  tls: boolean;
+  defaults: { history_days: number; schema: string /* "app" */ };
+  limits: {
+    max_history_days: number;        // 30
+    recover_days: number;            // how long a deleted database can be undeleted: 7
+    max_users: number;               // of one database
+    max_answer_bytes: number;        // one query's answer over this API
+    max_statement_ms: number;        // over this API
+  };
+  pricing: Pricing;                  // roll sqlite's shape, `proposed: true` included
+}
+
+interface Connection {
+  host: string;                      // "my-….mysql.<region>.<domain>", or "127.0.0.1"
+  port: number;                      // 3306
+  tls: boolean;
+  schema: string;                    // "app"
+}
+
+interface Database {
+  id: string;                        // "my-k3v9x2m7p4qa"
+  name: string;
+  region: string;
+  connection: Connection;
+  parent_id: string | null;
+  parent_at_ms: number | null;
+  history_days: number;
+  protected: boolean;
+  size_bytes: number;
+  created_ms: number;
+  last_used_ms: number | null;       // to about a minute; null: never
+  deleted_ms: number | null;
+  purge_ms: number | null;
+}
+
+interface DatabaseDetail extends Database {
+  restorable_from_ms: number | null; // null: its history couldn't be read just now
+  branches: number;
+  users: User[];
+}
+
+interface User {
+  name: string;                      // "app"
+  login: string;                     // what a client gives as the user: "app" where the host names the database, else "app.my-…"
+  access: "full" | "read_only";
+  created_ms: number;
+  password_ms: number;               // when its password was made
+}
+
+interface NewUser extends User {
+  password: string;                  // "rlmy_…"; shown once
+  url: string;                       // DATABASE_URL: "mysql://app:rlmy_…@my-….mysql.<region>.<domain>:3306/app"
+}
+
+interface Restored { database: Database; restored_to_ms: number; previous: string }
+
+interface Usage {                    // as roll sqlite's
+  id: string;
+  days: number;
+  queries: number;
+  rows_read: number;
+  rows_written: number;
+  storage_bytes: number;
+  by_day: { day: string; queries: number; rows_read: number; rows_written: number }[];
+  cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
+}
+
+// One statement, or several as one transaction. MySQL commits before and after a statement that
+// changes the schema (CREATE, ALTER, DROP), here too.
+type Query = (Statement | { statements: Statement[] /* 1–100 */ }) & {
+  schema?: string;                   // the current database (USE); default "app"
+  read_only?: boolean;               // the engine refuses to write
+};
+interface Statement { sql: string; params?: Value[] /* for its "?"s */ }
+
+interface QueryAnswer { results: Result[]; ms: number }
+interface Result {
+  columns: { name: string; type: string /* "bigint unsigned", "varchar(255)", "json" */ }[];
+  rows: Value[][];
+  truncated: boolean;                // there were more rows than the answer holds
+  rows_read: number;
+  rows_written: number;
+  affected_rows: number;
+  last_insert_id: string | null;
+  warnings: { level: "Note" | "Warning" | "Error"; errno: number; message: string }[];
+}
+
+interface SqlError {
+  error: string;                     // MySQL's own message: "Duplicate entry 'a@b.c' for key 'users.email'"
+  code: "sql";
+  errno: number;                     // 1062
+  sqlstate: string;                  // "23000"
+  statement: number;                 // which of the statements, from 0
+}
+
+interface Schema {
+  schemas: string[];                 // every one the database holds, MySQL's own left out
+  tables: {
+    schema: string;
+    name: string;
+    kind: "table" | "view";
+    sql: string;                     // SHOW CREATE
+    comment: string;
+    columns: { name: string; type: string; nullable: boolean; default: string | null; extra: string /* "auto_increment" */; key: "PRI" | "UNI" | "MUL" | ""; comment: string }[];
+    indexes: { name: string; unique: boolean; type: string /* "BTREE", "FULLTEXT" */; columns: (string | null)[] /* null: an expression */ }[];
+    foreign_keys: { name: string; columns: string[]; schema: string; table: string; references: string[]; on_update: string; on_delete: string }[];
+  }[];
+  truncated: boolean;                // more than 1,000 tables
+}
+```
+
+## SQL values
+
+| MySQL | JSON |
+| --- | --- |
+| NULL | `null` |
+| integers up to 2^53, FLOAT, DOUBLE | a number |
+| a larger integer | `{ "integer": "18446744073709551615" }` |
+| DECIMAL | a string, every digit kept: `"19.90"` |
+| CHAR, VARCHAR, TEXT, ENUM, SET | a string |
+| DATE, TIME, DATETIME, TIMESTAMP | a string as MySQL writes it: `"2026-12-26 09:30:00.000000"` |
+| JSON | a string holding the JSON |
+| BINARY, VARBINARY, BLOB, BIT, GEOMETRY | `{ "blob": "<base64>" }` |
+
+`true` and `false` are taken as 1 and 0.
+
+## Connecting
+
+Any MySQL client or driver, over TLS:
+
+```sh
+DATABASE_URL=mysql://app:rlmy_…@my-k3v9x2m7p4qa.mysql.us-east-1.roll.sh:3306/app
+mysql -h my-k3v9x2m7p4qa.mysql.us-east-1.roll.sh -u app -p --ssl-mode=VERIFY_IDENTITY app
+```
+
+The host names the database through TLS's server name. A client that sends none gives the user as
+`app.my-k3v9x2m7p4qa`; that works everywhere, and is the only way on one node without the edge
+(`login` in `User` and `url` already have the right one).
+
+An idle connection stays open and costs nothing: the database sleeps under it, and the next query
+wakes it.
+
+## Who may do what
+
+The actions are roll-access's (docs/permissions.md). A member of a database's project
+(docs/members.md) may do what Redis's table there says for the same action.
+
+| Action | Routes |
+| --- | --- |
+| `read` | the lists, one database, its branches, users, usage and schema; `query` with `read_only: true` |
+| `write` | create, branch, change, undelete; any other `query` |
+| `delete` | delete, restore; a `query` that says `DROP`, `TRUNCATE`, `PREPARE`, `EXECUTE` or `CALL` |
+| `reveal` | make a user. Creating a database or a branch answers its user's password only to a caller who may `reveal` too: for another, `password` and `url` are hidden |
+| `admin` | a new password for a user, delete a user; `protected` |
