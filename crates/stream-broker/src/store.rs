@@ -120,6 +120,10 @@ pub struct TxnRow {
     pub groups: Vec<String>,
     pub started_at: i64,
     pub updated_at: i64,
+    /// Read from the catalog as a server without `txn_offsets` left it: the offsets committed in
+    /// it were in that server's memory only.
+    #[serde(skip)]
+    pub offsets_missing: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
@@ -235,6 +239,13 @@ CREATE TABLE IF NOT EXISTS txns (
   partitions TEXT NOT NULL, groups TEXT NOT NULL, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   PRIMARY KEY (stream_id, txn_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS txn_offsets (
+  stream_id TEXT NOT NULL, txn_id TEXT NOT NULL, group_id TEXT NOT NULL,
+  topic TEXT NOT NULL, partition INTEGER NOT NULL, "offset" INTEGER NOT NULL, leader_epoch INTEGER NOT NULL,
+  metadata TEXT, committed_at INTEGER NOT NULL, started_at INTEGER NOT NULL,
+  PRIMARY KEY (stream_id, txn_id, group_id, topic, partition)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS txn_offsets_group ON txn_offsets (stream_id, group_id);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS usage (
   stream_id TEXT NOT NULL, hour INTEGER NOT NULL,
@@ -259,7 +270,7 @@ CREATE TABLE IF NOT EXISTS wal (
 "#;
 
 /// The tables keyed by `stream_id` that a stream's deletion empties.
-const STREAM_TABLES: &[&str] = &["topics", "credentials", "offsets", "groups", "txns", "usage", "storage_samples", "wal", "stream_owners", "branches"];
+const STREAM_TABLES: &[&str] = &["topics", "credentials", "offsets", "groups", "txns", "txn_offsets", "usage", "storage_samples", "wal", "stream_owners", "branches"];
 /// The tables keyed by `topic_id`.
 const TOPIC_TABLES: &[&str] = &["partitions", "chunks", "aborted_txns"];
 
@@ -302,6 +313,7 @@ fn topic_row(r: &Row) -> Res<TopicRow> {
 fn txn_row(r: &Row) -> Res<TxnRow> {
     let partitions: String = r.get(6)?;
     let groups: String = r.get(7)?;
+    let (updated_at, kept_at): (i64, Option<i64>) = (r.get(9)?, r.get(10)?);
     Ok(TxnRow {
         stream_id: r.get(0)?,
         txn_id: r.get(1)?,
@@ -312,7 +324,8 @@ fn txn_row(r: &Row) -> Res<TxnRow> {
         partitions: serde_json::from_str(&partitions).unwrap_or_default(),
         groups: serde_json::from_str(&groups).unwrap_or_default(),
         started_at: r.get(8)?,
-        updated_at: r.get(9)?,
+        updated_at,
+        offsets_missing: kept_at != Some(updated_at),
     })
 }
 
@@ -346,8 +359,15 @@ fn chunk_of(r: &Row) -> Res<Chunk> {
 const STREAM_COLS: &str = "id, name, region, created_at, settings";
 const CREDENTIAL_COLS: &str = "username, stream_id, label, created_at, salt, iterations, stored_256, server_256, stored_512, server_512";
 const TOPIC_COLS: &str = "id, stream_id, name, partitions, configs, created_at";
-const TXN_COLS: &str = "stream_id, txn_id, producer_id, epoch, state, timeout_ms, partitions, groups, started_at, updated_at";
+/// `kept_at` is `updated_at` again, written only by servers that keep a transaction's offsets in
+/// `txn_offsets`: where the two differ, a server from before wrote the row last.
+const TXN_COLS: &str = "stream_id, txn_id, producer_id, epoch, state, timeout_ms, partitions, groups, started_at, updated_at, kept_at";
 const OFFSET_COLS: &str = r#"topic, partition, "offset", leader_epoch, metadata, committed_at"#;
+const LAST_OFFSET_WINS: &str = r#"ON CONFLICT (stream_id, group_id, topic, partition) DO UPDATE SET
+       "offset" = excluded."offset", leader_epoch = excluded.leader_epoch,
+       metadata = excluded.metadata, committed_at = excluded.committed_at"#;
+/// What one transaction may have waiting in `txn_offsets`: offsets, and characters of metadata.
+const MAX_TXN_OFFSETS: (i64, i64) = (100_000, 16 << 20);
 const UPSERT_CHUNK: &str = "INSERT INTO chunks (topic_id, partition, first, last, max_ts, bytes, key, created_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
      ON CONFLICT (topic_id, partition, first) DO UPDATE SET last = excluded.last, max_ts = excluded.max_ts,
@@ -414,6 +434,19 @@ fn insert_credential(c: &Conn<'_>, k: &Credential) -> Res<()> {
     .map(drop)
 }
 
+fn save_txn(c: &Conn<'_>, t: &TxnRow) -> Res<()> {
+    c.execute(
+        &format!(
+            "INSERT INTO txns ({TXN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+             ON CONFLICT (stream_id, txn_id) DO UPDATE SET producer_id = excluded.producer_id, epoch = excluded.epoch,
+               state = excluded.state, timeout_ms = excluded.timeout_ms, partitions = excluded.partitions,
+               groups = excluded.groups, started_at = excluded.started_at, updated_at = excluded.updated_at, kept_at = excluded.kept_at"
+        ),
+        params![t.stream_id, t.txn_id, t.producer_id, t.epoch, t.state, t.timeout_ms, json(&t.partitions), json(&t.groups), t.started_at, t.updated_at],
+    )
+    .map(drop)
+}
+
 fn json<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("serialisable")
 }
@@ -430,6 +463,7 @@ impl Store {
     /// tenure ([`Store::claim`]).
     pub fn on(db: Db, fencing: bool) -> anyhow::Result<Self> {
         db.ensure_schema(SCHEMA)?;
+        db.add_column("txns", "kept_at", "INTEGER")?;
         Ok(Self { db, fencing, tenures: Mutex::new(HashMap::new()) })
     }
 
@@ -672,6 +706,7 @@ impl Store {
         self.fenced(stream, |c| {
             let keys = delete_topic_rows(c, &id)?;
             c.execute("DELETE FROM offsets WHERE stream_id = ?1 AND topic = ?2", [stream, name])?;
+            c.execute("DELETE FROM txn_offsets WHERE stream_id = ?1 AND topic = ?2", [stream, name])?;
             c.execute("DELETE FROM topics WHERE id = ?1", [&id])?;
             unreferenced(c, keys)
         })
@@ -818,11 +853,7 @@ impl Store {
         self.fenced(stream, |c| {
             for r in rows {
                 c.execute(
-                    r#"INSERT INTO offsets (stream_id, group_id, topic, partition, "offset", leader_epoch, metadata, committed_at)
-                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                       ON CONFLICT (stream_id, group_id, topic, partition) DO UPDATE SET
-                         "offset" = excluded."offset", leader_epoch = excluded.leader_epoch,
-                         metadata = excluded.metadata, committed_at = excluded.committed_at"#,
+                    &format!("INSERT INTO offsets (stream_id, group_id, {OFFSET_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) {LAST_OFFSET_WINS}"),
                     params![stream, group, r.topic, r.partition, r.offset, r.leader_epoch, r.metadata, r.committed_at],
                 )?;
             }
@@ -894,17 +925,72 @@ impl Store {
     // ── transactions ──
 
     pub fn save_txn(&self, t: &TxnRow) -> anyhow::Result<()> {
+        self.fenced(&t.stream_id, |c| save_txn(c, t))
+    }
+
+    /// Keep offsets committed inside the open transaction `t` until it ends
+    /// ([`Store::complete_txn`]). False, and nothing is written, if it has too many already.
+    pub fn stage_offsets(&self, t: &TxnRow, group: &str, rows: &[OffsetRow]) -> anyhow::Result<bool> {
         self.fenced(&t.stream_id, |c| {
-            c.execute(
-                &format!(
-                    "INSERT INTO txns ({TXN_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                     ON CONFLICT (stream_id, txn_id) DO UPDATE SET producer_id = excluded.producer_id, epoch = excluded.epoch,
-                       state = excluded.state, timeout_ms = excluded.timeout_ms, partitions = excluded.partitions,
-                       groups = excluded.groups, started_at = excluded.started_at, updated_at = excluded.updated_at"
-                ),
-                params![t.stream_id, t.txn_id, t.producer_id, t.epoch, t.state, t.timeout_ms, json(&t.partitions), json(&t.groups), t.started_at, t.updated_at],
+            // Left by an earlier transaction of this id that a server without this table ended.
+            c.execute("DELETE FROM txn_offsets WHERE stream_id = ?1 AND txn_id = ?2 AND started_at <> ?3", params![t.stream_id, t.txn_id, t.started_at])?;
+            let (n, metadata): (i64, i64) = c.query_row(
+                "SELECT COUNT(*), CAST(COALESCE(SUM(LENGTH(metadata)), 0) AS BIGINT) FROM txn_offsets WHERE stream_id = ?1 AND txn_id = ?2",
+                params![t.stream_id, t.txn_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let more: usize = rows.iter().filter_map(|r| r.metadata.as_ref()).map(String::len).sum();
+            if n + rows.len() as i64 > MAX_TXN_OFFSETS.0 || metadata + more as i64 > MAX_TXN_OFFSETS.1 {
+                return Ok(false);
+            }
+            for r in rows {
+                c.execute(
+                    &format!(
+                        r#"INSERT INTO txn_offsets (stream_id, txn_id, group_id, {OFFSET_COLS}, started_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                           ON CONFLICT (stream_id, txn_id, group_id, topic, partition) DO UPDATE SET "offset" = excluded."offset",
+                             leader_epoch = excluded.leader_epoch, metadata = excluded.metadata, committed_at = excluded.committed_at"#
+                    ),
+                    params![t.stream_id, t.txn_id, group, r.topic, r.partition, r.offset, r.leader_epoch, r.metadata, r.committed_at, t.started_at],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// The end of transaction `t` in one write: a commit's offsets become its groups', whatever
+    /// was staged goes, and `t` is saved as complete. Returns the groups that got offsets.
+    pub fn complete_txn(&self, t: &TxnRow, commit: bool) -> anyhow::Result<Vec<String>> {
+        self.fenced(&t.stream_id, |c| {
+            let mut groups = vec![];
+            if commit {
+                groups = c.query(
+                    "SELECT DISTINCT group_id FROM txn_offsets WHERE stream_id = ?1 AND txn_id = ?2 AND started_at = ?3",
+                    params![t.stream_id, t.txn_id, t.started_at],
+                    |r| r.get(0),
+                )?;
+                c.execute(
+                    &format!(
+                        "INSERT INTO offsets (stream_id, group_id, {OFFSET_COLS}) SELECT stream_id, group_id, {OFFSET_COLS} FROM txn_offsets
+                         WHERE stream_id = ?1 AND txn_id = ?2 AND started_at = ?3 {LAST_OFFSET_WINS}"
+                    ),
+                    params![t.stream_id, t.txn_id, t.started_at],
+                )?;
+            }
+            c.execute("DELETE FROM txn_offsets WHERE stream_id = ?1 AND txn_id = ?2", params![t.stream_id, t.txn_id])?;
+            save_txn(c, t)?;
+            Ok(groups)
+        })
+    }
+
+    /// Partitions `group` has offsets for in a transaction that hasn't ended.
+    pub fn unstable_offsets(&self, stream: &str, group: &str) -> anyhow::Result<Vec<(String, i32)>> {
+        self.read(|c| {
+            c.query(
+                "SELECT o.topic, o.partition FROM txn_offsets o JOIN txns t ON t.stream_id = o.stream_id AND t.txn_id = o.txn_id AND t.started_at = o.started_at
+                 WHERE o.stream_id = ?1 AND o.group_id = ?2 AND t.state IN ('Ongoing', 'PrepareCommit', 'PrepareAbort')",
+                [stream, group],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map(drop)
         })
     }
 
@@ -917,7 +1003,10 @@ impl Store {
     }
 
     pub fn delete_txn(&self, stream: &str, txn_id: &str) -> anyhow::Result<()> {
-        self.fenced(stream, |c| c.execute("DELETE FROM txns WHERE stream_id = ?1 AND txn_id = ?2", [stream, txn_id]).map(drop))
+        self.fenced(stream, |c| {
+            c.execute("DELETE FROM txn_offsets WHERE stream_id = ?1 AND txn_id = ?2", [stream, txn_id])?;
+            c.execute("DELETE FROM txns WHERE stream_id = ?1 AND txn_id = ?2", [stream, txn_id]).map(drop)
+        })
     }
 
     /// Reserve `n` producer ids; returns the first. Unique across every node on the catalog.
@@ -1048,6 +1137,64 @@ mod tests {
         assert_eq!(s.expire_offsets("st_a", &["g".into()], 250).unwrap(), 1);
         s.delete_offsets("st_a", "g", Some(&[("t".into(), 0)])).unwrap();
         assert!(s.offsets("st_a", "g").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_transactions_offsets_wait_for_its_end() {
+        let (s, _d) = store();
+        stream(&s, "st_a");
+        let row = |p, o| OffsetRow { topic: "t".into(), partition: p, offset: o, leader_epoch: 0, metadata: Some("m".into()), committed_at: 1 };
+        let at = |state: &str, started_at| TxnRow {
+            stream_id: "st_a".into(),
+            txn_id: "x".into(),
+            producer_id: 1,
+            epoch: 0,
+            state: state.into(),
+            timeout_ms: 1,
+            partitions: BTreeMap::new(),
+            groups: vec!["g".into(), "h".into()],
+            started_at,
+            updated_at: started_at,
+            offsets_missing: false,
+        };
+        let open = |started_at| {
+            let t = at("Ongoing", started_at);
+            s.save_txn(&t).unwrap();
+            t
+        };
+        let left = || s.read(|c| c.query_row("SELECT COUNT(*) FROM txn_offsets", (), |r| r.get::<_, i64>(0))).unwrap();
+
+        // A commit's go to their groups, the last of each partition.
+        let t = open(10);
+        assert!(s.stage_offsets(&t, "g", &[row(0, 1), row(1, 5)]).unwrap() && s.stage_offsets(&t, "g", &[row(0, 2)]).unwrap() && s.stage_offsets(&t, "h", &[row(0, 7)]).unwrap());
+        assert_eq!(s.unstable_offsets("st_a", "g").unwrap().len(), 2);
+        assert!(s.offsets("st_a", "g").unwrap().is_empty());
+        assert_eq!(s.complete_txn(&at("CompleteCommit", 10), true).unwrap().len(), 2);
+        assert_eq!((s.offsets("st_a", "g").unwrap(), s.offsets("st_a", "h").unwrap()), (vec![row(0, 2), row(1, 5)], vec![row(0, 7)]));
+        assert!(left() == 0 && s.unstable_offsets("st_a", "g").unwrap().is_empty());
+
+        // An abort's go nowhere.
+        assert!(s.stage_offsets(&open(20), "g", &[row(0, 9)]).unwrap());
+        assert!(s.complete_txn(&at("CompleteAbort", 20), false).unwrap().is_empty());
+        assert_eq!((s.offsets("st_a", "g").unwrap()[0].offset, left()), (2, 0));
+
+        // A server from before ended one and left its rows: nobody waits for them, and the next one doesn't commit them.
+        assert!(s.stage_offsets(&open(30), "g", &[row(0, 1), row(1, 1)]).unwrap());
+        s.write(|c| c.execute("UPDATE txns SET state = 'CompleteCommit', updated_at = 31", ()).map(drop)).unwrap();
+        assert!(s.unstable_offsets("st_a", "g").unwrap().is_empty());
+        assert!(s.txns_of("st_a").unwrap()[0].offsets_missing);
+        assert!(s.stage_offsets(&open(40), "g", &[row(0, 3)]).unwrap());
+        s.complete_txn(&at("CompleteCommit", 40), true).unwrap();
+        assert_eq!(s.offsets("st_a", "g").unwrap(), vec![row(0, 3), row(1, 5)]);
+        assert!(!s.txns_of("st_a").unwrap()[0].offsets_missing);
+
+        // One transaction has room for so many, and a refused commit changes nothing.
+        let (t, long) = (open(50), |p| OffsetRow { metadata: Some("m".repeat(4096)), ..row(p, 1) });
+        assert!(s.stage_offsets(&t, "g", &(0..4000).map(long).collect::<Vec<_>>()).unwrap());
+        assert!(!s.stage_offsets(&t, "g", &(4000..4200).map(long).collect::<Vec<_>>()).unwrap());
+        assert_eq!(left(), 4000);
+        s.delete_txn("st_a", "x").unwrap();
+        assert_eq!(left(), 0);
     }
 
     #[test]

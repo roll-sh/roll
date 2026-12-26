@@ -88,7 +88,7 @@ stream data (docs/previews.md).
   transactions, committed offsets (never past the cut) and group rows. The branch's high
   watermark is the cut, which object storage has.
 - **Open transactions** at the cut are aborted in the branch (an aborted range ending at the
-  cut). Their markers come after it, and their producers never write to the branch.
+  cut), and the offsets waiting in them aren't copied. Their markers come after it, and their producers never write to the branch.
 - **After the branch** the two are independent: each appends at its own log end and uploads under
   its own prefix, so the same offset can hold different records in each.
 - **Deleting shared objects.** A chunk row's key is its reference. Retention, compaction and
@@ -181,7 +181,7 @@ storage holds at most 256 MB of unacknowledged appends per stream, then answers 
 **Fencing.** Correctness never depends on the lease. A new owner bumps the stream's generation in
 the catalog (`Store::claim`); every catalog write that belongs to the stream (the write-ahead log's
 index, chunks, log start, aborted transactions, topics, settings, committed offsets, groups,
-transactions) checks the generation in the same transaction, and object keys carry it (`.t<n>` in
+transactions and the offsets waiting in them) checks the generation in the same transaction, and object keys carry it (`.t<n>` in
 chunk keys, the log objects' names), so an owner that lost the stream can't acknowledge, index,
 delete or overwrite anything. When a write finds itself fenced, the node gives the stream up and
 hands its lease on.
@@ -191,7 +191,9 @@ of it locally (a stale cache), reads the stream's topics and the chunk index, re
 write-ahead log after what the chunks hold (this also rebuilds idempotent-producer and open
 transaction state, so a producer's retry of a batch whose acknowledgement the move cut off is
 recognised as a duplicate), loads the transaction coordinator's state, and serves; transactions
-the last owner left mid-commit get their markers right after. Taking over costs a few catalog
+the last owner left mid-commit get their markers right after. Offsets committed in an open
+transaction are in the catalog (`txn_offsets`) from the moment they're acknowledged, and become the
+group's in the write that completes it, so a transaction ends the same wherever it ends. Taking over costs a few catalog
 reads and a GET per log object, whatever the size of the stream.
 
 **Handoff** (a drain, rebalancing): the stream's connections close at random moments over up to a
