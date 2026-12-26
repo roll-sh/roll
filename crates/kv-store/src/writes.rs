@@ -33,6 +33,8 @@ pub struct Writes {
     undo: Vec<Undo>,
     /// The last change's number.
     pub n: u64,
+    /// Every change up to this one was undone. (Files may have them still: that says whose their keys are.)
+    base: u64,
     /// The last savepoint's: a key changed twice since needs only one undo.
     mark: u64,
     bytes: usize,
@@ -60,7 +62,7 @@ const FAN: usize = 8;
 
 impl Writes {
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty() && self.runs.is_empty() && self.drops.is_empty()
+        self.n == self.base
     }
 
     pub fn bytes(&self) -> usize {
@@ -99,6 +101,9 @@ impl Writes {
         }
         self.drops.retain(|d| d.0 <= to);
         self.mark = to;
+        if to <= self.base {
+            self.base = self.n;
+        }
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Value> {

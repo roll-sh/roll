@@ -60,6 +60,15 @@ async fn a_request_through_any_node_runs_on_the_databases_owner() {
     }
     assert!(a.sqlite.engine.open_now() > 0 && b.sqlite.engine.open_now() > 0, "one node has them all");
 
+    // A transaction goes on through either node: its stream waits at the owner, however it got there.
+    let token = &databases[0].1;
+    let begun = a.stream(token, &Value::Null, "BEGIN IMMEDIATE").await;
+    let went = b.stream(token, &begun["baton"], "DELETE FROM t").await;
+    assert_eq!(went["results"][0]["type"], "ok", "{went}");
+    let back = a.stream(token, &went["baton"], "ROLLBACK").await;
+    assert_eq!(back["results"][0]["type"], "ok", "{back}");
+    assert_eq!(b.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], 3);
+
     // Making and listing databases, and a request without a live token, take no lease.
     let held = || store_leases(&cluster_a) + store_leases(&cluster_b);
     let before = held();
@@ -75,6 +84,23 @@ async fn a_request_through_any_node_runs_on_the_databases_owner() {
         assert_eq!(b.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], 3);
         assert!(b.sqlite.engine.is_open(id));
     }
+}
+
+/// A stream that is open when its database's lease goes doesn't go on, also when the lease comes back to
+/// the same node: what it had open was let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_doesnt_outlive_its_databases_lease() {
+    let (shared, store) = (Shared::new("sqlite_lease"), MemoryStore::new());
+    let (a, cluster) = join(&shared, &store, "node-a").await;
+    let d = a.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let (id, token) = (d["id"].as_str().unwrap(), d["auth"]["token"].as_str().unwrap());
+    let key = tenant_control::lease_key(sqlite_control::PRODUCT, id);
+    a.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": "CREATE TABLE t (a)" })).await;
+    let begun = a.stream(token, &Value::Null, "BEGIN IMMEDIATE").await;
+    assert!(cluster.handoff(&key));
+    let r = a.stream(token, &begun["baton"], "INSERT INTO t VALUES (1)").await;
+    assert_ne!(r["results"][0]["type"], "ok", "{r}");
+    assert_eq!(a.data(token, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"][0][0], 0);
 }
 
 /// A node that lost its lease can't know whether the next owner saw what it just did. So it says

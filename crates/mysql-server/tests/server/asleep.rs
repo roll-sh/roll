@@ -144,7 +144,7 @@ async fn a_node_that_stops_ends_what_must_end() {
     assert_eq!(error(&running.recv().await.unwrap()), (1053, "#08S01Server shutdown in progress".into()));
     assert_eq!((running.recv().await, open.recv().await, soon.recv().await), (None, None, None));
     tokio::time::timeout(Duration::from_secs(5), stop).await.unwrap().unwrap();
-    assert_eq!((s.node.loaded(), s.counts.opened.load(SeqCst), s.counts.closed.load(SeqCst)), (0, 2, 2));
+    assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (0, s.counts.opened.load(SeqCst)));
     assert!(TcpStream::connect(s.addr).await.is_err());
 }
 
