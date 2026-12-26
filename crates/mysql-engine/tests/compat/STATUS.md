@@ -181,7 +181,7 @@ Applications: 2766 of 2870 answers right (367 of them with other column definiti
 ### The programs themselves, on roll mysql
 
 ```text
-2026-12-26, engine at d8789d39ec, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
+2026-12-26, engine at 8366aee97c, on the example `serve` (debug build) with the normal stack: it lived through all of these, and
 through derived tables 250 deep.
 
 Django                  works
@@ -195,12 +195,12 @@ Rails (Active Record)   works
 Laravel                 works
 WordPress               works
 phpMyAdmin              every page answers 200; what is on them wasn't looked at
-mysqldump, mysql, ...   run to their end with 2 errors (one is SET GLOBAL local_infile, refused on purpose; the other wasn't looked up)
-Metabase                not run; not shown before, as its driver asks about TLS, which the example server didn't have (it works on MySQL)
+mysqldump, mysql, ...   run to their end with 2 errors: HELP isn't there, and SET GLOBAL local_infile is refused on purpose
+Metabase                stops: can't add the database. Its log ends with TLS, which the example server doesn't have
 
 go-sql-driver           runs through, the same but for the metadata of `?`
 mysql2                  runs through, the same but for 1049 where MySQL has 1044
-PyMySQL                 runs through, but LOAD DATA LOCAL INFILE gets an error (MySQL needs local_infile = 1 for it too)
+PyMySQL                 runs through, but for LOAD DATA, which isn't supported
 mysql-connector-python  runs through, with libmysqlclient and without
 MySQL Connector/J       runs through, 20 lines differ
 ```
@@ -208,15 +208,17 @@ MySQL Connector/J       runs through, 20 lines differ
 ### Random queries
 
 ```text
-2026-12-26, engine at d8789d39ec: 4,686 statements over random schemas (seeds from 11000, 12000 and 13000), each asked of MySQL 8.4.13 too.
-168 differ (3.6%); 5 more aren't counted, as MySQL answers them differently with its optimizer off.
+2026-12-26, engine at 8366aee97c: 6,647 statements over random schemas (seeds from 21000, 22000 and 23000), each asked of MySQL 8.4.13 too.
+238 differ (3.6%); 10 more aren't counted, as MySQL answers them differently with its optimizer off.
 
-  92  1235: an aggregate function of an outer query's columns alone isn't supported
-  47  collations: 1267, 1270 or 1271 on one side only
-  24  a wrong value: decimals of IF, CASE and COALESCE, BIT, dates out of NULLIF
-   3  WRONG ROWS, all by one rule: YEAR beside a constant
+ 160  1235: an aggregate function of an outer query's columns alone isn't supported
+  49  collations: 1267, 1270 or 1271 on one side only
+  25  a wrong value: decimals of IF, CASE and COALESCE, BIT, YEAR, dates out of NULLIF
+   2  WRONG ROWS: a BIT inside CONCAT_WS compared as text; a YEAR given 0.5 (BIT and YEAR store a decimal cut off, not rounded)
    1  affected rows of REPLACE
    1  1093 is missing
+
+The run before, on d8789d39ec: 168 of 4,686 (3.6%).
 ```
 
 | script | right | of | wrong columns only |
