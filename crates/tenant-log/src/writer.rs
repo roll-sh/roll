@@ -26,6 +26,7 @@ pub struct Log {
     name: String,
     objects: Objects,
     counters: Arc<count::Counters>,
+    pub(crate) sizes: Arc<count::Sizes>,
     cfg: LogConfig,
     runtime: tokio::runtime::Handle,
     inner: Mutex<Inner>,
@@ -172,10 +173,13 @@ impl Log {
         }
         let counters = Arc::new(count::Counters::default());
         let layer = counters.clone();
+        let sizes = Arc::<count::Sizes>::default();
+        let seen = sizes.clone();
         Ok(Arc::new(Log {
             name: format!("{node}.{:016x}", rand::random::<u64>()),
-            objects: objects.wrap(|inner| Arc::new(count::Counted { inner, counters: layer })),
+            objects: objects.wrap(|inner| Arc::new(count::Counted { inner, counters: layer, sizes: seen })),
             counters,
+            sizes,
             cfg,
             runtime: tokio::runtime::Handle::current(),
             inner: Mutex::new(Inner { proved: Some(Moment::now()), ..Default::default() }),

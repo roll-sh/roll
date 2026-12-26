@@ -394,7 +394,8 @@ impl Db {
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             };
-            Ok(tenant.close_with(state).await?)
+            tenant.close_with(state).await?;
+            Ok(())
         }
         .await;
         db.fail("it was closed");

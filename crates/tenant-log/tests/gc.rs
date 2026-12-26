@@ -92,7 +92,8 @@ async fn a_branch_outlives_its_parent_and_pays_for_what_only_it_needs() {
     log.branch("kv/b", "kv/c", At::Now, LONG).await.unwrap();
     for id in ["kv/a", "kv/b", "kv/c"] {
         let (own, all) = log.stored_bytes(id).await.unwrap();
-        assert!(own < 1000 && all > 1000, "{id}: {own} of {all}");
+        // It is whose it was made for, and costs a branch nothing.
+        assert!((own > 1000) == (id == "kv/a") && all > 1000, "{id}: {own} of {all}");
     }
     // The parent goes on without it: two still share it.
     say(&t, "two").await;
@@ -106,7 +107,7 @@ async fn a_branch_outlives_its_parent_and_pays_for_what_only_it_needs() {
     assert!(!log.objects().exists(&own).await.unwrap());
     assert!(matches!(log.open("kv/a").await, Err(Error::NotFound(_))));
     let (own, all) = log.stored_bytes("kv/c").await.unwrap();
-    assert!(own == all && own > 1000);
+    assert!(own < 1000 && all > 1000, "{own} of {all}");
     assert!(log.objects().exists(&shared).await.unwrap());
     log.delete("kv/c").await.unwrap();
     // From the last branch up to where it all came from.
@@ -428,4 +429,49 @@ async fn a_branch_made_while_its_name_is_cleared_is_known_to_its_parent() {
     }
     assert!(log.objects().exists(&shared).await.unwrap(), "the branch needs it");
     assert_eq!(log.open("kv/x").await.unwrap().state.refs, [shared]);
+}
+
+/// The sizes a manifest has are those of the objects it needs, whatever became of them since.
+#[tokio::test]
+async fn what_a_tenant_needs_is_known_without_asking_for_it() {
+    let b = Bucket::new(14, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    log.create("kv/a", state(0, &[]), LONG).await.unwrap();
+    let mut t = log.open("kv/a").await.unwrap().tenant;
+    // Layers that stay for one state or for several, some commits too large for the manifest.
+    let mut refs: Vec<String> = Vec::new();
+    for i in 1..=12u64 {
+        let noise: Vec<u8> = (0..if i % 4 == 0 { 60_000 } else { 10 }).map(|_| rand::random()).collect();
+        t.durable(t.append(&[&noise]).unwrap()).await.unwrap();
+        let key = t.new_key("layer");
+        log.objects().put(&key, vec![7; 1000 * i as usize].into()).await.unwrap();
+        refs.push(key);
+        if i % 3 == 0 {
+            refs.remove(0);
+        }
+        let s = state(i, &refs.iter().map(String::as_str).collect::<Vec<_>>());
+        if i % 5 == 0 { t.advance_kept(s).await.unwrap() } else { t.advance(s).await.unwrap() }
+        if i % 4 == 0 {
+            // What isn't needed any more goes, so what is there is what is needed.
+            let told = t.close().await.unwrap();
+            log.flush().await.unwrap();
+            for _ in 0..4 {
+                log.collect_garbage().await.unwrap();
+            }
+            let there: u64 = log.objects().list("dblog/t/kv/a/").await.unwrap().iter().map(|o| o.1).sum();
+            assert_eq!(told, (there, there), "after {i} states");
+            assert_eq!(log.stored_bytes("kv/a").await.unwrap(), told);
+            t = log.open("kv/a").await.unwrap().tenant;
+        }
+    }
+    t.close().await.unwrap();
+    // A branch from a moment before: all of it is its parent's, but for its manifest and what was cut off.
+    log.branch("kv/a", "kv/b", At::Lsn(10), LONG).await.unwrap();
+    let before = log.stats();
+    let (own, all) = log.stored_bytes("kv/b").await.unwrap();
+    let there: u64 = log.objects().list("dblog/t/kv/b/").await.unwrap().iter().map(|o| o.1).sum();
+    assert_eq!(own, there);
+    assert!(all > own + 10_000, "{own} of {all}");
+    let now = log.stats();
+    assert_eq!((now.gets - before.gets, now.lists - before.lists), (1, 1), "one for the sizes, one for this test");
 }

@@ -31,9 +31,37 @@ pub(crate) struct Spare {
     pub keys: Arc<Mutex<HashSet<String>>>,
 }
 
+impl Spare {
+    pub fn new(log: &Arc<Log>, id: &str) -> Self {
+        Self { log: log.clone(), id: id.into(), keys: Default::default() }
+    }
+
+    /// A key for an object of the product's.
+    pub fn add(&self, key: String) {
+        self.log.sizes.lock().insert(key.clone(), 0);
+        self.keys.lock().insert(key);
+    }
+
+    /// The stored manifest names these.
+    pub fn named(&self, named: impl IntoIterator<Item = String>) {
+        let mut keys = self.keys.lock();
+        if !keys.is_empty() {
+            let mut sizes = self.log.sizes.lock();
+            for k in named.into_iter().filter(|k| keys.remove(k)) {
+                sizes.remove(&k);
+            }
+        }
+    }
+}
+
 impl Drop for Spare {
     fn drop(&mut self) {
         let keys: Vec<String> = std::mem::take(&mut *self.keys.lock()).into_iter().collect();
+        let mut sizes = self.log.sizes.lock();
+        for k in &keys {
+            sizes.remove(k);
+        }
+        drop(sizes);
         if !keys.is_empty() {
             drop(self.log.note(Note { tenant: self.id.to_string(), ms: now_ms(), keys, search: false }));
         }
@@ -122,7 +150,7 @@ impl Shared {
             if !held.claimed {
                 m.next_owner();
             }
-            m.stored = self.spare.keys.clone();
+            (m.stored, m.fresh) = (self.spare.keys.clone(), self.log.sizes.clone());
             let built = self.build(&mut m, held.swaps, step).await;
             if let Err(e) = built {
                 // Long after a takeover this node knows nothing of, what it goes by may be gone.
@@ -202,13 +230,7 @@ impl Shared {
     }
 
     fn stored(&self, held: &mut Held, m: Manifest, version: ObjectVersion, asked: Moment) {
-        let mut spare = self.spare.keys.lock();
-        if !spare.is_empty() {
-            for k in m.keys() {
-                spare.remove(&k);
-            }
-        }
-        drop(spare);
+        self.spare.named(m.keys());
         self.log.wrote(&self.id, self.handle, &m, asked);
         (held.m, held.version, held.claimed) = (m, version, true);
         held.tried.clear();

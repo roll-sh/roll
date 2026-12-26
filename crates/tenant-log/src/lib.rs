@@ -162,7 +162,7 @@ mod tuning;
 mod writer;
 
 use bytes::Bytes;
-use manifest::{Manifest, now_ms};
+use manifest::{Known, Manifest, now_ms};
 use segment::Note;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -290,7 +290,7 @@ impl Log {
     /// one until a while ago.
     pub async fn create(&self, id: &str, state: State, retention: Duration) -> Result<()> {
         manifest::check_id(id)?;
-        let m = Manifest::new(state, now_ms(), retention.as_millis() as i64);
+        let m = Manifest::new(Known { state, sizes: Vec::new() }, now_ms(), retention.as_millis() as i64);
         match self.objects().put_new(&manifest::manifest_key(id), m.json()?).await? {
             Some(_) => Ok(()),
             None => Err(Error::Exists(id.into())),
@@ -358,7 +358,7 @@ impl Log {
         let replay = manifest::replay(self.objects().clone(), pieces, state.covered);
         let (handle, status) = self.opened(&id, &m);
         let held = tokio::sync::Mutex::new(Held { m, version, claimed, swaps: 0, tried: Vec::new() });
-        let spare = Spare { log: self.clone(), id: id.clone(), keys: Default::default() };
+        let spare = Spare::new(self, &id);
         let shared = Arc::new(Shared { log: self.clone(), id, handle, status, held, spare });
         Ok(Opened { tenant: Tenant { shared, keys: AtomicU64::new(1), random: rand::random() }, state, replay })
     }
@@ -417,7 +417,8 @@ impl Log {
         let (state, state_ms, pieces) = parent.at(self.objects(), from, at).await?;
         let mut m = Manifest::new(state, state_ms, retention.as_millis() as i64);
         (m.pieces, m.parent) = (pieces, Some(from.into()));
-        let spare = Spare { log: self.clone(), id: to.into(), keys: m.stored.clone() };
+        let spare = Spare::new(self, to);
+        m.stored = spare.keys.clone();
         m.settle(self.objects(), to, Lsn::MAX).await?;
         // In this order: whoever collects garbage looks for branches where the manifest says there are.
         if !parent.branched {
@@ -439,7 +440,7 @@ impl Log {
             self.objects().delete(&key).await?;
             return Err(Error::Storage(anyhow::anyhow!("branching {from} took too long")));
         }
-        spare.keys.lock().clear();
+        spare.named(m.keys());
         Ok(())
     }
 
@@ -455,9 +456,12 @@ impl Log {
         Ok(())
     }
 
-    /// Bytes stored for the tenant that no other tenant's manifest shares, and all it needs.
+    /// Bytes stored for the tenant: those of its own making that it needs, and all it needs. What a
+    /// branch shares with its parent is the parent's. One GET, however many branches there are;
+    /// [`Tenant::close`] says it for nothing.
     pub async fn stored_bytes(&self, id: &str) -> Result<(u64, u64)> {
-        gc::stored_bytes(self.objects(), id).await
+        let w = manifest::read(self.objects(), id).await?.0.weight(id)?;
+        Ok((w.0, w.1))
     }
 
     /// Its objects go with a later [`Log::collect_garbage`], those a branch needs stay.
@@ -468,7 +472,7 @@ impl Log {
         // The owner finds a later epoch, as if it had been taken over.
         self.edit(id, |m| {
             m.next_owner();
-            let (left, past) = (Manifest::new(State::default(), 0, 0), std::mem::take(&mut m.past));
+            let (left, past) = (Manifest::new(Known::default(), 0, 0), std::mem::take(&mut m.past));
             *m = Manifest { epoch: m.epoch, past, deleted_ms: Some(now_ms()), parent: m.parent.take(), branched: m.branched, ..left };
         })
         .await?;
@@ -569,7 +573,7 @@ impl Tenant {
     pub fn new_key(&self, kind: &str) -> String {
         let kind: String = kind.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
         let key = format!("{}{}/o/{kind}-{:x}-{:08x}-{:x}", manifest::TENANTS, self.id(), now_ms(), self.random, self.keys.fetch_add(1, Relaxed));
-        self.shared.spare.keys.lock().insert(key.clone());
+        self.shared.spare.add(key.clone());
         key
     }
 
@@ -606,19 +610,20 @@ impl Tenant {
     }
 
     /// Wait for everything appended and forget the tenant, whose manifest then has all of it and
-    /// names no log. Usually it does already.
-    pub async fn close(self) -> Result<()> {
+    /// names no log. Usually it does already. Returns what [`Log::stored_bytes`] would.
+    pub async fn close(self) -> Result<(u64, u64)> {
         self.close_with(None).await
     }
 
     /// Like [`Tenant::advance`] and then [`Tenant::close`], in one write of the manifest.
-    pub async fn close_with(self, state: Option<State>) -> Result<()> {
+    pub async fn close_with(self, state: Option<State>) -> Result<(u64, u64)> {
         self.durable(self.log().appended(self.id(), self.shared.handle)?).await?;
         let mut held = self.shared.held.lock().await;
-        if state.is_none() && self.rests() {
-            return Ok(());
+        if state.is_some() || !self.rests() {
+            self.shared.write(&mut held, &Step::Close(state)).await?;
         }
-        self.shared.write(&mut held, &Step::Close(state)).await
+        let w = held.m.weight(self.id())?;
+        Ok((w.0, w.1))
     }
 }
 

@@ -245,7 +245,7 @@ impl Engine {
             tracing::debug!(id, error = %e, "a database was closed without storing its last state: the next open replays its log");
             return;
         }
-        let stored_bytes = self.store.log().stored_bytes(&o.tenant).await.ok().map(|(own, _)| own as i64);
+        let stored_bytes = store.stored_bytes().map(|(own, _)| own as i64);
         self.usage.add(id, Used { size_bytes, stored_bytes, ..Default::default() });
     }
 }
