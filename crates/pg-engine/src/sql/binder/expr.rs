@@ -8920,6 +8920,9 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, Vec<OutCol>)> {
         // PL/pgSQL, and SQL bodies of several statements, run when called.
         // So do functions with SET clauses, which hold while they run.
+        if fdef.language == "sql" {
+            crate::catalog::planepoch::note_sql_body();
+        }
         let by_statement = std::mem::take(&mut self.sql_fn_statement);
         let inline = std::mem::take(&mut self.inline_body);
         let row = std::mem::take(&mut self.call_row);
