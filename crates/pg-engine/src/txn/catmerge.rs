@@ -323,8 +323,7 @@ fn grants_stand(base: &Catalog, mine: &Catalog, cur: &Catalog, out: &Catalog) ->
     if mine.acls.is(&base.acls) || cur.acls.is(&base.acls) {
         return Ok(());
     }
-    let lost = |c: &Catalog, class: u32, oid: u32| -> BTreeMap<(i32, u32, u32), u32> {
-        let Some(owner) = c.acl_owner(class, oid, 0) else { return BTreeMap::new() };
+    let lost = |c: &Catalog, class: u32, oid: u32, owner: u32| -> BTreeMap<(i32, u32, u32), u32> {
         let own: Vec<&ObjAcl> = c.acls.iter().filter(|a| a.class == class && a.oid == oid).collect();
         let mut out = BTreeMap::new();
         for a in &own {
@@ -337,8 +336,12 @@ fn grants_stand(base: &Catalog, mine: &Catalog, cur: &Catalog, out: &Catalog) ->
         out
     };
     for (class, oid) in acls_changed(base, mine).intersection(&acls_changed(base, cur)).copied() {
-        let had = [lost(mine, class, oid), lost(cur, class, oid)];
-        if lost(out, class, oid).iter().any(|(k, p)| p & !had.iter().fold(0, |m, h| m | h.get(k).copied().unwrap_or(0)) != 0) {
+        // (On every side the owner is the new one, to whom `given_away` has moved the ACLs. Asked for the old one's, a
+        // side had no right with a basis, and excused what the merge left without one.)
+        let Some([b, m, c]) = owners_of([base, mine, cur], class, oid) else { continue };
+        let owner = if m != b { m } else { c };
+        let had = [lost(mine, class, oid, owner), lost(cur, class, oid, owner)];
+        if lost(out, class, oid, owner).iter().any(|(k, p)| p & !had.iter().fold(0, |m, h| m | h.get(k).copied().unwrap_or(0)) != 0) {
             return Err(conflict());
         }
     }

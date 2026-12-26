@@ -631,6 +631,7 @@ fn an_owners_revokes_leave_no_ring_of_grants() {
             run(&mut c, &format!("SET ROLE dan; GRANT {what} ON x TO eve; RESET ROLE; SET ROLE ann; REVOKE ALL{cols} ON x FROM bob CASCADE; RESET ROLE"));
             // (bob has it from car, who has it from ann.)
             assert_eq!(ask(&mut c, ACL), format!("{{{own}car=r*/ann,dan=r*/ann,car=r*/bob,{ring},dan=r*/car,eve=r/dan}}"));
+            // (Without CASCADE it is refused: car's grants would go with it. 18.6 does it, and they stay by the ring.)
             assert!(ask(&mut c, &format!("SET ROLE ann; REVOKE ALL{cols} ON x FROM car")).contains("dependent privileges exist"));
             run(&mut c, &format!("SET ROLE ann; REVOKE ALL{cols} ON x FROM car CASCADE; RESET ROLE"));
             assert_eq!(ask(&mut c, ACL), format!("{{{own}dan=r*/ann,eve=r/dan}}"));
@@ -641,6 +642,50 @@ fn an_owners_revokes_leave_no_ring_of_grants() {
         }
     }
     drop(c);
+    engine.shutdown();
+}
+
+/// tools/damaged-tables.sql lists what doesn't come from the owner, a ring once, and its statements end it, none of them with
+/// an error: self grants and rings (left here by a membership that is gone), and a column's right by the table's option.
+#[test]
+fn damaged_tables_lists_rights_without_a_basis_and_what_ends_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    for r in ["ann", "bob", "car", "dan", "vow", "grp"] {
+        run(&mut c, &format!("CREATE ROLE {r}"));
+    }
+    run(&mut c, "GRANT grp TO bob; CREATE TABLE x(a int, \"b c\" int); CREATE SCHEMA evil; CREATE FUNCTION evil.format(text, VARIADIC text[]) RETURNS text LANGUAGE sql AS 'SELECT NULL'; ALTER TABLE x OWNER TO ann");
+    for (by, what, to) in [("ann", "SELECT, UPDATE", "bob, grp"), ("ann", "SELECT (\"b c\")", "bob, grp"), ("bob", "SELECT", "car, bob, dan"), ("bob", "UPDATE", "car"), ("bob", "SELECT (\"b c\")", "bob, dan"), ("dan", "SELECT", "car"), ("car", "SELECT, UPDATE", "vow")] {
+        run(&mut c, &format!("SET ROLE {by}; GRANT {what} ON x TO {to} WITH GRANT OPTION; RESET ROLE"));
+    }
+    run(&mut c, "SET ROLE bob; GRANT SELECT (a) ON x TO dan; SET ROLE ann; REVOKE ALL ON x FROM bob; RESET ROLE; REVOKE grp FROM bob; SET ROLE ann; REVOKE ALL ON x FROM grp; RESET ROLE; SET search_path = evil, public, pg_catalog");
+    let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tools/damaged-tables.sql")).unwrap();
+    let rights = script.split("\\if :{?rights}").next().unwrap();
+    let mut listed = || -> Vec<String> {
+        let r = c.simple_query(rights).unwrap();
+        let rows = r.iter().flat_map(|e| match e {
+            Event::Result { rows, .. } => rows.clone(),
+            e => panic!("{e:?}"),
+        });
+        rows.filter_map(|r| r[3].clone()).collect()
+    };
+    let found = listed();
+    let what: Vec<&str> = found.iter().map(|l| l.split(": ").next().unwrap()).collect();
+    assert_eq!(what, [
+        "SELECT on COLUMN public.x (\"b c\") for bob, granted by bob (with it go 1 more)",
+        "SELECT on COLUMN public.x (a) for dan, granted by bob",
+        "SELECT on TABLE public.x for bob, granted by bob (with it go 4 more)",
+        "UPDATE on TABLE public.x for car, granted by bob (with it go 1 more)",
+    ]);
+    let ends: Vec<String> = found.iter().map(|l| l.split_once(": ").unwrap().1.to_string()).collect();
+    let mut c2 = srv.connect("postgres");
+    for sql in &ends {
+        run(&mut c2, sql);
+    }
+    assert_eq!(listed(), Vec::<String>::new());
+    assert_eq!(ask(&mut c2, "SELECT relacl, (SELECT count(attacl) FROM pg_attribute WHERE attrelid = c.oid) FROM pg_class c WHERE relname = 'x'"), "{ann=arwdDxtm/ann}|0");
+    drop((c, c2));
     engine.shutdown();
 }
 
@@ -674,7 +719,7 @@ fn rights_have_a_grantor_who_may_grant_them() {
     let mut ctl = srv.connect("postgres");
     // (CREATE DATABASE isn't one of several. With OWNER, no catalog here has its owner until one sets it.)
     let each = |c: &mut PgClient, all: &str| all.split("; ").for_each(|sql| run(c, sql));
-    each(&mut ctl, "CREATE ROLE ann; CREATE ROLE bob; CREATE ROLE vow; CREATE FOREIGN DATA WRAPPER w; GRANT CREATE ON SCHEMA public TO ann, bob, vow; CREATE DATABASE two; SET allow_in_place_tablespaces = on");
+    each(&mut ctl, "CREATE ROLE ann; CREATE ROLE bob; CREATE ROLE vow; CREATE ROLE car; CREATE ROLE dan; CREATE FOREIGN DATA WRAPPER w; GRANT CREATE ON SCHEMA public TO ann, bob, vow, dan; CREATE DATABASE two; SET allow_in_place_tablespaces = on");
     let mut failed = Vec::new();
     for (made, name, right) in KINDS {
         let alter = name.trim_start_matches("FOREIGN ");
@@ -684,6 +729,10 @@ fn rights_have_a_grantor_who_may_grant_them() {
             (format!("{own} bob"), format!("SET ROLE ann; GRANT {right} ON {name} TO vow")),
             (format!("{own} bob"), format!("SET ROLE ann; REVOKE ALL ON {name} FROM PUBLIC, vow")),
             (format!("REVOKE GRANT OPTION FOR {right} ON {name} FROM vow"), format!("SET ROLE vow; GRANT {right} ON {name} TO bob")),
+            // (The option goes and the owner changes, or changes twice, in one transaction.)
+            (format!("REVOKE ALL ON {name} FROM vow CASCADE; {own} dan"), format!("SET ROLE vow; GRANT {right} ON {name} TO car")),
+            (format!("{own} dan; REVOKE ALL ON {name} FROM vow CASCADE"), format!("SET ROLE vow; GRANT {right} ON {name} TO car WITH GRANT OPTION")),
+            (format!("{own} vow; {own} dan"), format!("SET ROLE vow; GRANT {right} ON {name} TO car")),
             // (Each of the two has the option from the other too.)
             (format!("SET ROLE ann; REVOKE ALL ON {name} FROM vow CASCADE"), format!("SET ROLE ann; REVOKE ALL ON {name} FROM bob CASCADE")),
         ];

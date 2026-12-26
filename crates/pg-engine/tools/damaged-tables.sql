@@ -3,6 +3,11 @@
 -- table, several times). No rows and no warnings: nothing found, in what it looks at (the end of
 -- this comment says what it doesn't).
 --
+-- WHOSE TABLES: it compares each index and each stored generated column with what their expressions give, so it runs the
+-- functions in the index expressions, index predicates and generated columns of every table, with the rights of who runs
+-- it. As a superuser don't run it in a database with tables of roles you don't trust, but for the `rights` part, which
+-- reads catalogs only and runs none of them: `psql -v rights=1 -f damaged-tables.sql` stops after it.
+--
 --   twice      a column is there twice: both transactions changed it. The later one is the extra: the
 --              rows hold nothing in it but what was written since.
 --   not null?  a NOT NULL constraint named after one column stands on another: it may be damage, or the
@@ -45,10 +50,11 @@
 --              cand/a369-4: it means whatever type has that name on the search_path of whoever uses it. Make
 --              it again (CREATE OR REPLACE VIEW, a new index, ALTER .. SET DEFAULT, ..).
 --   rights     a right on an object of any kind that doesn't come from its owner, through whomever: the owner's
---              REVOKE doesn't reach it. Its grantor may not grant it (a GRANT made beside ALTER ... OWNER TO, or
+--              REVOKE doesn't reach it. (A column's right granted by who had the option on the whole table is one
+--              when that option is gone: PostgreSQL leaves those too.) Its grantor may not grant it (a GRANT made beside ALTER ... OWNER TO, or
 --              beside the REVOKE of the grant option it was made with, before cand/a364-69), or has the option by
 --              a grant of their own only, to themselves or in a ring (before cand/a364-70). Listed with the
---              statements that take it away, to be run as a superuser: one of a ring takes the others with it.
+--              statements that take it away, to be run as a superuser. Of a ring one is listed: it takes the others along.
 --              Where that is ALTER .. OWNER TO the grantor and back, the rights the grantor held rightly go too:
 --              the owner has to grant them again, as the listed one if the grantee should have it.
 --
@@ -67,6 +73,7 @@
 -- index: those can lack rows too if they were built CONCURRENTLY while others wrote the table (before cand/a371-7;
 -- hnsw and ivfflat before cand/a371-9), and nothing here can tell. GIN, GiST, SP-GiST and BRIN indexes aren't looked at
 -- either, and needn't be for that: their scans read the table's rows. Nor are the indexes of temporary and of TOAST tables.
+SET search_path = pg_catalog, pg_temp;
 WITH RECURSIVE objects(kind, name, rel, owner, acl, whole) AS (
   SELECT CASE relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, oid::regclass::text, NULL::text, relowner, relacl, NULL::aclitem[] FROM pg_class WHERE relkind NOT IN ('i', 'I', 't', 'c')
   UNION ALL SELECT 'COLUMN', format('%s (%I)', attrelid::regclass, attname), attrelid::regclass::text, relowner, attacl, relacl FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE attacl IS NOT NULL
@@ -88,22 +95,41 @@ WITH RECURSIVE objects(kind, name, rel, owner, acl, whole) AS (
   SELECT kind, name, privilege_type, grantee FROM options WHERE grantor = owner
   UNION
   SELECT o.kind, o.name, o.privilege_type, o.grantee FROM based b JOIN options o USING (kind, name, privilege_type) WHERE o.grantor = b.who
-), loose AS (
-  SELECT kind, name, rel, owner, grantor, CASE grantee WHEN 0 THEN 'PUBLIC' ELSE grantee::regrole::text END AS grantee, string_agg(privilege_type, ', ' ORDER BY privilege_type) AS list,
-         string_agg(privilege_type || CASE kind WHEN 'COLUMN' THEN substr(name, length(rel) + 1) ELSE '' END, ', ' ORDER BY privilege_type) AS what,
-         CASE kind WHEN 'COLUMN' THEN 'TABLE ' || rel ELSE kind || ' ' || name END AS object,
-         CASE kind WHEN 'COLUMN' THEN 'TABLE ' || rel WHEN 'FOREIGN SERVER' THEN 'SERVER ' || name ELSE kind || ' ' || name END AS altered,
-         EXISTS (SELECT FROM options o WHERE (o.kind, o.name, o.grantee) = (r.kind, r.name, r.grantor) AND o.privilege_type = min(r.privilege_type)) AS may
+), loose AS MATERIALIZED (
+  SELECT r.*, EXISTS (SELECT FROM options o WHERE (o.kind, o.name, o.privilege_type, o.grantee) = (r.kind, r.name, r.privilege_type, r.grantor)) AS may
   FROM rights r
   WHERE grantor <> owner AND NOT EXISTS (SELECT FROM based b WHERE (b.kind, b.name, b.privilege_type, b.who) = (r.kind, r.name, r.privilege_type, r.grantor))
-  GROUP BY kind, name, rel, owner, grantor, grantee,
-           (SELECT count(*) > 0 FROM options o WHERE (o.kind, o.name, o.grantee, o.privilege_type) = (r.kind, r.name, r.grantor, r.privilege_type)))
+), resting(kind, name, privilege_type, who, on_who) AS (
+  -- (Whose grants fall when `on_who` loses the option: a REVOKE .. CASCADE takes them along.)
+  SELECT kind, name, privilege_type, grantee, grantee FROM loose WHERE is_grantable
+  UNION
+  SELECT l.kind, l.name, l.privilege_type, l.grantee, r.on_who FROM resting r JOIN loose l USING (kind, name, privilege_type) WHERE l.is_grantable AND l.grantor = r.who
+), takes AS (
+  SELECT a.kind, a.name, a.privilege_type, a.grantor, a.grantee, b.grantor AS of_grantor, b.grantee AS of_grantee
+  FROM loose a JOIN resting r ON (r.kind, r.name, r.privilege_type, r.on_who) = (a.kind, a.name, a.privilege_type, a.grantee) AND a.is_grantable
+    JOIN loose b ON (b.kind, b.name, b.privilege_type, b.grantor) = (r.kind, r.name, r.privilege_type, r.who)
+), listed AS (
+  -- (Of a ring, whose every grant takes all the others, one.)
+  SELECT l.*, (SELECT count(*) FROM takes t WHERE (t.kind, t.name, t.privilege_type, t.grantor, t.grantee) = (l.kind, l.name, l.privilege_type, l.grantor, l.grantee) AND (t.of_grantor, t.of_grantee) <> (l.grantor, l.grantee)) AS more
+  FROM loose l
+  WHERE NOT EXISTS (SELECT FROM takes t WHERE (t.kind, t.name, t.privilege_type, t.of_grantor, t.of_grantee) = (l.kind, l.name, l.privilege_type, l.grantor, l.grantee)
+    AND ((t.grantor, t.grantee) < (l.grantor, l.grantee)
+         OR (t.grantor, t.grantee) <> (l.grantor, l.grantee) AND NOT EXISTS (SELECT FROM takes u WHERE (u.kind, u.name, u.privilege_type, u.grantor, u.grantee, u.of_grantor, u.of_grantee) = (l.kind, l.name, l.privilege_type, l.grantor, l.grantee, t.grantor, t.grantee))))
+), told AS (
+  SELECT kind, name, owner, grantor, may, max(more) AS more, CASE grantee WHEN 0 THEN 'PUBLIC' ELSE grantee::regrole::text END AS grantee, string_agg(privilege_type, ', ' ORDER BY privilege_type) AS list,
+         string_agg(privilege_type || CASE kind WHEN 'COLUMN' THEN substr(name, length(rel) + 1) ELSE '' END, ', ' ORDER BY privilege_type) AS what,
+         CASE kind WHEN 'COLUMN' THEN 'TABLE ' || rel ELSE kind || ' ' || name END AS object,
+         CASE kind WHEN 'COLUMN' THEN 'TABLE ' || rel WHEN 'FOREIGN SERVER' THEN 'SERVER ' || name ELSE kind || ' ' || name END AS altered
+  FROM listed GROUP BY kind, name, rel, owner, grantor, listed.grantee, may)
 SELECT 'rights' AS found, NULL::regclass AS table, NULL::text AS column,
-       format('%s on %s %s for %s, granted by %s: ', list, kind, name, grantee, grantor::regrole) ||
+       format('%s on %s %s for %s, granted by %s%s: ', list, kind, name, grantee, grantor::regrole, CASE WHEN more > 0 THEN format(' (with it go %s more)', more) END) ||
        CASE WHEN may THEN format('SET ROLE %s; REVOKE %s ON %s FROM %s CASCADE; RESET ROLE;', grantor::regrole, what, object, grantee)
             ELSE format('ALTER %1$s OWNER TO %2$s; ALTER %1$s OWNER TO %3$s; REVOKE %4$s ON %5$s FROM %6$s CASCADE;', altered, grantor::regrole, owner::regrole, what, object, grantee) END AS detail
-FROM loose
+FROM told
 ORDER BY 4;
+\if :{?rights}
+  \quit
+\endif
 SELECT 'twice' AS found, attrelid::regclass AS table, quote_ident(attname) AS column,
        'positions ' || string_agg(attnum::text, ', ' ORDER BY attnum) AS detail
 FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid

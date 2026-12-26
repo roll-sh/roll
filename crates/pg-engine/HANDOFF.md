@@ -49582,12 +49582,14 @@ the stored entries instead. Test `tests/index_functions.rs`.
 themselves, or in a ring (bob to car to bob): the owner's REVOKE .. CASCADE then left both reading. `acl_update` refuses it as 18.6 does (0LP01,
 `check_circularity`; for a column only its own list counts, not the table's option). `recursive_revoke` counts options held through a membership, as
 18.6, but not those that come back to the grantee in a ring of direct grants. **Not as 18.6, on purpose**: two who each have the option from the owner may
-grant it to each other (there and here); after the owner's REVOKE .. CASCADE from both, 18.6 leaves both the right for good, here it is gone. `grants_stand` follows rights to the owner too (two sessions' REVOKEs can leave a ring). A database's
+grant it to each other (there and here); after the owner's REVOKE .. CASCADE from both, 18.6 leaves both the right for good, here it is gone (and the
+REVOKE without CASCADE is 2BP01). A ring that lost its last grant by the owner before this build isn't reached by a REVOKE of theirs: tools/damaged-tables.sql
+finds it and says what ends it. As in 18.6: a column's right granted by the TABLE's option stays when that goes (the tool lists it). `grants_stand` follows rights to the owner too (two sessions' REVOKEs can leave a ring). A database's
 owner is in the shared catalog only once set, so `DatabaseAttrs::first_owner` keeps whose it was; `SharedCatalog::given_away` does for databases and
 tablespaces what catmerge's does, for the transactions of other databases. **A new class with an owner and an ACL needs its row in `Catalog::acl_owner`**
 (and, shared, in `SharedCatalog::owners_of`). A REVOKE on a relation goes on to every column (`grant_columns`), with 18.6's warnings and its 42501 on a
 sequence. Tests: sql/a364_grant_circularity.sql, ddl_merge.rs. OPEN: ALTER TABLESPACE pg_default OWNER TO does nothing; relacl stays NULL after a REVOKE
-that takes nothing (18.6 writes the default out); DROP OWNED also takes rights others than the owner gave (18.6 leaves them); a commit of a GRANT takes 85 ms
+that takes nothing (18.6 writes the default out); DROP OWNED also takes rights others than the owner gave (18.6 leaves them; decided: ours stays); a commit of a GRANT takes 85 ms
 with 3,000 objects that have ACLs.
 
 **Owner and rights of an object don't merge apart** (a364-69, 2026-12-26). An ACL says who granted. Two transactions' catalogs were merged item by
