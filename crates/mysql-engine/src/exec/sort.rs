@@ -21,7 +21,7 @@ pub fn compare(a: &[Value], b: &[Value], by: &[Order]) -> Ordering {
 }
 
 /// Many are sorted where they hold up nobody.
-pub async fn sorted<T: Send + 'static>(mut rows: Vec<T>, by: &[Order], compare: fn(&T, &T, &[Order]) -> Ordering) -> Result<Vec<T>> {
+async fn sorted<T: Send + 'static>(mut rows: Vec<T>, by: &[Order], compare: fn(&T, &T, &[Order]) -> Ordering) -> Result<Vec<T>> {
     if rows.len() <= 8 * BATCH {
         rows.sort_by(|a, b| compare(a, b, by));
         return Ok(rows);
@@ -110,16 +110,21 @@ pub enum Sorted {
 
 impl Sorted {
     pub async fn batch(&mut self, by: &[Order]) -> Result<Option<Vec<Row>>> {
+        Ok(self.pairs(by).await?.map(|rows| rows.into_iter().map(|(_, r)| r).collect()))
+    }
+
+    /// The next rows with their keys.
+    pub async fn pairs(&mut self, by: &[Order]) -> Result<Option<Vec<(Row, Row)>>> {
         let mut out = Vec::new();
         match self {
-            Sorted::Here(rows, _) => out.extend(rows.by_ref().take(BATCH).map(|(_, r)| r)),
+            Sorted::Here(rows, _) => out.extend(rows.by_ref().take(BATCH)),
             Sorted::Merge(m, left) => {
                 let mut bytes = 0;
                 while out.len() < BATCH && bytes < super::BATCH_BYTES && *left > 0 {
-                    let Some((_, row)) = m.next(by).await? else { break };
+                    let Some((key, row)) = m.next(by).await? else { break };
                     *left -= 1;
                     bytes += row_size(&row);
-                    out.push(row);
+                    out.push((key, row));
                 }
             }
         }

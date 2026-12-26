@@ -750,7 +750,7 @@ async fn indexes_of_expressions_are_used_and_seen_as_written() {
         ("ALTER TABLE f MODIFY a BIGINT", "ok 198"),
         ("SELECT id FROM f WHERE a + 1 = 9001", "1"),
         ("ALTER TABLE f ADD e INT DEFAULT 4, ADD KEY ((e + a), id)", "ok 0"),
-        ("SELECT id FROM f WHERE e + a = 11", "2"),
+        ("SELECT id FROM f WHERE e + a = 11 ORDER BY id", "2\n7"),
         ("SELECT e, id FROM f WHERE id = 2", "4|2"),
         ("ALTER TABLE f DROP KEY f1, DROP KEY f3, DROP KEY functional_index, DROP COLUMN a", "ok 0"),
         ("SELECT * FROM f WHERE id = 2", "2|q|2024-06-05 10:00:00|NULL|4"),
@@ -762,5 +762,63 @@ async fn indexes_of_expressions_are_used_and_seen_as_written() {
     // By the index: the key is in the plan.
     for (q, key) in [("lower(b) = 'r50'", "f2"), ("DATE(d) = '2024-05-05'", "f4"), ("CAST(j->>'$.k' AS CHAR(9)) = 'x'", "f5")] {
         assert!(c.run(&format!("EXPLAIN SELECT * FROM f WHERE {q}")).await.contains(&format!("|{key}|")), "{q}");
+    }
+}
+
+/// What 8.4.13 answers.
+#[tokio::test]
+async fn texts_that_do_not_mix_are_refused() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE m (n INT, l VARCHAR(9) CHARACTER SET latin1, u VARCHAR(9), g VARCHAR(9) COLLATE utf8mb4_general_ci); INSERT INTO m VALUES (1, 'a', 'b', 'c')").await;
+    let latin = "Illegal mix of collations (latin1_swedish_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,COERCIBLE) for operation";
+    for (q, is) in [
+        ("SELECT CASE WHEN n THEN l ELSE 'abc' END FROM m", "a".to_string()),
+        ("SELECT CASE WHEN n THEN l ELSE 'é' END FROM m", "a".into()),
+        ("SELECT CASE WHEN n THEN l ELSE '漢' END FROM m", format!("1267 {latin} 'case'")),
+        ("SELECT l = '漢' FROM m", format!("1267 {latin} '='")),
+        ("SELECT l = CONCAT(n, 'x') FROM m", "0".into()),
+        ("SELECT CONCAT(u, g) x FROM m UNION SELECT 1", "1271 Illegal mix of collations for operation 'UNION'".into()),
+        ("SELECT COUNT(*) FROM m ORDER BY u", "1".into()),
+        ("SELECT COUNT(*) FROM m ORDER BY zz", "1054 Unknown column 'zz' in 'order clause'".into()),
+    ] {
+        assert_eq!(c.run(q).await, is, "{q}");
+    }
+}
+
+/// A long list is looked up: with NULL in it, with texts of a collation, and with values that aren't alike.
+#[tokio::test]
+async fn long_lists_find_what_short_ones_do() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE l (id INT PRIMARY KEY, n INT, s VARCHAR(9), d DATE); INSERT INTO l VALUES (1, 5, 'Ab', '2024-01-02'), (2, 6, 'x', '2024-01-03'), (3, NULL, NULL, NULL), (4, 70, 'y', '2024-02-01')").await;
+    let many = (100..120).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+    for (on, is) in [
+        (format!("n IN (5, {many})"), "1"),
+        (format!("n IN (5, NULL, {many})"), "1"),
+        (format!("n NOT IN (5, {many})"), "2\n4"),
+        (format!("n NOT IN (5, NULL, {many})"), ""),
+        (format!("n IN ('5', 6.0, {many})"), "1\n2"),
+        (format!("s IN ('ab', 'X', '{}')", many.replace(", ", "', '")), "1\n2"),
+        (format!("d IN ('2024-01-03', '2024-02-01', '{}')", (10..28).map(|d| format!("2023-01-{d}")).collect::<Vec<_>>().join("', '")), "2\n4"),
+        (format!("n + 1 IN (6, {many})"), "1"),
+    ] {
+        assert_eq!(c.run(&format!("SELECT id FROM l WHERE {on} ORDER BY id")).await, is, "{on}");
+    }
+}
+
+/// Many rows in many partitions, and many in one: what doesn't fit in memory is on disk.
+#[tokio::test]
+async fn windows_over_more_rows_than_fit_in_memory() {
+    let s = Server::with(|o| o.statement_memory = 64 << 10).await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE w (id INT PRIMARY KEY, g INT, v INT)").await;
+    c.run("INSERT INTO w WITH RECURSIVE r AS (SELECT 1 n UNION ALL SELECT n + 1 FROM r WHERE n < 900) SELECT n, n % 7, 1000 - n FROM r").await;
+    c.run("INSERT INTO w SELECT id + 900, g, v FROM w; INSERT INTO w SELECT id + 1800, g, v FROM w").await;
+    for (q, is) in [
+        ("SELECT SUM(r), MAX(r), SUM(s) FROM (SELECT ROW_NUMBER() OVER (PARTITION BY g ORDER BY v, id) r, SUM(1) OVER (PARTITION BY g ORDER BY id) s FROM w) q", "927528|516|927528"),
+        ("SELECT id, r, l FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY v DESC, id DESC) r, LAG(id) OVER (ORDER BY id) l FROM w) q WHERE r < 4 ORDER BY r", "2701|1|2700\n1801|2|1800\n901|3|900"),
+    ] {
+        assert_eq!(c.run(q).await, is, "{q}");
     }
 }

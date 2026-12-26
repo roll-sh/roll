@@ -287,7 +287,11 @@ impl Binder<'_> {
             let at = match position(&o.expr, width, "order clause")? {
                 Some(at) => at,
                 None => {
-                    let e = self.during("order clause", phase, |b| b.expr(&o.expr)).map_err(|e| nth(e, n + 1, "ORDER BY"))?;
+                    let e = match self.during("order clause", phase, |b| b.expr(&o.expr)) {
+                        // The one row of aggregates without GROUP BY is in order whatever is asked.
+                        Err(Fail::Error(e)) if e.code == 1140 && s.group_by.is_empty() => continue,
+                        e => e.map_err(|e| nth(e, n + 1, "ORDER BY"))?,
+                    };
                     exprs.iter().position(|x| *x == e).unwrap_or_else(|| {
                         exprs.push(e);
                         exprs.len() - 1
@@ -943,7 +947,7 @@ fn one_shape(arms: &mut Vec<Query>, types: Typing) -> Result<Vec<Output>, Error>
         c.strength = its.iter().map(|e| e.strength).min().unwrap_or(c.strength);
         let one = |e: &Expr| (e.ty.collation, e.strength);
         let mixed = texts().map(one).map(Some).reduce(|a, b| mix(a?, b?, "UNION").ok().filter(|m| m.1 != Coercibility::None));
-        if mixed == Some(None) {
+        if mixed.is_some_and(|m| m.is_none_or(|m| m.1 == Coercibility::None)) {
             return Err(Error::new(1271, "Illegal mix of collations for operation 'UNION'"));
         }
         c.nullable = arms.iter().any(|a| a.columns[n].nullable);

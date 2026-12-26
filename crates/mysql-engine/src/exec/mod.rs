@@ -401,14 +401,14 @@ impl Cursor {
             }
             Op::Window { input, windows } => {
                 let mut input = self.input(input);
-                let (mut rows, mut charge) = (Vec::new(), cx.charge());
+                let mut rows = List::new(&cx.budget);
                 while let Some(batch) = input.next(cx, block).await? {
-                    for r in &batch {
-                        charge.row(r)?;
+                    for r in batch {
+                        rows.push(r).await?;
                     }
-                    rows.extend(batch);
                 }
-                ready(window::run(windows, rows, cx, block).await?, Some(charge))
+                let rows = window::run(windows, rows.finish().await?, cx, block).await?;
+                Ok(State::Placed(Reader::new(rows), 0))
             }
             Op::Distinct { input, .. } => Ok(State::Distinct(Some(self.input(input)), Box::new(Dedup::new(&cx.budget)))),
             Op::Sort { input, by, top } => {

@@ -47,6 +47,16 @@ pub fn charset(name: &str) -> Result<Charset> {
     Charset::by_name(name)
 }
 
+/// A constant that can't be written in the character set of what it is put beside.
+fn lost(e: &Expr, c: Collation) -> bool {
+    match &e.kind {
+        ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !b.is_ascii() && e.ty.charset() != c.charset() && !e.ty.is_binary() && c != Collation::BINARY => {
+            e.ty.charset().convert(b, c.charset()).1
+        }
+        _ => false,
+    }
+}
+
 /// Texts can be joined so (the result has no collation of its own), and not compared: 1267 of two, 1270
 /// of three, 1271 of more.
 fn clash(texts: &[(Collation, Coercibility)], what: &str) -> Error {
@@ -126,6 +136,9 @@ impl Typing<'_> {
                     _ => return Err(clash(&texts, what)),
                 },
             });
+        }
+        if let Some((c, _)) = found && all.iter().any(|e| lost(e, c)) {
+            return Err(clash(&texts, what));
         }
         Ok(found.map_or(self.env.collation, |c| c.0))
     }
@@ -245,6 +258,7 @@ impl Typing<'_> {
     pub fn unify<'e>(self, all: impl Iterator<Item = &'e Expr>, what: &str) -> Result<Type> {
         let mut types = Vec::new();
         let mut collation: Option<(Collation, Coercibility)> = None;
+        let mut texts = Vec::new();
         for e in all {
             if e.ty.is_string() || matches!(e.ty.kind, Kind::Enum | Kind::Set) {
                 let its = (e.ty.collation, e.strength);
@@ -252,8 +266,12 @@ impl Typing<'_> {
                     None => its,
                     Some(c) => mix(c, its, what)?,
                 });
+                texts.push((its, e));
             }
             types.push(&e.ty);
+        }
+        if let Some((c, _)) = collation && texts.iter().any(|(_, e)| lost(e, c)) {
+            return Err(clash(&texts.iter().map(|t| t.0).collect::<Vec<_>>(), what));
         }
         compare::unify(types, collation.map_or(self.env.collation, |c| c.0)).ok_or_else(|| Error::unsupported("an expression without a type"))
     }

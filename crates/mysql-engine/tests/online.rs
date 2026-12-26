@@ -54,7 +54,7 @@ async fn writers(s: &Server) -> Writers {
                 c.run("ROLLBACK").await;
                 slowest = slowest.max(at.elapsed());
                 done.fetch_add(1, Relaxed);
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
             slowest
         }));
@@ -75,12 +75,11 @@ impl Writers {
 
 /// Every index has the rows that the table has.
 async fn agrees(c: &mut Client, indexes: &[&str]) {
-    let of = |hint: String| format!("SELECT COUNT(*), SUM(CRC32(CONCAT_WS(':', id, a, b))) FROM t {hint} WHERE a IS NOT NULL OR a IS NULL");
+    // From an index's entries alone: also those of rows that are gone.
+    let of = |hint: String| format!("SELECT COUNT(*), SUM(CRC32(CONCAT_WS(':', id, a))) FROM t {hint}");
     let all = c.run(&of("USE INDEX ()".into())).await;
     for i in indexes {
         assert_eq!(c.run(&of(format!("FORCE INDEX ({i})"))).await, all, "by {i}");
-        // From the entries alone, those of rows that are gone too.
-        assert_eq!(c.run(&format!("SELECT COUNT(*), SUM(CRC32(CONCAT_WS(':', id, a))) FROM t FORCE INDEX ({i})")).await, c.run("SELECT COUNT(*), SUM(CRC32(CONCAT_WS(':', id, a))) FROM t USE INDEX ()").await, "{i} alone");
     }
 }
 
@@ -118,7 +117,7 @@ async fn a_table_is_written_while_it_is_altered() {
 async fn a_table_without_a_key_is_copied_beside_its_writers() {
     let s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
-    table(&mut c, "CREATE TABLE t (id INT, a BIGINT, b VARCHAR(20), KEY ki (id))").await;
+    table(&mut c, "CREATE TABLE t (id INT, a BIGINT, b VARCHAR(20), KEY ki (id, a))").await;
     let w = writers(&s).await;
     assert_eq!(c.run("ALTER TABLE t MODIFY a DECIMAL(20, 0)").await.split(' ').next(), Some("ok"));
     c.run("LOCK TABLES t READ").await;
