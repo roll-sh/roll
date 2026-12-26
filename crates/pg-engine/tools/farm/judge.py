@@ -421,7 +421,7 @@ def one(d, w, end):
         return dict(again=None)
     if "sessions" in d:
         return sessions(d, builds["checked"], builds["plain"], end) or dict(again=[])
-    if a in ("unique", "writers", "indexes") or d["bucket"] == "ddl":
+    if a in ("unique", "writers", "indexes", "rebuilds") or d["bucket"] == "ddl":
         return dict(again=None)
     pg, sides, again, first = Side(PG, f"j{w}"), {}, [], None
     try:
