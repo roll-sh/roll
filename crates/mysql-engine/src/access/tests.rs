@@ -163,7 +163,7 @@ async fn users_and_privileges_are_the_servers() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access");
     let mut plays = vec![];
     for name in [
-        "grants", "users", "roles", "columns", "partial", "meta", "denied", "more", "names", "siblings", "temporary", "triggers", "functions", "hidden", "definers", "givers", "patterns",
+        "grants", "users", "roles", "columns", "partial", "meta", "denied", "more", "names", "siblings", "temporary", "triggers", "functions", "hidden", "definers", "definitions", "givers", "patterns", "rv2_same", "rv2_triggers", "rv2_more",
     ] {
         let text = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap();
         plays.push(tokio::spawn(async move { play(name, &text).await }));

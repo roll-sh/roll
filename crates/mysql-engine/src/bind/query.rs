@@ -500,7 +500,7 @@ impl Binder<'_> {
             match &e.kind {
                 // A program's variable: less than none is all of them.
                 ast::ExprKind::Column(name) if self.settings.locals.is_some() => {
-                    let local = self.settings.locals.map(|f| f.value(name)).transpose()?.flatten();
+                    let local = self.local(name)?;
                     let n = match local {
                         Some((Value::Int(n), _)) => u64::try_from(n).unwrap_or(u64::MAX),
                         Some((Value::UInt(n), _)) => n,

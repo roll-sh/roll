@@ -159,9 +159,6 @@ pub fn auto_increment_option(list: &[TableOption]) -> Option<u64> {
 
 /// An expression as the server keeps it: columns by name alone, strings with their character set.
 pub fn kept(e: &ast::Expr, condition: bool) -> Result<String> {
-    if crate::walk::any(e, &mut |e| matches!(e.kind, ast::ExprKind::Subquery(_) | ast::ExprKind::Exists(_) | ast::ExprKind::InQuery { .. } | ast::ExprKind::Quantified { .. })) {
-        return Err(Error::unsupported("a subquery in a table's definition"));
-    }
     let mut e = e.clone();
     if condition { mysql_parser::view::condition(&mut e) } else { mysql_parser::view::value(&mut e) }
     Ok(print::expr(&e, Style { charset: Some("utf8mb4"), ..Style::default() }))
