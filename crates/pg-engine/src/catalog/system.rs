@@ -7603,49 +7603,68 @@ fn fk_eq_ops(
 ) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
     let ix = cat.indexes.get(&index)?;
     let pk = cat.tables.get(&ref_table)?;
-    let method = access_method_oid(&ix.method);
     let mut out = (Vec::new(), Vec::new(), Vec::new());
     for (i, (fc, pc)) in columns.iter().zip(ref_columns).enumerate() {
-        let k = ix.columns.iter().position(|c| matches!(c.key, IndexKey::Column(x) if x == *pc))?;
-        let pty = &pk.columns.get(*pc)?.ty;
-        let opclass = match ix.columns[k].opclass {
-            0 => cat.default_opclass(method, pty),
-            c => c,
-        };
-        let class = cat.opclass_info(opclass)?;
-        let overlaps = period && i + 1 == columns.len();
-        // (GistTranslateCompareType: btree_gist's classes use the btree numbers, ranges'
-        // RTEqualStrategyNumber / RTOverlapStrategyNumber.)
-        let member = |l: u32, r: u32| -> u32 {
-            let strategies: &[i16] = match (method, overlaps) {
-                (403, _) => &[3],
-                (_, true) => &[3],
-                (_, false) => &[3, 18],
-            };
-            let want = if overlaps { "&&" } else { "=" };
-            strategies
-                .iter()
-                .map(|s| cat.opfamily_member(class.family, l, r, *s))
-                .find(|op| {
-                    let name = || match crate::sql::func::operator_by_oid(*op) {
-                        Some(o) => o.name == want,
-                        None => cat.operators.get(op).is_some_and(|o| o.name == want),
-                    };
-                    *op != 0 && (method == 403 || name())
-                })
-                .unwrap_or(0)
-        };
-        let fty = type_oid(cat, &t.columns.get(*fc)?.ty);
-        let pp = member(class.intype, class.intype);
-        let (mut pf, mut ff) = (member(class.intype, fty), member(fty, fty));
-        if pf == 0 || ff == 0 {
-            (pf, ff) = (pp, pp);
-        }
+        let (pty, fty) = (&pk.columns.get(*pc)?.ty, &t.columns.get(*fc)?.ty);
+        let k = fk_key_ops(cat, ix, *pc, pty, fty, period && i + 1 == columns.len())?;
+        // (One made by a build that took more types: by the key's own operator.)
+        let (pf, ff) = k.across.or(k.cast.then_some((k.pp, k.pp))).unwrap_or((k.pp, k.pp));
         out.0.push(pf);
-        out.1.push(pp);
+        out.1.push(k.pp);
         out.2.push(ff);
     }
     Some(out)
+}
+
+/// What ATAddForeignKeyConstraint finds for one column pair of a foreign key.
+pub struct FkKeyOps {
+    /// PK = PK.
+    pub pp: u32,
+    /// PK = FK and FK = FK, of the referenced index's operator family.
+    pub across: Option<(u32, u32)>,
+    /// The FK's type goes to the operator class's by an implicit cast: PK = PK serves all three.
+    pub cast: bool,
+}
+
+/// `FkKeyOps` of referenced column `pc`, of type `pty`, in index `ix`, and a referencing column of type
+/// `fty`; `overlaps`: a PERIOD key's last pair. None: the index has no class for the column.
+pub fn fk_key_ops(cat: &Catalog, ix: &super::Index, pc: usize, pty: &DataType, fty: &DataType, overlaps: bool) -> Option<FkKeyOps> {
+    let method = access_method_oid(&ix.method);
+    let k = ix.columns.iter().position(|c| matches!(c.key, IndexKey::Column(x) if x == pc))?;
+    let opclass = match ix.columns[k].opclass {
+        0 => cat.default_opclass(method, pty),
+        c => c,
+    };
+    let class = cat.opclass_info(opclass)?;
+    // (GistTranslateCompareType: btree_gist's classes use the btree numbers, ranges'
+    // RTEqualStrategyNumber / RTOverlapStrategyNumber.)
+    let member = |l: u32, r: u32| -> u32 {
+        let strategies: &[i16] = match (method, overlaps) {
+            (403, _) => &[3],
+            (_, true) => &[3],
+            (_, false) => &[3, 18],
+        };
+        let want = if overlaps { "&&" } else { "=" };
+        strategies
+            .iter()
+            .map(|s| cat.opfamily_member(class.family, l, r, *s))
+            .find(|op| {
+                let name = || match crate::sql::func::operator_by_oid(*op) {
+                    Some(o) => o.name == want,
+                    None => cat.operators.get(op).is_some_and(|o| o.name == want),
+                };
+                *op != 0 && (method == 403 || name())
+            })
+            .unwrap_or(0)
+    };
+    let foid = type_oid(cat, fty);
+    let (pf, ff) = (member(class.intype, foid), member(foid, foid));
+    // (can_coerce_type of both to a polymorphic input type: they have to be of one type.)
+    let cast = fty.same_base(pty)
+        || DataType::from_oid(class.intype)
+            .or_else(|| cat.user_data_type(class.intype))
+            .is_some_and(|to| !to.is_polymorphic() && crate::sql::func::can_coerce(fty, &to));
+    Some(FkKeyOps { pp: member(class.intype, class.intype), across: (pf != 0 && ff != 0).then_some((pf, ff)), cast })
 }
 
 /// The operators of an exclusion constraint over index `ix` (pg_operator oids).
@@ -7746,6 +7765,15 @@ pub fn builtin_proc_sigs() -> &'static [ProcSig] {
                 }
             })
             .collect()
+    })
+}
+
+/// The language (its oid) and the source of built-in function `oid`.
+pub fn builtin_language(oid: u32) -> Option<(u32, String)> {
+    let own = oid.to_string();
+    include_str!("pg_proc.tsv").lines().find_map(|line| {
+        let f: Vec<&str> = line.split('\t').collect();
+        (f[0] == own).then(|| Some((f.get(3)?.parse().ok()?, f.get(24)?.to_string())))?
     })
 }
 

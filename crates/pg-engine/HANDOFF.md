@@ -50411,3 +50411,9 @@ what was refused).
 **A range type's own SUBTYPE_DIFF** (a369-0r, 2026-12-27). `RangeDef::subdiff_fn` keeps the function's oid (`subdiff_function`): ANALYZE runs that one and
 pg_range shows it. A type made before has a name only: a function of the type's owner or a superuser is taken for it if no second one could be meant, else
 its length statistics are made without one, as for a type that has none. Golden `a369_range_subdiff`. A function is never to be found by its name alone.
+**Small differences** (a370-18, 2026-12-27). Found by comparing 66 pairs of key types, 34 key types and the functions pg_proc lists:
+- Foreign keys: `system::fk_key_ops` finds pfeqop, ppeqop and ffeqop and what can't be a key, as ATAddForeignKeyConstraint does ("char" to text, name to char(n), text to regclass and varchar[] to text[] were taken, inet to cidr refused). Golden `a370_fk_type_pairs`.
+- The functions pg_type.typmodin and pg_language.lanvalidator name can be called. pg_nextoid isn't there. Golden `a370_typmod_functions`.
+- A key's values in a DETAIL are written by the operator class's input type, as BuildIndexValueDescription does: a regclass as its number, a cidr as an inet (`dml::shown_key_type`). Golden `a370_key_details`.
+- SET CONSTRAINTS runs in functions, DO blocks and procedures (it was "not supported yet"). Golden `a370_set_constraints`.
+Open: an index by oid_ops on an integer column (18.6 takes it: int4 is binary coercible to oid). At COMMIT ours fires the deferred triggers, then checks the deferred keys; 18.6 goes row by row, seen by a trigger's NOTICE before the error only.
