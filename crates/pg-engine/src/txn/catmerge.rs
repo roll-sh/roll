@@ -977,7 +977,7 @@ fn whole(oid: u32, sides: [&Catalog; 2], out: &Catalog) -> Result<()> {
                 out.indexes.get(index).is_some_and(|i| i.table == oid)
             }
             ConstraintKind::NotNull { column } => live(*column),
-            ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } => {
+            ConstraintKind::ForeignKey { columns, ref_table, ref_columns, index, .. } => {
                 // (Of the types they have on a side that has the constraint.)
                 let made = was.iter().zip(sides).find_map(|(w, s)| {
                     let w = w.as_ref().filter(|w| w.constraints.iter().any(|x| x.oid == k.oid && x.kind == k.kind))?;
@@ -993,7 +993,7 @@ fn whole(oid: u32, sides: [&Catalog; 2], out: &Catalog) -> Result<()> {
                     let mut to_keys: Vec<Option<usize>> = ref_columns.iter().map(|c| Some(*c)).collect();
                     to_keys.sort_unstable();
                     (k.period.is_some()
-                        || now.indexes.iter().chain(&now.pkey_index).filter_map(|x| out.indexes.get(x)).any(|i| i.unique && i.predicate.is_none() && keys(i) == to_keys))
+                        || now.indexes.iter().chain(&now.pkey_index).filter_map(|x| out.indexes.get(x)).any(|i| i.unique && i.predicate.is_none() && keys(i) == to_keys && (*index == 0 || i.first_oid() == *index)))
                         && columns.len() == ref_columns.len()
                         && columns.iter().all(|&c| live(c) && from.columns.get(c).is_some_and(|w| w.ty == t.columns[c].ty))
                         && ref_columns.iter().all(|&c| {

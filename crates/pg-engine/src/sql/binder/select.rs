@@ -858,6 +858,11 @@ impl Binder<'_, '_> {
         if let Some(e) = deferred {
             return Err(e);
         }
+        if !s.all {
+            for (i, c) in cols.iter().enumerate() {
+                require_equality(&self.cat, &c.ty, llocs.get(i).copied().unwrap_or(-1))?;
+            }
+        }
         // A recursive UNION (not ALL) is done by hashing (generate_recursion_path).
         // (makeSortGroupClauseForSetOp with require_hash: an anonymous record, or an array
         // of them, is taken to hash; it fails at execution if a field doesn't.)
@@ -869,7 +874,7 @@ impl Binder<'_, '_> {
         let hashes = |t: &DataType| {
             anon(t)
                 || matches!(t, DataType::Array(e) if anon(e))
-                || self.cat.type_hashable(t)
+                || self.cat.groups_by_hash(t)
         };
         if !s.all && cols.iter().any(|c| !hashes(&c.ty)) {
             return Err(Error::new(
@@ -878,6 +883,22 @@ impl Binder<'_, '_> {
             )
             .detail("All column datatypes must be hashable."));
         }
+        let base = match s.all {
+            true => base,
+            false => {
+                let base = self.typed_rows(base, &cols.iter().map(|c| c.ty.clone()).collect::<Vec<_>>());
+                match cols.iter().map(|c| self.nondeterministic(c)).collect::<Vec<_>>() {
+                    n if self.deparse || n.iter().all(Option::is_none) => base,
+                    n => {
+                        let col = |(i, (c, n)): (usize, (&OutCol, Option<String>))| match n {
+                            Some(n) => Expr::Collate(Box::new(Expr::Col(i, c.ty.clone())), n, super::IMPLICIT_COLLATE),
+                            None => Expr::Col(i, c.ty.clone()),
+                        };
+                        Plan::Project { input: Arc::new(base), exprs: cols.iter().zip(n).enumerate().map(col).collect() }
+                    }
+                }
+            }
+        };
         if aux_cols == 0 {
             let rec = Plan::Project {
                 input: Arc::new(rec),
@@ -1095,7 +1116,7 @@ impl Binder<'_, '_> {
                 ),
             };
             let ty = to.ty();
-            require_equality(&ty, -1)?;
+            require_equality(&self.cat, &ty, -1)?;
             let ne = crate::sql::func::resolve_binop("<>", &ty, &ty)
                 .map_err(|e| with_pos(e, cycle.location))?
                 .def;
@@ -1201,6 +1222,27 @@ impl Binder<'_, '_> {
             copies: Vec::new(),
         };
         self.coerce_plan_types(plan, &mid, types)
+    }
+
+    /// The nondeterministic collation that output column `c`'s values are told apart by.
+    fn nondeterministic(&self, c: &OutCol) -> Option<String> {
+        match self.out_col_collation(c, &c.ty) {
+            super::Coll::Implicit(n) | super::Coll::Explicit(n, _) if c.ty.collatable() => {
+                crate::types::collation::by_name(&self.cat, &n).is_some_and(|k| !k.deterministic).then_some(n)
+            }
+            _ => None,
+        }
+    }
+
+    /// `plan`, whose rows are told apart by their columns' `types`, saying them: what reads a function's rows, or a WITH
+    /// query's, as they are says none, and char(n) values went by their trailing spaces.
+    fn typed_rows(&self, plan: Plan, types: &[DataType]) -> Plan {
+        let own = |t: &DataType| matches!(t, DataType::Bpchar(_)) || t.may_sort_by_class();
+        if self.deparse || !types.iter().any(own) || !crate::sql::paths::analyzejoins::row_types(&plan).contains(&DataType::Unknown) {
+            return plan;
+        }
+        let exprs = types.iter().enumerate().map(|(i, t)| Expr::Col(i, t.clone())).collect();
+        Plan::Project { input: Arc::new(plan), exprs }
     }
 
     // ── set operations ──
@@ -1353,7 +1395,7 @@ impl Binder<'_, '_> {
             }
             let locs = target_locations(&first.target_list, types.len());
             for (t, loc) in types.iter().zip(locs) {
-                require_equality(t, loc)?;
+                require_equality(&self.cat, t, loc)?;
             }
         }
         let same = |c: &OutCol, t: &DataType| matches!(c.ty, DataType::Unknown) || c.ty.same_base(t);
@@ -1364,7 +1406,7 @@ impl Binder<'_, '_> {
         let other = |cols: &[OutCol], below: &[bool], i: usize| set(below, i) || !same(&cols[i], &types[i]);
         let others = (0..types.len()).map(|i| other(&lcols, &lbelow.0, i) || other(&rcols, &rbelow.0, i)).collect();
         let barred = (0..types.len()).map(|i| set(&lbelow.1, i) || set(&rbelow.1, i)).collect();
-        let tree = Some(Arc::new(crate::sql::plan::SetTree { nested: false, others, barred }));
+        let tree = Some(Arc::new(crate::sql::plan::SetTree { nested: false, others, barred, types: types.clone() }));
         let lp = self.coerce_setop_leaf(lp, &lcols, &types, llevel)?;
         let rp = self.coerce_setop_leaf(rp, &rcols, &types, rlevel)?;
         // The output collations (select_common_collation): differing explicit ones are an
@@ -1455,19 +1497,7 @@ impl Binder<'_, '_> {
             }
         } else {
             // Columns under a nondeterministic collation compare by it.
-            let nondet: Vec<Option<String>> = (&cols as &Vec<OutCol>)
-                .iter()
-                .map(|c| match self.out_col_collation(c, &c.ty) {
-                    super::Coll::Implicit(n) | super::Coll::Explicit(n, _)
-                        if c.ty.collatable()
-                            && crate::types::collation::by_name(&self.cat, &n)
-                                .is_some_and(|k| !k.deterministic) =>
-                    {
-                        Some(n)
-                    }
-                    _ => None,
-                })
-                .collect();
+            let nondet: Vec<Option<String>> = (&cols as &Vec<OutCol>).iter().map(|c| self.nondeterministic(c)).collect();
             let (mut left, mut right) = (Arc::new(lp), Arc::new(rp));
             // generate_nonunion_paths: INTERSECT puts the input with fewer groups first.
             let turned = kind == SetOpKind::Intersect
@@ -2153,7 +2183,7 @@ impl Binder<'_, '_> {
                     b.resolve_output_ref(d, &targets, "DISTINCT ON")
                 })?;
                 once(&mut e);
-                require_equality(&e.ty(), ast::location(d)).map_err(|x| self.type_error(x, &e))?;
+                require_equality(&self.cat, &e.ty(), ast::location(d)).map_err(|x| self.type_error(x, &e))?;
                 distinct_on.push(e);
             }
         }
@@ -2201,7 +2231,7 @@ impl Binder<'_, '_> {
         if distinct_all {
             let locs = target_locations(&s.target_list, targets.len());
             for (t, loc) in targets.iter().zip(locs) {
-                require_equality(&t.expr.ty(), loc).map_err(|x| self.type_error(x, &t.expr))?;
+                require_equality(&self.cat, &t.expr.ty(), loc).map_err(|x| self.type_error(x, &t.expr))?;
             }
             if s.target_list.len() == targets.len() {
                 for (t, n) in targets.iter().zip(&s.target_list) {
@@ -2544,7 +2574,7 @@ impl Binder<'_, '_> {
             && !self.deparse
         {
             let sortable = |t: &DataType| self.cat.default_opclass(403, t) != 0;
-            let hashable = |t: &DataType| self.cat.type_hashable(t);
+            let hashable = |t: &DataType| self.cat.groups_by_hash(t);
             let ordered_aggs = st.aggs.iter().any(|a| a.distinct || !a.order_by.is_empty());
             for set in ss {
                 let tys: Vec<DataType> = set.iter().map(|&i| groups[i].ty()).collect();
@@ -3147,8 +3177,8 @@ impl Binder<'_, '_> {
             && nd_keys.iter().any(|k| {
                 matches!(k, Expr::Call(d, ..) if d.name == super::INDETERMINATE_HASH)
                     || (!self.deparse
-                        && k.ty().own_order()
-                        && crate::types::collation::for_type(&self.cat, &k.ty()).is_some_and(|c| !c.deterministic))
+                        && k.ty().may_sort_by_class()
+                        && crate::types::collation::for_sort(&self.cat, &k.ty()).is_some_and(|c| !c.deterministic))
             })
         {
             plan = Plan::Agg {
@@ -3164,8 +3194,9 @@ impl Binder<'_, '_> {
                 };
             }
         } else if distinct_all {
+            let types: Vec<DataType> = proj.iter().map(Expr::ty).collect();
             plan = Plan::Distinct {
-                input: Arc::new(plan),
+                input: Arc::new(self.typed_rows(plan, &types)),
                 on: None,
                 order: 0,
                 hashed: false,
@@ -3840,7 +3871,7 @@ impl Binder<'_, '_> {
             return Ok(out);
         }
         let e = self.group_expr(g, targets)?;
-        require_equality(&e.ty(), ast::location(g)).map_err(|x| self.type_error(x, &e))?;
+        require_equality(&self.cat, &e.ty(), ast::location(g)).map_err(|x| self.type_error(x, &e))?;
         let mut tgt = self.group_target(g, targets);
         // findTargetlistEntrySQL99: a key without columns is the first select-list item
         // written as it is (compared as written: folded, other expressions would look equal).
@@ -5821,6 +5852,13 @@ impl Binder<'_, '_> {
             && calls[0].ncols == 1
             && cols.len() == 1
             && !matches!(calls[0].ty, DataType::Row(_) | DataType::Record);
+        // (makeWholeRowVar: the whole row of one function's result of a named composite type is of that type.)
+        if let [c] = &calls[..]
+            && !rf.ordinality
+            && matches!(&c.ty, DataType::Row(rt) if rt.oid != 0)
+        {
+            rel.row_ty = Some(c.ty.clone());
+        }
         let results: Vec<(DataType, usize)> = calls.iter().map(|c| (c.ty.clone(), c.ncols)).collect();
         self.mark_rowtype_cols(&mut rel, &results);
         // eval_const_expressions over the function RTE's calls (the planner's: the query as
@@ -8550,8 +8588,8 @@ fn non_integer_constant(n: &Node, what: &str) -> Result<()> {
 }
 
 /// `get_sort_group_operators` asked for equality: an error at `loc` for a type without it.
-pub(crate) fn require_equality(ty: &DataType, loc: i32) -> Result<()> {
-    if ty.has_equality() {
+pub(crate) fn require_equality(cat: &crate::catalog::Catalog, ty: &DataType, loc: i32) -> Result<()> {
+    if cat.has_equality(ty) {
         return Ok(());
     }
     Err(with_pos(

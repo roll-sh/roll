@@ -67,6 +67,7 @@ impl Ddl<'_, '_> {
                 clustered: false,
                 replident: false,
                 check_xmin: 0,
+                first: ix.first_oid(),
                 ..ix.clone()
             });
             let here = self.cat.rel_tablespace(ix.oid);

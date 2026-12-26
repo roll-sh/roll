@@ -1,0 +1,508 @@
+> create type sub as (a int, b text)
+-- CREATE TYPE
+
+> create function x_cmp(sub, sub) returns int language plpgsql immutable as $$ begin return btint4cmp($1.a % 10, $2.a % 10); end $$
+-- CREATE FUNCTION
+
+> create function lt(sub, sub) returns bool language sql immutable as $$ select ($1).a % 10 < ($2).a % 10 $$
+-- CREATE FUNCTION
+
+> create function eq(sub, sub) returns bool language sql immutable as $$ select ($1).a % 10 = ($2).a % 10 $$
+-- CREATE FUNCTION
+
+> create function gt(sub, sub) returns bool language sql immutable as $$ select ($1).a % 10 > ($2).a % 10 $$
+-- CREATE FUNCTION
+
+> create operator <# (leftarg=sub, rightarg=sub, function=lt)
+-- CREATE OPERATOR
+
+> create operator =# (leftarg=sub, rightarg=sub, function=eq, commutator = =#, merges)
+-- CREATE OPERATOR
+
+> create operator ># (leftarg=sub, rightarg=sub, function=gt)
+-- CREATE OPERATOR
+
+> create operator class xo default for type sub using btree as operator 1 <#, operator 3 =#, operator 5 >#, function 1 x_cmp(sub,sub)
+-- CREATE OPERATOR CLASS
+
+> create function jc(json, json) returns int language plpgsql immutable as $$ begin return btint4cmp(($1->>'a')::int % 10, ($2->>'a')::int % 10); end $$
+-- CREATE FUNCTION
+
+> create function jl(json,json) returns bool language sql immutable as $$ select ($1->>'a')::int % 10 < ($2->>'a')::int % 10 $$
+-- CREATE FUNCTION
+
+> create function je(json,json) returns bool language sql immutable as $$ select ($1->>'a')::int % 10 = ($2->>'a')::int % 10 $$
+-- CREATE FUNCTION
+
+> create function jg(json,json) returns bool language sql immutable as $$ select ($1->>'a')::int % 10 > ($2->>'a')::int % 10 $$
+-- CREATE FUNCTION
+
+> create operator <~ (leftarg=json, rightarg=json, function=jl)
+-- CREATE OPERATOR
+
+> create operator =~ (leftarg=json, rightarg=json, function=je, commutator = =~, merges)
+-- CREATE OPERATOR
+
+> create operator >~ (leftarg=json, rightarg=json, function=jg)
+-- CREATE OPERATOR
+
+> create operator class jo default for type json using btree as operator 1 <~, operator 3 =~, operator 5 >~, function 1 jc(json,json)
+-- CREATE OPERATOR CLASS
+
+> create function j(int) returns json language sql immutable as $$ select json_build_object('a', $1) $$
+-- CREATE FUNCTION
+
+> create function s(int) returns sub language sql immutable as $$ select row($1, 'v' || $1)::sub $$
+-- CREATE FUNCTION
+
+> create table t as select g n, s(g * 7 % 3000) v, array[j(g * 7 % 300)] a from generate_series(1, 3000) g
+-- SELECT 3000
+
+> create index ti on t (v)
+-- CREATE INDEX
+
+> create index tr on t (v record_ops)
+-- CREATE INDEX
+
+> create index ta on t (a)
+-- CREATE INDEX
+
+> vacuum analyze t
+-- VACUUM
+
+> select count(*) from (select v from t order by v offset 0) x join (select v from t order by v offset 0) y on x.v = y.v
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select v from t order by v), b as materialized (select v from t order by v using <) select count(*) from a join b using (v)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select v from t order by v using < limit 2000) x where v in (select v from t order by v limit 900)
+count:int8
+600
+-- SELECT 1
+
+> select n from (select n, v from t order by v limit 300) q order by v using <, n limit 6
+n:int4
+3000
+430
+860
+1290
+1720
+2150
+-- SELECT 6
+
+> select n from (select n, v from t order by v using < limit 40) q order by v, n limit 6
+n:int4
+430
+860
+1290
+3000
+3
+433
+-- SELECT 6
+
+> select n from (select n, v from t order by v using > limit 40) q order by v using >, n limit 6
+n:int4
+857
+1714
+2571
+428
+1285
+2142
+-- SELECT 6
+
+> explain (costs off) select n from (select n, v from t order by v using > limit 40) q order by v using >, n limit 6
+QUERY PLAN:text
+Limit
+  ->  Incremental Sort
+        Sort Key: q.v USING >, q.n
+        Presorted Key: q.v
+        ->  Subquery Scan on q
+              ->  Limit
+                    ->  Index Scan Backward using tr on t
+-- EXPLAIN
+
+> explain (costs off) select n from t order by v using < limit 3
+QUERY PLAN:text
+Limit
+  ->  Index Scan using tr on t
+-- EXPLAIN
+
+> explain (costs off) select n from t order by v limit 3
+QUERY PLAN:text
+Limit
+  ->  Index Scan using ti on t
+-- EXPLAIN
+
+> create table u as select n, a from t where n <= 30
+-- SELECT 30
+
+> create index ua on u (a)
+-- CREATE INDEX
+
+> create table w as select a from u where n = 3
+-- SELECT 1
+
+> create index wa on w (a)
+-- CREATE INDEX
+
+> analyze u
+-- ANALYZE
+
+> analyze w
+-- ANALYZE
+
+> set enable_sort = off
+-- SET
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_hashagg = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> select count(*) from (select a from u except select a from w) q
+count:int8
+9
+-- SELECT 1
+
+> select count(*) from (select a from u except all select a from w) q
+count:int8
+29
+-- SELECT 1
+
+> select count(*) from (select a from u intersect select a from w) q
+count:int8
+1
+-- SELECT 1
+
+> select count(*) from (select a from u intersect all select a from u) q
+count:int8
+30
+-- SELECT 1
+
+> select count(*) from (select a from u union select a from w) q
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from (select distinct a from u) q
+count:int8
+10
+-- SELECT 1
+
+> select count(*) from (select a from u group by a) q
+count:int8
+10
+-- SELECT 1
+
+> select sum(r) from (select rank() over (order by a) r from u) q
+sum:numeric
+435
+-- SELECT 1
+
+> reset enable_sort
+-- RESET
+
+> reset enable_seqscan
+-- RESET
+
+> reset enable_hashagg
+-- RESET
+
+> reset enable_bitmapscan
+-- RESET
+
+> select count(*) from t where v = any (array[s(3), s(4)])
+count:int8
+2
+-- SELECT 1
+
+> select count(*) from t where v =# any (array[s(3), s(4)])
+count:int8
+600
+-- SELECT 1
+
+> select count(*) from t where v = all (array[s(3)])
+count:int8
+1
+-- SELECT 1
+
+> select s(3) = any (array[s(13), s(3)]), s(3) = any (array[s(13)]), s(3) =# any (array[s(13)])
+?column?:bool | ?column?:bool | ?column?:bool
+t | f | t
+-- SELECT 1
+
+> select count(*) from u where a in (array[j(3)], array[j(4)])
+count:int8
+6
+-- SELECT 1
+
+> select count(*) from u where a = array[j(3)] or a = array[j(4)]
+count:int8
+6
+-- SELECT 1
+
+> select count(*) from t where a in (array[j(3)], array[j(4)]) and n < 100
+count:int8
+20
+-- SELECT 1
+
+> create function mc(int, int) returns int language sql immutable as 'select btint4cmp($1 % 10, $2 % 10)'
+-- CREATE FUNCTION
+
+> create function ml(int, int) returns bool language sql immutable as 'select $1 % 10 < $2 % 10'
+-- CREATE FUNCTION
+
+> create function me(int, int) returns bool language sql immutable as 'select $1 % 10 = $2 % 10'
+-- CREATE FUNCTION
+
+> create operator <@@ (leftarg = int, rightarg = int, function = ml)
+-- CREATE OPERATOR
+
+> create operator =@@ (leftarg = int, rightarg = int, function = me, commutator = =@@)
+-- CREATE OPERATOR
+
+> create operator class mo for type int using btree as operator 1 <@@, operator 3 =@@, function 1 mc(int, int)
+-- CREATE OPERATOR CLASS
+
+> create table p (k int, n int)
+-- CREATE TABLE
+
+> create unique index pk on p (k mo)
+-- CREATE INDEX
+
+> insert into p values (5, 1), (70006, 2)
+-- INSERT 0 2
+
+> create table f (k smallint references p (k), n int)
+-- CREATE TABLE
+
+> create index on f (k)
+-- CREATE INDEX
+
+> insert into f values (15, 1), (26, 2)
+-- INSERT 0 2
+
+> insert into f values (17, 3)
+ERROR 23503: insert or update on table "f" violates foreign key constraint "f_k_fkey"
+DETAIL: Key (k)=(17) is not present in table "p".
+OBJECTS: schema=public table=f constraint=f_k_fkey
+
+> delete from p where n = 1
+ERROR 23503: update or delete on table "p" violates foreign key constraint "f_k_fkey" on table "f"
+DETAIL: Key (k)=(5) is still referenced from table "f".
+OBJECTS: schema=public table=f constraint=f_k_fkey
+
+> delete from p where n = 2
+ERROR 23503: update or delete on table "p" violates foreign key constraint "f_k_fkey" on table "f"
+DETAIL: Key (k)=(70006) is still referenced from table "f".
+OBJECTS: schema=public table=f constraint=f_k_fkey
+
+> update p set k = 25 where n = 1
+-- UPDATE 1
+
+> update p set k = 4 where n = 1
+ERROR 23503: update or delete on table "p" violates foreign key constraint "f_k_fkey" on table "f"
+DETAIL: Key (k)=(25) is still referenced from table "f".
+OBJECTS: schema=public table=f constraint=f_k_fkey
+
+> select * from p order by n
+k:int4 | n:int4
+25 | 1
+70006 | 2
+-- SELECT 2
+
+> create table fc (k smallint references p (k) on update cascade on delete cascade)
+-- CREATE TABLE
+
+> insert into fc values (35), (16)
+-- INSERT 0 2
+
+> delete from f
+-- DELETE 2
+
+> update p set k = 8 where n = 1
+-- UPDATE 1
+
+> select * from fc order by k
+k:int2
+8
+16
+-- SELECT 2
+
+> delete from p where n = 2
+-- DELETE 1
+
+> select * from fc order by k
+k:int2
+8
+-- SELECT 1
+
+> create table fd (k smallint)
+-- CREATE TABLE
+
+> insert into fd values (28), (7)
+-- INSERT 0 2
+
+> alter table fd add foreign key (k) references p (k)
+ERROR 23503: insert or update on table "fd" violates foreign key constraint "fd_k_fkey"
+DETAIL: Key (k)=(7) is not present in table "p".
+OBJECTS: schema=public table=fd constraint=fd_k_fkey
+
+> delete from fd where k = 7
+-- DELETE 1
+
+> alter table fd add foreign key (k) references p (k)
+-- ALTER TABLE
+
+> create function dc(timestamp, timestamp) returns int language sql immutable as 'select date_part(''year'', $1)::int - date_part(''year'', $2)::int'
+-- CREATE FUNCTION
+
+> create function dl(timestamp, timestamp) returns bool language sql immutable as 'select dc($1, $2) < 0'
+-- CREATE FUNCTION
+
+> create function de(timestamp, timestamp) returns bool language sql immutable as 'select dc($1, $2) = 0'
+-- CREATE FUNCTION
+
+> create operator <@@ (leftarg = timestamp, rightarg = timestamp, function = dl)
+-- CREATE OPERATOR
+
+> create operator =@@ (leftarg = timestamp, rightarg = timestamp, function = de, commutator = =@@)
+-- CREATE OPERATOR
+
+> create operator class dop for type timestamp using btree as operator 1 <@@, operator 3 =@@, function 1 dc(timestamp, timestamp)
+-- CREATE OPERATOR CLASS
+
+> create table pd (t timestamp)
+-- CREATE TABLE
+
+> create unique index on pd (t dop)
+-- CREATE INDEX
+
+> insert into pd values ('2020-05-05')
+-- INSERT 0 1
+
+> create table fdt (d date references pd (t))
+-- CREATE TABLE
+
+> insert into fdt values ('2020-01-01')
+-- INSERT 0 1
+
+> insert into fdt values ('2021-01-01')
+ERROR 23503: insert or update on table "fdt" violates foreign key constraint "fdt_d_fkey"
+DETAIL: Key (d)=(2021-01-01) is not present in table "pd".
+OBJECTS: schema=public table=fdt constraint=fdt_d_fkey
+
+> delete from pd
+ERROR 23503: update or delete on table "pd" violates foreign key constraint "fdt_d_fkey" on table "fdt"
+DETAIL: Key (t)=(2020-05-05 00:00:00) is still referenced from table "fdt".
+OBJECTS: schema=public table=fdt constraint=fdt_d_fkey
+
+> select * from fdt
+d:date
+2020-01-01
+-- SELECT 1
+
+> create table p1 (v sub, n int)
+-- CREATE TABLE
+
+> create unique index p1r on p1 (v record_ops)
+-- CREATE INDEX
+
+> insert into p1 values (s(1), 1)
+-- INSERT 0 1
+
+> create table f1 (v sub references p1 (v))
+-- CREATE TABLE
+
+> create unique index p1c on p1 (v)
+-- CREATE INDEX
+
+> alter table p1 alter v set not null
+-- ALTER TABLE
+
+> alter table p1 add primary key using index p1c
+-- ALTER TABLE
+
+> select conindid::regclass from pg_constraint where conrelid = 'f1'::regclass
+conindid:regclass
+p1r
+-- SELECT 1
+
+> insert into f1 values (s(11))
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "f1_v_fkey"
+DETAIL: Key (v)=((11,v11)) is not present in table "p1".
+OBJECTS: schema=public table=f1 constraint=f1_v_fkey
+
+> insert into f1 values (s(1))
+-- INSERT 0 1
+
+> drop index p1r
+ERROR 2BP01: cannot drop index p1r because other objects depend on it
+DETAIL: constraint f1_v_fkey on table f1 depends on index p1r
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> create table f2 (v sub references p1)
+-- CREATE TABLE
+
+> select conindid::regclass from pg_constraint where conrelid = 'f2'::regclass
+conindid:regclass
+p1c
+-- SELECT 1
+
+> insert into f2 values (s(11))
+-- INSERT 0 1
+
+> create table f3 (v sub references p1 (v))
+-- CREATE TABLE
+
+> select conindid::regclass from pg_constraint where conrelid = 'f3'::regclass
+conindid:regclass
+p1r
+-- SELECT 1
+
+> reindex table concurrently p1
+-- REINDEX
+
+> select conindid::regclass from pg_constraint where conrelid in ('f1'::regclass, 'f2'::regclass) order by conrelid
+conindid:regclass
+p1r
+p1c
+-- SELECT 2
+
+> insert into f1 values (s(21))
+ERROR 23503: insert or update on table "f1" violates foreign key constraint "f1_v_fkey"
+DETAIL: Key (v)=((21,v21)) is not present in table "p1".
+OBJECTS: schema=public table=f1 constraint=f1_v_fkey
+
+> insert into f2 values (s(21))
+-- INSERT 0 1
+
+> alter table p1 drop constraint p1c
+ERROR 2BP01: cannot drop constraint p1c on table p1 because other objects depend on it
+DETAIL: constraint f2_v_fkey on table f2 depends on index p1c
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> alter table p1 drop constraint p1c cascade
+NOTICE 00000: drop cascades to constraint f2_v_fkey on table f2
+-- ALTER TABLE
+
+> drop index p1r cascade
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to constraint f1_v_fkey on table f1
+DETAIL: drop cascades to constraint f3_v_fkey on table f3
+-- DROP INDEX
+
+> select count(*) from pg_constraint where contype = 'f' and conrelid in ('f1'::regclass, 'f2'::regclass, 'f3'::regclass)
+count:int8
+0
+-- SELECT 1
+
