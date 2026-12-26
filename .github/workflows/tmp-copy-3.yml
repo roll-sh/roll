@@ -1,0 +1,28 @@
+name: tmp-copy-3
+
+on:
+  push:
+    branches: [tmp/index-copy-3]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tmp-copy-3
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
+      - run: cargo clippy --locked --keep-going --no-deps -p code-index -p code-store -p code-control -p roll-cli -p rolld --all-targets -- -D warnings

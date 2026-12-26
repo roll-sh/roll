@@ -88,7 +88,7 @@ number scheme, with one record per node instead of one per lock:
 | owners, repos, changes, reviews, work, queue, jobs, deliveries (`code-control`) | SQLite `code/control.db` | Postgres schema `code_control` |
 | nodes and leases (`code_nodes`, `code_leases`) | — | Postgres schema `code_control`, or the DynamoDB table |
 | file contents | object storage | S3 (required: a local directory isn't shared) |
-| code index (search, symbols) | `code/index/` | each repo's owner, rebuilt by a new owner |
+| code index (search, symbols) | `code/index/` | each repo's owner; a bigger one is copied to object storage for the next ("The index's copy") |
 | work trees, check and preview containers | local | the repo's owner |
 
 ### Code's database
@@ -244,9 +244,34 @@ Taking a repo over (`Ownership::Acquired`) first drops everything the node cache
 | merge queue | a worker starts if entries are active; it first recovers the batch the last owner left (a batch that was landing counts as landed if its tip is on the branch; the rest is tested again) | the worker is aborted (each batch runs under the repo's guard, so a handoff waits for it first) |
 | roll's reviewer | jobs `running` under another node's claim are queued again; queued ones run here (each runs under the repo's guard) | running jobs are aborted and left `running` for the next owner |
 | GitHub | the import if it never finished, else the mirror and the reconcile (at once, then every 10 minutes); its notifications for GitHub (`gh_…` deliveries) go out from here | the mirror, import and reconcile stop; its notifications wait for the next owner |
-| code index | an index this node still has catches up; a repo whose reviewer is on builds one in the background; others build on first use (search answers 503 until it's built, as on a fresh repo) | removed from disk if the repo hasn't come back after two lease lengths (a node that fenced itself through a slow database usually gets it straight back); a node starting in a cluster removes every index it finds (it owns nothing yet), and a single node those of repos that no longer exist; deleting a repo removes its index on its owner at once |
+| code index | an index this node still has catches up; one its last owner copied to object storage is taken over; a repo whose reviewer is on builds one in the background; others build on first use (search answers 503 until it's there, as on a fresh repo) | removed from disk if the repo hasn't come back after two lease lengths (a node that fenced itself through a slow database usually gets it straight back); a node starting in a cluster removes every index it finds (it owns nothing yet), and a single node those of repos that no longer exist; deleting a repo removes its index on its owner at once |
 | checks (code-preview) | checks that were queued or running on open changes run again; the default branch's head is checked unless it's the last green one (which opens or closes `broken-main` items) | results of checks still running are dropped |
 | previews (code-preview) | previews stored as running are asleep (their containers were elsewhere); the next visit starts one here, stopping a Fargate task of the preview still running first (an unvisited one stops by itself once idle) | the containers stop |
+
+### The index's copy
+
+Building the code index reads every file of a repo. So its owner copies a bigger one to object
+storage, and the next owner takes it over and reads only what landed since
+(`code-control/src/ai/index_copy.rs`). A single node keeps its disk and copies nothing.
+
+- **Where.** `code/index/<repo id>/v<format>/<generation>/<n>` are the parts of the index's file (8 MB
+  each before packing, zstd), written once. `…/v<format>/current` names the generation that counts,
+  with its head and each part's length and SHA-256, and moves by a compare-and-swap once all are there.
+- **When it's written.** First for an index of 1,000 files, or one that took 20 seconds to build. Then once 200
+  files changed, or any and a day later, and at most once an hour. One at a time on a node, in small
+  steps with rests, at 20 MB a second at most, and none in a node's first ten minutes. One that fails is
+  tried again every ten minutes and says so once an hour; search doesn't depend on it.
+- **When it's taken over.** When the new owner has no index of its own. The file is checked before it's
+  used: every part, the format, the tables, its head. If anything is wrong, or more than 2,000 files
+  changed since, the index is built as before. An index that turns out to be damaged is dropped, its copy isn't
+  taken again, and it's built.
+- **Every 30 days** all files are read again for a new index beside the old one, which answers until the
+  new one is at the same head.
+- **The format** (`code_index::FORMAT`) goes up with every change to the index's tables or to what's found
+  in a file. A server only takes over its own format.
+- **Limits.** 2 GB unpacked, and twice its size has to be free on the disk.
+- **When it goes.** The copy before the current one stays until the next is written; older ones go after two
+  hours, other formats' after a day. Deleting a repo deletes all of them.
 
 `Lost` can come late (a node frozen past its deadline) or never (a killed process), so every
 piece of this also checks `Code::owns_repo` before its side effects, and long work runs under

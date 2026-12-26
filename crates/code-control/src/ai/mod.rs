@@ -17,6 +17,7 @@
 pub mod api;
 mod ask;
 mod index;
+pub mod index_copy;
 mod preview;
 mod run;
 pub mod store;
@@ -68,6 +69,8 @@ pub struct AiConfig {
     pub retry_ms: i64,
     /// Build the codebase index (deep reviews, `/search`).
     pub index: bool,
+    /// When an index is kept in object storage for the repo's next owner (in a cluster).
+    pub index_copies: index_copy::IndexCopies,
     /// How long a running job's spend reservation lasts without being renewed (it's renewed
     /// every third of that): how soon a dead node's holds stop counting against caps.
     pub reservation_ttl_ms: i64,
@@ -88,7 +91,7 @@ impl std::fmt::Debug for Hosted {
 
 impl std::fmt::Debug for AiConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let AiConfig { hosted, secret_key, concurrency, rates, model_rates, anthropic_url, retry, retry_ms, index, reservation_ttl_ms } = self;
+        let AiConfig { hosted, secret_key, concurrency, rates, model_rates, anthropic_url, retry, retry_ms, index, index_copies, reservation_ttl_ms } = self;
         f.debug_struct("AiConfig")
             .field("hosted", hosted)
             .field("secret_key", &secret_key.as_ref().map(|_| crate::REDACTED))
@@ -99,6 +102,7 @@ impl std::fmt::Debug for AiConfig {
             .field("retry", retry)
             .field("retry_ms", retry_ms)
             .field("index", index)
+            .field("index_copies", index_copies)
             .field("reservation_ttl_ms", reservation_ttl_ms)
             .finish()
     }
@@ -116,6 +120,7 @@ impl Default for AiConfig {
             retry: RetryPolicy::default(),
             retry_ms: 30_000,
             index: true,
+            index_copies: Default::default(),
             reservation_ttl_ms: 5 * 60_000,
         }
     }
@@ -180,6 +185,8 @@ pub struct Ai {
     pub(crate) building: parking_lot::Mutex<std::collections::HashMap<String, index::Done>>,
     /// Those that failed: how often in a row, and when the next may start.
     pub(crate) build_failed: parking_lot::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>,
+    /// The indexes' copies in object storage.
+    pub(crate) copies: Arc<index_copy::Copies>,
     /// Code searches at once on this node; the others wait their turn.
     pub(crate) searches: Arc<tokio::sync::Semaphore>,
 }
@@ -330,6 +337,7 @@ impl Ai {
             first_builds: tokio::sync::Semaphore::new(1),
             building: parking_lot::Mutex::new(Default::default()),
             build_failed: parking_lot::Mutex::new(Default::default()),
+            copies: Default::default(),
             searches: Arc::new(tokio::sync::Semaphore::new(index::SEARCHES)),
         }
     }
@@ -980,6 +988,10 @@ impl Code {
         if self.ai.index.is_some() {
             let me = self.clone();
             tokio::spawn(async move { me.run_indexer().await });
+            if self.cluster().is_some() {
+                let me = self.clone();
+                tokio::spawn(async move { me.run_index_copies().await });
+            }
         }
     }
 }

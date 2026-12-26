@@ -9,7 +9,7 @@ use crate::{Code, Error, Result, cs_id};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use code_index::{CatchUp, Look, Posting, Query, RepoIndex, Update};
-use code_store::{ChangesetId, FileStatus, Oid, Store};
+use code_store::{ChangesetId, Oid, Store};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -26,7 +26,7 @@ const POSTINGS: usize = 2_000_000;
 const POST: usize = 20_000;
 /// After each step of its writing an index rests this many times as long as the step took: a build takes a
 /// third of one processor at most.
-const REST: u32 = 2;
+pub(super) const REST: u32 = 2;
 /// Code searches at once on a node: each has a thread of its own.
 pub(crate) const SEARCHES: usize = 4;
 /// How long a search looks before it answers with what it has, and where to go on.
@@ -40,6 +40,9 @@ const RETRY: Duration = Duration::from_secs(30);
 const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
 /// Files a first build indexes at most (the rest of a huge repo isn't searchable).
 const MAX_BUILD_FILES: usize = 200_000;
+
+/// Files to index: each path with its blob and size, or nothing for one that's gone.
+type Files = Vec<(String, Option<(Oid, u64)>)>;
 
 /// Reads the files a search finds no text of in the index: those that aren't as the index has them,
 /// and at the index's head those there was no room for.
@@ -80,13 +83,16 @@ struct Writer {
     bytes: usize,
     /// A first build's trigrams, written sorted, many files' together.
     postings: Option<Vec<Posting>>,
-    /// What an update has written so far, when it's more than one step: seen once it's all there.
+    /// The head an update goes on from.
+    from: Option<String>,
+    /// What it has written so far, when it's more than one step: seen once it's all there.
     so_far: Option<CatchUp>,
 }
 
 impl Writer {
-    fn new(idx: Arc<RepoIndex>, first: bool) -> Writer {
-        Writer { idx, batch: Vec::new(), bytes: 0, postings: first.then(Vec::new), so_far: None }
+    /// Without a head to go on from it's a first build.
+    fn new(idx: Arc<RepoIndex>, from: Option<String>) -> Writer {
+        Writer { idx, batch: Vec::new(), bytes: 0, postings: from.is_none().then(Vec::new), from, so_far: None }
     }
 
     async fn add(&mut self, path: String, content: Option<Vec<u8>>) -> anyhow::Result<()> {
@@ -113,20 +119,25 @@ impl Writer {
                 }
             }
         }
-        tokio::task::spawn_blocking(move || match self.so_far {
-            Some(so_far) => so_far.finish(&head, &self.batch),
-            None => self.idx.apply(&head, &self.batch),
+        tokio::task::spawn_blocking(move || match (self.so_far, self.from) {
+            (Some(so_far), _) => so_far.finish(&head, &self.batch),
+            (None, Some(from)) => self.idx.catch_up(&from)?.finish(&head, &self.batch),
+            (None, None) => {
+                self.idx.set_built(crate::db::now_ms())?;
+                self.idx.apply(&head, &self.batch)
+            }
         })
         .await?
     }
 
     async fn write(&mut self) -> anyhow::Result<()> {
         let (idx, batch, first, so_far) = (self.idx.clone(), std::mem::take(&mut self.batch), self.postings.take(), self.so_far.take());
+        let from = self.from.clone().unwrap_or_default();
         self.bytes = 0;
         (self.postings, self.so_far) = rested(move || match first {
             Some(mut postings) => idx.add(&batch, &mut postings).map(|()| (Some(postings), None)),
             None => {
-                let so_far = so_far.map_or_else(|| idx.catch_up(), Ok)?;
+                let so_far = so_far.map_or_else(|| idx.catch_up(&from), Ok)?;
                 Ok((None, Some(so_far.write(&batch)?)))
             }
         })
@@ -152,7 +163,7 @@ impl Writer {
 }
 
 /// Runs a step of an index's writing on a blocking thread, then rests.
-async fn rested<T: Send + 'static>(step: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+pub(super) async fn rested<T: Send + 'static>(step: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
     let (done, took) = tokio::task::spawn_blocking(move || {
         let t = std::time::Instant::now();
         (step(), t.elapsed())
@@ -182,7 +193,7 @@ async fn off_the_runtime<T: Send + 'static>(work: impl Future<Output = T> + Send
 }
 
 /// Runs `work` in a task of its own: if it panics, it has failed, and whoever waits goes on.
-async fn caught(work: impl Future<Output = anyhow::Result<()>> + Send + 'static) -> anyhow::Result<()> {
+pub(super) async fn caught(work: impl Future<Output = anyhow::Result<()>> + Send + 'static) -> anyhow::Result<()> {
     tokio::spawn(work).await?
 }
 
@@ -201,8 +212,20 @@ impl Code {
     /// Reads or writes a repo's index on a blocking thread (it's a file).
     pub(crate) async fn with_index<T: Send + 'static>(&self, repo: &str, f: impl FnOnce(&Arc<RepoIndex>) -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
         let index = self.ai.index.clone().ok_or_else(|| anyhow::anyhow!("code search is off on this server"))?;
-        let repo = repo.to_string();
-        tokio::task::spawn_blocking(move || f(&index.repo(&repo)?)).await?
+        let id = repo.to_string();
+        let e = match tokio::task::spawn_blocking(move || f(&index.repo(&id)?)).await? {
+            Ok(done) => return Ok(done),
+            Err(e) => e,
+        };
+        if code_index::damaged(&e) {
+            self.drop_damaged_index(repo, &e).await?;
+        }
+        Err(e)
+    }
+
+    /// One update of a repo's index at a time.
+    pub(super) fn index_lock(&self, repo: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.ai.index_locks.lock().entry(repo.to_string()).or_default().clone()
     }
 
     /// The head a repo's index is at (`None`: never built).
@@ -241,8 +264,9 @@ impl Code {
                 let Ok(r) = self.repo_by_id(&id) else { continue };
                 // Only repos that were indexed before follow along; others build on first use.
                 let built = self.index_head(&r.id).await.ok().flatten().is_some();
-                if built && let Err(e) = self.index_repo(&r).await {
-                    tracing::warn!(repo = %r.full_name(), error = %e, "updating the codebase index");
+                let (code, repo) = (self.clone(), r.clone());
+                if built && let Err(e) = caught(async move { code.index_repo(&repo).await }).await {
+                    tracing::warn!(repo = %r.full_name(), error = format!("{e:#}"), "updating the codebase index");
                 }
             }
         }
@@ -253,33 +277,46 @@ impl Code {
         if self.ai.index.is_none() {
             return Ok(());
         }
-        let lock = self.ai.index_locks.lock().entry(r.id.clone()).or_default().clone();
+        let lock = self.index_lock(&r.id);
         let _one = lock.lock().await;
         let Some(head) = self.head(r).map_err(|e| anyhow::anyhow!(e.to_string()))? else { return Ok(()) };
-        let target = cs_id(&head);
-        let (idx, cur) = self.with_index(&r.id, |idx| Ok((idx.clone(), idx.head()?))).await?;
-        if cur.as_deref() == Some(target.as_str()) {
+        let (mut idx, cur) = self.with_index(&r.id, |idx| Ok((idx.clone(), idx.head()?))).await?;
+        if cur.is_none()
+            && let Some(taken) = self.take_index(r, &head).await
+        {
+            idx = taken;
+        }
+        let Err(e) = self.bring_index(r, &idx).await else { return Ok(()) };
+        if !code_index::damaged(&e) {
+            return Err(e);
+        }
+        self.drop_damaged_index(&r.id, &e).await?;
+        let new = self.with_index(&r.id, |idx| Ok(idx.clone())).await?;
+        self.bring_index(r, &new).await
+    }
+
+    /// Brings `idx`, a repo's index or one that's to be, to the repo's default head: from the
+    /// difference, or from every file when it's at none. One at a time.
+    pub(super) async fn bring_index(&self, r: &RepoRow, idx: &Arc<RepoIndex>) -> anyhow::Result<()> {
+        let Some(head) = self.head(r).map_err(|e| anyhow::anyhow!(e.to_string()))? else { return Ok(()) };
+        let (target, i) = (cs_id(&head), idx.clone());
+        let cur = tokio::task::spawn_blocking(move || i.head()).await??;
+        if cur.as_ref() == Some(&target) {
             return Ok(());
         }
         let from = match cur.as_deref() {
             Some(c) => self.store.resolve(&r.id, c)?,
             None => None,
         };
-        match from {
-            Some(from) => {
-                let diffs = self.store.compare(&r.id, &from, &head)?;
-                let mut out = Writer::new(idx, false);
-                for d in diffs {
-                    let content = match d.status {
-                        FileStatus::Deleted => None,
-                        _ => self.store.read_file(&r.id, &head, d.path.as_str()).await?.map(|f| f.data.to_vec()),
-                    };
-                    out.add(d.path.to_string(), content).await?;
-                }
-                out.finish(target).await?;
-            }
-            None => self.first_index(r, idx, head).await?,
-        }
+        let Some(from) = from else { return self.first_index(r, idx.clone(), head).await };
+        let diffs = self.store.compare(&r.id, &from, &head)?;
+        let ids: Vec<Oid> = diffs.iter().filter_map(|d| d.new_oid).collect();
+        let sizes = self.store.blob_sizes(&r.id, &ids)?;
+        let files: Vec<_> = diffs.iter().map(|d| (d.path.to_string(), d.new_oid.and_then(|o| Some((o, *sizes.get(&o)?))))).collect();
+        let mut out = Writer::new(idx.clone(), cur);
+        self.read_into(r, &mut out, files, || true).await?;
+        out.finish(target).await?;
+        self.ai.copies.wrote(&r.id, diffs.len(), None, &self.config.review.index_copies);
         Ok(())
     }
 
@@ -289,46 +326,64 @@ impl Code {
         let _first = self.ai.first_builds.acquire().await?;
         let started = std::time::Instant::now();
         let (store, repo, i) = (self.store.clone(), r.id.clone(), idx.clone());
-        let files = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, Oid, u64)>> {
+        let files = tokio::task::spawn_blocking(move || -> anyhow::Result<Files> {
             i.clear()?;
             let mut out = Vec::new();
             crate::reads::walk(&store, &repo, &head, MAX_BUILD_FILES * 2, |e| {
-                if e.kind == code_store::EntryKind::File && out.len() < MAX_BUILD_FILES && e.size.unwrap_or(0) <= code_index::MAX_FILE_BYTES as u64 {
-                    out.push((e.path.clone(), e.oid, e.size.unwrap_or(0)));
+                let size = e.size.unwrap_or(0);
+                if e.kind == code_store::EntryKind::File && out.len() < MAX_BUILD_FILES && size <= code_index::MAX_FILE_BYTES as u64 {
+                    out.push((e.path.clone(), Some((e.oid, size))));
                 }
             })?;
             Ok(out)
         })
         .await??;
         let (repo, all) = (r.full_name(), files.len());
-        tracing::info!(%repo, files = all, mb = files.iter().map(|f| f.2).sum::<u64>() >> 20, "building a codebase index");
-        let (mut out, mut done) = (Writer::new(idx, true), 0);
-        let mut files = files.into_iter().peekable();
+        tracing::info!(%repo, files = all, mb = files.iter().filter_map(|f| f.1).map(|b| b.1).sum::<u64>() >> 20, "building a codebase index");
+        let mut out = Writer::new(idx, None);
+        // One that moved to another node is that node's to build.
+        let done = self.read_into(r, &mut out, files, || self.owns_repo(&r.id)).await?;
+        if done < all {
+            tracing::info!(%repo, done, files = all, seconds = started.elapsed().as_secs(), "a codebase index's build stopped: the repository moved");
+            return Ok(());
+        }
+        out.finish(cs_id(&head)).await.with_context(|| format!("after all {all} files"))?;
+        tracing::info!(%repo, files = all, seconds = started.elapsed().as_secs(), "built a codebase index");
+        self.ai.copies.wrote(&r.id, all, Some(started.elapsed()), &self.config.review.index_copies);
+        Ok(())
+    }
+
+    /// Reads files for an index and hands them to its writer, a few at once, while `go` says so. A file
+    /// that's gone (`None`), or too big for an index, goes from it. How many it got to.
+    async fn read_into(&self, r: &RepoRow, out: &mut Writer, files: Files, go: impl Fn() -> bool) -> anyhow::Result<usize> {
+        let (all, mut done) = (files.len(), 0);
+        let mut files = files.into_iter().map(|(path, blob)| (path, blob.filter(|b| b.1 <= code_index::MAX_FILE_BYTES as u64))).peekable();
         while files.peek().is_some() {
-            // It moved to another node, which builds its own.
-            if !self.owns_repo(&r.id) {
-                tracing::info!(%repo, done, files = all, seconds = started.elapsed().as_secs(), "a codebase index's build stopped: the repository moved");
-                return Ok(());
+            if !go() {
+                return Ok(done);
             }
             // The next few are read together, to their end before any is written: a read that waits
             // for the writing could run out of its own time.
             let (mut reads, mut bytes) = (Vec::with_capacity(READS), 0);
-            while let Some((path, oid, size)) = files.next_if(|f| reads.is_empty() || (reads.len() < READS && bytes + f.2 <= READ_BYTES)) {
-                bytes += size;
-                reads.push(self.read_for_index(&r.id, path, oid, size));
+            let size = |f: &(String, Option<(Oid, u64)>)| f.1.map_or(0, |b| b.1);
+            while let Some((path, blob)) = files.next_if(|f| reads.is_empty() || (reads.len() < READS && bytes + size(f) <= READ_BYTES)) {
+                bytes += blob.map_or(0, |b| b.1);
+                reads.push(self.read_for_index(&r.id, path, blob));
             }
             for (path, content) in futures::future::try_join_all(reads).await.with_context(|| format!("after {done} of {all} files"))? {
-                out.add(path, Some(content)).await.with_context(|| format!("after {done} of {all} files"))?;
+                out.add(path, content).await.with_context(|| format!("after {done} of {all} files"))?;
                 done += 1;
             }
         }
-        out.finish(cs_id(&head)).await.with_context(|| format!("after all {all} files"))?;
-        tracing::info!(%repo, files = all, seconds = started.elapsed().as_secs(), "built a codebase index");
-        Ok(())
+        Ok(done)
     }
 
-    async fn read_for_index(&self, repo: &str, path: String, oid: Oid, size: u64) -> anyhow::Result<(String, Vec<u8>)> {
-        Ok((path, self.store.read_blob(repo, &oid, size).await?.to_vec()))
+    async fn read_for_index(&self, repo: &str, path: String, blob: Option<(Oid, u64)>) -> anyhow::Result<(String, Option<Vec<u8>>)> {
+        let content = match blob {
+            Some((oid, size)) => Some(self.store.read_blob(repo, &oid, size).await?.to_vec()),
+            None => None,
+        };
+        Ok((path, content))
     }
 
     /// Is the repo's index usable now, at its default head? If not, it's brought there in the
@@ -439,14 +494,22 @@ impl Code {
         }
         let turn = self.ai.searches.clone().acquire_owned().await.map_err(|e| Error::Internal(e.into()))?;
         let me = self.me.upgrade().ok_or_else(|| Error::Internal(anyhow::anyhow!("the server is stopping")))?;
-        let (r, q) = (r.clone(), query(q, regex, case_sensitive, limit, context));
+        let (id, r, q) = (r.id.clone(), r.clone(), query(q, regex, case_sensitive, limit, context));
         let (path, after) = (path.map(str::to_string), after.map(str::to_string));
-        off_the_runtime(async move {
+        let found = off_the_runtime(async move {
             let _turn = turn;
             me.search_files(&r, &q, path.as_deref(), after.as_deref(), head.is_some(), at).await
         })
         .await
-        .map_err(Error::Internal)?
+        .map_err(Error::Internal)?;
+        match found {
+            // The next search has it built again.
+            Err(Error::Internal(e)) if code_index::damaged(&e) => {
+                self.drop_damaged_index(&id, &e).await.map_err(Error::Internal)?;
+                Err(Error::Indexing)
+            }
+            found => found,
+        }
     }
 
     /// The search itself, on a blocking thread: the index's files, and in place of those that
@@ -455,7 +518,7 @@ impl Code {
         let until = std::time::Instant::now() + SEARCH_TIME;
         let path_ok = |p: &str| path.is_none_or(|g| code_review::glob::matches(g, p));
         let index = match &self.ai.index {
-            Some(index) if indexed => Some(index.repo(&r.id).and_then(|i| i.snapshot()).map_err(Error::Internal)?),
+            Some(index) if indexed => Some(index.snapshot(&r.id).map_err(Error::Internal)?),
             _ => None,
         };
         // The head the index is at (a landing may have moved it since it was found ready): its
@@ -468,7 +531,7 @@ impl Code {
         let at = at.or(base).ok_or_else(|| Error::NotFound("nothing has landed yet".into()))?;
         // The files that aren't as the index has them (every file, when nothing is indexed), those
         // an index would hold by their size.
-        let mut files: Vec<(String, Option<(Oid, u64)>)> = Vec::new();
+        let mut files: Files = Vec::new();
         match base {
             Some(base) if base != at => {
                 let diffs = self.store.compare(&r.id, &base, &at)?;

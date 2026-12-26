@@ -20,12 +20,14 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
+use code_control::ai::index_copy::IndexCopies;
 use code_control::model::{Change, Check, CheckStatus, RepoRow};
 use code_control::{ClusterBackend, Code, Config, DatabaseConfig, Databases, Ran, Runner, Tree};
 use roll_cluster::{ClusterConfig, DynamoDbConfig};
 use common::{git, git_raw, write};
 use parking_lot::Mutex;
 use pg_storage::{Objects, StorageConfig};
+use roll_crypto::sha2::Digest;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -1044,6 +1046,81 @@ async fn moving_or_deleting_a_repo_leaves_no_index_or_lease_behind() {
     let (s, _) = net.req(other, "GET", "/v1/code/repos/acme/api", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert!(lease_row(&net.nodes[0], &repo_id).is_none(), "a 404 takes no lease");
+}
+
+/// A new owner takes the index over from the copy the last one kept in object storage: it reads what
+/// landed since, and no other file. One whose copy is damaged builds the index from every file and keeps
+/// its own instead. A deleted repo leaves none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_new_owner_takes_the_index_over() {
+    let config = |c: &mut Config| {
+        c.review.index = true;
+        let often = Duration::from_millis(100);
+        c.review.index_copies = IndexCopies { first: often, look: often, files: 1, changed: 1_000, ..Default::default() };
+    };
+    let net = net_with("copies", 3, Arc::new(config)).await;
+    net.nodes.iter().for_each(|n| n.code.start_reviewer());
+    let repo_id = net.repo(0, "api").await;
+    let objects = net.env.dir.path().join("objects/code");
+    let (blobs, away, kept) = (objects.join(&repo_id).join("b"), objects.join("away"), objects.join("index").join(&repo_id));
+    let root = kept.join(format!("v{}", code_index::FORMAT));
+    let current = || std::fs::read(root.join("current")).ok().map(|b| serde_json::from_slice::<Value>(&b).unwrap());
+    let land = async |at: usize, name: &str| {
+        let files = json!({ format!("src/{name}.rs"): { "content": format!("fn needle_{name}() {{}}\n") } });
+        net.ok(at, "POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": name, "files": files }))).await;
+    };
+    let found = async |at: usize| {
+        search_ready(&net, at).await;
+        let v = net.ok(at, "GET", "/v1/code/repos/acme/api/search?q=needle_", None).await;
+        v["matches"].as_array().unwrap().iter().map(|m| m["path"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    // The next owner, once the one there is has left.
+    let next = async || {
+        let o = net.owner(&repo_id).unwrap();
+        net.nodes[o].code.drain(Duration::from_secs(30)).await;
+        net.nodes[o].dead.store(true, Ordering::SeqCst);
+        let via = (0..3).find(|i| !net.nodes[*i].dead.load(Ordering::SeqCst)).unwrap();
+        net.ok(via, "GET", "/v1/code/repos/acme/api", None).await;
+        until("someone owns it", Duration::from_secs(20), || net.owner(&repo_id).is_some_and(|n| n != o)).await;
+        net.owner(&repo_id).unwrap()
+    };
+    until("someone owns it", Duration::from_secs(20), || net.owner(&repo_id).is_some()).await;
+    let first = net.owner(&repo_id).unwrap();
+    land(first, "one").await;
+    assert_eq!(found(first).await, ["src/one.rs"]);
+    until("the index is copied", Duration::from_secs(20), || current().is_some()).await;
+
+    // Every file there was is out of reach, and only the next landing's can be read.
+    std::fs::rename(&blobs, &away).unwrap();
+    land(first, "two").await;
+    let second = next().await;
+    assert_eq!(found(second).await, ["src/one.rs", "src/two.rs"]);
+
+    // The copy's file, broken after its first pages: what arrives is what was written, and no index.
+    let mut broken = current().unwrap();
+    let part = root.join(broken["id"].as_str().unwrap()).join("0");
+    let mut file = zstd::bulk::decompress(&std::fs::read(&part).unwrap(), 8 << 20).unwrap();
+    file[4 * 4096..].fill(0);
+    let packed = zstd::bulk::compress(&file, 3).unwrap();
+    broken["parts"] = json!([{ "bytes": packed.len(), "sha256": hex::encode(roll_crypto::sha2::Sha256::digest(&packed)) }]);
+    std::fs::write(&part, packed).unwrap();
+    std::fs::write(root.join("current"), broken.to_string()).unwrap();
+    for shard in std::fs::read_dir(&away).unwrap() {
+        let shard = shard.unwrap();
+        let to = blobs.join(shard.file_name());
+        std::fs::create_dir_all(&to).unwrap();
+        for blob in std::fs::read_dir(shard.path()).unwrap() {
+            let blob = blob.unwrap();
+            std::fs::rename(blob.path(), to.join(blob.file_name())).unwrap();
+        }
+    }
+    let third = next().await;
+    assert_eq!(found(third).await, ["src/one.rs", "src/two.rs"]);
+    until("its own is kept instead", Duration::from_secs(20), || current().is_some_and(|c| c["id"] != broken["id"])).await;
+
+    net.ok(third, "DELETE", "/v1/code/repos/acme/api", None).await;
+    let left = |dir: &std::path::Path| std::fs::read_dir(dir).map_or(0, |d| d.count());
+    assert!(!root.join("current").exists() && (left(&root) == 0 || std::fs::read_dir(&root).unwrap().all(|d| left(&d.unwrap().path()) == 0)));
 }
 
 /// An owner gives up a repo it hasn't used for `repo_idle_release` once nothing is left to do

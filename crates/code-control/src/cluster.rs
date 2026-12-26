@@ -217,6 +217,7 @@ impl Code {
                     && !code.owns_repo(&id)
                     && let Some(i) = code.ai.index.clone()
                 {
+                    code.ai.copies.forget(&id);
                     tokio::task::spawn_blocking(move || i.remove(&id));
                 }
             });
@@ -361,10 +362,11 @@ impl Code {
         crate::github::resume(self, &r);
         crate::hosts::resume(self, &r);
         if self.ai.index.is_some() {
-            // An index this node built before catches up; a repo whose reviewer needs one
-            // (deep reviews) builds it in the background; others build on first use.
+            // An index this node built before catches up, and one its last owner kept in object
+            // storage is taken over; a repo whose reviewer needs one (deep reviews) builds it in the
+            // background; others build on first use.
             let built = self.index_head(&r.id).await.ok().flatten().is_some();
-            if (built || self.reviewer_settings(&r).await.0.enabled)
+            if (built || self.reviewer_settings(&r).await.0.enabled || self.index_kept(&r.id).await)
                 && let Err(e) = self.index_ready(&r, Duration::ZERO).await
             {
                 tracing::warn!(repo = %r.full_name(), error = %e, "resuming the codebase index");

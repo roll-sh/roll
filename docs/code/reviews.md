@@ -391,7 +391,9 @@ A crate with no HTTP routes of its own. code-control drives it (`src/ai/`), and 
     that fails starts again on the next use, after 30 seconds at first and up to 30 minutes when it
     keeps failing. Measured on 2026-10-22 (release build, real disk, a 2 GB memory limit, a loaded 16-core
     host), 200 files at a time and without the rest: 50,000 Rust files (about 60 MB) took 120 s (417 files/s), and peak RSS grew by 51 MB.
-    Until it's done, searches answer 503 and deep reviews go on without repository context.
+    Until it's done, searches answer 503 and deep reviews go on without repository context. In a
+    cluster a bigger index is kept in object storage too, and the repo's next owner takes it over
+    ([cluster.md](cluster.md), "The index's copy").
   - For each file it keeps the symbol definitions (Rust, TS/JS, Python, Go, Java/Kotlin, C/C++,
     Ruby and PHP patterns), identifier references with their first few lines, and lowercased
     trigrams. Contents aren't stored: search confirms each candidate on the file.
