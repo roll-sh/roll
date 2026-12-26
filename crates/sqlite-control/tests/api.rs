@@ -64,10 +64,12 @@ async fn a_token_works_until_it_is_revoked_and_is_shown_once() {
     assert_eq!(n.data(secret, "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(n.data("rlsq_nonsense", "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(n.call("POST", &tokens, json!({ "expires_ms": now_ms() - 1 })).await.0, StatusCode::BAD_REQUEST);
-    let short = n.ok("POST", &tokens, json!({ "expires_ms": now_ms() + 300 })).await;
+    // (Long enough for a request on a machine with much else to do.)
+    let expires = now_ms() + 2_000;
+    let short = n.ok("POST", &tokens, json!({ "expires_ms": expires })).await;
     let short = short["token"].as_str().unwrap();
     assert_eq!(n.data(short, "SELECT 1").await.0, StatusCode::OK);
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    tokio::time::sleep(std::time::Duration::from_millis((expires + 50 - now_ms()).max(0) as u64)).await;
     assert_eq!(n.data(short, "SELECT 1").await.0, StatusCode::UNAUTHORIZED);
 }
 
