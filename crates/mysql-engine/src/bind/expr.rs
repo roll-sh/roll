@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::plan::{self, Compare, Order};
+use crate::userlocks::LockCall;
 use crate::{typing, walk};
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_types::func::Volatility;
@@ -14,6 +15,10 @@ impl Binder<'_> {
 
     /// A value: one column. A row is only good for comparisons.
     pub(super) fn expr(&mut self, e: &ast::Expr) -> Bound<Expr> {
+        walk::deeper(|| self.expr_here(e))
+    }
+
+    fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
         use ast::ExprKind as A;
         if let Some(key) = self.group_key(e)? {
             return Ok(key);
@@ -336,6 +341,13 @@ impl Binder<'_> {
     fn function(&mut self, name: &ast::ObjectName, args: &[ast::Expr]) -> Bound<Expr> {
         let args = self.exprs(args)?;
         if name.schema.is_none() {
+            if let Some((call, n)) = LockCall::by_name(&name.name.name) {
+                if args.len() != n {
+                    return Err(Error::new(1582, format!("Incorrect parameter count in the call to native function '{}'", name.name.name)).into());
+                }
+                self.varying += 1;
+                return Ok(typing::of(ExprKind::UserLock(call, args), typing::int_type(1), true));
+            }
             if let Some(found) = self.types.builtin(&name.name.name, args)? {
                 if let ExprKind::Call { function, .. } = &found.kind {
                     self.varying += (function.0.volatility() == Volatility::Volatile) as usize;

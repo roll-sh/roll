@@ -5,15 +5,22 @@
 
 use crate::api::Done;
 use crate::catalog::{IndexKind, Relation, Schema, Table, View};
+use crate::alter::{self, Altered};
+use crate::bind::rules::Rules;
+use crate::catalog::store::Change;
 use crate::ddl;
 use crate::error::from_store;
+use crate::dml::{self, Writer};
+use crate::family::{name_of, parent_of};
 use crate::names::{Held, Mode, Name};
 use crate::rows::Rows;
 use crate::session::{Session, now_micros, unknown_database};
 use kv_store::{DuplicateLock, Inserted, LockMode, ScanOptions};
 use mysql_parser::ast::{self, DatabaseOption, StatementKind as S};
 use mysql_types::error::Level;
-use mysql_types::{Collation, Error, Result, Value, value};
+use crate::exec::Cx;
+use mysql_types::{Collation, Error, Result, Value, cast, value};
+use std::sync::Arc;
 
 /// Schemas the server has of its own.
 const OWN: [&str; 4] = ["information_schema", "performance_schema", "mysql", "sys"];
@@ -31,9 +38,13 @@ impl Session {
             S::RenameTable(pairs) => self.rename(pairs).await?,
             S::CreateIndex(c) => self.create_index(c).await?,
             S::DropIndex { name, table, .. } => self.drop_index(&name.name, table).await?,
-            S::CreateView(v) => self.create_view(v).await?,
-            S::AlterTable(_) => return Err(Error::unsupported("ALTER TABLE")),
-            S::AlterView(_) => return Err(Error::unsupported("ALTER VIEW")),
+            S::CreateView(v) => self.create_view(v, false).await?,
+            S::AlterView(v) => self.create_view(v, true).await?,
+            S::AlterTable(a) => {
+                let copied = self.alter_table(a).await?;
+                let info = format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count);
+                return Ok(Done { affected_rows: copied, info, ..self.done(more) });
+            }
             _ => unreachable!("a definition"),
         };
         Ok(Done { affected_rows: affected, ..self.done(more) })
@@ -49,7 +60,7 @@ impl Session {
     }
 
     /// Names to define, locked: their schemas so that they stay, and they themselves alone.
-    async fn lock_names(&self, names: &[Name]) -> Result<Vec<Held>> {
+    pub(crate) async fn lock_names(&self, names: &[Name]) -> Result<Vec<Held>> {
         let mut all: Vec<(Name, Mode)> = names.iter().map(|n| (n.clone(), Mode::Alone)).collect();
         all.extend(names.iter().map(|n| (Name { schema: n.schema.clone(), name: String::new() }, Mode::Use)));
         all.sort();
@@ -64,7 +75,7 @@ impl Session {
         Ok(held)
     }
 
-    async fn schema(&self, name: &str) -> Result<std::sync::Arc<Schema>> {
+    pub(crate) async fn schema(&self, name: &str) -> Result<std::sync::Arc<Schema>> {
         self.engine.catalog.schema(name).await?.ok_or_else(|| unknown_database(name))
     }
 
@@ -167,6 +178,12 @@ impl Session {
         let name = self.full_name(&c.name)?;
         let like = c.like.as_ref().map(|n| self.full_name(n)).transpose()?;
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
+        // Parents stay as they are until their child is there.
+        let parents: Vec<Name> = c.elements.iter().filter_map(|e| match e {
+            ast::TableElement::ForeignKey(f) => Some(self.full_name(&f.references.table)),
+            _ => None,
+        }).collect::<Result<_>>()?;
+        let _parents = self.lock_others(parents, &name).await?;
         let _source = match &like {
             Some(n) => Some(self.lock_name(n.clone(), Mode::Use).await?),
             None => None,
@@ -184,7 +201,13 @@ impl Session {
         let mut table = match &like {
             Some(n) => {
                 let t = self.base_table(n).await?;
-                Table { schema: name.schema.clone(), name: name.name.clone(), version: 1, created_ms: now_ms, stats: None, ..t }
+                let mut t = Table { schema: name.schema.clone(), version: 1, created_ms: now_ms, stats: None, foreign_keys: vec![], ..t };
+                // The names the server made for its checks are made again.
+                for (n, c) in t.checks.iter_mut().enumerate() {
+                    c.name = format!("{}_chk_{}", name.name, n + 1);
+                }
+                t.name = name.name.clone();
+                t
             }
             None => {
                 let mut env = self.env();
@@ -199,16 +222,14 @@ impl Session {
         if self.vars.on("sql_require_primary_key") && table.clustered().kind != IndexKind::Primary {
             return Err(Error::new(3750, "Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting."));
         }
+        self.check_parents(&table, None).await?;
+        self.rules_of(&table).await?;
         let mut change = self.engine.catalog.change()?;
         table.id = change.new_table_id().await?;
         let id = table.id;
-        change.put_table(table).await?;
+        change.put_table(table, None).await?;
         change.commit().await?;
-        let start = c.options.iter().rev().find_map(|o| match o {
-            ast::TableOption::AutoIncrement(n) => Some(*n),
-            _ => None,
-        });
-        if let Some(n) = start.filter(|n| *n > 1) {
+        if let Some(n) = ddl::auto_increment_option(&c.options).filter(|n| *n > 1) {
             self.engine.db.counter(id as u64).await.map_err(from_store)?.set(n);
         }
         Ok(0)
@@ -242,6 +263,16 @@ impl Session {
         for m in missing {
             self.warnings.push(Level::Note, 1051, format!("Unknown table '{m}'"));
         }
+        if self.vars.on("foreign_key_checks") {
+            for r in &found {
+                let Relation::Table(t) = &**r else { continue };
+                for child in self.engine.catalog.children(&name_of(t)).await?.iter().filter(|c| !names.contains(c)) {
+                    if let Some(f) = self.key_between(child, &name_of(t)).await? {
+                        return Err(Error::new(3730, format!("Cannot drop table '{}' referenced by a foreign key constraint '{f}' on table '{}'.", t.name, child.name)));
+                    }
+                }
+            }
+        }
         let mut c = self.engine.catalog.change()?;
         for r in &found {
             match &**r {
@@ -259,10 +290,18 @@ impl Session {
         let name = self.full_name(name)?;
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
         let old = self.base_table(&name).await?;
+        if self.vars.on("foreign_key_checks") {
+            for child in self.engine.catalog.children(&name).await?.iter().filter(|c| **c != name) {
+                if let Some(f) = self.key_between(child, &name).await? {
+                    let q = crate::show::quoted;
+                    return Err(Error::new(1701, format!("Cannot truncate a table referenced in a foreign key constraint ({}.{}, CONSTRAINT {})", q(&child.schema), q(&child.name), q(&f))));
+                }
+            }
+        }
         let mut c = self.engine.catalog.change()?;
         c.drop_rows(&old)?;
         let id = c.new_table_id().await?;
-        c.put_table(Table { id, version: old.version + 1, stats: None, ..old }).await?;
+        c.put_table(Table { id, version: old.version + 1, stats: None, ..old.clone() }, Some(&old)).await?;
         c.commit().await?;
         Ok(0)
     }
@@ -294,11 +333,22 @@ impl Session {
             };
             there.insert(to.clone(), Some(r));
         }
+        for n in &names {
+            if there[n].is_none() && !self.engine.catalog.children(n).await?.is_empty() {
+                return Err(Error::unsupported("renaming a table that foreign keys name"));
+            }
+        }
         let mut c = self.engine.catalog.change()?;
+        // The old names' links go first: a new one may be the same.
+        for n in &names {
+            if let Some(Relation::Table(t)) = self.engine.catalog.relation(&n.schema, &n.name).await?.as_deref() {
+                c.unlink(t).await?;
+            }
+        }
         for (n, r) in there {
             match r {
                 None | Some(Relation::Made(..)) => c.forget(&n.schema, &n.name).await?,
-                Some(Relation::Table(t)) => c.put_table(t).await?,
+                Some(Relation::Table(t)) => c.put_table(t, None).await?,
                 Some(Relation::View(v)) => c.put_view(v).await?,
             }
         }
@@ -312,21 +362,23 @@ impl Session {
         let name = self.full_name(&c.table)?;
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
         let mut t = self.base_table(&name).await?;
+        let old = t.clone();
         ddl::add_index(&mut t, &c.index)?;
+        let new = t.indexes.last().expect("just added").id;
+        ddl::sort_indexes(&mut t);
         t.version += 1;
-        // The clustered index stays the one it is: only a new table, or a copy, chooses it.
-        let mut change = self.engine.catalog.change()?;
-        let new = t.indexes.len() - 1;
-        self.fill_index(&mut change, &t, new).await?;
         t.stats = None;
-        change.put_table(t).await?;
+        let mut change = self.engine.catalog.change()?;
+        self.fill_index(&mut change, &t, new).await?;
+        change.put_table(t, Some(&old)).await?;
         change.commit().await?;
         Ok(0)
     }
 
     /// Entries for every row there is. Nobody else has the table, so they need no locks.
-    async fn fill_index(&self, change: &mut crate::catalog::store::Change<'_>, t: &Table, index: usize) -> Result<()> {
-        let rows = Rows::new(std::sync::Arc::new(t.clone()))?;
+    async fn fill_index(&self, change: &mut Change<'_>, t: &Table, id: u32) -> Result<()> {
+        let index = t.indexes.iter().position(|i| i.id == id).expect("an index of the table");
+        let rows = Rows::new(Arc::new(t.clone()))?;
         let columns: Vec<usize> = {
             let mut c: Vec<usize> = rows.indexes[index].parts.iter().map(|(at, _)| *at).collect();
             c.sort_unstable();
@@ -361,32 +413,245 @@ impl Session {
         let name = self.full_name(table)?;
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
         let mut t = self.base_table(&name).await?;
-        let Some(at) = t.indexes.iter().position(|i| i.kind != IndexKind::Hidden && crate::catalog::same_name(&i.name, index)) else {
-            return Err(Error::new(1091, format!("Can't DROP '{index}'; check that column/key exists")));
-        };
-        if at == 0 {
-            return Err(Error::unsupported("dropping the index that keeps a table's rows"));
-        }
-        let gone = t.indexes.remove(at);
-        if let Some(c) = t.auto_increment() {
-            if !t.indexes.iter().any(|i| i.parts.first().is_some_and(|p| p.column == c.id)) {
-                return Err(Error::new(1075, "Incorrect table definition; there can be only one auto column and it must be defined as a key"));
-            }
+        let old = t.clone();
+        alter::drop_index(&mut t, index)?;
+        ddl::check_columns(&t)?;
+        let Some(gone) = old.indexes.iter().find(|i| !t.indexes.iter().any(|j| j.id == i.id)) else { unreachable!("one was dropped") };
+        if gone.id == old.clustered().id {
+            return Err(Error::unsupported("DROP INDEX of the index that keeps a table's rows (ALTER TABLE does it)"));
         }
         t.version += 1;
         let mut c = self.engine.catalog.change()?;
         c.drop_index(t.id, gone.id)?;
-        c.put_table(t).await?;
+        c.put_table(t, Some(&old)).await?;
         c.commit().await?;
         Ok(0)
     }
 
-    // -- views
+    // -- ALTER TABLE
 
-    async fn create_view(&mut self, _v: &ast::CreateView) -> Result<u64> {
-        // A view is kept as the server prints it, every name in full: that printer is the parser's,
-        // and comes with it.
-        Err(Error::unsupported("CREATE VIEW"))
+    /// How many rows were copied.
+    async fn alter_table(&mut self, a: &ast::AlterTable) -> Result<u64> {
+        let name = self.full_name(&a.name)?;
+        let mut names = vec![name.clone()];
+        for action in &a.actions {
+            if let ast::AlterAction::Rename(to) = action {
+                names.push(self.full_name(to)?);
+            }
+        }
+        names.sort();
+        names.dedup();
+        let _held = self.lock_names(&names).await?;
+        let parents = a.actions.iter().filter_map(|x| match x {
+            ast::AlterAction::AddForeignKey(f) => Some(self.full_name(&f.references.table)),
+            _ => None,
+        }).collect::<Result<_>>()?;
+        let _parents = self.lock_others(parents, &name).await?;
+        let old = self.base_table(&name).await?;
+        let schema = self.schema(&name.schema).await?;
+        let mut env = self.env();
+        env.writing = true;
+        let mut cx = ddl::Context { env: &mut env, collation: Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT), now_ms: now_micros() / 1000 };
+        let made = alter::alter(&old, a, Some(&name.schema), &mut cx);
+        self.keep_env(env);
+        let mut x = made?;
+
+        // Others name this table's columns.
+        let children = self.engine.catalog.children(&name).await?;
+        for child in children.iter() {
+            let c = if *child == name { x.table.clone() } else { self.base_table(child).await? };
+            for f in c.foreign_keys.iter().filter(|f| parent_of(f) == name) {
+                if let Some(gone) = f.parent_columns.iter().find(|c| x.table.column(c).is_none()) {
+                    return Err(Error::new(1829, format!("Cannot drop column '{gone}': needed in a foreign key constraint '{}' of table '{}'", f.name, c.name)));
+                }
+                ddl::check_parent(&c, f, &x.table)?;
+            }
+        }
+        self.check_parents(&x.table, Some(&x.new_keys)).await?;
+        let rules = self.rules_of(&x.table).await?;
+        if let Some(to) = x.rename.take().filter(|to| *to != name) {
+            if !children.is_empty() {
+                return Err(Error::unsupported("renaming a table that foreign keys name"));
+            }
+            self.schema(&to.schema).await?;
+            if self.engine.catalog.relation(&to.schema, &to.name).await?.is_some() {
+                return Err(Error::new(1050, format!("Table '{}' already exists", to.name)));
+            }
+            (x.table.schema, x.table.name) = (to.schema, to.name);
+        }
+
+        let engine = self.engine.clone();
+        let mut change = engine.catalog.change()?;
+        let mut copied = 0;
+        if x.copy {
+            x.table.id = change.new_table_id().await?;
+            copied = self.copy_rows(&mut change, &old, &x, &rules).await?;
+            change.drop_rows(&old)?;
+        } else {
+            for i in x.table.indexes.iter().filter(|i| !old.indexes.iter().any(|o| o.id == i.id)) {
+                self.fill_index(&mut change, &x.table, i.id).await?;
+            }
+            for i in old.indexes.iter().filter(|i| !x.table.indexes.iter().any(|n| n.id == i.id)) {
+                change.drop_index(old.id, i.id)?;
+            }
+        }
+        if !x.new_keys.is_empty() && self.vars.on("foreign_key_checks") {
+            self.check_rows(&change, &x).await?;
+        }
+        if name_of(&x.table) != name {
+            change.unlink(&old).await?;
+            change.forget(&name.schema, &name.name).await?;
+        }
+        let id = x.table.id as u64;
+        let before = if old.auto_increment().is_some() { Some(self.engine.db.counter(old.id as u64).await.map_err(from_store)?.next()) } else { None };
+        change.put_table(x.table, Some(&old)).await?;
+        change.commit().await?;
+        // The counter goes on where it was, or where it was told to: never under what is used.
+        let next = x.auto_increment.into_iter().chain(before.filter(|_| x.copy)).max();
+        if let Some(n) = next.filter(|n| *n > 1) {
+            let counter = self.engine.db.counter(id).await.map_err(from_store)?;
+            counter.set(n.max(counter.next()));
+        }
+        Ok(copied)
+    }
+
+    /// Every row as the new definition has it.
+    async fn copy_rows(&mut self, change: &mut Change<'_>, old: &Table, x: &Altered, rules: &Rules) -> Result<u64> {
+        let (from, to) = (Rows::new(Arc::new(old.clone()))?, Rows::new(Arc::new(x.table.clone()))?);
+        let all: Vec<usize> = (0..old.columns.len()).collect();
+        let sources: Vec<Option<usize>> = x.table.columns.iter()
+            .map(|c| alter::source(x, old, c).and_then(|s| old.columns.iter().position(|o| o.id == s.id)))
+            .collect();
+        let auto = x.table.columns.iter().position(|c| c.auto_increment);
+        let counter = self.engine.db.counter(x.table.id as u64).await.map_err(from_store)?;
+        let hidden = self.engine.db.counter(x.table.id as u64 | crate::statement::HIDDEN).await.map_err(from_store)?;
+        let mut env = self.env();
+        env.writing = true;
+        env.row = 0;
+        let mut none = std::collections::HashMap::new();
+        let mut cx = Cx::new(&change.tx, &mut env, &mut none, &self.killer, crate::statement::MEMORY);
+        let w = Writer { rows: &to, tx: &change.tx };
+        let mut scan = change.tx.scan(from.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
+        let mut before = vec![Value::Null; old.columns.len()];
+        loop {
+            let batch = self.killer.guard(std::pin::pin!(scan.next_batch())).await?.map_err(from_store)?;
+            if batch.is_empty() {
+                break;
+            }
+            for n in 0..batch.len() {
+                from.decode(batch.value(n), &all, &mut before)?;
+                cx.env.row += 1;
+                let mut row = Vec::with_capacity(to.types.len());
+                for ((c, ty), source) in x.table.columns.iter().zip(&to.types).zip(&sources) {
+                    row.push(match source {
+                        None if c.generated.is_none() => ddl::first_value(c, ty, cx.env)?,
+                        None => Value::Null,
+                        Some(s) => {
+                            let v = &before[*s];
+                            if from.types[*s] == *ty { v.clone() } else { cast::store(v, &from.types[*s], ty, &c.name, cx.env)? }
+                        }
+                    });
+                    if row.last().is_some_and(Value::is_null) && !c.nullable && c.generated.is_none() && !c.auto_increment {
+                        return Err(alter::invalid_null());
+                    }
+                }
+                if let Some(at) = auto {
+                    row[at] = dml::next_number(&row[at], &to.types[at], &counter)?;
+                }
+                dml::fill_defaults(&mut cx, &to, rules, &sources, &mut row).await?;
+                dml::derive(&mut cx, &to, rules, &mut row).await?;
+                let key = to.key(&row, hidden.take(1, 1, 1, u64::MAX))?;
+                if let Err(d) = w.insert(&row, key, LockMode::Shared).await? {
+                    return Err(w.duplicate(&d, &row, cx.env));
+                }
+            }
+        }
+        let copied = cx.env.row;
+        self.keep_env(env);
+        Ok(copied)
+    }
+
+    /// The rows there are have the parents a new foreign key wants.
+    async fn check_rows(&self, change: &Change<'_>, x: &Altered) -> Result<()> {
+        let rows = Rows::new(Arc::new(x.table.clone()))?;
+        for f in x.table.foreign_keys.iter().filter(|f| x.new_keys.contains(&f.name)) {
+            let parent = if parent_of(f) == name_of(&x.table) { x.table.clone() } else { self.base_table(&parent_of(f)).await? };
+            let columns: Vec<u32> = f.parent_columns.iter().filter_map(|c| parent.column(c)).map(|c| c.id).collect();
+            let places: Vec<usize> = f.columns.iter().filter_map(|c| x.table.columns.iter().position(|o| o.id == *c)).collect();
+            let Some((index, order)) = crate::family::index_for(&parent, &columns) else { continue };
+            let parents = Rows::new(Arc::new(parent.clone()))?;
+            let mut wanted = places.clone();
+            wanted.sort_unstable();
+            let mut row = vec![Value::Null; x.table.columns.len()];
+            let mut scan = change.tx.scan(rows.indexes[0].span.clone().into(), ScanOptions::default()).map_err(from_store)?;
+            loop {
+                let batch = self.killer.guard(std::pin::pin!(scan.next_batch())).await?.map_err(from_store)?;
+                if batch.is_empty() {
+                    break;
+                }
+                for n in 0..batch.len() {
+                    rows.decode(batch.value(n), &wanted, &mut row)?;
+                    if places.iter().any(|p| row[*p].is_null()) {
+                        continue;
+                    }
+                    let mut key = parents.indexes[index].span.start.to_vec();
+                    for (at, (_, part)) in order.iter().zip(&parents.indexes[index].parts) {
+                        mysql_types::codec::encode_key(&row[places[*at]], part, &mut key)?;
+                    }
+                    let options = ScanOptions { limit_hint: 1, keys_only: true, ..ScanOptions::default() };
+                    let mut found = change.tx.scan(kv_store::Span::prefix(key).into(), options).map_err(from_store)?;
+                    if found.next_batch().await.map_err(from_store)?.is_empty() {
+                        let q = crate::show::quoted;
+                        return Err(Error::new(1452, format!("Cannot add or update a child row: a foreign key constraint fails ({}.{}, {})", q(&x.table.schema), q(&x.table.name), crate::family::definition(&x.table, f))));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Other tables' names, held while a definition refers to them.
+    async fn lock_others(&self, mut names: Vec<Name>, but: &Name) -> Result<Vec<Held>> {
+        names.retain(|n| n != but);
+        names.sort();
+        names.dedup();
+        let mut held = Vec::with_capacity(names.len());
+        for n in names {
+            held.push(self.lock_name(n, Mode::Use).await?);
+        }
+        Ok(held)
+    }
+
+    /// The parents of a table's foreign keys (those named in `only`) are there and fit.
+    async fn check_parents(&self, t: &Table, only: Option<&[String]>) -> Result<()> {
+        for f in t.foreign_keys.iter().filter(|f| only.is_none_or(|o| o.contains(&f.name))) {
+            let n = parent_of(f);
+            if n == name_of(t) {
+                ddl::check_parent(t, f, t)?;
+                continue;
+            }
+            match self.engine.catalog.relation(&n.schema, &n.name).await?.as_deref() {
+                Some(Relation::Table(p)) => ddl::check_parent(t, f, p)?,
+                // With the checks off a parent may come later.
+                None if !self.vars.on("foreign_key_checks") => {}
+                _ => return Err(Error::new(1824, format!("Failed to open the referenced table '{}'", n.name))),
+            }
+        }
+        Ok(())
+    }
+
+    /// The name of a child's foreign key to a table, if it still has one.
+    async fn key_between(&self, child: &Name, parent: &Name) -> Result<Option<String>> {
+        Ok(match self.engine.catalog.relation(&child.schema, &child.name).await?.as_deref() {
+            Some(Relation::Table(t)) => t.foreign_keys.iter().find(|f| parent_of(f) == *parent).map(|f| f.name.clone()),
+            _ => None,
+        })
+    }
+
+    /// Its expressions, bound: a definition that can't be is refused.
+    async fn rules_of(&mut self, t: &Table) -> Result<Rules> {
+        let env = self.env();
+        self.bind_rules(&env, &Arc::new(t.clone())).await
     }
 }
 

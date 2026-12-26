@@ -190,19 +190,7 @@ impl Binder<'_> {
             return Err(Error::unsupported("WITH ROLLUP").into());
         }
         let mut from = From::default();
-        let mut star = Vec::new();
-        for t in &s.from {
-            let (tree, visible) = self.table_ref(t, &mut from.items)?;
-            star.extend(visible);
-            from.tree = Some(match from.tree.take() {
-                None => tree,
-                Some(left) => Tree::Join { left: Box::new(left), right: Box::new(tree), kind: Join::Inner, on: vec![] },
-            });
-        }
-        // Every table of the block is known now: ask for all that are missing together.
-        if !self.missing.is_empty() {
-            return Err(Fail::Missing(std::mem::take(&mut self.missing)));
-        }
+        let star = self.from_clause(&s.from, &mut from)?;
         self.lock_items(locking, &mut from.items)?;
 
         if let Some(f) = &s.filter {
@@ -308,14 +296,47 @@ impl Binder<'_> {
         Ok((planner::sort_and_limit(node, by, limit), columns))
     }
 
+    /// The tables between commas, joined; and the columns `*` has of them, in order.
+    pub(super) fn from_clause(&mut self, tables: &[ast::TableRef], from: &mut From) -> Bound<Vec<(usize, usize)>> {
+        let mut star = Vec::new();
+        for t in tables {
+            let (tree, visible) = self.table_ref(t, &mut from.items)?;
+            star.extend(visible);
+            from.tree = Some(match from.tree.take() {
+                None => tree,
+                Some(left) => Tree::Join { left: Box::new(left), right: Box::new(tree), kind: Join::Inner, on: vec![] },
+            });
+        }
+        // Every table of the block is known now: ask for all that are missing together.
+        match std::mem::take(&mut self.missing) {
+            names if names.is_empty() => Ok(star),
+            names => Err(Fail::Missing(names)),
+        }
+    }
+
     /// The select list with `*` written out.
     fn items(&mut self, items: &[SelectItem], star: &[(usize, usize)]) -> Bound<Vec<ListItem>> {
         let mut out = Vec::with_capacity(items.len());
         for i in items {
+            let from = out.len();
+            self.item_of(i, star, &mut out)?;
+            if let (SelectItem::Wildcard { span, .. }, Some(r)) = (i, &mut self.resolved) {
+                let all = out[from..].iter().filter_map(|i: &ListItem| match &i.ast.kind {
+                    ast::ExprKind::Column(c) => Some((c.table.as_ref()?.name.clone(), c.name.name.clone())),
+                    _ => None,
+                });
+                r.stars.insert(Resolved::key(*span), all.collect());
+            }
+        }
+        Ok(out)
+    }
+
+    fn item_of(&mut self, i: &SelectItem, star: &[(usize, usize)], out: &mut Vec<ListItem>) -> Bound<()> {
+        {
             let (schema, table) = match i {
                 SelectItem::Expr { expr, name, alias } => {
                     out.push(ListItem { name: name.clone(), ast: expr.clone(), aliased: alias.is_some() });
-                    continue;
+                    return Ok(());
                 }
                 SelectItem::Wildcard { schema, table, .. } => (schema, table),
             };
@@ -325,7 +346,7 @@ impl Binder<'_> {
                     return Err(Error::new(1096, "No tables used").into());
                 }
                 out.extend(star.iter().map(|&(t, c)| b.tables[t].item(c)));
-                continue;
+                return Ok(());
             };
             let its = |x: &&Table| x.alias == t.name && schema.as_ref().is_none_or(|s| x.schema.as_ref() == Some(&s.name));
             let Some(found) = b.tables.iter().find(its) else {
@@ -334,7 +355,7 @@ impl Binder<'_> {
             };
             out.extend((0..found.columns.len()).filter(|c| !found.columns[*c].hidden).map(|c| found.item(c)));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// GROUP BY's names are the tables' columns, and then the select list's.
@@ -453,6 +474,12 @@ impl Binder<'_> {
                     }
                     None => vec![],
                 };
+                if j.natural || matches!(j.on, Some(JoinOn::Using(_))) {
+                    let pairs = shared.iter().map(|name| Ok((self.named_in(&left_star, name)?, self.named_in(&right_star, name)?))).collect::<Bound<Vec<_>>>()?;
+                    if let Some(r) = &mut self.resolved {
+                        r.joins.insert(Resolved::key(j.right.span), pairs);
+                    }
+                }
                 let keep_right = j.kind == JoinKind::Right;
                 let mut star = Vec::new();
                 let (mut l, mut r) = (left_star, right_star);
@@ -482,6 +509,13 @@ impl Binder<'_> {
                 Ok((Tree::Join { left: Box::new(left), right: Box::new(right), kind, on }, star))
             }
         }
+    }
+
+    /// The table and the name of a side's column.
+    fn named_in(&mut self, side: &[(usize, usize)], name: &str) -> Bound<(String, String)> {
+        let (t, c) = self.shared(&mut side.to_vec(), name)?;
+        let t = &self.block().tables[t];
+        Ok((t.alias.clone(), t.columns[c].name.clone()))
     }
 
     /// The one column of a side that USING names; it leaves the side's list.
@@ -514,6 +548,9 @@ impl Binder<'_> {
         if n.name.schema.is_none() {
             if let Some(cte) = self.ctes.iter().rev().find(|c| same_name(&c.name, &n.name.name.name)) {
                 let what = cte.what.clone();
+                if let Some(r) = &mut self.resolved {
+                    r.ctes.insert(Resolved::key(n.name.name.span));
+                }
                 return match what {
                     CteIs::Query(query) => {
                         let columns = query.columns.iter().map(Column::of).collect();
@@ -780,7 +817,7 @@ fn position(e: &ast::Expr, width: usize, clause: &str) -> Result<Option<usize>, 
     }
 }
 
-fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
+pub(super) fn conjuncts(e: Expr, out: &mut Vec<Expr>) {
     match e.kind {
         ExprKind::And(list) => list.into_iter().for_each(|e| conjuncts(e, out)),
         ExprKind::Const(Value::Int(1)) => {}

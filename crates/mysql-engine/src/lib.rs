@@ -10,6 +10,7 @@
 //! An [`Engine`] is one open database server of a tenant's: all of its schemas. A [`Session`] is one
 //! connection. Behaviour comes from the reference manual and from asking a real 8.4.13 server.
 
+mod alter;
 mod api;
 mod bind;
 mod catalog;
@@ -19,6 +20,7 @@ mod dml;
 mod engine;
 mod error;
 mod exec;
+mod family;
 mod info;
 mod names;
 mod plan;
@@ -28,7 +30,9 @@ mod session;
 mod show;
 mod statement;
 mod typing;
+mod userlocks;
 mod vars;
+mod views;
 mod walk;
 
 pub use api::{

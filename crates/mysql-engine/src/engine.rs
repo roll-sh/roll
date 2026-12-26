@@ -24,6 +24,8 @@ pub struct Engine {
     pub(crate) db: Db,
     pub(crate) catalog: Catalog,
     pub(crate) names: Arc<Names>,
+    /// GET_LOCK's names, which have nothing to do with tables'.
+    pub(crate) user_locks: Arc<Names>,
     /// The connected sessions, for KILL and the process list.
     sessions: Mutex<HashMap<u32, Killer>>,
 }
@@ -33,7 +35,7 @@ impl Engine {
     pub async fn open(options: Options) -> Result<Arc<Engine>> {
         let db = options.store.open(&options.tenant).await.map_err(from_store)?;
         let catalog = Catalog::new(db.clone());
-        Ok(Arc::new(Engine { tenant: options.tenant, db, catalog, names: Arc::default(), sessions: Mutex::default() }))
+        Ok(Arc::new(Engine { tenant: options.tenant, db, catalog, names: Arc::default(), user_locks: Arc::default(), sessions: Mutex::default() }))
     }
 
     pub fn tenant(&self) -> &str {

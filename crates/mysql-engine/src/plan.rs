@@ -11,6 +11,7 @@
 //! reads nothing of the outer row runs once.
 
 use crate::catalog::Table;
+use crate::userlocks::LockCall;
 use mysql_types::compare::Comparator;
 use mysql_types::func::Call;
 use mysql_types::{Coercibility, Type, Value};
@@ -75,6 +76,8 @@ pub enum ExprKind {
     /// To this node's type.
     Cast(Box<Expr>),
     Call { function: Function, args: Vec<Expr> },
+    /// GET_LOCK and its like: the executor waits, not the evaluation.
+    UserLock(LockCall, Vec<Expr>),
     /// The one value of [`Query::subqueries`]' nth: NULL without a row, 1242 with two.
     Scalar(usize),
     Exists(usize),
@@ -354,7 +357,7 @@ impl Expr {
         match &self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => vec![],
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) => vec![e],
-            And(l) | Or(l) | Call { args: l, .. } => l.iter().collect(),
+            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) => l.iter().collect(),
             Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),
             Compare(_, a, b, _) => vec![a, b],
             CompareRows(_, pairs) => pairs.iter().flat_map(|(a, b, _)| [a, b]).collect(),

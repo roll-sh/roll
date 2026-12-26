@@ -4,6 +4,7 @@ use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prep
 use crate::engine::Engine;
 use crate::error::{from_parser, from_store};
 use crate::names::{Held, Mode, Name};
+use crate::userlocks::UserLocks;
 use crate::vars::Vars;
 use kv_store::{Isolation, Savepoint, Tx, TxOptions};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings};
@@ -23,6 +24,9 @@ pub struct Session {
     pub(crate) vars: Vars,
     pub(crate) user_vars: HashMap<String, (Value, Type)>,
     pub(crate) transaction: Transaction,
+    /// LOCK TABLES'.
+    pub(crate) locked: Vec<Held>,
+    pub(crate) user_locks: UserLocks,
     prepared: BTreeMap<u32, Statement>,
     next_statement: u32,
     pub(crate) last_insert_id: u64,
@@ -72,8 +76,9 @@ impl Session {
                 vars.set_names(c);
             }
         }
+        let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id);
         Session {
-            engine, login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
+            engine, locked: Vec::new(), user_locks, login, database: None, killer, vars, user_vars: HashMap::new(), transaction: Transaction::default(),
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(),
         }
     }
@@ -262,7 +267,12 @@ impl Session {
 
     /// Why it can't sleep now.
     pub fn awake(&self) -> Option<Awake> {
-        self.in_transaction().then_some(Awake::Transaction)
+        match () {
+            _ if self.in_transaction() => Some(Awake::Transaction),
+            _ if !self.locked.is_empty() => Some(Awake::LockTables),
+            _ if !self.user_locks.is_empty() => Some(Awake::UserLock),
+            _ => None,
+        }
     }
 
     /// The connection closed: roll back, let locks and temporary tables go.

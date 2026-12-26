@@ -7,13 +7,14 @@
 
 use crate::api::Killer;
 use mysql_types::{Error, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
 /// A schema (`name` empty), or something in it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Name {
     pub schema: String,
     pub name: String,
@@ -141,6 +142,11 @@ impl Drop for Waiting<'_> {
 }
 
 impl Names {
+    /// Who holds a name, if anybody does.
+    pub fn holder(&self, name: &Name) -> Option<u32> {
+        self.0.lock().unwrap().get(name)?.held.first().map(|(o, _)| *o)
+    }
+
     /// Lock `name` for the connection `owner`. It waits at most `timeout` (`lock_wait_timeout`:
     /// 1205), and not at all in a circle (1213). A lock the owner has already in this mode or a
     /// higher one is still taken again: each [`Held`] is let go on its own.

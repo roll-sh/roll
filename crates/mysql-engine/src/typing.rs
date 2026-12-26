@@ -279,11 +279,12 @@ impl Typing<'_> {
         })
     }
 
-    /// A function whose first argument is a unit, as a word: `extract`, `timestampdiff`,
-    /// `date_add`, `date_sub`.
+    /// A function with a unit, as a word: `date_add` and `date_sub` have it last, `extract` and
+    /// `timestampdiff` first.
     pub fn with_unit(self, name: &str, unit: IntervalUnit, mut args: Vec<Expr>) -> Result<Expr> {
         let word = unit_name(unit);
-        args.insert(0, constant(Value::str(word), Type::varchar(word.len() as u32, Collation::DEFAULT)));
+        let at = if matches!(name, "date_add" | "date_sub") { args.len() } else { 0 };
+        args.insert(at, constant(Value::str(word), Type::varchar(word.len() as u32, Collation::DEFAULT)));
         self.call(name, args)
     }
 

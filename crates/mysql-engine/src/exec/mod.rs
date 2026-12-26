@@ -11,6 +11,7 @@ mod scan;
 use crate::api::Killer;
 use crate::plan::{self, HashKey, Join, Limit, Node, Op, Order, Query, SetOp};
 use aggregate::Groups;
+use crate::userlocks::UserLocks;
 use eval::{Answer, Scope, Stop};
 use futures::future::BoxFuture;
 use kv_store::Tx;
@@ -30,6 +31,8 @@ pub struct Cx<'a> {
     pub env: &'a mut Env,
     pub user_vars: &'a mut HashMap<String, (Value, Type)>,
     pub killer: &'a Killer,
+    /// The session's GET_LOCKs.
+    pub locks: Option<&'a mut UserLocks>,
     /// Plain reads lock what they read (SERIALIZABLE in a transaction).
     pub lock_reads: bool,
     pub memory: Memory,
@@ -58,7 +61,7 @@ impl Memory {
         Ok(())
     }
 
-    fn row(&mut self, row: &[Value]) -> Result<()> {
+    pub fn row(&mut self, row: &[Value]) -> Result<()> {
         self.take(row_size(row))
     }
 
@@ -74,7 +77,7 @@ fn row_size(row: &[Value]) -> usize {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut HashMap<String, (Value, Type)>, killer: &'a Killer, limit: usize) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, lock_reads: false, memory: Memory { used: 0, limit }, max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, lock_reads: false, memory: Memory { used: 0, limit }, max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), working: HashMap::new(),
         }
     }
@@ -142,8 +145,9 @@ impl Block {
                 *a = None;
             }
         }
+        let mut locks = Vec::new();
         loop {
-            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers };
+            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, locks: &locks, locks_met: 0 };
             let out = match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
@@ -151,6 +155,10 @@ impl Block {
             match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
+                Err(Stop::Lock(call, name, seconds)) => {
+                    let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
+                    locks.push(all.call(call, name, seconds, cx.killer).await?);
+                }
                 Err(Stop::Needs(n)) => {
                     let s = self.subqueries[n].clone();
                     cx.outer.push(row.to_vec());

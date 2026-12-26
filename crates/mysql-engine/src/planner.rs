@@ -310,7 +310,7 @@ fn clone_tree(t: &Tree) -> Tree {
 /// reason (`RAND()`).
 fn movable(e: &Expr) -> bool {
     !e.any(&mut |e| match &e.kind {
-        ExprKind::AssignUserVar(..) | ExprKind::UserVar(_) => true,
+        ExprKind::AssignUserVar(..) | ExprKind::UserVar(_) | ExprKind::UserLock(..) => true,
         ExprKind::Call { function, .. } => function.0.volatility() == mysql_types::func::Volatility::Volatile,
         // It reads this block's row, by slots that aren't seen here.
         ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. } => true,

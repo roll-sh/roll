@@ -5,7 +5,9 @@
 
 use super::{Relation, Schema, Table, View, keys};
 use crate::error::from_store;
-use kv_store::{Db, Direction, KeyRange, ScanOptions, Span, Tx, TxOptions};
+use crate::family::{name_of, parent_of};
+use crate::names::Name;
+use kv_store::{Db, KeyRange, ScanOptions, Span, Tx, TxOptions};
 use mysql_types::{Error, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -19,11 +21,13 @@ pub struct Catalog {
     schemas: Known<Schema>,
     /// By schema, then name.
     relations: Mutex<HashMap<String, HashMap<String, Arc<Relation>>>>,
+    /// The tables whose foreign keys name a table.
+    children: Mutex<HashMap<Name, Arc<[Name]>>>,
 }
 
 impl Catalog {
     pub fn new(db: Db) -> Catalog {
-        Catalog { db, schemas: Mutex::default(), relations: Mutex::default() }
+        Catalog { db, schemas: Mutex::default(), relations: Mutex::default(), children: Mutex::default() }
     }
 
     pub async fn schema(&self, name: &str) -> Result<Option<Arc<Schema>>> {
@@ -48,15 +52,25 @@ impl Catalog {
         Ok(Some(r))
     }
 
+    /// The tables whose foreign keys name this one, whether it is there or not.
+    pub async fn children(&self, parent: &Name) -> Result<Arc<[Name]>> {
+        if let Some(c) = self.children.lock().unwrap().get(parent) {
+            return Ok(c.clone());
+        }
+        let found: Arc<[Name]> = self.list::<Name>(keys::children(parent)).await?.into();
+        self.children.lock().unwrap().insert(parent.clone(), found.clone());
+        Ok(found)
+    }
+
     /// Every schema, by name. For information_schema and SHOW: they read what is committed and
     /// take no locks, so nothing is kept of it.
     pub async fn schemas(&self) -> Result<Vec<Schema>> {
-        self.list(vec![keys::schemas()]).await
+        self.list(keys::schemas()).await
     }
 
     /// The tables and views of a schema, by name.
     pub async fn relations(&self, schema: &str) -> Result<Vec<Relation>> {
-        self.list(vec![keys::relations(schema)]).await
+        self.list(keys::relations(schema)).await
     }
 
     async fn read<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
@@ -67,20 +81,17 @@ impl Catalog {
         found.map(|b| parse(&b)).transpose()
     }
 
-    async fn list<T: DeserializeOwned>(&self, prefixes: Vec<Vec<u8>>) -> Result<Vec<T>> {
+    async fn list<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let mut out = Vec::new();
-        for p in prefixes {
-            let options = ScanOptions { direction: Direction::Forward, ..ScanOptions::default() };
-            let mut rows = tx.scan(KeyRange::from(Span::prefix(p)), options).map_err(from_store)?;
-            loop {
-                let batch = rows.next_batch().await.map_err(from_store)?;
-                if batch.is_empty() {
-                    break;
-                }
-                for (_, v) in batch.iter() {
-                    out.push(parse(v)?);
-                }
+        let mut rows = tx.scan(KeyRange::from(Span::prefix(prefix)), ScanOptions::default()).map_err(from_store)?;
+        loop {
+            let batch = rows.next_batch().await.map_err(from_store)?;
+            if batch.is_empty() {
+                break;
+            }
+            for (_, v) in batch.iter() {
+                out.push(parse(v)?);
             }
         }
         tx.rollback();
@@ -90,7 +101,7 @@ impl Catalog {
     /// Begin a change of definitions. It holds the names' locks already.
     pub fn change(&self) -> Result<Change<'_>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
-        Ok(Change { catalog: self, tx, schemas: Vec::new(), relations: Vec::new() })
+        Ok(Change { catalog: self, tx, schemas: Vec::new(), relations: Vec::new(), parents: Vec::new() })
     }
 }
 
@@ -101,6 +112,8 @@ pub struct Change<'a> {
     pub tx: Tx,
     schemas: Vec<(String, Option<Schema>)>,
     relations: Vec<(String, String, Option<Relation>)>,
+    /// Tables that got or lost a child.
+    parents: Vec<Name>,
 }
 
 impl Change<'_> {
@@ -117,7 +130,13 @@ impl Change<'_> {
         Ok(())
     }
 
-    pub async fn put_table(&mut self, t: Table) -> Result<()> {
+    /// A table's definition, in place of `old`'s when it had one: its foreign keys are known at their
+    /// parents too.
+    pub async fn put_table(&mut self, t: Table, old: Option<&Table>) -> Result<()> {
+        if let Some(o) = old {
+            self.link(o, false).await?;
+        }
+        self.link(&t, true).await?;
         self.put(t.schema.clone(), t.name.clone(), Relation::Table(t)).await
     }
 
@@ -138,7 +157,23 @@ impl Change<'_> {
         Ok(())
     }
 
+    /// Its foreign keys are no longer known at their parents: before a new name, or another table.
+    pub async fn unlink(&mut self, t: &Table) -> Result<()> {
+        self.link(t, false).await
+    }
+
+    async fn link(&mut self, t: &Table, there: bool) -> Result<()> {
+        let me = name_of(t);
+        for f in &t.foreign_keys {
+            let parent = parent_of(f);
+            self.write(keys::child(&parent, &me), there.then_some(&me)).await?;
+            self.parents.push(parent);
+        }
+        Ok(())
+    }
+
     pub async fn drop_table(&mut self, t: &Table) -> Result<()> {
+        self.link(t, false).await?;
         self.drop_rows(t)?;
         self.tx.load(keys::stats(t.id).into(), None).await.map_err(from_store)?;
         self.forget(&t.schema, &t.name).await
@@ -188,6 +223,9 @@ impl Change<'_> {
             }
         }
         drop(schemas);
+        let mut children = self.catalog.children.lock().unwrap();
+        self.parents.iter().for_each(|p| drop(children.remove(p)));
+        drop(children);
         let mut relations = self.catalog.relations.lock().unwrap();
         for (schema, name, r) in self.relations {
             let of = relations.entry(schema).or_default();

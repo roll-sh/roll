@@ -55,7 +55,7 @@ fn time(ms: i64) -> Value {
 
 impl Session {
     /// A table of information_schema with its rows. 1109 for a name that is none.
-    pub(crate) async fn information(&self, name: &Name) -> Result<Relation> {
+    pub(crate) async fn information(&mut self, name: &Name) -> Result<Relation> {
         let Some(t) = TABLES.iter().find(|t| t.name.eq_ignore_ascii_case(&name.name)) else {
             return Err(Error::new(1109, format!("Unknown table '{}' in information_schema", name.name.to_uppercase())));
         };
@@ -89,7 +89,7 @@ impl Session {
         Ok(out)
     }
 
-    async fn rows_of(&self, table: &str) -> Result<Vec<Row>> {
+    async fn rows_of(&mut self, table: &str) -> Result<Vec<Row>> {
         let mut out = Vec::new();
         match table {
             "SCHEMATA" => {
@@ -124,12 +124,18 @@ impl Session {
                 for t in TABLES.iter() {
                     columns(t, &mut out)?;
                 }
+                let mut views = Vec::new();
                 for (_, relations) in self.everything().await? {
-                    for r in &relations {
-                        if let Relation::Table(t) = r {
-                            columns(t, &mut out)?;
+                    for r in relations {
+                        match r {
+                            Relation::Table(t) => columns(&t, &mut out)?,
+                            Relation::View(v) => views.push(v),
+                            Relation::Made(..) => {}
                         }
                     }
+                }
+                for t in self.all_view_tables(views).await? {
+                    columns(&t, &mut out)?;
                 }
             }
             "STATISTICS" => self.each_index(&mut out, |t, i, out| {

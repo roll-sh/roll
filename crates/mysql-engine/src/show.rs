@@ -77,7 +77,15 @@ impl Session {
                         let row = vec![text(&t.name), text(&create_table(t, next)?)];
                         self.table(&[text_column("Table", 64), text_column("Create Table", 1024)], vec![row], more, sink).await
                     }
-                    _ => Err(Error::unsupported("SHOW CREATE TABLE of a view")),
+                    Relation::View(v) => self.show_create_view(v, more, sink).await,
+                    Relation::Made(..) => Err(Error::unsupported("SHOW CREATE TABLE of a system table")),
+                }
+            }
+            Show::CreateView(name) => {
+                let n = self.full_name(name)?;
+                match &*self.relation_named(&n).await? {
+                    Relation::View(v) => self.show_create_view(v, more, sink).await,
+                    _ => Err(Error::new(1347, format!("'{}.{}' is not VIEW", n.schema, n.name))),
                 }
             }
             Show::CreateDatabase { if_not_exists, name } => {
@@ -258,7 +266,7 @@ impl Session {
     }
 
     /// A relation to look at: its name is locked only while it's read.
-    async fn relation_named(&self, n: &Name) -> Result<Arc<Relation>> {
+    async fn relation_named(&mut self, n: &Name) -> Result<Arc<Relation>> {
         if n.schema.eq_ignore_ascii_case("information_schema") {
             return self.information(n).await.map(Arc::new);
         }
@@ -270,11 +278,15 @@ impl Session {
         }
     }
 
-    async fn table_named(&self, name: &ast::ObjectName) -> Result<Table> {
+    async fn table_named(&mut self, name: &ast::ObjectName) -> Result<Table> {
         match &*self.relation_named(&self.full_name(name)?).await? {
             Relation::Table(t) => Ok(t.clone()),
             Relation::Made(t, _) => Ok(t.clone()),
-            Relation::View(_) => Err(Error::unsupported("the columns of a view")),
+            Relation::View(v) => {
+                let t = self.view_table(v).await;
+                self.statement_ended(&t).await?;
+                t
+            }
         }
     }
 }
@@ -397,6 +409,14 @@ pub fn create_table(t: &Table, next: u64) -> Result<String> {
         }
         lines.push(l);
     }
+    let mut keys: Vec<_> = t.foreign_keys.iter().collect();
+    keys.sort_by(|a, b| a.name.cmp(&b.name));
+    lines.extend(keys.into_iter().map(|f| format!("  {}", crate::family::definition(t, f))));
+    let mut checks: Vec<_> = t.checks.iter().collect();
+    checks.sort_by(|a, b| a.name.cmp(&b.name));
+    lines.extend(checks.into_iter().map(|c| {
+        format!("  CONSTRAINT {} CHECK ({}){}", quoted(&c.name), c.expr, if c.enforced { "" } else { " /*!80016 NOT ENFORCED */" })
+    }));
     let c = Collation::by_id(t.collation).unwrap_or(Collation::DEFAULT);
     let mut s = format!("CREATE TABLE {} (\n{}\n) ENGINE=InnoDB", quoted(&t.name), lines.join(",\n"));
     if next > 1 {

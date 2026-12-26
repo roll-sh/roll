@@ -3,10 +3,12 @@
 //! The rows a statement changes are found first and changed after: it never meets its own changes.
 //! An error leaves the statement's savepoint to the session, which undoes all of it.
 
-use crate::bind::change::{Given, Insert, Source, Target};
+use crate::bind::change::{Changing, Given, Insert, Source, Target};
 use crate::catalog::{DefaultValue, IndexKind, Table};
 use crate::error::from_store;
 use crate::exec::{Cx, Expressions};
+use crate::bind::rules::Rules;
+use crate::family::{Family, Member, has_parents, name_of, tell_children};
 use crate::rows::Rows;
 use bytes::Bytes;
 use kv_store::{Counter, DuplicateLock, Inserted, LockMode, TableLock};
@@ -38,13 +40,13 @@ pub enum OnDuplicate {
 }
 
 /// A table being written.
-struct Writer<'a> {
-    rows: Rows,
-    tx: &'a kv_store::Tx,
+pub struct Writer<'a> {
+    pub rows: &'a Rows,
+    pub tx: &'a kv_store::Tx,
 }
 
 /// A key that is there already: which index, and the clustered key of its row.
-struct Duplicate {
+pub struct Duplicate {
     index: usize,
     key: Vec<u8>,
 }
@@ -52,7 +54,7 @@ struct Duplicate {
 impl Writer<'_> {
     /// The whole row, in every index. On a duplicate, entries written before it stay: the caller
     /// goes back to its savepoint.
-    async fn insert(&self, row: &[Value], key: Vec<u8>, mode: LockMode) -> Result<Result<(), Duplicate>> {
+    pub async fn insert(&self, row: &[Value], key: Vec<u8>, mode: LockMode) -> Result<Result<(), Duplicate>> {
         let lock = |gap| DuplicateLock { mode, gap };
         let first = &self.rows.indexes[0];
         match self.tx.insert(&first.span, key.clone().into(), self.rows.encode(row), lock(false)).await.map_err(from_store)? {
@@ -86,7 +88,7 @@ impl Writer<'_> {
         Ok(row)
     }
 
-    async fn delete(&self, row: &[Value], key: &[u8]) -> Result<()> {
+    pub async fn delete(&self, row: &[Value], key: &[u8]) -> Result<()> {
         for n in 1..self.rows.indexes.len() {
             let (k, _) = self.rows.entry(n, row, key)?;
             self.tx.delete(k.into()).await.map_err(from_store)?;
@@ -95,7 +97,7 @@ impl Writer<'_> {
     }
 
     /// `old` becomes `new`. `key` is the old row's.
-    async fn update(&self, old: &[Value], new: &[Value], key: &[u8]) -> Result<Result<(), Duplicate>> {
+    pub async fn update(&self, old: &[Value], new: &[Value], key: &[u8]) -> Result<Result<(), Duplicate>> {
         let hidden = self.rows.table.clustered().kind == IndexKind::Hidden;
         let new_key = if hidden { key.to_vec() } else { self.rows.key(new, None)? };
         if new_key != key {
@@ -121,7 +123,7 @@ impl Writer<'_> {
     }
 
     /// 1062, with the key's values as the server writes them.
-    fn duplicate(&self, d: &Duplicate, row: &[Value], env: &Env) -> Error {
+    pub fn duplicate(&self, d: &Duplicate, row: &[Value], env: &Env) -> Error {
         let parts = &self.rows.indexes[d.index].parts;
         let text = |v: &Value, ty: &Type| value::text(v, ty, &env.zone).map_or("NULL".into(), |b| ty.charset().decode_lossy(&b).to_string());
         let shown: Vec<String> = parts.iter().map(|(at, p)| text(&row[*at], &p.ty)).collect();
@@ -142,11 +144,10 @@ impl Defaults {
                 _ if c.auto_increment => Ok(Value::Null),
                 Some(DefaultValue::Null) => Ok(Value::Null),
                 Some(DefaultValue::Now(_)) => Ok(now(ty, env)?),
-                Some(DefaultValue::Text { text, .. }) => {
-                    let from = Type::varchar(text.chars().count() as u32, Collation::DEFAULT);
-                    Ok(cast::store(&Value::str(text), &from, ty, &c.name, env)?)
-                }
-                Some(DefaultValue::Expr(_)) => return Err(Error::unsupported("DEFAULT (expression)")),
+                Some(DefaultValue::Text { .. }) => Ok(text_default(c, ty, env)?),
+                // The row's rules give these, from the row.
+                Some(DefaultValue::Expr(_)) => Ok(Value::Null),
+                _ if c.generated.is_some() => Ok(Value::Null),
                 None if c.nullable => Ok(Value::Null),
                 None => Err(Error::new(1364, format!("Field '{}' doesn't have a default value", c.name))),
             })
@@ -166,8 +167,19 @@ impl Defaults {
     }
 }
 
+/// `DEFAULT 'text'` as the column has it. `b'101'` is kept as it is written.
+pub fn text_default(c: &crate::catalog::Column, ty: &Type, env: &mut Env) -> Result<Value> {
+    let Some(DefaultValue::Text { text, literal }) = &c.default else { return Ok(Value::Null) };
+    if *literal {
+        let bits = text.trim_start_matches("b'").trim_end_matches('\'');
+        return u64::from_str_radix(bits, 2).map(Value::UInt).map_err(|_| Error::new(1067, format!("Invalid default value for '{}'", c.name)));
+    }
+    let from = Type::varchar(text.chars().count() as u32, Collation::DEFAULT);
+    cast::store(&Value::str(text), &from, ty, &c.name, env)
+}
+
 /// `CURRENT_TIMESTAMP` as a column of the type has it.
-fn now(ty: &Type, env: &Env) -> Result<Value> {
+pub fn now(ty: &Type, env: &Env) -> Result<Value> {
     // NOW() has the digits asked for, the rest cut.
     let step = 10i64.pow(6 - ty.scale.min(6) as u32);
     let utc = env.now_utc.div_euclid(step) * step;
@@ -178,7 +190,7 @@ fn now(ty: &Type, env: &Env) -> Result<Value> {
 }
 
 /// What a NOT NULL column without a default has in a lax mode.
-fn zero(ty: &Type) -> Value {
+pub fn zero(ty: &Type) -> Value {
     use mysql_types::{DateTime, Decimal, Time};
     match ty.kind {
         Kind::Float | Kind::Double => Value::Real(0.0),
@@ -205,13 +217,13 @@ fn not_null(v: Value, c: &crate::catalog::Column, ty: &Type, single: bool, env: 
     Ok(zero(ty))
 }
 
-pub async fn insert(cx: &mut Cx<'_>, i: &Insert, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, step: (u64, u64)) -> Result<Changed> {
+pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, step: (u64, u64)) -> Result<Changed> {
     let table = i.table.clone();
     let tx = cx.tx;
     tx.lock_table(table.id as u64, TableLock::IntentionExclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
-    let w = Writer { rows: Rows::new(table.clone())?, tx };
-    let types = w.rows.types.clone();
-    let defaults = Defaults::new(&table, &types, cx.env)?;
+    let w = Writer { rows: &me.rows, tx };
+    let types = &me.rows.types;
+    let defaults = Defaults::new(&table, types, cx.env)?;
     let mut expressions = Expressions::new(i.subqueries.clone());
     let mut out = Changed::default();
     let auto = table.columns.iter().position(|c| c.auto_increment);
@@ -252,9 +264,21 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, counter: Option<Counter>, hidde
             explicit_null[at] = v.is_null();
             row[at] = cast::store(&v, from, &types[at], &table.columns[at].name, cx.env)?;
         }
+        for (at, e) in &me.rules.defaults {
+            if !given[*at] {
+                let v = expressions.value(cx, e, &row).await?;
+                row[*at] = cast::store(&v, &e.ty, &types[*at], &table.columns[*at].name, cx.env)?;
+            }
+        }
         for at in 0..row.len() {
             let c = &table.columns[at];
-            if Some(at) == auto {
+            if c.generated.is_some() {
+                if given[at] {
+                    return Err(not_yours(&table, c));
+                }
+                continue;
+            }
+            if Some(at) == auto || !given[at] && matches!(c.default, Some(DefaultValue::Expr(_))) {
                 continue;
             }
             if !given[at] {
@@ -265,6 +289,15 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, counter: Option<Counter>, hidde
         }
         if let (Some(at), Some(counter)) = (auto, &counter) {
             row[at] = number(&row[at], &types[at], counter, step, &mut out)?;
+        }
+
+        if let Err(e) = derive(cx, &me.rows, &me.rules, &mut row).await {
+            // IGNORE leaves a row out that its CHECK refuses.
+            if mode == OnDuplicate::Ignore && e.code == 3819 {
+                cx.env.warn(e.code, e.message);
+                continue;
+            }
+            return Err(e);
         }
 
         let hidden_key = match (&hidden, table.clustered().kind) {
@@ -278,6 +311,14 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, counter: Option<Counter>, hidde
             let here = tx.savepoint();
             let key = w.rows.key(&row, hidden_key)?;
             let Err(d) = w.insert(&row, key, lock).await? else {
+                if let Err(e) = has_parents(family, me, &row, None, cx).await {
+                    if mode == OnDuplicate::Ignore && e.code == 1452 {
+                        tx.rollback_to(here).map_err(from_store)?;
+                        cx.env.warn(e.code, e.message);
+                        break;
+                    }
+                    return Err(e);
+                }
                 out.affected += 1;
                 out.changed += 1;
                 break;
@@ -295,19 +336,26 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, counter: Option<Counter>, hidde
             let old = w.read(&d.key).await?;
             if mode == OnDuplicate::Replace {
                 w.delete(&old, &d.key).await?;
+                tell_children(family, me, &old, None, 0, cx).await?;
                 out.affected += 1;
                 continue;
             }
             // ON DUPLICATE KEY UPDATE: the row there is, and beside it the one that would have been.
             let mut both = old.clone();
             both.extend(row.iter().cloned());
-            assign(cx, &mut expressions, &i.on_duplicate, &mut both, &w, &defaults).await?;
+            for (at, given) in &i.on_duplicate {
+                both[*at] = assigned(cx, &mut expressions, *at, given, &both, me, &defaults).await?;
+            }
             both.truncate(old.len());
-            touch(&table, &types, &i.on_duplicate, &old, &mut both, cx.env)?;
+            let set: Vec<usize> = i.on_duplicate.iter().map(|(at, _)| *at).collect();
+            touch(&table, types, &set, &old, &mut both, cx.env)?;
+            derive(cx, &me.rows, &me.rules, &mut both).await?;
             if both != old {
                 if let Err(d) = w.update(&old, &both, &d.key).await? {
                     return Err(w.duplicate(&d, &both, cx.env));
                 }
+                has_parents(family, me, &both, Some(&old), cx).await?;
+                tell_children(family, me, &old, Some(&both), 0, cx).await?;
                 out.affected += 2;
                 out.changed += 1;
             }
@@ -343,81 +391,187 @@ fn number(v: &Value, ty: &Type, counter: &Counter, (increment, offset): (u64, u6
     Ok(of(n))
 }
 
-/// Assignments from left to right: each sees what those before it made.
-async fn assign(cx: &mut Cx<'_>, expressions: &mut Expressions, set: &[(usize, Given)], row: &mut Row, w: &Writer<'_>, defaults: &Defaults) -> Result<()> {
-    let table = &w.rows.table;
-    for (at, g) in set {
-        let (c, ty) = (&table.columns[*at], &w.rows.types[*at]);
-        row[*at] = match g {
-            Given::Default => defaults.of(*at, ty, cx.env)?,
-            Given::Value(e) => {
-                let v = expressions.value(cx, e, row).await?;
-                let v = cast::store(&v, &e.ty, ty, &c.name, cx.env)?;
-                not_null(v, c, ty, false, cx.env)?
-            }
-        };
+/// `DEFAULT (expr)` of the columns a copied row has no source for.
+pub async fn fill_defaults(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, sources: &[Option<usize>], row: &mut Row) -> Result<()> {
+    let mut expressions = Expressions::new(std::sync::Arc::from([]));
+    for (at, e) in rules.defaults.iter().filter(|(at, _)| sources[*at].is_none()) {
+        let v = expressions.value(cx, e, row).await?;
+        row[*at] = cast::store(&v, &e.ty, &rows.types[*at], &rows.table.columns[*at].name, cx.env)?;
     }
     Ok(())
 }
 
+/// A copied row's AUTO_INCREMENT value: its own, or the next.
+pub fn next_number(v: &Value, ty: &Type, counter: &Counter) -> Result<Value> {
+    number(v, ty, counter, (1, 1), &mut Changed::default())
+}
+
+/// The generated columns of a row that is about to be written, and then its CHECKs.
+pub async fn derive(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, row: &mut Row) -> Result<()> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let mut expressions = Expressions::new(std::sync::Arc::from([]));
+    for (at, e) in &rules.generated {
+        let c = &rows.table.columns[*at];
+        let v = expressions.value(cx, e, row).await?;
+        let v = cast::store(&v, &e.ty, &rows.types[*at], &c.name, cx.env)?;
+        row[*at] = not_null(v, c, &rows.types[*at], true, cx.env)?;
+    }
+    for (name, e) in &rules.checks {
+        let v = expressions.value(cx, e, row).await?;
+        // NULL isn't false.
+        if cast::to_bool(&v, &e.ty, cx.env)? == Some(false) {
+            return Err(Error::new(3819, format!("Check constraint '{name}' is violated.")));
+        }
+    }
+    Ok(())
+}
+
+/// A row becomes another in every index, and its family agrees.
+async fn change_row(cx: &mut Cx<'_>, family: &Family, me: &Member, old: &[Value], new: &mut Row, key: &[u8]) -> Result<()> {
+    derive(cx, &me.rows, &me.rules, new).await?;
+    let w = Writer { rows: &me.rows, tx: cx.tx };
+    if let Err(d) = w.update(old, new, key).await? {
+        return Err(w.duplicate(&d, new, cx.env));
+    }
+    has_parents(family, me, new, Some(old), cx).await?;
+    tell_children(family, me, old, Some(new), 0, cx).await
+}
+
+fn not_yours(t: &Table, c: &crate::catalog::Column) -> Error {
+    Error::new(3105, format!("The value specified for generated column '{}' in table '{}' is not allowed.", c.name, t.name))
+}
+
+/// What an assignment gives a column. The caller puts it in `row`, where the next one sees it.
+async fn assigned(cx: &mut Cx<'_>, expressions: &mut Expressions, at: usize, given: &Given, row: &[Value], me: &Member, defaults: &Defaults) -> Result<Value> {
+    let (c, ty) = (&me.rows.table.columns[at], &me.rows.types[at]);
+    match given {
+        Given::Default => defaults.of(at, ty, cx.env),
+        Given::Value(_) if c.generated.is_some() => Err(not_yours(&me.rows.table, c)),
+        Given::Value(e) => {
+            let v = expressions.value(cx, e, row).await?;
+            let v = cast::store(&v, &e.ty, ty, &c.name, cx.env)?;
+            not_null(v, c, ty, false, cx.env)
+        }
+    }
+}
+
 /// `ON UPDATE CURRENT_TIMESTAMP`, when the row changes and nobody gave the column a value.
-fn touch(t: &Table, types: &[Type], set: &[(usize, Given)], old: &[Value], new: &mut [Value], env: &Env) -> Result<()> {
+fn touch(t: &Table, types: &[Type], set: &[usize], old: &[Value], new: &mut [Value], env: &Env) -> Result<()> {
     if old == new {
         return Ok(());
     }
     for (at, c) in t.columns.iter().enumerate() {
-        if c.on_update_now.is_some() && !set.iter().any(|(s, _)| *s == at) {
+        if c.on_update_now.is_some() && !set.contains(&at) {
             new[at] = now(&types[at], env)?;
         }
     }
     Ok(())
 }
 
-pub async fn update(cx: &mut Cx<'_>, t: &Target, ignore: bool) -> Result<Changed> {
+/// A table a statement changes, and the rows of it that it met: a join meets one several times, and
+/// it is changed once.
+struct Side<'a> {
+    at: &'a Changing,
+    me: &'a Member,
+    seen: std::collections::HashSet<Bytes>,
+}
+
+async fn sides<'a>(cx: &mut Cx<'_>, t: &'a Target, family: &'a Family) -> Result<Vec<Side<'a>>> {
+    let mut out = Vec::with_capacity(t.tables.len());
+    for at in &t.tables {
+        cx.tx.lock_table(at.table.id as u64, TableLock::IntentionExclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
+        out.push(Side { at, me: &family.members[&name_of(&at.table)], seen: Default::default() });
+    }
+    Ok(out)
+}
+
+impl Side<'_> {
+    /// Its row in a row of the join, the first time it's there.
+    fn row(&mut self, joined: &[Value]) -> Option<(Row, Bytes)> {
+        let Value::Bytes(key) = &joined[self.at.key_slot] else { return None };
+        if !self.seen.insert(key.clone()) {
+            return None;
+        }
+        let first = self.at.first_slot;
+        Some((joined[first..first + self.at.table.columns.len()].to_vec(), key.clone()))
+    }
+}
+
+pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) -> Result<Changed> {
     let tx = cx.tx;
-    tx.lock_table(t.table.id as u64, TableLock::IntentionExclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
-    let w = Writer { rows: Rows::new(t.table.clone())?, tx };
-    let defaults = Defaults::new(&t.table, &w.rows.types, cx.env)?;
+    let mut sides = sides(cx, t, family).await?;
+    let mut defaults = Vec::with_capacity(sides.len());
+    for s in &sides {
+        defaults.push(Defaults::new(&s.at.table, &s.me.rows.types, cx.env)?);
+    }
     let mut expressions = Expressions::new(t.query.subqueries.clone());
     let mut out = Changed::default();
     let rows = cx.all(&t.query).await?;
-    for mut old in rows {
+    for mut joined in rows {
         cx.killer.check()?;
-        out.found += 1;
-        cx.env.row = out.found;
-        let Some(Value::Bytes(key)) = old.pop() else { unreachable!("the key is a target's last column") };
-        let mut new = old.clone();
-        assign(cx, &mut expressions, &t.set, &mut new, &w, &defaults).await?;
-        touch(&t.table, &w.rows.types, &t.set, &old, &mut new, cx.env)?;
-        if new == old {
-            continue;
-        }
-        let here = tx.savepoint();
-        if let Err(d) = w.update(&old, &new, &key).await? {
-            let e = w.duplicate(&d, &new, cx.env);
-            if !ignore {
-                return Err(e);
+        for (n, s) in sides.iter_mut().enumerate() {
+            let Some((old, key)) = s.row(&joined) else { continue };
+            out.found += 1;
+            cx.env.row = out.found;
+            let first = s.at.first_slot;
+            let mut set = Vec::new();
+            for (_, at, given) in t.set.iter().filter(|(side, _, _)| *side == n) {
+                // In the joined row: what is assigned next sees it.
+                joined[first + at] = assigned(cx, &mut expressions, *at, given, &joined, s.me, &defaults[n]).await?;
+                set.push(*at);
             }
-            tx.rollback_to(here).map_err(from_store)?;
-            cx.env.warn(e.code, e.message);
-            continue;
+            let mut new = joined[first..first + old.len()].to_vec();
+            touch(&s.at.table, &s.me.rows.types, &set, &old, &mut new, cx.env)?;
+            if new == old {
+                continue;
+            }
+            let here = tx.savepoint();
+            if let Err(e) = change_row(cx, family, s.me, &old, &mut new, &key).await {
+                if !ignore || !matches!(e.code, 1062 | 1451 | 1452 | 3819) {
+                    return Err(e);
+                }
+                tx.rollback_to(here).map_err(from_store)?;
+                cx.env.warn(e.code, e.message);
+                continue;
+            }
+            out.changed += 1;
         }
-        out.changed += 1;
     }
     out.affected = out.changed;
     Ok(out)
 }
 
-pub async fn delete(cx: &mut Cx<'_>, t: &Target) -> Result<Changed> {
+pub async fn delete(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) -> Result<Changed> {
     let tx = cx.tx;
-    tx.lock_table(t.table.id as u64, TableLock::IntentionExclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
-    let w = Writer { rows: Rows::new(t.table.clone())?, tx };
+    let mut sides = sides(cx, t, family).await?;
     let mut out = Changed::default();
-    for mut old in cx.all(&t.query).await? {
+    let rows = cx.all(&t.query).await?;
+    for joined in rows {
         cx.killer.check()?;
-        let Some(Value::Bytes(key)) = old.pop() else { unreachable!("the key is a target's last column") };
-        w.delete(&old, &key).await?;
-        out.found += 1;
+        for s in &mut sides {
+            let Some((old, key)) = s.row(&joined) else { continue };
+            let w = Writer { rows: &s.me.rows, tx };
+            let here = tx.savepoint();
+            // A cascade from another row of the statement may have taken it already.
+            if t.tables.len() > 1 || !s.me.children.is_empty() {
+                let there = tx.get_locked(&s.me.rows.indexes[0].span, &key, LockMode::Exclusive, kv_store::OnLocked::Wait).await.map_err(from_store)?;
+                if there.is_none() {
+                    continue;
+                }
+            }
+            w.delete(&old, &key).await?;
+            if let Err(e) = tell_children(family, s.me, &old, None, 0, cx).await {
+                if !ignore || e.code != 1451 {
+                    return Err(e);
+                }
+                tx.rollback_to(here).map_err(from_store)?;
+                cx.env.warn(e.code, e.message);
+                continue;
+            }
+            out.found += 1;
+        }
     }
     (out.changed, out.affected) = (out.found, out.found);
     Ok(out)

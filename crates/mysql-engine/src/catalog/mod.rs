@@ -366,6 +366,7 @@ pub mod keys {
     const RELATION: u8 = 2;
     const COUNTER: u8 = 3;
     const STATS: u8 = 4;
+    const CHILD: u8 = 5;
     const ROWS: u8 = 16;
 
     pub fn schema(name: &str) -> Vec<u8> {
@@ -388,6 +389,15 @@ pub mod keys {
     /// The next table id.
     pub fn next_table() -> Vec<u8> {
         vec![COUNTER, 0]
+    }
+
+    /// That `child` has a foreign key to `parent`: names end where a NUL is.
+    pub fn child(parent: &crate::names::Name, child: &crate::names::Name) -> Vec<u8> {
+        [&children(parent)[..], child.schema.as_bytes(), &[0], child.name.as_bytes()].concat()
+    }
+
+    pub fn children(parent: &crate::names::Name) -> Vec<u8> {
+        [&[CHILD], parent.schema.as_bytes(), &[0], parent.name.as_bytes(), &[0]].concat()
     }
 
     pub fn stats(table: u32) -> Vec<u8> {
