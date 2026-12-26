@@ -1,0 +1,98 @@
+>>> f1410d40 s1 CREATE TABLE j (id INT PRIMARY KEY, d JSON)
+  ok 0
+>>> dcb342e0 s1 INSERT INTO j VALUES (1, '{"items": [{"sku": "a", "n": 2, "tags": ["x", "y"]}, {"sku": "b", "tags": 
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 34e749b7 s1 SELECT j.id, t.* FROM j, JSON_TABLE(j.d, '$.items[*]' COLUMNS (nr FOR ORDINALITY, sku VARCHAR(5) PAT
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+# nr longlong(10) charset 63
+# sku var_string(20) charset 255
+# n long(11) charset 63
+  = id | nr | sku | n
+  1 | 1 | a | 2
+  1 | 2 | b | \N
+  1 | 3 | \N | \N
+  rows 3
+>>> 44c6fcb7 s1 SELECT j.id, t.* FROM j LEFT JOIN JSON_TABLE(j.d, '$.items[*]' COLUMNS (sku VARCHAR(5) PATH '$.sku' 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+# sku var_string(20) charset 255
+# n long(11) charset 63
+  = id | sku | n
+  1 | a | 2
+  1 | b | 0
+  1 | none | -1
+  2 | \N | \N
+  3 | \N | \N
+  4 | \N | \N
+  rows 6
+>>> 985cc5d3 s1 SELECT t.* FROM j, JSON_TABLE(j.d, '$.items[*]' COLUMNS (sku VARCHAR(5) PATH '$.sku', has INT EXISTS
+# sku var_string(20) charset 255
+# has long(11) charset 63
+# tn longlong(10) charset 63
+# tag var_string(20) charset 255
+  = sku | has | tn | tag
+  \N | 1 | \N | \N
+  a | 1 | 1 | x
+  a | 1 | 2 | y
+  b | 0 | \N | \N
+  rows 4
+>>> ff10fb1f s1 SELECT * FROM JSON_TABLE('[1, 2.5, "3", null, true, [4]]', '$[*]' COLUMNS (i INT PATH '$' NULL ON ER
+# i long(11) charset 63
+# s var_string(40) charset 255
+# j json(4294967295) charset 63 blob binary
+  = i | s | j
+  1 | 1 | 1
+  1 | true | true
+  2 | 2.5 | 2.5
+  3 | 3 | "3"
+  \N | \N | [4]
+  \N | \N | \N
+  rows 6
+>>> d3ded09a s1 SELECT * FROM JSON_TABLE('[{"a": 1}]', '$[*]' COLUMNS (a INT PATH '$.a' ERROR ON EMPTY, b INT PATH '
+# a long(11) charset 63
+# b long(11) charset 63
+  = a | b
+  error 3665 22035 Missing value for JSON_TABLE column 'b'
+>>> faede838 s1 SELECT * FROM JSON_TABLE('["x"]', '$[*]' COLUMNS (a INT PATH '$' ERROR ON ERROR)) t
+# a long(11) charset 63
+  = a
+  error 3156 22018 Invalid JSON value for CAST to INTEGER from column a at row 1
+>>> dcfe0725 s1 SELECT * FROM JSON_TABLE('{bad', '$' COLUMNS (a INT PATH '$')) t
+  error 3141 22032 Invalid JSON text in argument 1 to function json_table: "Missing a name for object member." at position 1.
+>>> 72ddb677 s1 SELECT * FROM JSON_TABLE('[1]', '$[' COLUMNS (a INT PATH '$')) t
+  error 3143 42000 Invalid JSON path expression. The error is around character position 2.
+>>> 37d7d5c0 s1 SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a INT PATH '$'))
+  error 3667 42000 Every table function must have an alias
+>>> 5dd28ee4 s1 SELECT * FROM JSON_TABLE(NULL, '$' COLUMNS (a INT PATH '$')) t
+# a long(11) charset 63
+  = a
+  rows 0
+>>> 496c080b s1 SELECT JSON_VALUE('{"a": "7"}', '$.a'), JSON_VALUE('{"a": "7"}', '$.a' RETURNING UNSIGNED), JSON_VAL
+# JSON_VALUE('{"a": "7"}', '$.a') var_string(2048,31) charset 255 binary
+# JSON_VALUE('{"a": "7"}', '$.a' RETURNING UNSIGNED) longlong(21) charset 63 unsigned binary
+# JSON_VALUE('{"a": 7.456}', '$.a' RETURNING DECIMAL(4,1)) newdecimal(6,1) charset 63 binary
+# JSON_VALUE('{"a": 7}', '$.b') var_string(2048,31) charset 255 binary
+# JSON_VALUE('{"a": 7}', '$.b' DEFAULT 1 ON EMPTY) var_string(2048,31) charset 255 binary
+# JSON_VALUE('{"a": [1]}', '$.a') var_string(2048,31) charset 255 binary
+  = JSON_VALUE('{"a": "7"}', '$.a') | JSON_VALUE('{"a": "7"}', '$.a' RETURNING UNSIGNED) | JSON_VALUE('{"a": 7.456}', '$.a' RETURNING DECIMAL(4,1)) | JSON_VALUE('{"a": 7}', '$.b') | JSON_VALUE('{"a": 7}', '$.b' DEFAULT 1 ON EMPTY) | JSON_VALUE('{"a": [1]}', '$.a')
+  7 | 7 | 7.5 | \N | 1 | [1]
+  rows 1
+>>> b8900c43 s1 SELECT JSON_VALUE('{"a": "x"}', '$.a' RETURNING SIGNED)
+# JSON_VALUE('{"a": "x"}', '$.a' RETURNING SIGNED) longlong(21) charset 63 binary
+  = JSON_VALUE('{"a": "x"}', '$.a' RETURNING SIGNED)
+  \N
+  rows 1
+>>> 4006d914 s1 SELECT JSON_VALUE('{"a": "x"}', '$.a' RETURNING SIGNED ERROR ON ERROR)
+# JSON_VALUE('{"a": "x"}', '$.a' RETURNING SIGNED ERROR ON ERROR) longlong(21) charset 63 binary
+  = JSON_VALUE('{"a": "x"}', '$.a' RETURNING SIGNED ERROR ON ERROR)
+  error 1690 22003 SIGNED value is out of range in 'json_value'
+>>> 64165d27 s1 SELECT JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY)
+# JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY) var_string(2048,31) charset 255 binary
+  = JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY)
+  error 3966 22035 No value was found by 'json_value' on the specified path.
+>>> 9aa58780 s1 SELECT JSON_VALUE('{"a": "2024-02-29"}', '$.a' RETURNING DATE), JSON_VALUE('{"a": {"b": 1}}', '$.a' 
+# JSON_VALUE('{"a": "2024-02-29"}', '$.a' RETURNING DATE) date(40) charset 255
+# JSON_VALUE('{"a": {"b": 1}}', '$.a' RETURNING JSON) json(4294967292,31) charset 255 binary
+# JSON_VALUE('{"a": "long"}', '$.a' RETURNING CHAR(2)) var_string(8,31) charset 255 binary
+  = JSON_VALUE('{"a": "2024-02-29"}', '$.a' RETURNING DATE) | JSON_VALUE('{"a": {"b": 1}}', '$.a' RETURNING JSON) | JSON_VALUE('{"a": "long"}', '$.a' RETURNING CHAR(2))
+  2024-02-29 | {"b": 1} | \N
+  rows 1
