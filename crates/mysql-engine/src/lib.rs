@@ -31,6 +31,7 @@ mod info;
 mod json;
 mod kept;
 mod names;
+mod online;
 mod processes;
 mod plan;
 mod planner;

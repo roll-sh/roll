@@ -91,7 +91,7 @@ impl Typing<'_> {
             env.warnings.clear();
             if let Ok(v) = bound.eval(&values, &mut env) {
                 if env.warnings.count == 0 {
-                    return Ok(Expr { nullable: v.is_null(), kind: ExprKind::Const(v), ty, strength });
+                    return Ok(Expr { nullable: nullable || v.is_null(), kind: ExprKind::Const(v), ty, strength });
                 }
             }
         }

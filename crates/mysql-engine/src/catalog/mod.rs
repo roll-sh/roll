@@ -406,6 +406,7 @@ pub mod keys {
     /// What `access` keeps: the settings about accounts, and each account.
     pub const ACCOUNT_SETTINGS: u8 = 8;
     pub const ACCOUNT: u8 = 9;
+    const UNFINISHED: u8 = 10;
     const ROWS: u8 = 16;
 
     pub fn schema(name: &str) -> Vec<u8> {
@@ -446,6 +447,15 @@ pub mod keys {
 
     pub fn temporaries() -> Vec<u8> {
         vec![TEMPORARY]
+    }
+
+    /// An index that an ALTER TABLE makes while others use its table.
+    pub fn unfinished(table: u32, index: u32) -> Vec<u8> {
+        [&[UNFINISHED][..], &table.to_be_bytes(), &index.to_be_bytes()].concat()
+    }
+
+    pub fn all_unfinished() -> Vec<u8> {
+        vec![UNFINISHED]
     }
 
     /// All indexes of a table.

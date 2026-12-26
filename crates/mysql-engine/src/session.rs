@@ -642,7 +642,9 @@ impl Session {
         let Some(tx) = t.tx else { return Ok(()) };
         let tx = Arc::into_inner(tx).ok_or_else(|| Error::new(1105, "Unknown error: a statement of the transaction is still at work"))?;
         // The names stay locked until the commit is stored: DDL waits for it.
-        tx.commit().await.map(|_| ()).map_err(from_store)
+        let out = tx.commit().await.map(|_| ()).map_err(from_store);
+        self.engine.watched.ended(self.login.connection_id);
+        out
     }
 
     /// Of a nested session it's nothing: the statement around it fails too, and ends what there is.
@@ -654,7 +656,9 @@ impl Session {
             // Else the last one to let go of it rolls it back.
             && let Some(tx) = Arc::into_inner(tx)
         {
-            tx.rollback().await.map_err(from_store)?;
+            let out = tx.rollback().await.map_err(from_store);
+            self.engine.watched.ended(self.login.connection_id);
+            out?;
         }
         Ok(())
     }

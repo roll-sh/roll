@@ -43,6 +43,8 @@ pub struct Engine {
     pub(crate) catalog: Catalog,
     pub(crate) accounts: Accounts,
     pub(crate) names: Arc<Names>,
+    /// Tables of which an ALTER TABLE makes something while they change.
+    pub(crate) watched: crate::online::Watched,
     /// GET_LOCK's names, which have nothing to do with tables'.
     pub(crate) user_locks: Arc<Names>,
     pub(crate) processes: Processes,
@@ -70,6 +72,7 @@ impl Engine {
         Ok(Arc::new(Engine {
             work: options.work, tenant: options.tenant, db, catalog, accounts,
             names: Arc::new(Names::new("Waiting for table metadata lock")),
+            watched: Default::default(),
             user_locks: Arc::new(Names::new("User lock")),
             processes: Processes::new(options.sleepers),
             room: options.room,

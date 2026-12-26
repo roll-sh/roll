@@ -11,7 +11,8 @@ use crate::error::from_store;
 use crate::kept::ENTRY;
 use crate::names::Name;
 use crate::session::Session;
-use mysql_types::Result;
+use mysql_parser::ast;
+use mysql_types::{Collation, Error, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -75,6 +76,58 @@ impl Session {
         Ok(true)
     }
 
+    /// ALTER TABLE of one. Its rows are copied whatever changes, as on MySQL; a new name is only that.
+    pub(crate) async fn alter_temporary(&mut self, name: Name, old: Table, a: &ast::AlterTable) -> Result<u64> {
+        use ast::{AlterAction as A, AlterAlgorithm};
+        if let Some(what) = match a.algorithm {
+            Some(AlterAlgorithm::Instant) => Some("INSTANT"),
+            Some(AlterAlgorithm::InPlace) => Some("INPLACE"),
+            _ => None,
+        } {
+            return Err(Error::new(1845, format!("ALGORITHM={what} is not supported for this operation. Try ALGORITHM=COPY.")));
+        }
+        for action in &a.actions {
+            match action {
+                A::AddForeignKey(_) => return Err(Error::new(1215, "Cannot add foreign key constraint")),
+                A::AddIndex(i) if i.kind == ast::IndexKind::FullText => return Err(Error::new(1796, "Cannot create FULLTEXT index on temporary InnoDB table")),
+                _ => {}
+            }
+        }
+        let engine = self.engine.clone();
+        let schema = self.schema(&name.schema).await?;
+        let mut env = self.env();
+        env.writing = true;
+        let copying = ast::AlterTable { algorithm: Some(AlterAlgorithm::Copy), ..a.clone() };
+        let mut cx = crate::ddl::Context { env: &mut env, collation: Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT), now_ms: crate::session::now_micros() / 1000 };
+        let mut x = crate::alter::alter(&old, &copying, Some(&name.schema), &mut cx)?;
+        let to = x.rename.take().unwrap_or_else(|| name.clone());
+        if to != name && self.temporary.get(&to).is_some() {
+            return Err(Error::new(1050, format!("Table '{}' already exists", to.name)));
+        }
+        self.schema(&to.schema).await?;
+        (x.table.schema, x.table.name) = (to.schema.clone(), to.name.clone());
+        let copied = if a.actions.iter().all(|x| matches!(x, A::Rename(_))) {
+            x.table.id = old.id;
+            0
+        } else {
+            let rules = self.rules_of(&x.table).await?;
+            let made = self.make_alone(&engine, &old, &mut x, &rules, &mut env).await;
+            self.keep_env(env);
+            let (mut change, copied) = made?;
+            change.mark_temporary(x.table.id, true).await?;
+            forget(&mut change, &old).await?;
+            change.commit().await?;
+            self.go_on_counting(&old, &x).await?;
+            copied
+        };
+        self.temporary.0.remove(&name);
+        self.temporary.0.insert(to.clone(), Arc::new(Relation::Table(Arc::new(x.table))));
+        let mut own = self.rights.own().write().unwrap();
+        own.remove(&name);
+        own.insert(to);
+        Ok(copied)
+    }
+
     /// The session ends, or begins anew.
     pub(crate) async fn drop_all_temporary(&mut self) {
         let names: Vec<Name> = self.temporary.0.keys().cloned().collect();
@@ -95,19 +148,25 @@ async fn forget(change: &mut Change<'_>, t: &Table) -> Result<()> {
 }
 
 impl crate::catalog::store::Catalog {
-    /// Drop what sessions of an earlier life of the engine left. Once in this one.
-    async fn sweep_temporary(&self) -> Result<()> {
+    /// Drop what sessions of an earlier life of the engine left: temporary tables, and what an ALTER TABLE
+    /// had made when it ended. Once in this one, before the first of either.
+    pub(crate) async fn sweep_temporary(&self) -> Result<()> {
         if self.swept.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return Ok(());
         }
         let left: Vec<u32> = self.list(crate::catalog::keys::temporaries()).await?;
-        if left.is_empty() {
+        let indexes: Vec<(u32, u32)> = self.list(crate::catalog::keys::all_unfinished()).await?;
+        if left.is_empty() && indexes.is_empty() {
             return Ok(());
         }
         let change = self.change()?;
         for id in left {
             change.tx.drop_range(&kv_store::Span::prefix(crate::catalog::keys::table(id))).map_err(from_store)?;
             change.mark_temporary(id, false).await?;
+        }
+        for (table, index) in indexes {
+            change.drop_index(table, index)?;
+            change.mark_unfinished(table, index, false).await?;
         }
         change.commit().await
     }

@@ -178,6 +178,7 @@ pub fn alter(old: &Table, a: &ast::AlterTable, database: Option<&str>, cx: &mut 
     }
     ddl::sort_indexes(t);
     ddl::check_columns(t)?;
+    x.copy |= a.algorithm == Some(ast::AlterAlgorithm::Copy);
     if x.copy {
         // No row has them after the copy.
         t.dropped.clear();
@@ -242,7 +243,7 @@ fn add_column(x: &mut Altered, d: &ast::ColumnDef, position: Option<&ColumnPosit
 }
 
 /// A stored value of the first type is one of the second, byte for byte, and its keys are too.
-fn same_storage(a: &Type, b: &Type) -> bool {
+pub fn same_storage(a: &Type, b: &Type) -> bool {
     let grows = match a.kind {
         Kind::VarChar => b.length >= a.length,
         Kind::Enum | Kind::Set => match (&a.members, &b.members) {
@@ -274,7 +275,10 @@ fn change_column(x: &mut Altered, name: &str, d: &ast::ColumnDef, position: Opti
         c.default = c.default.filter(|d| *d != DefaultValue::Null);
     }
     let (before, after) = (old.ty.to_type()?, c.ty.to_type()?);
-    let stays = same_storage(&before, &after) && (c.nullable || !old.nullable) && c.generated == old.generated && c.auto_increment == old.auto_increment;
+    // Without an index a collation is only how the text is read.
+    let indexed = x.table.indexes.iter().any(|i| i.parts.iter().any(|p| p.column == old.id));
+    let read = if before.charset() == after.charset() && !indexed { Type { collation: before.collation, ..after.clone() } } else { after.clone() };
+    let stays = same_storage(&before, &read) && (c.nullable || !old.nullable) && c.generated == old.generated && c.auto_increment == old.auto_increment;
     if stays {
         c.absent = old.absent.clone();
     } else {

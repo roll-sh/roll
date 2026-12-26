@@ -678,3 +678,27 @@ async fn aggregates_belong_to_the_query_of_their_columns() {
     assert!(c.run("SELECT id, (SELECT SUM(o.a)) FROM o").await.starts_with("1140 "));
     assert!(c.run("SELECT o.id FROM o ORDER BY (SELECT SUM(o.a))").await.starts_with("3029 "));
 }
+
+/// What 8.4.13 answers. MariaDB's JDBC driver joins `@@sql_mode` and a literal whatever collation it speaks.
+#[tokio::test]
+async fn variables_and_literals_join_in_every_collation() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (d VARCHAR(9)); INSERT INTO t VALUES ('abc'),('É')").await;
+    for collation in ["utf8mb4_unicode_ci", "utf8mb4_general_ci", "utf8mb4_bin", "utf8mb4_0900_ai_ci"] {
+        for (q, is) in [
+            (&*format!("SET NAMES utf8mb4 COLLATE {collation}"), "ok 0"),
+            ("SET sql_mode = ''", "ok 0"),
+            ("SET autocommit = 1, sql_mode = CONCAT(@@sql_mode, ',STRICT_TRANS_TABLES')", "ok 0"),
+            ("SELECT @@sql_mode, @@sql_mode = 'strict_trans_tables'", "STRICT_TRANS_TABLES|1"),
+            ("SELECT COLLATION(@@sql_mode), COERCIBILITY(@@version), COERCIBILITY(@@autocommit), COERCIBILITY(UUID())", "utf8mb3_general_ci|3|5|4"),
+            ("SELECT d FROM t UNION SELECT 'x' ORDER BY 1", "abc\nÉ\nx"),
+        ] {
+            assert_eq!(c.run(q).await, is, "{q} in {collation}");
+        }
+    }
+    let made = c.run("CREATE TABLE m AS SELECT CONCAT('a', 1) a, 'x' b, IFNULL('a', 'b') c, 1 / 2 d; SHOW CREATE TABLE m").await;
+    for line in ["`a` varchar(3) DEFAULT NULL", "`b` varchar(1) NOT NULL DEFAULT ''", "`c` varchar(1) NOT NULL DEFAULT ''", "`d` decimal(5,4) DEFAULT NULL"] {
+        assert!(made.contains(line), "{line} in {made}");
+    }
+}

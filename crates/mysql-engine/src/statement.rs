@@ -758,7 +758,9 @@ impl Session {
             }
             let rules = self.bind_rules(env, &t).await?;
             let has_triggers = !t.triggers.is_empty() && changed.contains(&me);
-            family.members.insert(me, Arc::new(Member { rows: Rows::new(t)?, rules, children, has_triggers }));
+            let mut rows = Rows::new(t)?;
+            rows.noted = self.engine.watched.of(rows.table.id, self.login.connection_id);
+            family.members.insert(me, Arc::new(Member { rows, rules, children, has_triggers }));
         }
         Ok(family)
     }

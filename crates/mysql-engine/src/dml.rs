@@ -59,6 +59,7 @@ impl Writer<'_> {
     /// The whole row, in every index. On a duplicate, entries written before it stay: the caller
     /// goes back to its savepoint.
     pub async fn insert(&self, row: &[Value], key: Vec<u8>, mode: LockMode) -> Result<Result<(), Duplicate>> {
+        self.rows.note(&key);
         let lock = |gap| DuplicateLock { mode, gap };
         let first = &self.rows.indexes[0];
         match self.tx.insert(&first.span, key.clone().into(), self.rows.encode(row), lock(false)).await.map_err(from_store)? {
@@ -113,6 +114,7 @@ impl Writer<'_> {
     }
 
     pub async fn delete(&self, row: &[Value], key: &[u8]) -> Result<()> {
+        self.rows.note(key);
         for n in 1..self.rows.indexes.len() {
             if self.is_fulltext(n) {
                 self.change_words(n, crate::fulltext::entries(self.rows, n, row, key)?, BTreeMap::new()).await?;
@@ -126,6 +128,7 @@ impl Writer<'_> {
 
     /// `old` becomes `new`. `key` is the old row's.
     pub async fn update(&self, old: &[Value], new: &[Value], key: &[u8]) -> Result<Result<(), Duplicate>> {
+        self.rows.note(key);
         let hidden = self.rows.table.clustered().kind == IndexKind::Hidden;
         let new_key = if hidden { key.to_vec() } else { self.rows.key(new, None)? };
         if new_key != key {
@@ -158,12 +161,15 @@ impl Writer<'_> {
 
     /// 1062, with the key's values as the server writes them.
     pub fn duplicate(&self, d: &Duplicate, row: &[Value], env: &Env) -> Error {
-        let parts = &self.rows.indexes[d.index].parts;
-        let text = |v: &Value, ty: &Type| value::text(v, ty, &env.zone).map_or("NULL".into(), |b| ty.charset().decode_lossy(&b).to_string());
-        let shown: Vec<String> = parts.iter().map(|(at, p)| text(&row[*at], &p.ty)).collect();
-        let t = &self.rows.table;
-        Error::new(1062, format!("Duplicate entry '{}' for key '{}.{}'", shown.join("-"), t.name, t.indexes[d.index].name))
+        duplicate(self.rows, d.index, row, env)
     }
+}
+
+/// 1062, with the values of the row's key as the server writes them.
+pub fn duplicate(rows: &Rows, index: usize, row: &[Value], env: &Env) -> Error {
+    let text = |v: &Value, ty: &Type| value::text(v, ty, &env.zone).map_or("NULL".into(), |b| ty.charset().decode_lossy(&b).to_string());
+    let shown: Vec<String> = rows.indexes[index].parts.iter().map(|(at, p)| text(&row[*at], &p.ty)).collect();
+    Error::new(1062, format!("Duplicate entry '{}' for key '{}.{}'", shown.join("-"), rows.table.name, rows.table.indexes[index].name))
 }
 
 /// What the columns without a value get.

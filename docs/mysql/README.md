@@ -109,6 +109,35 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
 
+## Changing a table that is in use
+
+`ALTER TABLE`, `CREATE INDEX` and `DROP INDEX` wait for the transactions that use the table, as MySQL does, and
+then do as little as they can alone with it. Any of them is there whole or not at all, also after a crash.
+
+| Change | Meanwhile |
+| --- | --- |
+| Add a column with a constant default or none, drop one without an index, rename, reorder, change a default; lengthen a `VARCHAR`; add members at the end of an `ENUM` or `SET`; another collation of the same character set for a column without an index; drop or rename an index; table options | **Instant**: only the definition changes, whatever the table's size |
+| Add an index or a `UNIQUE` one | Others read and write |
+| Change a column's type, character set or `NOT NULL`; add, or drop and add, a primary key; add a generated column or an enforced `CHECK`; drop an indexed column | The table is copied; others read and write |
+| Drop the primary key; add an `AUTO_INCREMENT` column, one with `DEFAULT (expression)`, or a foreign key while `foreign_key_checks` is on; anything with `ALGORITHM=COPY` or `LOCK=SHARED` | Others read; writers wait |
+| Anything with `LOCK=EXCLUSIVE`; a change of the second to fourth rows that also renames the table | Everybody waits |
+
+A table of up to 10,000 rows and 8 MB is changed at once, alone: that is over sooner than the waits.
+
+`ALGORITHM` and `LOCK` are taken or refused as MySQL 8.4 does, with its errors (1845, 1846, 1221), and never
+ignored. MySQL refuses `LOCK=NONE` for some of the changes that go beside writers here, a column's type among
+them: without the clause they do. Two are refused that MySQL takes: `ALGORITHM=INSTANT` for a `VIRTUAL` column,
+whose values are kept with the rows here, and `LOCK=NONE` or `SHARED` beside `RENAME`.
+
+How it goes beside writers (`mysql-engine/src/online.rs`): the entries of a snapshot's rows are written where nobody
+looks, while writers note the keys of the rows they change. Those rows are gone through again until few are left, and
+the last ones while the table is locked, in the commit that changes the definition. So:
+
+- A transaction that is open when the work is done holds up its end, and new ones wait behind it, as on MySQL.
+- The notes may take 128 MB (`innodb_online_alter_log_max_size`) and the database's part of the node's memory. Over it
+  the `ALTER` fails with 1799; the writers go on.
+- `KILL`, an error or a duplicate leave the table as it was.
+
 ## What a node gives away
 
 The rule and the budgets' three bounds are [the shared design's](../databases/README.md#what-a-node-gives-away). Here

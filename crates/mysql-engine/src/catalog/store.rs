@@ -317,6 +317,16 @@ impl Change<'_> {
         self.write(keys::temporary(table), there.then_some(&table)).await
     }
 
+    /// An index of a table has entries before the table's definition has it, or no more.
+    pub async fn mark_unfinished(&self, table: u32, index: u32, there: bool) -> Result<()> {
+        self.write(keys::unfinished(table, index), there.then_some(&(table, index))).await
+    }
+
+    /// A table is as good as new to a snapshot from before, whatever changed.
+    pub fn made_anew(&mut self, n: Name) {
+        self.moved.push(n);
+    }
+
     /// Every row and index entry of a table whose id nobody will use again.
     pub fn drop_rows(&self, t: &Table) -> Result<()> {
         for i in &t.indexes {
