@@ -3735,12 +3735,12 @@ impl Ddl<'_, '_> {
                 crate::exec::dml::fk_lookup_allowed(t, parent, cols, ref_cols, self.ctx)?;
             }
             // (Compared as the referenced columns' type: an int key can reference numeric.)
-            let as_ref: Vec<Value> = vals
+            let as_ref: Option<Vec<Value>> = vals
                 .iter()
-                .zip(ref_cols)
-                .map(|(v, r)| crate::exec::dml::coerce_key(v, &parent.columns[*r].ty, self.ctx))
+                .zip(cols.iter().zip(ref_cols))
+                .map(|(v, (c, r))| crate::exec::dml::referenced_value(v, &t.columns[*c].ty, &parent.columns[*r].ty, self.ctx))
                 .collect::<Result<_>>()?;
-            if !parents.contains(&key_of(&as_ref)) {
+            if !as_ref.is_some_and(|k| parents.contains(&key_of(&k))) {
                 let fmt = self.ctx.fmt();
                 let cn: Vec<&str> = cols.iter().map(|c| t.columns[*c].name.as_str()).collect();
                 let shown: Vec<String> = vals

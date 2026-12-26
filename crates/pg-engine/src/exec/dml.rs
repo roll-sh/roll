@@ -2137,6 +2137,7 @@ fn check_fk(
         return check_fk_period(t, &parent, columns, ref_columns, &con.name, *match_full, row, ctx);
     }
     let vals: Vec<Value> = columns.iter().map(|c| row[*c].clone()).collect();
+    let from = column_types(t, columns);
     let nulls = vals.iter().filter(|v| v.is_null()).count();
     if nulls > 0 {
         if *match_full && nulls != vals.len() {
@@ -2174,7 +2175,7 @@ fn check_fk(
         let _owner = ri::as_owner(Asked(con.oid, Query::Check), &parent, ref_columns, Does::Lock, query, ctx)?;
         let look = || {
             for (leaf, cols) in &parents {
-                if find_parent(leaf, cols, &vals, xact_snapshot, ctx)? {
+                if find_parent(leaf, cols, &vals, &from, xact_snapshot, ctx)? {
                     return Ok(true);
                 }
             }
@@ -2329,17 +2330,26 @@ fn period_agg(
     parent: &Arc<Table>,
     cols: &[usize],
     vals: &[Value],
+    from: &[DataType],
     period: &Value,
     ctx: &ExecCtx,
 ) -> Result<Option<Vec<crate::types::range::Range>>> {
     let n = cols.len();
+    let types = column_types(parent, &cols[..n - 1]);
+    let mut key = Vec::with_capacity(n);
+    for ((v, f), t) in vals.iter().zip(from).zip(&types) {
+        match referenced_value(v, f, t, ctx)? {
+            Some(k) => key.push(k),
+            None => return Ok(None),
+        }
+    }
     let Some(rt) = cols.last().and_then(|c| period_type(&parent.columns[*c].ty)) else {
         return Ok(None);
     };
     let _coll = crate::types::range::under(rt.coll());
     let mut all = Vec::new();
     let mut any = false;
-    for (leaf, lcols, rows) in scan_tree(parent, cols, &vals[..n - 1], ctx, false)? {
+    for (leaf, lcols, rows) in scan_tree(parent, cols, &key, &types, ctx, false)? {
         for (dkey, _) in rows {
             let xact_ctx = super::scan::xltw_context(Xltw::Lock, &leaf.name, &dkey, ctx);
             let got = ctx
@@ -2404,7 +2414,7 @@ pub fn check_fk_period(
     let period = &vals[vals.len() - 1];
     let covered = {
         let _owner = ri::as_owner(Asked(0, Query::Check), parent, ref_columns, Does::Lock, |cat| ri_check_period_query(cat, parent, ref_columns), ctx)?;
-        period_agg(parent, ref_columns, &vals, period, ctx)?.is_some_and(|agg| period_within(period, &agg))
+        period_agg(parent, ref_columns, &vals, &column_types(t, columns), period, ctx)?.is_some_and(|agg| period_within(period, &agg))
     };
     if !covered {
         return Err(child_violation_of(t, columns, conname, parent, &vals, ctx));
@@ -2441,19 +2451,20 @@ fn fk_parent_period(
     };
     let _coll = crate::types::range::under(rt.coll());
     let old_period = &oldvals[n - 1];
+    let from = column_types(t, ref_columns);
     let mut replacement = None;
     // (One query, of both tables.)
     let query = |cat: &crate::catalog::Catalog| ri_restrict_period_query(cat, t, child, columns, ref_columns);
     let owner = ri::as_owner(Asked(con.oid, Query::Referenced), child, columns, Does::Lock, query, ctx)?;
     ri::require(Asked(con.oid, Query::Covered), child.owner, t, ref_columns, Does::Lock, query, ctx)?;
-    for (_, lcols, rows) in scan_tree(child, columns, &oldvals[..n - 1], ctx, false)? {
+    for (_, lcols, rows) in scan_tree(child, columns, &oldvals[..n - 1], &from, ctx, false)? {
         for (_, crow) in rows {
             let p = &crow[lcols[n - 1]];
             if p.is_null() || !period_overlaps(old_period, p) {
                 continue;
             }
             if replacement.is_none() {
-                replacement = Some(period_agg(&parent, ref_columns, oldvals, old_period, ctx)?);
+                replacement = Some(period_agg(&parent, ref_columns, oldvals, &from, old_period, ctx)?);
             }
             let part = period_intersect(&rt, p, old_period)?;
             let ok = replacement
@@ -2612,9 +2623,9 @@ fn fk_parents(parent: &Arc<Table>, cols: &[usize], vals: &[Value], same: bool, c
 }
 
 /// find_parent over a partitioned table's partitions.
-fn find_parent_tree(parent: &Arc<Table>, cols: &[usize], vals: &[Value], xact_snapshot: bool, ctx: &ExecCtx) -> Result<bool> {
+fn find_parent_tree(parent: &Arc<Table>, cols: &[usize], vals: &[Value], from: &[DataType], xact_snapshot: bool, ctx: &ExecCtx) -> Result<bool> {
     for (leaf, lcols) in fk_leaves(parent, cols, ctx) {
-        if find_parent(&leaf, &lcols, vals, xact_snapshot, ctx)? {
+        if find_parent(&leaf, &lcols, vals, from, xact_snapshot, ctx)? {
             return Ok(true);
         }
     }
@@ -2627,12 +2638,13 @@ fn scan_tree(
     t: &Arc<Table>,
     cols: &[usize],
     vals: &[Value],
+    from: &[DataType],
     ctx: &ExecCtx,
     first_only: bool,
 ) -> Result<Vec<(Arc<Table>, Vec<usize>, Vec<(Vec<u8>, Row)>)>> {
     let mut out = Vec::new();
     for (leaf, lcols) in fk_leaves(t, cols, ctx) {
-        let rows = scan_matching(&leaf, &lcols, vals, ctx, first_only)?;
+        let rows = scan_matching(&leaf, &lcols, vals, from, ctx, first_only)?;
         if !rows.is_empty() {
             out.push((leaf, lcols, rows));
             if first_only {
@@ -2652,16 +2664,22 @@ fn find_parent(
     parent: &Table,
     cols: &[usize],
     vals: &[Value],
+    from: &[DataType],
     xact_snapshot: bool,
     ctx: &ExecCtx,
 ) -> Result<bool> {
     let cat = ctx.catalog();
-    // Cast values to the parent's column types so keys encode identically.
-    let vals: Vec<Value> = vals
-        .iter()
-        .zip(cols)
-        .map(|(v, c)| coerce_key(v, &parent.columns[*c].ty, ctx))
-        .collect::<Result<_>>()?;
+    // The values of the referenced columns' types that are equal to these, so that keys encode
+    // alike: with none, no row has the key (5000000000 in a smallint, 10:00 in a date).
+    let types: Vec<DataType> = cols.iter().map(|c| parent.columns[*c].ty.clone()).collect();
+    let mut keys = Vec::with_capacity(vals.len());
+    for ((v, f), t) in vals.iter().zip(from).zip(&types) {
+        match referenced_value(v, f, t, ctx)? {
+            Some(k) => keys.push(k),
+            None => return Ok(false),
+        }
+    }
+    let vals = keys;
     let nondet = ri_colls(parent, cols, ctx).is_some();
     let lookup = |dkey: &[u8]| -> Result<bool> {
         if xact_snapshot {
@@ -2740,7 +2758,7 @@ fn find_parent(
     };
     // Keys under a nondeterministic collation match more than their bytes: scan.
     if nondet {
-        for (dkey, _) in scan_matching(parent, cols, &vals, ctx, false)? {
+        for (dkey, _) in scan_matching(parent, cols, &vals, &types, ctx, false)? {
             if lookup(&dkey)? {
                 return Ok(true);
             }
@@ -2793,7 +2811,7 @@ fn find_parent(
         }
     }
     // No usable unique index: scan (the row found is locked FOR KEY SHARE as well).
-    for (dkey, _) in scan_matching(parent, cols, &vals, ctx, false)? {
+    for (dkey, _) in scan_matching(parent, cols, &vals, &types, ctx, false)? {
         if lookup(&dkey)? {
             return Ok(true);
         }
@@ -2801,36 +2819,95 @@ fn find_parent(
     Ok(false)
 }
 
-pub(crate) fn coerce_key(v: &Value, ty: &DataType, ctx: &ExecCtx) -> Result<Value> {
-    if v.is_null() {
-        return Ok(Value::Null);
-    }
-    // Values of other types (ranges, arrays, ...) are stored the same whatever the
-    // column's exact type: only the scalars below need a cast.
-    let Some(from) = value_type(v) else {
-        return Ok(v.clone());
-    };
-    if from.same_base(ty) {
-        return Ok(v.clone());
-    }
-    crate::types::cast::cast_value(v.clone(), &from, ty, ctx.fmt(), false)
+fn column_types(t: &Table, cols: &[usize]) -> Vec<DataType> {
+    cols.iter().map(|c| t.columns[*c].ty.clone()).collect()
 }
 
-fn value_type(v: &Value) -> Option<DataType> {
-    Some(match v {
-        Value::Bool(_) => DataType::Bool,
-        Value::Int2(_) => DataType::Int2,
-        Value::Int4(_) => DataType::Int4,
-        Value::Int8(_) => DataType::Int8,
-        Value::Float4(_) => DataType::Float4,
-        Value::Float8(_) => DataType::Float8,
-        Value::Numeric(_) => DataType::Numeric(-1),
-        Value::Date(_) => DataType::Date,
-        Value::Timestamp(_) => DataType::Timestamp(-1),
-        Value::Timestamptz(_) => DataType::Timestamptz(-1),
-        Value::Uuid(_) => DataType::Uuid,
-        Value::Text(_) => DataType::Text,
-        _ => return None,
+/// `v` cast to `to`, as an implicit or assignment cast does it; None where `to` has no such value.
+fn cast_key(v: &Value, from: &DataType, to: &DataType, ctx: &ExecCtx) -> Result<Option<Value>> {
+    if v.is_null() || from.same_base(to) || crate::types::cast::cast_context(from, to).is_none() {
+        return Ok(Some(v.clone()));
+    }
+    match crate::types::cast::cast_value(v.clone(), from, &to.without_typmod(), ctx.fmt(), false) {
+        Ok(v) => Ok(Some(v)),
+        // (0A000: "cannot convert NaN to bigint".)
+        Err(e) if e.code.starts_with("22") || e.code == code::FEATURE_NOT_SUPPORTED => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn whole(t: &DataType) -> bool {
+    matches!(t, DataType::Int2 | DataType::Int4 | DataType::Int8)
+}
+
+fn float(t: &DataType) -> bool {
+    matches!(t, DataType::Float4 | DataType::Float8)
+}
+
+fn moment(t: &DataType) -> bool {
+    matches!(t, DataType::Date | DataType::Timestamp(_) | DataType::Timestamptz(_))
+}
+
+/// Whether a foreign key's `=` finds `p`, of a referenced column of type `pt`, and `c`, of a
+/// referencing one of type `ct`, equal (ATAddForeignKeyConstraint's pfeqop): integers, floats, and
+/// dates with timestamps have operators across their types, a value of another type is cast to
+/// the referenced column's. Under `coll` where it is nondeterministic.
+fn keys_equal(coll: Option<&crate::types::collation::Collation>, pt: &DataType, p: &Value, ct: &DataType, c: &Value, ctx: &ExecCtx) -> Result<bool> {
+    if pt.same_base(ct) {
+        return Ok(ri_equal(coll, pt, p, c));
+    }
+    if p.is_null() || c.is_null() {
+        return Ok(false);
+    }
+    if whole(pt) && whole(ct) {
+        return Ok(p.as_i64() == c.as_i64());
+    }
+    let across = match () {
+        _ if float(pt) && float(ct) => Some(DataType::Float8),
+        _ if moment(pt) && moment(ct) && [pt, ct].iter().any(|t| matches!(t, DataType::Timestamptz(_))) => Some(DataType::Timestamptz(-1)),
+        _ if moment(pt) && moment(ct) => Some(DataType::Timestamp(-1)),
+        _ => None,
+    };
+    let to = across.as_ref().unwrap_or(pt);
+    Ok(match (cast_key(p, pt, to, ctx)?, cast_key(c, ct, to, ctx)?) {
+        (Some(p), Some(c)) => ri_equal(coll, to, &p, &c),
+        _ => false,
+    })
+}
+
+/// The value of a referenced column's type `pt` that is equal to `v`, a referencing row's of type
+/// `ct` (`keys_equal`); None: there is none.
+pub(crate) fn referenced_value(v: &Value, ct: &DataType, pt: &DataType, ctx: &ExecCtx) -> Result<Option<Value>> {
+    let Some(p) = cast_key(v, ct, pt, ctx)? else { return Ok(None) };
+    Ok((v.is_null() || ct.same_base(pt) || keys_equal(None, pt, &p, ct, v, ctx)?).then_some(p))
+}
+
+/// What finds the rows whose column of type `ct` holds a value equal to `v`, a referenced row's of
+/// type `pt`.
+enum Referencing {
+    /// This value's equals, and no others.
+    Key(Value),
+    /// No value of the type is.
+    None,
+    /// Several that aren't equal among themselves may be (0.1 and 0.10000000000000000001 of a
+    /// numeric, to a float8): each row is looked at.
+    Any,
+}
+
+fn referencing(v: &Value, pt: &DataType, ct: &DataType, ctx: &ExecCtx) -> Result<Referencing> {
+    use DataType as T;
+    let string = |t: &T| matches!(t, T::Text | T::Varchar(_) | T::Name);
+    let one = pt.same_base(ct)
+        || (whole(ct) && (whole(pt) || matches!(pt, T::Numeric(_))))
+        || (float(pt) && float(ct))
+        || (string(pt) && (string(ct) || matches!(ct, T::Bpchar(_))))
+        || (moment(pt) && moment(ct) && !matches!((pt, ct), (T::Timestamptz(_), T::Timestamp(_))));
+    if !one {
+        return Ok(Referencing::Any);
+    }
+    Ok(match cast_key(v, pt, ct, ctx)? {
+        Some(c) if pt.same_base(ct) || keys_equal(None, pt, v, ct, &c, ctx)? => Referencing::Key(c),
+        _ => Referencing::None,
     })
 }
 
@@ -2871,28 +2948,46 @@ fn ri_equal(coll: Option<&crate::types::collation::Collation>, ty: &DataType, a:
     }
 }
 
-/// Rows of `t` whose `cols` equal `vals` (latest committed state plus our writes).
+/// Rows of `t` whose `cols` equal `vals`, a referenced row's key of types `from` (latest committed
+/// state plus our writes).
 fn scan_matching(
     t: &Table,
     cols: &[usize],
     vals: &[Value],
+    from: &[DataType],
     ctx: &ExecCtx,
     first_only: bool,
 ) -> Result<Vec<(Vec<u8>, Row)>> {
     let cat = ctx.catalog();
     let mut out = Vec::new();
     let nondet = ri_colls(t, cols, ctx);
-    let matches = |row: &Row| {
-        cols.iter().zip(vals).enumerate().all(|(i, (c, v))| {
-            let ty = &t.columns[*c].ty;
+    let matches = |row: &Row| -> Result<bool> {
+        for (i, (c, v)) in cols.iter().zip(vals).enumerate() {
             let coll = nondet.as_ref().and_then(|n| n[i].as_deref());
-            coerce_key(v, ty, ctx).is_ok_and(|v| ri_equal(coll, ty, &row[*c], &v))
-        })
+            if !keys_equal(coll, &from[i], v, &t.columns[*c].ty, &row[*c], ctx)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     };
+    // The key as `t`'s columns hold it, for an index on them (None: no index finds it).
+    let mut key = Some(Vec::with_capacity(vals.len()));
+    for ((v, f), c) in vals.iter().zip(from).zip(cols) {
+        match referencing(v, f, &t.columns[*c].ty, ctx)? {
+            Referencing::Key(v) => {
+                if let Some(k) = &mut key {
+                    k.push(v);
+                }
+            }
+            Referencing::None => return Ok(out),
+            Referencing::Any => key = None,
+        }
+    }
     // An index whose leading columns are exactly `cols`, keyed so that equal values share a key.
     // (The primary key's index is `pkey_index`, not among `indexes`.)
     let pkey = t.pkey_index.and_then(|p| cat.indexes.get(&p).cloned()).filter(|ix| ix.id != 0);
     for ix in pkey.into_iter().chain(cat.table_indexes(t)) {
+        let Some(key) = &key else { break };
         // (Only an index whose entries are stored has entries to find rows by, and only a valid one
         // all of them.)
         if !ix.valid || ix.predicate.is_some() || ix.columns.len() < cols.len() || !matches!(ix.method.as_str(), "btree" | "hash") {
@@ -2917,8 +3012,8 @@ fn scan_matching(
             continue;
         }
         let mut prefix = index_prefix(t.oid, ix.id);
-        for (i, (v, c)) in vals.iter().zip(&ix.columns).enumerate() {
-            encode_index_value(&mut prefix, &coerce_key(v, ty(i), ctx)?, c.desc, c.nulls_first, keyed(i));
+        for (i, (v, c)) in key.iter().zip(&ix.columns).enumerate() {
+            encode_index_value(&mut prefix, v, c.desc, c.nulls_first, keyed(i));
         }
         let entries: Vec<(Vec<u8>, bytes::Bytes)> = ctx
             .txn
@@ -2936,7 +3031,7 @@ fn scan_matching(
                 }
             };
             let row = decode_table_row(t, &bytes)?;
-            if !matches(&row) {
+            if !matches(&row)? {
                 continue;
             }
             out.push((dkey, row));
@@ -2955,7 +3050,7 @@ fn scan_matching(
     for (k, v) in entries {
         ctx.check()?;
         let row = decode_table_row(t, &v)?;
-        if matches(&row) {
+        if matches(&row)? {
             out.push((k, row));
             if first_only {
                 break;
@@ -3013,6 +3108,7 @@ fn fk_parent_action(
     let newer = ctx.names_stale().then(|| ctx.resynced());
     let bind = newer.as_ref().unwrap_or(ctx);
     let oldvals: Vec<Value> = ref_columns.iter().map(|c| old[*c].clone()).collect();
+    let from = column_types(t, ref_columns);
     if con.is_period() {
         return fk_parent_period(t, child, con, &oldvals, ctx);
     }
@@ -3020,14 +3116,14 @@ fn fk_parent_action(
     let referenced = |child: &Arc<Table>, action: FkAction| -> Result<bool> {
         if action == FkAction::NoAction && let Some(parent) = cat.tables.get(ref_table) {
             let _owner = ri::as_owner(Asked(con.oid, Query::Again), t, ref_columns, Does::Lock, |cat| ri_check_query(cat, t, child, columns, ref_columns), ctx)?;
-            if find_parent_tree(parent, ref_columns, &oldvals, false, ctx)? {
+            if find_parent_tree(parent, ref_columns, &oldvals, &from, false, ctx)? {
                 // Another row has the key now (ri_Check_Pk_Match).
                 return Ok(false);
             }
         }
         let query = |cat: &crate::catalog::Catalog| ri_query(cat, t, child, columns, ref_columns, action, true, &[]);
         let _owner = ri::as_owner(Asked(con.oid, Query::Referenced), child, columns, Does::Lock, query, ctx)?;
-        Ok(!scan_tree(child, columns, &oldvals, ctx, true)?.is_empty())
+        Ok(!scan_tree(child, columns, &oldvals, &from, ctx, true)?.is_empty())
     };
     if matches!(action, FkAction::NoAction | FkAction::Restrict) {
         if !referenced(child, action)? {
@@ -3062,7 +3158,7 @@ fn fk_parent_action(
         _ => (Does::Update(&set), Query::Update),
     };
     let owner = ri::as_owner(Asked(con.oid, which), &child, columns, does, query, ctx)?;
-    let found = scan_tree(&child, columns, &oldvals, ctx, false)?;
+    let found = scan_tree(&child, columns, &oldvals, &from, ctx, false)?;
     // The query runs (its statement triggers fire) even when no row references the key.
     ctx.sess.framed(
         query(&cat),
@@ -3091,6 +3187,20 @@ fn fk_parent_action(
             };
             let mut routed_after = Vec::new();
             let mut root_done = false;
+            // (`SET col = $1`: the new key as an assignment makes it the column's type. Not cast, a
+            // bigint column held the numeric 105.4 of the row it refers to.)
+            let assigned: Vec<Value> = match new.filter(|_| action == FkAction::Cascade) {
+                Some(new) => {
+                    let mut b = crate::sql::binder::Binder::new(bind, Vec::new());
+                    let one = |(c, r): (&usize, &usize)| {
+                        let (col, v) = (&child.columns[*c], &new[*r]);
+                        let e = b.coerce_assign_to(Expr::Col(0, t.columns[*r].ty.clone()), &col.ty, None, &col.name)?;
+                        eval(&e, std::slice::from_ref(v), ctx)
+                    };
+                    columns.iter().zip(ref_columns).map(one).collect::<Result<_>>()?
+                }
+                None => Vec::new(),
+            };
             // (The action's UPDATE is on the referencing table itself: its defaults.)
             let root_cols = columns.clone();
             for (leaf, columns, children) in found {
@@ -3129,12 +3239,12 @@ fn fk_parent_action(
                         continue;
                     }
                     let mut nrow = crow.clone();
-                    for (p, (c, r)) in columns.iter().zip(ref_columns).enumerate() {
+                    for (p, c) in columns.iter().enumerate() {
                         if !set_pos.contains(&p) {
                             continue;
                         }
                         nrow[*c] = match (action, new) {
-                            (FkAction::Cascade, Some(new)) => new[*r].clone(),
+                            (FkAction::Cascade, Some(_)) => assigned[p].clone(),
                             (FkAction::SetDefault, _) => match &root_rules.defaults[root_cols[p]] {
                                 Some(e) => eval(e, &[], ctx)?,
                                 None => Value::Null,
@@ -3241,27 +3351,16 @@ fn ri_query(
         quote(&child.name)
     );
     let n = columns.len();
-    // ri_GenerateQual: `$i OPERATOR(pg_catalog.=) col`, the column cast to the key's type
-    // when there is no operator between the two.
+    // ri_GenerateQual: `$i OPERATOR(pg_catalog.=) col`.
     let qual = |first: usize| {
         let parts: Vec<String> = columns
             .iter()
             .zip(ref_columns)
             .enumerate()
             .map(|(i, (c, r))| {
-                let (pk, fk) = (&parent.columns[*r].ty, &child.columns[*c].ty);
-                let same_family = |t: &DataType| match t {
-                    DataType::Int2 | DataType::Int4 | DataType::Int8 => 1,
-                    DataType::Float4 | DataType::Float8 => 2,
-                    t => t.oid(),
-                };
-                let cast = if same_family(pk) == same_family(fk) {
-                    String::new()
-                } else {
-                    format!("::pg_catalog.{}", pk.typname())
-                };
+                let (pk, fk) = ri_casts(&parent.columns[*r], &child.columns[*c]);
                 format!(
-                    "${} OPERATOR(pg_catalog.=) {}{cast}",
+                    "${}{pk} OPERATOR(pg_catalog.=) {}{fk}",
                     first + i,
                     quote(&child.columns[*c].name)
                 )
@@ -3313,24 +3412,13 @@ fn ri_check_query(
     let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let only = if parent.partkey.is_some() { "" } else { "ONLY " };
     let rel = format!("{}.{}", quote(cat.schema_name(parent.schema)), quote(&parent.name));
-    let same_family = |t: &DataType| match t {
-        DataType::Int2 | DataType::Int4 | DataType::Int8 => 1,
-        DataType::Float4 | DataType::Float8 => 2,
-        t => t.oid(),
-    };
     let quals: Vec<String> = ref_columns
         .iter()
         .zip(columns)
         .enumerate()
         .map(|(i, (r, c))| {
-            let (pk, fk) = (&parent.columns[*r].ty, &child.columns[*c].ty);
-            // ri_GenerateQual: the parameter cast to the operator's input type.
-            let cast = if same_family(pk) == same_family(fk) {
-                String::new()
-            } else {
-                format!("::pg_catalog.{}", pk.typname())
-            };
-            format!("{} OPERATOR(pg_catalog.=) ${}{cast}", quote(&parent.columns[*r].name), i + 1)
+            let (pk, fk) = ri_casts(&parent.columns[*r], &child.columns[*c]);
+            format!("{}{pk} OPERATOR(pg_catalog.=) ${}{fk}", quote(&parent.columns[*r].name), i + 1)
         })
         .collect();
     Frame::Query {
@@ -3338,6 +3426,40 @@ fn ri_check_query(
         text: format!("SELECT 1 FROM {only}{rel} x WHERE {} FOR KEY SHARE OF x", quals.join(" AND ")),
         shift: 0,
     }
+}
+
+/// The casts ri_GenerateQual writes after a referenced and a referencing column (generate_operator_clause):
+/// to the operand types of the key's `=`, where the columns' own are others. A family of types
+/// with operators across them takes each as it is, else the referencing one is cast to the referenced one's.
+fn ri_casts(pk: &crate::catalog::Column, fk: &crate::catalog::Column) -> (String, String) {
+    use DataType as T;
+    let family = |t: &T| match t {
+        T::Int2 | T::Int4 | T::Int8 => 1,
+        T::Float4 | T::Float8 => 2,
+        T::Date | T::Timestamp(_) | T::Timestamptz(_) => 3,
+        T::Text | T::Varchar(_) | T::Name => 4,
+        t => t.oid(),
+    };
+    // (The type the operator class is declared for.)
+    let operand = |t: &T| match t {
+        T::Varchar(_) => "text".to_string(),
+        T::Cidr => "inet".into(),
+        T::Enum(..) => "anyenum".into(),
+        T::Array(_) => "anyarray".into(),
+        T::Range(_) => "anyrange".into(),
+        T::Multirange(_) => "anymultirange".into(),
+        T::Row(_) => "record".into(),
+        t => t.typname().to_string(),
+    };
+    let left = operand(&pk.ty);
+    let right = if family(&pk.ty) == family(&fk.ty) { operand(&fk.ty) } else { left.clone() };
+    let cast = |c: &crate::catalog::Column, to: &str| {
+        if c.domain.is_none() && c.ty.typname() == to {
+            return String::new();
+        }
+        format!("::pg_catalog.{}", crate::catalog::quote_ident(to))
+    };
+    (cast(pk, &left), cast(fk, &right))
 }
 
 /// The parts of a key using PERIOD in the queries' text: the comparison of each column but the last, and of the last.

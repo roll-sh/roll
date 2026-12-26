@@ -1,0 +1,672 @@
+> create table np (k numeric unique)
+-- CREATE TABLE
+
+> insert into np values (2),(2.4),(1e30)
+-- INSERT 0 3
+
+> create table b (k bigint references np (k) on delete cascade, i int)
+-- CREATE TABLE
+
+> insert into b values (2,1)
+-- INSERT 0 1
+
+> delete from np where k = 2.4
+-- DELETE 1
+
+> select 'numeric parent, bigint child', count(*) from b
+?column?:text | count:int8
+numeric parent, bigint child | 1
+-- SELECT 1
+
+> delete from np where k = 1e30
+-- DELETE 1
+
+> select count(*) from b
+count:int8
+1
+-- SELECT 1
+
+> create table dp (k timestamp primary key)
+-- CREATE TABLE
+
+> insert into dp values ('2026-01-01'),('2026-01-01 10:00')
+-- INSERT 0 2
+
+> create table dc (k date references dp on delete cascade)
+-- CREATE TABLE
+
+> insert into dc values ('2026-01-01')
+-- INSERT 0 1
+
+> delete from dp where k = '2026-01-01 10:00'
+-- DELETE 1
+
+> select 'timestamp parent, date child', count(*) from dc
+?column?:text | count:int8
+timestamp parent, date child | 1
+-- SELECT 1
+
+> create table ep (k date primary key)
+-- CREATE TABLE
+
+> insert into ep values ('2026-01-01')
+-- INSERT 0 1
+
+> create table ec (k timestamp references ep, i int)
+-- CREATE TABLE
+
+> insert into ec values ('2026-01-01 10:00',1)
+ERROR 23503: insert or update on table "ec" violates foreign key constraint "ec_k_fkey"
+DETAIL: Key (k)=(2026-01-01 10:00:00) is not present in table "ep".
+OBJECTS: schema=public table=ec constraint=ec_k_fkey
+
+> insert into ec values ('2026-01-01',2)
+-- INSERT 0 1
+
+> select 'date parent, timestamp child', count(*) from ec
+?column?:text | count:int8
+date parent, timestamp child | 1
+-- SELECT 1
+
+> delete from ep
+ERROR 23503: update or delete on table "ep" violates foreign key constraint "ec_k_fkey" on table "ec"
+DETAIL: Key (k)=(2026-01-01) is still referenced from table "ec".
+OBJECTS: schema=public table=ec constraint=ec_k_fkey
+
+> create table bp (k bigint primary key)
+-- CREATE TABLE
+
+> insert into bp values (1),(5000000000)
+-- INSERT 0 2
+
+> create table bc (k smallint references bp on delete cascade, i int)
+-- CREATE TABLE
+
+> insert into bc values (1,1)
+-- INSERT 0 1
+
+> create index on bc (k)
+-- CREATE INDEX
+
+> delete from bp where k = 5000000000
+-- DELETE 1
+
+> select 'bigint parent, smallint child', count(*) from bc
+?column?:text | count:int8
+bigint parent, smallint child | 1
+-- SELECT 1
+
+> create table fp (k float8 primary key)
+-- CREATE TABLE
+
+> insert into fp values (0.1),(0.1::float4)
+-- INSERT 0 2
+
+> create table fc (k float4 references fp on delete cascade)
+-- CREATE TABLE
+
+> insert into fc values (0.1::float4)
+-- INSERT 0 1
+
+> delete from fp where k = 0.1
+-- DELETE 1
+
+> select 'float8 parent, float4 child', count(*) from fc
+?column?:text | count:int8
+float8 parent, float4 child | 1
+-- SELECT 1
+
+> create table gp (k float4 primary key)
+-- CREATE TABLE
+
+> insert into gp values (0.1)
+-- INSERT 0 1
+
+> create table gc (k float8 references gp)
+-- CREATE TABLE
+
+> insert into gc values (0.1)
+ERROR 23503: insert or update on table "gc" violates foreign key constraint "gc_k_fkey"
+DETAIL: Key (k)=(0.1) is not present in table "gp".
+OBJECTS: schema=public table=gc constraint=gc_k_fkey
+
+> insert into gc values (0.1::float4)
+-- INSERT 0 1
+
+> select 'float4 parent, float8 child', count(*) from gc
+?column?:text | count:int8
+float4 parent, float8 child | 1
+-- SELECT 1
+
+> create table hp (k float8 primary key)
+-- CREATE TABLE
+
+> insert into hp values (0.1)
+-- INSERT 0 1
+
+> create table hc (k numeric references hp on delete cascade, i int)
+-- CREATE TABLE
+
+> create index on hc (k)
+-- CREATE INDEX
+
+> insert into hc values (0.1,1),(0.10000000000000000001,2)
+-- INSERT 0 2
+
+> delete from hp
+-- DELETE 1
+
+> select 'float8 parent, numeric child', count(*) from hc
+?column?:text | count:int8
+float8 parent, numeric child | 0
+-- SELECT 1
+
+> create table tp (k text primary key)
+-- CREATE TABLE
+
+> insert into tp values ('ab'),('ab ')
+-- INSERT 0 2
+
+> create table tc (k char(5) references tp on delete cascade, i int)
+-- CREATE TABLE
+
+> insert into tc values ('ab',1)
+-- INSERT 0 1
+
+> delete from tp where k = 'ab '
+-- DELETE 1
+
+> select 'text parent, char child', count(*) from tc
+?column?:text | count:int8
+text parent, char child | 1
+-- SELECT 1
+
+> delete from tp where k = 'ab'
+-- DELETE 1
+
+> select count(*) from tc
+count:int8
+0
+-- SELECT 1
+
+> create table cp (k char(5) primary key)
+-- CREATE TABLE
+
+> insert into cp values ('ab')
+-- INSERT 0 1
+
+> create table cc (k text references cp on delete cascade, i int)
+-- CREATE TABLE
+
+> create index on cc (k)
+-- CREATE INDEX
+
+> insert into cc values ('ab',1),('ab  ',2),('abc',3)
+ERROR 23503: insert or update on table "cc" violates foreign key constraint "cc_k_fkey"
+DETAIL: Key (k)=(abc) is not present in table "cp".
+OBJECTS: schema=public table=cc constraint=cc_k_fkey
+
+> insert into cc values ('ab',1),('ab  ',2)
+-- INSERT 0 2
+
+> delete from cp
+-- DELETE 1
+
+> select 'char parent, text child', count(*) from cc
+?column?:text | count:int8
+char parent, text child | 0
+-- SELECT 1
+
+> create table vp (k varchar(10) primary key)
+-- CREATE TABLE
+
+> insert into vp values ('ab')
+-- INSERT 0 1
+
+> create table vc (k name references vp on delete cascade)
+-- CREATE TABLE
+
+> insert into vc values ('ab')
+-- INSERT 0 1
+
+> delete from vp
+-- DELETE 1
+
+> select 'varchar parent, name child', count(*) from vc
+?column?:text | count:int8
+varchar parent, name child | 0
+-- SELECT 1
+
+> set timezone='Europe/Budapest'
+-- SET
+
+> create table zp (k timestamptz primary key)
+-- CREATE TABLE
+
+> insert into zp values ('2026-03-29 01:30+00')
+-- INSERT 0 1
+
+> create table zc (k timestamp references zp on delete cascade, i int)
+-- CREATE TABLE
+
+> create index on zc (k)
+-- CREATE INDEX
+
+> insert into zc values ('2026-03-29 02:30',1),('2026-03-29 03:30',2)
+-- INSERT 0 2
+
+> delete from zp
+-- DELETE 1
+
+> select 'timestamptz parent, timestamp child', count(*) from zc
+?column?:text | count:int8
+timestamptz parent, timestamp child | 0
+-- SELECT 1
+
+> create table ip (k int primary key)
+-- CREATE TABLE
+
+> insert into ip values (1)
+-- INSERT 0 1
+
+> create table ic (k bigint, i int)
+-- CREATE TABLE
+
+> insert into ic values (1,1),(5000000000,2)
+-- INSERT 0 2
+
+> alter table ic add foreign key (k) references ip
+ERROR 23503: insert or update on table "ic" violates foreign key constraint "ic_k_fkey"
+DETAIL: Key (k)=(5000000000) is not present in table "ip".
+OBJECTS: schema=public table=ic constraint=ic_k_fkey
+
+> delete from ic where i = 2
+-- DELETE 1
+
+> alter table ic add foreign key (k) references ip on delete set null
+-- ALTER TABLE
+
+> delete from ip
+-- DELETE 1
+
+> select * from ic
+k:int8 | i:int4
+NULL | 1
+-- SELECT 1
+
+> drop table np, b, dp, dc, ip, ic, tp, tc, fp, fc
+-- DROP TABLE
+
+> create table np (k numeric unique)
+-- CREATE TABLE
+
+> insert into np values (2.0),(3)
+-- INSERT 0 2
+
+> create table b (k bigint references np (k) on update cascade, i int)
+-- CREATE TABLE
+
+> insert into b values (2,1),(3,2)
+-- INSERT 0 2
+
+> create index on b (k)
+-- CREATE INDEX
+
+> update np set k = 105.4 where k = 2
+ERROR 23503: insert or update on table "b" violates foreign key constraint "b_k_fkey"
+DETAIL: Key (k)=(105) is not present in table "np".
+OBJECTS: schema=public table=b constraint=b_k_fkey
+
+> select k, pg_column_size(k), k + 1 from b order by i
+k:int8 | pg_column_size:int4 | ?column?:int8
+2 | 8 | 3
+3 | 8 | 4
+-- SELECT 2
+
+> select sum(k) from b
+sum:numeric
+5
+-- SELECT 1
+
+> select k from b where k = 105
+k:int8
+-- SELECT 0
+
+> set enable_seqscan = off
+-- SET
+
+> select k from b where k = 105
+k:int8
+-- SELECT 0
+
+> reset enable_seqscan
+-- RESET
+
+> select k from b order by k
+k:int8
+2
+3
+-- SELECT 2
+
+> update np set k = 1e30 where k = 3
+ERROR 22003: bigint out of range
+CONTEXT: SQL statement "UPDATE ONLY "public"."b" SET "k" = $1 WHERE $2 OPERATOR(pg_catalog.=) "k"::pg_catalog."numeric""
+
+> select k from b order by i
+k:int8
+2
+3
+-- SELECT 2
+
+> create table ip (k int primary key)
+-- CREATE TABLE
+
+> insert into ip values (1)
+-- INSERT 0 1
+
+> create table ic (k bigint references ip on update cascade, s smallint references ip on update cascade, n numeric references np(k))
+-- CREATE TABLE
+
+> insert into ic values (1,1,null)
+-- INSERT 0 1
+
+> update ip set k = 7
+-- UPDATE 1
+
+> select k + 5000000000, s, pg_typeof(s), pg_column_size(s), pg_column_size(k) from ic
+?column?:int8 | s:int2 | pg_typeof:regtype | pg_column_size:int4 | pg_column_size:int4
+5000000007 | 7 | smallint | 2 | 8
+-- SELECT 1
+
+> update ip set k = 70000
+ERROR 22003: smallint out of range
+CONTEXT: SQL statement "UPDATE ONLY "public"."ic" SET "s" = $1 WHERE $2 OPERATOR(pg_catalog.=) "s""
+
+> select * from ic
+k:int8 | s:int2 | n:numeric
+7 | 7 | NULL
+-- SELECT 1
+
+> create table tp (k text primary key)
+-- CREATE TABLE
+
+> insert into tp values ('abc')
+-- INSERT 0 1
+
+> create table tc (k varchar(4) references tp on update cascade, c char(5) references tp on update cascade, m name references tp on update cascade)
+-- CREATE TABLE
+
+> insert into tc values ('abc','abc','abc')
+-- INSERT 0 1
+
+> update tp set k = 'abcdef'
+ERROR 22001: value too long for type character varying(4)
+CONTEXT: SQL statement "UPDATE ONLY "public"."tc" SET "k" = $1 WHERE $2 OPERATOR(pg_catalog.=) "k"::pg_catalog.text"
+
+> select *, octet_length(c) from tc
+k:varchar | c:bpchar | m:name | octet_length:int4
+abc | abc   | abc | 5
+-- SELECT 1
+
+> update tp set k = 'xy'
+-- UPDATE 1
+
+> select *, octet_length(c) from tc
+k:varchar | c:bpchar | m:name | octet_length:int4
+xy | xy    | xy | 5
+-- SELECT 1
+
+> create table dp (k timestamp primary key)
+-- CREATE TABLE
+
+> insert into dp values ('2026-01-01')
+-- INSERT 0 1
+
+> create table dc (k date references dp on update cascade)
+-- CREATE TABLE
+
+> insert into dc values ('2026-01-01')
+-- INSERT 0 1
+
+> update dp set k = '2026-02-03 04:05'
+ERROR 23503: insert or update on table "dc" violates foreign key constraint "dc_k_fkey"
+DETAIL: Key (k)=(2026-02-03) is not present in table "dp".
+OBJECTS: schema=public table=dc constraint=dc_k_fkey
+
+> select k, k + 1 from dc
+k:date | ?column?:date
+2026-01-01 | 2026-01-02
+-- SELECT 1
+
+> create table fp (k float8 primary key)
+-- CREATE TABLE
+
+> insert into fp values (1.5)
+-- INSERT 0 1
+
+> create table fc (k float4 references fp on update cascade)
+-- CREATE TABLE
+
+> insert into fc values (1.5)
+-- INSERT 0 1
+
+> update fp set k = 0.1
+ERROR 23503: insert or update on table "fc" violates foreign key constraint "fc_k_fkey"
+DETAIL: Key (k)=(0.1) is not present in table "fp".
+OBJECTS: schema=public table=fc constraint=fc_k_fkey
+
+> select k from fc
+k:float4
+1.5
+-- SELECT 1
+
+> create domain pos as int check (value > 0)
+-- CREATE DOMAIN
+
+> create table pp (k int primary key)
+-- CREATE TABLE
+
+> insert into pp values (1)
+-- INSERT 0 1
+
+> create table pcx (k pos references pp on update cascade)
+-- CREATE TABLE
+
+> insert into pcx values (1)
+-- INSERT 0 1
+
+> update pp set k = -1
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL statement "UPDATE ONLY "public"."pcx" SET "k" = $1 WHERE $2 OPERATOR(pg_catalog.=) "k"::pg_catalog.int4"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> select * from pcx
+k:int4
+1
+-- SELECT 1
+
+> drop table np, b, ic, ip, tp, tc cascade
+-- DROP TABLE
+
+> create table np (k numeric unique)
+-- CREATE TABLE
+
+> insert into np values (2),(3)
+-- INSERT 0 2
+
+> create table b (k bigint references np (k) on update cascade)
+-- CREATE TABLE
+
+> insert into b values (2)
+-- INSERT 0 1
+
+> update np set k = 1e30 where k = 3
+ERROR 22003: bigint out of range
+CONTEXT: SQL statement "UPDATE ONLY "public"."b" SET "k" = $1 WHERE $2 OPERATOR(pg_catalog.=) "k"::pg_catalog."numeric""
+
+> select * from np order by 1
+k:numeric
+2
+3
+-- SELECT 2
+
+> update np set k = 'NaN' where k = 1e30
+-- UPDATE 0
+
+> select * from np order by 1
+k:numeric
+2
+3
+-- SELECT 2
+
+> create table tp (a text, b int, primary key (a,b))
+-- CREATE TABLE
+
+> insert into tp values ('abc',1)
+-- INSERT 0 1
+
+> create table tc (a varchar(3), b int, i int, foreign key (a,b) references tp on update cascade)
+-- CREATE TABLE
+
+> insert into tc values ('abc',1,1)
+-- INSERT 0 1
+
+> update tp set a = 'abcd', b = 2
+ERROR 22001: value too long for type character varying(3)
+CONTEXT: SQL statement "UPDATE ONLY "public"."tc" SET "a" = $1, "b" = $2 WHERE $3 OPERATOR(pg_catalog.=) "a"::pg_catalog.text AND $4 OPERATOR(pg_catalog.=) "b""
+
+> update tp set a = 'x  '
+-- UPDATE 1
+
+> select a||'|', b from tc
+?column?:text | b:int4
+x  | | 1
+-- SELECT 1
+
+> update tp set a = 'xyz   '
+ERROR 23503: insert or update on table "tc" violates foreign key constraint "tc_a_b_fkey"
+DETAIL: Key (a, b)=(xyz, 1) is not present in table "tp".
+OBJECTS: schema=public table=tc constraint=tc_a_b_fkey
+
+> select a||'|' from tc
+?column?:text
+x  |
+-- SELECT 1
+
+> create table nn (k numeric unique)
+-- CREATE TABLE
+
+> insert into nn values ('NaN'), ('Infinity'), (1)
+-- INSERT 0 3
+
+> create table ni (k int references nn (k) on delete cascade)
+-- CREATE TABLE
+
+> insert into ni values (1)
+-- INSERT 0 1
+
+> delete from nn where k = 'NaN'
+-- DELETE 1
+
+> delete from nn where k > 5
+-- DELETE 1
+
+> select * from ni
+k:int4
+1
+-- SELECT 1
+
+> update nn set k = 'NaN' where k = 1
+ERROR 23503: update or delete on table "nn" violates foreign key constraint "ni_k_fkey" on table "ni"
+DETAIL: Key (k)=(1) is still referenced from table "ni".
+OBJECTS: schema=public table=ni constraint=ni_k_fkey
+
+> select * from ni
+k:int4
+1
+-- SELECT 1
+
+> create type en as enum ('a')
+-- CREATE TYPE
+
+> create type ct as (a int)
+-- CREATE TYPE
+
+> create function boom() returns trigger language plpgsql as $$ begin raise exception 'x'; end $$
+-- CREATE FUNCTION
+
+> create procedure text_of(pk text, fk text, v text) language plpgsql as $$ declare c text; begin
+>   execute format('create table qp (k %s primary key); create table qc (k %s references qp on delete cascade); create trigger b before delete on qc execute function boom(); insert into qp values (%L)', pk, fk, v);
+>   begin delete from qp; exception when others then get stacked diagnostics c = pg_exception_context; raise notice '% <- %: %', pk, fk, split_part(c, E'\n', 2); end; drop table qc, qp; end $$
+-- CREATE PROCEDURE
+
+> call text_of('varchar', 'varchar', 'a')
+NOTICE 00000: varchar <- varchar: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1::pg_catalog.text OPERATOR(pg_catalog.=) "k"::pg_catalog.text"
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('varchar', 'text', 'a')
+NOTICE 00000: varchar <- text: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1::pg_catalog.text OPERATOR(pg_catalog.=) "k""
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('text', 'name', 'a')
+NOTICE 00000: text <- name: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1 OPERATOR(pg_catalog.=) "k""
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('text', 'char(3)', 'a')
+NOTICE 00000: text <- char(3): SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1 OPERATOR(pg_catalog.=) "k"::pg_catalog.text"
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('timestamptz', 'date', '2026-01-01')
+NOTICE 00000: timestamptz <- date: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1 OPERATOR(pg_catalog.=) "k""
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('cidr', 'cidr', '10.0.0.0/8')
+NOTICE 00000: cidr <- cidr: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1::pg_catalog.inet OPERATOR(pg_catalog.=) "k"::pg_catalog.inet"
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('numeric', 'int', '1')
+NOTICE 00000: numeric <- int: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1 OPERATOR(pg_catalog.=) "k"::pg_catalog."numeric""
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('interval', 'time', '1:00')
+NOTICE 00000: interval <- time: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1 OPERATOR(pg_catalog.=) "k"::pg_catalog."interval""
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('en', 'en', 'a')
+NOTICE 00000: en <- en: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1::pg_catalog.anyenum OPERATOR(pg_catalog.=) "k"::pg_catalog.anyenum"
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('int[]', 'int[]', '{1}')
+NOTICE 00000: int[] <- int[]: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1::pg_catalog.anyarray OPERATOR(pg_catalog.=) "k"::pg_catalog.anyarray"
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('int4range', 'int4range', '[1,2)')
+NOTICE 00000: int4range <- int4range: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1::pg_catalog.anyrange OPERATOR(pg_catalog.=) "k"::pg_catalog.anyrange"
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('ct', 'ct', '(1)')
+NOTICE 00000: ct <- ct: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1::pg_catalog.record OPERATOR(pg_catalog.=) "k"::pg_catalog.record"
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('int', 'pos', '1')
+NOTICE 00000: int <- pos: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1 OPERATOR(pg_catalog.=) "k"::pg_catalog.int4"
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+
+> call text_of('pos', 'bigint', '1')
+NOTICE 00000: pos <- bigint: SQL statement "DELETE FROM ONLY "public"."qc" WHERE $1::pg_catalog.int4 OPERATOR(pg_catalog.=) "k""
+CONTEXT: PL/pgSQL function text_of(text,text,text) line 3 at RAISE
+-- CALL
+

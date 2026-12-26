@@ -49334,3 +49334,16 @@ condition of the ON or WHERE has the class's two columns in that order. A join s
 Silent wrong rows under default settings since the first version (2026-10-20; F238): `SELECT (SELECT count(*) FROM p WHERE p.b IN (SELECT g.b FROM q WHERE q.b = p.c)) FROM g` compared p.b with p.c, not with g.b; the same with a
 PL/pgSQL variable in the sub-select's list, `= ANY`, other operators and rows. `any_join` put the sub-select's parameters into its select list twice: once where it checks them, where `Outer(1, i)` became the value itself, for a query
 further out `Outer(1, k)` of the level around; then again for the join's clause, where that was taken for the sub-select's parameter k. Put in once now. Golden `a368_in_outer_value`.
+
+**A foreign key between columns of other types compares by its operator, and its cascade casts what it writes** (a370-8, 2026-12-26;
+371's farm, then ~/.cache/a370/fk2gen.py: 2,370 cases over 60 pairs of types, 518 differed from 18.6). Values were cast to the other
+column's type and compared there: deleting numeric 2.4 deleted (or set NULL in) the bigint child 2, deleting timestamp 10:00 the date's
+children, 5000000000 in a smallint child was an error; a child `'B'::char(5)` of a text key, or a float8 0.1 of a float4 one, was let in
+without a parent; ON UPDATE CASCADE stored the parent's Value as it was, 105.4 in a bigint column, 70000 in a smallint.
+`dml::keys_equal` is the key's `=` (pfeqop: whole numbers, floats, and dates with timestamps have operators across their types; any other
+value is cast to the referenced column's type). `referenced_value`: the referenced type's value equal to a child's, or none: then no
+parent has it. `referencing`: what finds the children by an index: one value, none, or several unequal ones (a numeric child of a float8
+key): then each row is looked at. All take the types from the columns, not from the Values. A cascade's values go through
+`coerce_assign_to`, before the rows (18.6 folds the cast while planning, so 1e30 into bigint fails with no child there).
+`ri_casts`: the casts in the queries' texts (an error's CONTEXT), as generate_operator_clause writes them. Now 80 differ: which keys are
+accepted (18.6 refuses char(n) <- name and text <- "char", and takes cidr <- inet), jsonb 1 and 1.0 (index key format 5), two error positions.
