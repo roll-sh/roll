@@ -8,6 +8,8 @@ use crate::tree::{Commit, read_large};
 use crate::writes::{self, Writes};
 use crate::*;
 use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::stream::FuturesOrdered;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
@@ -434,9 +436,17 @@ impl Tx {
     /// The rows of `keys`, in their order, read together.
     pub async fn multi_get(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>> {
         let _call = self.0.call()?;
-        let mut rows = futures::stream::iter(keys).map(|k| self.get_plain(k)).buffered(32);
+        // Not `stream::iter(keys).map(…)`: a closure over borrowed keys that lives over an await keeps the
+        // compiler from seeing that this future is `Send`, and the engine's sessions are spawned.
+        let mut rows = FuturesOrdered::<BoxFuture<'_, Result<Option<Bytes>>>>::new();
+        let mut keys = keys.iter();
         let mut out = Vec::with_capacity(keys.len());
-        while let Some(r) = rows.next().await {
+        loop {
+            while rows.len() < 32 {
+                let Some(k) = keys.next() else { break };
+                rows.push_back(Box::pin(self.get_plain(k)));
+            }
+            let Some(r) = rows.next().await else { break };
             out.push(r?);
         }
         Ok(out)
