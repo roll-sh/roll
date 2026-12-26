@@ -6,6 +6,9 @@
 #[allow(clippy::duplicate_mod)]
 mod support;
 
+#[path = "review.rs"]
+mod review;
+
 use super::account::{Account, LoginRecord, Managed, Verifier, Who, root};
 use crate::api::{Access, ClientOptions, Login};
 use crate::session::Session;
