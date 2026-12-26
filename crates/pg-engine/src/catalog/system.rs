@@ -761,7 +761,8 @@ fn opclass_input(ty: &DataType) -> u32 {
     match ty {
         DataType::Varchar(_) => 25,
         DataType::Enum(..) => 3500,
-        DataType::Array(_) => 2277,
+        // (IsBinaryCoercible to anyarray: int2vector is an array; oidvector has a class of its own.)
+        DataType::Array(_) | DataType::Int2Vector => 2277,
         DataType::Row(_) | DataType::Record => 2249,
         DataType::Range(_) => 3831,
         DataType::Multirange(_) => 4537,

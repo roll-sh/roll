@@ -1484,7 +1484,7 @@ impl Ddl<'_, '_> {
                     let ty = t.columns[idx].ty.clone();
                     match &mut self.defer_defaults {
                         Some(v) => v.push((cd.colname.clone(), e.clone(), ty)),
-                        None => self.check_default(e, &ty, &cd.colname)?,
+                        None => self.check_default(e, &ty, t.columns[idx].domain, &cd.colname)?,
                     }
                     t.columns[idx].default = Some(ast::deparse_expr(e)?);
                     t.columns[idx].def_oid = 0;

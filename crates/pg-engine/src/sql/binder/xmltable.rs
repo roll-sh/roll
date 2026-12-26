@@ -23,7 +23,7 @@ impl Binder<'_, '_> {
                 format!(
                     "argument of XMLTABLE must be type {}, not type {}",
                     target.display(),
-                    from.display()
+                    from
                 ),
             )
         })

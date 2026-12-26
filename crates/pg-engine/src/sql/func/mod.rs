@@ -24,6 +24,7 @@ pub mod pubsub;
 pub mod range;
 pub mod sqljson;
 pub mod string;
+pub mod support;
 pub mod system;
 pub mod tsearch;
 pub mod xact;
@@ -596,6 +597,7 @@ pub fn registry() -> &'static Registry {
         pubsub::register(&mut r);
         xact::register(&mut r);
         register_type_io(&mut r);
+        support::register(&mut r);
         // Last: operator functions are the operators' implementations.
         opfuncs::register(&mut r);
         r.assign_pg_oids();

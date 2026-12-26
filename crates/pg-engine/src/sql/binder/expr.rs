@@ -2287,10 +2287,10 @@ impl Binder<'_, '_> {
         }
         let res = match (resolve_binop(op, &l.ty(), &r.ty()), schema) {
             (Ok(res), None | Some("pg_catalog")) => res,
-            (Err(e), None) => return Err(with_pos(self.qualify_op_error(e, op, &l.ty(), &r.ty()), loc)),
+            (Err(e), None) => return Err(with_pos(self.qualify_op_error(e, op, Some(&l), &r), loc)),
             (_, Some(sc)) => {
                 return Err(with_pos(
-                    Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {} {sc}.{op} {}", l.ty().without_typmod().display(), r.ty().without_typmod().display()))
+                    Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {} {sc}.{op} {}", self.type_shown(&l), self.type_shown(&r)))
                         .hint("No operator matches the given name and argument types. You might need to add explicit type casts."),
                     loc,
                 ));
@@ -2595,7 +2595,7 @@ impl Binder<'_, '_> {
     }
 
     fn prefix_op(&mut self, op: &str, r: Expr, loc: i32) -> Result<Expr> {
-        let res = resolve_prefix(op, &r.ty()).map_err(|e| with_pos(e, loc))?;
+        let res = resolve_prefix(op, &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, op, None, &r), loc))?;
         self.call_resolved(res, vec![r])
     }
 
@@ -2782,6 +2782,7 @@ impl Binder<'_, '_> {
                 def.name,
                 "=" | "<>" | "<" | "<=" | ">" | ">=" | "btrecordcmp" | "btarraycmp" | "enum_cmp" | "enum_larger"
                     | "enum_smaller" | "array_larger" | "array_smaller" | "record_larger" | "record_smaller" | "width_bucket"
+                    | "hash_record" | "hash_record_extended" | "hash_range" | "hash_range_extended" | "hash_multirange" | "hash_multirange_extended"
             ) && !crate::types::collation::sensitive(&def)
         {
             return def;
@@ -3068,16 +3069,18 @@ impl Binder<'_, '_> {
         Ok(e)
     }
 
-    /// A missing built-in operator's error naming its argument types as format_type_be does:
+    /// A missing or ambiguous built-in operator's error naming its argument types as
+    /// format_type_be does (a domain by its name):
     /// qualified when the search path doesn't see them (`public.user_enum ~~ unknown` in a
     /// postgres_fdw session, whose search_path is pg_catalog).
-    fn qualify_op_error(&self, e: Error, op: &str, l: &DataType, r: &DataType) -> Error {
-        if e.code != code::UNDEFINED_FUNCTION || !e.message.starts_with("operator does not exist: ") {
-            return e;
+    fn qualify_op_error(&self, mut e: Error, op: &str, l: Option<&Expr>, r: &Expr) -> Error {
+        for what in ["operator does not exist: ", "operator is not unique: "] {
+            if matches!(e.code, code::UNDEFINED_FUNCTION | code::AMBIGUOUS_FUNCTION) && e.message.starts_with(what) {
+                let l = l.map_or(String::new(), |l| self.type_shown(l) + " ");
+                e.message = format!("{what}{l}{op} {}", self.type_shown(r));
+                return e;
+            }
         }
-        let shown = |t: &DataType| self.cat.format_type(&t.without_typmod(), None, &self.ctx.search_path);
-        let mut e = e;
-        e.message = format!("operator does not exist: {} {op} {}", shown(l), shown(r));
         e
     }
 
@@ -3088,7 +3091,7 @@ impl Binder<'_, '_> {
         if let Some((def, types)) = self.user_op_def("=", &l.ty(), &r.ty(), loc)? {
             return Ok((def, types));
         }
-        let res = resolve_binop("=", &l.ty(), &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, "=", &l.ty(), &r.ty()), loc))?;
+        let res = resolve_binop("=", &l.ty(), &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, "=", Some(l), r), loc))?;
         if let Some(names) = self.poly_domain_conflict(&res.def.args, &[l, r]) {
             return Err(with_pos(
                 Error::new(code::UNDEFINED_FUNCTION, format!("operator does not exist: {} = {}", names[0], names[1]))
@@ -5675,7 +5678,7 @@ impl Binder<'_, '_> {
         let out = self.coerce_with(e, &target, CastContext::Explicit, &|from| {
             Error::new(
                 code::CANNOT_COERCE,
-                format!("cannot cast type {} to {shown}", from.display()),
+                format!("cannot cast type {} to {shown}", from),
             )
         })?;
         Ok(Some(match domain {
@@ -5781,7 +5784,7 @@ impl Binder<'_, '_> {
                 None => resolve_function(name, &types),
             }
         }
-        .map_err(|e| with_pos(e, loc))?;
+        .map_err(|e| with_pos(self.call_error(e, &args), loc))?;
         if !res.def.variadic
             && res.def.args.iter().filter(|p| p.is_polymorphic()).count() >= 2
             && let Some(names) = self.poly_domain_conflict(&res.def.args, &args.iter().collect::<Vec<_>>())
@@ -5904,8 +5907,8 @@ impl Binder<'_, '_> {
             .iter()
             .zip(&arg_names)
             .map(|(a, n)| match n {
-                Some(n) => format!("{n} => {}", func::type_list(&[a.ty()])),
-                None => func::type_list(&[a.ty()]),
+                Some(n) => format!("{n} => {}", self.type_shown(a)),
+                None => self.type_shown(a),
             })
             .collect();
         let mut e = func::no_function(name, &[]);
@@ -6260,7 +6263,7 @@ impl Binder<'_, '_> {
         }
         let res = match select_candidate(&sigs, &types, false) {
             Ok(Some(r)) => r,
-            Ok(None) => return Err(with_pos(func::no_function(name, &types), loc)),
+            Ok(None) => return Err(with_pos(self.call_error(func::no_function(name, &types), direct.iter().chain(&args)), loc)),
             Err(_) => {
                 return Err(with_pos(
                     Error::new(
@@ -6357,14 +6360,14 @@ impl Binder<'_, '_> {
         if f.agg_distinct && !ordered_set {
             for (a, n) in a2.iter().zip(&f.args) {
                 let ty = a.ty();
-                super::select::require_equality(&ty, super::ast::location(n))?;
+                super::select::require_equality(&ty, super::ast::location(n)).map_err(|e| self.type_error(e, a))?;
                 // (transformDistinctClause for an aggregate: its input is sorted. An anonymous
                 // record has record_ops, whatever its fields: they are compared as it runs.)
                 if unorderable(&ty) && !matches!(&ty, DataType::Row(r) if r.oid == 0) {
                     return Err(with_pos(
                         Error::new(
                             code::UNDEFINED_FUNCTION,
-                            format!("could not identify an ordering operator for type {}", ty.display()),
+                            format!("could not identify an ordering operator for type {}", self.type_shown(a)),
                         )
                         .detail("Aggregates with DISTINCT must be able to sort their inputs."),
                         super::ast::location(n),
@@ -7014,7 +7017,7 @@ impl Binder<'_, '_> {
                     code::UNDEFINED_FUNCTION,
                     format!(
                         "could not identify an ordering operator for type {}",
-                        ty.display()
+                        self.type_shown(&expr)
                     ),
                 )
                 .hint("Use an explicit ordering operator or modify the query."),
@@ -7163,7 +7166,7 @@ impl Binder<'_, '_> {
                             let (u, t) =
                                 self.unify(vec![args[0].clone(), args[2].clone()], "lag").map_err(|_| {
                                     let types: Vec<DataType> = args.iter().map(Expr::ty).collect();
-                                    with_pos(func::no_function(name, &types), loc)
+                                    with_pos(self.call_error(func::no_function(name, &types), &args), loc)
                                 })?;
                             args[0] = u[0].clone();
                             args[2] = u[1].clone();
@@ -7320,7 +7323,7 @@ impl Binder<'_, '_> {
             .iter()
             .map(|p| {
                 let e = self.bind_expr(p)?;
-                super::select::require_equality(&e.ty(), super::ast::location(p))?;
+                super::select::require_equality(&e.ty(), super::ast::location(p)).map_err(|x| self.type_error(x, &e))?;
                 Ok(e)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -7854,13 +7857,16 @@ impl Binder<'_, '_> {
             kept
         };
         // `name(type, n => type)`, as error messages show the call.
+        let declared: Vec<Option<String>> = args.iter().map(|a| self.declared_domain(a).map(|_| self.type_shown(a))).collect();
         let signature = || {
             let parts: Vec<String> = types
                 .iter()
+                .zip(&declared)
+                .map(|(t, d)| d.clone().unwrap_or_else(|| t.display()))
                 .zip(&arg_names)
                 .map(|(t, n)| match n {
-                    Some(n) => format!("{n} => {}", t.display()),
-                    None => t.display(),
+                    Some(n) => format!("{n} => {t}"),
+                    None => t,
                 })
                 .collect();
             // (func_signature_string: the name as written, qualified or not.)
@@ -8126,7 +8132,7 @@ impl Binder<'_, '_> {
                     // CREATE FUNCTION stored it coerced to the parameter's type (assignment
                     // rules: `int DEFAULT 1.0`).
                     let to = p.1.clone();
-                    let mismatch = |_: &DataType| Error::new(code::CANNOT_COERCE, "");
+                    let mismatch = |_: &str| Error::new(code::CANNOT_COERCE, "");
                     let e = self.coerce_with(e.clone(), &to, CastContext::Assignment, &mismatch).unwrap_or(e);
                     self.mutable_default |= !e.is_immutable_after_planning();
                     e

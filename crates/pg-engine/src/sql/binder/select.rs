@@ -2097,7 +2097,7 @@ impl Binder<'_, '_> {
                 let e = self.in_clause(Clause::DistinctOn, |b| {
                     b.resolve_output_ref(d, &targets, "DISTINCT ON")
                 })?;
-                require_equality(&e.ty(), ast::location(d))?;
+                require_equality(&e.ty(), ast::location(d)).map_err(|x| self.type_error(x, &e))?;
                 distinct_on.push(e);
             }
         }
@@ -2144,7 +2144,7 @@ impl Binder<'_, '_> {
         if distinct_all {
             let locs = target_locations(&s.target_list, targets.len());
             for (t, loc) in targets.iter().zip(locs) {
-                require_equality(&t.expr.ty(), loc)?;
+                require_equality(&t.expr.ty(), loc).map_err(|x| self.type_error(x, &t.expr))?;
             }
             if s.target_list.len() == targets.len() {
                 for (t, n) in targets.iter().zip(&s.target_list) {
@@ -3732,7 +3732,7 @@ impl Binder<'_, '_> {
             return Ok(out);
         }
         let e = self.group_expr(g, targets)?;
-        require_equality(&e.ty(), ast::location(g))?;
+        require_equality(&e.ty(), ast::location(g)).map_err(|x| self.type_error(x, &e))?;
         let mut tgt = self.group_target(g, targets);
         // findTargetlistEntrySQL99: a key without columns is the first select-list item
         // written as it is (compared as written: folded, other expressions would look equal).

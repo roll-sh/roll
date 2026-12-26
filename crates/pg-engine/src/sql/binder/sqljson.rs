@@ -321,7 +321,7 @@ impl Binder<'_, '_> {
             let c = self.coerce_with(e, &DataType::Jsonb, CastContext::Explicit, &|from| {
                 Error::new(
                     code::CANNOT_COERCE,
-                    format!("cannot cast type {} to jsonb", from.display()),
+                    format!("cannot cast type {} to jsonb", from),
                 )
             })?;
             // An implicit-format coercion: definitions show the json value.
@@ -472,7 +472,7 @@ impl Binder<'_, '_> {
                     }
                     DataType::Unknown => self.coerce_implicit(e, &DataType::Text)?,
                     DataType::Jsonb => self.coerce_with(e, &DataType::Json, CastContext::Explicit, &|from| {
-                        Error::new(code::CANNOT_COERCE, format!("cannot cast type {} to json", from.display()))
+                        Error::new(code::CANNOT_COERCE, format!("cannot cast type {} to json", from))
                     })?,
                     DataType::Text
                     | DataType::Varchar(_)
@@ -577,7 +577,7 @@ impl Binder<'_, '_> {
         self.coerce_with(e, &DataType::Text, CastContext::Implicit, &|from| {
             Error::new(
                 code::CANNOT_COERCE,
-                format!("cannot cast type {} to text", from.display()),
+                format!("cannot cast type {} to text", from),
             )
         })
         .map_err(|err| if err.position.is_none() { with_pos(err, loc) } else { err })
@@ -713,10 +713,10 @@ impl Binder<'_, '_> {
         }
         // coerceJsonFuncExpr: an explicit cast, but an implicit-format one, so a length
         // limit errors rather than truncates.
-        let err = |from: &DataType| {
+        let err = |from: &str| {
             Error::new(
                 code::CANNOT_COERCE,
-                format!("cannot cast type {} to {}", from.display(), ret.display()),
+                format!("cannot cast type {} to {}", from, ret.display()),
             )
         };
         let e = self.coerce_with(e, &ret.without_typmod(), CastContext::Explicit, &err)?;
@@ -859,7 +859,7 @@ impl Binder<'_, '_> {
             t => {
                 let at = ast::location(pn);
                 let shown = t.display();
-                let mismatch = move |_: &DataType| {
+                let mismatch = move |_: &str| {
                     with_pos(
                         Error::new(
                             code::DATATYPE_MISMATCH,
@@ -874,7 +874,7 @@ impl Binder<'_, '_> {
                     t.category(),
                     crate::types::Category::String | crate::types::Category::Unknown
                 ) {
-                    return Err(mismatch(&t));
+                    return Err(mismatch(""));
                 }
                 self.coerce_with(path, &DataType::JsonPath, CastContext::Explicit, &mismatch)?
             }
@@ -1115,7 +1115,7 @@ impl Binder<'_, '_> {
                     code::CANNOT_COERCE,
                     format!(
                         "cannot cast behavior expression of type {} to {to}",
-                        from.display()
+                        from
                     ),
                 )
                 .hint(format!("You will need to explicitly cast the expression to type {to}.")),

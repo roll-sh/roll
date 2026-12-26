@@ -9,6 +9,10 @@
 --   partition  a partition without an index its parent has.
 --   invalid    an index no query reads: an upgrade of the index keys or a CREATE INDEX CONCURRENTLY could
 --              not finish it. REINDEX says why, and makes it valid once that is mended.
+--   no class   a PRIMARY KEY, UNIQUE or index on a type without a btree operator class (point, box, xml ..), which
+--              builds before cand/a370-3 took and PostgreSQL doesn't. It goes on working. But no dump of it loads whole,
+--              there or here: the rows do, the constraint and foreign keys to it don't. In its place: EXCLUDE USING gist
+--              (col WITH ~=) for a point, box, circle or polygon, else a unique index on col::text.
 --   old order  a table partitioned by an enum or another type whose order index key format 5 put right:
 --              its rows are where the order before put them. Every partition is read. Its rows can be
 --              loaded only through it: pg_dump --load-via-partition-root (18's does so by itself).
@@ -72,6 +76,10 @@ SELECT 'invalid', indrelid::regclass, NULL, 'index ' || indexrelid::regclass || 
 FROM pg_index JOIN pg_class ON oid = indexrelid
 WHERE NOT indisvalid AND relkind = 'i' AND oid >= 16384
 UNION ALL
+SELECT 'no class', indrelid::regclass, NULL, 'index ' || indexrelid::regclass || CASE WHEN indisprimary THEN ', its primary key' ELSE '' END
+FROM pg_index JOIN pg_class ON oid = indexrelid
+WHERE 0 = ANY(indclass::oid[]) AND relkind IN ('i', 'I') AND oid >= 16384
+UNION ALL
 SELECT 'old order', partrelid::regclass, NULL, 'left in the order, or hashed, as builds before had it'
 FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts;
 
@@ -119,7 +127,7 @@ BEGIN
                   x.indnkeyatts AS n, x.indexrelid AS oid, x.indkey[0] AS first, coalesce(pg_get_expr(indpred, indrelid), 'true') AS pred
            FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid JOIN pg_am a ON a.oid = c.relam
            WHERE x.indexrelid >= 16384 AND (c.relkind = 'i' OR c.relkind = 'I' AND indisunique) AND amname = 'btree' AND indisvalid AND indisready
-             AND c.relnamespace <> 'pg_toast'::regnamespace AND c.relpersistence <> 't'
+             AND c.relnamespace <> 'pg_toast'::regnamespace AND c.relpersistence <> 't' AND 0 <> ALL(indclass::oid[])
            ORDER BY 1 LOOP
     SELECT string_agg('(' || pg_get_indexdef(i.oid, k, false) || ')', ', '),
            string_agg('(' || pg_get_indexdef(i.oid, k, false) || ') IS NOT NULL', ' AND ') INTO keys, cond FROM generate_series(1, i.n) k;

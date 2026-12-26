@@ -4483,6 +4483,20 @@ fn fill_bounds(ii: &IndexInfo, quals: &[IClause], from: usize, b: &mut IndexBoun
                 }
                 continue;
             }
+            // (A timestamptz column against a timestamp or a date, or the other way round: ends that
+            // hold every value the comparison can pass, inclusive, as above.)
+            if usable(v)
+                && let Some(lo) = crate::sql::func::ops::tz_bound(&kt, v, false)
+                && let Some(hi) = crate::sql::func::ops::tz_bound(&kt, v, true)
+            {
+                if matches!(*op, ">" | ">=" | "=") {
+                    b.lower = Some((lo, true));
+                }
+                if matches!(*op, "<" | "<=" | "=") {
+                    b.upper = Some((hi, true));
+                }
+                continue;
+            }
             if !usable(v) || !(probe_ok(&kt, &v.ty()) || bpchar_range_ok(ii, col, &kt, &v.ty())) {
                 continue;
             }

@@ -822,6 +822,15 @@ impl Ddl<'_, '_> {
                 }
             };
             let collation = names(&e.collation).last().cloned().or(top_coll);
+            // (As an error names it: format_type_be of the column's, a domain by its name. Only
+            // the operator class is looked up in the session's search path.)
+            let shown_ty = |d: &Self, path: &[String]| {
+                let domain = match &key {
+                    IndexKey::Column(i) => t.columns.get(*i).and_then(|c| c.domain),
+                    IndexKey::Expr(_) => None,
+                };
+                d.cat.format_type(&key_ty.without_typmod(), domain, path)
+            };
             if let Some(c) = &collation {
                 // (A COLLATE name of the index element: through the search path.)
                 let found = if e.collation.is_empty() {
@@ -839,7 +848,7 @@ impl Ddl<'_, '_> {
                 if system::type_collation(&key_ty) == 0 {
                     let err = Error::new(
                         code::DATATYPE_MISMATCH,
-                        format!("collations are not supported by type {}", key_ty.display()),
+                        format!("collations are not supported by type {}", shown_ty(self, &[])),
                     );
                     // A COLLATE in the expression is where the error points.
                     return Err(if e.collation.is_empty() {
@@ -873,14 +882,14 @@ impl Ddl<'_, '_> {
                             code::DATATYPE_MISMATCH,
                             format!(
                                 "operator class \"{name}\" does not accept data type {}",
-                                key_ty.display()
+                                shown_ty(self, self.search_path())
                             ),
                         ));
                     }
                     c.oid
                 }
                 None if self.cat.default_opclass(am, &key_ty) == 0 => {
-                    return Err(Error::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"{method}\"", key_ty.without_typmod().display()))
+                    return Err(Error::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"{method}\"", shown_ty(self, self.search_path())))
                         .hint("You must specify an operator class for the index or define a default operator class for the data type."));
                 }
                 // A made default class is recorded; Postgres's are implied.
@@ -1570,7 +1579,7 @@ impl Ddl<'_, '_> {
                                     let ty = nv.columns[i].1.clone();
                                     let mut b = self.binder();
                                     let e = b.bind_scalar(d, crate::sql::binder::Clause::Default)?;
-                                    b.coerce_default(e, &ty, &cmd.name)?;
+                                    b.coerce_default(e, &ty, nv.domains.get(i).copied().flatten(), &cmd.name)?;
                                     Some(self.qualified_view_default(ast::deparse_expr(d)?, &ty, &cmd.name)?)
                                 }
                                 None => None,
@@ -3359,7 +3368,7 @@ impl Ddl<'_, '_> {
                     saw_default = true;
                     let e = c.raw_expr.as_deref().unwrap();
                     let x = b.bind_scalar(e, Clause::Default)?;
-                    b.coerce_default(x, &base, &name)?;
+                    b.coerce_default(x, &base, base_domain, &name)?;
                     d.default = Some(ast::deparse_expr(e)?);
                 }
                 C::ConstrCheck => {

@@ -760,7 +760,7 @@ impl Ddl<'_, '_> {
         cook.sort_by_key(|c| c.0);
         for (idx, default, raw, name) in cook {
             match default {
-                Some((e, ty)) => self.check_default(&e, &ty, &name)?,
+                Some((e, ty)) => self.check_default(&e, &ty, t.columns[idx].domain, &name)?,
                 None => {
                     if let Some(g) = t.columns[idx].generated.clone() {
                         self.check_generated(&t, idx, &g, raw.as_ref())?;
@@ -1160,7 +1160,7 @@ impl Ddl<'_, '_> {
                     let e = c.raw_expr.as_deref().unwrap();
                     match &mut self.defer_defaults {
                         Some(v) => v.push((colname.clone(), e.clone(), ty.clone())),
-                        None => self.check_default(e, &ty, &colname)?,
+                        None => self.check_default(e, &ty, col.domain, &colname)?,
                     }
                     // (AddRelationNewConstraints: a NULL constant isn't stored, as the
                     // column's default is NULL anyway; over a domain it is a CoerceToDomain.)
@@ -1391,7 +1391,7 @@ impl Ddl<'_, '_> {
         }
     }
 
-    pub(super) fn check_default(&self, e: &pb::Node, ty: &DataType, colname: &str) -> Result<()> {
+    pub(super) fn check_default(&self, e: &pb::Node, ty: &DataType, domain: Option<u32>, colname: &str) -> Result<()> {
         // Over the catalog as the statement has it so far: names (regclass input) of a
         // relation being created resolve.
         let cat = Arc::new(self.cat.clone());
@@ -1415,7 +1415,7 @@ impl Ddl<'_, '_> {
                 err
             }
         })?;
-        b.coerce_default(ex, ty, colname)?;
+        b.coerce_default(ex, ty, domain, colname)?;
         Ok(())
     }
 
@@ -1530,7 +1530,7 @@ impl Ddl<'_, '_> {
                 err
             });
         }
-        b.coerce_default(e, &col.ty, &col.name)?;
+        b.coerce_default(e, &col.ty, col.domain, &col.name)?;
         Ok(())
     }
 
@@ -2573,10 +2573,10 @@ impl Ddl<'_, '_> {
                         check_xmin: 0,
                     };
                     for c in &cols {
-                        if matches!(t.columns[*c].ty, DataType::Json | DataType::Xid) {
+                        if self.cat.default_opclass(403, &t.columns[*c].ty) == 0 {
                             return Err(Error::new(
                                 code::UNDEFINED_OBJECT,
-                                format!("data type {} has no default operator class for access method \"btree\"", t.columns[*c].ty.display()),
+                                format!("data type {} has no default operator class for access method \"btree\"", self.cat.format_type(&t.columns[*c].ty, t.columns[*c].domain, self.search_path())),
                             )
                             .hint("You must specify an operator class for the index or define a default operator class for the data type."));
                         }
@@ -5936,7 +5936,7 @@ impl Ddl<'_, '_> {
                     Some(e) => {
                         let ty = t.columns[idx].ty.clone();
                         // (ATExecColumnDefault cooks it without the query text: no position.)
-                        self.check_default(e, &ty, &cmd.name)
+                        self.check_default(e, &ty, t.columns[idx].domain, &cmd.name)
                             .map_err(|e| e.without_position())?;
                         // (SET DEFAULT NULL removes the default: a NULL constant isn't stored.)
                         t.columns[idx].default = if t.columns[idx].domain.is_none()
@@ -10776,7 +10776,13 @@ impl Ddl<'_, '_> {
                             d.build_index(&t, &ix)?;
                         }
                         let oid = ix.oid;
+                        // (index_build: IndexCheckExclusion. Its constraint's rows may conflict where
+                        // the index was left invalid, or a function of the constraint has changed.)
+                        let excl = t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Exclusion { index, .. } if index == oid)).map(|k| k.name.clone());
                         d.cat.put_index(Index { valid: true, not_ready: false, ..ix });
+                        if let Some(name) = excl.filter(|_| !concurrently) {
+                            d.validate_exclusion(&t, oid, &name)?;
+                        }
                         if !was_valid {
                             d.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
                         }

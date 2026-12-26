@@ -1166,7 +1166,20 @@ impl Binder<'_, '_> {
                     .collect();
                 let r = self.insert_row(vals, &target, &paths, &t, &rules, over_system, over_user);
                 self.insert_locs.clear();
-                let (exprs, merged) = r?;
+                // (A value of a domain is named by it: the row's columns are bare here.)
+                let (exprs, merged) = r.map_err(|mut e| {
+                    let of = cols.iter().zip(&target).find_map(|(c, &k)| {
+                        let named = format!("column \"{}\" is of type ", t.columns[k].name);
+                        c.domain.filter(|_| e.code == code::DATATYPE_MISMATCH && e.message.starts_with(&named)).map(|d| (c, d))
+                    });
+                    if let Some((c, d)) = of
+                        && let Some(at) = e.message.rfind(" but expression is of type ")
+                    {
+                        e.message.truncate(at);
+                        e.message += &format!(" but expression is of type {}", self.cat.format_type(&c.ty.without_typmod(), Some(d), &self.ctx.search_path));
+                    }
+                    e
+                })?;
                 target = merged;
                 super::optimize::project(plan, exprs)
             }
@@ -2393,7 +2406,7 @@ impl Binder<'_, '_> {
                             format!(
                                 "subfield \"{field}\" is of type {} but expression is of type {}",
                                 fty.without_typmod().display(),
-                                from.display()
+                                from
                             ),
                         )
                         .hint("You will need to rewrite or cast the expression."),
@@ -2462,7 +2475,7 @@ impl Binder<'_, '_> {
                         code::DATATYPE_MISMATCH,
                         format!(
                             "subscripted assignment to \"{col}\" requires type text but expression is of type {}",
-                            from.display()
+                            from
                         ),
                     )
                     .hint("You will need to rewrite or cast the expression."),
@@ -2535,7 +2548,7 @@ impl Binder<'_, '_> {
                         format!(
                             "subscripted assignment to \"{col}\" requires type {} but expression is of type {}",
                             tt.without_typmod().display(),
-                            from.display()
+                            from
                         ),
                     )
                     .hint("You will need to rewrite or cast the expression."),

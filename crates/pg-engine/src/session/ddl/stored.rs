@@ -2192,7 +2192,7 @@ impl Ddl<'_, '_> {
         let node = ast::parse_expr(&sql)?;
         let new = self.qualified_as(&cat, &sql, true, |b| {
             let e = b.bind_scalar(&node, Clause::Default)?;
-            b.coerce_default(e, ty, name)?;
+            b.coerce_default(e, ty, None, name)?;
             Ok(())
         })?;
         Ok(new.unwrap_or(sql))

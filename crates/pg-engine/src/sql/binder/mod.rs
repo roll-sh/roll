@@ -1833,7 +1833,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         e: Expr,
         to: &DataType,
         cc: CastContext,
-        err: &dyn Fn(&DataType) -> Error,
+        err: &dyn Fn(&str) -> Error,
     ) -> Result<Expr> {
         // (A value made a composite whose fields are of domains owes them their checks:
         // `with_field_domains`. Nothing to do where no composite type has such a field, or
@@ -1863,14 +1863,14 @@ impl<'b, 'a> Binder<'b, 'a> {
         e: Expr,
         to: &DataType,
         cc: CastContext,
-        err: &dyn Fn(&DataType) -> Error,
+        err: &dyn Fn(&str) -> Error,
     ) -> Result<Expr> {
         // An explicit cast of an already typed expression to unknown needs a
         // conversion, unlike an unknown literal or an unspecified parameter.
         if matches!(to, DataType::Unknown) && cc == CastContext::Explicit && e.ty() != DataType::Unknown {
             let from = e.ty();
             if cast_context(&from, to).is_none() {
-                return Err(err(&from));
+                return Err(err(&self.type_shown(&e)));
             }
             return Ok(Expr::Cast(Box::new(e), from, DataType::Unknown, true));
         }
@@ -2160,7 +2160,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                     let item = items.next().ok_or_else(|| cannot("few"))?;
                     // (A column that can't be coerced: coerce_record_to_complex's error.)
                     let from_col = item.ty();
-                    let col_err = |_: &DataType| {
+                    let col_err = |_: &str| {
                         Error::new(code::CANNOT_COERCE, format!("cannot cast type record to {}", to.display())).detail(
                             format!("Cannot cast type {} to {} in column {}.", from_col.display(), ft.display(), i + 1),
                         )
@@ -2239,13 +2239,13 @@ impl<'b, 'a> Binder<'b, 'a> {
                 _ => CastContext::Explicit,
             };
             if ctx > cc {
-                return Err(err(&from));
+                return Err(err(&self.type_shown(&e)));
             }
             return self.user_cast_expr(e, &from, to, &c, cc == CastContext::Explicit);
         }
         match cast_context(&from, to) {
             Some(c) if c <= cc => self.fold_cast(e, from, to.clone(), cc == CastContext::Explicit),
-            _ => Err(err(&from)),
+            _ => Err(err(&self.type_shown(&e))),
         }
     }
 
@@ -2325,6 +2325,30 @@ impl<'b, 'a> Binder<'b, 'a> {
             .domain_type(d)
             .filter(|(_, array)| !array)
             .map(|_| d)
+    }
+
+    /// `e`'s type as an error names it (format_type_be of exprType): the domain it is declared
+    /// as, without a typmod, qualified when the search path doesn't see it.
+    pub(crate) fn type_shown(&self, e: &Expr) -> String {
+        self.cat.format_type(&e.ty().without_typmod(), self.declared_domain(e), &self.ctx.search_path)
+    }
+
+    /// The error of a call no function takes, or several do, whose message lists `args`' types.
+    pub(crate) fn call_error<'e>(&self, mut e: Error, args: impl IntoIterator<Item = &'e Expr>) -> Error {
+        if matches!(e.code, code::UNDEFINED_FUNCTION | code::AMBIGUOUS_FUNCTION) {
+            let (types, shown): (Vec<DataType>, Vec<String>) = args.into_iter().map(|a| (a.ty(), self.type_shown(a))).unzip();
+            e.message = e.message.replacen(&format!("({})", crate::sql::func::type_list(&types)), &format!("({})", shown.join(", ")), 1);
+        }
+        e
+    }
+
+    /// An error whose message ends in the type of `x` (`could not identify an equality operator
+    /// for type ..`).
+    pub(crate) fn type_error(&self, mut e: Error, x: &Expr) -> Error {
+        if let Some(m) = e.message.strip_suffix(&x.ty().display()).or_else(|| e.message.strip_suffix(&x.ty().without_typmod().display())) {
+            e.message = format!("{m}{}", self.type_shown(x));
+        }
+        e
     }
 
     /// The domain or array-of-domain type an expression is declared as (`exprType` when
@@ -3028,7 +3052,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         self.coerce_with(e, to, CastContext::Explicit, &|from| {
             Error::new(
                 code::CANNOT_COERCE,
-                format!("cannot cast type {} to {}", from.display(), to.display()),
+                format!("cannot cast type {from} to {}", to.display()),
             )
         })
     }
@@ -3041,7 +3065,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 format!(
                     "argument of {what} must be type {}, not type {}",
                     to.display(),
-                    from.display()
+                    from
                 ),
             )
         })
@@ -3060,7 +3084,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         let out = self.coerce_with(e, to, CastContext::Implicit, &|from| {
             Error::new(
                 code::DATATYPE_MISMATCH,
-                format!("cannot cast type {} to {}", from.display(), to.display()),
+                format!("cannot cast type {from} to {}", to.display()),
             )
         })?;
         Ok(if literal { self.pass_marked_literal(out) } else { out })
@@ -3091,9 +3115,9 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     /// cookDefault's coercion of a DEFAULT or generation expression to column (or domain)
-    /// `column`'s type: a mismatch is the "default expression"'s.
-    pub fn coerce_default(&mut self, e: Expr, to: &DataType, column: &str) -> Result<Expr> {
-        self.coerce_assign(e, to, column).map_err(|mut err| {
+    /// `column`'s type, declared as `domain`: a mismatch is the "default expression"'s.
+    pub fn coerce_default(&mut self, e: Expr, to: &DataType, domain: Option<u32>, column: &str) -> Result<Expr> {
+        self.coerce_assign_to(e, to, domain, column).map_err(|mut err| {
             if err.code == code::DATATYPE_MISMATCH && err.message.starts_with("column \"") {
                 err.message = err.message.replacen(" but expression ", " but default expression ", 1);
             }
@@ -3124,19 +3148,11 @@ impl<'b, 'a> Binder<'b, 'a> {
             None => t.without_typmod().display(),
         };
         let to_shown = shown(self, to, to_domain);
-        let from_domain = self.declared_domain(&e);
-        let from_shown = shown(self, &e.ty(), from_domain);
-        let from_ty = e.ty();
         self.coerce_with(e, to, CastContext::Assignment, &|from| {
             Error::new(
                 code::DATATYPE_MISMATCH,
                 format!(
-                    "column \"{col}\" is of type {to_shown} but expression is of type {}",
-                    if *from == from_ty {
-                        from_shown.clone()
-                    } else {
-                        from.display()
-                    }
+                    "column \"{col}\" is of type {to_shown} but expression is of type {from}"
                 ),
             )
             .hint("You will need to rewrite or cast the expression.")
@@ -3156,8 +3172,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             Error::new(
                 code::DATATYPE_MISMATCH,
                 format!(
-                    "argument of {what} must be type boolean, not type {}",
-                    from.display()
+                    "argument of {what} must be type boolean, not type {from}"
                 ),
             )
         })
@@ -3192,8 +3207,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                     Error::new(
                         code::DATATYPE_MISMATCH,
                         format!(
-                            "{ctx} could not convert type {} to {}",
-                            from.display(),
+                            "{ctx} could not convert type {from} to {}",
                             t2.display()
                         ),
                     )

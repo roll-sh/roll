@@ -49677,14 +49677,6 @@ nothing leaves (DROP). New code that compares partition keys and doesn't run ins
 Listing partitions (`Catalog::partitions`) ignores it: a scan of all of them, a catalog query and DROP go on. A PREPARE leaves it to the execution, which plans again.
 18.6 checks a row put straight into a partition by the class's operators, so `INSERT INTO p1` works there with a broken function; here it fails.
 A class's own operators don't prune where its function is in C (`k ~<~ 'x'` under citext_pattern_ops): all partitions are read, 18.6 reads one.
-**A comparison that fails** (a370-1g, 2026-12-26). A partition key under a made operator class compares by that class's function, called deep in
-sorts and searches that can't fail (`partition::call_comparator`). Its error used to mean "compare as the type does": wrong partition, wrong pruning, no word.
-Now `partition::FAILED` keeps the first one; `partition::compared(r)` raises it: where rows and bounds are placed, at the end of planning (`Binder::planned`)
-and of every statement (`ExecCtx::with_snapshot`). `partition::apart` keeps a function's own from its caller's, and drops what a utility command that places
-nothing leaves (DROP). New code that compares partition keys and doesn't run inside a statement has to ask `compared` itself.
-Listing partitions (`Catalog::partitions`) ignores it: a scan of all of them, a catalog query and DROP go on. A PREPARE leaves it to the execution, which plans again.
-18.6 checks a row put straight into a partition by the class's operators, so `INSERT INTO p1` works there with a broken function; here it fails.
-A class's own operators don't prune where its function is in C (`k ~<~ 'x'` under citext_pattern_ops): all partitions are read, 18.6 reads one.
 **Hash partitions send equal values to one partition** (a370-9, 2026-12-26; ~/.cache/a370/partgen.py: 3,488 cases over 32 types). A
 `char(n)` key under a nondeterministic collation was hashed with its trailing blanks: `'b'` and `'b  '` went to two partitions, a
 lookup read one and lost rows, a unique key took both. Ranges, multiranges, composites and extension types weren't hashed at all: all
@@ -49715,3 +49707,17 @@ A unique check in an INVALID index looks at the row it finds (`index_prefix_conf
 Isolation specs roll-cic-phases and roll-reindex-cc-phases: four permutations more in each (rows changed before the index is maintained; by a transaction that ends after; while the validation has read them;
 by an UPDATE waiting for a row of one that maintains it). Without 1's second half, or without 3, a permutation of each fails.
 `random-sessions/run.py <port> rebuilds <seed> <secs> <out>` (work-a371, for the farm): plain, unique, partial, expression and INCLUDE indexes built beside 2 to 8 writers, each compared with its table.
+**What the farm and the generator still found: clock changes, functions by name, rounding** (a370-3, 2026-12-26).
+- A timestamp or date beside a timestamptz compares as its own instant under the zone (`ops::instants`), in index bounds too, which
+  the filter checks again. 18.6's index scans and merge joins disagree with its own operator inside a clock change; the operator is
+  the target here.
+- Hash functions hash fields, elements and bounds under their collations and refuse types without one; extension types have
+  statistics (`type_ops` asks the catalog: citext had none, so every estimate on one was a default).
+- REINDEX checks an exclusion constraint's rows again. 100 functions callable by name (`func/support.rs`: send, in_range, length casts,
+  regression finals). Not there: typmodin, the language validators, pg_nextoid, pg_extension_config_dump.
+- Distances and `1 + (y/x)²` are rounded once on aarch64 and twice on x86-64, as 18.6's compilers do (`pg_mul_add`): golden `geometry` holds x86-64's.
+- Open: an oidvector sorts element by element, 18.6 by length first (its keys too: that would be an index key format of its own); a key's
+  DETAIL under REINDEX names functions without their schema.
+- An index on an int2vector column: taken, by array_ops as in 18.6. A DEFAULT's type error names the column's domain.
+- PRIMARY KEY and UNIQUE on a type without a btree class (point, box, xml ..) are refused as in 18.6. A table that has one from before goes on
+  (`indclass` 0; new partitions, LIKE and REINDEX too), but no dump of it loads whole: `damaged-tables.sql` lists it ("no class").
