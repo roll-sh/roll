@@ -451,8 +451,8 @@ li[data-late] .fl-lane > small {
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  height: 52px;
-  padding: 0 10px;
+  min-height: 52px;
+  padding: 7px 10px;
   border-radius: 8px;
   outline-offset: -2px;
   transition: background-color 120ms;
@@ -467,7 +467,7 @@ li[data-late] .fl-lane > small {
   display: grid;
   min-width: 0;
 }
-.fl-list li :is(strong, small) {
+.fl-list li strong {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -476,6 +476,7 @@ li[data-late] .fl-lane > small {
   font-weight: 510;
 }
 .fl-list li small {
+  overflow-wrap: anywhere;
   color: var(--muted);
   font-size: 12px;
 }

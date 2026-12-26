@@ -92,7 +92,7 @@ const HOLDS: Record<string, [string, string] | string> = {
   identities: ["an identity", "identities"],
   imports: ["an import", "imports"],
   incidents: ["an incident", "incidents"],
-  indices: ["an index", "indices"],
+  indices: ["an index", "indexes"],
   info: "the details",
   invites: ["an invite", "invites"],
   keys: ["a key", "keys"],

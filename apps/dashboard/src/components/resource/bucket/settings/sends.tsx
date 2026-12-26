@@ -69,7 +69,7 @@ function Events({ kept }: { kept: Kept }) {
   /** Always asked, Undo or not. Only whoever runs this roll adds one on AWS, so for others that has no Undo. */
   const leave = async (label: string, what: string, to: BucketPatch, aws = false) => {
     const others = aws && !runs;
-    const says = [`It won't hear of this any more: ${what}.`, others && "Only whoever runs this roll can add it again."].filter(Boolean).join(" ");
+    const says = [`It won't hear of this any more: ${what}.`, others && "Only roll's own team can add it again."].filter(Boolean).join(" ");
     if (await confirmAction(`Stop telling ${label}? ${says}`, { danger: true })) void change(to, `${label} isn't told any more`, undefined, others);
   };
   return (

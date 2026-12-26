@@ -426,6 +426,8 @@ export interface EnvironmentSummary {
   url: string | null;
   active: { id: string; revision: string | null; created_at: number } | null;
   latest: { id: string; status: DeployStatus } | null;
+  /** What its build found it's made with: what runs, else its newest deployment's. Absent: not built yet, or an older node. */
+  plan?: Pick<Plan, "provider" | "framework">;
   /** What wants its owner's eye: a crash loop, the project capped by its spend limit, paused, maintenance, its latest deploy failed. */
   attention?: ("crash_loop" | "capped" | "paused" | "held" | "maintenance" | "restoring" | "deploy_failed")[];
   /** Settings, variables, links or the project's secrets changed since the live deployment: a redeploy applies them. */

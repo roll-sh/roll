@@ -74,11 +74,11 @@ describe("the builder", () => {
     const seen: Rule[][] = [];
     render(<Harness onRules={(r) => seen.push(r)} start={[{ product: "search", resources: "*", actions: { read: "allow" } }]} />);
     await userEvent.click(screen.getByRole("button", { name: "all" }));
-    await userEvent.click(await screen.findByRole("button", { name: /Only some indices of events/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /Only some indexes of events/ }));
     expect(screen.queryByText(".internal")).toBeNull();
     await userEvent.click(await screen.findByRole("checkbox", { name: "events index logs-2025" }));
     await waitFor(() => expect(seen.at(-1)).toEqual([{ product: "search", resources: [{ id: "cl_1", index: "logs-2025" }], actions: { read: "allow" } }]));
-    expect(screen.getByText(/Search · read · events indices logs-2025/)).toBeTruthy();
+    expect(screen.getByText(/Search · read · events indexes logs-2025/)).toBeTruthy();
   });
 
   it("narrows secrets to one encryption key of a project, so signing needn't be write on the project", async () => {

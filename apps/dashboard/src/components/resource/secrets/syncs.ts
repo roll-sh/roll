@@ -79,7 +79,7 @@ const all: Record<string, Its> = {
     says: { service: { label: "Service id", more: false, hint: "Empty for the variables all of its services share" }, token_key: token(), token_kind: { label: "That token is of", options: [["project", "A project"], ["account", "An account"]], start: "project" } },
     to: (t) => t("service") || t("project"),
   },
-  heroku: { name: "Heroku", mark: "cloud", group: "Hosting", says: { app: { label: "App" }, token_key: { label: "Its API key" } }, to: (t) => t("app") },
+  heroku: { name: "Heroku", mark: "heroku", group: "Hosting", says: { app: { label: "App" }, token_key: { label: "Its API key" } }, to: (t) => t("app") },
   digitalocean: { name: "DigitalOcean", mark: "digitalocean", group: "Hosting", also: "app platform", says: { component: { label: "Component", hint: "Empty for the whole app" }, token_key: token() }, to: (t) => several(t("app"), t("component")) },
   cloudflare: { name: "Cloudflare Workers", mark: "cloudflare", group: "Hosting", says: { account, script: { label: "Worker" }, token_key: token() }, to: (t) => t("script") },
   "cloudflare-pages": {
@@ -107,7 +107,7 @@ const all: Record<string, Its> = {
     to: (t) => t("project"),
   },
   "azure-devops": {
-    name: "Azure Pipelines", mark: "cloud", group: "CI", also: "devops",
+    name: "Azure Pipelines", mark: "pipelines", group: "CI", also: "devops",
     says: { ...azureSays, token_key: token("Variable Groups: read, create and manage") },
     either: { label: "Signs in with", of: [{ id: "token", name: "A token", asks: ["token_key"] }, { id: "app", name: "An app registration", asks: ["tenant_id", "client_id", "client_secret_key"] }] },
     to: (t) => t("group"),
@@ -115,16 +115,16 @@ const all: Record<string, Its> = {
   circleci: { name: "CircleCI", mark: "circleci", group: "CI", says: { project: { label: "Project" }, token_key: token() }, to: (t) => t("project") },
   bitbucket: { name: "Bitbucket", mark: "bitbucket", group: "CI", also: "pipelines", says: { environment: { label: "Deployment", hint: "Its uuid. Empty for the whole repository" }, token_key: token() }, to: (t) => `${t("workspace")}/${t("repo")}` },
 
-  "aws-ssm": { name: "AWS Parameter Store", mark: "cloud", group: "Clouds and clusters", also: "amazon ssm", says: { ...awsSays, prefix: { label: "Under", hint: "Starts and ends with /" } }, either: aws, to: (t) => t("prefix") },
-  "aws-secrets-manager": { name: "AWS Secrets Manager", mark: "cloud", group: "Clouds and clusters", also: "amazon", says: { ...awsSays, secret_name: { label: "Secret", hint: "One secret that holds them all" } }, either: aws, to: (t) => t("secret_name") },
+  "aws-ssm": { name: "AWS Parameter Store", mark: "aws", group: "Clouds and clusters", also: "amazon ssm", says: { ...awsSays, prefix: { label: "Under", hint: "Starts and ends with /" } }, either: aws, to: (t) => t("prefix") },
+  "aws-secrets-manager": { name: "AWS Secrets Manager", mark: "aws", group: "Clouds and clusters", also: "amazon", says: { ...awsSays, secret_name: { label: "Secret", hint: "One secret that holds them all" } }, either: aws, to: (t) => t("secret_name") },
   "google-secret-manager": {
     name: "Google Secret Manager", mark: "google", group: "Clouds and clusters", also: "gcp cloud",
     says: { project: { label: "Project" }, prefix: { label: "Names there start with" }, workload_identity_provider: { label: "Identity provider" }, service_account_email: { label: "Service account" }, service_account_key: { label: "The account's key", hint: "The JSON file" } },
     either: { label: "Signs in with", of: [{ id: "none", name: "No key", asks: ["workload_identity_provider", "service_account_email"], hint: "Google trusts this sync by its name. What to run there comes next" }, { id: "key", name: "A service account's key", asks: ["service_account_key"] }] },
     to: (t) => t("project"),
   },
-  "azure-key-vault": { name: "Azure Key Vault", mark: "cloud", group: "Clouds and clusters", says: { ...azureSays, vault: { label: "Vault" } }, either: azure, to: (t) => t("vault") },
-  "azure-app-configuration": { name: "Azure App Configuration", mark: "cloud", group: "Clouds and clusters", says: { ...azureSays, store: { label: "Store" }, label: { label: "Label", hint: "Empty for none" }, prefix: { label: "Names there start with" } }, either: azure, to: (t) => several(t("store"), t("label")) },
+  "azure-key-vault": { name: "Azure Key Vault", mark: "azure", group: "Clouds and clusters", says: { ...azureSays, vault: { label: "Vault" } }, either: azure, to: (t) => t("vault") },
+  "azure-app-configuration": { name: "Azure App Configuration", mark: "azure", group: "Clouds and clusters", says: { ...azureSays, store: { label: "Store" }, label: { label: "Label", hint: "Empty for none" }, prefix: { label: "Names there start with" } }, either: azure, to: (t) => several(t("store"), t("label")) },
   "vault-kv": {
     name: "Vault", mark: "vault", group: "Clouds and clusters", also: "hashicorp openbao",
     says: { address: { label: "Address" }, path: { label: "Secret", hint: "One secret that holds them all" }, mount: { label: "Mount" }, namespace: { label: "Namespace", hint: "Only in Vault Enterprise and HCP" }, token_key: token(), role_id: { label: "Role id" }, secret_id_key: { label: "Secret id" }, approle_mount: { label: "AppRole's mount", more: true }, ca_key: { label: "Its certificate authority", hint: "PEM, where its certificate isn't a public one" } },
@@ -138,8 +138,8 @@ const all: Record<string, Its> = {
   },
   "terraform-cloud": { name: "Terraform Cloud", mark: "terraform", group: "Clouds and clusters", also: "hcp", says: { workspace_id: { label: "Workspace id" }, category: { label: "As", options: [["env", "Environment variables"], ["terraform", "Terraform variables"]], start: "env" }, token_key: token("A team's or a person's") }, to: (t) => t("workspace_id") },
 
-  "aws-acm": { name: "AWS Certificate Manager", mark: "cloud", group: "Certificates", also: "acm amazon tls", says: awsSays, to: (t) => t("region") },
-  "azure-keyvault-cert": { name: "Azure Key Vault", mark: "cloud", group: "Certificates", also: "tls", says: { ...azureSays, vault: { label: "Vault" }, certificate: { label: "Its name there" } }, either: azure, to: (t) => `${t("vault")}/${t("certificate")}` },
+  "aws-acm": { name: "AWS Certificate Manager", mark: "aws", group: "Certificates", also: "acm amazon tls", says: awsSays, to: (t) => t("region") },
+  "azure-keyvault-cert": { name: "Azure Key Vault", mark: "azure", group: "Certificates", also: "tls", says: { ...azureSays, vault: { label: "Vault" }, certificate: { label: "Its name there" } }, either: azure, to: (t) => `${t("vault")}/${t("certificate")}` },
   "cloudflare-cert": { name: "Cloudflare", mark: "cloudflare", group: "Certificates", also: "tls zone", says: { zone: { label: "Zone id" }, token_key: token("SSL and Certificates: Edit") }, to: (t) => t("zone") },
 
   webhook: { name: "Webhook", mark: "webhook", group: "Your own", also: "endpoint url", says: { url: { label: "URL" }, recipient: { label: "Its public key", hint: "X25519, base64url. Values are sealed to it" } }, to: (t) => host(t("url")) },

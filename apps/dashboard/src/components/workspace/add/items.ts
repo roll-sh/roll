@@ -175,8 +175,8 @@ function serverUrl(typed: string) {
   return m && URL.canParse("https://" + m[1]) ? "https://" + m[1] : null;
 }
 
-/** A name and a password in a link are nobody's to see. */
-export const clean = (text: string) => text.trim().replace(/^([a-z][\w+.-]*:\/\/)[^/@\s]+@(?=[^/\s]+\/)/i, (all, scheme) => (/^ssh:/i.test(all) ? all : scheme));
+/** A name and a password in a link are nobody's to see, however they're written. An `@` behind the host is the address's own, and stays. */
+export const clean = (text: string) => text.trim().replace(/^([a-z][\w+.-]*:\/\/)(?:[^/?#\s:]*:(?!\d+[?#](?![^/\s]*@[^/?#@\s]+\/))[^/\s]*?|[^/?#\s]+?)@(?=[^/?#@\s]+([/?#\s]|$))/i, (all, scheme) => (/^ssh:/i.test(all) ? all : scheme));
 /** A repository's address, whichever way it was written down: its https one, and the branch and folder a browser's has. */
 export function gitLink(text: string): { url: string; host: string; path: string; branch?: string; root?: string } | null {
   const plain = clean(text)

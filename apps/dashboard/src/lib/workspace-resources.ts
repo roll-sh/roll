@@ -297,7 +297,7 @@ function search(c: SearchCluster): ResourceView {
     meta: formatBytes(c.stored_bytes),
     bytes: c.stored_bytes,
     stats: [
-      ["indices", String(c.indices)],
+      ["indexes", String(c.indices)],
       ["documents", formatCount(c.docs)],
       ["stored", formatBytes(c.stored_bytes)],
     ],
@@ -306,7 +306,7 @@ function search(c: SearchCluster): ResourceView {
     facts: [
       ["engine", engine],
       ["user", c.username],
-      ["indices", String(c.indices)],
+      ["indexes", String(c.indices)],
       ["documents", formatCount(c.docs)],
       ["sleeps after", c.idle_timeout_s ? `${Math.round(c.idle_timeout_s / 60)} min idle` : "never"],
     ],

@@ -47,7 +47,7 @@ export function Log({ of, project, can }: Room) {
   const narrowed = !!(kind || time || item || env || asked.who);
   return (
     <div className="sk-log">
-      <Firsts>
+      <Firsts row>
         <Pick<Kind | ""> label="What" value={kind ?? ""} options={[["", "Everything"], ...Object.entries(kinds).map(([k, [name]]) => [k as Kind, name] as const)]} onChange={(show) => go({ show: show || null })} />
         <Picker className="sk-by" label="Who" placeholder="Anybody" searchPlaceholder="Find somebody" options={whose} value={asked.who ?? null} clearable onChange={(who) => go({ who })} />
         <Picker className="sk-by" label="Secret" placeholder="Any secret" searchPlaceholder="Find a secret" options={of.secrets.map((s) => ({ id: s.id, label: s.key, ...(s.path !== "/" && { hint: s.path.slice(1) }) }))} value={asked.item ?? null} clearable onChange={(item) => go({ item })} />
@@ -199,7 +199,8 @@ const dayOf = (ms: number) => {
   const back = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(ms).setHours(0, 0, 0, 0)) / DAY);
   return back === 0 ? "Today" : back === 1 ? "Yesterday" : d.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", ...(back > 300 && { year: "numeric" }) });
 };
-const clock = (ms: number) => new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+const clock = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const exact = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "medium", hourCycle: "h23" });
 
 export function Face({ who, size = 20 }: { who: Somebody; size?: number }): ReactNode {
   const marks = { app: <Origin kind="service" size={size - 4} />, key: <KeyRound />, machine: <Server />, server: <Server />, link: <Link2 />, roll: <HorizonMark size={size - 4} state="idle" interactive={false} /> };
@@ -244,8 +245,8 @@ function Row({ room, r, open, toggle }: { room: Room; r: Entry; open: boolean; t
         {n > 1 && <small>{n} times</small>}
       </p>
       <span className="sk-act-env">{r.environment && nameOf(r.environment)}</span>
-      <time dateTime={new Date(r.at).toISOString()} title={new Date(r.at).toLocaleString()}>
-        {clock(r.at)}
+      <time dateTime={new Date(r.at).toISOString()} title={exact.format(r.at)}>
+        {clock.format(r.at)}
       </time>
       <button className="sk-more-of" aria-expanded={open} aria-controls={open ? details : undefined} aria-label={open ? "Show less" : "Show more"} onClick={toggle}>
         <ChevronRight />
@@ -275,11 +276,11 @@ function Details({ room, r, all }: { room: Room; r: Entry; all: boolean }) {
     <>
       <div className="sk-facts">
         <Fact name={oldest ? "Last time" : "When"}>
-          <b>{new Date(r.at).toLocaleString()}</b>
+          <b>{exact.format(r.at)}</b>
         </Fact>
         {oldest && (
           <Fact name="First time that day">
-            <b>{new Date(oldest.at).toLocaleString()}</b>
+            <b>{exact.format(oldest.at)}</b>
           </Fact>
         )}
         {change.value?.message && (
@@ -376,7 +377,7 @@ function Back({ of, api, project, r, seq, env, manage }: BackProps) {
       const others = [...new Set(since.map((c) => c.by))].map((id) => somebody(id).name);
       const yes = await confirmAction(`Go back to how ${env.name} was before this? ${since.length < 2 ? "This change is undone." : since.some((c) => c.seq === seq) ? `This change and ${many(since.length - 1, "later one")} by ${listed(others)} are undone.` : `This change and more than ${since.length - 1} later ones are undone.`} ${does}${mine.length ? " Values only you have go back too." : ""}${moved ? " What was moved stays in its folder." : ""} Apps get the older values with their next deploy.`, { action: "Go back", danger: false });
       if (!yes) return setBusy(false);
-      const { change, items = [] } = await toDo(`Take ${env.name} back to before this`, () => api.rollback(env.slug, { to: seq - 1, message: `back to before ${new Date(r.at).toLocaleString("en-US")}`, ...(approval && { bypass: true, reason: why.trim() }) }));
+      const { change, items = [] } = await toDo(`Take ${env.name} back to before this`, () => api.rollback(env.slug, { to: seq - 1, message: `back to before ${exact.format(r.at)}`, ...(approval && { bypass: true, reason: why.trim() }) }));
       const undo = change && !approval && (manage || !adds(items)) ? { label: "Undo", run: () => void toDo(`Undo it in ${env.name}`, () => api.rollback(env.slug, { to: change.seq - 1, message: "undone" })).then(() => (of.changed(), showNotice({ text: `${env.name} is as it was` })), (e) => noticeFailed("Couldn't undo it", e)) } : undefined;
       showNotice({ text: change ? `${env.name} is back to how it was before` : `${env.name} was like that already`, ...(undo && { action: undo }) });
       setAsking(false);

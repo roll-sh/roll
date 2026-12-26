@@ -5,10 +5,9 @@ import { accessApi, SUSPENDED_WHY, statusOf, type Approval, type AuditEvent, typ
 import { levelOf, LEVELS, rulesOfLevel, type Level } from "@/lib/access-level";
 import { rowSaid, wholeRule, type Names, type Said } from "@/lib/access-words";
 import { toDo } from "@/lib/reauth";
-import { GitHubMark, type Glyph } from "../agents/brand-icons";
-import { ClaudeLogo, CursorLogo, GeminiLogo, OpenAILogo } from "../agents/provider-logos";
 import { Link } from "../link";
 import { btn, ErrorNote, primary } from "../ui";
+import { agentMark } from "./agent-mark";
 import { askRevoke } from "./asks";
 import { Saying } from "./names";
 import { relative } from "./shell";
@@ -16,18 +15,9 @@ import { useIsAdmin } from "./use-admin";
 import { usePoll } from "./use-access";
 import { WaitingRows } from "./waiting-list";
 
-/** What agents call themselves, and their marks. Only a picture: a name is the client's own claim. */
-const MARKS: [RegExp, Glyph][] = [
-  [/claude/i, ClaudeLogo],
-  [/cursor/i, CursorLogo],
-  [/codex|chatgpt|openai/i, OpenAILogo],
-  [/gemini/i, GeminiLogo],
-  [/github/i, GitHubMark],
-];
-
 /** A connection's picture: its agent's mark, roll's for its own CLI, the app's own, or a key. */
 export function ConnectionTile({ g, className = "size-10" }: { g: Grant; className?: string }) {
-  const Mark = MARKS.find(([re]) => re.test(`${g.name} ${g.client?.name ?? ""}`))?.[1];
+  const Mark = agentMark(`${g.name} ${g.client?.name ?? ""}`);
   return (
     <span aria-hidden className={`grid shrink-0 place-items-center overflow-hidden rounded-[11px] border border-line-2 bg-raised text-fg ${className}`}>
       {Mark ? (

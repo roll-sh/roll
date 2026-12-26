@@ -169,11 +169,11 @@ export function ResourcePages({ address, project, cards, services, remove, add }
     return by;
   }, [said]);
 
-  const [shown, setShown] = useState({ id: "", closing: false, still: false });
+  const [shown, setShown] = useState({ id: "", closing: false, still: false, anew: false });
   // Came with the address, so there was no card to grow out of.
   const came = useRef(!!asked);
   if (open ? shown.id !== open || shown.closing : shown.id && !shown.closing) {
-    setShown(open ? { id: open, closing: false, still: came.current } : { ...shown, closing: true, still: false });
+    setShown(open ? { id: open, closing: false, still: came.current, anew: shown.closing ? shown.id !== open : !shown.id } : { ...shown, closing: true, still: false });
     came.current = false;
   }
   const close = useCallback(() => address.close(), [address]);
@@ -206,7 +206,7 @@ export function ResourcePages({ address, project, cards, services, remove, add }
   const done = useCallback(() => {
     setShown((s) => {
       address.rest(s.id);
-      return { id: "", closing: false, still: false };
+      return { id: "", closing: false, still: false, anew: false };
     });
   }, [address]);
   // Its card went away while it closed, and with it the page that would have said so.
@@ -346,7 +346,7 @@ export function ResourcePages({ address, project, cards, services, remove, add }
             const there = drawn.includes(id) || (up && shown.still && !!pageOf(card.kind));
             return (
               <Activity key={id} mode={up || id === near ? "visible" : "hidden"}>
-                <Opened id={id} up={up} closing={up && shown.closing} still={up && (shown.still || reduce)} drawn={there} done={done}>
+                <Opened id={id} up={up} closing={up && shown.closing} still={up && (shown.still || reduce)} anew={up && shown.anew} drawn={there} done={done}>
                   <Sheet card={card} search={address.of(id)} address={address} project={project} said={may} usedBy={users.get(id) ?? nobody} drawn={there} up={up && !shown.closing} close={close} remove={remove} add={add} />
                 </Opened>
               </Activity>
