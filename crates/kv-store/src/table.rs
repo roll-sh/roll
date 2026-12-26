@@ -49,6 +49,9 @@ pub struct TableRef {
     /// Its entries don't say their version: a large transaction wrote them before it had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
+    /// It was written without the rows of ranges dropped up to this version.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped: u64,
     /// The objects its large values are in.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub large: BTreeMap<String, LargeUse>,
@@ -58,6 +61,10 @@ pub struct TableRef {
     /// The stored index.
     #[serde(default, with = "b64", skip_serializing_if = "Bytes::is_empty")]
     pub index: Bytes,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// How much a table uses of an object of large values, and how much there is.
@@ -118,6 +125,11 @@ impl Table {
 
     pub fn overlaps(&self, from: &[u8], to: &[u8]) -> bool {
         self.meta.first < to && &self.meta.last[..] >= from
+    }
+
+    /// It may have rows that `from..to`, dropped at `version`, hides.
+    pub fn is_cut_by(&self, from: &[u8], to: &[u8], version: u64) -> bool {
+        self.meta.versions.0 < version && self.meta.dropped < version && self.overlaps(from, to)
     }
 
     fn version_of(&self, stored: u64) -> u64 {
@@ -609,6 +621,7 @@ impl TableWriter {
             last: self.last.into(),
             versions: self.versions.unwrap_or_default(),
             version: None,
+            dropped: 0,
             large: self.large,
             inline: Bytes::new(),
             index: if index.len() <= INLINE { index.into() } else { Bytes::new() },

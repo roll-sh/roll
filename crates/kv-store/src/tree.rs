@@ -156,7 +156,7 @@ impl Levels {
         }
         self.level0.retain(|r| !r.is_empty());
         let mut drops = std::mem::take(&mut self.drops);
-        drops.retain(|d| d.version > oldest || self.tables().any(|t| t.meta.versions.0 < d.version && t.overlaps(&d.from, &d.to)));
+        drops.retain(|d| d.version > oldest || self.tables().any(|t| t.is_cut_by(&d.from, &d.to, d.version)));
         self.drops = drops;
     }
 
@@ -190,7 +190,7 @@ impl Levels {
         }
         // Tables a drop has cut through keep it from being forgotten.
         let d = self.drops.iter().find(|d| d.version <= oldest)?;
-        let cut = |t: &&Arc<Table>| t.meta.versions.0 < d.version && t.overlaps(&d.from, &d.to);
+        let cut = |t: &&Arc<Table>| t.is_cut_by(&d.from, &d.to, d.version);
         if self.level0.iter().flat_map(|r| r.iter()).any(|t| cut(&t)) {
             return level0();
         }
@@ -331,9 +331,13 @@ pub struct Keep {
 }
 
 impl Keep {
+    fn oldest(&self) -> u64 {
+        self.snapshots[self.snapshots.len() - 1]
+    }
+
     /// `versions`, newest first, without those nobody can see.
     fn filter(&self, key: &[u8], versions: &mut Vec<(u64, Value)>) {
-        let (settled, oldest) = (self.snapshots[0], self.snapshots[self.snapshots.len() - 1]);
+        let (settled, oldest) = (self.snapshots[0], self.oldest());
         if versions.len() > 1 || !self.drops.is_empty() {
             let mut keep: Vec<bool> = versions.iter().map(|v| v.0 > settled).collect();
             for s in &self.snapshots {
@@ -377,6 +381,8 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
     let mut tables = Vec::new();
     let mut table = TableWriter::new(out.options.block_bytes);
     let mut large = LargeWriter { out, object: None, bytes: Vec::new() };
+    // Every drop that is so old that nobody sees behind it has been carried out in what is written.
+    let dropped = keep.map_or(0, |k| k.drops.iter().map(|d| d.version).filter(|v| *v <= k.oldest()).max().unwrap_or(0));
     let mut blocks = 0;
     while merge.next_all(&mut key, &mut versions).await? {
         match keep {
@@ -389,7 +395,7 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
         }
         if table.size() >= out.options.table_bytes {
             large.flush().await?;
-            tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes)), out).await?);
+            tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes)), dropped, out).await?);
         }
         for (version, value) in versions.drain(..) {
             let version = if out.unversioned { 0 } else { version };
@@ -408,13 +414,14 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
     }
     large.flush().await?;
     if !table.is_empty() {
-        tables.push(store(table, out).await?);
+        tables.push(store(table, dropped, out).await?);
     }
     Ok(tables)
 }
 
-async fn store(table: TableWriter, out: &Out<'_>) -> Result<Arc<Table>> {
+async fn store(table: TableWriter, dropped: u64, out: &Out<'_>) -> Result<Arc<Table>> {
     let (bytes, mut meta) = table.finish()?;
+    meta.dropped = dropped;
     for (o, l) in &mut meta.large {
         // A new one is all this table's.
         l.size = out.sizes.get(o).copied().unwrap_or(l.used);

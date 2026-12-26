@@ -285,6 +285,48 @@ async fn what_nobody_can_see_goes() {
     assert_eq!(begin(&db).get(&[2, 1]).await.unwrap(), Some("next".into()));
 }
 
+/// A dropped table's rows lie in one table with its neighbours'.
+#[tokio::test]
+async fn a_drop_between_neighbours_is_carried_out_once() {
+    let bucket = Bucket::new(1, Faults::default());
+    let (log, store) = node(&bucket, StoreOptions::default()).await;
+    store.create("mysql/a", DAY).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    let tx = begin(&db);
+    for index in 1..=3u8 {
+        for i in 0..1000u32 {
+            tx.load([&[index][..], &i.to_be_bytes()].concat().into(), Some(noise(i, 100))).await.unwrap();
+        }
+    }
+    tx.commit().await.unwrap();
+    db.flush().await.unwrap();
+    let tx = begin(&db);
+    tx.drop_range(&Span::prefix(vec![2])).unwrap();
+    tx.commit().await.unwrap();
+    db.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = log.stats();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(log.stats(), before, "it goes on and on");
+    assert!(log.stats().puts < 20, "{before:?}");
+    let left = rows(&begin(&db), KeyRange::new(vec![1], vec![4]), ScanOptions::default()).await;
+    assert_eq!((left.len(), left.iter().any(|r| r.0[0] == 2)), (2000, false));
+}
+
+#[tokio::test]
+async fn a_flush_that_fails_is_done_later() {
+    let (bucket, store, db) = database(StoreOptions::default()).await;
+    fill(&db, 2000).await;
+    bucket.faults.lock().refused = 1.0;
+    assert!(db.flush().await.is_err());
+    assert_eq!(all(&begin(&db)).await.len(), 2000);
+    bucket.faults.lock().refused = 0.0;
+    fill(&db, 3000).await;
+    db.close().await.unwrap();
+    drop(db);
+    assert_eq!(all(&begin(&store.open("mysql/a").await.unwrap())).await.len(), 3000);
+}
+
 /// KILL QUERY: a wait that is given up leaves the queue, and the transaction goes on.
 #[tokio::test]
 async fn a_statement_can_be_dropped_while_it_waits() {

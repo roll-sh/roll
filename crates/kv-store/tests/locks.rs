@@ -214,7 +214,8 @@ async fn statement(tx: &Tx, w: &[&str], in_transaction: bool) -> Result<Vec<Row>
     }
     let index = Index::of(w[1]);
     let range = index.range(w[2]);
-    let direction = if w.contains(&"desc") { Direction::Backward } else { Direction::Forward };
+    // By a constant there is nothing to order: MySQL reads one key forwards.
+    let direction = if w.contains(&"desc") && w[2].contains("..") { Direction::Backward } else { Direction::Forward };
     let limit = arg("limit").map_or(usize::MAX, |n| n.parse().unwrap());
     let wanted = arg("if").map(|v| v.strip_prefix("v=").unwrap().parse::<u32>().unwrap());
     let changes = w[0] != "read";

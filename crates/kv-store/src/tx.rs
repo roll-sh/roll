@@ -147,20 +147,21 @@ impl TxInner {
     /// `None`: another transaction has it, and [`OnLocked::SkipLocked`]. Else whether the lock is
     /// new.
     async fn lock(&self, ask: Ask, on_locked: OnLocked) -> Result<Option<bool>> {
+        let mut spills = None;
         let answer = loop {
-            let (spills, spillers) = self.db.locks.lock().spillers(self.id);
-            if let Ask::Row { key, .. } | Ask::Insert { key } = &ask {
-                for id in spillers {
-                    let Some(other) = self.db.tx(id) else { continue };
-                    let runs = other.state.lock().writes.runs.clone();
-                    if writes::is_on_disk(&runs, key).await? {
-                        self.db.locks.lock().hold_for(id, key);
-                    }
-                }
-            }
             match self.db.locks.lock().ask(self.id, ask.clone(), on_locked == OnLocked::Wait, spills) {
                 Answer::Again => {}
                 a => break a,
+            }
+            let (n, spillers) = self.db.locks.lock().spillers(self.id);
+            spills = Some(n);
+            let (Ask::Row { key, .. } | Ask::Insert { key }) = &ask else { continue };
+            for id in spillers {
+                let Some(other) = self.db.tx(id) else { continue };
+                let runs = other.state.lock().writes.runs.clone();
+                if writes::is_on_disk(&runs, key).await? {
+                    self.db.locks.lock().hold_for(id, key);
+                }
             }
         };
         let told = match answer {

@@ -50,7 +50,7 @@ pub enum Answer {
     /// Somebody has it, and waiting wasn't wanted.
     Locked,
     TooMany,
-    /// A transaction moved its rows to disk meanwhile: look there again.
+    /// Transactions have rows on disk: look there, and ask again.
     Again,
     Wait(oneshot::Receiver<Verdict>),
 }
@@ -179,12 +179,13 @@ impl Locks {
         (self.spills, self.spilled.iter().copied().filter(|t| *t != tx).collect())
     }
 
-    /// Ask for a lock. Not `wait`: answer [`Answer::Locked`] instead of waiting.
-    pub fn ask(&mut self, tx: TxId, ask: Ask, wait: bool, spills: u64) -> Answer {
+    /// Ask for a lock. Not `wait`: answer [`Answer::Locked`] instead of waiting. `spills`: what
+    /// [`Locks::spillers`] said when the rows others have on disk were looked at, if they were.
+    pub fn ask(&mut self, tx: TxId, ask: Ask, wait: bool, spills: Option<u64>) -> Answer {
         if self.gone {
             return Answer::Now(Verdict::Gone);
         }
-        if spills != self.spills {
+        if spills != Some(self.spills) && self.spilled.iter().any(|t| *t != tx) {
             return Answer::Again;
         }
         if !matches!(ask, Ask::Table { .. }) && self.owners.get(&tx).is_some_and(|o| o.rows.len() >= self.max_rows) {

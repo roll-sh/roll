@@ -324,7 +324,7 @@ async fn it_is_a_map_with_a_history() {
 /// at the sum, tables are written and merged, and the losers of deadlocks try again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn money_is_neither_made_nor_lost() {
-    const ACCOUNTS: u32 = 40;
+    const ACCOUNTS: u32 = 5;
     let dir = tempfile::tempdir().unwrap();
     let (bucket, store, db) = database(StoreOptions { memtable_bytes: 16 << 10, ..tiny(dir.path()) }).await;
     let tx = db.begin(TxOptions::default()).unwrap();
