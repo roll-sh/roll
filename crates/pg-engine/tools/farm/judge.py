@@ -109,8 +109,14 @@ class Side:
     def make(s, ddl):
         if s.c:
             s.c.close()
-        s.admin(f"DROP DATABASE IF EXISTS {s.db} WITH (FORCE)")
-        s.admin(f"CREATE DATABASE {s.db}")
+        for _ in range(60):
+            s.admin(f"DROP DATABASE IF EXISTS {s.db} WITH (FORCE)")
+            r = s.admin(f"CREATE DATABASE {s.db}")
+            if not r[-1][2]:
+                break
+            time.sleep(2)  # (A query that can't be stopped, from the case before, still has the old one.)
+        else:
+            raise RuntimeError(f"no fresh database on port {s.port}: {r[-1]}")
         s.c, s.ddl = None, None
         errors = [s.ask(q)[0] for q in ddl]
         s.ddl = ddl
