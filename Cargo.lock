@@ -6168,8 +6168,12 @@ dependencies = [
 name = "mysql-proto"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bytes",
+ "flate2",
+ "hex",
+ "roll-crypto",
+ "thiserror 2.0.21",
+ "zstd 0.14.3",
 ]
 
 [[package]]
@@ -6177,9 +6181,21 @@ name = "mysql-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
+ "futures",
+ "libc",
  "mysql-engine",
  "mysql-proto",
+ "mysql_async",
+ "parking_lot",
+ "rcgen",
+ "roll-crypto",
+ "roll-tls",
+ "tempfile",
  "tokio",
+ "tokio-rustls 0.26.6",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

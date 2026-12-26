@@ -7,5 +7,12 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 bytes.workspace = true
+flate2.workspace = true
+# Passwords' digests, nonces, and the RSA exchange of clients without TLS.
+roll-crypto = { workspace = true, features = ["oaep"] }
+thiserror.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+hex.workspace = true

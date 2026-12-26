@@ -1,0 +1,205 @@
+//! A connection between two nodes: what the node that accepted it (or served it until its
+//! database moved) tells the owner, so that the client notices nothing.
+//!
+//! It travels in front of the connection's bytes, on a stream only nodes of the cluster can open
+//! (`roll_edge::splice`): it says who is logged in, so it must never be read from anywhere else.
+
+use crate::engine::Settings;
+use bytes::{Bytes, BytesMut};
+use mysql_proto::value::ParamType;
+use mysql_proto::wire::{put_lenenc, put_lenenc_bytes};
+use mysql_proto::{Cursor, Malformed};
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+const VERSION: u8 = 1;
+/// A command of the largest `max_allowed_packet` (1 GB) isn't worth moving: such a connection
+/// closes instead.
+const MAX: usize = 96 << 20;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resume {
+    pub(crate) id: u32,
+    pub(crate) db: String,
+    pub(crate) user: String,
+    pub(crate) peer: SocketAddr,
+    pub(crate) secure: bool,
+    pub(crate) read_only: bool,
+    pub(crate) max_connections: u32,
+    /// Agreed with the client.
+    pub(crate) capabilities: u32,
+    pub(crate) zstd_level: u8,
+    pub(crate) session: Rest,
+    /// A command that was read and not run; at login nothing, but the numbers count.
+    pub(crate) command: Bytes,
+    pub(crate) seq: u8,
+    pub(crate) frames: u8,
+    /// What else was read.
+    pub(crate) plain: BytesMut,
+    pub(crate) raw: BytesMut,
+}
+
+/// Where the session stands.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Rest {
+    /// Logged in; nobody told the client yet.
+    New { charset: u16, schema: Option<String> },
+    Asleep { state: Vec<u8>, settings: Settings, statements: Vec<(u32, u16, Vec<ParamType>)>, forgotten: Vec<u32> },
+}
+
+impl Resume {
+    /// The database it is for.
+    pub fn database(&self) -> &str {
+        &self.db
+    }
+
+    pub fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut o = vec![VERSION];
+        o.extend_from_slice(&self.id.to_le_bytes());
+        for s in [&self.db, &self.user, &self.peer.to_string()] {
+            put_lenenc_bytes(&mut o, s.as_bytes());
+        }
+        o.push(self.secure as u8 | (self.read_only as u8) << 1);
+        o.extend_from_slice(&self.max_connections.to_le_bytes());
+        o.extend_from_slice(&self.capabilities.to_le_bytes());
+        o.extend_from_slice(&[self.zstd_level, self.seq, self.frames]);
+        match &self.session {
+            Rest::New { charset, schema } => {
+                o.push(0);
+                o.extend_from_slice(&charset.to_le_bytes());
+                put_lenenc_bytes(&mut o, schema.as_deref().unwrap_or_default().as_bytes());
+            }
+            Rest::Asleep { state, settings, statements, forgotten } => {
+                o.push(1);
+                put_lenenc_bytes(&mut o, state);
+                put_lenenc(&mut o, settings.wait_timeout.as_secs());
+                put_lenenc(&mut o, settings.net_write_timeout.as_secs());
+                put_lenenc(&mut o, settings.max_allowed_packet as u64);
+                o.extend_from_slice(&settings.status.to_le_bytes());
+                put_lenenc(&mut o, statements.len() as u64);
+                for (id, params, types) in statements {
+                    o.extend_from_slice(&id.to_le_bytes());
+                    o.extend_from_slice(&params.to_le_bytes());
+                    put_lenenc(&mut o, types.len() as u64);
+                    types.iter().for_each(|t| o.extend_from_slice(&[t.kind, t.unsigned as u8]));
+                }
+                put_lenenc(&mut o, forgotten.len() as u64);
+                forgotten.iter().for_each(|id| o.extend_from_slice(&id.to_le_bytes()));
+            }
+        }
+        for b in [&self.command[..], &self.plain, &self.raw] {
+            put_lenenc_bytes(&mut o, b);
+        }
+        o
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Resume, Malformed> {
+        let mut c = Cursor(bytes);
+        if c.u8()? != VERSION {
+            return Err(Malformed);
+        }
+        let text = |c: &mut Cursor<'_>| Ok::<_, Malformed>(std::str::from_utf8(c.lenenc_bytes()?).map_err(|_| Malformed)?.to_string());
+        let id = c.u32()?;
+        let (db, user) = (text(&mut c)?, text(&mut c)?);
+        let peer = text(&mut c)?.parse().map_err(|_| Malformed)?;
+        let flags = c.u8()?;
+        let (max_connections, capabilities) = (c.u32()?, c.u32()?);
+        let [zstd_level, seq, frames] = c.array()?;
+        let session = if c.u8()? == 0 {
+            Rest::New { charset: c.u16()?, schema: Some(text(&mut c)?).filter(|s| !s.is_empty()) }
+        } else {
+            let state = c.lenenc_bytes()?.to_vec();
+            let settings = Settings {
+                wait_timeout: Duration::from_secs(c.lenenc()?),
+                net_write_timeout: Duration::from_secs(c.lenenc()?),
+                max_allowed_packet: c.lenenc()? as usize,
+                status: c.u16()?,
+            };
+            let mut statements = Vec::new();
+            for _ in 0..c.lenenc()? {
+                let (id, params) = (c.u32()?, c.u16()?);
+                let n = usize::try_from(c.lenenc()?).ok().and_then(|n| n.checked_mul(2)).ok_or(Malformed)?;
+                let types = c.take(n)?.chunks(2).map(|t| ParamType { kind: t[0], unsigned: t[1] != 0 }).collect();
+                statements.push((id, params, types));
+            }
+            let mut forgotten = Vec::new();
+            for _ in 0..c.lenenc()? {
+                forgotten.push(c.u32()?);
+            }
+            Rest::Asleep { state, settings, statements, forgotten }
+        };
+        let command = Bytes::copy_from_slice(c.lenenc_bytes()?);
+        let (plain, raw) = (BytesMut::from(c.lenenc_bytes()?), BytesMut::from(c.lenenc_bytes()?));
+        Ok(Resume { id, db, user, peer, secure: flags & 1 != 0, read_only: flags & 2 != 0, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw })
+    }
+
+    /// The first thing on a stream to the owner; the client's bytes follow.
+    pub async fn send(&self, io: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+        let bytes = self.encode();
+        if bytes.len() > MAX {
+            return Err(std::io::Error::other("the connection holds too much to move"));
+        }
+        io.write_all(&(bytes.len() as u32).to_le_bytes()).await?;
+        io.write_all(&bytes).await?;
+        io.flush().await
+    }
+
+    /// Read what [`Resume::send`] wrote. Only from a node of the cluster.
+    pub async fn receive(io: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Resume> {
+        let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+        let len = io.read_u32_le().await? as usize;
+        if len > MAX {
+            return Err(bad());
+        }
+        let mut bytes = Vec::new();
+        io.take(len as u64).read_to_end(&mut bytes).await?;
+        if bytes.len() < len {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Resume::decode(&bytes).map_err(|_| bad())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_connection_arrives_as_it_left() {
+        let new = Resume {
+            id: 7,
+            db: "my-1".into(),
+            user: "app".into(),
+            peer: "[::1]:5000".parse().unwrap(),
+            secure: true,
+            read_only: false,
+            max_connections: 100,
+            capabilities: 0x1234_5678,
+            zstd_level: 3,
+            session: Rest::New { charset: 255, schema: Some("shop".into()) },
+            command: Bytes::new(),
+            seq: 3,
+            frames: 1,
+            plain: BytesMut::from(&b"xy"[..]),
+            raw: BytesMut::new(),
+        };
+        let settings = Settings { wait_timeout: Duration::from_secs(28800), net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: 2 };
+        let types = vec![ParamType { kind: 8, unsigned: true }, ParamType { kind: 253, unsigned: false }];
+        let asleep = Resume { read_only: true, session: Rest::Asleep { state: vec![9; 300], settings, statements: vec![(1, 2, types), (5, 0, vec![])], forgotten: vec![3, 4] }, command: Bytes::from_static(b"\x03select 1"), ..new.clone() };
+        for r in [new, asleep] {
+            let mut wire = Vec::new();
+            r.send(&mut wire).await.unwrap();
+            wire.extend_from_slice(b"rest");
+            let mut from = &wire[..];
+            assert_eq!(Resume::receive(&mut from).await.unwrap(), r);
+            assert_eq!(from, b"rest");
+            let bytes = r.encode();
+            assert!((0..bytes.len()).all(|cut| Resume::decode(&bytes[..cut]).is_err()));
+        }
+    }
+}
