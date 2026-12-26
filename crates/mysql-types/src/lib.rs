@@ -12,6 +12,7 @@
 //! - [`func::resolve`]: functions and operators by name, bound to their arguments' types;
 //!   [`func::cast_to`], [`func::using`] and [`func::collate`] for what has syntax of its own.
 //! - [`agg`]: aggregates and window functions.
+//! - [`Work`]: what a statement gives evaluation of its memory and time.
 //!
 //! What roll hasn't got is an error (1235) that says so. Answers are compared with a MySQL 8.4.13's
 //! (`tests/server.rs`); nothing is taken from MySQL's source.
@@ -32,6 +33,7 @@ pub mod temporal;
 pub mod types;
 mod unicode;
 pub mod value;
+pub mod work;
 pub mod zone;
 
 pub use charset::Charset;
@@ -40,8 +42,9 @@ pub use compare::Coercibility;
 pub use decimal::Decimal;
 pub use env::Env;
 pub use error::{Error, Result, Warnings};
-pub use json::Json;
+pub use json::{Doc, Json};
 pub use temporal::{DateTime, Time};
 pub use types::{Kind, Type};
 pub use value::{Row, Value};
+pub use work::{Host, Work};
 pub use zone::Zone;
