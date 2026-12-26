@@ -253,3 +253,22 @@ fn an_index_on_a_function_has_its_size_after_a_crash() {
     e.shutdown();
     e2.shutdown();
 }
+
+/// A size model that can't be made is no statement's error: here for a row that only an older snapshot sees, which the index
+/// never had.
+#[test]
+fn a_model_an_older_snapshots_row_stops_fails_no_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_with(dir.path(), false);
+    let (mut s, mut old) = (connect(&e, 1), connect(&e, 2));
+    s.query("CREATE TABLE t (a int); INSERT INTO t SELECT generate_series(0, 300)").unwrap();
+    old.query("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM t").unwrap();
+    s.query("DELETE FROM t WHERE a = 0; CREATE INDEX i ON t USING gin ((ARRAY[1000 / a])); CREATE INDEX h ON t USING gist (point(1000 / a, 0)); ANALYZE t").unwrap();
+    old.query("SET enable_seqscan = off").unwrap();
+    for q in ["SELECT pg_relation_size('i') + pg_relation_size('h')", "EXPLAIN SELECT * FROM t WHERE a > 0 AND ARRAY[1000 / a] @> ARRAY[3]", "EXPLAIN SELECT * FROM t WHERE a > 0 AND point(1000 / a, 0) <@ box '((0,0),(3,1))'"] {
+        old.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    assert_eq!(first(&mut old, "SELECT count(*) FROM t"), "Int8(301)");
+    drop((s, old));
+    e.shutdown();
+}
