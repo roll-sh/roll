@@ -664,9 +664,13 @@ pub(crate) fn readable(v: &VarRef) -> bool {
     })
 }
 
-/// `readable` of statistics on several columns of `t`.
-pub(crate) fn whole_readable(t: &Table) -> bool {
-    READABLE.with_borrow(|r| r.get(&t.oid).map_or(!t.rls, Option::is_none))
+/// `readable` of statistics on several columns of `t`, by a clause that reads `cols` of them.
+pub(crate) fn all_readable(t: &Table, cols: &[usize]) -> bool {
+    READABLE.with_borrow(|r| match r.get(&t.oid) {
+        Some(None) => true,
+        Some(Some(may)) => !cols.is_empty() && cols.iter().all(|c| may.get(*c) == Some(&true)),
+        None => !t.rls,
+    })
 }
 
 /// Whether the comparisons of a type's btree operator class are leakproof (pg_proc.proleakproof of its

@@ -42219,7 +42219,12 @@ ask for an output with a sub-select that a SELECT doesn't read; we refuse the st
 - **An estimate told of hidden values**: EXPLAIN of `n = 7` gave its frequency in the whole table. Where the user may not see all rows a function that isn't leakproof gets no most common
   values, histogram or list of an extended statistics object (`costs::readable`, `VALUES_HIDDEN` in `slot`; statistic_proc_security_check); equality, order and joins are asked by the
   type (`compares_leakproof`). An index expression's statistics are there for leakproof functions, whoever asks.
-Golden a365_policy_indexes: 62 statements under nine policies, 100 estimates. `leaks` has indexes on a function that tells: 60 of 5,090 statements leaked before, none since.
+- **A sub-select as the compared value** (`id = (SELECT max(k) ..)`, `owner = (SELECT uid())`, `= ANY (ARRAY(SELECT ..))`; a policy's own behind a restrictive one) keeps its index: one that takes
+  nothing of the row is a Param where 18.6 asks. One that reads the row still waits. (cand/a365-37b)
+- A partition whose columns stand in other places has the policies' levels by its own columns (`add_member_filter`); a policy's condition with a function that isn't leakproof lost its index there.
+- FOR UPDATE / SHARE ask UPDATE's policies first, then SELECT's. Statistics on several columns go by SELECT on the columns the clause reads, not on the table (`costs::all_readable`).
+- What it costs: a point query under a policy plans with about 7 % more instructions than before it was closed; the profile is flat (the levels, the condition asked of each index).
+Golden a365_policy_params (four kinds of policy, 19 statements each). Golden a365_policy_indexes: 62 statements under nine policies, 100 estimates. `leaks` has indexes on a function that tells: 60 of 5,090 statements leaked before, none since.
 Left, plans only: a clause equal to a policy's qual shows once here, twice in 18.6; under a policy with a volatile function EXISTS stays a SubPlan. The engine builds a GIN index's structure in
 the first statement that reads it, and the index's function runs there (cand/a369-0g2).
 

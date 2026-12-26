@@ -481,7 +481,11 @@ impl Rel {
     /// restriction_is_securely_promotable: whether clause `q` may find the relation's rows (an index's
     /// condition, a TID's), before the quals of a lower security level are asked of them.
     fn promotable(&self, cat: &crate::catalog::Catalog, q: &Expr) -> bool {
-        self.secured.as_ref().is_none_or(|first| crate::sql::binder::optimize::promotable(cat, first, &self.unparam(q)))
+        let ask = |first: &[Expr]| match self.params.is_empty() {
+            true => crate::sql::binder::optimize::promotable(cat, first, q),
+            false => crate::sql::binder::optimize::promotable(cat, first, &self.unparam(q)),
+        };
+        self.secured.as_ref().is_none_or(|first| ask(first))
     }
 
     /// The relation as the arms of its clause `c` see it, which are at `c`'s security level

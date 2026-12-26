@@ -246,15 +246,7 @@ pub(crate) fn promotable(cat: &Catalog, first: &[Expr], q: &Expr) -> bool {
         Expr::And(l) | Expr::Or(l) => l.iter().all(known),
         _ => false,
     };
-    whole || known(q) || {
-        let own = q.clone().transform(&mut |x| {
-            Ok(match x {
-                Expr::Outer(_, i, t) => Expr::Param(i, t),
-                x => x,
-            })
-        });
-        own.is_ok_and(|e| !leaks(cat, &e))
-    }
+    whole || known(q) || !leaks_but(cat, q, false, false)
 }
 
 /// Add row-level security quals over `plan`, a level each: on a scan they go ahead of the quals already
@@ -354,22 +346,32 @@ pub(crate) fn leakproof_call(cat: &Catalog, d: &crate::sql::func::FuncDef, args:
 
 /// contain_leaked_vars: whether a qual could reveal the values of the columns it reads, to a
 /// function that isn't leakproof or by an error of its own. Asked of each expression in it
-/// (a sub-select's plan is one leaky whole).
+/// (a sub-select's plan is one whole).
 fn leaks(cat: &Catalog, e: &Expr) -> bool {
+    // (One that reads nothing of a row stays where it is: its InitPlan would go along, 18.6's stays above.)
+    let mut subs = false;
+    e.walk(&mut |x| subs = subs || matches!(x, Expr::Subquery(_)));
+    leaks_but(cat, e, true, subs && e.columns().is_empty())
+}
+
+/// `leaks`; `outer`: whether a value of the query around counts as one of the row's; `subs`: whether each sub-select
+/// leaks.
+fn leaks_but(cat: &Catalog, e: &Expr, outer: bool, subs: bool) -> bool {
     let mut leak = false;
-    e.walk(&mut |x| leak = leak || leaks_itself(cat, x));
+    e.walk(&mut |x| leak = leak || leaks_itself(cat, x, outer, subs));
     leak
 }
 
 /// Whether evaluating `e` over its operands' values can reveal them (its operands are asked by
 /// themselves). As contain_leaked_vars_walker: what is safe is named, everything else leaks. No
 /// `_` here: a new kind of expression has to be placed before it compiles.
-fn leaks_itself(cat: &Catalog, e: &Expr) -> bool {
+fn leaks_itself(cat: &Catalog, e: &Expr, outer: bool, subs: bool) -> bool {
+    use crate::sql::expr::SubqueryKind as SK;
     // (The CASE operand a WHEN compares stands for the columns it reads.)
     let reads = |args: &[&Expr]| {
         let mut any = false;
         for a in args {
-            a.walk(&mut |x| any |= matches!(x, Expr::Col(..) | Expr::Outer(..) | Expr::CaseTest(..)));
+            a.walk(&mut |x| any |= matches!(x, Expr::Col(..) | Expr::CaseTest(..)) || outer && matches!(x, Expr::Outer(..)));
         }
         any
     };
@@ -401,10 +403,11 @@ fn leaks_itself(cat: &Catalog, e: &Expr) -> bool {
         }
         // (A domain with nothing to check is its base type: eval_const_expressions.)
         Expr::CoerceToDomain(_, d) => !free_any(d),
-        // A user function's call: as its function. A sub-select leaks.
+        // A user function's call: as its function. A sub-select leaks, but one that takes nothing of the row (what
+        // it reads of the queries around this one are Params) is an InitPlan's by then (SS_process_sublinks).
         Expr::Subquery(s) => match &s.call {
             Some(c) => !proof(c.def.oid) && reads(&s.params.iter().collect::<Vec<_>>()),
-            None => true,
+            None => subs || matches!(s.kind, SK::Any | SK::All | SK::RowCompare) || reads(&s.params.iter().collect::<Vec<_>>()),
         },
         // Not named by contain_leaked_vars_walker.
         Expr::Coalesce(..) | Expr::Xml(..) => true,
@@ -692,15 +695,18 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             // (eval_const_expressions: a COLLATE naming the collation its column already has
             // is no relabelling at all.)
             let parts: Vec<Expr> = parts.into_iter().map(|p| same_collation_dropped(p, &s.table.columns)).collect();
-            if RLS_ADDING.with(|f| f.get()) {
+            // (The policies' quals, a level each, as this scan has them.)
+            let levels: Vec<Vec<Expr>> = match RLS_ADDING.get() {
+                true => LEVELS.with_borrow(|l| l.iter().map(|l| l.iter().map(|e| same_collation_dropped(e.clone(), &s.table.columns)).collect()).collect()),
+                false => Vec::new(),
+            };
+            if RLS_ADDING.get() {
                 LEVEL0_QUALS.with(|l| l.borrow_mut().extend(parts.iter().cloned()));
                 // (In front of what a view it is written through put there: a level above now.)
-                LEVELS.with_borrow(|levels| {
-                    let low = |e: &&Expr| levels.first().into_iter().flatten().any(|f| same_collation_dropped((*f).clone(), &s.table.columns).same_as(e));
-                    let had = s.secured.take();
-                    let kept = had.iter().flat_map(|h| h.iter()).filter(|e| low(e) || !SECURITY_QUALS.get());
-                    s.secured = Some(Arc::new(kept.chain(parts.iter().filter(low)).cloned().collect()));
-                });
+                let low = |e: &&Expr| levels.first().into_iter().flatten().any(|f| f.same_as(e));
+                let had = s.secured.take();
+                let kept = had.iter().flat_map(|h| h.iter()).filter(|e| low(e) || !SECURITY_QUALS.get());
+                s.secured = Some(Arc::new(kept.chain(parts.iter().filter(low)).cloned().collect()));
             }
             let mut all = Vec::new();
             if let Some(f) = s.filter.take() {
@@ -756,14 +762,10 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             };
             let mut parts = by_cost(parts);
             // (A policy's behind those of a lower level, whatever they cost.)
-            if RLS_ADDING.get() {
-                LEVELS.with_borrow(|levels| {
-                    let level = |e: &Expr| {
-                        let at = |l: &Vec<Expr>| l.iter().any(|f| same_collation_dropped(f.clone(), &s.table.columns).same_as(e));
-                        let k = levels.iter().position(at).unwrap_or(levels.len());
-                        if k > 0 && full_qual_cost(cat, e) < 10.0 && !leaks(cat, e) { 0 } else { k }
-                    };
-                    parts.sort_by_cached_key(level);
+            if levels.len() > 1 {
+                parts.sort_by_cached_key(|e| {
+                    let k = levels.iter().position(|l| l.iter().any(|f| f.same_as(e))).unwrap_or(levels.len());
+                    if k > 0 && full_qual_cost(cat, e) < 10.0 && !leaks(cat, e) { 0 } else { k }
                 });
             }
             // Row-level security quals added under the statement's own; else the new quals
@@ -2191,14 +2193,12 @@ fn add_member_filter(cat: &Catalog, plan: Plan, pred: Expr) -> Plan {
             if matches!(&*input, Plan::Scan(_))
                 && exprs.iter().all(|e| matches!(e, Expr::Col(..) | Expr::Const(..))) =>
         {
-            let inner = pred
-                .transform(&mut |e| {
-                    Ok(match e {
-                        Expr::Col(i, _) => exprs[i].clone(),
-                        e => e,
-                    })
-                })
-                .unwrap();
+            let inner = member_column(pred, &exprs);
+            // (So the policies' levels it is told from.)
+            let _levels = RLS_ADDING.get().then(|| {
+                let levels = LEVELS.with_borrow(|l| l.iter().map(|l| l.iter().map(|e| member_column(e.clone(), &exprs)).collect()).collect());
+                crate::scoped::set_ref(&LEVELS, levels, "optimize::LEVELS.member")
+            });
             let input = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
             Plan::Project {
                 input: Arc::new(add_filter(cat, input, inner)),
@@ -2207,6 +2207,17 @@ fn add_member_filter(cat: &Catalog, plan: Plan, pred: Expr) -> Plan {
         }
         plan => add_filter(cat, plan, pred),
     }
+}
+
+/// `e` over the columns of a member's scan, `exprs` what the parent's are of them.
+fn member_column(e: Expr, exprs: &[Expr]) -> Expr {
+    e.transform(&mut |e| {
+        Ok(match e {
+            Expr::Col(i, _) => exprs[i].clone(),
+            e => e,
+        })
+    })
+    .unwrap()
 }
 
 /// A clause over a projection of window functions that can go below them: its columns

@@ -5118,9 +5118,13 @@ impl Binder<'_, '_> {
                         }
                         Plan::Scan(Box::new(scan))
                     };
-                // Row-level security: SELECT policies (and UPDATE ones for FOR UPDATE / SHARE).
+                // Row-level security: SELECT policies (for FOR UPDATE / SHARE after UPDATE's).
                 self.rls_sys = rel.sys_col;
-                if let Some(levels) = self.rls_using(&t, super::rls::SELECT, mark.is_some().then_some(super::rls::UPDATE))? {
+                let (cmd, also) = match mark {
+                    Some(_) => (super::rls::UPDATE, Some(super::rls::SELECT)),
+                    None => (super::rls::SELECT, None),
+                };
+                if let Some(levels) = self.rls_using(&t, cmd, also)? {
                     plan = super::optimize::add_rls_filter(&self.cat, plan, levels);
                 }
                 Ok((plan, rel))

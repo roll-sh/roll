@@ -391,17 +391,16 @@ pub struct ExtSel<'s, 'c> {
     ctx: &'s ExecCtx<'c>,
     est: &'s costs::Est<'s>,
     ncols: usize,
-    /// Its lists' values may reach any function (`costs::whole_readable`).
-    readable: bool,
+    table: &'s Table,
     stats: Vec<StatInfo>,
 }
 
 impl<'s, 'c> ExtSel<'s, 'c> {
-    pub fn new(ctx: &'s ExecCtx<'c>, est: &'s costs::Est<'s>, t: &Arc<Table>) -> Self {
+    pub fn new(ctx: &'s ExecCtx<'c>, est: &'s costs::Est<'s>, t: &'s Arc<Table>) -> Self {
         let any = ctx.catalog().statistics.values().any(|s| s.table == t.oid);
         ExtSel {
             ctx,
-            readable: !any || costs::whole_readable(t),
+            table: t,
             est,
             ncols: t.columns.len(),
             stats: if any {
@@ -491,9 +490,11 @@ impl<'s, 'c> ExtSel<'s, 'c> {
         self.compatible_internal(e, cols, exprs)
     }
 
-    /// Whether the operator's function may see the list's values: under policies only a leakproof one.
+    /// Whether the operator's function may see the values of the list's columns it is given: one that isn't
+    /// leakproof only those the user may read, all of them (no policies, and SELECT on them).
     fn sees(&self, op: &FuncDef, args: &[Expr]) -> bool {
-        self.readable || crate::sql::binder::optimize::leakproof_call(&self.ctx.catalog(), op, &args.iter().collect::<Vec<_>>())
+        let cols: Vec<usize> = args.iter().flat_map(Expr::columns).collect();
+        costs::all_readable(self.table, &cols) || crate::sql::binder::optimize::leakproof_call(&self.ctx.catalog(), op, &args.iter().collect::<Vec<_>>())
     }
 
     fn compatible_internal(
