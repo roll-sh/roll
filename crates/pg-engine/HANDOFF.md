@@ -50026,3 +50026,19 @@ a policy's. `ec_scan_constants` makes one `column = constant` of the equalities 
 - Checked builds also refuse a scan whose filter hasn't each level's conditions (`check_security_order`).
 - Golden `a368_policy_repeated`; the random area `leaks` repeats policies' conditions, whole and in part.
 - NEXT: a condition that carries its level with it, as RestrictInfo.security_level, instead of lists beside the filter. OPEN, speed: under a policy `g = id` 18.6 reaches a row by the index on id, ours reads the table.
+
+## Predicate locks beside DDL, page splits and a restart (agent 374, cand/a374-3, 2026-12-27)
+
+Each a missed rw-conflict on every run, right on 18.6, found by comparing predicate.c's callers one by one:
+- TRUNCATE and DROP TABLE write what others read of the table (`Ssi::write_table`, CheckTableForSerializableConflictIn).
+- An index dropped or built again, and a table rewritten (ALTER, CLUSTER, VACUUM FULL): locks there are on the whole table from then on (`whole_table`, TransferPredicateLocksToHeapRelation). Kept apart from the session's own list, which it sends anew.
+- GiST and GIN are known by pages: when an index has another number of pages than the other transaction saw, a page split, and the two count as meeting (`read_sizes`, `write_sizes`; PredicateLockPageSplit copies the lock). May refuse once too often then.
+- A prepared transaction after a restart is taken to have conflicts in and out (`recovered`, as SXACT_FLAG_SUMMARY_CONFLICT_*), and its state record keeps its entries, ranges, row versions and the indexes it added to: new fields at the end, a record
+  without them is read as before.
+- SET TRANSACTION SNAPSHOT: refused when the exporter ends as it is imported; a READ ONLY importer is told of writers that ended since the snapshot (18.6 commits the wrong report there when the exporter is READ ONLY).
+- Committed readers stay while a writer beside them is open (a prepared one: for as long as it is). Snapshots, reads and commits went over all of them, 7 ms a report at first and 12 ms after 6,000 (rv-a371-15); `active`, `wrote` and `done` keep them out of
+  the way; a write goes over those that ended after its snapshot. Their memory (3 to 4 MB for 6,000) stays: open. 18.6 summarizes old ones and then refuses much more.
+- A transaction kept every row it added to a GIN, GiST, SP-GiST or BRIN index (20 MB for 60,000, rv-a374-2): past `MAX_ROWS` an index it has added to the whole index, and any scan of it meets it (it may refuse once too often then).
+- pg_stat_activity shows IPC / SafeSnapshot while a DEFERRABLE reader waits.
+The farm has an area `serializable` (`tools/serializable-stress.py`). Its shape `orders` is rv-a374-2's check: three transactions interleaved through 12 kinds of reads, and every serial order tried on a model; a short form with a fixed seed is
+`random_orders_have_a_serial_one` in tests/serializable.rs. Tests: roll-serializable-ddl, tests/twophase.rs, tests/serializable.rs.

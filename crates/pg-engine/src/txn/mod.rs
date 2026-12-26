@@ -1767,7 +1767,7 @@ impl TxnState {
         rel: u32,
         key: &[u8],
         old: Option<(u32, u16)>,
-        index_pages: &[(u32, Option<u32>)],
+        index_pages: &[ssi::IndexPage],
     ) -> Result<()> {
         self.ssi_write_version(rel, key, old, index_pages, None)
     }
@@ -1779,7 +1779,7 @@ impl TxnState {
         rel: u32,
         key: &[u8],
         old: Option<(u32, u16)>,
-        index_pages: &[(u32, Option<u32>)],
+        index_pages: &[ssi::IndexPage],
         version: Option<u64>,
     ) -> Result<()> {
         if !self.sxact {
@@ -1791,13 +1791,17 @@ impl TxnState {
             targets.push((rel, Some(p), None));
         }
         targets.push((rel, None, None));
-        for (ix, page) in index_pages {
+        let mut sizes = Vec::new();
+        for (ix, page, size) in index_pages {
             if let Some(p) = page {
                 targets.push((*ix, Some(*p), None));
             }
             targets.push((*ix, None, None));
+            if *size != 0 {
+                sizes.push((*ix, *size));
+            }
         }
-        self.db.ssi.write(self.id, Some((rel, key)), &targets, version)?;
+        self.db.ssi.write(self.id, Some((rel, key)), &targets, &sizes, version)?;
         // (Its own tuple lock on a row it now changes isn't needed any more.)
         if let Some((p, t)) = old
             && self.savepoints.is_empty()
@@ -1869,7 +1873,7 @@ impl TxnState {
                 self.snapshot_fixed = true;
                 self.take_snapshot();
                 if self.isolation == Isolation::Serializable {
-                    self.register_serializable(false)?;
+                    self.register_serializable(None)?;
                 }
             }
         } else {
@@ -2225,17 +2229,22 @@ impl TxnState {
     }
 
     /// GetSerializableTransactionSnapshot: SSI tracks it from its snapshot on, which is taken as
-    /// it is registered (`ssi::Ssi::register`; `imported`: it has another's already). A DEFERRABLE
-    /// read-only one waits for a safe snapshot first: GetSafeSnapshot.
-    fn register_serializable(&mut self, imported: bool) -> Result<()> {
+    /// it is registered (`ssi::Ssi::register`), or is the exported one named `imported`, whose
+    /// transaction must not have ended by then (ProcArrayInstallImportedXmin: until it does, what
+    /// that snapshot doesn't see is still tracked). A DEFERRABLE read-only one waits for a safe
+    /// snapshot first: GetSafeSnapshot.
+    fn register_serializable(&mut self, imported: Option<&str>) -> Result<()> {
         let pid = locks::proc_of(self.id, self.lock_peer) as u32 as i32;
         loop {
             crate::engine::hold_at(|| format!("serializable snapshot {pid}"));
             let mut pin = None;
-            self.sxact = self.db.ssi.register(self.id, pid, self.read_only, || match imported {
-                true => self.snapshot_ts,
-                false => pin.insert(self.pin_visible()).ts,
-            });
+            self.sxact = self.db.ssi.register(self.id, pid, self.read_only, imported.is_some(), || match imported {
+                Some(id) if self.db.xids().exported(id).is_none() || self.db.xids().export_over(id) => {
+                    Err(Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, "could not import the requested snapshot"))
+                }
+                Some(_) => Ok(self.snapshot_ts),
+                None => Ok(pin.insert(self.pin_visible()).ts),
+            })?;
             if let Some(p) = pin {
                 self.snapshot_ts = p.ts;
                 // (What it wrote before its snapshot is checked from its beginning.)
@@ -5453,9 +5462,23 @@ impl TxnState {
         changes.newest_valid = true;
     }
 
+    /// Table `rel`'s rows are stored anew (a rewrite, CLUSTER, VACUUM FULL): who has read some of
+    /// it, or entries of its indexes, has read all of it from now on.
+    pub fn ssi_rewritten(&self, rel: u32) {
+        let cat = self.catalog();
+        let indexes = cat.tables.get(&rel).into_iter().flat_map(|t| t.indexes.iter().chain(&t.pkey_index));
+        self.db.ssi.whole_table(rel, &indexes.copied().chain([rel]).collect::<Vec<_>>());
+    }
+
+    /// CheckTableForSerializableConflictIn: table `rel` is emptied or dropped.
+    pub fn ssi_write_table(&self, rel: u32) -> Result<()> {
+        if self.sxact { self.db.ssi.write_table(self.id, rel) } else { Ok(()) }
+    }
+
     /// Relation `rel`'s rows are stored under new keys in the current subtransaction, and its
     /// models follow (`rekeyed`).
     pub fn mark_rekeyed(&mut self, rel: u32) {
+        self.ssi_rewritten(rel);
         self.rekeyed.push((rel, self.savepoints.len()));
     }
 
@@ -5927,6 +5950,10 @@ impl TxnState {
     /// ReleasePredicateLocks, once.
     fn ssi_finish(&mut self, commit: bool, ts: u64) {
         if std::mem::take(&mut self.sxact) {
+            // (Before it goes: `register_serializable` of one that imports its snapshot.)
+            if self.exported {
+                self.db.xids().exports_over(self.db.instance, self.id);
+            }
             self.db.ssi.finish(self.id, commit, ts);
         }
     }
@@ -6126,7 +6153,7 @@ impl TxnState {
         self.snapshot_fixed = true;
         self.first_snapshot = true;
         if self.isolation == Isolation::Serializable {
-            self.register_serializable(true)?;
+            self.register_serializable(Some(id))?;
         }
         Ok(())
     }

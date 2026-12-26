@@ -13,6 +13,8 @@ impl Ddl<'_, '_> {
     /// A dropped index or the entries of a built-in method. The latter's
     /// replacement entries commit in this transaction, alongside the deletion.
     pub(super) fn delete_index_storage(&self, t: &Table, ix: &Index) -> Result<()> {
+        // (index_drop's and reindex_index's TransferPredicateLocksToHeapRelation.)
+        self.ctx.sess.db.ssi.whole_table(t.oid, &[ix.oid]);
         if ix.id != 0 {
             let start = index_prefix(t.oid, ix.id);
             self.ctx.txn.borrow_mut().delete_range(start.clone(), prefix_end(&start))?;

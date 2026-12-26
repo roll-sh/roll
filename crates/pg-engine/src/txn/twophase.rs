@@ -630,20 +630,22 @@ impl crate::txn::TxnState {
             }
             _ => e.u8(0),
         }
+        let mut predicates = None;
         match self.sxact.then(|| self.db.ssi.prepared_state(self.id)).flatten() {
-            Some((locks, writes)) => {
+            Some(p) => {
                 e.u8(1);
-                e.u64(locks.len() as u64);
-                for (rel, page, tuple) in locks {
-                    e.u32(rel);
+                e.u64(p.locks.len() as u64);
+                for (rel, page, tuple) in &p.locks {
+                    e.u32(*rel);
                     e.opt_bytes(page.map(u32::to_le_bytes).as_ref().map(|b| &b[..]));
                     e.opt_bytes(tuple.map(u16::to_le_bytes).as_ref().map(|b| &b[..]));
                 }
-                e.u64(writes.len() as u64);
-                for (rel, key) in writes {
-                    e.u32(rel);
-                    e.bytes(&key);
+                e.u64(p.writes.len() as u64);
+                for (rel, key) in &p.writes {
+                    e.u32(*rel);
+                    e.bytes(key);
                 }
+                predicates = Some(p);
             }
             None => e.u8(0),
         }
@@ -665,6 +667,28 @@ impl crate::txn::TxnState {
                 e.u32(oid);
                 e.opt_bytes(v.as_deref());
             }
+        }
+        // The rest of what SSI knows of it, for after a restart. (Last too.)
+        if let Some(p) = predicates {
+            e.u64(p.versions.len() as u64);
+            for (rel, key, ts) in &p.versions {
+                e.u32(*rel);
+                e.bytes(key);
+                e.u64(*ts);
+            }
+            e.u64(p.entries.len() as u64);
+            for (index, key) in &p.entries {
+                e.u32(*index);
+                e.bytes(key);
+            }
+            e.u64(p.ranges.len() as u64);
+            for (index, lo, hi) in &p.ranges {
+                e.u32(*index);
+                e.bytes(lo);
+                e.bytes(hi);
+            }
+            e.u64(p.added_to.len() as u64);
+            p.added_to.iter().for_each(|i| e.u32(*i));
         }
         Ok(e.0)
     }
@@ -835,6 +859,7 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         let hm = map(d.bytes()?)?;
         ddl = Some((hb, hm, catalog_records(&mut d)?));
     }
+    let mut predicates = None;
     if d.u8()? != 0 {
         let mut locks = Vec::new();
         for _ in 0..d.u64()? {
@@ -849,9 +874,7 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
             writes.push((rel, d.bytes()?.to_vec()));
         }
         if iso == Isolation::Serializable {
-            db.ssi.recover_prepared(id, info.xid, locks.clone(), writes);
-            t.sxact = true;
-            t.si_locks = locks;
+            predicates = Some(super::ssi::Prepared { locks, writes, ..Default::default() });
         }
     }
     if !d.done() {
@@ -873,6 +896,17 @@ pub(super) fn recover(db: &Arc<Database>, info: &Info, b: &[u8]) -> Result<Txn> 
         t.catalog_base_cat = Some(Arc::new(base));
         t.catalog = Some(Arc::new(mine));
         t.record(super::CATALOG_KEY.to_vec(), Some(Bytes::new()), false);
+    }
+    if let Some(mut p) = predicates {
+        if !d.done() {
+            p.versions = (0..d.u64()?).map(|_| Ok((d.u32()?, d.bytes()?.to_vec(), d.u64()?))).collect::<Result<_>>()?;
+            p.entries = (0..d.u64()?).map(|_| Ok((d.u32()?, d.bytes()?.to_vec()))).collect::<Result<_>>()?;
+            p.ranges = (0..d.u64()?).map(|_| Ok((d.u32()?, d.bytes()?.to_vec(), d.bytes()?.to_vec()))).collect::<Result<_>>()?;
+            p.added_to = (0..d.u64()?).map(|_| d.u32()).collect::<Result<_>>()?;
+        }
+        t.sxact = true;
+        t.si_locks = p.locks.clone();
+        db.ssi.recover_prepared(id, info.xid, t.read_only, p);
     }
     // (The roles it refers to: locked by the build that prepared it, or by one without these locks.)
     if !old_build() {

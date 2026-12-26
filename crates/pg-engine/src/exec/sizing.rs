@@ -5782,7 +5782,7 @@ pub fn gin_ssi_pages(
     vals: &[Value],
     insert: bool,
     ctx: &ExecCtx,
-) -> Result<Option<Vec<u32>>> {
+) -> Result<Option<(Vec<u32>, u64)>> {
     let opclass = bix.index.columns.first().map_or(0, |c| c.opclass);
     // (jsonb_path_ops' keys have PostgreSQL's count and sizes, so its pages, but not its
     // order among themselves, which SSI's page locks would show.)
@@ -5793,7 +5793,7 @@ pub fn gin_ssi_pages(
     let Some(ty) = ty else { return Ok(None) };
     // (The metapage alone: no need of the model but that there is one.)
     if insert && amkeep::fastupdate(bix) {
-        return Ok(gin_sizes(t, bix, indexes, ctx)?.map(|_| vec![0]));
+        return Ok(gin_sizes(t, bix, indexes, ctx)?.map(|_| (vec![0], 0)));
     }
     let Some(g) = gin_model(t, bix, indexes, ctx)? else {
         return Ok(None);
@@ -5815,7 +5815,8 @@ pub fn gin_ssi_pages(
     }
     out.sort_unstable();
     out.dedup();
-    Ok(Some(out))
+    // (With a pending list every scan and every insertion meet at the metapage.)
+    Ok(Some((out, if amkeep::fastupdate(bix) { 0 } else { g.nblocks() })))
 }
 
 /// gin_clean_pending_list: the pending list pages of GIN index `index` on `t` the cleanup
@@ -5952,7 +5953,7 @@ pub fn gist_insert_page(
     indexes: &[BoundIndex],
     vals: &[Value],
     ctx: &ExecCtx,
-) -> Result<Option<u32>> {
+) -> Result<Option<(u32, u64)>> {
     let Some(key) = gist_entry_key(bix, vals.first())? else {
         return Ok(None);
     };
@@ -5960,7 +5961,7 @@ pub fn gist_insert_page(
     let Some((g, _)) = model.as_ref() else {
         return Ok(None);
     };
-    Ok(Some(g.leaf_for(key)))
+    Ok(Some((g.leaf_for(key), g.nblocks())))
 }
 
 /// A GiST point_ops / range_ops entry's key for an indexed value (outer None: an index the
@@ -7720,14 +7721,15 @@ pub fn with_btree<R>(table: u32, index: u32, db: &Database, f: impl FnOnce(&crat
 }
 
 /// The index pages a row's new entries go to: (index, leaf page; None when the index
-/// isn't modelled as pages, a non-btree one).
+/// isn't modelled as pages, a non-btree one; and how many pages a GiST or GIN index has, which
+/// is known by its pages alone: `Ssi::write`).
 pub fn entry_pages(
     t: &Table,
     indexes: &[BoundIndex],
     row: &[Value],
     ctx: &ExecCtx,
-) -> Result<Vec<(u32, Option<u32>)>> {
-    let mut out: Vec<(u32, Option<u32>)> = Vec::new();
+) -> Result<Vec<crate::txn::ssi::IndexPage>> {
+    let mut out: Vec<crate::txn::ssi::IndexPage> = Vec::new();
     let modelled = ensure(t, indexes, ctx)?;
     let es = entries(t, indexes, row, ctx)?;
     let table = Arc::new(t.clone());
@@ -7743,15 +7745,21 @@ pub fn entry_pages(
                     None => None,
                 };
                 match pages {
-                    Some(ps) if !ps.is_empty() => {
-                        out.extend(ps.into_iter().map(|p| (bix.index.oid, Some(p))));
+                    Some((ps, size)) if !ps.is_empty() => {
+                        out.extend(ps.into_iter().map(|p| (bix.index.oid, Some(p), size)));
                         continue;
                     }
                     _ => None,
                 }
             }
             "gist" if modelled => match index_values(bix, row, ctx)? {
-                Some(v) => gist_insert_page(&table, bix, indexes, &v, ctx)?,
+                Some(v) => {
+                    if let Some((p, size)) = gist_insert_page(&table, bix, indexes, &v, ctx)? {
+                        out.push((bix.index.oid, Some(p), size));
+                        continue;
+                    }
+                    None
+                }
                 None => None,
             },
             "hash" if modelled => match index_values(bix, row, ctx)? {
@@ -7768,7 +7776,7 @@ pub fn entry_pages(
                     .and_then(|(ix, k)| rf.btrees.get(ix).and_then(|bt| bt.leaf_for(k).or(Some(0))))
             }
         };
-        out.push((bix.index.oid, page));
+        out.push((bix.index.oid, page, 0));
     }
     Ok(out)
 }

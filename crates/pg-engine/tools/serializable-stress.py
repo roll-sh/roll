@@ -16,12 +16,17 @@ slow machine finds less, never something false. Every shape comes up by itself (
 batch report, the receipt report, cycles of three and more); --shape narrows the choice to make one
 frequent.
 
+--farm <file>: a turn of the test farm (tools/farm/node.py): the shape comes from the seed, an anomaly is a JSON line in the
+file, and the last line of the output is the turn's counts.
+
 Shapes: mixed; skew (two groups, read one and write the other); batch (writers that read a group and
 add to another, closers, reports, many READ ONLY); ring (three groups in a ring); prepared (every
 writer by PREPARE TRANSACTION; needs max_prepared_transactions); index (reads by index alone, more
-moves).
+moves); orders (no threads: three transactions of a few small statements on eight rows, interleaved at random one statement
+at a time, and every serial order of the committed ones tried on a model of the statements: one must give each what it read,
+and the table as it is; by rv-a374-2).
 """
-import argparse, collections, os, random, socket, struct, sys, threading, time
+import argparse, collections, itertools, json, os, random, socket, struct, sys, threading, time
 
 
 class Failed(Exception):
@@ -89,6 +94,7 @@ class Conn:
 
 
 SEEDED = 6  # rows a group has from the start
+SHAPES = ("mixed", "skew", "batch", "ring", "prepared", "index", "orders")
 
 # How a group is read: the settings, and the condition on group {g}.
 SEQ = "SET LOCAL enable_seqscan = on; SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; SET LOCAL enable_bitmapscan = off"
@@ -382,8 +388,150 @@ class Stress:
             print(f"  transaction {n} ({self.what.get(n)})\n    comes before the next: {why}" if len(found) > 1 else f"  transaction {n} ({self.what.get(n)}) {why}")
         for x in self.trouble:
             print("  TROUBLE", x)
+        if self.a.farm:
+            with open(self.a.farm, "a") as f:
+                if found:
+                    f.write(json.dumps(dict(bucket="anomaly", shape=self.a.shape, cycle=[[n, self.what.get(n), why] for n, why in found])) + "\n")
+                for x in self.trouble:
+                    f.write(json.dumps(dict(bucket="broke", shape=self.a.shape, what=x)) + "\n")
+            print(json.dumps(dict(area="serializable", counts=dict(queries=done, refused=refused))))
         c.q(f"DROP TABLE {self.t}")
         return 1 if found else 2 if self.trouble else 0
+
+
+# How `orders` reads: the index, the condition on keys lo to hi, and whether it asks for one key.
+ORDERS = {
+    "seq": (None, "k BETWEEN {lo} AND {hi}", False),
+    "btree": ("USING btree (k)", "k BETWEEN {lo} AND {hi}", False),
+    "btree eq": ("USING btree (k)", "k = {lo}", True),
+    "include": ("USING btree (k) INCLUDE (v)", "k BETWEEN {lo} AND {hi}", False),
+    "partial": ("USING btree (k) WHERE v < 100", "k BETWEEN {lo} AND {hi} AND v < 100", False),
+    "expression": ("USING btree ((k + 0))", "(k + 0) BETWEEN {lo} AND {hi}", False),
+    "hash": ("USING hash (k)", "k = {lo}", True),
+    "gist": ("USING gist (p)", "p <@ box '(({lo},-1),({hi},1))'", False),
+    "spgist": ("USING spgist (p)", "p <@ box '(({lo},-1),({hi},1))'", False),
+    "gin": ("USING gin (a)", "a && ARRAY(SELECT generate_series({lo}, {hi}))", False),
+    "gin, no pending list": ("USING gin (a) WITH (fastupdate = off)", "a @> ARRAY[{lo}]", True),
+    "brin": ("USING brin (k)", "k BETWEEN {lo} AND {hi}", False),
+}
+
+
+class Orders:
+    """The shape `orders`: rows (id, k, v), k from 0 to 7, the other columns follow k."""
+
+    def __init__(self, a):
+        self.a, self.r, self.count = a, random.Random(f"orders/{a.seed}"), collections.Counter()
+
+    def steps(self, one_key):
+        r, out = self.r, []
+        for _ in range(r.randint(2, 5)):
+            lo, k, ident = r.randrange(8), r.randrange(8), r.randint(1, 8)
+            hi = lo if one_key else min(7, lo + r.randrange(4))
+            kind = r.choices(("read", "row", "insert", "move", "bump", "delete", "move row"), (42, 8, 18, 14, 8, 5, 5))[0]
+            out.append((kind, dict(lo=lo, hi=hi, k=k, id=ident)))
+        return out
+
+    def sql(self, kind, x, where, new):
+        to = "k = {k}, p = point({k}, 0), a = ARRAY[{k}]"
+        return {
+            "read": "SELECT id, k, v FROM {t} WHERE " + where,
+            "row": "SELECT id, k, v FROM {t} WHERE id = {id}",
+            "insert": "INSERT INTO {t} VALUES ({new}, {k}, 0, point({k}, 0), ARRAY[{k}])",
+            "move": "UPDATE {t} SET " + to + " WHERE " + where,
+            "bump": "UPDATE {t} SET v = v + 1 WHERE " + where,
+            "delete": "DELETE FROM {t} WHERE " + where,
+            "move row": "UPDATE {t} SET " + to + " WHERE id = {id}",
+        }[kind].format(t=self.t, new=new, **x)
+
+    @staticmethod
+    def model(rows, kind, x, new):
+        """The statement on `rows` ({id: (k, v)}), changed in place; what it reads."""
+        hit = [x["id"]] if kind in ("row", "move row") else [i for i, (k, _) in rows.items() if x["lo"] <= k <= x["hi"]]
+        hit = [i for i in hit if i in rows]
+        if kind in ("read", "row"):
+            return {(i, *rows[i]) for i in hit}
+        if kind == "insert":
+            rows[new] = (x["k"], 0)
+            return None
+        for i in hit:
+            k, v = rows.pop(i)
+            if kind != "delete":
+                rows[i] = (k, v + 1) if kind == "bump" else (x["k"], v)
+        return None
+
+    def play(self, c, fresh):
+        """One list; the story when no serial order explains it."""
+        name = self.r.choice(list(ORDERS))
+        index, where, one_key = ORDERS[name]
+        self.t = f"ord_{os.getpid()}_{self.a.seed}_{list(ORDERS).index(name)}"
+        if fresh(name):
+            c[3].q(f"DROP TABLE IF EXISTS {self.t}; CREATE TABLE {self.t} (id int PRIMARY KEY, k int, v int, p point, a int[]) WITH (autovacuum_enabled = off)")
+            if index:
+                c[3].q(f"CREATE INDEX ON {self.t} {index}")
+        c[3].q(f"DELETE FROM {self.t}; INSERT INTO {self.t} SELECT i, i % 8, 0, point(i % 8, 0), ARRAY[i % 8] FROM generate_series(1, 8) i")
+        start = {i: (i % 8, 0) for i in range(1, 9)}
+        plans = [self.steps(one_key) for _ in range(3)]
+        order = [i for i in range(3) for _ in range(len(plans[i]) + 2)]
+        self.r.shuffle(order)
+        at, state, did, story = [0] * 3, [None] * 3, [[] for _ in range(3)], []
+        for new, i in enumerate(order, 100):
+            step, at[i] = at[i], at[i] + 1
+            if state[i]:
+                continue
+            last = step > len(plans[i])
+            sql = "BEGIN ISOLATION LEVEL SERIALIZABLE" if not step else "COMMIT" if last else self.sql(*plans[i][step - 1], where, new)
+            try:
+                rows = c[i].q(sql)
+                got = "" if not rows else sorted(tuple(map(int, x)) for x in rows)
+                if last:
+                    state[i] = "committed"
+                elif step:
+                    did[i].append((*plans[i][step - 1], new, set(got)))
+            except Failed as e:
+                state[i] = got = e.args[0]
+                if got not in ("40001", "40P01", "55P03"):
+                    raise RuntimeError(f"SQLSTATE {got} for {sql}")
+                c[i].q("ROLLBACK")
+            story.append(f"{i}: {sql} {got}")
+        self.count.update(state)
+        left = {int(i): (int(k), int(v)) for i, k, v in c[3].q(f"SELECT id, k, v FROM {self.t}")}
+        for perm in itertools.permutations([i for i in range(3) if state[i] == "committed"]):
+            rows = dict(start)
+            if all(self.model(rows, kind, x, new) in (None, got) for i in perm for kind, x, new, got in did[i]) and rows == left:
+                return None
+        return [f"{name}, {[i for i in range(3) if state[i] == 'committed']} committed, no order gives this"] + story + [f"the table: {sorted(left.items())}"]
+
+    def run(self):
+        c = [Conn(self.a) for _ in range(4)]
+        for x in c:
+            x.q("SET client_min_messages = error; SET lock_timeout = '25ms'; SET enable_seqscan = off")
+        played = collections.Counter()
+
+        def fresh(name):
+            played[name] += 1
+            return played[name] % 50 == 1
+
+        found, trouble, end = None, None, time.time() + self.a.seconds
+        try:
+            while time.time() < end and not found:
+                found = self.play(c, fresh)
+        except Exception as e:
+            trouble = repr(e)
+        n = sum(played.values())
+        print(f"port {self.a.port} seed {self.a.seed} shape orders: {'ANOMALY' if found else 'serializable'}, {n} lists, {dict(self.count)}")
+        for x in found or ():
+            print("  ", x)
+        if trouble:
+            print("  TROUBLE", trouble)
+        if self.a.farm:
+            with open(self.a.farm, "a") as f:
+                if found or trouble:
+                    f.write(json.dumps(dict(bucket="anomaly" if found else "broke", shape="orders", what=found or trouble)) + "\n")
+            print(json.dumps(dict(area="serializable", counts=dict(queries=self.count["committed"], refused=self.count["40001"]))))
+        if not trouble:
+            for i in range(len(ORDERS)):
+                c[3].q(f"DROP TABLE IF EXISTS ord_{os.getpid()}_{self.a.seed}_{i}")
+        return 1 if found else 2 if trouble else 0
 
 
 def main():
@@ -393,12 +541,16 @@ def main():
     p.add_argument("--seed", default="1")
     p.add_argument("--sessions", type=int, default=8)
     p.add_argument("--round", type=float, default=0.25, help="seconds a set of groups is used")
-    p.add_argument("--shape", default="mixed", choices=("mixed", "skew", "batch", "ring", "prepared", "index"))
+    p.add_argument("--shape", default="mixed", choices=SHAPES)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--user", default="postgres")
     p.add_argument("--db", default="postgres")
     p.add_argument("--password", default="pw")
-    sys.exit(Stress(p.parse_args()).run())
+    p.add_argument("--farm")
+    a = p.parse_args()
+    if a.farm:
+        a.shape = random.Random(a.seed).choice(SHAPES)
+    sys.exit((Orders if a.shape == "orders" else Stress)(a).run())
 
 
 main()

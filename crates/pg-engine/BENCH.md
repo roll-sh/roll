@@ -14,6 +14,9 @@ There is no `--mode`; remove saved `roll.engine_mode` settings before restarting
 `SET` and `ALTER SYSTEM SET roll.engine_mode` are rejected. `ALTER SYSTEM RESET
 roll.engine_mode` can remove a stale saved setting on an already running server.
 
+Counting instructions of short statements: with one statement a message, that polling (`IdleRead`) counts as user instructions and varies with the client (+4 % on an
+insert that costs +0.04 %, 2026-12-27). Send some hundred transactions in one message, or don't trust differences under about 5 %.
+
 The efficient/performance comparisons below are historical, including the former
 33 MiB footprint acceptance limit. That limit does not apply to this default; a prior
 measurement of the former performance profile was about 36 MiB with 100 idle sessions.
