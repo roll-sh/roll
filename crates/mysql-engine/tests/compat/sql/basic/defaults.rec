@@ -1,0 +1,143 @@
+>>> 2ad872dc s1 CREATE TABLE d (id INT PRIMARY KEY, a INT DEFAULT 5, b VARCHAR(5) NOT NULL DEFAULT 'q', c INT NOT NU
+  ok 0
+>>> 0221e871 s1 INSERT INTO d (id) VALUES (1)
+  error 1364 HY000 Field 'c' doesn't have a default value
+>>> 31cbe9c7 s1 INSERT INTO d (id, c) VALUES (1, 1)
+  ok 1
+>>> d7a3bfcf s1 INSERT INTO d (id, c, a, b) VALUES (2, DEFAULT, DEFAULT, DEFAULT)
+  error 1364 HY000 Field 'c' doesn't have a default value
+>>> a54acd1d s1 INSERT INTO d (id, c, a, b) VALUES (2, 2, NULL, DEFAULT(b))
+  ok 1
+>>> 46defcc2 s1 INSERT INTO d (id, c, i) VALUES (3, 3, 0)
+  error 3819 HY000 Check constraint 'd_chk_1' is violated.
+>>> 0f9b1129 s1 INSERT INTO d (id, c, g) VALUES (3, 3, 1)
+  error 3105 HY000 The value specified for generated column 'g' in table 'd' is not allowed.
+>>> a884dbc3 s1 INSERT INTO d (id, c, g) VALUES (3, 3, DEFAULT)
+  ok 1
+>>> 39ba5f81 s1 SELECT id, a, b, c, e, LENGTH(f), g, h IS NOT NULL, i, j FROM d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.d
+# a long(11) charset 63 from test.d
+# b var_string(20) charset 255 not_null from test.d
+# c long(11) charset 63 not_null no_default_value from test.d
+# e long(11) charset 63 from test.d
+# LENGTH(f) longlong(10) charset 63 binary
+# g long(11) charset 63 from test.d
+# h IS NOT NULL longlong(1) charset 63 not_null binary
+# i long(11) charset 63 from test.d
+# j long(11) charset 63 from test.d
+  = id | a | b | c | e | LENGTH(f) | g | h IS NOT NULL | i | j
+  1 | 5 | q | 1 | 6 | 36 | 6 | 1 | \N | 8
+  2 | \N | q | 2 | \N | 36 | \N | 1 | \N | 8
+  3 | 5 | q | 3 | 6 | 36 | 6 | 1 | \N | 8
+  rows 3
+>>> b2aed318 s1 SELECT * FROM d ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.d
+# a long(11) charset 63 from test.d
+# b var_string(20) charset 255 not_null from test.d
+# c long(11) charset 63 not_null no_default_value from test.d
+# e long(11) charset 63 from test.d
+# f var_string(160) charset 255 from test.d
+# g long(11) charset 63 from test.d
+# h timestamp(19) charset 63 binary timestamp from test.d
+# i long(11) charset 63 from test.d
+  = id | a | b | c | e | f | g | h | i
+  1 | 5 | q | 1 | 6 | * | 6 | * | \N
+  2 | \N | q | 2 | \N | * | \N | * | \N
+  3 | 5 | q | 3 | 6 | * | 6 | * | \N
+  rows 3
+>>> c78c143c s1 UPDATE d SET a = DEFAULT, c = c + 1, b = c WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 20338f78 s1 SELECT a, b, c, g FROM d WHERE id = 2
+# a long(11) charset 63 from test.d
+# b var_string(20) charset 255 not_null from test.d
+# c long(11) charset 63 not_null no_default_value from test.d
+# g long(11) charset 63 from test.d
+  = a | b | c | g
+  5 | 3 | 3 | 6
+  rows 1
+>>> 58e7e2d4 s1 UPDATE d SET c = NULL
+  error 1048 23000 Column 'c' cannot be null
+>>> 1639f9dd s1 UPDATE d SET i = -1
+  error 3819 HY000 Check constraint 'd_chk_1' is violated.
+>>> 58798a63 s1 UPDATE d SET nope = 1
+  error 1054 42S22 Unknown column 'nope' in 'field list'
+>>> c3ee49b9 s1 INSERT INTO d () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 1b708012 s1 INSERT IGNORE INTO d (id, c) VALUES (4, NULL)
+  ok 1
+  warning 1048 Column 'c' cannot be null
+>>> 1da2516d s1 INSERT IGNORE INTO d (id, c) VALUES ('5x', 'abc'), (1, 1)
+  ok 1 Records: 2  Duplicates: 1  Warnings: 3
+  warning 1265 Data truncated for column 'id' at row 1
+  warning 1366 Incorrect integer value: 'abc' for column 'c' at row 1
+  warning 1062 Duplicate entry '1' for key 'd.PRIMARY'
+>>> 2f7b191f s1 SELECT id, c FROM d WHERE id > 3 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.d
+# c long(11) charset 63 not_null no_default_value from test.d
+  = id | c
+  4 | 0
+  5 | 0
+  rows 2
+>>> da4a1de5 s1 CREATE TABLE bad (a INT DEFAULT 'x')
+  error 1067 42000 Invalid default value for 'a'
+>>> c93813b6 s1 CREATE TABLE bad (a INT NOT NULL DEFAULT NULL)
+  error 1067 42000 Invalid default value for 'a'
+>>> 4e8661b3 s1 CREATE TABLE bad (a TEXT DEFAULT 'x')
+  error 1101 42000 BLOB, TEXT, GEOMETRY or JSON column 'a' can't have a default value
+>>> b3bcc7b8 s1 CREATE TABLE bad (a VARCHAR(70000))
+  error 1074 42000 Column length too big for column 'a' (max = 16383); use BLOB or TEXT instead
+>>> 494d144e s1 CREATE TABLE bad (a VARCHAR)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> a48cef78 s1 CREATE TABLE bad (a DECIMAL(70, 2))
+  error 1426 42000 Too-big precision 70 specified for 'a'. Maximum is 65.
+>>> 69e9c702 s1 CREATE TABLE bad (a DECIMAL(5, 6))
+  error 1427 42000 For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'a').
+>>> 3de967a5 s1 CREATE TABLE bad (a NOPE)
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'NOPE)' at line 1
+>>> 46c2e802 s1 CREATE TABLE bad ()
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
+>>> a5c9d367 s1 CREATE TABLE bad (a INT) ENGINE=NOPE
+  error 1286 42000 Unknown storage engine 'NOPE'
+>>> a5a6e4aa s1 CREATE TABLE bad (a INT, CHECK (nope > 1))
+  error 3820 HY000 Check constraint 'bad_chk_1' refers to non-existing column 'nope'.
+>>> 0d003e46 s1 CREATE TABLE types (a INTEGER(11), b INT(5) ZEROFILL, c REAL, d NUMERIC, e DOUBLE PRECISION, f BOOL,
+  ok 0
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+  warning 1681 The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+  warning 3720 NATIONAL/NCHAR/NVARCHAR implies the character set UTF8MB3, which will be replaced by UTF8MB4 in a future release. Please consider using CHAR(x) CHARACTER SET UTF8MB4 in order to be unambiguous.
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+>>> a218df4a s1 SHOW CREATE TABLE types
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  types | CREATE TABLE `types` (\n  `a` int DEFAULT NULL,\n  `b` int(5) unsigned zerofill DEFAULT NULL,\n  `c` double DEFAULT NULL,\n  `d` decimal(10,0) DEFAULT NULL,\n  `e` double DEFAULT NULL,\n  `f` tinyint(1) DEFAULT NULL,\n  `g` char(1) DEFAULT NULL,\n  `h` varchar(5) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci DEFAULT NULL,\n  `i` mediumtext,\n  `j` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `k` float(10,2) DEFAULT NULL,\n  `l` double DEFAULT NULL,\n  `m` decimal(5,0) DEFAULT NULL,\n  `n` bit(1) DEFAULT NULL,\n  `o` binary(1) DEFAULT NULL,\n  `p` tinytext,\n  `q` varchar(3) DEFAULT NULL,\n  `r` text,\n  `s` mediumblob,\n  `t` mediumblob,\n  `u` datetime(6) DEFAULT NULL,\n  `v` geometry DEFAULT NULL,\n  `w` point NOT NULL /*!80003 SRID 4326 */,\n  UNIQUE KEY `j` (`j`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 33d2fa5b s1 CREATE TEMPORARY TABLE tmp (a INT)
+  ok 0
+>>> 069f8b8c s1 INSERT INTO tmp VALUES (1)
+  ok 1
+>>> e9301bc3 s1 SELECT * FROM tmp
+# a long(11) charset 63 from test.tmp
+  = a
+  1
+  rows 1
+>>> 7d9a78fe s1 SHOW TABLES
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_test
+  d
+  types
+  rows 2
+>>> db21fcd1 s1 CREATE TEMPORARY TABLE d (z INT)
+  ok 0
+>>> f5b08bce s1 SELECT * FROM d
+# z long(11) charset 63 from test.d
+  = z
+  rows 0
+>>> 52703086 s1 DROP TEMPORARY TABLE d
+  ok 0
+>>> e57e7e6c s1 SELECT COUNT(*) FROM d
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  5
+  rows 1

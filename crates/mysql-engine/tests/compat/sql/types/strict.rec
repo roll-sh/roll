@@ -1,0 +1,210 @@
+>>> 948a21dc s1 CREATE TABLE s (ti TINYINT, tu TINYINT UNSIGNED, i INT, b BIGINT UNSIGNED, d DECIMAL(5,2), f FLOAT, 
+  ok 0
+>>> 8a3912ac s1 INSERT INTO s (ti) VALUES (128)
+  error 1264 22003 Out of range value for column 'ti' at row 1
+>>> 66c571ca s1 INSERT INTO s (ti) VALUES (-129)
+  error 1264 22003 Out of range value for column 'ti' at row 1
+>>> 218a54e9 s1 INSERT INTO s (tu) VALUES (-1)
+  error 1264 22003 Out of range value for column 'tu' at row 1
+>>> 33f4302e s1 INSERT INTO s (i) VALUES ('12x')
+  error 1265 01000 Data truncated for column 'i' at row 1
+>>> ec5847a3 s1 INSERT INTO s (i) VALUES ('x')
+  error 1366 HY000 Incorrect integer value: 'x' for column 'i' at row 1
+>>> 87448265 s1 INSERT INTO s (i) VALUES ('')
+  error 1366 HY000 Incorrect integer value: '' for column 'i' at row 1
+>>> 69bed6ab s1 INSERT INTO s (i) VALUES (1.5), ('2.5'), (-1.5), (1e2), (TRUE)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 2ec79057 s1 INSERT INTO s (b) VALUES (18446744073709551615)
+  ok 1
+>>> 4fe9b6e4 s1 INSERT INTO s (b) VALUES (18446744073709551616)
+  error 1264 22003 Out of range value for column 'b' at row 1
+>>> a5d40cd3 s1 INSERT INTO s (d) VALUES (999.994)
+  ok 1
+  note 1265 Data truncated for column 'd' at row 1
+>>> 983317ae s1 INSERT INTO s (d) VALUES (999.995)
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> c4b645f2 s1 INSERT INTO s (d) VALUES (1.005), (-1.005), (1.015)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 3
+  note 1265 Data truncated for column 'd' at row 1
+  note 1265 Data truncated for column 'd' at row 2
+  note 1265 Data truncated for column 'd' at row 3
+>>> 1a9d41aa s1 INSERT INTO s (f, g) VALUES (1.1, 1.1), (1e38, 1e308), (16777217, 0.1)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 20699cc2 s1 INSERT INTO s (f) VALUES (1e39)
+  error 1264 22003 Out of range value for column 'f' at row 1
+>>> d1d00965 s1 INSERT INTO s (c) VALUES ('ab '), ('abc ')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 72d078a7 s1 INSERT INTO s (c) VALUES ('abcd')
+  error 1406 22001 Data too long for column 'c' at row 1
+>>> bc3a9b42 s1 INSERT INTO s (v) VALUES ('ab '), ('abc ')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 2
+>>> 4da37286 s1 INSERT INTO s (v) VALUES ('abcd')
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> dfaac8ea s1 INSERT INTO s (dt) VALUES ('2024-02-29'), (20240301), ('24-3-2'), ('2024-03-03 10:00:00')
+  ok 4 Records: 4  Duplicates: 0  Warnings: 1
+  note 1292 Incorrect date value: '2024-03-03 10:00:00' for column 'dt' at row 4
+>>> 67368920 s1 INSERT INTO s (dt) VALUES ('2023-02-29')
+  error 1292 22007 Incorrect date value: '2023-02-29' for column 'dt' at row 1
+>>> d662da46 s1 INSERT INTO s (dt) VALUES ('0000-00-00')
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'dt' at row 1
+>>> a6caff17 s1 INSERT INTO s (dt) VALUES ('soon')
+  error 1292 22007 Incorrect date value: 'soon' for column 'dt' at row 1
+>>> eca094f6 s1 INSERT INTO s (ts) VALUES ('2024-01-01 10:20:30.4567'), ('2024-01-01T10:20:30Z')
+  error 1292 22007 Incorrect datetime value: '2024-01-01T10:20:30Z' for column 'ts' at row 2
+>>> 2befd31c s1 INSERT INTO s (ts) VALUES ('2024-01-01 25:00:00')
+  error 1292 22007 Incorrect datetime value: '2024-01-01 25:00:00' for column 'ts' at row 1
+>>> d03623ed s1 INSERT INTO s (t) VALUES ('10:20'), (102030), ('-838:59:59'), ('1 10:00:00'), ('20')
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> dbbb878c s1 INSERT INTO s (t) VALUES ('839:00:00')
+  error 1292 22007 Incorrect time value: '839:00:00' for column 't' at row 1
+>>> 9bf73edb s1 INSERT INTO s (y) VALUES (2024), (70), (69), ('0'), (0)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> a6f1d36d s1 INSERT INTO s (y) VALUES (1900)
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 2bc24902 s1 INSERT INTO s (e) VALUES ('a'), (2), ('B')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d7f286e6 s1 INSERT INTO s (e) VALUES ('c')
+  error 1265 01000 Data truncated for column 'e' at row 1
+>>> 9f07793c s1 INSERT INTO s (st) VALUES ('z,x'), (5), ('')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 300c0802 s1 INSERT INTO s (st) VALUES ('w')
+  error 1265 01000 Data truncated for column 'st' at row 1
+>>> cca6959e s1 INSERT INTO s (bi) VALUES (b'101'), (15)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cdab8c1c s1 INSERT INTO s (bi) VALUES (16)
+  error 1406 22001 Data too long for column 'bi' at row 1
+>>> 50a95784 s1 INSERT INTO s (bn) VALUES ('a'), (x'ff00')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9328a5d0 s1 INSERT INTO s (j) VALUES ('{"b": 1, "a": [1, 2.50, null, true]}'), ('"x"'), ('null')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5e17de5a s1 INSERT INTO s (j) VALUES ('{bad')
+  error 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column 's.j'.
+>>> b77c307f s1 SELECT ti, tu, i, b, d, f, g FROM s WHERE COALESCE(i, b, d, f, g) IS NOT NULL ORDER BY i, b, d, g
+# ti tiny(4) charset 63 from test.s
+# tu tiny(3) charset 63 unsigned from test.s
+# i long(11) charset 63 from test.s
+# b longlong(20) charset 63 unsigned from test.s
+# d newdecimal(7,2) charset 63 from test.s
+# f float(12,31) charset 63 from test.s
+# g double(22,31) charset 63 from test.s
+  = ti | tu | i | b | d | f | g
+  \N | \N | \N | \N | \N | 16777200 | 0.1
+  \N | \N | \N | \N | \N | 1.1 | 1.1
+  \N | \N | \N | \N | \N | 1e38 | 1e308
+  \N | \N | \N | \N | -1.01 | \N | \N
+  \N | \N | \N | \N | 1.01 | \N | \N
+  \N | \N | \N | \N | 1.02 | \N | \N
+  \N | \N | \N | \N | 999.99 | \N | \N
+  \N | \N | \N | 18446744073709551615 | \N | \N | \N
+  \N | \N | -2 | \N | \N | \N | \N
+  \N | \N | 1 | \N | \N | \N | \N
+  \N | \N | 2 | \N | \N | \N | \N
+  \N | \N | 3 | \N | \N | \N | \N
+  \N | \N | 100 | \N | \N | \N | \N
+  rows 13
+>>> 84925a34 s1 SELECT CONCAT('[', c, ']'), CONCAT('[', v, ']'), LENGTH(c), LENGTH(v) FROM s WHERE c IS NOT NULL OR 
+# CONCAT('[', c, ']') var_string(20,31) charset 255
+# CONCAT('[', v, ']') var_string(20,31) charset 255
+# LENGTH(c) longlong(10) charset 63 binary
+# LENGTH(v) longlong(10) charset 63 binary
+  = CONCAT('[', c, ']') | CONCAT('[', v, ']') | LENGTH(c) | LENGTH(v)
+  [ab] | \N | 2 | \N
+  [abc] | \N | 3 | \N
+  \N | [ab ] | \N | 3
+  \N | [abc] | \N | 3
+  rows 4
+>>> e05d66dc s1 SELECT dt, ts, t, y FROM s WHERE COALESCE(dt, ts, t, y) IS NOT NULL
+# dt date(10) charset 63 binary from test.s
+# ts datetime(23,3) charset 63 binary from test.s
+# t time(10) charset 63 binary from test.s
+# y year(4) charset 63 unsigned zerofill from test.s
+  = dt | ts | t | y
+  2024-02-29 | \N | \N | \N
+  2024-03-01 | \N | \N | \N
+  2024-03-02 | \N | \N | \N
+  2024-03-03 | \N | \N | \N
+  \N | \N | -838:59:59 | \N
+  \N | \N | 00:00:20 | \N
+  \N | \N | 10:20:00 | \N
+  \N | \N | 10:20:30 | \N
+  \N | \N | 34:00:00 | \N
+  \N | \N | \N | 0000
+  \N | \N | \N | 1970
+  \N | \N | \N | 2000
+  \N | \N | \N | 2024
+  \N | \N | \N | 2069
+  rows 14
+>>> 504b4798 s1 SELECT e, e + 0, st, st + 0, bi, bi + 0, HEX(bn), j FROM s WHERE COALESCE(e, st, bi, bn, j) IS NOT N
+# e string(4) charset 255 enum from test.s
+# e + 0 double(23,31) charset 63 binary
+# st string(20) charset 255 set from test.s
+# st + 0 double(23,31) charset 63 binary
+# bi bit(4) charset 63 unsigned from test.s
+# bi + 0 longlong(5) charset 63 unsigned binary
+# HEX(bn) var_string(24,31) charset 255
+# j json(4294967295) charset 63 blob binary from test.s
+  = e | e + 0 | st | st + 0 | bi | bi + 0 | HEX(bn) | j
+  \N | \N |  | 0 | \N | \N | \N | \N
+  \N | \N | \N | \N | 0x05 | 5 | \N | \N
+  \N | \N | \N | \N | 0x0f | 15 | \N | \N
+  \N | \N | \N | \N | \N | \N | 610000 | \N
+  \N | \N | \N | \N | \N | \N | FF0000 | \N
+  \N | \N | \N | \N | \N | \N | \N | "x"
+  \N | \N | \N | \N | \N | \N | \N | null
+  \N | \N | \N | \N | \N | \N | \N | {"a": [1, 2.5, null, true], "b": 1}
+  \N | \N | x,z | 5 | \N | \N | \N | \N
+  \N | \N | x,z | 5 | \N | \N | \N | \N
+  a | 1 | \N | \N | \N | \N | \N | \N
+  b | 2 | \N | \N | \N | \N | \N | \N
+  b | 2 | \N | \N | \N | \N | \N | \N
+  rows 13
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> e5b7ca7b s1 TRUNCATE s
+  ok 0
+>>> 0d14768a s1 INSERT INTO s (ti, tu, i, b, d) VALUES (128, -1, '12x', -5, 1000)
+  ok 1
+  warning 1264 Out of range value for column 'ti' at row 1
+  warning 1264 Out of range value for column 'tu' at row 1
+  warning 1265 Data truncated for column 'i' at row 1
+  warning 1264 Out of range value for column 'b' at row 1
+  warning 1264 Out of range value for column 'd' at row 1
+>>> 761a24e4 s1 INSERT INTO s (c, v, dt, ts, t, y, e, st) VALUES ('abcd', 'abcd', '2023-02-29', 'soon', '839:00:00',
+  ok 1
+  warning 1265 Data truncated for column 'c' at row 1
+  warning 1265 Data truncated for column 'v' at row 1
+  warning 1264 Out of range value for column 'dt' at row 1
+  warning 1265 Data truncated for column 'ts' at row 1
+  warning 1264 Out of range value for column 't' at row 1
+  warning 1264 Out of range value for column 'y' at row 1
+  warning 1265 Data truncated for column 'e' at row 1
+  warning 1265 Data truncated for column 'st' at row 1
+>>> f51c20d3 s1 INSERT INTO s (dt, ts) VALUES ('0000-00-00', '2024-00-00 00:00:00')
+  ok 1
+>>> 63f8d9df s1 SELECT * FROM s
+# ti tiny(4) charset 63 from test.s
+# tu tiny(3) charset 63 unsigned from test.s
+# i long(11) charset 63 from test.s
+# b longlong(20) charset 63 unsigned from test.s
+# d newdecimal(7,2) charset 63 from test.s
+# f float(12,31) charset 63 from test.s
+# g double(22,31) charset 63 from test.s
+# c string(12) charset 255 from test.s
+# v var_string(12) charset 255 from test.s
+# dt date(10) charset 63 binary from test.s
+# ts datetime(23,3) charset 63 binary from test.s
+# t time(10) charset 63 binary from test.s
+# y year(4) charset 63 unsigned zerofill from test.s
+# e string(4) charset 255 enum from test.s
+# st string(20) charset 255 set from test.s
+# bi bit(4) charset 63 unsigned from test.s
+# bn string(3) charset 63 binary from test.s
+# j json(4294967295) charset 63 blob binary from test.s
+  = ti | tu | i | b | d | f | g | c | v | dt | ts | t | y | e | st | bi | bn | j
+  127 | 0 | 12 | 0 | 999.99 | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N | \N
+  \N | \N | \N | \N | \N | \N | \N | \N | \N | 0000-00-00 | 2024-00-00 00:00:00.000 | \N | \N | \N | \N | \N | \N | \N
+  \N | \N | \N | \N | \N | \N | \N | abc | abc | 0000-00-00 | 0000-00-00 00:00:00.000 | 838:59:59 | 0000 |  | x | \N | \N | \N
+  rows 3
+>>> 5f17dfed s1 INSERT INTO s (j) VALUES ('{bad')
+  error 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column 's.j'.

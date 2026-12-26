@@ -6158,6 +6158,7 @@ dependencies = [
  "kv-store",
  "mysql-parser",
  "mysql-types",
+ "mysql_async",
  "serde",
  "serde_json",
  "tokio",

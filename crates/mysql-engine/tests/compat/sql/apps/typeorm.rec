@@ -1,0 +1,628 @@
+>>> 936bcf91 s1 CREATE DATABASE `typeorm`
+  ok 1
+>>> 0a5e2a0b s1 USE `typeorm`
+  ok 0
+>>> 72edf2ad s1 SELECT version() as version
+# version var_string(24,31) charset 255 not_null
+  = version
+  8.4.13
+  rows 1
+>>> 4d9860b0 s1 START TRANSACTION
+  ok 0
+>>> e1871ad6 s1 SELECT DATABASE() AS `db_name`
+# db_name var_string(256,31) charset 255
+  = db_name
+  typeorm
+  rows 1
+>>> 529eb9ff s1 SELECT `TABLE_SCHEMA`, `TABLE_NAME`, `TABLE_COMMENT` FROM `INFORMATION_SCHEMA`.`TABLES` WHERE `TABLE
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary
+# TABLE_NAME var_string(256) charset 255 not_null binary
+# TABLE_COMMENT blob(24576) charset 255 blob
+  = TABLE_SCHEMA | TABLE_NAME | TABLE_COMMENT
+  rows 0
+>>> 4d79afaf s1 SELECT * FROM `INFORMATION_SCHEMA`.`COLUMNS` WHERE `TABLE_SCHEMA` = 'typeorm' AND `TABLE_NAME` = 'ty
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256,31) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_DEFAULT blob(262140) charset 255 blob binary
+# IS_NULLABLE var_string(12,31) charset 255 not_null
+# DATA_TYPE long_blob(201326580,31) charset 255 binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 binary
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63 binary
+# NUMERIC_PRECISION long(10) charset 63 unsigned binary
+# NUMERIC_SCALE long(10) charset 63 unsigned binary
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256,31) charset 255
+# COLLATION_NAME var_string(256,31) charset 255
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# COLUMN_KEY string(12) charset 255 not_null binary enum no_default_value
+# EXTRA var_string(1024,31) charset 255
+# PRIVILEGES var_string(616,31) charset 255
+# COLUMN_COMMENT var_string(8192,31) charset 255 not_null binary
+# GENERATION_EXPRESSION blob(4294967295,31) charset 255 not_null binary
+# SRS_ID long(10) charset 63 multiple_key unsigned
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
+  rows 0
+>>> 48c9c2b4 s1 CREATE TABLE `user` (`id` int NOT NULL AUTO_INCREMENT, `email` varchar(190) NOT NULL, `name` varchar
+  ok 0
+>>> 84f02afc s1 CREATE TABLE `photo` (`id` bigint NOT NULL AUTO_INCREMENT, `url` text NOT NULL, `ok` tinyint NOT NUL
+  ok 0
+>>> f290eb7a s1 CREATE TABLE `group` (`id` varchar(36) NOT NULL, `title` varchar(50) NOT NULL COMMENT 'what it is ca
+  ok 0
+>>> 36e0e134 s1 CREATE TABLE `user_groups_group` (`userId` int NOT NULL, `groupId` varchar(36) NOT NULL, INDEX `IDX_
+  ok 0
+>>> 627b8a7f s1 ALTER TABLE `photo` ADD CONSTRAINT `FK_4494006ff358f754d07df5ccc87` FOREIGN KEY (`userId`) REFERENCE
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9b56d3bd s1 ALTER TABLE `user_groups_group` ADD CONSTRAINT `FK_84ff6a520aee2bf2512c01cf462` FOREIGN KEY (`userId
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> d88a55e6 s1 ALTER TABLE `user_groups_group` ADD CONSTRAINT `FK_8abdfe8f9d78a4f5e821dbf6203` FOREIGN KEY (`groupI
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> 56ec9e5d s1 
+  left
+>>> f5e176f6 s2 USE `typeorm`
+  ok 0
+>>> 689abbe8 s2 SELECT version() as version
+# version var_string(24,31) charset 255 not_null
+  = version
+  8.4.13
+  rows 1
+>>> e41a67e9 s2 START TRANSACTION
+  ok 0
+>>> 1eb38611 s2 SELECT DATABASE() AS `db_name`
+# db_name var_string(256,31) charset 255
+  = db_name
+  typeorm
+  rows 1
+>>> cfa6ad84 s2 SELECT `TABLE_SCHEMA`, `TABLE_NAME`, `TABLE_COMMENT` FROM `INFORMATION_SCHEMA`.`TABLES` WHERE `TABLE
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary
+# TABLE_NAME var_string(256) charset 255 not_null binary
+# TABLE_COMMENT blob(24576) charset 255 blob
+  = TABLE_SCHEMA | TABLE_NAME | TABLE_COMMENT
+  typeorm | group | 
+  typeorm | photo | 
+  typeorm | user | 
+  typeorm | user_groups_group | 
+  rows 4
+>>> 7b885218 s2 SELECT * FROM `INFORMATION_SCHEMA`.`COLUMNS` WHERE `TABLE_SCHEMA` = 'typeorm' AND `TABLE_NAME` = 'us
+# TABLE_CATALOG var_string(256) charset 255 not_null binary
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary
+# TABLE_NAME var_string(256) charset 255 not_null binary
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned
+# COLUMN_DEFAULT blob(786420) charset 255 blob binary
+# IS_NULLABLE var_string(12) charset 255 not_null
+# DATA_TYPE blob(201326580) charset 255 blob binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63
+# NUMERIC_PRECISION long(10) charset 63 unsigned
+# NUMERIC_SCALE long(10) charset 63 unsigned
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256) charset 255
+# COLLATION_NAME var_string(256) charset 255
+# COLUMN_TYPE blob(201326580) charset 255 not_null blob binary
+# COLUMN_KEY var_string(12) charset 255 not_null binary
+# EXTRA var_string(1024) charset 255
+# PRIVILEGES var_string(616) charset 255
+# COLUMN_COMMENT blob(24576) charset 255 not_null blob binary
+# GENERATION_EXPRESSION blob(4294967295) charset 255 not_null blob binary
+# SRS_ID long(10) charset 63 unsigned
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
+  def | typeorm | group | id | 1 | \N | NO | varchar | 36 | 144 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(36) | PRI |  | select,insert,update,references |  |  | \N
+  def | typeorm | group | title | 2 | \N | NO | varchar | 50 | 200 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(50) |  |  | select,insert,update,references | what it is called |  | \N
+  def | typeorm | photo | id | 1 | \N | NO | bigint | \N | \N | 19 | 0 | \N | \N | \N | bigint | PRI | auto_increment | select,insert,update,references |  |  | \N
+  def | typeorm | photo | ok | 3 | 1 | NO | tinyint | \N | \N | 3 | 0 | \N | \N | \N | tinyint |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | photo | url | 2 | \N | NO | text | 65535 | 65535 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | text |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | photo | userId | 5 | \N | YES | int | \N | \N | 10 | 0 | \N | \N | \N | int | MUL |  | select,insert,update,references |  |  | \N
+  def | typeorm | photo | views | 4 | 0 | NO | int | \N | \N | 10 | 0 | \N | \N | \N | int | MUL |  | select,insert,update,references |  |  | \N
+  def | typeorm | user | age | 4 | 0 | NO | tinyint | \N | \N | 3 | 0 | \N | \N | \N | tinyint unsigned |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | user | balance | 5 | 0.0000 | NO | decimal | \N | \N | 12 | 4 | \N | \N | \N | decimal(12,4) |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | user | createdAt | 10 | CURRENT_TIMESTAMP(6) | NO | datetime | \N | \N | \N | \N | 6 | \N | \N | datetime(6) |  | DEFAULT_GENERATED | select,insert,update,references |  |  | \N
+  def | typeorm | user | deletedAt | 12 | \N | YES | datetime | \N | \N | \N | \N | 6 | \N | \N | datetime(6) |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | user | email | 2 | \N | NO | varchar | 190 | 760 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(190) | UNI |  | select,insert,update,references |  |  | \N
+  def | typeorm | user | id | 1 | \N | NO | int | \N | \N | 10 | 0 | \N | \N | \N | int | PRI | auto_increment | select,insert,update,references |  |  | \N
+  def | typeorm | user | kind | 6 | a | NO | enum | 1 | 4 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | enum('a','b') |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | user | name | 3 | \N | YES | varchar | 255 | 1020 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(255) |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | user | prefs | 7 | \N | YES | json | \N | \N | \N | \N | \N | \N | \N | json |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | user | tags | 8 | \N | YES | text | 65535 | 65535 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | text |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | user | uid | 9 | \N | NO | varchar | 36 | 144 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(36) |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | user | updatedAt | 11 | CURRENT_TIMESTAMP(6) | NO | datetime | \N | \N | \N | \N | 6 | \N | \N | datetime(6) |  | DEFAULT_GENERATED on update CURRENT_TIMESTAMP(6) | select,insert,update,references |  |  | \N
+  def | typeorm | user | version | 13 | \N | NO | int | \N | \N | 10 | 0 | \N | \N | \N | int |  |  | select,insert,update,references |  |  | \N
+  def | typeorm | user_groups_group | groupId | 2 | \N | NO | varchar | 36 | 144 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | varchar(36) | PRI |  | select,insert,update,references |  |  | \N
+  def | typeorm | user_groups_group | userId | 1 | \N | NO | int | \N | \N | 10 | 0 | \N | \N | \N | int | PRI |  | select,insert,update,references |  |  | \N
+  rows 22
+>>> aee524ef s2 SELECT * FROM (SELECT * FROM `INFORMATION_SCHEMA`.`KEY_COLUMN_USAGE` `kcu` WHERE `kcu`.`TABLE_SCHEMA
+# CONSTRAINT_CATALOG var_string(256) charset 255 not_null binary
+# CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary
+# CONSTRAINT_NAME var_string(256) charset 255
+# TABLE_CATALOG var_string(256) charset 255 not_null binary
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary
+# TABLE_NAME var_string(256) charset 255 not_null binary
+# COLUMN_NAME var_string(256) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned
+# POSITION_IN_UNIQUE_CONSTRAINT long(10) charset 63 unsigned
+# REFERENCED_TABLE_SCHEMA var_string(256) charset 255 binary
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+  = CONSTRAINT_CATALOG | CONSTRAINT_SCHEMA | CONSTRAINT_NAME | TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | POSITION_IN_UNIQUE_CONSTRAINT | REFERENCED_TABLE_SCHEMA | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME
+  def | typeorm | PRIMARY | def | typeorm | group | id | 1 | \N | \N | \N | \N
+  def | typeorm | PRIMARY | def | typeorm | photo | id | 1 | \N | \N | \N | \N
+  def | typeorm | PRIMARY | def | typeorm | user | id | 1 | \N | \N | \N | \N
+  def | typeorm | PRIMARY | def | typeorm | user_groups_group | groupId | 2 | \N | \N | \N | \N
+  def | typeorm | PRIMARY | def | typeorm | user_groups_group | userId | 1 | \N | \N | \N | \N
+  rows 5
+>>> 97e4eb3c s2 SELECT `SCHEMA_NAME`, `DEFAULT_CHARACTER_SET_NAME` as `CHARSET`, `DEFAULT_COLLATION_NAME` AS `COLLAT
+# SCHEMA_NAME var_string(256) charset 255 not_null binary no_default_value
+# CHARSET var_string(256) charset 255 not_null unique_key no_default_value
+# COLLATION var_string(256) charset 255 not_null unique_key no_default_value
+  = SCHEMA_NAME | CHARSET | COLLATION
+  information_schema | utf8mb3 | utf8mb3_general_ci
+  mysql | utf8mb4 | utf8mb4_0900_ai_ci
+  performance_schema | utf8mb4 | utf8mb4_0900_ai_ci
+  sys | utf8mb4 | utf8mb4_0900_ai_ci
+  test | utf8mb4 | utf8mb4_0900_ai_ci
+  typeorm | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 6
+>>> 277730fd s2 SELECT `s`.* FROM (SELECT * FROM `INFORMATION_SCHEMA`.`STATISTICS` WHERE `TABLE_SCHEMA` = 'typeorm' 
+# TABLE_CATALOG var_string(256) charset 255 not_null binary
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary
+# TABLE_NAME var_string(256) charset 255 not_null binary
+# NON_UNIQUE longlong(2) charset 63 not_null
+# INDEX_SCHEMA var_string(256) charset 255 not_null binary
+# INDEX_NAME var_string(256) charset 255
+# SEQ_IN_INDEX long(10) charset 63 not_null unsigned
+# COLUMN_NAME var_string(256) charset 255
+# COLLATION var_string(4) charset 255
+# CARDINALITY longlong(21) charset 63
+# SUB_PART longlong(21) charset 63
+# PACKED var_string(0) charset 63 binary
+# NULLABLE var_string(12) charset 255 not_null
+# INDEX_TYPE var_string(44) charset 255 not_null binary
+# COMMENT var_string(32) charset 255 not_null
+# INDEX_COMMENT blob(24576) charset 255 not_null blob binary
+# IS_VISIBLE var_string(12) charset 255 not_null
+# EXPRESSION blob(4294967295) charset 255 blob binary
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | NON_UNIQUE | INDEX_SCHEMA | INDEX_NAME | SEQ_IN_INDEX | COLUMN_NAME | COLLATION | CARDINALITY | SUB_PART | PACKED | NULLABLE | INDEX_TYPE | COMMENT | INDEX_COMMENT | IS_VISIBLE | EXPRESSION
+  def | typeorm | photo | 1 | typeorm | IDX_views | 1 | views | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  def | typeorm | photo | 1 | typeorm | IDX_views | 2 | ok | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  def | typeorm | user | 0 | typeorm | IDX_e12875dfb3b1d92d7d7c5377e2 | 1 | email | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  def | typeorm | user_groups_group | 1 | typeorm | IDX_84ff6a520aee2bf2512c01cf46 | 1 | userId | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  def | typeorm | user_groups_group | 1 | typeorm | IDX_8abdfe8f9d78a4f5e821dbf620 | 1 | groupId | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 5
+>>> 1827d775 s2 SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary
+# TABLE_NAME var_string(256) charset 255 not_null binary
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256) charset 255
+# REFERENCED_TABLE_SCHEMA var_string(256) charset 255 binary
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+# ON_DELETE var_string(44) charset 255 not_null binary
+# ON_UPDATE var_string(44) charset 255 not_null binary
+  = TABLE_SCHEMA | TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME | REFERENCED_TABLE_SCHEMA | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME | ON_DELETE | ON_UPDATE
+  typeorm | photo | FK_4494006ff358f754d07df5ccc87 | userId | typeorm | user | id | CASCADE | NO ACTION
+  typeorm | user_groups_group | FK_84ff6a520aee2bf2512c01cf462 | userId | typeorm | user | id | CASCADE | CASCADE
+  typeorm | user_groups_group | FK_8abdfe8f9d78a4f5e821dbf6203 | groupId | typeorm | group | id | CASCADE | CASCADE
+  rows 3
+>>> 87aacab6 s2 SELECT * FROM `INFORMATION_SCHEMA`.`COLUMNS` WHERE `TABLE_SCHEMA` = 'typeorm' AND `TABLE_NAME` = 'ty
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256,31) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned no_default_value
+# COLUMN_DEFAULT blob(262140) charset 255 blob binary
+# IS_NULLABLE var_string(12,31) charset 255 not_null
+# DATA_TYPE long_blob(201326580,31) charset 255 binary
+# CHARACTER_MAXIMUM_LENGTH longlong(21) charset 63 binary
+# CHARACTER_OCTET_LENGTH longlong(21) charset 63 binary
+# NUMERIC_PRECISION long(10) charset 63 unsigned binary
+# NUMERIC_SCALE long(10) charset 63 unsigned binary
+# DATETIME_PRECISION long(10) charset 63 unsigned
+# CHARACTER_SET_NAME var_string(256,31) charset 255
+# COLLATION_NAME var_string(256,31) charset 255
+# COLUMN_TYPE blob(67108860) charset 255 not_null blob binary no_default_value
+# COLUMN_KEY string(12) charset 255 not_null binary enum no_default_value
+# EXTRA var_string(1024,31) charset 255
+# PRIVILEGES var_string(616,31) charset 255
+# COLUMN_COMMENT var_string(8192,31) charset 255 not_null binary
+# GENERATION_EXPRESSION blob(4294967295,31) charset 255 not_null binary
+# SRS_ID long(10) charset 63 multiple_key unsigned
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
+  rows 0
+>>> 80f318b6 s2 COMMIT
+  ok 0
+>>> 1cc54328 s2 CREATE TABLE `migrations` (`id` int NOT NULL AUTO_INCREMENT, `timestamp` bigint NOT NULL, `name` var
+  ok 0
+>>> 4ea6da20 s2 SELECT * FROM `typeorm`.`migrations` `migrations` ORDER BY `id` DESC
+# id long(11) charset 63 not_null pri_key auto_increment part_key from typeorm.migrations
+# timestamp longlong(20) charset 63 not_null no_default_value from typeorm.migrations
+# name var_string(1020) charset 255 not_null no_default_value from typeorm.migrations
+  = id | timestamp | name
+  rows 0
+>>> e31a6656 s2 START TRANSACTION
+  ok 0
+>>> d08a44cb s2 SELECT `TABLE_SCHEMA`, `TABLE_NAME`, `TABLE_COMMENT` FROM `INFORMATION_SCHEMA`.`TABLES` WHERE `TABLE
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# TABLE_COMMENT var_string(8192,31) charset 255
+  = TABLE_SCHEMA | TABLE_NAME | TABLE_COMMENT
+  typeorm | user | 
+  rows 1
+>>> 9745c03e s2 SELECT * FROM (SELECT * FROM `INFORMATION_SCHEMA`.`KEY_COLUMN_USAGE` `kcu` WHERE `kcu`.`TABLE_SCHEMA
+# CONSTRAINT_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# CONSTRAINT_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# COLUMN_NAME var_string(256,31) charset 255
+# ORDINAL_POSITION long(10) charset 63 not_null unsigned
+# POSITION_IN_UNIQUE_CONSTRAINT long(10) charset 63 unsigned
+# REFERENCED_TABLE_SCHEMA var_string(256) charset 255 binary
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+  = CONSTRAINT_CATALOG | CONSTRAINT_SCHEMA | CONSTRAINT_NAME | TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | POSITION_IN_UNIQUE_CONSTRAINT | REFERENCED_TABLE_SCHEMA | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME
+  def | typeorm | PRIMARY | def | typeorm | user | id | 1 | \N | \N | \N | \N
+  rows 1
+>>> 98e4eccf s2 SELECT `SCHEMA_NAME`, `DEFAULT_CHARACTER_SET_NAME` as `CHARSET`, `DEFAULT_COLLATION_NAME` AS `COLLAT
+# SCHEMA_NAME var_string(256) charset 255 not_null binary no_default_value
+# CHARSET var_string(256) charset 255 not_null unique_key no_default_value
+# COLLATION var_string(256) charset 255 not_null unique_key no_default_value
+  = SCHEMA_NAME | CHARSET | COLLATION
+  information_schema | utf8mb3 | utf8mb3_general_ci
+  mysql | utf8mb4 | utf8mb4_0900_ai_ci
+  performance_schema | utf8mb4 | utf8mb4_0900_ai_ci
+  sys | utf8mb4 | utf8mb4_0900_ai_ci
+  test | utf8mb4 | utf8mb4_0900_ai_ci
+  typeorm | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 6
+>>> f3d50095 s2 SELECT `s`.* FROM (SELECT * FROM `INFORMATION_SCHEMA`.`STATISTICS` WHERE `TABLE_SCHEMA` = 'typeorm' 
+# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# NON_UNIQUE longlong(2) charset 63 not_null binary
+# INDEX_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# INDEX_NAME var_string(256,31) charset 255
+# SEQ_IN_INDEX long(10) charset 63 not_null pri_key unsigned no_default_value
+# COLUMN_NAME var_string(256,31) charset 255
+# COLLATION var_string(4,31) charset 255
+# CARDINALITY longlong(21) charset 63 binary
+# SUB_PART longlong(21) charset 63 binary
+# PACKED null(0) binary
+# NULLABLE var_string(12,31) charset 255 not_null
+# INDEX_TYPE var_string(44,31) charset 255 not_null binary
+# COMMENT var_string(32,31) charset 255 not_null
+# INDEX_COMMENT var_string(8192) charset 255 not_null binary no_default_value
+# IS_VISIBLE var_string(12,31) charset 255 not_null
+# EXPRESSION blob(4294967295,31) charset 255 binary
+  = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | NON_UNIQUE | INDEX_SCHEMA | INDEX_NAME | SEQ_IN_INDEX | COLUMN_NAME | COLLATION | CARDINALITY | SUB_PART | PACKED | NULLABLE | INDEX_TYPE | COMMENT | INDEX_COMMENT | IS_VISIBLE | EXPRESSION
+  def | typeorm | user | 0 | typeorm | IDX_e12875dfb3b1d92d7d7c5377e2 | 1 | email | A | 0 | \N | \N |  | BTREE |  |  | YES | \N
+  rows 1
+>>> 993de9b1 s2 SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`
+# TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
+# TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
+# CONSTRAINT_NAME var_string(256) charset 255
+# COLUMN_NAME var_string(256,31) charset 255
+# REFERENCED_TABLE_SCHEMA var_string(256) charset 255 binary
+# REFERENCED_TABLE_NAME var_string(256) charset 255 binary
+# REFERENCED_COLUMN_NAME var_string(256) charset 255
+# ON_DELETE string(44) charset 255 not_null binary enum no_default_value
+# ON_UPDATE string(44) charset 255 not_null binary enum no_default_value
+  = TABLE_SCHEMA | TABLE_NAME | CONSTRAINT_NAME | COLUMN_NAME | REFERENCED_TABLE_SCHEMA | REFERENCED_TABLE_NAME | REFERENCED_COLUMN_NAME | ON_DELETE | ON_UPDATE
+  rows 0
+>>> 3872c023 s2 ALTER TABLE `user` ADD `nick` varchar(20) NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 21452de2 s2 CREATE INDEX `IDX_nick` ON `user` (`nick`)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b00c619e s2 ALTER TABLE `user` CHANGE `nick` `nickname` varchar(20) NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b0cd5fe3 s2 ALTER TABLE `user` CHANGE `nickname` `nickname` varchar(20) NOT NULL DEFAULT 'none'
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 280d3241 s2 ALTER TABLE `user` DROP COLUMN `nickname`
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ca740178 s2 INSERT INTO `typeorm`.`migrations`(`timestamp`, `name`) VALUES (1700000000000, 'First1700000000000')
+  ok 1 id 1
+>>> 81f31a49 s2 COMMIT
+  ok 0
+>>> e21a64c3 s2 START TRANSACTION
+  ok 0
+>>> 74dc8bdb s2 INSERT INTO `user`(`id`, `email`, `name`, `age`, `balance`, `kind`, `prefs`, `tags`, `uid`, `created
+  ok 1 id 1
+>>> c818f9c9 s2 SELECT `User`.`id` AS `User_id`, `User`.`age` AS `User_age`, `User`.`balance` AS `User_balance`, `Us
+# User_id long(11) charset 63 not_null pri_key auto_increment part_key from typeorm.User (user.id)
+# User_age tiny(3) charset 63 not_null unsigned from typeorm.User (user.age)
+# User_balance newdecimal(14,4) charset 63 not_null from typeorm.User (user.balance)
+# User_kind string(4) charset 255 not_null enum from typeorm.User (user.kind)
+# User_createdAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.createdAt)
+# User_updatedAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.updatedAt)
+# User_deletedAt datetime(26,6) charset 63 binary from typeorm.User (user.deletedAt)
+# User_version long(11) charset 63 not_null no_default_value from typeorm.User (user.version)
+  = User_id | User_age | User_balance | User_kind | User_createdAt | User_updatedAt | User_deletedAt | User_version
+  1 | 0 | 0.0000 | a | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.500000 | \N | 1
+  rows 1
+>>> d768bbdb s2 INSERT INTO `photo`(`id`, `url`, `ok`, `views`, `userId`) VALUES (DEFAULT, 'p1', DEFAULT, DEFAULT, 1
+  ok 1 id 1
+>>> 58c4db90 s2 SELECT `Photo`.`id` AS `Photo_id`, `Photo`.`ok` AS `Photo_ok`, `Photo`.`views` AS `Photo_views` FROM
+# Photo_id longlong(20) charset 63 not_null pri_key auto_increment part_key from typeorm.Photo (photo.id)
+# Photo_ok tiny(4) charset 63 not_null part_key from typeorm.Photo (photo.ok)
+# Photo_views long(11) charset 63 not_null multiple_key part_key from typeorm.Photo (photo.views)
+  = Photo_id | Photo_ok | Photo_views
+  1 | 1 | 0
+  rows 1
+>>> 57e87824 s2 INSERT INTO `photo`(`id`, `url`, `ok`, `views`, `userId`) VALUES (DEFAULT, 'p2', DEFAULT, 3, 1)
+  ok 1 id 2
+>>> 5e92510f s2 SELECT `Photo`.`id` AS `Photo_id`, `Photo`.`ok` AS `Photo_ok`, `Photo`.`views` AS `Photo_views` FROM
+# Photo_id longlong(20) charset 63 not_null pri_key auto_increment part_key from typeorm.Photo (photo.id)
+# Photo_ok tiny(4) charset 63 not_null part_key from typeorm.Photo (photo.ok)
+# Photo_views long(11) charset 63 not_null multiple_key part_key from typeorm.Photo (photo.views)
+  = Photo_id | Photo_ok | Photo_views
+  2 | 1 | 3
+  rows 1
+>>> 06113d73 s2 INSERT INTO `group`(`id`, `title`) VALUES ('73d6162e-f7fd-449e-bf82-f6a7c11ef00f', 'g1')
+  ok 1
+>>> bc8d3330 s2 INSERT INTO `group`(`id`, `title`) VALUES ('4504171b-b885-4601-a7cd-5604a1aef8c0', 'g2')
+  ok 1
+>>> afa66dbd s2 INSERT INTO `user_groups_group`(`userId`, `groupId`) VALUES (1, '73d6162e-f7fd-449e-bf82-f6a7c11ef00
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 7ef31590 s2 COMMIT
+  ok 0
+>>> e11a6330 s2 START TRANSACTION
+  ok 0
+>>> 8b7841c4 s2 INSERT INTO `user`(`id`, `email`, `name`, `age`, `balance`, `kind`, `prefs`, `tags`, `uid`, `created
+  ok 1 id 2
+>>> 29bf19ae s2 SELECT `User`.`id` AS `User_id`, `User`.`age` AS `User_age`, `User`.`balance` AS `User_balance`, `Us
+# User_id long(11) charset 63 not_null pri_key auto_increment part_key from typeorm.User (user.id)
+# User_age tiny(3) charset 63 not_null unsigned from typeorm.User (user.age)
+# User_balance newdecimal(14,4) charset 63 not_null from typeorm.User (user.balance)
+# User_kind string(4) charset 255 not_null enum from typeorm.User (user.kind)
+# User_createdAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.createdAt)
+# User_updatedAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.updatedAt)
+# User_deletedAt datetime(26,6) charset 63 binary from typeorm.User (user.deletedAt)
+# User_version long(11) charset 63 not_null no_default_value from typeorm.User (user.version)
+  = User_id | User_age | User_balance | User_kind | User_createdAt | User_updatedAt | User_deletedAt | User_version
+  2 | 0 | 0.0000 | a | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.500000 | \N | 1
+  rows 1
+>>> c6baedfd s2 INSERT INTO `user`(`id`, `email`, `name`, `age`, `balance`, `kind`, `prefs`, `tags`, `uid`, `created
+  ok 1 id 3
+>>> 7ff31723 s2 COMMIT
+  ok 0
+>>> 7393d60f s2 SELECT `User`.`id` AS `User_id`, `User`.`email` AS `User_email`, `User`.`name` AS `User_name`, `User
+# User_id long(11) charset 63 not_null pri_key auto_increment part_key from typeorm.User (user.id)
+# User_email var_string(760) charset 255 not_null unique_key no_default_value part_key from typeorm.User (user.email)
+# User_name var_string(1020) charset 255 from typeorm.User (user.name)
+# User_age tiny(3) charset 63 not_null unsigned from typeorm.User (user.age)
+# User_balance newdecimal(14,4) charset 63 not_null from typeorm.User (user.balance)
+# User_kind string(4) charset 255 not_null enum from typeorm.User (user.kind)
+# User_prefs json(4294967295) charset 63 blob binary from typeorm.User (user.prefs)
+# User_tags blob(262140) charset 255 blob from typeorm.User (user.tags)
+# User_uid var_string(144) charset 255 not_null no_default_value from typeorm.User (user.uid)
+# User_createdAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.createdAt)
+# User_updatedAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.updatedAt)
+# User_deletedAt datetime(26,6) charset 63 binary from typeorm.User (user.deletedAt)
+# User_version long(11) charset 63 not_null no_default_value from typeorm.User (user.version)
+  = User_id | User_email | User_name | User_age | User_balance | User_kind | User_prefs | User_tags | User_uid | User_createdAt | User_updatedAt | User_deletedAt | User_version
+  1 | a@x.io | A | 0 | 0.0000 | a | {"a": 1} | x,y | c2f8e69d-cb9c-466d-a570-19e8ed61473d | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.500000 | \N | 1
+  rows 1
+>>> f8bb9083 s2 SELECT `Photo`.`id` AS `Photo_id`, `Photo`.`url` AS `Photo_url`, `Photo`.`ok` AS `Photo_ok`, `Photo`
+# Photo_id longlong(20) charset 63 not_null pri_key auto_increment part_key from typeorm.Photo (photo.id)
+# Photo_url blob(262140) charset 255 not_null blob no_default_value from typeorm.Photo (photo.url)
+# Photo_ok tiny(4) charset 63 not_null part_key from typeorm.Photo (photo.ok)
+# Photo_views long(11) charset 63 not_null multiple_key part_key from typeorm.Photo (photo.views)
+# Photo_userId long(11) charset 63 multiple_key part_key from typeorm.Photo (photo.userId)
+  = Photo_id | Photo_url | Photo_ok | Photo_views | Photo_userId
+  1 | p1 | 1 | 0 | 1
+  2 | p2 | 1 | 3 | 1
+  rows 2
+>>> 29f895f0 s2 SELECT `Group`.`id` AS `Group_id`, `Group`.`title` AS `Group_title` FROM `group` `Group` WHERE `Grou
+# Group_id var_string(144) charset 255 not_null pri_key no_default_value part_key from typeorm.Group (group.id)
+# Group_title var_string(200) charset 255 not_null no_default_value from typeorm.Group (group.title)
+  = Group_id | Group_title
+  73d6162e-f7fd-449e-bf82-f6a7c11ef00f | g1
+  rows 1
+>>> 97584e0e s2 SELECT `photo`.`userId` AS `userId`, `photo`.`id` AS `id` FROM `photo` `photo` WHERE ((`photo`.`user
+# userId long(11) charset 63 multiple_key part_key from typeorm.photo
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from typeorm.photo
+  = userId | id
+  1 | 1
+  1 | 2
+  rows 2
+>>> 18b3e0e6 s2 SELECT `User_groups_rid`.`groupId` AS `groupId`, `User_groups_rid`.`userId` AS `userId` FROM `group`
+# groupId var_string(144) charset 255 not_null pri_key multiple_key no_default_value part_key from typeorm.User_groups_rid (user_groups_group.groupId)
+# userId long(11) charset 63 not_null pri_key multiple_key no_default_value part_key from typeorm.User_groups_rid (user_groups_group.userId)
+  = groupId | userId
+  4504171b-b885-4601-a7cd-5604a1aef8c0 | 1
+  73d6162e-f7fd-449e-bf82-f6a7c11ef00f | 1
+  rows 2
+>>> e81a6e35 s2 START TRANSACTION
+  ok 0
+>>> 8f73654d s2 UPDATE `user` SET `name` = 'AA', `version` = `version` + 1, `updatedAt` = CURRENT_TIMESTAMP WHERE `i
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0ad06e8b s2 SELECT `User`.`id` AS `User_id`, `User`.`updatedAt` AS `User_updatedAt`, `User`.`version` AS `User_v
+# User_id long(11) charset 63 not_null pri_key auto_increment part_key from typeorm.User (user.id)
+# User_updatedAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.updatedAt)
+# User_version long(11) charset 63 not_null no_default_value from typeorm.User (user.version)
+  = User_id | User_updatedAt | User_version
+  1 | 2026-01-01 00:00:00.000000 | 2
+  rows 1
+>>> 1e79b529 s2 DELETE FROM `user_groups_group` WHERE (`userId` = 1 AND `groupId` = '4504171b-b885-4601-a7cd-5604a1a
+  ok 1
+>>> 84f31f02 s2 COMMIT
+  ok 0
+>>> d9f61c12 s2 SELECT DISTINCT `distinctAlias`.`User_id` AS `ids_User_id`, `distinctAlias`.`User_id` FROM (SELECT `
+# ids_User_id long(11) charset 63 not_null
+# User_id long(11) charset 63 not_null
+  = ids_User_id | User_id
+  3 | 3
+  2 | 2
+  rows 2
+>>> 725eaa1f s2 SELECT `User`.`id` AS `User_id`, `User`.`email` AS `User_email`, `User`.`name` AS `User_name`, `User
+# User_id long(11) charset 63 not_null pri_key auto_increment part_key from typeorm.User (user.id)
+# User_email var_string(760) charset 255 not_null unique_key no_default_value part_key from typeorm.User (user.email)
+# User_name var_string(1020) charset 255 from typeorm.User (user.name)
+# User_age tiny(3) charset 63 not_null unsigned from typeorm.User (user.age)
+# User_balance newdecimal(14,4) charset 63 not_null from typeorm.User (user.balance)
+# User_kind string(4) charset 255 not_null enum from typeorm.User (user.kind)
+# User_prefs json(4294967295) charset 63 blob binary from typeorm.User (user.prefs)
+# User_tags blob(262140) charset 255 blob from typeorm.User (user.tags)
+# User_uid var_string(144) charset 255 not_null no_default_value from typeorm.User (user.uid)
+# User_createdAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.createdAt)
+# User_updatedAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.updatedAt)
+# User_deletedAt datetime(26,6) charset 63 binary from typeorm.User (user.deletedAt)
+# User_version long(11) charset 63 not_null no_default_value from typeorm.User (user.version)
+# User__User_photos_id longlong(20) charset 63 pri_key auto_increment part_key from typeorm.User__User_photos (photo.id)
+# User__User_photos_url blob(262140) charset 255 blob no_default_value from typeorm.User__User_photos (photo.url)
+# User__User_photos_ok tiny(4) charset 63 part_key from typeorm.User__User_photos (photo.ok)
+# User__User_photos_views long(11) charset 63 multiple_key part_key from typeorm.User__User_photos (photo.views)
+# User__User_photos_userId long(11) charset 63 multiple_key part_key from typeorm.User__User_photos (photo.userId)
+# User__User_groups_id var_string(144) charset 255 pri_key no_default_value part_key from typeorm.User__User_groups (group.id)
+# User__User_groups_title var_string(200) charset 255 no_default_value from typeorm.User__User_groups (group.title)
+  = User_id | User_email | User_name | User_age | User_balance | User_kind | User_prefs | User_tags | User_uid | User_createdAt | User_updatedAt | User_deletedAt | User_version | User__User_photos_id | User__User_photos_url | User__User_photos_ok | User__User_photos_views | User__User_photos_userId | User__User_groups_id | User__User_groups_title
+  3 | c@x.io | \N | 30 | 0.0000 | a | \N | \N | 82537753-164f-427c-98e0-4bae0d71a4f1 | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.500000 | \N | 1 | \N | \N | \N | \N | \N | \N | \N
+  2 | b@x.io | \N | 0 | 0.0000 | a | \N | \N | dc00c151-99f4-43e6-b33c-fe4978a24182 | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.500000 | \N | 1 | \N | \N | \N | \N | \N | \N | \N
+  rows 2
+>>> 3647384d s2 SELECT `User`.`id` AS `User_id`, `User`.`email` AS `User_email`, `User`.`name` AS `User_name`, `User
+# User_id long(11) charset 63 not_null pri_key auto_increment part_key from typeorm.User (user.id)
+# User_email var_string(760) charset 255 not_null unique_key no_default_value part_key from typeorm.User (user.email)
+# User_name var_string(1020) charset 255 from typeorm.User (user.name)
+# User_age tiny(3) charset 63 not_null unsigned from typeorm.User (user.age)
+# User_balance newdecimal(14,4) charset 63 not_null from typeorm.User (user.balance)
+# User_kind string(4) charset 255 not_null enum from typeorm.User (user.kind)
+# User_prefs json(4294967295) charset 63 blob binary from typeorm.User (user.prefs)
+# User_tags blob(262140) charset 255 blob from typeorm.User (user.tags)
+# User_uid var_string(144) charset 255 not_null no_default_value from typeorm.User (user.uid)
+# User_createdAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.createdAt)
+# User_updatedAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.updatedAt)
+# User_deletedAt datetime(26,6) charset 63 binary from typeorm.User (user.deletedAt)
+# User_version long(11) charset 63 not_null no_default_value from typeorm.User (user.version)
+  = User_id | User_email | User_name | User_age | User_balance | User_kind | User_prefs | User_tags | User_uid | User_createdAt | User_updatedAt | User_deletedAt | User_version
+  1 | a@x.io | AA | 0 | 0.0000 | a | {"a": 1} | x,y | c2f8e69d-cb9c-466d-a570-19e8ed61473d | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.000000 | \N | 2
+  2 | b@x.io | \N | 0 | 0.0000 | a | \N | \N | dc00c151-99f4-43e6-b33c-fe4978a24182 | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.500000 | \N | 1
+  rows 2
+>>> 6bcf206f s2 SELECT `User`.`id` AS `User_id`, `User`.`email` AS `User_email`, `User`.`name` AS `User_name`, `User
+# User_id long(11) charset 63 not_null pri_key auto_increment part_key from typeorm.User (user.id)
+# User_email var_string(760) charset 255 not_null unique_key no_default_value part_key from typeorm.User (user.email)
+# User_name var_string(1020) charset 255 from typeorm.User (user.name)
+# User_age tiny(3) charset 63 not_null unsigned from typeorm.User (user.age)
+# User_balance newdecimal(14,4) charset 63 not_null from typeorm.User (user.balance)
+# User_kind string(4) charset 255 not_null enum from typeorm.User (user.kind)
+# User_prefs json(4294967295) charset 63 blob binary from typeorm.User (user.prefs)
+# User_tags blob(262140) charset 255 blob from typeorm.User (user.tags)
+# User_uid var_string(144) charset 255 not_null no_default_value from typeorm.User (user.uid)
+# User_createdAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.createdAt)
+# User_updatedAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.updatedAt)
+# User_deletedAt datetime(26,6) charset 63 binary from typeorm.User (user.deletedAt)
+# User_version long(11) charset 63 not_null no_default_value from typeorm.User (user.version)
+  = User_id | User_email | User_name | User_age | User_balance | User_kind | User_prefs | User_tags | User_uid | User_createdAt | User_updatedAt | User_deletedAt | User_version
+  1 | a@x.io | AA | 0 | 0.0000 | a | {"a": 1} | x,y | c2f8e69d-cb9c-466d-a570-19e8ed61473d | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.000000 | \N | 2
+  rows 1
+>>> 2de8c24d s2 UPDATE `user` SET `deletedAt` = CURRENT_TIMESTAMP, `version` = `version` + 1, `updatedAt` = CURRENT_
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9c4dbc21 s2 SELECT `User`.`id` AS `User_id`, `User`.`email` AS `User_email`, `User`.`name` AS `User_name`, `User
+# User_id long(11) charset 63 not_null pri_key auto_increment part_key from typeorm.User (user.id)
+# User_email var_string(760) charset 255 not_null unique_key no_default_value part_key from typeorm.User (user.email)
+# User_name var_string(1020) charset 255 from typeorm.User (user.name)
+# User_age tiny(3) charset 63 not_null unsigned from typeorm.User (user.age)
+# User_balance newdecimal(14,4) charset 63 not_null from typeorm.User (user.balance)
+# User_kind string(4) charset 255 not_null enum from typeorm.User (user.kind)
+# User_prefs json(4294967295) charset 63 blob binary from typeorm.User (user.prefs)
+# User_tags blob(262140) charset 255 blob from typeorm.User (user.tags)
+# User_uid var_string(144) charset 255 not_null no_default_value from typeorm.User (user.uid)
+# User_createdAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.createdAt)
+# User_updatedAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.updatedAt)
+# User_deletedAt datetime(26,6) charset 63 binary from typeorm.User (user.deletedAt)
+# User_version long(11) charset 63 not_null no_default_value from typeorm.User (user.version)
+  = User_id | User_email | User_name | User_age | User_balance | User_kind | User_prefs | User_tags | User_uid | User_createdAt | User_updatedAt | User_deletedAt | User_version
+  1 | a@x.io | AA | 0 | 0.0000 | a | {"a": 1} | x,y | c2f8e69d-cb9c-466d-a570-19e8ed61473d | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.000000 | \N | 2
+  3 | c@x.io | \N | 30 | 0.0000 | a | \N | \N | 82537753-164f-427c-98e0-4bae0d71a4f1 | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.500000 | \N | 1
+  rows 2
+>>> e6d49ab3 s2 UPDATE `user` SET `deletedAt` = NULL, `version` = `version` + 1, `updatedAt` = CURRENT_TIMESTAMP WHE
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 60179904 s2 UPDATE `user` SET `age` = `age` + 1, `version` = `version` + 1, `updatedAt` = CURRENT_TIMESTAMP WHER
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4117a44a s2 INSERT INTO `user`(`id`, `email`, `name`, `age`, `balance`, `kind`, `prefs`, `tags`, `uid`, `created
+  ok 2 id 2
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+  warning 1287 'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead
+>>> de79259a s2 SELECT DISTINCT `distinctAlias`.`u_id` AS `ids_u_id`, `distinctAlias`.`p_views` FROM (SELECT `u`.`id
+# ids_u_id long(11) charset 63 not_null
+# p_views long(11) charset 63
+  = ids_u_id | p_views
+  1 | 3
+  1 | 0
+  2 | \N
+  3 | \N
+  rows 4
+>>> 6b6e79e7 s2 SELECT `u`.`id` AS `u_id`, `u`.`email` AS `u_email`, `u`.`name` AS `u_name`, `u`.`age` AS `u_age`, `
+# u_id long(11) charset 63 not_null from typeorm.u (user.id)
+# u_email var_string(760) charset 255 not_null no_default_value from typeorm.u (user.email)
+# u_name var_string(1020) charset 255 from typeorm.u (user.name)
+# u_age tiny(3) charset 63 not_null unsigned from typeorm.u (user.age)
+# u_balance newdecimal(14,4) charset 63 not_null from typeorm.u (user.balance)
+# u_kind string(4) charset 255 not_null enum from typeorm.u (user.kind)
+# u_prefs json(4294967295) charset 63 blob binary from typeorm.u (user.prefs)
+# u_tags blob(262140) charset 255 blob from typeorm.u (user.tags)
+# u_uid var_string(144) charset 255 not_null no_default_value from typeorm.u (user.uid)
+# u_createdAt datetime(26,6) charset 63 not_null binary from typeorm.u (user.createdAt)
+# u_updatedAt datetime(26,6) charset 63 not_null binary from typeorm.u (user.updatedAt)
+# u_deletedAt datetime(26,6) charset 63 binary from typeorm.u (user.deletedAt)
+# u_version long(11) charset 63 not_null no_default_value from typeorm.u (user.version)
+# p_id longlong(20) charset 63 from typeorm.p (photo.id)
+# p_url blob(262140) charset 255 blob no_default_value from typeorm.p (photo.url)
+# p_ok tiny(4) charset 63 from typeorm.p (photo.ok)
+# p_views long(11) charset 63 from typeorm.p (photo.views)
+# p_userId long(11) charset 63 from typeorm.p (photo.userId)
+  = u_id | u_email | u_name | u_age | u_balance | u_kind | u_prefs | u_tags | u_uid | u_createdAt | u_updatedAt | u_deletedAt | u_version | p_id | p_url | p_ok | p_views | p_userId
+  1 | a@x.io | AA | 1 | 0.0000 | a | {"a": 1} | x,y | c2f8e69d-cb9c-466d-a570-19e8ed61473d | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.000000 | \N | 3 | 2 | p2 | 1 | 3 | 1
+  1 | a@x.io | AA | 1 | 0.0000 | a | {"a": 1} | x,y | c2f8e69d-cb9c-466d-a570-19e8ed61473d | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.000000 | \N | 3 | 1 | p1 | 1 | 0 | 1
+  2 | b@x.io | B | 0 | 0.0000 | a | \N | \N | dc00c151-99f4-43e6-b33c-fe4978a24182 | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.500000 | \N | 3 | \N | \N | \N | \N | \N
+  3 | c@x.io | \N | 30 | 0.0000 | a | \N | \N | 82537753-164f-427c-98e0-4bae0d71a4f1 | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.500000 | \N | 1 | \N | \N | \N | \N | \N
+  rows 4
+>>> cb21227b s2 SELECT `u`.`kind` AS `kind`, COUNT(*) AS `n`, AVG(`u`.`age`) AS `a` FROM `user` `u` WHERE `u`.`delet
+# kind string(4) charset 255 not_null enum from typeorm.u (user.kind)
+# n longlong(21) charset 63 not_null
+# a newdecimal(9,4) charset 63 binary
+  = kind | n | a
+  a | 3 | 10.3333
+  rows 1
+>>> 0da656fe s2 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  ok 0
+>>> e71a6ca2 s2 START TRANSACTION
+  ok 0
+>>> fe33a454 s2 SELECT `User`.`id` AS `User_id`, `User`.`email` AS `User_email`, `User`.`name` AS `User_name`, `User
+# User_id long(11) charset 63 not_null pri_key auto_increment part_key from typeorm.User (user.id)
+# User_email var_string(760) charset 255 not_null unique_key no_default_value part_key from typeorm.User (user.email)
+# User_name var_string(1020) charset 255 from typeorm.User (user.name)
+# User_age tiny(3) charset 63 not_null unsigned from typeorm.User (user.age)
+# User_balance newdecimal(14,4) charset 63 not_null from typeorm.User (user.balance)
+# User_kind string(4) charset 255 not_null enum from typeorm.User (user.kind)
+# User_prefs json(4294967295) charset 63 blob binary from typeorm.User (user.prefs)
+# User_tags blob(262140) charset 255 blob from typeorm.User (user.tags)
+# User_uid var_string(144) charset 255 not_null no_default_value from typeorm.User (user.uid)
+# User_createdAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.createdAt)
+# User_updatedAt datetime(26,6) charset 63 not_null binary from typeorm.User (user.updatedAt)
+# User_deletedAt datetime(26,6) charset 63 binary from typeorm.User (user.deletedAt)
+# User_version long(11) charset 63 not_null no_default_value from typeorm.User (user.version)
+  = User_id | User_email | User_name | User_age | User_balance | User_kind | User_prefs | User_tags | User_uid | User_createdAt | User_updatedAt | User_deletedAt | User_version
+  1 | a@x.io | AA | 1 | 0.0000 | a | {"a": 1} | x,y | c2f8e69d-cb9c-466d-a570-19e8ed61473d | 2026-01-01 00:00:00.500000 | 2026-01-01 00:00:00.000000 | \N | 3
+  rows 1
+>>> abdfc223 s2 DELETE FROM `photo` WHERE `views` = 3
+  ok 1
+>>> 85f32095 s2 COMMIT
+  ok 0
+>>> b0e3c10a s2 SELECT 1 AS `row_exists` FROM (SELECT 1 AS dummy_column) `dummy_table` WHERE EXISTS (SELECT 1 FROM `
+# row_exists longlong(2) charset 63 not_null binary
+  = row_exists
+  1
+  rows 1
+>>> ab157eb3 s2 SELECT SUM(`User`.`age`) AS `SUM` FROM `user` `User` WHERE `User`.`deletedAt` IS NULL
+# SUM newdecimal(26) charset 63 binary
+  = SUM
+  31
+  rows 1
+>>> 94f921f7 s2 DELETE FROM `user` WHERE `id` = 3
+  ok 1
+>>> 66425cac s2 
+  left
