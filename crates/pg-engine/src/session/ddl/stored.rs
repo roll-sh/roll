@@ -1394,15 +1394,23 @@ impl Ddl<'_, '_> {
             });
         }
         // A column added takes a name of its own where it would clash with a USING name.
+        let text = if changed { Some(ast::deparse_stmt(&node).ok()?) } else { None };
         if changes.iter().any(|c| matches!(c, Change::AddColumn(..)))
             && using_names(&mut node, &log, &after)
+            && let Ok(renamed) = ast::deparse_stmt(&node)
         {
-            changed = true;
+            // (Or its own names stay, which still bind: they only show otherwise.)
+            let ctx = self.over(&after);
+            let binds = |query: &str| {
+                let mut b = Binder::new(&ctx, Vec::new());
+                b.cat = after.clone();
+                b.bind_view_query(&crate::catalog::ViewDef { query: query.to_string(), ..tmp.clone() }).is_ok()
+            };
+            if binds(&renamed) || !binds(text.as_deref().unwrap_or(&tmp.query)) {
+                return Some(renamed);
+            }
         }
-        if !changed {
-            return None;
-        }
-        ast::deparse_stmt(&node).ok()
+        text
     }
 
     /// An expression stored over `table` (a default, a constraint, an index key …).
@@ -2095,8 +2103,12 @@ impl Ddl<'_, '_> {
         let mut node = ast::parse_stmt(&text)?;
         let mut b = recorder(&ctx, &cat);
         b.bind_statement(&node).map_err(Error::without_position)?;
-        if using_names(&mut node, &recorded(&mut b)?, &cat) {
-            text = self.normalize_pass(&cat, &ast::deparse_stmt(&node)?)?;
+        // (Only how it shows: a query that doesn't bind under those names, or reads other columns, keeps its own.)
+        if using_names(&mut node, &recorded(&mut b)?, &cat)
+            && let Ok(t) = ast::deparse_stmt(&node).and_then(|t| self.normalize_pass(&cat, &t))
+            && self.reads_alike(&ctx, &cat, &text, &t)
+        {
+            text = t;
             renamed = true;
         }
         let text = self.qualify_names(&cat, &text)?.unwrap_or(text);
@@ -2120,6 +2132,18 @@ impl Ddl<'_, '_> {
             return Ok(text);
         }
         Ok(self.qualify_names(&cat, &original)?.unwrap_or(original))
+    }
+
+    /// Whether two texts of a query give the same columns of the same relations.
+    fn reads_alike(&self, ctx: &crate::exec::ExecCtx, cat: &Arc<Catalog>, a: &str, b: &str) -> bool {
+        let read = |text: &str| -> Option<Vec<(String, u32, i16, String)>> {
+            let mut b = Binder::new(ctx, Vec::new());
+            b.cat = cat.clone();
+            b.unplanned = true;
+            let q = b.bind_statement(&ast::parse_stmt(text).ok()?).ok()?;
+            Some(q.cols.iter().map(|c| (c.name.clone(), c.table, c.attnum, c.ty.display())).collect())
+        };
+        read(a).is_some_and(|x| Some(x) == read(b))
     }
 
     /// One `Normalize` pass over a view query's text.

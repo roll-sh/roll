@@ -49464,6 +49464,20 @@ a definition over a tree of tables can't be bound between two of its tables' ren
 Open until -57: defaults of functions' arguments, of domains and of views' columns aren't given schemas.
 Test: `session/ddl/stored_tests.rs`, where another session commits between a command's catalog and the look-up.
 
+## A join USING columns under written column aliases can be stored (cand/a367-64, 2026-12-26)
+
+Regression of a367-62: `create view w as select a.id from a join d t(id, x) using (id)` failed (42703, "specified in USING clause
+does not exist"). `using_names` gives a stored query's USING columns the names PostgreSQL shows. A column under an alias list of the
+statement's wasn't known by its relation (`JoinRec::usings`), so its side was renamed (`id_1`) and the clause wasn't. Before -62 that
+failure was swallowed and the text kept as written; -62 fails the command.
+- `using_col` says which relation the column is of, whatever name it goes by.
+- Those names are only for show: a query that doesn't bind under them, or reads other columns (`Ddl::reads_alike`), keeps its own. The
+  same where a column is added below a view (`join_aliases`): there it broke stored views, in builds before -62 too.
+- Column aliases of a sampled relation and of a WITH query's reference are printed: without them a dump read other columns.
+A view that an ADD COLUMN broke before this stays broken until it is made again; the upgrade of cand/a367-57 mends it.
+Shown otherwise than 18.6, same meaning: a USING name pushed down into a function, a sub-select or a WITH query's reference.
+Test: `a367_64_using_aliases`. Generator of views over every kind of FROM item: see the pack.
+
 ## A partial GiST or SP-GiST index's scan keeps the condition its index implies (agent 371, cand/a371-6, 2026-12-26)
 
 Wrong rows since 57e20d0b11 (2026-12-12): `WHERE r && '[58,61)' AND a < 60` by an index `USING gist (r) WHERE a < 60` returned rows with a >= 60. `scan::pred_reduced` leaves out of the scan's filter what

@@ -1,0 +1,657 @@
+> create table a(id int, v int, y int)
+-- CREATE TABLE
+
+> create table d(id int, x text, k int, y int, v int)
+-- CREATE TABLE
+
+> create table c(id int, k int)
+-- CREATE TABLE
+
+> create view dv as select * from d
+-- CREATE VIEW
+
+> insert into a values (1, 2, 3), (5, 5, 5)
+-- INSERT 0 2
+
+> insert into d values (1, 'x', 9, 3, 2), (2, 'z', 8, 7, 1)
+-- INSERT 0 2
+
+> insert into c values (1, 4), (6, 6)
+-- INSERT 0 2
+
+> create view w01 as select a.id, t.x from a join d t(id, x) using (id)
+-- CREATE VIEW
+
+> create view w02 as select t.k, v from a join d t(id, x, k, y, v) using (id, v, y)
+-- CREATE VIEW
+
+> create view w03 as select t.b from a join d t(id, b) using (id, v)
+-- CREATE VIEW
+
+> create view w04 as select id, t.w, c.k from a t(id, w) join c using (id)
+-- CREATE VIEW
+
+> create view w05 as select id, l.w, r.w as rw from a l(id, w) join c r(id, w) using (id)
+-- CREATE VIEW
+
+> create view w06 as select id, s.y from a natural join d s(id, x, k, z, w)
+ERROR 42703: column s.y does not exist (at 31)
+HINT: Perhaps you meant to reference the column "a.y".
+
+> create view w07 as select * from a t(id, p, q) natural join c u(id, r)
+-- CREATE VIEW
+
+> create view w08 as select id, t.c, u.x from a join dv t(id, b, c) using (id) left join d u(id, x) using (id)
+-- CREATE VIEW
+
+> create view w09 as select id, a.v, t.x, u.k from a join d t(id, x) using (id) join c u(id, k) using (id) join a z(id, vv) using (id)
+-- CREATE VIEW
+
+> create view w10 as select * from (a t(id, p) join c u(id, q) using (id)) j
+-- CREATE VIEW
+
+> create view w11 as select j.id, j.a1 from (a t(id, p) join d u(id, p) using (id)) j(id, a1)
+-- CREATE VIEW
+
+> create view w12 as select id, a.v, t.x from a full join d t(id, x) using (id)
+-- CREATE VIEW
+
+> create view w13 as select id, a.v, t.x from a right join d t(id, x) using (id)
+-- CREATE VIEW
+
+> create view w14 as select j.id, a.id as aid, t.x from a join d t(id, x) using (id) as j
+-- CREATE VIEW
+
+> create view w15 as select id from a full join d t(id, x) using (id) full join c u(id, q) using (id)
+-- CREATE VIEW
+
+> create view w16 as select id, q.b from a join (select id, x from d) q(id, b) using (id)
+-- CREATE VIEW
+
+> create view w17 as select id, a.v from a join generate_series(1, 3) g(id) using (id)
+-- CREATE VIEW
+
+> create view w18 as select id, r.b from a join (values (1, 'eins'), (2, 'zwei')) r(id, b) using (id)
+-- CREATE VIEW
+
+> create view w19 as with e(id, b) as (select id, k from c) select id, e.b, f.z from a join e using (id) join e f(id, z) using (id)
+-- CREATE VIEW
+
+> create view w20 as select a.id from a where exists (select from d t(id, x) join c u(id, q) using (id) where t.id = a.id)
+-- CREATE VIEW
+
+> create view w21 as select id from unnest(array[1, 2], array['a', 'b']) with ordinality f(id, l, o) join d t(id, x) using (id)
+-- CREATE VIEW
+
+> create materialized view m1 as select a.id from a join d t(id, x) using (id)
+-- SELECT 1
+
+> create table log(id int, x text)
+-- CREATE TABLE
+
+> create rule r as on insert to a do also insert into log select id, t.x from a z(id, vv) join d t(id, x) using (id) where id = new.id
+-- CREATE RULE
+
+> create function f() returns bigint language sql begin atomic select count(*) from a join d t(id, x) using (id); end
+-- CREATE FUNCTION
+
+> create policy p on a using (exists (select from a b join d t(id, x) using (id)))
+-- CREATE POLICY
+
+> select relname, pg_get_viewdef(oid) from pg_class where relkind in ('v', 'm') and relname ~ '^[wm][0-9]' order by relname
+relname:name | pg_get_viewdef:text
+m1 |  SELECT a.id
+   FROM (a
+     JOIN d t USING (id));
+w01 |  SELECT a.id,
+    t.x
+   FROM (a
+     JOIN d t USING (id));
+w02 |  SELECT t.k,
+    a.v
+   FROM (a
+     JOIN d t USING (id, v, y));
+w03 |  SELECT t.b
+   FROM (a
+     JOIN d t(id, b, k, y, v) USING (id, v));
+w04 |  SELECT t.id,
+    t.w,
+    c.k
+   FROM (a t(id, w, y)
+     JOIN c USING (id));
+w05 |  SELECT l.id,
+    l.w,
+    r.w AS rw
+   FROM (a l(id, w, y)
+     JOIN c r(id, w) USING (id));
+w07 |  SELECT t.id,
+    t.p,
+    t.q,
+    u.r
+   FROM (a t(id, p, q)
+     JOIN c u(id, r) USING (id));
+w08 |  SELECT a.id,
+    t.c,
+    u.x
+   FROM ((a
+     JOIN dv t(id, b, c, y, v) USING (id))
+     LEFT JOIN d u USING (id));
+w09 |  SELECT a.id,
+    a.v,
+    t.x,
+    u.k
+   FROM (((a
+     JOIN d t USING (id))
+     JOIN c u USING (id))
+     JOIN a z(id, vv, y) USING (id));
+w10 |  SELECT j.id,
+    j.p,
+    j.y,
+    j.q
+   FROM (a t(id, p, y)
+     JOIN c u(id, q) USING (id)) j;
+w11 |  SELECT j.id,
+    j.a1
+   FROM (a t(id, p, y)
+     JOIN d u(id, p, k, y, v) USING (id)) j(id, a1, y, p, k, y_1, v);
+w12 |  SELECT id,
+    a.v,
+    t.x
+   FROM (a
+     FULL JOIN d t USING (id));
+w13 |  SELECT t.id,
+    a.v,
+    t.x
+   FROM (a
+     RIGHT JOIN d t USING (id));
+w14 |  SELECT a.id,
+    a.id AS aid,
+    t.x
+   FROM (a
+     JOIN d t USING (id) AS j);
+w15 |  SELECT id
+   FROM ((a
+     FULL JOIN d t USING (id))
+     FULL JOIN c u(id, q) USING (id));
+w16 |  SELECT a.id,
+    q.b
+   FROM (a
+     JOIN ( SELECT d.id,
+            d.x
+           FROM d) q(id, b) USING (id));
+w17 |  SELECT a.id,
+    a.v
+   FROM (a
+     JOIN generate_series(1, 3) g(id) USING (id));
+w18 |  SELECT a.id,
+    r.b
+   FROM (a
+     JOIN ( VALUES (1,'eins'::text), (2,'zwei'::text)) r(id, b) USING (id));
+w19 |  WITH e(id, b) AS (
+         SELECT c.id,
+            c.k
+           FROM c
+        )
+ SELECT a.id,
+    e.b,
+    f.z
+   FROM ((a
+     JOIN e USING (id))
+     JOIN e f(id, z) USING (id));
+w20 |  SELECT id
+   FROM a
+  WHERE (EXISTS ( SELECT
+           FROM (d t
+             JOIN c u(id, q) USING (id))
+          WHERE (t.id = a.id)));
+w21 |  SELECT f.id
+   FROM (UNNEST(ARRAY[1, 2], ARRAY['a'::text, 'b'::text]) WITH ORDINALITY f(id, l, o)
+     JOIN d t USING (id));
+-- SELECT 21
+
+> table w01
+id:int4 | x:text
+1 | x
+-- SELECT 1
+
+> table w02
+k:int4 | v:int4
+9 | 2
+-- SELECT 1
+
+> table w03
+b:text
+x
+-- SELECT 1
+
+> table w04
+id:int4 | w:int4 | k:int4
+1 | 2 | 4
+-- SELECT 1
+
+> table w05
+id:int4 | w:int4 | rw:int4
+1 | 2 | 4
+-- SELECT 1
+
+> table w06
+ERROR 42P01: relation "w06" does not exist (at 7)
+
+> table w07
+id:int4 | p:int4 | q:int4 | r:int4
+1 | 2 | 3 | 4
+-- SELECT 1
+
+> table w08
+id:int4 | c:int4 | x:text
+1 | 9 | x
+-- SELECT 1
+
+> table w09
+id:int4 | v:int4 | x:text | k:int4
+1 | 2 | x | 4
+-- SELECT 1
+
+> table w10
+id:int4 | p:int4 | y:int4 | q:int4
+1 | 2 | 3 | 4
+-- SELECT 1
+
+> table w11
+id:int4 | a1:int4
+1 | 2
+-- SELECT 1
+
+> select * from w12 order by 1, 2
+id:int4 | v:int4 | x:text
+1 | 2 | x
+2 | NULL | z
+5 | 5 | NULL
+-- SELECT 3
+
+> select * from w13 order by 1
+id:int4 | v:int4 | x:text
+1 | 2 | x
+2 | NULL | z
+-- SELECT 2
+
+> table w14
+id:int4 | aid:int4 | x:text
+1 | 1 | x
+-- SELECT 1
+
+> select * from w15 order by 1
+id:int4
+1
+2
+5
+6
+-- SELECT 4
+
+> table w16
+id:int4 | b:text
+1 | x
+-- SELECT 1
+
+> table w17
+id:int4 | v:int4
+1 | 2
+-- SELECT 1
+
+> table w18
+id:int4 | b:text
+1 | eins
+-- SELECT 1
+
+> table w19
+id:int4 | b:int4 | z:int4
+1 | 4 | 4
+-- SELECT 1
+
+> table w20
+id:int4
+1
+-- SELECT 1
+
+> table w21
+id:int4
+1
+2
+-- SELECT 2
+
+> table m1
+id:int4
+1
+-- SELECT 1
+
+> insert into a values (2, 7, 7)
+-- INSERT 0 1
+
+> table log
+id:int4 | x:text
+2 | z
+-- SELECT 1
+
+> select f()
+f:int8
+2
+-- SELECT 1
+
+> drop view w20
+-- DROP VIEW
+
+> drop function f()
+-- DROP FUNCTION
+
+> drop rule r on a
+-- DROP RULE
+
+> drop policy p on a
+-- DROP POLICY
+
+> alter table d rename column id to ident
+-- ALTER TABLE
+
+> alter table d rename column x to xx
+-- ALTER TABLE
+
+> alter table a rename column id to key
+-- ALTER TABLE
+
+> alter table a rename column v to p
+-- ALTER TABLE
+
+> alter table c rename column k to id2
+-- ALTER TABLE
+
+> alter table d add column id int default 7
+-- ALTER TABLE
+
+> alter table a add column x int default 8
+-- ALTER TABLE
+
+> alter table c add column q int default 9
+-- ALTER TABLE
+
+> select relname, pg_get_viewdef(oid) from pg_class where relkind in ('v', 'm') and relname ~ '^[wm][0-9]' order by relname
+relname:name | pg_get_viewdef:text
+m1 |  SELECT a.id
+   FROM (a a(id, p, y, x)
+     JOIN d t(id, x, k, y, v, id_1) USING (id));
+w01 |  SELECT a.id,
+    t.x
+   FROM (a a(id, p, y, x)
+     JOIN d t(id, x, k, y, v, id_1) USING (id));
+w02 |  SELECT t.k,
+    a.v
+   FROM (a a(id, v, y, x)
+     JOIN d t(id, x, k, y, v, id_1) USING (id, v, y));
+w03 |  SELECT t.b
+   FROM (a a(id, v, y, x)
+     JOIN d t(id, b, k, y, v, id_1) USING (id, v));
+w04 |  SELECT t.id,
+    t.w,
+    c.id2 AS k
+   FROM (a t(id, w, y, x)
+     JOIN c USING (id));
+w05 |  SELECT l.id,
+    l.w,
+    r.w AS rw
+   FROM (a l(id, w, y, x)
+     JOIN c r(id, w, q) USING (id));
+w07 |  SELECT t.id,
+    t.p,
+    t.q,
+    u.r
+   FROM (a t(id, p, q, x)
+     JOIN c u(id, r, q) USING (id));
+w08 |  SELECT a.id,
+    t.c,
+    u.x
+   FROM ((a a(id, p, y, x)
+     JOIN dv t(id, b, c, y, v) USING (id))
+     LEFT JOIN d u(id, x, k, y, v, id_1) USING (id));
+w09 |  SELECT a.id,
+    a.p AS v,
+    t.x,
+    u.k
+   FROM (((a a(id, p, y, x)
+     JOIN d t(id, x, k, y, v, id_1) USING (id))
+     JOIN c u(id, k, q) USING (id))
+     JOIN a z(id, vv, y, x) USING (id));
+w10 |  SELECT j.id,
+    j.p,
+    j.y,
+    j.q
+   FROM (a t(id, p, y, x)
+     JOIN c u(id, q, q_1) USING (id)) j;
+w11 |  SELECT j.id,
+    j.a1
+   FROM (a t(id, p, y, x)
+     JOIN d u(id, p, k, y, v, id_1) USING (id)) j(id, a1, y, x, p, k, y_1, v, id_1);
+w12 |  SELECT id,
+    a.p AS v,
+    t.x
+   FROM (a a(id, p, y, x)
+     FULL JOIN d t(id, x, k, y, v, id_1) USING (id));
+w13 |  SELECT t.id,
+    a.p AS v,
+    t.x
+   FROM (a a(id, p, y, x)
+     RIGHT JOIN d t(id, x, k, y, v, id_1) USING (id));
+w14 |  SELECT a.id,
+    a.id AS aid,
+    t.x
+   FROM (a a(id, p, y, x)
+     JOIN d t(id, x, k, y, v, id_1) USING (id) AS j);
+w15 |  SELECT id
+   FROM ((a a(id, p, y, x)
+     FULL JOIN d t(id, x, k, y, v, id_1) USING (id))
+     FULL JOIN c u(id, q, q_1) USING (id));
+w16 |  SELECT a.id,
+    q.b
+   FROM (a a(id, p, y, x)
+     JOIN ( SELECT d.ident AS id,
+            d.xx AS x
+           FROM d) q(id, b) USING (id));
+w17 |  SELECT a.id,
+    a.p AS v
+   FROM (a a(id, p, y, x)
+     JOIN generate_series(1, 3) g(id) USING (id));
+w18 |  SELECT a.id,
+    r.b
+   FROM (a a(id, p, y, x)
+     JOIN ( VALUES (1,'eins'::text), (2,'zwei'::text)) r(id, b) USING (id));
+w19 |  WITH e(id, b) AS (
+         SELECT c.id,
+            c.id2 AS k
+           FROM c
+        )
+ SELECT a.id,
+    e.b,
+    f.z
+   FROM ((a a(id, p, y, x)
+     JOIN e USING (id))
+     JOIN e f(id, z) USING (id));
+w21 |  SELECT f.id
+   FROM (UNNEST(ARRAY[1, 2], ARRAY['a'::text, 'b'::text]) WITH ORDINALITY f(id, l, o)
+     JOIN d t(id, x, k, y, v, id_1) USING (id));
+-- SELECT 20
+
+> select w01.*, w02.*, w03.* from w01, w02, w03
+id:int4 | x:text | k:int4 | v:int4 | b:text
+1 | x | 9 | 2 | x
+2 | z | 9 | 2 | x
+-- SELECT 2
+
+> table w04
+id:int4 | w:int4 | k:int4
+1 | 2 | 4
+-- SELECT 1
+
+> table w05
+id:int4 | w:int4 | rw:int4
+1 | 2 | 4
+-- SELECT 1
+
+> table w06
+ERROR 42P01: relation "w06" does not exist (at 7)
+
+> table w07
+id:int4 | p:int4 | q:int4 | r:int4
+1 | 2 | 3 | 4
+-- SELECT 1
+
+> table w08
+id:int4 | c:int4 | x:text
+1 | 9 | x
+2 | 8 | z
+-- SELECT 2
+
+> table w09
+id:int4 | v:int4 | x:text | k:int4
+1 | 2 | x | 4
+-- SELECT 1
+
+> table w10
+id:int4 | p:int4 | y:int4 | q:int4
+1 | 2 | 3 | 4
+-- SELECT 1
+
+> table w11
+id:int4 | a1:int4
+1 | 2
+2 | 7
+-- SELECT 2
+
+> select * from w12 order by 1, 2
+id:int4 | v:int4 | x:text
+1 | 2 | x
+2 | 7 | z
+5 | 5 | NULL
+-- SELECT 3
+
+> select * from w13 order by 1
+id:int4 | v:int4 | x:text
+1 | 2 | x
+2 | 7 | z
+-- SELECT 2
+
+> table w14
+id:int4 | aid:int4 | x:text
+1 | 1 | x
+2 | 2 | z
+-- SELECT 2
+
+> select * from w15 order by 1
+id:int4
+1
+2
+5
+6
+-- SELECT 4
+
+> select * from w16 order by 1
+id:int4 | b:text
+1 | x
+2 | z
+-- SELECT 2
+
+> table w19
+id:int4 | b:int4 | z:int4
+1 | 4 | 4
+-- SELECT 1
+
+> table w21
+id:int4
+1
+2
+-- SELECT 2
+
+> drop table a, c, d, log cascade
+NOTICE 00000: drop cascades to 21 other objects
+DETAIL: drop cascades to view dv
+DETAIL: drop cascades to view w21
+DETAIL: drop cascades to view w01
+DETAIL: drop cascades to view w02
+DETAIL: drop cascades to view w03
+DETAIL: drop cascades to view w04
+DETAIL: drop cascades to view w05
+DETAIL: drop cascades to view w07
+DETAIL: drop cascades to view w08
+DETAIL: drop cascades to view w09
+DETAIL: drop cascades to view w10
+DETAIL: drop cascades to view w11
+DETAIL: drop cascades to view w12
+DETAIL: drop cascades to view w13
+DETAIL: drop cascades to view w14
+DETAIL: drop cascades to view w15
+DETAIL: drop cascades to view w16
+DETAIL: drop cascades to view w17
+DETAIL: drop cascades to view w18
+DETAIL: drop cascades to view w19
+DETAIL: drop cascades to materialized view m1
+-- DROP TABLE
+
+> create table a(id int, v int, y int)
+-- CREATE TABLE
+
+> insert into a values (1, 2, 3)
+-- INSERT 0 1
+
+> create view v1 as select * from a as t(y, v, id) tablesample system (100)
+-- CREATE VIEW
+
+> create view v2 as with w(p, q) as (select id, v from a) select t.q, t.p, u.z from w t(q, p) join w u(q, z) using (q)
+-- CREATE VIEW
+
+> create view v3 as with w as (select id, v from a) select * from w t(id) natural join w
+-- CREATE VIEW
+
+> select pg_get_viewdef('v1'), pg_get_viewdef('v2'), pg_get_viewdef('v3')
+pg_get_viewdef:text | pg_get_viewdef:text | pg_get_viewdef:text
+ SELECT y,
+    v,
+    id
+   FROM a t(y, v, id) TABLESAMPLE system (100); |  WITH w(p, q) AS (
+         SELECT a.id,
+            a.v
+           FROM a
+        )
+ SELECT t.q,
+    t.p,
+    u.z
+   FROM (w t(q, p)
+     JOIN w u(q, z) USING (q)); |  WITH w AS (
+         SELECT a.id,
+            a.v
+           FROM a
+        )
+ SELECT t.id,
+    t.v
+   FROM (w t(id, v)
+     JOIN w USING (id, v));
+-- SELECT 1
+
+> table v1
+y:int4 | v:int4 | id:int4
+1 | 2 | 3
+-- SELECT 1
+
+> table v2
+q:int4 | p:int4 | z:int4
+1 | 2 | 2
+-- SELECT 1
+
+> table v3
+id:int4 | v:int4
+1 | 2
+-- SELECT 1
+
+> drop table a cascade
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to view v1
+DETAIL: drop cascades to view v2
+DETAIL: drop cascades to view v3
+-- DROP TABLE
+

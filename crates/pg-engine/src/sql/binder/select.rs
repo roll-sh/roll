@@ -6702,8 +6702,8 @@ impl Binder<'_, '_> {
                     ..Default::default()
                 };
                 for n in &using {
-                    let lcol = using_col(&lscope, n, "left")?;
-                    let rcol = using_col(&rscope, n, "right")?;
+                    let (lcol, lat) = using_col(&lscope, n, "left")?;
+                    let (rcol, rat) = using_col(&rscope, n, "right")?;
                     // Both sides' columns are read (markVarForSelectPriv).
                     self.note_col(lcol.table, lcol.attnum);
                     self.note_col(rcol.table, rcol.attnum);
@@ -6717,7 +6717,7 @@ impl Binder<'_, '_> {
                         }
                     }
                     if let Some(r) = rec.as_mut() {
-                        r.usings.push((n.clone(), (lcol.src, lcol.attnum), (rcol.src, rcol.attnum)));
+                        r.usings.push((n.clone(), (lat, lcol.attnum), (rat, rcol.attnum)));
                     }
                     let (lc, rc) = (lcol.expr, rcol.expr);
                     // (Columns whose `=` is a polymorphic one are compared as what they are
@@ -7368,16 +7368,18 @@ fn star_items(rels: &[ScopeRel], quals: Option<&[String]>) -> Option<Vec<(Vec<St
     Some(out)
 }
 
-/// The column of a USING clause in its `side` table (transformFromClauseItem).
-fn using_col(s: &Scope, name: &str, side: &str) -> Result<ScopeCol> {
-    let mut found = s.rels.iter().flat_map(|r| &r.cols).filter(|c| !c.hidden && !c.merged && c.name == name);
-    let col = found.next().ok_or_else(|| {
+/// The column of a USING clause in its `side` table (transformFromClauseItem), and what it is of (`JoinRec::usings`):
+/// the relation it is a column of, one with a name written there too.
+fn using_col(s: &Scope, name: &str, side: &str) -> Result<(ScopeCol, Option<i32>)> {
+    let mut found = s.rels.iter().flat_map(|r| r.cols.iter().map(move |c| (r, c))).filter(|(_, c)| !c.hidden && !c.merged && c.name == name);
+    let (rel, col) = found.next().ok_or_else(|| {
         Error::new(code::UNDEFINED_COLUMN, format!("column \"{name}\" specified in USING clause does not exist in {side} table"))
     })?;
     if found.next().is_some() {
         return Err(Error::new(code::AMBIGUOUS_COLUMN, format!("common column name \"{name}\" appears more than once in {side} table")));
     }
-    Ok(col.clone())
+    let of = col.src.or_else(|| rel.src.filter(|_| rel.table.is_some() || rel.rel.is_some()));
+    Ok((col.clone(), of))
 }
 
 fn mark_merged(s: &mut Scope, name: &str) {
