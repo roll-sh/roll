@@ -68,7 +68,7 @@ impl Binder<'_> {
         for c in list {
             let at = out.len();
             let mut column = |name: &Ident, ty: &Type| {
-                out.push(Output { name: name.name.clone(), ty: ty.clone(), nullable: true, source: None });
+                out.push(Output { name: name.name.clone(), ty: ty.clone(), strength: typing::strength(ty), nullable: true, source: None });
             };
             made.push(match c {
                 C::Ordinality(name) => {
