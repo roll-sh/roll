@@ -3,10 +3,11 @@
 use super::run::{Answers, broken};
 use super::steps::{self, Place};
 use super::{Entry, Frame, Program, Scope, TriggerRow, read};
+use crate::access::privilege::Privileges;
 use crate::catalog::programs::Kind;
 use crate::catalog::{RowEvent, Trigger};
 use crate::exec::Cx;
-use crate::family::Member;
+use crate::family::{Member, name_of};
 use crate::session::Session;
 use futures::future::BoxFuture;
 use mysql_parser::ast::StatementKind;
@@ -14,11 +15,12 @@ use mysql_types::{Error, Result, Row, Value};
 use std::sync::Arc;
 
 impl Trigger {
-    fn compiled(&self) -> Result<Arc<Program>> {
+    pub fn compiled(&self) -> Result<Arc<Program>> {
         self.program.get(|| {
             let source = format!("CREATE TRIGGER t BEFORE INSERT ON t FOR EACH ROW {}", self.body).into_bytes();
             let StatementKind::CreateTrigger(c) = read(&source, &self.made)?.kind else { return Err(broken()) };
-            Ok(Program { steps: steps::compile(&c.body, Place::Trigger, &[])?, source })
+            let steps = steps::compile(&c.body, Place::Trigger, &[])?;
+            Ok(Program { steps, source })
         })
     }
 }
@@ -71,7 +73,12 @@ impl Session {
                 };
                 // It has no parameters, and its blocks count from there all the same.
                 self.enter(entry, program, Frame { row: Some(row), scopes: vec![Scope::default()], ..Frame::default() })?;
-                let out = self.steps(&mut Answers::nobody("trigger")).await;
+                // It is its definer's now, who must have TRIGGER on the table still. (What it does with the
+                // row is asked where it does it.)
+                let out = match self.rights.on_shared(&name_of(&table), Privileges::TRIGGER) {
+                    Ok(()) => self.steps(&mut Answers::nobody("trigger")).await,
+                    Err(e) => Err(e),
+                };
                 let frame = self.leave();
                 out?;
                 row = frame.row.expect("a trigger has its row");

@@ -1,0 +1,64 @@
+# A temporary table and the shared one of its name in one statement, the shared one through a view.
+root: create database app
+root: create table app.t (id int primary key, a int, secret int)
+root: insert into app.t values (1, 10, 100), (2, 20, 200), (3, 30, 300)
+root: create view app.v as select id, a from app.t
+root: create view app.one as select id, a from app.t where id = 1
+root: create user u
+root: grant select, update (a) on app.v to u
+root: grant select, delete on app.one to u
+root: grant create temporary tables on app.* to u
+u: update app.t set secret = 1
+  ! 1142 42000 UPDATE command denied to user 'u'@'localhost' for table 't'
+u: update app.v set id = 9
+  ! 1143 42000 UPDATE command denied to user 'u'@'localhost' for column 'id' in table 'v'
+u: create temporary table app.t (id int primary key, a int, secret int)
+u: insert into app.t values (1, 1, 1), (2, 2, 2)
+u: update app.v join app.t on v.id = t.id set v.a = v.a + 1, t.secret = 999
+root: select * from app.t order by id
+  | 1 | 11 | 100
+  | 2 | 21 | 200
+  | 3 | 30 | 300
+u: select * from app.t order by id
+  | 1 | 1 | 999
+  | 2 | 2 | 999
+u: update app.v join app.t on v.id = t.id set t.secret = 555, v.a = v.a + 1
+root: select * from app.t order by id
+  | 1 | 12 | 100
+  | 2 | 22 | 200
+  | 3 | 30 | 300
+u: select * from app.t order by id
+  | 1 | 1 | 555
+  | 2 | 2 | 555
+u: delete app.one, app.t from app.one join app.t on one.id = 1
+root: select id from app.t order by id
+  | 2
+  | 3
+u: select id from app.t order by id
+# A row whose key is free there, by one who may only change `a` through the view.
+root: create table app.w (id int primary key, a int, secret int)
+root: insert into app.w values (1, 10, 100)
+root: create view app.vw as select id, a from app.w
+root: create user z
+root: grant select, update (a) on app.vw to z
+root: grant create temporary tables on app.* to z
+z: insert into app.w values (7, 7, 7)
+  ! 1142 42000 INSERT command denied to user 'z'@'localhost' for table 'w'
+z: create temporary table app.w (id int primary key, a int, secret int)
+z: insert into app.w values (99, 1, 1)
+z: update app.vw join app.w on vw.id = 1 set vw.a = 11, w.secret = 666
+root: select * from app.w order by id
+  | 1 | 11 | 100
+z: select * from app.w order by id
+  | 99 | 1 | 666
+# What a writer has in a variable, for the table's owner.
+root: create user own
+root: create database mine
+root: grant all on mine.* to own
+own: create table mine.d (a int, b varchar(50) default (@pin))
+  ! 3772 HY000 Default value expression of column 'b' cannot refer user or system variables.
+root: set @pin = 'root only'
+root: insert into mine.d (a) values (1)
+  ! 1146 42S02 Table 'mine.d' doesn't exist
+own: select b from mine.d
+  ! 1146 42S02 Table 'mine.d' doesn't exist

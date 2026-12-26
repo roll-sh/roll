@@ -35,7 +35,7 @@ both databases share is [docs/databases/README.md](../databases/README.md).
 | `not_empty` | 409 | importing a SQLite file into a database that has tables |
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
-| `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
+| `busy` | 503 | the database is moving to another node or too many requests wait for it, and nothing was done: `Retry-After` |
 | `uncertain` | 500 | the request may have been done or not: object storage did not confirm it, or the database moved to another node meanwhile. Look before you send it again |
 
 | Route | Body | Answer |
@@ -83,7 +83,7 @@ interface Info {
     max_history_days: number;        // 30
     recover_days: number;            // how long a deleted database can be undeleted: 7
     max_database_bytes: number;
-    max_answer_bytes: number;        // one query's answer
+    max_answer_bytes: number;        // one query's answer, and one row; less on a small node
     max_statement_ms: number;
   };
   pricing: Pricing;
@@ -231,6 +231,12 @@ curl https://sq-k3v9x2m7p4qa.sqlite.us-east-1.roll.sh/query \
   -H "Authorization: Bearer $DATABASE_AUTH_TOKEN" \
   -d '{"sql": "SELECT 1"}'
 ```
+
+What Prisma, Go and the others each need, and which were tried, is in [clients.md](clients.md).
+
+A batch's steps, and a pipeline's requests, each have a result or an error of their own. `NOT_RUN` means that this one wasn't
+run and that something before it was committed, so only what failed may be sent again. A `sequence` ends at its first error, and
+what its statements before that did is kept, as in SQLite's own shell.
 
 The data API (`crates/sqlite-server`) is libSQL's Hrana protocol over HTTP (`/v2/pipeline`,
 `/v3/pipeline`, `/v3/cursor`) and WebSocket (`/`), and plain JSON at `/query` and `/batch`. On one

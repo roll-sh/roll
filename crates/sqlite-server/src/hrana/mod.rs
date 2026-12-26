@@ -143,9 +143,9 @@ impl Response {
     }
 }
 
-/// A statement ran, and its answer is lost: not an error that says to try again.
+/// The node has no room for what a request is to be told, so that isn't known: not an error that says to try again.
 fn untold() -> Failure {
-    Failure::new("ANSWER_LOST", "this ran, but the node had no room for its answer")
+    Failure::new("ANSWER_LOST", "the node had no room for this answer: what was asked for may have been done")
 }
 
 fn text(sql: Option<Sql>, sql_id: Option<i32>, stored: &Stored) -> Result<Sql, Failure> {
@@ -176,6 +176,11 @@ impl BatchIn {
 
 /// Serve one request of a stream.
 async fn serve(stream: &mut Stream, request: Request, cfg: &Config) -> Result<Response, Failure> {
+    let served = answer(stream, request, cfg).await;
+    served.map_err(|e| stream.failed(e))
+}
+
+async fn answer(stream: &mut Stream, request: Request, cfg: &Config) -> Result<Response, Failure> {
     Ok(match request {
         Request::Execute(stmt) => {
             let statement = stmt.resolve(&stream.stored)?.statement();
@@ -185,14 +190,7 @@ async fn serve(stream: &mut Stream, request: Request, cfg: &Config) -> Result<Re
         }
         Request::Batch(batch) => {
             let run = Run::new(batch.resolve(&stream.stored)?);
-            match gather(run, stream, cfg).await {
-                Ok(results) => Response::Batch(results),
-                Err(e) => {
-                    // (Something of it may still run on the stream's connection.)
-                    stream.expire();
-                    return Err(e);
-                }
-            }
+            Response::Batch(gather(run, stream, cfg).await)
         }
         Request::Sequence { sql, sql_id } => {
             let sql = text(sql, sql_id, &stream.stored)?.to_string();
@@ -216,8 +214,9 @@ async fn serve(stream: &mut Stream, request: Request, cfg: &Config) -> Result<Re
     })
 }
 
-/// A batch's results as a whole.
-async fn gather(mut run: Run, stream: &mut Stream, cfg: &Config) -> Result<Vec<Option<Result<StmtResult, Failure>>>, Failure> {
+/// A batch's results as a whole. If it can't go on, that is the error of the step it came to: what the steps before it did is told
+/// all the same, for some of it may be committed.
+async fn gather(mut run: Run, stream: &mut Stream, cfg: &Config) -> Vec<Option<Result<StmtResult, Failure>>> {
     let mut results: Vec<Option<Result<StmtResult, Failure>>> = (0..run.steps()).map(|_| None).collect();
     let (mut at, mut start) = (0, std::time::Instant::now());
     while let Some(entry) = run.next(stream, cfg).await {
@@ -238,12 +237,14 @@ async fn gather(mut run: Run, stream: &mut Stream, cfg: &Config) -> Result<Vec<O
                 }
             }
             Entry::StepError { step, error } => results[step as usize] = Some(Err(error)),
-            Entry::Error(e) => return Err(e),
-        }
-        // (Each result and each error takes something, also one without rows.)
-        if stream.room() == 0 {
-            return Err(Failure::new("SQLITE_TOOBIG", format!("the batch's answer is larger than {} MB: if it had a transaction open, that was rolled back", cfg.answer_bytes >> 20)));
+            Entry::Error(e) => {
+                if let Some(at) = run.failed() {
+                    results[at] = Some(Err(e));
+                }
+                // (Something of it may still run on the stream's connection, or have a transaction open that nothing ends.)
+                stream.expire();
+            }
         }
     }
-    Ok(results)
+    results
 }

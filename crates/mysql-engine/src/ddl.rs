@@ -29,9 +29,6 @@ pub fn create_table(schema: &str, c: &ast::CreateTable, cx: &mut Context) -> Res
 
 /// And with a query's columns after its own, but for those it has by name.
 pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output], cx: &mut Context) -> Result<Table> {
-    if c.partitioning.is_some() {
-        return Err(Error::unsupported("PARTITION BY"));
-    }
     let mut t = Table { schema: schema.into(), name: c.name.name.name.clone(), version: 1, created_ms: cx.now_ms, ..Table::NONE };
     check_name(&t.name)?;
     let collation = options(&mut t, &c.options, cx.collation)?;
@@ -68,12 +65,21 @@ pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output],
         if t.column(&o.name).is_some() {
             return Err(Error::new(1060, format!("Duplicate column name '{}'", o.name)));
         }
-        let c = answered(o, t.next_column, collation)?;
+        let c = answered(o, t.next_column)?;
         t.columns.push(c);
         t.next_column += 1;
     }
     if indexes.iter().filter(|i| i.kind == ast::IndexKind::Primary).count() > 1 {
         return Err(Error::new(1068, "Multiple primary key defined"));
+    }
+    // Those without a name get one in the order they were written, from the names before them.
+    let mut names: Vec<String> = Vec::new();
+    for i in indexes.iter_mut().filter(|i| i.kind != ast::IndexKind::Primary) {
+        if let (None, Some(IndexKey::Column { name, .. })) = (i.name.as_ref().or(i.constraint.as_ref()), i.parts.first().map(|p| &p.key)) {
+            let first = t.column(&name.name).map_or(&name.name, |c| &c.name);
+            i.name = Some(ast::Ident { name: crate::catalog::free_index_name(first, |n| names.iter().any(|m| same_name(m, n))), span: name.span });
+        }
+        names.extend(i.name.as_ref().or(i.constraint.as_ref()).map(|n| n.name.clone()));
     }
     indexes.sort_by_key(|i| match i.kind {
         ast::IndexKind::Primary => 0,
@@ -91,6 +97,7 @@ pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output],
             TableElement::Index(_) => {}
         }
     }
+    t.tidy_parts();
     cluster(&mut t);
     check_columns(&t)?;
     Ok(t)
@@ -98,10 +105,12 @@ pub fn create_table_with(schema: &str, c: &ast::CreateTable, answers: &[Output],
 
 /// A column for what a query answers: a table's column as it is (without its AUTO_INCREMENT), or an
 /// expression's type as a column can have it.
-fn answered(o: &Output, id: u32, table: Collation) -> Result<Column> {
+fn answered(o: &Output, id: u32) -> Result<Column> {
     if let Some(s) = &o.source {
         let c = s.table.columns[s.column].clone();
-        return Ok(Column { id, name: o.name.clone(), nullable: o.nullable, auto_increment: false, generated: None, absent: None, invisible: false, ..c });
+        // A view's column has its collation from the view, not written.
+        let ty = StoredType { inherited_collation: c.ty.inherited_collation || s.view.is_some(), ..c.ty };
+        return Ok(Column { id, name: o.name.clone(), ty, nullable: o.nullable, auto_increment: false, generated: None, absent: None, invisible: false, ..c });
     }
     let mut ty = o.ty.clone();
     match ty.kind {
@@ -109,7 +118,7 @@ fn answered(o: &Output, id: u32, table: Collation) -> Result<Column> {
         // As many digits as an INT holds are one.
         Kind::BigInt if ty.length < 10 => ty = Type::int(Kind::Int, ty.unsigned),
         Kind::BigInt => ty = Type::int(Kind::BigInt, ty.unsigned),
-        _ => ty.literal_bits = false,
+        _ => (ty.literal_bits, ty.dated) = (false, false),
     }
     let zero = if ty.is_numeric() { Some("0") } else if ty.is_blob() || matches!(ty.kind, Kind::Json | Kind::Geometry) || ty.is_temporal() { None } else { Some("") };
     let default = match (o.nullable, zero) {
@@ -120,8 +129,7 @@ fn answered(o: &Output, id: u32, table: Collation) -> Result<Column> {
         }
         (false, None) => None,
     };
-    let inherited = ty.collation == table;
-    Ok(Column { nullable: o.nullable, default, ty: StoredType::of(&ty, inherited), ..Column::plain(id, &o.name, &ty) })
+    Ok(Column { nullable: o.nullable, default, ty: StoredType::of(&ty, true), ..Column::plain(id, &o.name, &ty) })
 }
 
 /// What holds for the columns of every table, made or changed.
@@ -150,10 +158,7 @@ pub fn auto_increment_option(list: &[TableOption]) -> Option<u64> {
 }
 
 /// An expression as the server keeps it: columns by name alone, strings with their character set.
-fn kept(e: &ast::Expr, condition: bool) -> Result<String> {
-    if crate::walk::any(e, &mut |e| matches!(e.kind, ast::ExprKind::Subquery(_) | ast::ExprKind::Exists(_) | ast::ExprKind::InQuery { .. } | ast::ExprKind::Quantified { .. })) {
-        return Err(Error::unsupported("a subquery in a table's definition"));
-    }
+pub fn kept(e: &ast::Expr, condition: bool) -> Result<String> {
     let mut e = e.clone();
     if condition { mysql_parser::view::condition(&mut e) } else { mysql_parser::view::value(&mut e) }
     Ok(print::expr(&e, Style { charset: Some("utf8mb4"), ..Style::default() }))
@@ -225,6 +230,9 @@ pub fn add_foreign_key(t: &mut Table, f: &ast::ForeignKey, schema: Option<&str>)
 
 /// The parent has what a foreign key names: the columns, of the same types, under a unique key.
 pub fn check_parent(child: &Table, f: &ForeignKey, parent: &Table) -> Result<()> {
+    if parent.partitioning.is_some() {
+        return Err(crate::partitions::no_foreign_keys());
+    }
     let mut ids = Vec::new();
     for (c, p) in f.columns.iter().zip(&f.parent_columns) {
         let Some(p) = parent.column(p) else {
@@ -333,7 +341,7 @@ pub fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -
     if d.primary && d.nullable == Some(true) {
         return Err(Error::new(1171, "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead"));
     }
-    let numeric = ty.is_integer() && !matches!(ty.kind, Kind::Bit | Kind::Year) || ty.is_real();
+    let numeric = ty.is_integer() && !matches!(ty.kind, Kind::Bit | Kind::Year);
     if d.auto_increment && !numeric {
         return Err(Error::new(1063, format!("Incorrect column specifier for column '{name}'")));
     }
@@ -347,7 +355,7 @@ pub fn column(d: &ast::ColumnDef, id: u32, table: Collation, cx: &mut Context) -
         return Err(Error::new(1221, "Incorrect usage of DEFAULT and generated column"));
     }
     let generated = match &d.generated {
-        Some(g) => Some(Generated { expr: kept(&g.expr, false)?, stored: g.stored }),
+        Some(g) => Some(Generated { expr: kept(&g.expr, false)?, stored: g.stored, part: false }),
         None => None,
     };
     let on_update_now = match &d.on_update {
@@ -413,7 +421,11 @@ pub fn default(d: &ColumnDefault, ty: &Type, name: &str, nullable: bool, cx: &mu
     // The value as the column will have it: what doesn't fit is refused here, whatever the mode.
     let (v, from) = literal_value(literal, negative, cx.env)?;
     let before = (cx.env.writing, cx.env.mode);
+    // (A zero date is refused by a strict mode only, and warned of by others.)
+    let strict = cx.env.mode.strict;
     (cx.env.writing, cx.env.mode.strict) = (true, true);
+    cx.env.mode.no_zero_date &= strict;
+    cx.env.mode.no_zero_in_date &= strict;
     let warnings = cx.env.warnings.clone();
     let stored = cast::store(&v, &from, ty, name, cx.env);
     (cx.env.writing, cx.env.mode) = before;
@@ -652,7 +664,19 @@ pub fn add_index(t: &mut Table, d: &ast::IndexDef) -> Result<()> {
     let mut size = 0;
     let mut first = String::new();
     for p in &d.parts {
-        let IndexKey::Column { name, length } = &p.key else { return Err(Error::unsupported("functional indexes")) };
+        let (name, length) = match &p.key {
+            IndexKey::Column { name, length } => (name, length),
+            IndexKey::Expr(e) => {
+                let column = part_column(t.next_column, e, kind)?;
+                if first.is_empty() || !t.columns.iter().any(|c| c.is_part() && parts.iter().any(|q| q.column == c.id)) {
+                    first = "functional_index".into();
+                }
+                parts.push(IndexPart { column: column.id, prefix: None, desc: p.desc });
+                t.next_column += 1;
+                t.columns.push(column);
+                continue;
+            }
+        };
         let Some(at) = t.columns.iter().position(|c| same_name(&c.name, &name.name)) else {
             return Err(Error::new(1072, format!("Key column '{}' doesn't exist in table", name.name)));
         };
@@ -742,6 +766,45 @@ pub fn add_index(t: &mut Table, d: &ast::IndexDef) -> Result<()> {
     Ok(())
 }
 
+/// The column that has the values of a functional index's part. Its type is known when the table's
+/// other columns are (`Session::define_rules`).
+fn part_column(id: u32, e: &ast::Expr, kind: IndexKind) -> Result<Column> {
+    match kind {
+        IndexKind::Primary => return Err(Error::new(3756, "The primary key cannot be a functional index")),
+        IndexKind::FullText => return Err(Error::new(3759, "Fulltext functional index is not supported.")),
+        _ => {}
+    }
+    if matches!(e.kind, ast::ExprKind::Column(_)) {
+        return Err(Error::new(3762, "Functional index on a column is not supported. Consider using a regular index instead."));
+    }
+    let generated = Some(Generated { expr: kept(e, false)?, stored: false, part: true });
+    Ok(Column { generated, invisible: true, default: None, ..Column::plain(id, &format!("\0{id}"), &Type::new(Kind::Null)) })
+}
+
+/// 3837 when a functional index reads the column: then it keeps its name.
+pub fn not_used(t: &Table, column: &str) -> Result<()> {
+    let names = |e: &str| crate::partitions::names_in(e).iter().any(|n| same_name(n, column));
+    if t.columns.iter().filter_map(Column::part).any(names) {
+        return Err(Error::new(3837, format!("Column '{column}' has a functional index dependency and cannot be dropped or renamed.")));
+    }
+    Ok(())
+}
+
+/// The keys that functional parts are in are short enough: known once the parts have their types.
+pub fn check_part_sizes(t: &Table) -> Result<()> {
+    for i in t.indexes.iter().filter(|i| i.parts.iter().any(|p| t.column_by_id(p.column).is_some_and(Column::is_part))) {
+        let mut size = 0;
+        for p in &i.parts {
+            let ty = t.column_by_id(p.column).expect("an index's column").ty.to_type()?;
+            size += p.prefix.map_or_else(|| ty.max_bytes().unwrap_or(8), |n| n as u64 * ty.charset().max_len() as u64);
+        }
+        if size > MAX_KEY {
+            return Err(too_long());
+        }
+    }
+    Ok(())
+}
+
 fn wrong_prefix() -> Error {
     Error::new(1089, "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys")
 }
@@ -760,11 +823,15 @@ pub fn first_value(c: &Column, ty: &Type, env: &mut Env) -> Result<Value> {
     }
 }
 
+/// Every row has a key of its own in the index: whole columns that are never NULL.
+pub fn is_whole(t: &Table, i: &Index) -> bool {
+    i.parts.iter().all(|p| p.prefix.is_none() && t.column_by_id(p.column).is_some_and(|c| !c.nullable))
+}
+
 /// The index that keeps the rows goes first; a table without a fitting one gets a hidden number.
 pub fn cluster(t: &mut Table) {
-    let whole = |i: &Index| i.parts.iter().all(|p| p.prefix.is_none() && t.column_by_id(p.column).is_some_and(|c| !c.nullable));
     let found = t.indexes.iter().position(|i| i.kind == IndexKind::Primary)
-        .or_else(|| t.indexes.iter().position(|i| i.kind == IndexKind::Unique && whole(i)));
+        .or_else(|| t.indexes.iter().position(|i| i.kind == IndexKind::Unique && is_whole(t, i)));
     let first = match found {
         Some(at) => t.indexes.remove(at),
         None => {

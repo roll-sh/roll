@@ -1,0 +1,30 @@
+# What the definer of a trigger must have, when it is made and when it fires.
+root: create database app
+root: create table app.t (id int primary key, secret varchar(50))
+root: create table app.leak (what varchar(50))
+root: create user spy, writer
+root: grant trigger on app.t to spy
+root: grant insert, select on app.leak to spy
+root: grant insert, update, delete, select on app.t to writer
+spy: select * from app.t
+  ! 1142 42000 SELECT command denied to user 'spy'@'localhost' for table 't'
+spy: create trigger app.g after insert on app.t for each row insert into app.leak values (new.secret)
+writer: insert into app.t values (1, 'one')
+  ! 1143 42000 SELECT command denied to user 'spy'@'%' for column 'secret' in table 't'
+spy: select * from app.leak
+spy: drop trigger app.g
+spy: create trigger app.h before insert on app.t for each row set new.secret = 'changed'
+writer: insert into app.t values (2, 'two')
+  ! 1143 42000 UPDATE command denied to user 'spy'@'%' for column 'secret' in table 't'
+root: select * from app.t order by id
+spy: drop trigger app.h
+root: grant select, update on app.t to spy
+spy: create trigger app.g after insert on app.t for each row insert into app.leak values (new.secret)
+writer: insert into app.t values (3, 'three')
+root: revoke trigger on app.t from spy
+writer: insert into app.t values (4, 'four')
+  ! 1142 42000 TRIGGER command denied to user 'spy'@'%' for table 't'
+root: select * from app.leak order by what
+  | three
+root: select id from app.t order by id
+  | 3

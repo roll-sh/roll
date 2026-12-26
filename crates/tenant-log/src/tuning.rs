@@ -15,6 +15,9 @@ pub struct Tuning {
     pub patience: Duration,
     /// The first commits of a tenant that was opened go into its manifest, so many of them.
     pub swaps: u32,
+    /// A request that gets no answer for this long (and a second a MB) is given up, and sent again with
+    /// more patience.
+    pub answer: Duration,
     /// Segment numbers one index object covers. Part of the format: every node needs the same.
     pub block: u64,
     /// Frames up to this size (packed) are kept in the manifest itself.
@@ -26,8 +29,36 @@ pub struct Tuning {
     /// A state stays in the history once this many bytes of frames lie between it and the one
     /// before: the most a restore replays, up to a 64th of a long history.
     pub base_gap: u64,
+    /// A manifest that names the log from more than so many indexes back is written anew: the most that
+    /// taking the tenant over has to read of it. (Of many tenants a 25th, if that's more, so that
+    /// this stays a tenth of what the log itself writes.)
+    pub reach: u64,
+    /// Garbage collection takes no more notes once the keys it remembers have this many bytes.
+    pub book: usize,
     /// So many pieces of one level are folded into one of the next, the older half of them.
     pub fold: usize,
+}
+
+/// A moment to measure from what the quarantine depends on. The steady clock may stand still while a
+/// machine is suspended, and the wall clock may be set back: the longer of the two counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    steady: tokio::time::Instant,
+    wall: i64,
+}
+
+impl Moment {
+    pub fn now() -> Self {
+        Self { steady: tokio::time::Instant::now(), wall: (tuning().clock)() }
+    }
+
+    pub fn until(self, later: Self) -> Duration {
+        later.steady.duration_since(self.steady).max(Duration::from_millis((later.wall - self.wall).max(0) as u64))
+    }
+
+    pub fn elapsed(self) -> Duration {
+        self.until(Self::now())
+    }
 }
 
 impl Tuning {
@@ -36,12 +67,15 @@ impl Tuning {
         window: 4,
         burst: (500.0, 250.0),
         patience: Duration::from_millis(100),
+        answer: Duration::from_secs(5),
         swaps: 2,
         block: 256,
         inline: 32 << 10,
         object: 4 << 20,
         inline_state: 2 << 10,
         base_gap: 32 << 20,
+        reach: 16,
+        book: 256 << 20,
         fold: 256,
     };
 

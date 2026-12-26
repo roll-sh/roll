@@ -37,6 +37,11 @@ pub struct Bucket {
     rng: Mutex<StdRng>,
     dead: tokio::sync::watch::Sender<bool>,
     hold: tokio::sync::watch::Sender<Option<String>>,
+    /// Creates on their way, by key. S3 answers 409 to one that meets another (ConditionalRequestConflict).
+    pub conflicts: std::sync::atomic::AtomicBool,
+    /// So many writes get no answer, ever, and don't happen.
+    pub hangs: std::sync::atomic::AtomicUsize,
+    creating: Mutex<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Display for Bucket {
@@ -47,13 +52,13 @@ impl std::fmt::Display for Bucket {
 
 impl Bucket {
     pub fn new(seed: u64, faults: Faults) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default() })
+        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default() })
     }
 
     /// The same objects over a connection of its own, which can [`Bucket::die`].
     pub fn another(&self) -> Arc<Self> {
         let rng = StdRng::seed_from_u64(self.rng.lock().r#gen());
-        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default() })
+        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default() })
     }
 
     /// Writes and lists of this connection whose key has `what` in it wait until it's `None`.
@@ -123,6 +128,15 @@ impl Bucket {
     }
 }
 
+/// Also when it fails, or nobody waits for it any more.
+struct OnItsWay<'a>(&'a Bucket, &'a str);
+
+impl Drop for OnItsWay<'_> {
+    fn drop(&mut self) {
+        self.0.creating.lock().remove(self.1);
+    }
+}
+
 fn lost() -> object_store::Error {
     object_store::Error::Generic { store: "test", source: "the network".into() }
 }
@@ -133,6 +147,16 @@ impl ObjectStore for Bucket {
         self.travel().await;
         let f = *self.faults.lock();
         self.held(location).await;
+        if self.hangs.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            std::future::pending::<()>().await;
+        }
+        let create = matches!(opts.mode, object_store::PutMode::Create) && self.conflicts.load(std::sync::atomic::Ordering::Relaxed);
+        if create && !self.creating.lock().insert(location.to_string()) {
+            self.travel().await;
+            // What object_store makes of a 409 (client/retry.rs, `RetryError::error`).
+            return Err(object_store::Error::AlreadyExists { path: location.to_string(), source: "409 ConditionalRequestConflict".into() });
+        }
+        let on_its_way = create.then(|| OnItsWay(self, location.as_ref()));
         if f.speed > 0 {
             tokio::time::sleep(Duration::from_secs_f64(payload.content_length() as f64 / f.speed as f64)).await;
         }
@@ -146,6 +170,7 @@ impl ObjectStore for Bucket {
             self.alive().await;
         }
         let r = self.inner.put_opts(location, payload, opts).await;
+        drop(on_its_way);
         self.travel().await;
         if self.fails(f.unanswered) {
             return Err(lost());
@@ -185,9 +210,9 @@ impl ObjectStore for Bucket {
     }
 }
 
-/// Uploads as fast as they can go.
+/// Uploads as fast as they can go. Storage may be as slow as a test likes: who commits waits for it.
 pub fn quick() -> LogConfig {
-    LogConfig { min_gap: Duration::ZERO, ..Default::default() }
+    LogConfig { min_gap: Duration::ZERO, answer: Duration::from_secs(3600), ..Default::default() }
 }
 
 pub fn state(covered: Lsn, refs: &[&str]) -> State {

@@ -1,0 +1,105 @@
+>>> b9abf981 s1 CREATE TABLE t (a INT)
+  ok 0
+>>> a776947e s1 CREATE TABLE seen (a INT)
+  ok 0
+>>> b002bc63 s1 CREATE TABLE other (a INT)
+  ok 0
+>>> 1c513614 s1 CREATE TABLE far (a INT)
+  ok 0
+>>> 5767d60b s1 CREATE TRIGGER g AFTER INSERT ON t FOR EACH ROW INSERT INTO seen VALUES (NEW.a)
+  ok 0
+>>> 83a18df8 s1 CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC RETURN (SELECT COUNT(*) FROM other) + x
+  ok 0
+>>> ab00ed11 s1 CREATE VIEW v AS SELECT * FROM other
+  ok 0
+>>> bb604e3c s1 CREATE VIEW w AS SELECT f(a) FROM t
+  ok 0
+>>> cd338be9 s1 CREATE FUNCTION most() RETURNS INT DETERMINISTIC RETURN (SELECT MAX(a) FROM t)
+  ok 0
+>>> 61eaf118 s1 CREATE TRIGGER b BEFORE INSERT ON t FOR EACH ROW SET NEW.a = COALESCE(NEW.a, most() + (SELECT COUNT(
+  ok 0
+>>> 5ff0ed83 s1 LOCK TABLES t WRITE
+  ok 0
+>>> a880ce0f s1 INSERT INTO t VALUES (1)
+  ok 1
+>>> 9685f617 s1 INSERT INTO t VALUES (NULL)
+  ok 1
+>>> 3f46afa0 s1 SELECT most()
+# most() long(11) charset 63
+  = most()
+  2
+  rows 1
+>>> e3eba93d s1 SELECT * FROM seen
+# a long(11) charset 63 from test.seen
+  = a
+  1
+  2
+  rows 2
+>>> 0aac9c78 s1 SELECT f(1)
+  error 1100 HY000 Table 'other' was not locked with LOCK TABLES
+>>> a4d980a3 s1 SELECT * FROM far
+  error 1100 HY000 Table 'far' was not locked with LOCK TABLES
+>>> 5170328d s1 UNLOCK TABLES
+  ok 0
+>>> a12db916 s1 LOCK TABLES v READ
+  ok 0
+>>> d3208af0 s1 SHOW COLUMNS FROM v
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  a | int | YES |  | \N | 
+  rows 1
+>>> de567b02 s1 SHOW CREATE VIEW v
+# View var_string(256,31) charset 255 not_null
+# Create View var_string(4096,31) charset 255 not_null
+# character_set_client var_string(128,31) charset 255 not_null
+# collation_connection var_string(128,31) charset 255 not_null
+  = View | Create View | character_set_client | collation_connection
+  v | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v` AS select `other`.`a` AS `a` from `other` | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+>>> ca162608 s1 SELECT * FROM v
+# a long(11) charset 63 from test.v
+  = a
+  rows 0
+>>> a3d97f10 s1 SELECT * FROM far
+  error 1100 HY000 Table 'far' was not locked with LOCK TABLES
+>>> 213cf2dd s1 INSERT INTO v VALUES (1)
+  error 1099 HY000 Table 'other' was locked with a READ lock and can't be updated
+>>> 507030fa s1 UNLOCK TABLES
+  ok 0
+>>> 509a4f53 s1 LOCK TABLES w READ
+  ok 0
+>>> 5207a2fb s1 SHOW COLUMNS FROM w
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  f(a) | int | YES |  | \N | 
+  rows 1
+>>> a85e7173 s1 SELECT * FROM w
+# f(a) long(11) charset 63
+  = f(a)
+  1
+  2
+  rows 2
+>>> 4f702f67 s1 UNLOCK TABLES
+  ok 0
+>>> e34daf70 s1 LOCK TABLES t READ
+  ok 0
+>>> ac2e55bc s1 INSERT INTO t VALUES (2)
+  error 1100 HY000 Table 't' was not locked with LOCK TABLES
+>>> 4e702dd4 s1 UNLOCK TABLES
+  ok 0
+>>> e2eba7aa s1 SELECT * FROM seen
+# a long(11) charset 63 from test.seen
+  = a
+  1
+  2
+  rows 2

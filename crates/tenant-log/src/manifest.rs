@@ -1,5 +1,6 @@
 //! What a tenant is: its state, the frames after it, and the history a branch can go back to.
 
+use crate::count::Sizes;
 use crate::segment::{self, Span, pack, pack_json, unpack, unpack_json};
 use crate::tuning::tuning;
 use crate::{At, Error, Lsn, Result, State};
@@ -11,10 +12,12 @@ use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use pg_storage::{ObjectVersion, Objects};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+/// So many owners back a manifest tells what was the last write of each.
+pub const PAST: usize = 8;
 /// Requests at once when frames are read.
 pub const READ_AHEAD: usize = 16;
 
@@ -74,20 +77,57 @@ pub struct Run {
     pub epoch: u64,
 }
 
+/// Bytes in object storage: those of the tenant's own making, and all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Weight(pub u64, pub u64);
+
+impl Weight {
+    /// Of one object that `id` needs.
+    fn of(id: &str, key: &str, bytes: u64) -> Self {
+        Self(if parse_key(key).is_some_and(|k| k.0 == id) { bytes } else { 0 }, bytes)
+    }
+}
+
+impl std::ops::AddAssign for Weight {
+    fn add_assign(&mut self, o: Self) {
+        (self.0, self.1) = (self.0 + o.0, self.1 + o.1);
+    }
+}
+
+impl std::iter::Sum for Weight {
+    fn sum<I: Iterator<Item = Self>>(all: I) -> Self {
+        all.fold(Self::default(), |mut a, b| {
+            a += b;
+            a
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Place {
     /// In the manifest (packed, base64).
     Inline { data: String, raw: u64 },
     /// An object of the tenant's own.
-    Object { key: String, raw: u64 },
+    Object {
+        key: String,
+        raw: u64,
+        #[serde(default)]
+        size: u64,
+    },
     /// A segment, shared with other tenants. Only while the tenant is open, or crashed.
     Segment { log: String, seq: u64, at: Span },
     /// Nowhere yet: what a commit adds, until it's settled.
     #[serde(skip)]
     Memory,
     /// An object that lists pieces of the level below (0: objects of frames).
-    Index { key: String, level: u32 },
+    Index {
+        key: String,
+        level: u32,
+        /// The list and all objects it leads to, as its maker's.
+        #[serde(default)]
+        weight: Weight,
+    },
 }
 
 impl std::fmt::Display for Place {
@@ -162,12 +202,25 @@ impl Piece {
         }
     }
 
+    fn weight(&self, id: &str) -> Weight {
+        match &self.place {
+            Place::Object { key, size, .. } => Weight::of(id, key, *size),
+            // What someone else's leads to is theirs, or older.
+            Place::Index { key, weight, .. } => Weight(if parse_key(key).is_some_and(|k| k.0 == id) { weight.0 } else { 0 }, weight.1),
+            Place::Segment { at, .. } => {
+                let part = at.packed * at.len / at.raw.max(1);
+                Weight(part, part)
+            }
+            Place::Inline { .. } | Place::Memory => Weight::default(),
+        }
+    }
+
     /// Its frames, as they are in a segment.
     pub async fn read(&self, objects: &Objects) -> anyhow::Result<Bytes> {
         let raw = match &self.place {
             _ if self.kept.is_some() => self.kept.as_ref().unwrap().raw.clone(),
             Place::Inline { data, raw } => unpack(&base64::engine::general_purpose::STANDARD.decode(data)?, *raw)?.into(),
-            Place::Object { key, raw } => unpack(&objects.get(key).await?.with_context(|| format!("{key} is missing"))?, *raw)?.into(),
+            Place::Object { key, raw, .. } => unpack(&objects.get(key).await?.with_context(|| format!("{key} is missing"))?, *raw)?.into(),
             Place::Segment { log, seq, at } => {
                 let key = segment::segment_key(log, *seq);
                 let packed = objects.get_range(&key, at.offset..at.offset + at.packed).await?.with_context(|| format!("{key} is missing"))?;
@@ -209,12 +262,28 @@ pub struct Base {
     pub covered: Lsn,
     pub ms: i64,
     pub state: Stored,
+    /// Which state it was ([`Manifest::number`]).
+    #[serde(default)]
+    pub number: u64,
+    /// The object that holds it, and those it needs that no later state does.
+    #[serde(default)]
+    pub only: Weight,
+}
+
+/// A state, with the size of each object in `refs` and the number of the first state that had it. (A
+/// key that left the state doesn't come back, so each object is counted once: with the last that has it.)
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Known {
+    #[serde(flatten)]
+    pub state: State,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sizes: Vec<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stored {
-    Inline(State),
+    Inline(Known),
     Key(String),
 }
 
@@ -226,6 +295,10 @@ pub struct Manifest {
     /// Chosen by the owner for each of its writes, and left alone by whoever else changes something
     /// here. An owner whose write fails finds out by it what happened (`Shared::write`).
     pub wrote: u64,
+    /// The last marks of the owners before this one, the newest last. By them an owner whose write
+    /// got no answer learns whether the next one built on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past: Vec<u64>,
     pub created_ms: i64,
     /// Goes up with every owner that writes.
     pub epoch: u64,
@@ -243,6 +316,12 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<Run>,
     pub state: State,
+    /// Those of [`Known`], for `state`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sizes: Vec<(u64, u64)>,
+    /// States so far.
+    #[serde(default)]
+    pub number: u64,
     /// No frame in `state` is newer.
     pub state_ms: i64,
     /// `state` becomes history whatever lies between it and the one before
@@ -260,6 +339,9 @@ pub struct Manifest {
     /// Where the keys of objects go that these changes store, before they are.
     #[serde(skip)]
     pub stored: Arc<Mutex<HashSet<String>>>,
+    /// Where the sizes of objects are that no manifest names yet.
+    #[serde(skip)]
+    pub fresh: Arc<Sizes>,
 }
 
 pub async fn put_json(objects: &Objects, key: &str, v: &impl Serialize) -> anyhow::Result<()> {
@@ -287,11 +369,12 @@ pub async fn read_any(objects: &Objects, id: &str) -> Result<Option<(Manifest, O
 }
 
 impl Manifest {
-    pub fn new(state: State, state_ms: i64, retention_ms: i64) -> Self {
+    pub fn new(Known { state, sizes }: Known, state_ms: i64, retention_ms: i64) -> Self {
         let now = now_ms();
         Self {
             made: rand::random(),
             wrote: rand::random(),
+            past: Vec::new(),
             created_ms: now,
             // Also above every epoch of a tenant of this name before it.
             epoch: now as u64,
@@ -301,13 +384,23 @@ impl Manifest {
             branched: false,
             run: None,
             state,
+            sizes: sizes.into_iter().map(|(bytes, _)| (bytes, 0)).collect(),
+            number: 0,
             state_ms,
             keep: false,
             pieces: Vec::new(),
             bases: Vec::new(),
             dropped: Vec::new(),
             stored: Default::default(),
+            fresh: Default::default(),
         }
+    }
+
+    /// Someone else goes on from here.
+    pub fn next_owner(&mut self) {
+        self.past.push(self.wrote);
+        self.past.drain(..self.past.len().saturating_sub(PAST));
+        self.epoch += 1;
     }
 
     pub fn json(&self) -> anyhow::Result<Bytes> {
@@ -350,6 +443,15 @@ impl Manifest {
         ensure!(state.covered <= self.end(), "{id}: a state up to {}, but the log ends at {}", state.covered, self.end());
         let state_ms = self.pieces.iter().find(|p| p.first <= state.covered && state.covered <= p.last && state.covered > self.state.covered).map_or(self.state_ms, |p| p.ms);
         let old = std::mem::replace(&mut self.state, state);
+        self.number += 1;
+        // Each object keeps its size; those that are new were stored by way of this process.
+        let mut had: HashMap<&String, (u64, u64)> = old.refs.iter().zip(self.sizes.iter().copied()).collect();
+        let sizes: Vec<_> = {
+            let new = self.fresh.lock();
+            self.state.refs.iter().map(|k| had.remove(k).unwrap_or_else(|| (new.get(k).copied().unwrap_or(0), self.number))).collect()
+        };
+        let gone: Vec<(Weight, u64)> = had.iter().map(|(k, (bytes, since))| (Weight::of(id, k, *bytes), *since)).collect();
+        let old_sizes = std::mem::replace(&mut self.sizes, sizes);
         let old_ms = std::mem::replace(&mut self.state_ms, state_ms);
         let keep = self.keep;
         // Another state at the same position is as needed as the one before.
@@ -361,17 +463,24 @@ impl Manifest {
         };
         if self.retention_ms > 0 && old.covered < self.state.covered && (far || keep) {
             let covered = old.covered;
+            let mut only: Weight = gone.into_iter().map(|g| g.0).sum();
+            let old = Known { state: old, sizes: old_sizes };
             let state = match pack_json(&old)? {
                 z if z.len() > tuning().inline_state => {
                     let key = own_key(id, "base");
+                    only += Weight::of(id, &key, z.len() as u64);
                     self.stored.lock().insert(key.clone());
                     objects.put(&key, z).await?;
                     Stored::Key(key)
                 }
                 _ => Stored::Inline(old),
             };
-            self.bases.push(Base { covered, ms: old_ms, state });
+            self.bases.push(Base { covered, ms: old_ms, state, number: self.number - 1, only });
         } else {
+            // What the last state in the history needs too stays for that.
+            if let Some(b) = self.bases.last_mut() {
+                b.only += gone.into_iter().filter(|g| g.1 <= b.number).map(|g| g.0).sum();
+            }
             let still: HashSet<&String> = self.state.refs.iter().collect();
             self.dropped.extend(old.refs.into_iter().filter(|k| !still.contains(k)));
         }
@@ -388,7 +497,7 @@ impl Manifest {
         let mut keys = Vec::new();
         for b in self.bases.drain(..gone) {
             match b.state {
-                Stored::Inline(s) => keys.extend(s.refs),
+                Stored::Inline(s) => keys.extend(s.state.refs),
                 Stored::Key(k) => keys.push(k),
             }
         }
@@ -459,16 +568,19 @@ impl Manifest {
             let of = &self.pieces[first..first + tuning().fold / 2];
             let key = own_key(id, "index");
             self.stored.lock().insert(key.clone());
-            put_json(objects, &key, &of).await?;
+            let list = pack_json(&of)?;
+            let mut weight: Weight = of.iter().map(|p| p.weight(id)).sum();
+            weight += Weight::of(id, &key, list.len() as u64);
+            objects.put(&key, list).await?;
             let last = of.last().unwrap();
-            let folded = Piece { first: of[0].first, last: last.last, ms: last.ms, bytes: of.iter().map(|p| p.bytes).sum(), place: Place::Index { key, level: level + 1 }, kept: None };
+            let folded = Piece { first: of[0].first, last: last.last, ms: last.ms, bytes: of.iter().map(|p| p.bytes).sum(), place: Place::Index { key, level: level + 1, weight }, kept: None };
             self.pieces.splice(first..first + tuning().fold / 2, [folded]);
         }
         Ok(())
     }
 
     /// The state to start from and the frames after it that lead to `at`.
-    pub async fn at(&self, objects: &Objects, id: &str, at: At) -> Result<(State, i64, Vec<Piece>)> {
+    pub async fn at(&self, objects: &Objects, id: &str, at: At) -> Result<(Known, i64, Vec<Piece>)> {
         let too_old = || Error::OutOfHistory(format!("the history of {id} doesn't go back that far"));
         let base = match at {
             At::Now => None,
@@ -480,15 +592,16 @@ impl Manifest {
             At::Ms(t) => Some(self.bases.iter().rfind(|b| b.ms <= t).ok_or_else(too_old)?),
         };
         let (state, ms) = match base {
-            None => (self.state.clone(), self.state_ms),
+            None => (Known { state: self.state.clone(), sizes: self.sizes.clone() }, self.state_ms),
             Some(Base { state: Stored::Inline(s), ms, .. }) => (s.clone(), *ms),
             Some(Base { state: Stored::Key(k), ms, .. }) => (get_json(objects, k).await?, *ms),
         };
-        let mut pieces: Vec<Piece> = self.pieces.iter().filter(|p| p.last > state.covered).cloned().collect();
+        let covered = state.state.covered;
+        let mut pieces: Vec<Piece> = self.pieces.iter().filter(|p| p.last > covered).cloned().collect();
         match at {
             At::Now => {}
             At::Lsn(l) => {
-                pieces.retain(|p| p.first <= l && l > state.covered);
+                pieces.retain(|p| p.first <= l && l > covered);
                 if let Some(p) = pieces.last_mut() {
                     p.last = p.last.min(l);
                 }
@@ -500,12 +613,12 @@ impl Manifest {
                     whole.extend(pieces.drain(..i));
                     let p = pieces.remove(0);
                     if matches!(p.place, Place::Index { .. }) {
-                        pieces = expand(objects, vec![p], state.covered).await?;
+                        pieces = expand(objects, vec![p], covered).await?;
                         continue;
                     }
                     pieces.clear();
                     let upto = p.frames(objects).await?.iter().take_while(|f| f.at_ms <= t).last().map(|f| (f.lsn, f.at_ms));
-                    if let Some((last, ms)) = upto.filter(|(l, _)| *l > state.covered) {
+                    if let Some((last, ms)) = upto.filter(|(l, _)| *l > covered) {
                         whole.push(Piece { last, ms, ..p });
                     }
                 }
@@ -516,13 +629,20 @@ impl Manifest {
         Ok((state, ms, pieces))
     }
 
+    /// What it needs in object storage: of the tenant's own making, and all.
+    pub fn weight(&self, id: &str) -> anyhow::Result<Weight> {
+        let itself = self.json()?.len() as u64;
+        let state = self.state.refs.iter().zip(&self.sizes).map(|(k, s)| Weight::of(id, k, s.0));
+        Ok(state.chain(self.bases.iter().map(|b| b.only)).chain(self.pieces.iter().map(|p| p.weight(id))).chain([Weight(itself, itself)]).sum())
+    }
+
     /// Every key it names. Those that hold keys themselves are for the caller to follow.
     pub fn keys(&self) -> Vec<String> {
         let mut keys = self.state.refs.clone();
         keys.extend(self.pieces.iter().filter_map(Piece::key).cloned());
         for b in &self.bases {
             match &b.state {
-                Stored::Inline(s) => keys.extend(s.refs.iter().cloned()),
+                Stored::Inline(s) => keys.extend(s.state.refs.iter().cloned()),
                 Stored::Key(k) => keys.push(k.clone()),
             }
         }
@@ -530,12 +650,16 @@ impl Manifest {
     }
 }
 
+/// Whether an object can name others: some of the log's own do.
+pub fn lists(key: &str) -> bool {
+    parse_key(key).is_some_and(|k| k.1 == "h" && (k.2.ends_with(".base") || k.2.ends_with(".index")))
+}
+
 /// The keys an object of the log's own names, by what its key says it is.
-pub async fn keys_in(objects: &Objects, key: &str) -> anyhow::Result<Vec<String>> {
-    let Some((_, "h", name)) = parse_key(key) else { return Ok(Vec::new()) };
-    Ok(match name.rsplit_once('.').map(|k| k.1) {
-        Some("base") => get_json::<State>(objects, key).await?.refs,
-        Some("index") => get_json::<Vec<Piece>>(objects, key).await?.iter().filter_map(Piece::key).cloned().collect(),
+pub fn keys_in(key: &str, raw: &[u8]) -> anyhow::Result<Vec<String>> {
+    Ok(match key.rsplit_once('.').map(|k| k.1) {
+        Some("base") => unpack_json::<State>(raw)?.refs,
+        Some("index") => unpack_json::<Vec<Piece>>(raw)?.iter().filter_map(Piece::key).cloned().collect(),
         _ => Vec::new(),
     })
 }
@@ -553,8 +677,9 @@ async fn store(objects: &Objects, id: &str, mut p: Piece, raw: Vec<u8>, stored: 
     } else {
         let key = own_key(id, "frames");
         stored.lock().insert(key.clone());
+        let size = packed.len() as u64;
         objects.put(&key, packed.into()).await?;
-        Place::Object { key, raw: len }
+        Place::Object { key, raw: len, size }
     };
     Ok(p)
 }

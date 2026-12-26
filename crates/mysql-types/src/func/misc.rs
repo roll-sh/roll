@@ -4,7 +4,7 @@ use super::string::{ascii, bytes, from_hex, hex_text, int, made, small_int, stri
 use super::{Call, Def, Volatility, def};
 use crate::cast;
 use crate::collation::Collation;
-use crate::compare::{Comparator, unify};
+use crate::compare::{Coercibility, Comparator, unify};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::types::{Kind, NOT_FIXED, Type};
@@ -30,7 +30,7 @@ pub(super) static DEFS: &[Def] = &[
     def("least", 2, usize::MAX, extreme_type, |c, a, e| extreme(c, a, e, Ordering::Less)),
     def("interval", 2, usize::MAX, |c, e| { c.nullable = false; small_int::<2>(c, e) }, interval).nulls(),
     def("isnull", 1, 1, |c, _| { c.ty = super::op::boolean(); c.nullable = false; Ok(()) }, |_, a, _| Ok(Value::bool(a[0].is_null()))).nulls(),
-    def("any_value", 1, 1, |c, e| unified(c, &[0], e), |_, a, _| Ok(a[0].clone())).nulls(),
+    def("any_value", 1, 1, |c, e| { unified(c, &[0], e)?; c.ty = c.ty.clone().counted(); Ok(()) }, |_, a, _| Ok(a[0].clone())).nulls(),
     def("name_const", 2, 2, |c, e| { unified(c, &[1], e)?; c.nullable = true; Ok(()) }, |_, a, _| Ok(a[1].clone())).nulls(),
     def("cast", 1, 1, |_, _| Ok(()), |c, a, e| cast::cast_as(&a[0], c.arg(0), c.data::<Type>().expect("cast_to binds it"), &c.text, e)).nulls(),
     def("convert using", 1, 1, |_, _| Ok(()), using),
@@ -42,7 +42,7 @@ pub(super) static DEFS: &[Def] = &[
     def("compress", 1, 1, |c, _| { let n = cast::text_width(c.arg(0)).saturating_mul(4).saturating_add(120); string(c, n, Collation::BINARY) }, compress),
     def("uncompress", 1, 1, |c, _| string(c, super::string::LONGEST, Collation::BINARY), uncompress),
     def("uncompressed_length", 1, 1, small_int::<10>, |c, a, e| { let b = bytes(c, a, 0, e); Ok(Value::Int(b.first_chunk::<4>().filter(|_| b.len() > 4).map_or(0, |n| (u32::from_le_bytes(*n) & 0x3fff_ffff) as i64))) }),
-    def("uuid", 0, 0, |c, _| system(c, 36), |_, _, _| Ok(Value::str(&uuid_text(&uuid_v1())))).vol(Volatility::Volatile),
+    def("uuid", 0, 0, |c, _| { system(c, 36)?; c.coercibility = Coercibility::Literal; c.nullable = true; Ok(()) }, |_, _, _| Ok(Value::str(&uuid_text(&uuid_v1())))).vol(Volatility::Volatile),
     def("uuid_short", 0, 0, |c, _| { c.ty = Type::int(Kind::BigInt, true); c.nullable = false; Ok(()) }, |_, _, _| Ok(Value::UInt(uuid_short()))).vol(Volatility::Volatile),
     def("is_uuid", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(parse_uuid(&bytes(c, a, 0, e)).is_some()))),
     def("uuid_to_bin", 1, 2, |c, _| string(c, 16, Collation::BINARY), uuid_to_bin),
@@ -81,7 +81,7 @@ fn unified(c: &mut Call, which: &[usize], env: &Env) -> Result<()> {
     if which.iter().any(|&i| c.arg(i).is_string() || matches!(c.arg(i).kind, Kind::Enum | Kind::Set | Kind::Json)) {
         c.mix_args(which, env)?;
     }
-    c.ty = unify(which.iter().map(|&i| c.arg(i)), c.collation).unwrap_or_else(|| Type::new(Kind::Null));
+    c.ty = unify(which.iter().map(|&i| c.arg(i)), c.collation).unwrap_or_else(|| Type::new(Kind::Null)).computed();
     if c.ty.is_real() && c.ty.scale == NOT_FIXED {
         c.ty.length = 23;
     }
@@ -94,9 +94,9 @@ fn unified(c: &mut Call, which: &[usize], env: &Env) -> Result<()> {
 
 /// Argument `i` as a value of the result's type.
 fn give(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Value> {
-    // IF and CASE leave a number the digits it has.
-    if c.ty.kind == Kind::Decimal && matches!(c.def.name, "if" | "case") {
-        return if a[i].is_null() { Ok(Value::Null) } else { cast::to_decimal(&a[i], c.arg(i), env).map(Value::Decimal) };
+    // A quotient keeps the digits it has beyond those it shows.
+    if c.ty.kind == Kind::Decimal && !a[i].is_null() {
+        return cast::to_decimal(&a[i], c.arg(i), env).map(Value::Decimal);
     }
     // Bytes among text stay bytes, and a text is never cut to the width it was said to have.
     if a[i].is_null() || c.arg(i) == &c.ty || c.arg(i).is_binary() && c.ty.is_string() {
@@ -110,6 +110,7 @@ fn give(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Value> {
 
 fn first_of(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
+    c.ty = c.ty.clone().counted();
     c.nullable = c.args.iter().all(|a| a.nullable);
     Ok(())
 }
@@ -126,8 +127,13 @@ fn nullif_type(c: &mut Call, env: &Env) -> Result<()> {
     let k = c.collation;
     c.data = Some(Arc::new(Comparator::new(&c.args[0], &c.args[1], k)));
     unified(c, &[0], env)?;
+    // Of a date, a time and a year: its text.
+    if c.ty.is_temporal() || c.ty.kind == Kind::Year {
+        let n = cast::text_width(c.arg(0));
+        c.ty = Type { dated: c.ty.is_temporal(), ..Type::varchar(n, env.collation) };
+    }
     c.collation = c.ty.collation;
-    if c.ty.is_string() && k != Collation::BINARY && k.charset() != c.ty.charset() {
+    if c.arg(0).is_string() && k != Collation::BINARY && k.charset() != c.ty.charset() {
         // In the character set it is compared in.
         super::string::string(c, cast::text_width(c.arg(0)), k)?;
         c.collation = k;
@@ -172,6 +178,7 @@ fn case(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 /// times, otherwise as strings, two at a time, where one with a DATE is compared as dates.
 fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
+    c.ty = c.ty.clone().counted();
     c.nullable = c.args.iter().any(|a| a.nullable);
     c.data = Some(Arc::new(Comparator::same(&c.ty)));
     Ok(())

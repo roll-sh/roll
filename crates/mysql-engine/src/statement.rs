@@ -17,7 +17,7 @@ use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
 use crate::plan::{ExprKind, Output, Query};
 use crate::session::{Session, unknown_statement};
-use crate::table_locks::everything;
+use crate::table_locks::{TableLocks, definitions, everything};
 use futures::future::BoxFuture;
 use kv_store::{Counter, Isolation};
 use mysql_parser::ast::{self, SetItem, StatementKind as S};
@@ -30,6 +30,12 @@ use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value
 pub(crate) const HIDDEN: u64 = 1 << 32;
 
 type Params = [(Value, Type)];
+
+/// A statement begins in the transaction. One of a stored function or a trigger reads what the statement
+/// around it reads, also at READ COMMITTED.
+fn begun(tx: &kv_store::Tx, nested: bool) -> kv_store::Savepoint {
+    if nested { tx.savepoint() } else { tx.statement() }
+}
 
 impl Session {
     /// Run one statement and answer it. `text` is its own; `more`: another result follows.
@@ -59,7 +65,15 @@ impl Session {
 
     async fn dispatch(&mut self, s: &ast::Statement, text: &[u8], params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         self.renew_rights().await?;
-        self.rights.allow(&s.kind, self.database.as_deref())?;
+        let named = self.rights.allow(&s.kind, self.database.as_deref())?;
+        // A program's statements have theirs while the CALL has its own.
+        let around = std::mem::replace(&mut self.named, named);
+        let out = self.run_allowed(s, text, params, more, sink).await;
+        self.named = around;
+        out
+    }
+
+    async fn run_allowed(&mut self, s: &ast::Statement, text: &[u8], params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         if self.programs.nested.is_some() && programs::steps::commits(&s.kind) {
             return Err(programs::ends_transaction());
         }
@@ -97,7 +111,6 @@ impl Session {
                 if *snapshot {
                     self.open_transaction()?;
                     self.transaction.tx.as_ref().expect("just opened").take_snapshot().map_err(from_store)?;
-                    self.takes_snapshot();
                 }
                 self.ok(more, sink).await
             }
@@ -140,6 +153,11 @@ impl Session {
             }
             S::LockTables(list) => {
                 apart(|| self.lock_tables(list)).await?;
+                self.ok(more, sink).await
+            }
+            S::LockInstance | S::UnlockInstance => {
+                self.may_change()?;
+                self.lock_instance(matches!(s.kind, S::LockInstance)).await?;
                 self.ok(more, sink).await
             }
             S::UnlockTables => {
@@ -189,7 +207,10 @@ impl Session {
                     let (value, ty) = self.user_vars.get(&v.name.to_lowercase()).cloned().unwrap_or((Value::Null, Type::new(Kind::Null)));
                     crate::api::Param { value, ty }
                 }).collect();
-                apart(|| self.run_prepared(id, params, "EXECUTE", sink)).await
+                self.programs.using = Some(using.clone());
+                let out = apart(|| self.run_prepared(id, params, "EXECUTE", sink)).await;
+                self.programs.using = None;
+                out
             }
             S::Deallocate(name) => {
                 let id = self.named(&name.name).ok_or_else(|| unknown_statement(&name.name, "DEALLOCATE PREPARE"))?;
@@ -214,6 +235,11 @@ impl Session {
             S::Show(show) => apart(|| self.show(show, params, more, sink)).await,
             S::Describe { table, column } => apart(|| self.describe_table(table, column.as_ref(), more, sink)).await,
 
+            S::AlterTable(a) if crate::partitions::answers_rows(a) => {
+                self.may_write()?;
+                self.commit().await?;
+                apart(|| self.maintain_partitions(a, more, sink)).await
+            }
             S::CreateDatabase { .. } | S::AlterDatabase { .. } | S::DropDatabase { .. } | S::CreateTable(_) | S::AlterTable(_)
             | S::DropTable { .. } | S::TruncateTable(_) | S::RenameTable(_) | S::CreateIndex(_) | S::DropIndex { .. }
             | S::CreateView(_) | S::AlterView(_) | S::DropView { .. } | S::CreateTrigger(_) | S::DropTrigger { .. }
@@ -227,9 +253,11 @@ impl Session {
                     _ => false,
                 };
                 let mut _writes = None;
+                let mut _defines = None;
                 if !own {
                     self.may_define(&s.kind)?;
                     self.commit().await?;
+                    _defines = Some(self.lock_name(definitions(), Mode::Write).await?);
                     _writes = Some(self.lock_name(everything(), Mode::Write).await?);
                 }
                 let done = apart(|| self.define(s, text, more)).await?;
@@ -253,12 +281,20 @@ impl Session {
                 self.ok(more, sink).await
             }
             S::Unsupported(what) => Err(Error::unsupported(what)),
-            S::LoadData(_) => Err(Error::unsupported("LOAD DATA")),
+            S::LoadData(l) => {
+                self.may_write()?;
+                let done = apart(|| self.load_data(l, more, sink)).await?;
+                sink.done(&done).await
+            }
             S::Call { name, args } => apart(|| self.call(name, args, params, more, sink)).await,
             S::Handler(_) => Err(Error::unsupported("HANDLER")),
             S::Xa(_) => Err(Error::unsupported("XA")),
             S::Explain(e) => apart(|| self.explain(e, params, more, sink)).await,
-            S::Help(_) => Err(Error::unsupported("HELP")),
+            // The help tables are empty: the client says that nothing was found, and where to look.
+            S::Help(_) => {
+                let columns = [("source_category_name", 64), ("name", 64), ("is_it_category", 1)].map(|(n, w)| text_column(n, w));
+                self.table(&columns, vec![], more, sink).await
+            }
             S::TableMaintenance(m) => apart(|| self.maintain(m, more, sink)).await,
             S::Signal { resignal, condition, items } => {
                 apart(|| self.signal(*resignal, condition.as_ref(), items, params)).await?;
@@ -301,6 +337,8 @@ impl Session {
         let mut functions = Functions::new();
         // A table's rules and a view are the same whoever uses them.
         let own = matches!(what, What::Rules(_) | What::View(..) | What::Updatable(_));
+        // Nor does LOCK TABLES say anything of what one is made of: `SHOW FIELDS FROM v` with `v` locked.
+        let unlocked = TableLocks::default();
         loop {
             let missing = {
                 let vars = &self.vars;
@@ -321,7 +359,7 @@ impl Session {
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     system: &system,
-                    locked: &self.locked,
+                    locked: if own { &unlocked } else { &self.locked },
                     temporary: &self.temporary,
                     locals: if own { None } else { self.programs.locals() },
                     functions: &functions,
@@ -334,6 +372,9 @@ impl Session {
                         let locks = b.locks;
                         drop(b);
                         self.transaction.holds |= locks;
+                        if !own && !functions.is_empty() {
+                            self.may_call(functions.keys()).await?;
+                        }
                         if !matches!(what, What::Rules(_)) {
                             self.programs.bound(&relations, &functions, !matches!(what, What::Query(_)));
                         }
@@ -347,35 +388,36 @@ impl Session {
                 }
             };
             for n in missing {
-                if crate::catalog::programs::is_function(&n) {
-                    let found = self.load_routine(&n, ProgramKind::Function).await?;
-                    functions.insert(n, found);
+                if crate::catalog::programs::is_function(&n.name) {
+                    let found = self.load_routine(&n.name, ProgramKind::Function).await?;
+                    functions.insert(n.name, found);
                     continue;
                 }
                 let found = match what {
                     // (In a stored program a name may be a variable, not a column.)
-                    What::Query(q) if crate::info::is_system(&n.schema) && self.programs.locals().is_none() => Some(Arc::new(self.information(&n, Some((q, params))).await?)),
+                    What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(self.information(&n.name, Some((q, params))).await?)),
                     // What a view is doesn't depend on rows; and the rows of COLUMNS depend on every view.
-                    What::View(..) | What::Updatable(_) if crate::info::is_system(&n.schema) => Some(Arc::new(crate::info::shape(&n)?)),
-                    _ => self.load(&n, mode).await?,
+                    What::View(..) | What::Updatable(_) if crate::info::is_system(&n.name.schema) => Some(Arc::new(crate::info::shape(&n.name)?)),
+                    _ => self.load(&n.name, mode, n.shared).await?,
                 };
-                if let (Some(at), true) = (self.transaction.snapshot_at, found.is_some()) {
-                self.engine.catalog.seen_since(&n, at)?;
-            }
-            relations.insert(n, found);
+                if let (Some(at), true) = (self.transaction.reads_at(), found.is_some()) {
+                    self.engine.catalog.seen_since(&n.name, at)?;
+                }
+                relations.insert(n, found);
             }
         }
     }
 
-    /// A relation, its name locked. 1049 when its database isn't there.
-    pub(crate) async fn load(&mut self, n: &Name, mode: Mode) -> Result<Option<Arc<Relation>>> {
+    /// A relation, its name locked. 1049 when its database isn't there. The session's temporary table
+    /// goes before another of its name, unless that one is meant (`shared`).
+    pub(crate) async fn load(&mut self, n: &Name, mode: Mode, shared: bool) -> Result<Option<Arc<Relation>>> {
         if crate::info::is_system(&n.schema) {
             return self.information(n, None).await.map(|r| Some(Arc::new(r)));
         }
         if n.schema.eq_ignore_ascii_case("sys") {
             return Err(Error::unsupported(format!("the table {}.{}", n.schema, n.name)));
         }
-        if let Some(t) = self.temporary.get(n) {
+        if let Some(t) = self.temporary.get(n).filter(|_| !shared) {
             return Ok(Some(t.clone()));
         }
         if self.locked.covers(n) {
@@ -393,15 +435,6 @@ impl Session {
         }
         self.transaction.names.extend(held);
         Ok(found)
-    }
-
-    /// A query that is about to run in the transaction reads its snapshot from now on, at the levels
-    /// that keep one.
-    fn takes_snapshot(&mut self) {
-        let keeps = self.transaction.tx.as_ref().is_some_and(|tx| matches!(tx.isolation(), Isolation::RepeatableRead | Isolation::Serializable));
-        if keeps && self.transaction.snapshot_at.is_none() {
-            self.transaction.snapshot_at = Some(std::time::Instant::now());
-        }
     }
 
     /// Values of expressions beside no table: SET, DO, KILL.
@@ -424,7 +457,7 @@ impl Session {
 
     /// The value of an expression that needs neither a transaction nor anything to wait for, as most in
     /// a program's steps are. `None`: it is to be asked as a query.
-    async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
+    pub(crate) async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
         let mut env = self.env();
         // The query says what is wrong with one that can't be bound.
         let Ok(Meant::Alone(Some(e))) = self.bind(&env, params, Mode::Use, What::Alone(e)).await else { return Ok(None) };
@@ -432,7 +465,7 @@ impl Session {
         if e.any(&mut { waits }) {
             return Ok(None);
         }
-        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), called: &[], met: 0 };
+        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0 };
         let out = scope.eval(&e, &[]);
         self.keep_env(env);
         match out {
@@ -463,8 +496,9 @@ impl Session {
         let plan = self.bind_with(env, params, Mode::Use, What::Query(q), relations).await?.query();
         self.open_transaction()?;
         let mut inner = self.inside(env, false);
+        let nested = self.programs.nested.is_some();
         let tx = self.transaction.tx.as_deref().expect("just opened");
-        let start = tx.statement();
+        let start = begun(tx, nested);
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
@@ -511,7 +545,9 @@ impl Session {
 
     pub(crate) async fn select(&mut self, q: &ast::Query, params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         let mut env = self.env();
+        let limit = self.time_limit(q);
         let out = self.select_with(q, params, &mut env, sink).await;
+        drop(limit);
         self.keep_env(env);
         let ended = self.statement_ended(&out).await;
         // First: a row the statement failed on may be lost.
@@ -519,6 +555,16 @@ impl Session {
         self.found_rows = out?;
         self.row_count = -1;
         sink.done(&self.done(more)).await
+    }
+
+    /// `max_execution_time`, or the query's own hint: for a SELECT of a client's, not of a program.
+    fn time_limit(&self, q: &ast::Query) -> Option<crate::api::TimeLimit> {
+        let own = match &q.body {
+            ast::QueryBody::Select(s) => s.hints.iter().find_map(|h| if let ast::Hint::MaxExecutionTime(ms) = h { Some(*ms) } else { None }),
+            _ => None,
+        };
+        let ms = own.unwrap_or_else(|| self.vars.number("max_execution_time"));
+        (ms > 0 && self.programs.nested.is_none()).then(|| self.killer.limit(std::time::Duration::from_millis(ms)))
     }
 
     async fn select_with(&mut self, q: &ast::Query, params: &Params, env: &mut Env, sink: &mut dyn Sink) -> Result<u64> {
@@ -551,8 +597,8 @@ impl Session {
         }
         let results = self.vars.results();
         let columns = columns(&plan, results);
-        self.takes_snapshot();
         let mut inner = self.inside(env, false);
+        let nested = self.programs.nested.is_some();
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
@@ -560,7 +606,7 @@ impl Session {
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
         cx.inner = inner.as_deref_mut();
-        let start = tx.statement();
+        let start = begun(tx, nested);
         let out = deep(send_rows(&mut cx, &plan, &columns, results.map(|c| c.charset()), window, sink)).await;
         let out = undone(tx, start, out);
         self.outside(inner);
@@ -623,7 +669,7 @@ impl Session {
     }
 
     /// Bind it and run it in the transaction; undo all of it when it fails.
-    async fn change_with(&mut self, s: &ast::Statement, params: &Params, env: &mut Env) -> Result<Changed> {
+    pub(crate) async fn change_with(&mut self, s: &ast::Statement, params: &Params, env: &mut Env) -> Result<Changed> {
         let what = match &s.kind {
             S::Insert(i) => What::Insert(i),
             S::Update(u) => What::Update(u),
@@ -657,14 +703,16 @@ impl Session {
             increment: self.vars.number("auto_increment_increment"),
             offset: self.vars.number("auto_increment_offset"),
             zero_is_value: self.vars.has_mode("NO_AUTO_VALUE_ON_ZERO"),
+            rows_before: self.rows_before,
         };
         let max_recursion = self.vars.number("cte_max_recursion_depth");
 
         self.open_transaction()?;
         self.transaction.holds = true;
         let mut inner = self.inside(env, family.members.values().any(|m| m.has_triggers));
+        let nested = self.programs.nested.is_some();
         let tx = self.transaction.tx.as_deref().expect("just opened");
-        let start = tx.statement();
+        let start = begun(tx, nested);
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
         cx.max_recursion = max_recursion;
@@ -677,7 +725,7 @@ impl Session {
                     _ if i.ignore => OnDuplicate::Ignore,
                     _ => OnDuplicate::Fail,
                 };
-                deep(dml::insert(&mut cx, b, &family, &family.members[&name_of(&b.table)], counters.0, counters.1, mode, numbering)).await
+                deep(dml::insert(&mut cx, b, &family, &family.members[&b.table.id], counters.0, counters.1, mode, numbering)).await
             }
             (Meant::Target(t), S::Update(u)) => deep(dml::update(&mut cx, t, &family, u.ignore)).await,
             (Meant::Target(t), S::Delete(d)) => deep(dml::delete(&mut cx, t, &family, d.ignore)).await,
@@ -731,34 +779,45 @@ impl Session {
     /// triggers of `tables` fire: a cascade fires none.
     async fn family(&mut self, env: &Env, tables: Vec<Arc<Table>>) -> Result<Family> {
         let checks = self.vars.on("foreign_key_checks");
-        let changed: Vec<Name> = tables.iter().map(|t| name_of(t)).collect();
+        let changed: Vec<u32> = tables.iter().map(|t| t.id).collect();
+        let is_temporary = |own: &crate::temporary::Temporary, t: &Table| own.table(&name_of(t)).is_some_and(|own| own.id == t.id);
         let mut family = Family { checks, ..Family::default() };
+        let hides = |rights: &crate::access::rights::Rights, n: &Name| !rights.sees_table(n);
         // With each, whether its rows change: only then do its own children matter. A table met as a
         // parent first and as a child later is gone through again.
-        let mut seen: std::collections::HashMap<Name, bool> = tables.iter().map(|t| (name_of(t), true)).collect();
+        let mut seen: std::collections::HashMap<Name, bool> = tables.iter().filter(|t| !is_temporary(&self.temporary, t)).map(|t| (name_of(t), true)).collect();
         let mut next: Vec<_> = tables.into_iter().map(|t| (t, true)).collect();
         while let Some((t, changes)) = next.pop() {
             let me = name_of(&t);
-            if !changes && family.members.contains_key(&me) {
+            if !changes && family.members.contains_key(&t.id) {
                 continue;
             }
             // (A temporary table has no children: they are those of the table it hides.)
-            let children = if checks && changes && self.temporary.get(&me).is_none() { self.engine.catalog.children(&me).await?.to_vec() } else { vec![] };
+            let temporary = is_temporary(&self.temporary, &t);
+            let children = if checks && changes && !temporary { self.engine.catalog.children(&me).await?.to_vec() } else { vec![] };
             if checks {
                 for (n, changes) in children.iter().map(|n| (n.clone(), true)).chain(t.foreign_keys.iter().map(|f| (parent_of(f), false))) {
                     if seen.get(&n).is_some_and(|before| *before || !changes) {
                         continue;
                     }
                     seen.insert(n.clone(), changes);
+                    if hides(&self.rights, &n) {
+                        family.hidden.insert(n.clone());
+                    }
                     let mode = if changes { Mode::Write } else { Mode::Use };
-                    if let Some(Relation::Table(other)) = self.load(&n, mode).await?.as_deref() {
+                    if let Some(Relation::Table(other)) = self.load(&n, mode, true).await?.as_deref() {
                         next.push((other.clone(), changes));
                     }
                 }
             }
             let rules = self.bind_rules(env, &t).await?;
-            let has_triggers = !t.triggers.is_empty() && changed.contains(&me);
-            family.members.insert(me, Arc::new(Member { rows: Rows::new(t)?, rules, children, has_triggers }));
+            let has_triggers = !t.triggers.is_empty() && changed.contains(&t.id);
+            let mut rows = Rows::new(t)?;
+            rows.noted = self.engine.watched.of(rows.table.id, self.login.connection_id);
+            if !temporary {
+                family.named.insert(me, rows.table.id);
+            }
+            family.members.insert(rows.table.id, Arc::new(Member { rows, rules, children, has_triggers }));
         }
         Ok(family)
     }
@@ -890,6 +949,7 @@ impl Session {
                         Some(value::text(&v, &ty, &mysql_types::Zone::utc()).map_or(String::new(), |b| String::from_utf8_lossy(&b).into_owned()))
                     }
                 };
+                self.may_change()?;
                 Box::pin(self.set_account_setting(&name.name, given.as_deref())).await
             }
             SetItem::Variable { scope, base: None, name, value } => {
@@ -1080,6 +1140,7 @@ impl What<'_> {
             What::Updatable(v) => Meant::Updatable(b.updatable(v)?),
             What::Alone(e) => Meant::Alone(b.alone(e)?),
             What::View(q, naming) => {
+                b.shared = naming == Naming::Free;
                 b.naming = naming;
                 b.resolved = Some(Resolved::default());
                 let columns = b.query(q)?.columns;
@@ -1121,7 +1182,7 @@ fn kept_type(v: Value, ty: Type, env: &Env) -> (Value, Type) {
 }
 
 /// A value as the client gets it.
-fn shown(v: &mut Value, ty: &Type, results: Option<Charset>, env: &Env) {
+pub(crate) fn shown(v: &mut Value, ty: &Type, results: Option<Charset>, env: &Env) {
     match v {
         Value::Timestamp(t) => *v = Value::DateTime(value::timestamp_local(*t, &env.zone)),
         Value::Bytes(b) if ty.is_string() && !ty.is_binary() => {
@@ -1138,7 +1199,7 @@ pub(crate) fn columns(q: &Query, results: Option<Collation>) -> Vec<Column> {
     q.columns.iter().map(|o| column(o, results)).collect()
 }
 
-fn column(o: &Output, results: Option<Collation>) -> Column {
+pub(crate) fn column(o: &Output, results: Option<Collation>) -> Column {
     let mut flags = ColumnFlags::default();
     let ty = &o.ty;
     let text = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
@@ -1160,14 +1221,14 @@ fn column(o: &Output, results: Option<Collation>) -> Column {
         if let Some(v) = &s.view {
             (schema, org_table, org_name) = v.clone();
         }
-        let first = |i: &crate::catalog::Index| i.parts.first().is_some_and(|p| p.column == c.id);
+        let first = |i: &crate::catalog::Index| t.parts(i).first().is_some_and(|p| p.column == c.id);
         let has = |i: &crate::catalog::Index| i.parts.iter().any(|p| p.column == c.id);
         let of = |kind| t.indexes.iter().filter(move |i| i.kind == kind);
         use crate::catalog::IndexKind as K;
         flags.set(ColumnFlags::PRI_KEY, of(K::Primary).any(has));
         flags.set(ColumnFlags::PART_KEY, t.indexes.iter().any(|i| i.kind != K::Hidden && has(i)));
-        flags.set(ColumnFlags::UNIQUE_KEY, of(K::Unique).any(|i| first(i) && i.parts.len() == 1));
-        flags.set(ColumnFlags::MULTIPLE_KEY, of(K::Plain).any(first) || of(K::Unique).any(|i| first(i) && i.parts.len() > 1));
+        flags.set(ColumnFlags::UNIQUE_KEY, of(K::Unique).any(|i| first(i) && t.parts(i).len() == 1));
+        flags.set(ColumnFlags::MULTIPLE_KEY, of(K::Plain).any(first) || of(K::Unique).any(|i| first(i) && t.parts(i).len() > 1));
         flags.set(ColumnFlags::PART_KEY, t.indexes.iter().any(has));
         flags.set(ColumnFlags::AUTO_INCREMENT, c.auto_increment);
         flags.set(ColumnFlags::NO_DEFAULT_VALUE, c.default.is_none() && !c.nullable && !c.auto_increment);

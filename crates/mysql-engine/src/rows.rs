@@ -25,6 +25,8 @@ pub struct Rows {
     /// By column id, the dropped ones too: how a stored row is laid out.
     stored: Vec<Type>,
     pub indexes: Vec<Entries>,
+    /// Where a writer notes the rows it changes, for an ALTER TABLE at work, and its connection.
+    pub noted: Option<(Arc<crate::online::Notes>, u32)>,
 }
 
 /// One index's entries.
@@ -55,7 +57,14 @@ impl Rows {
             stored[*id as usize] = t.to_type()?;
         }
         let indexes = table.indexes.iter().map(|i| Entries::new(&table, i, &types)).collect::<Result<_>>()?;
-        Ok(Rows { table, types, stored, indexes })
+        Ok(Rows { table, types, stored, indexes, noted: None })
+    }
+
+    /// The row with this clustered key is about to change.
+    pub fn note(&self, key: &[u8]) {
+        if let Some((notes, connection)) = &self.noted {
+            notes.add(*connection, key);
+        }
     }
 
     /// The row as the clustered index stores it.
@@ -109,10 +118,20 @@ impl Rows {
         let e = &self.indexes[0];
         let mut key = e.span.start.to_vec();
         match hidden {
-            Some(n) if self.table.clustered().kind == IndexKind::Hidden => key.extend_from_slice(&n.to_be_bytes()),
+            Some(n) if self.table.clustered().kind == IndexKind::Hidden => {
+                // A partition's number, or nothing.
+                e.encode_parts(row, &mut key)?;
+                key.extend_from_slice(&n.to_be_bytes());
+            }
             _ => e.encode_parts(row, &mut key)?,
         }
         Ok(key)
+    }
+
+    /// The clustered key of a row that had `before`.
+    pub fn key_again(&self, row: &[Value], before: &[u8]) -> Result<Vec<u8>> {
+        let number = before.last_chunk().filter(|_| self.table.clustered().kind == IndexKind::Hidden);
+        self.key(row, number.map(|n| u64::from_be_bytes(*n)))
     }
 
     /// The entry of the row with the clustered key `key` in a secondary index.
@@ -254,7 +273,7 @@ mod tests {
             columns: vec![column(1, "b", text.clone()), column(0, "a", Type::new(Kind::Int)), column(2, "c", text)],
             indexes: vec![index(0, IndexKind::Primary, &[(0, false)]), index(1, IndexKind::Unique, &[(1, false)]), index(2, IndexKind::Plain, &[(2, true), (1, false)])],
             foreign_keys: vec![], checks: vec![], triggers: vec![], collation: Collation::DEFAULT.id(), comment: String::new(), options: vec![],
-            next_column: 3, next_index: 3, version: 1, created_ms: 0, dropped: vec![], stats: None,
+            next_column: 3, next_index: 3, version: 1, created_ms: 0, dropped: vec![], stats: None, partitioning: None,
         })).unwrap()
     }
 

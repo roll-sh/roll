@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 
@@ -141,6 +142,8 @@ pub struct Status {
     pub no_backslash_escapes: bool,
     pub no_index_used: bool,
     pub no_good_index_used: bool,
+    /// The rows were the OUT parameters of a prepared CALL.
+    pub out_params: bool,
 }
 
 /// How a result ended: an OK packet's fields, and an EOF's after rows.
@@ -219,6 +222,8 @@ pub struct Killer(Arc<KillState>);
 struct KillState {
     /// The statement running now. Evaluation reads it between its bounded steps.
     query: Arc<AtomicBool>,
+    /// It was its time that ended it: `max_execution_time`.
+    late: AtomicBool,
     connection: AtomicU8,
     wake: Notify,
     /// What the statement waits for, as the process list says it.
@@ -257,7 +262,18 @@ impl Killer {
     }
 
     pub(crate) fn begin(&self) {
+        self.0.late.store(false, Ordering::Release);
         self.0.query.store(false, Ordering::Release);
+    }
+
+    /// The running statement ends with 3024 after so long, unless what this returns is dropped before.
+    pub(crate) fn limit(&self, time: Duration) -> TimeLimit {
+        let killer = self.clone();
+        TimeLimit(self.clone(), tokio::spawn(async move {
+            tokio::time::sleep(time).await;
+            killer.0.late.store(true, Ordering::Release);
+            killer.kill_query();
+        }))
     }
 
     pub(crate) fn flag(&self) -> Arc<AtomicBool> {
@@ -267,6 +283,7 @@ impl Killer {
     pub(crate) fn check(&self) -> Result<()> {
         match self.0.query.load(Ordering::Acquire) {
             true if self.connection_killed() => Err(Error::new(1927, "Connection was killed")),
+            true if self.0.late.load(Ordering::Acquire) => Err(Error::new(3024, "Query execution was interrupted, maximum statement execution time exceeded")),
             true => Err(interrupted()),
             false => Ok(()),
         }
@@ -299,6 +316,18 @@ impl Killer {
             if let Some(out) = (Guarded { f: f.as_mut(), wake }).await {
                 return Ok(out);
             }
+        }
+    }
+}
+
+pub(crate) struct TimeLimit(Killer, tokio::task::JoinHandle<()>);
+
+impl Drop for TimeLimit {
+    fn drop(&mut self) {
+        self.1.abort();
+        // The next statement of the same command has its own time.
+        if self.0.0.late.load(Ordering::Acquire) {
+            self.0.begin();
         }
     }
 }

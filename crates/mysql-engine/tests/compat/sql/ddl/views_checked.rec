@@ -1,0 +1,32 @@
+>>> 6f546640 s1 CREATE TABLE a (id INT PRIMARY KEY, n INT)
+  ok 0
+>>> b3ba0e62 s1 CREATE TABLE b (id INT PRIMARY KEY, a_id INT, m INT)
+  ok 0
+>>> ea551524 s1 INSERT INTO a VALUES (1, 10), (2, 20)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fa52d9ff s1 CREATE VIEW j AS SELECT a.id aid, a.n, b.id bid, b.a_id, b.m FROM a JOIN b ON b.a_id = a.id WHERE a.
+  ok 0
+>>> cff38bcd s1 INSERT INTO j (bid, a_id, m) VALUES (1, 1, 50)
+  error 1369 HY000 CHECK OPTION failed 'test.j'
+>>> b6d1a5f5 s1 INSERT INTO j (aid, n) VALUES (3, 30)
+  error 1369 HY000 CHECK OPTION failed 'test.j'
+>>> eb7ea04d s1 INSERT IGNORE INTO j (aid, n) VALUES (3, 30)
+  ok 0
+  warning 1369 CHECK OPTION failed 'test.j'
+>>> 581ea996 s1 INSERT INTO j (aid, n) SELECT 3, 30 FROM a WHERE id > 7
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 8bee9cd7 s1 INSERT INTO b VALUES (1, 1, 50)
+  ok 1
+>>> fd20090f s1 UPDATE j SET m = 60
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 875051cd s1 UPDATE j SET m = 600
+  error 1369 HY000 CHECK OPTION failed 'test.j'
+>>> 5c4825ac s1 SELECT * FROM j
+# aid long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+# n long(11) charset 63 from test.j
+# bid long(11) charset 63 not_null pri_key no_default_value part_key from test.j
+# a_id long(11) charset 63 from test.j
+# m long(11) charset 63 from test.j
+  = aid | n | bid | a_id | m
+  1 | 10 | 1 | 1 | 60
+  rows 1

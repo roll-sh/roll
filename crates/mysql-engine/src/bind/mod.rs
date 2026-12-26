@@ -10,6 +10,8 @@
 pub mod change;
 mod expr;
 mod json;
+mod partitions;
+pub mod parts;
 mod query;
 pub mod rules;
 mod view;
@@ -18,6 +20,7 @@ pub use view::{ViewCheck, mergeable};
 pub use expr::wrong_arguments;
 
 use crate::access::account::Known;
+use crate::access::named::canonical;
 use crate::access::privilege::Privileges;
 use crate::access::rights::Rights;
 use crate::catalog::{Relation, View, same_name};
@@ -34,7 +37,7 @@ use std::sync::Arc;
 
 pub enum Fail {
     /// Relations to load, all that were met so far.
-    Missing(Vec<Name>),
+    Missing(Vec<Called>),
     Error(Error),
 }
 
@@ -83,7 +86,7 @@ impl Reader {
     /// Who reads what a view reads.
     fn inside(&self, v: &View) -> Result<Reader, Error> {
         let rights = if v.invoker { self.rights.clone() } else { self.rights.of_definer(&self.known, &v.definer)? };
-        Ok(Reader { rights: rights.in_view(), known: self.known.clone(), asker: self.asker.clone() })
+        Ok(Reader { rights: rights.in_view(), known: self.known.clone(), asker: self.asker.as_ref().map(Rights::in_view) })
     }
 }
 
@@ -102,7 +105,16 @@ pub enum Naming {
 }
 
 /// The relations read so far. `None`: there is none of that name.
-pub type Relations = HashMap<Name, Option<Arc<Relation>>>;
+pub type Relations = HashMap<Called, Option<Arc<Relation>>>;
+
+/// A name to look up, and where.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Called {
+    pub name: Name,
+    /// The table that everybody calls so, though the session has a temporary one of that name: a view
+    /// means what it meant to who made it.
+    pub shared: bool,
+}
 
 /// What names turned out to be, by where they stand in the text.
 #[derive(Default)]
@@ -133,9 +145,11 @@ pub struct Binder<'a> {
     blocks: Vec<Block>,
     /// Common table expressions in sight, the nearest last.
     ctes: Vec<Cte>,
-    missing: Vec<Name>,
+    missing: Vec<Called>,
     /// How many views deep.
     views: u32,
+    /// What is bound is a view's own query, though no view is around it.
+    pub shared: bool,
     /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
     varying: usize,
     pub naming: Naming,
@@ -157,6 +171,8 @@ pub struct Binder<'a> {
     optional_side: bool,
     /// Kept for a view, which is stored with its names in full.
     pub resolved: Option<Resolved>,
+    /// In a table's own definition.
+    definition: Option<rules::Definition>,
 }
 
 struct Cte {
@@ -254,7 +270,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, resolved: None }
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, shared: false, varying: 0, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -273,11 +289,16 @@ impl<'a> Binder<'a> {
     /// The database a name is in: its own, or the session's.
     fn name(&self, name: &ast::ObjectName) -> Bound<Name> {
         let schema = match (&name.schema, self.settings.database) {
-            (Some(s), _) => s.name.clone(),
+            (Some(s), _) => canonical(&s.name).into(),
             (None, Some(d)) => d.to_string(),
             (None, None) => return Err(Error::new(1046, "No database selected").into()),
         };
         Ok(Name { schema, name: name.name.name.clone() })
+    }
+
+    /// What to look a name up by, as it stands here.
+    fn called(&self, name: &Name) -> Called {
+        Called { name: name.clone(), shared: (self.shared || self.views > 0) && self.settings.temporary.get(name).is_some() }
     }
 
     /// `f` with names looked up as `clause` and `phase` say.
@@ -291,10 +312,21 @@ impl<'a> Binder<'a> {
         out
     }
 
+    /// A program's variable, or what a trigger's row has in a column that its definer may read: whoever
+    /// writes to the table runs it.
+    fn local(&self, name: &ast::ColumnName) -> Bound<Option<(Value, Type)>> {
+        let Some(frame) = self.settings.locals else { return Ok(None) };
+        let found = frame.value(name)?;
+        if let (Some(_), Some(row), Some(_)) = (&found, frame.row(), &name.table) {
+            self.settings.reader.rights.shared_column(&crate::family::name_of(&row.table), &name.name.name, Privileges::SELECT)?;
+        }
+        Ok(found)
+    }
+
     /// The slot of a column, looked for from the innermost block out.
     fn column(&mut self, name: &ast::ColumnName) -> Bound<Expr> {
         // A program's variable goes before a column of its name.
-        if let Some((v, ty)) = self.settings.locals.map(|f| f.value(name)).transpose()?.flatten() {
+        if let Some((v, ty)) = self.local(name)? {
             return Ok(typing::constant(v, ty));
         }
         let clause = self.block().clause;
@@ -340,6 +372,9 @@ impl<'a> Binder<'a> {
     /// Before anything is said of a table that a query names, its being there too.
     fn may_name(&self, n: &Name) -> Bound<()> {
         let r = self.settings.reader;
+        if self.naming == Naming::Any && self.settings.temporary.get(n).is_some() {
+            return Err(Error::new(1352, format!("View's SELECT refers to a temporary table '{}'", n.name)).into());
+        }
         match self.naming {
             Naming::Free => return Ok(()),
             Naming::Read => drop(r.rights.some_of(n, Privileges::SELECT)?),
@@ -450,7 +485,7 @@ impl Block {
         let Some(source) = t.columns[slot - t.first_slot].source.as_ref().filter(|s| s.view.is_none()) else { return false };
         let table = &source.table;
         table.indexes.iter().any(|i| {
-            i.is_unique() && i.parts.iter().all(|p| {
+            i.is_unique() && table.parts(i).iter().all(|p| {
                 let Some(at) = table.columns.iter().position(|c| c.id == p.column) else { return false };
                 p.prefix.is_none() && !table.columns[at].nullable
                     && self.keys.iter().any(|k| k.kind == ExprKind::Slot(t.first_slot + at))
@@ -486,7 +521,7 @@ fn find(b: &Block, name: &ast::ColumnName, clause: &str) -> Result<Option<(usize
     for (i, t) in b.tables.iter().enumerate().filter(|(_, t)| !t.hidden) {
         let its = match (&name.table, &name.schema) {
             (Some(n), None) => n.name == t.alias,
-            (Some(n), Some(s)) => n.name == t.alias && t.schema.as_ref() == Some(&s.name),
+            (Some(n), Some(s)) => n.name == t.alias && t.schema.as_deref() == Some(canonical(&s.name)),
             _ => true,
         };
         if !its {

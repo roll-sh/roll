@@ -24,6 +24,9 @@ const LONGEST: usize = 20_000;
 const WAYS: usize = 1 << 20;
 const STEPS: usize = 10_000_000;
 
+/// Where each group of a match begins and ends; `None` for one that took no part.
+pub type Groups = Vec<Option<(usize, usize)>>;
+
 /// What one call may still do.
 pub struct Budget {
     left: usize,
@@ -152,7 +155,7 @@ impl Look {
     }
 
     /// The groups of the first match from `at` on; the whole match is the first.
-    pub fn find(&self, s: &str, at: usize, budget: &mut Budget) -> Result<Option<Vec<Option<(usize, usize)>>>> {
+    pub fn find(&self, s: &str, at: usize, budget: &mut Budget) -> Result<Option<Groups>> {
         let mut slots = vec![usize::MAX; self.slots];
         for start in s[at..].char_indices().map(|(i, _)| at + i).chain([s.len()]) {
             slots.fill(usize::MAX);
@@ -187,7 +190,7 @@ impl Look {
     }
 
     /// From an instruction to the `Done` it comes to: where the match ends.
-    fn run(&self, from: usize, start: usize, s: &str, slots: &mut Vec<usize>, budget: &mut Budget) -> Result<Option<usize>> {
+    fn run(&self, from: usize, start: usize, s: &str, slots: &mut [usize], budget: &mut Budget) -> Result<Option<usize>> {
         enum Way {
             Try { pc: usize, pos: usize },
             /// A slot as it was, on the way back.
@@ -229,7 +232,7 @@ impl Look {
                 Do::Go(to) => pc = *to,
                 Do::Again { slot, to } => pc = if slots[*slot] == pos { pc + 1 } else { *to },
                 Do::Atomic { end } | Do::Look { end, not: false } => {
-                    let mut own = slots.clone();
+                    let mut own = slots.to_vec();
                     budget.charge(slots.len());
                     match self.run(pc + 1, pos, s, &mut own, budget)? {
                         Some(to) => {
@@ -245,12 +248,12 @@ impl Look {
                         None => on = false,
                     }
                 }
-                Do::Look { end, not: true } => match self.run(pc + 1, pos, s, &mut slots.clone(), budget)? {
+                Do::Look { end, not: true } => match self.run(pc + 1, pos, s, &mut slots.to_vec(), budget)? {
                     Some(_) => on = false,
                     None => pc = *end,
                 },
                 Do::Behind { end, not, least, most, slot } => {
-                    let mut own = slots.clone();
+                    let mut own = slots.to_vec();
                     own[*slot] = pos;
                     let starts = [pos].into_iter().chain(s[..pos].char_indices().rev().map(|(i, _)| i));
                     let mut found = false;

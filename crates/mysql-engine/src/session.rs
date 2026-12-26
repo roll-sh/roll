@@ -39,6 +39,8 @@ pub struct Session {
     pub(crate) counts: Counts,
     pub(crate) vars: Vars,
     pub(crate) user_vars: UserVars,
+    /// Of the file that is being loaded.
+    pub(crate) rows_before: u64,
     pub(crate) transaction: Transaction,
     /// The store ended the last one, which nobody used for long: the next statement is told.
     lost: bool,
@@ -59,6 +61,8 @@ pub struct Session {
     pub(crate) explaining: bool,
     /// The last statement's, for SHOW WARNINGS.
     pub(crate) warnings: Warnings,
+    /// The running statement's names, as its rights were asked about.
+    pub(crate) named: crate::access::named::Named,
     /// The running statement's text, and where it stood in the client's.
     pub(crate) text: (Vec<u8>, u32),
     tally: Arc<Tally>,
@@ -79,8 +83,6 @@ pub(crate) struct Transaction {
     pub holds: bool,
     /// While a statement runs: whatever that waits for, the store doesn't take it for idle.
     pub in_use: Option<InUse>,
-    /// When its first query took the snapshot that all of them read.
-    pub snapshot_at: Option<Instant>,
     /// `SET TRANSACTION`, for the next one only.
     pub next: (Option<Isolation>, Option<bool>),
 }
@@ -99,6 +101,12 @@ impl Statement {
 }
 
 impl Transaction {
+    /// When it took the snapshot that all of its queries read, at the levels that keep one.
+    pub fn reads_at(&self) -> Option<Instant> {
+        let tx = self.tx.as_ref().filter(|tx| matches!(tx.isolation(), Isolation::RepeatableRead | Isolation::Serializable))?;
+        tx.snapshot_at()
+    }
+
     /// It holds a lock on the name that is as good as one in `mode`.
     pub fn has(&self, name: &Name, mode: Mode) -> bool {
         self.names.iter().any(|h| (h.mode() == mode || h.mode() == Mode::Alone || mode == Mode::Use) && h.name() == name)
@@ -129,8 +137,8 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), user_vars: UserVars::new(engine.room.clone()), engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), text: Default::default(), tally: Arc::default(),
+            texts: kept(), rest: kept(), user_vars: UserVars::new(engine.room.clone()), rows_before: 0, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), named: Default::default(), text: Default::default(), tally: Arc::default(),
         }
     }
 
@@ -152,6 +160,7 @@ impl Session {
             counts: self.counts.clone(),
             vars: self.vars.clone(),
             user_vars: UserVars::default(),
+            rows_before: 0,
             // Begun: none of its statements ends the transaction.
             transaction: Transaction { tx: t.tx.clone(), begun: true, read_only: t.read_only, ..Transaction::default() },
             // LOCK TABLES has what their statements use too, and no name is refused them.
@@ -160,6 +169,7 @@ impl Session {
             // Those it makes are the session's afterwards.
             temporary: self.temporary.clone(),
             lost: false,
+            named: Default::default(),
             text: self.text.clone(),
             programs: state,
             prepared: BTreeMap::new(),
@@ -323,10 +333,12 @@ impl Session {
     /// `COM_INIT_DB`, and `USE`.
     pub async fn use_database(&mut self, name: &str) -> Result<()> {
         self.renew_rights().await?;
-        self.rights.into_schema(name)?;
+        let name = crate::access::named::canonical(name);
+        self.rights.may_enter(name)?;
         let held = self.lock_name(Name { schema: name.into(), name: String::new() }, Mode::Use).await?;
-        let collation = match name.to_ascii_lowercase().as_str() {
+        let collation = match name {
             "information_schema" => Collation::by_name("utf8mb3_general_ci")?,
+            own if crate::info::is_system(own) => Collation::DEFAULT,
             _ => {
                 let schema = self.engine.catalog.schema(name).await?.ok_or_else(|| unknown_database(name))?;
                 Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT)
@@ -537,7 +549,7 @@ impl Session {
 
     /// The connections it may know of.
     pub(crate) fn processes(&self) -> Vec<Process> {
-        self.engine.processes.seen_by(&self.login.user, self.rights.has_one_of("PROCESS"))
+        self.engine.processes.seen_by(&self.login, self.rights.has_one_of("PROCESS"))
     }
 
     /// The account, with the roles it has at a login. 1045 when it is gone since its password was
@@ -596,13 +608,19 @@ impl Session {
     /// Before anything is changed, whoever's rights it is changed with: a request that only reads
     /// writes nothing through a view's function either.
     pub(crate) fn may_write(&self) -> Result<()> {
-        if self.login.access == Access::ReadOnly {
-            return Err(Error::new(1142, format!("command denied to user '{}'@'{}': it may only read", self.login.user, self.login.host)));
-        }
+        self.may_change()?;
         if self.transaction.read_only && self.in_transaction() {
             return Err(Error::new(1792, "Cannot execute statement in a READ ONLY transaction."));
         }
         Ok(())
+    }
+
+    /// The same, of what isn't rows: accounts' settings, which no transaction has.
+    pub(crate) fn may_change(&self) -> Result<()> {
+        match self.login.access == Access::ReadOnly {
+            true => Err(Error::new(1142, format!("command denied to user '{}'@'{}': it may only read", self.login.user, self.login.host))),
+            false => Ok(()),
+        }
     }
 
     // -- the transaction
@@ -642,7 +660,9 @@ impl Session {
         let Some(tx) = t.tx else { return Ok(()) };
         let tx = Arc::into_inner(tx).ok_or_else(|| Error::new(1105, "Unknown error: a statement of the transaction is still at work"))?;
         // The names stay locked until the commit is stored: DDL waits for it.
-        tx.commit().await.map(|_| ()).map_err(from_store)
+        let out = tx.commit().await.map(|_| ()).map_err(from_store);
+        self.engine.watched.ended(self.login.connection_id);
+        out
     }
 
     /// Of a nested session it's nothing: the statement around it fails too, and ends what there is.
@@ -654,7 +674,9 @@ impl Session {
             // Else the last one to let go of it rolls it back.
             && let Some(tx) = Arc::into_inner(tx)
         {
-            tx.rollback().await.map_err(from_store)?;
+            let out = tx.rollback().await.map_err(from_store);
+            self.engine.watched.ended(self.login.connection_id);
+            out?;
         }
         Ok(())
     }

@@ -15,9 +15,17 @@ use tokio::time::Instant;
 /// Pieces are about this large.
 pub const PIECE: usize = 64 << 10;
 
-/// The writing end of a body.
+/// How long a client has for so much of an answer, if it may pause for `pause`: at least a megabyte a second goes on from there.
+/// What is large takes much of what others need.
+pub fn time(length: usize, pause: Duration) -> Duration {
+    pause + Duration::from_millis((length >> 10) as u64)
+}
+
+/// The writing end of a body. One that is dropped before [`Out::finish`] breaks the body off, which a client sees: half of something
+/// must not look like the whole.
 pub struct Out {
-    to: mpsc::Sender<Result<Bytes, io::Error>>,
+    /// `None`: that was all.
+    to: mpsc::Sender<Option<Bytes>>,
     until: Instant,
     pause: Duration,
 }
@@ -25,38 +33,51 @@ pub struct Out {
 impl Out {
     /// A body that has to be read by `until`, and each piece of it within `pause`.
     pub fn new(until: Instant, pause: Duration) -> (Out, Body) {
-        let (to, from) = mpsc::channel(1);
-        (Out { to, until, pause }, Body::from_stream(futures::stream::unfold(from, async |mut from| from.recv().await.map(|piece| (piece, from)))))
+        let (to, from) = mpsc::channel::<Option<Bytes>>(1);
+        let pieces = futures::stream::unfold(Some(from), async |from| {
+            let mut from = from?;
+            match from.recv().await {
+                Some(Some(piece)) => Some((Ok(piece), Some(from))),
+                Some(None) => None,
+                None => Some((Err(io::Error::other("the answer broke off")), None)),
+            }
+        });
+        (Out { to, until, pause }, Body::from_stream(pieces))
     }
 
     /// False: nobody reads it any more, or not fast enough.
     pub async fn send(&self, bytes: impl Into<Bytes>) -> bool {
         let bytes = bytes.into();
+        let until = self.until.min(Instant::now() + time(bytes.len(), self.pause));
         if bytes.len() <= 2 * PIECE {
-            return self.piece(bytes).await;
+            return self.piece(bytes, until).await;
         }
         // (Copies, so that the last of them doesn't keep all the others.)
         for piece in bytes.chunks(PIECE) {
-            if !self.piece(Bytes::copy_from_slice(piece)).await {
+            if !self.piece(Bytes::copy_from_slice(piece), until).await {
                 return false;
             }
         }
         true
     }
 
-    async fn piece(&self, piece: Bytes) -> bool {
-        let until = self.until.min(Instant::now() + self.pause);
-        matches!(tokio::time::timeout_at(until, self.to.send(Ok(piece))).await, Ok(Ok(())))
+    async fn piece(&self, piece: Bytes, until: Instant) -> bool {
+        let until = until.min(Instant::now() + self.pause);
+        matches!(tokio::time::timeout_at(until, self.to.send(Some(piece))).await, Ok(Ok(())))
     }
 
-    /// Break the body off, which a client sees: half of something must not look like the whole.
-    pub async fn fail(self, why: impl std::fmt::Display) {
+    /// That was all.
+    pub async fn finish(self) {
+        let _ = tokio::time::timeout(self.pause, self.to.send(None)).await;
+    }
+
+    /// There is no more, though there should be.
+    pub fn fail(self, why: impl std::fmt::Display) {
         tracing::warn!(error = %why, "an answer broke off");
-        let _ = tokio::time::timeout(self.pause, self.to.send(Err(io::Error::other("the answer broke off")))).await;
     }
 }
 
-/// An answer as a whole. `held` is what counts it, until the client has it. It has four times `pause` for that.
+/// An answer as a whole. `held` is what counts it, until the client has it, or its [`time`] is over.
 pub fn whole(headers: impl IntoIterator<Item = (header::HeaderName, &'static str)>, body: Vec<u8>, held: impl Send + 'static, pause: Duration) -> Response {
     let mut all = HeaderMap::new();
     for (k, v) in headers {
@@ -66,10 +87,12 @@ pub fn whole(headers: impl IntoIterator<Item = (header::HeaderName, &'static str
         return (all, body).into_response();
     }
     all.insert(header::CONTENT_LENGTH, body.len().into());
-    let (out, stream) = Out::new(Instant::now() + 4 * pause, pause);
+    let (out, stream) = Out::new(Instant::now() + time(body.len(), pause), pause);
     tokio::spawn(async move {
         let _held = held;
-        out.send(body).await
+        if out.send(body).await {
+            out.finish().await;
+        }
     });
     (all, stream).into_response()
 }
@@ -95,9 +118,10 @@ pub fn relayed(answer: Response, held: impl Send + 'static, until: Instant, paus
                         return;
                     }
                 }
-                Err(e) => return out.fail(e).await,
+                Err(e) => return out.fail(e),
             }
         }
+        out.finish().await;
     });
     Response::from_parts(parts, stream)
 }

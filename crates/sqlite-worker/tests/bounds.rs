@@ -107,18 +107,16 @@ async fn run(c: &mut Conn, sql: &str) -> Result<Answer, Error> {
 /// One LIKE that compares for minutes, in a single opcode: SQLite asks no progress handler meanwhile.
 const LIKE: &str = "SELECT replace(hex(zeroblob(4000000)), '0', 'a') LIKE '%' || replace(hex(zeroblob(20000)), '0', 'a') || 'b'";
 
-/// CPU seconds that the workers took so far.
+/// CPU seconds that this test's own workers took so far: they are children of its child.
 fn worker_cpu() -> f64 {
-    let mut ticks = 0u64;
-    for e in std::fs::read_dir("/proc").unwrap().flatten() {
-        let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
-        if !cmd.starts_with(b"roll-sqlite-workers") {
-            continue;
-        }
-        let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
-        let after: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_whitespace().collect();
-        ticks += after.get(11..13).map_or(0, |t| t.iter().map(|t| t.parse::<u64>().unwrap_or(0)).sum());
-    }
+    let stat = |pid: &str| -> Vec<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        stat.rsplit(')').next().unwrap_or("").split_whitespace().map(|n| n.parse().unwrap_or(0)).collect()
+    };
+    let parent = |pid: &str| stat(pid).get(1).map_or("0".into(), |p| p.to_string());
+    let me = std::process::id().to_string();
+    let all = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.parse::<u32>().is_ok());
+    let ticks: u64 = all.filter(|pid| parent(&parent(pid)) == me).map(|pid| stat(&pid).get(11..13).map_or(0, |t| t.iter().sum())).sum();
     ticks as f64 / 100.0
 }
 
@@ -159,6 +157,49 @@ async fn large_answers_take_turns() {
     println!("budget: 16 answers of 28 MB at once took {:?}", start.elapsed());
     assert!(said.iter().all(|a| *a == Ok(7)), "{said:?}");
     run(&mut beside, "COMMIT").await.unwrap();
+}
+
+/// Clients who read slowly don't keep all the others from large answers, nor those who wait for that from smaller ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_readers_leave_room_for_other_answers() {
+    let _turn = TURN.lock().await;
+    async fn answer(db: &Arc<Db>, rows: usize, time_ms: u64) -> Result<Answer, String> {
+        let mut c = db.connect().await.map_err(|e| e.to_string())?;
+        let sql = format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {rows}) SELECT zeroblob(750000) FROM s");
+        c.execute(Statement::new(sql, vec![]), Bounds { time_ms, truncate: true, ..BOUNDS }).await.map_err(|e| e.to_string())
+    }
+    // Nodes of 4 GB and of 8 GB, as rolld sizes them. On the first two owners are slow (it's less than a node needs); on the
+    // second as many as get a place.
+    for (node, slow) in [(316, 2), (666, 20)] {
+        let pool = pool(|c| c.memory = Share { node: node << 20, owner: (node / 2) << 20, database: (node / 4).max(128) << 20 });
+        let open = async |owner: &str| Db::open_of(&pool, Who::new(owner, owner), common::database().await, |_| {}).unwrap();
+        let mut held = vec![];
+        while held.len() < slow {
+            match answer(&open(&format!("s{}", held.len())).await, 28, 3000).await {
+                Ok(a) => held.push(a),
+                Err(_) => break,
+            }
+        }
+        println!("answers: {node} MB: {} owners hold answers of {} rows of 1 MB", held.len(), held[0].rows.len());
+        assert!((2..12).contains(&held.len()) && held[0].rows.len() >= 5);
+        let z = open("z").await;
+        if slow == 2 {
+            assert_eq!(answer(&z, 5, 5000).await.map(|a| a.rows.len()), Ok(5));
+        }
+        // Others want as much, and hold what is smaller while they wait.
+        let mut waiting = tokio::task::JoinSet::new();
+        for i in 0..20 {
+            let db = open(&format!("o{i}")).await;
+            waiting.spawn(async move { answer(&db, 28, 15_000).await.map(|_| ()) });
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        while waiting.try_join_next().is_some() {}
+        let wait = waiting.len();
+        let (one, small) = (answer(&z, 1, 3000).await.map(|a| a.rows.len()), run(&mut z.connect().await.unwrap(), "SELECT 1").await.map(|a| a.rows.len()));
+        println!("answers: {node} MB: {wait} more wait; one of 1 MB: {one:?}, SELECT 1: {small:?}");
+        assert!(one.is_ok() && small.is_ok() && (slow == 2 || wait >= 3));
+        waiting.abort_all();
+    }
 }
 
 /// One for which there is no room in time ends alone, with the connection it's on.
@@ -223,6 +264,7 @@ async fn a_statement_that_was_left_ends() {
         let left = c.execute(Statement::new(LIKE, vec![]), Bounds { time_ms: 500, ..BOUNDS });
         assert!(tokio::time::timeout(Duration::from_millis(400), left).await.is_err());
     }
+    assert!(worker_cpu() > 0.3, "they run");
     tokio::time::sleep(Duration::from_secs(6)).await;
     let before = worker_cpu();
     tokio::time::sleep(Duration::from_secs(4)).await;

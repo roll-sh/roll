@@ -39,7 +39,7 @@ fn probe(what: &str) -> String {
                 }
                 0
             }
-            "environment" => return std::env::vars().filter(|(k, _)| k != "TZ" && k != "ROLL_SQLITE_WORKER").map(|(k, _)| k).collect::<Vec<_>>().join(" "),
+            "environment" => return std::env::vars().filter(|(k, _)| !["TZ", "ROLL_SQLITE_WORKER", "MIMALLOC_ARENA_EAGER_COMMIT"].contains(&k.as_str())).map(|(k, _)| k).collect::<Vec<_>>().join(" "),
             _ => unreachable!(),
         }
     };
@@ -202,6 +202,24 @@ async fn a_worker_as_the_kernel_sees_it() {
     }
 }
 
+/// Where a worker can't have what it needs, that is said before anybody's statement runs, and what it is.
+#[tokio::test]
+async fn a_node_where_workers_cannot_run_says_why() {
+    let me = std::env::current_exe().unwrap();
+    for (what, args, says) in [
+        // (Addresses for the program, and not for all of its threads.)
+        ("few addresses", vec!["-c".into(), format!("ulimit -v 500000; exec {} --exact sqlite_worker_process --nocapture --test-threads=1", me.display())], "threads can't be made"),
+        ("another program", vec!["-c".into(), "exit 3".into()], "exit status: 3"),
+    ] {
+        let pool = pool(|c| c.program = Program { path: "/bin/sh".into(), args: args.into_iter().map(std::ffi::OsString::from).collect() });
+        let e = open(&pool).await.connect().await.map(|_| ()).unwrap_err();
+        // (For whoever runs the node, not for its clients.)
+        let Error::Start(why) = &e else { panic!("{what}: {e}") };
+        println!("{what}: {e}: {why}");
+        assert!(why.to_string().contains(says) && !e.to_string().contains(says), "{what}: {why}");
+    }
+}
+
 /// It has the memory that `Limits` promise. (Linux counts its threads' stacks in it, which gVisor doesn't.)
 #[tokio::test]
 async fn a_worker_has_the_memory_it_is_promised() {
@@ -277,7 +295,9 @@ async fn a_client_that_leaves_during_its_commit() {
     run(&mut c, "CREATE TABLE t(b)").await.unwrap();
     let mut leaves = db.connect().await.unwrap();
     bucket.hold(Some("/o/"));
-    assert!(tokio::time::timeout(Duration::from_millis(500), run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))")).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_secs(2), run(&mut leaves, "INSERT INTO t VALUES (randomblob(400000))")).await.is_err());
+    // (Nobody may say that nothing was done.)
+    assert!(leaves.committed().is_some());
     drop(leaves);
     bucket.hold(None);
     run(&mut c, "INSERT INTO t VALUES (0)").await.unwrap();
