@@ -438,7 +438,7 @@ async fn table_locks_exclude_each_other_and_take_part_in_deadlocks() {
 #[tokio::test]
 async fn a_row_an_insert_failed_on_is_found() {
     let (bucket, _s, db) = database(StoreOptions::default()).await;
-    bucket.hold(Some("dblog/seg"));
+    bucket.hold(Some("dblog/"));
     let one = begin(&db);
     insert(&one, 1, "there").await.unwrap();
     let stores = tokio::spawn(one.commit());
