@@ -42,9 +42,10 @@ impl Tenure for Held {
         Box::pin(self.0.ending())
     }
 
-    /// The epoch: the lease may be this node's again after somebody else had it.
+    /// The stay, not the lease's epoch: another node may have had it since, and an epoch begins at 1
+    /// again after a lease that was given back.
     fn holds(&self) -> bool {
-        self.1.epoch(self.0.key()) == Some(self.0.epoch())
+        self.1.tenure(self.0.key()) == Some(self.0.tenure())
     }
 }
 
