@@ -368,6 +368,26 @@ mod tests {
         assert!(!take(&mut to, false).await.unwrap() && wanted(&mut from).await.is_err());
     }
 
+    /// An idle client whose database's node is gone hears of it then, not at its next command. And an
+    /// owner hears that the client is gone, and may still finish.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_ends_when_its_owner_does() {
+        let ((mut client, a), (b, owner)) = (tokio::io::duplex(64), tokio::io::duplex(64));
+        let carried = tokio::spawn(between(a, b));
+        drop(owner);
+        let heard = tokio::time::timeout(Duration::from_secs(5), client.read(&mut [0; 9])).await;
+        assert_eq!(heard.expect("an idle client isn't told").unwrap(), 0);
+        carried.await.unwrap();
+
+        let ((client, a), (b, mut owner)) = (tokio::io::duplex(64), tokio::io::duplex(64));
+        let carried = tokio::spawn(between(a, b));
+        drop(client);
+        assert_eq!(owner.read(&mut [0; 9]).await.unwrap(), 0);
+        assert!(!carried.is_finished());
+        drop(owner);
+        carried.await.unwrap();
+    }
+
     /// Lost, held by another node, given back so that nothing is written down of it any more, and taken
     /// again: that is another stay, however alike the two leases look.
     #[tokio::test(flavor = "multi_thread")]
