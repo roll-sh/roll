@@ -83,7 +83,7 @@ impl Parser<'_> {
             left = Expr { kind, span: self.since(start) };
             max = match level {
                 // An interval ends its sum: `d + INTERVAL 1 DAY * 2` is `(d + INTERVAL 1 DAY) * 2`.
-                ADD if matches!(left.kind, ExprKind::DateAdd { .. }) => COLLATE,
+                ADD if matches!(left.kind, ExprKind::DateAdd { .. }) => BIT_XOR,
                 TRUTH => AND,
                 PREDICATE => COMPARE,
                 _ => level,
@@ -325,7 +325,7 @@ impl Parser<'_> {
                 Interval::Function(expr) => return Ok((expr, max)),
                 Interval::Amount(amount, unit) => {
                     self.expect(Tok::Plus)?;
-                    max = AND;
+                    // It takes all it can, and is an operand like any other then.
                     let date = Box::new(self.expr_at(NOT, None)?);
                     ExprKind::DateAdd { date, amount: Box::new(amount), unit, subtract: false }
                 }

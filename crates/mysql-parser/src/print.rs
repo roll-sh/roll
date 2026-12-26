@@ -246,10 +246,11 @@ impl Printer<'_> {
     /// A side of an operator. The server prints these without parentheses, which would read as
     /// something else there.
     fn operand(&mut self, expr: &Expr) {
-        let open = matches!(
-            expr.kind,
-            ExprKind::InQuery { .. } | ExprKind::Quantified { .. } | ExprKind::MemberOf { .. }
-        );
+        let open = match &expr.kind {
+            ExprKind::InQuery { .. } | ExprKind::Quantified { .. } | ExprKind::MemberOf { .. } => true,
+            ExprKind::IsTruth { expr, .. } => matches!(expr.kind, ExprKind::Exists(_)),
+            _ => false,
+        };
         if open {
             self.put("(");
         }
@@ -342,7 +343,12 @@ impl Printer<'_> {
                     Some(false) => "false",
                     None => "unknown",
                 };
-                self.suffix(expr, &format!(" is {}{value}", if *not { "not " } else { "" }));
+                let text = format!(" is {}{value}", if *not { "not " } else { "" });
+                if matches!(expr.kind, ExprKind::Exists(_)) {
+                    self.expr(expr);
+                    return self.put(&text);
+                }
+                self.suffix(expr, &text);
             }
             ExprKind::Between { expr, low, high, not } => {
                 self.put("(");

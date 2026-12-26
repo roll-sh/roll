@@ -83,6 +83,11 @@ impl Parser<'_> {
             self.grow()?;
             return Ok(Statement { kind: StatementKind::Program(Box::new(kind)), span: self.since(start) });
         }
+        // Any other name could only have been a label.
+        if self.at_ident() && !self.at_any(NO_LABELS) && !self.at_any(&[Kw::OPEN, Kw::CLOSE, Kw::HELP]) {
+            self.advance();
+            return Err(self.error());
+        }
         let kind = match self.compound(None)? {
             Some(kind) => StatementKind::Program(Box::new(kind)),
             None => return self.statement(),
@@ -405,7 +410,7 @@ impl Parser<'_> {
         let stacked = self.eat_any(&[Kw::CURRENT, Kw::STACKED]) == Some(Kw::STACKED);
         self.expect_kw(Kw::DIAGNOSTICS)?;
         let target = |p: &mut Self| {
-            let var = p.into_var()?;
+            let var = p.target_var()?;
             p.expect(Tok::Eq)?;
             Ok(var)
         };
