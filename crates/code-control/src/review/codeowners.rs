@@ -13,12 +13,16 @@
 //! - `user@example.com`: only a reviewer with that exact name (roll knows no emails).
 
 use super::Reviewer;
-use super::pattern::Pattern;
+use super::pattern::{Pattern, parts};
 use serde::Serialize;
+use std::collections::HashMap;
 
 pub const PATHS: [&str; 4] = ["CODEOWNERS", ".roll/CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
 const MAX_BYTES: usize = 3 << 20;
 const MAX_RULES: usize = 5000;
+/// Owners in the whole file; a rule keeps its first one past that, so it always has an owner.
+const MAX_OWNERS: usize = 50_000;
+const MAX_ERRORS: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Rule {
@@ -46,8 +50,13 @@ impl Codeowners {
             out.errors.push(format!("{path} is larger than {} MiB; ignored", MAX_BYTES >> 20));
             return out;
         }
+        let mut count = 0;
         for (i, raw) in text.lines().enumerate() {
             let n = i + 1;
+            if out.errors.len() > MAX_ERRORS {
+                out.errors.truncate(MAX_ERRORS);
+                out.errors.push("and more".into());
+            }
             let line = strip_comment(raw);
             let mut words = line.split_whitespace();
             let Some(pattern) = words.next() else { continue };
@@ -67,8 +76,13 @@ impl Codeowners {
             let mut owners = Vec::new();
             for w in words {
                 if valid_owner(w) {
+                    if count >= MAX_OWNERS && !owners.is_empty() {
+                        out.errors.push(format!("line {n}: more than {MAX_OWNERS} owners in the file; the rest of the line is ignored"));
+                        break;
+                    }
+                    count += 1;
                     owners.push(w.to_string());
-                } else {
+                } else if out.errors.len() <= MAX_ERRORS {
                     out.errors.push(format!("line {n}: {w:?} isn't an owner (use @name, @org/team, agent:name or app:name)"));
                 }
             }
@@ -77,9 +91,35 @@ impl Codeowners {
         out
     }
 
-    /// The rule that owns `path` (the last that matches).
-    pub fn rule_for(&self, path: &str) -> Option<&Rule> {
-        self.rules.iter().rev().find(|r| r.matcher.matches(path))
+    /// The rule that owns `path` (the last that matches). `None` when `left` runs out of steps
+    /// first, which says nothing about the owner.
+    pub fn rule_for(&self, path: &str, left: &mut u64) -> Option<Option<&Rule>> {
+        Some(self.last_match(&parts(path), &mut Vec::new(), left)?.map(|i| &self.rules[i]))
+    }
+
+    fn last_match(&self, parts: &[&str], table: &mut Vec<bool>, left: &mut u64) -> Option<Option<usize>> {
+        for (i, r) in self.rules.iter().enumerate().rev() {
+            if r.matcher.matches_parts(parts, table, left)? {
+                return Some(Some(i));
+            }
+        }
+        Some(None)
+    }
+
+    /// The rules with owners that own any of `paths`, with the places of theirs in it, in the order
+    /// the paths first name them. `None` when `left` runs out: never a part of them.
+    pub fn owned(&self, paths: &[String], left: &mut u64) -> Option<Vec<(usize, Vec<usize>)>> {
+        let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
+        let (mut at, mut table) = (HashMap::new(), Vec::new());
+        for (p, path) in paths.iter().enumerate() {
+            let Some(rule) = self.last_match(&parts(path), &mut table, left)?.filter(|r| !self.rules[*r].owners.is_empty()) else { continue };
+            let group = *at.entry(rule).or_insert_with(|| {
+                out.push((rule, Vec::new()));
+                out.len() - 1
+            });
+            out[group].1.push(p);
+        }
+        Some(out)
     }
 }
 
@@ -154,13 +194,15 @@ mod tests {
             "# owners\n*       @everyone\n*.rs    @rustaceans agent:fixer\n/docs/  @writers   # docs team\n/docs/generated/\nsrc/\\#odd @odd\n",
         );
         assert!(c.errors.is_empty(), "{:?}", c.errors);
-        assert_eq!(c.rule_for("README.md").unwrap().owners, vec!["@everyone"]);
-        assert_eq!(c.rule_for("src/lib.rs").unwrap().owners, vec!["@rustaceans", "agent:fixer"]);
-        assert_eq!(c.rule_for("docs/guide.md").unwrap().owners, vec!["@writers"]);
-        assert!(c.rule_for("docs/generated/api.md").unwrap().owners.is_empty(), "a rule without owners un-owns");
-        assert_eq!(c.rule_for("docs/x.rs").unwrap().owners, vec!["@writers"], "the last match wins, not the most specific");
-        assert_eq!(c.rule_for("src/#odd").unwrap().owners, vec!["@odd"]);
-        assert_eq!(c.rule_for("docs/guide.md").unwrap().line, 4);
+        let rule = |path: &str| c.rule_for(path, &mut { 1000 }).unwrap();
+        assert_eq!(rule("README.md").unwrap().owners, vec!["@everyone"]);
+        assert_eq!(rule("src/lib.rs").unwrap().owners, vec!["@rustaceans", "agent:fixer"]);
+        assert_eq!(rule("docs/guide.md").unwrap().owners, vec!["@writers"]);
+        assert!(rule("docs/generated/api.md").unwrap().owners.is_empty(), "a rule without owners un-owns");
+        assert_eq!(rule("docs/x.rs").unwrap().owners, vec!["@writers"], "the last match wins, not the most specific");
+        assert_eq!(rule("src/#odd").unwrap().owners, vec!["@odd"]);
+        assert_eq!(rule("docs/guide.md").unwrap().line, 4);
+        assert_eq!(c.rule_for("docs/guide.md", &mut { 3 }), None, "out of steps is no answer");
     }
 
     #[test]

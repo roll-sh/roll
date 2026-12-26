@@ -29,8 +29,14 @@ pub struct ImportReport {
     pub fallbacks: usize,
 }
 
-/// Commits per transaction.
+/// Commits per transaction, and what the files they change take (held in memory until then).
 const CHUNK: usize = 2000;
+const CHUNK_BYTES: usize = 128 << 20;
+
+/// The most files and folders the commits of one import change together: this many, and so many
+/// more for each commit.
+const MAX_CHANGES: usize = 6_000_000;
+const MAX_CHANGES_PER_COMMIT: usize = 2000;
 
 impl Store {
     /// Import raw git objects. Blobs and trees may come in any order. Commits may arrive in any
@@ -93,6 +99,8 @@ impl Store {
         let mut pending: HashMap<Oid, (ChangesetId, Oid)> = HashMap::new();
         let mut pending_meta: HashMap<ChangesetId, Arc<Meta>> = HashMap::new();
         let mut rows: Vec<(Arc<Meta>, Oid, Oid, Bytes)> = Vec::new();
+        let (mut held, mut changed) = (0, 0);
+        let most = MAX_CHANGES + MAX_CHANGES_PER_COMMIT * parsed.len();
         for oid in order {
             let parts = &parsed[&oid];
             let raw = commits[&oid].clone();
@@ -116,7 +124,13 @@ impl Store {
             }
             let overlay = Overlay::default();
             let mut files = BTreeMap::new();
-            for c in self.diff_trees(repo, first_tree, Some(parts.tree), &overlay)? {
+            let changes = self.diff_trees(repo, first_tree, Some(parts.tree), &overlay)?;
+            held += changes.bytes;
+            changed += changes.files.len() + changes.folders;
+            if changed > most {
+                return Err(invalid(format!("these {} commits change more than {most} files and folders together: push them in parts", parsed.len())));
+            }
+            for c in changes.files {
                 let change = match &c.new {
                     None => FileChange::Delete,
                     Some(e) => {
@@ -159,7 +173,8 @@ impl Store {
             pending.insert(oid, (meta.id, parts.tree));
             pending_meta.insert(meta.id, meta.clone());
             rows.push((meta, oid, parts.tree, raw));
-            if rows.len() >= CHUNK {
+            if rows.len() >= CHUNK || held >= CHUNK_BYTES {
+                held = 0;
                 self.write_imported(repo, &mut rows)?;
                 pending.clear();
                 pending_meta.clear();
