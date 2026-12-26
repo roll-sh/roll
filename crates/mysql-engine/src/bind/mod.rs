@@ -114,6 +114,8 @@ struct Block {
     keys: Vec<Expr>,
     aggregates: Vec<Aggregate>,
     subqueries: Vec<Subquery>,
+    /// WITH ROLLUP: any key can be NULL in a sum of groups.
+    rollup: bool,
     windows: Vec<Window>,
     /// `WINDOW w AS (…)`
     window_names: Vec<(Ident, ast::WindowSpec)>,
@@ -246,7 +248,7 @@ impl Block {
     /// An input expression as the groups have it: a key, or the group's first value.
     fn of_group(&mut self, input: Expr, strict: bool, name: &ast::ColumnName) -> Result<Expr, Error> {
         if let Some(n) = self.keys.iter().position(|k| k.kind == input.kind) {
-            return Ok(Expr { kind: ExprKind::Slot(n), ..input });
+            return Ok(Expr { kind: ExprKind::Slot(n), nullable: input.nullable || self.rollup, ..input });
         }
         if strict && !self.depends_on_keys(&input) {
             return Err(self.not_grouped(&input, name));

@@ -185,6 +185,19 @@ async fn applications_can_ask_what_there_is() {
 }
 
 #[tokio::test]
+async fn windows_and_rollups_see_the_rows_they_should() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT); INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 1, 20), (4, 2, 5), (5, NULL, 1)").await;
+    assert_eq!(
+        c.run("SELECT id, ROW_NUMBER() OVER w, RANK() OVER w, SUM(n) OVER w, SUM(n) OVER (PARTITION BY g ORDER BY id ROWS 1 PRECEDING), LAG(n, 1, -1) OVER w FROM t WINDOW w AS (PARTITION BY g ORDER BY n) ORDER BY id").await,
+        "1|1|1|10|10|-1\n2|2|2|50|30|10\n3|3|2|50|40|20\n4|1|1|5|5|-1\n5|1|1|1|1|-1",
+    );
+    assert_eq!(c.run("SELECT g, SUM(n), RANK() OVER (ORDER BY SUM(n) DESC) FROM t GROUP BY g ORDER BY 2").await, "NULL|1|3\n2|5|2\n1|50|1");
+    assert_eq!(c.run("SELECT g, n, COUNT(*) FROM t GROUP BY g, n WITH ROLLUP").await, "NULL|1|1\nNULL|NULL|1\n1|10|1\n1|20|2\n1|NULL|3\n2|5|1\n2|NULL|1\nNULL|NULL|5");
+}
+
+#[tokio::test]
 async fn locked_tables_and_names_are_waited_for() {
     let s = Server::start().await;
     let (mut a, mut b) = (s.connect(Some("test")).await, s.connect(Some("test")).await);

@@ -658,10 +658,10 @@ pub fn distinct(input: Node, columns: usize) -> Node {
     Node { op: Op::Distinct { input: Arc::new(input), columns }, rows, cost }
 }
 
-pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>) -> Node {
+pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool) -> Node {
     let rows = if keys.is_empty() { 1.0 } else { (input.rows * 0.1).max(1.0) };
     let cost = input.cost + input.rows;
-    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup: false, ordered: false }, rows, cost }
+    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup, ordered: false }, rows, cost }
 }
 
 pub fn window(input: Node, windows: Vec<Window>) -> Node {

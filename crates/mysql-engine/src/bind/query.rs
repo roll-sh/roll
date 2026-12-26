@@ -186,9 +186,6 @@ impl Binder<'_> {
         if s.options.calc_found_rows {
             return Err(Error::unsupported("SQL_CALC_FOUND_ROWS").into());
         }
-        if s.rollup {
-            return Err(Error::unsupported("WITH ROLLUP").into());
-        }
         let mut from = From::default();
         let star = self.from_clause(&s.from, &mut from)?;
         self.lock_items(locking, &mut from.items)?;
@@ -214,10 +211,11 @@ impl Binder<'_> {
             };
             let key = self.during("group statement", Phase::Input, |b| b.expr(&e))?;
             let keys = &mut self.block().keys;
-            if !keys.contains(&key) {
+            if s.rollup || !keys.contains(&key) {
                 keys.push(key);
             }
         }
+        self.block().rollup = s.rollup;
         let phase = if groups { Phase::Group } else { Phase::Input };
 
         let mut exprs = Vec::with_capacity(items.len());
@@ -286,7 +284,7 @@ impl Binder<'_> {
 
         let planner::Planned { mut node, ordered } = planner::join(from);
         if groups {
-            node = planner::aggregate(node, keys, aggregates);
+            node = planner::aggregate(node, keys, aggregates, s.rollup);
         }
         node = planner::filter(node, having);
         if !windows.is_empty() {

@@ -337,8 +337,8 @@ impl Cursor {
                 filled(right, &mut slots);
                 Ok(State::Hash(Box::new(Hash { left: *self.input(left), table, slots })))
             }
-            Op::Aggregate { input, keys, aggregates, .. } => {
-                let mut groups = Groups::new(keys, aggregates);
+            Op::Aggregate { input, keys, aggregates, rollup, .. } => {
+                let mut groups = Groups::new(keys, aggregates, *rollup);
                 let mut input = self.input(input);
                 while let Some(rows) = input.next(cx, block).await? {
                     cx.killer.check()?;

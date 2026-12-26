@@ -228,7 +228,8 @@ impl Binder<'_> {
             Err(missing) => return Err(missing),
         };
         let at = self.block().keys.iter().position(|k| *k == input);
-        Ok(at.map(|n| Expr { kind: ExprKind::Slot(n), ..input }))
+        let nullable = input.nullable || self.block().rollup;
+        Ok(at.map(|n| Expr { kind: ExprKind::Slot(n), nullable, ..input }))
     }
 
     pub(super) fn literal(&self, l: &Literal) -> Bound<Expr> {
