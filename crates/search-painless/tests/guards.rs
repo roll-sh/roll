@@ -117,6 +117,44 @@ fn deeply_nested_sources_fail_to_compile_like_elasticsearch() {
     });
 }
 
+/// Scripts run per document, on the host's small stack: a long or deep one gives what the
+/// interpreter gives, an ordinary one keeps its fast path.
+#[test]
+fn long_scripts_run_on_a_small_stack() {
+    on_small_stack(|| {
+        let e = engine();
+        // (source, context, whether the fast path takes it)
+        for (src, ctx, fast) in [
+            (format!("return doc['x'].value{}", " + 1".repeat(10)), Context::Score, true),
+            (format!("long s = doc['x'].value; {}return s", "s += 1; ".repeat(10)), Context::Score, true),
+            (format!("return doc['x'].value{}", "+1".repeat(1_000)), Context::Score, false),
+            (format!("return {}doc['x'].value{}", "Math.abs(".repeat(300), ")".repeat(300)), Context::Score, false),
+            (format!("long s = doc['x'].value; {}return s", "s += 1; ".repeat(4_000)), Context::Score, false),
+            (format!("{}return 1{} return 0", "if (doc['x'].value > 0) { ".repeat(300), " }".repeat(300)), Context::Score, false),
+            ("emit(1);".repeat(4_000), Context::LongField, false),
+        ] {
+            let script = e.compile(&src, ctx).unwrap();
+            let (mut inst, mut slow) = (script.instance(), script.instance());
+            slow.disable_fast_path();
+            for _ in 0..2 {
+                let got = inst.execute(&mut Panicking).map(|v| v.to_java_string()).map_err(|e| e.to_response());
+                let want = slow.execute(&mut Panicking).map(|v| v.to_java_string()).map_err(|e| e.to_response());
+                assert_eq!(got, want, "{:.60}", src);
+                assert_eq!(inst.emitted().len(), slow.emitted().len(), "{:.60}", src);
+            }
+            assert_eq!(inst.fast_path_active(), fast, "{:.60}", src);
+        }
+        // near the limit either may take it: the value is the same
+        let near = e.compile(&format!("return doc['x'].value{}", " + 1".repeat(240)), Context::Score).unwrap();
+        assert_eq!(near.instance().execute_f64(&mut Panicking).unwrap(), 247.0);
+        // the longest one a request may send: the compiler refuses it or it runs
+        match e.compile(&format!("return doc['x'].value{}", "+1".repeat(32_000)), Context::Score) {
+            Ok(script) => assert_eq!(script.instance().execute_f64(&mut Panicking).unwrap(), 32_007.0),
+            Err(err) => assert_eq!(cause(&err.to_response()).0, "stack_overflow_error"),
+        }
+    });
+}
+
 #[test]
 fn deep_values_overflow_like_a_jvm() {
     on_small_stack(|| {
