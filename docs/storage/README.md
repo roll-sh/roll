@@ -102,6 +102,10 @@ export AWS_REGION=us-east-1
 
 Any region works: roll accepts the region in the request's signature as it is.
 
+With an access token, a key that can write needs full access to storage (`write`, `delete`, `reveal`
+and `admin`): if making one is refused, ask an admin for a token with full access, or make a key that
+only reads with `--permission read`.
+
 ### aws cli
 
 ```sh

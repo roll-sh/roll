@@ -518,12 +518,12 @@ impl Search {
     }
 
     /// Unloads every cluster still loaded here (flushing it and giving its lease back),
-    /// accounts usage and makes the WAL durable, then stops the REST listener.
-    pub async fn shutdown(&self) {
-        if let Err(e) = self.control.shutdown_within(SHUTDOWN).await {
-            tracing::warn!(error = %e, "search shutdown");
-        }
+    /// accounts usage and makes the WAL durable, then stops the REST listener. Within `limit`:
+    /// what isn't unloaded shortly before is dropped, its writes are in the WAL.
+    pub async fn shutdown(&self, limit: Duration) -> anyhow::Result<()> {
+        let r = self.control.shutdown_within(limit.saturating_sub(Duration::from_secs(4)).min(SHUTDOWN)).await;
         self.stop.trigger();
+        r
     }
 }
 

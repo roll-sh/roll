@@ -670,7 +670,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_DASHBOARD_ASSETS_BUCKET` (the dashboard container) | `ROLL_S3_BUCKET` | where a local miss under `/assets/` is looked up, at `dashboard/assets/<name>` (`ROLL_DASHBOARD_ASSETS_PREFIX`): another build's chunks during a roll. Unset: a miss is a 404 |
 | `ROLL_EDGE_DRAIN_DELAY` | `40` | seconds the public listeners keep serving after `/healthz` starts failing |
 | `ROLL_EDGE_ORIGIN_PULL` | `1` (the default outside dev mode) | Cloudflare's origin-pull certificate required on proxied hostnames |
-| `ROLL_DRAIN_TIMEOUT` | `90` | seconds a stopping node waits for its leases to move; `ROLL_CODE_DRAIN_TIMEOUT` stays an alias |
+| `ROLL_DRAIN_TIMEOUT` | `90` | seconds a stopping node waits for its leases to move, behind the edge 70 at most (`crates/rolld/src/last_flush.rs`); `ROLL_CODE_DRAIN_TIMEOUT` stays an alias |
 | `ROLL_LOG_FORMAT` | `json` | one JSON object per line, with access lines and metrics (see "Logs") |
 | `ROLL_QUEUES_USER`, `ROLL_QUEUES_PASSWORD` | `roll-admin`, generated in Secrets Manager | roll queues' admin login (guest/guest is refused behind the edge) |
 | `ROLL_CODE_PREVIEW_DOMAIN` | `roll.site` | previews answer on `chg-<id>.roll.site` |
@@ -700,7 +700,10 @@ planes, WebSockets), 5432, 6379, 9092, 9042, 5671, 8883, 61614 and 5551, each to
 the node. The NLB's health check is `GET http://<node>:7070/healthz`: 200 while the node serves and
 isn't draining. It runs every 5 s and takes a node out after 2 failures, so a stopping node keeps
 serving for at least 15 s after `/healthz` starts failing before it closes listeners. The ECS stop
-timeout is 120 s (drain 90 + NLB 10–15 + margin), which also fits inside Spot's two-minute notice.
+timeout is 120 s, which also fits inside Spot's two-minute notice: 70 for the drain (the wait for
+the NLB included), about 20 for the last clients and requests, 12 for what the products still have
+to store, and 7 for audit rows and margin, after which the process ends itself. That leaves 10,
+since the 120 start before the process hears of the stop.
 
 The instances are the NLB's targets (an ECS service attaches at most five target groups; there are
 nine ports), registered by the instance group. Client IP preservation is off: client addresses

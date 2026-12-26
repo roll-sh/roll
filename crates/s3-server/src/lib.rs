@@ -93,6 +93,14 @@ pub fn validate_bucket_policy(doc: &str, bucket: &str) -> Result<bool, String> {
     policy::Policy::parse(doc.as_bytes(), bucket).map(|p| p.is_public()).map_err(|e| e.message)
 }
 
+/// [`validate_bucket_policy`] for one about to be saved: roll must be able to decide all of it, too
+/// (a stored one is read as it is).
+pub fn check_new_bucket_policy(doc: &str, bucket: &str) -> Result<bool, String> {
+    let public = validate_bucket_policy(doc, bucket)?;
+    policy::Policy::load(doc.as_bytes()).and_then(|p| p.decidable()).map_err(|e| e.message)?;
+    Ok(public)
+}
+
 /// What the policy `doc` of bucket `parent` denies, written for its branch `branch`
 /// ([`Store::branch_bucket_as`]). `Ok(None)`: nothing; `Err`: it can't be written for a branch.
 pub fn branch_denies(doc: &str, parent: &str, branch: &str) -> Result<Option<String>, String> {

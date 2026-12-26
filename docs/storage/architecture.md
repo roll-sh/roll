@@ -851,6 +851,9 @@ and `s3-store/src/cdn.rs`.
   HMAC-SHA1 of the documented string to sign, with the bucket in the resource for
   virtual-host requests. Clients differ on the date line when `x-amz-date` is sent and on the
   signed subresources, so each variant they produce is accepted.
+- Every `x-amz-*` header of a signed request must be signed, in a presigned URL's request too, as
+  on S3: one that `SignedHeaders` leaves out is a 403 `AccessDenied` naming it
+  (`HeadersNotSigned`). Only `x-amz-content-sha256` may be left out; SigV2 signs them all anyway.
 - Payloads: `UNSIGNED-PAYLOAD`, a hex SHA-256, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD(-TRAILER)`,
   `STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD(-TRAILER)` and `STREAMING-UNSIGNED-PAYLOAD-TRAILER`
   (current SDKs send CRC trailers by default).

@@ -737,7 +737,8 @@ PATCH  /v1/storage/buckets/{name}  { …, file_size_limit?: number | string | nu
                                      allowed_mime_types?: [string] | null }      → Bucket
 ```
 
-- The project and its keys are created on first use.
+- The project and its keys are created on first use. Reading them takes a grant's `admin` and
+  `reveal`: the service key does everything in the account.
 - `/v1/storage/api` and its key and auth routes are the operator's. A signed-in IAM user gets
   403 `OperatorOnly`. The rules routes are authorized as `s3:GetBucketPolicy` and
   `s3:PutBucketPolicy` on the bucket.
