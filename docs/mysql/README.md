@@ -53,6 +53,9 @@ What `mysql-control` decides:
 - **`KILL` and the process list** (`SHOW PROCESSLIST`) cover the database's connections at the node that
   serves it, which is all that are in use. One that fell asleep on another node before the database moved
   isn't listed until its next command brings it over.
+- **A database whose connections all sleep has no lease**, and wakes on whichever node its next command
+  comes to. So a new password, or a deleted user, ends the connections in use at once, and one that sleeps
+  at its next command.
 - A client that vanished is noticed within two minutes (TCP keepalive after 60 quiet seconds), and its
   locks are let go.
 - **Going to sleep**: a session with nothing open is put away 10 seconds after its last command, and a
