@@ -37,6 +37,22 @@ test_args() {
   [[ $1:$2:$3 == roll-cli:roll:bin ]] && { ARGS=(databases::); return 0; }
   return 1
 }
+# libSQL's own JavaScript client and Drizzle against roll sqlite's server, at these versions.
+if [[ $product == sqlite && -z ${ROLL_TEST_LIBSQL:-} ]]; then
+  dir=$TARGET/libsql-client
+  packages=(@libsql/client@0.18.0 drizzle-orm@0.45.4)
+  if [[ "$(cat "$dir/.versions" 2>/dev/null)" != "${packages[*]}" ]] && command -v npm >/dev/null; then
+    mkdir -p "$dir"
+    npm install --prefix "$dir" --no-save --no-audit --no-fund --ignore-scripts "${packages[@]}" >/dev/null && echo "${packages[*]}" > "$dir/.versions"
+  fi
+  if [[ -f $dir/.versions ]] && command -v node >/dev/null; then
+    ROLL_TEST_LIBSQL=$(cd "$dir" && pwd)
+    export ROLL_TEST_LIBSQL
+  else
+    skipped="sqlite: NOT TESTED: libSQL's JavaScript client and Drizzle against the server (needs node and npm, and the npm registry)"
+    echo "$skipped" >&2
+  fi
+fi
 targets=(--lib --bin roll)
 for c in "${CRATES[@]}"; do
   for t in crates/"$c"/tests/*.rs; do
@@ -44,4 +60,9 @@ for c in "${CRATES[@]}"; do
   done
 done
 rust_tests "$product" "${targets[@]}"
-echo "$hash" > "$TARGET/.test-$product.hash"
+if [[ -n ${skipped:-} ]]; then
+  # Not a whole green run: the next one tries again.
+  echo "$skipped" >&2
+else
+  echo "$hash" > "$TARGET/.test-$product.hash"
+fi

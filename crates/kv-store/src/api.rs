@@ -2,6 +2,8 @@
 
 use bytes::Bytes;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 /// A commit's place in its database's history: the log position of its frame.
@@ -133,11 +135,13 @@ pub struct TxOptions {
     pub isolation: Isolation,
     /// `innodb_lock_wait_timeout`.
     pub lock_wait: Duration,
+    /// Counts what it does, beside whoever counts for the database.
+    pub tally: Arc<Tally>,
 }
 
 impl Default for TxOptions {
     fn default() -> Self {
-        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50) }
+        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default() }
     }
 }
 
@@ -296,6 +300,31 @@ pub struct Savepoint(pub(crate) u64);
 pub struct Estimate {
     pub rows: u64,
     pub bytes: u64,
+}
+
+/// What a transaction did, for whoever counts it ([`crate::Db::meter`]). An index's entry is a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Used {
+    pub rows_read: u64,
+    /// Also those it took back.
+    pub rows_written: u64,
+    /// 1 when it was stored.
+    pub commits: u64,
+}
+
+/// Counts what the transactions that got it ([`TxOptions::tally`]) do, one after the other: a
+/// session's.
+#[derive(Debug, Default)]
+pub struct Tally {
+    pub(crate) read: AtomicU64,
+    pub(crate) written: AtomicU64,
+}
+
+impl Tally {
+    /// All until now (without commits).
+    pub fn used(&self) -> Used {
+        Used { rows_read: self.read.load(Relaxed), rows_written: self.written.load(Relaxed), commits: 0 }
+    }
 }
 
 /// Rows of a scan. Keys share one buffer, values point into the blocks they were read from.

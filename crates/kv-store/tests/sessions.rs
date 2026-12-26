@@ -333,7 +333,7 @@ async fn session(w: Arc<World>, seed: u64, transactions: u32, statements: u32) {
         let isolation = [Isolation::RepeatableRead, Isolation::ReadCommitted, Isolation::Serializable][[0, 0, 0, 1, 1, 2][rng.gen_range(0..6)]];
         let lock_wait = Duration::from_millis(if rng.gen_bool(0.8) { 20_000 } else { 60 });
         let life = w.life();
-        let Ok(tx) = life.db.begin(TxOptions { isolation, lock_wait }) else {
+        let Ok(tx) = life.db.begin(TxOptions { isolation, lock_wait, ..Default::default() }) else {
             w.moved(&life).await;
             continue;
         };

@@ -29,6 +29,8 @@ pub(super) struct Merged {
     pub check: Vec<Expr>,
     all: Vec<Expr>,
     pub name: Name,
+    /// Its definer's, or the reader's: they say what may be done with what is behind it.
+    pub rights: Arc<Rights>,
 }
 
 /// `WITH CHECK OPTION`, for a row that is written through a view.
@@ -40,7 +42,7 @@ pub struct ViewCheck {
     pub subqueries: Arc<[Subquery]>,
 }
 
-fn invalid(n: &Name) -> Error {
+pub(super) fn invalid(n: &Name) -> Error {
     Error::new(1356, format!("View '{}.{}' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them", n.schema, n.name))
 }
 
@@ -98,9 +100,16 @@ impl Binder<'_> {
         }
         let env = env.as_ref().unwrap_or(self.settings.env);
         let user = if v.invoker { self.settings.user } else { Some(v.definer.as_str()) };
-        let settings = Settings { env, text: (&[], 0), database: Some(&v.schema), locals: None, user, ..self.settings };
+        let free = self.naming == Naming::Free;
+        let inner;
+        let reader = if free { self.settings.reader } else {
+            inner = self.settings.reader.inside(v)?;
+            &inner
+        };
+        let settings = Settings { env, reader, text: (&[], 0), database: Some(&v.schema), locals: None, user, ..self.settings };
         let mut inside = Binder::new(settings, self.relations, &[]);
         inside.views = self.views + 1;
+        inside.naming = if free { Naming::Free } else { Naming::Read };
         (inside.changing, inside.rereads) = (self.changing, self.rereads);
 
         if let Some(s) = mergeable(&v.algorithm, &q, self.changing) {
@@ -127,6 +136,7 @@ impl Binder<'_> {
             Err(e) => return self.absent(e, &name),
         };
         self.varying += inside.varying;
+        self.locks |= inside.locks;
         let names: Vec<Ident> = v.columns.iter().map(|c| Ident { name: c.clone(), span: Default::default() }).collect();
         let q = renamed(q, &names)?;
         let columns = q.columns.iter().map(|o| Column { source: Some(through(v, o)), ..Column::of(o) }).collect();
@@ -142,7 +152,7 @@ impl Binder<'_> {
                 Ok((Tree::Item(usize::MAX), vec![]))
             }
             // Of a view in it, of what we don't do, and of views in circles it says so itself.
-            Fail::Error(e) if matches!(e.code, 1235 | 1462) => Err(e.into()),
+            Fail::Error(e) if matches!(e.code, 1235 | 1345 | 1462) => Err(e.into()),
             Fail::Error(_) => Err(invalid(name).into()),
         }
     }
@@ -218,8 +228,8 @@ impl Binder<'_> {
         let tables = first..b.tables.len();
         let (columns, exprs) = columns.into_iter().unzip();
         b.tables.push(Table {
-            schema: Some(name.schema.clone()), alias: alias.into(), columns, first_slot: usize::MAX, optional: false, hidden: false,
-            merged: Some(Merged { exprs, tables, items: first_item..items.len(), updatable, check, all, name: name.clone() }),
+            of: None, asks: None, schema: Some(name.schema.clone()), alias: alias.into(), columns, first_slot: usize::MAX, optional: false, hidden: false,
+            merged: Some(Merged { exprs, tables, items: first_item..items.len(), updatable, check, all, name: name.clone(), rights: inside.settings.reader.rights.clone() }),
         });
         Ok(true)
     }
@@ -258,6 +268,7 @@ impl Binder<'_> {
 
     /// Whether rows can be changed through a view, for its definition.
     pub fn updatable(&mut self, v: &View) -> Bound<bool> {
+        self.naming = Naming::Free;
         self.changing = true;
         self.blocks.push(Block::default());
         let name = Name { schema: v.schema.clone(), name: v.name.clone() };
@@ -309,6 +320,24 @@ impl Block {
         let holds = |t: &Table| t.merged.is_none() && (t.first_slot..t.first_slot + t.columns.len()).contains(&slot);
         let at = m.tables.clone().find(|at| holds(&self.tables[*at]))?;
         Some((at, slot - self.tables[at].first_slot))
+    }
+
+    /// The relations a merged view names itself, not those of a view in it; for one of its columns only
+    /// the one that has it, and which it is there.
+    pub(super) fn made_of(&self, m: &Merged, column: Option<usize>) -> Vec<(usize, Option<usize>)> {
+        let deeper = |at: usize| m.tables.clone().filter_map(|t| self.tables[t].merged.as_ref()).any(|v| v.tables.contains(&at));
+        let its = m.tables.clone().filter(|at| !deeper(*at));
+        let Some(c) = column else { return its.map(|at| (at, None)).collect() };
+        let slot = &m.exprs[c].kind;
+        its.filter_map(|at| {
+            let t = &self.tables[at];
+            let place = match (&t.merged, slot) {
+                (Some(v), _) => v.exprs.iter().position(|e| e.kind == *slot),
+                (None, ExprKind::Slot(n)) => n.checked_sub(t.first_slot).filter(|c| *c < t.columns.len()),
+                _ => None,
+            };
+            place.map(|c| (at, Some(c)))
+        }).collect()
     }
 
     /// The base tables of a merged view.
