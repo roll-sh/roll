@@ -416,12 +416,12 @@ impl Client {
                 let r = self.soon("INSERT", c.query_drop(format!("INSERT INTO done VALUES ({})", t.id))).await;
                 self.over(t, r)
             }
-            55..85 => {
+            55..76 => {
                 let r = self.read(c, "SELECT k, v, m FROM acc".into()).await?;
                 self.db.reads.lock().unwrap().push(r);
                 Ok(())
             }
-            85..92 => {
+            76..92 => {
                 self.soon("BEGIN", c.query_drop("BEGIN")).await?;
                 // Its snapshot is of its first read, whatever happened to the node since.
                 if self.rng.gen_bool(0.7) {
@@ -588,7 +588,7 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
     let (began, mut names, mut did) = (Instant::now(), 3, BTreeMap::<&str, u32>::new());
     let mut happened = Vec::new();
     // One of each, then as it comes.
-    let mut first: Vec<usize> = (0..5).collect();
+    let mut first = vec![0, 1, 2, 2, 2, 3, 4];
     while began.elapsed() < length || !first.is_empty() {
         sleep(MS * rng.gen_range(300..1200)).await;
         let what = if first.is_empty() { rng.gen_range(0..5) } else { first.remove(rng.gen_range(0..first.len())) };
@@ -612,8 +612,10 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
                 if what == 0 { "died" } else { "left" }
             }
             2 => {
+                // A node with something to lose, for longer than its lease lasts.
+                let at = all.iter().position(|m| dbs.iter().any(|d| m.has(&d.id))).unwrap_or(at);
                 all[at].cluster.fault_freeze(true);
-                sleep(MS * rng.gen_range(500..3000)).await;
+                sleep(MS * rng.gen_range(1500..5000)).await;
                 all[at].cluster.fault_freeze(false);
                 "froze"
             }
