@@ -11,6 +11,7 @@ mod scan;
 use crate::api::Killer;
 use crate::plan::{self, HashKey, Join, Limit, Node, Op, Order, Query, SetOp};
 use aggregate::Groups;
+use crate::session::Session;
 use crate::userlocks::UserLocks;
 use eval::{Answer, Scope, Stop};
 use futures::future::BoxFuture;
@@ -33,6 +34,8 @@ pub struct Cx<'a> {
     pub killer: &'a Killer,
     /// The session's GET_LOCKs.
     pub locks: Option<&'a mut UserLocks>,
+    /// Where the statement's stored functions and triggers run, when it has any.
+    pub inner: Option<&'a mut Session>,
     /// Plain reads lock what they read (SERIALIZABLE in a transaction).
     pub lock_reads: bool,
     pub memory: Memory,
@@ -70,24 +73,30 @@ impl Memory {
     }
 }
 
-fn row_size(row: &[Value]) -> usize {
+pub(crate) fn row_size(row: &[Value]) -> usize {
     size_of::<Row>() + std::mem::size_of_val(row) + row.iter().map(Value::heap_size).sum::<usize>()
 }
 
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut HashMap<String, (Value, Type)>, killer: &'a Killer, limit: usize) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, lock_reads: false, memory: Memory { used: 0, limit }, max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, inner: None, lock_reads: false, memory: Memory { used: 0, limit }, max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), working: HashMap::new(),
         }
     }
 
     /// All rows of a query, each as wide as its columns.
     pub fn all<'s>(&'s mut self, q: &'s Query) -> BoxFuture<'s, Result<Vec<Row>>> {
+        self.first(q, usize::MAX)
+    }
+
+    /// Its first rows, `enough` or some more.
+    pub fn first<'s>(&'s mut self, q: &'s Query, enough: usize) -> BoxFuture<'s, Result<Vec<Row>>> {
         Box::pin(async move {
             let mut run = Run::new(q);
             let mut out = Vec::new();
-            while let Some(batch) = run.next(self).await? {
+            while out.len() < enough {
+                let Some(batch) = run.next(self).await? else { break };
                 for r in &batch {
                     self.memory.row(r)?;
                 }
@@ -133,6 +142,16 @@ enum Ask<'a> {
     All(&'a [plan::Expr]),
 }
 
+impl Ask<'_> {
+    fn assigns(self) -> bool {
+        let mut is = |e: &plan::Expr| matches!(e.kind, plan::ExprKind::AssignUserVar(..));
+        match self {
+            Ask::Value(e) => e.any(&mut is),
+            Ask::All(on) => on.iter().any(|e| e.any(&mut is)),
+        }
+    }
+}
+
 impl Block {
     fn new(subqueries: Arc<[plan::Subquery]>) -> Block {
         Block { answers: vec![None; subqueries.len()], subqueries }
@@ -145,9 +164,9 @@ impl Block {
                 *a = None;
             }
         }
-        let mut locks = Vec::new();
+        let mut called = Vec::new();
         loop {
-            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, locks: &locks, locks_met: 0 };
+            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, called: &called, met: 0 };
             let out = match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
@@ -157,7 +176,14 @@ impl Block {
                 Err(Stop::Failed(e)) => return Err(e),
                 Err(Stop::Lock(call, name, seconds)) => {
                     let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
-                    locks.push(all.call(call, name, seconds, cx.killer).await?);
+                    called.push(all.call(call, name, seconds, cx.killer).await?);
+                }
+                Err(Stop::Call(call, args)) => {
+                    // Evaluation begins again after each call, and would assign again.
+                    if what.assigns() {
+                        return Err(Error::unsupported("a stored function and := in one expression"));
+                    }
+                    called.push(cx.call(&call, args).await?);
                 }
                 Err(Stop::Needs(n)) => {
                     let s = self.subqueries[n].clone();

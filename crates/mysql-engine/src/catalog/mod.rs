@@ -4,7 +4,10 @@
 //! database reads those a statement names and no others. Rows find their columns by [`Column::id`],
 //! never by position: adding, dropping and moving a column changes the definition alone.
 
+pub mod programs;
 pub mod store;
+
+pub use programs::{Event, Kind as ProgramKind, Made, Param, ParamMode, Routine, RowEvent, Schedule, Trigger};
 
 use mysql_types::{Collation, Error, Kind, Type};
 use serde::{Deserialize, Serialize};
@@ -50,6 +53,8 @@ pub struct Table {
     /// Moves with every change of the definition: a prepared plan made for another is made again.
     pub version: u64,
     pub created_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<Trigger>,
     /// Types of the columns that were dropped, by id: rows written before still have them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<(u32, StoredType)>,
@@ -224,6 +229,21 @@ pub struct View {
     /// `CASCADED` or `LOCAL`.
     pub check_option: Option<String>,
     pub version: u64,
+    /// What its text was read with, as for a stored program ([`Made`]).
+    #[serde(default)]
+    pub sql_mode: String,
+    #[serde(default = "utf8mb4")]
+    pub client: String,
+    #[serde(default = "default_collation")]
+    pub connection: String,
+}
+
+fn utf8mb4() -> String {
+    "utf8mb4".into()
+}
+
+fn default_collation() -> String {
+    Collation::DEFAULT.name().into()
 }
 
 /// What a name in FROM means. Tables and views share their names.
@@ -297,7 +317,7 @@ impl Table {
     pub const NONE: Table = Table {
         id: 0, schema: String::new(), name: String::new(), columns: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(),
         collation: 255, comment: String::new(), options: Vec::new(), next_column: 0, next_index: 0, version: 0, created_ms: 0,
-        dropped: Vec::new(), stats: None,
+        triggers: Vec::new(), dropped: Vec::new(), stats: None,
     };
 }
 
@@ -367,6 +387,7 @@ pub mod keys {
     const COUNTER: u8 = 3;
     const STATS: u8 = 4;
     const CHILD: u8 = 5;
+    const PROGRAM: u8 = 6;
     const ROWS: u8 = 16;
 
     pub fn schema(name: &str) -> Vec<u8> {
@@ -398,6 +419,16 @@ pub mod keys {
 
     pub fn children(parent: &crate::names::Name) -> Vec<u8> {
         [&[CHILD], parent.schema.as_bytes(), &[0], parent.name.as_bytes(), &[0]].concat()
+    }
+
+    /// A routine or an event, by the name `programs::Kind::name` gives it.
+    pub fn program(n: &crate::names::Name) -> Vec<u8> {
+        [&programs(&n.schema)[..], n.name.as_bytes()].concat()
+    }
+
+    /// All of a schema's.
+    pub fn programs(schema: &str) -> Vec<u8> {
+        [&[PROGRAM], schema.as_bytes(), &[0]].concat()
     }
 
     pub fn stats(table: u32) -> Vec<u8> {

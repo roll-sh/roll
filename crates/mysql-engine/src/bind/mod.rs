@@ -11,9 +11,11 @@ pub mod change;
 mod expr;
 mod query;
 pub mod rules;
+pub use expr::wrong_arguments;
 
 use crate::catalog::{Relation, same_name};
 use crate::names::Name;
+use crate::programs::{Frame, Functions};
 use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery};
 use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
@@ -44,6 +46,10 @@ pub struct Settings<'a> {
     pub user_vars: &'a HashMap<String, (Value, Type)>,
     /// A system variable's value now: 1193 for a name that is none.
     pub system: &'a (dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync),
+    /// The variables of the stored program whose statement this is, bound as constants: each run
+    /// binds anew.
+    pub locals: Option<&'a Frame>,
+    pub functions: &'a Functions,
 }
 
 /// The relations read so far. `None`: there is none of that name.
@@ -180,6 +186,10 @@ impl<'a> Binder<'a> {
 
     /// The slot of a column, looked for from the innermost block out.
     fn column(&mut self, name: &ast::ColumnName) -> Bound<Expr> {
+        // A program's variable goes before a column of its name.
+        if let Some((v, ty)) = self.settings.locals.map(|f| f.value(name)).transpose()?.flatten() {
+            return Ok(typing::constant(v, ty));
+        }
         let clause = self.block().clause;
         for at in (0..self.blocks.len()).rev() {
             let own = at + 1 == self.blocks.len();

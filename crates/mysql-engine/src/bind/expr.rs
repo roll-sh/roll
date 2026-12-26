@@ -1,10 +1,12 @@
 //! Expressions.
 
 use super::*;
-use crate::plan::{self, Compare, Order};
+use crate::catalog::ProgramKind;
+use crate::plan::{self, Compare, Order, StoredCall};
 use crate::userlocks::LockCall;
 use crate::{typing, walk};
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
+use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
 use mysql_types::{Charset, Collation, Decimal, Kind, Value};
 
@@ -338,8 +340,8 @@ impl Binder<'_> {
         Ok((b.subqueries.len() - 1, columns))
     }
 
-    fn function(&mut self, name: &ast::ObjectName, args: &[ast::Expr]) -> Bound<Expr> {
-        let args = self.exprs(args)?;
+    fn function(&mut self, name: &ast::ObjectName, written: &[ast::Expr]) -> Bound<Expr> {
+        let args = self.exprs(written)?;
         if name.schema.is_none() {
             if let Some((call, n)) = LockCall::by_name(&name.name.name) {
                 if args.len() != n {
@@ -355,8 +357,27 @@ impl Binder<'_> {
                 return Ok(found);
             }
         }
+        self.stored(name, args, written)
+    }
+
+    /// A stored function.
+    fn stored(&mut self, name: &ast::ObjectName, args: Vec<Expr>, written: &[ast::Expr]) -> Bound<Expr> {
         let n = self.name(name)?;
-        Err(Error::new(1305, format!("FUNCTION {}.{} does not exist", n.schema, n.name)).into())
+        let key = ProgramKind::Function.name(&n.schema, &n.name);
+        let routine = match self.settings.functions.get(&key) {
+            Some(Some(r)) => r.clone(),
+            Some(None) => return Err(Error::new(1305, format!("FUNCTION {}.{} does not exist", n.schema, n.name)).into()),
+            None => return Err(Fail::Missing(vec![key])),
+        };
+        if routine.params.len() != args.len() {
+            return Err(wrong_arguments(&routine, args.len()).into());
+        }
+        let ty = routine.returns.as_ref().ok_or_else(|| Error::new(1033, "Incorrect information in the catalog: a function"))?.to_type()?;
+        self.varying += 1;
+        let list: Vec<String> = written.iter().map(|a| print::expr(a, Style::default())).collect();
+        let schema = name.schema.as_ref().map_or(String::new(), |s| format!("{}.", s.name));
+        let text = format!("{schema}{}({})", name.name.name, list.join(","));
+        Ok(typing::of(ExprKind::Stored(Arc::new(StoredCall { routine, text }), args), ty, true))
     }
 
     fn aggregate(&mut self, a: &ast::Aggregate) -> Bound<Expr> {
@@ -445,6 +466,11 @@ fn negate(e: Expr, not: bool) -> Expr {
 
 fn digits(n: u64) -> u32 {
     n.checked_ilog10().unwrap_or(0) + 1
+}
+
+/// 1318, of a function and of CALL.
+pub fn wrong_arguments(r: &crate::catalog::Routine, given: usize) -> Error {
+    Error::new(1318, format!("Incorrect number of arguments for {} {}; expected {}, got {given}", r.kind().sql(), r.full_name(), r.params.len()))
 }
 
 fn one_column() -> Error {

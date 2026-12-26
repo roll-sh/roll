@@ -10,6 +10,8 @@ use crate::error::from_store;
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
 use crate::names::{Mode, Name};
+use crate::catalog::ProgramKind;
+use crate::programs::{self, Functions, conditions};
 use crate::plan::{Output, Query};
 use crate::session::{Session, unknown_statement};
 use kv_store::{Counter, Isolation};
@@ -30,27 +32,33 @@ type Params = [(Value, Type)];
 impl Session {
     /// Run one statement and answer it. `text` is its own; `more`: another result follows.
     pub(crate) async fn run(&mut self, s: &ast::Statement, text: &[u8], params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        // These two ask about the statement before them.
-        let asks = matches!(&s.kind, S::Show(show) if matches!(**show, ast::Show::Warnings(_) | ast::Show::Errors(_) | ast::Show::CountWarnings | ast::Show::CountErrors));
-        if !asks {
+        if !asks_about_the_last(&s.kind) {
             self.warnings = Warnings { max: self.vars.number("max_error_count") as usize, ..Warnings::default() };
         }
         let out = self.dispatch(s, text, params, more, sink).await;
         if let Err(e) = &out {
-            self.note(e);
+            // A program's own statement noted it, and RESIGNAL passes one on.
+            if !matches!(s.kind, S::Call { .. } | S::Signal { .. }) || !self.noted(e) {
+                self.note(e);
+            }
             self.row_count = -1;
         }
         out
     }
 
     async fn dispatch(&mut self, s: &ast::Statement, text: &[u8], params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
+        if self.programs.nested.is_some() && programs::steps::commits(&s.kind) {
+            return Err(programs::ends_transaction());
+        }
         match &s.kind {
-            S::Query(q) => {
-                if q.into.is_some() {
-                    return Err(Error::unsupported("SELECT ... INTO"));
+            S::Query(q) => match &q.into {
+                None => self.select(q, params, more, sink).await,
+                Some(into) => {
+                    let n = self.select_into(q, into, params).await?;
+                    self.row_count = n as i64;
+                    sink.done(&Done { affected_rows: n, ..self.done(more) }).await
                 }
-                self.select(q, params, more, sink).await
-            }
+            },
             S::Insert(_) | S::Update(_) | S::Delete(_) => {
                 self.may_write()?;
                 let done = self.change(s, params, more).await?;
@@ -139,6 +147,13 @@ impl Session {
                 self.row_count = 0;
                 sink.done(&done).await
             }
+            // The text sees nothing of a program that runs it.
+            S::Prepare { .. } | S::Execute { .. } if !self.programs.dynamic => {
+                self.programs.dynamic = true;
+                let out = Box::pin(self.dispatch(s, text, params, more, sink)).await;
+                self.programs.dynamic = false;
+                out
+            }
             S::Prepare { name, source } => {
                 let text = match source {
                     ast::PrepareSource::Text(t) => t.clone(),
@@ -179,7 +194,9 @@ impl Session {
 
             S::CreateDatabase { .. } | S::AlterDatabase { .. } | S::DropDatabase { .. } | S::CreateTable(_) | S::AlterTable(_)
             | S::DropTable { .. } | S::TruncateTable(_) | S::RenameTable(_) | S::CreateIndex(_) | S::DropIndex { .. }
-            | S::CreateView(_) | S::AlterView(_) | S::DropView { .. } => {
+            | S::CreateView(_) | S::AlterView(_) | S::DropView { .. } | S::CreateTrigger(_) | S::DropTrigger { .. }
+            | S::CreateRoutine(_) | S::AlterRoutine { .. } | S::DropRoutine { .. } | S::CreateEvent(_) | S::AlterEvent(_)
+            | S::DropEvent { .. } => {
                 self.may_write()?;
                 // DDL ends the transaction, whatever becomes of it.
                 self.commit().await?;
@@ -196,16 +213,22 @@ impl Session {
             S::Flush { .. } => self.ok(more, sink).await,
             S::Unsupported(what) => Err(Error::unsupported(what)),
             S::LoadData(_) => Err(Error::unsupported("LOAD DATA")),
-            S::Call { .. } => Err(Error::unsupported("CALL")),
+            S::Call { name, args } => self.call(name, args, params, more, sink).await,
             S::Handler(_) => Err(Error::unsupported("HANDLER")),
             S::Xa(_) => Err(Error::unsupported("XA")),
             S::Explain(_) => Err(Error::unsupported("EXPLAIN")),
             S::Help(_) => Err(Error::unsupported("HELP")),
             S::TableMaintenance(m) => self.maintain(m, more, sink).await,
-            S::CreateTrigger(_) | S::DropTrigger { .. } => Err(Error::unsupported("triggers")),
-            S::CreateRoutine(_) | S::AlterRoutine { .. } | S::DropRoutine { .. } => Err(Error::unsupported("stored procedures and functions")),
-            S::CreateEvent(_) | S::AlterEvent(_) | S::DropEvent { .. } => Err(Error::unsupported("events")),
-            S::Program(_) | S::Signal { .. } | S::GetDiagnostics(_) => Err(Error::unsupported("this statement outside a stored program")),
+            S::Signal { resignal, condition, items } => {
+                self.signal(*resignal, condition.as_ref(), items, params).await?;
+                self.ok(more, sink).await
+            }
+            S::GetDiagnostics(g) => {
+                self.get_diagnostics(g, params).await?;
+                sink.done(&self.done(more)).await
+            }
+            // The parser takes these in a program's body alone, and there they are steps.
+            S::Program(_) => Err(Error::unsupported("this statement outside a stored program")),
         }
     }
 
@@ -232,6 +255,9 @@ impl Session {
     }
 
     async fn bind_with(&mut self, env: &Env, params: &Params, mode: Mode, what: What<'_>, mut relations: Relations) -> Result<Meant> {
+        let mut functions = Functions::new();
+        // A table's rules and a view are the same whoever uses them.
+        let own = matches!(what, What::Rules(_) | What::View(_));
         loop {
             let missing = {
                 let vars = &self.vars;
@@ -248,14 +274,26 @@ impl Session {
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     system: &system,
+                    locals: if own { None } else { self.programs.locals() },
+                    functions: &functions,
                 };
                 match what.bind(&mut Binder::new(settings, &relations, params)) {
-                    Ok(out) => return Ok(out),
+                    Ok(out) => {
+                        if !matches!(what, What::Rules(_)) {
+                            self.programs.bound(&relations, &functions, !matches!(what, What::Query(_)));
+                        }
+                        return Ok(out);
+                    }
                     Err(Fail::Error(e)) => return Err(e),
                     Err(Fail::Missing(names)) => names,
                 }
             };
             for n in missing {
+                if crate::catalog::programs::is_function(&n) {
+                    let found = self.load_routine(&n, ProgramKind::Function).await?;
+                    functions.insert(n, found);
+                    continue;
+                }
                 let found = self.load(&n, mode).await?;
                 relations.insert(n, found);
             }
@@ -322,38 +360,80 @@ impl Session {
             having: None, windows: vec![], span: Default::default(),
         };
         let q = ast::Query { with: None, body: ast::QueryBody::Select(Box::new(select)), order_by: vec![], limit: None, locking: vec![], into: None, span: Default::default() };
-        let (mut rows, columns) = self.small_query(&q, params, Relations::new()).await?;
+        let (mut rows, columns) = self.small_query(&q, params, Relations::new(), usize::MAX).await?;
         let row = rows.pop().expect("a query of no table has a row");
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
     }
 
     /// The rows of a query over relations that are at hand.
     pub(crate) async fn all_rows(&mut self, q: &ast::Query, relations: Relations) -> Result<Vec<Row>> {
-        self.small_query(q, &[], relations).await.map(|(rows, _)| rows)
+        self.small_query(q, &[], relations, usize::MAX).await.map(|(rows, _)| rows)
     }
 
-    async fn small_query(&mut self, q: &ast::Query, params: &Params, relations: Relations) -> Result<(Vec<Row>, Vec<Output>)> {
+    /// The rows of a query, in memory. It stops reading once it has `enough`.
+    pub(crate) async fn small_query(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize) -> Result<(Vec<Row>, Vec<Output>)> {
         let mut env = self.env();
-        let out = self.small_query_with(q, params, relations, &mut env).await;
+        let out = self.small_query_with(q, params, relations, enough, &mut env).await;
         self.keep_env(env);
         self.statement_ended(&out).await?;
         out
     }
 
-    async fn small_query_with(&mut self, q: &ast::Query, params: &Params, relations: Relations, env: &mut Env) -> Result<(Vec<Row>, Vec<Output>)> {
+    async fn small_query_with(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize, env: &mut Env) -> Result<(Vec<Row>, Vec<Output>)> {
+        if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
+            self.may_write()?;
+        }
         let plan = self.bind_with(env, params, Mode::Use, What::Query(q), relations).await?.query();
         self.open_transaction()?;
-        let tx = self.transaction.tx.as_ref().expect("just opened");
+        let mut inner = self.inside(env, false);
+        let tx = self.transaction.tx.as_deref().expect("just opened");
         let start = tx.statement();
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, MEMORY);
         cx.locks = Some(&mut self.user_locks);
-        let rows = cx.all(&plan).await;
-        Ok((undone(tx, start, rows)?, plan.columns))
+        cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
+        cx.max_recursion = self.vars.number("cte_max_recursion_depth");
+        cx.inner = inner.as_deref_mut();
+        let rows = cx.first(&plan, enough).await;
+        let rows = undone(tx, start, rows);
+        self.outside(inner);
+        Ok((rows?, plan.columns))
+    }
+
+    /// `SELECT … INTO`: how many rows there were, one or none.
+    async fn select_into(&mut self, q: &ast::Query, into: &ast::SelectInto, params: &Params) -> Result<u64> {
+        let ast::SelectInto::Vars(vars) = into else { return Err(Error::unsupported("SELECT ... INTO OUTFILE and DUMPFILE")) };
+        let (mut rows, columns) = self.small_query(q, params, Relations::new(), 2).await?;
+        if columns.len() != vars.len() {
+            return Err(Error::new(1222, "The used SELECT statements have a different number of columns"));
+        }
+        if rows.len() > 1 {
+            return Err(Error::new(1172, "Result consisted of more than one row"));
+        }
+        let Some(row) = rows.pop() else {
+            self.warnings.warn(1329, conditions::NO_DATA);
+            return Ok(0);
+        };
+        for ((var, v), o) in vars.iter().zip(row).zip(columns) {
+            self.give(var, v, o.ty)?;
+        }
+        Ok(1)
+    }
+
+    /// Give a variable of either kind a value.
+    pub(crate) fn give(&mut self, var: &ast::IntoVar, v: Value, ty: Type) -> Result<()> {
+        match var {
+            ast::IntoVar::User(name) => {
+                let kept = kept_type(v, ty, &self.env());
+                self.user_vars.insert(name.name.to_lowercase(), kept);
+                Ok(())
+            }
+            ast::IntoVar::Local(name) => self.assign(None, name, &v, &ty),
+        }
     }
 
     // -- queries
 
-    async fn select(&mut self, q: &ast::Query, params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
+    pub(crate) async fn select(&mut self, q: &ast::Query, params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         let mut env = self.env();
         let out = self.select_with(q, params, &mut env, sink).await;
         self.keep_env(env);
@@ -394,14 +474,18 @@ impl Session {
         let results = self.vars.charset("character_set_results");
         let columns = columns(&plan, results);
         sink.columns(&columns).await?;
-        let tx = self.transaction.tx.as_ref().expect("just opened");
+        let mut inner = self.inside(env, false);
+        let tx = self.transaction.tx.as_deref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, MEMORY);
         cx.locks = Some(&mut self.user_locks);
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
+        cx.inner = inner.as_deref_mut();
         let start = tx.statement();
         let out = send_rows(&mut cx, &plan, &columns, results, window, sink).await;
-        undone(tx, start, out)
+        let out = undone(tx, start, out);
+        self.outside(inner);
+        out
     }
 
     /// What PREPARE answers: how many parameters, and the columns.
@@ -468,6 +552,7 @@ impl Session {
             Meant::Target(t) => t.tables.iter().map(|t| t.table.clone()).collect(),
             _ => unreachable!("bound as what it is"),
         };
+        self.programs.may_change(&tables)?;
         let family = self.family(env, tables).await?;
         let mut counters = (None, None);
         if let Meant::Insert(i) = &meant {
@@ -483,11 +568,13 @@ impl Session {
         let max_recursion = self.vars.number("cte_max_recursion_depth");
 
         self.open_transaction()?;
-        let tx = self.transaction.tx.as_ref().expect("just opened");
+        let mut inner = self.inside(env, family.members.values().any(|m| m.has_triggers));
+        let tx = self.transaction.tx.as_deref().expect("just opened");
         let start = tx.statement();
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, MEMORY);
         cx.locks = Some(&mut self.user_locks);
         cx.max_recursion = max_recursion;
+        cx.inner = inner.as_deref_mut();
         let out = match (&meant, &s.kind) {
             (Meant::Insert(b), S::Insert(i)) => {
                 let mode = match () {
@@ -502,7 +589,9 @@ impl Session {
             (Meant::Target(t), S::Delete(d)) => dml::delete(&mut cx, t, &family, d.ignore).await,
             _ => unreachable!("bound as what it is"),
         };
-        undone(tx, start, out)
+        let out = undone(tx, start, out);
+        self.outside(inner);
+        out
     }
 
     /// What a table's own definition says of its rows.
@@ -527,9 +616,11 @@ impl Session {
     }
 
     /// Tables to be changed, and those their foreign keys reach: parents to look at, children to
-    /// change. All stay locked until the transaction ends.
+    /// change. All stay locked until the transaction ends. Only the
+    /// triggers of `tables` fire: a cascade fires none.
     async fn family(&mut self, env: &Env, tables: Vec<Arc<Table>>) -> Result<Family> {
         let checks = self.vars.on("foreign_key_checks");
+        let changed: Vec<Name> = tables.iter().map(|t| name_of(t)).collect();
         let mut family = Family { checks, ..Family::default() };
         // With each, whether its rows change: only then do its own children matter. A table met as a
         // parent first and as a child later is gone through again.
@@ -554,7 +645,8 @@ impl Session {
                 }
             }
             let rules = self.bind_rules(env, &t).await?;
-            family.members.insert(me, Arc::new(Member { rows: Rows::new(t)?, rules, children }));
+            let has_triggers = !t.triggers.is_empty() && changed.contains(&me);
+            family.members.insert(me, Arc::new(Member { rows: Rows::new(t)?, rules, children, has_triggers }));
         }
         Ok(family)
     }
@@ -657,6 +749,10 @@ impl Session {
                 let ty = Type::varchar(name.len() as u32, Collation::DEFAULT);
                 self.vars.set(None, "collation_connection", Some((&Value::str(name), &ty)), &mut env).map(|_| ())
             }
+            SetItem::Variable { scope: None, base, name, value: Some(e) } if self.programs.has(base.as_ref(), name) => {
+                let (v, ty) = self.values(std::slice::from_ref(e), params).await?.pop().expect("one value");
+                self.assign(base.as_ref(), name, &v, &ty)
+            }
             SetItem::Variable { base: Some(b), name, .. } => Err(Error::new(1193, format!("Unknown system variable '{}.{}'", b.name, name.name))),
             SetItem::Variable { scope, base: None, name, value } => {
                 let given = match value {
@@ -755,6 +851,15 @@ fn undone<T>(tx: &kv_store::Tx, start: kv_store::Savepoint, out: Result<T>) -> R
         }
     }
     out
+}
+
+/// Statements about what the one before them warned of: they leave it as it is.
+pub(crate) fn asks_about_the_last(s: &S) -> bool {
+    match s {
+        S::Show(show) => matches!(**show, ast::Show::Warnings(_) | ast::Show::Errors(_) | ast::Show::CountWarnings | ast::Show::CountErrors),
+        S::GetDiagnostics(_) | S::Signal { resignal: true, .. } => true,
+        _ => false,
+    }
 }
 
 /// What there is to bind.
@@ -908,6 +1013,11 @@ fn width(t: &Type, results: Charset) -> u32 {
 pub(crate) fn text_column(name: &str, characters: u32) -> Column {
     let ty = Type::varchar(characters, Collation::DEFAULT);
     column(&Output { name: name.into(), ty, nullable: false, source: None }, Some(Charset::Utf8mb4))
+}
+
+/// A time in whole seconds, as SHOW CREATE TRIGGER has one.
+pub(crate) fn time_column(name: &str) -> Column {
+    column(&Output { name: name.into(), ty: Type::new(Kind::Timestamp), nullable: false, source: None }, None)
 }
 
 pub(crate) fn int_column(name: &str) -> Column {

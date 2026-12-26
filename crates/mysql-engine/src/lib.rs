@@ -25,6 +25,7 @@ mod info;
 mod names;
 mod plan;
 mod planner;
+mod programs;
 mod rows;
 mod session;
 mod show;

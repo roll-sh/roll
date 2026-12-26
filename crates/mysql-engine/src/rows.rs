@@ -21,7 +21,7 @@ use std::sync::Arc;
 pub struct Rows {
     pub table: Arc<Table>,
     /// By place in the row a statement sees, which is the definition's order.
-    pub types: Vec<Type>,
+    pub types: Arc<[Type]>,
     /// By column id, the dropped ones too: how a stored row is laid out.
     stored: Vec<Type>,
     pub indexes: Vec<Entries>,
@@ -40,9 +40,9 @@ pub struct Entries {
 
 impl Rows {
     pub fn new(table: Arc<Table>) -> Result<Rows> {
-        let types = table.columns.iter().map(|c| c.ty.to_type()).collect::<Result<Vec<_>>>()?;
+        let types: Arc<[Type]> = table.columns.iter().map(|c| c.ty.to_type()).collect::<Result<_>>()?;
         let mut stored = vec![Type::new(mysql_types::Kind::Null); table.next_column as usize];
-        for (c, t) in table.columns.iter().zip(&types) {
+        for (c, t) in table.columns.iter().zip(types.iter()) {
             stored[c.id as usize] = t.clone();
         }
         for (id, t) in &table.dropped {

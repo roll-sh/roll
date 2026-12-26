@@ -104,7 +104,7 @@ fn body(b: &mut QueryBody, f: &mut impl Names) {
     }
 }
 
-fn table(t: &mut TableRef, f: &mut impl Names) {
+pub fn table(t: &mut TableRef, f: &mut impl Names) {
     match &mut t.kind {
         TableRefKind::Table(n) => f.table(n),
         TableRefKind::Derived { query, .. } => names(query, f),
@@ -126,7 +126,7 @@ fn window(w: &mut WindowSpec, f: &mut impl Names) {
     w.order_by.iter_mut().for_each(|o| expr(&mut o.expr, f));
 }
 
-fn expr(e: &mut Expr, f: &mut impl Names) {
+pub fn expr(e: &mut Expr, f: &mut impl Names) {
     deeper(|| expr_here(e, f))
 }
 

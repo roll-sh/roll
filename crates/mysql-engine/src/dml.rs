@@ -4,7 +4,7 @@
 //! An error leaves the statement's savepoint to the session, which undoes all of it.
 
 use crate::bind::change::{Changing, Given, Insert, Source, Target};
-use crate::catalog::{DefaultValue, IndexKind, Table};
+use crate::catalog::{DefaultValue, IndexKind, RowEvent, Table};
 use crate::error::from_store;
 use crate::exec::{Cx, Expressions};
 use crate::bind::rules::Rules;
@@ -155,6 +155,11 @@ impl Defaults {
         Ok(Defaults { values })
     }
 
+    /// The default, or NULL where there is none: what a BEFORE trigger sees, and may still change.
+    fn or_null(&self, at: usize) -> Value {
+        self.values[at].clone().unwrap_or(Value::Null)
+    }
+
     /// The default, or in a lax mode the type's zero with a warning.
     fn of(&self, at: usize, ty: &Type, env: &mut Env) -> Result<Value> {
         match &self.values[at] {
@@ -217,6 +222,16 @@ fn not_null(v: Value, c: &crate::catalog::Column, ty: &Type, single: bool, env: 
     Ok(zero(ty))
 }
 
+/// After a BEFORE trigger: the columns that take no NULL have none now.
+fn required(t: &Table, types: &[Type], row: &mut [Value], single: bool, env: &mut Env) -> Result<()> {
+    for ((c, ty), v) in t.columns.iter().zip(types).zip(row) {
+        if v.is_null() && !c.nullable && c.generated.is_none() && !c.auto_increment {
+            *v = not_null(Value::Null, c, ty, single, env)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, step: (u64, u64)) -> Result<Changed> {
     let table = i.table.clone();
     let tx = cx.tx;
@@ -228,6 +243,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
     let mut out = Changed::default();
     let auto = table.columns.iter().position(|c| c.auto_increment);
     let single = matches!(&i.source, Source::Values(rows) if rows.len() == 1);
+    let fires = me.fires(true, RowEvent::Insert);
 
     // SELECT's rows are read whole before the first is written: the table may be its own source.
     let (mut queried, from_types): (std::vec::IntoIter<Row>, Vec<Type>) = match &i.source {
@@ -282,10 +298,19 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 continue;
             }
             if !given[at] {
-                row[at] = defaults.of(at, &types[at], cx.env)?;
-            } else if explicit_null[at] {
+                row[at] = if fires { defaults.or_null(at) } else { defaults.of(at, &types[at], cx.env)? };
+            } else if explicit_null[at] && !fires {
                 row[at] = not_null(Value::Null, c, &types[at], single, cx.env)?;
             }
+        }
+        if fires {
+            // The number isn't given yet, and shows as 0.
+            if let Some(at) = auto.filter(|at| row[*at].is_null()) {
+                row[at] = zero(&types[at]);
+            }
+            generate(cx, &me.rows, &me.rules, &mut row).await?;
+            cx.fire(me, true, RowEvent::Insert, None, Some(&mut row)).await?;
+            required(&table, types, &mut row, single, cx.env)?;
         }
         if let (Some(at), Some(counter)) = (auto, &counter) {
             row[at] = number(&row[at], &types[at], counter, step, &mut out)?;
@@ -321,6 +346,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 }
                 out.affected += 1;
                 out.changed += 1;
+                cx.fire(me, false, RowEvent::Insert, None, Some(&mut row)).await?;
                 break;
             };
             if mode == OnDuplicate::Fail {
@@ -335,8 +361,10 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             }
             let old = w.read(&d.key).await?;
             if mode == OnDuplicate::Replace {
+                cx.fire(me, true, RowEvent::Delete, Some(&old), None).await?;
                 w.delete(&old, &d.key).await?;
                 tell_children(family, me, &old, None, 0, cx).await?;
+                cx.fire(me, false, RowEvent::Delete, Some(&old), None).await?;
                 out.affected += 1;
                 continue;
             }
@@ -349,6 +377,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             both.truncate(old.len());
             let set: Vec<usize> = i.on_duplicate.iter().map(|(at, _)| *at).collect();
             touch(&table, types, &set, &old, &mut both, cx.env)?;
+            about_to_update(cx, me, &old, &mut both).await?;
             derive(cx, &me.rows, &me.rules, &mut both).await?;
             if both != old {
                 if let Err(d) = w.update(&old, &both, &d.key).await? {
@@ -359,6 +388,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 out.affected += 2;
                 out.changed += 1;
             }
+            cx.fire(me, false, RowEvent::Update, Some(&old), Some(&mut both)).await?;
             break;
         }
     }
@@ -406,11 +436,18 @@ pub fn next_number(v: &Value, ty: &Type, counter: &Counter) -> Result<Value> {
     number(v, ty, counter, (1, 1), &mut Changed::default())
 }
 
-/// The generated columns of a row that is about to be written, and then its CHECKs.
-pub async fn derive(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, row: &mut Row) -> Result<()> {
-    if rules.is_empty() {
+/// What BEFORE UPDATE makes of a row: [`change_row`] comes after it.
+async fn about_to_update(cx: &mut Cx<'_>, me: &Member, old: &[Value], new: &mut Row) -> Result<()> {
+    if !me.fires(true, RowEvent::Update) {
         return Ok(());
     }
+    generate(cx, &me.rows, &me.rules, new).await?;
+    cx.fire(me, true, RowEvent::Update, Some(old), Some(new)).await?;
+    required(&me.rows.table, &me.rows.types, new, false, cx.env)
+}
+
+/// The generated columns of a row.
+async fn generate(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, row: &mut Row) -> Result<()> {
     let mut expressions = Expressions::new(std::sync::Arc::from([]));
     for (at, e) in &rules.generated {
         let c = &rows.table.columns[*at];
@@ -418,6 +455,16 @@ pub async fn derive(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, row: &mut Row) 
         let v = cast::store(&v, &e.ty, &rows.types[*at], &c.name, cx.env)?;
         row[*at] = not_null(v, c, &rows.types[*at], true, cx.env)?;
     }
+    Ok(())
+}
+
+/// The generated columns of a row that is about to be written, and then its CHECKs.
+pub async fn derive(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, row: &mut Row) -> Result<()> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    generate(cx, rows, rules, row).await?;
+    let mut expressions = Expressions::new(std::sync::Arc::from([]));
     for (name, e) in &rules.checks {
         let v = expressions.value(cx, e, row).await?;
         // NULL isn't false.
@@ -452,7 +499,8 @@ async fn assigned(cx: &mut Cx<'_>, expressions: &mut Expressions, at: usize, giv
         Given::Value(e) => {
             let v = expressions.value(cx, e, row).await?;
             let v = cast::store(&v, &e.ty, ty, &c.name, cx.env)?;
-            not_null(v, c, ty, false, cx.env)
+            // A trigger may still give it another.
+            if me.fires(true, RowEvent::Update) { Ok(v) } else { not_null(v, c, ty, false, cx.env) }
         }
     }
 }
@@ -524,19 +572,20 @@ pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
             }
             let mut new = joined[first..first + old.len()].to_vec();
             touch(&s.at.table, &s.me.rows.types, &set, &old, &mut new, cx.env)?;
-            if new == old {
-                continue;
-            }
-            let here = tx.savepoint();
-            if let Err(e) = change_row(cx, family, s.me, &old, &mut new, &key).await {
-                if !ignore || !matches!(e.code, 1062 | 1451 | 1452 | 3819) {
-                    return Err(e);
+            about_to_update(cx, s.me, &old, &mut new).await?;
+            if new != old {
+                let here = tx.savepoint();
+                if let Err(e) = change_row(cx, family, s.me, &old, &mut new, &key).await {
+                    if !ignore || !matches!(e.code, 1062 | 1451 | 1452 | 3819) {
+                        return Err(e);
+                    }
+                    tx.rollback_to(here).map_err(from_store)?;
+                    cx.env.warn(e.code, e.message);
+                    continue;
                 }
-                tx.rollback_to(here).map_err(from_store)?;
-                cx.env.warn(e.code, e.message);
-                continue;
+                out.changed += 1;
             }
-            out.changed += 1;
+            cx.fire(s.me, false, RowEvent::Update, Some(&old), Some(&mut new)).await?;
         }
     }
     out.affected = out.changed;
@@ -561,6 +610,7 @@ pub async fn delete(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
                     continue;
                 }
             }
+            cx.fire(s.me, true, RowEvent::Delete, Some(&old), None).await?;
             w.delete(&old, &key).await?;
             if let Err(e) = tell_children(family, s.me, &old, None, 0, cx).await {
                 if !ignore || e.code != 1451 {
@@ -571,6 +621,7 @@ pub async fn delete(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
                 continue;
             }
             out.found += 1;
+            cx.fire(s.me, false, RowEvent::Delete, Some(&old), None).await?;
         }
     }
     (out.changed, out.affected) = (out.found, out.found);

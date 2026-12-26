@@ -5,7 +5,7 @@ use crate::planner::{self, From, Item, Tree};
 use crate::plan::{Join, Limit, Lock, Node, Op, Order, Output, SetOp, Wait};
 use crate::{typing, walk};
 use mysql_parser::ast::{JoinKind, JoinOn, Literal, QueryBody, SelectItem, TableRefKind};
-use mysql_types::Value;
+use mysql_types::{Kind, Value};
 use std::ops::Range;
 
 /// The most tables a join has, as the manual says.
@@ -374,6 +374,9 @@ impl Binder<'_> {
     }
 
     fn source(&self, name: &ast::ColumnName) -> Option<Source> {
+        if self.settings.locals.is_some_and(|f| matches!(f.value(name), Ok(Some(_)))) {
+            return None;
+        }
         let b = self.blocks.last()?;
         let (t, c) = find(b, name, "").ok()??;
         let s = b.tables[t].columns[c].source.clone()?;
@@ -382,7 +385,19 @@ impl Binder<'_> {
 
     pub(super) fn limit(&mut self, l: &ast::Limit) -> Bound<Limit> {
         let mut one = |e: &ast::Expr| -> Bound<Expr> {
-            match e.kind {
+            match &e.kind {
+                // A program's variable: less than none is all of them.
+                ast::ExprKind::Column(name) if self.settings.locals.is_some() => {
+                    let local = self.settings.locals.map(|f| f.value(name)).transpose()?.flatten();
+                    let n = match local {
+                        Some((Value::Int(n), _)) => u64::try_from(n).unwrap_or(u64::MAX),
+                        Some((Value::UInt(n), _)) => n,
+                        Some((Value::Null, ty)) if ty.is_integer() => 0,
+                        Some(_) => return Err(Error::new(1691, "A variable of a non-integer based type in LIMIT clause").into()),
+                        None => return Err(Error::new(1327, format!("Undeclared variable: {}", name.name.name)).into()),
+                    };
+                    Ok(typing::constant(Value::UInt(n), Type::int(Kind::BigInt, true)))
+                }
                 ast::ExprKind::Param(_) | ast::ExprKind::Literal(Literal::Int(_)) => self.expr(e),
                 _ => Err(Error::unsupported("this expression in LIMIT").into()),
             }

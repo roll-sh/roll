@@ -78,6 +78,8 @@ pub enum ExprKind {
     Call { function: Function, args: Vec<Expr> },
     /// GET_LOCK and its like: the executor waits, not the evaluation.
     UserLock(LockCall, Vec<Expr>),
+    /// A stored function. Its arguments become its parameters' types when it's called.
+    Stored(Arc<StoredCall>, Vec<Expr>),
     /// The one value of [`Query::subqueries`]' nth: NULL without a row, 1242 with two.
     Scalar(usize),
     Exists(usize),
@@ -350,6 +352,14 @@ pub enum Edge {
     Following(Expr),
 }
 
+/// A call of a stored function, as the statement has it.
+#[derive(Debug, PartialEq)]
+pub struct StoredCall {
+    pub routine: Arc<crate::catalog::Routine>,
+    /// `f(1)`: errors about what it answers name the call.
+    pub text: String,
+}
+
 impl Expr {
     /// The expressions right under this one.
     pub fn children(&self) -> Vec<&Expr> {
@@ -357,7 +367,7 @@ impl Expr {
         match &self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => vec![],
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) => vec![e],
-            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) => l.iter().collect(),
+            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) => l.iter().collect(),
             Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),
             Compare(_, a, b, _) => vec![a, b],
             CompareRows(_, pairs) => pairs.iter().flat_map(|(a, b, _)| [a, b]).collect(),

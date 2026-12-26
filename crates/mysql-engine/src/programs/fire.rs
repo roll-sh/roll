@@ -1,0 +1,82 @@
+//! Triggers at work.
+
+use super::run::{Answers, broken};
+use super::steps::{self, Place};
+use super::{Entry, Frame, Program, Scope, TriggerRow, read};
+use crate::catalog::programs::Kind;
+use crate::catalog::{RowEvent, Trigger};
+use crate::exec::Cx;
+use crate::family::Member;
+use crate::session::Session;
+use futures::future::BoxFuture;
+use mysql_parser::ast::StatementKind;
+use mysql_types::{Error, Result, Row, Value};
+use std::sync::Arc;
+
+impl Trigger {
+    fn compiled(&self) -> Result<Arc<Program>> {
+        self.program.get(|| {
+            let source = format!("CREATE TRIGGER t BEFORE INSERT ON t FOR EACH ROW {}", self.body).into_bytes();
+            let StatementKind::CreateTrigger(c) = read(&source, &self.made)?.kind else { return Err(broken()) };
+            Ok(Program { steps: steps::compile(&c.body, Place::Trigger, &[])?, source })
+        })
+    }
+}
+
+impl Member {
+    /// The statement has triggers to run at this time.
+    pub fn fires(&self, before: bool, event: RowEvent) -> bool {
+        self.has_triggers && self.rows.table.triggers.iter().any(|t| t.before == before && t.event == event)
+    }
+}
+
+impl Cx<'_> {
+    /// Run the triggers of a row that is about to be written (`before`), or was. The first may change
+    /// `new`.
+    pub async fn fire(&mut self, me: &Member, before: bool, event: RowEvent, old: Option<&[Value]>, new: Option<&mut Row>) -> Result<()> {
+        if !me.fires(before, event) {
+            return Ok(());
+        }
+        let row = TriggerRow {
+            table: me.rows.table.clone(), types: me.rows.types.clone(), before, event,
+            old: old.map(<[Value]>::to_vec), new: new.as_deref().cloned(),
+        };
+        self.swap();
+        let Some(inner) = self.inner.as_deref_mut() else { return Err(Error::unsupported("a trigger here")) };
+        let out = inner.triggers(row).await;
+        let warnings = std::mem::take(&mut inner.warnings);
+        self.swap();
+        let row = out?;
+        warnings.kept.into_iter().for_each(|w| self.env.warnings.add(w));
+        if let (true, Some(to), Some(is)) = (before, new, row) {
+            *to = is;
+        }
+        Ok(())
+    }
+}
+
+impl Session {
+    /// The triggers of a time and an event, one after the other; and NEW as they leave it.
+    fn triggers(&mut self, mut row: TriggerRow) -> BoxFuture<'_, Result<Option<Row>>> {
+        Box::pin(async move {
+            let table = row.table.clone();
+            let (id, rows) = (self.last_insert_id, self.row_count);
+            for t in table.triggers.iter().filter(|t| t.before == row.before && t.event == row.event) {
+                self.warnings = self.fresh_warnings();
+                let program = t.compiled()?;
+                let entry = Entry {
+                    name: Kind::Trigger.name(&table.schema, &t.name), procedure: None, made: &t.made, schema: &table.schema, invoker: false,
+                    returns: None, held: None,
+                };
+                // It has no parameters, and its blocks count from there all the same.
+                self.enter(entry, program, Frame { row: Some(row), scopes: vec![Scope::default()], ..Frame::default() })?;
+                let out = self.steps(&mut Answers::nobody("trigger")).await;
+                let frame = self.leave();
+                out?;
+                row = frame.row.expect("a trigger has its row");
+            }
+            (self.last_insert_id, self.row_count) = (id, rows);
+            Ok(row.new)
+        })
+    }
+}

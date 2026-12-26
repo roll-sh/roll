@@ -295,8 +295,6 @@ impl Session {
                     }
                 }
             }
-            // There are none of these: triggers, events and stored programs aren't supported, and
-            // statistics and files are roll's own matter.
             // A user's access is for all schemas alike.
             "SCHEMA_PRIVILEGES" | "TABLE_PRIVILEGES" | "COLUMN_PRIVILEGES" => {}
             "USER_PRIVILEGES" => {
@@ -313,7 +311,9 @@ impl Session {
                 let database = self.database().map_or(Value::Null, s);
                 out.push(vec![n(self.login().connection_id as u64), s(&self.login().user), s(&self.login().host), database, s("Query"), n(0), s("executing"), Value::Null]);
             }
-            "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" | "FILES" | "PLUGINS" | "COLUMN_STATISTICS" => {}
+            "ROUTINES" | "PARAMETERS" | "TRIGGERS" | "EVENTS" => out = self.program_rows(table).await?,
+            // Statistics and files are roll's own matter.
+            "FILES" | "PLUGINS" | "COLUMN_STATISTICS" => {}
             other => return Err(Error::unsupported(format!("information_schema.{other}"))),
         }
         Ok(out)
@@ -371,47 +371,54 @@ impl Session {
     }
 }
 
+/// What information_schema says of a type, from DATA_TYPE to COLUMN_TYPE: a column's, a parameter's.
+pub fn type_row(ty: &Type) -> [Value; 9] {
+    let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
+    let sql = ty.sql();
+    let data_type = sql.split(['(', ' ']).next().unwrap_or_default().to_string();
+    let characters = (ty.is_string() || textual).then(|| match ty.is_blob() && textual {
+        // A TEXT is counted in bytes.
+        true => (ty.length / ty.charset().max_len()) as u64 * if ty.length == u32::MAX { ty.charset().max_len() as u64 } else { 1 },
+        false => ty.length as u64,
+    });
+    let characters = if ty.is_blob() { Some(ty.length as u64) } else { characters };
+    let bytes = characters.map(|n| if ty.is_blob() || !textual { n } else { n * ty.charset().max_len() as u64 });
+    let (precision, scale) = match ty.kind {
+        Kind::TinyInt => (Some(3), Some(0)),
+        Kind::SmallInt => (Some(5), Some(0)),
+        Kind::MediumInt => (Some(7), Some(0)),
+        Kind::Int => (Some(10), Some(0)),
+        Kind::BigInt => (Some(if ty.unsigned { 20 } else { 19 }), Some(0)),
+        Kind::Decimal => (Some(ty.length as u64), Some(ty.scale as u64)),
+        Kind::Float | Kind::Double => {
+            let fixed = ty.scale != mysql_types::types::NOT_FIXED;
+            (Some(ty.length as u64), fixed.then_some(ty.scale as u64))
+        }
+        Kind::Bit => (Some(ty.length as u64), None),
+        _ => (None, None),
+    };
+    let digits = matches!(ty.kind, Kind::Time | Kind::DateTime | Kind::Timestamp).then_some(ty.scale as u64);
+    [
+        s(data_type), opt(characters.map(n)), opt(bytes.map(n)), opt(precision.map(n)), opt(scale.map(n)), opt(digits.map(n)),
+        if textual { s(ty.charset().name()) } else { Value::Null }, if textual { s(ty.collation.name()) } else { Value::Null }, s(sql),
+    ]
+}
+
 /// `information_schema.columns`' rows of a table.
 fn columns(t: &Table, out: &mut Vec<Row>) -> Result<()> {
     for (at, c) in t.columns.iter().enumerate() {
         let ty = c.ty.to_type()?;
-        let textual = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
-        let sql = ty.sql();
-        let data_type = sql.split(['(', ' ']).next().unwrap_or_default().to_string();
-        let characters = (ty.is_string() || textual).then(|| match ty.is_blob() && textual {
-            // A TEXT is counted in bytes.
-            true => (ty.length / ty.charset().max_len()) as u64 * if ty.length == u32::MAX { ty.charset().max_len() as u64 } else { 1 },
-            false => ty.length as u64,
-        });
-        let characters = if ty.is_blob() { Some(ty.length as u64) } else { characters };
-        let bytes = characters.map(|n| if ty.is_blob() || !textual { n } else { n * ty.charset().max_len() as u64 });
-        let (precision, scale) = match ty.kind {
-            Kind::TinyInt => (Some(3), Some(0)),
-            Kind::SmallInt => (Some(5), Some(0)),
-            Kind::MediumInt => (Some(7), Some(0)),
-            Kind::Int => (Some(10), Some(0)),
-            Kind::BigInt => (Some(if ty.unsigned { 20 } else { 19 }), Some(0)),
-            Kind::Decimal => (Some(ty.length as u64), Some(ty.scale as u64)),
-            Kind::Float | Kind::Double => {
-                let fixed = ty.scale != mysql_types::types::NOT_FIXED;
-                (Some(ty.length as u64), fixed.then_some(ty.scale as u64))
-            }
-            Kind::Bit => (Some(ty.length as u64), None),
-            _ => (None, None),
-        };
-        let digits = matches!(ty.kind, Kind::Time | Kind::DateTime | Kind::Timestamp).then_some(ty.scale as u64);
         let (key, extra) = show::key_and_extra(t, c);
         let default = match &c.default {
             None | Some(DefaultValue::Null) => Value::Null,
             Some(d) => s(show::default_text(d)),
         };
-        out.push(vec![
-            s("def"), s(&t.schema), s(&t.name), s(&c.name), n(at as u64 + 1), default, yes(c.nullable), s(data_type),
-            opt(characters.map(n)), opt(bytes.map(n)), opt(precision.map(n)), opt(scale.map(n)), opt(digits.map(n)),
-            if textual { s(ty.charset().name()) } else { Value::Null }, if textual { s(ty.collation.name()) } else { Value::Null },
-            s(sql), s(key), s(extra), s("select,insert,update,references"), s(&c.comment),
-            s(c.generated.as_ref().map_or("", |g| &g.expr)), Value::Null,
+        let mut row = vec![s("def"), s(&t.schema), s(&t.name), s(&c.name), n(at as u64 + 1), default, yes(c.nullable)];
+        row.extend(type_row(&ty));
+        row.extend([
+            s(key), s(extra), s("select,insert,update,references"), s(&c.comment), s(c.generated.as_ref().map_or("", |g| &g.expr)), Value::Null,
         ]);
+        out.push(row);
     }
     Ok(())
 }

@@ -196,18 +196,18 @@ impl Session {
                 nullable(&mut columns, &["db", "State", "Info"]);
                 self.table(&columns, vec![row], more, sink).await
             }
-            // Nothing of these can be made here yet: a list of none is right.
-            Show::Triggers { schema, .. } => {
-                self.schema_of(schema.as_ref()).await?;
-                self.table(&["Trigger", "Event", "Table", "Statement", "Timing", "Created", "sql_mode", "Definer", "character_set_client", "collation_connection", "Database Collation"].map(|n| text_column(n, 64)), vec![], more, sink).await
+            Show::Triggers { schema, filter, .. } => {
+                let schema = self.schema_of(schema.as_ref()).await?;
+                self.show_triggers(&schema, filter.as_ref(), more, sink).await
             }
-            Show::Events { schema, .. } => {
-                self.schema_of(schema.as_ref()).await?;
-                self.table(&["Db", "Name", "Definer", "Time zone", "Type", "Execute at", "Interval value", "Interval field", "Starts", "Ends", "Status", "Originator", "character_set_client", "collation_connection", "Database Collation"].map(|n| text_column(n, 64)), vec![], more, sink).await
+            Show::Events { schema, filter } => {
+                let schema = self.schema_of(schema.as_ref()).await?;
+                self.show_events(&schema, filter.as_ref(), more, sink).await
             }
-            Show::RoutineStatus { .. } => {
-                self.table(&["Db", "Name", "Type", "Language", "Definer", "Modified", "Created", "Security_type", "Comment", "character_set_client", "collation_connection", "Database Collation"].map(|n| text_column(n, 64)), vec![], more, sink).await
-            }
+            Show::RoutineStatus { kind, filter } => self.show_routines((*kind).into(), filter.as_ref(), more, sink).await,
+            Show::CreateTrigger(name) => self.show_create_trigger(name, more, sink).await,
+            Show::CreateRoutine { kind, name } => self.show_create_routine((*kind).into(), name, more, sink).await,
+            Show::CreateEvent(name) => self.show_create_event(name, more, sink).await,
             _ => Err(Error::unsupported("this SHOW")),
         }
     }
@@ -320,7 +320,7 @@ pub fn quoted(name: &str) -> String {
 }
 
 /// A text in quotes, as SHOW CREATE writes comments and defaults.
-fn string(s: &str) -> String {
+pub fn string(s: &str) -> String {
     let mut out = String::from("'");
     for c in s.chars() {
         match c {
