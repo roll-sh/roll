@@ -48,7 +48,10 @@ impl Side {
         let mut session = target::connect(url, "information_schema").await.expect("a connection");
         let mut second = target::connect(url, "information_schema").await.expect("a second connection");
         for s in [&mut session, &mut second] {
-            s.quiet("SET SESSION max_execution_time = 5000, SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1", true).await;
+            for name in ["max_execution_time = 5000", "innodb_lock_wait_timeout = 1", "lock_wait_timeout = 1"] {
+                let said = s.quiet(&format!("SET SESSION {name}"), true).await;
+                assert!(said.starts_with("  ok"), "{name}: {said}");
+            }
         }
         Side { session, second, database }
     }
@@ -286,7 +289,7 @@ impl Sides {
         let all: Vec<Vec<&str>> = all.iter().map(|i| i.split('/').collect()).collect();
         for i in all.iter().filter(|i| i[1] != "PRIMARY") {
             let id = all.iter().find(|p| p[0] == i[0] && p[1] == "PRIMARY").map_or(String::new(), |p| format!("{}, ", p[2]));
-            let index = [format!("SELECT {id}{} FROM {} FORCE INDEX ({})", i[2], i[0], i[1]), format!("SELECT {id}{} FROM {} USE INDEX ()", i[2], i[0])];
+            let index = [format!("SELECT {id}{} FROM {} FORCE INDEX (`{}`)", i[2], i[0], i[1]), format!("SELECT {id}{} FROM {} USE INDEX ()", i[2], i[0])];
             if damaged(&mut self.other, &index).await.is_some() {
                 return Some(Apart::Index(index));
             }

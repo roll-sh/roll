@@ -634,7 +634,7 @@ impl Gen<'_> {
                 let (c, kind) = self.column_of(table, &[Dec, Time, Date, Str]).unwrap();
                 let key = self.r.pick(TABLES[table].keys).trim_start_matches("UNIQUE ");
                 let to = match kind {
-                    Dec => self.r.word("DECIMAL(9,1)|DECIMAL(14,4)|DOUBLE"),
+                    Dec => self.r.word("DECIMAL(9,1)|DECIMAL(14,4)"), // (A sum of DOUBLE depends on the order.)
                     Str => self.r.word("VARCHAR(40)|TEXT|VARCHAR(40) COLLATE utf8mb4_bin"),
                     _ => self.r.word("DATETIME|DATETIME(1)|DATETIME(6)|DATE"),
                 };
