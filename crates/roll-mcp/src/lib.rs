@@ -2066,9 +2066,9 @@ fn compose(s: &Says) -> String {
     // The token's name is a person's: what it might hide stays visible.
     let head = visible(&format!(
         "roll: serverless Postgres (postgres_), Redis (redis_), S3 storage (storage_), Kafka streams (streams_), queues (queues_), tasks and \
-crons (tasks_), NoSQL (nosql_), Elasticsearch-compatible search (search_), app hosting (apps_), previews (previews_), secrets (secrets_), \
+crons (tasks_), NoSQL (nosql_), SQLite (sqlite_), MySQL (mysql_), Elasticsearch-compatible search (search_), app hosting (apps_), previews (previews_), secrets (secrets_), \
 source control (code_) and coding agents (agents_), in workspace projects (workspace_) with access tokens (access_). Look for roll's \
-tools by those prefixes; roll's workflows walk common tasks step by step: {workflows}. Tools are named <product>_<verb>. Ids are each product's own (Postgres projects prj_…, Redis rdb_…, streams st_…, buckets by name, repos owner/name). \
+tools by those prefixes; roll's workflows walk common tasks step by step: {workflows}. Tools are named <product>_<verb>. Ids are each product's own (Postgres projects prj_…, Redis rdb_…, SQLite sq-…, MySQL my-…, streams st_…, buckets by name, repos owner/name). \
 Given a name (\"the checkout database\") or a roll dashboard link instead of an id, call roll_find: it answers the id and the tool that reads it. \
 Tell roll's operator about a tool that's wrong, missing or confusing with access_send_feedback. \
 {who} Some actions ask a person first: such a call waits up to a minute, then returns status \"approval_pending\" with an approval id and a link. \

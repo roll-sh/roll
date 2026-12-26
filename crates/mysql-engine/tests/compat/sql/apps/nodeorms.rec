@@ -14,10 +14,10 @@
 >>> 3dc18686 s1 alter table `k` add unique `k_u_unique`(`u`)
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> e906b728 s1 select * from information_schema.tables where table_name = 'k' and table_schema = database()
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
-# TABLE_TYPE string(44) charset 255 not_null multiple_key binary enum no_default_value
+# TABLE_TYPE string(44) charset 255 not_null binary enum no_default_value
 # ENGINE var_string(256,31) charset 255
 # VERSION longlong(3) charset 63 binary
 # ROW_FORMAT string(40) charset 255 binary enum
@@ -31,7 +31,7 @@
 # CREATE_TIME timestamp(76) charset 255 not_null binary no_default_value
 # UPDATE_TIME datetime(76) charset 255
 # CHECK_TIME datetime(76) charset 255
-# TABLE_COLLATION var_string(256) charset 255 unique_key no_default_value
+# TABLE_COLLATION var_string(256) charset 255 no_default_value
 # CHECKSUM longlong(21) charset 63 binary
 # CREATE_OPTIONS var_string(1024,31) charset 255
 # TABLE_COMMENT var_string(8192,31) charset 255
@@ -56,7 +56,7 @@
   u | char(36) | YES | UNI | \N | 
   rows 8
 >>> c823c3b9 s1 select * from information_schema.columns where table_name = 'k' and table_schema = 'nodeorms'
-# TABLE_CATALOG var_string(256) charset 255 not_null unique_key binary no_default_value
+# TABLE_CATALOG var_string(256) charset 255 not_null binary no_default_value
 # TABLE_SCHEMA var_string(256) charset 255 not_null binary no_default_value
 # TABLE_NAME var_string(256) charset 255 not_null binary no_default_value
 # COLUMN_NAME var_string(256,31) charset 255
@@ -77,7 +77,7 @@
 # PRIVILEGES var_string(616,31) charset 255
 # COLUMN_COMMENT var_string(8192,31) charset 255 not_null binary
 # GENERATION_EXPRESSION blob(4294967295,31) charset 255 not_null binary
-# SRS_ID long(10) charset 63 multiple_key unsigned
+# SRS_ID long(10) charset 63 unsigned
   = TABLE_CATALOG | TABLE_SCHEMA | TABLE_NAME | COLUMN_NAME | ORDINAL_POSITION | COLUMN_DEFAULT | IS_NULLABLE | DATA_TYPE | CHARACTER_MAXIMUM_LENGTH | CHARACTER_OCTET_LENGTH | NUMERIC_PRECISION | NUMERIC_SCALE | DATETIME_PRECISION | CHARACTER_SET_NAME | COLLATION_NAME | COLUMN_TYPE | COLUMN_KEY | EXTRA | PRIVILEGES | COLUMN_COMMENT | GENERATION_EXPRESSION | SRS_ID
   def | nodeorms | k | created_at | 5 | CURRENT_TIMESTAMP | NO | timestamp | \N | \N | \N | \N | 0 | \N | \N | timestamp |  | DEFAULT_GENERATED | select,insert,update,references |  |  | \N
   def | nodeorms | k | e | 7 | \N | YES | enum | 1 | 4 | \N | \N | \N | utf8mb4 | utf8mb4_0900_ai_ci | enum('x','y') |  |  | select,insert,update,references |  |  | \N
@@ -355,7 +355,7 @@
 >>> ae2af82d s3 ALTER TABLE `Books` CHANGE `updatedAt` `updatedAt` DATETIME NOT NULL
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> 000c67de s3 SELECT CONSTRAINT_CATALOG AS constraintCatalog, CONSTRAINT_NAME AS constraintName, CONSTRAINT_SCHEMA
-# constraintCatalog var_string(256) charset 255 not_null unique_key binary no_default_value
+# constraintCatalog var_string(256) charset 255 not_null binary no_default_value
 # constraintName var_string(256) charset 255
 # constraintSchema var_string(256) charset 255 not_null binary no_default_value
 # constraintType var_string(44) charset 255 not_null binary

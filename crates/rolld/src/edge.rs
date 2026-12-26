@@ -243,6 +243,8 @@ pub struct Products<'a> {
     pub api: axum::Router,
     pub pg: Option<Arc<pg_proxy::Proxy<pg_control::control::ProxyRouter>>>,
     pub redis: Option<&'a crate::redis::Redis>,
+    /// roll sqlite's data API (each request runs on its database's owner).
+    pub sqlite: Option<axum::Router>,
     pub streams: Option<Arc<stream_broker::Broker>>,
     /// Every tasks request (they run on the cell's leader).
     pub tasks: Option<axum::Router>,
@@ -656,6 +658,7 @@ struct HttpRoutes {
     api: axum::Router,
     dashboard: Option<Upstream>,
     redis: Option<axum::Router>,
+    sqlite: Option<axum::Router>,
     kafka: Option<axum::Router>,
     tasks: Option<axum::Router>,
     s3: Option<axum::Router>,
@@ -682,6 +685,7 @@ impl HttpRoutes {
             api: p.api.clone(),
             dashboard: e.dashboard_upstream.as_deref().filter(|u| !u.is_empty()).map(Upstream::new).transpose()?,
             redis: p.redis.map(|r| logged(r.rest_router())),
+            sqlite: p.sqlite.clone().map(logged),
             kafka: p.streams.clone().map(|b| logged(p.auth.gate("kafka", stream_broker::http::router(b)))),
             tasks: p.tasks.clone().map(|t| logged(p.auth.gate("tasks", t))),
             s3: p.storage.clone().map(logged),
@@ -715,6 +719,7 @@ impl Routes for HttpRoutes {
             Host::Oci => Target::NotFound,
             Host::Dashboard => self.dashboard.clone().map_or(Target::NotFound, Target::Proxy),
             Host::Redis(_) => router(&self.redis),
+            Host::Sqlite(_) => router(&self.sqlite),
             Host::Kafka(_) => router(&self.kafka),
             Host::Tasks => router(&self.tasks),
             Host::S3 { .. } => router(&self.s3),
@@ -732,7 +737,7 @@ impl Routes for HttpRoutes {
             // router knows or answers 404 for).
             Host::App(_) | Host::Unknown => router(&self.apps),
             // Public buckets and sites come through the CDN Worker, not straight here.
-            Host::Pg(_) | Host::Site(_) | Host::Origin => Target::NotFound,
+            Host::Pg(_) | Host::Mysql(_) | Host::Site(_) | Host::Origin => Target::NotFound,
         }
     }
 }
@@ -749,7 +754,7 @@ mod tests {
     async fn every_cluster_node_takes_spliced_connections() {
         let args = crate::Args::parse_from(["rolld"]);
         let auth = crate::auth::Auth::new(&args).unwrap();
-        let products = Products { api: axum::Router::new(), pg: None, redis: None, streams: None, tasks: None, storage: None, nosql: None, queues: None, apps: None, custom_domains: None, search: None, auth: &auth };
+        let products = Products { api: axum::Router::new(), pg: None, redis: None, sqlite: None, streams: None, tasks: None, storage: None, nosql: None, queues: None, apps: None, custom_domains: None, search: None, auth: &auth };
         let cfg = |id: &str| roll_cluster::ClusterConfig::for_tests(id, "http://127.0.0.1:9", b"splice test cluster secret".to_vec());
         let alone = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), cfg("alone")).unwrap();
         assert!(splice_routes(&alone, &products).unwrap().is_none());

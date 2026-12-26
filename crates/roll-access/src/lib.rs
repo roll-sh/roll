@@ -971,12 +971,12 @@ pub type StepUpReach = Box<dyn Fn(&roll_auth::scope::Scope) -> bool + Send + Syn
 /// Member products whose resources reach a person's grant only through their home (docs/members.md,
 /// "The canvas rule"): an operator's project trusts its whole canvas, so a database placed there
 /// would otherwise be every member's.
-const DATABASES: &[&str] = &["postgres", "redis"];
+const DATABASES: &[&str] = &["postgres", "redis", "sqlite", "mysql"];
 
 /// What a user who isn't an admin reaches, and so what their tokens can (docs/accounts.md, "What a
 /// session can reach"): roll code and agents through their own owners, and every product whose
 /// routes rolld's gate lets a person's session call (rolld's `auth::tests` holds the two together).
-pub const USER_REACH: [&str; 10] = ["code", "agents", "workspace", "search", "secrets", "previews", "mcp", "postgres", "redis", "apps"];
+pub const USER_REACH: [&str; 12] = ["code", "agents", "workspace", "search", "secrets", "previews", "mcp", "postgres", "redis", "apps", "sqlite", "mysql"];
 
 impl Access {
     pub fn open(target: &code_sql::Target, pg: code_sql::PgOptions, config: Config, resolvers: Resolvers) -> Result<Arc<Access>> {

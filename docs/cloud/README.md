@@ -106,6 +106,7 @@ search paths and prepared statements all rely on session state.
 | postgres | `pg:endpoint:<id>`, `system:pg` | the engine runs in-process; compute moves with the lease |
 | redis | `redis:db:<id>`, `redis:db:<primary>#<replica>` | built: the owner serves RESP and REST; others splice connections to it; a replica is placed as a standby of its primary ("Redis on the fleet") |
 | nosql | `nosql:db:<id>` | the database's owner loads it; opens and manifest writes are fenced by compare-and-swap in S3 |
+| sqlite, mysql | `sqlite:db:<id>`, `mysql:db:<id>` | built, not run on the fleet yet (they wait for a security review): the owner opens the database, storage fences whoever had it before; purging and garbage collection on one node (`singleton:databases-housekeeping`) (docs/databases/README.md) |
 | streams | `stream:cluster:<id>` | a tenant's whole Kafka cluster on one owner (the stream SASL maps a key to); acknowledged once in the owner's write-ahead log in S3; per partition later (`crates/stream-broker/README.md`, "On the fleet") |
 | storage | `storage:meta` | built: one metadata log for the deployment, a hot standby following it (docs/storage/architecture.md, "Many nodes"); `storage:account:<id>` (a log per account) is designed there, not built |
 | queues | `mq:<vhost>/<queue>` (`#<n>` per partition after the first) | built: every node serves every client (stream clients too, as one virtual node) and forwards to each queue's owner over the internal RPC (no splice); logs in S3 Standard, fenced by put-if-absent (docs/queues/architecture.md, "Many nodes") |
@@ -146,6 +147,8 @@ search paths and prepared statements all rely on session state.
 | `<id>.redis.us-east-1.roll.sh:6379` (TLS), `https://<id>.redis.us-east-1.roll.sh` (REST) | Redis | DNS only |
 | `<id>.kafka.us-east-1.roll.sh:9092` (TLS + SASL), HTTPS REST on 443 | streams | DNS only |
 | `<id>.nosql.us-east-1.roll.sh:9042` (TLS), HTTPS Alternator on 443 | nosql | DNS only |
+| `https://<id>.sqlite.us-east-1.roll.sh` | roll sqlite: libSQL over HTTP and WebSocket (not served yet) | DNS only |
+| `<id>.mysql.us-east-1.roll.sh:3306` (MySQL's own TLS) | roll mysql (not served yet) | DNS only |
 | `https://<cluster>.search.us-east-1.roll.sh` | search: the Elasticsearch REST API (the label names the cluster) | DNS only |
 | `<vhost>.mq.us-east-1.roll.sh` 5671 AMQPS, 8883 MQTTS, 61614 STOMP TLS, 5551 streams (TLS), 443 web | queues: one hostname per vhost (below) | DNS only |
 | `tasks.us-east-1.roll.sh` | tasks API (`/v1/tasks`, every other Tasks server at `/t/<id>/v1/tasks`) | DNS only |
@@ -203,7 +206,8 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   `roll-edge/src/cloudflare-origin-pull-ca.pem`, valid to 2029-11-01; `ROLL_EDGE_ORIGIN_PULL_CA`
   replaces it), and a request naming one of them on a connection that didn't show it gets 403,
   whatever the TLS server name was. DNS-only hostnames ask for no client certificate.
-- **Certificates**: two sets, so roll.sh and roll.site never share one: `roll.sh`, `api.roll.sh`,
+- **Certificates**: sets of their own, so roll.sh and roll.site never share one (`*.sqlite` and
+  `*.mysql` are in a third, `databases`): `roll.sh`, `api.roll.sh`,
   `git.roll.sh`, `tasks.us-east-1.roll.sh` and `*.{pg,redis,kafka,nosql,mq,search}.us-east-1.roll.sh`;
   and `*.roll.site`, `s3.us-east-1.roll.site`, `*.s3.us-east-1.roll.site`. Bucket names with
   dots aren't covered by the wildcard and use path style, as on S3. They're stored sealed under

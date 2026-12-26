@@ -136,6 +136,8 @@ pub struct Connection {
     pub error: Option<String>,
     /// The PRAGMA this file answered in SQLite's place.
     pub pragma: Option<String>,
+    /// What the request did so far.
+    pub cost: crate::wire::Cost,
     /// The newest version read or written.
     pub version: Version,
     lock: c_int,
@@ -158,7 +160,7 @@ impl Connection {
     pub fn new(id: u64, socket: Arc<UnixStream>, shared: Arc<Shared>, cancelled: Arc<AtomicBool>) -> Self {
         let lock_wait = Duration::from_millis(shared.limits.lock_wait_ms);
         Connection {
-            id, socket, shared, cancelled, deadline: Instant::now() + Duration::from_secs(60), lock_wait, stepping: false, tenant: false, session: false, error: None, pragma: None, version: 0,
+            id, socket, shared, cancelled, deadline: Instant::now() + Duration::from_secs(60), lock_wait, stepping: false, tenant: false, session: false, error: None, pragma: None, cost: Default::default(), version: 0,
             lock: ffi::SQLITE_LOCK_NONE, snapshot: None, pages: 0, dirty: HashMap::new(), staged: HashSet::new(), writer: false, again: false, expected: 0, window: 1,
         }
     }

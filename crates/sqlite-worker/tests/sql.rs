@@ -17,7 +17,7 @@ async fn open(change: impl FnOnce(&mut Config)) -> Arc<Db> {
     let mut cfg = Config::new(Program::test());
     cfg.warm = Duration::ZERO;
     change(&mut cfg);
-    Db::open(&Pool::new(cfg), common::database().await).unwrap()
+    Db::open(&Pool::new(cfg), common::database().await, |_| {}).unwrap()
 }
 
 async fn run(c: &mut Conn, sql: &str) -> Result<Answer, SqlError> {

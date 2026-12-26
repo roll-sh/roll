@@ -7,7 +7,7 @@
 # @@max_allowed_packet longlong(21) charset 63 unsigned binary
 # @@wait_timeout longlong(21) charset 63 unsigned binary
   = @@socket | @@max_allowed_packet | @@wait_timeout
-  /tmp/mysql-two/s | 67108864 | 28800
+  * | 67108864 | 28800
   rows 1
 >>> 055812fe s2 USE `prisma`
   ok 0
@@ -16,7 +16,7 @@
 # @@max_allowed_packet longlong(21) charset 63 unsigned binary
 # @@wait_timeout longlong(21) charset 63 unsigned binary
   = @@socket | @@max_allowed_packet | @@wait_timeout
-  /tmp/mysql-two/s | 67108864 | 28800
+  * | 67108864 | 28800
   rows 1
 >>> 56ec9e5d s1 
   left
@@ -31,6 +31,8 @@
   = @@lower_case_table_names
   0
   rows 1
+>>> 66425cac s2 
+  left
 >>> 7a24b35b s3 USE `prisma`
   ok 0
 >>> d17827f0 s4 USE `prisma`
@@ -136,10 +138,14 @@
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> c5e080a4 s4 ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_B_fkey` FOREIGN KEY (`B`) REFERENCES `Tag`(`id`)
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> bd9d2206 s4 
+  left
 >>> ada8e0f5 s5 USE `prisma`
   ok 0
 >>> 0558bafa s6 USE `prisma`
   ok 0
+>>> 886c2918 s6 
+  left
 >>> b4179ba9 s5 
   left
 >>> 2783fa57 s7 USE `prisma`
@@ -157,10 +163,14 @@
   ok 0
 >>> 08ed7c5b s8 INSERT INTO `_prisma_migrations` (`id`,`checksum`,`logs`,`started_at`,`finished_at`,`migration_name`
   ok 1
+>>> 71bdfa82 s8 
+  left
 >>> 4f80e961 s9 USE `prisma`
   ok 0
 >>> 0be7c773 s10 USE `prisma`
   ok 0
+>>> 685824c7 s10 
+  left
 >>> 2d66f045 s9 
   left
 >>> 9dc5a4b6 s11 USE `prisma`
@@ -297,6 +307,8 @@
 # definition blob(4294967295,31) charset 255 binary
   = name | definition
   rows 0
+>>> 0d2e4893 s14 
+  left
 >>> cf5338b1 s12 DROP DATABASE IF EXISTS `prisma_migrate_shadow_db_848e5232-1afa-49c8-ae81-296af64d8d59`
   ok 3
 >>> bc485afb s12 CREATE DATABASE `prisma_migrate_shadow_db_c2e2b28f-129e-445a-9ce0-dc14fa664121`
@@ -319,12 +331,14 @@
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> 43fbd7a9 s16 -- AddForeignKey ALTER TABLE `_PostToTag` ADD CONSTRAINT `_PostToTag_B_fkey` FOREIGN KEY (`B`) REFER
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> cef04191 s16 
+  left
 >>> 4421b939 s12 DROP DATABASE IF EXISTS `prisma_migrate_shadow_db_c2e2b28f-129e-445a-9ce0-dc14fa664121`
   ok 3
 >>> 9a42f66e s12 SELECT GET_LOCK('prisma_migrate', 10)
 # GET_LOCK('prisma_migrate', 10) longlong(1) charset 63 binary
   = GET_LOCK('prisma_migrate', 10)
-  0
+  1
   rows 1
 >>> a36208a2 s12 SELECT DISTINCT BINARY table_info.table_name AS table_name FROM information_schema.tables AS table_i
 # table_name var_string(192) charset 63 binary
@@ -354,7 +368,7 @@
 >>> 9b42f801 s12 SELECT GET_LOCK('prisma_migrate', 10)
 # GET_LOCK('prisma_migrate', 10) longlong(1) charset 63 binary
   = GET_LOCK('prisma_migrate', 10)
-  0
+  1
   rows 1
 >>> a4620a35 s12 SELECT DISTINCT BINARY table_info.table_name AS table_name FROM information_schema.tables AS table_i
 # table_name var_string(192) charset 63 binary
@@ -377,28 +391,38 @@
   ok 1 Rows matched: 1  Changed: 1  Warnings: 0
 >>> 515fcc46 s12 UPDATE `_prisma_migrations` SET `finished_at` = '2026-12-26 08:42:57.723551' WHERE `id` = '67344149-
   ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 67890905 s12 
+  left
 >>> 3fb40448 s17 USE `prisma`
   ok 0
 >>> 01ad109b s18 USE `prisma`
   ok 0
+>>> 75367bdf s18 
+  left
 >>> b5198d4e s17 
   left
 >>> 476c2f3e s19 USE `prisma`
   ok 0
 >>> 9f59772e s20 USE `prisma`
   ok 0
+>>> 2964041c s20 
+  left
 >>> 873dd56c s19 
   left
 >>> 6cf2380b s21 USE `prisma`
   ok 0
 >>> c6a34d14 s22 USE `prisma`
   ok 0
+>>> 648988aa s22 
+  left
 >>> 0f8f00cf s21 
   left
 >>> a7c68479 s23 USE `prisma`
   ok 0
 >>> f14a036a s24 USE `prisma`
   ok 0
+>>> 389e3d48 s24 
+  left
 >>> 65754b4d s23 
   left
 >>> c98a5ac7 s25 USE `prisma`
@@ -416,7 +440,7 @@
 >>> d87f96c1 s26 SELECT GET_LOCK('prisma_migrate', 10)
 # GET_LOCK('prisma_migrate', 10) longlong(1) charset 63 binary
   = GET_LOCK('prisma_migrate', 10)
-  0
+  1
   rows 1
 >>> acf70764 s26 CREATE TABLE _prisma_migrations ( id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL
   ok 0
@@ -446,10 +470,14 @@
   ok 1 Rows matched: 1  Changed: 1  Warnings: 0
 >>> 6b1f87aa s26 UPDATE `_prisma_migrations` SET `finished_at` = '2026-12-26 08:43:33.197463' WHERE `id` = 'dd16a287-
   ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 19962476 s26 
+  left
 >>> 79578fa5 s27 USE `prisma`
   ok 0
 >>> 125435e6 s28 USE `prisma`
   ok 0
+>>> 494890c4 s28 
+  left
 >>> 508a3919 s27 
   left
 >>> ad8886a3 s29 USE `prisma`
@@ -461,8 +489,10 @@
 >>> 7a285336 s30 SELECT GET_LOCK('prisma_migrate', 10)
 # GET_LOCK('prisma_migrate', 10) longlong(1) charset 63 binary
   = GET_LOCK('prisma_migrate', 10)
-  0
+  1
   rows 1
+>>> eb6ecd3d s30 
+  left
 >>> 255cc804 s31 USE `prisma`
   ok 0
 >>> 6edf35fb s32 USE `prisma`
@@ -595,3 +625,5 @@
   error 1146 42S02 Table 'prisma.User' doesn't exist
 >>> b4433fea s32 ROLLBACK
   ok 0
+>>> 4f92b57f s32 
+  left

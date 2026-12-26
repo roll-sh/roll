@@ -305,8 +305,9 @@ mount (`403 DENIED`, `spend_cap_reached`); pulls are never refused for spend.
 
 Each reports `Usage` at its own list prices, through a `Feed` or `record`, and calls `check_spend`
 before paid work: storage (GB-months, requests, egress), apps (instance time, like machines),
-Postgres (compute time and storage), search, streams and queues, roll code's reviews (the model's
-tokens at list). roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) moves onto the
+Postgres (compute time and storage), search, streams and queues, roll sqlite and roll mysql (storage, rows read, rows
+written: prices proposed, docs/databases/README.md "What it costs, and proposed prices"), roll code's
+reviews (the model's tokens at list). roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) moves onto the
 account then.
 
 ## Stripe

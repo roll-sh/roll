@@ -14,6 +14,8 @@ pub const LISTENERS: &[&str] = &[
     "proxy",
     "redis",
     "redis-http",
+    "sqlite",
+    "mysql",
     "kafka",
     "s3",
     "storage-api",
