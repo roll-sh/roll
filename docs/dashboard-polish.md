@@ -24,7 +24,7 @@ answering normally and with every call held back by 1.5 s:
 - **Misleading values.** Home showed `$0.00` and `0 projects` while loading, and the sidebar
   showed `—`.
 
-### The system (`apps/dashboard/src/components/loading.tsx`)
+### The system (`apps/dashboard/src/components/loading.tsx`, `nav-progress.tsx`)
 
 - **Navigations** keep the current page on screen. If a navigation is still pending after 150 ms:
   - every Horizon mark thinks (`RouteBusy` in `__root.tsx`, through `MarkStateProvider`);
@@ -373,7 +373,7 @@ every resource (with its project), each matched by the start of any word ("shop 
 the workspace store the sidebar already holds, so nothing is fetched. ↑ ↓ pick, Enter opens, and the
 last row still asks roll. The input is a combobox over a listbox, so a screen reader follows the pick.
 Since 2026-12-05 it also lists a project's other pages ("shop logs", "shop settings", which opens
-the settings sheet through `?settings=general`), the access pages ("new token", "audit") and the
+its settings over the canvas, `?place=settings`), the access pages ("new token", "audit") and the
 shell's actions (New project, Agent settings, Sign out), as Linear's lists its commands. A tie
 shows actions first (a verb wants the action), and a project's other pages after the resources (a
 project's name shows its cards). Escape closes it whether or not places are listed.
@@ -404,33 +404,15 @@ and a protected environment's type-the-name delete.
 
 ## The project page
 
-- **An empty project is still the canvas.** It sketches a start on it (`project-page.tsx`,
-  `GhostCard`): a repository, the service that runs it, a database and the project's secrets, as
-  dashed cards joined the way they would be, on the grid's own cells. A click on one makes it (or
-  opens its sheet) where the sketch was, and the sketch is gone once anything real is there.
-  Everything else is the dock's (below), which the sketch's line points at, and a folder dropped
-  under the sketch deploys. The question and that foot are drawn on the canvas, so they pan and
-  zoom with the cards. On a phone, where the canvas is a list, the empty project is that list
-  instead.
-- **Adding is on the canvas, and always in sight** (2026-12-03). An established canvas showed no
-  way to add: the button was in the header among the tabs, and right-click had to be known.
-  Three ways now, each one step:
-  - **The dock** (`workspace/dock.tsx`), a bar at the canvas's foot. "Add" (or the `A` key)
-    opens the whole list over it (`workspace/add-list.tsx`: search, templates, every database,
-    what's in no project yet); beside it Service, Postgres, Redis, Bucket and Secret are one
-    click each. The header has no Add. What's added lands in the middle of what's in view, in
-    the nearest clear cell of the grid the cards keep (`spotNear`), never under the dock.
-  - **A card's "+"** (`workspace/connect-list.tsx`), on its right edge on hover, focus or when
-    it's open. A service's offers the project's databases and buckets it doesn't use yet (one
-    click links it) and a new one of each kind, made beside it and linked as soon as it exists
-    (`Staged.link`), joined by a dashed line until then. A database's or bucket's offers the
-    services that don't use it, and a new service that starts with it linked. A repository's
-    opens New service on its second step, the repository picked.
-  - **Right-click or double-click** on open canvas still opens the list there.
-  A card that isn't made yet says so and carries its own **Create**; its sheet is a name and
-  Create (Enter). The header's button reads Create too ("Review and deploy" only when services'
-  changes are in it). A line between two cards in one column runs from the upper's foot to the
-  lower's head (`board-field.ts`), not around their sides.
+- **Adding is one box** (`workspace/add/`): a link, a name, a pasted compose file or `.env`, or a
+  dropped folder says itself what it is, and Enter adds it. The header's Add and the `A` key open it in
+  the middle, a double-click or a right-click on open canvas opens it there and what's added lands on
+  that spot, and an empty project has it on its canvas. Typing starts before its code is here
+  (`add/coming.tsx` keeps the letters). A pasted `.env` shows names only.
+- **A card's "Connect to…"**, or its "+", opens the same box for that card: what's here and not joined
+  yet, and each kind that can be made for it, linked as soon as it exists (`Staged.link`).
+- **What somebody may not do isn't offered** (`workspace/may.ts`, `GET …/can`). Secrets is the
+  exception: it stays in the box with "Ask", because people looked for where it had gone.
 - **New service is two steps, not one form** (2026-12-03; `apps/new-service.tsx`,
   `new-service-source.tsx`). It was four tabs over one long column that asked for everything at
   once (type, port, health path, root, variables, the build plan) in a 340px sheet, with a red
@@ -447,59 +429,54 @@ and a protected environment's type-the-name delete.
      for is folded under a line that says the default ("Settings: Web · port 3000 · checks
      /api/health", "Variables: none yet"). Back keeps what was filled in for the same source; a
      different source starts clean (a login typed for one host never follows to another).
-  The sheet is 460px for it (`Inspector`'s `roomy`). **Deploy stays on the canvas**: the new
-  card is there, open, following its first build, and its sheet leads to the log ("Follow the
-  build"); it used to throw the page over to the service's own. A folder dropped on the canvas
-  does the same. An empty project's sketch fades its words while a sheet is open over them.
+  It opens in the canvas's popup (`workspace/make-popup.tsx`), and **the deploy stays on the
+  canvas**: the new card is there and follows its first build, and once the app runs the canvas says
+  so and offers to open it.
 - **No Secrets row under a project in the sidebar** (2026-12-03). Secrets are the card on the
   canvas, opened and edited there; the sidebar lists projects and nothing inside them.
-- **The project's views** are one set of tabs (`workspace/project-tabs.tsx`): Canvas, Previews,
-  Logs, Metrics and Members. Secrets aren't a tab: they're a card on the canvas (below). Below
-  `xl` the tabs are one native select, so the header's buttons stay in reach on a phone.
-- **The canvas** (`workspace/board.tsx`, `cards.tsx`) pans (drag the background, or scroll) and
-  zooms (pinch, ⌘/ctrl and scroll, or the buttons in its corner; one of them shows every card).
-  A right-click or a double-click on empty canvas opens the Add list there, and what's picked
-  lands on that spot. A card says what a glance should answer: the resource's address, three
-  figures of its kind (`ResourceView.stats`), its state, and this month's spend so far.
-  A card that's opened slides out from under the panel that opens beside it.
+- **The canvas is the project; its other pages are behind it.** There are no tabs. Previews is a link in
+  the header, and "All logs", "All metrics", People and Settings are under "…"
+  (`workspace/project-menu.tsx`). Previews, logs and metrics have "Canvas" to go back; People and
+  Settings open over the canvas.
+- **The canvas** (`workspace/canvas/`) pans (drag open canvas, or scroll) and zooms (pinch, ⌘/ctrl and
+  scroll, a mouse's wheel, or the buttons in its corner; one of them shows every card). A card is
+  dragged where somebody wants it, Shift and a drag picks several, and only Tidy arranges them
+  (`canvas/tidy.ts`): apps on the left and what they use to their right, in as many columns as show all
+  of it largest, with the fewest lines crossing. What's in order stays. ⌘Z takes back a move, and a card
+  taken off. On a phone the cards are a list, what's wrong first.
+  A card has its kind's mark and tint, its name, the one number that matters, what it uses or what uses
+  it, its state and this month's cost. Its state is what its page's top row says: each kind has one
+  function for both (`lib/look.ts`; a kind's own is in its `look.ts`). Where a product's list can't say
+  it, a few cards of each kind ask (`workspace/looks.ts`), and until then a card isn't green. Red is
+  only what's broken. A card opens wherever it's pressed; only a real button on it does its own thing.
 - **The canvas's ground** (`workspace/board-field.ts`) is the agents canvas's dot field, drawn on
   one canvas under the cards and in their world: the dots swell, glow and lean away around the
   pointer (the answer trails it a beat), a click on open canvas and a card arriving send a ripple,
-  and the field sweeps while something is being made. It draws the lines between joined cards
-  too: lit for the card under the pointer, carrying a dot for the one that's open or busy, and
-  following a card while it's dragged. Nothing is drawn again while nothing moves (the resting
+  and the field sweeps while something is being made. The lines between joined cards are drawn over it
+  (`canvas/lines.ts`). Nothing is drawn again while nothing moves (the resting
   field is one pattern fill); it pauses offscreen and holds a still frame under reduced motion.
   A button's zoom and a fit move the cards and the field on one clock, in script: a CSS
   transition on the cards left the dots behind.
-- **Secrets on the canvas.** The project's secrets are a card (`SecretsCard`): each environment
-  with its count, what Health has open, and Add. It shows once the project holds a secret, has
-  anything else on its canvas, or was asked for from the Add list ("Secret or variable", "Paste
-  a .env"). Opening it (or one of its environments) slides the editor in over the canvas
-  (`secrets/canvas-panel.tsx`): the same `EnvView` the Secrets page has, where it is kept in the
-  panel instead of the URL (`useSecretsScope`). Health, compare, access and the rest stay on the
-  page, behind the panel's "Everything". The card's spot is kept in this browser
-  (`lib/workspace-secrets-card.ts`): the workspace stores a spot per product resource, and a
-  project's secrets aren't one.
-  The panel is the editor in its `compact` mode (2026-12-03), not the page squeezed into a
-  sheet. The page's five stacked bars (the panel's head, the environments, "Staging staging"
-  with six buttons, Secrets/Requests/Activity with the folder tools, the filter) are two: one
-  row with the environments beside "Secrets", and one bar with the filter, Paste .env, Link a
-  resource and New secret. History, activity, change requests, export, folders and imports,
-  request a value and decoys are under More; the folders' line shows by itself where there are
-  folders, imports or unread keys, and a protected environment says so in one line. The add
-  form is a key and a value ("Comment, tags" opens the rest; the personal override isn't
-  offered where nobody is signed in). A row's checkbox shows when the row is pointed at. The
-  panel is 760px wide, so the cards beside it stay in view.
-- **A resource's sheet** (`ResourceSheet`, 2026-12-03) was a column of boxes: three figures each
+- **Secrets on the canvas.** The project's secrets are a card (`workspace/secrets-say.ts`): its
+  environments, each with its count, and how much there is to fix. It shows once the project holds a
+  secret or has anything else on its canvas, to whoever may read them. It opens their page over the
+  canvas (`components/resource/secrets/`), and its "…" opens one environment. Its spot is kept with the
+  project (`secrets_at`), so it's the same for everybody.
+- **A card opens as a page over the canvas** (`components/resource/`): its places in the top row, and
+  closing it goes back to its card. `ready` in `page.ts` lists the kinds that do.
+- **A resource's sheet** (`ResourceSheet`, 2026-12-03; for Postgres, the one kind that
+  doesn't open as a page) was a column of boxes: three figures each
   in its own, a table repeating them, two more boxes and a paragraph for the month, a footer for
   one rare button, and half the canvas's height left empty under it. Now its address, then one
   strip of figures, the month in one line (so far, the projection, a meter of how far the month
   is), the facts the figures don't already say as a plain list, and what it's joined to on the
   canvas ("Uses" for a service, "Used by" for a database: a click opens that card). Remove from
-  project is under More in its head. A summary's sheet ends where its content does
-  (`Inspector`'s `hug`) instead of running to the canvas's foot.
-- **The header** holds those tabs, an icon to show previews on the canvas, Agents, Add and the
-  settings gear. It no longer has a separate Secrets button or a second "Previews" button.
+  project is under More in its head. It ends where its content does
+  instead of running to the canvas's foot.
+- **The header** (`workspace/project-header.tsx`) has the project's name, which opens its settings, what
+  wants somebody's eye ("2 to fix" goes to the next of them), who's here, Previews, "…", the changes
+  waiting to deploy, and Add. What there's nothing of takes no room. On a phone the people, the previews
+  and what others changed are behind "…", and the changes get a line of their own.
 - **No footer strip.** Its counts and spend repeated the sidebar.
 - **The sidebar's usage card** is two lines: the month, its spend and the projection, then the
   month's meter.
@@ -818,7 +795,7 @@ board). `lib/find.ts` (`found`, `FIND_FROM`) is shared with the flows'.
 
 Typed in ⌘K: billing, invite, flows, tokens, organisation, notifications, alerts, passkey,
 sessions and spend limit found nothing (only the ask suggestions). `lib/jump.ts` has Billing,
-Invites, New organisation and a project's Notifications (`?settings=services`) now, and an `also`
+Invites, New organisation and a project's Notifications (`?place=settings&item=notifications`) now, and an `also`
 field of other words a page is found by ("tokens" for MCP and access, "passkeys" for Account,
 "flows" for a project's Previews), matched but not shown; a page's own name still ranks first.
 
