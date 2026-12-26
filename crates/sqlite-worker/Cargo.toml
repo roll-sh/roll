@@ -19,6 +19,7 @@ rustix = { workspace = true, features = ["net", "time"] }
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [build-dependencies]
 cc.workspace = true

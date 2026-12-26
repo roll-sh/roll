@@ -53,7 +53,7 @@ const fn var(name: &'static str, default: &'static str, kind: VarKind, scope: Va
 
 const BIG: u64 = u64::MAX;
 const LEVELS: &[&str] = &["READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"];
-const MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
+pub const MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
 const SWITCH: &str = "index_merge=on,index_merge_union=on,index_merge_sort_union=on,index_merge_intersection=on,engine_condition_pushdown=on,index_condition_pushdown=on,mrr=on,mrr_cost_based=on,block_nested_loop=on,batched_key_access=off,materialization=on,semijoin=on,loosescan=on,firstmatch=on,duplicateweedout=on,subquery_materialization_cost_based=on,use_index_extensions=on,condition_fanout_filter=on,derived_merge=on,use_invisible_indexes=off,skip_scan=on,hash_join=on,subquery_to_derived=off,prefer_ordering_index=on,hypergraph_optimizer=off,derived_condition_pushdown=on,hash_set_operations=on";
 
 /// By name.
@@ -120,6 +120,7 @@ static VARS: &[Var] = &[
     var("max_join_size", "18446744073709551615", Int(1, BIG), Both),
     var("max_length_for_sort_data", "4096", Int(4, 8388608), Both),
     var("max_sort_length", "1024", Int(4, 8388608), Both),
+    var("max_sp_recursion_depth", "0", Int(0, 255), Both),
     var("max_user_connections", "0", Int(0, 4294967295), Global),
     var("net_buffer_length", "16384", Fixed, Both),
     var("net_read_timeout", "30", Int(1, 31536000), Both),
@@ -183,6 +184,19 @@ fn find(name: &str) -> Result<&'static Var> {
     let lower = name.to_ascii_lowercase();
     VARS.iter().find(|v| v.name == lower).ok_or_else(|| Error::new(1193, format!("Unknown system variable '{name}'")))
 }
+
+/// 1193 for a name that is no variable's.
+pub fn exists(name: &str) -> Result<()> {
+    find(name).map(|_| ())
+}
+
+/// Variables that a stored program has from when it was made. What it sets of them ends with it; the
+/// others stay as it leaves them.
+const CONTEXT: [&str; 6] =
+    ["sql_mode", "character_set_client", "character_set_connection", "collation_connection", "character_set_database", "collation_database"];
+
+/// Their values, those not changed as `None`.
+pub type Context = Vec<(&'static str, Option<Option<String>>)>;
 
 /// A session's variables: those it changed.
 #[derive(Clone, Default)]
@@ -294,6 +308,31 @@ impl Vars {
     pub fn set_database(&mut self, c: Collation) {
         self.changed.insert("character_set_database", Some(c.charset().name().into()));
         self.changed.insert("collation_database", Some(c.name().into()));
+    }
+
+    /// What a stored program has of its own while it runs ([`CONTEXT`]), to be given back after.
+    pub fn context(&self) -> Context {
+        CONTEXT.iter().map(|n| (*n, self.changed.get(n).cloned())).collect()
+    }
+
+    pub fn set_context(&mut self, before: Context) {
+        for (name, v) in before {
+            match v {
+                Some(v) => drop(self.changed.insert(name, v)),
+                None => drop(self.changed.remove(name)),
+            }
+        }
+    }
+
+    /// The settings a definition was made with.
+    pub fn set_made(&mut self, m: &crate::catalog::Made) -> Result<()> {
+        self.changed.insert("sql_mode", Some(m.sql_mode.clone()));
+        self.changed.insert("character_set_client", Some(m.client.clone()));
+        let connection = Collation::by_name(&m.connection)?;
+        self.changed.insert("collation_connection", Some(connection.name().into()));
+        self.changed.insert("character_set_connection", Some(connection.charset().name().into()));
+        self.set_database(Collation::by_name(&m.database)?);
+        Ok(())
     }
 
     pub fn on(&self, name: &str) -> bool {

@@ -4,7 +4,7 @@
 //! wait for each other.
 
 use crate::api::Done;
-use crate::catalog::{IndexKind, Relation, Schema, Table, View};
+use crate::catalog::{Event, IndexKind, ProgramKind, Relation, Routine, Schema, Table, View};
 use crate::alter::{self, Altered};
 use crate::bind::rules::Rules;
 use crate::catalog::store::Change;
@@ -26,7 +26,7 @@ use std::sync::Arc;
 const OWN: [&str; 4] = ["information_schema", "performance_schema", "mysql", "sys"];
 
 impl Session {
-    pub(crate) async fn define(&mut self, s: &ast::Statement, _text: &[u8], more: bool) -> Result<Done> {
+    pub(crate) async fn define(&mut self, s: &ast::Statement, text: &[u8], more: bool) -> Result<Done> {
         let affected = match &s.kind {
             S::CreateDatabase { if_not_exists, name, options } => self.create_schema(&name.name, options, *if_not_exists).await?,
             S::AlterDatabase { name, options } => self.alter_schema(name.as_ref(), options).await?,
@@ -49,7 +49,10 @@ impl Session {
                 let info = format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count);
                 return Ok(Done { affected_rows: copied, info, ..self.done(more) });
             }
-            _ => unreachable!("a definition"),
+            _ => {
+                self.define_program(s, text).await?;
+                0
+            }
         };
         Ok(Done { affected_rows: affected, ..self.done(more) })
     }
@@ -84,7 +87,7 @@ impl Session {
     }
 
     /// The base table of a locked name.
-    async fn base_table(&self, n: &Name) -> Result<Table> {
+    pub(crate) async fn base_table(&self, n: &Name) -> Result<Table> {
         self.schema(&n.schema).await?;
         match self.engine.catalog.relation(&n.schema, &n.name).await?.as_deref() {
             Some(Relation::Table(t)) => Ok(t.clone()),
@@ -162,6 +165,12 @@ impl Session {
                 r => c.forget(name, r.name()).await?,
             }
         }
+        for r in self.engine.catalog.routines(name).await? {
+            c.put_program::<Routine>(r.kind().name(name, &r.name), None).await?;
+        }
+        for e in self.engine.catalog.events(name).await? {
+            c.put_program::<Event>(ProgramKind::Event.name(name, &e.name), None).await?;
+        }
         c.drop_schema(name).await?;
         c.commit().await?;
         if self.database.as_deref() == Some(name) {
@@ -206,7 +215,7 @@ impl Session {
         let mut table = match &like {
             Some(n) => {
                 let t = self.base_table(n).await?;
-                let mut t = Table { schema: name.schema.clone(), version: 1, created_ms: now_ms, stats: None, foreign_keys: vec![], ..t };
+                let mut t = Table { schema: name.schema.clone(), version: 1, created_ms: now_ms, stats: None, foreign_keys: vec![], triggers: vec![], ..t };
                 // The names the server made for its checks are made again.
                 for (n, c) in t.checks.iter_mut().enumerate() {
                     c.name = format!("{}_chk_{}", name.name, n + 1);
@@ -275,7 +284,7 @@ impl Session {
                 count += 1;
                 cx.env.row = count;
                 let mut row = Vec::with_capacity(t.columns.len());
-                for ((c, ty), source) in t.columns.iter().zip(&to.types).zip(&sources) {
+                for ((c, ty), source) in t.columns.iter().zip(to.types.iter()).zip(&sources) {
                     let v = match source {
                         Some(n) => cast::store(&answer[*n], &plan.columns[*n].ty, ty, &c.name, cx.env)?,
                         None if c.generated.is_some() || c.auto_increment => Value::Null,
@@ -355,7 +364,9 @@ impl Session {
     async fn truncate(&mut self, name: &ast::ObjectName) -> Result<u64> {
         let name = self.full_name(name)?;
         let _held = self.lock_names(std::slice::from_ref(&name)).await?;
-        let old = self.base_table(&name).await?;
+        // It doesn't see a view.
+        let gone = |e: Error| if e.code == 1347 { Error::new(1146, format!("Table '{}.{}' doesn't exist", name.schema, name.name)) } else { e };
+        let old = self.base_table(&name).await.map_err(gone)?;
         if self.vars.on("foreign_key_checks") {
             for child in self.engine.catalog.children(&name).await?.iter().filter(|c| **c != name) {
                 if let Some(f) = self.key_between(child, &name).await? {
@@ -393,6 +404,7 @@ impl Session {
                 return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", from.schema, from.name)));
             };
             let r = match r {
+                Relation::Table(t) if from.schema != to.schema && !t.triggers.is_empty() => return Err(Error::new(1435, "Trigger in wrong schema")),
                 Relation::Table(t) => Relation::Table(Table { schema: to.schema.clone(), name: to.name.clone(), version: t.version + 1, ..t }),
                 Relation::View(v) if from.schema == to.schema => Relation::View(View { name: to.name.clone(), version: v.version + 1, ..v }),
                 _ => return Err(Error::new(1450, format!("Changing schema from '{}' to '{}' is not allowed.", from.schema, to.schema))),
@@ -608,7 +620,7 @@ impl Session {
                 from.decode(batch.value(n), &all, &mut before)?;
                 cx.env.row += 1;
                 let mut row = Vec::with_capacity(to.types.len());
-                for ((c, ty), source) in x.table.columns.iter().zip(&to.types).zip(&sources) {
+                for ((c, ty), source) in x.table.columns.iter().zip(to.types.iter()).zip(&sources) {
                     row.push(match source {
                         None if c.generated.is_none() => ddl::first_value(c, ty, cx.env)?,
                         None => Value::Null,

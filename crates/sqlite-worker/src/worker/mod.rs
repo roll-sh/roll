@@ -13,15 +13,54 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 /// Runs code of a test in the worker, as a tenant would who found a bug in SQLite.
 pub type Probe = fn(&str) -> String;
 static PROBE: std::sync::OnceLock<Probe> = std::sync::OnceLock::new();
 
-/// The connections, and what stops one: SQLite asks for it as it runs, and so does a wait for the write lock.
-type Running = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
+/// What a connection runs, for the thread that takes rolld's orders to stop.
+pub struct Running {
+    /// The number of its request, as rolld counts them too, and SQLite's side of it while it's open.
+    now: Mutex<(u64, *mut ffi::sqlite3)>,
+    stopped: AtomicBool,
+}
+// SQLite lets another thread interrupt a connection that's open: the pointer is only used under the lock, and taken out of it first.
+unsafe impl Send for Running {}
+unsafe impl Sync for Running {}
+
+impl Running {
+    fn new() -> Arc<Self> {
+        Arc::new(Running { now: Mutex::new((0, std::ptr::null_mut())), stopped: AtomicBool::new(false) })
+    }
+
+    /// The next request begins.
+    fn next(&self) {
+        let mut now = self.now.lock();
+        now.0 += 1;
+        self.stopped.store(false, Ordering::Relaxed);
+    }
+
+    pub fn open(&self, db: *mut ffi::sqlite3) {
+        self.now.lock().1 = db;
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn stop(&self, request: u64) {
+        let now = self.now.lock();
+        if now.0 == request {
+            self.stopped.store(true, Ordering::Relaxed);
+            if !now.1.is_null() {
+                // (Some of what SQLite does in one step looks for this alone: count(*).)
+                unsafe { sys::interrupt(now.1) };
+            }
+        }
+    }
+}
 
 /// Whether rolld started this process for its workers: then `main` calls [`worker_main`] before anything else, while it has one
 /// thread only.
@@ -35,7 +74,9 @@ pub fn is_worker() -> bool {
 /// rolld's end of its socket (standard input) is its life line, and it is its workers'.
 pub fn worker_main() -> ! {
     let Some(limits) = std::env::var(crate::MARK).ok().and_then(|v| Limits::parse(&v)) else { std::process::exit(2) };
-    confine::begin(&limits);
+    if !confine::begin(&limits) {
+        std::process::exit(5);
+    }
     // `datetime(…, 'localtime')` is UTC, and needs no file to know it.
     unsafe {
         std::env::set_var("TZ", "UTC0");
@@ -82,8 +123,11 @@ pub fn worker_main() -> ! {
 
 /// The whole life of a worker.
 fn work(orders: UnixStream, limits: Limits, nursery: u32) -> ! {
-    if confine::end_with(nursery) && confine::lock() {
-        obey(orders, limits);
+    if confine::end_with(nursery)
+        && let Some(jobs) = threads(&limits)
+        && confine::lock()
+    {
+        obey(orders, limits, jobs);
     }
     unsafe { libc::_exit(0) }
 }
@@ -95,26 +139,60 @@ pub fn worker_main_with(probe: Probe) -> ! {
     worker_main()
 }
 
+/// A connection for a thread to serve.
+struct Job {
+    id: u64,
+    socket: UnixStream,
+    shared: Arc<vfs::Shared>,
+    running: Arc<Running>,
+    all: Arc<Mutex<HashMap<u64, Arc<Running>>>>,
+}
+
+/// A thread's stack, for the deepest expression allowed.
+const STACK: usize = 16 << 20;
+
+/// How many threads there are: a few more than rolld uses, for those whose last connection is just closing.
+fn thread_count(limits: &Limits) -> u32 {
+    limits.connections + 4
+}
+
+/// All the threads there will ever be: `confine::lock` lets nobody make another. Those without a connection wait, and cost little.
+fn threads(limits: &Limits) -> Option<mpsc::Sender<Job>> {
+    let (jobs, todo) = mpsc::channel::<Job>();
+    let todo = Arc::new(Mutex::new(todo));
+    for _ in 0..thread_count(limits) {
+        let todo = todo.clone();
+        let thread = std::thread::Builder::new().stack_size(STACK).spawn(move || {
+            loop {
+                let job = todo.lock().recv();
+                let Ok(job) = job else { return };
+                serve(job.id, Arc::new(job.socket), job.shared, job.running);
+                job.all.lock().remove(&job.id);
+            }
+        });
+        thread.ok()?;
+    }
+    Some(jobs)
+}
+
 /// Take rolld's orders until it's gone.
-fn obey(orders: UnixStream, limits: Limits) {
-    let running = Running::default();
+fn obey(orders: UnixStream, limits: Limits, jobs: mpsc::Sender<Job>) {
+    let all: Arc<Mutex<HashMap<u64, Arc<Running>>>> = Arc::default();
     let mut shared = None;
     while let Ok((order, socket)) = control::receive(&orders) {
         match (order, &shared) {
             (Order::Start { version, pages }, None) => shared = Some(vfs::Shared::new(limits.clone(), version, pages)),
             (Order::Connect { id }, Some(shared)) => {
-                let (Some(socket), shared, running) = (socket, shared.clone(), running.clone()) else { return };
-                let cancelled = Arc::new(AtomicBool::new(false));
-                running.lock().insert(id, cancelled.clone());
-                // (A thread that can't start closes its socket, which tells rolld. The stack is for the deepest expression allowed.)
-                let _ = std::thread::Builder::new().stack_size(16 << 20).spawn(move || {
-                    serve(id, Arc::new(socket.into()), shared, cancelled);
-                    running.lock().remove(&id);
-                });
+                let Some(socket) = socket else { return };
+                let running = Running::new();
+                all.lock().insert(id, running.clone());
+                if jobs.send(Job { id, socket: socket.into(), shared: shared.clone(), running, all: all.clone() }).is_err() {
+                    return;
+                }
             }
-            (Order::Interrupt { id }, Some(shared)) => {
-                if let Some(cancelled) = running.lock().get(&id) {
-                    cancelled.store(true, Ordering::Relaxed);
+            (Order::Interrupt { id, request }, Some(shared)) => {
+                if let Some(running) = all.lock().get(&id) {
+                    running.stop(request);
                 }
                 shared.wake();
             }
@@ -124,12 +202,13 @@ fn obey(orders: UnixStream, limits: Limits) {
 }
 
 /// One connection, until rolld closes its socket.
-fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, cancelled: Arc<AtomicBool>) {
+fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, running: Arc<Running>) {
     // (Opened by its first request: rolld gives pages only while it waits for an answer.)
     let mut opened: Option<Result<sql::Sql, SqlError>> = None;
     while let Ok((request, _)) = wire::receive(&mut &*socket) {
+        running.next();
         let sql = opened.get_or_insert_with(|| {
-            let sql = sql::Sql::open(vfs::Connection::new(id, socket.clone(), shared.clone(), cancelled.clone()))?;
+            let sql = sql::Sql::open(vfs::Connection::new(id, socket.clone(), shared.clone(), running.clone()))?;
             if let Some(probe) = PROBE.get() {
                 add_probe(&sql, *probe);
             }
@@ -147,10 +226,21 @@ fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, cancelled: 
                 (result, sql.state(), std::mem::take(&mut sql.connection().cost))
             }
         };
+        let result = result.map_err(short);
         if wire::send(&mut &*socket, &FromWorker::End { result, state, cost }).is_err() {
             break;
         }
     }
+}
+
+/// SQLite's messages can name anything of the SQL, at any length.
+fn short(mut e: SqlError) -> SqlError {
+    if e.message.len() > wire::MAX_ERROR {
+        let end = (0..wire::MAX_ERROR).rev().find(|i| e.message.is_char_boundary(*i)).unwrap_or(0);
+        e.message.truncate(end);
+        e.message.push('…');
+    }
+    e
 }
 
 fn add_probe(sql: &sql::Sql, _: Probe) {

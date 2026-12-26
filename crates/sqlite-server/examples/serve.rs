@@ -43,7 +43,7 @@ fn main() {
         let store = Store::start(tenant_log::Log::start("example", bucket, Default::default()).await.unwrap(), StoreConfig::default()).unwrap();
         store.create("sqlite/one", Duration::from_secs(3600)).await.unwrap();
         let db = Db::open(&pool, store.open("sqlite/one").await.unwrap(), |_| {}).unwrap();
-        let router = Server::new(Arc::new(Node(Arc::new(One(db)))), Config::default()).router();
+        let router = Server::new(Arc::new(Node(Arc::new(One(db)))), &pool, Config::default()).router();
         let listener = tokio::net::TcpListener::bind(&at).await.unwrap();
         println!("http://{}", listener.local_addr().unwrap());
         axum::serve(listener, router).await.unwrap();
