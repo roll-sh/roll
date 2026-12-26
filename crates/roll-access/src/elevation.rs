@@ -549,6 +549,9 @@ pub(crate) async fn ask(State(a): S, ext: Extensions, body: axum::body::Bytes) -
         {
             return Err(Error::BadRequest("environment is one environment's name".into()));
         }
+        if b.environment.as_deref().is_some_and(roll_auth::scope::names_one_preview) {
+            return Err(Error::BadRequest("a preview's own environment (pv-…) is never matched: ask for \"preview\", which stands for all of them".into()));
+        }
         let name = ws.get(roll_workspace::Scope::All, &b.project).map(|p| p.name).unwrap_or_else(|_| b.project.clone());
         let at = b.environment.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
         let through = via.as_deref().map(|v| format!(" (asked through their token {v})")).unwrap_or_default();

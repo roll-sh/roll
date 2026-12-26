@@ -1677,6 +1677,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !quiet_list
         && !decided_before
         && guard.hit().is_none()
+        && !guard.unsure()
         && !matches!(row.target, Tgt::AnyGrant)
         && needs.iter().any(|a| scope.decide(&target, *a).1.is_some_and(|i| scope.0[i].quota_for(*a).is_some()))
     {
@@ -1722,6 +1723,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let resource = guard.named(row).or(resource);
         ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, Some(crate::guardrails::decided(index, n, allowed_by, outside.clone())));
         return crate::guardrails::refusal(index, n, outside.as_ref());
+    }
+    // One that couldn't be judged holds what the grant allowed or would ask about.
+    if guard.unsure() && outcome != Outcome::Deny {
+        return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", crate::guardrails::UNSURE.into(), json!({}));
     }
     // The flow guard (docs/mcp.md, "Flow guard"): an agent whose token read outside text and
     // private data in the last hour asks before a call that sends data out, and one whose token
@@ -2227,7 +2232,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         Target::One(r) => r.environment.clone(),
         _ => None,
     };
-    let open = |a: Action| guard.refuses(&target, a).is_none() && !(agent && policy.agent_asks(row.product, a, env.as_deref(), Some(now)));
+    let open = |a: Action| guard.keeps(&target, a) && !(agent && policy.agent_asks(row.product, a, env.as_deref(), Some(now)));
     let capable: Vec<Action> = row.capable.iter().copied().filter(|a| action == *a || (scope.outcome(&target, *a) == Outcome::Allow && theirs(*a) && open(*a))).collect();
     if !capable.is_empty() {
         parts.extensions.insert(roll_auth::Capable(capable));

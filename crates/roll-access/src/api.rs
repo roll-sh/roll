@@ -648,7 +648,9 @@ async fn checkup(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     let who = who(&a, &ext)?;
     // Whoever sees every token also sees the reseal after a deployment-key rotation (`reseal.rs`):
     // whether what roll-access keeps sealed still needs the previous key. `null` without a key.
+    // And the policy's entries that don't do what they say.
     let whole = who.mine().is_none();
+    let policy = a.policy_now();
     let (found, reseal) = blocking(a.clone(), move |a| {
         let reseal = if whole {
             a.resealed()?.map(|r| {
@@ -680,6 +682,7 @@ async fn checkup(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     let mut out = json!({ "computed_at": found.computed_at, "tokens": found.rows });
     if whole {
         out["reseal"] = json!(reseal);
+        out["policy"] = json!(crate::never_match::policy(&policy));
     }
     Ok(Json(out))
 }
@@ -851,6 +854,7 @@ impl Access {
     }
 
     async fn create_for(self: &Arc<Self>, ext: &Extensions, mut new: NewGrant) -> crate::Result<(crate::store::Grant, String)> {
+        crate::never_match::check(&new.rules, &Scope::default())?;
         // Sudo mode (docs/accounts.md): a token made from a person's session (theirs, or an
         // admin's acting as the operator) needs a recent proof, so a stolen cookie can't mint a
         // long-lived token. One a token makes is within that token; the operator's has no session.
@@ -1035,6 +1039,9 @@ async fn update(State(a): S, ext: Extensions, Path(id): Path<String>, body: axum
     // they do (an approval would otherwise take rules they never saw).
     if target.pending && (change.rules.is_some() || change.ask_otherwise.is_some()) {
         return Err(Error::Conflict("it waits for an admin's approval: its rules can't change until they decide (revoke it and make another)".into()));
+    }
+    if let Some(rules) = &change.rules {
+        crate::never_match::check(rules, &target.rules)?;
     }
     let person = matches!(who, Who::User(_));
     let who_handle = match &who {
@@ -1856,6 +1863,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
     if let Some(p) = roll_auth::scope::Scope(vec![rule.clone()]).problems().first() {
         return Err(Error::BadRequest(format!("this can't be a rule: {p}")));
     }
+    crate::never_match::check(&Scope(vec![rule.clone()]), &grant.rules)?;
     let request_hash = crate::hash(&format!("access request\n{}\n{}", serde_json::to_string(&rule).unwrap_or_default(), r.for_));
     // The same request again is the one already waiting.
     let (a2, gid, h2) = (a.clone(), grant.id.clone(), request_hash.clone());
@@ -2010,6 +2018,10 @@ async fn set_policy(State(a): S, ext: Extensions, Json(mut p): Json<crate::Polic
     }
     // When reviews were turned on is roll's to say: kept while they stay on, now when they start.
     let was = blocking(a.clone(), |a| Ok(a.policy())).await?;
+    if let Some(problem) = p.untold_guardrail(&was) {
+        return Err(Error::BadRequest(problem));
+    }
+    crate::never_match::check_policy(&p, &was)?;
     if let Some(r) = p.reviews.as_mut() {
         r.since = was.reviews.and_then(|w| w.since).or(Some(code_sql::now_ms()));
     }

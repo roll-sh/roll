@@ -577,6 +577,11 @@ pub trait Grants: Send + Sync + 'static {
         let _ = id;
         None
     }
+    /// As [`Grants::owner`], telling an id nobody has (`Ok(None)`) from a lookup that failed
+    /// (`Err`), as [`Grants::try_grant`] does.
+    fn try_owner(&self, id: &str) -> Result<Option<Option<String>>, String> {
+        Ok(self.owner(id))
+    }
     /// The ids of every grant `user` owns, live or not (revoked, expired): what offboarding looks
     /// at for what they made through a token of theirs (roll secrets' `person_offboarded`), never
     /// every token in the deployment. `Err` when it couldn't be looked up, or this store doesn't

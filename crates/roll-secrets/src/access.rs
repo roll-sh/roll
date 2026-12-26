@@ -231,19 +231,32 @@ pub fn owns_repo(code_owner: Option<&str>, repo: &str) -> bool {
     code_owner.is_some_and(|o| repo.split_once('/').is_some_and(|(owner, _)| owner == o))
 }
 
-/// Which of a project's environments are protected, as roll secrets has them now: what a rule
-/// limited to unprotected environments (`roll_auth::scope::Rule::unprotected`, a developer's
-/// default) reaches. Looked up once per project for one request's checks, never kept past it.
+/// What rules call every ephemeral environment, whatever its slug (`pv-12`), as rolld's gate does
+/// (docs/permissions.md, "Resources").
+pub(crate) const PREVIEW: &str = "preview";
+
+/// What a rule asks about an environment.
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    pub protected: bool,
+    /// An ephemeral one: [`PREVIEW`] to a rule.
+    pub preview: bool,
+}
+
+/// Which of a project's environments are protected and which are previews', as roll secrets has
+/// them now: what a rule limited to unprotected environments (`roll_auth::scope::Rule::unprotected`,
+/// a developer's default) or to named ones reaches. Looked up once per project for one request's
+/// checks, never kept past it.
 #[derive(Clone, Default)]
 pub struct Protected {
     lookup: Option<Lookup>,
     seen: std::sync::Arc<std::sync::Mutex<Seen>>,
 }
 
-/// A project's environments, and whether each is protected (`None`: couldn't be read).
+/// A project's environments, and what each is (`None`: couldn't be read).
 type Lookup = std::sync::Arc<dyn Fn(&str) -> Option<Envs> + Send + Sync>;
 /// By slug (`None`: not known, there's none of that name).
-type Envs = std::collections::HashMap<String, Option<bool>>;
+type Envs = std::collections::HashMap<String, Option<Mark>>;
 /// What one request looked up already, by project.
 type Seen = std::collections::HashMap<String, Option<Envs>>;
 
@@ -264,8 +277,8 @@ impl Protected {
         }
     }
 
-    /// Whether `project`'s environment `env` is protected (`None`: not known).
-    pub fn get(&self, project: &str, env: &str) -> Option<bool> {
+    /// What `project`'s environment `env` is (`None`: not known).
+    pub fn get(&self, project: &str, env: &str) -> Option<Mark> {
         self.know(project);
         let known = |seen: &Seen| match seen.get(project) {
             Some(Some(envs)) => envs.get(env).copied(),
@@ -552,17 +565,18 @@ pub trait Workloads: Send + Sync {
     }
     /// Whether person `user`, as they are now, may `action` `product`'s resource `kind` `id`: they
     /// can still sign in and their session allows it (an admin account always). What a person
-    /// linked acts only while this holds. Blocking; never cached.
-    fn person_reaches(&self, user: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+    /// linked acts only while this holds. `Err`: it couldn't be looked up (why, never a secret),
+    /// which is no answer. Blocking; never cached.
+    fn person_reaches(&self, user: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> std::result::Result<bool, String> {
         let _ = (user, product, kind, id, action);
-        false
+        Ok(false)
     }
     /// Whether roll-access's grant `id` (a token with no person behind it), as it is now, may
     /// `action` `product`'s resource `kind` `ref`: the gate would honour it and its rules allow it.
-    /// Blocking; never cached.
-    fn token_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> bool {
+    /// `Err`: as [`Workloads::person_reaches`]. Blocking; never cached.
+    fn token_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: roll_auth::scope::Action) -> std::result::Result<bool, String> {
         let _ = (grant, product, kind, id, action);
-        false
+        Ok(false)
     }
     fn grants_naming(&self, project: &str) -> crate::Result<Vec<roll_auth::Grant>> {
         Ok(self.grants()?.into_iter().filter(|g| g.scope.0.iter().any(|r| rule_may_name(r, project))).collect())
@@ -704,14 +718,14 @@ pub struct Minted {
 
 /// A roll-access grant (`rlt_…` tokens, OAuth connections, a person's session; docs/permissions.md):
 /// rolld's gate classified the request already; this answers the second resources the product
-/// checks itself. `1` says which environments are protected, for rules that leave those out.
+/// checks itself. `1` says which environments are protected and which are previews'.
 #[derive(Debug)]
 pub struct GrantGrants(pub roll_auth::Grant, pub Protected);
 
 impl GrantGrants {
-    /// Whether one of its rules leaves protected environments out.
-    fn asks_protected(&self) -> bool {
-        self.0.scope.0.iter().any(|r| r.unprotected)
+    /// Whether one of its rules names environments, or leaves protected ones out.
+    fn asks_environments(&self) -> bool {
+        self.0.scope.0.iter().any(|r| r.unprotected || r.environments.is_some())
     }
 
     /// What `action` at `at` is on, as rolld's gate saw it: the project is also its id, so a rule
@@ -725,17 +739,19 @@ impl GrantGrants {
         // One about the project as a whole (`Scope::whole`) needs a rule over all of it.
         // A scanner's check (`scan`) matches per environment and folder the same way.
         let filtered = at.env.is_none() && matches!(action, scope::Action::Read | scope::Action::Scan) && !at.whole;
-        // Only a rule that leaves protected environments out asks which they are, and from the
-        // first question about the project on ([`Protected::know`]).
+        // Only a rule that names environments or leaves protected ones out asks what each is, and
+        // from the first question about the project on ([`Protected::know`]).
         self.know(at.project);
-        let protected = self.asks_protected().then_some(at.env).flatten().and_then(|e| self.1.get(at.project, e));
-        scope::Resource { product: "secrets".into(), id: Some(at.project.into()), project: Some(at.project.into()), environment: at.env.map(Into::into), protected, path: at.path.map(Into::into), filters_itself: filtered, key: at.key.map(Into::into), filters_keys: at.by_key, ..Default::default() }
+        let mark = self.asks_environments().then_some(at.env).flatten().and_then(|e| self.1.get(at.project, e));
+        let environment = at.env.map(|e| if mark.is_some_and(|m| m.preview) { PREVIEW } else { e }.to_string());
+        let protected = mark.map(|m| m.protected);
+        scope::Resource { product: "secrets".into(), id: Some(at.project.into()), project: Some(at.project.into()), environment, protected, path: at.path.map(Into::into), filters_itself: filtered, key: at.key.map(Into::into), filters_keys: at.by_key, ..Default::default() }
     }
 }
 
 impl Grants for GrantGrants {
     fn know(&self, project: &str) {
-        if self.asks_protected() {
+        if self.asks_environments() {
             self.1.know(project);
         }
     }

@@ -116,6 +116,38 @@
      "null"
     ]
    },
+   "policy": {
+    "items": {
+     "properties": {
+      "index": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "list": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "why": {
+       "type": [
+        "string",
+        "null"
+       ]
+      }
+     },
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "type": [
+     "array",
+     "null"
+    ]
+   },
    "reseal": {
     "properties": {
      "finished_at": {

@@ -426,6 +426,7 @@ fn consented(a: &Arc<Access>, ext: &Extensions, client: &crate::store::Client, a
     if !crate::store::first_party(client) && allowed.rules.0.iter().any(|r| r.unprotected) {
         return Err(Error::BadRequest(format!("the developer preset (rules limited to environments that aren't protected) is roll's CLI's only, not {}'s: choose another preset", client.name)));
     }
+    crate::never_match::check(&allowed.rules, &Default::default())?;
     let mut asker = None;
     let user = match crate::api::who(a, ext)? {
         // A signed-in admin's connection is theirs (it acts as the operator while they're one).

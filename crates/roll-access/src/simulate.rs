@@ -188,6 +188,7 @@ impl Access {
                 })
                 .await
                 .map_err(|e| Error::Internal(e.to_string()))??;
+                crate::never_match::check(&rules, &g.rules)?;
                 Change::Token { id: g.id, rules }
             }
             (None, None, Some(p), None) => {
@@ -206,9 +207,10 @@ impl Access {
                 if let Some(u) = p.unusual {
                     proposed.unusual = u;
                 }
-                if let Some(problem) = proposed.problems() {
+                if let Some(problem) = proposed.problems().or_else(|| proposed.untold_guardrail(&current)) {
                     return Err(Error::BadRequest(problem));
                 }
+                crate::never_match::check_policy(&proposed, &current)?;
                 Change::Policy
             }
             (None, None, None, Some(u)) => {

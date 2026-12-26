@@ -115,6 +115,7 @@ pub(crate) async fn create(State(a): S, ext: Extensions, body: axum::body::Bytes
     let person = owner(&a, &ext, "make machine clients")?;
     let mut new: NewClient = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let key = credential(&a, new.public_jwk.as_ref(), new.oidc.take())?;
+    crate::never_match::check(&new.grant.rules, &Default::default())?;
     a.meets_policy(&new.grant.rules, new.grant.expires_at, new.grant.rate_per_minute)?;
     // Its secret is a token: rules that reveal take a fresh session, as a token's do.
     a.step_up_for(&ext, &new.grant.rules)?;

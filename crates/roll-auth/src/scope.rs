@@ -721,14 +721,23 @@ impl Hours {
 /// protected.
 pub const PRODUCTION: &str = "production";
 
+/// What rules call every preview's environment, whatever its own name (`pv-12`).
+pub const PREVIEW: &str = "preview";
+
+/// Whether an environment entry names previews by their own names (`pv-12`, `pv-*`), which no request
+/// is ever about: its environment is [`PREVIEW`].
+pub fn names_one_preview(entry: &str) -> bool {
+    entry.starts_with("pv-") || entry == "pv*"
+}
+
 /// One line of text with no backticks: what a rule names is shown to agents and people as text.
 fn plain(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || c == '`')
 }
 
 /// Whether environment entry `pattern` covers `env` (a name, or another entry): the same name, or,
-/// for a pattern ending in `*`, any name starting with what's before it (`pv-*` covers `pv-42`, a
-/// preview's own environment).
+/// for a pattern ending in `*`, any name starting with what's before it (`staging-*` covers
+/// `staging-eu`).
 pub fn env_covers(pattern: &str, env: &str) -> bool {
     pattern == env || pattern.strip_suffix('*').is_some_and(|prefix| !prefix.is_empty() && env.starts_with(prefix))
 }
@@ -1660,10 +1669,10 @@ mod tests {
             assert!(Scope(vec![]).problems().len() == 1 && serde_json::from_value::<Rule>(serde_json::json!({ "product": "x", "resources": "all", "actions": {} })).is_err());
         }
         {
-            let r: Rule = serde_json::from_value(serde_json::json!({ "product": "apps", "resources": "*", "environments": ["preview", "pv-*"], "actions": { "write": "allow" } })).unwrap();
-            assert!(r.environment_matches(Some("pv-42")) && r.environment_matches(Some("preview")));
+            let r: Rule = serde_json::from_value(serde_json::json!({ "product": "apps", "resources": "*", "environments": ["preview", "eu-*"], "actions": { "write": "allow" } })).unwrap();
+            assert!(r.environment_matches(Some("eu-42")) && r.environment_matches(Some("preview")));
             assert!(!r.environment_matches(Some("production")) && !r.environment_matches(None));
-            let narrower: Rule = serde_json::from_value(serde_json::json!({ "product": "apps", "resources": "*", "environments": ["pv-42"], "actions": { "write": "allow" } })).unwrap();
+            let narrower: Rule = serde_json::from_value(serde_json::json!({ "product": "apps", "resources": "*", "environments": ["eu-42"], "actions": { "write": "allow" } })).unwrap();
             assert!(r.covers(&narrower) && !narrower.covers(&r));
         }
         {

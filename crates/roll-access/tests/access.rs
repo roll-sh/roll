@@ -22,6 +22,15 @@ impl Resolver for Endpoints {
     }
 }
 
+/// The workspace, while the flag isn't set: then it can't be read.
+struct Away(Arc<dyn Resolver>, Arc<std::sync::atomic::AtomicBool>);
+
+impl Resolver for Away {
+    fn projects_of(&self, workspace_kind: &str, r#ref: &str) -> Result<Vec<String>, String> {
+        if self.1.load(std::sync::atomic::Ordering::SeqCst) { Err("the database is down".into()) } else { self.0.projects_of(workspace_kind, r#ref) }
+    }
+}
+
 /// Postgres projects named `prod-…` are production's.
 struct PostgresProjects;
 
@@ -376,7 +385,7 @@ impl Daemon {
         resolvers.protected_fn("previews", |_, _| Some(false));
         // Search: bob owns `cl_bobs` himself; clusters have no environments, and only
         // `cl_foreign` is marked protected.
-        resolvers.owned_fn("search", |user: &str| if user == "usr_bob" { vec!["cl_bobs".to_string()] } else { Vec::new() });
+        resolvers.owned_fn("search", |user: &str| Ok(if user == "usr_bob" { vec!["cl_bobs".to_string()] } else { Vec::new() }));
         resolvers.protected_whole("search", |id: &str| Some(id == "cl_foreign"));
         // roll apps: web's staging follows its repo's default branch and asks for no approvals
         // (docs/mcp.md, "A service's own deploy"); its `gated` environment asks for approvals.
@@ -1987,7 +1996,7 @@ async fn only_the_clients_the_policy_lists_connect() {
     assert_eq!(d.via_mcp(access, Method::GET, "/v1/projects").await, StatusCode::OK);
     // What the connection set up that acts later (a search alert rule) stops with it.
     let grant = d.via_mcp_body(access, Method::GET, "/v1/access").await.1["grant"]["id"].as_str().unwrap().to_string();
-    let reaches = || d.access.grant_reaches(&grant, "search", "cluster", "cl_x", roll_auth::scope::Action::Read);
+    let reaches = || d.access.grant_reaches(&grant, "search", "cluster", "cl_x", roll_auth::scope::Action::Read).unwrap();
     assert!(reaches());
 
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "oauth_clients": ["claude.ai"] }))).await.0, StatusCode::OK);
@@ -2021,7 +2030,7 @@ async fn a_tokens_later_work_stops_when_the_gate_would_refuse_it() {
     let d = Daemon::new(50);
     d.people.add("usr_alice", "alice");
     let read = |cluster: &str, answer: &str| json!([{ "product": "search", "resources": [{ "id": cluster }], "actions": { "read": answer } }]);
-    let reaches = |id: &str| d.access.grant_reaches(id, "search", "cluster", "cl_x", Action::Read);
+    let reaches = |id: &str| d.access.grant_reaches(id, "search", "cluster", "cl_x", Action::Read).unwrap();
     let now = code_sql::now_ms();
     let (_, live) = d.token(read("cl_x", "allow"), json!({})).await;
     let (_, other) = d.token(read("cl_y", "allow"), json!({})).await;
@@ -2043,6 +2052,43 @@ async fn a_tokens_later_work_stops_when_the_gate_would_refuse_it() {
     let g = d.access.store.get(&live).unwrap();
     assert_eq!((d.access.standing(&g, now), d.access.standing(&g, now + 31 * 86_400_000)), (Standing::Honoured, Standing::Idle));
     assert!(reaches(&live));
+}
+
+/// What a person or a token set up acts later only while they reach the resource, and a lookup that
+/// failed is told from a no (`Access::person_reaches`, `grant_reaches`): what ends for good on a no
+/// doesn't on that. What's allowed whatever the lookup would say stays a yes.
+#[tokio::test]
+async fn whether_someone_still_reaches_a_resource_says_when_it_couldnt_be_read() {
+    use roll_auth::scope::Action;
+    use std::sync::atomic::Ordering::SeqCst;
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let away = down.clone();
+    let d = Daemon::with_resolvers(50, |_| {}, move |r| r.workspace = r.workspace.take().map(|w| Arc::new(Away(w, away)) as Arc<dyn Resolver>));
+    for who in ["alice", "carol", "root"] {
+        d.people.add(&format!("usr_{who}"), who);
+    }
+    d.people.set_admin("usr_root", true);
+    let mine = d.workspace.create("usr_alice", "mine", "", None).unwrap();
+    d.workspace.set_home(&roll_workspace::Actor::operator(), &mine.id, roll_workspace::Kind::Postgres, "pa", false).unwrap();
+    d.workspace.place(roll_workspace::Scope::All, &mine.id, roll_workspace::Kind::Postgres, "pa", 0.0, 0.0).unwrap();
+    d.workspace.set_home(&roll_workspace::Actor::operator(), &mine.id, roll_workspace::Kind::Search, "cl_shop", false).unwrap();
+    d.workspace.place(roll_workspace::Scope::All, &mine.id, roll_workspace::Kind::Search, "cl_shop", 0.0, 0.0).unwrap();
+    let person = |user: &str| d.access.person_reaches(user, "search", "cluster", "cl_shop", Action::Read).map_err(|_| "unread");
+    let database = |user: &str| d.access.person_reaches(user, "postgres", "postgres-project", "pa", Action::Read).map_err(|_| "unread");
+    let grant = |id: &str| d.access.grant_reaches(id, "postgres", "postgres-project", "pa", Action::Read).map_err(|_| "unread");
+    let read = |resources: Value| json!([{ "product": "postgres", "resources": resources, "actions": { "read": "allow" } }]);
+    let (_, here) = d.token(read(json!([{ "project": mine.id }])), json!({})).await;
+    let (_, all) = d.token(read(json!("*")), json!({})).await;
+    assert_eq!([person("usr_alice"), person("usr_carol"), person("usr_root"), grant(&here), grant(&all)], [Ok(true), Ok(false), Ok(true), Ok(true), Ok(true)]);
+    down.store(true, SeqCst);
+    assert_eq!([person("usr_alice"), person("usr_root"), grant(&here), grant(&all)], [Err("unread"), Ok(true), Err("unread"), Ok(true)]);
+    // A person's database is theirs through its home, which was read: the canvas doesn't matter.
+    assert_eq!(database("usr_alice"), Ok(true));
+    down.store(false, SeqCst);
+    assert_eq!([person("usr_alice"), grant(&here)], [Ok(true), Ok(true)]);
+    // The accounts didn't answer: whether they can still sign in is unknown.
+    d.people.4.store(true, SeqCst);
+    assert_eq!(person("usr_alice"), Err("unread"));
 }
 
 /// A device signs in with a code (RFC 8628, `roll login` over SSH): it registers without a
@@ -2724,7 +2770,7 @@ async fn a_persons_token_past_the_policy_waits_for_an_admin() {
     assert!(!kinds(&admins, &early_id).iter().any(|k| k == "unapproved"), "approved now: {admins}");
     // Her OAuth connection past the policy waits too, as her tokens do.
     let (_, client) = d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "Cursor", "redirect_uris": ["http://127.0.0.1:43112/cb"] }))).await;
-    let consent = json!({ "client_id": client["client_id"], "redirect_uri": "http://127.0.0.1:43112/cb", "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "rules": [{ "product": "workspace", "resources": "*", "actions": { "reveal": "allow" } }] });
+    let consent = json!({ "client_id": client["client_id"], "redirect_uri": "http://127.0.0.1:43112/cb", "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "rules": [{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }] });
     assert_eq!(d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent)).await.0, StatusCode::OK);
     let (_, hers) = d.as_user("usr_alice", Method::GET, "/v1/access/tokens", None).await;
     let connection = hers["tokens"].as_array().unwrap().iter().find(|g| g["kind"] == "oauth" && g["pending"] == true).unwrap_or_else(|| panic!("{hers}"));
@@ -6353,7 +6399,7 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     let approval = out["approval"].as_str().unwrap().to_string();
     assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await.0, StatusCode::OK);
 
-    let never = json!([{ "product": "postgres", "actions": ["delete"], "environments": ["production"], "reason": "production databases are deleted by hand" }]);
+    let never = json!([{ "product": "postgres", "resources": [{ "id": "prod-db" }], "actions": ["delete"], "reason": "production databases are deleted by hand" }]);
     let (s, e) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [{ "product": "postgres", "actions": ["delete"], "paths": ["//"] }] }))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "a guardrail is held to a rule's checks: {e}");
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never }))).await.0, StatusCode::OK);
@@ -6362,7 +6408,7 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
         assert_eq!((s, out["code"].as_str(), out["guardrail"]["index"].as_u64()), (StatusCode::FORBIDDEN, Some("policy_never"), Some(0)), "{out}");
     };
     refused(d.call(&token, Method::DELETE, "/v1/projects/prod-db", None).await);
-    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK, "outside production");
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK, "another database");
     refused(d.send(&asker, Method::DELETE, "/v1/projects/prod-db", None, &[("x-roll-approval", &approval)]).await);
     d.people.add("usr_root", "root");
     d.people.set_admin("usr_root", true);
@@ -6370,7 +6416,7 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     // A product's pre-check for acting on someone's behalf (`acting_may`) is held the same way,
     // the grant and an admin alike, so a guardrail can't leave work half done.
     assert!(!d.access.acting_may(&grant, false, "DELETE", "/v1/projects/prod-db", None).await && !d.access.acting_may("usr_root", false, "DELETE", "/v1/projects/prod-db", None).await);
-    assert!(d.access.acting_may(&grant, false, "DELETE", "/v1/projects/pa", None).await, "outside production");
+    assert!(d.access.acting_may(&grant, false, "DELETE", "/v1/projects/pa", None).await, "another database");
     let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
     let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
     assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
@@ -6397,6 +6443,88 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     assert_eq!(d.call(OPERATOR, Method::DELETE, "/v1/projects/prod-db", None).await.0, StatusCode::OK);
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({}))).await.0, StatusCode::OK);
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/prod-db", None).await.0, StatusCode::OK);
+}
+
+/// A rule no request can meet is refused where it's written, in a token and in the policy, saying
+/// what to write instead; one saved before stays, holds up no other change, and the checkup names
+/// it. A guardrail saved on `pv-12` holds in every preview: a request says only that it's about one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_matches_nothing_is_refused_when_its_written() {
+    let d = Daemon::with_resolvers(0, |_| {}, |r| r.environment_fn("secrets", |_, env: &str| env.starts_with("pv-").then(|| "preview".to_string())));
+    let previews = json!([{ "product": "secrets", "resources": "*", "environments": ["pv-12"], "actions": { "reveal": "allow" } }]);
+    let (s, e) = d.call(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "previews", "rules": previews }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("stands for all of them"), "{e}");
+    for never in [json!({ "product": "secrets", "actions": ["delete"], "environments": ["pv-*"] }), json!({ "product": "postgres", "actions": ["delete"], "environments": ["production"] })] {
+        let (s, e) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [never] }))).await;
+        assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().starts_with("never[0]: "), "{e}");
+    }
+
+    // Saved before roll looked.
+    let new = roll_access::store::NewGrant { name: "old".into(), rules: serde_json::from_value(previews.clone()).unwrap(), ..Default::default() };
+    let old = d.access.store.create(&new, roll_auth::GrantKind::Token, "operator", None, None).unwrap().0.id;
+    let never = json!([{ "product": "postgres", "actions": ["delete"], "environments": ["production"] }]);
+    d.access.store.set_setting("policy", &json!({ "never": never })).unwrap();
+    // An edit that keeps it goes through; a second one like it doesn't.
+    let one_more = json!([previews[0], { "product": "secrets", "resources": "*", "actions": { "read": "allow" } }]);
+    let (s, e) = d.call(OPERATOR, Method::PATCH, &format!("/v1/access/tokens/{old}"), Some(json!({ "rules": one_more }))).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let (s, e) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never, "max_days": 90 }))).await;
+    assert_eq!(s, StatusCode::OK, "{e}");
+    let more = json!([never[0], { "product": "redis", "actions": ["delete"], "environments": ["production"] }]);
+    let (s, e) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": more }))).await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().starts_with("never[1]: "), "{e}");
+
+    let (_, c) = d.call(OPERATOR, Method::GET, "/v1/access/checkup", None).await;
+    let found = c["tokens"].as_array().unwrap().iter().find(|t| t["grant"]["id"] == old.as_str()).unwrap();
+    assert!(found["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "matches_nothing" && f["fix"] == "edit"), "{c}");
+    assert_eq!((c["policy"].as_array().unwrap().len(), c["policy"][0]["list"].as_str(), c["policy"][0]["index"].as_u64()), (1, Some("never"), Some(0)), "{c}");
+
+    d.access.store.set_setting("policy", &json!({ "never": [{ "product": "secrets", "actions": ["admin"], "environments": ["pv-12"] }] })).unwrap();
+    d.access.policy();
+    for (env, refused) in [("pv-7", true), ("staging", false)] {
+        let ask = json!({ "method": "DELETE", "path": format!("/v1/secrets/projects/sp_a/environments/{env}/secrets/API_KEY/hosts"), "rules": [{ "product": "secrets", "resources": "*", "actions": { "admin": "allow" } }] });
+        let (_, c) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(ask)).await;
+        assert_eq!(c.to_string().contains("so this guardrail holds in every preview"), refused, "{env}: {c}");
+    }
+}
+
+/// A guardrail that names a project holds while roll can't read which project something is in: what
+/// it would refuse is a 503 for a token and an admin alike (never the entry's refusal: nobody knows
+/// it's that project's), a list leaves the item out, and what it isn't about goes on.
+#[tokio::test]
+async fn a_guardrail_on_a_project_holds_while_the_project_cant_be_read() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let away = down.clone();
+    let d = Daemon::with_resolvers(50, |_| {}, move |r| r.workspace = r.workspace.take().map(|w| Arc::new(Away(w, away)) as Arc<dyn Resolver>));
+    let shop = d.workspace.create("", "shop", "", None).unwrap();
+    d.workspace.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Postgres, "pa", 0.0, 0.0).unwrap();
+    let (token, grant) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow", "delete": "allow" } }]), json!({})).await;
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let never = |action: &str| json!({ "never": [{ "product": "postgres", "resources": [{ "project": shop.id }], "actions": [action] }] });
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never("delete"))).await.0, StatusCode::OK);
+    let (pa, pb) = ("/v1/projects/pa", "/v1/projects/pb");
+    for db in [pa, pb] {
+        let want = if db == pa { StatusCode::FORBIDDEN } else { StatusCode::OK };
+        assert_eq!((d.call(&token, Method::DELETE, db, None).await.0, d.as_user("usr_root", Method::DELETE, db, None).await.0), (want, want), "{db}");
+    }
+
+    down.store(true, std::sync::atomic::Ordering::SeqCst);
+    for (who, (s, out)) in [("token", d.call(&token, Method::DELETE, pa, None).await), ("admin", d.as_user("usr_root", Method::DELETE, pa, None).await)] {
+        assert_eq!((s, out["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")), "{who}: {out}");
+        assert!(out["guardrail"].is_null() && !out.to_string().contains(&shop.id), "{who}: {out}");
+    }
+    assert_eq!(d.call(OPERATOR, Method::POST, "/v1/access/check", Some(json!({ "method": "DELETE", "path": pa, "token": grant }))).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    // Not a delete, or nothing of a project's: the entry isn't about it.
+    assert_eq!(d.call(&token, Method::POST, "/v1/endpoints/ep_pa/query", None).await.0, StatusCode::OK);
+    let listed = d.call(&token, Method::GET, "/v1/projects", None).await.1;
+    assert_eq!(ids(&listed), ["pa", "pb"], "{listed}");
+    // One about reading keeps from a list what might be the project's.
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never("read"))).await.0, StatusCode::OK);
+    assert_eq!(d.call(&token, Method::GET, "/v1/projects", None).await, (StatusCode::OK, json!([])));
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let listed = d.call(&token, Method::GET, "/v1/projects", None).await.1;
+    assert_eq!(ids(&listed), ["pb"], "{listed}");
 }
 
 /// Who can do X on a resource (docs/permissions.md, "Who can do X"): every principal the evaluator
@@ -7190,6 +7318,64 @@ async fn a_simulation_lists_what_a_tokens_new_rules_would_change() {
     // The same rules change nothing.
     let (_, out) = simulate(rules).await;
     assert_eq!(out["totals"]["changed"], json!(0), "{out}");
+}
+
+/// A guardrail limited to an environment or a folder of a product whose requests don't say one can't
+/// be told from one that isn't about the request. A new one is refused, saying what to write
+/// instead; one saved before holds everything it might be about, says why in the refusal, and holds
+/// up no other change of the policy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guardrail_roll_cant_tell_the_limits_of_holds_all_it_might_be_about() {
+    let d = Daemon::new(0);
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    let put = |by: &'static str, never: Value, days: u32| {
+        let d = &d;
+        async move {
+            let body = Some(json!({ "never": never, "max_days": days }));
+            if by == OPERATOR { d.call(OPERATOR, Method::PUT, "/v1/access/policy", body).await } else { d.as_user(by, Method::PUT, "/v1/access/policy", body).await }
+        }
+    };
+    let production = |product: &str| json!({ "product": product, "actions": ["delete"], "environments": ["production"] });
+    let (token, grant) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }]), json!({})).await;
+    for (entry, says) in [
+        (production("postgres"), "name the project or the resources instead"),
+        (production("*"), "one entry for each product"),
+        (json!({ "product": "apps", "actions": ["delete"], "paths": ["/api"] }), "leave paths out"),
+    ] {
+        let (s, e) = put(OPERATOR, json!([entry]), 90).await;
+        assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains(says), "{e}");
+        let (s, e) = d.call(OPERATOR, Method::POST, "/v1/access/simulate", Some(json!({ "policy": { "never": [entry] } }))).await;
+        assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains(says), "{e}");
+    }
+    assert_eq!(put(OPERATOR, json!([production("apps"), production("secrets")]), 90).await.0, StatusCode::OK);
+
+    // Saved before roll looked.
+    let was = json!([production("postgres")]);
+    d.access.store.set_setting("policy", &json!({ "never": was })).unwrap();
+    assert_eq!(put("usr_root", was.clone(), 60).await.0, StatusCode::OK, "an admin changes something else, the entry as it was");
+    assert_eq!(put("usr_root", json!([was[0], production("redis")]), 60).await.0, StatusCode::BAD_REQUEST, "a second one like it");
+    let said = "roll can't tell the environment of anything in postgres, so this guardrail holds whatever the environment";
+    for (s, out) in [d.call(&token, Method::DELETE, "/v1/projects/pa", None).await, d.as_user("usr_root", Method::DELETE, "/v1/projects/pa", None).await] {
+        assert!((s, out["code"].as_str()) == (StatusCode::FORBIDDEN, Some("policy_never")) && out["error"].as_str().unwrap().contains(said), "{out}");
+    }
+    let asked = |path: &'static str| {
+        let (d, grant) = (&d, grant.clone());
+        async move { d.call(OPERATOR, Method::POST, "/v1/access/check", Some(json!({ "method": "DELETE", "path": path, "token": grant }))).await.1 }
+    };
+    let c = asked("/v1/projects/pa").await;
+    assert!(c["decision"] == "deny" && c.to_string().contains(said), "{c}");
+    // Only what it names: another action, another product.
+    assert_eq!(d.call(&token, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    assert_eq!(asked("/v1/redis/databases/rdb_a").await["decision"], "allow");
+
+    // One for every product holds production where a request says its environment, and all elsewhere.
+    d.access.store.set_setting("policy", &json!({ "never": [production("*")] })).unwrap();
+    assert_eq!(put(OPERATOR, json!([production("*")]), 90).await.0, StatusCode::OK);
+    for (path, decision) in [("/v1/apps/services/svc_a/environments/production", "deny"), ("/v1/apps/services/svc_a/environments/staging", "allow"), ("/v1/redis/databases/rdb_a", "deny")] {
+        let c = asked(path).await;
+        assert_eq!(c["decision"], decision, "{path}: {c}");
+    }
 }
 
 /// A guardrail simulated lists the requests it would refuse, an admin's too unless the policy

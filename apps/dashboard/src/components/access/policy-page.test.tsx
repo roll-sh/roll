@@ -103,9 +103,9 @@ it("marks a guardrail that matches nothing, and asks for an environment only whe
   policy.mockResolvedValue({ never: [{ product: "secrets", actions: ["delete"], environments: ["pv-12"] }, { product: "redis", actions: ["delete"] }] });
   checkup.mockResolvedValue({ computed_at: null, tokens: [], policy: [{ list: "never", index: 0, why: '"pv-12" never matches a preview' }] });
   render(<AccessPolicy />);
-  const marked = (await screen.findByText("Matches nothing.")).closest("li")!;
+  const marked = (await screen.findByText("Doesn't do what it says.")).closest("li")!;
   expect(marked).toHaveTextContent(/pv-12/);
-  expect(screen.getAllByText("Matches nothing.")).toHaveLength(1);
+  expect(screen.getAllByText("Doesn't do what it says.")).toHaveLength(1);
 
   await userEvent.click(screen.getByRole("button", { name: "Add something nobody may do" }));
   expect(screen.getByRole("textbox", { name: "Environments" })).toHaveValue("production");

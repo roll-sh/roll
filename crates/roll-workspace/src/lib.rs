@@ -333,6 +333,15 @@ pub trait Owners: Send + Sync {
     /// admin account is no wider here (docs/members.md, "The canvas rule"). No default: each
     /// implementer says it.
     fn owns(&self, user: &str, kind: Kind, r#ref: &str) -> bool;
+    /// [`Owners::trusts`] for who acts on a no ([`Workspace::trusts_read`]): an error when it
+    /// couldn't be looked up. Default: what `trusts` says.
+    fn trusts_read(&self, user: &str, kind: Kind, r#ref: &str) -> Result<bool> {
+        Ok(self.trusts(user, kind, r#ref))
+    }
+    /// [`Owners::owns`], the same.
+    fn owns_read(&self, user: &str, kind: Kind, r#ref: &str) -> Result<bool> {
+        Ok(self.owns(user, kind, r#ref))
+    }
     /// The ref `kind ref` goes by for good: a name resolved to its product's id (a search cluster
     /// by name), so canvases and homes never keep a name a later resource could take. `None`: no
     /// such resource, or one this node can't resolve (refused). Default: the ref as given.
@@ -346,6 +355,10 @@ pub trait Owners: Send + Sync {
     fn has_person_owner(&self, kind: Kind, r#ref: &str) -> bool {
         let _ = (kind, r#ref);
         false
+    }
+    /// [`Owners::has_person_owner`], the same.
+    fn has_person_owner_read(&self, kind: Kind, r#ref: &str) -> Result<bool> {
+        Ok(self.has_person_owner(kind, r#ref))
     }
 }
 
@@ -787,6 +800,17 @@ impl Workspace {
     /// every consumer asks: never decide this from canvas membership alone.
     pub fn trusts(&self, project: &Project, kind: Kind, r#ref: &str) -> bool {
         project.owner.is_empty() || self.trusted_by_members(&project.id, &project.owner, kind, r#ref)
+    }
+
+    /// [`Workspace::trusts`] for who acts on a no: an error when the project, its owners or the
+    /// resource's home couldn't be read, which is never a no. Nor is a project that's gone, unless
+    /// the resource is at home in another by now.
+    pub fn trusts_read(&self, project: &str, kind: Kind, r#ref: &str) -> Result<bool> {
+        match self.trust_basis(project)? {
+            None if self.home_of(kind, r#ref)?.is_some_and(|h| h != project) => Ok(false),
+            None => Err(Error::NotFound(format!("no project {project}"))),
+            Some(basis) => self.trusts_on_read(project, &basis, kind, r#ref),
+        }
     }
 
     /// The ref `kind ref` is kept by ([`Owners::canonical`]): its id where the product names it by

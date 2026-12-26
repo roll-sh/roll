@@ -3428,6 +3428,39 @@ async fn nothing_reaches_an_environment_its_caller_cannot_read() {
     assert_eq!(list[0]["fp"], "");
 }
 
+/// A rule calls every preview's own environment `preview`, as rolld's gate does, whatever its slug.
+#[tokio::test]
+async fn a_rule_for_previews_reaches_each_previews_own_environment() {
+    let api = Api::new().await;
+    api.set("staging", "API_URL", "https://example.com").await;
+    api.ok(Method::POST, "/environments", Some(json!({ "slug": "pv-12", "base": "staging", "secrets": [{ "op": "set", "key": "DATABASE_URL", "value": "example-preview" }] }))).await;
+    // Somebody's own, with a name like a preview's.
+    api.ok(Method::POST, "/environments", Some(json!({ "slug": "pv-mine" }))).await;
+    api.set("pv-mine", "KEY", "example-mine").await;
+    let read = async |env: &str, token: &str| api.req(Method::GET, &format!("/environments/{env}/values?path=/"), None, Some(token)).await;
+
+    let previews = api.token(json!({ "name": "previews", "environments": ["preview"], "actions": ["read", "reveal", "write"] }));
+    let (s, v) = read("pv-12", &previews).await;
+    assert_eq!((s, &v["values"]), (StatusCode::OK, &json!({ "DATABASE_URL": "example-preview" })), "its own, and nothing of staging's: {v}");
+    let (s, e) = api.req(Method::PUT, "/environments/pv-12/secrets/ADDED", Some(json!({ "value": "example" })), Some(&previews)).await;
+    assert!(s.is_success(), "{s} {e}");
+    for other in ["staging", "production", "pv-mine"] {
+        assert_eq!(read(other, &previews).await.0, StatusCode::FORBIDDEN, "{other}");
+    }
+    // Its slug isn't what a rule knows it by.
+    let named = api.token(json!({ "name": "named", "environments": ["pv-*"], "actions": ["read", "reveal"] }));
+    assert_eq!((read("pv-12", &named).await.0, read("pv-mine", &named).await.0), (StatusCode::FORBIDDEN, StatusCode::OK));
+
+    // A login is made for previews the same way, and reach shows it there.
+    let login = |env: &str| api.call(Method::POST, "/identities", Some(json!({ "name": "ci", "kind": "machine", "environments": [env], "actions": ["read", "reveal"] })));
+    let (s, e) = login("pv-12").await;
+    assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("name \"preview\""), "{s} {e}");
+    let (s, e) = login("preview").await;
+    assert!(s.is_success(), "{s} {e}");
+    let reach = async |env: &str| api.ok(Method::GET, &format!("/environments/{env}/reach?path=/"), None).await["identities"].as_array().unwrap().len();
+    assert_eq!((reach("pv-12").await, reach("staging").await), (1, 0));
+}
+
 #[tokio::test]
 async fn readers_share_a_folders_first_digest_only_with_the_same_permissions() {
     let api = Api::new().await;
