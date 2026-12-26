@@ -334,3 +334,21 @@ async fn of_two_that_opened_it_the_first_to_write_has_it() {
     theirs.close().await.unwrap();
     assert_eq!(texts(&mut one.open(T).await.unwrap()).await, ["a"]);
 }
+
+#[tokio::test]
+async fn fencing_a_tenant_stops_whoever_has_it() {
+    let b = Bucket::new(11, Faults::default());
+    let (one, two) = (node("n1", &b).await, node("n2", &b).await);
+    one.create(T, state(0, &[]), HOUR).await.unwrap();
+    // One that only read so far, one whose commits go into the manifest, one that writes to its log.
+    for (n, had) in [(0, 0), (1, 0), (5, 1)] {
+        let t = one.open(T).await.unwrap().tenant;
+        for i in 0..n {
+            say(&t, &i.to_string()).await;
+        }
+        two.fence(T).await.unwrap();
+        let lsn = t.append(&[b"lost"]).unwrap();
+        assert!(matches!(t.durable(lsn).await, Err(Error::Fenced(_))));
+        assert_eq!(texts(&mut two.open(T).await.unwrap()).await.len(), had + n);
+    }
+}

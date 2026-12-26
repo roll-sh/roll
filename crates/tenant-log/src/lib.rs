@@ -21,7 +21,9 @@
 //! So these need nobody's leave:
 //! - *Opening a tenant that sleeps writes nothing.* The handle reads what the manifest says; its
 //!   first write makes it the owner, or fails because someone else wrote. Until then it can't know
-//!   of another owner, so its answers are as current as the caller's lease, which the caller checks.
+//!   of another owner, so its answers are as current as the caller's lease, which the caller checks
+//!   when it answers: also that a commit is stored. Then what was acknowledged was stored before the
+//!   next holder of the lease opened the tenant, and is in what that one read ([`Tenant`]).
 //! - *The first commits of a wake ([`Tuning::swaps`]) are writes of the manifest* with the frames in
 //!   it (in an object beside it beyond 32 KiB). They are durable with it, and it still names no log.
 //! - *Closing then writes nothing.* The next opener has no log to look into, because no frame of the
@@ -302,6 +304,21 @@ impl Log {
         Ok(Opened { tenant: Tenant { shared, keys: AtomicU64::new(1), random: rand::random() }, state, replay })
     }
 
+    /// Take a tenant from whoever has it open, without opening it: from here on no write of theirs
+    /// succeeds. Opening alone does that only to an owner that writes to a log.
+    pub async fn fence(self: &Arc<Self>, id: &str) -> Result<()> {
+        for _ in 0..20 {
+            let tenant = self.open(id).await?.tenant;
+            let mut held = tenant.shared.held.lock().await;
+            match tenant.shared.write(&mut held, &Step::Close(None)).await {
+                // They wrote just before.
+                Err(Error::Fenced(_)) => {}
+                r => return r,
+            }
+        }
+        Err(Error::Storage(anyhow::anyhow!("{id} is written faster than it can be taken")))
+    }
+
     /// A tenant's manifest with every frame acknowledged before this call, without taking it over.
     async fn look(&self, id: &str) -> Result<Manifest> {
         for _ in 0..20 {
@@ -422,8 +439,11 @@ impl Log {
 /// Opening a tenant that was closed writes nothing. Until it writes, this handle is a reader of the
 /// manifest it found. Its first commit or state makes it the owner, if nobody else has written
 /// since; if someone has, that is [`Error::Fenced`], and what it answered since may have been out of
-/// date. **So answers are as current as the caller's own right to the tenant (its lease): check that
-/// when you answer.** Commits need no such check, storage decides them.
+/// date. Storage sees to it that no two owners commit; that an answer is current is up to the caller
+/// and its lease. **Answer only while you still hold the lease, reads and commits alike:** a commit
+/// told to a client after the lease ended may be one that the next owner, who opened the tenant
+/// before it was stored, doesn't have, and won't until it writes. Whoever has to be sure that
+/// nobody else writes any more, without a lease, calls [`Log::fence`].
 pub struct Tenant {
     shared: Arc<Shared>,
     keys: AtomicU64,

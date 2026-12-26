@@ -77,8 +77,9 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
   a compare-and-swap, and that alone decides who may commit.
 - **Opening** a tenant that sleeps reads its manifest and writes nothing. The handle is a reader
   until its first write makes it the owner, or fails because another node wrote first. **Its answers
-  are only as current as the node's lease: the product checks that when it answers**, and stops
-  taking commits early enough before the lease ends.
+  are only as current as the node's lease: the product answers, reads and commits alike, only while
+  it still holds it** (`tenant-control/src/cluster.rs`). `Log::fence` takes a tenant from whoever has
+  it without a lease to go by.
 - **The first two commits of a wake** are written into the manifest, one PUT each; from the third on
   the manifest names the node's log and frames go there. A tenant of a dead node whose manifest names
   a log is fenced in it: an object at the log's next number names the tenant, the old owner drops it
