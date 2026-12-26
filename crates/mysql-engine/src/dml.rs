@@ -669,7 +669,7 @@ pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
     }
     let mut expressions = Expressions::new(t.query.subqueries.clone());
     let mut out = Changed::default();
-    let mut rows = Reader::new(cx.all(&t.query).await?);
+    let mut rows = Reader::new(cx.joined(&t.query).await?);
     while let Some(mut joined) = rows.next().await? {
         cx.killer.check()?;
         for (n, s) in sides.iter_mut().enumerate() {
@@ -715,7 +715,7 @@ pub async fn delete(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
     let several = t.query.width > t.tables[0].table.columns.len() + 1;
     let mut sides = sides(cx, t, family).await?;
     let mut out = Changed::default();
-    let mut rows = Reader::new(cx.all(&t.query).await?);
+    let mut rows = Reader::new(cx.joined(&t.query).await?);
     while let Some(joined) = rows.next().await? {
         cx.killer.check()?;
         for s in &mut sides {

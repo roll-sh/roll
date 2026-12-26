@@ -313,7 +313,7 @@ impl Session {
     /// `COM_INIT_DB`, and `USE`.
     pub async fn use_database(&mut self, name: &str) -> Result<()> {
         self.renew_rights().await?;
-        self.rights.into_schema(name)?;
+        self.rights.may_enter(name)?;
         let held = self.lock_name(Name { schema: name.into(), name: String::new() }, Mode::Use).await?;
         let collation = match name.to_ascii_lowercase().as_str() {
             "information_schema" => Collation::by_name("utf8mb3_general_ci")?,

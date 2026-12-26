@@ -101,7 +101,9 @@ column by column where the user has no more.
 - `DEFINER = somebody else` asks for SET_ANY_DEFINER.
 - **A request that only reads** (`Access::ReadOnly`) writes nothing at all, through a view's function
   either: `Session::may_write` says no whoever's rights are at work.
-- **Lists** (`SHOW`, information_schema, `mysql.*`) have what the user may see and no more.
+- **Lists** (`SHOW`, information_schema, `mysql.*`) have what the user may see and no more. `SHOW DATABASES`
+  leaves `mysql` out for everybody, though it can be read: `mysqldump --all-databases` takes what is
+  listed, and a server the dump is loaded into would lose its own accounts to ones without passwords.
 - **Nobody gives more than they have**: GRANT asks for the privilege WITH GRANT OPTION at that level, and
   a schema that is closed to the giver by a partial revoke stays closed to who receives it.
 

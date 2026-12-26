@@ -79,33 +79,18 @@ columns col: explain select a from app.t
   | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 4 | 100.00 | NULL
 columns col: checksum table app.t
   ! 1235 42000 This version of MySQL doesn't yet support 'CHECKSUM TABLE'
-meta none_: show databases
-  | information_schema
-meta tab: show databases
-  | app
-  | information_schema
-meta sch: show databases
-  | app
-  | information_schema
-meta col: show databases
-  | app
-  | information_schema
-meta exe: show databases
-  | app
-  | information_schema
 meta all_: show databases
   | app
   | information_schema
   | other
+  | performance_schema
   | secret
 meta shw: show databases
   | app
   | information_schema
   | other
+  | performance_schema
   | secret
-meta tab: select schema_name from information_schema.schemata order by 1
-  | app
-  | information_schema
 meta tab: select count(*) > 0 from information_schema.processlist where user = 'root'
   | 1
   ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
@@ -289,8 +274,6 @@ denied nob: set password = ''
   ! 1819 HY000 Your password does not satisfy the current policy requirements: it is to have at least 12 characters
 denied nob: set session max_allowed_packet = 1
   ! 1235 42000 This version of MySQL doesn't yet support 'max_allowed_packet = 1'
-denied nob: show databases
-  | information_schema
 denied nob: show procedure code app.p
   ! 1235 42000 This version of MySQL doesn't yet support 'this SHOW'
 denied nob: explain select 1
@@ -331,14 +314,10 @@ denied nob: binlog 'x'
   ! 1235 42000 This version of MySQL doesn't yet support 'BINLOG'
 denied nob: cache index app.t in x
   ! 1235 42000 This version of MySQL doesn't yet support 'CACHE INDEX'
-denied nob: select * from information_schema.schemata
-  | def | information_schema | utf8mb3 | utf8mb3_general_ci | NULL | NO
 more ex: explain select * from app.v #3
   | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 2 | 100.00 | NULL
 more root: grant proxy on ex to lone
   ! 1235 42000 This version of MySQL doesn't yet support 'proxy users'
-more pf: show tables from information_schema like 'zzz'
-  ! 1049 42000 Unknown database 'information_schema'
 more pf: select user, host, command from information_schema.processlist
   | pf | localhost | Query
   ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead

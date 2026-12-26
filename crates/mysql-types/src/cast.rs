@@ -712,6 +712,26 @@ fn hex_plain(b: &[u8]) -> String {
 }
 
 /// 1901 to 2155 and 0; one or two digits are 1970 to 2069 (0 as a number is 0000, as text 2000).
+/// The year a constant stands for beside a column of years: `1` is 2001, as if it were stored there.
+/// `None` for one that no such column holds: that compares as it is.
+pub fn year_beside(v: &Value, t: &Type, env: &Env) -> Option<u64> {
+    let (n, text) = match v {
+        Value::Null => return None,
+        Value::Json(_) => return year_beside(&Value::Bytes(to_text(v, t, env)), &Type::varchar(0, Collation::UTF8MB4_BIN), env),
+        _ if t.is_temporal() => return None,
+        Value::Real(r) if *r >= 0.0 => (r.trunc() as i128, false),
+        Value::Real(_) => return None,
+        Value::Bytes(b) if !t.literal_bits => {
+            let a = ascii(b, t);
+            let s = a.trim_ascii_start();
+            let (d, _, _) = Decimal::parse_clamped(&s[..Some(number_len(s)).filter(|n| *n > 0)?])?;
+            (Some(d).filter(|d| !d.is_negative()).map(|d| whole(&d))?, trim(b).len() < 4)
+        }
+        _ => (to_decimal(v, t, &mut env.clone()).ok().filter(|d| !d.is_negative()).map(|d| whole(&d))?, false),
+    };
+    year_of(n, text)
+}
+
 fn year_of(n: i128, text: bool) -> Option<u64> {
     match n {
         0 if text => Some(2000),
@@ -809,7 +829,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                     (Decimal::parse_clamped(&s[..len]).map_or(0, |(d, _, _)| whole(&d)), trim(b).len() < 4)
                 }
                 _ if from.is_temporal() => (read_datetime(v, from, env).map_or(0, |(d, _)| d.year as i128), false),
-                _ => (cut_to_whole(v, from, env)?, false),
+                _ => (rounded(v, from, env)?, false),
             };
             match year_of(n, text) {
                 _ if zero => Value::UInt(0),
@@ -822,11 +842,15 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
         }
         Kind::Bit => {
             let n = match v {
+                Value::Decimal(d) if whole(d) < 0 => {
+                    range(env)?;
+                    Some(0)
+                }
                 Value::Bytes(b) => {
                     let sig = b.iter().skip_while(|x| **x == 0).count();
                     if sig > 8 { None } else { Some(b[b.len() - sig..].iter().fold(0u64, |n, x| n << 8 | *x as u64)) }
                 }
-                _ => Some(cut_to_whole(v, from, env)? as u64),
+                _ => Some(rounded(v, from, env)? as u64),
             };
             let max = to.int_range().1;
             match n.filter(|n| *n <= max) {
@@ -1100,7 +1124,15 @@ fn json_is_no_date(env: &mut Env) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// A number without its fraction: what ENUM, SET, BIT and YEAR take of it.
+/// What BIT and YEAR take of a number: a decimal rounded, a double without its fraction.
+fn rounded(v: &Value, from: &Type, env: &mut Env) -> Result<i128> {
+    match v {
+        Value::Decimal(d) => Ok(whole(d)),
+        _ => cut_to_whole(v, from, env),
+    }
+}
+
+/// A number without its fraction: what ENUM and SET take of it.
 fn cut_to_whole(v: &Value, from: &Type, env: &mut Env) -> Result<i128> {
     match v {
         Value::Real(r) => Ok(r.trunc() as i128),

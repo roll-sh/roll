@@ -269,7 +269,7 @@ impl Rights {
         if self.schema(name).has(wanted) { Ok(()) } else { Err(self.no_schema(name)) }
     }
 
-    pub fn into_schema(&self, name: &str) -> Result<()> {
+    pub fn may_enter(&self, name: &str) -> Result<()> {
         if self.enters(name) { Ok(()) } else { Err(self.no_schema(name)) }
     }
 
@@ -462,7 +462,7 @@ impl Rights {
                 SetItem::Variable { scope, base: None, name, .. } => self.set(*scope, &name.name),
                 _ => Ok(()),
             }),
-            S::Use(name) => self.into_schema(&name.name),
+            S::Use(name) => self.may_enter(&name.name),
             // What is prepared is asked about when it runs, and a query when it is prepared too.
             S::Prepare { .. } | S::Execute { .. } | S::Deallocate(_) => Ok(()),
             // Whose connection it is is looked at there.
@@ -513,7 +513,7 @@ impl Rights {
         let full = |n: &ast::ObjectName| full_name(n, here);
         let schema = |n: Option<&ast::Ident>| schema_name(n, here);
         match s {
-            Show::Tables { schema: s, .. } | Show::TableStatus { schema: s, .. } | Show::Triggers { schema: s, .. } => self.into_schema(&schema(s.as_ref())?),
+            Show::Tables { schema: s, .. } | Show::TableStatus { schema: s, .. } | Show::Triggers { schema: s, .. } => self.may_enter(&schema(s.as_ref())?),
             Show::Events { schema: s, .. } => self.on_schema(&schema(s.as_ref())?, P::EVENT),
             Show::Columns { table, .. } | Show::Index { table, .. } => self.describe(&full(table)?),
             Show::CreateDatabase { name, .. } => match self.enters(&name.name) {

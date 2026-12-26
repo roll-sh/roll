@@ -100,7 +100,7 @@ impl Aggregate {
             Kinds::Sum | Kinds::Avg | Kinds::StdPop | Kinds::StdSamp | Kinds::VarPop | Kinds::VarSamp => Type { length: 23, ..Type::double() },
             Kinds::Min | Kinds::Max | Kinds::AnyValue => {
                 coercibility = args.first().map_or(Coercibility::Ignorable, |a| a.coercibility);
-                one
+                if kind == Kinds::AnyValue { one.counted() } else { one }
             }
             Kinds::BitAnd | Kinds::BitOr | Kinds::BitXor if one.is_binary() && !one.literal_bits => {
                 nullable = false;
@@ -315,9 +315,10 @@ impl State {
 
     pub fn finish(&self, f: &Aggregate, env: &mut Env) -> Result<Value> {
         Ok(match self {
+            State::One(Value::Decimal(d)) => Value::Decimal(d.padded(f.ty.scale)),
             State::Count(n) => Value::Int(*n as i64),
             State::Exact { n: 0, .. } | State::Real { n: 0, .. } | State::Spread { n: 0, .. } => Value::Null,
-            State::Exact { sum, .. } if f.kind == Kinds::Sum => Value::Decimal(*sum),
+            State::Exact { sum, .. } if f.kind == Kinds::Sum => Value::Decimal(sum.padded(f.ty.scale)),
             State::Exact { sum, n } => match sum.div(&(*n).into(), (f.ty.scale + 5).min(MAX_SCALE)) {
                 Some(Ok(d)) => Value::Decimal(d),
                 _ => return Err(sum_overflow()),

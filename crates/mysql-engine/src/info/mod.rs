@@ -54,6 +54,18 @@ pub fn is_system(schema: &str) -> bool {
     ["information_schema", "mysql", "performance_schema"].iter().any(|s| s.eq_ignore_ascii_case(schema))
 }
 
+/// Those that are among the databases a client is shown. `mysql` isn't: a dump of all databases would
+/// have the accounts, and what it is loaded into would lose its own.
+pub const LISTED: [&str; 2] = ["information_schema", "performance_schema"];
+
+/// The tables of a schema of the server's own and their kind, by name; none of any other.
+pub fn tables_of(schema: &str) -> Vec<(String, &'static str)> {
+    let kind = |t: &Table| if t.schema == "information_schema" { "SYSTEM VIEW" } else { "BASE TABLE" };
+    let mut all: Vec<_> = TABLES.iter().chain(SYSTEM.iter()).filter(|t| t.schema.eq_ignore_ascii_case(schema)).map(|t| (t.name.clone(), kind(t))).collect();
+    all.sort();
+    all
+}
+
 /// Whether there is such a table of the server's own.
 pub fn exists(name: &Name) -> bool {
     TABLES.iter().chain(SYSTEM.iter()).any(|t| t.schema.eq_ignore_ascii_case(&name.schema) && t.name.eq_ignore_ascii_case(&name.name))
@@ -213,6 +225,7 @@ impl Session {
         match table {
             "SCHEMATA" => {
                 out.push(vec![s("def"), s("information_schema"), s("utf8mb3"), s("utf8mb3_general_ci"), Value::Null, s("NO")]);
+                out.push(vec![s("def"), s("performance_schema"), s("utf8mb4"), s("utf8mb4_0900_ai_ci"), Value::Null, s("NO")]);
                 for schema in self.engine.catalog.schemas().await?.into_iter().filter(|s| self.rights.sees_schema(&s.name)) {
                     let c = Collation::by_id(schema.collation).unwrap_or(Collation::DEFAULT);
                     out.push(vec![s("def"), s(&schema.name), s(c.charset().name()), s(c.name()), Value::Null, s("NO")]);

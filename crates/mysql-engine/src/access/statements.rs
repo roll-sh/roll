@@ -509,7 +509,7 @@ impl Session {
                     // to those who hadn't got it already.
                     for (s, p) in &self.rights.grants().revoked {
                         let had = g.global - g.revoked.get(s).copied().unwrap_or_default();
-                        let closed = *p & asked.privileges - had;
+                        let closed = *p & (asked.privileges - had);
                         if !closed.is_empty() {
                             *g.revoked.entry(s.clone()).or_default() |= closed;
                         }

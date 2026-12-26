@@ -25,7 +25,7 @@ impl Session {
         match s {
             Show::Databases(f) => {
                 let mut names: Vec<String> = self.engine.catalog.schemas().await?.into_iter().map(|s| s.name).filter(|n| self.rights.sees_schema(n)).collect();
-                names.push("information_schema".into());
+                names.extend(crate::info::LISTED.map(Into::into));
                 names.sort();
                 let title = match f {
                     Some(ShowFilter::Like(p)) => format!("Database ({})", String::from_utf8_lossy(p)),
@@ -44,14 +44,13 @@ impl Session {
                 if *full {
                     columns.push(text_column("Table_type", 11));
                 }
-                let seen = |r: &&Relation| self.rights.sees_table(&Name { schema: schema.clone(), name: r.name().into() });
-                let rows = self.engine.catalog.relations(&schema).await?.iter().filter(seen).map(|r| {
-                    let mut row = vec![text(r.name())];
-                    if *full {
-                        row.push(text(if matches!(r, Relation::Table(_)) { "BASE TABLE" } else { "VIEW" }));
-                    }
-                    row
-                }).collect();
+                let mut found: Vec<(String, &str)> = crate::info::tables_of(&schema);
+                if !crate::info::is_system(&schema) {
+                    let its = self.engine.catalog.relations(&schema).await?;
+                    found.extend(its.iter().map(|r| (r.name().to_string(), if matches!(r, Relation::Table(_)) { "BASE TABLE" } else { "VIEW" })));
+                }
+                found.retain(|(name, _)| self.rights.sees_table(&Name { schema: schema.clone(), name: name.clone() }));
+                let rows = found.iter().map(|(name, kind)| if *full { vec![text(name), text(kind)] } else { vec![text(name)] }).collect();
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
             Show::Columns { full, table, filter, .. } => {
@@ -295,7 +294,9 @@ impl Session {
             (None, Some(d)) => d.clone(),
             (None, None) => return Err(Error::new(1046, "No database selected")),
         };
-        self.engine.catalog.schema(&name).await?.ok_or_else(|| unknown_database(&name))?;
+        if !crate::info::is_system(&name) {
+            self.engine.catalog.schema(&name).await?.ok_or_else(|| unknown_database(&name))?;
+        }
         Ok(name)
     }
 

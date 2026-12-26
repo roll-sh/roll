@@ -440,7 +440,7 @@ pub fn full() -> Grants {
         "ALLOW_NONEXISTENT_DEFINER", "APPLICATION_PASSWORD_ADMIN", "CONNECTION_ADMIN", "FLUSH_OPTIMIZER_COSTS", "FLUSH_PRIVILEGES", "FLUSH_STATUS",
         "FLUSH_TABLES", "FLUSH_USER_RESOURCES", "OPTIMIZE_LOCAL_TABLE", "ROLE_ADMIN", "SESSION_VARIABLES_ADMIN", "SET_ANY_DEFINER", "SHOW_ROUTINE", "XA_RECOVER_ADMIN",
     ];
-    let global = P::GLOBAL - P::FILE - P::SHUTDOWN - P::SUPER - P::REPLICATION - P::CREATE_TABLESPACE | P::GRANT;
+    let global = (P::GLOBAL - P::FILE - P::SHUTDOWN - P::SUPER - P::REPLICATION - P::CREATE_TABLESPACE) | P::GRANT;
     Grants { global, dynamic: THEIRS.iter().map(|d| (d.to_string(), true)).collect(), ..Grants::default() }
 }
 
@@ -670,8 +670,8 @@ mod tests {
 
     #[test]
     fn of_the_patterns_that_fit_a_schema_the_first_counts() {
-        let mut g = Grants::default();
-        g.schemas = [("a%", P::INSERT), ("app", P::SELECT), ("app\\_x", P::DELETE)].map(|(s, p)| (s.to_string(), p)).into();
+        let schemas = [("a%", P::INSERT), ("app", P::SELECT), ("app\\_x", P::DELETE)].map(|(s, p)| (s.to_string(), p)).into();
+        let g = Grants { schemas, ..Grants::default() };
         assert_eq!(g.schema("app", false), P::SELECT);
         assert_eq!(g.schema("abc", false), P::INSERT);
         assert_eq!(g.schema("app_x", false), P::INSERT, "the wildcard comes first in a%");

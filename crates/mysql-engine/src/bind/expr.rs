@@ -50,6 +50,7 @@ impl Binder<'_> {
                 let mut ty = self.settings.user_vars.get(&name).map_or(Type::varchar(65_532, Collation::BINARY), |(_, t)| t.clone());
                 match ty.kind {
                     Kind::BigInt => ty.length = 21,
+                    Kind::Decimal => ty = Type::decimal(65, 30),
                     Kind::LongText => ty.length = 50_331_645,
                     _ => {}
                 }
@@ -116,7 +117,7 @@ impl Binder<'_> {
             }
             A::InList { expr, list, not } => {
                 let found = if let A::Row(_) = expr.kind {
-                    let pairs = list.iter().map(|r| self.compare(Compare::Eq, expr, r)).collect::<Bound<Vec<_>>>()?;
+                    let pairs = list.iter().map(|r| self.compare_in(Compare::Eq, expr, r, true)).collect::<Bound<Vec<_>>>()?;
                     if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
                 } else {
                     let (a, list) = (self.expr(expr)?, self.exprs(list)?);
@@ -414,6 +415,10 @@ impl Binder<'_> {
 
     /// `a op b`, where both may be rows.
     fn compare(&mut self, op: Compare, a: &ast::Expr, b: &ast::Expr) -> Bound<Expr> {
+        self.compare_in(op, a, b, false)
+    }
+
+    fn compare_in(&mut self, op: Compare, a: &ast::Expr, b: &ast::Expr, listed: bool) -> Bound<Expr> {
         use ast::ExprKind as A;
         match (&a.kind, &b.kind) {
             (A::Row(l), A::Row(r)) => {
@@ -421,7 +426,7 @@ impl Binder<'_> {
                     return Err(Error::new(1241, format!("Operand should contain {} column(s)", l.len())).into());
                 }
                 let pairs = l.iter().zip(r).map(|(x, y)| Ok((self.expr(x)?, self.expr(y)?))).collect::<Bound<Vec<_>>>()?;
-                Ok(self.types.compare_rows(op, pairs)?)
+                Ok(self.types.compare_rows(op, pairs, listed)?)
             }
             // A row beside a subquery of one row: `= ANY` says the same but for two rows (1242).
             (A::Row(l), _) | (_, A::Row(l)) if !matches!((&a.kind, &b.kind), (A::Subquery(_), _) | (_, A::Subquery(_))) => {

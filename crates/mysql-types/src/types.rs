@@ -164,6 +164,11 @@ impl Type {
         self.is_integer() || self.is_real() || self.kind == Kind::Decimal
     }
 
+    /// A BIT that COALESCE, GREATEST or a window hands on is the number, no longer its bytes.
+    pub fn counted(self) -> Type {
+        if self.kind == Kind::Bit { Type { length: self.length, ..Type::int(Kind::Int, true) } } else { self }
+    }
+
     pub fn is_temporal(&self) -> bool {
         matches!(self.kind, Kind::Date | Kind::Time | Kind::DateTime | Kind::Timestamp)
     }
