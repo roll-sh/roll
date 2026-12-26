@@ -782,8 +782,6 @@ pub struct LockCursor {
     want: usize,
     began: bool,
     done: bool,
-    /// A row that wasn't committed when it was come by, and is locked now.
-    waited: Option<Bytes>,
     /// The row given last, and whether its lock is this cursor's.
     current: Option<(Bytes, bool)>,
 }
@@ -793,7 +791,7 @@ impl LockCursor {
         let backward = scan.direction == Direction::Backward;
         let at = if backward { scan.range.to.clone() } else { scan.range.from.clone() };
         let done = scan.range.from >= scan.range.to;
-        Self { tx, scan, at, gap: None, rows: VecDeque::new(), read_at: 0, own_at: 0, want: 1, began: false, done, waited: None, current: None }
+        Self { tx, scan, at, gap: None, rows: VecDeque::new(), read_at: 0, own_at: 0, want: 1, began: false, done, current: None }
     }
 
     pub async fn next(&mut self) -> Result<Option<LockedRow>> {
@@ -877,9 +875,8 @@ impl LockCursor {
         }
         let ask = Ask::Row { key: key.clone(), mode: self.scan.mode, gap: None, write: false, free: None };
         match self.tx.lock(ask, self.scan.on_locked).await? {
-            Got::Lock { new: true } => {
-                if self.tx.newest(&key).await?.is_some() { self.waited = Some(key) } else { self.unlock(&key) }
-            }
+            // (If it is one now, its lock stays whether or not it matches, as InnoDB's does.)
+            Got::Lock { new: true } if self.tx.newest(&key).await?.is_none() => self.unlock(&key),
             Got::Skipped => self.pass(&key),
             _ => {}
         }
@@ -888,7 +885,6 @@ impl LockCursor {
 
     /// The first row at hand is locked. Give it, unless it has changed meanwhile: `None` then.
     async fn give(&mut self, key: Bytes, new: bool) -> Result<Option<LockedRow>> {
-        let new = new || self.waited.take().is_some_and(|w| w == key);
         if self.read_at != self.tx.db.committed() {
             self.look(1).await?;
             if self.rows.front().is_none_or(|r| r.0 != key) {

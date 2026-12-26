@@ -292,7 +292,11 @@ fn check(commits: &[Committed]) -> (Vec<(Version, Map)>, Vec<&'static str>) {
                     && o.locks.iter().any(|(k, at, alone)| c.locks.iter().any(|(mine, mine_at, mine_alone)| k == mine && at < mine_at && mine_at < when && (*alone || *mine_alone)))
             });
             let known = through_locks.map(|o| o.version).max().unwrap_or(0);
-            let since = |v: Version| states.iter().any(|(at, s)| *at >= v && is_state(s));
+            let since = |v: Version| states.iter().rev().take_while(|s| s.0 >= v).any(|(_, s)| is_state(s));
+            if since(known.max(*after)) {
+                continue;
+            }
+            // Only now, as it takes long: what kind of wrong it is.
             if !since(0) {
                 wrong.push("plain reads of one snapshot see no moment there was");
             } else if !since(known) {
@@ -392,6 +396,7 @@ async fn run(seed: u64) -> Vec<&'static str> {
         commits.sort_by_key(|c| c.version);
         assert!(commits.len() > 50, "only {} transactions got through", commits.len());
         let (states, what) = check(&commits);
+        eprintln!("seed {seed}: {} commits, {} truncated", commits.len(), commits.iter().filter(|c| c.dropped.is_some()).count());
         wrong.extend(what);
         let want = &states.last().unwrap().1;
         let dropped: Vec<Span> = commits.iter().filter_map(|c| c.dropped.clone()).collect();
@@ -425,7 +430,10 @@ fn every_answer_fits_the_history() {
                         return;
                     }
                     let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-                    for what in rt.block_on(run(seed)) {
+                    let began = std::time::Instant::now();
+                    let wrong = rt.block_on(run(seed));
+                    eprintln!("seed {seed}: {:.1} s, {} wrong", began.elapsed().as_secs_f64(), wrong.len());
+                    for what in wrong {
                         found.lock().unwrap().entry(what).or_default().push(seed);
                     }
                 }
