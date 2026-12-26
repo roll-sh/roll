@@ -74,6 +74,8 @@ pub(crate) struct Core {
     tasks: Mutex<JoinSet<()>>,
     pub flushing: AtomicBool,
     pub merging: AtomicBool,
+    /// Until when no layers are rewritten because that failed, and how many times in a row it had.
+    pub rest: Mutex<Option<(Instant, u32)>>,
     /// The log or the stack got shorter, or the work on them ended.
     pub relief: Notify,
     /// The close writes the manifest itself, once.
@@ -159,6 +161,7 @@ impl Db {
             tasks: Mutex::new(tasks),
             flushing: false.into(),
             merging: false.into(),
+            rest: Mutex::default(),
             relief: Notify::new(),
             last: false.into(),
             ahead: Arc::new(Semaphore::new(store.ahead_pages / 4)),

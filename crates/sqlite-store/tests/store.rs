@@ -4,7 +4,8 @@
 mod common;
 
 use bytes::Bytes;
-use common::{S3, node};
+use common::{Parts, S3, node};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use sqlite_store::{Db, Error, MAX_PAGES, PAGE, Store, StoreConfig};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -378,4 +379,58 @@ async fn failing_requests_lose_nothing() {
     assert!(db.snapshot().unwrap().read(&all).await.unwrap() == now);
     db.close().await.unwrap();
     assert!(failed > 10, "{failed} refused, {lost} closes failed");
+}
+
+/// A layer over 8 MB is uploaded in parts. However such an upload fails, no page is lost, no manifest names
+/// the layer, it isn't tried again with each commit, and a later merge succeeds under another key.
+#[tokio::test(start_paused = true)]
+async fn uploads_in_parts_that_fail_lose_nothing() {
+    const COUNT: u32 = 3000;
+    // Pages that don't compress: 12 MB.
+    let noise = |round: u64, p: u32| {
+        let mut b = vec![0; PAGE];
+        StdRng::seed_from_u64(round << 32 | u64::from(p)).fill(&mut b[..]);
+        b[0] = 13;
+        Bytes::from(b)
+    };
+    let s3 = S3::new(Duration::ZERO);
+    let cfg = StoreConfig { spill_bytes: 1 << 20, ..Default::default() };
+    let (mut store, mut db) = fresh(&s3, "parts", cfg.clone()).await;
+    for (round, how) in [Parts::PartFails, Parts::CompleteFails, Parts::Ended].into_iter().enumerate() {
+        let round = round as u64;
+        *s3.parts.lock() = how;
+        let (begun, completed) = (s3.begun.lock().len(), s3.completed.load(Relaxed));
+        // Its own layers are smaller; the merge after it makes the large one.
+        commit(&db, (1..=COUNT).map(|p| (p, noise(round, p))), COUNT).await;
+        db.settled().await;
+        assert!(s3.begun.lock().len() > begun, "{how:?}: nothing was uploaded in parts");
+        for i in 0..50 {
+            commit(&db, [(1, noise(round, 1)), (2, noise(100 + i, 2))], COUNT).await;
+            db.settled().await;
+        }
+        assert!(s3.begun.lock().len() - begun <= 3, "{how:?}: {} uploads for 50 commits", s3.begun.lock().len() - begun);
+        assert_eq!(s3.completed.load(Relaxed), completed);
+        // All of it is there, for this node and for one that has only what is stored.
+        let all: Vec<u32> = (1..=COUNT).collect();
+        let right = async |db: &Db| {
+            let images = db.snapshot().unwrap().read(&all).await.unwrap();
+            assert!(all.iter().zip(images).all(|(p, i)| i == if *p == 2 { noise(149, 2) } else { noise(round, *p) }), "{how:?}");
+        };
+        right(&db).await;
+        db.close().await.unwrap();
+        store = node(&s3, "parts", cfg.clone()).await;
+        db = store.open("sqlite/a").await.unwrap();
+        right(&db).await;
+        *s3.parts.lock() = Parts::Stored;
+        commit(&db, [(2, noise(149, 2))], COUNT).await;
+        db.settled().await;
+        assert!(s3.completed.load(Relaxed) > completed, "{how:?}: a later merge succeeds");
+        right(&db).await;
+    }
+    let mut keys = s3.begun.lock().clone();
+    let n = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), n, "a key was used twice");
+    drop(store);
 }
