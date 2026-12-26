@@ -26,7 +26,7 @@ impl Container {
         let name = format!("roll-psync-{}-{}-{n}", std::process::id(), redis_engine::util::now_us() % 1_000_000);
         let image = std::env::var("ROLL_COMPAT_IMAGE").unwrap_or_else(|_| "valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c".into());
         let out = Command::new("docker")
-            .args(["run", "-d", "--rm", "--name", &name, "-p", "127.0.0.1::6379", &image, "valkey-server", "--save", "", "--repl-diskless-sync-delay", "0"])
+            .args(["run", "-d", "--rm", "--name", &name, "-p", "127.0.0.1::6379", "--add-host", "host.docker.internal:host-gateway", &image, "valkey-server", "--save", "", "--repl-diskless-sync-delay", "0"])
             .output()
             .ok()?;
         if !out.status.success() {

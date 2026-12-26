@@ -376,7 +376,7 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
       case "server": {
         const { server, url } = does;
         // A vendor that takes no app of roll's own wants one registered there first; an address says nothing about how to sign in.
-        if (!server || server.client !== "auto") return lands.sheet({ server: server ? { known: server.id } : { url, name: serverName(url!) } }, spot());
+        if (!server || server.client !== "auto") return lands.sheet({ server: server ? { known: server.id } : url ? { url, name: serverName(url) } : {} }, spot());
         const where = spot();
         return void run(of, async () => lands.server(await gatewayApi.register({ name: server.id, url: server.url, auth: server.auth, project: project.id }), where));
       }

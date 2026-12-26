@@ -15,7 +15,7 @@ it.each([
   [new ApiError("502 Bad Gateway", 502), { says: or, exact: "502 Bad Gateway" }],
   [new ApiError("internal error (ref k3v9)", 500), { says: or, exact: "500 internal error (ref k3v9)" }],
   [new ApiError("<html><body>nginx</body></html>", 400), { says: or, exact: "400 <html><body>nginx</body></html>" }],
-  [new TypeError("Cannot read properties of undefined"), { says: or, exact: "Cannot read properties of undefined" }],
+  [new TypeError("Cannot read properties of undefined"), { says: or }],
   [new ApiError("forbidden", 403, "forbidden"), { says: "Your role here doesn't allow that.", exact: "403 forbidden" }],
   // No sign-in out of an address, folded or not.
   [new Error("roll couldn't get it.", { cause: "fetching https://ana:hunter2@git.example.com/a/b: HTTP 404" }), { says: "roll couldn't get it.", exact: "fetching https://git.example.com/a/b: HTTP 404" }],

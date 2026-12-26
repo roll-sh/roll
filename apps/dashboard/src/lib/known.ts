@@ -114,12 +114,12 @@ export async function saving<T>(path: string, run: () => Promise<T>): Promise<T>
 }
 /** What's known of it already. Asks nothing. */
 export const knownNow = <T>(path: string) => entries.get(path)?.value as T | undefined;
-/** What a change just made: shown at once, and heard again after. */
-export function setKnown<T>(path: string, change: (was: T) => T) {
+/** What a change just made: shown at once, and heard again after. `part`: the change doesn't know all of it, so whoever looks next asks at once. */
+export function setKnown<T>(path: string, change: (was: T) => T, part = false) {
   const e = entries.get(path);
   if (e?.value === undefined) return;
   changed(path);
-  put(path, { value: change(e.value as T), error: e.error, at: e.at });
+  put(path, { value: change(e.value as T), error: e.error, at: part ? 0 : e.at });
 }
 
 type Ask<T> = {

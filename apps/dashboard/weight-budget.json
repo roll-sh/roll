@@ -7,6 +7,10 @@
     "kib": 903,
     "why": "the dashboard's first page: 895 KiB on 2026-12-26 in 13 files (chunks.ts); 982 in 144 before"
   },
+  "home-opened": {
+    "kib": 1377,
+    "why": "Home with the panels it opens by itself and the code of a project's page: 1369 KiB on 2026-12-26 in 31 files, 485 compressed; 1244 in 29 without the project's, 438 compressed"
+  },
   "repo": {
     "kib": 578,
     "why": "a repository's page, public: 570 KiB on 2026-12-26 in 10 files (chunks.ts); 601 in 93 before"

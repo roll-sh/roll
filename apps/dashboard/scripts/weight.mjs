@@ -14,20 +14,24 @@ if (!process.argv.includes("--no-build")) execFileSync(join(root, "node_modules/
 
 const manifest = JSON.parse(readFileSync(join(client, ".vite/manifest.json"), "utf8"));
 const budget = JSON.parse(readFileSync(join(root, "weight-budget.json"), "utf8"));
-/** The chunks a first load fetches: the entry's static imports, and a route's split component's. */
-function closure(match) {
+/** The chunks a first load fetches: the entry's static imports, a route's split component's, and those of `more` files. */
+function closure(match, more = []) {
   const seen = new Set();
   const walk = (k) => {
     if (seen.has(k)) return;
     seen.add(k);
     for (const i of manifest[k].imports ?? []) walk(i);
   };
-  for (const [k, v] of Object.entries(manifest)) if (v.isEntry || (match && match.test(k))) walk(k);
+  for (const [k, v] of Object.entries(manifest)) if (v.isEntry || (match && match.test(k)) || more.includes(v.file)) walk(k);
   return [...seen].map((k) => ({ file: manifest[k].file, bytes: statSync(join(client, manifest[k].file)).size }));
 }
+const HOME = /^src\/routes\/dashboard\/index\.tsx\?tsr-split=component$/;
 const loads = {
   entry: closure(null),
-  home: closure(/^src\/routes\/dashboard\/index\.tsx\?tsr-split=component$/),
+  home: closure(HOME),
+  // And what Home opens by itself right after (chunks.ts, `HOME_OPENS`), then the page of a project, which it loads
+  // before one is opened (home-panels.tsx): moving something there makes no visit lighter.
+  "home-opened": closure(/^src\/routes\/dashboard\/(index|projects\/\$id)\.tsx\?tsr-split=component$/, JSON.parse(readFileSync(join(client, ".vite/home.json"), "utf8"))),
   // A change's page: what reviewers open most, and public.
   // A repository's page: public, what someone outside the team sees first.
   repo: closure(/^src\/routes\/\$owner\/\$repo\/index\.tsx\?tsr-split=component$/),

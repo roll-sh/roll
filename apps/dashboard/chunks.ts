@@ -255,6 +255,25 @@ export function styleOrder(): Plugin {
   };
 }
 
+/** What Home opens by itself right after its first view: its panels, the sidebar's bots and what waits for somebody. */
+const HOME_OPENS = ["components/workspace/home-numbers.tsx", "components/workspace/home-panels.tsx", "components/workspace/recently-deleted.tsx", "components/bots/teammate-host.tsx", "lib/bots-api.ts", "lib/code-api.ts"];
+
+/** Says which files hold those, for scripts/weight.mjs: the manifest names a shared file only after itself. */
+export function homeFiles(): Plugin {
+  return {
+    name: "roll:home-files",
+    applyToEnvironment: (environment) => environment.name === "client" && !!environment.config.build.manifest,
+    generateBundle(_, bundle) {
+      const chunks = Object.values(bundle).flatMap((c) => (c.type === "chunk" ? [c] : []));
+      const files = HOME_OPENS.map((path) => {
+        const file = chunks.find((c) => Object.keys(c.modules).some((id) => id.endsWith(`/src/${path}`)))?.fileName;
+        return file ?? this.error(`Home opens ${path} by itself, which is in no file now: say in chunks.ts (HOME_OPENS) what it opens.`);
+      });
+      this.emitFile({ type: "asset", fileName: ".vite/home.json", source: JSON.stringify(files) });
+    },
+  };
+}
+
 /** Every module in the order it first runs: what the entries import, then what's loaded later. */
 function running(entries: string[], get: Get): Set<string> {
   const seen = new Set<string>();

@@ -99,3 +99,17 @@ it("shows a change until the server knows it, whatever is heard in the meantime"
   await act(() => result.current.again());
   expect(result.current.value).toBe("big, saved");
 });
+
+it("asks again at once for what a change didn't know all of", async () => {
+  const read = vi.fn(async () => ["linear, signed in"]);
+  const open = () => renderHook(() => useKnown<string[]>("/v1/servers", { every: 15_000, read }));
+  const canvas = open();
+  await settle();
+  canvas.unmount();
+  setKnown<string[]>("/v1/servers", (all) => [...all, "tools"], true);
+  read.mockResolvedValue(["linear, signed in", "tools, not signed in"]);
+  const page = open();
+  expect(page.result.current.value).toEqual(["linear, signed in", "tools"]);
+  await settle();
+  expect(page.result.current.value).toEqual(["linear, signed in", "tools, not signed in"]);
+});

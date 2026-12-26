@@ -1,4 +1,5 @@
 import { createElement, lazy, useEffect, type ComponentType } from "react";
+import { savesData } from "@/lib/early";
 
 /**
  * A tab loaded when it opens or once the page is idle (`useWarm`), so a page's first load carries
@@ -31,11 +32,11 @@ export function onDemand<P extends object>(load: () => Promise<ComponentType<P>>
 /**
  * Load `views`' code a few seconds after `when` turns true (the page has its data) and once the
  * browser is idle, as the agents canvas is: the page's own first load never shares the network
- * with it, and opening a tab later is instant.
+ * with it, and opening a tab later is instant. Not while the browser saves data: they load when they open.
  */
 export function useWarm(views: readonly { warm: () => void }[], when: boolean) {
   useEffect(() => {
-    if (!when) return;
+    if (!when || savesData()) return;
     const warm = () => views.forEach((v) => v.warm());
     let idle = 0;
     const t = setTimeout(() => {

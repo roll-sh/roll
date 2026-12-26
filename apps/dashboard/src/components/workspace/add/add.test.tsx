@@ -315,6 +315,20 @@ describe("adding to a project", () => {
     expect(screen.getByText("Only an admin of shop can add apps.")).toBeTruthy();
   });
 
+  it("takes any MCP server, by its address or in its form, and not only those roll knows", async () => {
+    const mcp = () => open({ kinds: ["redis", "repo", "mcp_upstream"], adding: { scope: "mcp" } });
+    const { to } = mcp();
+    fireEvent.click(screen.getByRole("button", { name: /Another MCP server/ }));
+    await waitFor(() => expect(to.sheet).toHaveBeenCalledWith({ server: {} }, { x: 10, y: 20 }));
+    cleanup();
+    const again = mcp();
+    type(again.box, "tools.acme.com:84433");
+    expect(screen.getByRole("button", { name: /Another MCP server/ })).toBeTruthy();
+    type(again.box, "tools.acme.com:8443/mcp");
+    await enter(again.box);
+    await waitFor(() => expect(again.to.sheet).toHaveBeenCalledWith({ server: { url: "https://tools.acme.com:8443/mcp", name: "tools" } }, { x: 10, y: 20 }));
+  });
+
   it("offers nothing that needs an app where none run, and a repository is a card", async () => {
     const add = vi.spyOn(projectRepos, "addRepo").mockImplementation(async (_, pick) => (pick.type === "existing" ? pick.repo : ({ full_name: "acme/new" } as Repo)));
     const { to, box } = open({ kinds: ["redis", "repo"] });

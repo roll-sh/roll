@@ -13,7 +13,7 @@ import { operatorHeaders } from "./code-token";
 import { inWords } from "./error-text";
 import { forgetAsks } from "./html-asks";
 import { inTime, listed, NoAnswer } from "./in-time";
-import { ApiError, apiUrl, ROLL_API } from "./roll-api";
+import { ApiError, apiUrl, ROLL_API, Unreachable } from "./roll-api";
 import { monthIn } from "./spend-days";
 import { streamSse } from "./sse";
 import { LIVE_FEED, workspaceApi, type LiveEvent, type PlacedResource, type ResourceKind, type SpendDays, type WorkspaceIcon, type WorkspaceProject } from "./workspace-api";
@@ -863,7 +863,9 @@ export const workspace = {
           workspace.unstage(projectId, s.id);
           if (link) await servicesApi.link(link.service, link.kind, ref, undefined, undefined, link.access).catch((e: unknown) => unlinked.push(`${name} was made, but not linked: ${inWords(errorText(e))}`));
         } catch (e) {
-          workspace.updateStaged(projectId, s.id, { phase: "failed", error: errorText(e), ...(e instanceof PlaceError ? { ref: e.ref } : {}) });
+          // A mistake in this page's own code has no words for a person: the card says only that it failed.
+          const own = e instanceof TypeError && !(e instanceof Unreachable);
+          workspace.updateStaged(projectId, s.id, { phase: "failed", error: own ? "" : errorText(e), ...(e instanceof PlaceError ? { ref: e.ref } : {}) });
         }
       }),
     );

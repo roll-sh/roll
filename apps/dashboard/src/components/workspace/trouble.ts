@@ -23,5 +23,7 @@ export function trouble(e: unknown, or: string): Trouble {
   if (status !== 500 && !machine.test(raw) && (!(e instanceof TypeError) || e instanceof Unreachable)) return { says: sentence(raw) };
   const is = (at: number, ...codes: string[]) => status === at || codes.includes(code ?? raw) || raw.startsWith(`${at}`);
   const says = is(401, "unauthorized") ? "You're signed out here. Sign in again." : is(403, "forbidden") ? "Your role here doesn't allow that." : is(429, "too_many_requests") ? "That was too much at once. Wait a moment, then try again." : or;
+  // A mistake in this page's own code: its words help nobody who reads them here.
+  if (e instanceof TypeError && !(e instanceof Unreachable)) return { says };
   return { says, exact: (status && !raw.startsWith(`${status}`) ? `${status} ${raw}` : raw).slice(0, 600) || undefined };
 }
