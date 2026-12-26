@@ -549,7 +549,7 @@ fn check(commits: &[Done], ended: &[Done]) -> (Vec<(Version, Map)>, Vec<&'static
             wrote.insert(k, c.version);
             match v {
                 Some(v) => {
-                    values.insert((k, v));
+                    values.insert((&k[..], &v[..]));
                     next.insert(k.clone(), v.clone())
                 }
                 None => next.remove(k),
