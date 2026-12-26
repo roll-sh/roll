@@ -26,8 +26,21 @@ pub use expr::{binary, call};
 
 type Res<T> = Result<T, ParseError>;
 
-/// Tokens parsed between two questions whether there is room for more.
-const STEP: usize = 256;
+/// Bytes that a statement's tree grows by, about, between two questions whether there is room for more.
+const STEP: usize = 32 << 10;
+
+/// The memory a token becomes a part of, about (tests/memory.rs).
+fn weight(t: Token) -> usize {
+    match t.kind {
+        Tok::LParen | Tok::RParen | Tok::Comma | Tok::Dot | Tok::Semicolon | Tok::End | Tok::Bad => 8,
+        Tok::Int | Tok::Param | Tok::Kw(Kw::NULL) => 150,
+        Tok::Decimal | Tok::Float | Tok::String | Tok::NString | Tok::Hex | Tok::Bit => 150 + t.end - t.start,
+        Tok::Word | Tok::Quoted | Tok::Func | Tok::UserVar | Tok::SystemVar => 400 + t.end - t.start,
+        Tok::Kw(Kw::SELECT) => 1800,
+        Tok::Kw(_) | Tok::Hint => 300,
+        _ => 100,
+    }
+}
 
 pub struct Parser<'a> {
     sql: &'a [u8],
@@ -52,13 +65,13 @@ pub struct Parser<'a> {
     into: Option<SelectInto>,
     /// How long the first of a string literal's pieces is: what a column made of it is called.
     first_piece: usize,
-    /// Tokens until `room` is asked for [`STEP`] more, and whether it had none.
-    left: usize,
+    /// What the tokens since `room` was asked take, and whether it had none.
+    weight: usize,
     room: Room<'a>,
     refused: bool,
 }
 
-/// Asked whether so many tokens more may be parsed.
+/// Asked whether so many bytes more may be made of the text.
 pub type Room<'a> = Option<&'a mut (dyn FnMut(usize) -> bool + 'a)>;
 
 pub fn parse<'a>(sql: &'a [u8], mode: &Mode, room: Room<'a>) -> Res<Parsed> {
@@ -81,7 +94,7 @@ pub fn parse<'a>(sql: &'a [u8], mode: &Mode, room: Room<'a>) -> Res<Parsed> {
         program: None,
         into: None,
         first_piece: 0,
-        left: STEP,
+        weight: 0,
         room,
         refused: false,
     };
@@ -116,8 +129,8 @@ impl<'a> Parser<'a> {
         let next = self.ahead.pop_front().unwrap_or_else(|| self.lexer.next());
         let was = std::mem::replace(&mut self.tok, next);
         self.last_end = was.end;
-        self.left -= 1;
-        if self.left == 0 {
+        self.weight += weight(was);
+        if self.weight >= STEP {
             self.step();
         }
         was
@@ -126,8 +139,8 @@ impl<'a> Parser<'a> {
     /// Without room for more the text ends here, and with it whatever is being parsed.
     #[cold]
     fn step(&mut self) {
-        self.left = STEP;
-        if self.refused || self.room.as_mut().is_some_and(|room| !room(STEP)) {
+        let more = std::mem::take(&mut self.weight);
+        if self.refused || self.room.as_mut().is_some_and(|room| !room(more)) {
             self.refused = true;
             self.lexer = Lexer::new(&[], self.mode);
             self.ahead.clear();

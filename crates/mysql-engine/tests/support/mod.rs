@@ -21,19 +21,21 @@ const TENANT: &str = "mysql/my-test";
 
 impl Server {
     pub async fn start() -> Server {
-        Server::with(WorkOptions::default()).await
+        Server::with(|_| {}).await
     }
 
     /// With so much to work in. The files go where the store's are.
-    pub async fn with(options: WorkOptions) -> Server {
+    pub async fn with(options: impl FnOnce(&mut WorkOptions)) -> Server {
         Server::on(options, StoreOptions::default()).await
     }
 
-    pub async fn on(options: WorkOptions, store: StoreOptions) -> Server {
+    pub async fn on(options: impl FnOnce(&mut WorkOptions), store: StoreOptions) -> Server {
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let spill = dir.path().join("spill");
         std::fs::create_dir(&spill).unwrap();
-        let work = Work::new(WorkOptions { dir: Some(spill), ..options });
+        let mut o = WorkOptions::new(spill);
+        options(&mut o);
+        let work = Work::new(o).unwrap();
         let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();
         // Nothing is gained here by letting commits wait for each other.
         let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();

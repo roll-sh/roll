@@ -73,7 +73,7 @@ fn keep_alive(tcp: &TcpStream) {
 
 /// An upgraded connection with [`keep_alive`]: its socket is taken back out of the HTTP server, of
 /// either kind of listener. `false`: it is of neither, and goes unwatched.
-fn watched(up: Upgraded) -> (Io, bool) {
+fn watched(up: Upgraded) -> (Box<dyn Io>, bool) {
     use hyper_util::server::conn::auto::upgrade::downcast;
     let up = match downcast::<TokioIo<SkipHeader<TcpStream>>>(up) {
         Ok(parts) => {

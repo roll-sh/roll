@@ -152,7 +152,7 @@ async fn real(cfg: Config) -> std::net::SocketAddr {
     let log = tenant_log::Log::start("node", bucket, Default::default()).await.unwrap();
     let store = kv_store::Store::new(log, Default::default()).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
-    let node = Node::new(cfg, Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(Default::default()) });
+    let node = Node::new(cfg, Arc::new(Users::default()), Mysql { store, work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.serve_listener(listener, None));
@@ -401,5 +401,43 @@ fn rows_nobody_reads_are_counted() {
             refused += (rows.last().unwrap()[0] == 0xff && error(rows.last().unwrap()).0 == 1041) as usize;
         }
         assert!((6..12).contains(&refused), "{refused} refused");
+    });
+}
+
+/// What a statement of a long text takes while it runs is about what is counted for it.
+#[test]
+fn a_statement_takes_about_what_is_counted() {
+    alone(async {
+        let memory = Budget::new(bytes(1 << 30));
+        let addr = real(Config { memory: memory.clone(), sleep_after: Duration::from_secs(60), ..quick() }).await;
+        let mut c = Client::connect(addr, "app.my-1").await;
+        c.query("CREATE DATABASE d").await.unwrap();
+        c.query("CREATE TABLE d.t (a INT PRIMARY KEY, b INT, s VARCHAR(100))").await.unwrap();
+        let rows = |n: usize, row: &dyn Fn(usize) -> String| format!("INSERT INTO d.t VALUES {}", (0..n).map(row).collect::<Vec<_>>().join(","));
+        for (what, sql) in [
+            ("small rows", rows(30_000, &|i| format!("({i},1,'')"))),
+            ("rows of 100", rows(8_000, &|i| format!("({},1,'{}')", 100_000 + i, "x".repeat(80)))),
+            ("IN", format!("SELECT COUNT(*) FROM d.t WHERE b IN ({})", (0..50_000).map(|i| i.to_string()).collect::<Vec<_>>().join(","))),
+            ("OR", format!("SELECT COUNT(*) FROM d.t WHERE b = 0{}", " OR b = 1".repeat(5_000))),
+            ("columns", format!("SELECT 1{}", ", 1 + 1".repeat(4_000))),
+        ] {
+            let (before, held) = (LIVE.load(SeqCst), memory.held());
+            PEAK.store(before, SeqCst);
+            let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (watching, of) = (most.clone(), memory.clone());
+            let watch = std::thread::spawn(move || {
+                while Arc::strong_count(&watching) > 1 {
+                    watching.fetch_max(of.held(), SeqCst);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            });
+            c.query(&sql).await.unwrap();
+            let peak = (PEAK.load(SeqCst) - before) as usize;
+            let counted = most.load(SeqCst) - held;
+            drop(most);
+            watch.join().unwrap();
+            println!("{what}: a text of {} KB takes {} KB at most, counted {} KB", sql.len() >> 10, peak >> 10, counted >> 10);
+            assert!(peak < 3 * counted, "{what}");
+        }
     });
 }

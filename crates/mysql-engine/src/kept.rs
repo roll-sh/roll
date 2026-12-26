@@ -2,7 +2,7 @@
 //! may hold together. What a statement can make as large as it likes (variables, prepared statements,
 //! names of locks, savepoints) has to find room before it is kept; the rest is counted afterwards.
 
-use budget::{Full, Hold};
+use budget::{Full, Hold, Who};
 use mysql_types::{Error, Result, Type, Value};
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub trait Room: Send + Sync {
     /// Nothing yet, to be grown.
     fn hold(&self) -> Hold;
+    fn who(&self) -> Who;
 }
 
 /// What an entry of a map or a list takes beside its text, about.
@@ -100,16 +101,37 @@ fn size(name: &str, v: &Value) -> usize {
     name.len() + v.heap_size() + ENTRY
 }
 
+/// A statement takes so many times what its tree does: there are a plan and rows made of it.
+/// (tests/memory.rs of mysql-server measures it.)
+const WITH_PLAN: usize = 2;
+/// A longer text counts itself too: the statement at work has a copy.
+const LONG: usize = 64 << 10;
+
+/// Parse the first statement of `sql`, what becomes of it counted in `tree` for as long as the statement
+/// runs.
+pub fn parse(sql: &[u8], mode: &mysql_parser::Mode, tree: &mut Kept) -> std::result::Result<mysql_parser::Parsed, mysql_parser::ParseError> {
+    tree.is(0);
+    let parsed = mysql_parser::parse_within(sql, mode, &mut |n| tree.set(tree.bytes() + n * WITH_PLAN).is_ok())?;
+    let text = parsed.statement.span.of(sql).len();
+    if text > LONG {
+        tree.set(tree.bytes() + text).map_err(|e| mysql_parser::ParseError { code: e.code, sqlstate: "HY000", message: e.message })?;
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use budget::{Budget, Share, Who};
+    use budget::{Budget, Share};
 
     struct Of(Arc<Budget>);
 
     impl Room for Of {
         fn hold(&self) -> Hold {
-            self.0.nothing(&Who::new("a", "a"))
+            self.0.nothing(&self.who())
+        }
+        fn who(&self) -> Who {
+            Who::new("a", "a")
         }
     }
 

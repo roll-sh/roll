@@ -252,6 +252,11 @@ pub struct Hold {
 }
 
 impl Hold {
+    /// Less than a quarter of what one database may have is left for this one.
+    pub fn is_short(&self) -> bool {
+        self.budget.left(&self.who) < self.budget.share.database / 4
+    }
+
     pub fn size(&self) -> usize {
         self.n + self.and.as_ref().map_or(0, |a| a.size())
     }

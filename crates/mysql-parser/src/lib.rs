@@ -76,8 +76,8 @@ pub fn parse(sql: &[u8], mode: &Mode) -> Result<Parsed, ParseError> {
     parser::parse(sql, mode, None)
 }
 
-/// [`parse`], asking `room` for every 256 tokens after the first whether there is memory for what they
-/// become: some hundred bytes each, where one in the text may be a single letter. 1041 if there isn't.
+/// [`parse`], asking `room` every 32 KB that the statement's tree grows by, about, whether there is
+/// memory for so many bytes: one letter of the text may become hundreds. 1041 if there isn't.
 pub fn parse_within(sql: &[u8], mode: &Mode, room: &mut dyn FnMut(usize) -> bool) -> Result<Parsed, ParseError> {
     parser::parse(sql, mode, Some(room))
 }

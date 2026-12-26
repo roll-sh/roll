@@ -73,6 +73,10 @@ impl Room for Others {
     fn hold(&self) -> budget::Hold {
         self.0.hold()
     }
+
+    fn who(&self) -> budget::Who {
+        self.0.who()
+    }
 }
 
 /// A session's state: what the process list shows of it, with its length in front, and the rest, which

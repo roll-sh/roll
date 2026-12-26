@@ -353,7 +353,7 @@ impl Session {
             What::Close(c) => {
                 let closed = self.cursor(*c).take().ok_or_else(not_open)?;
                 let frame = &mut self.programs.call().frame;
-                frame.bytes = frame.bytes.saturating_sub(closed.bytes);
+                frame.give(closed.bytes);
             }
             What::NoCase => return Err(Error::new(1339, "Case not found for CASE statement")),
             What::HandlerEnd => {
