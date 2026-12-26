@@ -1,6 +1,7 @@
 -- Tables that two concurrent transactions' DDL damaged before `txn/catmerge.rs` merged a table's
 -- changes by what they are: run it in each database, as a superuser. It only reads (every row of every
--- table, several times). No rows and no warnings: nothing found.
+-- table, several times). No rows and no warnings: nothing found, in what it looks at (the end of
+-- this comment says what it doesn't).
 --
 --   twice      a column is there twice: both transactions changed it. The later one is the extra: the
 --              rows hold nothing in it but what was written since.
@@ -34,14 +35,6 @@
 --              SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT col FROM t WHERE col IS NOT NULL.
 --              Or CREATE INDEX CONCURRENTLY or REINDEX CONCURRENTLY built it, before cand/a371-7, while others wrote the
 --              table: the rows are right then, and REINDEX is all it needs (`missing` and `entries` too).
---
--- NOT LOOKED AT is not the same as not damaged. VACUUM the database first: without it the planner takes another index
--- for many. What an index holds is read of btree indexes only. One the planner still takes another for (two of the same
--- columns, say) is named in a NOTICE with the REINDEX that makes it right, and so is every hash, hnsw and ivfflat index: those can lack rows too if they were built CONCURRENTLY while
--- others wrote the table (before cand/a371-7; hnsw and ivfflat before cand/a371-9), and nothing here can tell. GIN, GiST,
--- SP-GiST and BRIN indexes aren't looked at either, and needn't be: their scans read the table's rows. Nor are the
--- indexes of temporary and of TOAST tables.
---
 --   outside    rows in a partition that its bounds don't let in: written by one that didn't know them.
 --   orphans    rows whose foreign key refers to no row. (Before cand/a370-5 a DELETE or UPDATE of the
 --              referenced row didn't find them through an index on a char(n) or an ICU collation's text.)
@@ -60,6 +53,13 @@
 --
 -- What leaves no trace: columns of one type that changed places without a NOT NULL of their own, and
 -- values lost to a new column's default or NULL. Compare those with what the application wrote.
+--
+-- NOT LOOKED AT is not the same as not damaged. VACUUM the database first: without it the planner takes another index
+-- for many. What an index holds is read of btree indexes only. One the planner still takes another for (two of the
+-- same columns, say) is named in a NOTICE with the REINDEX that makes it right. So is every hash, hnsw and ivfflat
+-- index: those can lack rows too if they were built CONCURRENTLY while others wrote the table (before cand/a371-7;
+-- hnsw and ivfflat before cand/a371-9), and nothing here can tell. GIN, GiST, SP-GiST and BRIN indexes aren't looked at
+-- either, and needn't be for that: their scans read the table's rows. Nor are the indexes of temporary and of TOAST tables.
 SELECT 'twice' AS found, attrelid::regclass AS table, quote_ident(attname) AS column,
        'positions ' || string_agg(attnum::text, ', ' ORDER BY attnum) AS detail
 FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid
@@ -215,7 +215,7 @@ BEGIN
     BEGIN
       EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO plan;
       IF NOT jsonb_path_exists(plan::jsonb, '$.** ? (@."Index Name" == $ix && @."Index Cond" like_regex " = ")', jsonb_build_object('ix', i.name)) THEN
-        RAISE NOTICE 'entries: % of % not looked at: another index is cheaper for its keys', i.ix, i.t;
+        RAISE NOTICE 'entries: % of % not looked at: another index is cheaper for its keys. REINDEX INDEX %;', i.ix, i.t, i.ix;
         CONTINUE;
       END IF;
       EXECUTE q INTO n;
