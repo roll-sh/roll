@@ -10,4 +10,5 @@ publish.workspace = true
 tenant-log = { path = "../tenant-log" }
 anyhow.workspace = true
 bytes.workspace = true
+thiserror.workspace = true
 tokio.workspace = true

@@ -6187,7 +6187,12 @@ dependencies = [
 name = "mysql-types"
 version = "0.1.0"
 dependencies = [
- "thiserror 2.0.21",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "memchr",
+ "miniz_oxide 0.9.1",
 ]
 
 [[package]]
@@ -11242,9 +11247,26 @@ name = "sqlite-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "base64 0.22.1",
  "bytes",
+ "crc32c",
+ "futures",
+ "libc",
+ "object_store",
+ "parking_lot",
+ "pg-storage",
+ "rand 0.8.8",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tenant-log",
+ "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "xxhash-rust",
+ "zstd 0.14.3",
 ]
 
 [[package]]
