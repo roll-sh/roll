@@ -1,257 +1,92 @@
-//! rv-worker's review: each test says what should hold, and fails where it doesn't. Run with `--test-threads=1`: memory is counted.
+//! rv-worker's second review: each test says what should hold, and fails where it doesn't. (The first review's are in `bounds.rs`.)
 
 mod common;
 
-use sqlite_store::{Store, StoreConfig};
 use sqlite_worker::*;
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 
 test_worker!(worker_main_with(probe));
 
-struct Counting;
-static NOW: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn grew(n: usize) {
-    PEAK.fetch_max(NOW.fetch_add(n, Relaxed) + n, Relaxed);
+/// Code of a tenant's in the worker: it ends its request itself, and says what that cost.
+fn probe(_: &str) -> String {
+    let mut message = vec![6u8, 1, 2, 0, 1, 0, 0, 0];
+    for _ in 0..2 {
+        message.extend([0xff; 9]);
+        message.push(1);
+    }
+    let mut frame = (message.len() as u32).to_le_bytes().to_vec();
+    frame.extend(0u32.to_le_bytes());
+    frame.extend(message);
+    // (The first connection's socket is number 0.)
+    unsafe { libc::write(0, frame.as_ptr() as *const _, frame.len()) };
+    std::thread::sleep(Duration::from_millis(500));
+    String::new()
 }
 
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        grew(l.size());
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        NOW.fetch_sub(l.size(), Relaxed);
-        unsafe { System.dealloc(p, l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        grew(n);
-        NOW.fetch_sub(l.size(), Relaxed);
-        unsafe { System.realloc(p, l, n) }
-    }
-}
+const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 60_000, answer_bytes: 32 << 20, truncate: true };
 
-#[global_allocator]
-static COUNTING: Counting = Counting;
-
-/// Code of a tenant's in the worker.
-fn probe(what: &str) -> String {
-    match what {
-        // `Rows` frames made of empty rows: a byte each on the wire.
-        "flood" => {
-            let fd = 0; // (The nursery's socket was 0, closed after the fork: the first connection's takes its number.)
-            let rows: u32 = 24 << 20;
-            let mut message = vec![5u8];
-            let mut n = rows;
-            while n >= 0x80 {
-                message.push(n as u8 | 0x80);
-                n >>= 7;
-            }
-            message.push(n as u8);
-            message.resize(message.len() + rows as usize, 0);
-            message.push(0);
-            let mut frame = (message.len() as u32).to_le_bytes().to_vec();
-            frame.extend(0u32.to_le_bytes());
-            frame.extend(message);
-            for _ in 0..3 {
-                let mut at = 0;
-                while at < frame.len() {
-                    let n = unsafe { libc::write(fd, frame[at..].as_ptr() as *const _, frame.len() - at) };
-                    if n <= 0 {
-                        return "stopped".into();
-                    }
-                    at += n as usize;
-                }
-            }
-            "sent".into()
-        }
-        "threads" => {
-            let mut n = 0;
-            while n < 3000 && std::thread::Builder::new().stack_size(16 << 10).spawn(|| std::thread::sleep(Duration::from_secs(60))).is_ok() {
-                n += 1;
-            }
-            n.to_string()
-        }
-        _ => String::new(),
-    }
-}
-
-const BOUNDS: Bounds = Bounds { read_only: false, time_ms: 20_000, answer_bytes: 32 << 20, truncate: false };
-
-fn pool(change: impl FnOnce(&mut Config)) -> Arc<Pool> {
+fn pool() -> Arc<Pool> {
     let mut cfg = Config::new(Program::test());
     cfg.warm = Duration::ZERO;
-    change(&mut cfg);
     Pool::new(cfg)
-}
-
-async fn open() -> Arc<Db> {
-    Db::open(&pool(|_| {}), common::database().await).unwrap()
 }
 
 async fn run(c: &mut Conn, sql: &str) -> Result<Answer, Error> {
     c.execute(Statement::new(sql, vec![]), BOUNDS).await
 }
 
-/// One LIKE that compares for minutes, in a single opcode: SQLite asks no progress handler meanwhile.
-const LIKE: &str = "SELECT replace(hex(zeroblob(4000000)), '0', 'a') LIKE '%' || replace(hex(zeroblob(20000)), '0', 'a') || 'b'";
+/// A. A worker has the memory that `Limits` promise it. (Fails on Linux only: gVisor doesn't know RLIMIT_DATA, which the 36 stacks
+/// of 16 MB fill.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_has_the_memory_it_is_promised() {
+    let db = Db::open(&pool(), common::database().await, |_| {}).unwrap();
+    let mut c = db.connect().await.unwrap();
+    let a = run(&mut c, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT sum(length(b)) FROM (SELECT randomblob(1000000) AS b FROM s ORDER BY b)").await;
+    println!("memory: sorting 60 MB of 128: {:?}", a.as_ref().map(|a| a.rows.clone()));
+    assert!(a.is_ok());
+}
 
-/// CPU seconds that the workers took so far.
-fn worker_cpu() -> f64 {
-    let mut ticks = 0u64;
-    for e in std::fs::read_dir("/proc").unwrap().flatten() {
-        let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
-        if !cmd.starts_with(b"roll-sqlite-workers") {
-            continue;
-        }
-        let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
-        let after: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_whitespace().collect();
-        ticks += after.get(11..13).map_or(0, |t| t.iter().map(|t| t.parse::<u64>().unwrap_or(0)).sum());
+/// B. Answers that are too many at once fail alone: a transaction beside them goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_budget_costs_nobody_else_their_transaction() {
+    let db = Db::open(&pool(), common::database().await, |_| {}).unwrap();
+    let mut beside = db.connect().await.unwrap();
+    run(&mut beside, "CREATE TABLE t(n)").await.unwrap();
+    run(&mut beside, "BEGIN IMMEDIATE").await.unwrap();
+    run(&mut beside, "INSERT INTO t VALUES (1)").await.unwrap();
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let db = db.clone();
+        all.spawn(async move {
+            let mut c = db.connect().await.map_err(|e| e.to_string())?;
+            let a = run(&mut c, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 7) SELECT zeroblob(3000000) FROM s").await;
+            a.map(|a| a.rows.len()).map_err(|e| e.to_string())
+        });
     }
-    ticks as f64 / 100.0
-}
-
-/// 1. What a worker says is bounded by the answer's bound, in rolld too.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_worker_cannot_fill_rollds_memory() {
-    let db = open().await;
-    let mut c = db.connect().await.unwrap();
-    run(&mut c, "SELECT 1").await.unwrap();
-    let before = NOW.load(Relaxed);
-    PEAK.store(before, Relaxed);
-    let r = run(&mut c, "SELECT roll_probe('flood')").await;
-    let took = (PEAK.load(Relaxed) - before) >> 20;
-    println!("flood: rolld's side held {took} MB for an answer bounded at 32 MB, {:?}", r.map(|a| a.rows.len()));
-    assert!(took < 200, "{took} MB");
-}
-
-/// 2. Nor the node's threads.
-#[tokio::test]
-async fn a_worker_cannot_have_threads_without_end() {
-    let db = open().await;
-    let a = run(&mut db.connect().await.unwrap(), "SELECT roll_probe('threads')").await.unwrap();
-    println!("threads: {:?}", a.rows[0][0]);
-    let Value::Text(n) = &a.rows[0][0] else { panic!() };
-    assert!(n.parse::<usize>().unwrap() < 500, "{n} threads");
-}
-
-/// 3. A statement whose client left ends when its time is over, at the latest.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_statement_that_was_left_ends() {
-    let db = open().await;
-    let mut stays = db.connect().await.unwrap();
-    run(&mut stays, "SELECT 1").await.unwrap();
-    for _ in 0..3 {
-        let mut c = db.connect().await.unwrap();
-        let left = c.execute(Statement::new(LIKE, vec![]), Bounds { time_ms: 500, ..BOUNDS });
-        assert!(tokio::time::timeout(Duration::from_millis(400), left).await.is_err());
+    let mut said = std::collections::BTreeMap::<String, usize>::new();
+    while let Some(r) = all.join_next().await {
+        *said.entry(format!("{:?}", r.unwrap())).or_default() += 1;
     }
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    let before = worker_cpu();
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let cpu = worker_cpu() - before;
-    println!("left: 6 s after they were left, 3 statements of 500 ms took {cpu:.1} s of CPU in 4 s");
-    run(&mut stays, "SELECT 1").await.unwrap();
-    assert!(cpu < 0.5, "{cpu} s");
+    println!("budget: 16 answers of 28 MB at once: {said:?}");
+    let end = run(&mut beside, "COMMIT").await.map(|_| ()).map_err(|e| e.to_string());
+    println!("budget: the transaction beside them: {end:?}");
+    assert!(end.is_ok());
 }
 
-/// 4. A statement whose time is over is refused, and the database's other connections go on.
+/// C. What a worker says a request cost is bounded by what it can have done.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_count_that_takes_too_long_costs_only_itself() {
-    let bucket = common::new_bucket(Duration::ZERO);
-    let store = common::create(&common::node(&bucket).await, "sqlite/a").await;
-    let pool = pool(|_| {});
-    let db = Db::open(&pool, store).unwrap();
+async fn a_worker_cannot_write_its_own_bill() {
+    let billed = Arc::new(AtomicU64::new(0));
+    let sum = billed.clone();
+    let db = Db::open(&pool(), common::database().await, move |u| {
+        sum.fetch_max(u.rows_read, Relaxed);
+    })
+    .unwrap();
     let mut c = db.connect().await.unwrap();
-    run(&mut c, "CREATE TABLE t(b)").await.unwrap();
-    run(&mut c, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60000) INSERT INTO t SELECT randomblob(1000) FROM s").await.unwrap();
-    c.settle().await.unwrap();
-    drop(c);
-    assert!(db.try_close());
-    db.store().settled().await;
-    db.store().close().await.unwrap();
-    bucket.faults.lock().latency = Duration::from_millis(700);
-    let db = Db::open(&pool, common::node(&bucket).await.open("sqlite/a").await.unwrap()).unwrap();
-    let mut other = db.connect().await.unwrap();
-    run(&mut other, "CREATE TEMP TABLE mine(n)").await.unwrap();
-    let mut c = db.connect().await.unwrap();
-    let start = Instant::now();
-    let r = c.execute(Statement::new("SELECT count(*) FROM t", vec![]), Bounds { time_ms: 300, ..BOUNDS }).await;
-    println!("count: {:?} after {:?}", r.as_ref().map(|a| a.rows.clone()), start.elapsed());
-    let others = run(&mut other, "SELECT * FROM mine").await;
-    println!("count: another connection then: {:?}", others.as_ref().map(|_| ()));
-    assert!(others.is_ok());
-}
-
-/// 5. Many statements in one text end with its time.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_text_of_many_statements_ends_in_time() {
-    let db = open().await;
-    let mut c = db.connect().await.unwrap();
-    for n in [50_000, 100_000, 200_000, 400_000] {
-        let start = Instant::now();
-        c.sequence("SELECT 1;".repeat(n), Bounds { time_ms: 100_000, ..BOUNDS }).await.unwrap();
-        println!("sequence: {n} statements of {} KB took {:?}", n * 9 / 1024, start.elapsed());
-    }
-    let start = Instant::now();
-    let r = c.sequence("SELECT 1;".repeat(400_000), Bounds { time_ms: 300, ..BOUNDS }).await;
-    println!("sequence: with 300 ms: {r:?} after {:?}", start.elapsed());
-    assert!(matches!(&r, Err(Error::Sql(e)) if code_name(e.code) == "SQLITE_INTERRUPT"), "{r:?}");
-}
-
-/// 6. Who may only read never has the write lock.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_reader_never_holds_the_write_lock() {
-    let db = open().await;
-    let mut c = db.connect().await.unwrap();
-    c.sequence("CREATE TABLE t(n); CREATE INDEX i ON t(n); INSERT INTO t VALUES (1), (2), (3);".into(), BOUNDS).await.unwrap();
-    let only = Bounds { read_only: true, ..BOUNDS };
-    let mut reader = db.connect().await.unwrap();
-    for sql in ["BEGIN", "PRAGMA optimize = 0x10002"] {
-        let r = reader.execute(Statement::new(sql, vec![]), only).await;
-        println!("reader: {sql}: {:?}, then {:?}", r.map(|_| ()), reader.state());
-    }
-    let w = run(&mut c, "INSERT INTO t VALUES (4)").await;
-    println!("reader: a writer meanwhile: {:?}", w.as_ref().map(|_| ()).map_err(|e| e.to_string()));
-    assert!(!reader.state().writing && w.is_ok());
-}
-
-/// 7. After a large import the database is what was imported. (Small pages of a transaction's layers stand for 32 MB ones: over 1,024
-/// layers is what a file of 33 GB makes.)
-#[tokio::test(flavor = "multi_thread")]
-async fn a_large_import_is_there() {
-    let bucket = common::new_bucket(Duration::ZERO);
-    let log = tenant_log::Log::start("test", bucket.objects(), common::bucket::quick()).await.unwrap();
-    let store = Store::start(log, StoreConfig { spill_bytes: 2 << 10, ..Default::default() }).unwrap();
-    let db = Db::open(&pool(|_| {}), common::create(&store, "sqlite/a").await).unwrap();
-    let file = {
-        let c = rusqlite::Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE t(b); WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 5600) INSERT INTO t SELECT randomblob(3900) FROM s;").unwrap();
-        c.serialize("main").unwrap().to_vec()
-    };
-    let mut to = db.rewrite().await.unwrap();
-    to.put(file.chunks(PAGE).enumerate().map(|(i, p)| (i as u32 + 1, p.to_vec().into())).collect()).await.unwrap();
-    // (So many more pages that the last layer is written by now, and only merges are left to wait for.)
-    let mut count = file.len() / PAGE;
-    while count % 4 != 0 {
-        count += 1;
-        to.put(vec![(count as u32, vec![0; PAGE].into())]).await.unwrap();
-    }
-    // Merges of that size take minutes.
-    bucket.hold(Some("/o/"));
-    let start = Instant::now();
-    let r = to.finish(count as u32).await;
-    println!("import: finish says {:?} after {:?}", r.as_ref().map_err(|e| e.to_string()), start.elapsed());
-    bucket.hold(None);
-    db.store().settled().await;
-    let mut c = db.connect().await.unwrap();
-    let seen = run(&mut c, "SELECT count(*) FROM sqlite_schema").await.map(|a| a.rows);
-    println!("import: tables seen: {seen:?}; the store has {:?} pages", db.store().snapshot().map(|s| s.pages()));
-    let w = run(&mut c, "CREATE TABLE x(n)").await.map(|_| ()).map_err(|e| e.to_string());
-    println!("import: a write after it: {w:?}");
-    assert!(r.is_ok() && w.is_ok());
+    let r = run(&mut c, "SELECT roll_probe('')").await.map(|_| ()).map_err(|e| e.to_string());
+    let billed = billed.load(Relaxed);
+    println!("bill: {r:?}; {billed} rows read, which sqlite-control counts as {}", billed as i64);
+    assert!(billed < 1 << 40);
 }
