@@ -501,7 +501,7 @@ pub fn cursor_head(baton: Option<&str>) -> Vec<u8> {
 
 fn write_entry(w: &mut W, e: &Entry) {
     match e {
-        Entry::Begin { step, columns } => w.message(1, |w| {
+        Entry::Begin { step, columns, .. } => w.message(1, |w| {
             w.number(1, *step as u64);
             write_columns(w, 2, columns);
         }),
@@ -513,7 +513,7 @@ fn write_entry(w: &mut W, e: &Entry) {
             w.number(1, *step as u64);
             w.message(2, |w| write_error(w, error));
         }),
-        Entry::Row(row) => w.message(4, |w| write_row(w, row)),
+        Entry::Row(row, _) => w.message(4, |w| write_row(w, row)),
         Entry::Error(e) => w.message(5, |w| write_error(w, e)),
     }
 }

@@ -1,9 +1,10 @@
 //! Reading a table by one of its indexes.
 
+use super::work::{Charge, row_size};
 use super::{BATCH, Block, Cx};
 use crate::error::from_store;
 use crate::plan::{self, Access, Scan, Wait};
-use crate::rows::{Entries, Rows};
+use crate::rows::{Entries, Rows, Wanted};
 use bytes::Bytes;
 use kv_store::{Cursor, Direction, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
 use mysql_types::codec::{KeyPart, encode_key};
@@ -12,15 +13,24 @@ use std::collections::VecDeque;
 use std::ops::Bound;
 use std::sync::Arc;
 
+/// Rows looked up at once.
+const BATCH_KEYS: usize = 1024;
+
 pub struct ScanCursor {
     scan: Arc<Scan>,
     rows: Rows,
+    wanted: Wanted,
     base: Row,
     /// What is still to be read, in the order it is given.
     ranges: VecDeque<KeyRange>,
     open: Option<Open>,
     lock: Option<plan::Lock>,
+    /// The rows given last, if they are many bytes.
+    flight: Option<Charge>,
 }
+
+/// A batch of more bytes is counted.
+const LONG: usize = 256 << 10;
 
 enum Open {
     Plain(Cursor),
@@ -35,6 +45,10 @@ impl ScanCursor {
         let mut ranges = Vec::new();
         match &scan.access {
             Access::Full => ranges.push(KeyRange::from(e.span.clone())),
+            Access::Found(search) => {
+                let found = block.search(cx, search, &base).await?;
+                ranges.extend(found.order.iter().map(|k| KeyRange::point(k.to_vec())));
+            }
             Access::Points(points) => {
                 for p in points {
                     let values = block.values(cx, p, &base).await?;
@@ -60,13 +74,15 @@ impl ScanCursor {
             }
         }
         // `IN (1, 1)` and texts that are equal in the collation are one range.
-        ranges.sort_by(|a, b| a.from.cmp(&b.from));
-        ranges.dedup();
+        if !matches!(scan.access, Access::Found(_)) {
+            ranges.sort_by(|a, b| a.from.cmp(&b.from));
+            ranges.dedup();
+        }
         if scan.reverse {
             ranges.reverse();
         }
         let lock = scan.lock.or(cx.lock_reads.then_some(plan::Lock { exclusive: false, wait: Wait::Yes }));
-        Ok(ScanCursor { scan, rows, base, ranges: ranges.into(), open: None, lock })
+        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), open: None, lock, flight: None })
     }
 
     /// The next rows, at least one; `None` at the end.
@@ -90,6 +106,14 @@ impl ScanCursor {
                 Some(Open::Locked(_)) => self.locked(cx, block).await?,
             };
             if !out.is_empty() {
+                // Most are small. One of long rows counts until the next is asked for.
+                let bytes: usize = out.iter().map(|r| row_size(r)).sum();
+                if let Some(c) = &mut self.flight {
+                    c.clear();
+                }
+                if bytes > LONG {
+                    self.flight.get_or_insert_with(|| cx.charge()).add(bytes)?;
+                }
                 return Ok(Some(out));
             }
         }
@@ -113,16 +137,30 @@ impl ScanCursor {
 
     async fn plain(&self, batch: kv_store::Batch, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
         let mut out = Vec::with_capacity(batch.len());
-        let mut found = Vec::new();
-        if self.scan.index != 0 && !self.scan.covering {
-            let keys = batch.iter().map(|(k, v)| self.rows.key_of_entry(k, v).map(Bytes::from)).collect::<Result<Vec<_>>>()?;
-            found = cx.killer.guard(std::pin::pin!(cx.tx.multi_get(&keys))).await?.map_err(from_store)?;
-        }
+        // The snapshot still has the entries of rows this transaction changed itself, beside their new
+        // ones: then an entry counts only when it is the one its row has now.
+        let own = self.scan.index != 0 && cx.tx.has_writes();
+        let through = own || self.scan.index != 0 && !self.scan.covering;
+        let mut found = VecDeque::new();
+        // Rows are fetched by a few megabytes at a time, whatever each of them turns out to have.
+        let mut fetch = 8;
         for n in 0..batch.len() {
             let (key, value) = (batch.key(n), batch.value(n));
+            if through && found.is_empty() {
+                let last = batch.len().min(n + fetch);
+                let mut keys = Vec::with_capacity(last - n);
+                for i in n..last {
+                    keys.push(Bytes::from(self.rows.key_of_entry(batch.key(i), batch.value(i))?));
+                }
+                found = VecDeque::from(cx.killer.guard(std::pin::pin!(cx.tx.multi_get(&keys))).await?.map_err(from_store)?);
+                let bytes: usize = found.iter().flatten().map(|r| r.len() + 64).sum();
+                fetch = (super::BATCH_BYTES / (bytes / found.len() + 1)).clamp(1, (fetch * 8).min(BATCH_KEYS));
+            }
             let mut row = self.base.clone();
-            match found.get(n) {
-                Some(Some(stored)) => self.fill(stored, &mut row)?,
+            match found.pop_front() {
+                Some(Some(stored)) if own && !self.is_entry(&stored, key, value)? => continue,
+                Some(None) if own => continue,
+                Some(Some(stored)) => self.fill(&stored, &mut row)?,
                 // An entry without its row: both are written in one transaction, and read in one snapshot.
                 Some(None) => return Err(Error::new(1712, format!("Index {} is corrupted", self.scan.table.indexes[self.scan.index].name))),
                 None => self.fill_from(key, value, &mut row)?,
@@ -137,11 +175,21 @@ impl ScanCursor {
         Ok(out)
     }
 
+    /// The entry is the row's own.
+    fn is_entry(&self, stored: &Bytes, key: &[u8], value: &[u8]) -> Result<bool> {
+        let mut columns: Vec<usize> = self.rows.indexes[self.scan.index].parts.iter().map(|(at, _)| *at).collect();
+        columns.sort_unstable();
+        let mut row = vec![Value::Null; self.scan.table.columns.len()];
+        self.rows.decode(stored, &columns, &mut row)?;
+        Ok(self.rows.entry(self.scan.index, &row, &self.rows.key_of_entry(key, value)?)?.0 == key)
+    }
+
     /// Rows one at a time: none is locked that nobody asks for.
     async fn locked(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
         let lock = self.lock.expect("a locking scan");
         let mut out = Vec::new();
-        while out.len() < BATCH {
+        let mut bytes = 0;
+        while out.len() < BATCH && bytes < super::BATCH_BYTES {
             let Some(Open::Locked(c)) = &mut self.open else { unreachable!("a locking scan") };
             let Some(entry) = cx.killer.guard(std::pin::pin!(c.next())).await?.map_err(from_store)? else {
                 self.open = None;
@@ -165,6 +213,7 @@ impl ScanCursor {
                 row[slot] = Value::Bytes(row_key);
             }
             if block.all_hold(cx, &self.scan.filter, &row).await? {
+                bytes += super::work::row_size(&row);
                 out.push(row);
             } else if let Some(Open::Locked(c)) = &mut self.open {
                 c.release_current();
@@ -174,13 +223,13 @@ impl ScanCursor {
     }
 
     fn fill(&self, stored: &Bytes, row: &mut Row) -> Result<()> {
-        self.rows.decode(stored, &self.scan.columns, &mut row[self.scan.first_slot..])
+        self.rows.fill(stored, &self.wanted, &mut row[self.scan.first_slot..])
     }
 
     fn fill_from(&self, key: &[u8], value: &Bytes, row: &mut Row) -> Result<()> {
         let own = &mut row[self.scan.first_slot..];
         match self.scan.index {
-            0 => self.rows.decode(value, &self.scan.columns, own),
+            0 => self.rows.fill(value, &self.wanted, own),
             n => self.rows.decode_entry(n, key, value, &self.scan.columns, own),
         }
     }

@@ -3,6 +3,7 @@
 
 use super::Program;
 use super::steps::{self, Place, Steps, What};
+use crate::access::privilege::Privileges;
 use crate::catalog::programs::Kind;
 use crate::catalog::{Made, Param, ParamMode, Relation, Routine, RowEvent, StoredType, Table, Trigger, same_name};
 use crate::ddl;
@@ -29,19 +30,20 @@ fn missing(kind: Kind, n: &Name) -> Error {
 
 impl Session {
     /// What of this session a text's meaning depends on.
-    pub(crate) fn made(&self, definer: Option<&ast::Account>, database: Collation) -> Made {
+    pub(crate) fn made(&mut self, definer: Option<&ast::Account>, database: Collation) -> Result<Made> {
+        let definer = self.rights.definer(definer, &self.accounts)?;
+        if self.accounts.complete && self.accounts.get(&definer).is_none() && definer != self.rights.who {
+            self.warnings.push(Level::Note, 1449, format!("The user specified as a definer ({}) does not exist", definer.quoted()));
+        }
         let text = |name: &str| self.vars.text(name).ok().flatten().unwrap_or_default();
-        Made {
-            definer: match definer {
-                Some(ast::Account::Named { user, host, .. }) => format!("{user}@{}", host.as_deref().unwrap_or("%")),
-                _ => self.env().info.current_user,
-            },
+        Ok(Made {
+            definer: definer.plain(),
             sql_mode: text("sql_mode"),
             client: text("character_set_client"),
             connection: text("collation_connection"),
             database: database.name().into(),
             created: self.env().now_utc,
-        }
+        })
     }
 
     /// The default collation of a schema that is there.
@@ -49,7 +51,7 @@ impl Session {
         Ok(Collation::by_id(self.schema(schema).await?.collation).unwrap_or(Collation::DEFAULT))
     }
 
-    /// 1370 and the like don't stand in anybody's way here: who may write may define.
+    /// What it needs was asked about before; but which table a trigger is on is only found here.
     pub(crate) async fn define_program(&mut self, s: &ast::Statement, text: &[u8]) -> Result<()> {
         // The statement's own text, whose spans are places in the text it came in.
         let part = |span: ast::Span| -> Result<String> {
@@ -117,7 +119,7 @@ impl Session {
         };
         let before = c.time == TriggerTime::Before;
         check_rows(&steps, &old, before, event)?;
-        let made = self.made(c.definer.as_ref(), self.collation_of(&table.schema).await?);
+        let made = self.made(c.definer.as_ref(), self.collation_of(&table.schema).await?)?;
         let trigger = Trigger { name: name.name, before, event, body, made, program: Default::default() };
         let mut new = old.clone();
         let at = match &c.order {
@@ -153,6 +155,7 @@ impl Session {
             return Ok(());
         };
         let table = Name { schema: n.schema.clone(), name: on };
+        self.rights.on_table(&table, Privileges::TRIGGER)?;
         let _table = self.lock_names(std::slice::from_ref(&table)).await?;
         // It may have been renamed or dropped before we had its lock.
         let old = self.base_table(&table).await?;
@@ -195,7 +198,8 @@ impl Session {
             return Ok(());
         }
         let collation = self.collation_of(&n.schema).await?;
-        let typed = |ty: &ast::DataType, name: &str| ddl::data_type(ty, name, collation).map(|(t, own)| StoredType::of(&t, own));
+        let mut env = self.env();
+        let mut typed = |ty: &ast::DataType, name: &str| ddl::data_type(ty, name, collation, &mut env).map(|(t, own)| StoredType::of(&t, own));
         let mut params: Vec<Param> = Vec::with_capacity(c.params.len());
         for p in &c.params {
             let mode = match p.mode {
@@ -209,7 +213,7 @@ impl Session {
         if kind == Kind::Function && mysql_types::func::exists(&n.name) {
             self.warnings.push(Level::Note, 1585, format!("This function '{}' has the same name as a native function", n.name));
         }
-        let made = self.made(c.definer.as_ref(), collation);
+        let made = self.made(c.definer.as_ref(), collation)?;
         let mut r = Routine {
             schema: n.schema, name: n.name, params, params_text, returns, deterministic: false, data: "CONTAINS SQL".into(), invoker: false,
             comment: String::new(), body, altered: made.created, made, program: Default::default(),
@@ -217,7 +221,9 @@ impl Session {
         describe(&mut r, &c.characteristics);
         // What is kept must read as what was written.
         r.compiled()?;
-        self.put_routine(key, Some(&r)).await
+        let n = Name { schema: r.schema.clone(), name: r.name.clone() };
+        self.put_routine(key, Some(&r)).await?;
+        self.routine_made(kind == Kind::Function, &n).await
     }
 
     async fn put_routine(&self, key: Name, r: Option<&Routine>) -> Result<()> {
@@ -247,7 +253,8 @@ impl Session {
             self.warnings.push(Level::Note, e.code, e.message);
             return Ok(());
         }
-        self.put_routine(key, None).await
+        self.put_routine(key, None).await?;
+        self.routine_gone(kind == Kind::Function, &n).await
     }
 }
 

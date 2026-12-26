@@ -20,6 +20,8 @@ use tenant_control::{Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, PRICING, R
 const MAX_QUERY_BYTES: usize = 8 << 20;
 /// A schema's tables.
 const MAX_TABLES: usize = 1000;
+/// What their CREATE statements may take together; those after it are left out.
+const MAX_DDL_BYTES: usize = 8 << 20;
 
 type Me = State<Arc<Mysql>>;
 
@@ -30,13 +32,13 @@ pub fn router(s: Arc<Mysql>) -> Router {
         .route(&format!("{one}/query"), post(query).layer(DefaultBodyLimit::max(MAX_QUERY_BYTES)))
         .route(&format!("{one}/schema"), get(schema))
         .route(&format!("{one}/users/{{user}}"), delete(delete_user))
+        .route(&format!("{one}/users/{{user}}/password"), post(new_password))
         .route_layer(axum::middleware::from_fn_with_state(s.control.clone(), on_owner));
     Router::new()
         .route("/v1/mysql", get(info))
         .route("/v1/mysql/databases", post(create))
         .route(&format!("{one}/branches"), post(branch))
         .route(&format!("{one}/users"), get(users).post(create_user))
-        .route(&format!("{one}/users/{{user}}/password"), post(new_password))
         .merge(owned)
         .with_state(s.clone())
         .merge(routes(s))
@@ -103,7 +105,9 @@ async fn new_password(State(s): Me, Path((id, user)): Path<(String, String)>, ex
     if roll_auth::Grant::on(&ext).is_some() && !reveals {
         return Err(Error::Forbidden(format!("a new password for {user} is a credential: it needs reveal allowed on the database as well as admin")));
     }
-    Ok(Json(s.users.rotate(&id, &user)?))
+    let new = s.users.rotate(&id, &user)?;
+    s.engine.end_user(&id, &user).await;
+    Ok(Json(new))
 }
 
 async fn delete_user(State(s): Me, Path((id, user)): Path<(String, String)>) -> Result<Json<Value>> {
@@ -161,8 +165,14 @@ async fn schema(State(s): Me, Path(id): Path<String>, Params(q): Params<SchemaQu
     let truncated = tables.rows.len() > MAX_TABLES || [&columns, &indexes, &keys].iter().any(|r| r.truncated);
     tables.rows.truncate(MAX_TABLES);
 
-    let mut ddl = Vec::with_capacity(tables.rows.len());
+    let mut ddl: Vec<Sql> = Vec::with_capacity(tables.rows.len());
+    let mut truncated = truncated;
     for part in tables.rows.chunks(MAX_STATEMENTS) {
+        if ddl.iter().map(|d| text(d).len()).sum::<usize>() > MAX_DDL_BYTES {
+            truncated = true;
+            ddl.resize(tables.rows.len(), Sql::Null);
+            break;
+        }
         let show = part.iter().map(|t| Statement::new(format!("SHOW CREATE TABLE {}.{}", quoted(&text(&t[0])), quoted(&text(&t[1]))))).collect();
         ddl.extend(s.engine.run(&d, Query::reading(show)).await?.results.into_iter().map(|r| r.rows.into_iter().next().and_then(|r| r.into_iter().nth(1)).unwrap_or(Sql::Null)));
     }
@@ -178,7 +188,7 @@ async fn schema(State(s): Me, Path(id): Path<String>, Params(q): Params<SchemaQu
                 "schema": name.0,
                 "name": name.1,
                 "kind": if text(&t[2]).ends_with("VIEW") { "view" } else { "table" },
-                "sql": sql,
+                "sql": text(&sql),
                 "comment": t[3],
                 "columns": columns.remove(&name).unwrap_or_default().iter().map(|c| json!({
                     "name": c[2], "type": c[3], "nullable": text(&c[4]) == "YES", "default": c[5], "extra": c[6], "key": c[7], "comment": c[8],

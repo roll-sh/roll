@@ -1,0 +1,191 @@
+# Roles: granted, active, default, mandatory.
+root: create database app
+root: create table app.t (a int, b int)
+root: insert into app.t values (1, 2)
+root: create role reader, writer, chief
+root: create user alice, bob
+root: grant select on app.* to reader
+root: grant insert, update, delete on app.* to writer
+root: grant reader, writer to chief
+root: grant reader to alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT `reader`@`%` TO `alice`@`%`
+root: show grants for chief
+  | GRANT USAGE ON *.* TO `chief`@`%`
+  | GRANT `reader`@`%`,`writer`@`%` TO `chief`@`%`
+root: grant chief to alice with admin option
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT `reader`@`%` TO `alice`@`%`
+  | GRANT `chief`@`%` TO `alice`@`%` WITH ADMIN OPTION
+alice: select current_role()
+  | NONE
+alice: select a from app.t
+  ! 1142 42000 SELECT command denied to user 'alice'@'localhost' for table 't'
+alice: set role reader
+alice: select current_role()
+  | `reader`@`%`
+alice: select a from app.t
+  | 1
+alice: insert into app.t values (3, 4)
+  ! 1142 42000 INSERT command denied to user 'alice'@'localhost' for table 't'
+alice: show grants
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT ON `app`.* TO `alice`@`%`
+  | GRANT `reader`@`%` TO `alice`@`%`
+  | GRANT `chief`@`%` TO `alice`@`%` WITH ADMIN OPTION
+alice: set role all
+alice: select current_role()
+  | `chief`@`%`,`reader`@`%`
+alice: insert into app.t values (3, 4)
+alice: show grants
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT, INSERT, UPDATE, DELETE ON `app`.* TO `alice`@`%`
+  | GRANT `reader`@`%` TO `alice`@`%`
+  | GRANT `chief`@`%` TO `alice`@`%` WITH ADMIN OPTION
+alice: show grants for current_user
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT, INSERT, UPDATE, DELETE ON `app`.* TO `alice`@`%`
+  | GRANT `reader`@`%` TO `alice`@`%`
+  | GRANT `chief`@`%` TO `alice`@`%` WITH ADMIN OPTION
+alice: set role all except chief
+alice: select current_role()
+  | `reader`@`%`
+alice: set role reader, chief
+alice: select current_role()
+  | `chief`@`%`,`reader`@`%`
+alice: set role writer
+  ! 3530 HY000 `writer`@`%` is not granted to `alice`@`%`
+alice: set role nosuch
+  ! 3530 HY000 `nosuch`@`%` is not granted to `alice`@`%`
+alice: set role none
+alice: select current_role()
+  | NONE
+alice: set role default
+alice: select current_role()
+  | NONE
+alice: set default role chief to alice
+alice: set role default
+alice: select current_role()
+  | `chief`@`%`
+alice+: select current_role()
+  | `chief`@`%`
+alice: insert into app.t values (5, 6)
+alice: select current_user(), user()
+  | alice@% | alice@localhost
+root: show grants for alice using reader
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT ON `app`.* TO `alice`@`%`
+  | GRANT `reader`@`%` TO `alice`@`%`
+  | GRANT `chief`@`%` TO `alice`@`%` WITH ADMIN OPTION
+root: show grants for alice using reader, chief
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT SELECT, INSERT, UPDATE, DELETE ON `app`.* TO `alice`@`%`
+  | GRANT `reader`@`%` TO `alice`@`%`
+  | GRANT `chief`@`%` TO `alice`@`%` WITH ADMIN OPTION
+root: show grants for alice using writer
+  ! 3530 HY000 `writer`@`%` is not granted to `alice`@`%`
+root: set default role all to alice
+root: select * from mysql.default_roles
+  | % | alice | % | chief
+  | % | alice | % | reader
+root: select * from mysql.role_edges
+  | % | chief | % | alice | Y
+  | % | reader | % | alice | N
+  | % | reader | % | chief | N
+  | % | writer | % | chief | N
+root: alter user alice default role reader
+root: select * from mysql.default_roles
+  | % | alice | % | reader
+root: alter user alice default role writer
+  ! 3530 HY000 `writer`@`%` is not granted to `alice`@`%`
+root: set default role none to alice
+root: select * from mysql.default_roles
+root: show create user alice
+  | CREATE USER `alice`@`%` IDENTIFIED WITH 'caching_sha2_password' REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+root: alter user alice default role reader
+root: show create user alice
+  | CREATE USER `alice`@`%` IDENTIFIED WITH 'caching_sha2_password' DEFAULT ROLE `reader`@`%` REQUIRE NONE PASSWORD EXPIRE DEFAULT ACCOUNT UNLOCK PASSWORD HISTORY DEFAULT PASSWORD REUSE INTERVAL DEFAULT PASSWORD REQUIRE CURRENT DEFAULT
+alice: grant chief to bob
+alice: grant reader to bob
+  ! 1227 42000 Access denied; you need (at least one of) the WITH ADMIN, ROLE_ADMIN, SUPER privilege(s) for this operation
+alice: revoke chief from bob
+alice: revoke reader from bob
+  ! 1227 42000 Access denied; you need (at least one of) the WITH ADMIN, ROLE_ADMIN, SUPER privilege(s) for this operation
+root: grant alice to chief
+  ! 4027 HY000 User account `chief`@`%` is directly or indirectly granted to the role `alice`@`%`. The GRANT would create a loop
+root: grant chief to chief
+  ! 4027 HY000 User account `chief`@`%` is directly or indirectly granted to the role `chief`@`%`. The GRANT would create a loop
+root: grant nosuch to alice
+  ! 3523 HY000 Unknown authorization ID `nosuch`@`%`
+root: grant reader to nosuch
+  ! 3523 HY000 Unknown authorization ID `nosuch`@`%`
+root: revoke writer from alice
+root: revoke nosuch from alice
+  ! 3523 HY000 Unknown authorization ID `nosuch`@`%`
+root: revoke reader, chief from alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+root: select * from mysql.default_roles
+alice: select current_role()
+  | `chief`@`%`
+alice: select a from app.t
+  ! 1142 42000 SELECT command denied to user 'alice'@'localhost' for table 't'
+root: grant reader to alice, bob
+root: drop role reader
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+root: show grants for chief
+  | GRANT USAGE ON *.* TO `chief`@`%`
+  | GRANT `writer`@`%` TO `chief`@`%`
+root: set global mandatory_roles = 'chief'
+root: show grants for bob
+  | GRANT USAGE ON *.* TO `bob`@`%`
+bob: select current_role()
+  | NONE
+bob: set role chief
+bob: select current_role()
+  | `chief`@`%`
+bob: insert into app.t values (7, 8)
+root: revoke chief from bob
+  ! 3628 HY000 The role `chief`@`%` is a mandatory role and can't be revoked or dropped. The restriction can be lifted by excluding the role identifier from the global variable mandatory_roles.
+root: drop role chief
+  ! 3628 HY000 The role `chief`@`%` is a mandatory role and can't be revoked or dropped. The restriction can be lifted by excluding the role identifier from the global variable mandatory_roles.
+root: set global mandatory_roles = 'chief,nosuch'
+root: set global mandatory_roles = default
+root: set global activate_all_roles_on_login = on
+root: grant writer to bob
+bob+: select current_role()
+  | `writer`@`%`
+bob: insert into app.t values (7, 8)
+root: set global activate_all_roles_on_login = default
+root: grant bob to alice
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT `bob`@`%` TO `alice`@`%`
+alice: set role bob
+alice: select current_role()
+  | `bob`@`%`
+root: create user carol default role writer
+root: grant writer to carol
+root: create user carol default role writer
+  ! 1396 HY000 Operation CREATE USER failed for 'carol'@'%'
+carol: select current_role()
+  | `writer`@`%`
+root: grant role_admin on *.* to carol
+carol: grant writer to alice
+root: rename user writer to author
+  ! 3532 HY000 Renaming of a role identifier is forbidden
+root: show grants for carol
+  | GRANT USAGE ON *.* TO `carol`@`%`
+  | GRANT ROLE_ADMIN ON *.* TO `carol`@`%`
+  | GRANT `writer`@`%` TO `carol`@`%`
+root: drop user bob
+root: show grants for alice
+  | GRANT USAGE ON *.* TO `alice`@`%`
+  | GRANT `writer`@`%` TO `alice`@`%`
+root: grant select on app.t to alice@'%', author
+  ! 1410 42000 You are not allowed to create a user with GRANT
+root: show grants for author
+  ! 1141 42000 There is no such grant defined for user 'author' on host '%'

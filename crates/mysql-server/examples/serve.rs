@@ -13,7 +13,7 @@ struct Users(HashMap<String, Secret>);
 
 impl Catalog for Users {
     fn lookup<'a>(&'a self, _: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Account>>> {
-        let account = self.0.get(user).map(|s| Account { secret: s.clone(), read_only: user == "reader", max_connections: 500 });
+        let account = self.0.get(user).map(|s| Account { secret: s.clone(), read_only: user == "reader", who: None, max_connections: 500 });
         Box::pin(async move { Ok(account) })
     }
 }
@@ -29,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
     let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
     let store = kv_store::Store::new(tenant_log::Log::start("example", bucket, Default::default()).await?, Default::default())?;
     store.create("mysql/one", Duration::from_secs(3600)).await?;
-    let node = Node::new(Config { default_database: Some("one".into()), ..Config::default() }, Arc::new(Users(users)), Mysql { store });
+    let node = Node::new(Config { default_database: Some("one".into()), ..Config::default() }, Arc::new(Users(users)), Mysql { store, work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
     let listener = tokio::net::TcpListener::bind(&at).await?;
     println!("{}", listener.local_addr()?);
     Ok(node.serve_listener(listener, None).await?)

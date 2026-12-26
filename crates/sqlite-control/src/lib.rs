@@ -26,6 +26,15 @@ pub enum Address {
     Shared(String),
 }
 
+impl Address {
+    /// The database that a request's host names, behind the edge.
+    pub(crate) fn names(&self, host: Option<&str>) -> Option<String> {
+        let (Address::Domain(domain), Some(host)) = (self, host) else { return None };
+        let host = host.rsplit_once(':').map_or(host, |(h, _)| h).to_ascii_lowercase();
+        host.strip_suffix(domain.as_str())?.strip_suffix('.').filter(|id| !id.contains('.')).map(str::to_string)
+    }
+}
+
 pub struct Sqlite {
     pub control: Arc<Control>,
     pub engine: Arc<Engine>,
@@ -39,6 +48,7 @@ impl Sqlite {
         let usage = Usage::new(catalog.clone());
         let engine = Engine::start(store.clone(), worker, usage.clone(), catalog.clone(), idle)?;
         let control = Control::new(catalog, store.log().clone(), usage, engine.clone(), region);
+        engine.counts_for(&control);
         Ok(Arc::new(Self { control, engine, address }))
     }
 

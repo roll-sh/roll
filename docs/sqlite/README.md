@@ -46,7 +46,20 @@ What `sqlite-control` decides:
   data is stored, so what a crash leaves half made is purged like any deleted one.
 - **Restoring in place** makes a branch of the moment and swaps the two databases' data in one
   transaction of the catalog. What it held before is a deleted database of its own.
-- **Usage** is counted in memory for databases in use, and written once a minute for those only.
+- **Usage** is counted in memory for databases in use, and written once a minute for those only. A
+  node that crashes takes what it hadn't written with it: up to a minute of rows and queries that
+  nobody is billed for. (What was committed is safe: it was stored before it was acknowledged.)
+- **Going to sleep** happens in steps, so that what costs most goes first
+  (`sqlite-control/src/engine.rs`):
+
+  | After the last request | What goes | What it held, and what a request pays then |
+  | --- | --- | --- |
+  | 3 s (`PROCESS_IDLE`) | the database's process | SQLite's memory; another process is forked |
+  | 10 s (`IDLE`), and once its layers are merged | the open store | its caches and place in memory; a wake-up from object storage |
+  | 10 s after the node last started a process (`warm`) | the process they are forked from | a few MB a node; rolld starts it again |
+
+  A node merges the layers of a few databases at a time, so when a hundred fall asleep together the
+  last ones' stores stay open longer. Their processes don't wait for that.
 
 ## On a fleet
 

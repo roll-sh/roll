@@ -37,12 +37,13 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `not_deleted` | 409 | undeleting a database that isn't deleted |
 | `exists` | 409 | the database has a user of that name |
 | `too_large` | 413 | a body or an answer over its limit |
+| `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
 | `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
 
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/mysql` | | `Info` |
-| `GET /v1/mysql/databases?q=&deleted=&limit=&after=` | | `Database[]`, newest first. `q`: in the name, or an id. `deleted=true`: the deleted ones instead |
+| `GET /v1/mysql/databases?q=&project=&deleted=&limit=&after=` | | `Database[]`, newest first. `q`: in the name, or an id. `project`: only that workspace project's. `deleted=true`: the deleted ones instead |
 | `POST /v1/mysql/databases` | `{ name: string, history_days?: number, protected?: boolean }` | 201 `Database & { user: NewUser }`: its first user, `app`, with full access |
 | `GET /v1/mysql/databases/{id}` | | `DatabaseDetail` |
 | `PATCH /v1/mysql/databases/{id}` | `{ name?, history_days?, protected? }` | `Database` |
@@ -53,7 +54,7 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `POST /v1/mysql/databases/{id}/restore` | `{ at_ms: number }` | `Restored`: the database is as it was then, at the same address, with today's users. Its connections close |
 | `GET /v1/mysql/databases/{id}/users` | | `User[]`, by name |
 | `POST /v1/mysql/databases/{id}/users` | `{ name: string, access?: "full" \| "read_only" /* default full */ }` | 201 `NewUser`: the only time its password is shown |
-| `POST /v1/mysql/databases/{id}/users/{user}/password` | | `NewUser` with a new password. The old one is refused from the next connection on; open connections stay |
+| `POST /v1/mysql/databases/{id}/users/{user}/password` | | `NewUser` with a new password. The old one is refused, and connections opened with it close |
 | `DELETE /v1/mysql/databases/{id}/users/{user}` | | `{ "deleted": name }`; its connections close |
 | `GET /v1/mysql/databases/{id}/usage?days=` | `days` 1–366, default 30 | `Usage` |
 | `POST /v1/mysql/databases/{id}/query` | `Query` | `QueryAnswer` |
@@ -82,7 +83,8 @@ interface Info {
     recover_days: number;            // how long a deleted database can be undeleted: 7
     max_users: number;               // of one database
     max_answer_bytes: number;        // one query's answer over this API
-    max_statement_ms: number;        // over this API
+    max_statement_ms: number;        // over this API, one query's statements together
+    max_connections: number;         // of one database
   };
   pricing: Pricing;                  // roll sqlite's shape, `proposed: true` included
 }
@@ -137,8 +139,10 @@ interface Usage {                    // as roll sqlite's
   queries: number;
   rows_read: number;
   rows_written: number;
+  commits: number;                   // transactions that wrote
+  wakes: number;                     // times it was opened from object storage
   storage_bytes: number;
-  by_day: { day: string; queries: number; rows_read: number; rows_written: number }[];
+  by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number }[];
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number };
 }
 
@@ -182,7 +186,7 @@ interface Schema {
     indexes: { name: string; unique: boolean; type: string /* "BTREE", "FULLTEXT" */; columns: (string | null)[] /* null: an expression */ }[];
     foreign_keys: { name: string; columns: string[]; schema: string; table: string; references: string[]; on_update: string; on_delete: string }[];
   }[];
-  truncated: boolean;                // more than 1,000 tables
+  truncated: boolean;                // more than 1,000 tables, or 8 MB of CREATE statements (then `sql` is "" for the rest)
 }
 ```
 
@@ -224,12 +228,18 @@ and then follow it. Until then they aren't in the list, and `KILL` with such an 
 
 What limits a connection:
 
-- A connection that sends nothing for `wait_timeout` closes: 8 hours unless set, and a day at most,
-  however much more it is set to. A client that vanished without closing its connection is noticed within about two minutes, and its locks and its
+- A connection that sends nothing for `wait_timeout` closes: 8 hours unless set. One that holds
+  something meanwhile (a transaction, `LOCK TABLES`, `GET_LOCK`) closes after a day at most, however
+  much more that is set to. A client that vanished without closing its connection is noticed within about two minutes, and its locks and its
   transaction go with it.
-- The connections of a database share 256 MB for what they keep between and during statements: the
-  statement's own text, user variables, prepared statements, parameters sent ahead, names of locks.
-  What doesn't fit is refused with error 1041, and the connection goes on.
+- The connections of a database share up to 192 MB (less on small servers) for what they keep between and
+  during statements: a statement's text and all that is made of it, user variables, prepared statements,
+  parameters sent ahead, changes that aren't committed, names of locks. All databases of an account share
+  a part of the server too. What doesn't fit is refused with error 1041, and the connection goes on. An
+  `INSERT` of very many rows takes much more than its text: send a few megabytes at a time, as
+  `mysqldump` does.
+- When a database moves to another server while a statement runs, the statement may end with error 1053 and
+  the connection closes. Connect again. A change that wasn't acknowledged may be stored or not.
 
 ## Who may do what
 

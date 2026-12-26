@@ -1,11 +1,12 @@
 //! The whole database, out and in: as a SQLite file or as SQL.
 
 use crate::out::{Out, PIECE};
+use crate::stream::both;
 use crate::split::{self, Splitter};
-use crate::{Config, Refused, S};
+use crate::{Config, Door, Refused, S};
 use axum::body::Body;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::StreamExt;
@@ -18,6 +19,10 @@ use tokio::time::Instant;
 
 /// Pages read at once, and pieces of about their size sent.
 const PAGES: u32 = 64;
+/// What the dump of a file holds at most: the pages it reads, those it sends, and those before them that are still on their way.
+const DUMPING: usize = 5 * PAGES as usize * PAGE;
+/// The most that a dump gathers before it begins: the schema, above all.
+const PLAN: u64 = 32 << 20;
 /// How long one table's rows may take to dump.
 const TABLE: Duration = Duration::from_secs(600);
 /// SQL is run in pieces of about this size.
@@ -36,10 +41,11 @@ pub enum DumpFormat {
     Sql,
 }
 
-pub(crate) async fn dump_route(State(s): S, headers: HeaderMap, Query(q): Query<DumpQuery>) -> Response {
+pub(crate) async fn dump_route(State(s): S, door: Door, Query(q): Query<DumpQuery>) -> Response {
     let run = async {
-        let (caller, place) = s.admit(&headers).await?;
-        dump_while(&caller.database.open().await?, q.format, &s.cfg, place).await
+        let (caller, place) = s.admit(&door).await?;
+        let db = caller.database.open().await?;
+        dump_while(&db, q.format, &s.cfg, place).await
     };
     run.await.unwrap_or_else(|e| e.into_response())
 }
@@ -50,14 +56,15 @@ pub(crate) struct DumpQuery {
     format: DumpFormat,
 }
 
-pub(crate) async fn import_route(State(s): S, headers: HeaderMap, body: Body) -> Response {
+pub(crate) async fn import_route(State(s): S, door: Door, body: Body) -> Response {
     let run = async {
-        let (caller, _place) = s.admit(&headers).await?;
+        let (caller, _place) = s.admit(&door).await?;
         if caller.read_only {
             return Err(Refused::new(StatusCode::FORBIDDEN, "forbidden", "a read-only token can't import"));
         }
-        let kind = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default();
-        import(&caller.database.open().await?, kind, body, &s.cfg).await
+        let kind = door.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        let db = caller.database.open().await?;
+        import(&db, kind, body, &s.cfg).await
     };
     match run.await {
         Ok(size) => axum::Json(json!({ "size_bytes": size })).into_response(),
@@ -70,14 +77,15 @@ pub async fn dump(db: &Arc<Db>, format: DumpFormat) -> Result<Response, Refused>
     dump_while(db, format, &Config::default(), ()).await
 }
 
-/// `held` is kept until the client has all of it, or doesn't read on, or it has taken too long.
-async fn dump_while(db: &Arc<Db>, format: DumpFormat, cfg: &Config, held: impl Send + 'static) -> Result<Response, Refused> {
+/// `kept` is, until the client has all of it, or doesn't read on, or it has taken too long.
+async fn dump_while(db: &Arc<Db>, format: DumpFormat, cfg: &Config, kept: impl Send + 'static) -> Result<Response, Refused> {
     let (out, body) = Out::new(Instant::now() + cfg.copy_time, cfg.read_time);
     let headers = |kind| [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-store")];
     match format {
         DumpFormat::Sqlite => {
             let snapshot = db.store().snapshot().map_err(Error::from)?;
             let count = snapshot.pages();
+            let held = (kept, db.memory().take(db.who(), DUMPING.min(5 * count as usize * PAGE))?);
             let db = db.clone();
             tokio::spawn(async move {
                 let _held = held;
@@ -100,11 +108,12 @@ async fn dump_while(db: &Arc<Db>, format: DumpFormat, cfg: &Config, held: impl S
             let mut c = db.connect().await?;
             // What can't be told in SQL is refused before the first byte.
             let plan = plan(&mut c).await?;
+            c.rest();
             c.settle().await?;
             let db = db.clone();
             tokio::spawn(async move {
-                let _held = held;
-                let mut w = Writer { out, text: String::new() };
+                let _kept = kept;
+                let mut w = Writer { out, text: String::new(), held: None };
                 if let Err(Some(e)) = write_sql(&db, &mut c, plan, &mut w).await {
                     w.out.fail(e).await;
                 }
@@ -114,7 +123,9 @@ async fn dump_while(db: &Arc<Db>, format: DumpFormat, cfg: &Config, held: impl S
     }
 }
 
-const READ: Bounds = Bounds { read_only: true, time_ms: TABLE.as_millis() as u64, answer_bytes: 1 << 40, truncate: false };
+/// For what is gathered, and for rows that are read one frame after the other.
+const READ: Bounds = Bounds { read_only: true, time_ms: TABLE.as_millis() as u64, answer_bytes: PLAN, truncate: false };
+const STREAM: Bounds = Bounds { answer_bytes: 1 << 40, ..READ };
 
 async fn rows(c: &mut Conn, sql: &str) -> Result<Vec<Vec<Value>>, Error> {
     Ok(c.execute(Statement::new(sql, vec![]), READ).await?.rows)
@@ -176,6 +187,7 @@ async fn plan(c: &mut Conn) -> Result<Plan, Refused> {
             columns.insert(0, "rowid".into());
         }
         plan.tables.push((sql, name(&table), columns));
+        c.rest();
     }
     Ok(plan)
 }
@@ -186,6 +198,8 @@ type Broken = Option<Error>;
 struct Writer {
     out: Out,
     text: String,
+    /// What counts `text`, as far as it's of rows.
+    held: Option<Hold>,
 }
 
 impl Writer {
@@ -193,8 +207,8 @@ impl Writer {
         if self.text.len() <= at {
             return Ok(());
         }
-        let piece: Bytes = std::mem::take(&mut self.text).into();
-        if self.out.send(piece).await { Ok(()) } else { Err(None) }
+        let _held = self.held.take();
+        if self.out.send(std::mem::take(&mut self.text)).await { Ok(()) } else { Err(None) }
     }
 }
 
@@ -221,16 +235,16 @@ async fn write_sql(db: &Db, c: &mut Conn, plan: Plan, w: &mut Writer) -> Result<
 }
 
 async fn write_rows(db: &Db, c: &mut Conn, table: &str, columns: &[String], w: &mut Writer) -> Result<(), Broken> {
-    let (memory, who) = (db.memory(), db.who());
     let columns = columns.join(",");
-    c.start(Statement::new(format!("SELECT {columns} FROM {table}"), vec![]), READ).await.map_err(Some)?;
+    c.start(Statement::new(format!("SELECT {columns} FROM {table}"), vec![]), STREAM).await.map_err(Some)?;
     loop {
         match c.next().await.map_err(Some)? {
             Event::Columns(..) => {}
-            Event::Rows(rows, held) => {
-                // (As SQL a value is up to twice as long.)
-                let _text = memory.take(who, 2 * held.size()).map_err(|e| Some(e.into()))?;
+            Event::Rows(rows, _held) => {
                 for row in rows {
+                    // (As SQL a value is up to twice as long.)
+                    let length = row.iter().map(|v| 32 + 2 * v.bytes()).sum::<usize>() + table.len() + columns.len();
+                    w.held = both(w.held.take(), Some(db.memory().take(db.who(), length).map_err(|e| Some(e.into()))?));
                     w.text.push_str(&format!("INSERT INTO {table}({columns}) VALUES("));
                     for (i, v) in row.iter().enumerate() {
                         if i > 0 {
@@ -239,10 +253,14 @@ async fn write_rows(db: &Db, c: &mut Conn, table: &str, columns: &[String], w: &
                         literal(&mut w.text, v);
                     }
                     w.text.push_str(");\n");
+                    w.flush(PIECE).await?;
                 }
-                w.flush(PIECE).await?;
+                c.rest();
             }
-            Event::End(r) => return r.map(|_| ()).map_err(|e| Some(e.into())),
+            Event::End(r) => {
+                c.rest();
+                return r.map(|_| ()).map_err(|e| Some(e.into()));
+            }
         }
     }
 }
@@ -291,18 +309,32 @@ pub async fn import(db: &Arc<Db>, content_type: &str, body: Body, cfg: &Config) 
     match kind {
         "application/vnd.sqlite3" | "application/x-sqlite3" | "application/octet-stream" => {
             let (to, count) = tokio::time::timeout(cfg.copy_time, read_file(db, body)).await.map_err(|_| late(cfg.copy_time))??;
-            to.finish(count).await?;
+            to.finish(count).await.map_err(unsure)?;
         }
         "application/sql" | "text/plain" | "text/sql" => {
             let mut c = db.connect().await?;
-            let done = tokio::time::timeout(cfg.load_time, load_sql(db, &mut c, body, cfg)).await.map_err(|_| late(cfg.load_time))?;
+            let mut done = tokio::time::timeout(cfg.load_time, load_sql(db, &mut c, body, cfg)).await.map_err(|_| late(cfg.load_time))?;
+            if done.is_ok() {
+                // (Beyond that end: from here on it may be kept, whatever the clock says.)
+                done = match c.sequence("COMMIT".into(), Bounds { read_only: false, time_ms: cfg.statement_time.as_millis() as u64, answer_bytes: 0, truncate: false }).await {
+                    Ok(_) => Ok(()),
+                    Err(e @ Error::Sql(_)) => Err(e.into()),
+                    Err(e) => return Err(unsure(e)),
+                };
+            }
             // (Also before an error: it may tell of a row that another connection wrote just now.)
-            c.settle().await?;
+            c.settle().await.map_err(|e| if done.is_ok() { unsure(e) } else { e.into() })?;
             done?;
         }
         _ => return Err(Refused::invalid("Content-Type says what it is: application/vnd.sqlite3 for a SQLite file, application/sql for SQL")),
     }
     Ok(db.store().snapshot().map_err(Error::from)?.pages() as u64 * PAGE as u64)
+}
+
+/// An import whose end nobody has heard of.
+fn unsure(e: Error) -> Refused {
+    tracing::warn!(error = %e, "an import's commit wasn't answered");
+    Refused::uncertain("whether the import was kept isn't known: look at the database before you import it again")
 }
 
 async fn piece(body: &mut axum::body::BodyDataStream) -> Result<Option<Bytes>, Refused> {
@@ -392,6 +424,7 @@ fn own_header(page: &[u8], came: u32) -> (Bytes, u32) {
     (p.into(), count)
 }
 
+/// Run all of an import's SQL in a transaction, which is still open then.
 async fn load_sql(db: &Arc<Db>, c: &mut Conn, body: Body, cfg: &Config) -> Result<(), Refused> {
     let until = Instant::now() + cfg.load_time;
     let bounds = || Bounds { read_only: false, time_ms: cfg.statement_time.min(until.saturating_duration_since(Instant::now())).as_millis() as u64, answer_bytes: 0, truncate: false };
@@ -435,6 +468,5 @@ async fn load_sql(db: &Arc<Db>, c: &mut Conn, body: Body, cfg: &Config) -> Resul
         }
     }
     c.sequence(ready, bounds()).await?;
-    c.sequence("COMMIT".into(), bounds()).await?;
     Ok(())
 }

@@ -2,9 +2,10 @@
 //! while these sleep.
 
 use crate::engine::{Interrupt, SqlError};
+use budget::{Budget, Full, Hold, Who};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -16,51 +17,49 @@ pub struct Connections {
     by_id: Mutex<HashMap<u32, Arc<Handle>>>,
     /// Prepared statements they hold.
     pub(crate) statements: AtomicUsize,
-    /// Rows their cursors keep.
-    pub(crate) cursor_bytes: AtomicU64,
-    /// Blocks of the node's disk those take.
-    pub(crate) cursor_blocks: Arc<AtomicU32>,
-    /// What their sleeping sessions hold.
-    asleep_bytes: AtomicU64,
-    /// Everything they hold in memory: see [`Share`].
-    memory: AtomicU64,
+    /// The database and who pays for it, as the last login or waking had it.
+    who: Mutex<Who>,
+    budgets: Arc<Budgets>,
     /// Commands they sent.
     pub(crate) questions: AtomicU64,
     pub(crate) since: Instant,
-    limits: Limits,
 }
 
-/// What the connections of one database may hold together, in bytes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Limits {
-    /// Commands until their statement is over, parameters sent ahead, statements' types, cursors'
-    /// buffers, and what sessions keep, awake or asleep.
-    pub memory: u64,
-    /// Sleeping sessions alone.
-    pub asleep: u64,
-    /// Cursors' rows, on disk.
-    pub cursors: u64,
+/// What the node gives its connections: each has a bound for the node, for one owner's databases
+/// together and for one database.
+pub(crate) struct Budgets {
+    /// Bytes of commands until their statement is over, parameters sent ahead, statements' types, rows
+    /// on their way to clients and in cursors' buffers, what awake sessions keep, and what the engine
+    /// works with.
+    pub memory: Arc<Budget>,
+    /// Bytes of sleeping sessions: apart, so that they never take what others work with.
+    pub asleep: Arc<Budget>,
+    /// Blocks of cursors' rows on the disk.
+    pub cursors: Arc<Budget>,
+    pub connections: Arc<Budget>,
 }
 
 /// Every database with a connection or loaded. An entry goes with the last who holds it.
 pub(crate) struct ByDatabase {
     all: Mutex<HashMap<String, Weak<Connections>>>,
-    limits: Limits,
+    budgets: Arc<Budgets>,
     /// Databases move between nodes, and their connections may be on several.
     pub cluster: AtomicBool,
 }
 
 impl ByDatabase {
-    pub fn new(limits: Limits) -> ByDatabase {
-        ByDatabase { all: Mutex::default(), limits, cluster: AtomicBool::new(false) }
+    pub fn new(budgets: Budgets) -> ByDatabase {
+        ByDatabase { all: Mutex::default(), budgets: Arc::new(budgets), cluster: AtomicBool::new(false) }
     }
 
-    pub fn of(self: &Arc<Self>, db: &str) -> Arc<Connections> {
+    /// `who`, if it is known here: whoever pays for the database.
+    pub fn of(self: &Arc<Self>, db: &str, who: Option<Who>) -> Arc<Connections> {
         let mut map = self.all.lock();
         if let Some(c) = map.get(db).and_then(Weak::upgrade) {
+            c.belongs_to(who);
             return c;
         }
-        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), cursor_bytes: AtomicU64::new(0), cursor_blocks: Arc::default(), asleep_bytes: AtomicU64::new(0), memory: AtomicU64::new(0), questions: AtomicU64::new(0), since: Instant::now(), limits: self.limits });
+        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), who: Mutex::new(who.unwrap_or_else(|| Who::new(db, db))), budgets: self.budgets.clone(), questions: AtomicU64::new(0), since: Instant::now() });
         map.insert(db.to_string(), Arc::downgrade(&c));
         c
     }
@@ -91,41 +90,33 @@ impl Drop for Connections {
     }
 }
 
-/// Bytes counted in a database's memory, until this is dropped.
-pub(crate) struct Share {
+/// Bytes counted in the node's memory for a database, until this is dropped. While there are none it is two
+/// words: every sleeping connection has some of these.
+pub(crate) struct Counted {
     of: Arc<Connections>,
-    n: u64,
+    hold: Option<Box<Hold>>,
 }
 
-impl Share {
-    pub fn new(of: &Arc<Connections>) -> Share {
-        Share { of: of.clone(), n: 0 }
-    }
-
-    /// It is `n` bytes now. `false`: there is no room for them, and nothing changed.
-    #[must_use]
-    pub fn set(&mut self, n: usize) -> bool {
-        let (n, memory) = (n as u64, &self.of.memory);
-        if n > self.n {
-            if !self.of.take(n - self.n, false) {
-                return false;
-            }
-        } else {
-            memory.fetch_sub(self.n - n, Ordering::Relaxed);
+impl Counted {
+    /// It is `n` bytes now, or stays what it was if there is no room for so many.
+    pub fn set(&mut self, n: usize) -> Result<(), Full> {
+        if n == 0 {
+            self.hold = None;
+            return Ok(());
         }
-        self.n = n;
-        true
-    }
-
-    pub fn full(&self) -> SqlError {
-        SqlError::new(1041, "HY000", format!("Out of memory: the connections of this database hold over {} MB of commands, parameters, variables, prepared statements and cursors", self.of.limits.memory >> 20))
+        let hold = self.hold.get_or_insert_with(|| Box::new(self.of.hold()));
+        match n.checked_sub(hold.size()) {
+            Some(more) => hold.grow(more),
+            None => {
+                hold.shrink_to(n);
+                Ok(())
+            }
+        }
     }
 }
 
-impl Drop for Share {
-    fn drop(&mut self) {
-        self.of.memory.fetch_sub(self.n, Ordering::Relaxed);
-    }
+pub(crate) fn no_memory(full: Full) -> SqlError {
+    SqlError::new(1041, "HY000", format!("Out of memory: {full}"))
 }
 
 /// Why a connection is being closed.
@@ -176,26 +167,28 @@ impl Handle {
 }
 
 impl Connections {
-    /// Count `n` bytes of cursors' rows; whether they are still few enough.
-    pub(crate) fn cursor_grows(&self, n: u64) -> bool {
-        self.cursor_bytes.fetch_add(n, Ordering::Relaxed) + n <= self.limits.cursors
+    pub(crate) fn who(&self) -> Who {
+        self.who.lock().clone()
     }
 
-    pub(crate) fn most_cursor_bytes(&self) -> u64 {
-        self.limits.cursors
-    }
-
-    /// Count `n` bytes more. `false`: that is over the limit, and they are counted only if they `must` be.
-    pub(crate) fn take(&self, n: u64, must: bool) -> bool {
-        let fits = self.memory.fetch_add(n, Ordering::Relaxed) + n <= self.limits.memory;
-        if !fits && !must {
-            self.memory.fetch_sub(n, Ordering::Relaxed);
+    /// What is held already stays counted for whom it was.
+    pub(crate) fn belongs_to(&self, who: Option<Who>) {
+        if let Some(who) = who {
+            *self.who.lock() = who;
         }
-        fits
     }
 
-    pub(crate) fn give(&self, n: u64) {
-        self.memory.fetch_sub(n, Ordering::Relaxed);
+    /// Nothing yet, of the node's memory.
+    pub(crate) fn memory(self: &Arc<Self>) -> Counted {
+        Counted { of: self.clone(), hold: None }
+    }
+
+    pub(crate) fn hold(&self) -> Hold {
+        self.budgets.memory.nothing(&self.who.lock())
+    }
+
+    pub(crate) fn cursor_block(&self) -> Result<Hold, Full> {
+        self.budgets.cursors.take(&self.who.lock(), 1)
     }
 
     /// Whether others of the database's connections may be on another node.
@@ -235,24 +228,26 @@ impl Connections {
         self.by_id.lock().len()
     }
 
-    /// `None`: the database has `max` connections already, or one with this id.
+    /// `None`: the database has `max` connections already, or one with this id, or the node has no place for
+    /// one more of its owner's.
     pub(crate) fn add(self: &Arc<Self>, id: u32, user: &str, close: CancellationToken, max: usize) -> Option<Entry> {
         let mut map = self.by_id.lock();
         if map.len() >= max || map.contains_key(&id) {
             return None;
         }
         let handle = Arc::new(Handle { id, user: Mutex::new(user.to_string()), close, awake: AtomicBool::new(false), asleep: Mutex::default(), now: Mutex::default() });
+        let place = self.budgets.connections.take(&self.who.lock(), 1).ok()?;
         map.insert(id, handle.clone());
         drop(map);
-        Some(Entry { handle, of: self.clone() })
+        Some(Entry { handle, of: self.clone(), _place: place })
     }
 }
 
-/// A session asleep: a small value, counted among its database's.
+/// A session asleep: a small value.
 pub struct Asleep {
     state: Box<[u8]>,
-    bytes: u64,
-    of: Arc<Connections>,
+    /// `None`: there was no room for it, and its connection is to close.
+    place: Option<Hold>,
 }
 
 impl Asleep {
@@ -263,22 +258,13 @@ impl Asleep {
 
     /// `more`: bytes the connection keeps for it beside its state.
     pub(crate) fn new(state: Vec<u8>, more: usize, of: &Arc<Connections>) -> Asleep {
-        let bytes = (state.len() + more) as u64;
-        of.asleep_bytes.fetch_add(bytes, Ordering::Relaxed);
-        of.take(bytes, true);
-        Asleep { state: state.into(), bytes, of: of.clone() }
+        let place = of.budgets.asleep.take(&of.who.lock(), state.len() + more).ok();
+        Asleep { state: state.into(), place }
     }
 
-    /// Whether all of the database's together hold more than they may.
+    /// The database's sleeping sessions, its owner's or the node's hold as much as they may.
     pub(crate) fn too_much(&self) -> bool {
-        self.of.asleep_bytes.load(Ordering::Relaxed) > self.of.limits.asleep
-    }
-}
-
-impl Drop for Asleep {
-    fn drop(&mut self) {
-        self.of.asleep_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
-        self.of.memory.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.place.is_none()
     }
 }
 
@@ -286,6 +272,7 @@ impl Drop for Asleep {
 pub(crate) struct Entry {
     pub handle: Arc<Handle>,
     pub of: Arc<Connections>,
+    _place: Hold,
 }
 
 impl Drop for Entry {

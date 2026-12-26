@@ -1,34 +1,70 @@
 //! What a request becomes in memory as it's read. A few bytes of JSON or protobuf can stand for something many times larger (a `0`
-//! is a value of 32 bytes), so everything that a client can repeat is counted before it's made, and too much is an error.
+//! is a value of 24 bytes), so everything that a client can repeat is counted before it's made, and too much is an error.
 
+use crate::Refused;
+use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer, de::Error as _};
-use std::cell::Cell;
+use sqlite_worker::{Full, Hold};
+use std::cell::RefCell;
 
-thread_local! {
-    /// How much the request that this thread reads may still take.
-    static LEFT: Cell<usize> = const { Cell::new(0) };
+/// The most that the values and statements of one request take, texts not counted.
+const MOST: usize = 24 << 20;
+
+/// The room of the request that this thread reads.
+struct Room {
+    /// What it may still take, and of that what is held already.
+    left: usize,
+    paid: usize,
+    /// What it took.
+    took: usize,
+    hold: Option<Hold>,
+    full: Option<Full>,
 }
 
-const OVER: &str = "the request holds too many values or statements";
+thread_local! {
+    static ROOM: RefCell<Option<Room>> = const { RefCell::new(None) };
+}
 
 /// Something of a list is about to be made. (Twice its size: a list that grows is copied to one of twice its length.)
 pub fn take<T>() -> Result<(), String> {
-    let left = LEFT.get().checked_sub(2 * size_of::<T>());
-    LEFT.set(left.unwrap_or(0));
-    left.map(|_| ()).ok_or_else(|| OVER.into())
+    ROOM.with_borrow_mut(|r| {
+        let r = r.as_mut().ok_or("nothing is read here")?;
+        let n = 2 * size_of::<T>();
+        if n > r.left {
+            r.left = 0;
+            return Err("the request holds too many values or statements: send it in parts".into());
+        }
+        if n > r.paid {
+            // (A little more each time, so that the budget isn't asked for each value.)
+            let more = n.max(r.took).max(1 << 10).min(r.left - r.paid);
+            if let Some(Err(full)) = r.hold.as_mut().map(|h| h.grow(more)) {
+                r.full = Some(full);
+                return Err(full.to_string());
+            }
+            r.paid += more;
+        }
+        (r.left, r.paid, r.took) = (r.left - n, r.paid - n, r.took + n);
+        Ok(())
+    })
 }
 
-pub enum Bad {
-    TooLarge,
-    Invalid(String),
-}
-
-/// Read a request that may take `room` bytes, texts not counted (they take what they took on the way here); and what it took.
-pub fn within<T>(room: usize, read: impl FnOnce() -> Result<T, String>) -> Result<(T, usize), Bad> {
-    LEFT.set(room);
+/// Read a request. What it becomes is held with `hold`, texts not (they take what they took on the way here).
+pub fn within<T>(hold: Option<Hold>, read: impl FnOnce() -> Result<T, String>) -> Result<(T, Option<Hold>), Refused> {
+    ROOM.set(Some(Room { left: MOST, paid: 0, took: 0, hold, full: None }));
     let r = read();
-    let left = LEFT.replace(0);
-    r.map(|t| (t, room - left)).map_err(|e| if e.contains(OVER) { Bad::TooLarge } else { Bad::Invalid(e) })
+    let Some(Room { left, paid, hold, full, .. }) = ROOM.take() else { return Err(Refused::invalid("the request can't be read")) };
+    match (r, full) {
+        (_, Some(full)) => Err(full.into()),
+        (Err(e), _) if left == 0 => Err(Refused::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", e)),
+        (Err(e), _) => Err(Refused::invalid(format!("the request can't be read: {e}"))),
+        (Ok(t), _) => Ok((
+            t,
+            hold.map(|mut h| {
+                h.shrink_to(h.size() - paid);
+                h
+            }),
+        )),
+    }
 }
 
 /// Something of a list, counted.

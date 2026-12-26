@@ -1,22 +1,27 @@
 //! One connection: its database, variables, prepared statements and transaction.
 
+use crate::access::account::{Account, Known, Who, full, read_only};
+use crate::access::rights::Rights;
+use crate::walk::{owning, tall};
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
 use crate::error::{from_parser, from_parser_in, from_store};
-use crate::kept::{ENTRY, Kept, UserVars};
+use crate::kept::{ENTRY, Kept, UserVars, parse};
 use crate::names::{Held, Mode, Name};
-use crate::processes::{Busy, Running};
+use crate::processes::{Busy, Process, Running};
 use crate::status::Counts;
 use crate::table_locks::TableLocks;
+use crate::temporary::Temporary;
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
-use kv_store::{Isolation, Savepoint, Tx, TxOptions};
+use mysql_parser::ast;
+use kv_store::{InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
 use mysql_types::error::{Level, Warning};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The most prepared statements a session has, as `max_prepared_stmt_count` bounds a server's.
 const MAX_PREPARED: usize = 16_382;
@@ -24,6 +29,9 @@ const MAX_PREPARED: usize = 16_382;
 pub struct Session {
     pub(crate) engine: Arc<Engine>,
     pub(crate) login: Login,
+    /// What it may do, as the accounts were at [`Known::version`]: looked at before each statement.
+    pub(crate) rights: Arc<Rights>,
+    pub(crate) accounts: Arc<Known>,
     pub(crate) database: Option<String>,
     pub(crate) killer: Killer,
     /// Its place in the process list.
@@ -32,8 +40,11 @@ pub struct Session {
     pub(crate) vars: Vars,
     pub(crate) user_vars: UserVars,
     pub(crate) transaction: Transaction,
+    /// The store ended the last one, which nobody used for long: the next statement is told.
+    lost: bool,
     pub(crate) locked: TableLocks,
     pub(crate) user_locks: UserLocks,
+    pub(crate) temporary: Temporary,
     pub(crate) programs: crate::programs::State,
     prepared: BTreeMap<u32, Statement>,
     /// What `prepared` takes.
@@ -44,8 +55,13 @@ pub struct Session {
     pub(crate) last_insert_id: u64,
     pub(crate) found_rows: u64,
     pub(crate) row_count: i64,
+    /// While EXPLAIN binds: views are seen through only by who may.
+    pub(crate) explaining: bool,
     /// The last statement's, for SHOW WARNINGS.
     pub(crate) warnings: Warnings,
+    /// The running statement's text, and where it stood in the client's.
+    pub(crate) text: (Vec<u8>, u32),
+    tally: Arc<Tally>,
 }
 
 /// The session's transaction: open from its first statement on.
@@ -59,6 +75,12 @@ pub(crate) struct Transaction {
     pub savepoints: Vec<(String, Savepoint)>,
     /// Definitions it uses: they stay as they are until it ends.
     pub names: Vec<Held>,
+    /// It changed rows, or locked them: not to be forgotten without a word.
+    pub holds: bool,
+    /// While a statement runs: whatever that waits for, the store doesn't take it for idle.
+    pub in_use: Option<InUse>,
+    /// When its first query took the snapshot that all of them read.
+    pub snapshot_at: Option<Instant>,
     /// `SET TRANSACTION`, for the next one only.
     pub next: (Option<Isolation>, Option<bool>),
 }
@@ -76,10 +98,18 @@ impl Statement {
     }
 }
 
+impl Transaction {
+    /// It holds a lock on the name that is as good as one in `mode`.
+    pub fn has(&self, name: &Name, mode: Mode) -> bool {
+        self.names.iter().any(|h| (h.mode() == mode || h.mode() == Mode::Alone || mode == Mode::Use) && h.name() == name)
+    }
+}
+
 impl Session {
     pub(crate) async fn start(engine: Arc<Engine>, login: Login) -> Result<Session> {
         let database = login.database.clone();
         let mut s = Session::fresh(engine, login, Killer::default());
+        s.log_in().await?;
         if let Some(name) = database {
             s.use_database(&name).await?;
         }
@@ -88,6 +118,8 @@ impl Session {
 
     fn fresh(engine: Arc<Engine>, login: Login, killer: Killer) -> Session {
         let me = engine.processes.enter(&login, killer.clone());
+        // Nothing, until the accounts were read.
+        let rights = Arc::new(Rights::fixed(Account { who: login.who(), ..Account::default() }.into(), &login.host));
         let mut vars = Vars::default();
         if let Some(c) = Collation::by_id(login.collation) {
             if c.charset().is_ascii_based() {
@@ -97,8 +129,8 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
         let kept = || Kept::new(engine.room.clone());
         Session {
-            texts: kept(), rest: kept(), user_vars: UserVars::new(engine.room.clone()), engine, me, counts: Counts::default(), locked: TableLocks::default(), user_locks, programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(),
-            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, warnings: Warnings::default(),
+            texts: kept(), rest: kept(), user_vars: UserVars::new(engine.room.clone()), engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), text: Default::default(), tally: Arc::default(),
         }
     }
 
@@ -109,9 +141,14 @@ impl Session {
         Session {
             engine: self.engine.clone(),
             login: self.login.clone(),
+            rights: self.rights.clone(),
+            accounts: self.accounts.clone(),
+            explaining: false,
             database: self.database.clone(),
             killer: self.killer.clone(),
             me: self.me.clone(),
+            // What a trigger does, the statement that fired it did.
+            tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
             user_vars: UserVars::default(),
@@ -120,6 +157,10 @@ impl Session {
             // LOCK TABLES has what their statements use too, and no name is refused them.
             locked: TableLocks::default(),
             user_locks: UserLocks::new(self.engine.user_locks.clone(), self.login.connection_id, self.engine.room.clone()),
+            // Those it makes are the session's afterwards.
+            temporary: self.temporary.clone(),
+            lost: false,
+            text: self.text.clone(),
             programs: state,
             prepared: BTreeMap::new(),
             texts: Kept::new(self.engine.room.clone()),
@@ -134,6 +175,8 @@ impl Session {
 
     pub(crate) async fn wake(engine: Arc<Engine>, asleep: Asleep) -> Result<Session> {
         let mut s = Session::fresh(engine, asleep.login, Killer::default());
+        s.log_in().await?;
+        s.take_roles(asleep.roles);
         s.me.database(asleep.database.as_deref());
         s.counts = asleep.counts;
         s.vars = Vars::from_stored(asleep.variables);
@@ -141,11 +184,13 @@ impl Session {
         s.user_vars = UserVars::wake(asleep.user_variables.into_iter().map(|(n, v)| (n, v.wake())).collect(), s.engine.room.clone());
         for (id, name, text) in asleep.prepared {
             // It was parsed once: how many parameters it has is in the text.
-            let params = mysql_parser::parse(text.as_bytes(), &s.parser()).map(|p| p.params).map_err(from_parser)?;
+            let params = mysql_parser::parse(text.as_bytes(), &s.parser()).map(|p| (p.params, tall(p.height, || drop(p.statement))).0).map_err(from_parser)?;
             s.prepared.insert(id, Statement { name, text: text.into(), params });
         }
         s.texts.is(s.prepared.values().map(Statement::size).sum());
         s.next_statement = asleep.next_statement;
+        (s.transaction.begun, s.transaction.read_only, s.lost) = (asleep.begun, asleep.read_only, asleep.lost);
+        s.transaction.next = (asleep.next.0.map(|n| level(&n)), asleep.next.1);
         (s.last_insert_id, s.found_rows, s.row_count) = (asleep.last_insert_id, asleep.found_rows, asleep.row_count);
         s.settle();
         Ok(s)
@@ -158,9 +203,11 @@ impl Session {
         let _busy = self.begin_command("Query", sql)?;
         let sql = self.statement_text(sql);
         let mut at = 0;
+        let mut tree = Kept::new(self.engine.room.clone());
         loop {
-            let parsed = mysql_parser::parse(&sql[at..], &self.parser());
+            let parsed = parse(&sql[at..], &self.parser(), &mut tree);
             let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| self.note(e))?;
+            let height = parsed.height;
             if parsed.params > 0 {
                 return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
             }
@@ -173,10 +220,12 @@ impl Session {
             if at > 0 || parsed.next.is_some() {
                 self.me.statement(text);
             }
-            let ran = self.run(&parsed.statement, text, &[], parsed.next.is_some(), sink).await;
+            let next = parsed.next;
+            let run = async { let parsed = parsed; self.run(&parsed.statement, text, &[], next.is_some(), sink).await };
+            let ran = owning(height, run).await;
             self.settle();
             ran?;
-            match parsed.next {
+            match next {
                 Some(next) => at += next,
                 None => return Ok(()),
             }
@@ -221,7 +270,7 @@ impl Session {
     }
 
     /// Count what the session keeps and nothing else counts: its variables, warnings, savepoints and
-    /// tables' locks, and who it is. After every statement a client sends.
+    /// tables' locks, its transaction's changes, and who it is. After every statement a client sends.
     pub(crate) fn settle(&mut self) {
         let t = &self.transaction;
         let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
@@ -230,7 +279,8 @@ impl Session {
         let n = size_of::<Session>() + 2 * login + self.vars.size() + text(&self.database)
             + self.warnings.kept.iter().map(|w| w.message.len() + ENTRY).sum::<usize>()
             + t.savepoints.iter().map(|(n, _)| n.len() + ENTRY).sum::<usize>()
-            + (t.names.len() + self.locked.len()) * 2 * ENTRY;
+            + (t.names.len() + self.locked.len()) * 2 * ENTRY + self.temporary.size()
+            + t.tx.as_ref().map_or(0, |tx| tx.memory());
         self.rest.is(n);
     }
 
@@ -256,10 +306,11 @@ impl Session {
         }
         let text = s.text.clone();
         let text = text.as_bytes();
-        let parsed = mysql_parser::parse(text, &self.parser()).map_err(from_parser)?;
+        let mut tree = Kept::new(self.engine.room.clone());
+        let parsed = parse(text, &self.parser(), &mut tree).map_err(from_parser)?;
         let params: Vec<(Value, Type)> = params.into_iter().map(|p| (p.value, p.ty)).collect();
         // It can't PREPARE or EXECUTE itself again: the parser takes neither as a statement's text here.
-        Box::pin(self.run(&parsed.statement, text, &params, false, sink)).await
+        owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, text, &params, false, sink).await }).await
     }
 
     /// `COM_STMT_CLOSE`: no answer, and no error for an id that isn't there.
@@ -271,6 +322,8 @@ impl Session {
 
     /// `COM_INIT_DB`, and `USE`.
     pub async fn use_database(&mut self, name: &str) -> Result<()> {
+        self.renew_rights().await?;
+        self.rights.into_schema(name)?;
         let held = self.lock_name(Name { schema: name.into(), name: String::new() }, Mode::Use).await?;
         let collation = match name.to_ascii_lowercase().as_str() {
             "information_schema" => Collation::by_name("utf8mb3_general_ci")?,
@@ -293,13 +346,16 @@ impl Session {
 
     /// `COM_RESET_CONNECTION`: as if just connected, without another login.
     pub async fn reset(&mut self) -> Result<()> {
-        self.roll_back().await;
+        let ended = self.roll_back().await;
+        self.drop_all_temporary().await;
+        ended?;
         let (login, engine) = (self.login.clone(), self.engine.clone());
         // The current database is the one thing that stays.
         let database = self.database.clone();
         let killer = self.killer.clone();
         // The connection is the same: who holds its killer still can.
         *self = Session::fresh(engine, login, killer);
+        self.log_in().await?;
         if let Some(name) = database {
             self.use_database(&name).await?;
         }
@@ -333,6 +389,11 @@ impl Session {
         }
     }
 
+    /// The rows it read and wrote until now: what a statement did is the difference.
+    pub fn used(&self) -> Used {
+        self.tally.used()
+    }
+
     pub fn login(&self) -> &Login {
         &self.login
     }
@@ -345,17 +406,25 @@ impl Session {
 
     /// Let the database go, if nothing holds it ([`Session::awake`]): the small value that
     /// [`Engine::wake`] makes a session of again. The session back otherwise.
-    pub fn sleep(self) -> Result<Asleep, Box<(Awake, Session)>> {
+    pub fn sleep(mut self) -> Result<Asleep, Box<(Awake, Session)>> {
+        // (One is left when a statement was dropped as it ran.)
+        self.transaction.in_use = None;
+        self.forget_ended();
         if let Some(why) = self.awake() {
             return Err(Box::new((why, self)));
         }
         Ok(Asleep {
             login: self.login.clone(),
+            roles: self.rights.roles.clone(),
             database: self.database.clone(),
             variables: self.vars.to_stored(),
             user_variables: self.user_vars.iter().map(|(n, (v, ty))| (n.clone(), StoredVariable::of(v, ty))).collect(),
             prepared: self.prepared.iter().map(|(id, s)| (*id, s.name.clone(), s.text.to_string())).collect(),
             next_statement: self.next_statement,
+            begun: self.transaction.begun,
+            read_only: self.transaction.read_only,
+            next: (self.transaction.next.0.map(|i| level_name(i).to_string()), self.transaction.next.1),
+            lost: self.lost,
             counts: self.counts.clone(),
             last_insert_id: self.last_insert_id,
             found_rows: self.found_rows,
@@ -366,16 +435,48 @@ impl Session {
     /// Why it can't sleep now.
     pub fn awake(&self) -> Option<Awake> {
         match () {
-            _ if self.in_transaction() => Some(Awake::Transaction),
+            // (BEGIN alone holds nothing: that it was said goes to sleep with the session.)
+            _ if self.transaction.tx.is_some() || !self.transaction.names.is_empty() => Some(Awake::Transaction),
             _ if !self.locked.is_empty() => Some(Awake::LockTables),
+            _ if !self.temporary.is_empty() => Some(Awake::TemporaryTable),
             _ if !self.user_locks.is_empty() => Some(Awake::UserLock),
             _ => None,
         }
     }
 
+    /// A transaction the store ended lets go of what else it held: definitions that others wait for, and
+    /// the database itself. One that nobody asked for by name (`autocommit = 0`) and that only read plainly
+    /// goes without a word: clients leave those open all day. Whoever said BEGIN, reads SERIALIZABLE or
+    /// has a lock of any kind counts on it, and is told.
+    fn forget_ended(&mut self) {
+        let Some(tx) = self.transaction.tx.as_ref().filter(|t| self.programs.nested.is_none() && t.is_ended()) else { return };
+        self.lost |= self.transaction.begun || self.transaction.holds || tx.isolation() == Isolation::Serializable
+            || !self.locked.is_empty() || !self.user_locks.is_empty();
+        drop(self.end_transaction());
+    }
+
+    /// The error of a lost transaction, once: for whatever comes next but ROLLBACK.
+    pub(crate) fn check_lost(&mut self, s: &ast::StatementKind) -> Result<()> {
+        match self.transaction.tx.as_ref().map(|t| t.in_use()) {
+            Some(Ok(guard)) => self.transaction.in_use = Some(guard),
+            Some(Err(_)) => self.forget_ended(),
+            None => {}
+        }
+        match std::mem::take(&mut self.lost) {
+            true if !matches!(s, ast::StatementKind::Rollback(_)) => {
+                // Nobody is to go on in autocommit, believing to be in their transaction.
+                self.killer.kill_connection();
+                Err(from_store(kv_store::Error::Ended("it was idle for too long")))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The connection closed: roll back, let locks and temporary tables go.
     pub async fn end(mut self) {
-        self.roll_back().await;
+        // There is nobody to tell.
+        let _ = self.roll_back().await;
+        self.drop_all_temporary().await;
     }
 
     // -- a command's beginning
@@ -405,13 +506,19 @@ impl Session {
 
     /// A statement's settings, its clock and its warnings.
     pub(crate) fn env(&self) -> Env {
-        let mut env = Env { now_utc: now_micros(), cancelled: Some(self.killer.flag()), ..Env::default() };
-        self.vars.apply(&mut env);
+        let mut env = self.vars.env();
+        if env.now_utc == 0 {
+            env.now_utc = now_micros();
+        }
+        env.cancelled = Some(self.killer.flag());
         let i = &mut env.info;
         i.connection_id = self.login.connection_id as u64;
         i.user = format!("{}@{}", self.login.user, self.login.host);
-        i.current_user = format!("{}@%", self.login.user);
-        i.current_role = "NONE".into();
+        i.current_user = self.rights.who.plain();
+        i.current_role = match self.rights.roles.is_empty() {
+            true => "NONE".into(),
+            false => self.rights.roles.iter().map(Who::to_string).collect::<Vec<_>>().join(","),
+        };
         i.database = self.database.clone();
         i.version = crate::VERSION.into();
         i.last_insert_id = self.last_insert_id;
@@ -426,8 +533,70 @@ impl Session {
         self.warnings.add(Warning { level: Level::Error, code: e.code, message: e.message.clone(), signal: e.signal.clone() });
     }
 
+    // -- whose session it is
+
+    /// The connections it may know of.
+    pub(crate) fn processes(&self) -> Vec<Process> {
+        self.engine.processes.seen_by(&self.login.user, self.rights.has_one_of("PROCESS"))
+    }
+
+    /// The account, with the roles it has at a login. 1045 when it is gone since its password was
+    /// checked. A connection that isn't let in is over: it has no second try.
+    async fn log_in(&mut self) -> Result<()> {
+        Box::pin(self.admit()).await.inspect_err(|_| self.killer.kill_connection())
+    }
+
+    async fn admit(&mut self) -> Result<()> {
+        self.look_up().await?;
+        let a = self.rights.account();
+        if matches!(self.login.access, Access::Account { .. }) {
+            if a.locked {
+                return Err(Error::new(3118, format!("Access denied for user '{}'@'{}'. Account is locked.", self.login.user, self.login.host)));
+            }
+            let since = now_micros() / 1000 - a.password_ms;
+            if a.expired || a.lifetime_days.is_some_and(|d| d > 0 && since > d as i64 * 86_400_000) {
+                return Err(Error::new(1862, "Your password has expired. To log in you must change it using a client that supports expired passwords."));
+            }
+        }
+        self.take_roles(self.accounts.roles_at_login(a));
+        Ok(())
+    }
+
+    /// The accounts as they are now, when they changed. A stored program goes on with the rights it
+    /// began with.
+    pub(crate) async fn renew_rights(&mut self) -> Result<()> {
+        if self.programs.at_work() || self.engine.accounts.version() == self.accounts.version {
+            return Ok(());
+        }
+        // Without its account it is over; what couldn't be read is asked again by the next statement.
+        Box::pin(self.look_up()).await.inspect_err(|e| if e.code == 1045 { self.killer.kill_connection() })
+    }
+
+    async fn look_up(&mut self) -> Result<()> {
+        let known = self.engine.accounts.known().await?;
+        let who = self.login.who();
+        let account = match &self.login.access {
+            Access::Full => Account { who, grants: full(), ..Account::default() }.into(),
+            Access::ReadOnly => Account { who, grants: read_only(), ..Account::default() }.into(),
+            Access::Account { id, .. } => {
+                let found = known.get(&who).filter(|a| a.managed.map_or(a.id, |at| at as u64) == *id);
+                found.cloned().ok_or_else(|| self.rights.no_server())?
+            }
+        };
+        self.rights = Rights::new(&known, &account, self.rights.roles.clone(), &self.login.host, self.rights.own().clone()).into();
+        self.accounts = known;
+        Ok(())
+    }
+
+    /// SET ROLE. A role that was revoked since stays named, and gives nothing.
+    pub(crate) fn take_roles(&mut self, roles: BTreeSet<Who>) {
+        self.rights = Rights::new(&self.accounts, self.rights.account(), roles, &self.login.host, self.rights.own().clone()).into();
+    }
+
+    /// Before anything is changed, whoever's rights it is changed with: a request that only reads
+    /// writes nothing through a view's function either.
     pub(crate) fn may_write(&self) -> Result<()> {
-        if self.login.access != Access::Full {
+        if self.login.access == Access::ReadOnly {
             return Err(Error::new(1142, format!("command denied to user '{}'@'{}': it may only read", self.login.user, self.login.host)));
         }
         if self.transaction.read_only && self.in_transaction() {
@@ -448,18 +617,16 @@ impl Session {
         if self.transaction.tx.is_some() {
             return Ok(());
         }
-        let level = match self.vars.text("transaction_isolation")?.as_deref() {
-            Some("READ-UNCOMMITTED") => Isolation::ReadUncommitted,
-            Some("READ-COMMITTED") => Isolation::ReadCommitted,
-            Some("SERIALIZABLE") => Isolation::Serializable,
-            _ => Isolation::RepeatableRead,
-        };
+        let level = level(&self.vars.text("transaction_isolation")?.unwrap_or_default());
         let (isolation, read_only) = std::mem::take(&mut self.transaction.next);
         let options = TxOptions {
             isolation: isolation.unwrap_or(level),
             lock_wait: Duration::from_secs(self.vars.number("innodb_lock_wait_timeout")),
+            tally: self.tally.clone(),
         };
-        self.transaction.tx = Some(Arc::new(self.engine.db.begin(options).map_err(from_store)?));
+        let tx = self.engine.db.begin(options).map_err(from_store)?;
+        self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);
+        self.transaction.tx = Some(Arc::new(tx));
         if !self.transaction.begun {
             self.transaction.read_only = read_only.unwrap_or(self.vars.on("transaction_read_only"));
         }
@@ -480,14 +647,16 @@ impl Session {
 
     /// Of a nested session it's nothing: the statement around it fails too, and ends what there is.
     /// Answered when what the transaction saw is stored: an error may be about a row that isn't yet.
-    pub(crate) async fn roll_back(&mut self) {
+    /// An error here (1053) takes the place of the statement's: that row may be lost.
+    pub(crate) async fn roll_back(&mut self) -> Result<()> {
         if self.programs.nested.is_none()
             && let Some(tx) = self.end_transaction().tx
             // Else the last one to let go of it rolls it back.
             && let Some(tx) = Arc::into_inner(tx)
         {
-            tx.rollback().await;
+            tx.rollback().await.map_err(from_store)?;
         }
+        Ok(())
     }
 
     fn end_transaction(&mut self) -> Transaction {
@@ -502,6 +671,20 @@ impl Session {
 
     pub(crate) fn done(&self, more: bool) -> Done {
         Done { warnings: self.warnings.count.min(u16::MAX as u64) as u16, status: Status { more_results: more, ..self.status() }, ..Done::default() }
+    }
+}
+
+/// An isolation level by the name `transaction_isolation` has for it.
+fn level(name: &str) -> Isolation {
+    [Isolation::ReadUncommitted, Isolation::ReadCommitted, Isolation::Serializable].into_iter().find(|i| level_name(*i) == name).unwrap_or(Isolation::RepeatableRead)
+}
+
+fn level_name(i: Isolation) -> &'static str {
+    match i {
+        Isolation::ReadUncommitted => "READ-UNCOMMITTED",
+        Isolation::ReadCommitted => "READ-COMMITTED",
+        Isolation::RepeatableRead => "REPEATABLE-READ",
+        Isolation::Serializable => "SERIALIZABLE",
     }
 }
 

@@ -195,6 +195,16 @@ async fn lists_page_and_search() {
     assert_eq!((found.as_array().unwrap().len(), &found[0]["name"]), (1, &json!("app_3")));
     assert_eq!(n.ok("GET", "/v1/sqlite/databases?q=%25", Value::Null).await, json!([]), "a wildcard is only a character");
     assert_eq!(n.call("GET", "/v1/sqlite/databases?after=x", Value::Null).await.1["code"], "invalid");
+
+    // Those of one project, a page at a time too.
+    let ids: Vec<String> = n.page("/v1/sqlite/databases").await.0.as_array().unwrap().iter().take(3).map(|d| d["id"].as_str().unwrap().to_string()).collect();
+    let theirs = ids.clone();
+    n.sqlite.control.in_project(Box::new(move |p| Ok(if p == "prj_a" { theirs.clone() } else { vec![] })));
+    let of = |v: &Value| v.as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (first, next) = n.page("/v1/sqlite/databases?project=prj_a&limit=2").await;
+    let (rest, end) = n.page(&format!("/v1/sqlite/databases?project=prj_a&limit=2&after={}", next.unwrap())).await;
+    assert_eq!(([of(&first), of(&rest)].concat(), end), (ids, None));
+    assert_eq!(n.ok("GET", "/v1/sqlite/databases?project=prj_b", Value::Null).await, json!([]));
 }
 
 /// Usage is counted for who used something, purging takes everything of a database with it, and
@@ -208,7 +218,7 @@ async fn housekeeping_purges_and_then_has_nothing_to_do() {
     n.sqlite.control.usage.flush().await;
     assert_eq!(n.sqlite.control.usage.pending(), 0);
     let u = n.ok("GET", &format!("/v1/sqlite/databases/{id}/usage?days=2"), Value::Null).await;
-    assert_eq!((&u["queries"], &u["by_day"][0]["queries"]), (&json!(1), &json!(1)));
+    assert_eq!((&u["queries"], &u["commits"], &u["by_day"][0]["wakes"]), (&json!(1), &json!(1), &json!(1)));
     assert!(n.ok("GET", &format!("/v1/sqlite/databases/{id}"), Value::Null).await["last_used_ms"].is_i64());
 
     n.ok("DELETE", &format!("/v1/sqlite/databases/{id}"), Value::Null).await;
@@ -223,4 +233,72 @@ async fn housekeeping_purges_and_then_has_nothing_to_do() {
     let before = n.sqlite.control.log.stats();
     n.sqlite.control.housekeeping().await.unwrap();
     assert_eq!(n.sqlite.control.log.stats(), before, "idle housekeeping asked object storage for something");
+}
+
+/// Its process holds SQLite's memory, so it goes soon; the open database stays a while for the next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_databases_process_ends_before_the_database_closes() {
+    let shared = common::Shared::new("sqlite_quiet");
+    let n = shared.node_with("test", std::time::Duration::from_secs(60)).await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let query = format!("/v1/sqlite/databases/{}/query", d["id"].as_str().unwrap());
+    n.ok("POST", &query, json!({ "sql": "CREATE TABLE t (a)" })).await;
+    for round in 0..2 {
+        // Its own, and the one it was forked from.
+        assert_eq!(n.sqlite.engine.processes(), 2);
+        let gone = async {
+            while n.sqlite.engine.processes() == 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(8), gone).await.expect("its process ends");
+        assert_eq!(n.sqlite.engine.open_now(), 1);
+        n.ok("POST", &query, json!({ "sql": "INSERT INTO t VALUES (1)" })).await;
+        let r = n.ok("POST", &query, json!({ "sql": "SELECT COUNT(*) FROM t" })).await;
+        assert_eq!(r["results"][0]["rows"], json!([[round + 1]]));
+    }
+    n.sqlite.control.usage.flush().await;
+    let u = n.ok("GET", &format!("/v1/sqlite/databases/{}/usage", d["id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!((&u["wakes"], &u["queries"]), (&json!(1), &json!(5)), "{u}");
+}
+
+/// An account's databases share what one account may have of a node: many of them don't take what others need.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accounts_databases_share_one_place_on_the_node() {
+    let shared = common::Shared::new("sqlite_payer");
+    let wait = std::time::Duration::from_millis(300);
+    let workers = sqlite_worker::Share { node: 10, owner: 1, database: 1 };
+    let n = shared.node_of("test", sqlite_control::engine::IDLE, sqlite_worker::Config { workers, wait, ..sqlite_worker::Config::new(sqlite_worker::Program::test()) }).await;
+    let mut ids = Vec::new();
+    for name in ["mine", "mine-too", "theirs"] {
+        ids.push(n.ok("POST", "/v1/sqlite/databases", json!({ "name": name })).await["id"].as_str().unwrap().to_string());
+    }
+    let theirs = ids[2].clone();
+    n.sqlite.control.paid_by(Box::new(move |id| Ok(Some(tenant_control::Payer { account: if id == theirs { "usr_b" } else { "usr_a" }.into(), percent: 100 }))));
+    let ask = async |id: &str| n.call("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": "SELECT 1" })).await;
+    assert_eq!(ask(&ids[0]).await.0, StatusCode::OK);
+    let (status, e) = ask(&ids[1]).await;
+    assert_eq!((status, &e["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")), "{e}");
+    assert_eq!(ask(&ids[2]).await.0, StatusCode::OK);
+}
+
+/// What a process claims to have done is kept within bounds, and spoils nobody else's count.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absurd_count_is_only_its_own_databases() {
+    use tenant_control::{Used, count};
+    let n = Node::start().await;
+    let mut ids = Vec::new();
+    for name in ["absurd", "honest"] {
+        ids.push(n.ok("POST", "/v1/sqlite/databases", json!({ "name": name })).await["id"].as_str().unwrap().to_string());
+    }
+    let usage = &n.sqlite.control.usage;
+    for _ in 0..3 {
+        usage.add(&ids[0], Used { rows_read: i64::MAX, rows_written: count(u64::MAX), ..Default::default() });
+        usage.add(&ids[1], Used { rows_read: 5, ..Default::default() });
+        usage.flush().await;
+        assert_eq!(usage.pending(), 0);
+    }
+    let read = async |id: &str| n.ok("GET", &format!("/v1/sqlite/databases/{id}/usage"), Value::Null).await["rows_read"].as_i64().unwrap();
+    assert_eq!(read(&ids[1]).await, 15);
+    assert!(read(&ids[0]).await > 1 << 50);
 }
