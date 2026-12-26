@@ -60,6 +60,8 @@ impl Env {
         let db = match std::env::var(code_sql::TEST_DATABASE_ENV) {
             Ok(url) if !url.is_empty() => {
                 let s = format!("{:x}", rand::random::<u64>());
+                // A schema's name holds no hyphen.
+                let name = name.replace('-', "_");
                 Backend::Postgres { url, store: format!("t_{s}_{name}_st"), control: format!("t_{s}_{name}_ct") }
             }
             _ => {
@@ -1564,6 +1566,57 @@ async fn an_owners_agents_follow_their_lease() {
     assert_eq!(list[0]["online"], true, "{list}");
 }
 
+/// A command its machine hasn't answered (a busy sandbox takes up to 30 s) doesn't hold a handoff:
+/// the lease moves, the owner's other requests go on, and the new holder sends the command again
+/// with the same id once the machine is back; whoever sent it gets that answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_command_waiting_for_its_machine_moves_with_the_lease() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    // The answer is held back for longer than a handoff ever waits.
+    let net = net("agents-wait", 3).await;
+    net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    let m = net.ok(1, "POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "box" }))).await;
+    let (mid, minted) = (m["machine"]["id"].as_str().unwrap().to_string(), m["token"].as_str().unwrap().to_string());
+    let key = format!("agents:{}", net.nodes[0].code.owner_or_404("acme").unwrap().id);
+    let o = net.owner(&key).expect("adding the machine took the lease");
+    let q = (o + 1) % 3;
+    let (mut ws, _) = agent_link(&net.nodes[q].url, &minted).await.expect("linked");
+    until("the link is on the holder", Duration::from_secs(10), || net.nodes[o].code.agents.online(&mid)).await;
+
+    let cmd = json!({ "id": "c1", "command": { "type": "provider.refresh" } });
+    let (http, url, path) = (net.http.clone(), net.nodes[q].url.clone(), format!("/v1/code/agents/acme/machines/{mid}/commands"));
+    let sent = tokio::spawn(async move { req(&http, &url, "POST", &path, Some(cmd)).await });
+    assert!(matches!(agent_recv(&mut ws).await, Ok(agent_proto::RelayFrame::Command { ref id, .. }) if id == "c1"));
+
+    // Longer than a request nobody can serve is tried for: that starts when the lease moves.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let failed = net.nodes[o].cluster().stats().handoff_failures;
+    assert!(net.nodes[o].cluster().handoff(&key));
+    assert_eq!(agent_recv(&mut ws).await, Err(Some(1012)), "the lease moved");
+    assert_eq!(net.nodes[o].cluster().stats().handoff_failures, failed, "it didn't wait for the machine");
+    assert_eq!(net.req(q, "GET", "/v1/code/agents/acme/machines", None).await.0, StatusCode::OK);
+    assert!(!sent.is_finished(), "the command still waits for its machine");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (mut ws, _) = loop {
+        if let Some(l) = agent_link(&net.nodes[q].url, &minted).await {
+            break l;
+        }
+        assert!(Instant::now() < deadline, "never reconnected");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    match agent_recv(&mut ws).await {
+        Ok(agent_proto::RelayFrame::Command { id, .. }) => {
+            assert_eq!(id, "c1", "the same id: a daemon runs it once");
+            let reply = agent_proto::DaemonFrame::Reply { id, result: agent_proto::Reply::Ok };
+            ws.send(Message::text(serde_json::to_string(&reply).unwrap())).await.unwrap();
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(sent.await.unwrap(), (StatusCode::OK, json!({ "type": "ok" })));
+}
+
 /// A bot's turn that read outside text (docs/code/bots.md, "Its own sandbox"), on a node without
 /// its machine's link: the answer waits while the node holding the link sends `bot.lower {turn}`
 /// as roll, and goes out only once the daemon answered Ok.
@@ -1624,12 +1677,12 @@ async fn with_full_access_off_a_turn_that_may_run_in_it_is_lowered_at_boot() {
     let code = net.nodes[0].code.clone();
     until("the link is up", Duration::from_secs(10), || code.agents.online(&mid)).await;
     assert!(!code.lowers_turns(), "off, nothing to guard");
-    for (turn, key, seq) in [("btn_1", "k1", "1"), ("btn_2", "k2", "2")] {
+    for (turn, key, seq) in [("btn_1", "k1", 1), ("btn_2", "k2", 2)] {
         code.db
             .sql()
             .execute(
                 "INSERT INTO bot_turns (id, session_id, seq, key, origin, principal, attended, message, state, created_at, started_at, full_on) VALUES (?, 'bss_1', ?, ?, 'chat', 'own_x', 1, 'm', 'running', 1, 1, ?)",
-                [turn, seq, key, mid.as_str()],
+                code_sql::params![turn, seq, key, mid.as_str()],
             )
             .unwrap();
     }

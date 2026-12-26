@@ -153,6 +153,7 @@ async fn follow_ownership(code: Weak<Code>, mut rx: mpsc::UnboundedReceiver<Owne
             }
             // Its sandboxes are reconciled here now.
             Ownership::Acquired { key, .. } if key.starts_with(AGENTS_KEY) => {
+                code.agents.took(&key[AGENTS_KEY.len()..]);
                 code.kick_sandboxes(&key[AGENTS_KEY.len()..]);
                 code.wake_automations(&key[AGENTS_KEY.len()..]);
             }
@@ -678,8 +679,8 @@ pub(crate) fn classify(path: &str) -> Option<Target> {
 /// The node a client reached keeps trying while the repo has no owner it can reach (being
 /// handed off, or its owner died and the lease hasn't expired), for about a lease's length, so
 /// moves and failovers don't fail requests whose body it could keep (up to 4 MiB; a streamed git
-/// push gets one try). An answer of "unavailable" means nothing ran, so trying again is safe;
-/// so does a 508, which only comes from nodes that disagree for a moment about where a repo that
+/// push gets one try). An answer of "unavailable" means nothing ran, so trying again is safe (or a
+/// machine's command that's still waiting for it, which goes again with its id); so does a 508, which only comes from nodes that disagree for a moment about where a repo that
 /// is moving belongs (views of the live nodes converge within a heartbeat).
 pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Next) -> Response {
     let Some(cluster) = code.cluster().cloned() else { return next.run(req).await };
@@ -697,10 +698,29 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
     }
     let first_node = roll_cluster::hops(&req) == 0;
     let small = http_body::Body::size_hint(req.body()).exact().is_some_and(|n| n <= RETRY_BODY);
+    // A machine may take 30 s to answer a command. Holding the handoff that long turns away all the
+    // owner's other requests, so past a short grace the command goes to the next holder instead,
+    // with its id: a daemon runs an id once. One whose body isn't kept can't be sent again, and
+    // stays.
+    let grace = (small && is_machine_command(req.uri().path())).then(|| cluster.config().handoff_timeout / 15);
     let local = move |code: Arc<Code>, next: Next| {
-        move |req: Request, guard: Guard| async move {
+        move |mut req: Request, guard: Guard| async move {
             code.duties.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            hold(next.run(req).await, guard)
+            let Some(grace) = grace else { return hold(next.run(req).await, guard) };
+            let (ending, answered) = (guard.ending(), Answered::default());
+            req.extensions_mut().insert(answered.clone());
+            let moved = async {
+                ending.await;
+                tokio::time::sleep(grace).await;
+                if answered.0.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                resp = next.run(req) => hold(resp, guard),
+                () = moved => roll_cluster::unavailable(Duration::from_millis(50)),
+            }
         }
     };
     if !first_node || !small {
@@ -712,7 +732,8 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
         Err(e) => return Error::Invalid(format!("reading the request body: {e}")).into_response(),
     };
     let cfg = cluster.config();
-    let deadline = tokio::time::Instant::now() + cfg.lease_ttl + cfg.sweep_every * 2 + Duration::from_secs(1);
+    // From the first "unavailable": a command may have waited for its machine long before that.
+    let mut deadline = None;
     loop {
         let req = Request::from_parts(parts.clone(), Body::from(body.clone()));
         let resp = cluster.dispatch(&key, req, local(code.clone(), next.clone())).await;
@@ -724,11 +745,28 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
             }
             None => return resp,
         };
-        if tokio::time::Instant::now() + wait >= deadline {
+        let now = tokio::time::Instant::now();
+        if now + wait >= *deadline.get_or_insert(now + cfg.lease_ttl + cfg.sweep_every * 2 + Duration::from_secs(1)) {
             return resp;
         }
         tokio::time::sleep(wait.min(cfg.max_retry_wait).max(Duration::from_millis(20))).await;
     }
+}
+
+/// On a machine's command: whether the machine answered. What's left is this node's to finish, so a
+/// handoff waits for it.
+#[derive(Clone, Default)]
+pub(crate) struct Answered(Arc<std::sync::atomic::AtomicBool>);
+
+impl Answered {
+    pub(crate) fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `POST …/agents/{owner}/machines/{machine}/commands`: its answer is the machine's to give.
+fn is_machine_command(path: &str) -> bool {
+    matches!(path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..], ["v1", "code", "agents", _, "machines", _, "commands"])
 }
 
 /// Request bodies up to this size are kept so the request can be routed again.

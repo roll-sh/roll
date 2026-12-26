@@ -601,7 +601,7 @@ mod tests {
     fn full_access_on_again_trusts_nothing_that_ran_while_it_was_off() {
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("control.db")), "seen").unwrap();
-        db.migrate("schema", |c| c.execute_batch("CREATE TABLE bot_turns (id TEXT PRIMARY KEY, started_at INTEGER, untrusted INTEGER);")).unwrap();
+        db.ensure_schema("CREATE TABLE bot_turns (id TEXT PRIMARY KEY, started_at INTEGER, untrusted INTEGER);").unwrap();
         db.migrate(super::ENABLED, super::turns_before_enabled).unwrap();
         let now = code_sql::now_ms() / 1000;
         db.execute("INSERT INTO bot_turns VALUES ('before', ?, 0)", [now - 100]).unwrap();

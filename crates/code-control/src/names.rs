@@ -174,7 +174,7 @@ mod tests {
         }
         for entry in std::fs::read_dir(dir.join("../public")).expect("public") {
             let name = entry.unwrap().file_name().to_string_lossy().to_string();
-            assert!(RESERVED.contains(&name.as_str()), "public/{name} is served at the top level but isn't a reserved name");
+            assert!(RESERVED.contains(&name.to_ascii_lowercase().as_str()), "public/{name} is served at the top level but isn't a reserved name");
         }
         for (i, n) in RESERVED.iter().enumerate() {
             assert_eq!(*n, n.to_ascii_lowercase(), "reserved names are lowercase");

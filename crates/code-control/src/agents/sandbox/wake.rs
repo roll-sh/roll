@@ -97,6 +97,7 @@ impl Code {
         {
             return reply;
         }
+        self.agents.reconnected(&m.id, &m.owner_id).await;
         self.agents.command_capped(&m.id, id, by, command, grant, ceiling, self.agents.command_timeout()).await
     }
 
