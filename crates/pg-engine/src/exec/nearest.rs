@@ -121,6 +121,7 @@ impl NearestRows {
 
     pub fn next(&mut self, ctx: &ExecCtx) -> Result<Option<(Vec<u8>, bytes::Bytes)>> {
         loop {
+            ctx.check()?;
             let bound = self.near.bound();
             if let Some(top) = self.ready.peek()
                 && bound.is_none_or(|b| top.d.within(b))

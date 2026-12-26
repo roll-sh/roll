@@ -921,10 +921,10 @@ fn run_windows(
             };
             let len = need.len();
             let mut full = |a: &usize, b: &usize| cmp_range(*a, *b, 0, len);
-            let mut cf = super::pgsort::Cmp::new(&mut full);
+            let mut cf = super::pgsort::Cmp::new(&mut full).stops(ctx);
             if common > 0 {
                 let mut suffix = |a: &usize, b: &usize| cmp_range(*a, *b, common, len);
-                let mut cs = super::pgsort::Cmp::new(&mut suffix);
+                let mut cs = super::pgsort::Cmp::new(&mut suffix).stops(ctx);
                 let mut err = None;
                 let mut same = |a: &usize, b: &usize| match cmp_range(*a, *b, 0, common) {
                     Ok(o) => o == Ordering::Equal,
@@ -943,10 +943,11 @@ fn run_windows(
                     let keys: Vec<SortKey> = need.iter().map(|k| k.key.clone()).collect();
                     // (Partition keys under a nondeterministic collation compare by it.)
                     if need.iter().any(|k| k.coll.is_some()) {
-                        return None;
+                        return Ok(None);
                     }
-                    super::fastsort::order(n, &keys, |i, k| val(order[i], k), |i| &rows[order[i]], None)
+                    super::fastsort::order(n, &keys, |i, k| val(order[i], k), |i| &rows[order[i]], None, ctx)
                 })
+                .transpose()?
                 .flatten()
             {
                 order = p.into_iter().map(|j| order[j]).collect();

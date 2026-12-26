@@ -183,7 +183,7 @@ pub(super) fn text_cols(types: &[DataType]) -> Vec<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::exec::ExecCtx;
     use crate::session::state::{SessionState, SingleCluster};
@@ -195,7 +195,7 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::Arc;
 
-    fn with_ctx(f: impl FnOnce(&ExecCtx)) {
+    pub(in crate::exec) fn with_ctx(f: impl FnOnce(&ExecCtx)) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), StoreOptions {
             sync: false,

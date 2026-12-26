@@ -49929,3 +49929,17 @@ single item goes to that item. IN and = ANY too. The plan has 18.6's `Result / O
   (`b.c = g.b`) are made joins, where 18.6 has an InitPlan (convert_EXISTS_sublink_to_join wants a Var of the parent), and one that has the parent's columns only inside a sub-select of its own stays a SubPlan where 18.6 makes a join. Same rows.
 - Left, plan text (as before): inside an outer join's nullable side EXPLAIN shows a gating qual over an outer or anti join as that join's `Filter`, and no Materialize above it; it runs gated (`GateNode`).
 Golden `a373_semi_outer_value`.
+
+## Statements that couldn't be cancelled (agent 372, cand/a372-5, 2026-12-26)
+
+- A hash join builds its table first; when the build fails it asks whether the outer side is empty (18.6 would then not have built it) and dropped the error if so (`outer_empty_or`). It dropped a cancel and a timeout too: a
+  sub-plan without an outer row began anew for each row of the query around it, to its end. No wrong rows: an empty outer side gives none.
+- `ExecCtx::check` looks at every 256th call. Nodes that turn without giving a row call it now (43 loops); `check_start`, where a sub-plan or a statement within one starts, counts as 64.
+- A sort in memory looked at nothing once its rows were read (2 million rows: 3 s and more). `pgsort` asks in each round of 1,000 items and more (`Cmp::stops`), `fastsort::sort_parts` cuts what goes to Rust's sort in halves down to
+  512 K items; the index build asks before and after its sort and in its merge (`ExecCtx::watch`: for who holds the transaction borrowed); `replace` and `string_to_array` ask as 18.6's do.
+- The genetic join search (`geqo`, on by default from twelve relations) looked at nothing: `make_join_rel` does now. And who plans around a search that was ended stops too (`planning_ended`): every other level of the query was planned with
+  searches that failed at once, and their fallbacks took ten times what the whole planning takes (0.7 s for 36 ms).
+- `random-queries/obey.py`: every area's queries and long join searches, told to end after 50 ms by a timeout, a CancelRequest, pg_cancel_backend or pg_terminate_backend; what goes on for a second is written down.
+  `random-queries/steps.py`: single long steps over 2 million rows, ended in each phase of their run (the sorts were found there, not by obey.py).
+- Whether a statement hangs depends on where the first look after its timeout falls: one that obeys once proves nothing. Repeat it with a dozen timeouts.
+- OPEN: one call of md5 or of the jsonb input over hundreds of megabytes isn't ended before it is done (3 s for 900 MB); 18.6's isn't either.

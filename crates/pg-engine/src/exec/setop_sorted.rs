@@ -189,7 +189,7 @@ impl Order {
         if rows.first().is_some_and(|r| r.len() != self.types.len()) || self.types.contains(&DataType::Unknown) {
             let mut rows = rows;
             let mut f = |a: &Row, b: &Row| self.cmp(a, b, ctx);
-            let mut cmp = super::pgsort::Cmp::new(&mut f);
+            let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
             super::pgsort::pg_qsort(&mut rows, &mut cmp);
             return match cmp.err {
                 Some(e) => Err(e),
@@ -202,6 +202,7 @@ impl Order {
         let mut node = super::nodes::sort_all(input, &keys, self.types.clone(), None, counted, ctx)?;
         let mut out = Vec::with_capacity(n);
         while let Some(r) = node.next(ctx)? {
+            ctx.check()?;
             out.push(r);
         }
         Ok(out)
@@ -234,6 +235,7 @@ pub(super) fn union(
         for (arm, plan) in arms.iter().enumerate() {
             super::for_rows(plan, ctx, |node| {
                 while let Some(mut row) = node.next(ctx)? {
+                    ctx.check()?;
                     if !merged {
                         row.push(Value::Int8(arm as i64));
                     }

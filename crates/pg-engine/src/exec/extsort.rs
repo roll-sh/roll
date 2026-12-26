@@ -175,6 +175,7 @@ impl Sorted {
             Sorted::Merge(_) | Sorted::MergePacked(_) => {
                 let mut k = 0;
                 while k < n && self.next(ctx)?.is_some() {
+                    ctx.check()?;
                     k += 1;
                 }
                 Ok(k)
@@ -780,7 +781,7 @@ impl ExtSort {
         if st.ends.is_empty() && self.tapes.is_some() {
             return Ok(());
         }
-        let order = st.order();
+        let order = st.order(ctx)?;
         if self.tapes.is_none() {
             // (As `dump`'s first run: rows made values from here on are packed as they come.)
             self.packed = Some(Packed::default());
@@ -806,7 +807,7 @@ impl ExtSort {
         if let Some(records) = &self.records {
             let mut rows = rows;
             let mut compare = |a: &Row, b: &Row| records.tagged(a, b, &self.keys, ctx);
-            let mut cmp = super::pgsort::Cmp::new(&mut compare);
+            let mut cmp = super::pgsort::Cmp::new(&mut compare).stops(ctx);
             super::pgsort::pg_qsort(&mut rows, &mut cmp);
             return cmp.err.map_or(Ok(rows), Err);
         }
@@ -818,7 +819,7 @@ impl ExtSort {
         let Some(_) = &self.tapes else {
             let kb = (self.mem.used() as u64).div_ceil(1024);
             if let Some(st) = self.stored.take() {
-                return Ok((st.sorted(), SortMethod::Quicksort, kb));
+                return Ok((st.sorted(ctx)?, SortMethod::Quicksort, kb));
             }
             let input = std::mem::take(&mut self.rows);
             let mut rows = self.sort_run(input, ctx)?;
@@ -1406,10 +1407,10 @@ impl Stored {
     /// The rows sorted in memory, to be made as they are asked for. (Out of line, as
     /// `ExtSort::dump_stored`: `finish` is as it was but for a test and a call.)
     #[inline(never)]
-    fn sorted(mut self) -> Sorted {
-        let order = self.order().into_iter();
+    fn sorted(mut self, ctx: &ExecCtx) -> Result<Sorted> {
+        let order = self.order(ctx)?.into_iter();
         let Stored { bytes, ends, .. } = self;
-        Sorted::Stored(Box::new(StoredOut { bytes, ends, order }))
+        Ok(Sorted::Stored(Box::new(StoredOut { bytes, ends, order })))
     }
 
     /// The rows' order as `nodes::sort_rows` would sort them: by their packed keys, rows
@@ -1417,15 +1418,15 @@ impl Stored {
     /// (Differ: in their held bytes, tape bytes and all. Two rows of equal values held
     /// in other bytes, a numeric in its two forms, count as different and take that
     /// order; never two different rows as the same.)
-    fn order(&mut self) -> Vec<usize> {
+    fn order(&mut self, ctx: &ExecCtx) -> Result<Vec<usize>> {
         let keys = std::mem::take(&mut self.keys);
         match self.key {
-            StoredKey::Packed(_) => super::fastsort::order_keys(keys, |a, b| self.row(a) == self.row(b)),
+            StoredKey::Packed(_) => super::fastsort::order_keys(keys, |a, b| self.row(a) == self.row(b), ctx),
             StoredKey::Text { desc, nulls_first } => super::fastsort::text_datums(keys.len(), desc, nulls_first, |i| {
                 let len = (keys[i] as usize).checked_sub(1)?;
                 let end = self.ends[i];
                 Some(&self.bytes[end - len..end])
-            }),
+            }, ctx),
         }
     }
 }
@@ -1461,7 +1462,7 @@ impl Packed {
     fn order(&self, keys: &[SortKey], ctx: &ExecCtx) -> Result<Vec<usize>> {
         let (n, nk) = (self.ends.len(), keys.len());
         let key = |i: usize, k: usize| &self.keys[i * nk + k];
-        if let Some(o) = super::fastsort::order_with(n, keys, key, |a, b| self.row(a) == self.row(b), None) {
+        if let Some(o) = super::fastsort::order_with(n, keys, key, |a, b| self.row(a) == self.row(b), None, ctx)? {
             return Ok(o);
         }
         let mut f = |a: &usize, b: &usize| -> Result<Ordering> {
@@ -1473,7 +1474,7 @@ impl Packed {
             }
             Ok(Ordering::Equal)
         };
-        let mut cmp = super::pgsort::Cmp::new(&mut f);
+        let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
         let sorted = super::pgsort::tuplesort((0..n).collect(), None, &mut cmp);
         match cmp.err {
             Some(e) => Err(e),

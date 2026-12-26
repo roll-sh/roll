@@ -430,6 +430,7 @@ impl GroupingSetsNode {
             self.hashed_fill(h, input, ctx)?;
         }
         loop {
+            ctx.check()?;
             if let Some(r) = h.out.next() {
                 return Ok(Some(r));
             }
@@ -539,7 +540,7 @@ impl GroupingSetsNode {
                 }
                 Ok(Ordering::Equal)
             };
-            let mut cmp = super::pgsort::Cmp::new(&mut f);
+            let mut cmp = super::pgsort::Cmp::new(&mut f).stops(ctx);
             super::pgsort::pg_qsort(&mut items, &mut cmp);
             if let Some(e) = cmp.err {
                 return Err(e);

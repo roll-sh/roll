@@ -997,7 +997,9 @@ impl Plan<'_> {
             }
             g.parts.push((n, part));
         }
+        check()?;
         g.entries.sort();
+        check()?;
         // (Each participant's keys sorted here, merged by the leader: `btree_pages_sorted`.)
         super::vacuum::sort_measure_keys(&mut g.keys);
         Ok(g)
@@ -1708,10 +1710,17 @@ impl Ddl<'_, '_> {
             true => Err(crate::error::internal("a unique index build's duplicate")),
             false => Ok(()),
         };
+        // (The transaction is borrowed until the last entry is in.)
+        let (look, mut n) = (self.ctx.watch(), 0u32);
+        let mut go_on = move || {
+            n = n.wrapping_add(1);
+            if n.is_multiple_of(4096) { look() } else { Ok(()) }
+        };
         if !runs.is_empty() {
             let mut srcs = Some(sources(sorted, runs)?);
             return self.ctx.txn.borrow_mut().put_index_run(start, &mut |emit| {
                 merge_entries(srcs.take().expect("one merge"), &mut |w, k, lens, size| {
+                    go_on()?;
                     let tail = tail_len(lens);
                     seen.push(w, k, lens);
                     if let Some(m) = measure.as_deref_mut() {
@@ -1753,6 +1762,7 @@ impl Ddl<'_, '_> {
                 });
                 let mut i = at[m];
                 loop {
+                    go_on()?;
                     let x = e.ents[i];
                     let (k, tail) = (e.key(x), tail_len(x.2));
                     seen.push(x.0, k, x.2);

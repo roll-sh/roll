@@ -4577,6 +4577,90 @@ fn a_join_search_can_be_cancelled() {
     assert_eq!(c.sync(), ["E 57014"]);
     assert!(start.elapsed() < Duration::from_secs(10), "cancelled after {:?}", start.elapsed());
     assert_eq!(c.query("SELECT 1"), ["T ?column?:23/-1", "D 1", "C SELECT 1"]);
+    // The genetic optimizer (geqo, on by default from twelve relations): it looked at nothing. It tries orders
+    // that fail to its last one, so a chain with an outer join and a LATERAL item, few of whose orders are legal, is the long case.
+    for sql in ["CREATE TABLE search_g (id int PRIMARY KEY, a int, b int, c int)", "INSERT INTO search_g SELECT i, i % 7, i % 5, i % 3 FROM generate_series(1, 50) i", "CREATE INDEX ON search_g (a, b); CREATE INDEX ON search_g (b)", "ANALYZE search_g", "RESET geqo"] {
+        c.query(sql);
+    }
+    let (mut from, mut on) = ("search_g r0 LEFT JOIN search_g r1 ON r0.b < r1.c".to_string(), Vec::new());
+    for i in 2..14usize {
+        from += &match i {
+            6 => " CROSS JOIN LATERAL (SELECT * FROM search_g x WHERE x.a = r5.b LIMIT 3) r6".to_string(),
+            _ => format!(" CROSS JOIN search_g r{i}"),
+        };
+        on.push(format!("r{}.{} = r{i}.{}", i - 1, ["a", "b", "c"][i % 3], ["b", "c", "a"][i % 3]));
+    }
+    let chain = format!("SELECT count(*) FROM {from} WHERE {}", on.join(" AND "));
+    let star: Vec<String> = (0..14).map(|i| format!("search_g t{i}")).collect();
+    let same: Vec<String> = (1..14).map(|i| format!("t0.a = t{i}.a")).collect();
+    let star = format!("SELECT count(*) FROM {} WHERE {} AND EXISTS (SELECT 1 FROM search_g y WHERE y.a = t3.a)", star.join(", "), same.join(" AND "));
+    for ms in [100, 170, 300] {
+        c.query(&format!("SET statement_timeout = {ms}"));
+        for sql in [&chain, &star] {
+            let start = Instant::now();
+            assert_eq!(c.query(&format!("EXPLAIN {sql}")), ["E 57014"], "{ms} ms: {sql}");
+            assert!(start.elapsed() < Duration::from_secs(3), "{ms} ms: ended after {:?}: {sql}", start.elapsed());
+        }
+    }
+    c.query("SET statement_timeout = 0");
+    s.engine.shutdown();
+}
+
+/// A sub-select run for each of 10^9 outer rows whose hash join has no outer row. The join builds its table
+/// first, and drops an error of the build when the outer side then is empty (PostgreSQL wouldn't have built
+/// it): it dropped the cancel too, and neither statement_timeout nor a CancelRequest nor
+/// pg_terminate_backend ended the statement. An error of the build itself is still dropped.
+#[test]
+fn a_statement_of_empty_sub_selects_can_be_cancelled() {
+    let s = server(AuthMethod::Trust);
+    let mut c = raw::Raw::connect(&s.addr, "postgres");
+    for sql in [
+        "CREATE TABLE few (id int, a int, b int)",
+        "INSERT INTO few SELECT i, i % 4, i % 3 FROM generate_series(1, 60) i",
+        "ANALYZE few",
+        "SET max_parallel_workers_per_gather = 0; SET enable_nestloop = off; SET enable_mergejoin = off",
+    ] {
+        c.query(sql);
+    }
+    let rows = "generate_series(1, 1000) g, generate_series(1, 1000) h, generate_series(1, 1000) i";
+    let grouped = "SELECT max(x.a + g * 0 + h * 0 + i * 0) AS m FROM few x JOIN few y ON x.a = y.b GROUP BY y.b";
+    let sub = format!("SELECT q.m FROM ({grouped}) q JOIN few z ON q.m = z.id WHERE z.a = 9 AND z.b = h");
+    let long = [
+        format!("SELECT count(*) FROM {rows} WHERE g < ANY ({sub})"),
+        format!("SELECT count(*) FROM {rows} WHERE EXISTS ({sub})"),
+        format!("SELECT count(({sub})) FROM {rows}"),
+    ];
+    let plan = c.query(&format!("EXPLAIN {}", long[0])).join("\n");
+    assert!(plan.contains("Hash Cond: (z.id = q.m)"), "another join than the one meant:\n{plan}");
+    let fails = long[1].replace("1000) g, generate_series(1, 1000) h, generate_series(1, 1000) i", "2) g, generate_series(1, 2) h, generate_series(1, 2) i");
+    let fails = fails.replace("max(x.a", "max(x.a / (x.a - x.a)");
+    assert_eq!(c.query(&fails), ["T count:20/-1", "D 0", "C SELECT 1"], "the build's own error");
+    c.query("SET statement_timeout = '100ms'");
+    for sql in &long {
+        let start = Instant::now();
+        assert_eq!(c.query(sql).last().map(String::as_str), Some("E 57014"), "{sql}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{sql}: ended after {:?}", start.elapsed());
+    }
+    c.query("SET statement_timeout = 0");
+    let start_long = |c: &mut raw::Raw| {
+        c.parse("", &long[0]);
+        c.bind("", "");
+        c.execute("", 0);
+        std::thread::sleep(Duration::from_millis(200));
+        Instant::now()
+    };
+    let start = start_long(&mut c);
+    c.cancel(&s.addr);
+    assert_eq!(c.sync(), ["E 57014"]);
+    assert!(start.elapsed() < Duration::from_secs(5), "cancelled after {:?}", start.elapsed());
+    let mut other = raw::Raw::connect(&s.addr, "postgres");
+    let start = start_long(&mut c);
+    let ended = other.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%z.a = 9%' AND pid <> pg_backend_pid()");
+    assert_eq!(ended.get(1).map(String::as_str), Some("D t"), "{ended:?}");
+    while other.query("SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%z.a = 9%' AND pid <> pg_backend_pid()")[1] != "D 0" {
+        assert!(start.elapsed() < Duration::from_secs(5), "the session went on after pg_terminate_backend");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     s.engine.shutdown();
 }
 
