@@ -343,20 +343,54 @@ impl Collation {
             }
             return Ok(None);
         }
-        let mut start = from;
-        if needle.len() <= SHORT {
-            while start + needle.len() <= hay.len() {
-                let end = start + needle.len();
+        self.search(hay, needle, from, PATIENCE, work)
+    }
+
+    /// At each place the first weights are compared, and all of them where those are the same. That is
+    /// fast in a text, and takes the needle's length at each place of one that is made for it: when more
+    /// than `patience` and some for each place went into that, [`Collation::search_by_sums`] goes on.
+    fn search(self, hay: &[u8], needle: &[u8], from: usize, patience: usize, work: &mut Work) -> Result<Option<(usize, usize)>> {
+        let cs = self.charset();
+        let (mut start, mut compared) = (from, 0);
+        while start + needle.len() <= hay.len() {
+            let end = start + needle.len();
+            if self.starts_alike(&hay[start..end], needle) {
                 if self.eq(&hay[start..end], needle) {
                     return Ok(Some((start, end)));
                 }
-                start += cs.step(&hay[start..]);
-                work.step(1)?;
+                compared += needle.len();
+                work.step(1 + needle.len() / 4)?;
+                if compared > patience + 16 * (start - from) {
+                    return self.search_by_sums(hay, needle, start, work);
+                }
             }
-            return Ok(None);
+            start += cs.step(&hay[start..]);
+            work.step(1)?;
         }
-        // A long one isn't compared at each place: its weights' sum is, and a place whose sum is the same
-        // is looked at. `before` is of all weights before the place, `up_to` of those before `at`.
+        Ok(None)
+    }
+
+    /// Whether the first weights are the same: they are of equal strings.
+    fn starts_alike(self, a: &[u8], b: &[u8]) -> bool {
+        const FIRST: usize = 8;
+        fn same(a: impl Iterator<Item = u32>, b: impl Iterator<Item = u32>) -> bool {
+            a.zip(b).take(FIRST).all(|(a, b)| a == b)
+        }
+        let cs = self.charset();
+        match self.0.order {
+            Order::Weights(t) => same(a.iter().map(|&x| t[x as usize] as u32), b.iter().map(|&x| t[x as usize] as u32)),
+            Order::Bytes | Order::CodePoints => same(cs.iter(a).map(|c| c as u32), cs.iter(b).map(|c| c as u32)),
+            Order::General => same(cs.iter(a).map(general), cs.iter(b).map(general)),
+            Order::Uca(v, _) => same(Weights::new(Uca::get(v), cs, a, 0), Weights::new(Uca::get(v), cs, b, 0)),
+        }
+    }
+
+    /// The same in as many steps as there is text, whatever it is. Not the strings are compared at each
+    /// place but sums of their weights, and a place whose sum is the same is looked at.
+    fn search_by_sums(self, hay: &[u8], needle: &[u8], from: usize, work: &mut Work) -> Result<Option<(usize, usize)>> {
+        let cs = self.charset();
+        let mut start = from;
+        // `before` is of all weights before the place, `up_to` of those before `at`.
         let mut wanted = Sums::new();
         wanted.add(self, needle);
         let (mut before, mut up_to) = (Sums::new(), Sums::new());
@@ -412,8 +446,8 @@ impl Collation {
     }
 }
 
-/// Needles up to so many bytes are compared at each place.
-const SHORT: usize = 16;
+/// So many bytes of needles are compared before a search asks whether there is a better way.
+const PATIENCE: usize = 64 << 10;
 
 /// A string's weights as the coefficients of a polynomial, at a point nobody can choose: strings that
 /// differ have the same value once in 2^40 times or so. Each of the (up to three) levels has its own.
@@ -795,7 +829,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_needle_is_found_where_comparing_at_each_place_finds_it() {
+    fn a_needle_is_found_where_comparing_at_each_place_finds_it() {
         let (mut d, mut found) = (Dice(7), 0);
         for round in 0..6000 {
             let c = Collation::by_name(NAMES[round % NAMES.len()]).unwrap();
@@ -803,11 +837,11 @@ mod tests {
             // Half of them are a part of the text, with some letters in the other case.
             let needle = if d.below(2) == 0 {
                 let from = d.below(hay.len());
-                let mut n = hay[from..hay.len().min(from + SHORT + 1 + d.below(30))].to_vec();
+                let mut n = hay[from..hay.len().min(from + 1 + d.below(45))].to_vec();
                 n.iter_mut().filter(|b| b.is_ascii_alphabetic()).for_each(|b| if d.below(2) == 0 { *b ^= 0x20 });
                 n
             } else {
-                let n = 18 + d.below(10);
+                let n = 1 + d.below(25);
                 text(&mut d, c, n)
             };
             let from = c.charset().offset(&hay, d.below(5));
@@ -821,7 +855,13 @@ mod tests {
                 start += c.charset().step(&hay[start..]);
             }
             found += wanted.is_some() as usize;
-            assert_eq!(c.find(&hay, &needle, from, &mut Work::default()).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}");
+            let work = &mut Work::default();
+            assert_eq!(c.find(&hay, &needle, from, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}");
+            // Both ways, and one after the other.
+            if !needle.is_empty() {
+                assert_eq!(c.search(&hay, &needle, from, 0, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}, impatient");
+                assert_eq!(c.search_by_sums(&hay, &needle, from, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}, by sums");
+            }
         }
         assert!((1000..5000).contains(&found), "{found} were there");
     }
