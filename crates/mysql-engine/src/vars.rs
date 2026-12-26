@@ -281,10 +281,13 @@ static VARS: &[Var] = &[
     var("xa_detach_on_prepare", "ON", Bool, Both),
 ];
 
+fn known(name: &str) -> Option<&'static Var> {
+    VARS.binary_search_by(|v| v.name.cmp(name)).ok().map(|at| &VARS[at])
+}
+
 fn find(name: &str) -> Result<&'static Var> {
-    static BY_NAME: LazyLock<HashMap<&'static str, &'static Var>> = LazyLock::new(|| VARS.iter().map(|v| (v.name, v)).collect());
-    let found = BY_NAME.get(name).or_else(|| BY_NAME.get(&*name.to_ascii_lowercase()));
-    found.copied().ok_or_else(|| Error::new(1193, format!("Unknown system variable '{name}'")))
+    let found = known(name).or_else(|| known(&name.to_ascii_lowercase()));
+    found.ok_or_else(|| Error::new(1193, format!("Unknown system variable '{name}'")))
 }
 
 /// Kept among the variables, but none: the collation of `character_set_results`, when SET NAMES or the
@@ -330,6 +333,12 @@ impl Vars {
 
     fn of(&self, v: &Var) -> Option<String> {
         self.changed.get(v.name).cloned().unwrap_or_else(|| Some(v.default.into()))
+    }
+
+    /// A variable's text, by the name it has here: each statement asks for dozens.
+    fn get(&self, name: &str) -> Option<&str> {
+        let v = known(name)?;
+        self.changed.get(v.name).map_or(Some(v.default), |t| t.as_deref())
     }
 
     /// Every variable by name: SHOW VARIABLES. `global`: SHOW GLOBAL VARIABLES.
@@ -453,15 +462,15 @@ impl Vars {
     }
 
     pub fn on(&self, name: &str) -> bool {
-        self.text(name).ok().flatten().as_deref() == Some("ON")
+        self.get(name) == Some("ON")
     }
 
     pub fn number(&self, name: &str) -> u64 {
-        self.text(name).ok().flatten().and_then(|t| t.parse().ok()).unwrap_or(0)
+        self.get(name).and_then(|t| t.parse().ok()).unwrap_or(0)
     }
 
     pub fn has_mode(&self, flag: &str) -> bool {
-        self.text("sql_mode").ok().flatten().is_some_and(|m| m.split(',').any(|f| f == flag))
+        self.get("sql_mode").is_some_and(|m| m.split(',').any(|f| f == flag))
     }
 
     /// How texts are parsed.
@@ -483,12 +492,12 @@ impl Vars {
     }
 
     pub fn collation(&self, name: &str) -> Collation {
-        self.text(name).ok().flatten().and_then(|t| Collation::by_name(&t).ok()).unwrap_or(Collation::DEFAULT)
+        self.get(name).and_then(|t| Collation::by_name(t).ok()).unwrap_or(Collation::DEFAULT)
     }
 
     /// `None`: as it is stored.
     pub fn charset(&self, name: &str) -> Option<Charset> {
-        self.text(name).ok().flatten().and_then(|t| Charset::by_name(&t).ok())
+        self.get(name).and_then(|t| Charset::by_name(t).ok())
     }
 
     /// What text is sent in, with the collation clients are told: SET NAMES' and the handshake's own
@@ -523,8 +532,8 @@ impl Vars {
             pad_char_to_full_length: self.has_mode("PAD_CHAR_TO_FULL_LENGTH"),
             time_truncate_fractional: self.has_mode("TIME_TRUNCATE_FRACTIONAL"),
         };
-        env.zone = self.text("time_zone").ok().flatten().filter(|z| z != "SYSTEM").and_then(|z| Zone::parse(&z).ok()).unwrap_or_else(Zone::utc);
-        if let Some(at) = self.text("timestamp").ok().flatten().and_then(|t| t.parse::<f64>().ok()).filter(|t| *t > 0.0) {
+        env.zone = self.get("time_zone").filter(|z| *z != "SYSTEM").and_then(|z| Zone::parse(z).ok()).unwrap_or_else(Zone::utc);
+        if let Some(at) = self.get("timestamp").and_then(|t| t.parse::<f64>().ok()).filter(|t| *t > 0.0) {
             env.now_utc = (at * 1e6).round() as i64;
         }
         env.collation = self.collation("collation_connection");
