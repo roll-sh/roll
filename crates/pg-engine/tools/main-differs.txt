@@ -6,8 +6,7 @@ never crates/pg-engine/tools/bench/results
 never crates/pg-engine/BENCH.md
 # (It says there what main's copy leaves out.)
 differs crates/pg-engine/README.md
-# Until geqo and the BIG5 conversions are written anew (README.md, "On main"):
+# Until geqo is written anew (README.md, "On main"):
 differs crates/pg-engine/src/sql/paths/joinpath.rs
 differs crates/pg-engine/src/sql/paths/joinpath/geqo.rs
-differs crates/pg-engine/src/types/mbconv/direct.rs
 differs crates/pg-engine/tests/golden.rs

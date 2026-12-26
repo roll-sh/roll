@@ -49484,7 +49484,9 @@ roll's main (public, Apache-2.0) gets `crates/pg-engine`, `crates/pg-snowball`, 
 - `ext/fuzzystrmatch/dmetaphone.rs` and `metaphone.rs` were ports of PostgreSQL's dmetaphone.c and fuzzystrmatch.c, whose code for these comes from two Perl modules under "the same terms as Perl itself" (for
   metaphone only the module says so). Both were deleted and written anew from roll search's port of Apache Commons Codec 1.15 (Apache-2.0); the differences to 18.6 come from the server's answers only.
   Compared with 18.6: dmetaphone on 1,105,168 words, metaphone on 1,558,921 (real, random, accented, non-Latin): none differs. Don't port from those files again.
-- Not on main, waiting for the same treatment: the direct conversions between BIG5 and EUC_TW / MULE_INTERNAL (big5.c is partly from lv, GPL) and geqo (Genitor's notice allows copies "for free distribution").
+- cand/a372-3: BIG5 to and from EUC_TW and MULE_INTERNAL look a table up (`types/mbconv/gen_big5.py`: 18.6's answers for every code) instead of a port of big5.c, which is partly from lv (GPL). Golden: `a372_big5`,
+  every code as hashes. When it is on main, take `encoding_convert` out of LEFT_OUT in main's tests/golden.rs.
+- Not on main, waiting for the same treatment: geqo (Genitor's notice allows copies "for free distribution").
 - `tools/sync-main.py` carries the engine to main and main's own changes to it back here (its head says how; `test-sync-main.py`); `tools/main-differs.txt` lists where the two may differ.
 - The scripts remove containers with `docker rm -fv` (main's CI asks for it). The notes name no home directory; a compiled Python file is gone.
 unclean stop no model is kept, and the first statement that needs one lays it out from every row. That computed every index's keys, with the
