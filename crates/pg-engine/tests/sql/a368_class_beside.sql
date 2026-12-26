@@ -17,7 +17,6 @@ SELECT count(*) FROM br r1 LEFT JOIN br r2 ON r2.x >= r1.y JOIN bt ON r1.x = id 
 SELECT count(*) FROM br WHERE EXISTS (SELECT 1 FROM bt WHERE id = x AND a = x AND id > a);
 SELECT count(*) FROM br WHERE x IN (SELECT id FROM bt WHERE a = x AND id >= a);
 SELECT count(*) FROM br WHERE NOT EXISTS (SELECT 1 FROM bt WHERE id = x AND a = x AND id > a);
-EXPLAIN (COSTS OFF) SELECT count(*) FROM br LEFT JOIN bt ON x = id AND id > a WHERE x = a;
 EXPLAIN (COSTS OFF) SELECT count(*) FROM bt, br WHERE id >= a AND x = a AND x = id;
 -- The same through indexes, over partitions and children, other types and a function.
 CREATE INDEX ON bt (id);

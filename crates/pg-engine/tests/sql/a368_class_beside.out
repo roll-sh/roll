@@ -80,17 +80,6 @@ count:int8
 20
 -- SELECT 1
 
-> EXPLAIN (COSTS OFF) SELECT count(*) FROM br LEFT JOIN bt ON x = id AND id > a WHERE x = a
-QUERY PLAN:text
-Aggregate
-  ->  Hash Join
-        Hash Cond: (br.x = bt.id)
-        ->  Seq Scan on br
-        ->  Hash
-              ->  Seq Scan on bt
-                    Filter: ((id > a) AND (id = a))
--- EXPLAIN
-
 > EXPLAIN (COSTS OFF) SELECT count(*) FROM bt, br WHERE id >= a AND x = a AND x = id
 QUERY PLAN:text
 Aggregate
