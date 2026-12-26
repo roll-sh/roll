@@ -299,7 +299,8 @@ pub(crate) async fn route(State(s): S, door: Door, body: Body) -> Response {
         let body = s.body(&door, &caller.who(), body).await?;
         let (mut q, _read) = s.read(body, Query::read)?;
         q.read_only |= caller.read_only;
-        Ok::<_, QueryError>(query(&caller.database.open().await?, q, &s.cfg).await?.with(place))
+        let db = caller.database.open().await?;
+        Ok::<_, QueryError>(query(&db, q, &s.cfg).await?.with(place))
     };
     match run.await {
         Ok(a) => a,

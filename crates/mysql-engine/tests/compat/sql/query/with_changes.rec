@@ -1,0 +1,85 @@
+>>> b26f7d38 s1 CREATE TABLE a (id INT PRIMARY KEY, v INT)
+  ok 0
+>>> b7b3557a s1 CREATE TABLE b (id INT PRIMARY KEY, a_id INT)
+  ok 0
+>>> d2529c14 s1 INSERT INTO a VALUES (1, 10), (2, 20), (3, 30), (4, 40)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 9dfd9fed s1 INSERT INTO b VALUES (1, 1), (2, 1), (3, 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2317d230 s1 WITH c AS (SELECT a_id, COUNT(*) AS n FROM b GROUP BY a_id) UPDATE a JOIN c ON c.a_id = a.id SET a.v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 3fbea037 s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  1 | 12
+  2 | 20
+  3 | 31
+  4 | 40
+  rows 4
+>>> 0f878625 s1 WITH c AS (SELECT MAX(id) AS m FROM b) UPDATE a SET v = 0 WHERE id > (SELECT m FROM c)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3ebe9ea4 s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  1 | 12
+  2 | 20
+  3 | 31
+  4 | 0
+  rows 4
+>>> bbdae884 s1 WITH c AS (SELECT a_id FROM b) DELETE FROM a WHERE id NOT IN (SELECT a_id FROM c)
+  ok 2
+>>> 41bea35d s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  1 | 12
+  3 | 31
+  rows 2
+>>> 0af865d0 s1 WITH c AS (SELECT 1 AS id) DELETE a FROM a JOIN c USING (id)
+  ok 1
+>>> 40bea1ca s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  3 | 31
+  rows 1
+>>> f8e4a150 s1 WITH c AS (SELECT id FROM a) DELETE FROM a WHERE id IN (SELECT id FROM c)
+  ok 1
+>>> cbe49a74 s1 WITH c AS (SELECT 1 AS id) UPDATE c SET id = 2
+  error 1288 HY000 The target table c of the UPDATE is not updatable
+>>> 95bb9458 s1 INSERT INTO a WITH RECURSIVE n (i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 13) SELECT 
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 3bbe99eb s1 SELECT * FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  10 | 100
+  11 | 121
+  12 | 144
+  13 | 169
+  rows 4
+>>> e8d05e43 s1 REPLACE INTO a WITH c AS (SELECT 10 AS id, 1 AS v) SELECT * FROM c
+  ok 2 Records: 1  Duplicates: 1  Warnings: 0
+>>> fe915e69 s1 SELECT * FROM a WHERE id = 10
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# v long(11) charset 63 from test.a
+  = id | v
+  10 | 1
+  rows 1
+>>> 39ae3513 s1 CREATE TABLE d AS WITH c AS (SELECT id, v FROM a WHERE id > 11) SELECT * FROM c
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> b2aed318 s1 SELECT * FROM d ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.d
+# v long(11) charset 63 from test.d
+  = id | v
+  12 | 144
+  13 | 169
+  rows 2
+>>> 63598b0c s1 WITH c AS (SELECT 1) SELECT * FROM c, nope
+  error 1146 42S02 Table 'test.nope' doesn't exist
+>>> 7049e4c3 s1 WITH c AS (SELECT * FROM e), e AS (SELECT 1) SELECT * FROM c
+  error 1146 42S02 Table 'test.e' doesn't exist
+>>> 771d68e2 s1 WITH c AS (SELECT 1), c AS (SELECT 2) SELECT * FROM c
+  error 1066 42000 Not unique table/alias: 'c'

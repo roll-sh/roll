@@ -71,7 +71,7 @@ pub async fn sample(db: &Db, t: &Table, most: usize) -> Result<Stats> {
         let scale = if seen < most { 1.0 } else { (rows as f64 / seen as f64).max(1.0) };
         out.distinct.insert(i.id, distinct.into_iter().map(|d| if d as usize * 10 > seen { d as f64 * scale } else { d as f64 }).collect());
     }
-    tx.rollback().await;
+    tx.rollback().await.map_err(from_store)?;
     Ok(out)
 }
 

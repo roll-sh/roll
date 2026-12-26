@@ -8,7 +8,7 @@ use futures::FutureExt;
 use parking_lot::Mutex;
 use sqlite_server::{Caller, Databases, Refused, Server};
 use sqlite_store::Store;
-use sqlite_worker::{Db, PAGE, Pool, Who};
+use sqlite_worker::{Awake, Db, PAGE, Pool, Who};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -40,9 +40,10 @@ struct Open {
 }
 
 impl Open {
-    fn ask(&self) -> Arc<Db> {
+    /// The database for a request. Until that connected, neither its process nor its store goes.
+    fn ask(&self) -> Result<Awake> {
         self.asked.notify_one();
-        self.db.clone()
+        awake(&self.db)
     }
 }
 
@@ -106,6 +107,10 @@ impl Engine {
         // The map's and this one.
         if Arc::strong_count(&slot) == 2 && slot.try_lock().is_ok_and(|o| o.is_none()) {
             open.remove(id);
+            // As many as were ever open at once would keep their room.
+            if open.is_empty() {
+                *open = HashMap::new();
+            }
         }
         // Before the map is let go: the next to tidy counts whoever still has the place.
         drop(slot);
@@ -113,10 +118,10 @@ impl Engine {
 
     /// Database `id` if it is open and nobody is opening or closing it. (Whatever puts its data elsewhere
     /// or deletes it closes it before it's done.)
-    fn ready(&self, id: &str) -> Option<Arc<Db>> {
+    fn ready(&self, id: &str) -> Option<Awake> {
         let slot = self.open.lock().get(id)?.clone();
         let place = slot.try_lock().ok()?;
-        place.as_ref().map(Open::ask)
+        place.as_ref()?.ask().ok()
     }
 
     /// Database `id`, opened if it isn't. A request that leaves meanwhile, or waited long enough,
@@ -125,7 +130,7 @@ impl Engine {
     /// It takes an id, not a row of the catalog: whatever a request read there before it waited (for its
     /// body, for a place) may be over. Where the data is, and whether there is any, is read once the
     /// database's place is held.
-    pub(crate) async fn db(&self, id: &str) -> Result<Arc<Db>> {
+    pub(crate) async fn db(&self, id: &str) -> Result<Awake> {
         if let Some(db) = self.ready(id) {
             return Ok(db);
         }
@@ -138,11 +143,11 @@ impl Engine {
         }
     }
 
-    async fn opened(&self, id: &str) -> Result<Arc<Db>> {
+    async fn opened(&self, id: &str) -> Result<Awake> {
         let slot = self.slot(id);
         let mut place = slot.lock().await;
         if let Some(o) = place.as_ref() {
-            return Ok(o.ask());
+            return o.ask();
         }
         let opening = async {
             let d = self.tokens.catalog().live(id)?;
@@ -160,13 +165,13 @@ impl Engine {
                 return Err(e);
             }
         };
-        let db = o.db.clone();
+        let (db, asked) = (o.db.clone(), o.ask());
         *place = Some(o);
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
         if let Some(me) = self.me.upgrade() {
-            tokio::spawn(me.watch(id.to_string(), db.clone()));
+            tokio::spawn(me.watch(id.to_string(), db));
         }
-        Ok(db)
+        asked
     }
 
     /// SQL for database `id` over its open `store`. Its process starts with the first request.
@@ -243,6 +248,10 @@ impl Engine {
         let stored_bytes = self.store.log().stored_bytes(&o.tenant).await.ok().map(|(own, _)| own as i64);
         self.usage.add(id, Used { size_bytes, stored_bytes, ..Default::default() });
     }
+}
+
+fn awake(db: &Arc<Db>) -> Result<Awake> {
+    db.awake().map_err(|e| Error::Busy(e.to_string()))
 }
 
 fn stored(e: sqlite_store::Error) -> Error {
@@ -337,7 +346,7 @@ impl sqlite_server::Database for One {
 
     /// Asked right before something runs, which may be long after the request began (its body took a
     /// while, its stream waited): the token has to be good still.
-    async fn open(&self) -> Result<Arc<Db>, Refused> {
+    async fn open(&self) -> Result<Awake, Refused> {
         if !self.engine.tokens.opens(&self.token, &self.id).map_err(refused)? {
             return Err(Refused::unauthorized());
         }

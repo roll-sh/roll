@@ -109,6 +109,8 @@ struct In {
     snapshots: BTreeMap<Version, Snapshot>,
     next: u64,
     users: usize,
+    /// How many keep it awake without using it yet ([`Awake`]).
+    awake: usize,
     last_used: Instant,
     closed: bool,
 }
@@ -137,7 +139,7 @@ impl Db {
     /// front of it holds for its clients is counted under the same names.)
     pub fn open_of(pool: &Arc<Pool>, who: Who, store: store::Db, meter: impl Fn(Used) + Send + Sync + 'static) -> Result<Arc<Self>, Error> {
         let newest = store.snapshot()?;
-        let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, last_used: Instant::now(), closed: false };
+        let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, awake: 0, last_used: Instant::now(), closed: false };
         let slots = Arc::new(Semaphore::new(pool.cfg.limits.connections as usize));
         Ok(Arc::new(Db { pool: pool.clone(), who, store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
     }
@@ -163,6 +165,18 @@ impl Db {
 
     pub fn limits(&self) -> &crate::Limits {
         &self.pool.cfg.limits
+    }
+
+    /// Keep it open for whoever is about to connect.
+    pub fn awake(self: &Arc<Self>) -> Result<Awake, Error> {
+        let mut s = self.state.lock();
+        if s.closed {
+            return Err(Error::Closed);
+        }
+        s.awake += 1;
+        drop(s);
+        self.used.notify_waiters();
+        Ok(Awake(self.clone()))
     }
 
     /// A connection of one's own, with no transaction open.
@@ -226,7 +240,7 @@ impl Db {
             let used = self.used.notified();
             let (users, last) = {
                 let s = self.state.lock();
-                (s.users, s.last_used)
+                (s.users + s.awake, s.last_used)
             };
             if users > 0 {
                 used.await;
@@ -245,7 +259,7 @@ impl Db {
     /// End its worker and refuse connections from now on, unless it's in use. The store stays open.
     pub fn try_close(&self) -> bool {
         let mut s = self.state.lock();
-        if s.users > 0 {
+        if s.users + s.awake > 0 {
             return false;
         }
         s.closed = true;
@@ -321,6 +335,27 @@ impl Db {
 fn unsure(e: store::Error) -> Error {
     tracing::warn!(error = %e, "whether a commit is stored isn't known");
     Error::Unsure
+}
+
+/// The database stays open while somebody has this ([`Db::awake`]): what finds it open can still connect a moment later. An import
+/// ([`Db::rewrite`]) doesn't wait for it.
+pub struct Awake(Arc<Db>);
+
+impl std::ops::Deref for Awake {
+    type Target = Arc<Db>;
+    fn deref(&self) -> &Arc<Db> {
+        &self.0
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock();
+        s.awake -= 1;
+        s.last_used = Instant::now();
+        drop(s);
+        self.0.used.notify_waiters();
+    }
 }
 
 /// Counts as using the database.
