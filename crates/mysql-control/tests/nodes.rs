@@ -554,7 +554,7 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
         dbs.push(db);
     }
     let over = Arc::new(AtomicBool::new(false));
-    let clients: Vec<_> = dbs.iter().flat_map(|db| (0..5).map(move |n| (db.clone(), n))).enumerate().map(|(i, (db, _))| tokio::spawn(Client { db, ports: ports.clone(), rng: StdRng::seed_from_u64(seed * 1000 + i as u64) }.run(over.clone()))).collect();
+    let clients: Vec<_> = dbs.iter().flat_map(|db| (0..8).map(move |n| (db.clone(), n))).enumerate().map(|(i, (db, _))| tokio::spawn(Client { db, ports: ports.clone(), rng: StdRng::seed_from_u64(seed * 1000 + i as u64) }.run(over.clone()))).collect();
 
     let (began, mut names, mut did) = (Instant::now(), 3, BTreeMap::<&str, u32>::new());
     // One of each, then as it comes.
