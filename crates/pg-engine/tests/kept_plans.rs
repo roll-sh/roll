@@ -1351,3 +1351,75 @@ fn a_sub_select_asks_its_plan_once() {
     }
     assert!(per_row.is_empty(), "{}", per_row.join("\n"));
 }
+
+/// An SQL function's body is a plan within the statement's, wherever the call stands, and what the session undid of its
+/// own DDL is gone from it: a function hidden in a default, a check, a domain, an operator, a cast, an aggregate, a
+/// trigger's WHEN or a policy read the undone table on, and a row of what it said was stored. And a sequence read as a
+/// table is read when the statement runs.
+#[test]
+fn bodies_of_functions_forget_what_was_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE TABLE o (i int); INSERT INTO o VALUES (1);
+        CREATE FUNCTION n(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + count(*)::int FROM o';
+        CREATE FUNCTION many(int) RETURNS bool LANGUAGE sql STABLE AS 'SELECT count(*) < 2 FROM o';
+        CREATE FUNCTION step(int, int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1 + $2 + count(*)::int FROM o';
+        CREATE TYPE c AS (a int); CREATE FUNCTION f(c) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1.a + count(*)::int FROM o';
+        CREATE OPERATOR ### (RIGHTARG = int, FUNCTION = n); CREATE CAST (c AS int) WITH FUNCTION f(c);
+        CREATE AGGREGATE g(int) (SFUNC = step, STYPE = int, INITCOND = '0'); CREATE DOMAIN d AS int CHECK (many(VALUE));
+        CREATE TABLE def (a int, b int DEFAULT n(0)); CREATE TABLE chk (a int CHECK (many(a)));
+        CREATE TABLE trg (a int); CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := -1; RETURN NEW; END';
+        CREATE TRIGGER t BEFORE INSERT ON trg FOR EACH ROW WHEN (NOT many(NEW.a)) EXECUTE FUNCTION tf();
+        CREATE TABLE sec (a int); INSERT INTO sec VALUES (1); CREATE POLICY p ON sec USING (many(a)); ALTER TABLE sec ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE sec FORCE ROW LEVEL SECURITY; CREATE ROLE reads; GRANT SELECT ON sec, o TO reads; CREATE VIEW v AS SELECT ### 1 AS a").unwrap();
+    let cases = [
+        ("INSERT INTO def(a) VALUES (1) RETURNING b", 1),
+        ("INSERT INTO chk(a) VALUES (1) RETURNING a", 1),
+        ("INSERT INTO trg VALUES (1) RETURNING a", 1),
+        ("SELECT 1::d::int", 1),
+        ("SELECT ### 1", 2),
+        ("SELECT a FROM v", 2),
+        ("SELECT ROW(1)::c::int", 2),
+        ("SELECT g(v) FROM (VALUES (1)) q(v)", 2),
+        ("SELECT n(1)", 2),
+        ("SELECT count(*)::int FROM sec", 1),
+    ];
+    for (k, (sql, _)) in cases.iter().enumerate() {
+        s.query(&format!("PREPARE k{k} AS {sql}")).unwrap();
+    }
+    let round = |s: &mut pg_engine::session::Session, when: &str| {
+        for (k, (sql, want)) in cases.iter().enumerate() {
+            let (before, after) = if sql.contains("sec") { ("SET ROLE reads", "RESET ROLE") } else { ("", "") };
+            for how in [format!("EXECUTE k{k}"), sql.to_string()] {
+                s.query(before).unwrap();
+                let got = one(s, &how);
+                s.query(after).unwrap();
+                assert_eq!(got, Some(Value::Int4(*want)), "{how}: {sql} {when}");
+            }
+            let got = if before.is_empty() { ext(s, "", sql, &[]).unwrap() } else { continue };
+            assert_eq!(got, format!("{:?}", Value::Int4(*want)), "{sql} {when}");
+        }
+    };
+    for _ in 0..6 {
+        round(&mut s, "at first");
+    }
+    let other = "DROP TABLE o; CREATE TABLE o (i int); INSERT INTO o VALUES (1), (2), (3)";
+    // (Each run while the DDL stands, too: that is where the plans within were made.)
+    let all: String = cases.iter().enumerate().filter(|(_, c)| !c.0.contains("chk") && !c.0.contains("::d")).map(|(k, _)| format!("EXECUTE k{k}; ")).collect();
+    s.query(&format!("BEGIN; {other}; {all} ROLLBACK")).unwrap();
+    round(&mut s, "after ROLLBACK");
+    s.query(&format!("BEGIN; SAVEPOINT y; {other}; {all} ROLLBACK TO y; COMMIT")).unwrap();
+    round(&mut s, "after ROLLBACK TO");
+    s.query(&format!("BEGIN; SAVEPOINT y; {other}; {all} ROLLBACK TO y")).unwrap();
+    round(&mut s, "in the transaction");
+    s.query("ROLLBACK").unwrap();
+
+    s.query("CREATE SEQUENCE sq; PREPARE sq AS SELECT last_value::int FROM sq WHERE is_called").unwrap();
+    for i in 1..=8 {
+        s.query("SELECT nextval('sq')").unwrap();
+        for how in ["EXECUTE sq", "SELECT last_value::int FROM sq", "SELECT (SELECT last_value::int FROM sq WHERE log_cnt > 0)"] {
+            assert_eq!(one(&mut s, how), Some(Value::Int4(i)), "{how}");
+        }
+        assert_eq!(ext(&mut s, "", "SELECT last_value::int FROM sq", &[]).unwrap(), format!("{:?}", Value::Int4(i)));
+    }
+}
