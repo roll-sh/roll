@@ -1,0 +1,155 @@
+//! Clients that are logging in, whom nobody knows yet: how many at once, and from how many places.
+//!
+//! One network has a share, and waits for its own when it uses that up: a pool behind one address that
+//! opens hundreds of connections gets them all, a few at a time. When all places are taken the
+//! oldest login goes: an honest one is over in milliseconds, so it is somebody's who says nothing.
+
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+/// For each place as many clients may wait, all networks' together. One network's are at most as many
+/// as there are places.
+const WAIT: usize = 8;
+
+pub(crate) struct Logins {
+    most: usize,
+    each: usize,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Those at work, by when they began.
+    active: BTreeMap<u64, CancellationToken>,
+    next: u64,
+    waiting: usize,
+    networks: HashMap<IpAddr, Network>,
+}
+
+struct Network {
+    share: Arc<Semaphore>,
+    /// Its clients, at work or waiting.
+    here: usize,
+}
+
+/// A login's place, until it is dropped.
+pub(crate) struct Login<'l> {
+    n: u64,
+    /// It has to go: somebody newer needs the place.
+    pub out: CancellationToken,
+    here: Here<'l>,
+    _turn: OwnedSemaphorePermit,
+}
+
+/// A client of a network.
+struct Here<'l> {
+    of: &'l Logins,
+    network: IpAddr,
+    waits: bool,
+}
+
+/// Who has one IPv6 address has the 2^64 around it.
+fn network(from: IpAddr) -> IpAddr {
+    match from.to_canonical() {
+        IpAddr::V6(a) => IpAddr::V6((u128::from(a) >> 64 << 64).into()),
+        v4 => v4,
+    }
+}
+
+impl Logins {
+    pub fn new(most: usize, each: usize) -> Logins {
+        Logins { most: most.max(1), each: each.max(1), state: Mutex::default() }
+    }
+
+    /// A place, once the network has one in its share. `None`: too many wait already.
+    pub async fn enter(&self, from: IpAddr) -> Option<Login<'_>> {
+        let network = network(from);
+        let (share, others) = {
+            let mut s = self.state.lock();
+            let n = s.networks.entry(network).or_insert_with(|| Network { share: Arc::new(Semaphore::new(self.each)), here: 0 });
+            n.here += 1;
+            (n.share.clone(), n.here - 1)
+        };
+        let mut here = Here { of: self, network, waits: false };
+        let turn = match share.clone().try_acquire_owned() {
+            Ok(turn) => turn,
+            Err(_) => {
+                here.waits = {
+                    let mut s = self.state.lock();
+                    let room = others < self.most && s.waiting < WAIT * self.most;
+                    s.waiting += room as usize;
+                    room
+                };
+                if !here.waits {
+                    return None;
+                }
+                let turn = share.acquire_owned().await.ok()?;
+                here.waits = false;
+                self.state.lock().waiting -= 1;
+                turn
+            }
+        };
+        let mut s = self.state.lock();
+        while s.active.len() >= self.most {
+            let Some((_, oldest)) = s.active.pop_first() else { break };
+            oldest.cancel();
+        }
+        let (n, out) = (s.next, CancellationToken::new());
+        s.next += 1;
+        s.active.insert(n, out.clone());
+        drop(s);
+        Some(Login { n, out, here, _turn: turn })
+    }
+}
+
+impl Drop for Login<'_> {
+    fn drop(&mut self) {
+        self.here.of.state.lock().active.remove(&self.n);
+    }
+}
+
+impl Drop for Here<'_> {
+    fn drop(&mut self) {
+        let mut s = self.of.state.lock();
+        s.waiting -= self.waits as usize;
+        if let Some(n) = s.networks.get_mut(&self.network) {
+            n.here -= 1;
+            if n.here == 0 {
+                s.networks.remove(&self.network);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_network_waits_for_its_share_and_the_oldest_makes_room() {
+        let l = Logins::new(2, 1);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let a = l.enter(ip("2001:db8:1:1::1")).await.unwrap();
+        let (b, _) = tokio::join!(tokio::time::timeout(Duration::from_millis(20), l.enter(ip("2001:db8:1:1:ffff::2"))), async {
+            tokio::task::yield_now().await;
+            // One works and one waits: as many as there are places.
+            assert!(l.enter(ip("2001:db8:1:1::3")).await.is_none());
+        });
+        assert!(b.is_err());
+        let c = l.enter(ip("2001:db8:1:2::1")).await.unwrap();
+        assert!(!a.out.is_cancelled());
+        let d = l.enter(ip("::ffff:198.51.100.7")).await.unwrap();
+        assert!(a.out.is_cancelled() && !c.out.is_cancelled());
+        drop(a);
+        let e = l.enter(ip("2001:db8:1:1::4")).await.unwrap();
+        assert!(c.out.is_cancelled() && !d.out.is_cancelled());
+        drop((c, d, e));
+        let s = l.state.lock();
+        assert!(s.active.is_empty() && s.networks.is_empty() && s.waiting == 0);
+    }
+}

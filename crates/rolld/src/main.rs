@@ -37,6 +37,7 @@ mod platform;
 mod products;
 mod queues;
 mod storage;
+mod databases;
 mod redis;
 mod region;
 mod search;
@@ -134,6 +135,16 @@ struct Args {
     /// of its own without the edge always lets them).
     #[arg(long, env = "ROLL_REDIS_ALLOW_PRIVATE", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
     redis_allow_private: bool,
+    /// roll sqlite's data API (libSQL over HTTP) listen address: every database is here, its token
+    /// says which.
+    #[arg(long, env = "ROLL_SQLITE", default_value = "127.0.0.1:56390")]
+    sqlite: SocketAddr,
+    /// How much of this node's disk roll sqlite may keep pages of object storage on.
+    #[arg(long, env = "ROLL_SQLITE_CACHE_MB", default_value_t = 10_240)]
+    sqlite_cache_mb: u64,
+    /// roll mysql (MySQL's protocol) listen address.
+    #[arg(long, env = "ROLL_MYSQL", default_value = "127.0.0.1:53306")]
+    mysql: SocketAddr,
     /// This node's name in object storage (unique per host).
     #[arg(long, env = "ROLL_NODE", default_value = "local")]
     node: String,
@@ -372,7 +383,7 @@ struct Args {
     #[command(flatten)]
     region: region::RegionArgs,
     /// Products this node runs, comma-separated: postgres, redis, streams, tasks, storage, nosql,
-    /// queues, code, apps, search, packages (default: all; packages needs code). `--no-<product>`
+    /// queues, code, apps, search, packages, sqlite, mysql (default: all; packages needs code). `--no-<product>`
     /// and `--<product>-only` narrow it.
     #[arg(long, env = "ROLL_PRODUCTS", value_enum, value_delimiter = ',')]
     products: Option<Vec<Product>>,
@@ -459,6 +470,11 @@ fn raise_open_files_limit() {
 }
 
 fn main() -> anyhow::Result<()> {
+    // roll sqlite starts this program again to run a tenant's SQL in: nothing of rolld runs there.
+    #[cfg(unix)]
+    if sqlite_worker::is_worker() {
+        sqlite_worker::worker_main();
+    }
     // A FIPS build refuses to start unless aws-lc's FIPS module is in FIPS mode (roll-tls).
     roll_tls::require_fips().map_err(anyhow::Error::msg)?;
     // Return freed memory to the OS right away (mimalloc's default waits 1 s), and have each worker
@@ -636,6 +652,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(r) = &redis {
         r.join(&cluster);
     }
+    // roll sqlite and roll mysql: one log between them, on the node's cluster.
+    let mut databases = databases::Databases::start(&args, &home, &storage, &cluster, on).await?;
     // roll nosql: same object storage; in a cluster its databases follow their leases.
     let nosql = match on.on(Product::Nosql) {
         true => Some(nosql::Nosql::start(&home, args.nosql.clone(), &args.public_host, &args.node, &storage, Some(&cluster), args.code.cluster.system_database.as_deref(), args.db_budget()?.nosql, edge::Public::of(&args).as_ref()).await?),
@@ -667,29 +685,13 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // Workspace projects: always on (docs/workspace.md); roll apps places its services there.
     let workspace = workspace::open(&args, &home)?;
-    // A Redis branch is at home in its parent's workspace project, as search's are: a copy of the
-    // project's data is the project's (docs/members.md, "The canvas rule"). One that can't be is
-    // undone.
+    // A branch is at home in its parent's workspace project, as search's are.
     if let Some(r) = &redis {
-        let ws = workspace.clone();
-        r.control.on_branch(Box::new(move |parent, branch| {
-            let kind = roll_workspace::Kind::Redis;
-            let home = || -> roll_workspace::Result<()> {
-                // Its home only, not the canvas: previews and environments with data of their own
-                // make branches all day, and the home is what people's rules read.
-                let Some(project) = ws.home_of(kind, &parent.id)? else { return Ok(()) };
-                ws.set_home(&roll_workspace::Actor::operator(), &project, kind, &branch.id, true)?;
-                match ws.home_of(kind, &branch.id)? {
-                    Some(p) if p == project => Ok(()),
-                    other => Err(roll_workspace::Error::Conflict(format!("its home is {other:?}, not {project}"))),
-                }
-            };
-            match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-                Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(home),
-                _ => home(),
-            }
-            .map_err(|e| e.to_string())
-        }));
+        let follow = databases::branch_follows(workspace.clone(), roll_workspace::Kind::Redis);
+        r.control.on_branch(Box::new(move |parent, branch| follow(&parent.id, &branch.id)));
+    }
+    if let Some(d) = &databases {
+        d.at_home_in(&workspace);
     }
     // A Tasks server that's deleted leaves every canvas.
     if let Some(t) = &tasks {
@@ -738,6 +740,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     if let Some(r) = &redis {
         router = router.merge(redis_control::api::router(r.control.clone()));
+    }
+    if let Some(d) = &databases {
+        router = router.merge(d.routes());
     }
     if let Some(s) = &streams {
         router = router.merge(stream_broker::http::router(s.broker.clone()));
@@ -868,6 +873,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             postgres: postgres.as_ref().map(|p| p.control.clone()),
             redis: redis.as_ref().map(|r| r.control.clone()),
             nosql: nosql.as_ref().map(|n| n.control.clone()),
+            databases: databases.as_ref(),
             streams: streams.as_ref().map(|s| s.broker.clone()),
             code: code.as_ref().map(|c| &c.code),
             secrets: secrets_envs.clone(),
@@ -880,6 +886,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         workspace.clone(),
     )?;
     // The first to be asked when a project is deleted, before roll secrets.
+    if let Some(d) = &databases {
+        d.revoke_leaked(&access);
+    }
     homes::guard(&workspace, &access, products_api.clone(), on, cluster.clone());
     // People's accounts in the audit log (sign-ins, invites, SSO and SCIM changes).
     accounts.set_audit(std::sync::Arc::new(accounts::AccessAudit(access.clone())));
@@ -1504,6 +1513,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         api: router.clone(),
         pg: postgres.as_ref().map(|p| p.proxy.clone()),
         redis: redis.as_ref(),
+        sqlite: databases.as_ref().and_then(|d| d.sqlite_data()),
         streams: streams.as_ref().map(|s| s.broker.clone()),
         tasks: tasks.as_ref().map(|t| t.router()),
         storage: storage_svc.as_ref().map(|s| s.s3_router()),
@@ -1525,6 +1535,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(r) = &redis {
         router = r.internal(router);
     }
+    if let Some(d) = &databases {
+        router = d.internal(router);
+    }
     if let Some(s) = &search {
         router = s.internal(router);
     }
@@ -1544,6 +1557,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let (Some(r), Some((resp, http))) = (&redis, redis_listeners) {
         serving.push(Box::pin(r.serve_resp(resp)));
         serving.push(Box::pin(r.serve_rest(http)));
+    }
+    let sqlite_listener = databases.as_mut().and_then(|d| d.sqlite_listener.take());
+    if let (Some(l), Some(data)) = (sqlite_listener, databases.as_ref().and_then(|d| d.sqlite_data())) {
+        serving.push(Box::pin(async move { Ok(axum::serve(l, data).await?) }));
     }
     let kafka = streams.as_mut().and_then(|s| s.kafka.take());
     if let (Some(s), Some(kafka)) = (&streams, kafka) {
@@ -1695,6 +1712,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     if let Some(n) = &nosql {
         n.shutdown().await?;
+    }
+    if let Some(d) = &databases {
+        d.shutdown().await?;
     }
     if let Some(s) = &search {
         s.shutdown().await;

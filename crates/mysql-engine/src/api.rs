@@ -5,9 +5,12 @@ use async_trait::async_trait;
 use mysql_types::{Error, Result, Type, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::task::{Context, Poll};
 use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 
 /// Who a connection is, once its password was checked.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -15,16 +18,21 @@ pub struct Login {
     pub connection_id: u32,
     /// The name the client gave.
     pub user: String,
-    /// Where the client connects from: an address.
+    /// Where the client connects from: an address, and its port (0: it has none).
     pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    /// TLS's version and cipher suite, as OpenSSL names them: SHOW STATUS LIKE 'Ssl_cipher'.
+    #[serde(default)]
+    pub tls: Option<(String, String)>,
     /// Read again at every login and waking: [`Engine::wake`](crate::Engine::wake) takes it anew.
     pub access: Access,
     pub database: Option<String>,
     /// The collation id of the handshake. An id the engine doesn't know is the default's.
     pub collation: u16,
     pub options: ClientOptions,
-    /// `performance_schema.session_connect_attrs`.
-    pub attributes: BTreeMap<String, String>,
+    /// `performance_schema.session_connect_attrs`, in the client's order.
+    pub attributes: Vec<(String, String)>,
 }
 
 /// The client's capabilities that change what a statement does or answers.
@@ -147,8 +155,9 @@ pub enum Change {
 pub trait Sink: Send {
     async fn columns(&mut self, columns: &[Column]) -> Result<()>;
 
-    /// Rows of the columns last given, each with a value for every column. Text is already in the
-    /// character set its [`Column::collation`] names.
+    /// Rows of the columns last given, each with a value for every column: `mysql_types::value::text`
+    /// with [`Column::ty`] is its text. Strings are already in the character set
+    /// [`Column::collation`] names, and a TIMESTAMP is a `Value::DateTime` in the session's zone.
     async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()>;
 
     async fn done(&mut self, done: &Done) -> Result<()>;
@@ -194,6 +203,8 @@ struct KillState {
     query: Arc<AtomicBool>,
     connection: AtomicU8,
     wake: Notify,
+    /// What the statement waits for, as the process list says it.
+    waits_for: std::sync::Mutex<Option<&'static str>>,
 }
 
 impl Killer {
@@ -203,8 +214,8 @@ impl Killer {
         self.0.wake.notify_waiters();
     }
 
-    /// The running statement ends, and the server is to close the connection (1927 for a statement
-    /// sent later).
+    /// The running statement ends with 1927, as one sent later would, and the server is to close the
+    /// connection: its client hears nothing more.
     pub fn kill_connection(&self) {
         self.0.connection.store(1, Ordering::Release);
         self.kill_query();
@@ -236,27 +247,63 @@ impl Killer {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        if self.0.query.load(Ordering::Acquire) { Err(interrupted()) } else { Ok(()) }
+        match self.0.query.load(Ordering::Acquire) {
+            true if self.connection_killed() => Err(Error::new(1927, "Connection was killed")),
+            true => Err(interrupted()),
+            false => Ok(()),
+        }
+    }
+
+    pub(crate) fn waits_for(&self) -> Option<&'static str> {
+        *self.0.waits_for.lock().unwrap()
+    }
+
+    /// [`Killer::guard`], and the process list says what for.
+    pub(crate) async fn wait<T>(&self, what: &'static str, f: Pin<&mut (dyn Future<Output = T> + Send + '_)>) -> Result<T> {
+        struct Waits<'a>(&'a Killer);
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                *self.0.0.waits_for.lock().unwrap() = None;
+            }
+        }
+        *self.0.waits_for.lock().unwrap() = Some(what);
+        let _waits = Waits(self);
+        self.guard(f).await
     }
 
     /// `f`, or 1317 as soon as the statement is killed: for waits (locks, storage, the client).
-    pub(crate) async fn guard<T>(&self, f: impl Future<Output = T>) -> Result<T> {
-        tokio::pin!(f);
+    pub(crate) async fn guard<T>(&self, f: Pin<&mut (dyn Future<Output = T> + Send + '_)>) -> Result<T> {
+        let mut f = f;
         loop {
-            let wake = self.0.wake.notified();
-            tokio::pin!(wake);
+            let mut wake = std::pin::pin!(self.0.wake.notified());
             wake.as_mut().enable();
             self.check()?;
-            tokio::select! {
-                biased;
-                out = &mut f => return Ok(out),
-                _ = wake => {}
+            if let Some(out) = (Guarded { f: f.as_mut(), wake }).await {
+                return Ok(out);
             }
         }
     }
 }
 
-fn interrupted() -> Error {
+/// A future beside a wake-up: `None` when that came first. By hand, and of no type parameter but the
+/// answer: with `select!` the compiler can't see that a session's future is `Send`.
+struct Guarded<'a, 'f, T> {
+    f: Pin<&'a mut (dyn Future<Output = T> + Send + 'f)>,
+    wake: Pin<&'a mut Notified<'f>>,
+}
+
+impl<T> Future for Guarded<'_, '_, T> {
+    type Output = Option<T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        if let Poll::Ready(out) = self.f.as_mut().poll(cx) {
+            return Poll::Ready(Some(out));
+        }
+        self.wake.as_mut().poll(cx).map(|()| None)
+    }
+}
+
+pub(crate) fn interrupted() -> Error {
     Error::new(1317, "Query execution was interrupted")
 }
 
@@ -281,6 +328,8 @@ pub struct Asleep {
     /// By id: the text, and the name `PREPARE` gave.
     pub(crate) prepared: Vec<(u32, Option<String>, String)>,
     pub(crate) next_statement: u32,
+    #[serde(default)]
+    pub(crate) counts: crate::status::Counts,
     pub(crate) last_insert_id: u64,
     pub(crate) found_rows: u64,
     pub(crate) row_count: i64,
@@ -325,15 +374,15 @@ mod tests {
     async fn a_kill_ends_a_wait_and_the_next_statement_runs() {
         let k = Killer::default();
         let k2 = k.clone();
-        let waiting = tokio::spawn(async move { k2.guard(std::future::pending::<()>()).await });
+        let waiting = tokio::spawn(async move { k2.guard(std::pin::pin!(std::future::pending::<()>())).await });
         tokio::task::yield_now().await;
         k.kill_query();
         assert_eq!(waiting.await.unwrap().unwrap_err().code, 1317);
         assert!(!k.connection_killed());
         k.begin();
-        assert_eq!(k.guard(async { 7 }).await.unwrap(), 7);
+        assert_eq!(k.guard(std::pin::pin!(async { 7 })).await.unwrap(), 7);
         k.kill_connection();
         k.until_connection_killed().await;
-        assert_eq!(k.check().unwrap_err().code, 1317);
+        assert_eq!(k.check().unwrap_err().code, 1927);
     }
 }

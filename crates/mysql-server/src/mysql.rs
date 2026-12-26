@@ -5,11 +5,10 @@ use crate::engine::{self, Database, Field, Interrupt, Settings, SqlError, Start}
 use crate::peers::Connections;
 use crate::results::{Gone, Results};
 use futures::future::BoxFuture;
-use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Done, Login, Options, Param, Sink, Status};
+use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Done, Login, Options, Param, Process, Sink, Sleepers, Status};
 use mysql_proto::response::{self, Column as WireColumn};
 use mysql_proto::{Value as Wire, cap, status, ty, value};
 use mysql_types::{Charset, Collation, DateTime, Decimal, Error, Kind, Time, Type, Value, Zone};
-use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,8 +30,23 @@ impl From<Error> for SqlError {
 impl engine::Engine for Mysql {
     type Database = Served;
 
-    async fn open(&self, id: &str, _: Arc<Connections>) -> anyhow::Result<Served> {
-        Ok(Served(mysql_engine::Engine::open(Options { store: self.store.clone(), tenant: format!("mysql/{id}") }).await?))
+    async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Served> {
+        let options = Options { store: self.store.clone(), tenant: format!("mysql/{id}"), sleepers: Some(Arc::new(Asleeping(connections))) };
+        Ok(Served(mysql_engine::Engine::open(options).await?))
+    }
+}
+
+/// The connections whose sessions sleep, for the process list and KILL.
+struct Asleeping(Arc<Connections>);
+
+impl Sleepers for Asleeping {
+    fn list(&self) -> Vec<Process> {
+        let read = |(since, a): (Duration, Arc<crate::Asleep>)| Some(Process::asleep(&serde_json::from_slice(a.state()).ok()?, since.as_secs()));
+        self.0.asleep().into_iter().filter_map(read).collect()
+    }
+
+    fn kill(&self, id: u32) {
+        self.0.kill(id);
     }
 }
 
@@ -49,6 +63,8 @@ impl Database for Served {
             connection_id: start.connection_id,
             user: start.user.into(),
             host: start.peer.ip().to_string(),
+            port: start.peer.port(),
+            tls: start.tls.cloned(),
             access: access(&start),
             database: start.schema.map(str::to_string),
             collation: start.charset,
@@ -59,7 +75,7 @@ impl Database for Served {
                 interactive: on(cap::INTERACTIVE),
                 local_files: on(cap::LOCAL_FILES),
             },
-            attributes: BTreeMap::new(),
+            attributes: start.attributes.to_vec(),
         };
         Ok(Session(self.0.connect(login).await?))
     }
@@ -94,8 +110,7 @@ impl Session {
 
     /// Where the results of the next statement go.
     fn sink<'a, 'c>(&self, out: &'a mut Results<'c>) -> ToClient<'a, 'c> {
-        let zone = self.0.variable("time_zone").and_then(|z| Zone::parse(&z).ok()).unwrap_or_else(Zone::utc);
-        ToClient { out, columns: Vec::new(), status: bits(self.0.status()), zone, local_files: self.0.login().options.local_files }
+        ToClient { out, columns: Vec::new(), status: bits(self.0.status()), local_files: self.0.login().options.local_files }
     }
 }
 
@@ -305,7 +320,6 @@ fn binary(row: &mut value::Row<'_>, v: &Value, ty: &Type, zone: &Zone) -> bool {
         Value::Real(r) if ty.kind == Kind::Float => Wire::Float(*r as f32),
         Value::Real(r) => Wire::Double(*r),
         Value::DateTime(d) => datetime(d),
-        Value::Timestamp(t) => datetime(&mysql_types::value::timestamp_local(*t, zone)),
         Value::Time(t) => {
             let (negative, hours, minutes, seconds, micros) = t.parts();
             Wire::Time { negative, hours, minutes: minutes as u8, seconds: seconds as u8, micros }
@@ -322,8 +336,6 @@ struct ToClient<'a, 'c> {
     out: &'a mut Results<'c>,
     columns: Vec<Type>,
     status: u16,
-    /// Where TIMESTAMPs are shown.
-    zone: Zone,
     local_files: bool,
 }
 
@@ -342,7 +354,8 @@ impl Sink for ToClient<'_, '_> {
 
     async fn rows(&mut self, rows: &[Vec<Value>]) -> mysql_types::Result<()> {
         for row in rows {
-            let (columns, zone, as_binary) = (&self.columns, &self.zone, self.out.binary());
+            // A TIMESTAMP comes as a date and time in the session's zone.
+            let (columns, zone, as_binary) = (&self.columns, &Zone::utc(), self.out.binary());
             self.out.row(|o| {
                 let mut fits = row.len() == columns.len();
                 if as_binary {
@@ -364,13 +377,7 @@ impl Sink for ToClient<'_, '_> {
             .iter()
             .map(|c| match c {
                 Change::Schema(name) => response::Change::Schema(name.clone()),
-                Change::Variable(name, value) => {
-                    if name == "time_zone" {
-                        // The next statement of the same text shows its times there.
-                        self.zone = Zone::parse(value).unwrap_or_else(|_| Zone::utc());
-                    }
-                    response::Change::Variable { name: name.clone(), value: value.clone() }
-                }
+                Change::Variable(name, value) => response::Change::Variable { name: name.clone(), value: value.clone() },
             })
             .collect();
         self.status = bits(done.status);
@@ -434,8 +441,8 @@ mod tests {
             (Type::temporal(Kind::Time, 6), Value::Time(Time::new(false, 1, 2, 3, 4))),
             (Type::new(Kind::DateTime), Value::DateTime(at(0))),
             (Type::temporal(Kind::DateTime, 3), Value::DateTime(at(678_000))),
-            (Type::new(Kind::Timestamp), Value::Timestamp(1_704_164_645_000_000)),
-            (Type::temporal(Kind::Timestamp, 6), Value::Timestamp(1_704_164_645_600_000)),
+            (Type::new(Kind::Timestamp), Value::DateTime(at(0))),
+            (Type::temporal(Kind::Timestamp, 6), Value::DateTime(at(600_000))),
             string(Kind::Char, utf8, "ab"),
             string(Kind::VarChar, utf8, "lat"),
             string(Kind::VarChar, bin, "vb"),

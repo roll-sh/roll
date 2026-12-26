@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 /// A command of the largest `max_allowed_packet` (1 GB) isn't worth moving: such a connection
 /// closes instead.
 const MAX: usize = 96 << 20;
@@ -24,7 +24,10 @@ pub struct Resume {
     pub(crate) db: String,
     pub(crate) user: String,
     pub(crate) peer: SocketAddr,
-    pub(crate) secure: bool,
+    /// The version and the cipher suite.
+    pub(crate) tls: Option<(String, String)>,
+    /// Of the password that was checked: it may be another by the time the session starts.
+    pub(crate) stamp: [u8; 16],
     pub(crate) read_only: bool,
     pub(crate) max_connections: u32,
     /// Agreed with the client.
@@ -44,7 +47,7 @@ pub struct Resume {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Rest {
     /// Logged in; nobody told the client yet.
-    New { charset: u16, schema: Option<String> },
+    New { charset: u16, schema: Option<String>, attributes: Vec<(String, String)> },
     Asleep { state: Vec<u8>, settings: Settings, statements: Vec<(u32, u16, Vec<ParamType>)>, forgotten: Vec<u32> },
 }
 
@@ -64,15 +67,23 @@ impl Resume {
         for s in [&self.db, &self.user, &self.peer.to_string()] {
             put_lenenc_bytes(&mut o, s.as_bytes());
         }
-        o.push(self.secure as u8 | (self.read_only as u8) << 1);
+        o.push(self.tls.is_some() as u8 | (self.read_only as u8) << 1);
+        for s in self.tls.iter().flat_map(|(version, cipher)| [version, cipher]) {
+            put_lenenc_bytes(&mut o, s.as_bytes());
+        }
+        o.extend_from_slice(&self.stamp);
         o.extend_from_slice(&self.max_connections.to_le_bytes());
         o.extend_from_slice(&self.capabilities.to_le_bytes());
         o.extend_from_slice(&[self.zstd_level, self.seq, self.frames]);
         match &self.session {
-            Rest::New { charset, schema } => {
+            Rest::New { charset, schema, attributes } => {
                 o.push(0);
                 o.extend_from_slice(&charset.to_le_bytes());
                 put_lenenc_bytes(&mut o, schema.as_deref().unwrap_or_default().as_bytes());
+                put_lenenc(&mut o, attributes.len() as u64);
+                for s in attributes.iter().flat_map(|(name, value)| [name, value]) {
+                    put_lenenc_bytes(&mut o, s.as_bytes());
+                }
             }
             Rest::Asleep { state, settings, statements, forgotten } => {
                 o.push(1);
@@ -108,10 +119,17 @@ impl Resume {
         let (db, user) = (text(&mut c)?, text(&mut c)?);
         let peer = text(&mut c)?.parse().map_err(|_| Malformed)?;
         let flags = c.u8()?;
+        let tls = if flags & 1 != 0 { Some((text(&mut c)?, text(&mut c)?)) } else { None };
+        let stamp = c.array()?;
         let (max_connections, capabilities) = (c.u32()?, c.u32()?);
         let [zstd_level, seq, frames] = c.array()?;
         let session = if c.u8()? == 0 {
-            Rest::New { charset: c.u16()?, schema: Some(text(&mut c)?).filter(|s| !s.is_empty()) }
+            let (charset, schema) = (c.u16()?, Some(text(&mut c)?).filter(|s| !s.is_empty()));
+            let mut attributes = Vec::new();
+            for _ in 0..c.lenenc()? {
+                attributes.push((text(&mut c)?, text(&mut c)?));
+            }
+            Rest::New { charset, schema, attributes }
         } else {
             let state = c.lenenc_bytes()?.to_vec();
             let settings = Settings {
@@ -135,7 +153,7 @@ impl Resume {
         };
         let command = Bytes::copy_from_slice(c.lenenc_bytes()?);
         let (plain, raw) = (BytesMut::from(c.lenenc_bytes()?), BytesMut::from(c.lenenc_bytes()?));
-        Ok(Resume { id, db, user, peer, secure: flags & 1 != 0, read_only: flags & 2 != 0, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw })
+        Ok(Resume { id, db, user, peer, tls, stamp, read_only: flags & 2 != 0, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw })
     }
 
     /// The first thing on a stream to the owner; the client's bytes follow.
@@ -176,12 +194,13 @@ mod tests {
             db: "my-1".into(),
             user: "app".into(),
             peer: "[::1]:5000".parse().unwrap(),
-            secure: true,
+            tls: Some(("TLSv1.3".into(), "TLS_AES_128_GCM_SHA256".into())),
+            stamp: [7; 16],
             read_only: false,
             max_connections: 100,
             capabilities: 0x1234_5678,
             zstd_level: 3,
-            session: Rest::New { charset: 255, schema: Some("shop".into()) },
+            session: Rest::New { charset: 255, schema: Some("shop".into()), attributes: vec![("_os".into(), "Linux".into())] },
             command: Bytes::new(),
             seq: 3,
             frames: 1,
@@ -190,7 +209,7 @@ mod tests {
         };
         let settings = Settings { wait_timeout: Duration::from_secs(28800), net_write_timeout: Duration::from_secs(60), max_allowed_packet: 64 << 20, status: 2 };
         let types = vec![ParamType { kind: 8, unsigned: true }, ParamType { kind: 253, unsigned: false }];
-        let asleep = Resume { read_only: true, session: Rest::Asleep { state: vec![9; 300], settings, statements: vec![(1, 2, types), (5, 0, vec![])], forgotten: vec![3, 4] }, command: Bytes::from_static(b"\x03select 1"), ..new.clone() };
+        let asleep = Resume { read_only: true, tls: None, session: Rest::Asleep { state: vec![9; 300], settings, statements: vec![(1, 2, types), (5, 0, vec![])], forgotten: vec![3, 4] }, command: Bytes::from_static(b"\x03select 1"), ..new.clone() };
         for r in [new, asleep] {
             let mut wire = Vec::new();
             r.send(&mut wire).await.unwrap();

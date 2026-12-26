@@ -84,7 +84,9 @@ s16: SET lc_messages = 'en_US';
 s16: SET collation_connection = 'utf8mb4_unicode_ci';
 s16: USE `mysql`;
 s16: SELECT 1 FROM `INFORMATION_SCHEMA`.`USER_PRIVILEGES` WHERE `PRIVILEGE_TYPE` = 'CREATE USER' AND '''pma''@''%''' LIKE `GRANTEE` UNION SELECT 1 FROM mysql.user WHERE `create_user_priv` = 'Y' COLLATE utf8mb4_0900_ai_ci AND 'pma' LIKE `User` AND '' LIKE `Host` LIMIT 1;
+-- volatile: password_last_changed
 s16: SELECT *, IF(`authentication_string` = _latin1 '', 'N', 'Y') AS 'Password' FROM `mysql`.`user` ORDER BY `User` ASC, `Host` ASC;
+-- volatile: password_last_changed
 s16: SELECT *, IF(`authentication_string` = _latin1 '', 'N', 'Y') AS 'Password' FROM `mysql`.`user`;
 s16: SHOW TABLES FROM `mysql`;
 s16: (SELECT DISTINCT `User`, `Host` FROM `mysql`.`user` ) UNION (SELECT DISTINCT `User`, `Host` FROM `mysql`.`db` ) UNION (SELECT DISTINCT `User`, `Host` FROM `mysql`.`tables_priv` ) UNION (SELECT DISTINCT `User`, `Host` FROM `mysql`.`columns_priv` ) UNION (SELECT DISTINCT `User`, `Host` FROM `mysql`.`procs_priv` ) ORDER BY `User` ASC, `Host` ASC;

@@ -29,8 +29,8 @@ pub struct One {
     pub store: Store,
     pool: Arc<Pool>,
     open: Arc<tokio::sync::Mutex<Option<Arc<Db>>>>,
-    pub read: AtomicU64,
-    pub written: AtomicU64,
+    pub read: Arc<AtomicU64>,
+    pub written: Arc<AtomicU64>,
 }
 
 impl One {
@@ -50,7 +50,12 @@ impl Database for One {
         if let Some(db) = &*open {
             return Ok(db.clone());
         }
-        let db = Db::open(&self.pool, self.store.clone())?;
+        let (read, written) = (self.read.clone(), self.written.clone());
+        let meter = move |u: sqlite_worker::Used| {
+            read.fetch_add(u.rows_read, Relaxed);
+            written.fetch_add(u.rows_written, Relaxed);
+        };
+        let db = Db::open(&self.pool, self.store.clone(), meter)?;
         *open = Some(db.clone());
         let (slot, it) = (self.open.clone(), db.clone());
         tokio::spawn(async move {
@@ -63,11 +68,6 @@ impl Database for One {
             }
         });
         Ok(db)
-    }
-
-    fn used(&self, u: Usage) {
-        self.read.fetch_add(u.rows_read, Relaxed);
-        self.written.fetch_add(u.rows_written, Relaxed);
     }
 }
 
@@ -95,7 +95,7 @@ pub async fn start(change: impl FnOnce(&mut Config)) -> (Arc<Node>, SocketAddr) 
     let bucket = storage::new_bucket(Duration::from_millis(3));
     let store = storage::node(&bucket).await;
     let (first, second) = (storage::create(&store, "sqlite/a").await, storage::create(&store, "sqlite/b").await);
-    let one = |id, store| Arc::new(One { id, store, pool: pool.clone(), open: Arc::default(), read: AtomicU64::new(0), written: AtomicU64::new(0) });
+    let one = |id, store| Arc::new(One { id, store, pool: pool.clone(), open: Arc::default(), read: Arc::default(), written: Arc::default() });
     let node = Arc::new(Node { a: one("a", first), b: one("b", second), bucket, pool: pool.clone(), asked: AtomicUsize::new(0), revoked: Default::default() });
     let mut cfg = Config::default();
     change(&mut cfg);
