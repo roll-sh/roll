@@ -372,6 +372,41 @@ async fn a_flush_that_fails_is_done_later() {
     assert_eq!(all(&begin(&store.open("mysql/a").await.unwrap())).await.len(), 3000);
 }
 
+#[tokio::test]
+async fn table_locks_exclude_each_other_and_take_part_in_deadlocks() {
+    use TableLock::*;
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    fill(&db, 3).await;
+    // As in the manual's table: https://dev.mysql.com/doc/refman/8.4/en/innodb-locking.html
+    let together = [(IntentionShared, IntentionShared), (IntentionShared, IntentionExclusive), (IntentionExclusive, IntentionExclusive), (IntentionShared, Shared), (Shared, Shared)];
+    let modes = [IntentionShared, IntentionExclusive, Shared, Exclusive];
+    for a in modes {
+        for b in modes {
+            let (one, two) = (begin(&db), begin(&db));
+            one.lock_table(1, a, OnLocked::Wait).await.unwrap();
+            let got = two.lock_table(1, b, OnLocked::NoWait).await.is_ok();
+            assert_eq!(got, together.contains(&(a, b)) || together.contains(&(b, a)), "{a:?} and {b:?}");
+            two.lock_table(2, b, OnLocked::NoWait).await.unwrap();
+        }
+    }
+    let (one, two) = (begin(&db), begin(&db));
+    one.lock_table(1, IntentionExclusive, OnLocked::Wait).await.unwrap();
+    one.update(key(1), "one".into()).await.unwrap();
+    two.lock_table(2, Exclusive, OnLocked::Wait).await.unwrap();
+    let waits = async {
+        // It has changed a row, the other one nothing: the other one loses.
+        one.lock_table(2, IntentionExclusive, OnLocked::Wait).await.unwrap();
+        one.commit().await.unwrap();
+    };
+    let closes = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(two.update(key(1), "two".into()).await, Err(Error::Deadlock)));
+        assert!(matches!(two.get(&key(1)).await, Err(Error::Deadlock)));
+    };
+    tokio::join!(waits, closes);
+    assert_eq!(begin(&db).get(&key(1)).await.unwrap(), Some("one".into()));
+}
+
 /// KILL QUERY: a wait that is given up leaves the queue, and the transaction goes on.
 #[tokio::test]
 async fn a_statement_can_be_dropped_while_it_waits() {
