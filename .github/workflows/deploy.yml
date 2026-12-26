@@ -76,7 +76,19 @@ jobs:
           fi
           free -m
           df -h /
-      # BuildKit from AWS's mirror, pinned (deploy/cloud/Dockerfile says why not Docker Hub).
+      # BuildKit from AWS's mirror, pinned (deploy/cloud/Dockerfile says why not Docker Hub). Pulled
+      # first, with retries: the mirror sometimes refuses a pull ("toomanyrequests"), and buildx
+      # tries once, then uses the image that's already here.
+      - name: Pull BuildKit
+        if: steps.plan.outputs.reuse != 'true'
+        env:
+          BUILDKIT_IMAGE: public.ecr.aws/vend/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+        run: |
+          for wait in 5 10 20 40 0; do
+            docker pull -q "$BUILDKIT_IMAGE" && exit 0
+            sleep "$wait"
+          done
+          exit 1
       - uses: docker/setup-buildx-action@v3
         if: steps.plan.outputs.reuse != 'true'
         with:
