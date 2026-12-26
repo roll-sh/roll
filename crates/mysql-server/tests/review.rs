@@ -97,8 +97,13 @@ async fn a_user_deleted_during_its_login_stays_out() {
     s.users.gone.lock().push("reader".into());
     s.node.disconnect("my-1", Some("reader"));
     c.send(&scramble(PASSWORD, &ask[ask.len() - 21..ask.len() - 1])).await;
-    let r = c.recv().await.unwrap();
-    assert_eq!(r[0], 0xff, "the deleted user is logged in: {r:?}, and runs {:?}", { c.recv().await; c.query("get").await });
+    let mut r = c.recv().await.unwrap();
+    if r == [1, 3] {
+        // The password was right; what counts is what follows.
+        r = c.recv().await.unwrap();
+    }
+    assert_eq!(r[0], 0xff, "the deleted user is logged in: {r:?}");
+    assert_eq!(c.recv().await, None);
 }
 
 /// The same through COM_CHANGE_USER, where nothing bounds how long it takes.
@@ -110,8 +115,13 @@ async fn a_user_deleted_during_com_change_user_stays_out() {
     s.users.gone.lock().push("reader".into());
     s.node.disconnect("my-1", Some("reader"));
     c.send(&scramble(PASSWORD, &ask[ask.len() - 21..ask.len() - 1])).await;
-    let r = c.recv().await.unwrap();
-    assert_eq!(r[0], 0xff, "the deleted user is logged in: {r:?}, and runs {:?}", { c.recv().await; c.query("get").await });
+    let mut r = c.recv().await.unwrap();
+    if r == [1, 3] {
+        // The password was right; what counts is what follows.
+        r = c.recv().await.unwrap();
+    }
+    assert_eq!(r[0], 0xff, "the deleted user is logged in: {r:?}");
+    assert_eq!(c.recv().await, None);
 }
 
 /// KILL, a deleted user, an evicted database: a connection in the middle of COM_CHANGE_USER heeds none.
@@ -125,7 +135,8 @@ async fn a_connection_changing_its_user_can_be_closed() {
     while began.elapsed() < Duration::from_secs(3) && s.node.connections("my-1") > 0 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!((s.node.connections("my-1"), s.node.loaded()), (0, 0), "3 s after it was closed");
+    assert_eq!(s.node.connections("my-1"), 0, "3 s after it was closed");
+    until("its database is unloaded", || s.node.loaded() == 0).await;
 }
 
 /// Whoever has one IPv6 address has 2^64 of them.

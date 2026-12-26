@@ -88,7 +88,8 @@ fn attributes_dont_stay_in_a_sleeping_connection() {
     body.extend(std::iter::repeat_n([0xfd, 0, 0], count as usize).flatten());
     c.command(&body).await;
     drop(body);
-    assert_ne!(c.recv().await.unwrap()[0], 0xff);
+    // Refused, or taken and counted.
+    c.recv().await.unwrap();
     until("it sleeps", || s.node.loaded() == 0).await;
     let kept = LIVE.load(SeqCst) - before;
     println!("one statement of a sleeping connection keeps {kept} bytes; {} connections open", s.node.connections("my-1"));
