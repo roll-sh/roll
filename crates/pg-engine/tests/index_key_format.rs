@@ -1022,3 +1022,58 @@ fn partitions_in_the_labels_text_order_are_found() {
     let warned = |t: &str| text.lines().filter(|l| l.contains("left in the order") && l.contains(t)).count();
     assert_eq!((warned("public.misplaced"), warned("public.crossed"), warned("public.fine")), (1, 1, 0), "{text}");
 }
+
+/// A hash partitioned table made before `partition::KEY_HASH` keeps its rows where they are: new ones
+/// follow them, and one is found wherever an equal value went. A new table's go where they belong.
+#[test]
+fn an_older_tables_hash_partitions_are_all_looked_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let table = |t: &str, ty: &str, vals: &str| {
+        format!(
+            "CREATE TABLE {t} (k {ty}, n int) PARTITION BY HASH (k); \
+             CREATE TABLE {t}0 PARTITION OF {t} FOR VALUES WITH (MODULUS 3, REMAINDER 0); \
+             CREATE TABLE {t}1 PARTITION OF {t} FOR VALUES WITH (MODULUS 3, REMAINDER 1); \
+             CREATE TABLE {t}2 PARTITION OF {t} FOR VALUES WITH (MODULUS 3, REMAINDER 2); \
+             INSERT INTO {t} VALUES {vals}"
+        )
+    };
+    let text = "('b', 1), ('b  ', 2), ('B', 3), ('B ', 4), ('c', 5)";
+    let range = "('[1,3)', 1), ('[2,9)', 2), ('[7,)', 3), ('empty', 4)";
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE COLLATION nd (provider = icu, locale = 'und-u-ks-level1', deterministic = false)").unwrap();
+    pg_engine::storage::keys::with_legacy_index_keys(|| {
+        s.query(&table("old", "bpchar COLLATE nd", text)).unwrap();
+        s.query(&table("oldr", "int4range", range)).unwrap();
+    });
+    s.query(&table("new", "bpchar COLLATE nd", text)).unwrap();
+    s.query(&table("newr", "int4range", range)).unwrap();
+    drop(s);
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let mut got = |q: &str| rows(&mut s, q);
+    let spread = |t: &str| format!("SELECT count(DISTINCT tableoid) FROM {t} WHERE n < 5");
+    assert_eq!(got(&spread("old")), ["Int8(2)"], "equal values apart, as they were routed");
+    assert_eq!(got(&spread("new")), ["Int8(1)"]);
+    assert_eq!((got(&spread("oldr")), got(&spread("newr"))), (vec!["Int8(1)".to_string()], vec!["Int8(2)".to_string()]));
+    // (pg_dump loads the rows of those through the root: `partitions_in_the_labels_text_order_are_found`.)
+    let dumped = "SELECT string_agg(partrelid::regclass::text, ' ' ORDER BY partrelid) FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts";
+    assert_eq!(got(dumped), [r#"Text("old oldr")"#]);
+    for t in ["old", "new"] {
+        got(&format!("INSERT INTO {t} VALUES ('b', 6)"));
+        for v in ["'b'", "'B  '", "(SELECT 'B'::bpchar)"] {
+            assert_eq!(got(&format!("SELECT string_agg(n::text, ' ' ORDER BY n) FROM {t} WHERE k = {v}")), [r#"Text("1 2 3 4 6")"#], "{t} {v}");
+        }
+        assert_eq!(got(&format!("SELECT count(*) FROM {t} a JOIN {t} b USING (k)")), ["Int8(26)"], "{t}");
+        got(&format!("DELETE FROM {t} WHERE k = 'B'"));
+        assert_eq!(got(&format!("SELECT count(*) FROM {t}")), ["Int8(1)"], "{t}");
+    }
+    for t in ["oldr", "newr"] {
+        got(&format!("INSERT INTO {t} VALUES ('[1,3)', 5)"));
+        assert_eq!(got(&format!("SELECT string_agg(n::text, ' ' ORDER BY n) FROM {t} WHERE k = '(0,2]'")), [r#"Text("1 5")"#], "{t}");
+    }
+    drop(s);
+    engine.shutdown();
+}

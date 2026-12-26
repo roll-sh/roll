@@ -56,7 +56,7 @@ SELECT 'invalid', indrelid::regclass, NULL, 'index ' || indexrelid::regclass || 
 FROM pg_index JOIN pg_class ON oid = indexrelid
 WHERE NOT indisvalid AND relkind = 'i' AND oid >= 16384
 UNION ALL
-SELECT 'old order', partrelid::regclass, NULL, 'left in the order builds before gave its key'
+SELECT 'old order', partrelid::regclass, NULL, 'left in the order, or hashed, as builds before had it'
 FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts;
 
 DO $$

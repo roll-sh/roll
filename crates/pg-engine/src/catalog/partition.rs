@@ -9,6 +9,13 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+/// Whether rows of partitioned table `t` are where an older build's order or hash put them, new ones
+/// with them: nothing is pruned by its key (`PartLevel::old_order`), and its partitions' own bounds, as
+/// this build reads them, would refuse the rows.
+pub fn keeps_old_places(cat: &super::Catalog, t: &super::Table) -> bool {
+    cat.partition_old_order.contains(&t.oid) || key_collations(cat, t).iter().flatten().any(|c| c.legacy_hash)
+}
+
 /// The collations a partition key's columns compare under (`partcollation`): an explicit
 /// COLLATE, else the column's, or the order of the column's type (`collation::for_type`); None
 /// where values compare as they are.
@@ -17,32 +24,43 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
         return Vec::new();
     };
     let old_order = crate::storage::keys::legacy_index_keys() || cat.partition_old_order.contains(&t.oid);
+    let coll = |i: usize, k: &PartKeyCol| {
+        // A made btree operator class whose comparison function is a made one: bounds
+        // and keys compare by calling it.
+        if let Some(f) = cat.btree_support_function(t, i) {
+            return comparator(f);
+        }
+        if !k.ty.collatable() {
+            // (Enums, composites, arrays and ranges by their own.)
+            return (!old_order).then(|| crate::types::collation::for_type(cat, &k.ty)).flatten();
+        }
+        // (No collation of its own: the database default's.)
+        let name = k
+            .collation
+            .clone()
+            .or_else(|| k.col.and_then(|i| t.columns.get(i)).and_then(|c| c.collation.clone()))
+            .unwrap_or_else(|| "default".into());
+        let c = crate::types::collation::by_name(cat, &name)?;
+        match &k.ty {
+            // (bpchar without its trailing spaces; a hash key's hash drops them itself.)
+            DataType::Array(_) | DataType::Bpchar(_) if !old_order && key.strategy != PartStrategy::Hash => {
+                crate::types::collation::for_strings(c, &k.ty)
+            }
+            _ => Some(c).filter(|c| !c.bytewise() || !c.deterministic),
+        }
+    };
     key.cols
         .iter()
         .enumerate()
         .map(|(i, k)| {
-            // A made btree operator class whose comparison function is a made one: bounds
-            // and keys compare by calling it.
-            if let Some(f) = cat.btree_support_function(t, i) {
-                return comparator(f);
-            }
-            if !k.ty.collatable() {
-                // (Enums, composites, arrays and ranges by their own.)
-                return (!old_order).then(|| crate::types::collation::for_type(cat, &k.ty)).flatten();
-            }
-            // (No collation of its own: the database default's.)
-            let name = k
-                .collation
-                .clone()
-                .or_else(|| k.col.and_then(|i| t.columns.get(i)).and_then(|c| c.collation.clone()))
-                .unwrap_or_else(|| "default".into());
-            let c = crate::types::collation::by_name(cat, &name)?;
-            match &k.ty {
-                // (bpchar without its trailing spaces; a hash key's hash drops them itself.)
-                DataType::Array(_) | DataType::Bpchar(_) if !old_order && key.strategy != PartStrategy::Hash => {
-                    crate::types::collation::for_strings(c, &k.ty)
+            let c = coll(i, k);
+            // (Hashed as before: said by the collation, which goes wherever the key is hashed.)
+            match key.strategy == PartStrategy::Hash && key.hash < KEY_HASH && rehashed(&k.ty, c.as_ref().is_some_and(|c| !c.deterministic)) {
+                true => {
+                    let c = c.or_else(|| crate::types::collation::by_name(cat, "C"))?;
+                    Some(Arc::new(c.hashed_as_before()))
                 }
-                _ => Some(c).filter(|c| !c.bytewise() || !c.deterministic),
+                false => c,
             }
         })
         .collect()
@@ -238,6 +256,67 @@ pub struct PartKeyCol {
 pub struct PartKey {
     pub strategy: PartStrategy,
     pub cols: Vec<PartKeyCol>,
+    /// How HASH partitions' rows are routed: 1 (`KEY_HASH`) hashes equal values alike and every
+    /// value by what it holds; 0, a table's from before, some types not (`rehashed`): its rows stay
+    /// where they are, new ones follow them, and nothing is pruned by it (`PartLevel::old_order`).
+    #[serde(default)]
+    pub hash: u32,
+}
+
+/// `PartKey::hash` of a new table.
+pub const KEY_HASH: u32 = 1;
+
+/// Whether a hash partition key of type `ty`, under nondeterministic collation `nondet` or none, was
+/// hashed otherwise before `KEY_HASH`: a bpchar with its trailing spaces under such a collation, so
+/// equal ones went to different partitions; a range, a composite and an extension's type not at
+/// all, so all went to one.
+fn rehashed(ty: &DataType, nondet: bool) -> bool {
+    match ty {
+        DataType::Bpchar(_) => nondet,
+        DataType::Array(e) => rehashed(e, nondet),
+        DataType::Range(_) | DataType::Multirange(_) | DataType::Row(_) => true,
+        DataType::Base(b) => b.ext != 0,
+        _ => false,
+    }
+}
+
+/// The hash of `v`, not NULL, of type `ty` compared under `coll`, as PostgreSQL's hash support
+/// functions make it of its parts (hash_range_extended, hash_record_extended, hash_array_extended,
+/// hashbpcharextended). None: a type without one.
+fn deep_hash(v: &Value, ty: &DataType, coll: Option<&Collation>) -> Option<u64> {
+    let rotate = |v: u64| ((v << 1) & 0xffff_fffe_ffff_fffe) | ((v >> 31) & 0x0000_0001_0000_0001);
+    let step = |h: u64, x: u64| (h << 5).wrapping_sub(h).wrapping_add(x);
+    let range = |r: &crate::types::range::Range, sub: &DataType| -> Option<u64> {
+        let flags = match r.empty {
+            true => 0x01,
+            false => {
+                u32::from(r.lower_inc) << 1 | u32::from(r.upper_inc) << 2 | u32::from(r.lower.is_none()) << 3 | u32::from(r.upper.is_none()) << 4
+            }
+        };
+        let bound = |b: &Option<Value>| match b {
+            Some(v) if !r.empty => deep_hash(v, sub, coll),
+            _ => Some(0),
+        };
+        let h = crate::types::hash::hash_uint32_extended(flags, PARTITION_SEED) ^ bound(&r.lower)?;
+        Some(rotate(h) ^ bound(&r.upper)?)
+    };
+    match (v, ty) {
+        (Value::Text(s), _) if let Some(c) = coll.filter(|c| !c.deterministic && c.labels.is_none()) => {
+            let s = if matches!(ty, DataType::Bpchar(_)) { crate::types::text::bpchar_trim(s) } else { s };
+            Some(hash_bytes_extended(&c.key(s), PARTITION_SEED))
+        }
+        (Value::Array(a), DataType::Array(e)) => a.items.iter().try_fold(1, |h, x| {
+            Some(step(h, if x.is_null() { 0 } else { deep_hash(x, e, coll)? }))
+        }),
+        (Value::Range(r), DataType::Range(t)) => range(r, &t.subtype),
+        (Value::Multirange(m), DataType::Multirange(t)) => m.iter().try_fold(1, |h, r| Some(step(h, range(r, &t.subtype)?))),
+        (Value::Record(fields), DataType::Row(t)) => fields.iter().zip(&t.fields).enumerate().try_fold(0, |h, (i, (x, (_, t)))| {
+            let coll = coll.and_then(|c| c.fields.as_ref()).and_then(|f| f.get(i)?.as_deref());
+            Some(step(h, if x.is_null() { 0 } else { deep_hash(x, t, coll)? }))
+        }),
+        (Value::Ext(kind, b), _) => Some(hash_bytes_extended(&crate::ext::types::canon(*kind, b), PARTITION_SEED)),
+        _ => value_hash(v, ty, PARTITION_SEED),
+    }
 }
 
 impl PartKey {
@@ -372,6 +451,13 @@ pub fn row_hash(key: &[Value], types: &[DataType]) -> u64 {
         if *ty == DataType::Void {
             if let Some(x) = v.as_i64() {
                 h = combine64(h, x as u64);
+            }
+            continue;
+        }
+        let coll = key_coll(i);
+        if !coll.as_ref().is_some_and(|c| c.legacy_hash) && rehashed(ty, coll.as_ref().is_some_and(|c| !c.deterministic)) {
+            if let Some(x) = deep_hash(v, ty, coll.as_deref()) {
+                h = combine64(h, x);
             }
             continue;
         }

@@ -199,14 +199,16 @@ impl Binder<'_, '_> {
                 .filter(|o| *o != cur.oid)
                 .filter_map(|o| self.cat.table(o).and_then(|s| s.partbound.clone()))
                 .collect();
+            let colls = crate::catalog::partition::key_collations(&self.cat, &parent);
             out.push(PartLevel {
                 strategy: key.strategy,
                 key: self.partition_key(&parent, t)?,
                 types: self.partition_types(&parent),
                 bound,
                 siblings,
-                colls: crate::catalog::partition::key_collations(&self.cat, &parent),
-                old_order: self.cat.partition_old_order.contains(&parent.oid),
+                // (`partition::keeps_old_places`, the collations at hand.)
+                old_order: self.cat.partition_old_order.contains(&parent.oid) || colls.iter().flatten().any(|c| c.legacy_hash),
+                colls,
                 raw: self.raw_key(&parent, t)?,
                 parent: parent.clone(),
             });

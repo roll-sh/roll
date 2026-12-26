@@ -283,16 +283,18 @@ impl Ddl<'_, '_> {
                     ));
                 }
             }
-            if !key_type_ok(&key.ty, strategy)
+            // (Every btree class there is has been seen to; money, bit and tsvector have no hash one.)
+            if (strategy == PartStrategy::Hash || !key_type_ok(&key.ty))
                 && key.opclass.is_none()
                 && self.cat.default_opclass(if method == "hash" { 405 } else { 403 }, &key.ty) == 0
             {
-                return Err(Error::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"{method}\"", key.ty.display()))
+                return Err(Error::new(code::UNDEFINED_OBJECT, format!("data type {} has no default operator class for access method \"{method}\"", key.ty.without_typmod().display()))
                     .hint(format!("You must specify a {method} operator class or define a default {method} operator class for the data type.")));
             }
             cols.push(key);
         }
-        Ok(PartKey { strategy, cols })
+        let hash = if crate::storage::keys::legacy_index_keys() { 0 } else { crate::catalog::partition::KEY_HASH };
+        Ok(PartKey { strategy, cols, hash })
     }
 
     /// The parent named by PARTITION OF / ATTACH PARTITION, which must be partitioned.
@@ -1413,7 +1415,7 @@ fn qual_implied(t: &Table, qual: &str) -> bool {
 }
 
 /// Whether a type has the btree (list, range) or hash support a partition key needs.
-fn key_type_ok(ty: &DataType, _s: PartStrategy) -> bool {
+fn key_type_ok(ty: &DataType) -> bool {
     !matches!(
         ty,
         DataType::Json

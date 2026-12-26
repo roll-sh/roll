@@ -49386,3 +49386,13 @@ pg_temp) is kept as it was, valid, with a warning, where no key's type changed i
 encoded key values and the row's key, nothing else. The mark and the refusal of a370-1c are for the others and for duplicates.
 What a marked index reads comes from its bound expressions (`Binder::index_as_written`, calls not inlined), all columns where they
 aren't known. CLUSTER rebuilds an INVALID index without its check, a foreign key can't refer to one (as 18.6, both).
+**Hash partitions send equal values to one partition** (a370-9, 2026-12-26; ~/.cache/a370/partgen.py: 3,488 cases over 32 types). A
+`char(n)` key under a nondeterministic collation was hashed with its trailing blanks: `'b'` and `'b  '` went to two partitions, a
+lookup read one and lost rows, a unique key took both. Ranges, multiranges, composites and extension types weren't hashed at all: all
+their rows went to one partition. Money, bit and tsvector have no hash operator class: refused now, as in 18.6.
+`partition::deep_hash` hashes a value by its parts as PostgreSQL's functions do (hash_range_extended, hash_record_extended,
+hashbpcharextended): each row goes where 18.6 puts it. A table from before keeps its rows: `PartKey::hash` is 0 there and 1
+(`KEY_HASH`) in a new one; where the type's hash changed (`rehashed`) its key collation says so (`Collation::legacy_hash`), new rows
+follow the old ones, and all its partitions are read (`PartLevel::old_order`). Dump and restore gives it pruning again:
+pg_dump loads such a table through its root (`partition::keeps_old_places`, a370-1d).
+Its unique keys can hold two equal values, as before.
