@@ -737,6 +737,9 @@ impl Binder<'_> {
         }
         match &*relation {
             Relation::Table(t) => {
+                if self.rereads && self.apart == 0 && self.blocks.len() > 1 {
+                    self.reread.push((t.id, alias.clone()));
+                }
                 let partitions = self.chosen(t, &n.partitions)?;
                 for i in n.index_hints.iter().flat_map(|h| &h.indexes) {
                     if t.index(&i.name).is_none() {
