@@ -436,11 +436,12 @@ fn roll() -> Account {
 /// customer may do. Not there: files (FILE), the server's own process and settings (SHUTDOWN, SUPER,
 /// SYSTEM_VARIABLES_ADMIN), replication and its logs, tablespaces.
 pub fn full() -> Grants {
-    const THEIRS: [&str; 14] = [
-        "ALLOW_NONEXISTENT_DEFINER", "APPLICATION_PASSWORD_ADMIN", "CONNECTION_ADMIN", "FLUSH_OPTIMIZER_COSTS", "FLUSH_PRIVILEGES", "FLUSH_STATUS",
+    const THEIRS: [&str; 15] = [
+        "ALLOW_NONEXISTENT_DEFINER", "APPLICATION_PASSWORD_ADMIN", "BACKUP_ADMIN", "CONNECTION_ADMIN", "FLUSH_OPTIMIZER_COSTS", "FLUSH_PRIVILEGES", "FLUSH_STATUS",
         "FLUSH_TABLES", "FLUSH_USER_RESOURCES", "OPTIMIZE_LOCAL_TABLE", "ROLE_ADMIN", "SESSION_VARIABLES_ADMIN", "SET_ANY_DEFINER", "SHOW_ROUTINE", "XA_RECOVER_ADMIN",
     ];
-    let global = P::GLOBAL - P::FILE - P::SHUTDOWN - P::SUPER - P::REPLICATION - P::CREATE_TABLESPACE | P::GRANT;
+    // (REPLICATION CLIENT asks about replicas: there are none, and mydumper asks.)
+    let global = P::GLOBAL - P::FILE - P::SHUTDOWN - P::SUPER - P::REPLICATION_SLAVE - P::CREATE_TABLESPACE | P::GRANT;
     Grants { global, dynamic: THEIRS.iter().map(|d| (d.to_string(), true)).collect(), ..Grants::default() }
 }
 

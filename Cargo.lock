@@ -11450,6 +11450,7 @@ dependencies = [
  "futures",
  "libc",
  "libsqlite3-sys",
+ "mimalloc",
  "object_store",
  "parking_lot",
  "pg-storage",

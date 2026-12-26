@@ -14,7 +14,7 @@ use mysql_types::{Error, Result, Row, Value};
 use std::sync::Arc;
 
 impl Trigger {
-    fn compiled(&self) -> Result<Arc<Program>> {
+    pub fn compiled(&self) -> Result<Arc<Program>> {
         self.program.get(|| {
             let source = format!("CREATE TRIGGER t BEFORE INSERT ON t FOR EACH ROW {}", self.body).into_bytes();
             let StatementKind::CreateTrigger(c) = read(&source, &self.made)?.kind else { return Err(broken()) };

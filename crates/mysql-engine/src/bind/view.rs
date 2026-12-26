@@ -35,11 +35,14 @@ pub(super) struct Merged {
 
 /// `WITH CHECK OPTION`, for a row that is written through a view.
 #[derive(Clone)]
+#[derive(Default)]
 pub struct ViewCheck {
     /// `schema.view`
     pub view: String,
     pub on: Vec<Expr>,
     pub subqueries: Arc<[Subquery]>,
+    /// `PARTITION (p0)` instead: where the row has its partition's number, and those it may have.
+    pub partitions: Option<(usize, Arc<[u32]>)>,
 }
 
 pub(super) fn invalid(n: &Name) -> Error {
@@ -248,7 +251,7 @@ impl Binder<'_> {
         let mut columns = Vec::with_capacity(list.len());
         for (i, name) in list.iter().zip(&v.columns) {
             let e = self.during("field list", Phase::Input, |b| b.expr(&i.ast))?;
-            let mut o = Output { name: name.clone(), ty: e.ty.clone(), nullable: e.nullable, source: None };
+            let mut o = Output { name: name.clone(), ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None };
             if let ast::ExprKind::Column(c) = &i.ast.kind {
                 o.source = self.source(c);
             }
@@ -308,7 +311,7 @@ impl Block {
                 Expr { nullable: e.nullable || t.optional, ..e.clone() }
             }
             None => {
-                typing::column(t.first_slot + c, t.columns[c].ty.clone(), t.columns[c].nullable || t.optional)
+                Expr { strength: t.columns[c].strength, ..typing::column(t.first_slot + c, t.columns[c].ty.clone(), t.columns[c].nullable || t.optional) }
             }
         }
     }

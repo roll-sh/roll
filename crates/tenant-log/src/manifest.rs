@@ -15,6 +15,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+/// So many owners back a manifest tells what was the last write of each.
+pub const PAST: usize = 8;
 /// Requests at once when frames are read.
 pub const READ_AHEAD: usize = 16;
 
@@ -226,6 +228,10 @@ pub struct Manifest {
     /// Chosen by the owner for each of its writes, and left alone by whoever else changes something
     /// here. An owner whose write fails finds out by it what happened (`Shared::write`).
     pub wrote: u64,
+    /// The last marks of the owners before this one, the newest last. By them an owner whose write
+    /// got no answer learns whether the next one built on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past: Vec<u64>,
     pub created_ms: i64,
     /// Goes up with every owner that writes.
     pub epoch: u64,
@@ -292,6 +298,7 @@ impl Manifest {
         Self {
             made: rand::random(),
             wrote: rand::random(),
+            past: Vec::new(),
             created_ms: now,
             // Also above every epoch of a tenant of this name before it.
             epoch: now as u64,
@@ -308,6 +315,13 @@ impl Manifest {
             dropped: Vec::new(),
             stored: Default::default(),
         }
+    }
+
+    /// Someone else goes on from here.
+    pub fn next_owner(&mut self) {
+        self.past.push(self.wrote);
+        self.past.drain(..self.past.len().saturating_sub(PAST));
+        self.epoch += 1;
     }
 
     pub fn json(&self) -> anyhow::Result<Bytes> {

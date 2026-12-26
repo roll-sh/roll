@@ -283,7 +283,7 @@ async fn a_restore_to_just_after_a_large_transaction() {
     db.close().await.unwrap();
     let mut gone = 0;
     for _ in 0..3 {
-        gone += log.collect_garbage().await.unwrap();
+        gone += log.collect_garbage().await.unwrap().gone;
     }
     assert!(gone > 0, "nothing was garbage");
     log.branch("mysql/a", "mysql/then", tenant_log::At::Lsn(version), DAY).await.unwrap();

@@ -17,7 +17,7 @@ use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
 use crate::plan::{ExprKind, Output, Query};
 use crate::session::{Session, unknown_statement};
-use crate::table_locks::everything;
+use crate::table_locks::{TableLocks, definitions, everything};
 use futures::future::BoxFuture;
 use kv_store::{Counter, Isolation};
 use mysql_parser::ast::{self, SetItem, StatementKind as S};
@@ -142,6 +142,10 @@ impl Session {
                 apart(|| self.lock_tables(list)).await?;
                 self.ok(more, sink).await
             }
+            S::LockInstance | S::UnlockInstance => {
+                self.lock_instance(matches!(s.kind, S::LockInstance)).await?;
+                self.ok(more, sink).await
+            }
             S::UnlockTables => {
                 self.unlock_tables().await?;
                 self.ok(more, sink).await
@@ -189,7 +193,10 @@ impl Session {
                     let (value, ty) = self.user_vars.get(&v.name.to_lowercase()).cloned().unwrap_or((Value::Null, Type::new(Kind::Null)));
                     crate::api::Param { value, ty }
                 }).collect();
-                apart(|| self.run_prepared(id, params, "EXECUTE", sink)).await
+                self.programs.using = Some(using.clone());
+                let out = apart(|| self.run_prepared(id, params, "EXECUTE", sink)).await;
+                self.programs.using = None;
+                out
             }
             S::Deallocate(name) => {
                 let id = self.named(&name.name).ok_or_else(|| unknown_statement(&name.name, "DEALLOCATE PREPARE"))?;
@@ -214,6 +221,11 @@ impl Session {
             S::Show(show) => apart(|| self.show(show, params, more, sink)).await,
             S::Describe { table, column } => apart(|| self.describe_table(table, column.as_ref(), more, sink)).await,
 
+            S::AlterTable(a) if crate::partitions::answers_rows(a) => {
+                self.may_write()?;
+                self.commit().await?;
+                apart(|| self.maintain_partitions(a, more, sink)).await
+            }
             S::CreateDatabase { .. } | S::AlterDatabase { .. } | S::DropDatabase { .. } | S::CreateTable(_) | S::AlterTable(_)
             | S::DropTable { .. } | S::TruncateTable(_) | S::RenameTable(_) | S::CreateIndex(_) | S::DropIndex { .. }
             | S::CreateView(_) | S::AlterView(_) | S::DropView { .. } | S::CreateTrigger(_) | S::DropTrigger { .. }
@@ -227,9 +239,11 @@ impl Session {
                     _ => false,
                 };
                 let mut _writes = None;
+                let mut _defines = None;
                 if !own {
                     self.may_define(&s.kind)?;
                     self.commit().await?;
+                    _defines = Some(self.lock_name(definitions(), Mode::Write).await?);
                     _writes = Some(self.lock_name(everything(), Mode::Write).await?);
                 }
                 let done = apart(|| self.define(s, text, more)).await?;
@@ -253,12 +267,20 @@ impl Session {
                 self.ok(more, sink).await
             }
             S::Unsupported(what) => Err(Error::unsupported(what)),
-            S::LoadData(_) => Err(Error::unsupported("LOAD DATA")),
+            S::LoadData(l) => {
+                self.may_write()?;
+                let done = apart(|| self.load_data(l, more, sink)).await?;
+                sink.done(&done).await
+            }
             S::Call { name, args } => apart(|| self.call(name, args, params, more, sink)).await,
             S::Handler(_) => Err(Error::unsupported("HANDLER")),
             S::Xa(_) => Err(Error::unsupported("XA")),
             S::Explain(e) => apart(|| self.explain(e, params, more, sink)).await,
-            S::Help(_) => Err(Error::unsupported("HELP")),
+            // The help tables are empty: the client says that nothing was found, and where to look.
+            S::Help(_) => {
+                let columns = [("source_category_name", 64), ("name", 64), ("is_it_category", 1)].map(|(n, w)| text_column(n, w));
+                self.table(&columns, vec![], more, sink).await
+            }
             S::TableMaintenance(m) => apart(|| self.maintain(m, more, sink)).await,
             S::Signal { resignal, condition, items } => {
                 apart(|| self.signal(*resignal, condition.as_ref(), items, params)).await?;
@@ -301,6 +323,8 @@ impl Session {
         let mut functions = Functions::new();
         // A table's rules and a view are the same whoever uses them.
         let own = matches!(what, What::Rules(_) | What::View(..) | What::Updatable(_));
+        // Nor does LOCK TABLES say anything of what one is made of: `SHOW FIELDS FROM v` with `v` locked.
+        let unlocked = TableLocks::default();
         loop {
             let missing = {
                 let vars = &self.vars;
@@ -321,7 +345,7 @@ impl Session {
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     system: &system,
-                    locked: &self.locked,
+                    locked: if own { &unlocked } else { &self.locked },
                     temporary: &self.temporary,
                     locals: if own { None } else { self.programs.locals() },
                     functions: &functions,
@@ -334,6 +358,9 @@ impl Session {
                         let locks = b.locks;
                         drop(b);
                         self.transaction.holds |= locks;
+                        if !own && !functions.is_empty() {
+                            self.may_call(functions.keys()).await?;
+                        }
                         if !matches!(what, What::Rules(_)) {
                             self.programs.bound(&relations, &functions, !matches!(what, What::Query(_)));
                         }
@@ -352,7 +379,13 @@ impl Session {
                     functions.insert(n, found);
                     continue;
                 }
-                let found = self.load(&n, mode).await?;
+                let found = match what {
+                    // (In a stored program a name may be a variable, not a column.)
+                    What::Query(q) if crate::info::is_system(&n.schema) && self.programs.locals().is_none() => Some(Arc::new(self.information(&n, Some((q, params))).await?)),
+                    // What a view is doesn't depend on rows; and the rows of COLUMNS depend on every view.
+                    What::View(..) | What::Updatable(_) if crate::info::is_system(&n.schema) => Some(Arc::new(crate::info::shape(&n)?)),
+                    _ => self.load(&n, mode).await?,
+                };
                 if let (Some(at), true) = (self.transaction.snapshot_at, found.is_some()) {
                 self.engine.catalog.seen_since(&n, at)?;
             }
@@ -364,7 +397,7 @@ impl Session {
     /// A relation, its name locked. 1049 when its database isn't there.
     pub(crate) async fn load(&mut self, n: &Name, mode: Mode) -> Result<Option<Arc<Relation>>> {
         if crate::info::is_system(&n.schema) {
-            return self.information(n).await.map(|r| Some(Arc::new(r)));
+            return self.information(n, None).await.map(|r| Some(Arc::new(r)));
         }
         if n.schema.eq_ignore_ascii_case("sys") {
             return Err(Error::unsupported(format!("the table {}.{}", n.schema, n.name)));
@@ -418,7 +451,7 @@ impl Session {
 
     /// The value of an expression that needs neither a transaction nor anything to wait for, as most in
     /// a program's steps are. `None`: it is to be asked as a query.
-    async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
+    pub(crate) async fn alone(&mut self, e: &ast::Expr, params: &Params) -> Result<Option<(Value, Type)>> {
         let mut env = self.env();
         // The query says what is wrong with one that can't be bound.
         let Ok(Meant::Alone(Some(e))) = self.bind(&env, params, Mode::Use, What::Alone(e)).await else { return Ok(None) };
@@ -426,7 +459,7 @@ impl Session {
         if e.any(&mut { waits }) {
             return Ok(None);
         }
-        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), called: &[], met: 0 };
+        let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0 };
         let out = scope.eval(&e, &[]);
         self.keep_env(env);
         match out {
@@ -617,7 +650,7 @@ impl Session {
     }
 
     /// Bind it and run it in the transaction; undo all of it when it fails.
-    async fn change_with(&mut self, s: &ast::Statement, params: &Params, env: &mut Env) -> Result<Changed> {
+    pub(crate) async fn change_with(&mut self, s: &ast::Statement, params: &Params, env: &mut Env) -> Result<Changed> {
         let what = match &s.kind {
             S::Insert(i) => What::Insert(i),
             S::Update(u) => What::Update(u),
@@ -651,6 +684,7 @@ impl Session {
             increment: self.vars.number("auto_increment_increment"),
             offset: self.vars.number("auto_increment_offset"),
             zero_is_value: self.vars.has_mode("NO_AUTO_VALUE_ON_ZERO"),
+            rows_before: self.rows_before,
         };
         let max_recursion = self.vars.number("cte_max_recursion_depth");
 
@@ -1115,7 +1149,7 @@ fn kept_type(v: Value, ty: Type, env: &Env) -> (Value, Type) {
 }
 
 /// A value as the client gets it.
-fn shown(v: &mut Value, ty: &Type, results: Option<Charset>, env: &Env) {
+pub(crate) fn shown(v: &mut Value, ty: &Type, results: Option<Charset>, env: &Env) {
     match v {
         Value::Timestamp(t) => *v = Value::DateTime(value::timestamp_local(*t, &env.zone)),
         Value::Bytes(b) if ty.is_string() && !ty.is_binary() => {
@@ -1132,7 +1166,7 @@ pub(crate) fn columns(q: &Query, results: Option<Collation>) -> Vec<Column> {
     q.columns.iter().map(|o| column(o, results)).collect()
 }
 
-fn column(o: &Output, results: Option<Collation>) -> Column {
+pub(crate) fn column(o: &Output, results: Option<Collation>) -> Column {
     let mut flags = ColumnFlags::default();
     let ty = &o.ty;
     let text = ty.is_string() && !ty.is_binary() || matches!(ty.kind, Kind::Enum | Kind::Set);
@@ -1154,14 +1188,14 @@ fn column(o: &Output, results: Option<Collation>) -> Column {
         if let Some(v) = &s.view {
             (schema, org_table, org_name) = v.clone();
         }
-        let first = |i: &crate::catalog::Index| i.parts.first().is_some_and(|p| p.column == c.id);
+        let first = |i: &crate::catalog::Index| t.parts(i).first().is_some_and(|p| p.column == c.id);
         let has = |i: &crate::catalog::Index| i.parts.iter().any(|p| p.column == c.id);
         let of = |kind| t.indexes.iter().filter(move |i| i.kind == kind);
         use crate::catalog::IndexKind as K;
         flags.set(ColumnFlags::PRI_KEY, of(K::Primary).any(has));
         flags.set(ColumnFlags::PART_KEY, t.indexes.iter().any(|i| i.kind != K::Hidden && has(i)));
-        flags.set(ColumnFlags::UNIQUE_KEY, of(K::Unique).any(|i| first(i) && i.parts.len() == 1));
-        flags.set(ColumnFlags::MULTIPLE_KEY, of(K::Plain).any(first) || of(K::Unique).any(|i| first(i) && i.parts.len() > 1));
+        flags.set(ColumnFlags::UNIQUE_KEY, of(K::Unique).any(|i| first(i) && t.parts(i).len() == 1));
+        flags.set(ColumnFlags::MULTIPLE_KEY, of(K::Plain).any(first) || of(K::Unique).any(|i| first(i) && t.parts(i).len() > 1));
         flags.set(ColumnFlags::PART_KEY, t.indexes.iter().any(has));
         flags.set(ColumnFlags::AUTO_INCREMENT, c.auto_increment);
         flags.set(ColumnFlags::NO_DEFAULT_VALUE, c.default.is_none() && !c.nullable && !c.auto_increment);
@@ -1201,16 +1235,16 @@ fn width(t: &Type, results: Charset) -> u32 {
 /// A column of a SHOW: text of so many characters.
 pub(crate) fn text_column(name: &str, characters: u32) -> Column {
     let ty = Type::varchar(characters, Collation::DEFAULT);
-    column(&Output { name: name.into(), ty, nullable: false, source: None }, Some(Collation::DEFAULT))
+    column(&Output { name: name.into(), strength: crate::typing::strength(&ty), ty, nullable: false, source: None }, Some(Collation::DEFAULT))
 }
 
 /// A time as SHOW CREATE TRIGGER has one.
 pub(crate) fn time_column(name: &str) -> Column {
-    let c = column(&Output { name: name.into(), ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None }, None);
+    let c = column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None }, None);
     // It says it has none, and shows its hundredths.
     Column { length: 0, decimals: 0, ..c }
 }
 
 pub(crate) fn int_column(name: &str) -> Column {
-    column(&Output { name: name.into(), ty: Type::int(Kind::BigInt, true), nullable: true, source: None }, None)
+    column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type::int(Kind::BigInt, true), nullable: true, source: None }, None)
 }

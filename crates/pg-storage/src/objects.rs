@@ -167,14 +167,22 @@ impl Objects {
 
     /// Create `key` only if no object is there (S3 `If-None-Match: *`). `None` when another
     /// object is there. A retried request that finds its own earlier attempt stored (same bytes)
-    /// counts as created.
+    /// counts as created. S3 also refuses (409) while another request for the key is under way,
+    /// maybe this one's earlier attempt: then it's asked again until something is there.
     pub async fn put_new(&self, key: &str, data: Bytes) -> anyhow::Result<Option<ObjectVersion>> {
-        let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
-        match self.store.put_opts(&ObjPath::from(key), PutPayload::from_bytes(data.clone()), opts).await {
-            Ok(r) => Ok(Some(ObjectVersion::of_put(r))),
-            Err(object_store::Error::AlreadyExists { .. }) => self.same_bytes(key, &data).await,
-            Err(e) => Err(e.into()),
+        for tries in 0..8 {
+            let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
+            match self.store.put_opts(&ObjPath::from(key), PutPayload::from_bytes(data.clone()), opts).await {
+                Ok(r) => return Ok(Some(ObjectVersion::of_put(r))),
+                Err(object_store::Error::AlreadyExists { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if let Some((there, v)) = self.get_versioned(key).await? {
+                return Ok((there == data).then_some(v));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25 << tries)).await;
         }
+        anyhow::bail!("{key} is being written by another request, and doesn't get there")
     }
 
     /// Compare-and-swap: replace `key` only if it's still at version `expected` (S3 `If-Match`),
@@ -299,16 +307,38 @@ impl Objects {
         Self::listed(self.store.list_with_offset(Some(&ObjPath::from(prefix.trim_end_matches('/'))), &ObjPath::from(after))).await
     }
 
-    async fn listed(mut stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> anyhow::Result<Vec<(String, u64)>> {
+    /// [`Objects::list`] for more keys than belong in memory: each goes to `f` with its size.
+    pub async fn list_each(&self, prefix: &str, f: impl FnMut(&str, u64)) -> anyhow::Result<()> {
+        Self::each(self.store.list(Some(&ObjPath::from(prefix.trim_end_matches('/')))), f).await
+    }
+
+    async fn listed(stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> anyhow::Result<Vec<(String, u64)>> {
         let mut out = Vec::new();
+        Self::each(stream, |key, size| out.push((key.to_string(), size))).await?;
+        Ok(out)
+    }
+
+    async fn each(mut stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>, mut f: impl FnMut(&str, u64)) -> anyhow::Result<()> {
         while let Some(meta) = stream.next().await {
             match meta {
-                Ok(m) => out.push((m.location.to_string(), m.size)),
+                Ok(m) => f(m.location.as_ref(), m.size),
                 Err(object_store::Error::NotFound { .. }) => break,
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Delete many objects, on S3 a thousand to a request. Those that aren't there are fine.
+    pub async fn delete_all(&self, keys: impl Iterator<Item = String> + Send + 'static) -> anyhow::Result<()> {
+        let mut gone = self.store.delete_stream(futures::stream::iter(keys.map(|k| Ok(ObjPath::from(k)))).boxed());
+        while let Some(r) = gone.next().await {
+            match r {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     pub async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<usize> {
@@ -443,6 +473,9 @@ pub(crate) mod tests {
         assert!(o.get("a/b").await.unwrap().is_none());
         assert!(o.get("z").await.unwrap().is_some());
         o.delete("never-existed").await.unwrap();
+        o.put("a/x", Bytes::from_static(b"!")).await.unwrap();
+        o.delete_all(["a/x", "a/never", "z"].map(String::from).into_iter()).await.unwrap();
+        assert_eq!(o.list("").await.unwrap(), vec![]);
     }
 
     #[tokio::test]
