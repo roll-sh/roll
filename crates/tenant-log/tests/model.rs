@@ -377,8 +377,10 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     for id in deleted {
         w.delete(last.clone(), id).await;
     }
-    for id in w.asked.borrow().iter().filter(|id| !w.truth.borrow().contains_key(*id)) {
-        let _ = last.log.delete(id).await;
+    let asked = w.asked.take();
+    let half_made: Vec<String> = asked.into_iter().filter(|id| !w.truth.borrow().contains_key(id)).collect();
+    for id in half_made {
+        let _ = last.log.delete(&id).await;
     }
     let ids: Vec<String> = w.truth.borrow().iter().filter(|(_, t)| !t.deleted).map(|(id, _)| id.clone()).collect();
     for id in &ids {

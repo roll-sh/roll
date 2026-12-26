@@ -179,7 +179,9 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
 
     // Tenants that changed, or whose history ends.
     let due: Vec<(String, bool)> = book.look.iter().filter(|(_, (at, _))| *at <= now).map(|(id, (_, list))| (id.clone(), *list)).collect();
-    let (mut shorter, mut gone) = (Vec::new(), 0);
+    // `again`: what is to be looked at in the next pass, a tenant that goes now in case this one dies
+    // before, and what it was branched from, which may be waiting for just that.
+    let (mut shorter, mut removed, mut again) = (Vec::new(), Vec::new(), Vec::new());
     manifests.load(due.iter().map(|d| d.0.clone())).await?;
     for (id, list) in due {
         book.look.remove(&id);
@@ -200,16 +202,11 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
                 book.doomed.extend(go.into_iter().cloned());
             } else if stay.is_empty() && children.is_empty() {
                 // Notes of branches that are gone as well.
-                delete(objects, listed.into_iter().map(|(k, _)| k).filter(|k| *k != manifest_key(&id))).await?;
-                if let Some(parent) = &m.parent {
-                    objects.delete(&child_key(parent, &id)).await?;
-                    book.look(parent, now, false);
-                }
-                objects.delete(&manifest_key(&id)).await?;
-                // The parent may be next in this very pass.
-                manifests.read.insert(id.clone(), None);
-                manifests.needs.clear();
-                gone += 1;
+                let mut rest: Vec<String> = listed.into_iter().map(|(k, _)| k).filter(|k| *k != manifest_key(&id)).collect();
+                rest.extend(m.parent.as_ref().map(|p| child_key(p, &id)));
+                again.push(id.clone());
+                again.extend(m.parent);
+                removed.push((rest, manifest_key(&id)));
             }
             continue;
         }
@@ -240,8 +237,12 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
         }
     }
 
+    for id in again {
+        book.look(&id, now, false);
+    }
+
     // First what is known, then what follows from it.
-    gone += book.doomed.len() as u64;
+    let gone = (book.doomed.len() + removed.len()) as u64;
     if book != before && objects.put_if(BOOK, segment::pack_json(&book)?, version.as_ref()).await?.is_none() {
         return Err(Error::Storage(anyhow::anyhow!("garbage is being collected elsewhere")));
     }
@@ -252,6 +253,10 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
         }
     }
     delete(objects, book.doomed).await?;
+    for (rest, manifest) in removed {
+        delete(objects, rest).await?;
+        objects.delete(&manifest).await?;
+    }
     Ok(gone)
 }
 

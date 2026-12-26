@@ -207,7 +207,7 @@ async fn a_log_is_kept_for_a_tenant_whose_owner_died_before_its_first_frame_ther
     let mut last = busy.append(&[b"d"]).unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
     drop(left);
-    two.open("kv/taken").await.unwrap();
+    two.open("kv/taken").await.unwrap().tenant.close().await.unwrap();
     first.hold(None);
     for i in 0..300 {
         busy.durable(last).await.unwrap();
@@ -255,8 +255,11 @@ async fn a_deletion_is_noticed_by_a_pass_that_ran_while_it_was_under_way() {
 }
 
 #[tokio::test]
-async fn parents_and_branches_deleted_together_leave_nothing() {
+async fn parents_and_branches_deleted_together_leave_nothing_even_if_passes_die() {
     let b = Bucket::new(8, Faults::default());
+    let dying = b.another();
+    let other = Log::start("m", dying.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap();
+    dying.hold(Some("dblog/gc"));
     let log = node("n", &b, Duration::ZERO).await;
     // Whichever a pass comes to first.
     for (parent, child) in [("kv/a", "kv/b"), ("kv/z", "kv/y")] {
@@ -269,7 +272,9 @@ async fn parents_and_branches_deleted_together_leave_nothing() {
         log.delete(parent).await.unwrap();
         log.delete(child).await.unwrap();
     }
-    for _ in 0..5 {
+    for _ in 0..8 {
+        // One that never gets to write down what it did.
+        let _ = tokio::time::timeout(Duration::from_millis(30), other.collect_garbage()).await;
         log.collect_garbage().await.unwrap();
     }
     assert_eq!(log.objects().list("dblog/t/").await.unwrap(), []);
