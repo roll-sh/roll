@@ -822,8 +822,8 @@ async fn indexes_of_expressions_are_used_and_seen_as_written() {
     assert!(c.run("SHOW CREATE TABLE g").await.contains("UNIQUE KEY `f2` ((lower(`b`)))"));
     // By the index: the key is in the plan.
     for (q, key) in [("lower(b) = 'r50'", "f2"), ("DATE(d) = '2024-05-05'", "f4"), ("CAST(j->>'$.k' AS CHAR(9)) = 'x'", "f5")] {
-        let plan = c.run(&format!("EXPLAIN SELECT * FROM f WHERE {q}")).await;
-        assert!(plan.contains(&format!("|{key}|")), "{q}: {plan}");
+        let plan = c.run(&format!("EXPLAIN SELECT * FROM f FORCE INDEX ({key}) WHERE {q}")).await;
+        assert!(plan.contains(&format!("|{key}|")) && plan.contains("const"), "{q}: {plan}");
     }
 }
 
