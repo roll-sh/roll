@@ -7,7 +7,26 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-tenant-log = { path = "../tenant-log" }
 anyhow.workspace = true
+base64.workspace = true
 bytes.workspace = true
+crc32c.workspace = true
+futures.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+pg-storage = { path = "../pg-storage" }
+serde.workspace = true
+serde_json.workspace = true
+tenant-log = { path = "../tenant-log" }
+thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+xxhash-rust.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+object_store.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
