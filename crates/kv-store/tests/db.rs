@@ -5,6 +5,7 @@ use common::*;
 use kv_store::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
+use tenant_log::{Log, LogConfig};
 use tokio::time::Instant;
 
 fn begin(db: &Db) -> Tx {
@@ -195,6 +196,50 @@ async fn a_transaction_larger_than_memory() {
     let rows = all(&begin(&store.open("mysql/a").await.unwrap())).await;
     assert_eq!(rows.len(), n as usize / 2);
     assert!(rows.iter().enumerate().all(|(i, r)| *r == (key(i as u32), noise(i as u32 + 1, 100))));
+}
+
+/// Its commit in the log only names its tables: they stay as long as a restore may need them, also
+/// when they were merged into others long ago and the garbage was collected.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_to_just_after_a_large_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = Bucket::new(1, Faults::default());
+    let log = Log::start("n", bucket.objects(), LogConfig { quarantine: Duration::ZERO, ..common::bucket::quick() }).await.unwrap();
+    let options = StoreOptions { tx_memory: 64 << 10, spill_dir: Some(dir.path().into()), table_bytes: 64 << 10, memtable_bytes: 128 << 10, large_value: 2000, ..Default::default() };
+    let store = Store::new(log.clone(), options).unwrap();
+    store.create("mysql/a", DAY).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    fill(&db, 100).await;
+    db.flush().await.unwrap();
+    let small = begin(&db);
+    small.load(key(1), Some("small".into())).await.unwrap();
+    small.commit().await.unwrap();
+    let large = begin(&db);
+    for i in 0..3000 {
+        large.load(key(i), Some(noise(i + 7, if i % 500 == 0 { 3000 } else { 150 }))).await.unwrap();
+    }
+    let version = large.commit().await.unwrap();
+    let then = all(&begin(&db)).await;
+    assert_eq!(then.len(), 3000);
+    // Everything is written again, several times.
+    for _ in 0..6 {
+        fill(&db, 3000).await;
+        db.flush().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    db.close().await.unwrap();
+    let mut gone = 0;
+    for _ in 0..3 {
+        gone += log.collect_garbage().await.unwrap();
+    }
+    assert!(gone > 0, "nothing was garbage");
+    log.branch("mysql/a", "mysql/then", tenant_log::At::Lsn(version), DAY).await.unwrap();
+    let was = store.open("mysql/then").await.unwrap();
+    assert_eq!(all(&begin(&was)).await, then);
+    // The branch goes on, and doesn't need the log's commit any more after its own flush.
+    fill(&was, 10).await;
+    was.close().await.unwrap();
+    assert_eq!(all(&begin(&store.open("mysql/then").await.unwrap())).await.len(), 3000);
 }
 
 #[tokio::test]

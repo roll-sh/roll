@@ -90,7 +90,8 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   being taken over, so the first row takes three round trips (up to 64 tables, about 2 GB stored; one
   more beyond).
 - **A transaction over 8 MiB** spills to sorted files on the node. At commit they are merged into
-  tables, uploaded, and named by a small frame; it's acknowledged when the manifest has them.
+  tables and uploaded, the manifest refers to them (`Tenant::advance_kept`), and then a small frame
+  names them.
 - **Locks are InnoDB's**, in memory: `tests/locks/recorded.txt` is what a real 8.4.13 answered to
   66 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).

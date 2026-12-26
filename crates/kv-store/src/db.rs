@@ -120,27 +120,23 @@ impl Store {
             published: tokio::sync::Mutex::new(0),
             merging: Mutex::default(),
             busy: Mutex::default(),
-            barriers: Mutex::default(),
-            passed: Notify::new(),
+            ahead: Mutex::default(),
             is_gone: AtomicBool::new(false),
             gone: Mutex::default(),
             gone_now: Notify::new(),
         });
-        // Replayed one after the other; after a commit whose tables are missing nothing counts:
-        // it was never acknowledged, and so nothing after it was (see `commit_tables`).
-        let mut lost = false;
         while let Some(frame) = replay.next().await {
             let frame = frame?;
-            lost = lost || !db.replay(frame.lsn, &frame.payload).await?;
+            let c = Commit::decode(&frame.payload)?;
+            let _order = db.order.lock();
+            db.apply(frame.lsn, c.rows.into_iter(), c.drops);
             db.committed.store(frame.lsn, Release);
+            if !c.tables.is_empty() {
+                db.ahead.lock().push((frame.lsn, named(&c.tables)));
+                db.add_tables(frame.lsn, c.tables);
+            }
         }
         db.visible.store(db.committed.load(Acquire), Release);
-        if lost {
-            tracing::warn!(id, "dropped the end of the log: a large commit that never finished");
-            let _one = db.flushing.lock().await;
-            db.freeze(true, None)?;
-            db.write_out().await?;
-        }
         self.dbs.lock().insert(id.into(), Arc::downgrade(&db));
         db.want_flush();
         Ok(Db(db))
@@ -222,9 +218,9 @@ pub(crate) struct DbInner {
     merging: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Tables being merged.
     busy: Mutex<HashSet<u64>>,
-    /// Commits that aren't acknowledged before their tables are in the manifest.
-    barriers: Mutex<Vec<u64>>,
-    passed: Notify,
+    /// The objects that commits after [`Levels::covered`] name ([`DbInner::commit_tables`]), and
+    /// those commits; [`NEWEST`] for one that is about to be.
+    ahead: Mutex<Vec<(u64, Vec<String>)>>,
     is_gone: AtomicBool,
     gone: Mutex<Option<String>>,
     gone_now: Notify,
@@ -342,7 +338,14 @@ impl Db {
             let _ = m.await;
         }
         let done = async {
-            db.flush().await?;
+            {
+                let _one = db.flushing.lock().await;
+                db.freeze()?;
+                db.write_out().await?;
+            }
+            // The manifest is written once, with the state and without the log.
+            let levels = db.tree().levels.clone();
+            let state = if levels.change > *db.published.lock().await { Some(levels.state()?) } else { None };
             let mut tenant = db.tenant.lock().take().ok_or_else(|| db.gone_error())?;
             // Somebody may still be hearing about the last commit.
             let tenant = loop {
@@ -352,7 +355,7 @@ impl Db {
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             };
-            Ok(tenant.close().await?)
+            Ok(tenant.close_with(state).await?)
         }
         .await;
         db.fail("it was closed");
@@ -375,7 +378,6 @@ impl DbInner {
         self.gone.lock().get_or_insert_with(|| why.into());
         self.is_gone.store(true, Release);
         self.locks.lock().fail();
-        self.passed.notify_waiters();
         self.gone_now.notify_waiters();
         self.gone_error()
     }
@@ -501,87 +503,56 @@ impl DbInner {
 
     async fn stored_here(&self, lsn: u64) -> Result<()> {
         self.tenant()?.durable(lsn).await.map_err(|e| self.fail(&e.to_string()))?;
-        loop {
-            let passed = self.passed.notified();
-            tokio::pin!(passed);
-            passed.as_mut().enable();
-            if !self.barriers.lock().iter().any(|b| *b <= lsn) {
-                break;
-            }
-            // (Closing sets it too, but only without transactions.)
-            self.check()?;
-            passed.await;
-        }
         self.visible.fetch_max(lsn, AcqRel);
         Ok(())
     }
 
-    /// Commit a transaction whose rows are in `tables`, in object storage already, but nowhere
-    /// named: until the manifest has them they could be collected as garbage. So this commit, and
-    /// those after it, are acknowledged only when the manifest is written.
-    pub async fn commit_tables(self: &Arc<Self>, tables: Vec<Arc<Table>>, rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>) -> Result<u64> {
-        let _one = self.flushing.lock().await;
-        let c = Commit { rows, drops, tables: tables.iter().map(|t| t.meta.clone()).collect() };
-        let body = c.encode()?;
+    /// Commit a transaction whose rows are in `tables`, in object storage already. The commit only
+    /// names them. So that they are there for whoever replays it, or restores to a moment after
+    /// it, the manifest refers to them first, and until its tables have the commit.
+    pub async fn commit_tables(self: &Arc<Self>, tables: Vec<Arc<Table>>, drops: Vec<(Bytes, Bytes)>) -> Result<u64> {
+        let c = Commit { rows: Vec::new(), drops, tables: tables.iter().map(|t| t.meta.clone()).collect() };
+        let (body, names) = (c.encode()?, named(&c.tables));
+        self.ahead.lock().push((NEWEST, names.clone()));
+        self.publish(true).await?;
         let lsn = {
             let _order = self.order.lock();
             let lsn = self.append_in_order(&body, c.rows, c.drops)?;
-            self.barriers.lock().push(lsn);
-            let run = tables.iter().map(|t| self.table_at(t.meta.clone(), lsn)).collect::<Vec<_>>();
-            self.freeze_in_order(true, Some(Arc::new(run)));
+            self.add_tables(lsn, c.tables);
+            if let Some(a) = self.ahead.lock().iter_mut().find(|a| a.0 == NEWEST && a.1 == names) {
+                a.0 = lsn;
+            }
             lsn
         };
-        if let Err(e) = self.write_out().await {
-            return Err(self.fail(&format!("a large commit's tables: {e}")));
-        }
-        self.barriers.lock().retain(|b| *b != lsn);
-        self.visible.fetch_max(lsn, AcqRel);
-        self.passed.notify_waiters();
-        self.want_merge();
+        self.flush_in_background();
         Ok(lsn)
     }
 
-    fn table_at(&self, mut meta: TableRef, version: u64) -> Arc<Table> {
-        meta.version = Some(version);
-        meta.versions = (version, version);
-        Table::new(&self.store.cache, meta, None)
+    /// The last commit, `lsn`, wrote these ahead. With `order` held.
+    fn add_tables(&self, lsn: u64, tables: Vec<TableRef>) {
+        let at = |mut meta: TableRef| {
+            meta.version = Some(lsn);
+            meta.versions = (lsn, lsn);
+            Table::new(&self.store.cache, meta, None)
+        };
+        self.freeze_in_order(Some(Arc::new(tables.into_iter().map(at).collect())));
     }
 
-    /// False: the commit was never acknowledged, and can't be had.
-    async fn replay(self: &Arc<Self>, lsn: u64, frame: &Bytes) -> Result<bool> {
-        let c = Commit::decode(frame)?;
-        for t in c.tables.iter().filter(|t| !t.object.is_empty()) {
-            if !self.store.cache.objects().exists(&t.object).await? {
-                return Ok(false);
-            }
-        }
-        self.apply(lsn, c.rows.into_iter(), c.drops);
-        self.committed.store(lsn, Release);
-        if !c.tables.is_empty() {
-            // Into the manifest before anyone hears of it.
-            let run = c.tables.into_iter().map(|t| self.table_at(t, lsn)).collect::<Vec<_>>();
-            let _one = self.flushing.lock().await;
-            self.freeze(true, Some(Arc::new(run)))?;
-            self.write_out().await?;
-        }
-        Ok(true)
-    }
-
-    fn freeze(&self, even_empty: bool, tables: Option<Run>) -> Result<()> {
+    fn freeze(&self) -> Result<()> {
         let _order = self.order.lock();
         // Counters nobody committed since.
         if !self.dirty.lock().is_empty() {
             self.append_in_order(&[], Vec::new(), Vec::new())?;
         }
-        self.freeze_in_order(even_empty, tables);
+        self.freeze_in_order(None);
         Ok(())
     }
 
     /// The memtable takes no more: a new one does.
-    fn freeze_in_order(&self, even_empty: bool, tables: Option<Run>) {
+    fn freeze_in_order(&self, tables: Option<Run>) {
         self.change_tree(|t| {
             let covered = self.committed();
-            if even_empty || covered > t.frozen.first().map_or(t.levels.covered, |f| f.covered) {
+            if covered > t.frozen.first().map_or(t.levels.covered, |f| f.covered) {
                 t.frozen.insert(0, Arc::new(Frozen { mem: std::mem::take(&mut t.mem), covered, tables }));
             }
         });
@@ -589,17 +560,18 @@ impl DbInner {
 
     pub async fn flush(self: &Arc<Self>) -> Result<()> {
         let _one = self.flushing.lock().await;
-        self.freeze(false, None)?;
+        self.freeze()?;
         self.write_out().await?;
+        self.publish(false).await?;
         self.want_merge();
         Ok(())
     }
 
-    /// Write frozen memtables to tables, oldest first, and the manifest. With `flushing` held.
+    /// Write frozen memtables to tables, oldest first. With `flushing` held.
     async fn write_out(&self) -> Result<()> {
         loop {
             let tree = self.tree();
-            let Some(f) = tree.frozen.last() else { break };
+            let Some(f) = tree.frozen.last() else { return Ok(()) };
             // Small runs that came just before go along: they are in the manifest, in memory.
             let small: Vec<Run> = {
                 let busy = self.busy.lock();
@@ -629,7 +601,6 @@ impl DbInner {
             });
             self.store.unflushed.fetch_sub(f.mem.bytes(), Relaxed);
         }
-        self.publish().await
     }
 
     fn change_levels(t: &mut Tree, oldest: u64, change: impl FnOnce(&mut Levels)) {
@@ -656,14 +627,24 @@ impl DbInner {
         Ok(write(heads, None, &Out { unversioned: true, ..self.out(&tenant, std::iter::empty(), HashSet::new()) }).await?)
     }
 
-    /// Store the manifest, unless it has everything already.
-    async fn publish(&self) -> Result<()> {
+    /// Store the manifest, unless it has everything already (`again`: also then).
+    async fn publish(&self, again: bool) -> Result<()> {
         let mut done = self.published.lock().await;
         let levels = self.tree().levels.clone();
-        if levels.change <= *done {
+        if levels.change <= *done && !again {
             return Ok(());
         }
-        self.tenant()?.advance(levels.state()?).await.map_err(|e| self.fail(&e.to_string()))?;
+        let mut state = levels.state()?;
+        let ahead: Vec<String> = self.ahead.lock().iter().filter(|a| a.0 > levels.covered).flat_map(|a| a.1.clone()).collect();
+        let tenant = self.tenant()?;
+        let stored = if ahead.is_empty() {
+            tenant.advance(state).await
+        } else {
+            state.refs.extend(ahead);
+            tenant.advance_kept(state).await
+        };
+        stored.map_err(|e| self.fail(&e.to_string()))?;
+        self.ahead.lock().retain(|a| a.0 > levels.covered);
         *done = levels.change;
         Ok(())
     }
@@ -752,8 +733,14 @@ impl DbInner {
             });
         });
         self.busy.lock().clear();
-        self.publish().await
+        self.publish(false).await
     }
+}
+
+/// Every object that `tables` need.
+fn named(tables: &[TableRef]) -> Vec<String> {
+    let large = tables.iter().flat_map(|t| t.large.keys());
+    tables.iter().map(|t| &t.object).filter(|o| !o.is_empty()).chain(large).cloned().collect()
 }
 
 struct CounterInner {
