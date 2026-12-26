@@ -21,7 +21,31 @@
 //! is told to a client only after [`Db::durable`] of that version. A [`Snapshot`] from
 //! [`Db::snapshot`] is always of a durable one.
 
+//! # How it is stored
+//!
+//! A commit is one frame in the node's log: the changed pages, mostly as the few bytes that
+//! changed ([`frame`]). Commits are gathered into a **layer**, an immutable object with an exact
+//! index ([`layer`]). The database is a short stack of sparse layers over the parts that hold all its
+//! pages ([`stack`]); merging keeps the stack short, and writes new objects only ([`merge`]). Small
+//! layers are in the manifest itself: a database of a few pages is one object, read with one
+//! request.
+//!
+//! A read goes to the memory cache ([`cache`]), then finds the one block that has the page, and gets
+//! it from the disk cache ([`disk`]) or with one ranged request ([`fetch`]). What a wake-up needs is
+//! fetched together: the layers' indexes, with the b-trees' inner pages beside them, and the blocks
+//! that the last wake-up read first.
+//!
+//! Nothing here runs on a timer. Merging happens after commits and at a close, and a closed database
+//! has nothing in memory.
+
+mod cache;
 mod db;
+mod disk;
+mod fetch;
+mod frame;
+mod layer;
+mod merge;
+mod stack;
 
 pub use db::{Commit, Db, Snapshot, Writer};
 pub use tenant_log::At;
@@ -29,8 +53,10 @@ pub use tenant_log::At;
 use bytes::Bytes;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tenant_log::Log;
+use tokio::sync::Semaphore;
 
 /// Every database's page size (`PRAGMA page_size = 4096` before the first write).
 pub const PAGE: usize = 4096;
@@ -41,7 +67,7 @@ pub const MAX_PAGES: u32 = (100u64 * (1 << 30) / PAGE as u64) as u32;
 /// Versions grow by one with each commit, and a branch goes on from its parent's.
 pub type Version = tenant_log::Lsn;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     /// Another node owns the database now: drop it, answer nothing more from it.
     #[error("another node took the database over")]
@@ -77,6 +103,24 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl From<anyhow::Error> for Error {
+    fn from(e: anyhow::Error) -> Self {
+        Error::Storage(Arc::new(e))
+    }
+}
+
+impl From<tenant_log::Error> for Error {
+    fn from(e: tenant_log::Error) -> Self {
+        match e {
+            tenant_log::Error::Fenced(_) => Error::Fenced,
+            tenant_log::Error::NotFound(_) => Error::NotFound,
+            tenant_log::Error::Exists(_) => Error::Exists,
+            tenant_log::Error::OutOfHistory(why) => Error::OutOfHistory(why),
+            tenant_log::Error::Storage(e) => e.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StoreConfig {
     /// Pages kept in memory, for all databases of the node together.
@@ -101,36 +145,49 @@ impl Default for StoreConfig {
 
 /// The node's databases. Holds nothing for one that isn't open.
 pub struct Store {
-    _log: Arc<Log>,
+    log: Arc<Log>,
+    cfg: StoreConfig,
+    pages: cache::Pages,
+    fetch: fetch::Fetcher,
+    merges: Semaphore,
+    /// The next open database's number in the caches.
+    next: AtomicU64,
 }
 
 impl Store {
-    pub fn start(_log: Arc<Log>, _cfg: StoreConfig) -> Result<Arc<Store>> {
-        todo!()
+    pub fn start(log: Arc<Log>, cfg: StoreConfig) -> Result<Arc<Store>> {
+        let disk = match &cfg.disk {
+            Some((dir, bytes)) => Some(Arc::new(disk::Disk::open(dir, *bytes).map_err(anyhow::Error::from)?)),
+            None => None,
+        };
+        let fetch = fetch::Fetcher::new(log.objects().clone(), disk);
+        Ok(Arc::new(Store { pages: cache::Pages::new(cfg.memory_bytes), fetch, merges: Semaphore::new(cfg.merges.max(1)), next: AtomicU64::new(1), log, cfg }))
     }
 
     /// Make an empty database. `id` is the tenant's name in the log, `sqlite/<database id>`.
-    pub async fn create(&self, _id: &str, _retention: Duration) -> Result<()> {
-        todo!()
+    pub async fn create(&self, id: &str, retention: Duration) -> Result<()> {
+        let state = stack::State { v: stack::FORMAT, ..Default::default() };
+        let state = tenant_log::State { state: serde_json::to_value(state).expect("plain data"), covered: 0, refs: Vec::new() };
+        Ok(self.log.create(id, state, retention).await?)
     }
 
     /// Take the database over from whoever had it. Open it once: the caller keeps the [`Db`].
-    pub async fn open(self: &Arc<Self>, _id: &str) -> Result<Db> {
-        todo!()
+    pub async fn open(self: &Arc<Self>, id: &str) -> Result<Db> {
+        Db::open(self.clone(), id).await
     }
 
     /// A new database `to` that is `from` at a moment; no page is copied. `from` may be in use.
     /// A restore is this too: a branch that takes the old one's place in the catalog.
-    pub async fn branch(&self, _from: &str, _to: &str, _at: At, _retention: Duration) -> Result<()> {
-        todo!()
+    pub async fn branch(&self, from: &str, to: &str, at: At, retention: Duration) -> Result<()> {
+        Ok(self.log.branch(from, to, at, retention).await?)
     }
 
-    pub async fn delete(&self, _id: &str) -> Result<()> {
-        todo!()
+    pub async fn delete(&self, id: &str) -> Result<()> {
+        Ok(self.log.delete(id).await?)
     }
 
     pub fn log(&self) -> &Arc<Log> {
-        &self._log
+        &self.log
     }
 }
 
