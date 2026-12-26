@@ -49494,3 +49494,9 @@ maintenance search_path: where an index's function finds another only by its wri
 failed, for good. Now btree and hash models read the stored entries (a369-0g3), and one whose values can't be computed isn't made
 (`derive::computing_failed`). A cancel, a timeout, no memory or disk still end the statement. ANALYZE and REINDEX fail as 18.6's do.
 Test `tests/index_functions.rs`.
+
+## The check for a lost Sort follows the inner side's own equalities (agent 368, cand/a368-12, 2026-12-26)
+
+Checked builds only (everyday-1798260427 query 129): `g LEFT JOIN u ON g.id = u.org JOIN h .. WHERE g.id = u.age ORDER BY u.org LIMIT 1` ended in "column 9 of a nested loop's inner side taken for its order". The plan is right: g comes in
+g.id's order, the join checks g.id = u.age, u's scan u.age = u.org. `may_order` (exec/widths.rs) looked for an equality of u.org itself with the outer side; it takes the columns the inner side's own clauses equate with it now.
+Golden `a368_order_through_two`.
