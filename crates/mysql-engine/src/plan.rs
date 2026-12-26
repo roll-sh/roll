@@ -56,8 +56,6 @@ pub enum ExprKind {
     Slot(usize),
     /// A slot of the row an enclosing block is at: 1 is the next one out.
     Outer(usize, usize),
-    /// A parameter of a prepared statement.
-    Param(usize),
     UserVar(String),
     AssignUserVar(String, Box<Expr>),
     And(Vec<Expr>),
@@ -135,6 +133,8 @@ impl Compare {
 #[derive(Clone, Debug)]
 pub struct Query {
     pub root: Node,
+    /// Slots of the block's rows.
+    pub width: usize,
     /// The columns it answers, from slot 0 on. The row may have more after them (sort keys).
     pub columns: Vec<Output>,
     pub subqueries: Vec<Subquery>,
@@ -186,8 +186,8 @@ pub enum Op {
     /// For each row of `left`, the rows of `right`, which may read the left row's slots (an index
     /// lookup, a lateral table).
     NestedLoop { left: Box<Node>, right: Box<Node>, kind: Join, on: Vec<Expr> },
-    /// `right` is read whole, into a table by `right_keys`.
-    HashJoin { left: Box<Node>, right: Box<Node>, kind: Join, keys: Vec<(Expr, Expr)>, null_safe: Vec<bool>, on: Vec<Expr> },
+    /// `right` is read whole, into a table by its keys.
+    HashJoin { left: Box<Node>, right: Box<Node>, kind: Join, keys: Vec<HashKey>, on: Vec<Expr> },
     /// Out: the keys, then the aggregates. `ordered`: the input comes grouped already.
     Aggregate { input: Box<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, ordered: bool },
     /// Adds a slot for each function, after the input's.
@@ -202,6 +202,17 @@ pub enum Op {
     /// `WITH RECURSIVE`: `step` reads what the round before gave through [`Op::Working`].
     Recursive { base: Arc<Query>, step: Arc<Query>, distinct: bool, id: usize },
     Working { slots: Range<usize>, id: usize },
+}
+
+/// `left = right`: a pair that compares equal has equal keys once both are brought to what `by`
+/// compares them as.
+#[derive(Clone, Debug)]
+pub struct HashKey {
+    pub left: Expr,
+    pub right: Expr,
+    pub by: By,
+    /// `<=>`: NULL is a key like any other.
+    pub null_safe: bool,
 }
 
 /// Which rows of a pair a join keeps besides the matches.
@@ -235,6 +246,8 @@ pub struct Scan {
     pub access: Access,
     /// The index has every column asked for: no look at the row itself.
     pub covering: bool,
+    /// Where the row's clustered key goes, for a statement that changes the row.
+    pub key_slot: Option<usize>,
     pub reverse: bool,
     /// What is left to check of the row, before it leaves the scan.
     pub filter: Vec<Expr>,
@@ -339,7 +352,7 @@ impl Expr {
     pub fn children(&self) -> Vec<&Expr> {
         use ExprKind::*;
         match &self.kind {
-            Const(_) | Slot(_) | Outer(..) | Param(_) | UserVar(_) | Scalar(_) | Exists(_) => vec![],
+            Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => vec![],
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) => vec![e],
             And(l) | Or(l) | Call { args: l, .. } => l.iter().collect(),
             Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),

@@ -4,6 +4,7 @@ use crate::plan::{By, Compare, Expr, ExprKind, Function};
 use mysql_parser::ast::{self, AggregateFunc, IntervalUnit, TemporalKind};
 use mysql_types::compare::{Comparator, mix};
 use mysql_types::func::{self, Arg, Volatility};
+use mysql_types::temporal::{parse_datetime, parse_time};
 use mysql_types::{Charset, Coercibility, Collation, Env, Error, Kind, Result, Type, Value, cast, compare};
 use std::sync::Arc;
 
@@ -96,9 +97,31 @@ impl Typing<'_> {
     /// `a op b`. A constant is brought to the column's type once, when that loses nothing: then
     /// an index of the column can be asked for it.
     pub fn compare(self, op: Compare, a: Expr, b: Expr) -> Result<Expr> {
+        let (a, b) = (self.fit(a, &b), self.fit(b, &a));
         let by = self.by(&a, &b, op.sql())?;
         let nullable = op != Compare::NullSafeEq && (a.nullable || b.nullable);
         Ok(truth(ExprKind::Compare(op, Box::new(a), Box::new(b), by), nullable))
+    }
+
+    /// `date = '2024-01-01'` and `int = '5'`: a text beside a column of dates or integers compares as
+    /// what it says, when it says that and nothing else.
+    fn fit(self, e: Expr, beside: &Expr) -> Expr {
+        let (ExprKind::Const(Value::Bytes(text)), ExprKind::Slot(_)) = (&e.kind, &beside.kind) else { return e };
+        if !e.ty.is_string() || !e.ty.charset().is_ascii_based() || !text.is_ascii() {
+            return e;
+        }
+        let ty = &beside.ty;
+        if ty.has_date() {
+            let Some(p) = parse_datetime(text).filter(|p| !p.truncated && p.offset.is_none() && p.odd.is_none() && !p.value.has_zero_part()) else { return e };
+            let day = p.value.time_part() == 0;
+            let ty = if day && ty.kind == Kind::Date { Type::new(Kind::Date) } else { Type::temporal(Kind::DateTime, p.fsp) };
+            return constant(Value::DateTime(p.value), ty);
+        }
+        if ty.is_integer() && ty.kind != Kind::Year && ty.kind != Kind::Bit {
+            let n = std::str::from_utf8(text).ok().filter(|t| t.len() <= 15).and_then(|t| t.parse::<i64>().ok());
+            return n.map_or(e, |n| constant(Value::Int(n), Type::int(Kind::BigInt, false)));
+        }
+        e
     }
 
     pub fn compare_rows(self, op: Compare, pairs: Vec<(Expr, Expr)>) -> Result<Expr> {
@@ -183,6 +206,15 @@ impl Typing<'_> {
         Ok(out)
     }
 
+    /// An ENUM or a SET as its text; anything else as it is.
+    pub fn text(self, e: Expr) -> Result<Expr> {
+        if !matches!(e.ty.kind, Kind::Enum | Kind::Set) {
+            return Ok(e);
+        }
+        let ty = Type::varchar(e.ty.length, e.ty.collation);
+        self.cast(e, ty)
+    }
+
     fn as_text(self, e: &Expr) -> Type {
         if e.ty.is_string() { e.ty.clone() } else { Type::varchar(cast::text_width(&e.ty), self.env.collation) }
     }
@@ -228,22 +260,20 @@ impl Typing<'_> {
 
     /// `DATE '2024-01-01'` and its like: 1525 for a text that is none.
     pub fn temporal(self, kind: TemporalKind, text: &[u8]) -> Result<Expr> {
-        use mysql_types::temporal::{parse_datetime, parse_time};
         let written = String::from_utf8_lossy(text);
-        let fsp = written.trim_end().rsplit_once('.').map_or(0, |(_, f)| f.len().min(6) as u8);
         let wrong = |what| Error::new(1525, format!("Incorrect {what} value: '{written}'"));
         Ok(match kind {
             TemporalKind::Date => {
-                let p = parse_datetime(text).filter(|p| p.clean).ok_or_else(|| wrong("DATE"))?;
+                let p = parse_datetime(text).filter(|p| !p.truncated && !p.has_time).ok_or_else(|| wrong("DATE"))?;
                 constant(Value::DateTime(p.value.date_part()), Type::new(Kind::Date))
             }
             TemporalKind::Time => {
-                let p = parse_time(text).filter(|p| p.clean).ok_or_else(|| wrong("TIME"))?;
-                constant(Value::Time(p.value), Type::temporal(Kind::Time, fsp))
+                let p = parse_time(text).filter(|p| !p.truncated).ok_or_else(|| wrong("TIME"))?;
+                constant(Value::Time(p.value), Type::temporal(Kind::Time, p.fsp))
             }
             TemporalKind::Timestamp => {
-                let p = parse_datetime(text).filter(|p| p.clean).ok_or_else(|| wrong("DATETIME"))?;
-                constant(Value::DateTime(p.value), Type::temporal(Kind::DateTime, fsp))
+                let p = parse_datetime(text).filter(|p| !p.truncated).ok_or_else(|| wrong("DATETIME"))?;
+                constant(Value::DateTime(p.value), Type::temporal(Kind::DateTime, p.fsp))
             }
         })
     }

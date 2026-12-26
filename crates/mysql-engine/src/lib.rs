@@ -19,6 +19,7 @@ mod exec;
 mod names;
 mod plan;
 mod planner;
+mod rows;
 mod session;
 mod typing;
 mod walk;

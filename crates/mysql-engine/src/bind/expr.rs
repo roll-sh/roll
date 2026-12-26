@@ -20,11 +20,10 @@ impl Binder<'_> {
         }
         Ok(match &e.kind {
             A::Literal(l) => self.literal(l)?,
-            A::Param(n) => {
-                let n = *n as usize;
-                let ty = self.params.get(n).cloned().unwrap_or_else(|| Type::varchar(0, self.types.env.collation));
-                typing::of(ExprKind::Param(n), ty, true)
-            }
+            A::Param(n) => match self.params.get(*n as usize) {
+                Some((v, ty)) => typing::constant(v.clone(), ty.clone()),
+                None => typing::constant(Value::Null, Type::varchar(0, self.types.env.collation)),
+            },
             A::Column(name) => self.column(name)?,
             A::UserVar(name) => {
                 self.varying += 1;
@@ -194,7 +193,7 @@ impl Binder<'_> {
             A::WeightString { .. } => return Err(Error::unsupported("WEIGHT_STRING with AS").into()),
             A::Match { .. } => return Err(Error::unsupported("MATCH ... AGAINST").into()),
             A::JsonValue(_) => return Err(Error::unsupported("JSON_VALUE").into()),
-            A::Values(_) => return Err(Error::unsupported("VALUES() outside ON DUPLICATE KEY UPDATE").into()),
+            A::Values(name) => self.new_row(name)?,
             A::Default(_) => return Err(Error::unsupported("DEFAULT() here").into()),
 
             A::Func { name, args } => self.function(name, args)?,
@@ -346,7 +345,11 @@ impl Binder<'_> {
         }
         let clause = self.block().clause;
         let (args, order) = self.during(clause, Phase::Input, |s| {
-            let args = s.exprs(&a.args)?;
+            let mut args = s.exprs(&a.args)?;
+            // The least and the greatest ENUM or SET are those of their texts.
+            if matches!(a.func, AggregateFunc::Min | AggregateFunc::Max) {
+                args = args.into_iter().map(|e| s.types.text(e)).collect::<Result<_, _>>()?;
+            }
             let order = a.order_by.iter().map(|o| Ok(Order { expr: s.expr(&o.expr)?, desc: o.desc })).collect::<Bound<Vec<_>>>()?;
             Ok((args, order))
         })?;

@@ -39,7 +39,11 @@ impl Catalog {
         if let Some(r) = self.relations.lock().unwrap().get(schema).and_then(|s| s.get(name)) {
             return Ok(Some(r.clone()));
         }
-        let Some(r) = self.read::<Relation>(&keys::relation(schema, name)).await?.map(Arc::new) else { return Ok(None) };
+        let Some(mut r) = self.read::<Relation>(&keys::relation(schema, name)).await? else { return Ok(None) };
+        if let Relation::Table(t) = &mut r {
+            t.stats = self.read(&keys::stats(t.id)).await?.map(Arc::new);
+        }
+        let r = Arc::new(r);
         self.relations.lock().unwrap().entry(schema.into()).or_default().insert(name.into(), r.clone());
         Ok(Some(r))
     }

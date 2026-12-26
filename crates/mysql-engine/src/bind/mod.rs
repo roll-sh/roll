@@ -7,6 +7,7 @@
 //! rows that come in ([`Phase::Input`]), elsewhere the groups that go out ([`Phase::Group`]): the
 //! keys, then the aggregates, in the order they were met.
 
+pub mod change;
 mod expr;
 mod query;
 
@@ -51,8 +52,9 @@ pub struct Binder<'a> {
     settings: Settings<'a>,
     types: Typing<'a>,
     pub relations: &'a Relations,
-    /// The types a prepared statement's parameters were bound with, or are guessed to have.
-    pub params: &'a [Type],
+    /// A prepared statement's parameters. Each run binds anew with their values, as constants: the
+    /// plan is the one those values ask for. PREPARE binds with none, for the columns' types.
+    pub params: &'a [(Value, Type)],
     /// The blocks around what is being bound, the outermost first.
     blocks: Vec<Block>,
     /// Common table expressions in sight, the nearest last.
@@ -126,7 +128,7 @@ struct Column {
 }
 
 impl<'a> Binder<'a> {
-    pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [Type]) -> Binder<'a> {
+    pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
         Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0 }
     }
 

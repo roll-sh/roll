@@ -1,6 +1,6 @@
 //! The value of a bound expression for a row.
 
-use crate::plan::{By, Compare, Expr, ExprKind, Subquery};
+use crate::plan::{By, Compare, Expr, ExprKind};
 use mysql_types::{Env, Error, Row, Type, Value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -29,13 +29,11 @@ pub struct Answer {
 /// One block's surroundings while it runs.
 pub struct Scope<'a> {
     pub env: &'a mut Env,
-    pub params: &'a [Value],
     pub user_vars: &'a mut HashMap<String, (Value, Type)>,
     /// The rows of the enclosing blocks, the next one out last.
     pub outer: &'a [Row],
-    pub subqueries: &'a [Subquery],
-    /// By subquery. The executor empties those that aren't [`Subquery::once`] at each row.
-    pub answers: &'a mut Vec<Option<Answer>>,
+    /// By subquery. The executor empties those that aren't `once` at each row.
+    pub answers: &'a [Option<Answer>],
 }
 
 type Out<T = Value> = Result<T, Stop>;
@@ -46,7 +44,6 @@ impl Scope<'_> {
             ExprKind::Const(v) => v.clone(),
             ExprKind::Slot(n) => row[*n].clone(),
             ExprKind::Outer(up, n) => self.outer[self.outer.len() - up][*n].clone(),
-            ExprKind::Param(n) => self.params.get(*n).cloned().ok_or_else(|| Error::new(1210, "Incorrect arguments to EXECUTE"))?,
             ExprKind::UserVar(name) => self.user_vars.get(name).map_or(Value::Null, |(v, _)| v.clone()),
             ExprKind::AssignUserVar(name, value) => {
                 let v = self.eval(value, row)?;

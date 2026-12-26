@@ -6,7 +6,10 @@
 
 pub mod store;
 
+use mysql_types::{Collation, Error, Kind, Type};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// `CREATE DATABASE`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,10 +50,25 @@ pub struct Table {
     /// Moves with every change of the definition: a prepared plan made for another is made again.
     pub version: u64,
     pub created_ms: i64,
+    /// Types of the columns that were dropped, by id: rows written before still have them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<(u32, StoredType)>,
+    /// What was counted last, read beside the definition.
+    #[serde(skip)]
+    pub stats: Option<Arc<Stats>>,
+}
+
+/// A sample's findings, for the planner.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stats {
+    pub rows: u64,
+    /// By index id: how many different values its first part has, its first two, and so on.
+    pub distinct: BTreeMap<u32, Vec<f64>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Column {
+    /// From 0 in a new table. It is the value's place in a stored row too.
     pub id: u32,
     pub name: String,
     pub ty: StoredType,
@@ -205,6 +223,43 @@ pub enum Relation {
     View(View),
 }
 
+const KINDS: [(Kind, &str); 25] = [
+    (Kind::Null, "null"), (Kind::TinyInt, "tinyint"), (Kind::SmallInt, "smallint"), (Kind::MediumInt, "mediumint"),
+    (Kind::Int, "int"), (Kind::BigInt, "bigint"), (Kind::Decimal, "decimal"), (Kind::Float, "float"), (Kind::Double, "double"),
+    (Kind::Bit, "bit"), (Kind::Year, "year"), (Kind::Date, "date"), (Kind::Time, "time"), (Kind::DateTime, "datetime"),
+    (Kind::Timestamp, "timestamp"), (Kind::Char, "char"), (Kind::VarChar, "varchar"), (Kind::TinyText, "tinytext"),
+    (Kind::Text, "text"), (Kind::MediumText, "mediumtext"), (Kind::LongText, "longtext"), (Kind::Enum, "enum"),
+    (Kind::Set, "set"), (Kind::Json, "json"), (Kind::Geometry, "geometry"),
+];
+
+impl StoredType {
+    pub fn of(t: &Type, inherited_collation: bool) -> StoredType {
+        StoredType {
+            kind: KINDS.iter().find(|(k, _)| *k == t.kind).expect("every kind has a name").1.into(),
+            unsigned: t.unsigned,
+            zerofill: t.zerofill,
+            length: t.length,
+            scale: t.scale,
+            collation: t.collation.id(),
+            members: t.members.iter().flat_map(|m| m.iter()).map(|m| m.to_vec()).collect(),
+            inherited_collation,
+        }
+    }
+
+    pub fn to_type(&self) -> Result<Type, Error> {
+        let unknown = |what: &str| Error::new(1033, format!("Incorrect information in the catalog: {what}"));
+        Ok(Type {
+            kind: KINDS.iter().find(|(_, n)| *n == self.kind).ok_or_else(|| unknown("a type"))?.0,
+            unsigned: self.unsigned,
+            zerofill: self.zerofill,
+            length: self.length,
+            scale: self.scale,
+            collation: Collation::by_id(self.collation).ok_or_else(|| unknown("a collation"))?,
+            members: (!self.members.is_empty()).then(|| self.members.iter().map(|m| Arc::from(&m[..])).collect()),
+        })
+    }
+}
+
 impl Index {
     /// No two rows have the same whole key, unless there's a NULL in it.
     pub fn is_unique(&self) -> bool {
@@ -232,6 +287,12 @@ impl Table {
 
     pub fn auto_increment(&self) -> Option<&Column> {
         self.columns.iter().find(|c| c.auto_increment)
+    }
+
+    /// How many values the first `parts` parts of an index have together, once somebody counted.
+    pub fn distinct(&self, index: u32, parts: usize) -> Option<f64> {
+        let its = self.stats.as_ref()?.distinct.get(&index)?;
+        its.get(parts - 1).copied().filter(|d| *d >= 1.0)
     }
 
     /// The columns of the clustered key that `index` doesn't have itself: its entries end with
