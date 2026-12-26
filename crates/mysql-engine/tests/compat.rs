@@ -210,6 +210,68 @@ fn the_parser_reads_what_the_server_reads() {
     assert!(wrong.is_empty(), "{} of {read}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// Which parts of `# name type(length,decimals) charset n flags… from table` differ, over all columns.
+fn columns_differ(was: &str, is: &str) -> String {
+    if was.lines().count() != is.lines().count() {
+        return "how many".into();
+    }
+    let mut parts = BTreeSet::new();
+    for (was, is) in was.lines().zip(is.lines()).filter(|(was, is)| was != is) {
+        let split = |line: &str| -> Option<(String, String, String, BTreeSet<String>, String)> {
+            let (rest, table) = line.rsplit_once(" from ").unwrap_or((line, ""));
+            let at = rest.rfind("(")?;
+            let kind = rest[..at].rsplit(' ').next()?.to_string();
+            let (size, flags) = rest[at..].split_once(')')?;
+            let mut flags: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
+            let charset = if flags.first().is_some_and(|f| f == "charset") { flags.drain(..2).nth(1)? } else { String::new() };
+            Some((kind, size.to_string(), charset, flags.into_iter().collect(), table.to_string()))
+        };
+        let (Some(a), Some(b)) = (split(was), split(is)) else {
+            parts.insert("unread".to_string());
+            continue;
+        };
+        if a.0 != b.0 {
+            parts.insert(format!("type {} is {}", a.0, b.0));
+            continue;
+        }
+        parts.extend((a.1 != b.1).then(|| format!("length of {}", a.0)));
+        parts.extend((a.2 != b.2).then(|| "charset".to_string()));
+        parts.extend(a.3.difference(&b.3).map(|f| format!("no {f}")));
+        parts.extend(b.3.difference(&a.3).map(|f| format!("extra {f}")));
+        parts.extend((a.4 != b.4).then(|| "table".to_string()));
+    }
+    let more = if parts.len() > 3 { ", …" } else { "" };
+    parts.into_iter().take(3).collect::<Vec<_>>().join(", ") + more
+}
+
+fn answers_differ(was: &str, is: &str) -> String {
+    let side = |l: &str| ["  warning ", "  note "].iter().any(|p| l.starts_with(p));
+    let of = |text: &str, warnings: bool| -> Vec<String> { text.lines().filter(|l| side(l) == warnings).map(str::to_string).collect() };
+    let (a, b) = (of(was, false), of(is, false));
+    let first = |v: &[String], p: &str| v.iter().find(|l| l.starts_with(p)).cloned();
+    if a == b {
+        let codes = |text| of(text, true).iter().map(|l| l.split_whitespace().nth(1).unwrap_or("").to_string()).collect::<BTreeSet<_>>();
+        let (a, b) = (codes(was), codes(is));
+        let (less, more): (Vec<_>, Vec<_>) = (a.difference(&b).cloned().collect(), b.difference(&a).cloned().collect());
+        return match (less.is_empty(), more.is_empty()) {
+            (true, true) => "a warning's text or how many".into(),
+            (false, _) => format!("no warning {}", less.join(", ")),
+            _ => format!("extra warning {}", more.join(", ")),
+        };
+    }
+    if first(&a, "  = ") != first(&b, "  = ") {
+        return "columns' names or how many".into();
+    }
+    if first(&a, "  = ").is_none() {
+        return "affected rows, id or info".into();
+    }
+    if a.len() != b.len() {
+        return "HOW MANY ROWS".into();
+    }
+    let sorted = |v: &[String]| v.iter().cloned().collect::<BTreeSet<_>>();
+    if sorted(&a) == sorted(&b) { "ORDER OF ROWS".into() } else { "VALUES".into() }
+}
+
 type Played = (String, PathBuf, Vec<Statement>, Vec<Reply>);
 
 /// Every script's answers. Each server takes the next script when it is done with one; without
@@ -271,7 +333,7 @@ impl Wrong {
     /// What to count it under: the engine's own error without its names, or what is different.
     fn cause(&self) -> String {
         match self.is.text.strip_prefix("  error ") {
-            _ if self.part == "columns" => "column definitions differ".into(),
+            _ if self.part == "columns" => format!("column definitions: {}", columns_differ(&self.was.meta, &self.is.meta)),
             Some(e) => {
                 let mut plain = false;
                 let named = e.trim().split('\'').map(|p| {
@@ -280,8 +342,10 @@ impl Wrong {
                 });
                 named.collect::<Vec<_>>().join("'")
             }
-            None if self.was.text.starts_with("  error ") => "no error where MySQL has one".into(),
-            None => "a different answer".into(),
+            None if self.was.text.starts_with("  error ") => {
+                format!("no error where MySQL has {}", self.was.text[8..].split(' ').next().unwrap())
+            }
+            None => format!("answer: {}", answers_differ(&self.was.text, &self.is.text)),
         }
     }
 }
@@ -306,6 +370,13 @@ async fn answers_are_the_real_servers() {
             wrong.push(Wrong { script: name.clone(), id: s.id, part, sql: s.sql, was, is });
         }
     }
+    let shown = |w: &Wrong| {
+        format!("{}: {}\n  ({})\nMySQL\n{}{}here\n{}{}", w.key(), w.sql, w.cause(), w.was.meta, w.was.text, w.is.meta, w.is.text)
+    };
+    // (Everything that differs, also what is pending.)
+    let all = Path::new(env!("CARGO_TARGET_TMPDIR")).join("compat.diff");
+    std::fs::write(&all, wrong.iter().map(|w| shown(w) + "\n").collect::<String>()).unwrap();
+    println!("differences: {}", all.display());
     let pending = std::fs::read_to_string(root().join("pending.txt")).unwrap_or_default();
     let pending: BTreeSet<&str> = if mode == "verify" { BTreeSet::new() } else { pending.lines().collect() };
     if mode == "accept" {
@@ -321,7 +392,7 @@ async fn answers_are_the_real_servers() {
     let new: Vec<String> = wrong
         .iter()
         .filter(|w| !pending.contains(w.key().as_str()))
-        .map(|w| format!("{}: {}\nMySQL\n{}{}here\n{}{}", w.key(), w.sql, w.was.meta, w.was.text, w.is.meta, w.is.text))
+        .map(shown)
         .collect();
     let keys: BTreeSet<String> = wrong.iter().map(Wrong::key).collect();
     let right: Vec<&&str> =
@@ -336,6 +407,7 @@ fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
     let mut out = String::from(
         "# roll mysql beside MySQL 8.4.13\n\nWritten by `ROLL_COMPAT=accept` (tests/compat.rs); don't edit it.\n\n\
          ## What to do next\n\nWrong answers by cause, those that stop most applications (`sql/apps/`) first.\n\n\
+         In capitals: rows that are wrong.\n\n\
          | applications | scripts | statements | cause | for example |\n| ---: | ---: | ---: | --- | --- |\n",
     );
     let mut causes: BTreeMap<String, Vec<&Wrong>> = BTreeMap::new();
@@ -351,7 +423,13 @@ fn status(wrong: &[Wrong], totals: &BTreeMap<String, usize>) -> String {
         let sql: String = first.sql.split_whitespace().collect::<Vec<_>>().join(" ").replace('|', "\\|").chars().take(110).collect();
         let _ = writeln!(out, "| {apps} | {all} | {n} | {} | {}: `{sql}` |", cause.replace('|', "\\|"), first.script);
     }
-    out.push_str("\n## Scripts\n\n| script | right | of | wrong columns only |\n| --- | ---: | ---: | ---: |\n");
+    let sum = |apps: bool| {
+        let of: usize = totals.iter().filter(|(n, _)| n.starts_with("apps/") == apps).map(|(_, t)| t).sum();
+        let bad = |part| wrong.iter().filter(|w| w.script.starts_with("apps/") == apps && w.part == part).count();
+        format!("{} of {of} answers right ({} of them with other column definitions)", of - bad("answer"), bad("columns"))
+    };
+    let _ = write!(out, "\n## Scripts\n\nApplications: {}. Areas: {}.\n", sum(true), sum(false));
+    out.push_str("\n| script | right | of | wrong columns only |\n| --- | ---: | ---: | ---: |\n");
     for (name, total) in totals {
         let of = |part| wrong.iter().filter(|w| w.script == *name && w.part == part).count();
         let _ = writeln!(out, "| {name} | {} | {total} | {} |", total - of("answer"), of("columns"));
