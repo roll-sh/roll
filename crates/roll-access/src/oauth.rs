@@ -442,7 +442,7 @@ fn consented(a: &Arc<Access>, ext: &Extensions, client: &crate::store::Client, a
     let expires_at = a.within_cap(&allowed.rules, allowed.expires_at);
     a.step_up_for(ext, &allowed.rules)?;
     // The policy's rate cap, as a product's lifetime cap: set, not refused.
-    let rate_per_minute = a.within_rate(allowed.rate_per_minute);
+    let rate_per_minute = a.within_rate(allowed.rate_per_minute)?;
     a.meets_policy(&allowed.rules, expires_at, rate_per_minute)?;
     let new = NewGrant {
         name: allowed.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| client.name.clone()),
@@ -453,7 +453,8 @@ fn consented(a: &Arc<Access>, ext: &Extensions, client: &crate::store::Client, a
         ask_otherwise: allowed.ask_otherwise,
         ..Default::default()
     };
-    let asker = asker.filter(|_| a.policy_now().needs_approval(&new.rules, new.ask_otherwise));
+    let waits = a.policy_now()?.needs_approval(&new.rules, new.ask_otherwise);
+    let asker = asker.filter(|_| waits);
     Ok(Consented { new: NewGrant { pending: asker.is_some(), ..new }, by: crate::api::actor(ext), user, asker })
 }
 
@@ -497,7 +498,7 @@ pub async fn authorize(State(a): S, ext: Extensions, body: axum::body::Bytes) ->
         None if !redirect_registered(&client.redirect_uris, &c.redirect_uri) => return Err(Error::BadRequest("redirect_uri isn't one the client registered".into())),
         _ => {}
     }
-    if !a.policy_now().allows_client(&client) {
+    if !a.policy_now()?.allows_client(&client) {
         return Err(Error::Forbidden(crate::evaluate::CLIENT_NOT_ALLOWED.into()));
     }
     // The resource the client asked for (RFC 8707; MCP clients always name the MCP server): its
@@ -568,10 +569,10 @@ async fn step_up(a: &Arc<Access>, ext: &Extensions, c: &Consent, client: &crate:
     // the rules it then has brings its end forward (the step-up's consent says so).
     let rules = with_rule(&g, rule);
     let ends = a.within_cap(&rules, g.expires_at);
-    let rate = a.within_rate(g.rate_per_minute);
+    let rate = a.within_rate(g.rate_per_minute)?;
     a.meets_policy(&rules, ends, rate)?;
     a.step_up_for(ext, &rules)?;
-    let policy = a.policy_now();
+    let policy = a.policy_now()?;
     let person = asker.is_some();
     let (a2, id2, gid) = (a.clone(), id.clone(), g.id.clone());
     let (updated, added) = tokio::task::spawn_blocking(move || a2.store.apply_step_up(&id2, &gid, ends, rate, &|rules, ask| person && policy.needs_approval(rules, ask)))
@@ -612,8 +613,8 @@ pub async fn step_up_view(State(a): S, ext: Extensions, axum::extract::Path(id):
     let (g, rule, asker) = own_step_up(&a, &ext, &id, None).await?;
     let rules = with_rule(&g, rule.clone());
     let ends = a.within_cap(&rules, g.expires_at);
-    a.meets_policy(&rules, ends, a.within_rate(g.rate_per_minute))?;
-    let waits = asker.is_some() && a.policy_now().needs_approval(&rules, g.ask_otherwise);
+    a.meets_policy(&rules, ends, a.within_rate(g.rate_per_minute)?)?;
+    let waits = asker.is_some() && a.policy_now()?.needs_approval(&rules, g.ask_otherwise);
     // When adding it brings the connection's end forward (a product's cap), until when and why.
     let capped = (ends != g.expires_at).then(|| json!({ "until": ends, "why": a.lifetime_cap.get().and_then(|cap| cap(&rules)).map(|(_, why)| why) }));
     Ok(Json(json!({ "id": id, "connection": { "id": g.id, "name": g.name, "client_id": g.client.as_ref().map(|c| c.id.clone()) }, "rule": rule, "waits_for_admin": waits, "ends": capped })))
@@ -862,7 +863,10 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
     let client_id = site.unwrap_or(client_id);
     // roll's policy may list the clients that connect: checked before a code or refresh token is
     // spent (the store holds the grant to this client id), from what roll keeps (no fetch).
-    let policy = a.policy_now();
+    let policy = match a.policy_now() {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
     if !policy.oauth_clients.is_empty() {
         let (a2, id) = (a.clone(), client_id.clone());
         let known = tokio::task::spawn_blocking(move || a2.store.client(&id)).await;
@@ -1013,10 +1017,14 @@ async fn device_authorization(State(a): S, req: axum::extract::Request) -> Respo
     let Some(client_id) = f.get("client_id").filter(|c| !c.trim().is_empty()).cloned() else { return Error::OAuth("invalid_request", "client_id is required".into()).into_response() };
     // A scope is a hint for the page's preset: words only.
     let scope = f.get("scope").filter(|s| s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | ':'))).cloned();
+    let policy = match a.policy_now() {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
     match known_client(&a, &client_id).await {
         // Only a client registered to sign devices in (no redirect), or roll's own CLI: one
         // registered with a redirect is bound to it, and doesn't get tokens around it.
-        Ok(Some(c)) if (c.redirect_uris.is_empty() || crate::store::first_party(&c)) && !a.policy_now().allows_client(&c) => {
+        Ok(Some(c)) if (c.redirect_uris.is_empty() || crate::store::first_party(&c)) && !policy.allows_client(&c) => {
             return Error::OAuth("unauthorized_client", crate::evaluate::CLIENT_NOT_ALLOWED.into()).into_response();
         }
         Ok(Some(c)) if c.redirect_uris.is_empty() || crate::store::first_party(&c) => {}
@@ -1081,7 +1089,7 @@ pub async fn device_view(State(a): S, ext: Extensions, axum::extract::Path(code)
     Ok(Json(json!({
         "user_code": crate::store::show_user_code(&r.user_code),
         "client": { "id": client.id, "name": client.name, "uri": client.uri, "first_party": crate::store::first_party(&client) },
-        "not_allowed": (!a.policy_now().allows_client(&client)).then_some(crate::evaluate::CLIENT_NOT_ALLOWED),
+        "not_allowed": (!a.policy_now()?.allows_client(&client)).then_some(crate::evaluate::CLIENT_NOT_ALLOWED),
         "scope": r.scope,
         "network": r.network,
         // Asked from another network than this browser's: someone may have sent the code.
@@ -1117,7 +1125,7 @@ pub async fn device_approve(State(a): S, ext: Extensions, axum::extract::Path(co
     let allowed: Allowed = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let r = device_lookup(&a, &ext, &code).await?;
     let client = known_client(&a, &r.client_id).await?.ok_or_else(|| Error::NotFound("the device's client is gone".into()))?;
-    if !a.policy_now().allows_client(&client) {
+    if !a.policy_now()?.allows_client(&client) {
         return Err(Error::Forbidden(crate::evaluate::CLIENT_NOT_ALLOWED.into()));
     }
     let Consented { new, by, user, asker } = consented(&a, &ext, &client, &allowed)?;

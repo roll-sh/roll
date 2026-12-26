@@ -10433,6 +10433,17 @@ async fn builds_share_a_remote_cache_for_turborepo_and_nx() {
     assert!(!w.fake.build_vars.lock().last().unwrap().iter().any(|k| k.starts_with("TURBO_")));
 }
 
+/// A guardrail that names `project`, as rolld's gate puts it on a request that moves a service.
+async fn call_held(r: &axum::Router, project: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let rule: roll_auth::scope::Rule = serde_json::from_value(json!({"product": "apps", "resources": [{"project": project}], "actions": {"delete": "allow"}})).unwrap();
+    let mut req = Request::builder().method("POST").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+    req.extensions_mut().insert(roll_auth::Fixed::new(vec![roll_auth::FixedBy { index: 0, rule, text: "never delete apps".into() }]));
+    let resp = r.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
 /// Moving a service to another project (Render's, Vercel's transfers): refused while it's tied to
 /// the old one, naming what ties it; then it's the new project's (its card too), what it used
 /// stays the old project's, and its live environment redeploys there.
@@ -10459,6 +10470,9 @@ async fn a_service_moves_to_another_project() {
     req.extensions_mut().insert(grant);
     req.extensions_mut().insert(roll_auth::Operator);
     assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    // Nor out of a project a guardrail names, wherever it was when the gate asked.
+    let (st, e) = call_held(&w.api, &w.project, &mv, json!({"project": other})).await;
+    assert!(st == StatusCode::FORBIDDEN && e.to_string().contains("ROLL_ADMIN_TOKEN"), "{st} {e}");
     let (st, moved) = call(&w.api, "POST", &mv, Some(json!({"project": other}))).await;
     assert_eq!((st, moved["project"].as_str()), (StatusCode::OK, Some(other.as_str())), "{moved}");
     assert_eq!(moved["redeployed"][0]["environment"], "production", "{moved}");
@@ -10570,6 +10584,8 @@ async fn a_service_is_transferred_to_another_owner_who_accepts_it() {
     req.extensions_mut().insert(grant);
     req.extensions_mut().insert(roll_auth::Operator);
     assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let (st, e) = call_held(&w.api, &w.project, &accept, json!({})).await;
+    assert!(st == StatusCode::FORBIDDEN && e.to_string().contains("ROLL_ADMIN_TOKEN"), "a guardrail holds it in its project: {st} {e}");
     // A token made to name it since the offer holds the accept too, counted (it's not the
     // acceptor's to read).
     tokens.seen.lock().push("ci (tok_2)".into());

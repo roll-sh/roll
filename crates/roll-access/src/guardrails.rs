@@ -135,8 +135,20 @@ pub struct Guard {
     /// The entry, and what it was asked about.
     hit: Arc<OnceLock<(usize, Option<String>)>>,
     unsure: Arc<std::sync::atomic::AtomicBool>,
+    /// The repos the entries name (crate::follow).
+    repos: Arc<crate::follow::Named>,
+    /// The names the entries have for repos nobody has looked up.
+    unknown: Arc<Vec<String>>,
     /// What the policy has agents ask a person about first (`agents_ask`), for an agent's request.
     asks: Arc<Vec<crate::AskRule>>,
+    /// Every entry, those that don't bind the request too: moving something out of one loosens it
+    /// whoever it's for.
+    all: Arc<Vec<Never>>,
+    /// The entries that name projects or single resources, as [`crate::takes_out`] holds a move by
+    /// them.
+    fixed: roll_auth::Fixed,
+    /// What a move would have taken out of the entry that was hit, in words.
+    moved: Arc<OnceLock<String>>,
 }
 
 impl Guard {
@@ -145,7 +157,10 @@ impl Guard {
     pub fn new(policy: &crate::Policy, agent: bool, exempt: bool) -> Guard {
         let entries = if exempt { Vec::new() } else { policy.never.iter().enumerate().filter(|(_, n)| agent || !n.agents_only).map(|(i, n)| (i, n.clone(), n.rule())).collect() };
         let asks = if agent { policy.agents_ask.clone() } else { Vec::new() };
-        Guard { entries: Arc::new(entries), hit: Arc::default(), unsure: Arc::default(), asks: Arc::new(asks) }
+        let named = policy.never.iter().enumerate().filter(|(_, n)| n.resources != Resources::All);
+        // Whatever its actions, environments, folders and keys: they're all gone with the thing.
+        let fixed = named.map(|(index, n)| roll_auth::FixedBy { index, rule: Rule { environments: None, paths: None, keys: None, ..n.rule() }, text: n.text() }).collect();
+        Guard { entries: Arc::new(entries), asks: Arc::new(asks), all: Arc::new(policy.never.clone()), fixed: roll_auth::Fixed::new(fixed), repos: policy.repos.clone(), unknown: policy.repos_unread.clone().unwrap_or_default(), ..Default::default() }
     }
 
     /// What the caller's rules decide about `action` on `on`, as the policy holds it: an agent asks
@@ -157,6 +172,28 @@ impl Guard {
         };
         let asks = || self.asks.iter().any(|r| r.covers(product, action, environment, Some(code_sql::now_ms())));
         if outcome == Outcome::Allow && asks() { Outcome::Ask } else { outcome }
+    }
+
+    /// What this request may not take anywhere else, for the product that moves it.
+    pub fn fixed(&self) -> &roll_auth::Fixed {
+        &self.fixed
+    }
+
+    /// The request takes something out of the entry `index`: refused as `why` says.
+    pub(crate) fn moved(&self, index: usize, why: String) {
+        if self.hit.set((index, None)).is_ok() {
+            let _ = self.moved.set(why);
+        }
+    }
+
+    /// Something asked of it couldn't be read ([`Guard::unsure`]).
+    pub(crate) fn cant_tell(&self) {
+        self.unsure.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The refusal of what was [`Guard::hit`], in words when it's a move's.
+    pub(crate) fn why_moved(&self) -> Option<&str> {
+        self.moved.get().map(String::as_str)
     }
 
     /// The entry (its index in `never`) that refuses `action` on `target`, if any. A list is
@@ -171,6 +208,18 @@ impl Guard {
             }
             t => t,
         };
+        self.first(target, action).or_else(|| self.first(&self.as_named(target)?, action))
+    }
+
+    /// A repo under the name the entries have for it, when it was renamed since the policy was read.
+    fn as_named(&self, target: &Target) -> Option<Target> {
+        let Target::One(r) = target else { return None };
+        let name = self.repos.ids.get(r.own.as_ref()?)?;
+        (r.id.as_ref() != Some(name)).then(|| Target::One(Resource { id: Some(name.clone()), ..r.clone() }))
+    }
+
+    /// The first entry about `action` on `target`, by its index.
+    fn first(&self, target: &Target, action: Action) -> Option<usize> {
         self.entries.iter().find(|(_, n, r)| r.actions.contains_key(&action) && untold::held(r, target.product()).matches(target) && n.args_match(target)).map(|(i, _, _)| *i)
     }
 
@@ -184,7 +233,7 @@ impl Guard {
             }
             None => {
                 if self.might_refuse(target, action) {
-                    self.unsure.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.cant_tell();
                 }
                 false
             }
@@ -198,16 +247,22 @@ impl Guard {
     }
 
     /// Whether an entry might refuse `action` on `target` and nobody can tell now: which project
-    /// it's in couldn't be read ([`roll_auth::scope::Resource::unread`]), and in one of the
-    /// projects the entries name it would be refused.
+    /// it's in, or which repo it is, couldn't be read ([`roll_auth::scope::Resource::unread`]), and
+    /// in one of the projects the entries name, or as one of their repos, it would be refused.
     fn might_refuse(&self, target: &Target, action: Action) -> bool {
         let Target::One(r) = target else { return false };
         let mut named = self.entries.iter().filter_map(|(_, _, rule)| if let Resources::Some(named) = &rule.resources { Some(named) } else { None }).flatten();
+        let as_repo = |name: &String| self.first(&Target::One(Resource { id: Some(name.clone()), ..r.clone() }), action).is_some();
+        let a_repo_of_theirs = || r.product == "code" && r.own.is_none() && self.repos.ids.values().any(as_repo);
+        // An entry's repo that nobody could look up may be any repo, under the name it has now.
+        if r.product == "code" && (r.unread || r.id.as_ref().is_some_and(|id| id.contains('/'))) && self.unknown.iter().any(as_repo) {
+            return true;
+        }
         r.unread
-            && named.any(|s| {
+            && (named.any(|s| {
                 let roll_auth::scope::Selector::Project { project } = s else { return false };
                 self.refuses(&Target::One(roll_auth::scope::Resource { project: Some(project.clone()), ..r.clone() }), action).is_some()
-            })
+            }) || a_repo_of_theirs())
     }
 
     /// Whether something asked of it couldn't be judged, and no entry refused anything for certain
@@ -243,7 +298,7 @@ impl Guard {
     /// The first entry that refused something asked of it.
     pub fn hit(&self) -> Option<(usize, &Never)> {
         let (i, _) = self.hit.get()?;
-        self.entries.iter().find(|(j, _, _)| j == i).map(|(i, n, _)| (*i, n))
+        self.all.get(*i).map(|n| (*i, n))
     }
 
     /// What [`Guard::hit`]'s entry refused, for a row that names resources of its own product
@@ -313,7 +368,7 @@ impl roll_auth::Guardrails for Rails {
     }
 
     fn says(&self, index: usize) -> roll_auth::Kept {
-        let mut said = self.entries.iter().find(|(i, _, _)| *i == index).map(|(i, n, _)| said(*i, n, None)).unwrap_or_default();
+        let mut said = self.entries.iter().find(|(i, _, _)| *i == index).map(|(i, n, _)| said(*i, n, None, None)).unwrap_or_default();
         roll_auth::Kept { error: said["error"].as_str().unwrap_or("roll's policy refuses this").to_string(), guardrail: said["guardrail"].take() }
     }
 
@@ -332,6 +387,11 @@ impl roll_auth::Guardrails for Rails {
 /// `unavailable`, naming no entry, since nobody knows that one refuses it.
 pub const UNSURE: &str = "roll couldn't check its policy for this just now; try again";
 
+/// [`UNSURE`] as an answer: 503 `unavailable`.
+pub fn unsure() -> crate::Error {
+    crate::Error::Code(503, "unavailable", UNSURE.into())
+}
+
 /// On an answer that goes on without what a guardrail keeps: which entries took something out.
 pub const LEFT_OUT: &str = "roll-policy-left-out";
 
@@ -347,19 +407,25 @@ pub(crate) fn say_left_out(mut resp: Response, guarded: Option<&roll_auth::Guard
 
 /// The refusal: 403 `policy_never`, naming the entry by its index in `never` and in words, and
 /// for an entry `outside` a constraint set, how the call's arguments missed it (never their
-/// values).
-pub fn refusal(index: usize, n: &Never, outside: Option<&roll_auth::scope::Unmet>) -> Response {
-    (StatusCode::FORBIDDEN, axum::Json(said(index, n, outside))).into_response()
+/// values). `moved`: it's refused for what it takes out of the entry, in words.
+pub fn refusal(index: usize, n: &Never, outside: Option<&roll_auth::scope::Unmet>, moved: Option<&str>) -> Response {
+    (StatusCode::FORBIDDEN, axum::Json(said(index, n, outside, moved))).into_response()
 }
 
 /// [`refusal`]'s body.
-fn said(index: usize, n: &Never, outside: Option<&roll_auth::scope::Unmet>) -> Value {
+fn said(index: usize, n: &Never, outside: Option<&roll_auth::scope::Unmet>, moved: Option<&str>) -> Value {
     let text = n.text();
     let why = n.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default();
     let missed = outside.map(|u| format!(" ({})", u.words())).unwrap_or_default();
-    let more = n.holds_more().map(|m| format!(". {m}")).unwrap_or_default();
+    let refused = moved.map_or_else(
+        || {
+            let more = n.holds_more().map(|m| format!(". {m}")).unwrap_or_default();
+            format!("roll's policy refuses this for everyone, whatever their token or role allows (guardrail never[{index}], {text}){missed}{why}{more}")
+        },
+        |m| format!("{m}{why}"),
+    );
     let mut body = json!({
-        "error": format!("roll's policy refuses this for everyone, whatever their token or role allows (guardrail never[{index}], {text}){missed}{why}{more}"),
+        "error": refused,
         "code": "policy_never",
         "guardrail": { "index": index, "text": text, "entry": n },
     });
@@ -391,16 +457,27 @@ pub fn decided(index: usize, n: &Never, allowed_by: Option<crate::decided::Decid
 /// ([`crate::audit::witness`]), a read just runs.
 pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Response {
     let policy = access.policy_now();
-    if policy.never.is_empty() || policy.exempt_admins {
+    if policy.as_ref().is_ok_and(|p| p.never.is_empty()) {
         return pass(access, req, next).await;
     }
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
     let method = req.method().as_str().to_string();
     let original = req.extensions().get::<OriginalUri>().map_or_else(|| req.uri().clone(), |o| o.0.clone());
     let Some(found) = catalog::find(&method, &route, original.path()) else { return pass(access, req, next).await };
+    // This server never read the policy: a guardrail could be about anything the catalogue names.
+    let policy = match policy {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
     let row = found.row;
+    // An exempt admin passes every entry, and still loosens none: taking something out of one is
+    // the operator's own token's, as the policy itself is.
+    let exempt = policy.exempt_admins;
+    if exempt && row.takes_out.is_none() {
+        return pass(access, req, next).await;
+    }
     let agent = req.extensions().get::<crate::evaluate::McpCall>().is_some_and(|m| !m.quiet || m.unattended);
-    let guard = Guard::new(&policy, agent, false);
+    let guard = Guard::new(&policy, agent, exempt);
     let (mut parts, body) = req.into_parts();
     let mut params: Vec<(String, String)> = match found.params {
         Some(p) => p,
@@ -422,7 +499,8 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
     // The actions a body decides (a pinned tool's, a deploy's override) are read from it, as the
     // gate reads them for a token: a body a guardrail could be about (its product's, or one
     // handing over another resource's credentials) is read, at most 4 MiB.
-    if !guard.touches(row.product) && row.copies_from.is_none() && (row.lends.is_none() || row.names_own()) {
+    let moves = row.takes_out.is_some() && !guard.fixed().is_empty();
+    if !guard.touches(row.product) && row.copies_from.is_none() && (row.lends.is_none() || row.names_own()) && !moves {
         return pass(access, Request::from_parts(parts, body), next).await;
     }
     if let Err(why) = access.learn_default_account(row.product).await {
@@ -498,6 +576,10 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
     let empty = Scope::default();
     let _ = crate::evaluate::copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &empty, Some(&guard)).await;
     let _ = crate::evaluate::lend_outcome(&access, row, &params, json_body.as_ref(), &target, &empty, false, None, Some(&guard), None).await;
+    if moves {
+        crate::takes_out::check(&access, &guard, row, &method, &params, json_body.as_ref()).await;
+        parts.extensions.insert(guard.fixed().clone());
+    }
     let req = Request::from_parts(parts, body);
     let Some((index, n)) = guard.hit() else {
         if guard.unsure() {
@@ -510,8 +592,8 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
         }
         return redacted(pass(access, req, next).await, row.reveals).await;
     };
-    let outside = outside(n, &target);
-    let refused = refusal(index, n, outside.as_ref());
+    let outside = outside(n, &target).filter(|_| guard.why_moved().is_none());
+    let refused = refusal(index, n, outside.as_ref(), guard.why_moved());
     let person = req.extensions().get::<roll_auth::SignedIn>().cloned();
     if let Some(p) = person {
         let by = crate::audit::By { user: p.user.clone(), handle: Some(p.handle.clone()).filter(|h| !h.is_empty()), session: Some(p.session.clone()).filter(|s| s.starts_with("ses_")) };

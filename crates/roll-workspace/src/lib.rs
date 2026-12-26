@@ -24,12 +24,14 @@ pub mod elevation;
 pub mod events;
 pub mod feed;
 pub mod groups;
+mod leaving;
 pub mod members;
 pub mod orgs;
 pub mod shortcuts;
 
 pub use events::{EventPage, EventsQuery, FeedEvent, Provisioning, ProvisioningState};
 pub use feed::{Credential, FeedQuery, LiveEvent, LivePage, LiveStream, Out, Probe, ProbeFn, Sessions, Viewer};
+pub use leaving::{Leaving, Way};
 pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
 pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, People, Person, TrustBasis};
 pub use shortcuts::{Shortcut, ShortcutOrg};
@@ -635,6 +637,7 @@ impl Workspace {
             if canvas.iter().any(|(kind, r#ref)| !project.resources.iter().any(|r| r.kind.as_str() == kind && &r.r#ref == r#ref)) {
                 return Err(Error::Conflict(format!("something was put in project {id} while it was being deleted: try again")));
             }
+            leaving::held(c, &roll_auth::Fixed::on(&request.extensions), Way::Gone(id))?;
             for f in self.in_delete.read().expect("in_delete").iter() {
                 f(id, &homes_now).map_err(Error::Refused)?;
             }
@@ -853,6 +856,12 @@ impl Workspace {
     /// out of another project of the same owner. `added_at` is kept while it stays in the same
     /// project.
     pub fn place(&self, scope: Scope<'_>, id: &str, kind: Kind, r#ref: &str, x: f64, y: f64) -> Result<Resource> {
+        self.place_unless(scope, id, kind, r#ref, x, y, &roll_auth::Fixed::default())
+    }
+
+    /// [`Workspace::place`] for a request that may not take it out of what `fixed` names.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_unless(&self, scope: Scope<'_>, id: &str, kind: Kind, r#ref: &str, x: f64, y: f64, fixed: &roll_auth::Fixed) -> Result<Resource> {
         check_ref(r#ref)?;
         let canonical = self.canonical(kind, r#ref)?;
         let r#ref = canonical.as_str();
@@ -865,6 +874,7 @@ impl Workspace {
         let mut was: Option<Option<String>> = None;
         let placed = self.db.write(|c| {
             let owner = owner_of(c, scope, id)?;
+            leaving::held(c, fixed, Way::Onto { project: id, kind, r#ref })?;
             let current = c
                 .query_row("SELECT project_id, added_at FROM resources WHERE owner = ? AND kind = ? AND ref = ?", [owner.as_str(), kind.as_str(), r#ref], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
@@ -916,12 +926,18 @@ impl Workspace {
 
     /// Take a resource out of project `id`.
     pub fn remove(&self, scope: Scope<'_>, id: &str, kind: Kind, r#ref: &str) -> Result<()> {
+        self.remove_unless(scope, id, kind, r#ref, &roll_auth::Fixed::default())
+    }
+
+    /// [`Workspace::remove`] for a request that may not take it out of what `fixed` names.
+    pub fn remove_unless(&self, scope: Scope<'_>, id: &str, kind: Kind, r#ref: &str, fixed: &roll_auth::Fixed) -> Result<()> {
         // By its id where it's known; a ref that no longer resolves is taken off as it's kept.
         let canonical = self.canonical(kind, r#ref).unwrap_or_else(|_| r#ref.to_string());
         let r#ref = canonical.as_str();
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             owner_of(c, scope, id)?;
+            leaving::held(c, fixed, Way::Off { project: id, kind, r#ref })?;
             let n = c.execute("DELETE FROM resources WHERE project_id = ? AND kind = ? AND ref = ?", [id, kind.as_str(), r#ref])?;
             if n == 0 {
                 return Err(Error::NotFound(format!("{} {ref:?} isn't in project {id}", kind.as_str())));

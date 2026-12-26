@@ -268,7 +268,7 @@ async fn still_honoured(ctx: &Ctx) -> Result<(), Box<Response>> {
     let refused = match found {
         Err(crate::Error::NotFound(_)) => Some(invalid_token(&ctx.access)),
         Err(e) => return Err(Box::new(e.into_response())),
-        Ok((g, lineage)) => match ctx.access.standing(&g, now) {
+        Ok((g, lineage)) => match ctx.access.standing(&g, now).map_err(|e| Box::new(e.into_response()))? {
             crate::Standing::Honoured | crate::Standing::ClientChanged if lineage => None,
             crate::Standing::Suspended => Some(suspended(&g)),
             crate::Standing::ClientNotAllowed => Some(invalid_token_because(&ctx.access, CLIENT_NOT_ALLOWED)),
@@ -641,7 +641,11 @@ async fn decide(access: Arc<Access>, mut req: Request, next: Next) -> Response {
     let grant = match lookup {
         // `Access::standing` is the one test of a grant's standing (a search alert rule a token
         // made asks it too).
-        Ok(Some(g)) => match access.standing(&g, code_sql::now_ms()) {
+        Ok(Some(g)) => match match access.standing(&g, code_sql::now_ms()) {
+            Ok(s) => s,
+            // The policy was never read here: nobody can tell, which is no 401.
+            Err(e) => return e.into_response(),
+        } {
             crate::Standing::Honoured => g,
             // A decoy (docs/permissions.md, "Decoy tokens"): nobody should ever use it, so whoever
             // did found it where it was planted. It answers as an unknown token does (they learn
@@ -1092,7 +1096,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             }
         }
     }
-    let policy = access.policy_now();
+    let policy = match access.policy_now() {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
     // An agent (a call through roll's MCP server) is held by what the policy says of agents (a
     // session is a person, never an agent). roll's unattended work for the grant (a webhook
     // delivery, a completion, `roll_find`'s lookups) is held too; a quiet probe whose answer
@@ -1361,6 +1368,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             outcome = Outcome::Deny;
         }
     }
+    // Taking something out of what a guardrail names loosens it: refused before anyone is asked,
+    // and asked again by the product inside its write (`roll_auth::Fixed`).
+    if row.takes_out.is_some() {
+        if outcome != Outcome::Deny {
+            crate::takes_out::check(&access, &guard, row, &ctx.method, &params, json_body.as_ref()).await;
+        }
+        parts.extensions.insert(guard.fixed().clone());
+    }
     // Copying another environment's values (apps' `variables_from`) is reading them: it needs
     // reveal on the same resource there too, and the request gets the weaker of the two. When the
     // copy decides, the approval is about the environment copied from.
@@ -1492,12 +1507,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let (a, g) = (access.clone(), ctx.grant.id.clone());
         // That grant as the gate would take it now (decide.rs's checks): honoured (not revoked,
         // expired, suspended…), its lineage still covering it, and its effective rules.
-        let policy = access.policy_now();
+        let policy = policy.clone();
         let asking = blocking(move || {
             let Some(asked) = a.store.asked_within(&g)? else { return Ok(None) };
             let now = code_sql::now_ms();
             let lineage = a.store.lineage_holds_with(&asked, now, None)?;
-            let honoured = matches!(a.standing(&asked, now), crate::Standing::Honoured) && lineage;
+            let honoured = a.standing(&asked, now)? == crate::Standing::Honoured && lineage;
             Ok(Some(honoured.then(|| (asked.effective(now, |r| policy.asks_again(r)).0, asked.user.is_some()))))
         })
         .await;
@@ -1719,10 +1734,10 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // no approval, remembered or not, gets past it (docs/permissions.md, "Guardrails").
     if let Some((index, n)) = guard.hit() {
         let allowed_by = if outcome == Outcome::Deny { None } else { decided(rule) };
-        let outside = crate::guardrails::outside(n, &target);
+        let outside = crate::guardrails::outside(n, &target).filter(|_| guard.why_moved().is_none());
         let resource = guard.named(row).or(resource);
         ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, Some(crate::guardrails::decided(index, n, allowed_by, outside.clone())));
-        return crate::guardrails::refusal(index, n, outside.as_ref());
+        return crate::guardrails::refusal(index, n, outside.as_ref(), guard.why_moved());
     }
     // One that couldn't be judged holds what the grant allowed or would ask about.
     if guard.unsure() && outcome != Outcome::Deny {
@@ -2972,7 +2987,7 @@ struct Asked<'a> {
 /// remembered) changes nothing.
 async fn asks_more(ctx: &Ctx, under: Vec<Scope>, agents_ask: &[crate::AskRule], agent: bool) -> Result<bool, Box<Response>> {
     use roll_auth::scope::{Effect, Rule};
-    let policy = ctx.access.policy_now();
+    let policy = ctx.access.policy_now().map_err(|e| Box::new(e.into_response()))?;
     if agent && policy.agents_ask.iter().any(|r| !agents_ask.contains(r)) {
         return Ok(true);
     }
@@ -3051,8 +3066,8 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     // have changed since, and an older server may have asked about less (a deploy as `admin` alone,
     // a link without the service), counted only the people of the first action, or asked no factor
     // for the others. That yes is never one for the rest.
-    let enough = |a: &crate::store::Approval| {
-        let policy = access.policy_now();
+    let policy = access.policy_now().map_err(|e| Box::new(e.into_response()))?;
+    let enough = |a: &crate::store::Approval, policy: &crate::Policy| {
         let named = a.parts();
         let by: Vec<String> = approvers(a).iter().map(|b| b.to_string()).collect();
         needs.iter().all(|n| named.contains(n))
@@ -3060,7 +3075,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             && (!access.needs_fresh_factor(a) || by.iter().all(|b| a.fresh_factors.contains_key(b)))
     };
     // One that isn't: it asks again.
-    let approval = approval.filter(|a| a.state != "approved" || enough(a));
+    let approval = approval.filter(|a| a.state != "approved" || enough(a, &policy));
     let approval = match approval {
         Some(found) => found,
         None => {
@@ -3095,7 +3110,6 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             // Bounded as the path is by the request line; kept whole, since the approval binds it.
             let query = query.map(str::to_string);
             let res = resource.clone();
-            let policy = access.policy_now();
             let (also, environment) = (also.clone(), environment.clone());
             // The shortest wait a rule covering any part of it says, else the policy's.
             let covering = needs.iter().filter_map(|n| policy.covering_wait_ms(n.product, n.action, n.environment)).min();
@@ -3154,7 +3168,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if decided.state == "approved" {
         // Decided while this waited, before the rule came or on a server that asked fewer people, or
         // before the token's rules or the policy asked about more of it.
-        if !enough(&decided) || asks_more(ctx, asked_under, agents_ask, agent).await? {
+        // The policy as it is by now, not the one from before the wait.
+        let policy = access.policy_now().map_err(|e| Box::new(e.into_response()))?;
+        if !enough(&decided, &policy) || asks_more(ctx, asked_under, agents_ask, agent).await? {
             return Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_short", format!("{} was approved, but that isn't enough for what this needs now (roll's policy or the token's rules changed since it was asked): send the request again to ask for the rest", decided.id), json!({ "approval": decided.id }))));
         }
         // A row decided by its body got here with one the gate could read; the others don't need it.
@@ -3420,10 +3436,11 @@ async fn remembered(access: &Arc<Access>, grant: &Grant, scope: &Scope, target: 
     if grant.temporary.is_empty() || scope.0.len() == own || Scope(scope.0[..own].to_vec()).outcome(target, action) == Outcome::Allow {
         return None;
     }
+    let policy = access.policy_now().ok()?;
     let t = grant
         .temporary
         .iter()
-        .filter(|t| t.until > now && t.approval.is_some() && (t.gated || !access.policy_now().asks_again(&t.rule)) && Scope(vec![t.rule.clone()]).at(now).outcome(target, action) == Outcome::Allow)
+        .filter(|t| t.until > now && t.approval.is_some() && (t.gated || !policy.asks_again(&t.rule)) && Scope(vec![t.rule.clone()]).at(now).outcome(target, action) == Outcome::Allow)
         .max_by_key(|t| t.until)?;
     let (id, until) = (t.approval.clone()?, t.until);
     let (a, id2) = (access.clone(), id.clone());

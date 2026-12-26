@@ -1524,6 +1524,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let splice = edge::splice_routes(&cluster, &products)?;
     let edge = edge::Edge::start(&args, &storage, products, std::sync::Arc::new(edge::ClusterSingleton(cluster.clone()))).await?;
     let edge_drain = edge.as_ref().map(|e| e.drain());
+    let policy_read = access::policy_first(&access, edge_drain.clone());
     let mut router = edge::internal(router, edge.as_ref());
     if let Some(s) = splice {
         router = router.merge(s);
@@ -1633,8 +1634,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     tokio::pin!(api);
     // Written once the branches above it have been polled: every listener is bound by then. Under
     // the supervisor, once the edge has a certificate to serve, this process says it's ready
-    // (`ROLL_READY_FILE`). Started held, it takes connections on the shared listeners only once
-    // told to (SIGHUP), and says it does (`ROLL_SERVING_FILE`): the supervisor hands over then.
+    // (`ROLL_READY_FILE`). Started held, it has read roll's policy by then too, and it takes
+    // connections on the shared listeners only once told to (SIGHUP), and says it does
+    // (`ROLL_SERVING_FILE`): the supervisor hands over then.
     let announce = async {
         if let Some(path) = &args.addr_file {
             listen::announce(path, &listeners, false)?;
@@ -1652,6 +1654,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             };
             #[cfg(unix)]
             if let Some(go) = go.as_mut() {
+                let mut policy = policy_read.clone();
+                let _ = policy.wait_for(|read| *read).await;
                 write("ROLL_READY_FILE", b"ready\n")?;
                 info!("ready, held: taking connections once the supervisor switches to this process");
                 go.recv().await;

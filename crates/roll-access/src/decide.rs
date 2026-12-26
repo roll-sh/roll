@@ -198,7 +198,7 @@ impl Access {
     /// Decide `req` for `subject` as the gate would at `at` (Unix ms): its end, its temporary rules
     /// and the rules' time windows for then; everything else as now. Read-only.
     pub async fn decide_as_gate(self: &Arc<Self>, subject: Subject, req: GateRequest<'_>, at: i64) -> Result<Decision> {
-        let policy = self.policy_now();
+        let policy = self.policy_now()?;
         let with = With { policy: &policy, quotas: true, unusual: true, rules_of: None };
         let held = match self.held(subject, at, &with).await? {
             Ok(h) => h,
@@ -214,7 +214,7 @@ impl Access {
     /// re-asks on every use; never cached. `read_only`: narrowed to reading, as a read-only
     /// secret's grant is ([`Access::grant_of_secret`]).
     pub async fn grant_now(self: &Arc<Self>, id: &str, read_only: bool) -> Result<Option<(roll_auth::Grant, Option<String>, bool)>> {
-        let policy = self.policy_now();
+        let policy = self.policy_now()?;
         let with = With { policy: &policy, quotas: false, unusual: false, rules_of: None };
         let mut held = match self.held(Subject::Grant(id.to_string()), code_sql::now_ms(), &with).await? {
             Ok(h) => h,
@@ -249,7 +249,7 @@ impl Access {
         }
         let s = secret.to_string();
         let Some(g) = blocking(self, move |a| a.store.by_secret(&s)).await? else { return Ok(None) };
-        if g.dpop_jkt.is_some() || g.mcp_only || self.standing(&g, code_sql::now_ms()) != crate::Standing::Honoured {
+        if g.dpop_jkt.is_some() || g.mcp_only || self.standing(&g, code_sql::now_ms())? != crate::Standing::Honoured {
             return Ok(None);
         }
         Ok(Some((g.id.clone(), g.read_only)))
@@ -309,7 +309,7 @@ impl Access {
                 .await?;
                 let (g, lineage) = found;
                 // As the gate takes it: honoured, or not at all.
-                match self.standing(&g, now) {
+                match self.standing(&g, now)? {
                     crate::Standing::Honoured => {}
                     crate::Standing::ClientChanged => return Ok(Err(Decision::said(Outcome::Ask, "the connection is held for its person: its client changed since they consented"))),
                     _ => return Ok(Err(Decision::deny("the token isn't honoured now (revoked, expired, not started, waiting for an admin, idle, a decoy, or its client isn't allowed)"))),
@@ -495,6 +495,9 @@ impl Access {
         // A copy from another environment decided: it's about that one alone.
         let mut copies = false;
         if loc.whole {
+            if outcome != Outcome::Deny {
+                crate::takes_out::check(self, &guard, row, &loc.method, &loc.params, loc.body).await;
+            }
             if let Some(c) = crate::evaluate::copy_outcome(self, row, &loc.params, target, (loc.body, loc.query.as_deref()), &scope, Some(&guard)).await
                 && crate::evaluate::rank(c.outcome) < crate::evaluate::rank(outcome)
             {
@@ -544,7 +547,7 @@ impl Access {
             return Err(Error::Code(503, "unavailable", crate::guardrails::UNSURE.into()));
         }
         if let Some((index, n)) = guard.hit() {
-            let outside = crate::guardrails::outside(n, target);
+            let outside = crate::guardrails::outside(n, target).filter(|_| guard.why_moved().is_none());
             let missed = outside.as_ref().map(|u| format!(": {}", u.words())).unwrap_or_default();
             let more = n.holds_more().map(|m| format!(". {m}")).unwrap_or_default();
             let mut guardrail = json!({ "index": index, "text": n.text(), "entry": n });

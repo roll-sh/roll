@@ -1279,6 +1279,80 @@ async fn a_guardrail_holds_a_repo_in_any_spelling() {
     }
 }
 
+/// A guardrail that names a repo is about that repo: renamed, moved to another owner or its org
+/// renamed, it stays held, at once, and the policy says its new name. A repo that takes the old
+/// name isn't held, also when the policy is written back as it was read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guardrail_goes_with_its_repo_and_not_with_the_name() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![("ROLL_ADMIN_TOKEN", TOKEN.to_string()), ("ROLL_PRODUCTS", "code".to_string())];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let call = |bearer: &str, method: &str, path: &str, body: serde_json::Value| {
+        let req = http.request(method.parse().unwrap(), format!("{api}{path}")).bearer_auth(bearer).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let operator = |method: &'static str, path: &'static str, body: serde_json::Value| {
+        let done = call(TOKEN, method, path, body);
+        async move {
+            let (s, v) = done.await;
+            assert!(s < 300, "{method} {path}: {s} {v}");
+            v
+        }
+    };
+    let site = serde_json::json!({ "owner": "acme", "name": "Site", "visibility": "private" });
+    for org in ["acme", "beta"] {
+        operator("POST", "/v1/orgs", serde_json::json!({ "name": org })).await;
+    }
+    operator("POST", "/v1/code/repos", site.clone()).await;
+    operator("PUT", "/v1/access/policy", serde_json::json!({ "never": [{ "product": "code", "resources": [{ "id": "acme/site" }], "actions": ["write"] }] })).await;
+    let made = operator("POST", "/v1/access/tokens", serde_json::json!({ "name": "t", "rules": [{ "product": "*", "resources": "*", "actions": { "read": "allow", "write": "allow" } }] })).await;
+    let token = made["token"].as_str().expect("a token").to_string();
+    let writes = |repo: &'static str| {
+        let done = call(&token, "POST", &format!("/v1/code/repos/{repo}/work"), serde_json::json!({ "title": "from a token" }));
+        async move {
+            let (s, v) = done.await;
+            assert!(s < 300 || (s, v["code"].as_str()) == (403, Some("policy_never")), "{repo}: {s} {v}");
+            s < 300
+        }
+    };
+    let none = || serde_json::json!({});
+    let named = || async {
+        let p = operator("GET", "/v1/access/policy", none()).await;
+        (p["never"][0]["resources"][0]["id"].as_str().unwrap_or_default().to_string(), p)
+    };
+    assert!(!writes("acme/Site").await);
+
+    operator("PATCH", "/v1/code/repos/acme/Site", serde_json::json!({ "name": "shop" })).await;
+    assert!(!writes("acme/shop").await, "on its next request");
+    // Somebody takes the old name.
+    operator("POST", "/v1/code/repos", site).await;
+    let (name, policy) = named().await;
+    assert_eq!(name, "acme/shop");
+    assert_eq!((writes("acme/Site").await, writes("acme/shop").await), (true, false));
+    operator("PUT", "/v1/access/policy", policy).await;
+    assert_eq!((writes("acme/Site").await, writes("acme/shop").await), (true, false), "written back as it was read");
+
+    operator("POST", "/v1/code/repos/acme/shop/transfer", serde_json::json!({ "owner": "beta" })).await;
+    assert!(!writes("beta/shop").await, "at another owner");
+    assert_eq!(named().await.0, "beta/shop");
+    operator("PATCH", "/v1/orgs/beta", serde_json::json!({ "name": "gamma" })).await;
+    assert!(!writes("gamma/shop").await, "its owner renamed");
+    assert_eq!(named().await.0, "gamma/shop");
+}
+
 /// A token for the default storage account's bucket never reaches the same name in another
 /// account, however the request names that account: the gate decides by the account storage acts
 /// in (one reader, `roll_auth::account_named`), so an empty `X-Roll-Account` beside `?account=`

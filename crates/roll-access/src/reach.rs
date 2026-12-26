@@ -189,7 +189,7 @@ impl Access {
         let member_product = MEMBER_PRODUCTS.contains(&ask.product.as_str());
         let now = code_sql::now_ms();
         let at = crate::parse_at(ask.at.as_deref(), now)?;
-        let policy = self.policy_now();
+        let policy = self.policy_now()?;
         let mut people: HashMap<String, Option<Person>> = HashMap::new();
         let mut lines: BTreeMap<String, Line> = BTreeMap::new();
 
@@ -241,7 +241,7 @@ impl Access {
 
         // Grants: one pass over every unexpired one.
         for g in self.store.unexpired(now)? {
-            if mine.is_some_and(|m| g.user.as_deref() != Some(m)) || crate::standing_with(&g, now, || &policy) != crate::Standing::Honoured {
+            if mine.is_some_and(|m| g.user.as_deref() != Some(m)) || crate::standing_with(&g, now, || Ok(&policy))? != crate::Standing::Honoured {
                 continue;
             }
             let scope = g.effective_rules(now, |r| policy.asks_again(r)).at(at);

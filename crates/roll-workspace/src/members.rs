@@ -187,6 +187,8 @@ pub struct Actor {
     /// A person's token acts within their session too.
     pub session: Option<Rules>,
     pub ip: Option<String>,
+    /// What the request may not take out of the projects a guardrail names.
+    pub fixed: roll_auth::Fixed,
 }
 
 impl Actor {
@@ -428,8 +430,8 @@ impl Workspace {
             }
             let session = roles::session_scope(&self.memberships_of(user).ok()?);
             Some(match grant {
-                Some(g) => Actor { id: by.into(), user: Some(user.into()), grant: Some(g), session: Some(session), ip: None },
-                None => Actor { id: by.into(), user: Some(user.into()), grant: Some(session), session: None, ip: None },
+                Some(g) => Actor { id: by.into(), user: Some(user.into()), grant: Some(g), session: Some(session), ..Default::default() },
+                None => Actor { id: by.into(), user: Some(user.into()), grant: Some(session), ..Default::default() },
             })
         };
         if by == "operator" {
@@ -862,6 +864,7 @@ impl Workspace {
         let now = self.db.now_ms()?;
         let changed = self.db.write(|c| {
             owner_of(c, actor.scope(), project)?;
+            crate::leaving::held(c, &actor.fixed, crate::Way::Home { project, kind, r#ref })?;
             let current: Option<String> = c.query_row("SELECT project_id FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref], |r| r.get(0)).optional()?;
             match current {
                 // Said again by the operator or its owner: a product acts on it again (a hand-over

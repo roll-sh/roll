@@ -230,6 +230,9 @@ async fn handle(State(m): State<Mcp>, ext: axum::http::Extensions, uri: axum::ht
     };
     // The deployment's MCP policy holds this server as it holds roll's own /v1/mcp
     // (crate::mcp_policy): every caller but the operator's token, re-read on every request.
+    if !crate::mcp_policy::policy(&m.code).known() {
+        return http_error(StatusCode::SERVICE_UNAVAILABLE, "roll couldn't check its policy for this just now; try again");
+    }
     let conn = match crate::mcp_policy::Conn::of(&m.code, m.code.caller_and_token_id(bearer(&headers).as_deref()), lockdown) {
         Ok(c) => c,
         Err(why) => return http_error(StatusCode::UNAUTHORIZED, why),

@@ -1687,11 +1687,43 @@ was to audit every grant.
   of them: roll can't take a guardrail's findings out one by one there. Where a product decides a
   second resource through `Grant::allows` inside its handler, that resource is decided by the
   grant alone (the guardrail holds the request's own resource).
+- **A repo is held by what it is, not by its name.** An entry about `code` that names a repo stays
+  on that repo when the operator's own token renames it, moves it to another owner or renames its
+  org (nobody else can, below): the policy then says its new name (`GET /v1/access/policy`, the
+  refusal, a Terraform plan). A repo that takes the old name isn't held; one made under the name of
+  a repo that was deleted is. While an entry names a repo that isn't there yet, it's about the
+  first one of that name. This is only for `code`: an entry for `"*"` that names something goes by
+  the name alone, and so do a project's canvas and the rules of a token. A refusal says the whole
+  entry, so whoever is refused on one repo reads the names of the others in it: a repo whose name
+  is private gets an entry of its own.
 - **One that can't be judged holds the request:** when roll can't read which project a resource is
-  in, an entry that names projects might be about it. A request it would refuse then gets 503
-  `unavailable` ("roll couldn't check its policy for this just now; try again"), an admin's too,
-  never a refusal naming the entry; a list leaves the item out, and an answer comes without its
-  credentials. An entry about other actions, or one that names no project, is judged as ever.
+  in, or which repo it is, an entry that names projects or repos might be about it. A request it
+  would refuse then gets 503 `unavailable` ("roll couldn't check its policy for this just now; try
+  again"), an admin's too, never a refusal naming the entry; a list leaves the item out, and an
+  answer comes without its credentials. An entry about other actions, or one that names neither, is
+  judged as ever.
+- **Which repos it names is read from roll code, and no request waits for that.** roll asks beside
+  the requests and goes by what it knew last meanwhile, so a rename shows in the policy within
+  seconds, while the renamed repo is held at once. Only reading or saving the policy, or a what-if
+  on one, waits for the answer, three seconds at most to read it and six to save it or try one out.
+  When roll code can't say, an entry stays on the repo it was last known to be about. Only a name no
+  server ever looked up leaves open which repo it is: requests about repos that the entry would
+  refuse get that 503 until it's known. With no entry about a repo, roll code isn't asked. A server
+  that starts waits to know them before it's put into service, a minute at most.
+- **A policy that can't be read isn't "no policy":** the last one a server read stays in force, all
+  of it (guardrails, approval rules, allowed clients, idle limits), for an hour: longer than a
+  slow database or a release lasts, so neither is noticed, and not for good, so a server left
+  behind doesn't go by guardrails changed since. It's read again a second later, by one request at
+  a time however many wait. Approving a request, and reading or changing the policy, take the one
+  stored now: 503 meanwhile, and the request stays open. A server with none to go by answers 503
+  `unavailable` to everything the policy could be about; the operator's own token goes on, and
+  signing in does. It isn't put into service either: until it has read the policy once its
+  `/healthz` fails and its log says why, and the next build says it's ready only then
+  (docs/cloud/README.md, "Healthy"). The same holds for a stored policy a server doesn't
+  understand: every field is known or the whole policy is refused, so a field added to it is stored
+  only once every server knows it (two releases), and a build that doesn't know one stops its
+  release at the first node. `GET /v1/access/policy` says `policy_unreadable` then, and only the operator's own
+  token writes over it.
 - **It binds everyone:** tokens, OAuth connections, machine clients, enterprise apps' connections,
   workloads' tokens, exchanged children, people's sessions, and admins: their sessions (which act
   as the operator, so no rule decides them; the gate hands them to the evaluator's guard on every
@@ -1726,6 +1758,18 @@ was to audit every grant.
   account could otherwise lift the guardrail and then do what it held, so a guardrail is only as
   strong as the token that can remove it. The alternative, letting admins change them freely,
   made `never` binding on admins in name only.
+- **Moving something out of one is changing it.** An entry that names a project loses what leaves
+  that project, so a request that takes something out is refused as loosening the policy is: 403
+  `policy_never` naming the entry, for tokens, connected apps, bots, people and admins (under
+  `exempt_admins` too), whatever the entry's actions and environments, and only the operator's own
+  token goes on. The ways out are the catalogue's (`Row::takes_out`): its card off the project's
+  canvas or onto another, another project as its home, deleting the project, a repo's transfer or
+  another name (its org's too: a canvas and an entry keep a repo by its name), and a service's move,
+  its offer to another owner and the accept. Moving something in, or around inside, asks nothing;
+  nor does taking away a card of something at home elsewhere, which was only shown there. It's
+  asked before anyone is asked to approve the request, and again in the write that moves it
+  (`roll_auth::Fixed`). An entry that names one resource by its id holds a repo's rename the same
+  way, and an org's for its agents and packages.
 - **Who can.** `GET /v1/access/reach` leaves out the principals a guardrail refuses and names
   the entry ("Who can do X").
 - **Everything else follows.** `POST /v1/access/check` answers `deny` with `code: policy_never`

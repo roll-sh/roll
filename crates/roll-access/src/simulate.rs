@@ -172,7 +172,7 @@ impl Access {
             return Err(Error::BadRequest(format!("max is 1 to {MAX_ROWS}")));
         }
         let since = now - days * 24 * 3600 * 1000;
-        let current = self.policy_now();
+        let current = self.policy_now()?;
         let mut proposed = current.clone();
         let replace = s.replace;
         if replace && s.policy.is_none() {
@@ -207,6 +207,14 @@ impl Access {
                 if let Some(u) = p.unusual {
                     proposed.unusual = u;
                 }
+                // As the policy itself would take the repos it names (follow.rs).
+                let (a, was) = (self.clone(), current.repos.clone());
+                proposed = tokio::task::spawn_blocking(move || {
+                    a.follow_new(&mut proposed, &was);
+                    proposed
+                })
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))?;
                 if let Some(problem) = proposed.problems().or_else(|| proposed.untold_guardrail(&current)) {
                     return Err(Error::BadRequest(problem));
                 }
