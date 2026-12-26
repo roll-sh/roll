@@ -111,7 +111,7 @@ function Row({ cluster: c, depth, open, onOpen }: { cluster: SearchCluster; dept
   );
 }
 
-/** One that was deleted: back under its name, or under another when that's taken meanwhile. */
+/** One that was deleted: back under its name, or under another when that isn't free any more. */
 function Deleted({ of: d }: { of: DeletedSearchCluster }) {
   const { bringBack } = useSearch();
   const [busy, work] = useState(false);
@@ -125,8 +125,9 @@ function Deleted({ of: d }: { of: DeletedSearchCluster }) {
     const not = await bringBack(d.id, name);
     if (!not) return;
     work(false);
-    if (/is taken/.test(not) && !taken) call(`${d.name}-2`.slice(-63));
-    say(/is taken/.test(not) ? "" : not);
+    const used = /is taken|isn't free/.test(not);
+    if (used && !taken) call(`${d.name}-2`.slice(-63));
+    say(!used ? not : taken ? `The name ${name} isn't free` : "");
   };
   return (
     <form
@@ -138,7 +139,7 @@ function Deleted({ of: d }: { of: DeletedSearchCluster }) {
       <span>
         {taken ? (
           <label>
-            {d.name} is in use by now. Bring it back as
+            The name {d.name} isn&apos;t free any more. Bring it back as
             <input className="ls-text" autoFocus spellCheck={false} autoCapitalize="off" maxLength={63} value={name} onChange={(e) => call(e.target.value.toLowerCase().replace(/[^a-z0-9-]+/g, "-"))} />
           </label>
         ) : (

@@ -1193,6 +1193,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/previews/mail/me", "a person's own previews mail settings are their session's (rolld's gate sees it), never a token's"),
     ("/v1/previews/{id}/visit", "a browser session in a team-access preview is a signed-in person's (rolld's gate sees their session), never a token's"),
     ("/v1/apps/services/{id}/environments/{env}/visit", "a browser session in a sign-in-gated environment is a signed-in person's (rolld's gate sees their session), never a token's"),
+    ("/v1/search/held-names/{name}", "letting a deleted cluster's name go hands whoever takes it what's still sent there: the operator's"),
     ("/v1/previews/health", "the whole deployment's reseal under its deployment key (counts and a key's id, no value): whether the previous key can go is the operator's question"),
     ("/v1/apps/health", "the whole deployment's reseal under its deployment key (counts and a key's id, no value): whether the previous key can go is the operator's question"),
     ("/v1/apps/services/{id}/environments/{env}/views/{name}", "a view runs a preview's code on copies of its data, shut in: roll previews' plumbing for its flows runs (in process, as the operator), never a token's, and of people only an admin's (who acts as the operator)"),

@@ -174,7 +174,7 @@ from (its full version: epoch, generation and token, since two puts can share th
 its cursor (below).
 
 **The leader's identity in the store.** Objects are keyed by cluster name (`search/c/<name>/`),
-and a deleted cluster's name is freed at once (`Control::keep_deleted`). So a follower never
+and a deleted cluster's name is free at once for its own project (`Control::keep_deleted`). So a follower never
 trusts a name:
 - **At every check** it resolves the leader's catalog id to its current name through the link
   row, and matches the index by uuid, never by name.

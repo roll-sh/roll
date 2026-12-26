@@ -115,6 +115,10 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
     if let Some(ip) = req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
         req.extensions_mut().insert(roll_auth::ClientIp(ip));
     }
+    // `x-test-project`: the project the gate decided a create by (`X-Roll-Project`).
+    if let Some(p) = req.headers().get("x-test-project").and_then(|v| v.to_str().ok()).map(str::to_string) {
+        req.extensions_mut().insert(roll_auth::InProject(p));
+    }
     let who = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string);
     if let Some(who) = who {
         let admin = who == "admin";
@@ -241,7 +245,7 @@ async fn lifecycle() {
 
         // Validation and conflicts.
         let (s, v) = e.call(reqwest::Method::POST, "/v1/search/clusters", Some(json!({"name": "app"}))).await;
-        assert_eq!((s, v["error"].as_str().unwrap()), (409, "a search cluster named app already exists"));
+        assert_eq!((s, v["error"].as_str().unwrap()), (409, "That name isn't free"));
         for bad in [json!({"name": "App"}), json!({"name": "my_app"}), json!({"name": "x", "flavor": "solr"}), json!({"name": "x", "max_in_flight": 0}), json!({"name": "x", "at": 5})] {
             let (s, v) = e.call(reqwest::Method::POST, "/v1/search/clusters", Some(bad.clone())).await;
             assert_eq!(s, 400, "{bad}: {v}");
@@ -7049,7 +7053,7 @@ async fn deleted_clusters_are_kept_for_their_window() {
     let e = env().await;
 
     // Deleted clusters are kept for the node's window (`deleted_retention`, 7 days): gone from the
-    // list and the REST port at once, with their name free, listed under `?deleted=true`, and
+    // list and the REST port at once, with their name free for their owner, listed under `?deleted=true`, and
     // restorable by their owner (or the operator) with their data, settings, owner and password;
     // under another name when someone took theirs.
     {
@@ -7096,9 +7100,25 @@ async fn deleted_clusters_are_kept_for_their_window() {
         let (s, _) = e.call_as("ann", reqwest::Method::POST, &format!("/v1/search/clusters/{id}/restore"), None).await;
         assert_eq!(s, 404, "a live cluster has nothing to restore");
 
-        // Deleted again, and someone takes the name: restoring under it is a conflict, under
-        // another name it works, with the same password and the new name as the user.
+        // Deleted again: the name is held for ann, and reads to bob as a live one's does. Only the
+        // operator lets it go.
         assert_eq!(delete().await.0, 200);
+        let bobs = || e.call_as("bob", reqwest::Method::POST, "/v1/search/clusters", Some(json!({"name": "keep"})));
+        let free = |who: Option<&'static str>| {
+            let e = &e;
+            async move {
+                let path = "/v1/search/held-names/keep";
+                match who {
+                    Some(who) => e.call_as(who, reqwest::Method::DELETE, path, None).await.0,
+                    None => e.call(reqwest::Method::DELETE, path, None).await.0,
+                }
+            }
+        };
+        assert_eq!(bobs().await, (409, json!({ "error": "That name isn't free" })));
+        assert_eq!((free(Some("bob")).await, free(None).await, free(None).await), (403, 204, 404));
+
+        // Someone takes the name: restoring under it is a conflict, under another name it works,
+        // with the same password and the new name as the user.
         let (s, other) = e.call_as("bob", reqwest::Method::POST, "/v1/search/clusters", Some(json!({"name": "keep"}))).await;
         assert_eq!(s, 200, "{other}");
         let (s, v) = e.call_as("ann", reqwest::Method::POST, &format!("/v1/search/clusters/{id}/restore"), None).await;
@@ -7113,6 +7133,68 @@ async fn deleted_clusters_are_kept_for_their_window() {
         let (bu, bp) = creds(&other);
         let (s, v) = e.es(&bu, &bp, reqwest::Method::GET, "/_mapping", None).await;
         assert_eq!((s, index_names(&v)), (200, Vec::<String>::new()));
+    }
+
+    // A project's cluster's name is the project's to take again, at once and whoever of it asks;
+    // not another project's, nor its maker's outside it. A branch's name is its parent's project's,
+    // and a cluster restored under another name leaves its old one held.
+    {
+        let make = |who: &'static str, project: Option<&'static str>, body: Value| {
+            let mut req = e.http.post(format!("{}/v1/search/clusters", e.api)).header("x-test-as", who).json(&body);
+            if let Some(p) = project {
+                req = req.header("x-test-project", p);
+            }
+            async move {
+                let r = req.send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap())
+            }
+        };
+        // What rolld does once a cluster made in a project has its home there.
+        let home = |v: &Value| {
+            let id = v["id"].as_str().unwrap().to_string();
+            e.control.store.disown(&id).unwrap();
+            e.control.store.set_project(&id, Some("prj_a")).unwrap();
+            id
+        };
+        let delete = |id: String| {
+            let e = &e;
+            async move { assert_eq!(e.call(reqwest::Method::DELETE, &format!("/v1/search/clusters/{id}"), None).await.0, 200) }
+        };
+        let named = |n: &str| json!({ "name": n });
+        let (s, v) = make("ann", Some("prj_a"), named("shared")).await;
+        assert_eq!(s, 200, "{v}");
+        let first = home(&v);
+        let branch = e.post(&format!("/v1/search/clusters/{first}/branches"), named("shared-b")).await["id"].as_str().unwrap().to_string();
+        delete(branch).await;
+        delete(first.clone()).await;
+        for (who, project, name) in [("bob", Some("prj_b"), "shared"), ("bob", None, "shared"), ("ann", None, "shared"), ("bob", Some("prj_b"), "shared-b")] {
+            assert_eq!(make(who, project, named(name)).await, (409, json!({ "error": "That name isn't free" })), "{who} in {project:?}: {name}");
+        }
+        let (s, v) = make("bob", Some("prj_a"), named("shared-b")).await;
+        assert_eq!(s, 200, "{v}");
+        delete(home(&v)).await;
+
+        let restored = e.post(&format!("/v1/search/clusters/{first}/restore"), named("shared-2")).await;
+        assert_eq!(restored["name"], "shared-2");
+        assert_eq!(make("bob", Some("prj_b"), named("shared")).await.0, 409, "its old address");
+        let (s, v) = make("bob", Some("prj_a"), named("shared")).await;
+        assert_eq!(s, 200, "{v}");
+        // One restored under its own name frees nothing and holds nothing: it's live.
+        let second = home(&v);
+        delete(second.clone()).await;
+        assert_eq!(e.post(&format!("/v1/search/clusters/{second}/restore"), json!({})).await["name"], "shared");
+        assert_eq!(e.call(reqwest::Method::DELETE, "/v1/search/held-names/shared", None).await.0, 404);
+
+        // One whose home isn't in the catalog yet: the name of the operator's branch of it is the
+        // operator's to take again, as a preview does that makes its branch anew.
+        let unsaid = e.post("/v1/search/clusters", named("unsaid")).await["id"].as_str().unwrap().to_string();
+        let its = unsaid.clone();
+        e.control.set_home_of(Box::new(move |id| Ok((id == its).then(|| "prj_a".to_string()))));
+        let branches = format!("/v1/search/clusters/{unsaid}/branches");
+        delete(e.post(&branches, named("unsaid-b")).await["id"].as_str().unwrap().to_string()).await;
+        assert_eq!(e.post(&branches, named("unsaid-b")).await["name"], "unsaid-b");
+        // The three still deleted go now, so what's purged below is counted alone.
+        assert_eq!(e.control.purge_deleted(search_control::control::now() + 8 * 86_400).await.unwrap(), 3);
     }
 
     // A link removed while its cluster is deleted stays removed after a restore: roll secrets'

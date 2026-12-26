@@ -92,7 +92,7 @@ func searchWriteError(d *diag.Diagnostics, what, name string, err error) {
 	case ok && e.status == http.StatusConflict && strings.Contains(e.message, "a person may have"):
 		d.AddError("past your roll search cap", e.message)
 	case ok && e.status == http.StatusConflict:
-		d.AddAttributeError(path.Root("name"), "search cluster "+name+" can't be made", e.message+". A deleted cluster frees its name at once; `roll search clusters restore` brings one back under another name.")
+		d.AddAttributeError(path.Root("name"), "search cluster "+name+" can't be made", e.message+". A deleted cluster's name is held for whoever had it for 90 days; `roll search clusters restore` brings one back, under another name with `--name`.")
 	default:
 		d.AddError(what, err.Error())
 	}

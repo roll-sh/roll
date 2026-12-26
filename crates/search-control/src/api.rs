@@ -69,6 +69,7 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/search", get(info))
         .route("/v1/search/clusters", get(list).post(create))
         .route("/v1/search/usage", get(usage_across))
+        .route("/v1/search/held-names/{name}", axum::routing::delete(free_name))
         .route("/v1/search/clusters/{id}", get(show).patch(update).delete(remove))
         .route("/v1/search/clusters/{id}/branches", get(branches).post(branch))
         .route("/v1/search/clusters/{id}/password", post(rotate))
@@ -361,13 +362,15 @@ fn filtered(via: &crate::audit::Via, d: &SearchCluster) -> ControlError {
 /// A branch of `parent` with these options: a copy of its data, so its IP allowlist is the
 /// parent's unless the caller may change the parent's (`admin` there, as `PATCH` needs). One
 /// that differs (wider, narrower, or none) from somebody who may only write is refused with the
-/// 403 the gate gives such a `PATCH`.
-async fn branch_allowlist(caller: &Caller, ext: &Extensions, parent: &SearchCluster, o: &ClusterOptions) -> Result<(), ControlError> {
+/// 403 the gate gives such a `PATCH`; the parent's own, given by them, counts as none given, so
+/// one narrowed while the branch is copied is narrowed on the branch too.
+async fn branch_allowlist(caller: &Caller, ext: &Extensions, parent: &SearchCluster, o: &mut ClusterOptions) -> Result<(), ControlError> {
     let Some(given) = o.ip_allowlist.clone() else { return Ok(()) };
-    if cidrs(&crate::control::ip_rules(given)?) == cidrs(&parent.ip_allowlist) {
-        return Ok(());
-    }
+    let same = cidrs(&crate::control::ip_rules(given)?) == cidrs(&parent.ip_allowlist);
     if may_admin(caller, ext, parent).await {
+        Ok(())
+    } else if same {
+        o.ip_allowlist = None;
         Ok(())
     } else {
         Err(ControlError::Forbidden(format!(
@@ -667,7 +670,7 @@ struct CreateReq {
 }
 
 async fn create(State(c): State<AppState>, caller: Caller, method: Method, headers: HeaderMap, ext: Extensions, body: bytes::Bytes) -> Result<Response, ControlError> {
-    let r: CreateReq = serde_json::from_slice(&body).map_err(|e| ControlError::Invalid(format!("invalid request: {e}")))?;
+    let mut r: CreateReq = serde_json::from_slice(&body).map_err(|e| ControlError::Invalid(format!("invalid request: {e}")))?;
     // A person's cluster is theirs as it's made. Made in a workspace project (`X-Roll-Project`),
     // the gate then makes the project its home, which hands it to the project (rolld's
     // `on_homed`: no owner, its maker counted for caps); were that to fail, it stays theirs,
@@ -685,7 +688,7 @@ async fn create(State(c): State<AppState>, caller: Caller, method: Method, heade
                 crate::audit::record(&c, &via, crate::audit::Kept::Live(&parent), finished).await;
                 return Err(filtered(&via, &parent));
             }
-            branch_allowlist(&caller, &ext, &parent, &r.opts).await?;
+            branch_allowlist(&caller, &ext, &parent, &mut r.opts).await?;
             // A branch goes only in its parent's project (rolld puts it there): a project the
             // request names (the gate puts a create there too) must be that one, or another
             // project's members would reach a copy of this one's data.
@@ -715,12 +718,27 @@ async fn create(State(c): State<AppState>, caller: Caller, method: Method, heade
         }
         None if r.at.is_some() => return Err(ControlError::Invalid("at needs a parent".into())),
         None => {
-            let d = c.create(&r.name, r.opts, caller.user(), caller.caps(&c)).await?;
+            // The project the gate decided it by; the operator's request may name any.
+            let project = match ext.get::<roll_auth::InProject>() {
+                Some(roll_auth::InProject(p)) => Some(p.as_str()),
+                None => headers.get("x-roll-project").filter(|_| caller.is_all()).and_then(|v| v.to_str().ok()),
+            };
+            let d = c.create_in(&r.name, r.opts, caller.user(), project, caller.caps(&c)).await?;
             made(&c, &ext, "/v1/search/clusters", &d, None, false).await;
             d
         }
     };
     Ok(Json(view(&c, &caller, d, true).await?).into_response())
+}
+
+/// `DELETE /v1/search/held-names/{name}`: a deleted cluster's name let go before its time. The
+/// operator's: whoever takes it next gets what's still sent to it.
+async fn free_name(State(c): State<AppState>, caller: Caller, Path(name): Path<String>) -> Result<StatusCode, ControlError> {
+    if !caller.is_all() {
+        return Err(ControlError::Forbidden("letting a deleted cluster's name go is the operator's".into()));
+    }
+    c.free_name(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn show(State(c): State<AppState>, caller: Caller, Path(id): Path<String>) -> ApiResult<ClusterView> {
@@ -787,10 +805,10 @@ struct BranchReq {
 }
 
 async fn branch(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, method: Method, headers: HeaderMap, ext: Extensions, body: bytes::Bytes) -> Result<Response, ControlError> {
-    let r: BranchReq = serde_json::from_slice(&body).map_err(|e| ControlError::Invalid(format!("invalid request: {e}")))?;
+    let mut r: BranchReq = serde_json::from_slice(&body).map_err(|e| ControlError::Invalid(format!("invalid request: {e}")))?;
     let parent = c.get(&id).await?;
     // The parent's IP allowlist already admitted the caller (`audited`).
-    branch_allowlist(&caller, &ext, &parent, &r.opts).await?;
+    branch_allowlist(&caller, &ext, &parent, &mut r.opts).await?;
     if let Some(resp) = forward(&c, &parent.name, method, &format!("/v1/search/clusters/{id}/branches"), &headers, body.clone()).await {
         return Ok(resp);
     }
