@@ -5852,6 +5852,9 @@ pub use amkeep::GistView;
 /// shared, or when the table is big enough for the model to hold more memory than rebuilding it
 /// costs (about 100 bytes a row: past a million rows it isn't kept).
 fn gist_model_shared(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<GistModel> {
+    if !gist_can_be_modelled(t, bix, indexes, ctx)? {
+        return Ok(Arc::new(None));
+    }
     if let Some(m) = amkeep::gist(t, bix, indexes, ctx)? {
         return Ok(m);
     }
@@ -5931,6 +5934,9 @@ pub fn gist_model_of(t: &Arc<Table>, index: u32, ctx: &ExecCtx) -> Result<Option
     let Some(bix) = indexes.iter().find(|b| b.index.oid == index) else {
         return Ok(None);
     };
+    if !gist_can_be_modelled(t, bix, &indexes, ctx)? {
+        return Ok(None);
+    }
     let view = match amkeep::gist_view(t, bix, &indexes, ctx)? {
         Some(v) => v,
         None => GistView::of(amkeep::gist_model(gist_model(t, bix, &indexes, ctx)?)),
@@ -6036,6 +6042,28 @@ struct Follows {
     exact: bool,
 }
 
+/// Whether GiST index `bix` has a page model at all, by what it indexes: one column, a point
+/// (Some(None)), or a range with its subtype's size and subtype_diff divisor.
+fn gist_modelled(bix: &BoundIndex) -> Option<Option<(u8, f64)>> {
+    let [key] = &bix.keys[..] else { return None };
+    match key.ty() {
+        DataType::Point => Some(None),
+        DataType::Range(rt) => match rt.oid {
+            3904 | 3912 => Some(Some((4, 1.0))),
+            3926 => Some(Some((8, 1.0))),
+            3908 | 3910 => Some(Some((8, 1e6))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether there can be a model of GiST index `bix` for this reader, told without reading a row (every
+/// plan asks): what it indexes has one, its values can be computed, and the table is modelled.
+fn gist_can_be_modelled(t: &Arc<Table>, bix: &BoundIndex, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
+    Ok(gist_modelled(bix).is_some() && (crate::session::maintain::columns_only(bix) || super::derive::keys_of(t, bix, ctx).is_some()) && ensure(t, indexes, ctx)?)
+}
+
 /// `gist_model` of the rows `raw` gives (data key, stored row), asked for when it can be made.
 fn gist_model_from(
     t: &Arc<Table>,
@@ -6046,20 +6074,7 @@ fn gist_model_from(
 ) -> Result<(Option<(crate::catalog::gistsim::Gist, Vec<Vec<u8>>)>, Follows)> {
     use crate::catalog::gistsim::{GBox, Key, RKey, sorted_build_rows};
     use crate::types::geo::Geo;
-    if bix.keys.len() != 1 {
-        return Ok((None, Follows::default()));
-    }
-    // The range subtype's size and subtype_diff divisor.
-    let range = match bix.keys[0].ty() {
-        DataType::Point => None,
-        DataType::Range(rt) => match rt.oid {
-            3904 | 3912 => Some((4u8, 1.0)),
-            3926 => Some((8, 1.0)),
-            3908 | 3910 => Some((8, 1e6)),
-            _ => return Ok((None, Follows::default())),
-        },
-        _ => return Ok((None, Follows::default())),
-    };
+    let Some(range) = gist_modelled(bix) else { return Ok((None, Follows::default())) };
     if !ensure(t, indexes, ctx)? {
         return Ok((None, Follows::default()));
     }
@@ -6097,7 +6112,11 @@ fn gist_model_from(
             Some(_) => return None,
         })
     };
-    let Some(made) = super::derive::values_of(t, bix, &raw, ctx, of)? else { return Ok((None, Follows::default())) };
+    let Some(made) = super::derive::values_of(t, bix, &raw, ctx, of)? else {
+        // (A value without a key: none, and that is kept too.)
+        let history = ctx.sess.db.relfiles.of(t.oid).read().gist_logs.get(&bix.index.oid).map_or(0, |l| l.number());
+        return Ok((None, Follows { history, exact: true, ..Default::default() }));
+    };
     // (TID, data key, key, the TID index entries name: its HOT chain's root.)
     let mut rows: Vec<((u32, u16), Vec<u8>, Option<Key>, Tid)> = Vec::new();
     let mut exact = true;
