@@ -4714,8 +4714,14 @@ impl Binder<'_, '_> {
                     Ok(super::Coll::Implicit(n) | super::Coll::Explicit(n, _))
                         if !self.deparse =>
                     {
-                        crate::types::collation::apply(&res.def, &n, &self.cat, None)
-                            .unwrap_or(res.def)
+                        // (An array of bpchar values as `collated` compares one.)
+                        match matches!(c.ty, DataType::Array(_)) && c.ty.own_order() {
+                            true => {
+                                let k = crate::types::collation::by_name(&self.cat, &n);
+                                Arc::new(func::FuncDef { coll: k.and_then(|k| crate::types::collation::for_strings(k, &c.ty)), ..(*res.def).clone() })
+                            }
+                            false => crate::types::collation::apply(&res.def, &n, &self.cat, None).unwrap_or(res.def),
+                        }
                     }
                     // Conflicting implicit collations leave the comparison none: it
                     // fails when it runs, hashing the subquery's rows when the

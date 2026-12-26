@@ -7240,7 +7240,7 @@ impl Planner<'_, '_> {
             return None;
         }
         let name = crate::sql::binder::optimize::output_collation(x, j)?;
-        let c = crate::types::collation::by_name(&self.cat, &name).filter(|c| !c.bytewise())?;
+        let c = crate::exec::agg::string_order(&self.cat, Some(&name), ty)?;
         let lt = crate::sql::func::resolve_binop("<", ty, ty).ok()?.def;
         Some(Arc::new(crate::sql::func::FuncDef { coll: Some(c), ..(*lt).clone() }))
     }
@@ -8656,6 +8656,9 @@ pub(super) fn key_order(k: &SortKey) -> Option<(u32, u32)> {
     let c = u.coll.as_deref().filter(|_| u.name == "<")?;
     match crate::catalog::partition::comparator_fn(c) {
         Some(f) => Some((f, 0)),
+        // (A bpchar's leaves out the trailing spaces by its collation, `blank_trimmed`, its index's
+        // keys by themselves: `KeyColl::bpchar`.)
+        None if matches!(k.expr.ty(), DataType::Bpchar(_)) => Some((0, c.order_oid().unwrap_or(0))),
         None if !c.bytewise() || !c.deterministic => Some((0, c.oid)),
         None => None,
     }

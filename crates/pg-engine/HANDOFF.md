@@ -49942,3 +49942,9 @@ ordered by cost alone: what the user wrote ran before a policy that costs more, 
 - Checked builds: `check_security_order` at every scan opened under row security: levels ascend but for leakproof conditions, and an index's or bitmap's conditions are of the lowest level or leakproof. XX000 if not.
 - Golden `a368_security_levels`. Random queries, area `leaks`: joins of a table under a policy with itself on its key.
 - OPEN, not a leak: a policy that reads no column is a One-Time Filter above the scan here, in the scan's Filter on 18.6.
+**A bpchar's trailing spaces as a key** (a370-11, 2026-12-26). `agg::string_order` gave aggregates' DISTINCT, a window's PARTITION BY and the sorts below
+them the bare collation of a bpchar, and they compare by it alone: 'a' and 'a  ' were two under an ICU or a nondeterministic collation. It gives
+`Collation::blank_trimmed` now; hash keys (`KeyNorm::Bpchar`) leave the spaces out themselves and ask `Collation::exact`. IN (SELECT ..) over a bpchar[] and mode()
+had faults of their own. Golden `a370_bpchar_keys`: 23 queries over 7 kinds of key. DISTINCT aggregates compared every value with every one before where equality isn't the bytes' (char(n), bpchar, a nondeterministic collation, arrays and composites of them): 33 s for
+20,000 values; `Distinct` keeps a set of grouping keys now. A comparison's collation and an index key's have different oids for a bpchar: ask `Collation::order_oid` (`paths::key_order`).
+Open: `costs::eq_const_coll` compares a most common value with its spaces (an estimate only); no merge join on a bpchar under an ICU collation (18.6 has one; with hash joins off ours loops).
