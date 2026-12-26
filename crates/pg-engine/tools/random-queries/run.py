@@ -8,6 +8,7 @@ to <out.jsonl> with everything to repeat it, in a bucket:
   error    one side fails, or with another SQLSTATE                 crash    connection lost
   repr     the same up to equal values' spelling                    vague    18.6 itself varies by plan
   slow     the engine passes 2.5 s where 18.6 answers
+  pg-wrong 18.6 gives the engine's rows once its unique keys are gone (NO_KEYS): 18.6's fault
 18.6 crashes too, now and then, and drops every connection: the query is counted (`pg-gone`) and the shard goes on; the
 server's log names the statement. A server that doesn't come back within 30 s ends the shard (`dead`).
 """
@@ -27,6 +28,23 @@ PGSETS = ["SET enable_self_join_elimination = off", "SET enable_hashjoin = off; 
 # and passed that had one). This share of them isn't asked of the engine; the seeds, and what comes of them, stay as they were. (The rest
 # is: a condition lost, a wrong NOT IN or anti join shows as rows where there should be none. An error of 18.6 always is.)
 EMPTY = .82
+
+
+# Without its unique keys 18.6 can't take a LEFT JOIN for one that adds nothing and remove it. 18.6 loses a WHERE clause there
+# (`FROM (p LEFT JOIN t ON t.id = p.id) LEFT JOIN (SELECT 2 x) s ON true WHERE s.x = p.x` returns every row of p; 18.7 is right).
+NO_KEYS = """DO $x$ DECLARE c record; BEGIN
+FOR c IN SELECT conrelid::regclass t, conname n FROM pg_constraint WHERE contype IN ('p', 'u') AND conparentid = 0 AND connamespace = 'public'::regnamespace LOOP
+EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I CASCADE', c.t, c.n); END LOOP;
+FOR c IN SELECT i.oid::regclass n FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid WHERE x.indisunique AND i.relnamespace = 'public'::regnamespace AND NOT i.relispartition LOOP
+EXECUTE format('DROP INDEX %s CASCADE', c.n); END LOOP; END $x$"""
+
+
+def without_keys(c, q, which):
+    """18.6's answer to `q` with no unique key in the database; an error where the query needs one."""
+    o = ask(c, f"BEGIN; {NO_KEYS}; {q.render(which)}" + (f"; {q.dml}" if q.dml else "") + "; ROLLBACK", "RESET ALL")
+    if o[0]:
+        c.simple("ROLLBACK")
+    return o
 
 
 def norm(v):
@@ -276,6 +294,11 @@ def turns(kind, port, area, seed, end, per, n, tags, out):
                                 if o[0] != "57014" and judge(want[which], o, q.ordered) not in (None, "repr"):
                                     b = "vague"
                                     break
+                            # Or without its unique keys, and then the engine's: its own fault, shown.
+                            if b in ("rows", "order"):
+                                o = without_keys(pg.c, q, which)
+                                if not o[0] and judge(o, got, q.ordered) in (None, "repr"):
+                                    b = "pg-wrong"
                             pg.c.simple("RESET ALL")
                         except Gone:
                             n["pg-gone"] += 1

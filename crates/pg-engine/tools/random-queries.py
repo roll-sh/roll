@@ -133,7 +133,7 @@ def report(opts, counts, found, broken):
         with open(opts["--keep"], "w") as f:
             f.writelines(json.dumps(x) + "\n" for x in found)
     wrong = [x for x in found if x["bucket"] in ("rows", "order", "crash", "ddl") or x["bucket"] == "error" and x["got"][0] == "XX000"]
-    also = [x for x in found if x not in wrong and x["bucket"] in ("error", "slow")]
+    also = [x for x in found if x not in wrong and x["bucket"] in ("error", "slow", "pg-wrong")]
     print(f"seed {opts['--seed']}: {counts['queries']} queries, {counts['with-rows']} with rows, {counts['runs']} runs, {counts['slow']} slow, {len(wrong)} different", flush=True)
     for x, what in [(x, "") for x in wrong] + [(x, "also ") for x in also]:
         print(f"-- {what}{x['bucket']} {x['area']}-{x['seed']} query {x.get('i')} ({x.get('mode')})\n{x.get('settings', '')};\n{x['sql']};" + (f"\n{x['dml']};" if x.get("dml") else ""))
