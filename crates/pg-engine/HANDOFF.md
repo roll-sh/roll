@@ -50728,7 +50728,10 @@ triggers, rules, schemas. What isn't known to be harmless is not on the list. A 
 their indexes and statistics (`session::plandeps::Reads`, by pointer), and stays if all are as they were: a prepared
 statement's (`Prepared::bound`), a text's sent again (`ParamEntry`) and a simple query's template (`Kept`). Debug
 builds bind it again each time and compare. OPEN, planned again after any DDL as before:
-PL/pgSQL's plans, statements that write to a partitioned table (`PartRouting::over`) or call an SQL function (its body's own `Perms::over`).
+PL/pgSQL's plans, statements that write to a partitioned table (`PartRouting::over`) or have an SQL function's body in them, wherever the call stands
+(`planepoch::note_sql_body`: a default, a trigger's WHEN, an operator, a cast, an aggregate, a policy), and whose regclass constant names nothing yet.
+A body's own plan is run only over the very catalog it was bound over (`Perms::current`): a higher version may be of DDL that was undone. A sequence read as
+a table is read when the statement runs (`seq_column`), not when it is bound.
 Different from 18.6 on purpose: a prepared statement looks its names up again after any DDL. 18.6 keeps what they
 meant until something of the plan is invalidated, so a table, view, sequence, function or type made later in a schema earlier in
 the search_path is found by ours and not by 18.6 (12 of 19 cases, among them a session's second temporary table that takes a
