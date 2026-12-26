@@ -13654,6 +13654,7 @@ impl Builder<'_, '_> {
             Expr::Call(d, args, ty) if args.len() == 2 && matches!(args[0], Expr::Cast(..) | Expr::Collate(..)) => {
                 Expr::Call(d.clone(), vec![strip(&args[0]), args[1].clone()], ty.clone())
             }
+            Expr::ArrayOp { left, right, op, all } => Expr::ArrayOp { left: Box::new(strip(left)), right: right.clone(), op: op.clone(), all: *all },
             e => e.clone(),
         };
         self.show(&e, names, Cx::Scan)

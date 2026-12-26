@@ -50417,3 +50417,7 @@ its length statistics are made without one, as for a type that has none. Golden 
 - A key's values in a DETAIL are written by the operator class's input type, as BuildIndexValueDescription does: a regclass as its number, a cidr as an inet (`dml::shown_key_type`). Golden `a370_key_details`.
 - SET CONSTRAINTS runs in functions, DO blocks and procedures (it was "not supported yet"). Golden `a370_set_constraints`.
 Open: an index by oid_ops on an integer column (18.6 takes it: int4 is binary coercible to oid). At COMMIT ours fires the deferred triggers, then checks the deferred keys; 18.6 goes row by row, seen by a trigger's NOTICE before the error only.
+**Plans and a right** (a370-19, 2026-12-27). `PathKey::matches` looks past a string's relabeling (`unlabeled`: varchar as text, char(n) as bpchar): min, max and ORDER BY v::text of a varchar(n) or char(n) column under an ICU collation read its index.
+An inlined SQL function whose parameters are partly constants has its constant parts evaluated and its CASE arms left out (`fold_inlined`). REFRESH .. CONCURRENTLY asks SELECT of the view's owner. Goldens `a370_relabeled_keys`, `a370_inlined_constants`.
+JSON and XML walk an array by `ArrayValue::elem_as` as well (json.rs had a copy of the rule for composites only): `a370_range_json`. A written `v::text` of a varchar column is the column to an index condition too (`key_operand`).
+Open, plan text only: an index condition on another table's varchar column prints `d = b.d`, 18.6 `(d)::text = (b.d)::text`.
