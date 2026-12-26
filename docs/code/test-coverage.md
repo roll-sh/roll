@@ -2305,8 +2305,9 @@ when a test in `roll-access/tests`, `roll-mcp/tests` or `rolld/tests/auth.rs` is
 path, and `every_test_the_map_names_exists` when a name here isn't a test. Routes have no row each:
 `rolld/tests/auth.rs::every_control_plane_route_needs_the_operator_token` already fails a route with no
 catalogue row, and roll-mcp's `tools_map_onto_classified_routes` one with no tool and no reason.
-Every `roll-access/tests` file runs on SQLite, and again on Postgres 18 in `pnpm test:code --docker`
-(`ROLL_CODE_TEST_DATABASE`; alone: `ROLL_CODE_TEST_DATABASE=postgres://… cargo test -p roll-access`).
+Every `roll-access/tests` and `roll-mcp/tests` file runs on SQLite, and again on Postgres 18 in
+`pnpm test:code --docker` (`ROLL_CODE_TEST_DATABASE`; alone: `ROLL_CODE_TEST_DATABASE=postgres://… cargo
+test -p roll-access -p roll-mcp`), roll apps' own store in `gateway.rs` excepted: it stays on SQLite.
 
 | Flow | Tests |
 | --- | --- |
