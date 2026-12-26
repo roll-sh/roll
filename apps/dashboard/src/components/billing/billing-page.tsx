@@ -6,7 +6,7 @@ import { useSession } from "@/lib/accounts-session";
 import { useSigninHref } from "@/lib/signin-href";
 import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type CheckoutPlan, type Plan, type PlansAndPrices, type Statement } from "@/lib/billing-api";
 import { refreshBilling } from "@/lib/billing-summary";
-import { graceLeft, hasStatement, INTERNAL_WHY, isInternal, monthsBefore, planLabel, planRows } from "@/lib/billing-view";
+import { ciMinutes, graceLeft, hasStatement, INTERNAL_WHY, isInternal, monthsBefore, planLabel, planRows } from "@/lib/billing-view";
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { ApiError } from "@/lib/roll-api";
 import { useAction } from "../code/shared";
@@ -262,6 +262,10 @@ function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | und
         </p>
         {limits.length > 0 && (
           <dl className="mt-3 space-y-1.5 border-t border-line pt-3 text-[12.5px]">
+            <div className="flex justify-between gap-3">
+              <dt className="text-muted">{summary.ci.free_minutes > 0 ? "Free CI minutes used" : "CI minutes used"}</dt>
+              <dd className="font-mono text-[12px] tabular-nums">{ciMinutes(summary)}</dd>
+            </div>
             {limits.map((r) => (
               <div key={r.label} className="flex justify-between gap-3">
                 <dt className="text-muted">{r.label}</dt>

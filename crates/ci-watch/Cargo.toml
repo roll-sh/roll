@@ -1,0 +1,11 @@
+[package]
+name = "ci-watch"
+description = "roll CI: the watcher that records which files a check read, and its report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# `watch/main.rs` is the watcher: build.rs compiles it for Linux and embeds it.
+build = "build.rs"
+
+[dependencies]

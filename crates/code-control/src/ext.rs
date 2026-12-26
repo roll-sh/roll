@@ -106,12 +106,14 @@ pub struct Timings {
 
 /// What an hour of a run's size costs its provider (nano-dollars, [`crate::pricing`]) and how the
 /// provider counts time: Fargate by the second, a minute at least; an operator's own node by the
-/// millisecond.
+/// millisecond. That's roll's side; the owner pays the list price for the time itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Billing {
     pub hourly_cost: i64,
     pub step: std::time::Duration,
     pub minimum: std::time::Duration,
+    /// The size roll charges for, in thousandths of a vCPU (`roll_billing::ci::billed_millicpus`).
+    pub millicpus: i64,
 }
 
 impl Billing {
@@ -144,6 +146,8 @@ pub struct Ran {
     pub end: Option<JobEnd>,
     /// The owner's own runner it ran on (docs/code/ci-runners.md); `None`: roll's own.
     pub runner: Option<RanOn>,
+    /// What it used of its workspace, when it passed and was watched (docs/code/proofs.md).
+    pub used: Option<ci_watch::Report>,
 }
 
 /// A customer's runner a run went to: its id (what passes are kept under) and its name.
@@ -185,6 +189,9 @@ pub enum Cause {
     /// What the check's own table asks for can't run ([`About`] says which part). Retrying won't
     /// help.
     Spec,
+    /// The owner's plan: its free minutes are used up, or its spend cap is reached
+    /// ([`crate::ci::bill::Refused`]). Nothing ran, and nobody's code is to blame.
+    Plan,
 }
 
 /// The part of a check's `roll.toml` table a [`Cause::Spec`] failure is about.
@@ -203,14 +210,14 @@ pub enum About {
 
 impl From<Check> for Ran {
     fn from(check: Check) -> Ran {
-        Ran { check, timings: None, outcome: RunOutcome::Ran, warmth: None, end: None, runner: None }
+        Ran { check, timings: None, outcome: RunOutcome::Ran, warmth: None, end: None, runner: None, used: None }
     }
 }
 
 impl Ran {
     /// A failure because the check couldn't run.
     pub fn couldnt_run(check: Check, cause: Cause, about: Option<About>) -> Ran {
-        Ran { check, timings: None, outcome: RunOutcome::CouldntRun { cause, about }, warmth: None, end: None, runner: None }
+        Ran { check, timings: None, outcome: RunOutcome::CouldntRun { cause, about }, warmth: None, end: None, runner: None, used: None }
     }
 }
 

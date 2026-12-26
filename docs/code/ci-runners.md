@@ -189,6 +189,13 @@ A runner is untrusted by roll: roll checks every claim it makes against its own 
 - A runner's passes are kept apart from roll's (`ci_runner_results`, `ci_runner_main`), never in
   what a node of an older release reads as roll's own: a cluster can be upgraded node by node
   with runners enabled.
+- **What its watcher says.** The runner follows which files a check uses, as roll's own runner does
+  ([proofs.md](proofs.md)), and sends the list. So its checks are "still valid" too, by the same
+  rules, for runs that would go to that same runner and no other. The list is the machine's word:
+  roll reads it as untrusted data and never lets it speak for a run somewhere else. One check in 50
+  runs anyway to test it, on your machine and free as every run there is. `roll ci runner up
+  --no-watch` turns following off on a machine whose kernel or security policy doesn't allow it;
+  its checks then go by `paths`.
 - **Disabling the runner for a repository, or revoking it, voids its passes there** in the same
   transaction: nothing reuses them afterwards.
 - **Its warm state stays its own.** Nothing a runner produced is ever sent to roll's own runners
@@ -265,16 +272,14 @@ A runner can make roll do only so much, whatever it sends: past a limit roll ans
 
 ## What's not here yet
 
-- **Warm state on the runner.** P1 runs each job over a fresh copy of its tree (as roll's own
-  runner does for a fork's change): the pool's blessed state (ci.md) reads the store directly, so
-  running it on a runner needs roll to send layers and deltas (ci-agent.md, "The tree, layers and
-  the grant"; phase H3 of section 7, shared with hosted runners). A runner's Docker still keeps
-  its pulled images.
+- **Build output kept between runs.** A runner shares one copy of a push's tree among its jobs,
+  fetches only what the next push changed, and keeps the newest two for ten minutes
+  (`crates/ci-runner/src/trees.rs`); its Docker keeps the images it pulled. The pool's blessed
+  state (ci.md) isn't sent to a runner yet, as it reads the store directly.
 - **Device login** (`roll ci runner login` with a code to confirm in the dashboard, as `roll agent
   login` does): today a manager registers the runner and hands its token over.
 - **A leaked runner token** isn't revoked on sight yet (roll-access's `revoke_leaked` for
   `rlci_`); revoke it with `roll ci runner revoke`.
-- Hosted runners: the same runner on roll's own machines, one `vm` machine per key, asleep
-  between jobs (ci-agent.md, [section 7](ci-agent.md#7-hosted-checks-on-rolls-machines-revision-3),
-  phases H0–H6; this replaces the agent37 plan of its P2). The namespace-per-job mode (P3) is
-  optional and later.
+- The namespace-per-job mode (P3) is optional and later.
+
+Machines roll runs for you are in [ci-hosted.md](ci-hosted.md).

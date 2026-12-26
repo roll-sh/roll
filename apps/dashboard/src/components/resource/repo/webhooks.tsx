@@ -23,6 +23,7 @@ const told: Record<WebhookEvent, string> = {
   review: "A review was given",
   thread: "A review comment was made or resolved",
   check: "A check started or ended",
+  green: "Everything passed on the main branch",
   queue: "The queue moved",
   work: "An issue was opened or closed",
   preview: "A preview started, slept or failed",

@@ -22,7 +22,7 @@ use serde_json::Value;
 
 /// Delivery targets for hosts: `hs_<repo id>` (three characters, like GitHub's `gh_`).
 pub(crate) const PREFIX: &str = "hs_";
-const KINDS: [&str; 6] = ["change", "work", "check", "preview", "review", "thread"];
+const KINDS: [&str; 5] = ["change", "work", "preview", "review", "thread"];
 
 pub(crate) fn target(repo_id: &str) -> String {
     format!("{PREFIX}{repo_id}")
@@ -80,8 +80,26 @@ pub(crate) fn listens(c: &Conn<'_>, repo_id: &str, kind: &str) -> code_sql::Resu
     if !KINDS.contains(&kind) {
         return Ok(false);
     }
+    Ok(connected(c, repo_id)?.is_some())
+}
+
+/// The repo's host, while it's connected.
+fn connected(c: &Conn<'_>, repo_id: &str) -> code_sql::Result<Option<super::Remote>> {
     let raw: Option<Option<String>> = c.query_row("SELECT remote FROM repos WHERE id = ?", [repo_id], |r| r.get(0)).optional()?;
-    Ok(raw.flatten().and_then(|s| serde_json::from_str::<super::Remote>(&s).ok()).is_some_and(|rm| rm.connected))
+    Ok(raw.flatten().and_then(|s| serde_json::from_str::<super::Remote>(&s).ok()).filter(|rm| rm.connected))
+}
+
+/// Inside the write that records checks of `change` (each its source and name): a commit status
+/// each, where the host has them.
+pub(crate) fn queue_checks<'a>(c: &Conn<'_>, repo_id: &str, change: &str, checks: impl IntoIterator<Item = (&'a str, &'a str)>) -> code_sql::Result<()> {
+    let Some(remote) = connected(c, repo_id)?.filter(|rm| code_forge::features(rm.kind).statuses) else { return Ok(()) };
+    if !from_host(c, change)? {
+        return Ok(());
+    }
+    for (_, name) in checks.into_iter().filter(|(source, _)| *source != remote.kind.as_str()) {
+        queue_job(c, repo_id, &Job::Status { change: change.into(), name: name.into() })?;
+    }
+    Ok(())
 }
 
 fn done(c: &Conn<'_>, key: &str) -> code_sql::Result<bool> {
@@ -105,7 +123,6 @@ fn from_host(c: &Conn<'_>, change: &str) -> code_sql::Result<bool> {
 pub(crate) fn queue(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value) -> code_sql::Result<usize> {
     let Some(remote) = remote_of(r).filter(|rm| rm.connected) else { return Ok(0) };
     let s = |v: &Value| v.as_str().map(str::to_string);
-    let features = code_forge::features(remote.kind);
     let job = match kind {
         "change" => match s(&data["id"]) {
             Some(id) if data["state"] == "landed" && !data["github_pr"].is_null() && !done(c, &format!("pr-landed:{id}"))? => Some(Job::ChangeLanded { change: id }),
@@ -137,10 +154,6 @@ pub(crate) fn queue(c: &Conn<'_>, r: &RepoRow, kind: &str, data: &Value) -> code
         },
         "preview" => match s(&data["change"]) {
             Some(change) if from_host(c, &change)? => Some(Job::Preview { change }),
-            _ => None,
-        },
-        "check" if features.statuses => match (s(&data["change"]), s(&data["check"]["name"])) {
-            (Some(change), Some(name)) if data["check"]["source"] != remote.kind.as_str() && from_host(c, &change)? => Some(Job::Status { change, name }),
             _ => None,
         },
         _ => None,

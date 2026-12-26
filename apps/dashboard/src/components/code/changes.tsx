@@ -1129,11 +1129,15 @@ function ChecksPart({
   return (
     <Part title="Checks" aside={<ChecksSummary checks={change.checks} />}>
       {rows.length === 0 && missing.length === 0 ? (
-        <p className="text-[12px] text-subtle">
-          {policy === "post_merge"
-            ? "Post-merge: checks run on main after landing."
-            : "No checks reported yet. roll.toml checks run automatically; external CI posts commit statuses."}
-        </p>
+        <>
+          <p className="text-[12px] text-subtle">
+            {policy === "post_merge"
+              ? "Post-merge: checks run on main after landing."
+              : "No checks reported yet. roll.toml checks run automatically; external CI posts commit statuses."}
+          </p>
+          {/* What roll can say without one: its risk, its preview against main's, a second look. */}
+          <ChangeChecks change={change} rows={rows} writer={writer} onChanged={onChanged} />
+        </>
       ) : (
         <div className="-my-1">
           <ChangeChecks change={change} rows={rows} required={required} gated={gated} writer={writer} onChanged={onChanged} />

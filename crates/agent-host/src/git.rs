@@ -322,6 +322,20 @@ pub(crate) async fn refresh_for_worktree(project: &agent_proto::Project, grant: 
     }
 }
 
+/// Where a new worktree starts while the default branch is broken: its last green commit `start`,
+/// unless the checkout has commits of its own or is at `start` or before it already (`None`: as
+/// ever, [`worktree_base`]).
+pub(crate) async fn green_base(dir: &Path, start: &str) -> anyhow::Result<Option<String>> {
+    let Some(base) = worktree_base(dir).await? else { return Ok(None) };
+    let start = match git(dir, &["rev-parse", "-q", "--verify"]).arg(format!("{start}^{{commit}}")).try_run().await? {
+        Some(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        None => return Ok(None),
+    };
+    let default = format!("refs/remotes/origin/{}", default_branch(dir, "origin").await?);
+    let within = async |a: &str, b: &str| anyhow::Ok(git(dir, &["merge-base", "--is-ancestor"]).arg(a).arg(b).try_run().await?.is_some());
+    Ok((base != start && within(&start, &base).await? && within(&base, &default).await?).then_some(start))
+}
+
 /// Where a new worktree starts: the checkout's HEAD, or its branch's upstream as last fetched
 /// when HEAD is only behind it (an ancestor with nothing of its own: auto-pull was refused over
 /// local changes). Branching from the stale HEAD made every first publish conflict.

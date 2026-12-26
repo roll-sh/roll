@@ -254,7 +254,10 @@ code-index = { path = "crates/code-index" }
 code-review = { path = "crates/code-review" }
 agent-proto = { path = "crates/agent-proto" }
 agent-host = { path = "crates/agent-host" }
+gh-scaleset = { path = "crates/gh-scaleset" }
+ci-cache = { path = "crates/ci-cache" }
 ci-runner = { path = "crates/ci-runner" }
+ci-watch = { path = "crates/ci-watch" }
 model-gateway = { path = "crates/model-gateway" }
 aes-gcm = "0.10"
 # Endpoint keys sealed to a daemon (agent-host `endpoints.rs`): X25519 and HKDF.

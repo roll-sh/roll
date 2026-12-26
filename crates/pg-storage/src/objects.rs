@@ -82,6 +82,18 @@ impl Objects {
         Self::open(config, true)
     }
 
+    /// Like [`Objects::new_durable`], over a bucket reached with a key of its own rather than this
+    /// server's.
+    pub fn with_key(config: &StorageConfig, key_id: &str, secret: &str) -> anyhow::Result<Self> {
+        let StorageConfig::S3 { bucket, region, endpoint, prefix } = config else { anyhow::bail!("only a bucket is reached with a key") };
+        let mut b = AmazonS3Builder::new().with_bucket_name(bucket).with_access_key_id(key_id).with_secret_access_key(secret).with_region(region.as_deref().unwrap_or("auto"));
+        if let Some(e) = endpoint {
+            b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
+        }
+        let store = Arc::new(PrefixStore::new(b.build()?, prefix.as_deref().unwrap_or_default()));
+        Ok(Self { store: store.clone(), signer: Some(store), description: format!("s3://{bucket}"), durable: true, local: false })
+    }
+
     /// Over an object store of the caller's own, whose writes are durable when they return (tests
     /// that hold a request up).
     pub fn over(store: Arc<dyn ObjectStore>, description: &str) -> Self {
@@ -130,8 +142,17 @@ impl Objects {
     /// A temporary GET capability for this key, with the same bucket prefix as reads.
     /// A local directory has no HTTP endpoint.
     pub async fn signed_get(&self, key: &str, ttl: std::time::Duration) -> anyhow::Result<Option<String>> {
+        self.signed(Method::GET, key, ttl).await
+    }
+
+    /// The same to put it, whole, in one request.
+    pub async fn signed_put(&self, key: &str, ttl: std::time::Duration) -> anyhow::Result<Option<String>> {
+        self.signed(Method::PUT, key, ttl).await
+    }
+
+    async fn signed(&self, method: Method, key: &str, ttl: std::time::Duration) -> anyhow::Result<Option<String>> {
         let Some(signer) = &self.signer else { return Ok(None) };
-        Ok(Some(signer.signed_url(Method::GET, &ObjPath::from(key), ttl).await?.into()))
+        Ok(Some(signer.signed_url(method, &ObjPath::from(key), ttl).await?.into()))
     }
 
     pub async fn put(&self, key: &str, data: Bytes) -> anyhow::Result<()> {

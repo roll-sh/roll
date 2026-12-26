@@ -62,6 +62,46 @@ pub struct MachinesConfig {
     /// `None`: `image` alone.
     pub image_from: Option<String>,
     pub timeout: Duration,
+    pub purpose: Purpose,
+}
+
+/// What a tenant's machines are for: each kind is told from the others by its own tag, and boots
+/// its own image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Purpose {
+    #[default]
+    Sandboxes,
+    /// roll CI's checks (`ci_runners::hosted`).
+    Checks,
+    /// GitHub Actions jobs (`ci_runners::actions`).
+    Actions,
+}
+
+impl Purpose {
+    /// The metadata key that carries roll's own id of a machine.
+    fn tag(self) -> &'static str {
+        match self {
+            Purpose::Sandboxes => "roll_sandbox",
+            Purpose::Checks => "roll_ci_machine",
+            Purpose::Actions => "roll_ci_actions",
+        }
+    }
+
+    fn pin_key(self) -> &'static str {
+        match self {
+            Purpose::Sandboxes => PIN_KEY,
+            Purpose::Checks => CI_PIN_KEY,
+            Purpose::Actions => ACTIONS_PIN_KEY,
+        }
+    }
+
+    /// Where its image has the home disk.
+    fn home(self) -> &'static str {
+        match self {
+            Purpose::Sandboxes | Purpose::Checks => HOME,
+            Purpose::Actions => "/home/runner",
+        }
+    }
 }
 
 impl MachinesConfig {
@@ -69,7 +109,7 @@ impl MachinesConfig {
     /// same bytes, whatever a tag points at later.
     pub fn new(api_key: String, image: String) -> anyhow::Result<MachinesConfig> {
         check_image(&image)?;
-        Ok(MachinesConfig { api_key, url: "https://machines.roll.sh".into(), image, image_from: None, timeout: Duration::from_secs(30) })
+        Ok(MachinesConfig { api_key, url: "https://machines.roll.sh".into(), image, image_from: None, timeout: Duration::from_secs(30), purpose: Purpose::Sandboxes })
     }
 }
 
@@ -94,6 +134,10 @@ pub fn check_image(image: &str) -> anyhow::Result<()> {
 /// `{"image": "<registry/repo>@sha256:<64 hex>", "commit": …, "inputs": …}`. Only roll's deploy
 /// role writes under `releases/` (the data bucket's policy denies the nodes).
 pub const PIN_KEY: &str = "releases/agent-image.json";
+/// The same for the image of roll CI's machines (`deploy/ci-runner/Dockerfile`).
+pub const CI_PIN_KEY: &str = "releases/ci-runner-image.json";
+/// And of the machines of GitHub jobs (its `actions` target).
+pub const ACTIONS_PIN_KEY: &str = "releases/ci-actions-image.json";
 
 /// What new sandboxes boot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,7 +378,8 @@ impl Machines {
 
     /// The tenant's machines (those tagged with `sandbox`, or every one).
     async fn machines(&self, sandbox: Option<&str>) -> Result<Vec<Value>, BackendError> {
-        let query: Vec<(&str, &str)> = sandbox.map(|s| ("metadata.roll_sandbox", s)).into_iter().collect();
+        let tag = format!("metadata.{}", self.config.purpose.tag());
+        let query: Vec<(&str, &str)> = sandbox.map(|s| (tag.as_str(), s)).into_iter().collect();
         let mut a = self.call(Method::GET, "/v1/machines", &query, None, MAX_LIST_BODY).await?;
         if !a.status.is_success() {
             return Err(a.error());
@@ -349,7 +394,7 @@ impl Machines {
         let machines = self.machines(sandbox).await?;
         let mut out = Vec::new();
         for m in &machines {
-            let (Some(tag), Some(id)) = (m["metadata"]["roll_sandbox"].as_str(), m["id"].as_str()) else { continue };
+            let (Some(tag), Some(id)) = (m["metadata"][self.config.purpose.tag()].as_str(), m["id"].as_str()) else { continue };
             if !going(m) && sandbox.is_none_or(|s| s == tag) {
                 out.push(Tagged { backend_id: check_id(id)?.to_string(), sandbox_id: tag.to_string() });
             }
@@ -410,7 +455,7 @@ impl SandboxBackend for Machines {
         if let Some(source) = &spec.copy_of {
             let mut change = EnvChange { set: spec.env.clone(), unset: spec.unset.clone() };
             change.scrub();
-            let body = json!({ "env_change": { "set": change.set, "unset": change.unset }, "image": self.current(), "metadata": { "roll_sandbox": spec.id } });
+            let body = json!({ "env_change": { "set": change.set, "unset": change.unset }, "image": self.current(), "metadata": { self.config.purpose.tag(): spec.id } });
             let a = self.call(Method::POST, &format!("/v1/machines/{}/copy", check_id(source)?), &[], Some(&body), MAX_BODY).await?;
             return match a.status {
                 s if s.is_success() => {
@@ -427,8 +472,8 @@ impl SandboxBackend for Machines {
             "size": { "vcpus": spec.size.cpu, "memory_mb": spec.size.memory_gb as u64 * 1024, "disk_gb": spec.size.disk_gb },
             "tier": spec.size.tier.as_str(),
             "env": spec.env,
-            "home": HOME,
-            "metadata": { "roll_sandbox": spec.id },
+            "home": self.config.purpose.home(),
+            "metadata": { self.config.purpose.tag(): spec.id },
             // machined-proto's NetworkPolicy: the public internet (private, metadata and other
             // machines' addresses stay blocked whatever this says).
             "network": { "egress": "public" },
@@ -440,9 +485,21 @@ impl SandboxBackend for Machines {
         if two_users {
             body["own_users"] = ROLL_UID.into();
         }
+        // Its Docker needs a bridge, and a GitHub job its `sudo`: only servers with roll's guest
+        // kernel take one.
+        let root = self.config.purpose != Purpose::Sandboxes;
+        if root {
+            body["root"] = true.into();
+        }
         let a = self.call(Method::POST, "/v1/machines", &[], Some(&body), MAX_BODY).await?;
         if !a.status.is_success() {
             return Err(a.error());
+        }
+        if root && a.body["root"] != true {
+            if let Some(id) = a.body["id"].as_str() {
+                self.delete(check_id(id)?).await?;
+            }
+            return Err(BackendError::Permanent("machines is older than roll CI's machines need (no root VMs)".into()));
         }
         if two_users && a.body["own_users"] != ROLL_UID && !self.one_user_service.swap(true, Ordering::Relaxed) {
             tracing::warn!("machines doesn't start an image's own users: new sandboxes run as one user, and bots there at auto_edit");
@@ -475,7 +532,8 @@ impl SandboxBackend for Machines {
 
     async fn refresh_image(&self) -> Result<bool, BackendError> {
         let Some(published) = &self.published else { return Ok(false) };
-        let bytes = published.get(PIN_KEY).await.map_err(|e| BackendError::Transient(format!("reading {PIN_KEY} in {}: {e:#}", published.description)))?;
+        let key = self.config.purpose.pin_key();
+        let bytes = published.get(key).await.map_err(|e| BackendError::Transient(format!("reading {key} in {}: {e:#}", published.description)))?;
         let next = pinned_image(&self.config.image, bytes.as_deref()).map_err(BackendError::Permanent)?;
         let mut image = self.image.write().unwrap_or_else(|e| e.into_inner());
         if *image == next {
@@ -540,7 +598,7 @@ impl SandboxBackend for Machines {
         // On the first rollout even the oldest sandboxes have an image in the fleet's list.
         // Prefer the previous warm image when it's still used, otherwise the most recent one.
         let machines = self.machines(None).await?;
-        let live = machines.iter().filter(|m| !going(m) && m["metadata"]["roll_sandbox"].is_string());
+        let live = machines.iter().filter(|m| !going(m) && m["metadata"][self.config.purpose.tag()].is_string());
         // Pending views hide the image still on disk. Keep the last warm digest until
         // a host has actually booted the new one.
         let pending = live.clone().any(|m| m["image_pending"] == true);

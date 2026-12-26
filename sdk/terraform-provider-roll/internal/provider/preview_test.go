@@ -37,7 +37,7 @@ func newFakePreviews() *fakePreviews {
 		"github": map[string]any{"comment": true, "status": true, "deployment": true}, "checks": map[string]any{"screenshot": false, "baseline": true, "pages": []any{}, "hide": []any{}},
 		"access": "link", "visual_review": "off", "regressions": "off", "browser_checks": "report", "notes": "off", "mail": "catch", "traces": false, "egress": "open",
 		"egress_forks": "roll", "data_forks": "schema", "feedback": true, "note_mail": true, "warm": true, "crons": false, "seed": nil, "release": nil,
-		"rehearse_when_queued": false, "replay_writes": false, "release_checks": "off", "teardown": nil, "masking": map[string]any{},
+		"rehearse_when_queued": false, "replay_auto": true, "replay_writes": false, "release_checks": "off", "teardown": nil, "masking": map[string]any{},
 	}}
 }
 

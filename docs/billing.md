@@ -291,6 +291,41 @@ machines"), wired end to end:
 Tests: `crates/code-control/tests/sandboxes.rs` (a fake workspace, real billing on SQLite, a mock
 machines service).
 
+### CI prices
+
+One rate: **$0.0006 per vCPU-minute**, with 4 GB of memory to each vCPU. A check or job of 2 vCPU and 8 GB
+is $0.0012 a minute, billed by the millisecond. No fee per start, no minimum, no markup elsewhere. A
+check that asks for more memory than its vCPUs bring pays for the vCPUs that would
+(`crates/roll-billing/src/ci.rs`).
+
+| plan | free minutes a month | vCPUs at once |
+| --- | --- | --- |
+| free | 2,000 | 16 (8 jobs of 2 vCPU) |
+| pro | 4,000 | no limit |
+| team | 20,000 | no limit |
+| scale | 100,000 | no limit |
+| enterprise | per contract | no limit |
+| internal | nothing is charged | no limit |
+
+- A free minute is one of a 2 vCPU check: a 4 vCPU one uses two. They come off before included usage
+  is spent, and don't roll over.
+- roll's own checks ([ci-hosted.md](code/ci-hosted.md)) and GitHub Actions jobs
+  ([ci-actions.md](code/ci-actions.md)) are the same price, and share the minutes and the vCPUs.
+- Paid plans run as many jobs at once as they have. When roll's machines are full, jobs wait and accounts
+  take turns ([ci-hosted.md](code/ci-hosted.md#when-rolls-machines-are-full)). Waiting is free.
+- On free, jobs past the vCPUs wait in order. The operator can hold any account to a number, or let a free
+  one have more, with `ci_vcpus` (`roll billing terms org_… --ci-vcpus 64`); a plan's own limit is in
+  `ROLL_BILLING_PLANS`.
+- **Never charged:** checks roll skipped, roll's own failures and what they repeat, roll's audits
+  and probes, starting or waking a machine, and checks on your own runners.
+- On free, checks stop when the minutes are used up. On other plans they go on at list price up to
+  the spend cap. Either way the check says why it doesn't run.
+- The spend cap is what holds a bill down, so it counts what hasn't been reported yet and GitHub jobs that
+  still run. Once it's reached nothing new starts, and GitHub jobs that have run for more than 30
+  minutes are stopped; shorter ones may end.
+
+roll code reports a repo's time in blocks of ten minutes, never a row per run.
+
 ### roll packages
 
 roll packages (docs/packages/README.md, "Metering") is the first product to push its usage with
@@ -372,7 +407,7 @@ Errors are `{"error", "code"?}`. A period is `YYYY-MM`, `current` or `last`.
 | `GET /v1/billing/me/days`, `GET /v1/billing/me/statements/{period}`, `PUT …/cap`, `POST …/checkout`, `POST …/portal` | a signed-in person | as the org's, for their own |
 | `GET /v1/billing/accounts` | the operator | every account |
 | `GET /v1/billing/accounts/{account}` | the operator | a summary |
-| `PATCH /v1/billing/accounts/{account}` | the operator | `plan` (any but `internal`, enterprise too), `price_usd`, `included_usd`, `quotas`, `cap_usd`, `big_vms`; `null` back to the plan's; `internal`: `true`, `false` or `null` (who the account is) |
+| `PATCH /v1/billing/accounts/{account}` | the operator | `plan` (any but `internal`, enterprise too), `price_usd`, `included_usd`, `quotas`, `cap_usd`, `big_vms`, `ci_vcpus` (CI at once, from 4); `null` back to the plan's; `internal`: `true`, `false` or `null` (who the account is) |
 | `GET /v1/billing/accounts/{account}/statements/{period}` | the operator | |
 
 Who may call what is roll-access's (docs/permissions.md): the org routes are product `workspace`,
@@ -396,9 +431,13 @@ owed (a big VM's 10 minutes) is the month's, not a day's.
   "usage_usd": "23.100000000", "included_applied_usd": "20.000000000", "overage_usd": "3.100000000",
   "cap_usd": "40.000000000", "cap_default": true, "capped": false, "subscribed": true,
   "past_due_since": null, "on_free_limits": false, "big_vms": false, "custom": false,
-  "internal": null, "internal_mark": null
+  "internal": null, "internal_mark": null,
+  "ci": { "free_minutes": 4000, "used_minutes": 1240.4, "vcpus": null }
 }
 ```
+
+`ci` is the plan's free CI minutes a month, the minutes used so far (of a 2 vCPU check, the free ones
+first) and how many vCPUs may work at once (`null`: no limit).
 
 `internal` is why the account is roll's own (`roll`, `admin`, `operator`, `marked`) or `null`;
 then `plan` is `internal` (`"Internal"`), price, overage and due are 0, `cap_usd` is `null` and
@@ -458,7 +497,7 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 
 | table | |
 | --- | --- |
-| `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, Stripe customer and subscription, past due since, fell back, suspended, what was last pushed, the operator's `internal` mark |
+| `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, CI vCPUs at once, Stripe customer and subscription, past due since, fell back, suspended, what was last pushed, the operator's `internal` mark |
 | `billing_usage` | line items by key: account, period, product, resource, description, quantity, unit, amount, sleeping GB-milliseconds |
 | `billing_floors` | minimums by key (a big VM's run): quantity so far, the minimum, the rate |
 | `billing_cursors` | each feed's cursor |

@@ -64,6 +64,9 @@ impl Runner for FakeRunner {
             if !read(tree, "lint-broken").await.is_empty() {
                 anyhow::bail!("couldn't pull lint's image");
             }
+            if read(tree, "lint-status").await == "fail" {
+                return Ok(Check { status: CheckStatus::Failure, summary: Some("lint: 1 problem".into()), ..check.clone() }.into());
+            }
             return Ok(Check { status: CheckStatus::Success, summary: Some("ok".into()), ..check.clone() }.into());
         }
         if check.name.starts_with("wide-") {
@@ -82,7 +85,7 @@ impl Runner for FakeRunner {
             self.untrusted.lock().push(n.clone());
         }
         self.runs.lock().push((change.map(|c| c.id.clone()), n));
-        let fail = read(tree, "status").await == "fail";
+        let fail = read(tree, "status").await == "fail" || read(tree, "status2").await == "fail";
         Ok(Check {
             status: if fail { CheckStatus::Failure } else { CheckStatus::Success },
             summary: Some(if fail { "boom: 1 failed".into() } else { "ok".into() }),
@@ -232,21 +235,40 @@ async fn change_checks_run_and_stale_heads_are_dropped() {
     assert_eq!(done.summary.as_deref(), Some("ok"));
     assert!(done.started_at.is_some() && done.finished_at.is_some());
 
-    // A slow failing revision, then a quick passing one: the slow result arrives for a head the
-    // change has left, and is dropped.
-    let slow = json!({ "changeset": null, "message": "slow", "files": { "status": { "content": "fail" }, "delay": { "content": "1500" } } });
+    // A slow failing revision, then a quick passing one: the slow run is for a head the change has
+    // left, so it's stopped, and says nothing of the new head.
+    let slow = json!({ "changeset": null, "message": "slow", "files": { "status": { "content": "fail" }, "delay": { "content": "60000" } } });
     let c2 = a.code.revise_change(&a.repo, &code_control::Caller::Admin, &a.get(&c.id), &slow).await.unwrap();
     until("the slow run to start", 10, || (a.get(&c.id).checks.first().map(|k| k.status) == Some(CheckStatus::Running)).then_some(())).await;
+    let old = run_of(&a, &c, "test").await["number"].clone();
     let fast = json!({ "message": "fast", "files": { "status": { "content": "pass" }, "delay": { "content": "0" } } });
     let c3 = a.code.revise_change(&a.repo, &code_control::Caller::Admin, &c2, &fast).await.unwrap();
     assert_eq!(c3.revision, 3);
     until("the fast run", 10, || (a.get(&c.id).checks.first().map(|k| k.status) == Some(CheckStatus::Success)).then_some(())).await;
-    // The slow run ends after the fast one: then its result has somewhere to go, and goes nowhere.
-    until("the slow run to end", 10, || (a.runner.runs.lock().iter().filter(|(id, _)| id.as_deref() == Some(c.id.as_str())).count() == 3).then_some(())).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stopped = until("the slow run to stop", 10, || a.code.db.ci_run(&a.repo.id, old.as_i64().unwrap()).unwrap().filter(|r| r.status == "cancelled")).await;
+    assert_eq!(stopped.summary.as_deref(), Some("cancelled by a newer push"));
     let checks = a.get(&c.id).checks;
-    assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0].status, CheckStatus::Success, "the stale failure didn't overwrite the current head's result");
+    assert_eq!((checks.len(), checks[0].status), (1, CheckStatus::Success));
+}
+
+/// A check that already runs on the same inputs isn't run twice: a push that doesn't touch what it
+/// reads, and another change with the same files, wait for the run that's going and take its pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heads_with_the_same_inputs_share_the_run_thats_going() {
+    let a = app(true, &format!("{TOML}paths = [\"src/**\"]\n")).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    let files = json!({ "src/a": { "content": "1" }, "delay": { "content": "2000" } });
+    let c = a.change(files.clone()).await;
+    until("the run to start", 10, || (a.get(&c.id).checks.first().map(|k| k.status) == Some(CheckStatus::Running)).then_some(())).await;
+    let again = json!({ "message": "docs", "files": { "src/a": { "content": "1" }, "delay": { "content": "2000" }, "docs/b.md": { "content": "x" } } });
+    a.code.revise_change(&a.repo, &code_control::Caller::Admin, &a.get(&c.id), &again).await.unwrap();
+    let other = a.change(files).await;
+    for c in [&c, &other] {
+        let k = until("its check", 20, || a.check(c)).await;
+        assert_eq!(k.status, CheckStatus::Success);
+        assert!(matches!(decided(&k), DecisionKind::Reused | DecisionKind::TestedTree), "{k:?}");
+    }
+    assert_eq!(a.runs(), 2, "main's, and one for the three heads");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -292,6 +314,45 @@ async fn post_merge_opens_one_broken_main_item_and_closes_it_on_green() {
     let w = a.code.work_or_404(&claimed.id).unwrap();
     assert_eq!(w.state, code_control::model::WorkState::Claimed);
     assert_eq!(w.claimed_by.as_deref(), Some("fixer"));
+}
+
+/// `[main] every`: landings on a green main within it share one run, of the newest head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn landings_within_every_share_one_post_merge_run() {
+    let a = app(true, &format!("{TOML}[main]\nevery = 3\n")).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    for n in ["1", "2", "3"] {
+        a.land(json!({ "n": { "content": n } })).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(a.main_runs().len(), 1, "its turn hasn't come");
+    until("the shared run", 10, || a.main_runs().contains(&"3".to_string()).then_some(())).await;
+    assert_eq!(a.main_runs().len(), 2, "{:?}", a.main_runs());
+}
+
+/// A second break while the first one's item is open gets its own item and culprit; and a check
+/// that still fails once the revert of what broke it landed is a new break too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_break_of_main_gets_its_own_item() {
+    let a = app(true, &format!("{TOML}[checks.lint]\nimage = \"busybox\"\nrun = \"true\"\n")).await;
+    // What bisects.
+    a.code.set_runner(a.runner.clone());
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    a.land(json!({ "status": { "content": "fail" } })).await;
+    until("the first item", 10, || (a.broken().len() == 1).then_some(())).await;
+    a.land(json!({ "lint-status": { "content": "fail" }, "n": { "content": "2" } })).await;
+    let titled = |end: &str| a.broken().into_iter().find(|w| w.title.ends_with(end));
+    let lint = until("lint's own item", 10, || titled("(lint)")).await;
+    assert!(lint.body.contains("Bisected to `cs_") && !lint.body.contains("boom"), "{}", lint.body);
+
+    // Something else breaks `test` too, unseen behind the first; then the first is reverted.
+    a.land(json!({ "status2": { "content": "fail" }, "n": { "content": "3" } })).await;
+    until("its run", 10, || a.main_runs().contains(&"3".to_string()).then_some(())).await;
+    let first = titled("(test)").unwrap();
+    let revert = until("the first's revert", 10, || a.code.db.changes(&a.repo.id, None, 50).unwrap().into_iter().find(|c| c.work_item.as_deref() == Some(first.id.as_str()))).await;
+    a.code.land_revert(&a.repo, &revert).await.unwrap();
+    let again = until("a new item for test", 10, || a.broken().into_iter().find(|w| w.id != first.id && w.title.ends_with("(test)"))).await;
+    assert!(again.body.contains("something else broke it too"), "{}", again.body);
 }
 
 /// roll CI's verdict on a landed head, which roll apps' `wait_for_ci` deploys on
@@ -530,7 +591,7 @@ impl code_preview::pool::Backend for Counting {
         self.most.fetch_max(now, SeqCst);
         tokio::time::sleep(Duration::from_millis(job.run.parse().unwrap_or(0))).await;
         self.running.fetch_sub(1, SeqCst);
-        code_preview::pool::Finished { end: code_preview::pool::End::Exited(0), prepare: Duration::ZERO, run: Duration::ZERO }
+        code_preview::pool::Finished { end: code_preview::pool::End::Exited(0), prepare: Duration::ZERO, run: Duration::ZERO, used: None }
     }
     async fn new_upper(&self, _: &str, _: code_preview::pool::layers::TarIn, _: &[String]) -> anyhow::Result<()> {
         unreachable!("every run is cold")
@@ -572,7 +633,7 @@ async fn checks_pack_onto_the_node_by_what_they_ask_for() {
                 [checks.c]\nimage = \"busybox\"\nrun = \"300\"\n[checks.big]\nimage = \"busybox\"\nrun = \"300\"\ncpus = 2\n";
     let a = app(false, toml).await;
     let backend = Arc::new(Counting::default());
-    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
+    let config = code_preview::PoolConfig { node: Size { millicpus: 3000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000, watch: true };
     let pool = code_preview::Pool::new(backend.clone(), config);
     let runner = code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool.clone());
     let cs = a.code.head(&a.repo).unwrap().unwrap();
@@ -897,6 +958,45 @@ async fn a_tree_the_queue_tested_isnt_run_again_after_landing() {
     assert!(a.code.db.ci_counters(&a.repo.id).unwrap().tested_tree >= 1);
 }
 
+/// A burst of pushes (`CI_LOAD_N`; 200 with `pnpm test:code --stress`, a minute of a very busy
+/// repo), 85 checks each: every head gets every check, and what's told about them stays a few
+/// tellings a push however many checks it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_of_pushes_gets_every_check_with_few_tellings() {
+    let n: usize = std::env::var("CI_LOAD_N").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let a = app(true, TOML).await;
+    until("the first post-merge run", 10, || (a.main_runs().len() == 1).then_some(())).await;
+    let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut events, count) = (a.code.subscribe(), told.clone());
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(e) if e.kind == "change" => drop(count.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return,
+            }
+        }
+    });
+    let t0 = Instant::now();
+    let mut pushed = Vec::new();
+    for i in 0..n {
+        pushed.push(a.change(json!({ "wide": { "content": "84" }, "x": { "content": i.to_string() } })).await);
+    }
+    let created = t0.elapsed();
+    for c in &pushed {
+        until("every check of a push", 120, || {
+            let checks = a.get(&c.id).checks;
+            (checks.len() == 85 && checks.iter().all(|k| k.status == CheckStatus::Success)).then_some(())
+        })
+        .await;
+    }
+    let took = t0.elapsed();
+    let told = told.load(std::sync::atomic::Ordering::Relaxed);
+    println!("ci: {n} pushes with 85 checks each made in {created:.1?}, checked in {took:.1?}: {:.0} checks/s, told {told} times", (n * 85) as f64 / took.as_secs_f64());
+    // Each check is queued, starts and ends: one telling each would be 255 a push.
+    assert!(told <= n * 30, "{told} tellings of {n} pushes");
+}
+
 /// roll CI: a check whose `paths` didn't change is skipped, says why, and counts for the rule that
 /// requires it, so the change lands without a run anywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1068,7 +1168,7 @@ async fn secrets_are_read_only_for_a_run_about_to_start() {
                 [checks.huge]\nimage = \"busybox\"\nrun = \"10\"\nsecrets = \"staging\"\ncpus = 4\n";
     let a = app(false, toml).await;
     let backend = Arc::new(Counting::default());
-    let config = code_preview::PoolConfig { node: Size { millicpus: 2000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
+    let config = code_preview::PoolConfig { node: Size { millicpus: 2000, memory_mb: 65536 }, disk_mb: 1 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000, watch: true };
     let pool = code_preview::Pool::new(backend.clone(), config);
     let secrets = Arc::new(CountingSecrets::default());
     let runner = Arc::new(code_preview::CheckRunner::pooled(Arc::new(code_preview::docker::Docker), pool).with_secrets(secrets.clone()));
@@ -1114,7 +1214,7 @@ fn check_change(a: &App, runner: Arc<dyn Runner>, c: &Change) -> tokio::task::Jo
         let settings = code.settings(&repo).await;
         let cs = code.store.resolve(&repo.id, &c.head).unwrap().unwrap();
         let numbers = [c.number];
-        let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &numbers, rerun: None };
+        let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &numbers, rerun: None, look: false };
         let head = c.head.clone();
         let report = |k: &Check| {
             let _ = code.put_check(&code.change_or_404(&c.id).unwrap(), Some(&head), k);
@@ -1261,12 +1361,12 @@ async fn cancel_stops_a_run_and_frees_its_room_and_rerun_runs_it() {
     until("the change's check to pass", 10, || a.check(&c).filter(|k| k.status == CheckStatus::Success)).await;
 }
 
-/// A run is charged its provider's cost for its size and time, plus roll's markup, to the
-/// nano-dollar: a run of a few hundred milliseconds costs something. A check decided without
+/// A run is charged roll's price for its size and time, by the millisecond: a run of a few hundred
+/// milliseconds costs something. What it costs roll is said nowhere. A check decided without
 /// running, one roll couldn't run, and one on a node with no rates cost the owner nothing; the
 /// usage adds up to the runs and says why each free one was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn usage_is_the_runs_cost_plus_the_markup_and_what_didnt_run_is_free() {
+async fn usage_is_priced_by_size_and_time_and_what_didnt_run_is_free() {
     let toml = format!("{TOML}[checks.docs]\nimage = \"busybox\"\nrun = \"true\"\npaths = [\"docs/**\"]\n");
     let a = app(false, &toml).await;
     // `docs/**` names something on main, so a change that doesn't touch it skips `docs`.
@@ -1289,9 +1389,10 @@ async fn usage_is_the_runs_cost_plus_the_markup_and_what_didnt_run_is_free() {
     let ran = run_of(&a, &c1, "test").await;
     let cost = &ran["cost"];
     assert_eq!(cost["charged_to"], "owner", "{ran}");
-    let (c, p) = (cost["cost_nanos"].as_i64().unwrap(), cost["price_nanos"].as_i64().unwrap());
-    assert!(c > 0 && cost["billed_ms"].as_i64().unwrap() >= 300, "{ran}");
-    assert!((p - c * 12 / 10).abs() <= 1 && cost["markup_nanos"].as_i64() == Some(p - c), "the price is the cost plus 20%: {cost}");
+    let (p, ms) = (cost["price_nanos"].as_i64().unwrap(), cost["billed_ms"].as_i64().unwrap());
+    let (cpus, mb) = (ran["size"]["cpus"].as_f64().unwrap(), ran["size"]["memory_mb"].as_u64().unwrap());
+    assert!(ms >= 300 && p == roll_billing::ci::price(roll_billing::ci::billed_millicpus(cpus, mb), ms) as i64, "{ran}");
+    assert!(cost.get("cost_nanos").is_none() && cost.get("markup_nanos").is_none(), "{cost}");
     for (k, ch, to, why) in [("docs", &c1, "none", "not_run"), ("docs", &c2, "none", "not_run"), ("test", &c2, "roll", "roll"), ("test", &c3, "none", "no_rates")] {
         let r = run_of(&a, ch, k).await;
         assert_eq!((r["cost"]["charged_to"].as_str(), r["cost"]["price_nanos"].as_i64(), r["cost"]["free_kind"].as_str()), (Some(to), Some(0), Some(why)), "{r}");
@@ -1300,11 +1401,35 @@ async fn usage_is_the_runs_cost_plus_the_markup_and_what_didnt_run_is_free() {
     assert_eq!(s, 200, "{u}");
     let t = &u["totals"];
     assert_eq!((t["runs"].as_i64(), t["not_run"].as_i64(), t["free_runs"].as_i64()), (Some(1), Some(3), Some(2)), "{u}");
-    assert_eq!(t["free"], json!({ "no_rates": 1, "roll": 1, "probe": 0, "unrunnable": 0, "stopped": 0, "own_runner": 0, "unrecorded": 0 }), "{u}");
-    assert_eq!((t["cost_nanos"].as_i64(), t["price_nanos"].as_i64(), t["markup_nanos"].as_i64()), (Some(c), Some(p), Some(p - c)), "{u}");
-    assert_eq!(u["markup_percent"], 20);
+    assert_eq!(t["free"], json!({ "no_rates": 1, "roll": 1, "probe": 0, "audit": 0, "unrunnable": 0, "stopped": 0, "own_runner": 0, "unrecorded": 0 }), "{u}");
+    assert_eq!((t["price_nanos"].as_i64(), t["billed_ms"].as_i64()), (Some(p), Some(ms)), "{u}");
+    assert!(t.get("roll_cost_nanos").is_none() && u["plan"].is_null(), "nobody is billed here: {u}");
     let (_, r) = api(&a.code, "GET", "/v1/code/repos/acme/web/ci/usage").await;
     assert_eq!(r["totals"], u["totals"], "one repo: the repo's usage is the owner's");
+    let (_, v) = api(&a.code, "GET", "/v1/code/repos/acme/web/ci").await;
+    assert!(v["counters"]["saved_nanos"].is_i64(), "what it skipped, at what its runs cost: {}", v["counters"]);
+}
+
+/// A repo with no `[checks.*]` is offered its own tests as the `roll.toml` they'd make, one the
+/// runner takes, beside what its `roll.toml` already says; once it lands there's nothing to offer.
+#[tokio::test]
+async fn a_repo_with_no_checks_is_offered_its_own_tests() {
+    let a = app(false, "[queue]\nbatch_size = 4\n").await;
+    a.code.set_runner(Arc::new(code_preview::CheckRunner::new(Arc::new(FakeIsolation::default()), 2)));
+    let pkg = json!({ "scripts": { "test": "vitest run", "lint": "eslint ." } }).to_string();
+    let ci = "on: pull_request\njobs: { db: { runs-on: ubuntu-latest, services: { pg: { image: postgres } }, steps: [{ run: make test }] } }\n";
+    a.land(json!({ "package.json": { "content": pkg }, "package-lock.json": { "content": "{}" }, ".github/workflows/ci.yml": { "content": ci } })).await;
+    let (s, v) = api(&a.code, "GET", "/v1/code/repos/acme/web/ci/starter").await;
+    assert_eq!((s, v["declares"].as_bool()), (200, Some(false)), "{v}");
+    assert_eq!(v["checks"][0], json!({ "name": "test", "image": "node:22", "setup": "npm ci", "run": "npm run test", "from": "package.json" }));
+    assert_eq!((v["checks"].as_array().unwrap().len(), v["left_out"][0]["what"].as_str()), (2, Some(".github/workflows/ci.yml: db")), "{v}");
+    let text = v["files"]["roll.toml"]["content"].as_str().unwrap();
+    assert!(text.starts_with("[queue]\nbatch_size = 4\n"), "{text}");
+    let parsed = code_preview::RollToml::parse(text).unwrap();
+    assert_eq!(parsed.checks.keys().collect::<Vec<_>>(), ["lint", "test"]);
+    a.land(v["files"].clone()).await;
+    let (_, v) = api(&a.code, "GET", "/v1/code/repos/acme/web/ci/starter").await;
+    assert_eq!((v["declares"].as_bool(), v["files"].is_null()), (Some(true), true), "{v}");
 }
 
 /// AWS Fargate's x86 on-demand rates in us-east-1, as an operator would state them.
@@ -1350,7 +1475,7 @@ async fn a_check_the_queue_owes_isnt_a_writers_to_cancel() {
         let settings = code.settings(&repo).await;
         let cs = code.store.resolve(&repo.id, &c.head).unwrap().unwrap();
         let numbers = [c.number];
-        let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: None, base: None, only: None, probe: false, changes: &numbers, rerun: None };
+        let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: None, base: None, only: None, probe: false, changes: &numbers, rerun: None, look: false };
         code.ci_check(&job, &*runner, &|| true, &|_| {}).await.unwrap()
     });
     tokio::time::timeout(Duration::from_secs(20), iso.attached.notified()).await.expect("the check to start");
@@ -1542,7 +1667,7 @@ async fn a_batch_runs_on_the_owners_runner_and_lands() {
     let r = http.put(format!("{api}/v1/code/repos/acme/web/ci/runners/box")).json(&json!({})).send().await.unwrap();
     assert!(r.status().is_success());
     let state = tempfile::tempdir().unwrap();
-    let cfg = ci_runner::Config { api: api.clone(), token, slots: 2, state: state.path().to_path_buf(), version: "test".into(), engine: ci_runner::Engine::Fake };
+    let cfg = ci_runner::Config { api: api.clone(), token, slots: 2, state: state.path().to_path_buf(), version: "test".into(), engine: ci_runner::Engine::Fake, watch: true, machine: None };
     tokio::spawn(async move { ci_runner::up(cfg, |e| eprintln!("runner: {e:?}"), std::future::pending()).await });
     let iso = Arc::new(FakeIsolation::default());
     let runner = Arc::new(code_preview::CheckRunner::new(iso.clone(), 2));

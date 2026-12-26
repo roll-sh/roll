@@ -1071,6 +1071,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         // (docs/billing.md), held to its plan by roll billing when it's on; a project that moved
         // into an org moves its sandboxes' machines to the org's account at once.
         c.code.set_sandbox_billing(std::sync::Arc::new(workspace::SandboxNamespaces { workspace: workspace.clone(), accounts: people.accounts.clone(), orgs: billing_orgs.clone() }), billing.clone());
+        // What roll CI's runs come to, a repo's time in ten-minute blocks (docs/billing.md, "CI prices").
+        if let Some(b) = &billing {
+            b.add_feed(c.code.ci_feed());
+        }
         c.code.start_sandboxes();
         let (code, ws, accounts) = (c.code.clone(), workspace.clone(), people.accounts.clone());
         workspace.on_event(Box::new(move |e| {
@@ -1892,6 +1896,10 @@ async fn start_code(
         },
         // roll code agents' sandboxes: ROLL_SANDBOX_BACKEND, ROLL_MACHINES_API_KEY, … (docs/code/agents.md).
         sandboxes: code_control::agents::sandbox::SandboxConfig { wait_for_namespaces: true, ..code_control::agents::sandbox::SandboxConfig::from_env()? },
+        // roll's own machines for checks: ROLL_CI_MACHINES_IMAGE, … (docs/code/ci-hosted.md).
+        ci_hosted: code_control::ci_runners::hosted::HostedConfig::from_lookup(|k| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))?,
+        // GitHub Actions jobs on roll's machines: ROLL_CI_ACTIONS_IMAGE, … (docs/code/ci-actions.md).
+        ci_actions: code_control::ci_runners::actions::ActionsConfig::from_lookup(|k| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))?,
         max_streams_per_caller: args.code_max_streams_per_caller,
         max_streams: args.code_max_streams,
         trust_forwarded_for: args.code_trust_forwarded_for,
@@ -1904,10 +1912,6 @@ async fn start_code(
         ..code_control::Config::local(home.to_path_buf())
     };
     args.code.apply(&mut code_config, &args.public_host, args.api)?;
-    // roll CI's runs cost what their provider charges plus roll's markup (docs/code/ci-runs.md).
-    if let Some(m) = std::env::var("ROLL_CODE_RUNNER_MARKUP_PERCENT").ok().filter(|v| !v.trim().is_empty()) {
-        code_config.ci_runs.markup = code_control::pricing::Markup::parse(&m).ok_or_else(|| anyhow::anyhow!("ROLL_CODE_RUNNER_MARKUP_PERCENT is a whole number of percent up to 1000, not {m:?}"))?;
-    }
     if args.code.cluster.system_db_connections.is_some()
         && let Some(d) = code_config.database.as_mut()
     {
@@ -1931,6 +1935,9 @@ async fn start_code(
     // Sandboxes' reconcilers (on a cluster each starts where its owner's agents are).
     if let Some(b) = code.sandboxes.backend_name() {
         info!(backend = b, "roll code: sandboxes on");
+    }
+    if code.config.ci_hosted.is_some() {
+        info!("roll code: checks run on roll's own machines");
     }
     // Temporary machines' lifetimes (docs/code/agents.md, "Roles"), across restarts.
     code.start_machine_expiry();
@@ -1995,7 +2002,7 @@ async fn start_code(
     // What a run costs where it runs: AWS's rates on Fargate, the operator's on their own node.
     let runner = match code_preview::RunnerRates::from_lookup(isolation.name(), |k| std::env::var(k).ok())? {
         Some(r) => {
-            info!(vcpu_hour_nanos = r.rates.vcpu, gb_hour_nanos = r.rates.memory_gb, markup = code.config.ci_runs.markup.0, "roll code: CI runs metered");
+            info!(vcpu_hour_nanos = r.rates.vcpu, gb_hour_nanos = r.rates.memory_gb, "roll code: CI runs metered");
             runner.with_rates(r)
         }
         None => {

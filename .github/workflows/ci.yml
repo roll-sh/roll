@@ -147,6 +147,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
+      # The compiler on several threads for roll's own crates, stable Rust still.
+      RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/ci-rustc.sh
       # Only main saves; pull requests and merge groups restore.
       SAVE: ${{ github.ref == 'refs/heads/main' }}
     steps:

@@ -41,6 +41,14 @@ Postgres in a cluster): made in one write with their numbers (`ci_run_numbers`),
 finished with the owner's usage in the same transaction. Nothing here reads history or the tree,
 and the lander never waits on it.
 
+A busy repo starts and ends hundreds of runs a second, and each one adds to the same few rows (its
+check's history, the counters, the month's usage, the bill). Runs that write at the same moment
+share one transaction of up to 256 (`crates/code-sql/src/group.rs`): what goes to one row is added
+up first, and the rest goes in one round trip a table. Nothing waits on a timer, and a caller
+returns once its own write is durable. What a head's checks come to is told to its change the same
+way: a node tells at most about 100 times a second in all, 250 ms to 3 s apart for each head, and
+the end at once (`ci/reports.rs`).
+
 A record left `queued` or `running` by a process that's gone (a restart, a repo taken over) is
 marked `lost` when the repo's checks resume, with whatever of its log reached object storage.
 If the old node is still finishing it after a takeover, its own end is written over that.
@@ -187,7 +195,7 @@ output can hold anything:
   get Cancel (a going run) and Rerun (an ended one) on a change's own runs; the API's refusals
   (409, 403 for a fork's head no writer approved, 422) are said in words.
 - **The run page** (`/{owner}/{repo}/ci/{n}`): the record (what it was for, the decision, trusted
-  or not, warm or cold and why, size, node, timings, cost with its breakdown) and the whole log,
+  or not, warm or cold and why, size, node, timings, cost) and the whole log,
   followed from a byte offset while the run goes (`waiting` follows again; `end` says when the log
   is incomplete or was cut, and roll's cut marker shows as roll's). Only the lines on screen are
   in the page, so a 16 MiB log stays fast. `#L12` (`#L12-L20`) links lines; search, copy and
@@ -195,8 +203,8 @@ output can hold anything:
 - **A repo's CI tab** (`/{owner}/{repo}/ci`): its runs, newest first, filtered by check, status,
   stage and change, paged as the API pages.
 - **CI run time** on the owner's settings (`#ci-usage`, beside the reviewer's spend): each repo
-  and check over a month, the provider's cost, roll's markup and the total; a runner with no
-  rates is said plainly.
+  and check over a month, its time and price, and how much of the plan's free minutes this month
+  has used; a runner with no rates is said plainly.
 
 ## Who may
 
@@ -225,41 +233,38 @@ on the node is given back before the record says it's cancelled.
 
 ## Metering
 
-The rule for sandboxes holds for CI: **not our own prices, the provider's cost plus a 20%
-markup** (`ROLL_CODE_RUNNER_MARKUP_PERCENT`, a whole number up to 1000). Money is the pricing
-module's (`code_control::pricing`): integer nano-dollars, the price the exact cost × (1 + markup)
-rounded once.
+One price (docs/billing.md, "CI prices"): **$0.0006 per vCPU-minute**, $0.0012 a minute for 2 vCPU
+and 8 GB. Each vCPU comes with 4 GB of memory; a check that asks for more memory than its vCPUs come
+with pays for the vCPUs that memory comes with (`roll_billing::ci::billed_millicpus`). It's by the
+millisecond, with no fee to start and no minimum, whatever machine of roll's it ran on.
 
-A run is charged for its **preparing and running time** (not the wait for room) at its size
-(`cpus`, `memory` in `roll.toml`) at the runner backend's rates:
+A run is charged for its **preparing and running time** (not the wait for room) at its size (`cpus`,
+`memory` in `roll.toml`). Each plan has free minutes a month, counted as a 2 vCPU check's, and how
+many vCPUs its checks run at once ([ci-hosted.md](ci-hosted.md), "How many"). On a plan that stops at
+what it includes, a check past the free minutes doesn't run and says so (`whose: "plan"`).
 
-| Runner | Rates | Time counted |
-|---|---|---|
-| Fargate (`ROLL_CODE_RUNNER=fargate`) | AWS's on-demand Linux/ARM64 rates (the template roll cloud deploys is ARM64), built in for us-east-1 and eu-west-1: $0.03238 a vCPU-hour, $0.00356 a GB-hour, at the Fargate size the run rounds up to (`fargate_size`) | by the second, a minute at least, as AWS bills a task |
-| An operator's own node (Docker) | what the operator says: `ROLL_CODE_RUNNER_RATES` | by the millisecond |
-| The owner's own runner ([ci-runners.md](ci-runners.md)) | none: the owner's hardware | not charged |
+roll billing hears of a repo's time in blocks of ten minutes, never a row per run
+(`Code::ci_feed`). What has run and isn't reported yet counts toward the plan's limits at once.
 
-`ROLL_CODE_RUNNER_RATES` is `vcpu=USD,memory_gb=USD`, dollars an hour for one vCPU and one GB of
-memory (the format `ROLL_SANDBOX_RATES` takes; disk rates are ignored), and it replaces
-Fargate's built-in rates too. **Without it a Docker node's runs cost nothing**, and say so on
-each run (`cost.free`): there's no provider, and roll doesn't guess what the operator's
-hardware costs. Fargate outside the regions roll knows is the same until it's set. rolld logs
-which applies when it starts.
+A server that bills nobody shows prices all the same where the operator says what its machines cost
+(`ROLL_CODE_RUNNER_RATES`, `vcpu=USD,memory_gb=USD` an hour; built in for Fargate in us-east-1 and
+eu-west-1). **Without it a Docker node's runs cost nothing**, and say so on each run (`cost.free`). A
+run on the owner's own runner ([ci-runners.md](ci-runners.md)) is never charged. What a run costs roll
+is kept for the operator (`ci_runs.cost_nanos`) and is in no answer.
 
 What's charged:
 
-- **A job that ran** is charged to the owner: `cost` (the provider's), `markup`, `price`.
+- **A job that ran** is charged to the owner: `price`.
 - **Skipped, reused, tested-tree, deferred, blocked and removed** checks didn't run: free, as
   `not_run`.
 - **A run roll couldn't do** (roll's failure: the daemon, a registry outage, its secrets
-  service) isn't charged; what it cost is roll's (`charged_to: "roll"`, `roll_cost_nanos`).
+  service) isn't charged; what it cost is roll's (`charged_to: "roll"`).
 - **A probe** (roll running a check on the base to decide whether a batch's failure is the
   change's) is roll's cost, never the change author's.
 - **A check its roll.toml can't run** (no such image) ran nothing: free.
 - **A run stopped before it ended** (a person's cancel, the check's own timeout, the merge
   queue's timeout, which the repo's `roll.toml` sets) is charged for the time its job had: from
-  when it started preparing to when it stopped, counted as its provider counts time (Fargate's
-  minute at least), plus the markup. Its record says who stopped it.
+  when it started preparing to when it stopped. Its record says who stopped it.
 - **A run roll lost** (its node restarted or the repo moved before it ended) and one cancelled
   before it started cost nothing.
 - **A run on the owner's own runner** costs nothing from roll, and its record says so
@@ -294,10 +299,9 @@ isn't verified here, and would be a run that costs the owner nothing.
 Usage per owner and per repo over a month (`GET /v1/code/owners/{owner}/ci/usage`,
 `…/repos/{owner}/{repo}/ci/usage`, MCP `get_ci_usage`, `roll code ci usage`) has each repo and
 check, and totals: runs charged, not run, free, preparing, running and billed time, and the
-cost, markup and price in nano-dollars (exact) and in dollars to the micro-dollar. Totals are
-sums in nano-dollars, rounded once, so a run of a few hundred milliseconds counts: one vCPU and
-1 GiB for 300 ms at Fargate's x86 rates (`ROLL_CODE_RUNNER_RATES=vcpu=0.04048,memory_gb=0.004445`)
-is 3,744 nano-dollars, 4,493 with the markup.
+price in nano-dollars (exact) and in dollars to the micro-dollar. An owner's also has its `plan`: the
+free minutes, how many this month has used, and the vCPUs its checks run at once. Totals are sums in
+nano-dollars, so a run of a few hundred milliseconds counts: 2 vCPU for 300 ms is 6,000 nano-dollars.
 
 ## What's not here yet
 

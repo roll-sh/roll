@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { RunPage } from "@/components/code/ci-runs";
+import { RunPage } from "@/components/code/ci-run-page";
 import { runHref } from "@/components/repo/paths";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { repoHead } from "@/lib/code-meta";

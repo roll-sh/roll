@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS commit_statuses (
 "#;
 
 /// Events a webhook can subscribe to (`ping` is always sent on request).
-pub const EVENTS: [&str; 15] = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking", "comment", "bot", "bot_request", "release"];
+pub const EVENTS: [&str; 16] = ["landed", "change", "review", "thread", "check", "queue", "work", "preview", "push", "budget", "masking", "comment", "bot", "bot_request", "release", "green"];
 const MAX_HOOKS_PER_REPO: usize = 20;
 const STATES: [&str; 4] = ["pending", "success", "failure", "error"];
 /// Land log rows read at a time.
@@ -342,6 +342,8 @@ pub struct Promises {
     covered: Vec<&'static str>,
     /// `(kind, outbox row)` of the promises made.
     made: Vec<(&'static str, String)>,
+    /// Whether anyone listens for a repo's kind, as this transaction read it.
+    heard: std::collections::HashMap<(String, &'static str), bool>,
 }
 
 impl Promises {
@@ -354,7 +356,15 @@ impl Promises {
             c.wake("roll_agent_links");
         }
         self.covered.push(kind);
-        if !hooked_on(c, repo_id, kind)? {
+        let heard = match self.heard.get(&(repo_id.to_string(), kind)) {
+            Some(h) => *h,
+            None => {
+                let h = hooked_on(c, repo_id, kind)?;
+                self.heard.insert((repo_id.to_string(), kind), h);
+                h
+            }
+        };
+        if !heard {
             return Ok(());
         }
         let id = new_id("ob");

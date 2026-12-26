@@ -352,7 +352,7 @@ fn ci() -> Ci {
 
 fn ci_with(tune: impl FnOnce(&mut PoolConfig)) -> Ci {
     let prefix = format!("roll-ci-test-{}", docker::random_suffix());
-    let mut config = PoolConfig { node: Size { millicpus: 4000, memory_mb: 8192 }, disk_mb: 20 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000 };
+    let mut config = PoolConfig { node: Size { millicpus: 4000, memory_mb: 8192 }, disk_mb: 20 << 10, promote_every: Duration::ZERO, max_layers: 16, keep: Duration::from_secs(3600), promote_max_mb: 8 << 10, promote_max_entries: 600_000, disk_max_entries: 5_000_000, watch: true };
     tune(&mut config);
     let pool = Pool::new(DockerBackend::with_prefix(Engine::local().expect("a local Docker socket"), &prefix), config);
     Ci { runner: CheckRunner::pooled(Arc::new(docker::Docker), pool.clone()), pool, prefix }
@@ -581,6 +581,7 @@ async fn a_kept_build_holds_its_outputs_and_none_of_its_values() {
         disk_bytes: None,
         keep: name == build,
         own_image: false,
+        watch: None,
     };
     let given = vec![("SECRET_TOKEN".to_string(), "s3cr3t-kept-build".to_string()), ("PATH".to_string(), "/roll-extra:/bin:/usr/bin".to_string())];
     let docker = docker::Docker;
@@ -640,6 +641,7 @@ fn service_job(name: &str, preview: &str, network: Option<code_preview::isolatio
         disk_bytes: None,
         keep: false,
         own_image: false,
+        watch: None,
     }
 }
 
@@ -791,7 +793,7 @@ async fn a_fast_checks_output_is_kept_whole_or_cut_at_its_cap() {
     let settings = code.settings(&repo).await;
     let cs = code.store.resolve(&repo.id, &change.head).unwrap().unwrap();
     let numbers = [change.number];
-    let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&change), base: None, only: None, probe: false, changes: &numbers, rerun: None };
+    let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&change), base: None, only: None, probe: false, changes: &numbers, rerun: None, look: false };
     code.ci_check(&job, &c.runner, &|| true, &|_| {}).await.unwrap();
     let get = async |path: String| {
         let req = Request::builder().uri(path).body(Body::empty()).unwrap();
@@ -854,6 +856,44 @@ async fn an_untrusted_tree_gets_no_blessed_state() {
     assert_eq!(c.pool.counts().promoted, 1);
     let k = run_at(&c, &code, &repo, cs0, Stage::Change, true, "t").await;
     assert_eq!(seen(&k), clean(&tree, &OUTPUTS), "{}", summary(&k));
+}
+
+/// docs/code/proofs.md: a passing run says which files it read, looked at, listed and looked for
+/// in vain, through the watcher in its container. Its setup may use the network; its run may not,
+/// and says so. An untrusted run says nothing, and an image without `sh` fails as it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passing_run_says_what_it_used() {
+    let _serial = SERIAL.lock().await;
+    if !docker_or_skip().await {
+        return;
+    }
+    let (code, _dir) = bare();
+    let dial = "nc -w 1 1.1.1.1 53 </dev/null; true";
+    let toml = format!(
+        "[checks.uses]\nimage = \"{IMAGE}\"\nsetup = \"{dial}\"\nrun = \"cat src/a.txt; ls docs; test -e src/none.txt; test -f src/b.txt\"\n\
+         [checks.dials]\nimage = \"{IMAGE}\"\nrun = \"{dial}\"\n\
+         [checks.shellless]\nimage = \"hello-world:latest\"\nrun = \"true\"\n"
+    );
+    let files = json!({ "roll.toml": { "content": toml }, "src/a.txt": { "content": "a\n" }, "src/b.txt": { "content": "b\n" }, "src/c.txt": { "content": "c\n" }, "docs/x.md": { "content": "x\n" } });
+    let (repo, cs) = landed(&code, "used", files).await;
+    let c = ci();
+    let go = async |name: &str, trusted: bool| {
+        let tree = Tree { code: &code, repo: &repo.id, cs, stage: Stage::Change, trusted };
+        c.runner.run(&repo, None, &tree, &code_preview::runner::queued(name), &code_control::ci::RunLog::discard()).await.unwrap()
+    };
+    let ran = go("uses", true).await;
+    assert_eq!(ran.check.status, CheckStatus::Success, "{}", summary(&ran.check));
+    let used = ran.used.expect("a watched run");
+    let has = |v: &[String], p: &str| v.iter().any(|x| x == p);
+    assert!(has(&used.read, "src/a.txt") && has(&used.looked, "src/b.txt") && has(&used.listed, "docs") && has(&used.missing, "src/none.txt"), "{used:?}");
+    assert!(![&used.read, &used.looked].iter().any(|v| has(v, "src/c.txt")), "it never touched src/c.txt: {used:?}");
+    assert_eq!((used.network.len(), used.lost.len()), (0, 0), "only its setup dialed: {used:?}");
+
+    let used = go("dials", true).await.used.expect("a watched run");
+    assert!(has(&used.network, "1.1.1.1:53"), "{used:?}");
+    assert!(go("uses", false).await.used.is_none(), "code from outside isn't watched");
+    let k = go("shellless", true).await.check;
+    assert!(k.status == CheckStatus::Failure && summary(&k).contains("sh"), "{}", summary(&k));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1232,7 +1272,7 @@ async fn a_runner_on_this_machines_docker_runs_a_changes_checks() {
     let (token, runner_id) = (reg["token"].as_str().unwrap().to_string(), reg["runner"]["id"].as_str().unwrap().to_string());
     assert!(http.put(format!("{api}/v1/code/repos/acme/web/ci/runners/box")).json(&json!({ "environments": ["staging"] })).send().await.unwrap().status().is_success());
     let state = tempfile::tempdir().unwrap();
-    let cfg = ci_runner::Config { api: api.clone(), token, slots: 4, state: state.path().to_path_buf(), version: "test".into(), engine: ci_runner::Engine::Docker };
+    let cfg = ci_runner::Config { api: api.clone(), token, slots: 4, state: state.path().to_path_buf(), version: "test".into(), engine: ci_runner::Engine::Docker, watch: true, machine: None };
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let up = tokio::spawn(ci_runner::up(cfg, |e| eprintln!("runner: {e:?}"), async move {
         let _ = stop_rx.await;
@@ -1245,7 +1285,7 @@ async fn a_runner_on_this_machines_docker_runs_a_changes_checks() {
     let c = code.create_change(&repo, &Caller::Admin, &json!({ "title": "c", "message": "c", "files": { "x.txt": { "content": "x" } } }), None).await.unwrap();
     let cs = code.store.resolve_or_404(&repo.id, &c.head).unwrap();
     let settings = code.settings(&repo).await;
-    let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None };
+    let job = code_control::ci::Job { repo: &repo, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&c), base: None, only: None, probe: false, changes: &[1], rerun: None, look: false };
     let runner = CheckRunner::new(Arc::new(docker::Docker), 4).with_secrets(Arc::new(StagingSecrets));
     let checks = tokio::time::timeout(Duration::from_secs(300), code.ci_check(&job, &runner, &|| true, &|_| {})).await.expect("the checks end").unwrap();
     let get = |name: &str| checks.iter().find(|k| k.name == name).unwrap().clone();
@@ -1261,6 +1301,11 @@ async fn a_runner_on_this_machines_docker_runs_a_changes_checks() {
     let ok = get("ok");
     assert_eq!(ok.status, CheckStatus::Success, "{:?}", ok.summary);
     assert!(log(&ok).await.contains("fine"));
+    // roll's watcher ran beside it there, and the runner sent what the pass used.
+    if ci_watch::watcher().is_some() {
+        let files: Value = http.get(format!("{api}/v1/code/repos/acme/web/ci/runs/{}/files", ok.decision.as_ref().unwrap().run.unwrap())).send().await.unwrap().json().await.unwrap();
+        assert!(files.to_string().contains("README.md"), "{files}");
+    }
     let bad = get("bad");
     assert!(bad.status == CheckStatus::Failure && bad.summary.as_deref().unwrap().contains("exit code 3"), "{:?}", bad.summary);
     let secret = get("secret");

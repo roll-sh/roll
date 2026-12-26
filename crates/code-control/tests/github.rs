@@ -32,6 +32,8 @@ struct Mock {
     pulls: Mutex<HashMap<u64, Value>>,
     receive_packs: AtomicUsize,
     check_runs: AtomicU64,
+    /// Requests that made or changed check runs through GraphQL, whatever each carried.
+    check_requests: AtomicUsize,
     /// GitHub's git endpoint fails pushes while set.
     fail_pushes: std::sync::atomic::AtomicBool,
     /// Review ids handed out, and each review's inline comments (as GitHub made them).
@@ -107,6 +109,11 @@ async fn me_membership(State(m): S, Path(org): Path<String>, headers: axum::http
     }
     let role = if m.not_org_admin.load(Ordering::SeqCst) { "member" } else { "admin" };
     Json(json!({ "role": role, "state": "active", "organization": { "login": "acme" } })).into_response()
+}
+
+/// How many check runs named `name` were made.
+fn runs_named(m: &Mock, name: &str) -> usize {
+    m.calls.lock().iter().filter(|(method, p, b)| method == "POST" && p.ends_with("/check-runs") && b["name"] == name).count()
 }
 
 type S = State<Arc<Mock>>;
@@ -380,9 +387,53 @@ async fn create_pr_comment(State(m): S, Path((o, r, n)): Path<(String, String, u
     Json(json!({ "id": id, "path": b["path"], "line": b["line"], "body": b["body"], "user": { "login": "roll-test[bot]", "type": "Bot" } }))
 }
 
-/// GitHub's GraphQL API: review threads (node `PRRT_<root comment id>`) and resolving them.
+/// GitHub's GraphQL API: review threads (node `PRRT_<root comment id>`) and resolving them, and
+/// check runs, recorded as the REST calls they stand for (repository `R_<owner>/<repo>`, run
+/// `CR_<owner>/<repo>/<id>`).
 async fn graphql(State(m): S, Json(b): Json<Value>) -> Json<Value> {
     let q = b["query"].as_str().unwrap_or("").to_string();
+    if q.contains("{ repository(owner: $owner, name: $repo) { id } }") {
+        let (o, r) = (b["variables"]["owner"].as_str().unwrap(), b["variables"]["repo"].as_str().unwrap());
+        return Json(json!({ "data": { "repository": { "id": format!("R_{o}/{r}") } } }));
+    }
+    if q.contains("CheckRun(") {
+        m.check_requests.fetch_add(1, Ordering::SeqCst);
+        let rest = |v: &Value| {
+            let mut out = serde_json::Map::new();
+            for (theirs, ours) in [("name", "name"), ("headSha", "head_sha"), ("detailsUrl", "details_url"), ("externalId", "external_id"), ("startedAt", "started_at"), ("completedAt", "completed_at"), ("output", "output")] {
+                if let Some(x) = v.get(theirs) {
+                    out.insert(ours.into(), x.clone());
+                }
+            }
+            for k in ["status", "conclusion"] {
+                if let Some(x) = v[k].as_str() {
+                    assert_eq!(x, x.to_uppercase(), "GraphQL's enums are in capitals");
+                    out.insert(k.into(), x.to_lowercase().into());
+                }
+            }
+            Value::Object(out)
+        };
+        let mut data = serde_json::Map::new();
+        for i in 0..b["variables"].as_object().unwrap().len() {
+            let (at, v) = (format!("r{i}"), &b["variables"][format!("r{i}")]);
+            let repo = v["repositoryId"].as_str().unwrap().strip_prefix("R_").unwrap();
+            let id = match v["checkRunId"].as_str() {
+                Some(node) => {
+                    assert!(q.contains(&format!("{at}: updateCheckRun(input: ${at})")), "{q}");
+                    let id: u64 = node.rsplit('/').next().unwrap().parse().unwrap();
+                    record(&m, "PATCH", format!("/repos/{repo}/check-runs/{id}"), rest(v));
+                    id
+                }
+                None => {
+                    assert!(q.contains(&format!("{at}: createCheckRun(input: ${at})")), "{q}");
+                    record(&m, "POST", format!("/repos/{repo}/check-runs"), rest(v));
+                    m.check_runs.fetch_add(1, Ordering::SeqCst) + 1
+                }
+            };
+            data.insert(at, json!({ "checkRun": { "id": format!("CR_{repo}/{id}") } }));
+        }
+        return Json(json!({ "data": data }));
+    }
     if q.contains("reviewThreads") {
         let mut roots = m.thread_roots.lock().clone();
         roots.extend(m.review_comments.lock().values().flatten().filter_map(|c| c["id"].as_u64()));
@@ -905,6 +956,7 @@ async fn connect_import_webhooks_and_mirror() {
             page_links: None,
             slower_routes: None,
             new_errors: None,
+            replay: None,
             served_secrets: Vec::new(),
             skipped: None,
             base_change: None,
@@ -2586,6 +2638,30 @@ async fn outbound_notifications_once_each() {
         assert_eq!(run["head_sha"], feature_sha);
         assert_eq!(run["external_id"], c3.as_str());
     }
+
+    // roll's own checks: each its check run, and `roll`, the one a branch protection rule requires.
+    let c = a.code.change_or_404(&c3).unwrap();
+    let own = |name: &str, status: &str| serde_json::from_value::<code_control::model::Check>(json!({ "name": name, "status": status, "source": "runner", "url": null, "summary": null, "started_at": null, "finished_at": null })).unwrap();
+    let all = |want: Value| {
+        let calls = g.mock.calls.lock();
+        calls.iter().rev().find(|(_, p, b)| p.contains("/check-runs") && b["details_url"].as_str().is_some_and(|u| u.contains("/changes/")) && ["Checking", "Passed", "Failed", "Not finished"].iter().any(|t| b["output"]["title"] == *t)).is_some_and(|(_, _, b)| b.get("conclusion").unwrap_or(&Value::Null) == &want)
+    };
+    a.code.put_check(&c, Some(&c.head), &own("unit", "running")).unwrap();
+    until("roll's check run", || async { all(Value::Null) && runs_named(&g.mock, "roll") == 1 }).await;
+    a.code.put_check(&c, Some(&c.head), &own("unit", "success")).unwrap();
+    until("roll passed", || async { all(json!("success")) }).await;
+    a.code.put_check(&c, Some(&c.head), &own("lint", "failure")).unwrap();
+    until("roll failed", || async { all(json!("failure")) }).await;
+    assert_eq!(runs_named(&g.mock, "roll"), 1, "one check run, brought up to date");
+
+    // A big change's checks, told together: `roll` and what failed have a line, in a request or two
+    // however many checks there are.
+    let before = g.mock.check_requests.load(Ordering::SeqCst);
+    let many: Vec<_> = (0..200).map(|i| own(&format!("t{i}"), if i == 7 { "failure" } else { "success" })).collect();
+    a.code.put_checks(&c3, Some(&c.head), &many).unwrap();
+    until("the failed one's check run", || async { runs_named(&g.mock, "t7") == 1 }).await;
+    assert_eq!((0..200).map(|i| runs_named(&g.mock, &format!("t{i}"))).sum::<usize>(), 1);
+    assert!(g.mock.check_requests.load(Ordering::SeqCst) - before <= 2);
 
     // GitHub already closed PR 3 (a webhook roll missed): landing writes nothing to it.
     g.mock.pulls.lock().get_mut(&3).unwrap()["state"] = json!("closed");

@@ -6,6 +6,9 @@
 # provider CLIs). The same hash is the same image: .github/workflows/agent-image.yml reuses the
 # image it tagged inputs-<hash> instead of building it again. Reads HEAD, not the working tree.
 #
+# roll's CI machines' images (.github/workflows/ci-image.yml) ask with their own directory and
+# workflow, after `--`, in place of the agent image's.
+#
 #   deploy/agent/inputs.sh          the hash
 #   deploy/agent/inputs.sh --list   what goes into it, one line each
 set -euo pipefail
@@ -26,7 +29,11 @@ deps=$(cargo metadata --locked --format-version 1 --filter-platform x86_64-unkno
     | if .source == null then "path \(.manifest_path | ltrimstr($root) | rtrimstr("/Cargo.toml"))" else "dep \(.id)" end' |
   LC_ALL=C sort)
 
-paths=(Cargo.toml .cargo deploy/agent .github/workflows/agent-image.yml)
+list=
+[ "${1:-}" != --list ] || { list=1; shift; }
+[ "${1:-}" != -- ] || shift
+paths=(Cargo.toml .cargo)
+if [ $# -gt 0 ]; then paths+=("$@"); else paths+=(deploy/agent .github/workflows/agent-image.yml); fi
 while read -r kind what; do
   [ "$kind" = path ] && paths+=("$what")
 done <<<"$deps"
@@ -36,7 +43,7 @@ inputs() {
   git ls-tree HEAD -- "${paths[@]}"
 }
 
-if [ "${1:-}" = --list ]; then
+if [ -n "$list" ]; then
   inputs
 else
   inputs | sha256sum | cut -c1-40

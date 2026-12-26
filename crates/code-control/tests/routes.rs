@@ -91,7 +91,7 @@ async fn world() -> World {
         let change = a.code.change_or_404(c["id"].as_str().unwrap()).unwrap();
         let settings = a.code.settings(&r).await;
         let cs = a.code.store.resolve(&r.id, &change.head).unwrap().unwrap();
-        let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&change), base: None, only: None, probe: false, changes: &[], rerun: None };
+        let job = code_control::ci::Job { repo: &r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: true, change: Some(&change), base: None, only: None, probe: false, changes: &[], rerun: None, look: false };
         a.code.ci_check(&job, &Passes, &|| true, &|_| {}).await.unwrap();
         ids.insert(format!("{name}.run"), "1".into());
         let (_, w) = a.req("POST", &format!("{p}/work"), Some(json!({ "title": "w" })), admin).await;
@@ -183,11 +183,16 @@ fn reads() -> Vec<(&'static str, String)> {
         repo("/ci/runs"),
         repo("/ci/runs/{run}"),
         repo("/ci/runs/{run}/log"),
+        repo("/ci/runs/{run}/files"),
+        repo("/green"),
+        repo("/ci/starter"),
+        repo("/ci/estimate"),
         repo("/ci/runs/{run}/log/stream"),
         ("GET", "/v1/code/changes/{change}".into()),
         ("GET", "/v1/code/changes/{change}/revisions".into()),
         ("GET", "/v1/code/changes/{change}/events".into()),
         ("GET", "/v1/code/changes/{change}/runs".into()),
+        ("GET", "/v1/code/changes/{change}/receipt".into()),
         ("GET", "/v1/code/work/{work}".into()),
         ("GET", "/v1/code/work/{work}/blockers".into()),
     ]
@@ -231,6 +236,8 @@ fn writes() -> Vec<(&'static str, String)> {
         repo("GET", "/ci/runners"),
         repo("GET", "/audit"),
         change("PATCH", ""),
+        change("POST", "/second-look"),
+        change("POST", "/second-look/look_x/verdict"),
         change("POST", "/enqueue"),
         change("DELETE", "/enqueue"),
         change("PATCH", "/enqueue"),
@@ -301,6 +308,7 @@ fn owner_writes() -> Vec<(&'static str, String)> {
         ("PUT", "/v1/code/owners/acme/pins".into()),
         ("POST", "/v1/code/owners/acme/ci/runners".into()),
         ("DELETE", "/v1/code/owners/acme/ci/runners/run_x".into()),
+        ("PUT", "/v1/code/owners/acme/ci/actions".into()),
     ]
 }
 
@@ -390,12 +398,20 @@ async fn every_repo_route_follows_the_auth_matrix() {
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/tokens", None, token).await, want, "{who}");
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/hosts", None, token).await, want, "{who}");
         assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/runners", None, token).await, want, "{who}");
+        assert_eq!(call(a, "GET", "/v1/code/owners/acme/ci/actions", None, token).await, want, "{who}");
     }
     // A CI runner's link and its jobs' calls take only a runner's token (a job's tree only its
     // attempt's grant): no caller's token opens them, the operator's included.
     for (who, token) in [("admin", Some(ADMIN)), ("owner", acme), ("agent", agent), ("anonymous", None), ("unknown runner", Some("rlci_0000"))] {
         assert_eq!(call(a, "GET", "/v1/code/ci/connect", None, token).await, UNAUTHORIZED, "{who}");
-        for what in ["claim", "renew", "output?seq=1", "ended"] {
+        // Nor do they open what one of roll's own machines asks.
+        for what in ["connect", "trees/cs_x"] {
+            assert_eq!(call(a, "GET", &format!("/v1/code/ci/machines/cim_x/{what}"), None, token).await, UNAUTHORIZED, "{who}: {what}");
+        }
+        for what in ["task", "done"] {
+            assert_eq!(call(a, "POST", &format!("/v1/code/ci/actions/machines/ghr_x/{what}"), None, token).await, UNAUTHORIZED, "{who}: {what}");
+        }
+        for what in ["claim", "renew", "output?seq=1", "used", "ended"] {
             assert_eq!(call(a, "POST", &format!("/v1/code/ci/jobs/cij_x/1/{what}"), Some(&json!({})), token).await, UNAUTHORIZED, "{who}: {what}");
         }
         assert_eq!(call(a, "GET", "/v1/code/ci/jobs/cij_x/1/tree", None, token).await, UNAUTHORIZED, "{who}: tree");
@@ -847,6 +863,7 @@ async fn bad_tokens_are_401_on_every_route() {
         ("DELETE", format!("{R}/watch")),
         ("GET", "/v1/code/owners/acme/ci/usage".into()),
         ("GET", "/v1/code/owners/acme/ci/runners".into()),
+        ("GET", "/v1/code/owners/acme/ci/actions".into()),
     ]);
     routes.extend(PROFILE_READS.map(|p| ("GET", p.to_string())));
     for token in ["rlc_0000", "rla_0000", "hunter2", w.revoked.as_str()] {

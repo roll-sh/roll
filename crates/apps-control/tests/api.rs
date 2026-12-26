@@ -4651,9 +4651,10 @@ async fn deploys_report_on_their_commit_and_can_wait_for_ci() {
     }
     let posted: Vec<(String, String)> = w.code.statuses.lock().iter().map(|(_, c, s)| (c.clone(), s.clone())).collect();
     assert_eq!(posted, [("roll/apps/site/production".to_string(), "pending".to_string()), ("roll/apps/site/production".to_string(), "success".to_string())]);
-    // Waiting for CI: a push whose checks are still running waits, then deploys once they pass.
+    // Production waits for CI unless told not to: a push whose checks are still running waits,
+    // then deploys once they pass.
     let base = format!("/v1/apps/services/{id}/environments/production");
-    let (_, env) = call(&w.api, "PUT", &base, Some(json!({"wait_for_ci": true}))).await;
+    let (_, env) = call(&w.api, "GET", &base, None).await;
     assert_eq!(env["wait_for_ci"], true, "{env}");
     *w.code.ci.lock() = Some(Ci::Pending);
     w.code.push("c1c1c1c1c1c1", "tested", &[("server.js", "v2")]);
@@ -4682,6 +4683,58 @@ async fn deploys_report_on_their_commit_and_can_wait_for_ci() {
     assert_eq!(env["active"]["revision"], "e3e3e3e3e3e3");
     let (_, log) = call(&w.api, "GET", &format!("{staging}/logs"), None).await;
     assert!(log.to_string().contains("roll CI checks only main's landings"), "{log}");
+}
+
+/// A push to a repo with no checks is tried on a few of production's requests first, and undone when
+/// it errors. One whose checks passed, or with this turned off, switches at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_nothing_tested_is_tried_on_a_few_requests_first() {
+    use apps_control::integrations::Ci;
+    let w = world().await;
+    let body = json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"}, "run": {"port": 80, "min_instances": 1, "rollout": {"step_s": 1}} });
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(body)).await;
+    let id = svc["id"].as_str().unwrap_or_else(|| panic!("{svc}")).to_string();
+    let first = settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!(first["status"], "active", "{first}");
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let (_, env) = call(&w.api, "GET", &base, None).await;
+    let h = host(&env["url"]);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (public, going) = (w.public.clone(), stop.clone());
+    let visitors = tokio::spawn(async move {
+        while !going.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = public.clone().oneshot(Request::builder().uri("/").header("host", &h).body(Body::empty()).unwrap()).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let pushed = |sha: &'static str| {
+        let (w, id, base) = (&w, id.clone(), base.clone());
+        async move {
+            let before = call(&w.api, "GET", &base, None).await.1["latest"]["id"].clone();
+            w.code.push(sha, "a push", &[("server.js", sha)]);
+            let e = get_until(&w.api, &base, |e| e["latest"]["id"] != before).await;
+            let d = settled(w, &id, "production", e["latest"]["id"].as_str().unwrap()).await;
+            let tried = d["steps"].as_array().unwrap().iter().any(|s| s["step"] == "canary_10");
+            (d["status"].as_str().unwrap().to_string(), tried, d["error"].as_str().unwrap_or_default().to_string())
+        }
+    };
+    assert_eq!(pushed("e5e5e5e5e5e5").await, ("active".into(), true, String::new()));
+    // It errors: every request stays on the one before.
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    let (status, tried, why) = pushed("b2b2b2b2b2b2").await;
+    assert!(status == "failed" && tried && why.contains("rolled back at 10%"), "{status} {why}");
+    assert_eq!(call(&w.api, "GET", &base, None).await.1["active"]["revision"], "e5e5e5e5e5e5");
+    call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    // Its checks passed: at once.
+    *w.code.ci.lock() = Some(Ci::Passed);
+    assert_eq!(pushed("c3c3c3c3c3c3").await, ("active".into(), false, String::new()));
+    // Turned off: at once, tested or not.
+    *w.code.ci.lock() = None;
+    let (st, s) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"rollout": {"step_s": 1, "untested": false}}}))).await;
+    assert_eq!((st, &s["run"]["rollout"]["untested"]), (StatusCode::OK, &json!(false)), "{s}");
+    assert_eq!(pushed("d4d4d4d4d4d4").await, ("active".into(), false, String::new()));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    visitors.await.unwrap();
 }
 
 /// A volume is backed up to object storage and restored from it, the environment asleep

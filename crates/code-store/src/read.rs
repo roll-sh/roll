@@ -345,6 +345,21 @@ impl Store {
         Ok(Some(out))
     }
 
+    /// The names in the directory at `path` ("" = root); `None` if it isn't a directory there.
+    /// Reads trees only (no sizes), so asking about many paths costs their directories.
+    pub fn names(&self, repo: &str, cs: &ChangesetId, path: &str) -> anyhow::Result<Option<std::collections::BTreeSet<String>>> {
+        let overlay = Overlay::default();
+        let root = self.root_tree(repo, cs)?;
+        let tree = match path {
+            "" => root,
+            p => match self.lookup_str(repo, root, p, &overlay)? {
+                Some(e) if e.is_tree() => e.oid,
+                _ => return Ok(None),
+            },
+        };
+        Ok(Some(self.load_tree(repo, &tree, &overlay)?.iter().map(|e| e.name().to_string()).collect()))
+    }
+
     /// Past the folder whose tree is `tree`: the run of folders each holding only a folder (GitHub's
     /// folded `main/java`), at most `depth` deep; none when it holds anything else. Reads trees only.
     pub fn fold_chain(&self, repo: &str, tree: &Oid, depth: usize) -> anyhow::Result<Option<String>> {

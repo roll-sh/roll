@@ -280,6 +280,7 @@ fn grant(url: &str) -> agent_proto::CodeGrant {
         branch: None,
         expires_at: u64::MAX,
         github: None,
+        start: None,
     }
 }
 

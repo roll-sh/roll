@@ -20,14 +20,14 @@
 #   --stress  40,000 merges through the lander in release (prints merges/s; on Postgres too with
 #             --docker) and 2,000 changes through the merge queue.
 # Each part runs only when something it covers changed since its last green run; `--force` runs
-# them anyway. `CODE_THROUGHPUT_N` and `CODE_QUEUE_N` set the stress sizes.
+# them anyway. `CODE_THROUGHPUT_N`, `CODE_QUEUE_N` and `CI_LOAD_N` set the stress sizes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/lib/gate.sh
 
 # roll-auth, roll-access, roll-mcp and roll-net are roll code's gate and evaluator too (docs/permissions.md):
 # their suites run here, and with --docker on Postgres like the stores.
-CODE_CRATES=(code-sql roll-cluster code-store code-git code-github code-forge code-index code-review code-chat code-control code-preview roll-fetch roll-workspace roll-previews roll-intercept
+CODE_CRATES=(code-sql roll-cluster code-store code-git code-github code-forge code-index code-review code-chat code-control code-preview ci-watch ci-runner ci-cache gh-scaleset roll-fetch roll-workspace roll-previews roll-intercept
              roll-auth roll-access roll-mcp roll-net roll-accounts)
 RUST_PATHS=("${CODE_CRATES[@]/#/crates/}" crates/agent-proto/src crates/roll-cli/src/code crates/roll-cli/src/code.rs crates/roll-cli/src/main.rs
             crates/roll-cli/src/access.rs crates/roll-cli/src/accounts.rs crates/roll-cli/tests/code.rs crates/roll-cli/tests/token.rs crates/roll-cli/tests/accounts.rs crates/roll-cli/tests/common crates/roll-cli/Cargo.toml
@@ -155,6 +155,7 @@ if [[ $stress == 1 ]]; then
       CODE_THROUGHPUT_N=${CODE_THROUGHPUT_N:-40000} ROLL_CODE_TEST_DATABASE=$pg_url cargo test "${PKGS[@]}" --release --test throughput -- --nocapture
     fi
     CODE_QUEUE_N=${CODE_QUEUE_N:-2000} cargo test "${PKGS[@]}" --test queue throughput -- --nocapture
+    CI_LOAD_N=${CI_LOAD_N:-200} cargo test "${PKGS[@]}" --test service a_burst_of_pushes -- --nocapture
     echo "$stress_hash" > "$TARGET/.test-code-stress.hash"
   else
     echo "code: --stress: nothing it covers changed since its last green run; skipping it (--force to run anyway)"

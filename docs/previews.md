@@ -7685,6 +7685,7 @@ type Settings = {
   env_for: Record<string, Record<string, string>>; // branch glob → variables, over env, under a preview's own ({})
   seed: Job | null;                   // once on fresh data
   release: Job | null;                // at each new head, before services deploy (migrations)
+  replay_auto?: boolean;              // roll asks …/replay itself, once at each head of a trusted change that isn't low risk (docs/code/proofs.md, "Risk") and has something to replay (true)
   replay_writes?: boolean;            // trusted changes' previews' writes (POST, PUT, PATCH, DELETE) kept with their bodies on roll's runtime, sealed (64 KiB each, 20 and 256 KiB a preview), so …/replay replays them on fresh copies of both previews' data (false)
   replay_login?: { service?: string; method?: "POST" | "PUT" | "PATCH"; path: string; body: object; bearer?: string } | null; // the request a replay signs in with first, once on each side's run on its copy: a JSON body (4 KiB at most) whose strings may be $NAME, a variable of the preview's own environment, or roll://ENV[/folder]/KEY, a key in roll secrets read as whoever wrote it; every other value in it is sealed at rest and answered as "***", never as written (a "***" sent back is a 400); service's requests (unset: the first's) then carry the answer's cookies and its Authorization header, or with bearer that top-level field of its JSON answer as a bearer token (null: replays are signed out; checks.login's browser steps aren't taken); a patch replaces it whole, and one that leaves it out keeps it
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
@@ -7768,6 +7769,13 @@ Until 2026-12 the check rules were `github`'s keys (`github.screenshot`). Those 
   fleet, main's preview's lines only where it's held there too): replaying
   production's traffic needs its capture's privacy designed first
   (`engine.rs::recent_requests_are_replayed_against_mains_preview`).
+- **Replayed without being asked** (`replay_auto`, on by default). In the round that looks for new
+  errors against main's preview (every five minutes, while the change's preview is awake), a
+  trusted change's preview is replayed once at each head, as if someone had asked, when both
+  previews have served something to replay and roll code doesn't call the change low risk
+  (docs/code/proofs.md, "Risk"): a copy edit costs nothing. What it found goes on the change's
+  receipt beside its new errors and slower routes, on GitHub's `roll` check, and in `roll code ci
+  receipt` (`engine.rs::a_risky_changes_preview_is_replayed_against_mains_unasked`).
 - **Replaying on copies** (Signadot's SmartTests, Speedscale's replays, on branched data): where
   both previews run every replayed service on roll's runtime, `…/replay` asks its GETs on fresh
   copies of both previews' data, and with the project's `replay_writes` (off by default) it also

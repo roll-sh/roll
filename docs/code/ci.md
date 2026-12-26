@@ -39,6 +39,17 @@ queued, preparing (`sync`) and running, and time to the first output (`code_cont
 and what its size costs where it ran (`Timings::billing`). Every run is a record with its whole
 output, and its cost: [ci-runs.md](ci-runs.md).
 
+## Starting without a roll.toml
+
+A repo that declares no checks gets a suggestion, on its CI page, from `roll code ci init` or the
+`suggest_ci_checks` tool. roll reads its GitHub Actions workflows first (their jobs are commands its
+people chose), and without one it can run, its manifests: `package.json`, `Cargo.toml`, `go.mod`,
+`pyproject.toml` and others. No model is asked.
+
+Nothing runs and nothing is changed until someone opens the suggestion as a change. Its checks run
+there first, so you see them work before they land. What roll can't run as it is (a job that needs
+services, another operating system) is listed with the reason, never dropped silently.
+
 ## The blessed state
 
 One blessed state is kept per **key**: the repo, the check, the check's image and the roll
@@ -380,10 +391,10 @@ environment), and code from outside the repo never sees it.
 | `ROLL_CODE_RUNNER_PROMOTE_MAX_ENTRIES` | `600000` | the most entries a run's layer may hold, workspace and cache, to be promoted |
 | `ROLL_CODE_RUNNER_DISK_ENTRIES` | `5000000` | the most entries the blessed states and runs' layers hold before the least recently used state goes |
 | `ROLL_CODE_RUNNER_RUNTIME` | `auto` | `auto` (`runsc` when Docker has it), `default`, or a runtime's name |
+| `ROLL_CODE_RUNNER_WATCH` | on | `0`: don't follow which files a check uses ([proofs.md](proofs.md)) |
 | `ROLL_CODE_RUNNER_CAPS` | `CHOWN,DAC_OVERRIDE,FOWNER,FSETID,SETUID,SETGID,KILL` | the capabilities check containers keep (`none`: none) |
 | `ROLL_CODE_RUNNER_CONCURRENCY` | `2` | on Fargate only: checks at once from one node (each its own task) |
-| `ROLL_CODE_RUNNER_RATES` | Fargate: AWS's for us-east-1 and eu-west-1; Docker: none (runs cost nothing) | what a vCPU-hour and a GB-hour cost the node's provider (`vcpu=USD,memory_gb=USD`): [ci-runs.md](ci-runs.md#metering) |
-| `ROLL_CODE_RUNNER_MARKUP_PERCENT` | `20` | roll's markup on that cost |
+| `ROLL_CODE_RUNNER_RATES` | Fargate: AWS's for us-east-1 and eu-west-1; Docker: none (runs cost nothing) | what a vCPU-hour and a GB-hour cost the operator, for its own accounts; with none, runs are free (`vcpu=USD,memory_gb=USD`): [ci-runs.md](ci-runs.md#metering) |
 
 ## On the fleet
 

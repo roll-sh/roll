@@ -368,7 +368,8 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
 - An AWS account holds one GitHub OIDC provider. If yours has one, add
   `--parameter-overrides GitHubOidcProviderArn=arn:aws:iam::<account>:oidc-provider/token.actions.githubusercontent.com`.
 - Parameters are listed at the top of the template: instance types, Spot mix, node counts, alarm
-  thresholds, Elastic IPs, and isolated work's `PreviewPort`, `ChecksOnSpot`, `PreviewsBrowser`
+  thresholds, Elastic IPs, and isolated work's `PreviewPort`, `ChecksOnSpot`, `ChecksWatched`
+  (which files a check used, off unless `true`: docs/code/proofs.md), `PreviewsBrowser`
   (previews' screenshots from a browser task, off unless `true`: docs/previews.md, "Checks on the
   fleet"), `PreviewsClosedEgress` (a closed network for previews held to roll's products, off
   unless `true`, with `PreviewsMirrorDockerHubSecret` and `PreviewsMirrorGitHubSecret` for their

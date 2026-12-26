@@ -852,6 +852,12 @@ function Form({
         >
           <Choice value={s.regressions ?? "off"} options={["off", "check", "required"]} onChange={(v) => set("regressions", v)} labels={{ off: "Off", check: "A check", required: "Required to land" }} />
         </Field>
+        <Toggle
+          label="Try risky pull requests against main"
+          note="When roll doesn't call a pull request low risk, it asks its preview and the default branch's for the same recent requests, once at each push, and says which answers differ. It never blocks a landing."
+          checked={s.replay_auto ?? true}
+          onChange={(v) => set("replay_auto", v)}
+        />
         <Field
           group
           label="Production's browser checks"

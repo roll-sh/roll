@@ -2,6 +2,7 @@
 //! limits roll's machines hold the account to. The defaults are here; `ROLL_BILLING_PLANS` (a JSON
 //! file of [`Plan`]s) replaces them.
 
+use crate::ci::CiLimits;
 use crate::machines::MAX_DISK_GB;
 use crate::money::{NANOS_PER_USD, Nanos};
 use serde::{Deserialize, Serialize};
@@ -111,6 +112,9 @@ pub struct Plan {
     /// Bought through Stripe Checkout (`ROLL_STRIPE_PRICE_<ID>`); the rest are the operator's to set.
     pub checkout: bool,
     pub quotas: Quotas,
+    /// Free CI minutes and how much CI runs at once (docs/billing.md, "CI prices").
+    #[serde(default)]
+    pub ci: CiLimits,
     /// roll's own use (`internal`): never charged, no cap, no plan limits. Billing gives it to
     /// roll's own accounts by itself ([`crate::Billing::internal`]); nobody buys or picks it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -167,7 +171,8 @@ impl Default for Plans {
                     asleep_free_gb: u32,
                     cap: CapDefault,
                     checkout: bool,
-                    quotas: Quotas| Plan {
+                    quotas: Quotas,
+                    (free_minutes, vcpus): (u32, Option<u32>)| Plan {
             id: id.into(),
             name: name.into(),
             price_nanos: price,
@@ -176,6 +181,7 @@ impl Default for Plans {
             cap,
             checkout,
             quotas,
+            ci: CiLimits { free_minutes, vcpus },
             internal: false,
         };
         let disk = |gb: u32, q: Quotas| Quotas {
@@ -199,6 +205,7 @@ impl Default for Plans {
                 CapDefault::Included,
                 false,
                 free,
+                (2_000, Some(16)),
             ),
             plan(
                 "pro",
@@ -209,6 +216,7 @@ impl Default for Plans {
                 CapDefault::TwicePrice,
                 true,
                 disk(64, quotas(25, 100, 10, 500, (4, 16), Some((4, 8)), 32)),
+                (4_000, None),
             ),
             plan(
                 "team",
@@ -222,6 +230,7 @@ impl Default for Plans {
                     256,
                     quotas(150, 1_000, 30, 3_000, (8, 32), Some((16, 64)), 512),
                 ),
+                (20_000, None),
             ),
             plan(
                 "scale",
@@ -235,6 +244,7 @@ impl Default for Plans {
                     256,
                     quotas(750, 10_000, 100, 20_000, (8, 32), Some((16, 64)), 2_048),
                 ),
+                (100_000, None),
             ),
             // Per contract: the operator sets its price, included usage and quotas per account. Its
             // disk is machines' largest.
@@ -247,6 +257,7 @@ impl Default for Plans {
                 CapDefault::None,
                 false,
                 disk(MAX_DISK_GB, Quotas::default()),
+                (0, None),
             ),
             internal_plan(),
         ])
@@ -269,6 +280,7 @@ pub fn internal_plan() -> Plan {
             max_disk_gb: Some(MAX_DISK_GB),
             ..Quotas::default()
         },
+        ci: CiLimits::default(),
         internal: true,
     }
 }

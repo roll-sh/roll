@@ -51,6 +51,8 @@ struct QueueRunner {
     all_bad: std::sync::atomic::AtomicBool,
     /// Repos whose kept state the runner was told to drop.
     dropped: parking_lot::Mutex<Vec<String>>,
+    /// What its passing runs say they used (none: they weren't watched).
+    uses: parking_lot::Mutex<Option<ci_watch::Report>>,
 }
 
 impl QueueRunner {
@@ -130,12 +132,14 @@ impl Runner for QueueRunner {
             || store.entry(tree.repo, &tree.cs, "bad")?.is_some_and(|e| e.is_tree())
             || store.entry(tree.repo, &tree.cs, &format!("bad-{}", check.name))?.is_some()
             || store.entry(tree.repo, &tree.cs, &format!("src/bad-{}", check.name))?.is_some();
-        Ok(Check {
+        let mut ran: Ran = Check {
             status: if bad { CheckStatus::Failure } else { CheckStatus::Success },
             summary: Some(if bad { format!("{}: 1 test failed", check.name) } else { "ok".into() }),
             ..check.clone()
         }
-        .into())
+        .into();
+        ran.used = self.uses.lock().clone().filter(|_| !bad);
+        Ok(ran)
     }
 
     fn validate(&self, text: &str) -> Option<String> {
@@ -640,6 +644,7 @@ async fn blockers_keep_changes_out_of_the_queue() {
             page_links: None,
             slower_routes: None,
             new_errors: None,
+            replay: None,
             served_secrets: Vec::new(),
             skipped: None,
             base_change: None,
@@ -1293,7 +1298,7 @@ async fn find_culprit_bisects_from_the_last_green_head() {
     let before = runner.runs.load(Ordering::SeqCst);
     let found = a.code.find_culprit(&r, &bad, &failing).await.unwrap().unwrap();
     assert_eq!(code_control::cs_id(&found), culprit.unwrap());
-    assert!(runner.runs.load(Ordering::SeqCst) - before <= 4, "log2(16) tests");
+    assert!(runner.runs.load(Ordering::SeqCst) - before <= 6, "two rounds of three heads at once");
 }
 
 /// Changes through the queue (batch size 8) with 2% culprits: every other change lands exactly
@@ -1824,7 +1829,7 @@ async fn land_files(a: &App, r: &RepoRow, files: Value) -> code_store::Changeset
 async fn check_change_head(a: &App, r: &RepoRow, runner: &QueueRunner, c: &Change) {
     let settings = a.code.settings(r).await;
     let cs = a.code.store.resolve(&r.id, &c.head).unwrap().unwrap();
-    let job = code_control::ci::Job { repo: r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: c.trusted, change: Some(c), base: None, only: None, probe: false, changes: &[], rerun: None };
+    let job = code_control::ci::Job { repo: r, settings: &settings, stage: code_control::ci::Stage::Change, cs, trusted: c.trusted, change: Some(c), base: None, only: None, probe: false, changes: &[], rerun: None, look: false };
     let report = |k: &Check| {
         a.code.put_check(c, Some(&c.head), k).unwrap();
     };
@@ -1926,6 +1931,133 @@ async fn a_landing_never_takes_a_change_heads_pass() {
         assert_eq!((k.status, k.decision.as_ref().map(|d| d.kind)), (CheckStatus::Success, Some(DecisionKind::Run)), "{:?}", under.stage);
         assert_eq!(runner.runs.load(Ordering::SeqCst), before + 1);
     }
+}
+
+/// A run of the change's head's `ci` check: whether it ran, and the check.
+async fn ci_of(a: &App, r: &RepoRow, runner: &QueueRunner, files: Value) -> (bool, Check, Value) {
+    let c = a.code.change_or_404(&id(&change(a, "c", files).await)).unwrap();
+    let before = runner.runs.load(Ordering::SeqCst);
+    check_change_head(a, r, runner, &c).await;
+    let c = a.code.change_or_404(&c.id).unwrap();
+    let receipt = a.ok("GET", &format!("/v1/code/changes/{}/receipt", c.id), None).await;
+    (runner.runs.load(Ordering::SeqCst) > before, c.checks[0].clone(), receipt)
+}
+
+fn used(read: &[&str], missing: &[&str]) -> Option<ci_watch::Report> {
+    let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+    Some(ci_watch::Report { read: own(read), missing: own(missing), ..Default::default() })
+}
+
+/// docs/code/proofs.md: a pass stands for a change that touches nothing its run used, and only
+/// for one; the change's receipt says which files nothing checked; a landing still runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_stands_until_a_file_its_run_used_changes() {
+    let runner = Arc::new(QueueRunner::default());
+    let a = common::app_with(|c| c.ci_runs.audit_one_in = 0);
+    a.repo("acme", "api").await;
+    a.code.set_runner(runner.clone());
+    *runner.uses.lock() = used(&["src/a.rs"], &["src/a.toml", "target/x"]);
+    let base = land_files(&a, &a.code.find_repo("acme", "api").unwrap(), json!({ "roll.toml": { "content": toml("") }, "src/a.rs": { "content": "a\n" }, "src/b.rs": { "content": "b\n" } })).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+
+    let (ran, k, receipt) = ci_of(&a, &r, &runner, json!({ "src/a.rs": { "content": "a2\n" }, "src/b.rs": { "content": "b2\n" }, "notes.md": { "content": "n\n" } })).await;
+    let run = k.decision.as_ref().unwrap().run.unwrap();
+    assert!(ran);
+    let state = |v: &Value, path: &str| v["files"].as_array().unwrap().iter().find(|f| f["path"] == path).unwrap_or_else(|| panic!("{path}: {v}"))["state"].as_str().unwrap().to_string();
+    assert_eq!((state(&receipt, "src/a.rs"), state(&receipt, "src/b.rs"), state(&receipt, "notes.md")), ("checked".into(), "unchecked".into(), "no_code".into()), "{receipt}");
+    assert_eq!(receipt["said"], "1 check ran. 1 changed file wasn't used by any check.");
+    let files = a.ok("GET", &format!("{P}/ci/runs/{run}/files"), None).await;
+    assert_eq!((&files["read"], &files["absent"]), (&json!(["src/a.rs"]), &json!(["src/a.toml", "target"])), "{files}");
+
+    // The same a.rs, another b.rs: nothing it used differs.
+    let a2 = json!({ "content": "a2\n" });
+    let (ran, k, receipt) = ci_of(&a, &r, &runner, json!({ "src/a.rs": a2, "src/b.rs": { "content": "b3\n" } })).await;
+    let d = k.decision.as_ref().unwrap();
+    assert_eq!((ran, k.status, d.kind, d.used, d.from_run), (false, CheckStatus::Success, DecisionKind::Reused, Some(1), Some(run)), "{d:?}");
+    assert!(d.reason.starts_with("still valid: none of the 1 files it uses changed"), "{}", d.reason);
+    assert_eq!((receipt["checks"][0]["how"].as_str(), receipt["checks"][0]["passed"]["run"].as_u64()), (Some("still_valid"), Some(run)), "{receipt}");
+
+    // One it looked for appeared; a file it read changed.
+    for (files, why) in [
+        (json!({ "src/a.rs": a2, "src/a.toml": { "content": "t\n" } }), "src/a.toml was added, which it looked for"),
+        (json!({ "src/a.rs": { "content": "a4\n" } }), "src/a.rs changed"),
+    ] {
+        let (ran, k, _) = ci_of(&a, &r, &runner, files).await;
+        assert!(ran && k.decision.as_ref().unwrap().reason.contains(why), "{why}: {k:?}");
+    }
+
+    // What decides a landing takes only a landing's pass.
+    let settings = a.code.settings(&r).await;
+    let at = |cs| {
+        let (a, r, settings) = (&a, &r, &settings);
+        async move { a.code.test_at(r, settings, &cs, None, None, queue_stage(base, true)).await.unwrap().checks.remove(0).decision.unwrap() }
+    };
+    assert_eq!(at(base).await.kind, DecisionKind::Run);
+    let next = land_files(&a, &r, json!({ "src/b.rs": { "content": "b5\n" } })).await;
+    let d = at(next).await;
+    assert_eq!((d.kind, d.stage.as_deref()), (DecisionKind::Reused, Some("queue")), "{d:?}");
+}
+
+/// docs/code/proofs.md, "The estimate": of the default branch's landings, the ones that changed
+/// something a check's last pass used, or its roll.toml; a check never seen passing isn't
+/// guessed at. Before main declares any, a change's own passes answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_estimate_counts_the_landings_that_needed_each_check() {
+    let runner = Arc::new(QueueRunner::default());
+    let a = common::app_with(|c| c.ci_runs.audit_one_in = 0);
+    a.repo("acme", "api").await;
+    a.code.set_runner(runner.clone());
+    let estimate = || async { a.ok("GET", &format!("{P}/ci/estimate"), None).await };
+    let none = estimate().await;
+    assert_eq!((none["landings"].as_u64(), none["checks"].as_array().map(Vec::len)), (Some(0), Some(0)), "{none}");
+
+    let r = a.code.find_repo("acme", "api").unwrap();
+    land_files(&a, &r, json!({ "src/a.rs": { "content": "a\n" }, "src/b.rs": { "content": "b\n" } })).await;
+    land_files(&a, &r, json!({ "src/b.rs": { "content": "b2\n" } })).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    *runner.uses.lock() = used(&["src/a.rs"], &["src/a.toml"]);
+    assert!(ci_of(&a, &r, &runner, json!({ "roll.toml": { "content": toml("") } })).await.0);
+    // On the change that adds it, against what landed before: only the first landing touched a.rs.
+    let v = estimate().await;
+    assert_eq!((v["declares"].as_bool(), v["landings"].as_u64(), v["every"]["runs"].as_u64(), v["needed"]["runs"].as_u64()), (Some(false), Some(2), Some(2), Some(1)), "{v}");
+
+    land_files(&a, &r, json!({ "roll.toml": { "content": format!("{}\n[checks.lint]\nimage = \"busybox\"\nrun = \"true\"\n", toml("")) } })).await;
+    land_files(&a, &r, json!({ "src/a.toml": { "content": "t\n" } })).await;
+    land_files(&a, &r, json!({ "src/b.rs": { "content": "b3\n" } })).await;
+    let v = estimate().await;
+    let of = |name: &str| v["checks"].as_array().unwrap().iter().find(|k| k["name"] == name).unwrap_or_else(|| panic!("{name}: {v}")).clone();
+    let (ci, lint) = (of("ci"), of("lint"));
+    // a.rs, roll.toml and the a.toml it looked for: three of five.
+    assert_eq!((v["landings"].as_u64(), ci["known"].as_bool(), ci["needed"].as_u64(), lint["known"].as_bool()), (Some(5), Some(true), Some(3), Some(false)), "{v}");
+    assert_eq!((v["every"]["runs"].as_u64(), v["needed"]["runs"].as_u64()), (Some(5), Some(3)), "only what's known counts: {v}");
+}
+
+/// docs/code/proofs.md: a run that used the network proves nothing, and one of roll's own answers
+/// that turns out wrong is counted, free, and ends every pass of the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_that_used_the_network_never_stands_and_a_wrong_answer_is_counted() {
+    let runner = Arc::new(QueueRunner::default());
+    let a = common::app_with(|c| c.ci_runs.audit_one_in = 1);
+    a.repo("acme", "api").await;
+    a.code.set_runner(runner.clone());
+    let r = a.code.find_repo("acme", "api").unwrap();
+    land_files(&a, &r, json!({ "roll.toml": { "content": toml("") }, "a": { "content": "a\n" } })).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+
+    *runner.uses.lock() = used(&["a"], &[]).map(|u| ci_watch::Report { network: vec!["1.2.3.4:443".into()], ..u });
+    assert!(ci_of(&a, &r, &runner, json!({ "n1": { "content": "1\n" } })).await.0);
+    let (ran, k, receipt) = ci_of(&a, &r, &runner, json!({ "n2": { "content": "2\n" } })).await;
+    assert!(ran && k.decision.as_ref().unwrap().reason.contains("it used the network (1.2.3.4:443)"), "{k:?}");
+    assert!(receipt["checks"][0]["always_runs"].as_str().unwrap().contains("setup"), "{receipt}");
+
+    // It says it uses only `a`, and fails on `bad-ci`, which it never said it read.
+    *runner.uses.lock() = used(&["a"], &[]);
+    assert!(ci_of(&a, &r, &runner, json!({ "n3": { "content": "3\n" } })).await.0);
+    let (ran, k, receipt) = ci_of(&a, &r, &runner, json!({ "bad-ci": { "content": "x\n" } })).await;
+    assert!(ran && k.status == CheckStatus::Failure && k.decision.as_ref().unwrap().audit, "{k:?}");
+    assert_eq!((receipt["audits"]["checked"].as_u64(), receipt["audits"]["wrong"].as_u64()), (Some(1), Some(1)), "{receipt}");
+    let (_, k, _) = ci_of(&a, &r, &runner, json!({ "n4": { "content": "4\n" } })).await;
+    assert!(!k.decision.as_ref().unwrap().audit, "no pass is left to stand: {k:?}");
 }
 
 /// roll CI: a batch holding a fork's change (approved to run) neither reads nor keeps a pass or
@@ -2601,4 +2733,77 @@ async fn a_bots_change_needs_a_persons_approval() {
     assert_eq!(a.req("POST", &format!("{path}/reviews"), Some(json!({ "verdict": "approve" })), Some(&ana)).await.0, StatusCode::CREATED);
     let (s, v) = a.req("POST", &format!("{path}/land"), Some(json!({})), Some(&ana)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+/// docs/code/proofs.md, "Green": the default branch's newest commit where everything passed. It
+/// moves forward only, with an event, git serves it, and new work starts there while main is broken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn green_follows_main_and_work_starts_there_while_it_is_broken() {
+    let a = queue_app("", Arc::new(QueueRunner::default())).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let mut events = a.code.subscribe();
+    a.code.start_queues().unwrap();
+    let start = a.ok("GET", &format!("{P}/green"), None).await;
+    assert_eq!((&start["green"], start["start"]["changeset"].as_str()), (&Value::Null, start["head"]["changeset"].as_str()), "{start}");
+    let mut landed = Vec::new();
+    for n in ["one", "two"] {
+        let c = change(&a, n, json!({ n: { "content": "x\n" } })).await;
+        enqueue(&a, &c, "normal").await;
+        drained(&a).await;
+        landed.push(a.code.head(&r).unwrap().unwrap());
+    }
+    let ids: Vec<String> = landed.iter().map(code_control::cs_id).collect();
+    // A run of the older head that ends late takes nothing back.
+    a.code.set_green(&r, &landed[0]).unwrap();
+    let moved: Vec<Value> = std::iter::from_fn(|| events.try_recv().ok()).filter(|e| e.kind == "green").map(|e| e.data).collect();
+    assert_eq!(moved.iter().map(|d| (d["changeset"].as_str().unwrap(), d["was"].as_str())).collect::<Vec<_>>(), [(ids[0].as_str(), None), (ids[1].as_str(), Some(ids[0].as_str()))]);
+
+    // Two landings nobody tested, and main breaks.
+    for f in ["three", "four"] {
+        a.ok("POST", &format!("{P}/land"), Some(json!({ "message": f, "files": { f: { "content": "x\n" } }, "bypass": true }))).await;
+    }
+    let head = a.code.head(&r).unwrap().unwrap();
+    let v = a.ok("GET", &format!("{P}/green"), None).await;
+    assert_eq!((v["green"]["changeset"].as_str(), v["behind"].as_u64(), v["start"]["changeset"].as_str()), (Some(ids[1].as_str()), Some(2), Some(code_control::cs_id(&head).as_str())), "{v}");
+    a.code.report_broken_main(&r, &head, code_control::broken::Source::Runner, &[("ci".into(), None)], None, None).await.unwrap();
+    let v = a.ok("GET", &format!("{P}/green"), None).await;
+    assert_eq!((v["broken"].as_array().unwrap().len(), v["start"]["changeset"].as_str()), (1, Some(ids[1].as_str())), "{v}");
+    let (s, refs) = a.raw("GET", "/git/acme/api.git/info/refs?service=git-upload-pack", None, None).await;
+    let line = format!("{} refs/green/main", v["green"]["git"].as_str().unwrap());
+    assert!(s == StatusCode::OK && String::from_utf8_lossy(&refs).contains(&line), "{}", String::from_utf8_lossy(&refs));
+}
+
+/// `[ci] strict`: a change touching a protected path lands only once every declared check passed
+/// on it, on a repo that otherwise lands first and tests after. Pushing it straight there opens a
+/// change; other paths, and roll's own revert, aren't held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protected_paths_land_only_once_every_check_passed() {
+    let runner = Arc::new(QueueRunner::default());
+    let (a, r, _) = plain(runner.clone(), json!({ "roll.toml": { "content": toml("[ci]\nstrict = [\"auth/**\"]\n") }, "auth/a": { "content": "1\n" } })).await;
+    let land = |c: &Value| format!("/v1/code/changes/{}/land", c["id"].as_str().unwrap());
+
+    let free = change(&a, "docs", json!({ "docs/a": { "content": "x\n" } })).await;
+    a.ok("POST", &land(&free), Some(json!({}))).await;
+
+    let held = change(&a, "login", json!({ "auth/a": { "content": "2\n" } })).await;
+    let (s, v) = a.req("POST", &land(&held), Some(json!({})), None).await;
+    assert_eq!((s, v["blockers"][0]["kind"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("strict")), "{v}");
+    assert!(v["blockers"][0]["message"].as_str().unwrap().contains("ci (not run)"), "{v}");
+    // Somebody else's word for the check isn't roll's run of it.
+    a.ok("POST", &format!("/v1/code/changes/{}/checks", id(&held)), Some(json!({ "name": "ci", "status": "success" }))).await;
+    assert_eq!(a.req("POST", &land(&held), Some(json!({})), None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    check_change_head(&a, &r, &runner, &a.code.change_or_404(&id(&held)).unwrap()).await;
+    a.ok("POST", &land(&held), Some(json!({}))).await;
+    assert_eq!(file(&a, "auth/a").await.as_deref(), Some("2\n"));
+
+    let (s, v) = a.req("POST", &format!("{P}/land"), Some(json!({ "message": "sneak", "files": { "auth/a": { "content": "3\n" } } })), None).await;
+    assert_eq!((s, v["blockers"][0]["kind"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("strict")), "{v}");
+    // The list itself is protected.
+    let (s, _) = a.req("POST", &format!("{P}/land"), Some(json!({ "message": "off", "files": { "roll.toml": { "content": toml("") } } })), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let culprit = a.code.head(&r).unwrap().unwrap();
+    let revert = a.code.revert(&r, &culprit, None, "It broke ci.", false).await.unwrap();
+    a.code.land_revert(&r, &revert).await.unwrap();
+    assert_eq!(file(&a, "auth/a").await.as_deref(), Some("1\n"));
 }

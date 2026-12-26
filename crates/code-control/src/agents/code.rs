@@ -281,7 +281,9 @@ pub(super) fn mint(code: &Code, m: &MachineRow, g: &Granted, asked: &RepoRef, pu
         url: l.url.trim_end_matches('/').to_string(),
         default_branch: r.default_branch.clone(),
     });
-    Ok(CodeGrant { repo: asked.clone(), url: code.clone_url(r), token, write: push.is_some(), branch: push.map(str::to_string), expires_at: expires_at.max(0) as u64, github })
+    // Only a fetch starts anything. Best effort: new work can always start at the head.
+    let start = if push.is_none() { code.start_while_broken(r).unwrap_or_else(|e| { tracing::warn!(repo = %r.full_name(), error = %e, "reading where work starts"); None }) } else { None };
+    Ok(CodeGrant { repo: asked.clone(), url: code.clone_url(r), token, write: push.is_some(), branch: push.map(str::to_string), expires_at: expires_at.max(0) as u64, github, start })
 }
 
 /// An existing project may predate a change to the org's machine policy. Check the same

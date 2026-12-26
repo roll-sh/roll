@@ -3305,6 +3305,10 @@ pub struct CodeGrant {
     /// (docs/code/agents.md, "When roll is down"). Unset for native repos.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GrantGithub>,
+    /// While the default branch is broken: its last commit where every check passed, where a new
+    /// worktree starts instead of its head (docs/code/proofs.md, "Green").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
 }
 
 /// A connected repo's GitHub side, as the relay knows it (no credential: the daemon uses the

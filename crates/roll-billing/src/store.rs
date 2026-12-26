@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS billing_accounts (
     quotas TEXT,
     cap_nanos INTEGER,
     big_vms INTEGER NOT NULL DEFAULT 0,
+    ci_vcpus INTEGER,
     stripe_customer TEXT,
     stripe_subscription TEXT,
     past_due_since INTEGER,
@@ -76,6 +77,7 @@ CREATE TABLE IF NOT EXISTS billing_settled (
     state TEXT NOT NULL,
     stripe_item TEXT,
     at INTEGER NOT NULL,
+    ci_free_nanos INTEGER,
     asleep_free_gb INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account, period)
 );
@@ -90,6 +92,8 @@ pub struct AccountRow {
     pub quotas: Option<String>,
     pub cap_nanos: Option<Nanos>,
     pub big_vms: bool,
+    /// vCPUs its checks may use at once, when the operator set its own.
+    pub ci_vcpus: Option<i64>,
     pub stripe_customer: Option<String>,
     pub stripe_subscription: Option<String>,
     pub past_due_since: Option<i64>,
@@ -102,7 +106,7 @@ pub struct AccountRow {
     pub created_at: i64,
 }
 
-const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at, internal";
+const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at, internal, ci_vcpus";
 
 fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
     Ok(AccountRow {
@@ -121,6 +125,7 @@ fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
         pushed: r.get(12)?,
         created_at: r.get(13)?,
         internal: r.get::<_, Option<i64>>(14)?.map(|i| i != 0),
+        ci_vcpus: r.get(15)?,
     })
 }
 
@@ -155,11 +160,21 @@ pub fn ensure(c: &Conn<'_>, id: &str, now: i64) -> code_sql::Result<bool> {
     Ok(c.execute("INSERT INTO billing_accounts (id, created_at, updated_at) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING", params![id, now, now])? == 1)
 }
 
+/// What a plan gives free in a month: GB of sleeping disk, and CI time at list price.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Free {
+    pub asleep_gb: u32,
+    pub ci: Nanos,
+}
+
 pub fn settled(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<Option<Settled>> {
     c.query_row(
-        "SELECT plan, price_nanos, included_nanos, cap_nanos, overage_nanos, due_cents, state, stripe_item, asleep_free_gb FROM billing_settled WHERE account = ? AND period = ?",
+        "SELECT plan, price_nanos, included_nanos, cap_nanos, overage_nanos, due_cents, state, stripe_item, asleep_free_gb, ci_free_nanos FROM billing_settled WHERE account = ? AND period = ?",
         params![account, period],
-        |r| Ok(Settled { plan: r.get(0)?, price_nanos: r.get(1)?, included_nanos: r.get(2)?, cap_nanos: r.get(3)?, overage_nanos: r.get(4)?, due_cents: r.get(5)?, state: r.get(6)?, stripe_item: r.get(7)?, asleep_free_gb: r.get::<_, i64>(8)? as u32 }),
+        |r| {
+            let free = Free { asleep_gb: r.get::<_, i64>(8)? as u32, ci: r.get::<_, Option<Nanos>>(9)?.unwrap_or(0) };
+            Ok(Settled { plan: r.get(0)?, price_nanos: r.get(1)?, included_nanos: r.get(2)?, cap_nanos: r.get(3)?, overage_nanos: r.get(4)?, due_cents: r.get(5)?, state: r.get(6)?, stripe_item: r.get(7)?, free })
+        },
     )
     .optional()
 }
@@ -175,7 +190,8 @@ pub struct Settled {
     /// `none` (nothing to charge), `manual` (no Stripe customer), `pending` or `sent`.
     pub state: String,
     pub stripe_item: Option<String>,
-    pub asleep_free_gb: u32,
+    /// What its plan gave free.
+    pub free: Free,
 }
 
 /// Records line items, each once (by key): usage for a period already settled goes on `open`,
@@ -240,9 +256,9 @@ pub struct Line {
 }
 
 /// A period's lines: usage summed per product, resource and description, less the plan's free
-/// sleeping disk (`asleep_free_gb`), then each minimum still owed (a floor whose quantity is under
-/// its minimum: the rest of it, priced once).
-pub fn lines(c: &Conn<'_>, account: &str, period: &str, asleep_free_gb: u32) -> code_sql::Result<Vec<Line>> {
+/// sleeping disk, then each minimum still owed (a floor whose quantity is under its minimum: the
+/// rest of it, priced once), then the CI minutes that were free, as a line that takes them off.
+pub fn lines(c: &Conn<'_>, account: &str, period: &str, free: Free) -> code_sql::Result<Vec<Line>> {
     let rows: Vec<(Line, i64)> = c.query(
         "SELECT product, resource, description, unit, SUM(quantity), SUM(amount_nanos), SUM(asleep_gb_ms) FROM billing_usage WHERE account = ? AND period = ?
          GROUP BY product, resource, description, unit ORDER BY product, resource, description",
@@ -250,7 +266,7 @@ pub fn lines(c: &Conn<'_>, account: &str, period: &str, asleep_free_gb: u32) -> 
         |r| Ok((Line { product: r.get(0)?, resource: r.get(1)?, description: r.get(2)?, unit: r.get(3)?, quantity: r.get(4)?, amount_nanos: r.get(5)?, free_nanos: 0 }, r.get(6)?)),
     )?;
     let (mut out, asleep): (Vec<Line>, Vec<i64>) = rows.into_iter().unzip();
-    free_asleep(&mut out, &asleep, asleep_free_gb, crate::period_ms(period));
+    free_asleep(&mut out, &asleep, free.asleep_gb, crate::period_ms(period));
     let floors = c.query(
         "SELECT product, resource, description, quantity, minimum, rate_num, rate_den FROM billing_floors WHERE account = ? AND period = ? AND quantity < minimum ORDER BY key",
         params![account, period],
@@ -265,6 +281,23 @@ pub fn lines(c: &Conn<'_>, account: &str, period: &str, asleep_free_gb: u32) -> 
             quantity: short as f64 / 3_600_000.0,
             unit: "hours".into(),
             amount_nanos: rate.amount(short),
+            free_nanos: 0,
+        });
+    }
+    let (mut used, mut minutes) = (0, 0.0);
+    for l in out.iter().filter(|l| l.product == crate::ci::PRODUCT) {
+        used += l.amount_nanos;
+        minutes += l.quantity;
+    }
+    let ci = used.min(free.ci);
+    if ci > 0 {
+        out.push(Line {
+            product: crate::ci::PRODUCT.into(),
+            resource: String::new(),
+            description: "free CI minutes".into(),
+            quantity: -minutes * ci as f64 / used as f64,
+            unit: crate::ci::UNIT.into(),
+            amount_nanos: -ci,
             free_nanos: 0,
         });
     }
@@ -287,43 +320,44 @@ fn free_asleep(lines: &mut [Line], asleep: &[i64], free_gb: u32, month_ms: i64) 
 }
 
 /// What the account used on each of the `days` days from `start_ms` (a UTC midnight), at list price
-/// less each month's free sleeping disk (`asleep_free_gb`, or what a settled month had), as its
+/// less what each month has free (`free`, or what a settled month had), as its
 /// statement has it. Hours of a machine are spread over the days they ran on; anything else is its
 /// own day's.
-pub fn days(c: &Conn<'_>, account: &str, start_ms: i64, days: usize, asleep_free_gb: u32) -> code_sql::Result<Vec<Nanos>> {
+pub fn days(c: &Conn<'_>, account: &str, start_ms: i64, days: usize, free: Free) -> code_sql::Result<Vec<Nanos>> {
     use crate::DAY_MS;
     let mut out = vec![0; days];
     let end_ms = start_ms + days as i64 * DAY_MS;
     // Hours are split at a month's end when they're recorded, so none begins before `start_ms`'s month.
     let first = crate::period_of(start_ms);
     let from = crate::period_start_ms(&first).unwrap_or(start_ms);
-    // Each month's sleeping GB-milliseconds and how many GB of them are free.
+    // Each month's sleeping GB-milliseconds, its CI time at list price, and what's free of them.
     let mut months = std::collections::HashMap::new();
-    let asleep: Vec<(String, i64)> = c.query(
-        "SELECT period, SUM(asleep_gb_ms) FROM billing_usage WHERE account = ? AND period >= ? GROUP BY period",
-        params![account, first],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+    let used: Vec<(String, i64, Nanos)> = c.query(
+        "SELECT period, SUM(asleep_gb_ms), SUM(CASE WHEN product = ? THEN amount_nanos ELSE 0 END) FROM billing_usage WHERE account = ? AND period >= ? GROUP BY period",
+        params![crate::ci::PRODUCT, account, first],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    for (period, used) in asleep {
-        let free = settled(c, account, &period)?.map_or(asleep_free_gb, |s| s.asleep_free_gb);
-        months.insert(period, (used, free));
+    for (period, asleep, ci) in used {
+        let free = settled(c, account, &period)?.map_or(free, |s| s.free);
+        months.insert(period, (asleep, ci, free));
     }
-    // Every sleeping item of a month is free by the same share.
-    let charged = |period: &str, asleep: bool, nanos: Nanos| match months.get(period) {
-        Some(&(used, free)) if asleep => nanos - crate::machines::asleep_free(nanos, used, free, crate::period_ms(period)),
+    // Every sleeping item of a month is free by the same share, and so is all its CI time.
+    let charged = |period: &str, kind: i64, nanos: Nanos| match months.get(period) {
+        Some(&(used, _, free)) if kind == 1 => nanos - crate::machines::asleep_free(nanos, used, free.asleep_gb, crate::period_ms(period)),
+        Some(&(_, used, free)) if kind == 2 && used > 0 => nanos - (nanos as i128 * used.min(free.ci) as i128 / used as i128) as Nanos,
         _ => nanos,
     };
     // The many that fit in a day are summed there; only the few over a midnight are read one by one.
     const FITS: &str = "(unit <> 'hours' OR (at_ms % 86400000) + quantity * 3600000.0 <= 86400000.0)";
-    const ASLEEP: &str = "CASE WHEN asleep_gb_ms > 0 THEN 1 ELSE 0 END";
+    const KIND: &str = "CASE WHEN asleep_gb_ms > 0 THEN 1 WHEN product = 'ci' THEN 2 ELSE 0 END";
     let whole: Vec<(i64, String, i64, Nanos)> = c.query(
-        &format!("SELECT at_ms / 86400000, period, {ASLEEP}, SUM(amount_nanos) FROM billing_usage WHERE account = ? AND period >= ? AND at_ms >= ? AND at_ms < ? AND {FITS} GROUP BY at_ms / 86400000, period, {ASLEEP}"),
+        &format!("SELECT at_ms / 86400000, period, {KIND}, SUM(amount_nanos) FROM billing_usage WHERE account = ? AND period >= ? AND at_ms >= ? AND at_ms < ? AND {FITS} GROUP BY at_ms / 86400000, period, {KIND}"),
         params![account, first, start_ms, end_ms],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    for (day, period, asleep, nanos) in whole {
+    for (day, period, kind, nanos) in whole {
         if let Some(d) = usize::try_from(day - start_ms / DAY_MS).ok().and_then(|i| out.get_mut(i)) {
-            *d += charged(&period, asleep > 0, nanos);
+            *d += charged(&period, kind, nanos);
         }
     }
     let over: Vec<(i64, f64, String, i64, Nanos)> = c.query(
@@ -332,7 +366,7 @@ pub fn days(c: &Conn<'_>, account: &str, start_ms: i64, days: usize, asleep_free
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     for (at, hours, period, asleep, nanos) in over {
-        let nanos = charged(&period, asleep > 0, nanos);
+        let nanos = charged(&period, (asleep > 0) as i64, nanos);
         let ms = (hours * 3_600_000.0).round() as i64;
         // What's used up to a moment, so the days' parts add up to the item exactly.
         let by = |t: i64| (nanos as i128 * (t - at).clamp(0, ms) as i128 / ms.max(1) as i128) as Nanos;
@@ -344,8 +378,17 @@ pub fn days(c: &Conn<'_>, account: &str, start_ms: i64, days: usize, asleep_free
     Ok(out)
 }
 
-pub fn usage_total(c: &Conn<'_>, account: &str, period: &str, asleep_free_gb: u32) -> code_sql::Result<Nanos> {
-    Ok(lines(c, account, period, asleep_free_gb)?
+/// CI's time in a period at list price, before what's free.
+pub fn ci_total(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<Nanos> {
+    c.query_row(
+        "SELECT COALESCE(SUM(amount_nanos), 0) FROM billing_usage WHERE account = ? AND period = ? AND product = ?",
+        params![account, period, crate::ci::PRODUCT],
+        |r| r.get(0),
+    )
+}
+
+pub fn usage_total(c: &Conn<'_>, account: &str, period: &str, free: Free) -> code_sql::Result<Nanos> {
+    Ok(lines(c, account, period, free)?
         .iter()
         .map(|l| l.amount_nanos)
         .sum())

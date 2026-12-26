@@ -600,6 +600,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/code/agents/connect", "machines' relay link: machine tokens"),
         ("/v1/code/ci/connect", "CI runners' link: runner tokens"),
         ("/v1/code/ci/jobs/", "a CI runner's own calls about its jobs: its runner token, and the attempt's grant for the tree"),
+        ("/v1/code/ci/machines/", "roll's own CI machines: each one's own token, for its link and its jobs' trees"),
+        ("/v1/code/ci/actions/", "machines of GitHub Actions jobs: each one's own token, for its task and its job's cache, and the signed URLs of that cache"),
         ("/v1/code/agents/login", "device login: its own codes"),
         ("/v1/code/agents/shares/{id}", "public shares"),
         ("/v1/code/mcp", "roll code's own MCP server: grants use /v1/mcp"),

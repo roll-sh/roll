@@ -8,6 +8,9 @@
 //! it says to run it in WSL or on a Linux machine: its jobs are Linux containers driven through
 //! paths and signals this build doesn't have there.
 //!
+//! `ROLL_CI_MACHINE` is set only on roll's own machines (`ci_runner::Config::machine`).
+//! `ROLL_CI_ACTIONS_MACHINE` is set only on the machine of one GitHub Actions job: `up` then runs that
+//! job with GitHub's own runner and returns (`ci_runner::actions`).
 //! `ROLL_CI_RUNNER_FAKE=1` is for tests only: nothing runs (`ci_runner::Engine::Fake`).
 
 use clap::Args;
@@ -32,6 +35,10 @@ pub struct Up {
     /// Where jobs' trees go while they run (default: ~/.local/state/roll/ci-runner).
     #[arg(long, value_name = "DIR")]
     state: Option<PathBuf>,
+    /// Don't record which files each check used. A check runs a little faster, and roll can't
+    /// skip it later when nothing it uses changed.
+    #[arg(long)]
+    no_watch: bool,
 }
 
 impl TokenArgs {
@@ -44,7 +51,8 @@ impl TokenArgs {
             },
         };
         let t = t.trim().to_string();
-        anyhow::ensure!(t.starts_with("rlci_"), "that isn't a runner token (rlci_…)");
+        // roll's own machines have theirs (rlcm_…), set where roll makes them.
+        anyhow::ensure!(t.starts_with("rlci_") || t.starts_with("rlcm_"), "that isn't a runner token (rlci_…)");
         Ok(t)
     }
 }
@@ -71,6 +79,10 @@ pub async fn up(_api: &str, _up: Up) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 pub async fn up(api: &str, up: Up) -> anyhow::Result<()> {
+    if let Ok(machine) = std::env::var("ROLL_CI_ACTIONS_MACHINE") {
+        let token = std::env::var("ROLL_CI_ACTIONS_TOKEN").map_err(|_| anyhow::anyhow!("no ROLL_CI_ACTIONS_TOKEN"))?;
+        return ci_runner::actions::up(ci_runner::actions::Config { api: api.to_string(), machine, token, runner: "/opt/actions-runner".into() }).await;
+    }
     let token = up.token.token()?;
     let state = match up.state {
         Some(s) => s,
@@ -81,7 +93,10 @@ pub async fn up(api: &str, up: Up) -> anyhow::Result<()> {
     };
     std::fs::create_dir_all(&state)?;
     let engine = if std::env::var("ROLL_CI_RUNNER_FAKE").as_deref() == Ok("1") { ci_runner::Engine::Fake } else { ci_runner::Engine::Docker };
-    let cfg = ci_runner::Config { api: api.to_string(), token, slots: up.slots.clamp(1, 16), state, version: env!("CARGO_PKG_VERSION").into(), engine };
+    // Set where roll makes its own machines for checks (docs/code/ci-hosted.md): roll places jobs
+    // there by the machine's size, so `--slots` says nothing.
+    let machine = std::env::var("ROLL_CI_MACHINE").ok().filter(|m| !m.is_empty());
+    let cfg = ci_runner::Config { api: api.to_string(), token, slots: up.slots.clamp(1, 16), state, version: env!("CARGO_PKG_VERSION").into(), engine, watch: !up.no_watch, machine };
     let on = |e: ci_runner::Event| match e {
         ci_runner::Event::Connecting => eprintln!("connecting to roll"),
         ci_runner::Event::Connected { runner, name, owner } => eprintln!("connected: runner {name} ({runner}) of {owner}; waiting for jobs"),

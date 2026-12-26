@@ -141,6 +141,10 @@ fn code_event(kind: &str) -> EventInfo {
                 "prerelease": false, "latest": true, "author": { "name": "ada", "display_name": "Ada" }, "changeset": "cs_0123456789abcd",
                 "git": "0123456789abcdef0123456789abcdef01234567", "created_at": 1_762_000_000, "published_at": 1_762_000_000 } }),
         ),
+        "green" => (
+            &["branch", "changeset"],
+            json!({ "branch": "main", "changeset": "cs_0123456789abcd", "git": "0123456789abcdef0123456789abcdef01234567", "was": "cs_fedcba98765432" }),
+        ),
         "bot_request" => (
             &["action", "bot.handle", "request.kind", "request.state", "request.for_user"],
             json!({ "action": "opened",

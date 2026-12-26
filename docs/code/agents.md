@@ -1021,6 +1021,8 @@ that change (checks, reviews, the merge queue, landing) shows on the thread. The
   (`rlg_…`, kept as sha256 in `agent_grants`) for that one repository and that machine, valid ten
   minutes. It opens git smart HTTP and the clone snapshot for that repo only, acts as
   `agent:<machine name>` on a push and is refused by other API routes (401).
+  While the repo's default branch is broken, the grant also names its last green commit (`start`),
+  and a new worktree starts there instead of at the head ([proofs.md](proofs.md#green)).
   It is looked up on every request,
   so revoking the machine ends it at once. The daemon passes it to git in the environment of that
   one process (`GIT_CONFIG_*` `http.extraHeader`), never in a remote URL, a config file or the
