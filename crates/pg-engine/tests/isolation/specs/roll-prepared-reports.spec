@@ -40,10 +40,11 @@ step s3c         { COMMIT; }
 
 session s4
 step s4report    { SELECT count(*), sum(a) FROM pr_receipt WHERE b = 1; }
+step s4waits     { SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'SafeSnapshot'; }
 
 permutation s1b s1open s1ins s2close s1p s3ro s3batch s3report s3c s1commitp s4report
 permutation s1b s1open s1ins s2close s1p s3rw s3batch s3report s3c s1commitp s4report
 permutation s1b s1open s1ins s2close s1p s3def s3batch s1commitp s3report s3c s4report
-permutation s1b s1open s1ins s2close s1p s3def s3batch s1rollbackp s3report s3c s4report
+permutation s1b s1open s1ins s2close s1p s3def s3batch s4waits s1rollbackp s3report s3c s4report
 # No conflict out of the prepared one: the report comes before it, and both commit.
 permutation s1b s1open s1ins s1p s3ro s3batch s3report s3c s1commitp s2close s4report

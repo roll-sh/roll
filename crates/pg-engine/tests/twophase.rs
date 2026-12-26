@@ -832,3 +832,64 @@ fn a_prepared_writer_is_concurrent_with_a_read_only_report() {
         assert_eq!(rows(&mut report, "SELECT count(*) FROM receipt WHERE b = 1"), ["3"]);
     });
 }
+
+/// A prepared serializable transaction found at a start: its conflicts aren't in its record, so it
+/// is taken to have some in and out, and what it read and wrote counts as before, whichever index
+/// that was through. The answers are PostgreSQL 18.6's, restarted at the same place.
+#[test]
+fn a_prepared_transaction_conflicts_after_a_restart() {
+    const BEGIN: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE";
+    // (A name, the index, a condition no row meets yet.)
+    const PLACES: [(&str, &str, &str); 5] = [
+        ("seq", "btree (k)", "k + 0 = 55"),
+        ("bt", "btree (k)", "k BETWEEN 51 AND 59"),
+        ("ha", "hash (k)", "k = 55"),
+        ("gi", "gist (r)", "r && int4range(51, 59)"),
+        ("br", "brin (k)", "k BETWEEN 51 AND 59"),
+    ];
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), 20);
+        let connect = |e: &std::sync::Arc<Engine>, pid| {
+            let mut s = e.connect(pid, "postgres", "postgres", "t").unwrap();
+            s.query("SET enable_seqscan = off").unwrap();
+            s
+        };
+        let (mut a, mut b) = (connect(&e, 1), connect(&e, 2));
+        for (n, index, place) in PLACES {
+            for t in [format!("{n}_w"), format!("{n}_r")] {
+                a.query(&format!(
+                    "CREATE TABLE {t} (id int, k int, r int4range); INSERT INTO {t} SELECT i, i * 10, int4range(i * 10, i * 10 + 1) FROM generate_series(1, 300) i;
+                     CREATE INDEX ON {t} USING {index}; CREATE TABLE {t}_batch (b int); INSERT INTO {t}_batch VALUES (1)"
+                ))
+                .unwrap();
+            }
+            // One read the batch open and put a row in the place; the batch was closed since.
+            a.query(&format!("{BEGIN}; SELECT b FROM {n}_w_batch; INSERT INTO {n}_w VALUES (1000, 55, int4range(55, 56))")).unwrap();
+            b.query(&format!("{BEGIN}; UPDATE {n}_w_batch SET b = 2; COMMIT")).unwrap();
+            a.query(&format!("PREPARE TRANSACTION '{n}_w'")).unwrap();
+            // Another found the place empty, and wrote the batch.
+            a.query(&format!("{BEGIN}; SELECT count(*) FROM {n}_r WHERE {place}; UPDATE {n}_r_batch SET b = 2; PREPARE TRANSACTION '{n}_r'")).unwrap();
+        }
+        drop((a, b));
+        e.shutdown();
+        drop(e);
+        let e = engine(dir.path(), 20);
+        let mut s = connect(&e, 1);
+        for (n, _, place) in PLACES {
+            for mode in ["", " READ ONLY"] {
+                s.query(&format!("{BEGIN}{mode}; SELECT b FROM {n}_w_batch")).unwrap();
+                let r = s.query(&format!("SELECT count(*) FROM {n}_w WHERE {place}"));
+                assert_eq!(r.err().map(|e| e.code), Some("40001"), "{n}: a report{mode} beside the prepared writer");
+                s.query("ROLLBACK").unwrap();
+            }
+            let insert = format!("INSERT INTO {n}_r VALUES (1001, 55, int4range(55, 56))");
+            let skew = s.query(&format!("{BEGIN}; SELECT b FROM {n}_r_batch; {insert}; COMMIT"));
+            assert_eq!(skew.err().map(|e| e.code), Some("40001"), "{n}: a writer of what it read, that read what it wrote");
+            s.query("ROLLBACK").unwrap();
+            s.query(&format!("{BEGIN}; {insert}; COMMIT")).unwrap();
+            s.query(&format!("COMMIT PREPARED '{n}_w'")).unwrap();
+            s.query(&format!("COMMIT PREPARED '{n}_r'")).unwrap();
+        }
+    });
+}

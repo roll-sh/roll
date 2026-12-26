@@ -6362,6 +6362,10 @@ impl Ddl<'_, '_> {
 
     /// Remove a table, its rows and its catalog entries.
     fn drop_table_now(&mut self, t: &Arc<Table>) -> Result<()> {
+        // (heap_drop_with_catalog's.)
+        if !t.temporary {
+            self.ctx.txn.borrow().ssi_write_table(t.oid)?;
+        }
         crate::exec::dml::drop_storage(t, self.ctx)?;
         crate::exec::pgstat::count_drop(self.ctx, t.oid);
         // (A rollback gives the table its rows back: its size models are laid out from them
