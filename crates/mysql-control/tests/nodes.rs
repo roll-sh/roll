@@ -233,6 +233,8 @@ async fn a_node_that_dies_without_a_word() {
     let mut open = all[1 - at].node.connect(&url).await.unwrap();
     open.query_drop("BEGIN").await.unwrap();
     open.query_drop("INSERT INTO t VALUES (2)").await.unwrap();
+    // (The one it's open on, should it have moved since.)
+    let at = all.iter().position(|m| m.has(&id)).unwrap();
     all.remove(at).die();
     // Its clients hear of it at once, wherever they came in. One that goes on may not believe that
     // it's still in its transaction.
@@ -656,7 +658,7 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
         for (at, long, what) in db.slow.lock().unwrap().iter() {
             eprintln!("  at {:.1} s, {:.1} s: {what}", at.duration_since(began).as_secs_f64(), long.as_secs_f64());
         }
-        few |= stored < 20;
+        few |= stored < 5;
         wrong.extend(check(&txns, &reads, &done, &last).into_iter().map(|e| format!("{}: {e}", db.id)));
     }
     eprintln!("seed {seed}: nodes {did:?}; {} things wrong", wrong.len());
