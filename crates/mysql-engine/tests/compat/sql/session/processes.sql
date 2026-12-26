@@ -3,9 +3,9 @@ CREATE DATABASE other;
 s2: USE other;
 s2: SELECT 1;
 -- volatile: ID HOST TIME
-SELECT * FROM performance_schema.processlist WHERE USER = 'root' ORDER BY ID;
+SELECT * FROM performance_schema.processlist WHERE USER = 'root' ORDER BY COMMAND;
 -- volatile: ID HOST TIME
-SELECT * FROM information_schema.PROCESSLIST WHERE USER = 'root' ORDER BY ID;
+SELECT * FROM information_schema.PROCESSLIST WHERE USER = 'root' ORDER BY COMMAND;
 SHOW WARNINGS;
 s2 waits: SELECT SLEEP(20) /* a statement longer than a hundred characters, of which SHOW PROCESSLIST shows no more than that, unless FULL */;
 -- volatile: ID HOST TIME

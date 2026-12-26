@@ -214,8 +214,8 @@ impl Killer {
         self.0.wake.notify_waiters();
     }
 
-    /// The running statement ends, and the server is to close the connection (1927 for a statement
-    /// sent later).
+    /// The running statement ends with 1927, as one sent later would, and the server is to close the
+    /// connection: its client hears nothing more.
     pub fn kill_connection(&self) {
         self.0.connection.store(1, Ordering::Release);
         self.kill_query();
@@ -247,7 +247,11 @@ impl Killer {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        if self.0.query.load(Ordering::Acquire) { Err(interrupted()) } else { Ok(()) }
+        match self.0.query.load(Ordering::Acquire) {
+            true if self.connection_killed() => Err(Error::new(1927, "Connection was killed")),
+            true => Err(interrupted()),
+            false => Ok(()),
+        }
     }
 
     pub(crate) fn waits_for(&self) -> Option<&'static str> {
@@ -299,7 +303,7 @@ impl<T> Future for Guarded<'_, '_, T> {
     }
 }
 
-fn interrupted() -> Error {
+pub(crate) fn interrupted() -> Error {
     Error::new(1317, "Query execution was interrupted")
 }
 
@@ -379,6 +383,6 @@ mod tests {
         assert_eq!(k.guard(std::pin::pin!(async { 7 })).await.unwrap(), 7);
         k.kill_connection();
         k.until_connection_killed().await;
-        assert_eq!(k.check().unwrap_err().code, 1317);
+        assert_eq!(k.check().unwrap_err().code, 1927);
     }
 }

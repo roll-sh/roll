@@ -111,7 +111,8 @@ pub trait Session: Send + Sized + 'static {
 
     fn interrupt(&self) -> Interrupt;
 
-    /// Resolves once a KILL of the engine's own ended this connection.
+    /// Resolves once a KILL of the engine's own ended this connection. A statement that ran then fails
+    /// with 1927, except the KILL itself if it was the connection's own (1317).
     fn killed(&self) -> BoxFuture<'static, ()>;
 
     /// Run `sql` (in the client's character set): with `multi`, every statement of it until one

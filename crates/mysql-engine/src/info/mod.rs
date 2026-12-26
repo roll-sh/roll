@@ -159,7 +159,7 @@ impl Session {
             ("performance_schema", "metadata_locks") => {
                 let row = |kind: &str, schema: Value, name: Value, lock: &str, duration: &str, granted: bool, owner: u32| {
                     let status = if granted { "GRANTED" } else { "PENDING" };
-                    vec![s(kind), schema, name, Value::Null, n(0), s(lock), s(duration), s(status), Value::Null, n(owner as u64), Value::Null]
+                    vec![s(kind), schema, name, Value::Null, Value::Null, s(lock), s(duration), s(status), Value::Null, n(owner as u64), Value::Null]
                 };
                 let tables = self.engine.names.all().into_iter().map(|(name, owner, mode, granted)| {
                     let lock = match mode {
@@ -177,7 +177,10 @@ impl Session {
                 });
                 let users = self.engine.user_locks.all().into_iter()
                     .map(|(name, owner, _, granted)| row("USER LEVEL LOCK", Value::Null, s(&name.name), "EXCLUSIVE", "EXPLICIT", granted, owner));
-                tables.chain(users).collect()
+                let mut rows: Vec<Row> = tables.chain(users).collect();
+                // Where the lock is in memory, there: here just a number of its own.
+                rows.iter_mut().zip(1..).for_each(|(r, at)| r[4] = n(at));
+                rows
             }
             _ => vec![],
         }

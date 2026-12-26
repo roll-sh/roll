@@ -8,7 +8,7 @@
 # Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.global_status
 # Value var_string(4096) charset 255 from performance_schema.global_status
   = Variable_name | Value
-  Uptime | 18446744073678503692
+  Uptime | *
   rows 1
 >>> 7f6389d9 s1 SHOW SESSION STATUS WHERE Variable_name IN ('Questions', 'Com_select', 'Uptime', 'Connections', 'Byt
 # Variable_name var_string(256) charset 255 not_null no_default_value from performance_schema.session_status

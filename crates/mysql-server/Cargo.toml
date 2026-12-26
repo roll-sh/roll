@@ -33,6 +33,7 @@ pg-storage = { path = "../pg-storage" }
 tenant-log = { path = "../tenant-log" }
 hex.workspace = true
 libc.workspace = true
+mysql-parser = { path = "../mysql-parser" }
 mysql_async.workspace = true
 rcgen.workspace = true
 zstd.workspace = true

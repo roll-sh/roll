@@ -109,6 +109,12 @@ impl Session {
                 let rows = self.status_values(*scope == Some(ast::Scope::Global)).into_iter().map(|(n, v)| vec![text(&n), text(&v)]).collect();
                 let mut columns = [text_column("Variable_name", 64), text_column("Value", 1024)];
                 nullable(&mut columns, &["Value"]);
+                columns[0].flags.set(crate::api::ColumnFlags::NO_DEFAULT_VALUE, true);
+                for c in &mut columns {
+                    // It is a query of that table.
+                    (c.schema, c.table, c.decimals) = ("performance_schema".into(), if *scope == Some(ast::Scope::Global) { "global_status" } else { "session_status" }.into(), 0);
+                    (c.org_table, c.org_name) = (c.table.clone(), c.name.clone());
+                }
                 self.filtered(&columns, rows, filter.as_ref(), more, sink).await
             }
             Show::Warnings(limit) | Show::Errors(limit) => {

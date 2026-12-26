@@ -159,9 +159,8 @@ async fn a_statement_can_be_killed_and_so_can_a_connection() {
     a.command(b"\x03sleep 15000").await;
     while !b.query("list").await.unwrap()[0].contains("sleep") {}
     b.query(&format!("kill {}", a.id)).await.unwrap();
-    assert_eq!(error(&a.recv().await.unwrap()).0, 1317);
     assert_eq!(a.recv().await, None);
-    // Idle, it just closes; and nobody is known by a number that isn't there. Its own is.
+    // Idle, it closes as well; and nobody is known by a number that isn't there. Its own is.
     let mut a = Client::connect(s.addr, "app.my-1").await;
     b.query(&format!("kill {}", a.id)).await.unwrap();
     assert_eq!(a.recv().await, None);

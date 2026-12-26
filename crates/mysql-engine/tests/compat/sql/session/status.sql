@@ -1,4 +1,5 @@
 SHOW STATUS LIKE 'Threads_connected';
+-- volatile: Value
 SHOW GLOBAL STATUS LIKE 'uptime';
 -- volatile: Value
 SHOW SESSION STATUS WHERE Variable_name IN ('Questions', 'Com_select', 'Uptime', 'Connections', 'Bytes_sent', 'Last_query_cost', 'Ssl_cipher', 'Ssl_version', 'Max_used_connections', 'Aborted_connects', 'Slow_queries');

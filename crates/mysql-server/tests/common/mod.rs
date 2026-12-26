@@ -64,6 +64,7 @@ pub struct FakeSession {
     last: u32,
     stop: Stop,
     id: u32,
+    killed: CancellationToken,
 }
 
 impl Engine for Fake {
@@ -90,6 +91,7 @@ impl FakeDb {
             last: 0,
             stop: Arc::default(),
             id: start.connection_id,
+            killed: CancellationToken::new(),
         }
     }
 }
@@ -216,6 +218,12 @@ impl FakeSession {
                 return Ok(());
             }
             Some("kill") => {
+                if n(1) as u32 == self.id {
+                    // Its own: the engine ends the statement, and the connection hears of it after.
+                    self.killed.cancel();
+                    stop(&self.stop);
+                    return self.check();
+                }
                 let found = if words[1] == "query" {
                     let running = self.counts.running.lock().get(&(n(2) as u32)).map(|r| r.1.clone());
                     running.iter().for_each(stop);
@@ -272,7 +280,7 @@ impl Session for FakeSession {
     }
 
     fn killed(&self) -> BoxFuture<'static, ()> {
-        Box::pin(std::future::pending())
+        Box::pin(self.killed.clone().cancelled_owned())
     }
 
     async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {

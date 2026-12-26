@@ -32,6 +32,8 @@ pub enum End {
     Elsewhere { node: String, io: Io, resume: Box<Resume> },
 }
 
+/// What a statement ends with whose connection somebody killed. No client gets to see it.
+pub(crate) const CONNECTION_KILLED: u16 = 1927;
 /// How long a client may take to send one command, from its first byte to its last.
 const PATIENCE: Duration = Duration::from_secs(120);
 /// A session that couldn't sleep, its transaction being open, is asked again after this long.
@@ -647,15 +649,21 @@ impl<E: Engine> Conn<E> {
             r = run => r,
             never = listen(input, &listener, &interrupt) => match never {},
             // The session ends its statement itself; here a client that takes no rows is let go of.
+            // It hears nothing more, as from MySQL.
             never = async {
                 (&mut killed).await;
-                handle.close.cancel();
+                handle.shut(Why::Killed);
                 std::future::pending::<Infallible>().await
             } => match never {},
         };
-        let r = match r {
-            Err(e) if e.code == 1317 && handle.why() == Some(Why::Shutdown) => Err(shutdown()),
-            r => r,
+        let r = match (r, handle.why()) {
+            (Err(e), Some(Why::Shutdown)) if e.code == 1317 => Err(shutdown()),
+            (Err(e), why) if e.code == CONNECTION_KILLED || e.code == 1317 && why == Some(Why::Killed) => {
+                results.give_up();
+                handle.runs(None);
+                return;
+            }
+            (r, _) => r,
         };
         let cursor = results.finish(r).await;
         handle.runs(None);

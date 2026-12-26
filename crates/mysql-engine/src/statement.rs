@@ -172,8 +172,10 @@ impl Session {
                 // Any value is a number, and what isn't one is 0. The id is its last 32 bits.
                 let n = if v.is_null() { 0 } else { mysql_types::cast::to_i64(&v, &ty, &mut self.env())? as u32 };
                 self.engine.processes.kill(n, *query, &self.login)?;
-                // It may have been its own.
-                self.killer.check()?;
+                // It may have been its own: that one is told.
+                if self.killer.check().is_err() {
+                    return Err(crate::api::interrupted());
+                }
                 self.ok(more, sink).await
             }
 

@@ -157,6 +157,12 @@ impl<'c> Results<'c> {
         }
     }
 
+    /// The connection was killed: nothing more is sent.
+    pub(crate) fn give_up(self) {
+        self.out.packets.out.clear();
+        self.out.gone = true;
+    }
+
     /// The statement is over: write its error, if it has one. Returns the cursor it left open.
     pub(crate) async fn finish(mut self, r: Result<(), SqlError>) -> Option<Stash> {
         while self.file {
