@@ -903,6 +903,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) target_read: bool,
     /// Where it names its target's columns or row, when that is asked for (`note_target`).
     pub(crate) target_refs: Option<Vec<i32>>,
+    /// What it needs of its target is noted already: binding it notes that aside (`Binder::target_as`).
+    pub(crate) target_noted: bool,
     /// Both of the last statement bound that writes.
     pub(crate) own_target: (bool, Vec<i32>),
     /// Whose rights the texts of views in a rewritten statement have (`rules::as_role`).
@@ -1163,6 +1165,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             check_as: None,
             target_read: false,
             target_refs: None,
+            target_noted: false,
             own_target: Default::default(),
             view_roles: Vec::new(),
             definer: None,

@@ -1136,7 +1136,7 @@ impl Binder<'_, '_> {
                 // Capture the named column before a virtual generation expression
                 // or an updatable view's RETURNING expression hides its identity.
                 *origin = used;
-                self.note_col(used.0, used.1);
+                self.note_col_of(of_target, used.0, used.1);
                 self.note_target(of_target, loc);
                 self.note_rowtype_col(rowtype_used);
                 if let Some((src, refname)) = hit
@@ -1287,7 +1287,8 @@ impl Binder<'_, '_> {
             });
             let exists = r.exists_col;
             let row_ty = r.row_ty.clone();
-            self.target_read |= r.target;
+            let of_target = r.target;
+            self.target_read |= of_target;
             if r.target && let Some(l) = &mut self.target_refs {
                 l.push(loc);
             }
@@ -1297,7 +1298,7 @@ impl Binder<'_, '_> {
             {
                 let e = e.clone();
                 for (t, a) in used {
-                    self.note_col(t, a);
+                    self.note_col_of(of_target, t, a);
                 }
                 return Ok(Some(self.lift(lvl, e)));
             }
@@ -1322,11 +1323,11 @@ impl Binder<'_, '_> {
                     if oid >= crate::catalog::FIRST_USER_OID
                         && used.iter().all(|(t, _)| *t == oid) =>
                 {
-                    self.note_col(oid, 0)
+                    self.note_col_of(of_target, oid, 0)
                 }
                 _ => {
                     for (t, a) in used {
-                        self.note_col(t, a);
+                        self.note_col_of(of_target, t, a);
                     }
                 }
             }

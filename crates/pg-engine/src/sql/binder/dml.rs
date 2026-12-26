@@ -495,7 +495,7 @@ impl Binder<'_, '_> {
             )
             .detail("This operation is not supported for foreign tables.")),
             Some(Relation::Table(t)) => {
-                self.require_rel(t.oid, privs);
+                self.require_target(t.oid, privs);
                 self.check_foreign_scan(&t)?;
                 Ok((t, None))
             }
@@ -504,7 +504,7 @@ impl Binder<'_, '_> {
             Some(Relation::View(v))
                 if !v.materialized && (self.rule_target == Some(v.oid) || self.rule_validate) =>
             {
-                self.require_rel(v.oid, privs);
+                self.require_target(v.oid, privs);
                 Ok((v.as_table(), None))
             }
             Some(Relation::View(v)) => {
@@ -519,7 +519,7 @@ impl Binder<'_, '_> {
                     && (verbs.is_empty() && merge
                         || !verbs.is_empty() && verbs.iter().all(|vb| has_instead(self, event(vb))))
                 {
-                    self.require_rel(v.oid, privs);
+                    self.require_target(v.oid, privs);
                     return Ok((v.as_table(), None));
                 }
                 if v.materialized && merge {
@@ -556,7 +556,7 @@ impl Binder<'_, '_> {
                             .hint("To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers."));
                         }
                         Ok(vb) => {
-                            self.require_rel(v.oid, privs);
+                            self.require_target(v.oid, privs);
                             // Each view's owner needs the privilege on the relation under it.
                             self.require_view_layers(&vb, privs, None);
                             return Ok((vb.base.clone(), Some(vb)));
@@ -856,17 +856,18 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, Vec<OutCol>)> {
         let through = std::mem::take(&mut self.written_through);
         let own = through.clone();
+        let noted = std::mem::take(&mut self.target_noted);
         let body = |b: &mut Self| {
-            b.written_through = own;
+            (b.written_through, b.target_noted) = (own, noted);
             let r = b.for_own_target(body);
-            b.written_through = Default::default();
+            (b.written_through, b.target_noted) = Default::default();
             r
         };
         let r = match with {
             Some(w) => self.with_ctes(w, body),
             None => body(self),
         };
-        self.written_through = through;
+        (self.written_through, self.target_noted) = (through, noted);
         r
     }
 
@@ -893,6 +894,17 @@ impl Binder<'_, '_> {
         let with_defaults = view
             .as_ref()
             .and_then(|v| super::views::with_view_defaults(s, &v.view));
+        // (The columns that takes, after those given, are not the statement's to have a right on.)
+        let defaulted = with_defaults.as_ref().map_or(0, |n| {
+            let width = |s: &pb::InsertStmt| match s.select_stmt.as_deref().and_then(inner) {
+                Some(NodeEnum::SelectStmt(q)) => q.values_lists.first().and_then(inner).map_or(0, |r| match r {
+                    NodeEnum::List(l) => l.items.len(),
+                    _ => 0,
+                }),
+                _ => 0,
+            };
+            width(n) - width(s)
+        });
         let s = with_defaults.as_ref().unwrap_or(s);
         let alias = rv
             .alias
@@ -1159,12 +1171,13 @@ impl Binder<'_, '_> {
 
         match &view {
             Some(v) => {
-                let idx = self.require_rel(v.view.oid, crate::catalog::acl::INSERT);
-                self.note_target_cols(idx, &view_cols, true);
-                self.require_view_layers(v, crate::catalog::acl::INSERT, Some((&view_cols, true)));
+                let idx = self.require_target(v.view.oid, crate::catalog::acl::INSERT);
+                let given = &view_cols[..view_cols.len() - defaulted];
+                self.note_target_cols(idx, given, true);
+                self.require_view_layers(v, crate::catalog::acl::INSERT, Some((given, true)));
             }
             None => {
-                let idx = self.require_rel(t.oid, crate::catalog::acl::INSERT);
+                let idx = self.require_target(t.oid, crate::catalog::acl::INSERT);
                 self.note_target_cols(idx, &target, true);
             }
         }
@@ -1505,7 +1518,7 @@ impl Binder<'_, '_> {
                     && let Some(b) = v.cols[k].base
                 {
                     // (It is the view's column that is read: transformOnConflictArbiter.)
-                    self.note_col(v.view.oid, k as i16 + 1);
+                    self.note_col_of(true, v.view.oid, k as i16 + 1);
                     ie.name = t.columns[b].name.clone();
                 }
             }
@@ -1571,7 +1584,7 @@ impl Binder<'_, '_> {
                                 .iter()
                                 .filter_map(|b| v.cols.iter().position(|c| c.base == Some(*b)))
                                 .collect();
-                            let idx = self.require_rel(v.view.oid, crate::catalog::acl::UPDATE);
+                            let idx = self.require_target(v.view.oid, crate::catalog::acl::UPDATE);
                             self.note_target_cols(idx, &vcols, false);
                             self.require_view_layers(
                                 v,
@@ -1581,7 +1594,7 @@ impl Binder<'_, '_> {
                             self.require_view_reads(v);
                         }
                         None => {
-                            let idx = self.require_rel(t.oid, crate::catalog::acl::UPDATE);
+                            let idx = self.require_target(t.oid, crate::catalog::acl::UPDATE);
                             self.note_target_cols(idx, &set_cols, false);
                         }
                     }
@@ -1664,7 +1677,7 @@ impl Binder<'_, '_> {
                 }
                 for c in &ix.columns {
                     if let IndexKey::Column(i) = c.key {
-                        self.note_col(t.oid, i as i16 + 1);
+                        self.note_col_of(true, t.oid, i as i16 + 1);
                     }
                 }
             }
@@ -1698,7 +1711,7 @@ impl Binder<'_, '_> {
                     let Some(i) = t.column_index(&ie.name) else {
                         return Err(self.missing_column(None, &ie.name, inf.location));
                     };
-                    self.note_col(t.oid, i as i16 + 1);
+                    self.note_col_of(true, t.oid, i as i16 + 1);
                     Expr::Col(i, t.columns[i].ty.clone())
                 } else {
                     self.in_clause(Clause::IndexExpr, |b| {
@@ -3372,13 +3385,13 @@ impl Binder<'_, '_> {
                         .filter_map(|b| v.cols.iter().position(|c| c.base == Some(*b)))
                         .collect()
                 };
-                let idx = self.require_rel(v.view.oid, p);
+                let idx = self.require_target(v.view.oid, p);
                 self.note_target_cols(idx, &vcols, insert);
                 let _ = t;
                 self.require_view_layers(v, p, Some((&vcols, insert)));
             }
             None => {
-                let idx = self.require_rel(t.oid, p);
+                let idx = self.require_target(t.oid, p);
                 self.note_target_cols(idx, cols, insert);
             }
         }
@@ -3481,12 +3494,12 @@ impl Binder<'_, '_> {
                         .iter()
                         .filter_map(|b| v.cols.iter().position(|c| c.base == Some(*b)))
                         .collect();
-                    let idx = self.require_rel(v.view.oid, crate::catalog::acl::UPDATE);
+                    let idx = self.require_target(v.view.oid, crate::catalog::acl::UPDATE);
                     self.note_target_cols(idx, &vcols, false);
                     self.require_view_layers(v, crate::catalog::acl::UPDATE, Some((&vcols, false)));
                 }
                 None => {
-                    let idx = self.require_rel(t.oid, crate::catalog::acl::UPDATE);
+                    let idx = self.require_target(t.oid, crate::catalog::acl::UPDATE);
                     self.note_target_cols(idx, &set_cols, false);
                 }
             }

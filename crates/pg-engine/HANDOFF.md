@@ -42239,22 +42239,22 @@ the first statement that reads it, and the index's function runs there (cand/a36
 - Renaming in the parsed tree goes to every column reference (`ast::each_column_ref`, which counts what it sees against the tree): the library's walk leaves out a sub-link's left side, `CASE x WHEN`,
   ARRAY, subscripts, IS TRUE, COLLATE, FILTER. A renamed column in CREATE STATISTICS' expressions kept its old name there.
 - **`INSERT INTO view SELECT * FROM t` was refused** ("more expressions than target columns"): a `*` counted as one column.
-Refused for now (0A000): a column the view computes, or its whole row, in such a write. Open: a RETURNING rule asked for a column of the statement's USING / FROM (42703), a name in a
-sub-select isn't told from one of its own relations, a sub-select in a ruled statement's WHERE stays a SubPlan where 18.6 joins it. Golden a365_rules_below: 750 writes.
 Refused for now (0A000): a column the view computes, or its whole row, in such a write. Open: a RETURNING rule asked for a column of the statement's USING / FROM (42703), a sub-select in
 a ruled statement's WHERE stays a SubPlan where 18.6 joins it. Golden a365_rules_below: 750 writes.
 - **Rights level by level.** The statement as written is analysed once with the view as itself (`statement_needs`): what the user needs of the view, by column, and whether it reads it. Of the
   relation under each view its owner needs as much (`WrittenThrough::needs`, 18.6's perminfo with checkAsUser; the invoker with security_invoker). What binding the rewritten text notes of the relation
-  written is dropped (`over_target`): it had asked the user, so a view's owner without a right let the write through, and a user without one of what is under was refused. Also for a
+  written is dropped (`over_target`; what is noted of the target is told from what is noted of another reference to the same relation, `target_as`: matched by relation, a user's own view read hidden
+  columns through a sub-select over the relation it wrote): it had asked the user, so a view's owner without a right let the write through, and a user without one of what is under was refused. Also for a
   relation with rules itself: `UPDATE v SET a` passed with UPDATE on another column. Policies of the relation in the end and SELECT's part in them go by the same record.
 - **Whose names.** The references to the target are found by binding (`Binder::target_refs`, by location) and marked (`TARGET`), those of the views' WHERE too: a sub-select's own column of the same name
   was renamed or taken for the view's, and `DELETE .. WHERE id IN (SELECT id ..)` hit other rows. The sub-selects of a view's WHERE and check option read as the view does
   (`view_roles`: rights and policies of its role, none of the statement's WITH items or PL/pgSQL variables).
+- **A DO ALSO rule on a view in the middle hid the rules below it**: the statement that stays went straight to the table (`rewritten_below`; a DELETE a DO INSTEAD rule further down takes really
+  deleted). ON CONFLICT is refused by an UPDATE rule of the table however many views above. An INSERT that rules take doesn't ask the views' check options.
 - A security barrier view's WHERE is a security qual there too (`WrittenThrough::barriers`): the statement's functions saw the rows it hides. **On purpose not 18.6's**: over a view with an INSTEAD
   rule 18.6 loses that condition altogether and the rule's action gets the hidden rows; here they stay hidden.
-- A view whose query gives its relation's columns other names (`FROM t q(x, y)`), or names them by schema, or whose relation was renamed since, is written through. Golden a365_rules_rights.
-- **DELETE .. USING a grouped sub-select (or any computed relation) .. RETURNING its columns gave NULLs**: `paths::returned`; the source wasn't told what RETURNING reads (an UPDATE's was, but
-  not by a sub-select in it). Golden a365_delete_returning: 280 writes, 148 of them wrong before.
+- A view whose query gives its relation's columns other names (`FROM t q(x, y)`), or names them by schema, or whose relation was renamed since, is written through. Goldens a365_rules_rights, a365_rules_between.
+Open: a SQL function's DELETE on a relation with a DO ALSO rule is refused ("DO ALSO rules are not supported .."), it is bound as a WITH item; 18.6 runs it.
 
 ## Which row-security policies a write is under (agent 365, cand/a365-31, 2026-12-25)
 

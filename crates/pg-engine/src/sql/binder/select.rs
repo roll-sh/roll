@@ -3505,7 +3505,7 @@ impl Binder<'_, '_> {
             let mut rowtype_cols = Vec::new();
             for r in self.scope().rels.iter().filter(|r| !r.qualified_only) {
                 for c in r.cols.iter().filter(|c| !c.hidden && !c.merged) {
-                    rowtype_cols.push(c.rowtype_col);
+                    rowtype_cols.push((c.rowtype_col, r.target));
                     out.push(Target {
                         name: c.name.clone(),
                         expr: c.expr.clone(),
@@ -3523,11 +3523,11 @@ impl Binder<'_, '_> {
             }
             let of_target = self.scope().rels.iter().any(|r| r.target && !r.qualified_only);
             self.note_target(of_target, loc);
-            for t in &mut out {
-                self.note_col(t.table, t.attnum);
+            for (t, (_, of_target)) in out.iter_mut().zip(&rowtype_cols) {
+                self.note_col_of(*of_target, t.table, t.attnum);
                 t.domain = self.declared_domain(&t.expr);
             }
-            for c in rowtype_cols {
+            for (c, _) in rowtype_cols {
                 self.note_rowtype_col(c);
             }
             return Ok(out);
@@ -3569,7 +3569,7 @@ impl Binder<'_, '_> {
             self.note_target(of_target, loc);
             for c in cols {
                 let e = self.lift(lvl, c.expr.clone());
-                self.note_col(c.table, c.attnum);
+                self.note_col_of(of_target, c.table, c.attnum);
                 self.note_rowtype_col(c.rowtype_col);
                 let domain = self.declared_domain(&e);
                 out.push(Target {
@@ -4727,8 +4727,16 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, ScopeRel)> {
         if let Some(role) = self.marked_role(rv.location) {
             let own = pb::RangeVar { location: -1, ..rv.clone() };
+            let before = self.perms.rels.clone();
             let saved = std::mem::replace(&mut self.check_as, role);
-            let r = self.bind_range_var(&own, locking);
+            let mut r = self.bind_range_var(&own, locking);
+            // (The target's own row: what is asked of it is its `target_as`'.)
+            if let Ok((_, rel)) = &mut r
+                && let Some(oid) = rel.table.as_ref().map(|t| t.oid).or(rel.rel)
+            {
+                rel.target = true;
+                self.noted_aside(oid, before);
+            }
             self.check_as = saved;
             return r;
         }

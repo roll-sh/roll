@@ -492,16 +492,16 @@ impl Binder<'_, '_> {
         let r = f(self);
         reads.extend(&self.perms.rels[at].select_cols);
         if let Some(u) = under {
-            self.require_view_outputs(u);
+            let of = self.check_as;
+            self.require_view_outputs(u, of);
         }
         self.perms.rels.retain(|p| p.privs != 0);
         let needs = std::mem::replace(&mut self.perms, outer);
         Ok((r?, needs))
     }
 
-    /// What the outputs of `vb` need that the statement read (`note_col`).
-    fn require_view_outputs(&mut self, vb: &ViewBase) {
-        let as_user = self.check_as;
+    /// What the outputs of `vb` need that the statement read (`note_col`), noted for `as_user`.
+    fn require_view_outputs(&mut self, vb: &ViewBase, as_user: Option<u32>) {
         let Some(read) = self.perms.rels.iter().find(|p| p.oid == vb.view.oid && p.as_user == as_user).map(|p| p.select_cols.clone()) else {
             return;
         };
@@ -518,7 +518,7 @@ impl Binder<'_, '_> {
     /// (`insert`).
     /// A statement that reads the view (needs SELECT on it) reads what is under it, too.
     pub(crate) fn require_view_bodies(&mut self, vb: &ViewBase, insert: bool) {
-        let as_user = self.check_as;
+        let as_user = self.target_as();
         let read = |p: &super::perms::RelPerm| {
             p.oid == vb.view.oid && p.as_user == as_user && (p.privs & crate::catalog::acl::SELECT != 0 || !p.select_cols.is_empty())
         };
@@ -529,7 +529,7 @@ impl Binder<'_, '_> {
         if reads {
             self.require_view_reads(vb);
         }
-        self.require_view_outputs(vb);
+        self.require_view_outputs(vb, as_user);
         for (c, needs) in vb.conds.iter().zip(&vb.cond_needs) {
             if c.2 || !insert {
                 self.perms.add(needs);

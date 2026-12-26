@@ -21,6 +21,9 @@ pub struct RelPerm {
     pub update_cols: BTreeSet<i16>,
 }
 
+/// Nobody's: a role what is needed of a target is noted for when that isn't to be asked.
+pub(crate) const ASIDE: u32 = u32::MAX;
+
 #[derive(Clone, Debug, Default)]
 pub struct Perms {
     pub rels: Vec<RelPerm>,
@@ -316,6 +319,45 @@ impl Binder<'_, '_> {
                 self.perms.rels.len() - 1
             }
         }
+    }
+
+    /// Whom what the statement being bound needs of its target is noted for. (`ASIDE`: it is noted already, and this,
+    /// of whichever relation it writes now, is dropped. By the reference, not the relation: another reference to it
+    /// needs what it needs.)
+    pub(crate) fn target_as(&self) -> Option<u32> {
+        if self.target_noted { Some(ASIDE) } else { self.check_as }
+    }
+
+    /// What was noted of `oid` for `check_as` since `before`, the target's own: dropped.
+    pub(crate) fn noted_aside(&mut self, oid: u32, before: Vec<RelPerm>) {
+        let as_user = self.check_as;
+        let of = |p: &RelPerm| p.oid == oid && p.as_user == as_user;
+        let had = before.into_iter().find(|p| of(p));
+        self.perms.rels.retain_mut(|p| match &had {
+            _ if !of(p) => true,
+            Some(q) => {
+                p.clone_from(q);
+                true
+            }
+            None => false,
+        });
+    }
+
+    /// `require_rel` of the target.
+    pub(crate) fn require_target(&mut self, oid: u32, privs: u32) -> usize {
+        let to = self.target_as();
+        let saved = std::mem::replace(&mut self.check_as, to);
+        let at = self.require_rel(oid, privs);
+        self.check_as = saved;
+        at
+    }
+
+    /// `note_col` of the target, or of another relation (`of_target` false).
+    pub(crate) fn note_col_of(&mut self, of_target: bool, table: u32, attnum: i16) {
+        let to = if of_target { self.target_as() } else { self.check_as };
+        let saved = std::mem::replace(&mut self.check_as, to);
+        self.note_col(table, attnum);
+        self.check_as = saved;
     }
 
     /// A column of `table` is read.

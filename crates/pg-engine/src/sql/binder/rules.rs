@@ -11,7 +11,7 @@
 
 use super::ast::{self, inner, with_pos};
 use super::{Binder, Clause, Level, Scope, ScopeRel, derived_rel, table_rel};
-use super::perms::{Perms, RelPerm};
+use super::perms::{ASIDE, Perms, RelPerm};
 use crate::catalog::{Relation, Rule, Table, acl};
 use crate::error::{Error, Result, code};
 use crate::sql::expr::{BoolTest, Expr};
@@ -787,15 +787,16 @@ impl Binder<'_, '_> {
             // An updatable view over a view with rules: the statement on that view
             // (rewriteTargetView), whose rules then apply.
             let before = self.written_through.needs.is_none().then(|| self.perms.clone());
-            if let Some((n2, through)) = self.through_view(n, &tg, oid)? {
-                let saved = std::mem::replace(&mut self.written_through, through);
-                let r = self.rewrite(&n2, src);
-                self.written_through = saved;
+            if let Some(r) = self.rewritten_below(n, &tg, oid, None, src) {
                 // (Nothing is left of the statement: nor what it needs.)
-                if matches!(&r, Ok(Some(ps)) if ps.is_empty()) && let Some(p) = before {
+                let r = r?;
+                if r.is_empty() && let Some(p) = before {
                     self.perms = p;
                 }
-                return r;
+                return Ok(Some(r));
+            }
+            if is_view && conflict_ruled_below(self, n, oid) {
+                return Err(refused());
             }
             return Ok(None);
         }
@@ -846,9 +847,11 @@ impl Binder<'_, '_> {
             .map_or_else(|| tg.rv.relname.clone(), |a| ast::alias_name(a).name.to_string());
         // What the statement needs, whichever of its rules' actions stand for it (none: nothing).
         let stays = products || !rules.iter().any(|r| r.instead && r.qual.is_none());
-        if self.written_through.needs.is_none() && stays {
-            self.statement_needs(n, oid)?;
-        }
+        let own = match self.written_through.needs.is_none() && stays {
+            true => Some(self.statement_needs(n, oid)?),
+            false => None,
+        };
+        let noted = own.is_some() || self.written_through.needs.is_some();
         // The statement's rows, as the actions see them.
         let mut full: Option<RuleSource> = None;
         let (w_refs, has_from) = match inner(n) {
@@ -937,11 +940,11 @@ impl Binder<'_, '_> {
                     }
                     let source = if tg.event == '3' || needed {
                         if full.is_none() {
-                            full = Some(self.over_target(oid, |b| b.statement_rows(n, &table, oid, true))?);
+                            full = Some(self.over_target(noted, |b| b.statement_rows(n, &table, oid, true))?);
                         }
                         full.clone().unwrap()
                     } else {
-                        self.over_target(oid, |b| b.statement_rows(n, &table, oid, false))?
+                        self.over_target(noted, |b| b.statement_rows(n, &table, oid, false))?
                     };
                     let source = match &r.qual {
                         Some(q) => self.rule_qual_rows(source, q)?,
@@ -952,7 +955,7 @@ impl Binder<'_, '_> {
                         && let Some(p) = got.iter_mut().rev().find(|p| p.cmd != 's' && p.cmd != 'n')
                     {
                         let rows = split.then_some(p.cmd);
-                        self.over_target(oid, |b| b.returning_from_rule(p, tg.returning, &refname, &table, tg.event, rows))?;
+                        self.over_target(noted, |b| b.returning_from_rule(p, tg.returning, &refname, &table, tg.event, rows))?;
                     }
                     pieces.extend(got);
                 }
@@ -998,8 +1001,24 @@ impl Binder<'_, '_> {
                 "You need an unconditional ON {upper} DO INSTEAD rule with a RETURNING clause."
             )));
         }
-        if !instead {
-            let (mut plan, cols) = self.over_target(oid, |b| b.bind_plain(n))?;
+        // (An updatable view's statement goes on to the relation under it, whose rules may be others.)
+        let below = match !instead && is_view {
+            true => {
+                self.rule_events.push((oid, tg.event));
+                let r = self.rewritten_below(n, &tg, oid, own, src);
+                self.rule_events.pop();
+                r.transpose()?
+            }
+            false => None,
+        };
+        if let Some(ps) = below {
+            let at = if tg.event == '3' { 0 } else { pieces.len() };
+            pieces.splice(at..at, ps);
+        } else if !instead {
+            if is_view && conflict_ruled_below(self, n, oid) {
+                return Err(refused());
+            }
+            let (mut plan, cols) = self.over_target(noted, |b| b.bind_plain(n))?;
             for r in &quals {
                 if let Some(q) = &r.qual {
                     self.add_inverted_qual(&mut plan, q, &table)?;
@@ -1046,7 +1065,8 @@ impl Binder<'_, '_> {
     /// `rewriteTargetView` for an automatically updatable view `oid` whose relation is a
     /// view with rules for the event: the statement written against that view (the view's
     /// WHERE added, its columns renamed to the ones under them). None otherwise.
-    fn through_view(&mut self, n: &Node, tg: &Target, oid: u32) -> Result<Option<(Node, WrittenThrough)>> {
+    /// `own`: what the statement needs of the view, where that was asked (`statement_needs`).
+    fn through_view(&mut self, n: &Node, tg: &Target, oid: u32, own: Option<Needs>) -> Result<Option<(Node, WrittenThrough)>> {
         let Some(v) = self.cat.views.get(&oid).cloned() else {
             return Ok(None);
         };
@@ -1103,9 +1123,10 @@ impl Binder<'_, '_> {
         };
         // What the statement needs of the view, as written: of what is under each view, its owner needs as much.
         let mut through = self.written_through.clone();
-        let (needs, marked) = match through.needs.take() {
-            Some(p) => (p, None),
-            None => self.statement_needs(n, oid)?,
+        let (needs, marked) = match (through.needs.take(), own) {
+            (Some(p), _) => (p, None),
+            (None, Some(own)) => own,
+            (None, None) => self.statement_needs(n, oid)?,
         };
         let role = self.view_role(&v);
         let mapped = |cols: &BTreeSet<i16>| cols.iter().filter_map(|c| Some(map.get(*c as usize - 1)?.as_ref().map(|i| *i as i16 + 1)?)).collect();
@@ -1122,8 +1143,7 @@ impl Binder<'_, '_> {
         self.check_as = saved_as;
         self.perms.add(&Perms { rels: vec![below.clone()], ..Default::default() });
         through.needs = Some(below);
-        self.view_roles.push(role);
-        let as_role = ROLES - (self.view_roles.len() as i32 - 1);
+        let as_role = self.mark_role(role);
         let target = pb::RangeVar {
             schemaname: self.cat.schema_name(iv_schema).to_string(),
             relname: iv_name.clone(),
@@ -1545,7 +1565,10 @@ impl Binder<'_, '_> {
                 s.returning_clause = None;
                 s.on_conflict_clause = None;
                 let saved = self.rule_target.replace(oid);
+                // (No row is written here: the views' check options are not asked.)
+                let checks = std::mem::take(&mut self.written_through.checks);
                 let r = self.bind_insert(&s);
+                self.written_through.checks = checks;
                 self.rule_target = saved;
                 let (plan, _) = r?;
                 let plan = new_rows(plan, table)?;
@@ -1606,7 +1629,13 @@ impl Binder<'_, '_> {
         table: &Arc<Table>,
         full: bool,
     ) -> Result<Plan> {
+        let noted = std::mem::take(&mut self.target_noted);
+        let mut rv = rv.clone();
+        if noted && self.marked_role(rv.location).is_none() {
+            rv.location = self.mark_role(self.check_as);
+        }
         let body = |b: &mut Self| -> Result<(Plan, Vec<OutCol>)> {
+            b.target_noted = noted;
             let saved_scope = std::mem::take(&mut b.level().scope);
             let saved_st = std::mem::take(&mut b.level().st);
             let r = (|| -> Result<Plan> {
@@ -1656,6 +1685,7 @@ impl Binder<'_, '_> {
             })();
             b.level().scope = saved_scope;
             b.level().st = saved_st;
+            b.target_noted = false;
             Ok((r?, Vec::new()))
         };
         let (plan, _) = match with {
@@ -2269,12 +2299,35 @@ impl Binder<'_, '_> {
     }
 }
 
+/// What a statement needs of the relation it names, and where it names its columns.
+type Needs = (RelPerm, Option<Vec<i32>>);
+
 /// What a rewritten statement calls the relation it writes.
 pub(super) const TARGET_NAME: &str = "*TARGET*";
 /// The location of a reference to the relation a rewritten statement writes. (Nothing parsed has one below -1.)
 const TARGET: i32 = -3;
 /// The location of a sub-select or relation that is a view's, `Binder::view_roles`' first; the others' follow it down.
 const ROLES: i32 = -16;
+
+/// Whether `n`, an INSERT into view `oid` that no rule of the relations under it takes, has an ON CONFLICT that the
+/// rules of the one in the end don't allow.
+fn conflict_ruled_below(b: &Binder, n: &Node, mut oid: u32) -> bool {
+    if !matches!(inner(n), Some(NodeEnum::InsertStmt(s)) if s.on_conflict_clause.is_some()) {
+        return false;
+    }
+    while let Some(v) = b.cat.views.get(&oid) {
+        let under = || {
+            let Some(NodeEnum::SelectStmt(q)) = ast::parse_stmt(&v.query).ok()?.node else { return None };
+            let Some(NodeEnum::RangeVar(rv)) = q.from_clause.first().and_then(inner) else { return None };
+            rule_relation(&b.cat, rv, &b.ctx.search_path).map(|r| r.0)
+        };
+        match (b.view_has_instead_trigger(oid, '3'), under()) {
+            (false, Some(o)) => oid = o,
+            _ => return false,
+        }
+    }
+    b.cat.rules.values().any(|r| r.table == oid && matches!(r.event, '2' | '3'))
+}
 
 /// See `Binder::written_through`.
 #[derive(Clone, Default)]
@@ -2401,7 +2454,7 @@ impl Binder<'_, '_> {
 
     /// What statement `n`, as written, needs, noted; of the relation it names, `oid`, apart, and where it names its
     /// columns.
-    fn statement_needs(&mut self, n: &Node, oid: u32) -> Result<(RelPerm, Option<Vec<i32>>)> {
+    fn statement_needs(&mut self, n: &Node, oid: u32) -> Result<Needs> {
         // (ON CONFLICT asks for the relation's indexes: through the views, their rules aside.)
         let conflict = matches!(inner(n), Some(NodeEnum::InsertStmt(s)) if s.on_conflict_clause.is_some());
         let outer = std::mem::take(&mut self.perms);
@@ -2431,23 +2484,33 @@ impl Binder<'_, '_> {
         Ok((p, Some(at)))
     }
 
-    /// `f`, which binds the statement over the relation it writes, `oid`: what it needs of that is noted already
+    /// `f`, which binds the statement over the relation it writes. `noted`: what it needs of that is noted already
     /// (`statement_needs`, `through_view`), and what it is called to do with it here is not the statement's.
-    fn over_target<R>(&mut self, oid: u32, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
-        let by = [Some(self.check_as), self.written_through.needs.as_ref().map(|p| p.as_user)];
-        let of = |p: &RelPerm| p.oid == oid && by.contains(&Some(p.as_user));
-        let noted: Vec<RelPerm> = self.perms.rels.iter().filter(|p| of(p)).cloned().collect();
+    fn over_target<R>(&mut self, noted: bool, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let saved = (std::mem::replace(&mut self.target_noted, noted), self.target_read, self.target_refs.take());
         let r = f(self);
-        if !noted.is_empty() {
-            self.perms.rels.retain_mut(|p| match noted.iter().find(|q| of(p) && q.as_user == p.as_user) {
-                Some(q) => {
-                    p.clone_from(q);
-                    true
-                }
-                None => !of(p),
-            });
-        }
+        (self.target_noted, self.target_read, self.target_refs) = saved;
+        self.perms.rels.retain(|p| p.as_user != Some(ASIDE));
         r
+    }
+
+    /// The statement on the relation under view `oid`, with the rules it has (None: it, and all under it, have none).
+    fn rewritten_below(&mut self, n: &Node, tg: &Target, oid: u32, own: Option<Needs>, src: QSrc) -> Option<Result<Vec<Piece>>> {
+        let (n2, through) = self.through_view(n, tg, oid, own).transpose()?.map_or_else(|e| (Err(e), None), |(n, t)| (Ok(n), Some(t)));
+        let n2 = match n2 {
+            Ok(n2) => n2,
+            Err(e) => return Some(Err(e)),
+        };
+        let saved = std::mem::replace(&mut self.written_through, through.unwrap_or_default());
+        let r = self.rewrite(&n2, src);
+        self.written_through = saved;
+        r.transpose()
+    }
+
+    /// The mark of what is bound with the rights of `role` (`marked_role`).
+    fn mark_role(&mut self, role: Option<u32>) -> i32 {
+        self.view_roles.push(role);
+        ROLES - (self.view_roles.len() as i32 - 1)
     }
 
     /// `cond`, a view's WHERE rewritten to be about the relation written, over that, `rel`. (What it reads of
@@ -2455,14 +2518,12 @@ impl Binder<'_, '_> {
     pub(super) fn view_condition(&mut self, mut rel: ScopeRel, cond: &Node) -> Result<Expr> {
         rel.alias = TARGET_NAME.into();
         rel.lateral = 0;
-        // (Its columns are the view's to read: noted for nobody.)
-        let saved = self.check_as.replace(u32::MAX);
-        let e = self.apart(Scope { rels: vec![rel] }, |b| {
+        // (Its columns are the view's to read: noted aside.)
+        rel.target = true;
+        self.apart(Scope { rels: vec![rel] }, |b| {
             let e = b.in_clause(Clause::Where, |b| b.bind_expr(cond))?;
             b.coerce_bool(e, "WHERE")
-        });
-        self.check_as = saved;
-        e
+        })
     }
 
     /// The conditions of the security barrier views the statement was rewritten through, the innermost's first.
