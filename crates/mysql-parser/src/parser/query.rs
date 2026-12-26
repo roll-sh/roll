@@ -278,8 +278,7 @@ impl Parser<'_> {
     fn select_options(&mut self) -> Res<SelectOptions> {
         let mut options = SelectOptions::default();
         let mut all = false;
-        loop {
-            let Tok::Kw(kw) = self.tok.kind else { break };
+        while let Tok::Kw(kw) = self.tok.kind {
             match kw {
                 Kw::ALL => all = true,
                 Kw::DISTINCT | Kw::DISTINCTROW => options.distinct = true,
@@ -459,11 +458,11 @@ impl Parser<'_> {
         if self.eat_kw(Kw::DUMPFILE) {
             return Ok(SelectInto::DumpFile(self.string()?));
         }
-        Ok(SelectInto::Vars(self.list(Self::into_var)?))
+        Ok(SelectInto::Vars(self.list(Self::target_var)?))
     }
 
     /// `@a`, or a stored program's variable.
-    pub fn into_var(&mut self) -> Res<IntoVar> {
+    pub fn target_var(&mut self) -> Res<IntoVar> {
         if self.at(Tok::UserVar) { self.user_var().map(IntoVar::User) } else { self.local_variable().map(IntoVar::Local) }
     }
 

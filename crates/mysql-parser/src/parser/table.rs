@@ -38,12 +38,13 @@ impl Parser<'_> {
             table.partitioning = Some(self.partitioning()?);
         }
         table.duplicates = self.on_duplicate();
-        let query = table.duplicates.is_some() | self.eat_kw(Kw::AS) | table.elements.is_empty();
+        let announced = table.duplicates.is_some() | self.eat_kw(Kw::AS);
+        let query = announced || table.elements.is_empty();
         if query || self.at_query() || self.at(Tok::LParen) {
             if !self.at_query() && !self.at(Tok::LParen) {
                 // Without columns or a query it parses: that the table has no columns is the engine's
                 // to say.
-                if matches!(self.tok.kind, Tok::End | Tok::Semicolon) && table.duplicates.is_none() {
+                if matches!(self.tok.kind, Tok::End | Tok::Semicolon) && !announced {
                     return Ok(StatementKind::CreateTable(Box::new(table)));
                 }
                 return Err(self.error());
@@ -535,7 +536,15 @@ impl Parser<'_> {
             }
             Kw::STATS_AUTO_RECALC => TableOption::StatsAutoRecalc(self.or_default(Self::flag)?),
             Kw::STATS_PERSISTENT => TableOption::StatsPersistent(self.or_default(Self::flag)?),
-            Kw::STATS_SAMPLE_PAGES => TableOption::StatsSamplePages(self.or_default(Self::number)?),
+            Kw::STATS_SAMPLE_PAGES => {
+                let start = self.tok.start;
+                let pages = self.or_default(Self::number)?;
+                if pages.is_some_and(|n| !(1..=65535).contains(&n)) {
+                    let what = "The valid range for stats_sample_pages is [1, 65535]. Error";
+                    return Err(ParseError::near(what, self.sql, start));
+                }
+                TableOption::StatsSamplePages(pages)
+            }
             Kw::STORAGE => TableOption::Storage(self.storage()?),
             Kw::TABLESPACE => TableOption::Tablespace(self.ident_or_text()?),
             _ => TableOption::Union(self.in_parens(|p| {
@@ -911,7 +920,7 @@ impl Parser<'_> {
             Kw::IMPORT => PartitionTask::Import,
             Kw::ANALYZE => PartitionTask::Analyze,
             Kw::CHECK => {
-                self.check_options();
+                self.check_options()?;
                 PartitionTask::Check
             }
             Kw::OPTIMIZE => PartitionTask::Optimize,

@@ -114,10 +114,10 @@ impl Parser<'_> {
             spec.discard_old = true;
             return Ok(());
         }
-        while self.at_kw(Kw::IDENTIFIED) {
+        if self.at_kw(Kw::IDENTIFIED) {
             spec.auth.push(self.auth_option(alter)?);
-            if spec.auth.len() == 3 || !self.eat_kw(Kw::AND) {
-                break;
+            while spec.auth.len() < 3 && self.eat_kw(Kw::AND) {
+                spec.auth.push(self.auth_option(alter)?);
             }
         }
         Ok(())

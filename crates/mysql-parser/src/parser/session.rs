@@ -2,6 +2,8 @@
 
 use super::*;
 
+const SCOPES: &[Kw] = &[Kw::GLOBAL, Kw::SESSION, Kw::LOCAL, Kw::PERSIST, Kw::PERSIST_ONLY];
+
 impl Parser<'_> {
     /// Statements told by their first word alone.
     #[inline(never)]
@@ -79,7 +81,12 @@ impl Parser<'_> {
             Kw::RESTART if self.at(Tok::End) => Ok(self.unsupported("RESTART")),
             Kw::SHUTDOWN if self.at(Tok::End) => Ok(self.unsupported("SHUTDOWN")),
             // These say more than their first word.
-            _ if alone => Err(self.error()),
+            Kw::RESET | Kw::CHANGE | Kw::STOP | Kw::PURGE | Kw::BINLOG | Kw::INSTALL | Kw::UNINSTALL | Kw::CLONE
+            | Kw::CACHE | Kw::IMPORT
+                if alone =>
+            {
+                Err(self.error())
+            }
             Kw::RESET => Ok(self.unsupported("RESET")),
             Kw::CHANGE => Ok(self.unsupported("CHANGE REPLICATION SOURCE")),
             Kw::STOP => Ok(self.unsupported("STOP REPLICA")),
@@ -190,11 +197,13 @@ impl Parser<'_> {
         let part = |p: &mut Self| {
             let start = p.tok.start;
             // At most 64 bytes.
-            let bytes = match p.literal()? {
-                Literal::String { value, charset: None }
-                | Literal::Hex { value, charset: None }
-                | Literal::Bit { value, charset: None, .. } => value,
-                _ => return Err(p.error_at(start)),
+            let bytes = if p.at(Tok::String) {
+                p.string()?
+            } else {
+                match p.literal()? {
+                    Literal::Hex { value, charset: None } | Literal::Bit { value, charset: None, .. } => value,
+                    _ => return Err(p.error_at(start)),
+                }
             };
             if bytes.len() > 64 { Err(p.error()) } else { Ok(bytes) }
         };
@@ -233,9 +242,9 @@ impl Parser<'_> {
                 self.advance();
                 return Ok(StatementKind::SetRole(self.role_choice(true)?));
             }
-            Tok::Kw(Kw::DEFAULT) if next == Tok::Kw(Kw::ROLE) => {
+            Tok::Kw(Kw::DEFAULT) => {
                 self.advance();
-                self.advance();
+                self.expect_kw(Kw::ROLE)?;
                 let roles = self.role_choice(false)?;
                 self.expect_kw(Kw::TO)?;
                 return Ok(StatementKind::SetDefaultRole { roles, users: self.list(Self::account)? });
@@ -313,7 +322,7 @@ impl Parser<'_> {
             }
         } else if let Some(found) = self.scope_word() {
             scope = Some(found);
-            if self.scope_word().is_some() {
+            if self.at_any(SCOPES) {
                 return Err(self.error());
             }
         }
@@ -326,7 +335,7 @@ impl Parser<'_> {
     }
 
     fn scope_word(&mut self) -> Option<Scope> {
-        self.eat_any(&[Kw::GLOBAL, Kw::SESSION, Kw::LOCAL, Kw::PERSIST, Kw::PERSIST_ONLY]).map(|kw| match kw {
+        self.eat_any(SCOPES).map(|kw| match kw {
             Kw::GLOBAL => Scope::Global,
             Kw::PERSIST => Scope::Persist,
             Kw::PERSIST_ONLY => Scope::PersistOnly,
@@ -372,7 +381,7 @@ impl Parser<'_> {
         let task = match kw {
             Tok::Kw(Kw::ANALYZE) => self.analyze_task()?,
             Tok::Kw(Kw::OPTIMIZE) => MaintenanceTask::Optimize,
-            Tok::Kw(Kw::CHECK) => MaintenanceTask::Check(self.check_options()),
+            Tok::Kw(Kw::CHECK) => MaintenanceTask::Check(self.check_options()?),
             Tok::Kw(Kw::REPAIR) => {
                 let (mut quick, mut extended, mut use_frm) = (false, false, false);
                 while let Some(kw) = self.eat_any(&[Kw::QUICK, Kw::EXTENDED, Kw::USE_FRM]) {
@@ -418,13 +427,15 @@ impl Parser<'_> {
         Ok(MaintenanceTask::UpdateHistogram { columns, buckets, auto_update, data })
     }
 
-    pub fn check_options(&mut self) -> Vec<CheckOptionKind> {
+    pub fn check_options(&mut self) -> Res<Vec<CheckOptionKind>> {
         let mut options = Vec::new();
         loop {
-            let next = self.peek(1);
             options.push(match self.tok.kind {
-                Tok::Kw(Kw::FOR) if next == Tok::Kw(Kw::UPGRADE) => {
+                Tok::Kw(Kw::FOR) => {
                     self.advance();
+                    if !self.at_kw(Kw::UPGRADE) {
+                        return Err(self.error());
+                    }
                     CheckOptionKind::ForUpgrade
                 }
                 Tok::Kw(Kw::QUICK) => CheckOptionKind::Quick,
@@ -432,7 +443,7 @@ impl Parser<'_> {
                 Tok::Kw(Kw::MEDIUM) => CheckOptionKind::Medium,
                 Tok::Kw(Kw::EXTENDED) => CheckOptionKind::Extended,
                 Tok::Kw(Kw::CHANGED) => CheckOptionKind::Changed,
-                _ => return options,
+                _ => return Ok(options),
             });
             self.advance();
         }

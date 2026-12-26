@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use mysql_parser::ast::StatementKind;
-use mysql_parser::{Mode, parse, print};
+use mysql_parser::{Mode, parse, print, view};
 
 /// A repeatable source of numbers (xorshift).
 struct Numbers(u64);
@@ -181,9 +181,26 @@ fn long_is_not_deep() {
     });
 }
 
-/// Twice the text takes about twice the time, for texts made to take more.
+/// Twice the text takes about twice the time, for texts made to take more. For 32 times the text a
+/// quadratic parser takes 1,024 times as long; a busy machine makes a linear one look like 100.
 #[test]
 fn time_is_linear() {
+    // Names that must differ from each other.
+    let names = |n: usize| (0..n).map(|i| format!(", v{i}")).collect::<String>();
+    let took = |n: usize| {
+        let sql = format!("CREATE PROCEDURE p() BEGIN DECLARE v{} INT; END", names(n));
+        let begun = Instant::now();
+        parse(sql.as_bytes(), &Mode::default()).expect("a procedure");
+        let sql = format!("SELECT 1{}", ", 1".repeat(n));
+        let StatementKind::Query(mut query) = parse(sql.as_bytes(), &Mode::default()).expect("a query").statement.kind else {
+            panic!()
+        };
+        view::canonical(&mut query);
+        begun.elapsed()
+    };
+    let (small, large) = (took(2_000), took(64_000));
+    assert!(large < small * 256 + Duration::from_millis(20), "names: {small:?}, then {large:?}");
+
     let texts: &[(&str, &str, &str)] = &[
         ("INSERT INTO t VALUES (0)", ", (1, 'it''s', 2.5, NULL)", ""),
         ("SELECT 1", " /*!80000 + 1 */ /*!99999 x */, 1", ""),
@@ -210,8 +227,7 @@ fn time_is_linear() {
                 .min()
                 .unwrap_or_default()
         };
-        let (small, large) = (took(4_000), took(32_000));
-        // Eight times the text; a quadratic parser takes 64 times as long.
-        assert!(large < small * 24 + Duration::from_millis(20), "{part:?}: {small:?}, then {large:?}");
+        let (small, large) = (took(2_000), took(64_000));
+        assert!(large < small * 256 + Duration::from_millis(20), "{part:?}: {small:?}, then {large:?}");
     }
 }
