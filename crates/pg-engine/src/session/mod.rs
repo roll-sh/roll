@@ -2743,7 +2743,10 @@ impl Session {
                     #[cfg(debug_assertions)]
                     {
                         let own = crate::sql::literals::uncounted(|| self.planned(p, own(p)?, params))?.0;
-                        assert!(litplan::same_plan(&own, &kept.0, &kept.0.params, &kept.1) || self.lit_env() != env, "kept plan of {:?}", p.sql);
+                        // (Nor its tables' sizes, which another session's VACUUM or INSERT changes: it is kept still.)
+                        let same = litplan::same_plan(&own, &kept.0, &kept.0.params, &kept.1) || self.lit_env() != env;
+                        let stays = |s: &mut Self| s.lit_plan_for(p, params).is_some_and(|k| Arc::ptr_eq(&k.0, &kept.0));
+                        assert!(same || !stays(self), "kept plan of {:?}: {:?}, planned now: {:?}", p.sql, kept.0.plan, own.plan);
                     }
                     kept
                 }
@@ -3128,9 +3131,13 @@ impl Session {
                 self.infer_params = false;
                 *p.bound.lock() = None;
                 let own = own.expect("a kept Parse binding binds again");
+                // (A call that planning ran, or left to run, is in it as the value it gave or as it stands.)
+                let ran = |b: &BoundQuery| b.procs.calls.is_some() || b.procs.deferred || b.procs.folded || b.procs.ends;
                 assert!(
-                    litplan::same_plan(&own, &parsed.bq, &[], &[]) || !self.param_reads_same(sql, param_oids),
-                    "kept Parse binding of {sql:?}"
+                    ran(&own) || ran(&parsed.bq) || litplan::same_plan(&own, &parsed.bq, &[], &[]) || !self.param_reads_same(sql, param_oids),
+                    "kept Parse binding of {sql:?}: {:?}, bound now: {:?}",
+                    parsed.bq.plan,
+                    own.plan
                 );
                 assert_eq!(own.params, parsed.param_types, "parameter types of {sql:?}");
             }
