@@ -1816,7 +1816,7 @@ pub fn put_index_entries(
         .iter()
         .map(|bix| if bix.index.id == 0 { Ok(None) } else { index_values(bix, row, ctx) })
         .collect::<Result<Vec<_>>>()?;
-    put_index_entries_with(t, indexes, &vals, dkey, false, None, ctx)
+    put_index_entries_with(t, indexes, &vals, row, dkey, false, None, ctx)
 }
 
 /// Write a row's index entries from its index values (one per index). `fresh`: the row's
@@ -1825,6 +1825,7 @@ fn put_index_entries_with(
     t: &Table,
     indexes: &[BoundIndex],
     vals: &[Option<Vec<Value>>],
+    row: &[Value],
     dkey: &[u8],
     fresh: bool,
     mut prepared: Option<&mut FreshUnique>,
@@ -1835,6 +1836,9 @@ fn put_index_entries_with(
             continue;
         }
         if am_insert(t, bix, vals.as_deref(), dkey, false, ctx)? {
+            if vals.is_some() && !t.temporary && ctx.txn.borrow().serializable_tracked() {
+                ssi_entry(bix, &[], row, ctx)?;
+            }
             continue;
         }
         if let Some(vals) = vals {
@@ -1854,9 +1858,8 @@ fn put_index_entries_with(
                 continue;
             }
             let k = index_entry_key(t, &bix.index, vals, dkey, &bix.colls);
-            if tracked {
-                let me = ctx.txn.borrow().id;
-                ctx.sess.db.ssi.wrote_entry(me, bix.index.oid, &k);
+            if tracked && !t.temporary {
+                ssi_entry(bix, &k, row, ctx)?;
             }
             if !stored {
                 continue;
@@ -3785,6 +3788,17 @@ fn ssi_change(
     ctx.txn.borrow_mut().ssi_write_version(t.oid, dkey, tid, &pages, version)
 }
 
+/// Entry `k` of index `bix` goes in for the new version `row`: serializable readers of its place
+/// before and after (`Ssi::wrote_entry`; `wrote_row` where the index isn't read by its entries).
+fn ssi_entry(bix: &BoundIndex, k: &[u8], row: &[Value], ctx: &ExecCtx) -> Result<()> {
+    let me = ctx.txn.borrow().id;
+    let ssi = &ctx.sess.db.ssi;
+    match super::scan::reads_entries(&bix.index) {
+        true => ssi.wrote_entry(me, bix.index.oid, k),
+        false => ssi.wrote_row(me, bix.index.oid, row),
+    }
+}
+
 /// Whether an update keeps every index's values (heap_update's HOT test).
 fn hot_update(indexes: &[BoundIndex], old: &[Value], new: &[Value], ctx: &ExecCtx) -> Result<bool> {
     for bix in indexes {
@@ -3952,6 +3966,11 @@ pub fn update_row_rls(
         if same {
             continue;
         }
+        // (An index read by its entries: below, with the key.)
+        let tracked = nv.is_some() && !t.temporary && ctx.txn.borrow().serializable_tracked();
+        if tracked && !super::scan::reads_entries(&bix.index) {
+            ssi_entry(bix, &[], &new, ctx)?;
+        }
         // (A native method's index: the new version's entry; the old one's stays.)
         if am_insert(t, bix, nv.as_deref(), &new_key, new_key == dkey, ctx)? || !super::scan::stores_entries(bix) {
             continue;
@@ -3962,10 +3981,11 @@ pub fn update_row_rls(
                 .delete(index_entry_key(t, &bix.index, &ov, dkey, &bix.colls))?;
         }
         if let Some(nv) = nv {
-            ctx.txn.borrow_mut().put(
-                index_entry_key(t, &bix.index, &nv, &new_key, &bix.colls),
-                new_key.clone(),
-            )?;
+            let k = index_entry_key(t, &bix.index, &nv, &new_key, &bix.colls);
+            if tracked && super::scan::reads_entries(&bix.index) {
+                ssi_entry(bix, &k, &new, ctx)?;
+            }
+            ctx.txn.borrow_mut().put(k, new_key.clone())?;
         }
     }
     let xid = ctx.txn.borrow_mut().cur_xid();
@@ -4634,7 +4654,7 @@ fn store_inserted(
         super::toast::put_row(t, dkey.clone(), &row, xid, tid, &mut ctx.txn.borrow_mut())?;
     }
     crate::repl::log::insert(t, &row, ctx)?;
-    put_index_entries_with(t, &rules.indexes, &vals.vals, &dkey, fresh, None, ctx)?;
+    put_index_entries_with(t, &rules.indexes, &vals.vals, &row, &dkey, fresh, None, ctx)?;
     if trigger::wants_after(&rules.triggers, tt::INSERT, ctx) {
         after.push(AfterRow {
             event: tt::INSERT,
@@ -5882,7 +5902,7 @@ impl InsertNode {
         };
         crate::repl::log::insert(t, &row, ctx)?;
         if !vals.is_empty() {
-            put_index_entries_with(t, &rules.indexes, vals, &kept, fresh, prepared, ctx)?;
+            put_index_entries_with(t, &rules.indexes, vals, &row, &kept, fresh, prepared, ctx)?;
         }
         if let Some(buf) = scratch {
             buf.key = std::mem::take(&mut kept);

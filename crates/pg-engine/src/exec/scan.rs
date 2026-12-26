@@ -1708,7 +1708,11 @@ fn begin_scan(s: &ScanPlan, ranges: &[(Vec<u8>, Vec<u8>)], begin: Begin, ctx: &E
                     }
                     _ => ctx.txn.borrow_mut().predicate_lock(ix.oid, None),
                 }
-                ssi.read_entries(me, ix.oid, ranges)?;
+                let quals = match &s.access {
+                    Access::Index { quals, .. } => &quals[..],
+                    _ => &[],
+                };
+                ssi_index_read(me, ix, quals, ranges, ctx)?;
             }
             Some(_) => {}
         }
@@ -1847,14 +1851,39 @@ fn ssi_bitmap_index(
         }
         _ => ctx.txn.borrow_mut().predicate_lock(ix.oid, None),
     }
-    if ix.method == "gin" {
-        if let Some(ps) = &pages {
-            ctx.sess.db.ssi.read_pages(me, ix.oid, ps)?;
-        }
-    } else {
-        ctx.sess.db.ssi.read_entries(me, ix.oid, ranges)?;
+    if ix.method == "gin"
+        && let Some(ps) = &pages
+    {
+        ctx.sess.db.ssi.read_pages(me, ix.oid, ps)?;
     }
-    Ok(())
+    ssi_index_read(me, ix, quals, ranges, ctx)
+}
+
+/// The conflicts out of an index scan `me` begins to the concurrent transactions whose new
+/// entries it meets: those in its ranges, or, for an index read by its rows (`reads_entries`),
+/// the rows its conditions hold for (all of them without conditions, or with one that can't be
+/// told here). Its SIRead lock was taken before: one added later meets that.
+fn ssi_index_read(me: u64, ix: &Index, quals: &[crate::sql::plan::IndexQual], ranges: &[(Vec<u8>, Vec<u8>)], ctx: &ExecCtx) -> Result<()> {
+    let ssi = &ctx.sess.db.ssi;
+    if reads_entries(ix) {
+        return ssi.read_entries(me, ix.oid, ranges);
+    }
+    let mut met: Vec<u64> = Vec::new();
+    for (writer, row) in ssi.rows_added(me, ix.oid) {
+        if met.last() != Some(&writer) && quals.iter().all(|q| eval_bool(&q.orig, &row, ctx).unwrap_or(true)) {
+            met.push(writer);
+        }
+    }
+    if met.is_empty() { Ok(()) } else { ssi.met(me, met) }
+}
+
+/// `ssi_index_read` of a scan by distance (a GiST or SP-GiST KNN scan, an extension's index),
+/// which SIRead-locked the whole index `ix`: it may meet any row added there.
+fn ssi_whole_index_read(me: u64, ix: u32, ranges: &[(Vec<u8>, Vec<u8>)], ctx: &ExecCtx) -> Result<()> {
+    let ssi = &ctx.sess.db.ssi;
+    ssi.read_entries(me, ix, ranges)?;
+    let writers: Vec<u64> = ssi.rows_added(me, ix).into_iter().map(|(w, _)| w).collect();
+    if writers.is_empty() { Ok(()) } else { ssi.met(me, writers) }
 }
 
 /// The buckets a hash index scan reads (_hash_first locks each one's primary page): one
@@ -4661,7 +4690,7 @@ impl ScanNode {
         if let Some((ix, ranges)) = am.lock.take() {
             let me = ctx.txn.borrow().id;
             ctx.txn.borrow_mut().predicate_lock(ix, None);
-            ctx.sess.db.ssi.read_entries(me, ix, &ranges)?;
+            ssi_whole_index_read(me, ix, &ranges, ctx)?;
         }
         let searches = p.searches;
         am.begin(p, &self.plan.table, &orderbys, ctx)?;
@@ -11061,7 +11090,7 @@ fn begin_index(ix: u32, lock: Option<&[(Vec<u8>, Vec<u8>)]>, ctx: &ExecCtx) -> R
     if let Some(ranges) = lock {
         let me = ctx.txn.borrow().id;
         ctx.txn.borrow_mut().predicate_lock(ix, None);
-        ctx.sess.db.ssi.read_entries(me, ix, ranges)?;
+        ssi_whole_index_read(me, ix, ranges, ctx)?;
     }
     if super::pgstat::scan_counts(ctx) {
         super::pgstat::count_index_scan(ctx, ix);

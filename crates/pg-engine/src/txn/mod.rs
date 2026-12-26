@@ -1869,7 +1869,7 @@ impl TxnState {
                 self.snapshot_fixed = true;
                 self.take_snapshot();
                 if self.isolation == Isolation::Serializable {
-                    self.register_serializable()?;
+                    self.register_serializable(false)?;
                 }
             }
         } else {
@@ -2224,12 +2224,26 @@ impl TxnState {
         }
     }
 
-    /// GetSerializableTransactionSnapshot: SSI tracks it from its snapshot on (a DEFERRABLE
-    /// read-only one waits for a safe snapshot first: GetSafeSnapshot).
-    fn register_serializable(&mut self) -> Result<()> {
+    /// GetSerializableTransactionSnapshot: SSI tracks it from its snapshot on, which is taken as
+    /// it is registered (`ssi::Ssi::register`; `imported`: it has another's already). A DEFERRABLE
+    /// read-only one waits for a safe snapshot first: GetSafeSnapshot.
+    fn register_serializable(&mut self, imported: bool) -> Result<()> {
         let pid = locks::proc_of(self.id, self.lock_peer) as u32 as i32;
         loop {
-            self.sxact = self.db.ssi.register(self.id, pid, self.read_only, self.snapshot_ts);
+            crate::engine::hold_at(|| format!("serializable snapshot {pid}"));
+            let mut pin = None;
+            self.sxact = self.db.ssi.register(self.id, pid, self.read_only, || match imported {
+                true => self.snapshot_ts,
+                false => pin.insert(self.pin_visible()).ts,
+            });
+            if let Some(p) = pin {
+                self.snapshot_ts = p.ts;
+                // (What it wrote before its snapshot is checked from its beginning.)
+                if !self.wrote {
+                    self.start_ts = p.ts;
+                }
+                self._pin = Some(p);
+            }
             if !(self.sxact && self.read_only && self.deferrable) {
                 return Ok(());
             }
@@ -5654,6 +5668,7 @@ impl TxnState {
         let est_undo = &self.est_undo;
         let told = std::cell::Cell::new(false);
         let publish = self.publish;
+        let sxact = self.sxact.then_some(self.id);
         let check = |store: &Store, writes: &mut Vec<(Vec<u8>, Option<Bytes>)>| -> Result<()> {
             crate::storage::refuse_at("check")?;
             // Other DDL committed since this transaction's began: its catalog changes are
@@ -5727,6 +5742,9 @@ impl TxnState {
                 crate::exec::sizing::estkeep::take_rewrites(db, cat, est_undo, writes);
             }
             crate::exec::sizing::estkeep::take(db, catalog.borrow().as_deref(), writes);
+            if let Some(id) = sxact {
+                db.ssi.committing(id, store.assigned_ts() + 1);
+            }
             crate::storage::refuse_at("checked")
         };
         let db2 = &self.db;
@@ -5865,6 +5883,9 @@ impl TxnState {
             }
         }
         self.release_locks();
+        if self.sxact {
+            crate::engine::hold_at(|| format!("serializable commit {}", locks::proc_of(self.id, self.lock_peer) as u32 as i32));
+        }
         match &result {
             Ok(ts) => self.ssi_finish(true, *ts),
             Err(_) => self.ssi_finish(false, 0),
@@ -6105,7 +6126,7 @@ impl TxnState {
         self.snapshot_fixed = true;
         self.first_snapshot = true;
         if self.isolation == Isolation::Serializable {
-            self.register_serializable()?;
+            self.register_serializable(true)?;
         }
         Ok(())
     }

@@ -16,7 +16,10 @@
 
 use crate::error::{Error, Result, code};
 use parking_lot::{Condvar, Mutex};
-use std::collections::{HashMap, HashSet};
+use crate::types::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -52,6 +55,9 @@ struct Sxact {
     /// The store timestamp of its snapshot, and of its commit (finishedBefore).
     snapshot_ts: u64,
     commit_ts: Option<u64>,
+    /// The store timestamp its COMMIT was given, known before anyone can see its writes
+    /// (`Ssi::committing`): between that and `finish` a snapshot may see it already.
+    landed_ts: Option<u64>,
     /// Readers with a rw-conflict out to it, writers it has one out to.
     in_conflicts: Vec<u64>,
     out_conflicts: Vec<u64>,
@@ -67,8 +73,44 @@ struct Sxact {
     writes: HashSet<(u32, Vec<u8>)>,
     rels: HashSet<u32>,
     entries: Vec<(u32, Vec<u8>)>,
+    /// The rows it added to indexes read by their rows, not by entry ranges (GiST, GIN, SP-GiST,
+    /// BRIN, an extension's).
+    rows: Vec<(u32, Arc<Vec<Value>>)>,
+    /// The entry ranges it read of each index: what its index page locks stand for, whichever
+    /// pages those entries are on by the time another transaction adds one (PredicateLockPageSplit
+    /// copies a lock to the new page).
+    ranges: HashMap<u32, Ranges>,
     /// The index pages its writes went to (relation, page).
     pages: HashSet<(u32, u32)>,
+}
+
+/// Entry ranges [lo, hi) read of one index, none overlapping another.
+#[derive(Default)]
+struct Ranges(BTreeMap<Vec<u8>, Vec<u8>>);
+
+impl Ranges {
+    /// The last range that begins at `key` or before.
+    fn at(&self, key: &[u8]) -> Option<(&Vec<u8>, &Vec<u8>)> {
+        self.0.range::<[u8], _>((Bound::Unbounded, Bound::Included(key))).next_back()
+    }
+
+    fn add(&mut self, lo: &[u8], hi: &[u8]) {
+        if lo >= hi || self.at(lo).is_some_and(|(_, h)| h.as_slice() >= hi) {
+            return;
+        }
+        let (mut from, mut to) = (lo.to_vec(), hi.to_vec());
+        while let Some((l, h)) = self.at(&to).filter(|(_, h)| h.as_slice() >= from.as_slice()) {
+            let (l, h) = (l.clone(), h.clone());
+            self.0.remove(&l);
+            from = from.min(l);
+            to = to.max(h);
+        }
+        self.0.insert(from, to);
+    }
+
+    fn holds(&self, entry: &[u8]) -> bool {
+        self.at(entry).is_some_and(|(_, h)| entry < h.as_slice())
+    }
 }
 
 #[derive(Default)]
@@ -246,7 +288,7 @@ impl State {
             return Ok(());
         }
         // XidIsConcurrent: it hadn't committed when our snapshot was taken.
-        if w.commit_ts.is_some_and(|c| c <= m.snapshot_ts) {
+        if w.commit_ts.or(w.landed_ts).is_some_and(|c| c <= m.snapshot_ts) {
             return Ok(());
         }
         if self.conflict_exists(me, writer) {
@@ -255,18 +297,13 @@ impl State {
         self.flag_rw_conflict(me, me, writer)
     }
 
-    /// CheckTargetForConflictsIn for a row version without a tuple id.
-    fn version_conflicts_in(&mut self, me: u64, v: (u32, Vec<u8>, u64)) -> Result<()> {
+    /// CheckTargetForConflictsIn: `me` writes what the transactions `reads` picks have read.
+    fn conflicts_in(&mut self, me: u64, reads: impl Fn(&Sxact) -> bool) -> Result<()> {
         let snap = self.get(me).map_or(0, |m| m.snapshot_ts);
         let mut readers: Vec<u64> = self
             .sx
             .iter()
-            .filter(|(id, s)| {
-                **id != me
-                    && s.row_versions.contains(&v)
-                    && !s.doomed
-                    && s.commit_ts.is_none_or(|c| c > snap)
-            })
+            .filter(|(id, s)| **id != me && !s.doomed && s.commit_ts.is_none_or(|c| c > snap) && reads(s))
             .map(|(id, _)| *id)
             .collect();
         readers.sort_unstable();
@@ -278,25 +315,12 @@ impl State {
         Ok(())
     }
 
-    /// CheckTargetForConflictsIn for one target `me` writes.
-    fn conflicts_in(&mut self, me: u64, target: Target) -> Result<()> {
-        let snap = self.get(me).map_or(0, |m| m.snapshot_ts);
-        let mut readers: Vec<u64> = self
-            .sx
-            .iter()
-            .filter(|(id, s)| {
-                **id != me
-                    && s.locks.contains(&target)
-                    && !s.doomed
-                    && s.commit_ts.is_none_or(|c| c > snap)
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        readers.sort_unstable();
-        for r in readers {
-            if !self.conflict_exists(r, me) {
-                self.flag_rw_conflict(me, r, me)?;
-            }
+    /// `me` met what these transactions wrote.
+    fn conflicts_out(&mut self, me: u64, mut writers: Vec<u64>) -> Result<()> {
+        writers.sort_unstable();
+        writers.dedup();
+        for w in writers {
+            self.conflict_out(me, w)?;
         }
         Ok(())
     }
@@ -309,8 +333,14 @@ impl Ssi {
     /// of its COMMIT (WritableSxactCount goes down as it ends, SxactIsCommitted comes then):
     /// this snapshot doesn't see it, and what it wrote may be missing beside what it had read
     /// before another one's commit.
-    pub fn register(&self, id: u64, pid: i32, read_only: bool, snapshot_ts: u64) -> bool {
+    ///
+    /// `snapshot` takes that snapshot (its store timestamp), under the lock `finish` takes: a
+    /// writer it doesn't see is still tracked then, and stays so while this one is. (Taken before,
+    /// a writer that ended in between was gone, with what it wrote and its conflicts: nothing told
+    /// this transaction that it reads around it.)
+    pub fn register(&self, id: u64, pid: i32, read_only: bool, snapshot: impl FnOnce() -> u64) -> bool {
         let mut st = self.st.lock();
+        let snapshot_ts = snapshot();
         let writable: Vec<u64> = st
             .active()
             .filter(|(_, s)| !s.declared_ro && !s.doomed)
@@ -430,33 +460,35 @@ impl Ssi {
     pub fn read_row(&self, id: u64, rel: u32, key: &[u8]) -> Result<()> {
         let mut st = self.st.lock();
         let k = (rel, key.to_vec());
-        let mut writers: Vec<u64> =
+        let writers: Vec<u64> =
             st.sx.iter().filter(|(w, s)| **w != id && s.writes.contains(&k)).map(|(w, _)| *w).collect();
-        writers.sort_unstable();
-        for w in writers {
-            st.conflict_out(id, w)?;
-        }
-        Ok(())
+        st.conflicts_out(id, writers)
     }
 
     /// A sequential scan of `rel` meets every tuple there: it conflicts out to every
     /// concurrent transaction that changed the relation.
     pub fn read_relation(&self, id: u64, rel: u32) -> Result<()> {
         let mut st = self.st.lock();
-        let mut writers: Vec<u64> =
+        let writers: Vec<u64> =
             st.sx.iter().filter(|(w, s)| **w != id && s.rels.contains(&rel)).map(|(w, _)| *w).collect();
-        writers.sort_unstable();
-        for w in writers {
-            st.conflict_out(id, w)?;
-        }
-        Ok(())
+        st.conflicts_out(id, writers)
     }
 
     /// An index scan over these entry ranges of `index` meets the entries concurrent
-    /// transactions added there (and their heap tuples).
+    /// transactions added there (and their heap tuples), and those added from now on meet it
+    /// (`wrote_entry`).
     pub fn read_entries(&self, id: u64, index: u32, ranges: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
         let mut st = self.st.lock();
-        let mut writers: Vec<u64> = st
+        if let Some(m) = st.sx.get_mut(&id) {
+            // (A lock on the whole index says it all.)
+            if m.locks.contains(&(index, None, None)) {
+                m.ranges.remove(&index);
+            } else {
+                let read = m.ranges.entry(index).or_default();
+                ranges.iter().for_each(|(lo, hi)| read.add(lo, hi));
+            }
+        }
+        let writers: Vec<u64> = st
             .sx
             .iter()
             .filter(|(w, s)| {
@@ -467,11 +499,7 @@ impl Ssi {
             })
             .map(|(w, _)| *w)
             .collect();
-        writers.sort_unstable();
-        for w in writers {
-            st.conflict_out(id, w)?;
-        }
-        Ok(())
+        st.conflicts_out(id, writers)
     }
 
     /// A tuple lock on the version (committed at `ts`) of row `key` of `rel`, for a table
@@ -505,7 +533,8 @@ impl Ssi {
             m.writes.insert((rel, key.to_vec()));
             m.rels.insert(rel);
             if let Some(ts) = version {
-                st.version_conflicts_in(id, (rel, key.to_vec(), ts))?;
+                let v = (rel, key.to_vec(), ts);
+                st.conflicts_in(id, |s| s.row_versions.contains(&v))?;
             }
         }
         for t in targets {
@@ -514,7 +543,7 @@ impl Ssi {
             {
                 m.pages.insert((rel, page));
             }
-            st.conflicts_in(id, *t)?;
+            st.conflicts_in(id, |s| s.locks.contains(t))?;
         }
         Ok(())
     }
@@ -523,23 +552,54 @@ impl Ssi {
     /// keys, GiST): it meets what concurrent transactions wrote there.
     pub fn read_pages(&self, id: u64, index: u32, pages: &[u32]) -> Result<()> {
         let mut st = self.st.lock();
-        let mut writers: Vec<u64> = st
+        let writers: Vec<u64> = st
             .sx
             .iter()
             .filter(|(w, s)| **w != id && pages.iter().any(|p| s.pages.contains(&(index, *p))))
             .map(|(w, _)| *w)
             .collect();
-        writers.sort_unstable();
-        for w in writers {
-            st.conflict_out(id, w)?;
-        }
-        Ok(())
+        st.conflicts_out(id, writers)
     }
 
-    /// An index entry `id` added (what index scans of concurrent readers meet).
-    pub fn wrote_entry(&self, id: u64, index: u32, entry: &[u8]) {
+    /// An index entry `id` adds: what index scans of concurrent readers meet from here on, and a
+    /// conflict in from those that read its place before. Both at once, as _bt_doinsert checks
+    /// holding the leaf page it inserts on: `write`'s check comes earlier, and a scan between the
+    /// two found neither the entry nor a writer to tell.
+    pub fn wrote_entry(&self, id: u64, index: u32, entry: &[u8]) -> Result<()> {
+        let mut st = self.st.lock();
+        let Some(m) = st.sx.get_mut(&id) else { return Ok(()) };
+        m.entries.push((index, entry.to_vec()));
+        st.conflicts_in(id, |s| s.locks.contains(&(index, None, None)) || s.ranges.get(&index).is_some_and(|r| r.holds(entry)))
+    }
+
+    /// `wrote_entry` for a row added to an index read by its rows (GiST, GIN, SP-GiST, BRIN, an
+    /// extension's), whose scans find it by their conditions (`rows_added`).
+    pub fn wrote_row(&self, id: u64, index: u32, row: &[Value]) -> Result<()> {
+        let mut st = self.st.lock();
+        let Some(m) = st.sx.get_mut(&id) else { return Ok(()) };
+        m.rows.push((index, Arc::new(row.to_vec())));
+        st.conflicts_in(id, |s| s.locks.contains(&(index, None, None)))
+    }
+
+    /// The rows other tracked transactions added to `index`, for a scan of it to check its
+    /// conditions on: it conflicts out to the writers of those it meets (`met`).
+    pub fn rows_added(&self, id: u64, index: u32) -> Vec<(u64, Arc<Vec<Value>>)> {
+        let st = self.st.lock();
+        let others = st.sx.iter().filter(|(w, _)| **w != id);
+        others.flat_map(|(w, s)| s.rows.iter().filter(|(ix, _)| *ix == index).map(|(_, r)| (*w, r.clone()))).collect()
+    }
+
+    /// `id` met what `writers` wrote.
+    pub fn met(&self, id: u64, writers: Vec<u64>) -> Result<()> {
+        self.st.lock().conflicts_out(id, writers)
+    }
+
+    /// `id`'s COMMIT has timestamp `ts`, and nobody sees its writes yet (the store's commit lock
+    /// is held). From here to `finish` it may be visible: a snapshot that sees it isn't concurrent
+    /// with it, and one that sees it but not a transaction with a conflict out to it isn't safe.
+    pub fn committing(&self, id: u64, ts: u64) {
         if let Some(m) = self.st.lock().sx.get_mut(&id) {
-            m.entries.push((index, entry.to_vec()));
+            m.landed_ts = Some(ts);
         }
     }
 
@@ -623,7 +683,12 @@ impl Ssi {
             let Some(ws) = st.get(w) else { continue };
             let (w_committed, w_prepare, w_lcbs) =
                 (ws.committed, ws.prepare_seq, ws.last_commit_before_snapshot);
-            if commit && !read_only && w_committed {
+            // (One whose commit came before this one and hasn't reached its own `finish`: readers
+            // may see it by now. PostgreSQL waits for SXACT_FLAG_COMMITTED, set after the commit is
+            // visible: a READ ONLY snapshot taken between the two is called safe there, and reads
+            // the later one's changes without the earlier one's.)
+            let w_first = w_committed || ws.landed_ts.is_some_and(|c| c < ts);
+            if commit && !read_only && w_first {
                 let m = st.sx.get_mut(&id).unwrap();
                 if !m.conflict_out || w_prepare < m.earliest_out_conflict_commit {
                     m.earliest_out_conflict_commit = w_prepare;

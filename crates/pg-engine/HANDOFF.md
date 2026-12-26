@@ -49981,3 +49981,15 @@ Different on purpose: ADD FOREIGN KEY by an owner under a forced policy. 18.6's 
 until COMMIT PREPARED (WritableSxactCount, possibleUnsafeConflicts). A report on a closed batch that a prepared transaction still put a receipt in committed, and a second one after COMMIT PREPARED differed. `finish`
 already handles such a transaction's `possible_unsafe`. Every writer in the middle of its COMMIT was left out the same way. Spec `roll-prepared-reports` (needs max_prepared_transactions), tests/twophase.rs.
 Not cured by it: the races of the snapshot with the end of another transaction (cand/a374-2).
+
+## A serializable snapshot, an index scan and a new entry never miss each other (agent 374, cand/a374-2, 2026-12-27)
+
+Three ways two SERIALIZABLE transactions passed each other without a rw-conflict, all in `txn/ssi.rs` and its callers; batch reports, READ ONLY or not, went wrong within a second of real threads.
+- The snapshot was taken before `Ssi::register`. A writer that ended between the two was forgotten (`clear_old` asks the registered ones alone). `register` takes it itself now, under its lock, as GetSerializableTransactionSnapshotInt does.
+- A commit is visible before `finish`. A READ ONLY snapshot taken between saw the closer, and the writer that read the batch open then found no committed conflict out: the snapshot counted as safe. `committing` tells SSI the timestamp under
+  the commit lock (`landed_ts`), and `finish` and `conflict_out` go by it. PostgreSQL 18.6 has that window (SXACT_FLAG_COMMITTED comes after ProcArrayEndTransaction): with READ ONLY reports batchrace.py
+  showed the anomaly there in 7 of 16 runs of 12 to 20 s (postgres:18.6-alpine, fsync=off, several runs at once on a loaded server), in none of 2 with ordinary reports; rv-a371-5 saw it in 2 of 8 on fresh containers. That it is this window is read, not proven. Our aim is none.
+- An index scan met only entries that an INSERT recorded for btree and hash. An UPDATE that moves a row into the range was never recorded (plain write skew, every time), nor any row of a GiST, SP-GiST, BRIN or extension index outside its page
+  locks; and `write` checked the page locks before the entry was there. `wrote_entry` / `wrote_row` record and check at once; the reader keeps its entry ranges, which hold wherever the pages split.
+Deliberately not as 18.6: the foreign key check takes no SIRead lock (18.6 refuses an UPDATE of another column of the parent beside it; no result can tell); a TID range scan does (18.6 takes none and misses the conflict).
+`tools/serializable-stress.py <port>`: random transactions whose results alone prove a cycle, for the engine and 18.6, six shapes, no false finds from timing. Tests: tests/serializable.rs, spec roll-serializable-index-writes.

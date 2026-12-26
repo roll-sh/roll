@@ -344,15 +344,22 @@ enum Claim<'a> {
 /// starts; "shared catalog commit": a commit of the cluster-wide catalogs, `shared_lock`
 /// just taken; "relation lock <name> <mode>": a DDL command about to lock a relation in
 /// that lock mode (`ShareUpdateExclusiveLock`, ...),
-/// `Ddl::note_lock`; "index models <table>": a modelled table's rows read for the models of
+/// `Ddl::note_lock`; "serializable snapshot <pid>": a SERIALIZABLE transaction about to be
+/// registered with its snapshot; "serializable commit <pid>": one's commit visible, SSI not
+/// told yet; "index models <table>": a modelled table's rows read for the models of
 /// indexes it lacks, `sizing::ensure`), and how many threads wait there now.
 static HOLD: Mutex<(Option<String>, usize)> = Mutex::new((None, 0));
+
+/// Whether `HOLD` names a point: all that is read where none does.
+static HOLDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hold every thread that comes to `point` there, until this is called again (None: hold
 /// none) or a minute has passed: for tests of what waits for what.
 #[doc(hidden)]
 pub fn hold_for_test(point: Option<&str>) {
-    HOLD.lock().0 = point.map(str::to_owned);
+    let mut h = HOLD.lock();
+    h.0 = point.map(str::to_owned);
+    HOLDS.store(point.is_some(), Ordering::SeqCst);
 }
 
 /// How many threads `hold_for_test` holds now.
@@ -361,7 +368,15 @@ pub fn held_for_test() -> usize {
     HOLD.lock().1
 }
 
+#[inline]
 pub(crate) fn hold_at(point: impl FnOnce() -> String) {
+    if HOLDS.load(Ordering::Relaxed) {
+        hold_here(point);
+    }
+}
+
+#[cold]
+fn hold_here(point: impl FnOnce() -> String) {
     let mut h = HOLD.lock();
     if h.0.is_none() {
         return;
