@@ -91,6 +91,11 @@ impl Session {
         Ok(())
     }
 
+    /// `COM_SET_OPTION`: several statements in one text, or not.
+    pub fn set_multi_statements(&mut self, on: bool) {
+        self.login.options.multi_statements = on;
+    }
+
     /// `COM_CHANGE_USER`, once the new user's password was checked. The connection id stays.
     pub async fn change_user(&mut self, login: Login) -> Result<()> {
         self.login = Login { connection_id: self.login.connection_id, ..login };

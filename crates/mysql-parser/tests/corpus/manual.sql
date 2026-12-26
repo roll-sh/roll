@@ -1048,3 +1048,33 @@ ALTER x
 DROP TABLE
 --;
 DROP TABLE a b
+--;
+SELECT d + INTERVAL 1 DAY COLLATE utf8mb4_bin FROM t
+--;
+SELECT 1 FROM t WHERE `t`. in = 1
+--;
+SELECT 1 FROM t WHERE t . a = 1 AND t.in = 1
+--;
+SELECT `t`.2 FROM t
+--;
+SELECT 1 FROM select.t
+--;
+SELECT ?a
+--;
+XA START 'a' 'b'
+--;
+CREATE USER a IDENTIFIED BY 'x' AND
+--;
+CREATE USER a REQUIRE
+--;
+CHECK TABLE t FOR
+--;
+SET DEFAULT r TO a
+--;
+CREATE DATABASE d CHARACTER utf8mb4
+--;
+SELECT !!1, !!!1
+--;
+CREATE TABLE t (a INT) AS
+--;
+CREATE TABLE t (a INT) STATS_SAMPLE_PAGES=70000

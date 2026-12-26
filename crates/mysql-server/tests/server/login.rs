@@ -99,7 +99,7 @@ async fn old_clients_plain_ones_and_silent_ones_are_told() {
 
 #[tokio::test]
 async fn connections_and_logins_are_limited() {
-    let s = server(Config { max_handshakes: 2, ..quick() }, None).await;
+    let s = server(Config { max_handshakes_each: 2, ..quick() }, None).await;
     *s.users.max_connections.lock() = Some(2);
     let (_a, b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
     let e = Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS, "app.my-1", None).await.err().unwrap();
@@ -119,6 +119,10 @@ async fn connections_and_logins_are_limited() {
     let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
     // Before the greeting there is no SQLSTATE.
     assert_eq!(error(&c.recv().await.unwrap()), (1040, "Too many connections".into()));
+    // They were this address's; others have theirs.
+    let other = tokio::net::TcpSocket::new_v4().unwrap();
+    other.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    Client::with(other.connect(s.addr).await.unwrap(), CAPS, "app.my-2", None).await.unwrap();
 }
 
 #[tokio::test]
@@ -137,6 +141,7 @@ async fn com_change_user_logs_in_again() {
     assert!(ok.ends_with(b"\x01\x05\x04shop"), "{ok:?}");
     assert_eq!(c.query("get").await.unwrap(), ["", "shop", "reader", "true"]);
     assert_eq!(c.query("list").await.unwrap(), ["reader:Query:list"]);
+    assert_eq!(s.counts.ended.load(SeqCst), 1);
     assert_eq!(error(&change(&mut c, "app", "wrong").await).0, 1045);
     assert_eq!(c.recv().await, None);
 }
