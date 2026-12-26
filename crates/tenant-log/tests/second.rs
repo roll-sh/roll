@@ -93,13 +93,17 @@ async fn a_segment_that_lands_late_does_not_stop_the_collection() {
     let log = node(LONG).await.unwrap();
     log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
     let t = log.open("kv/a").await.unwrap().tenant;
-    let mut last = 0;
-    for i in 0..600 {
-        last = say(&t, &i.to_string()).await;
+    for i in 0..300 {
+        say(&t, &i.to_string()).await;
     }
-    t.advance(state(last, &[])).await.unwrap();
-    t.close().await.unwrap();
-    log.flush().await.unwrap();
+    // It goes on in the log from the second block on, with a frame on its way: the first isn't needed, the
+    // index of the second is.
+    let last = t.append(&[b"on its way"]).unwrap();
+    t.advance(state(300, &[])).await.unwrap();
+    t.durable(last).await.unwrap();
+    for i in 0..300 {
+        say(&t, &format!("after {i}")).await;
+    }
     while b.objects().list("dblog/idx/").await.unwrap().len() < 2 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -112,7 +116,7 @@ async fn a_segment_that_lands_late_does_not_stop_the_collection() {
     for pass in 1..=5 {
         later.collect_garbage().await.unwrap_or_else(|e| panic!("pass {pass}: {e}"));
     }
-    assert_eq!(b.objects().list("dblog/seg/").await.unwrap(), []);
+    assert!(!b.objects().exists(&late).await.unwrap());
 }
 
 /// An open hangs while it lists the dead owner's log. Meanwhile another node takes the tenant, closes
@@ -143,4 +147,29 @@ async fn an_open_that_hung_while_the_log_went_does_not_miss_frames() {
     slow.hold(None);
     let Ok((mut o, _two)) = hung.await.unwrap() else { return };
     assert_eq!(texts(&mut o).await, ["a", "b", "c", "d"]);
+}
+
+/// docs/databases/garbage.md: what the collector deleted by mistake is put back from the bucket's
+/// versions. But the book still has it among the doomed, and the next pass deletes those before it looks.
+#[tokio::test]
+async fn an_object_that_was_put_back_stays() {
+    let b = Bucket::new(5, Faults::default());
+    let log = Log::start("n", b.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap();
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    say(&t, "1").await;
+    let key = t.new_key("layer");
+    log.objects().put(&key, bytes("x")).await.unwrap();
+    t.advance(state(1, &[&key])).await.unwrap();
+    say(&t, "2").await;
+    t.advance(state(2, &[])).await.unwrap();
+    log.flush().await.unwrap();
+    log.collect_garbage().await.unwrap();
+    assert!(!log.objects().exists(&key).await.unwrap());
+    // As after a mistake: a manifest names it all the same, and somebody puts it back.
+    say(&t, "3").await;
+    t.advance(state(3, &[&key])).await.unwrap();
+    log.objects().put(&key, bytes("x")).await.unwrap();
+    let pass = log.collect_garbage().await;
+    assert!(log.objects().exists(&key).await.unwrap(), "put back, named by a manifest, and deleted again; the pass said {pass:?}");
 }
