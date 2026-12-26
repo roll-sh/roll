@@ -55,7 +55,19 @@ pub struct Db {
     commits: tokio::sync::Mutex<()>,
     /// `users` became zero, or more.
     used: Notify,
+    meter: Box<dyn Fn(Used) + Send + Sync>,
 }
+
+/// What a request did, for metering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Used {
+    pub queries: u64,
+    pub rows_read: u64,
+    pub rows_written: u64,
+}
+
+/// A page of a file that goes in or out whole counts as this many rows: of about 100 bytes each.
+const ROWS_A_PAGE: u64 = 40;
 
 struct In {
     worker: Option<Arc<Worker>>,
@@ -78,14 +90,22 @@ struct Link {
 impl Db {
     /// `store` is this database's alone: nothing else writes to it. Whoever opened it closes it, after this, and gives both up
     /// once [`store::Db::lost`] says so: from then on every answer is an error.
-    pub fn open(pool: &Arc<Pool>, store: store::Db) -> Result<Arc<Self>, Error> {
+    ///
+    /// `meter` hears of all that is done with it: each statement once it ended, failed ones too. One that was cut off, by a client
+    /// that left or by the end of its process, counts a row for each microsecond it ran, since nobody knows what it read.
+    pub fn open(pool: &Arc<Pool>, store: store::Db, meter: impl Fn(Used) + Send + Sync + 'static) -> Result<Arc<Self>, Error> {
         let newest = store.snapshot()?;
         let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, last_used: Instant::now(), closed: false };
-        Ok(Arc::new(Db { pool: pool.clone(), store, slots: Arc::new(Semaphore::new(pool.cfg.connections)), state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new() }))
+        Ok(Arc::new(Db { pool: pool.clone(), store, slots: Arc::new(Semaphore::new(pool.cfg.connections)), state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Box::new(meter) }))
     }
 
     pub fn store(&self) -> &store::Db {
         &self.store
+    }
+
+    /// Count pages that were read for a client without SQLite: a dump.
+    pub fn read_pages(&self, pages: usize) {
+        (self.meter)(Used { rows_read: pages as u64 * ROWS_A_PAGE, ..Used::default() });
     }
 
     pub fn limits(&self) -> &crate::Limits {
@@ -100,7 +120,7 @@ impl Db {
         // From here on the database is in use, so that it isn't closed under it.
         let user = User::new(self)?;
         let link = self.link().await?;
-        Ok(Conn { link: Some(link), writer: None, state: State { autocommit: true, ..State::default() }, busy: false, fresh: true, read_only: true, kill_at: Instant::now(), user, _slot: slot })
+        Ok(Conn { link: Some(link), writer: None, state: State { autocommit: true, ..State::default() }, busy: false, began: Instant::now(), counts: false, fresh: true, read_only: true, kill_at: Instant::now(), user, _slot: slot })
     }
 
     async fn link(&self) -> Result<Link, Error> {
@@ -291,6 +311,7 @@ impl Rewrite {
         let whole = async move {
             let db = &self.user.0;
             let version = self.writer.commit(vec![], count).await?.version;
+            (db.meter)(Used { queries: 1, rows_written: count as u64 * ROWS_A_PAGE, ..Used::default() });
             let newest = db.newest().await?;
             db.state.lock().snapshots = BTreeMap::from([(newest.version(), newest)]);
             db.stored(version).await
@@ -309,12 +330,29 @@ pub struct Conn {
     state: State,
     /// A request is running.
     busy: bool,
+    /// Since when, and whether it counts as a query: BEGIN and COMMIT around others don't.
+    began: Instant,
+    counts: bool,
     /// Nothing ran on it since `connect`.
     fresh: bool,
     read_only: bool,
     kill_at: Instant,
     user: User,
     _slot: OwnedSemaphorePermit,
+}
+
+/// What a connection has read or written ([`Conn::told`]).
+pub struct Told {
+    db: Arc<Db>,
+    version: Version,
+}
+
+impl Told {
+    /// As [`Conn::settle`].
+    pub async fn settle(&self) -> Result<(), Error> {
+        let newest = self.db.state.lock().snapshots.last_key_value().map_or(0, |(v, _)| *v);
+        self.db.stored(self.version.min(newest)).await
+    }
 }
 
 /// What a running statement says next.
@@ -390,9 +428,12 @@ impl Conn {
 
     /// Returns once everything the connection has read or written so far is stored: only then may a client hear of it.
     pub async fn settle(&self) -> Result<(), Error> {
-        let db = &self.user.0;
-        let newest = db.state.lock().snapshots.last_key_value().map_or(0, |(v, _)| *v);
-        db.stored(self.state.version.min(newest)).await
+        self.told().settle().await
+    }
+
+    /// What has to be stored before a client hears of it, for when the connection is gone by then.
+    pub fn told(&self) -> Told {
+        Told { db: self.user.0.clone(), version: self.state.version }
     }
 
     async fn request(&mut self, message: ToWorker, read_only: bool, time_ms: u64) -> Result<(), Error> {
@@ -402,6 +443,8 @@ impl Conn {
         }
         let frame = wire::header(&message, 0).map_err(|_| SqlError { code: 18, message: "the statement and its values are too large".into() })?;
         self.busy = true;
+        self.began = Instant::now();
+        self.counts = matches!(&message, ToWorker::Execute { statement: Statement { want_rows: true, .. }, .. } | ToWorker::Sequence { .. });
         self.read_only = read_only;
         self.kill_at = Instant::now() + Duration::from_millis(time_ms) + GRACE;
         match tokio::time::timeout_at(self.kill_at, link.socket.get_mut().write_all(&frame)).await {
@@ -418,8 +461,16 @@ impl Conn {
         }
     }
 
+    /// Count a request whose end nobody will hear of.
+    fn cut_off(&mut self) {
+        if std::mem::take(&mut self.busy) {
+            (self.user.0.meter)(Used { queries: self.counts as u64, rows_read: self.began.elapsed().as_micros() as u64, rows_written: 0 });
+        }
+    }
+
     /// What the worker did can't be trusted, or it doesn't answer.
     fn lose(&mut self) -> Error {
+        self.cut_off();
         if let Some(link) = self.link.take() {
             link.worker.kill();
         }
@@ -484,7 +535,8 @@ impl Conn {
                     self.state.version = version;
                     return Ok(message);
                 }
-                FromWorker::End { state, .. } => {
+                FromWorker::End { state, cost, .. } => {
+                    (self.user.0.meter)(Used { queries: self.counts as u64, rows_read: cost.rows_read, rows_written: cost.rows_written });
                     self.state = state;
                     self.busy = false;
                     if state.autocommit {
@@ -546,6 +598,7 @@ impl Drop for Conn {
         if self.busy {
             // Nobody waits for the answer.
             let _ = link.worker.order(Order::Interrupt { id: link.id }, None);
+            self.cut_off();
             return;
         }
         let mut s = self.user.0.state.lock();

@@ -24,7 +24,7 @@ pub const RESERVED: &[&str] = &[
     "code", "git", "raw", "orgs", "organizations", "users", "repos", "search", "notifications", "marketplace", "topics",
     "trending", "gist", "gists", "sponsors",
     // Products and dashboard sections.
-    "databases", "postgres", "redis", "queues", "tasks", "streams", "kafka", "functions", "deployments", "edge", "logs",
+    "databases", "postgres", "redis", "sqlite", "mysql", "queues", "tasks", "streams", "kafka", "functions", "deployments", "edge", "logs",
     "observability", "previews", "agents", "share", "shares", "request", "requests",
     // roll itself.
     "roll", "rollsh", "roll-sh", "www", "mail", "apps", "cdn", "v1", "health", "root", "system",

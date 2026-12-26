@@ -216,7 +216,7 @@ impl Session {
             S::Call { name, args } => self.call(name, args, params, more, sink).await,
             S::Handler(_) => Err(Error::unsupported("HANDLER")),
             S::Xa(_) => Err(Error::unsupported("XA")),
-            S::Explain(_) => Err(Error::unsupported("EXPLAIN")),
+            S::Explain(e) => self.explain(e, params, more, sink).await,
             S::Help(_) => Err(Error::unsupported("HELP")),
             S::TableMaintenance(m) => self.maintain(m, more, sink).await,
             S::Signal { resignal, condition, items } => {

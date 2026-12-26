@@ -305,7 +305,7 @@ CREATE TABLE PROCESSLIST (
   `COMMAND` varchar(16) COLLATE utf8mb3_general_ci NOT NULL,
   `TIME` int NOT NULL,
   `STATE` varchar(64) COLLATE utf8mb3_general_ci,
-  `INFO` varchar(65535) COLLATE utf8mb3_general_ci
+  `INFO` longtext COLLATE utf8mb3_general_ci
 );
 CREATE TABLE FILES (
   `FILE_ID` bigint,

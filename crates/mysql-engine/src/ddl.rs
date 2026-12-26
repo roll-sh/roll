@@ -437,7 +437,7 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
         Literal::Decimal(s) => {
             let (d, _) = Decimal::parse(s.as_bytes()).ok_or_else(|| Error::new(1367, format!("Illegal DECIMAL '{s}' value found during parsing")))?;
             let ty = Type::decimal((d.int_digits() + d.scale() as u32).max(1), d.scale());
-            (Value::Decimal(if negative { d.neg() } else { d }), ty)
+            (Value::Decimal(if negative { -d } else { d }), ty)
         }
         Literal::Float(s) => {
             let v: f64 = s.parse().map_err(|_| Error::new(1367, format!("Illegal double '{s}' value found during parsing")))?;
@@ -450,7 +450,7 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
             };
             (Value::bytes(value.clone()), Type::varchar(c.charset().chars(value) as u32, c))
         }
-        Literal::Hex { value, .. } | Literal::Bit { value, .. } => (Value::bytes(value.clone()), Type::bits_literal(value.len() as u32)),
+        Literal::Hex { value, .. } | Literal::Bit { value, .. } => (Value::bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. }))),
         Literal::Temporal { value, .. } => (Value::bytes(value.clone()), Type::varchar(value.len() as u32, Collation::DEFAULT)),
     })
 }

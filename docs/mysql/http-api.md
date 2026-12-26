@@ -226,6 +226,6 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | --- | --- |
 | `read` | the lists, one database, its branches, users, usage and schema; `query` with `read_only: true` |
 | `write` | create, branch, change, undelete; any other `query` |
-| `delete` | delete, restore; a `query` that says `DROP`, `TRUNCATE`, `PREPARE`, `EXECUTE` or `CALL` |
-| `reveal` | make a user. Creating a database or a branch answers its user's password only to a caller who may `reveal` too: for another, `user.password` is `"redacted"`, and so is the password in `user.url` |
+| `delete` | delete, restore; a `query` that says `DROP`, `TRUNCATE`, `PREPARE`, `EXECUTE` or `CALL`, or has a comment MySQL runs (`/*!`) |
+| `reveal` | make a user (one with full access needs `write` too). Creating a database or a branch answers its user's password only to a caller who may `reveal` too: for another, `user.password` is `"[redacted]"`, and so is the password in `user.url` |
 | `admin` | a new password for a user, delete a user; `protected` |

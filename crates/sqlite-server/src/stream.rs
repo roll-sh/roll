@@ -1,7 +1,7 @@
 //! A stream: what Hrana calls a connection. It has one of the database's while it needs it.
 
-use crate::{Caller, Config, Refused, Usage};
-use sqlite_worker::{Answer, Bounds, Conn, Error, Event, Ran, SqlError, Statement};
+use crate::{Caller, Config, Refused};
+use sqlite_worker::{Answer, Bounds, Conn, Error, Event, Ran, SqlError, Statement, Told};
 use std::collections::{HashMap, VecDeque};
 use tokio::time::Instant;
 
@@ -47,6 +47,8 @@ pub struct Stream {
     /// SQL texts that a client stored for the stream (Hrana over HTTP).
     pub stored: HashMap<i32, String>,
     conn: Option<Conn>,
+    /// What a connection that was lost had said, until it's stored.
+    told: Option<Told>,
     /// Since when it holds the write lock.
     writing: Option<Instant>,
     /// It lost its connection, and maybe a transaction: nothing runs on it any more, for it would run outside of that transaction.
@@ -58,7 +60,7 @@ pub struct Stream {
 
 impl Stream {
     pub fn new(caller: Caller) -> Self {
-        Stream { caller, stored: HashMap::new(), conn: None, writing: None, dead: None, room: 0, last_used: Instant::now() }
+        Stream { caller, stored: HashMap::new(), conn: None, told: None, writing: None, dead: None, room: 0, last_used: Instant::now() }
     }
 
     /// Before each request of a client.
@@ -122,14 +124,11 @@ impl Stream {
     }
 
     /// After each statement, however it ended.
-    fn after(&mut self, ran: Option<&Ran>, error: Option<&Error>) {
-        if let Some(ran) = ran {
-            self.caller.database.used(Usage::from(ran));
-        }
+    fn after(&mut self, error: Option<&Error>) {
         if let Some(e) = error
             && !matches!(e, Error::Sql(_))
         {
-            self.conn = None;
+            self.told = self.conn.take().map(|c| c.told());
             self.dead = Some(Failure::new("STREAM_CLOSED", e.to_string()));
         }
         let writing = self.conn.as_ref().is_some_and(|c| c.state().writing);
@@ -140,7 +139,7 @@ impl Stream {
     pub async fn execute(&mut self, statement: Statement, cfg: &Config) -> Result<Answer, Failure> {
         let bounds = self.bounds(cfg);
         let r = self.conn().await?.execute(statement, bounds).await;
-        self.after(r.as_ref().ok().map(|a| &a.ran), r.as_ref().err());
+        self.after(r.as_ref().err());
         let answer = r?;
         self.room -= self.room.min(answer.rows.iter().flatten().map(|v| v.size()).sum());
         Ok(answer)
@@ -149,21 +148,21 @@ impl Stream {
     pub async fn sequence(&mut self, sql: String, cfg: &Config) -> Result<(), Failure> {
         let bounds = self.bounds(cfg);
         let r = self.conn().await?.sequence(sql, bounds).await;
-        self.after(r.as_ref().ok(), r.as_ref().err());
+        self.after(r.as_ref().err());
         r?;
         Ok(())
     }
 
     pub async fn describe(&mut self, sql: String) -> Result<sqlite_worker::Description, Failure> {
         let r = self.conn().await?.describe(sql).await;
-        self.after(None, r.as_ref().err());
+        self.after(r.as_ref().err());
         Ok(r?)
     }
 
     /// Returns once all it told is stored. Before every answer to a client.
     pub async fn settle(&mut self) -> Result<(), Failure> {
-        let Some(c) = &self.conn else { return Ok(()) };
-        if let Err(e) = c.settle().await {
+        let Some(told) = self.told.take().or_else(|| self.conn.as_ref().map(Conn::told)) else { return Ok(()) };
+        if let Err(e) = told.settle().await {
             // Whether its last commits are stored is unknown: nothing goes on from them.
             self.conn = None;
             let e = Failure::from(e);
@@ -259,7 +258,7 @@ impl Run {
             let bounds = stream.bounds(cfg);
             let started = match stream.conn().await {
                 Ok(c) => c.start(step.statement, bounds).await.map_err(|e| {
-                    stream.after(None, Some(&e));
+                    stream.after(Some(&e));
                     Failure::from(e)
                 }),
                 Err(e) => Err(e),
@@ -297,21 +296,21 @@ impl Run {
             }
             Ok(Event::End(Ok(ran))) => {
                 begin(&mut self.ready, vec![]);
-                stream.after(Some(&ran), None);
+                stream.after(None);
                 self.ready.push_back(Entry::End(ran));
                 self.ended.push(Some(true));
                 self.running = None;
                 return;
             }
             Ok(Event::End(Err(e))) => {
-                stream.after(None, None);
+                stream.after(None);
                 self.ready.push_back(Entry::StepError { step, error: e.into() });
                 self.ended.push(Some(false));
                 self.running = None;
                 return;
             }
             Err(e) => {
-                stream.after(None, Some(&e));
+                stream.after(Some(&e));
                 return self.fail(e.into());
             }
         }

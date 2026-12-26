@@ -132,7 +132,10 @@ impl Scope<'_> {
                 }
                 let mut name = None;
                 let mut seconds = 0.0;
-                if let Some(a) = args.first() {
+                if let (LockCall::Sleep, Some(a)) = (call, args.first()) {
+                    let v = self.eval(a, row)?;
+                    seconds = if v.is_null() { -1.0 } else { mysql_types::cast::to_f64(&v, &a.ty, self.env)? };
+                } else if let Some(a) = args.first() {
                     let v = self.eval(a, row)?;
                     name = value::text(&v, &a.ty, &self.env.zone).map(|t| a.ty.charset().decode_lossy(&t).into_owned());
                 }

@@ -1,0 +1,114 @@
+//! Where a database is served in a cluster (docs/code/cluster.md): by the holder of its lease,
+//! `<product>:db:<id>`. Any node takes a request and [`run_on_owner`] gets it there. Storage, not
+//! the lease, keeps two nodes from both committing (docs/databases/README.md, 6).
+
+use crate::Control;
+use axum::body::{Body, HttpBody};
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use roll_cluster::{Cluster, Ownership, Route};
+use std::future::Future;
+use std::sync::Weak;
+use std::time::{Duration, Instant};
+
+/// A request with a body up to this is kept, to be sent again.
+const KEPT: usize = 4 << 20;
+
+/// Run `req` on the owner of database `id`: here with `local`, or on the node that has its lease.
+/// While the database moves, and while two nodes don't agree yet on whose it is (one just came or
+/// went), nothing of the request ran, and it's tried again for as long as a dead node's lease lasts.
+pub async fn run_on_owner<F, Fut>(control: &Control, id: &str, req: Request, local: F) -> Response
+where
+    F: FnOnce(Request) -> Fut + Clone,
+    Fut: Future<Output = Response>,
+{
+    let Some(cluster) = control.cluster().cloned() else { return local(req).await };
+    let key = format!("{}:db:{id}", control.product().name);
+    // From another node: that one tries again.
+    if roll_cluster::hops(&req) > 0 {
+        return send(&cluster, &key, req, local).await;
+    }
+    let deadline = Instant::now() + cluster.config().lease_ttl + cluster.config().lease_margin;
+    let resp = if req.body().size_hint().exact().is_some_and(|n| n <= KEPT as u64) {
+        let (parts, body) = req.into_parts();
+        let body = match axum::body::to_bytes(body, KEPT).await {
+            Ok(b) => b,
+            Err(e) => return crate::Error::Invalid(format!("reading the request's body: {e}")).into_response(),
+        };
+        loop {
+            let again = Request::from_parts(parts.clone(), Body::from(body.clone()));
+            let resp = send(&cluster, &key, again, local.clone()).await;
+            if !nothing_ran(&resp) || Instant::now() >= deadline {
+                break resp;
+            }
+            cluster.forget(&key);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    } else {
+        // Sent once: wait first until there is an owner.
+        while let Ok(Route::Unavailable { retry_after }) = cluster.route_async(&key).await
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(retry_after.min(Duration::from_millis(200))).await;
+        }
+        send(&cluster, &key, req, local).await
+    };
+    // The cluster's answer is for nodes; a client gets the contract's.
+    if nothing_ran(&resp) {
+        return crate::Error::Busy("the database is moving to another node; try again in a second".into()).into_response();
+    }
+    resp
+}
+
+async fn send<F, Fut>(cluster: &Cluster, key: &str, req: Request, local: F) -> Response
+where
+    F: FnOnce(Request) -> Fut,
+    Fut: Future<Output = Response>,
+{
+    let run = |req: Request, guard: roll_cluster::Guard| async move {
+        let r = local(req).await;
+        drop(guard);
+        r
+    };
+    cluster.dispatch(key, req, run).await
+}
+
+/// Whether `r` is the cluster layer's: no owner took the request.
+fn nothing_ran(r: &Response) -> bool {
+    r.status() == StatusCode::LOOP_DETECTED || r.headers().contains_key("x-roll-code-unavailable")
+}
+
+/// Close a database here once its lease went to another node. That node fences this one's writes
+/// whether this happened in time or not.
+pub(crate) async fn let_go_of_lost(control: Weak<Control>, mut events: tokio::sync::mpsc::UnboundedReceiver<Ownership>) {
+    while let Some(event) = events.recv().await {
+        let Some(control) = control.upgrade() else { return };
+        let Ownership::Lost { key } = event else { continue };
+        let Some(id) = key.strip_prefix(&format!("{}:db:", control.product().name)).map(str::to_string) else { continue };
+        if control.engine().is_open(&id) {
+            tokio::spawn(async move {
+                if let Err(e) = control.engine().close(&id).await {
+                    tracing::warn!(id, error = %e, "closing a database that moved to another node failed");
+                }
+            });
+        }
+    }
+}
+
+/// Give back the leases of databases that aren't open here, so that the lease table holds only
+/// what is in use. Looks at this node's own leases, in memory.
+pub(crate) async fn release_idle_leases(control: Weak<Control>) {
+    const IDLE: Duration = Duration::from_secs(30);
+    loop {
+        tokio::time::sleep(IDLE / 3).await;
+        let Some(control) = control.upgrade() else { return };
+        let Some(cluster) = control.cluster().cloned() else { return };
+        let prefix = format!("{}:db:", control.product().name);
+        for key in cluster.idle(IDLE) {
+            let Some(id) = key.strip_prefix(&prefix).map(str::to_string) else { continue };
+            let (cluster, engine) = (cluster.clone(), control.engine().clone());
+            let _ = tokio::task::spawn_blocking(move || cluster.release_if_idle(&key, IDLE, || !engine.is_open(&id))).await;
+        }
+    }
+}

@@ -14,8 +14,12 @@ const MAX_NAMES: usize = 64;
 impl Binder<'_> {
     /// A window function's place in the row. They are seen in the select list and ORDER BY alone.
     pub(super) fn over(&mut self, kind: WindowKind, ty: Type, nullable: bool, over: &Over) -> Bound<Expr> {
+        let name = match &kind {
+            WindowKind::Aggregate(a) => format!("{:?}", a.func.as_ref().map(|f| f.0.kind)).trim_start_matches("Some(").trim_end_matches(')').to_lowercase(),
+            WindowKind::Ranking(w, ..) => ranking_word(*w).to_string(),
+        };
         if !matches!(self.block().clause, "field list" | "order clause") {
-            return Err(Error::new(3593, format!("You cannot use the window function '{}' in this context.'", kind.name())).into());
+            return Err(Error::new(3593, format!("You cannot use the window function '{}' in this context.'", name)).into());
         }
         let spec = self.window_spec(over, 0)?;
         let partition = self.exprs(&spec.partition_by)?;
@@ -25,7 +29,7 @@ impl Binder<'_> {
             order.push(Order { expr: self.expr(&o.expr)?, desc: o.desc });
         }
         if partition.iter().chain(order.iter().map(|o| &o.expr)).any(has_window) {
-            return Err(Error::new(3593, format!("You cannot use the window function '{}' in this context.'", kind.name())).into());
+            return Err(Error::new(3593, format!("You cannot use the window function '{}' in this context.'", name)).into());
         }
         let frame = self.frame(spec.frame.as_ref(), &order)?;
         let b = self.block();
@@ -52,7 +56,8 @@ impl Binder<'_> {
             Over::Spec(s) => s.clone(),
         };
         let Some(base) = &spec.base else { return Ok(spec) };
-        let base = self.window_spec(&Over::Spec(named(self.block(), base)?), depth + 1)?;
+        let base = Over::Spec(named(self.block(), base)?);
+        let base = self.window_spec(&base, depth + 1)?;
         if !spec.partition_by.is_empty() {
             return Err(Error::new(3581, "A window which depends on another cannot define partitioning.").into());
         }
@@ -143,7 +148,24 @@ impl Binder<'_> {
         let name = ranking_name(w.func);
         let func = mysql_types::agg::Window::by_name(name).ok_or_else(|| Error::unsupported(name))?;
         let (ty, nullable) = self.types.window(func, &args);
-        self.over(WindowKind::Ranking(func, args), ty, nullable, &w.over)
+        self.over(WindowKind::Ranking(func, args, ty.clone()), ty, nullable, &w.over)
+    }
+}
+
+fn ranking_word(w: mysql_types::agg::Window) -> &'static str {
+    use mysql_types::agg::Window::*;
+    match w {
+        RowNumber => "row_number",
+        Rank => "rank",
+        DenseRank => "dense_rank",
+        PercentRank => "percent_rank",
+        CumeDist => "cume_dist",
+        Ntile => "ntile",
+        Lag => "lag",
+        Lead => "lead",
+        FirstValue => "first_value",
+        LastValue => "last_value",
+        NthValue => "nth_value",
     }
 }
 

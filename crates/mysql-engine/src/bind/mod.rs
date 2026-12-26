@@ -11,12 +11,13 @@ pub mod change;
 mod expr;
 mod query;
 pub mod rules;
+mod window;
 pub use expr::wrong_arguments;
 
 use crate::catalog::{Relation, same_name};
 use crate::names::Name;
 use crate::programs::{Frame, Functions};
-use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery};
+use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery, Window};
 use crate::typing::{self, Typing};
 use mysql_parser::ast::{self, Ident};
 use mysql_types::{Env, Error, Type, Value};
@@ -119,6 +120,9 @@ struct Block {
     keys: Vec<Expr>,
     aggregates: Vec<Aggregate>,
     subqueries: Vec<Subquery>,
+    windows: Vec<Window>,
+    /// `WINDOW w AS (…)`
+    window_names: Vec<(Ident, ast::WindowSpec)>,
     /// The select list, for names in GROUP BY, HAVING and ORDER BY: alias, and what it stands for.
     aliases: Vec<(String, ast::Expr)>,
     /// Blocks further out that something in this one reads.

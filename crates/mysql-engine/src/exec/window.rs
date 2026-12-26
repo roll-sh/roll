@@ -37,7 +37,7 @@ pub async fn run(windows: &[Window], mut rows: Vec<Row>, cx: &mut Cx<'_>, block:
             for f in &w.functions {
                 let its = match &f.kind {
                     WindowKind::Aggregate(a) => &a.args,
-                    WindowKind::Ranking(_, args) => args,
+                    WindowKind::Ranking(_, args, _) => args,
                 };
                 let values = block.values(cx, its, &row).await?;
                 let mut edges = [Value::Null, Value::Null];
@@ -84,7 +84,7 @@ fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, cx: &mu
     let mut peers = 0..0;
     let mut groups = 0u64;
     // An aggregate goes on from the frame before when that only grew at its end.
-    let mut running: Option<(Range<usize>, State, Value)> = None;
+    let mut running: Option<(Range<usize>, State)> = None;
     for at in 0..rows.len() {
         cx.killer.check()?;
         if at >= peers.end {
@@ -97,23 +97,17 @@ fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, cx: &mu
                 let frame = frame(rows, by, n, f, at, &peers, cx)?;
                 let func = &a.func.as_ref().expect("a function").0;
                 let (seen, mut state) = match running.take() {
-                    Some((r, _, v)) if r == frame => {
-                        out.push(v.clone());
-                        running = Some((r, func.state(), v));
-                        // The state isn't needed until the frame changes, and is made anew then.
-                        continue;
-                    }
-                    Some((r, s, _)) if r.start == frame.start && r.end <= frame.end && !r.is_empty() && keeps(&s, &r) => (r.end, s),
+                    Some((r, s)) if r.start == frame.start && r.end <= frame.end => (r.end, s),
                     _ => (frame.start, func.state()),
                 };
-                for r in &rows[seen..frame.end.max(seen)] {
+                for r in &rows[seen..frame.end] {
                     state.add(func, &r.args[n].0, cx.env)?;
                 }
                 let v = state.finish(func, cx.env)?;
-                running = Some((frame, state, v.clone()));
+                running = Some((frame, state));
                 v
             }
-            WindowKind::Ranking(w, _) => match w {
+            WindowKind::Ranking(w, exprs, ty) => match w {
                 Ranking::Lag | Ranking::Lead | Ranking::FirstValue | Ranking::LastValue | Ranking::NthValue => {
                     let frame = if w.uses_frame() { frame(rows, by, n, f, at, &peers, cx)? } else { 0..rows.len() };
                     let count = match (w, args.get(1)) {
@@ -122,9 +116,12 @@ fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, cx: &mu
                         (_, None) => 1,
                     };
                     match w.source(at as u64, rows.len() as u64, &(frame.start as u64..frame.end as u64), count) {
-                        Some(from) => rows[from as usize].args[n].0[0].clone(),
-                        None => match (args.get(2), &f.kind) {
-                            (Some(v), WindowKind::Ranking(_, exprs)) => cast::cast(v, &exprs[2].ty, &w.ty_of(exprs), cx.env)?,
+                        Some(from) => {
+                            let v = &rows[from as usize].args[n].0[0];
+                            if exprs[0].ty == *ty || v.is_null() { v.clone() } else { cast::cast(v, &exprs[0].ty, ty, cx.env)? }
+                        }
+                        None => match args.get(2) {
+                            Some(v) if !v.is_null() => cast::cast(v, &exprs[2].ty, ty, cx.env)?,
                             _ => Value::Null,
                         },
                     }
@@ -140,11 +137,6 @@ fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, cx: &mu
         });
     }
     Ok(out)
-}
-
-/// The state still holds the frame's rows.
-fn keeps(s: &State, r: &Range<usize>) -> bool {
-    !matches!(s, State::Count(n) if *n == 0 && !r.is_empty())
 }
 
 fn positive(v: &Value, name: &str) -> Result<u64> {

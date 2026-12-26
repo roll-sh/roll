@@ -4385,6 +4385,10 @@ pub enum LinkKind {
     /// A roll tasks tenant: an API key of its own per link and the tenant's signing keys, so the
     /// service publishes messages and verifies what's delivered to it.
     Tasks,
+    /// A roll sqlite database: a token of its own per link.
+    Sqlite,
+    /// A roll mysql database: a user of its own per link.
+    Mysql,
 }
 
 impl LinkKind {
@@ -4398,10 +4402,10 @@ impl LinkKind {
     /// service's folder (`managed` links, docs/apps/links-in-secrets.md). Tasks has no roll
     /// secrets provider, so its key stays roll apps' own.
     pub fn issued_in_secrets(self) -> bool {
-        matches!(self, LinkKind::Bucket | LinkKind::Stream | LinkKind::Queue | LinkKind::Search)
+        matches!(self, LinkKind::Bucket | LinkKind::Stream | LinkKind::Queue | LinkKind::Search | LinkKind::Sqlite | LinkKind::Mysql)
     }
 
-    pub const ALL: [LinkKind; 9] = [LinkKind::Postgres, LinkKind::Redis, LinkKind::Bucket, LinkKind::Stream, LinkKind::Queue, LinkKind::Nosql, LinkKind::Search, LinkKind::Service, LinkKind::Tasks];
+    pub const ALL: [LinkKind; 11] = [LinkKind::Postgres, LinkKind::Redis, LinkKind::Bucket, LinkKind::Stream, LinkKind::Queue, LinkKind::Nosql, LinkKind::Search, LinkKind::Service, LinkKind::Tasks, LinkKind::Sqlite, LinkKind::Mysql];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -4414,6 +4418,8 @@ impl LinkKind {
             LinkKind::Search => "search",
             LinkKind::Service => "service",
             LinkKind::Tasks => "tasks",
+            LinkKind::Sqlite => "sqlite",
+            LinkKind::Mysql => "mysql",
         }
     }
 

@@ -5,7 +5,7 @@
 //! never a row.
 
 use crate::catalog::{IndexKind, Table};
-use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan};
+use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Window};
 use crate::rows::Rows;
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
@@ -477,7 +477,8 @@ impl Ask<'_> {
             As::DateTime => ty.has_date() && (other.ty.has_date() || other.ty.is_string()) && !(ty.kind == Kind::Date && other.ty.kind != Kind::Date),
             As::Time => ty.kind == Kind::Time && other.ty.kind == Kind::Time,
             As::Real => ty.kind == Kind::Double,
-            As::Null | As::Json => false,
+            // A YEAR is compared by rules of its own for two digits.
+            As::Null | As::Json | As::Year => false,
         };
         (known && same && movable(other)).then_some((op, other))
     }
@@ -662,6 +663,11 @@ pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>) -> No
     let rows = if keys.is_empty() { 1.0 } else { (input.rows * 0.1).max(1.0) };
     let cost = input.cost + input.rows;
     Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup: false, ordered: false }, rows, cost }
+}
+
+pub fn window(input: Node, windows: Vec<Window>) -> Node {
+    let (rows, cost) = (input.rows, input.cost + input.rows * windows.len() as f64);
+    Node { op: Op::Window { input: Arc::new(input), windows }, rows, cost }
 }
 
 /// A sort that keeps no more rows than LIMIT lets through.

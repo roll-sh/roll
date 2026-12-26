@@ -53,7 +53,7 @@ fn pool(change: impl FnOnce(&mut Config)) -> Arc<Pool> {
 }
 
 async fn open(pool: &Arc<Pool>) -> Arc<Db> {
-    Db::open(pool, common::database().await).unwrap()
+    Db::open(pool, common::database().await, |_| {}).unwrap()
 }
 
 async fn run(c: &mut Conn, sql: &str) -> Result<Answer, Error> {
@@ -231,7 +231,7 @@ async fn storage_that_fails() {
     let bucket = common::new_bucket(Duration::from_millis(20));
     let store = common::create(&common::node(&bucket).await, "sqlite/a").await;
     let pool = pool(|c| c.settle = Duration::from_millis(400));
-    let db = Db::open(&pool, store).unwrap();
+    let db = Db::open(&pool, store, |_| {}).unwrap();
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(n)").await.unwrap();
     assert_eq!(db.store().snapshot().unwrap().version(), 0);
@@ -244,7 +244,7 @@ async fn storage_that_fails() {
     // The node is gone. Another finds what was acknowledged.
     drop((c, db));
     bucket.faults.lock().refused = 0.0;
-    let db = Db::open(&pool, common::node(&bucket).await.open("sqlite/a").await.unwrap()).unwrap();
+    let db = Db::open(&pool, common::node(&bucket).await.open("sqlite/a").await.unwrap(), |_| {}).unwrap();
     let mut c = db.connect().await.unwrap();
     let kept = one(&mut c, "SELECT count(*) FROM t").await;
     assert_eq!(one(&mut c, "PRAGMA integrity_check").await, "ok");
@@ -314,7 +314,7 @@ async fn how_long_a_wake_up_takes() {
     let bucket = common::new_bucket(Duration::ZERO);
     let pool = pool(|c| c.warm = Duration::from_secs(5));
     let node = common::node(&bucket).await;
-    let db = Db::open(&pool, common::create(&node, "sqlite/a").await).unwrap();
+    let db = Db::open(&pool, common::create(&node, "sqlite/a").await, |_| {}).unwrap();
     let mut c = db.connect().await.unwrap();
     c.sequence(
         "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, v TEXT); CREATE INDEX by_name ON t(name);
@@ -332,7 +332,7 @@ async fn how_long_a_wake_up_takes() {
     for round in ["never woken", "woken before"] {
         let node = common::node(&bucket).await;
         let start = Instant::now();
-        let db = Db::open(&pool, node.open("sqlite/a").await.unwrap()).unwrap();
+        let db = Db::open(&pool, node.open("sqlite/a").await.unwrap(), |_| {}).unwrap();
         let opened = start.elapsed();
         let mut c = db.connect().await.unwrap();
         assert_eq!(one(&mut c, "SELECT id FROM t WHERE name = 'name 41234'").await, "41234");
