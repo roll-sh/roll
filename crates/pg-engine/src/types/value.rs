@@ -401,6 +401,15 @@ impl Value {
         match self {
             Value::Float8(f) => Value::Int8(f.to_bits() as i64),
             Value::Float4(f) => Value::Int4(f.to_bits() as i32),
+            // (16 bytes of them hold it: nothing to allocate.)
+            Value::Interval(i) => Value::Uuid(Uuid128::new((i.months as u32 as u128) << 96 | (i.days as u32 as u128) << 64 | i.micros as u64 as u128)),
+            Value::Numeric(n)
+                if let Numeric::Finite { int, scale } = &**n
+                    && let Some(v) = int.to_i128()
+                    && (v << 32) >> 32 == v =>
+            {
+                Value::Uuid(Uuid128::new((v << 32) as u128 | *scale as u128))
+            }
             v => {
                 let mut b = Vec::with_capacity(32);
                 crate::storage::row::encode_value(&mut b, v);

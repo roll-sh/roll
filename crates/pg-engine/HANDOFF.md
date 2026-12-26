@@ -49185,7 +49185,9 @@ A Memoize in binary mode (LATERAL references, clauses whose operator isn't hasha
 floats apart: `SELECT .. FROM v, LATERAL jsonb_path_query(v.j, '$')` gave a row the answer of the first equal one, with default
 settings, for numeric, jsonb, interval and the arrays, rows and domains of them. Now `Value::image_key` (datum_image_eq): the
 value as `storage::row` stores it, except for kinds whose equality is their image (`equal_is_image`), so a type added later is
-right without a line here. Logical mode stays equality; the mode is chosen as in 18.6 (11 shapes compared). A STABLE call bound
+right without a line here. A numeric of up to 96 bits with its scale, and an interval, are their 16 bytes in a uuid's place: no
+allocation (a371-3: user instructions a probe, 1M probes over 100 keys, lane C: numeric 4,678 with equality, 5,214 with the stored
+bytes, 4,436 so; interval 4,155, 4,946, 4,174; int and text the same throughout). Logical mode stays equality; the mode is chosen as in 18.6 (11 shapes compared). A STABLE call bound
 as a scan key (`bound_calls`) compares its arguments so, too. Found by tools/farm; its area `images` (random-queries/ctes.py)
 has such values in every table and sums their scales. Golden `a371_equal_not_same`.
 Compared too, and as 18.6: hashed SubPlans and `memo_rows` (exact types only), kept literal plans, PL/pgSQL, prepared and SQL

@@ -1080,6 +1080,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                         key: Arc::as_ptr(plan) as usize + 1,
                         cache: HashMap::default(),
                         binary: m.binary,
+                        vals: Vec::new(),
                         tlist: m.tlist.clone(),
                         lru: Default::default(),
                         stamp: 0,
@@ -8018,6 +8019,8 @@ struct Memoize {
     /// Cache Mode: binary: keys equal only as they are (`Value::same_image`): the inner side
     /// may show the value itself, and `1` isn't `1.0`. Kept under `Value::image_key`.
     binary: bool,
+    /// The key values themselves where their images are the key: an entry's bytes are theirs.
+    vals: Vec<Value>,
     /// The cached tuples' columns (`plan::Memo::tlist`; None: the whole row).
     tlist: Option<Vec<usize>>,
     /// The entries by last use (oldest first), the bytes they take and hash_mem's limit:
@@ -8617,19 +8620,21 @@ impl NestLoopNode {
             return Ok(InnerRows::Rows(self.right.clone().unwrap(), 0));
         }
         if !self.params.is_empty() {
-            let memo_key = match &self.memo {
+            let memo_key = match &mut self.memo {
                 Some(m) => {
-                    let k = eval_all(&m.keys, left, ctx)?;
-                    // (With the values themselves beside their images: an entry's bytes are theirs.)
-                    Some(if m.binary && !k.iter().all(Value::equal_is_image) {
-                        (k.iter().map(Value::image_key).collect(), Some(k))
-                    } else {
-                        (k, None)
-                    })
+                    let mut k = eval_all(&m.keys, left, ctx)?;
+                    m.vals.clear();
+                    if m.binary && !k.iter().all(Value::equal_is_image) {
+                        for v in k.iter_mut() {
+                            let image = v.image_key();
+                            m.vals.push(std::mem::replace(v, image));
+                        }
+                    }
+                    Some(k)
                 }
                 None => None,
             };
-            if let (Some(m), Some((k, _))) = (&mut self.memo, &memo_key)
+            if let (Some(m), Some(k)) = (&mut self.memo, &memo_key)
                 && let Some((rows, at, _)) = m.cache.get_mut(k)
             {
                 // (Now the most recently used.)
@@ -8650,9 +8655,9 @@ impl NestLoopNode {
             let p = eval_all(&self.params, left, ctx)?;
             let rows = ctx.with_outer(Rc::new(p), || self.collect_right(ctx))?;
             let rows = Rc::new(rows);
-            if let (Some(m), Some((k, vals))) = (&mut self.memo, memo_key) {
+            if let (Some(m), Some(k)) = (&mut self.memo, memo_key) {
                 // EMPTY_ENTRY_MEMORY_BYTES and CACHE_TUPLE_BYTES.
-                let mut bytes = (24 + 24 + minimal_len(vals.as_ref().unwrap_or(&k), ctx)) as u64;
+                let mut bytes = (24 + 24 + minimal_len(if m.vals.is_empty() { &k } else { &m.vals }, ctx)) as u64;
                 for r in rows.iter() {
                     bytes += 16 + match &m.tlist {
                         Some(t) => {
