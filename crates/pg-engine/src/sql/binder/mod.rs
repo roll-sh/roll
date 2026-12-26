@@ -3545,3 +3545,10 @@ pub(crate) fn lock_tag(clauses: &[pb::Node]) -> Option<&'static str> {
         _ => "SELECT FOR UPDATE",
     })
 }
+
+/// The `<` a sort key of type `ty` carries its comparison with. (A type with a made default class only has none of
+/// Postgres's: any will do, the class's function compares.)
+pub(crate) fn sort_lt(ty: &DataType) -> Result<Arc<crate::sql::func::FuncDef>> {
+    use crate::sql::func::resolve_binop;
+    Ok(resolve_binop("<", ty, ty).or_else(|_| resolve_binop("<", &DataType::Int4, &DataType::Int4))?.def)
+}

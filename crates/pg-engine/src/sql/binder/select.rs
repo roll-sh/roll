@@ -1095,7 +1095,7 @@ impl Binder<'_, '_> {
                 ),
             };
             let ty = to.ty();
-            require_equality(&ty, -1)?;
+            require_equality(&self.cat, &ty, -1)?;
             let ne = crate::sql::func::resolve_binop("<>", &ty, &ty)
                 .map_err(|e| with_pos(e, cycle.location))?
                 .def;
@@ -1353,7 +1353,7 @@ impl Binder<'_, '_> {
             }
             let locs = target_locations(&first.target_list, types.len());
             for (t, loc) in types.iter().zip(locs) {
-                require_equality(t, loc)?;
+                require_equality(&self.cat, t, loc)?;
             }
         }
         let same = |c: &OutCol, t: &DataType| matches!(c.ty, DataType::Unknown) || c.ty.same_base(t);
@@ -2141,7 +2141,7 @@ impl Binder<'_, '_> {
                 let e = self.in_clause(Clause::DistinctOn, |b| {
                     b.resolve_output_ref(d, &targets, "DISTINCT ON")
                 })?;
-                require_equality(&e.ty(), ast::location(d)).map_err(|x| self.type_error(x, &e))?;
+                require_equality(&self.cat, &e.ty(), ast::location(d)).map_err(|x| self.type_error(x, &e))?;
                 distinct_on.push(e);
             }
         }
@@ -2188,7 +2188,7 @@ impl Binder<'_, '_> {
         if distinct_all {
             let locs = target_locations(&s.target_list, targets.len());
             for (t, loc) in targets.iter().zip(locs) {
-                require_equality(&t.expr.ty(), loc).map_err(|x| self.type_error(x, &t.expr))?;
+                require_equality(&self.cat, &t.expr.ty(), loc).map_err(|x| self.type_error(x, &t.expr))?;
             }
             if s.target_list.len() == targets.len() {
                 for (t, n) in targets.iter().zip(&s.target_list) {
@@ -3087,8 +3087,8 @@ impl Binder<'_, '_> {
             && nd_keys.iter().any(|k| {
                 matches!(k, Expr::Call(d, ..) if d.name == super::INDETERMINATE_HASH)
                     || (!self.deparse
-                        && k.ty().own_order()
-                        && crate::types::collation::for_type(&self.cat, &k.ty()).is_some_and(|c| !c.deterministic))
+                        && k.ty().may_sort_by_class()
+                        && crate::types::collation::for_sort(&self.cat, &k.ty()).is_some_and(|c| !c.deterministic))
             })
         {
             plan = Plan::Agg {
@@ -3780,7 +3780,7 @@ impl Binder<'_, '_> {
             return Ok(out);
         }
         let e = self.group_expr(g, targets)?;
-        require_equality(&e.ty(), ast::location(g)).map_err(|x| self.type_error(x, &e))?;
+        require_equality(&self.cat, &e.ty(), ast::location(g)).map_err(|x| self.type_error(x, &e))?;
         let mut tgt = self.group_target(g, targets);
         // findTargetlistEntrySQL99: a key without columns is the first select-list item
         // written as it is (compared as written: folded, other expressions would look equal).
@@ -8427,8 +8427,8 @@ fn non_integer_constant(n: &Node, what: &str) -> Result<()> {
 }
 
 /// `get_sort_group_operators` asked for equality: an error at `loc` for a type without it.
-pub(crate) fn require_equality(ty: &DataType, loc: i32) -> Result<()> {
-    if ty.has_equality() {
+pub(crate) fn require_equality(cat: &crate::catalog::Catalog, ty: &DataType, loc: i32) -> Result<()> {
+    if cat.has_equality(ty) {
         return Ok(());
     }
     Err(with_pos(

@@ -3177,7 +3177,7 @@ impl Ddl<'_, '_> {
             } else {
                 parent.pkey.clone().filter(|_| valid(parent.pkey_index)).ok_or_else(|| {
                     Error::new(
-                        code::INVALID_FOREIGN_KEY,
+                        code::UNDEFINED_OBJECT,
                         format!(
                             "there is no primary key for referenced table \"{}\"",
                             parent.name
@@ -3698,7 +3698,7 @@ impl Ddl<'_, '_> {
         // its sort keys.
         let colls: Vec<_> = ref_cols
             .iter()
-            .map(|c| crate::types::collation::equality(&self.cat, parent.columns.get(*c)?))
+            .map(|c| crate::exec::agg::KeyNorm::of(crate::types::collation::equality(&self.cat, parent.columns.get(*c)?)))
             .collect();
         let key_of = |vals: &[Value]| -> Vec<u8> {
             let vals: Vec<Value> = vals
@@ -3711,10 +3711,7 @@ impl Ddl<'_, '_> {
                         Value::Text(s) if matches!(parent.columns[*r].ty, DataType::Bpchar(_)) => Value::text(crate::types::text::bpchar_trim(s)),
                         v => v.clone(),
                     };
-                    match c {
-                        Some(c) => crate::types::collation::key_value(c, &v),
-                        None => v,
-                    }
+                    crate::exec::agg::group_key(&[v], std::slice::from_ref(c)).swap_remove(0)
                 })
                 .collect();
             key_bytes(&vals)

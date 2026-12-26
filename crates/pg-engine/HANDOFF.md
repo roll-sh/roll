@@ -50254,3 +50254,9 @@ Open: an index by oid_ops on an integer column (18.6 takes it: int4 is binary co
 An inlined SQL function whose parameters are partly constants has its constant parts evaluated and its CASE arms left out (`fold_inlined`). REFRESH .. CONCURRENTLY asks SELECT of the view's owner. Goldens `a370_relabeled_keys`, `a370_inlined_constants`.
 JSON and XML walk an array by `ArrayValue::elem_as` as well (json.rs had a copy of the rule for composites only): `a370_range_json`. A written `v::text` of a varchar column is the column to an index condition too (`key_operand`).
 Open, plan text only: an index condition on another table's varchar column prints `d = b.d`, 18.6 `(d)::text = (b.d)::text`.
+**A type's made default btree class** (a370-16, 2026-12-27) orders and groups it, as GetDefaultOpClass has it: ORDER BY, GROUP BY, DISTINCT, UNION, window PARTITION BY and DISTINCT aggregates over json, point and other types without a class said
+"could not identify an ordering operator", and a composite with one went by record order. `collation::for_sort` is that order, `for_operator` what `<` and `=` over whole values do (the class counts for what is inside), `for_type` an index's keys (no made class).
+Nothing but the function says which values are equal, so grouping keeps the first value of each group in the function's order (`KeyNorm::Class`); such a type isn't hashable to the planner (`Catalog::type_hashable`).
+A foreign key compares by the class's function too (`collation::equality`). Golden `a370_sort_by_class`.
+An index over a type that holds one inside (a composite, an array) refuses duplicates by the class but gives no order: a sort where 18.6 reads it. EXPLAIN shows a DISTINCT by such a type as Group, 18.6 as Unique.
+Open: partitions by such a type without a class named, and ranges over one, still go by the values' own order.

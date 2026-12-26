@@ -9898,7 +9898,7 @@ impl Builder<'_, '_> {
                 // of the arms each in order.
                 let types = crate::sql::paths::analyzejoins::row_types(arms[0]);
                 let can_hash = all_hashable(self.ctx, &types);
-                let can_sort = types.iter().all(setop_sortable);
+                let can_sort = types.iter().all(|t| setop_sortable(t) || self.ctx.catalog().type_made_order(t).is_some());
                 // (Each column under its collation: the first arm's.)
                 let names: Vec<String> = app
                     .exported
@@ -10084,7 +10084,7 @@ impl Builder<'_, '_> {
                 let g = crate::sql::paths::Gucs::read(self.ctx);
                 let types = crate::sql::paths::analyzejoins::row_types(left);
                 let can_hash = all_hashable(self.ctx, &types);
-                let can_sort = types.iter().all(setop_sortable);
+                let can_sort = types.iter().all(|t| setop_sortable(t) || self.ctx.catalog().type_made_order(t).is_some());
                 let entry = ((n.width as f64 / 8.0).ceil() * 8.0) + 16.0;
                 n.disabled = !g.hashagg || entry * groups > g.work_mem * g.hash_mem_multiplier * 1024.0;
                 let sorted_in = |b: &mut Self, c: &Built, key: usize, sides: &[&Arc<Plan>]| -> ExNode {
@@ -12105,7 +12105,7 @@ impl Builder<'_, '_> {
         let mut led = true;
         // Or a Unique over the Append sorted on the columns (then sorted for the ORDER BY
         // when that isn't its order).
-        if types.iter().all(setop_sortable) && ncols > 0 {
+        if types.iter().all(|t| setop_sortable(t) || self.ctx.catalog().type_made_order(t).is_some()) && ncols > 0 {
             // (Each column under its collation: the first arm's.)
             let names: Vec<String> =
                 exported.iter().enumerate().map(|(j, k)| self.sort_collated_arms(&arms, &self.pick(k, Cx::Upper), j)).collect();
@@ -12151,7 +12151,7 @@ impl Builder<'_, '_> {
         // (generate_union_paths: make_pathkeys_for_sortclauses of its group list), so
         // `ORDER BY 2, 1` and `ORDER BY 1 DESC` sort above the hashed form.
         let unmerged = setop_unmerged(&types, &built.iter().map(|b| &b.node).collect::<Vec<_>>());
-        if types.iter().all(setop_sortable) && ncols > 0 && built.len() > 1 && !unmerged {
+        if types.iter().all(|t| setop_sortable(t) || self.ctx.catalog().type_made_order(t).is_some()) && ncols > 0 && built.len() > 1 && !unmerged {
             let mut kids = Vec::new();
             let (mut startup, mut run, mut rows) = (0.0, 0.0, 0.0);
             let mut arm_list = Vec::new();

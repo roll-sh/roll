@@ -1500,8 +1500,7 @@ pub(crate) fn class_cmp(
             (false, true) => Ordering::Less,
             (false, false) => match by.get(i).and_then(Option::as_ref) {
                 Some(c) => {
-                    let o = crate::catalog::partition::comparator_cmp(c, x, y);
-                    crate::catalog::partition::compared(Ok(o))?.unwrap_or_else(|| x.cmp_total(y))
+                    crate::catalog::partition::compared(Ok(crate::types::collation::cmp_values(c, x, y)))?
                 }
                 None => {
                     let kc = bix.colls.get(i).and_then(Option::as_ref);
@@ -3198,7 +3197,7 @@ fn ri_colls(
     ctx: &ExecCtx,
 ) -> Option<Vec<Option<Arc<crate::types::collation::Collation>>>> {
     let cat = ctx.catalog();
-    let own = |c: &usize| t.columns.get(*c).is_some_and(|c| c.ty.own_order());
+    let own = |c: &usize| t.columns.get(*c).is_some_and(|c| c.ty.own_order() || cat.type_made_order(&c.ty).is_some());
     if cat.collations.values().all(|d| d.deterministic) && !cols.iter().any(own) {
         return None;
     }

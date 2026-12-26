@@ -943,6 +943,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
             match unique {
                 Some(u) => u,
                 None => Box::new(DistinctNode {
+                    on_norms: None,
                     input: open(input, ctx)?,
                     on: on.clone(),
                     seen: HashMap::default(),
@@ -6127,6 +6128,7 @@ fn distinct_presort(plan: &Arc<Plan>, ctx: &ExecCtx) -> Option<BoxNode> {
     }
     let mut d = match &**input {
         Plan::Distinct { input: below, on, hashed, .. } => DistinctNode {
+            on_norms: None,
             input: open(below, ctx).ok()?,
             on: on.clone(),
             seen: HashMap::default(),
@@ -6164,6 +6166,8 @@ fn equal_is_identical(t: &crate::types::DataType) -> bool {
 struct DistinctNode {
     input: BoxNode,
     on: Option<Vec<Expr>>,
+    /// DISTINCT ON's keys' normalizations, made with the first row.
+    on_norms: Option<Vec<Option<super::agg::KeyNorm>>>,
     seen: HashMap<Row, ()>,
     prev: Option<Vec<Value>>,
     /// A HashAggregate: the plan node (its estimate sizes the table); its rows come out
@@ -6571,7 +6575,7 @@ impl Node for DistinctNode {
             // (Whole rows compare as their columns do: bpchar without trailing spaces, a
             // column under a nondeterministic collation by what it finds equal.)
             let types = row_types(&input);
-            let colls: Vec<Option<Arc<crate::types::collation::Collation>>> = match self.nondet.is_empty() && !types.iter().any(|t| t.own_order()) {
+            let colls: Vec<Option<Arc<crate::types::collation::Collation>>> = match self.nondet.is_empty() && !types.iter().any(|t| t.may_sort_by_class()) {
                 true => Vec::new(),
                 false => {
                     let cat = ctx.catalog();
@@ -6580,9 +6584,9 @@ impl Node for DistinctNode {
                         .enumerate()
                         .map(|(i, t)| {
                             let n = self.nondet.get(i).and_then(|n| n.as_deref());
-                            match t.own_order() {
+                            match t.may_sort_by_class() {
                                 true if t.collatable() => super::agg::string_order(&cat, n, t),
-                                true => crate::types::collation::for_type(&cat, t).filter(|c| !c.deterministic),
+                                true => crate::types::collation::for_sort(&cat, t).filter(|c| !c.deterministic),
                                 false => n.and_then(|n| crate::types::collation::by_name(&cat, n)),
                             }
                         })
@@ -6596,7 +6600,7 @@ impl Node for DistinctNode {
                     let c = colls.get(i).cloned().flatten();
                     match t {
                         crate::types::DataType::Bpchar(_) => Some(super::agg::KeyNorm::Bpchar(c)),
-                        _ => c.map(super::agg::KeyNorm::Coll),
+                        _ => c.map(super::agg::KeyNorm::coll),
                     }
                 })
                 .collect();
@@ -6672,8 +6676,8 @@ impl Node for DistinctNode {
                 Some(on) => {
                     let k = eval_all(on, &r, ctx)?;
                     // Keys under a nondeterministic collation compare by what it finds equal.
-                    let colls = super::agg::nondeterministic_keys(on, ctx);
-                    let k = super::agg::group_key(&k, &colls);
+                    let norms = self.on_norms.get_or_insert_with(|| super::agg::nondeterministic_keys(on, ctx));
+                    let k = super::agg::group_key(&k, norms);
                     if self
                         .prev
                         .as_ref()
@@ -7491,17 +7495,17 @@ impl SetOpNode {
         // aren't known, and its bpchar columns were then grouped with their trailing spaces.)
         let types = self.col_types();
         let width = types.len().max(self.nondet.len());
-        let cat = (!self.nondet.is_empty() || types.iter().any(|t| t.own_order())).then(|| ctx.catalog());
+        let cat = (!self.nondet.is_empty() || types.iter().any(|t| t.may_sort_by_class())).then(|| ctx.catalog());
         (0..width)
             .map(|i| {
                 let c = match (&cat, self.nondet.get(i), types.get(i)) {
                     (Some(cat), Some(Some(n)), t) => match t {
-                        Some(t) if t.own_order() => super::agg::string_order(cat, Some(n), t),
+                        Some(t) if t.may_sort_by_class() => super::agg::string_order(cat, Some(n), t),
                         _ => crate::types::collation::by_name(cat, n),
                     },
                     // (Composites with fields under nondeterministic collations.)
-                    (Some(cat), _, Some(t)) if t.own_order() => {
-                        crate::types::collation::for_type(cat, t).filter(|c| !c.deterministic)
+                    (Some(cat), _, Some(t)) if t.may_sort_by_class() => {
+                        crate::types::collation::for_sort(cat, t).filter(|c| !c.deterministic)
                     }
                     _ => None,
                 };
@@ -11676,7 +11680,7 @@ impl Drop for CteScanNode {
 fn output_norms(plan: &Plan, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> {
     use super::agg::KeyNorm;
     let types = crate::sql::paths::analyzejoins::col_types(plan);
-    if !types.iter().any(|t| t.collatable() || t.own_order()) {
+    if !types.iter().any(|t| t.collatable() || t.may_sort_by_class()) {
         return Vec::new();
     }
     let cat = ctx.catalog();
@@ -11684,12 +11688,12 @@ fn output_norms(plan: &Plan, ctx: &ExecCtx) -> Vec<Option<super::agg::KeyNorm>> 
         .map(|(i, t)| {
             let c = match t.collatable() {
                 true => super::agg::string_order(&cat, crate::sql::binder::optimize::output_collation(plan, i).as_deref(), t),
-                false => crate::types::collation::for_type(&cat, t),
+                false => crate::types::collation::for_sort(&cat, t),
             }
             .filter(|c| if matches!(t, crate::types::DataType::Bpchar(_)) { !c.exact() } else { !c.deterministic });
             match t {
                 crate::types::DataType::Bpchar(_) => Some(KeyNorm::Bpchar(c)),
-                _ => c.map(KeyNorm::Coll),
+                _ => c.map(KeyNorm::coll),
             }
         })
         .collect();

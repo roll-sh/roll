@@ -203,7 +203,12 @@ impl Binder<'_, '_> {
                     .columns
                     .iter()
                     .zip(&keys)
-                    .map(|(c, k)| crate::catalog::partition::comparator(self.cat.index_made_order(c, &k.ty())?))
+                    .map(|(c, k)| match self.cat.index_made_order(c, &k.ty()) {
+                        Some(f) => crate::catalog::partition::comparator(f),
+                        // (Values that hold some of a type with a made default class.)
+                        None if self.cat.sorts_by_class(&k.ty()) => crate::types::collation::for_operator(&self.cat, &k.ty()),
+                        None => None,
+                    })
                     .collect();
                 by.iter().any(Option::is_some).then(|| by.into())
             } else {

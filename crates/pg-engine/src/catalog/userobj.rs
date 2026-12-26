@@ -721,6 +721,10 @@ impl Catalog {
     /// default equality (`type_hashable`), a made base type when it has a default hash
     /// operator class (the type cache's hash_proc).
     pub fn type_hashable(&self, ty: &crate::types::DataType) -> bool {
+        // (Its default btree class's `=` isn't its hash class's.)
+        if self.sorts_by_class(ty) {
+            return false;
+        }
         type_hashable(ty, &|oid| {
             self.opclasses
                 .values()
@@ -820,6 +824,42 @@ impl Catalog {
             m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype
         })?;
         self.functions.get(&m.object).filter(|f| !matches!(f.language.as_str(), "c" | "internal")).map(|_| m.object)
+    }
+
+    /// The comparison function of type `ty`'s made default btree operator class (`made_order`): what ORDER BY, GROUP
+    /// BY, DISTINCT and their like go by (GetDefaultOpClass takes a class for the type itself before any other).
+    pub fn type_made_order(&self, ty: &crate::types::DataType) -> Option<u32> {
+        if self.opclasses.is_empty() || !ty.may_sort_by_class() {
+            return None;
+        }
+        let oid = super::system::type_oid(self, ty);
+        let c = self.opclasses.values().find(|c| c.method == 403 && c.default && c.intype == oid)?;
+        self.made_order(c.oid)
+    }
+
+    /// Whether a made default class (`type_made_order`) orders values of type `ty`, or some inside them.
+    pub fn sorts_by_class(&self, ty: &crate::types::DataType) -> bool {
+        use crate::types::DataType as T;
+        !self.opclasses.is_empty()
+            && (self.type_made_order(ty).is_some()
+                || match ty {
+                    T::Array(e) => self.sorts_by_class(e),
+                    T::Row(r) => r.fields.iter().any(|(_, t)| self.sorts_by_class(t)),
+                    _ => false,
+                })
+    }
+
+    /// Whether values of type `ty` can be told apart (`get_sort_group_operators`' equality): by the type's own `=`
+    /// or its made default class's.
+    pub fn has_equality(&self, ty: &crate::types::DataType) -> bool {
+        use crate::types::DataType as T;
+        ty.has_equality()
+            || self.type_made_order(ty).is_some()
+            || match ty {
+                T::Array(e) => self.has_equality(e),
+                T::Row(r) if r.oid != 0 => r.fields.iter().all(|(_, t)| self.has_equality(t)),
+                _ => false,
+            }
     }
 
     /// `made_order` of an index column of type `ty`. (A key made before its class was written down, on a type
