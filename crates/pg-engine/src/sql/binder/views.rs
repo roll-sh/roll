@@ -200,7 +200,13 @@ impl Binder<'_, '_> {
         cascaded: bool,
     ) -> Result<std::result::Result<ViewBase, NotUpdatable>> {
         self.check_view_restricted(v)?;
-        self.view_update_layer(v, cols, cascaded, false)
+        if self.written_views.contains(&v.oid) {
+            return Err(super::rules::ring(&v.name));
+        }
+        self.written_views.push(v.oid);
+        let r = crate::stack::guard(|| self.view_update_layer(v, cols, cascaded, false));
+        self.written_views.pop();
+        r
     }
 
     /// `auto_update_view`, down to the base table; `shallow`: only this view's own query
@@ -731,19 +737,19 @@ fn relation_events(
     outer: &mut Vec<u32>,
     include_triggers: bool,
     include_cols: Option<&[usize]>,
-) -> i32 {
+) -> Result<i32> {
     use crate::catalog::trigger_type as tt;
     if outer.contains(&oid) {
-        return 0;
+        return Ok(0);
     }
     if b.cat.tables.contains_key(&oid) {
-        return ALL_EVENTS;
+        return Ok(ALL_EVENTS);
     }
     let Some(v) = b.cat.views.get(&oid).cloned() else {
-        return 0;
+        return Ok(0);
     };
     if v.materialized {
-        return 0;
+        return Ok(0);
     }
     let mut events = 0;
     for r in b.cat.rules.values().filter(|r| r.table == oid) {
@@ -757,7 +763,7 @@ fn relation_events(
         }
     }
     if events == ALL_EVENTS {
-        return events;
+        return Ok(events);
     }
     if include_triggers {
         for x in b
@@ -773,7 +779,7 @@ fn relation_events(
             }
         }
         if events == ALL_EVENTS {
-            return events;
+            return Ok(events);
         }
     }
     if let Ok(Ok(vb)) = b.view_update_layer(&v, false, false, true) {
@@ -789,12 +795,12 @@ fn relation_events(
         if b.cat.views.contains_key(&vb.base.oid) {
             let base_cols: Vec<usize> = updatable.iter().filter_map(|k| vb.cols[*k].base).collect();
             outer.push(oid);
-            auto &= relation_events(b, vb.base.oid, outer, include_triggers, Some(&base_cols));
+            auto &= crate::stack::guard(|| relation_events(b, vb.base.oid, outer, include_triggers, Some(&base_cols)))?;
             outer.pop();
         }
         events |= auto;
     }
-    events
+    Ok(events)
 }
 
 /// pg_relation_is_updatable's event mask for a view and, per column, pg_column_is_updatable
@@ -803,17 +809,17 @@ pub fn view_updatability(
     ctx: &crate::exec::ExecCtx,
     v: &Arc<ViewDef>,
     include_triggers: bool,
-) -> (i32, Vec<bool>) {
+) -> Result<(i32, Vec<bool>)> {
     let mut b = Binder::new(ctx, Vec::new());
     // (Only analyzed, never planned: its PL/pgSQL calls don't run, view_query_is_auto_updatable.)
     b.skip_procs = true;
-    let mask = relation_events(&mut b, v.oid, &mut Vec::new(), include_triggers, None);
+    b.unplanned = true;
+    let mask = relation_events(&mut b, v.oid, &mut Vec::new(), include_triggers, None)?;
     let cols = (0..v.columns.len())
         .map(|k| {
-            relation_events(&mut b, v.oid, &mut Vec::new(), include_triggers, Some(&[k]))
-                & (UPDATE | DELETE)
-                == UPDATE | DELETE
+            let events = relation_events(&mut b, v.oid, &mut Vec::new(), include_triggers, Some(&[k]))?;
+            Ok(events & (UPDATE | DELETE) == UPDATE | DELETE)
         })
-        .collect();
-    (mask, cols)
+        .collect::<Result<_>>()?;
+    Ok((mask, cols))
 }

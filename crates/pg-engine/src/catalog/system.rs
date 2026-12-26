@@ -6488,7 +6488,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 ]);
             }
             for v in pick(&cat.views, only).filter(|v| !v.materialized) {
-                let (mask, _) = crate::sql::binder::views::view_updatability(ctx, v, false);
+                let (mask, _) = crate::sql::binder::views::view_updatability(ctx, v, false).unwrap_or_default();
                 out.push(vec![
                     nm(&dbname),
                     nm(cat.schema_name(v.schema)),
@@ -6523,8 +6523,9 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 let updatable = cat
                     .views
                     .get(&oid)
-                    .map(|v| crate::sql::binder::views::view_updatability(ctx, v, false).1)
-                    .unwrap_or_default();
+                    .and_then(|v| crate::sql::binder::views::view_updatability(ctx, v, false).ok())
+                    .unwrap_or_default()
+                    .1;
                 for (i, cname, ty, col) in rel_columns(cat, oid, ctx) {
                     if col.as_ref().is_some_and(|c| c.dropped) {
                         continue;
@@ -6862,7 +6863,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                         x.table == v.oid && x.tgtype & tt::INSTEAD != 0 && x.tgtype & ev != 0
                     })
                 };
-                let (mask, _) = crate::sql::binder::views::view_updatability(ctx, v, false);
+                let (mask, _) = crate::sql::binder::views::view_updatability(ctx, v, false).unwrap_or_default();
                 out.push(vec![
                     nm(&dbname),
                     nm(cat.schema_name(v.schema)),

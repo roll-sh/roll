@@ -5228,14 +5228,8 @@ impl Binder<'_, '_> {
                         // A view that (through others) reads itself: Postgres's rewriter
                         // fails on it; a query that is only analyzed (CREATE VIEW over it)
                         // never expands it, so it just sees the view's columns.
-                        if self.deps.is_none() && !self.unplanned {
-                            return Err(Error::new(
-                                code::INVALID_OBJECT_DEFINITION,
-                                format!(
-                                    "infinite recursion detected in rules for relation \"{}\"",
-                                    v.name
-                                ),
-                            ));
+                        if !self.unplanned && !self.defines() && !self.deparse {
+                            return Err(super::rules::ring(&v.name));
                         }
                         Plan::Empty {
                             ncols: cols.len(),
@@ -5406,6 +5400,7 @@ impl Binder<'_, '_> {
             }
             Relation::Sequence(s) => {
                 self.require_rel(s.oid, crate::catalog::acl::SELECT);
+                self.note_rel_ref(rv.location, s.oid, super::refs::RelUse::From, rv.alias.is_some());
                 // SELECT * FROM seq: last_value, log_cnt, is_called.
                 let (last, called, log_cnt) = self.ctx.txn.borrow().seq_state(&s)?;
                 let row = vec![

@@ -9248,7 +9248,7 @@ impl Ddl<'_, '_> {
             match view {
                 Some(w) => {
                     ancestors.push(oid);
-                    self.lock_view(&w, mode, ancestors)?;
+                    crate::stack::guard(|| self.lock_view(&w, mode, ancestors))?;
                     ancestors.pop();
                 }
                 None if rv.inh => {

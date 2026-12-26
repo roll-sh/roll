@@ -42261,6 +42261,23 @@ Goldens a365_rules_rights, a365_rules_between, a365_rules_defaults.
 Wrong still, with or without rules: INSERT .. SELECT and DEFAULT VALUES through a view don't take its column defaults, and no INSERT takes those of a view further down (cand/a365-36b).
 Open: a SQL function's DELETE on a relation with a DO ALSO rule is refused ("DO ALSO rules are not supported .."), it is bound as a WITH item; 18.6 runs it.
 
+## Definitions that come back to themselves (agent 365, cand/a365-41, 2026-12-26)
+
+- **Anybody who may create a view could end the server**: `CREATE OR REPLACE VIEW v AS SELECT k FROM v; UPDATE v SET k = 1` (INSERT, DELETE and MERGE too, two views over each other) ran down
+  the views until the stack was gone. Each walk down a write's views keeps the ones it is in: `auto_update_view` (`Binder::written_views`), `ruled_under`, `rewritten_below` (`rule_events`, 18.6's
+  rewrite_events), `conflict_ruled_below`; 42P17 as 18.6 (`rules::ring`). A definition's (`Binder::defines`: CREATE RULE, CREATE VIEW, a rename) takes such a view as itself.
+- **So did a BEFORE INSERT trigger that inserts into its own table, and a SQL procedure that calls itself.** The depth was counted (`FnFrame`) but nothing on that way moved to a bigger stack, so the
+  thread's own ended first. Every call of a function, trigger or procedure goes through `SessionState::framed`, which does (`stack::grow`).
+- Tried besides, and fine: rules, policies, functions inlined into themselves (SQL, set-returning, BEGIN ATOMIC), defaults, CHECKs, generated columns, index expressions, domains, composite types,
+  inheritance, partitions, operators, casts, aggregates, search dictionaries, roles, materialized views, recursive CTEs and views, cursors, prepared statements; 3,000 deep: functions, domains, composite
+  types, inheritance, roles; 2,000 rules, 800 partitions.
+- **What has no guard**: about 900 functions that call themselves walk a plan or an expression (paths.rs, explain.rs, optimize.rs, joinpath, exec/nodes.rs' `next`). They rely on the room `StatementLen`
+  leaves for the statement's text; text that comes in through views, functions and policies isn't counted there: a chain of 200 views with OFFSET 0 still overflows a 2 MB thread
+  (cand/a365-42; 18.6 stops such a chain at 1,836).
+- A view over a sequence had the sequence's name as written (`CREATE TEMP VIEW d AS TABLE d`), so it read itself, and a rename lost it. pg_relation_is_updatable takes a regclass.
+Different still: a function's ring through a view or policy is 42P17 here, 54001 there; a CHECK of a domain that casts to the domain itself passes; making a chain of n views takes n * n (1,400: 300 s).
+Golden a365_rings.
+
 ## Built-ins not everybody may run (agent 365, cand/a365-38, 2026-12-26)
 
 - **EXECUTE q (pg_switch_wal()) ran for anybody**, so did any of the 66 built-ins whose EXECUTE initdb takes from PUBLIC, wherever a command bound an expression and didn't ask for what it had

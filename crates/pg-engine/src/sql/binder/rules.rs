@@ -832,13 +832,7 @@ impl Binder<'_, '_> {
             return Err(refused());
         }
         if products && self.rule_events.contains(&(oid, tg.event)) {
-            return Err(Error::new(
-                code::INVALID_OBJECT_DEFINITION,
-                format!(
-                    "infinite recursion detected in rules for relation \"{}\"",
-                    table.name
-                ),
-            ));
+            return Err(ring(&table.name));
         }
         let refname = tg
             .rv
@@ -1004,10 +998,7 @@ impl Binder<'_, '_> {
         // (An updatable view's statement goes on to the relation under it, whose rules may be others.)
         let below = match !instead && is_view {
             true => {
-                self.rule_events.push((oid, tg.event));
-                let r = self.rewritten_below(n, &tg, oid, own, src);
-                self.rule_events.pop();
-                r.transpose()?
+                self.rewritten_below(n, &tg, oid, own, src).transpose()?
             }
             false => None,
         };
@@ -1047,8 +1038,23 @@ impl Binder<'_, '_> {
 
     /// The first relation under view `oid`, down the automatically updatable views, that has rules (for `event`,
     /// or any), if a write comes to it: a view with an INSTEAD OF trigger takes it.
-    fn ruled_under(&mut self, mut oid: u32, event: Option<char>) -> Result<Option<String>> {
+    fn ruled_under(&mut self, oid: u32, event: Option<char>) -> Result<Option<String>> {
+        // (Asked again at each view on the way down.)
+        let mut passed = Vec::new();
+        let found = self.ruled_down(oid, event, &mut passed)?;
+        self.ruled.extend(passed.into_iter().map(|o| ((o, event), found.clone())));
+        Ok(found)
+    }
+
+    fn ruled_down(&mut self, mut oid: u32, event: Option<char>, passed: &mut Vec<u32>) -> Result<Option<String>> {
         while let Some(v) = self.cat.views.get(&oid).cloned() {
+            if let Some(known) = self.ruled.get(&(oid, event)) {
+                return Ok(known.clone());
+            }
+            if passed.contains(&oid) {
+                return Err(ring(&v.name));
+            }
+            passed.push(oid);
             let taken = event.as_ref().map_or(['2', '3', '4'].as_slice(), std::slice::from_ref).iter().any(|e| self.view_has_instead_trigger(oid, *e));
             if v.materialized || taken {
                 break;
@@ -2309,19 +2315,47 @@ const TARGET: i32 = -3;
 /// The location of a sub-select or relation that is a view's, `Binder::view_roles`' first; the others' follow it down.
 const ROLES: i32 = -16;
 
+/// A write that comes to a relation again, through its rules or the views over it (RewriteQuery).
+pub(super) fn ring(name: &str) -> Error {
+    Error::new(code::INVALID_OBJECT_DEFINITION, format!("infinite recursion detected in rules for relation \"{name}\""))
+}
+
+/// The relation view `oid` is a write to, if it is one of one relation alone.
+fn written_under(b: &Binder, oid: u32) -> Option<u32> {
+    let v = b.cat.views.get(&oid)?;
+    let Some(NodeEnum::SelectStmt(q)) = ast::parse_stmt(&v.query).ok()?.node else { return None };
+    let Some(NodeEnum::RangeVar(rv)) = q.from_clause.first().and_then(inner) else { return None };
+    rule_relation(&b.cat, rv, &b.ctx.search_path).map(|r| r.0)
+}
+
+/// Whether the relations under view `oid` come back to one of them.
+pub(super) fn in_ring(b: &Binder, mut oid: u32) -> bool {
+    let mut passed = Vec::new();
+    loop {
+        if passed.contains(&oid) {
+            return true;
+        }
+        passed.push(oid);
+        match written_under(b, oid) {
+            Some(o) => oid = o,
+            None => return false,
+        }
+    }
+}
+
 /// Whether `n`, an INSERT into view `oid` that no rule of the relations under it takes, has an ON CONFLICT that the
 /// rules of the one in the end don't allow.
 fn conflict_ruled_below(b: &Binder, n: &Node, mut oid: u32) -> bool {
     if !matches!(inner(n), Some(NodeEnum::InsertStmt(s)) if s.on_conflict_clause.is_some()) {
         return false;
     }
-    while let Some(v) = b.cat.views.get(&oid) {
-        let under = || {
-            let Some(NodeEnum::SelectStmt(q)) = ast::parse_stmt(&v.query).ok()?.node else { return None };
-            let Some(NodeEnum::RangeVar(rv)) = q.from_clause.first().and_then(inner) else { return None };
-            rule_relation(&b.cat, rv, &b.ctx.search_path).map(|r| r.0)
-        };
-        match (b.view_has_instead_trigger(oid, '3'), under()) {
+    let mut passed = Vec::new();
+    while b.cat.views.contains_key(&oid) {
+        if passed.contains(&oid) {
+            return false;
+        }
+        passed.push(oid);
+        match (b.view_has_instead_trigger(oid, '3'), written_under(b, oid)) {
             (false, Some(o)) => oid = o,
             _ => return false,
         }
@@ -2497,13 +2531,19 @@ impl Binder<'_, '_> {
 
     /// The statement on the relation under view `oid`, with the rules it has (None: it, and all under it, have none).
     fn rewritten_below(&mut self, n: &Node, tg: &Target, oid: u32, own: Option<Needs>, src: QSrc) -> Option<Result<Vec<Piece>>> {
+        // (RewriteQuery's rewrite_events: the statement on the relation under a view is one of the view's.)
+        if self.rule_events.contains(&(oid, tg.event)) {
+            return Some(Err(ring(&tg.rv.relname)));
+        }
         let (n2, through) = self.through_view(n, tg, oid, own).transpose()?.map_or_else(|e| (Err(e), None), |(n, t)| (Ok(n), Some(t)));
         let n2 = match n2 {
             Ok(n2) => n2,
             Err(e) => return Some(Err(e)),
         };
         let saved = std::mem::replace(&mut self.written_through, through.unwrap_or_default());
-        let r = self.rewrite(&n2, src);
+        self.rule_events.push((oid, tg.event));
+        let r = crate::stack::guard(|| self.rewrite(&n2, src));
+        self.rule_events.pop();
         self.written_through = saved;
         r.transpose()
     }

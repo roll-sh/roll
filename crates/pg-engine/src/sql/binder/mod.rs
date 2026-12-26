@@ -916,6 +916,10 @@ pub struct Binder<'b, 'a> {
     pub(crate) rls_stack: Vec<u32>,
     /// Views whose queries are being expanded (a view reading itself is infinite recursion).
     pub(crate) view_stack: Vec<u32>,
+    /// The views a write is being followed down through (`auto_update_view`): one met again is a ring.
+    pub(crate) written_views: Vec<u32>,
+    /// What `rules::ruled_under` found, by view and event.
+    pub(crate) ruled: std::collections::HashMap<(u32, Option<char>), Option<String>>,
     /// FROM-clause subqueries and views bound so far.
     pub(crate) hidden_rtes: usize,
     /// Each scan's join clause columns so far (`ScanPlan::reltarget`), by range table index;
@@ -1172,6 +1176,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             definer: None,
             rls_stack: Vec::new(),
             view_stack: Vec::new(),
+            written_views: Vec::new(),
+            ruled: Default::default(),
             hidden_rtes: 0,
             rel_vars: Vec::new(),
             lateral_vars: Vec::new(),
@@ -1343,6 +1349,11 @@ impl<'b, 'a> Binder<'b, 'a> {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % (1 << 38);
         self.next_id = id.max(2);
         self.next_id
+    }
+
+    /// Whether the statement is one that a definition keeps, analysed for what it names or depends on: never rewritten.
+    pub(crate) fn defines(&self) -> bool {
+        self.rule_validate || self.deps.is_some() || self.refs.is_some()
     }
 
     pub(crate) fn level(&mut self) -> &mut Level {

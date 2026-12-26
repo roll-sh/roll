@@ -505,7 +505,7 @@ impl Binder<'_, '_> {
             // The rows of a statement on a view with rules (and CREATE RULE's check of its
             // actions): the view is written as itself.
             Some(Relation::View(v))
-                if !v.materialized && (self.rule_target == Some(v.oid) || self.rule_validate) =>
+                if !v.materialized && (self.rule_target == Some(v.oid) || self.rule_validate || self.defines() && super::rules::in_ring(self, v.oid)) =>
             {
                 self.require_target(v.oid, privs);
                 Ok((v.as_table(), None))
