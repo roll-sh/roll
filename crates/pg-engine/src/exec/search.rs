@@ -10,6 +10,7 @@
 //!
 //! What it keys: one range, geometric or ordered scalar column (an interval per row, two
 //! for a box), and the columns of integer-like types compared by `=` (a partition each).
+//! One text column (`Words`, SP-GiST's text_ops and btree_gist's): the rows by their strings' bytes.
 //! Other conditions narrow nothing; an index with nothing to key, a scan whose snapshot is
 //! older than the structure, or a serializable scan (its predicate locks are the full
 //! scan's) reads every row. KNN scans walk a structure nearest-first instead (`near`,
@@ -1257,6 +1258,9 @@ pub fn prepare(
     if bix.index.method == "gin" {
         return Ok(element_candidates(t, bix, conds, snapshot, ctx)?.map(|f| Prepared(Prep::Found(f))));
     }
+    if words_index(bix) {
+        return Ok(word_candidates(t, bix, conds, snapshot, ctx)?.map(|f| Prepared(Prep::Found(f))));
+    }
     let Some(sh) = shape(bix) else { return Ok(None) };
     let mut q = query(&sh, conds);
     let zoned = bix.index.method == "brin";
@@ -1710,6 +1714,127 @@ fn trigram_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)
     let by_gin = bix.index.method == "gin";
     let sel = conds.iter().fold(gin::Sel::All, |acc, (_, op, v)| acc.and(tg.select(op, v, by_gin, ctx)));
     selected(t, &tg.rows, sel, &tg.always, false, ctx)
+}
+
+/// The rows of one text column by their strings, in the order of the strings' bytes.
+struct Words {
+    fingerprint: String,
+    ts: u64,
+    rows: RowKeys,
+    words: std::collections::BTreeMap<Box<[u8]>, Posting>,
+    /// The bytes of the strings.
+    bytes: usize,
+    always: Vec<u32>,
+    nulls: Vec<u32>,
+    built: usize,
+}
+
+impl Placing for Words {
+    const ROW_CAP: bool = true;
+    fn make(_: Shape, fingerprint: String, ts: u64) -> Words {
+        Words { fingerprint, ts, rows: RowKeys::default(), words: Default::default(), bytes: 0, always: Vec::new(), nulls: Vec::new(), built: 0 }
+    }
+    fn add(&mut self, suffix: &[u8], vals: Option<&[Value]>) {
+        let row = self.rows.push(suffix);
+        match vals.and_then(|v| v.first()) {
+            Some(Value::Text(s)) => {
+                if let Some(l) = self.words.get_mut(s.as_bytes()) {
+                    l.push(row);
+                    return;
+                }
+                self.bytes += s.len();
+                self.words.entry(s.as_bytes().into()).or_default().push(row);
+            }
+            // (NULL: no operator holds for it.)
+            Some(Value::Null) => self.nulls.push(row),
+            _ => self.always.push(row),
+        }
+    }
+    fn built(&mut self) {
+        self.built = self.rows.len();
+        self.rows.shrink();
+        self.words.values_mut().for_each(|l| l.bytes.shrink_to_fit());
+    }
+    fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+    fn stale(&self) -> bool {
+        self.rows.len() > 2 * self.built + 4096
+    }
+    fn heap_bytes(&self) -> usize {
+        // (A tree entry: its key and list, in nodes filled to two thirds or more.)
+        self.rows.heap_bytes()
+            + self.words.len() * std::mem::size_of::<(Box<[u8]>, Posting)>() * 3 / 2
+            + self.bytes
+            + self.words.values().map(Posting::heap_bytes).sum::<usize>()
+            + (self.always.capacity() + self.nulls.capacity()) * 4
+    }
+    fn full(&self) -> bool {
+        self.rows.full()
+    }
+}
+
+impl Words {
+    /// The rows `op arg` may hold for (`bytewise`: the column's collation orders strings by their
+    /// bytes, so `<` and the others do, as `~<~` does under any).
+    fn select(&self, op: &str, arg: &Value, bytewise: bool) -> gin::Sel {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let Value::Text(s) = arg else { return gin::Sel::All };
+        let b = s.as_bytes();
+        let op = match op {
+            "<" | "<=" | ">" | ">=" if !bytewise => return gin::Sel::All,
+            "~<~" => "<",
+            "~<=~" => "<=",
+            "~>~" => ">",
+            "~>=~" => ">=",
+            op => op,
+        };
+        let after = prefix_end(b);
+        let (lo, hi) = match op {
+            "=" => (Included(b), Included(b)),
+            "<" => (Unbounded, Excluded(b)),
+            "<=" => (Unbounded, Included(b)),
+            ">" => (Excluded(b), Unbounded),
+            ">=" => (Included(b), Unbounded),
+            // (No string starts with a byte 0xff, so a prefix has an end; the empty one is every string's.)
+            "^@" if b.is_empty() => (Unbounded, Unbounded),
+            "^@" => (Included(b), Excluded(&after[..])),
+            _ => return gin::Sel::All,
+        };
+        let mut rows: Vec<u32> = self.words.range::<[u8], _>((lo, hi)).flat_map(|(_, l)| l.iter()).collect();
+        rows.sort_unstable();
+        gin::Sel::Rows(rows)
+    }
+}
+
+/// Whether `bix` is a GiST or SP-GiST index of one text column (not pg_trgm's: `trigram_index`).
+fn words_index(bix: &BoundIndex) -> bool {
+    matches!(bix.index.method.as_str(), "gist" | "spgist")
+        && bix.index.columns.len() == 1
+        && matches!(bix.keys.first().map(|k| k.ty()), Some(DataType::Text | DataType::Varchar(_)))
+}
+
+/// `candidates` for an index of one text column (`Words`).
+fn word_candidates(t: &Table, bix: &BoundIndex, conds: &[(usize, &str, Value)], snapshot: Option<u64>, ctx: &ExecCtx) -> Result<Option<Found>> {
+    // (The collation the index orders by: a condition the planner matched to it has the same.)
+    let name = bix.index.columns[0].collation.clone().or_else(|| match &bix.keys[0] {
+        Expr::Col(c, _) => Some(t.columns.get(*c)?.collation.clone().unwrap_or_else(|| "default".into())),
+        _ => None,
+    });
+    let bytewise = name.and_then(|n| crate::types::collation::by_name(&ctx.catalog(), &n)).is_some_and(|c| c.bytewise() && c.deterministic);
+    let narrows = |op: &str| matches!(op, "=" | "^@" | "~<~" | "~<=~" | "~>~" | "~>=~") || bytewise && matches!(op, "<" | "<=" | ">" | ">=");
+    if !conds.iter().any(|(_, op, v)| narrows(op) && matches!(v, Value::Text(_))) {
+        return Ok(None);
+    }
+    let sh = Shape { dim: None, parts: Vec::new(), tys: Vec::new(), path_ops: Vec::new() };
+    let Some(st) = structure::<Words>(t, bix, &sh, ctx)? else { return Ok(None) };
+    let g = st.lock();
+    let Some(w) = g.downcast_ref::<Words>() else { return Ok(None) };
+    if snapshot.is_some_and(|s| s < w.ts) {
+        return Ok(None);
+    }
+    let sel = conds.iter().fold(gin::Sel::All, |acc, (_, op, v)| acc.and(w.select(op, v, bytewise)));
+    selected(t, &w.rows, sel, &w.always, false, ctx)
 }
 
 /// `candidates` for a GIN index over arrays, jsonb or tsvector (`gin::Elements`).
