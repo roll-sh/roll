@@ -2754,12 +2754,7 @@ fn ec_lifted_constants(
         }
         let mut out: Vec<Expr> = Vec::new();
         for q in parts {
-            let same = push.iter().any(|e| match (e, &q) {
-                (Expr::Call(_, ea, _), Expr::Call(d, qa, _)) => {
-                    d.name == "=" && qa.len() == 2 && ea[0].same_as(&qa[1]) && ea[1].same_as(&qa[0])
-                }
-                _ => false,
-            });
+            let same = push.iter().any(|e| super::super::analyzejoins::commuted_equality(e, &q));
             if !same {
                 out.push(q);
             }

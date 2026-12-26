@@ -14,7 +14,8 @@
 --              know the index.
 --   missing    an index without some of the table's rows, for the same reason (REINDEX puts them in).
 --   outside    rows in a partition that its bounds don't let in: written by one that didn't know them.
---   orphans    rows whose foreign key refers to no row.
+--   orphans    rows whose foreign key refers to no row. (Before cand/a370-5 a DELETE or UPDATE of the
+--              referenced row didn't find them through an index on a char(n) or an ICU collation's text.)
 --
 -- And what a PL/pgSQL function wrote whose variable was named like a column, before cand/a367-61: the
 -- variable stood for the column in the table's own expressions (under `variable_conflict = use_variable`).
@@ -164,10 +165,18 @@ BEGIN
   FOR r IN SELECT k.* FROM pg_constraint k WHERE contype = 'f' AND convalidated AND conparentid = 0 AND conrelid >= 16384
              AND NOT coalesce((to_jsonb(k) ->> 'conperiod')::bool, false) AND coalesce((to_jsonb(k) ->> 'conenforced')::bool, true)
            ORDER BY conrelid::regclass::text, conname LOOP
-    SELECT string_agg(format('p.%I = c.%I', b.attname, a.attname), ' AND '), string_agg(format('c.%I IS NOT NULL', a.attname), ' AND ') INTO pairs, nulls
-      FROM unnest(r.conkey, r.confkey) AS u(k, f)
+    -- (Compared as the foreign key does: by its own operator, under the referenced column's collation.)
+    SELECT string_agg(format('p.%I OPERATOR(%s.%s) c.%I', b.attname, o.oprnamespace::regnamespace, o.oprname, a.attname)
+                      || CASE WHEN b.attcollation <> 0 AND a.attcollation <> b.attcollation THEN ' COLLATE ' || b.attcollation::regcollation ELSE '' END, ' AND '),
+           string_agg(format('c.%I IS NOT NULL', a.attname), ' AND ') INTO pairs, nulls
+      FROM unnest(r.conkey, r.confkey, r.conpfeqop) AS u(k, f, op) JOIN pg_operator o ON o.oid = u.op
       JOIN pg_attribute a ON a.attrelid = r.conrelid AND a.attnum = u.k JOIN pg_attribute b ON b.attrelid = r.confrelid AND b.attnum = u.f;
-    EXECUTE format('SELECT count(*) FROM %s c WHERE %s AND NOT EXISTS (SELECT FROM %s p WHERE %s)', r.conrelid::regclass, nulls, r.confrelid::regclass, pairs) INTO n;
+    BEGIN
+      EXECUTE format('SELECT count(*) FROM %s c WHERE %s AND NOT EXISTS (SELECT FROM %s p WHERE %s)', r.conrelid::regclass, nulls, r.confrelid::regclass, pairs) INTO n;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'orphans: % of %: %', r.conname, r.conrelid::regclass, SQLERRM;
+      CONTINUE;
+    END;
     IF n > 0 THEN
       RAISE WARNING 'orphans: % of %: % rows', r.conname, r.conrelid::regclass, n;
     END IF;

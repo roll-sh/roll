@@ -487,13 +487,7 @@ impl Search<'_, '_, '_> {
     /// `e` as the search shows its clause now (an equivalence class's equality in the
     /// order its first making gave it, `orient_derived`).
     fn reoriented(&self, e: &Expr) -> Expr {
-        if let Expr::Call(_, args, _) = e
-            && args.len() == 2
-            && let Some(c) = self.clauses.iter().find(|c| match &c.expr {
-                Expr::Call(_, b, _) if b.len() == 2 => b[0].same_as(&args[1]) && b[1].same_as(&args[0]),
-                _ => false,
-            })
-        {
+        if let Some(c) = self.clauses.iter().find(|c| super::super::analyzejoins::commuted_equality(&c.expr, e)) {
             return c.expr.clone();
         }
         e.clone()

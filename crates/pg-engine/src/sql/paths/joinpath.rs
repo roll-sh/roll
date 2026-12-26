@@ -529,11 +529,7 @@ fn has_qual(p: &Plan, q: &Expr) -> bool {
     let in_parts = |f: &Expr, q: &Expr| {
         let mut parts = Vec::new();
         conjuncts(f.clone(), &mut parts);
-        parts.iter().any(|x| {
-            x.same_as(q)
-                || matches!((x, q), (Expr::Call(_, xa, _), Expr::Call(_, qa, _))
-                    if xa.len() == 2 && xa[0].same_as(&qa[1]) && xa[1].same_as(&qa[0]))
-        })
+        parts.iter().any(|x| super::analyzejoins::same_qual(x, q))
     };
     match p {
         Plan::Scan(sp) => sp.filter.as_ref().is_some_and(|f| in_parts(f, q)),
@@ -7456,6 +7452,116 @@ impl Search<'_, '_, '_> {
         exprs.iter().map(deeper).collect()
     }
 
+    /// The columns (and expressions) of an equivalence class are equal in what the path chosen returns:
+    /// its items' restrictions, scans, joins and constants compare each with the others, directly or
+    /// through one another. (An equality taken for one checked elsewhere is a wrong result.)
+    #[cfg(debug_assertions)]
+    fn assert_classes_checked(&self, p: &JP) {
+        let n = self.ec.len() + self.xm.len();
+        // (Past the members: per member's class, a constant.)
+        let mut to: Vec<usize> = (0..2 * n).collect();
+        fn root(to: &[usize], mut x: usize) -> usize {
+            while to[x] != x {
+                x = to[x];
+            }
+            x
+        }
+        let members = self.ec_members();
+        let konst = |g: usize| n + members.iter().position(|&m| self.m_ec(m) == self.m_ec(g)).unwrap_or(0);
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        self.class_pairs(p, &konst, &mut pairs);
+        for (a, b) in pairs {
+            let (a, b) = (root(&to, a), root(&to, b));
+            to[a] = b;
+        }
+        for (i, &x) in members.iter().enumerate() {
+            for &y in &members[i + 1..] {
+                assert!(
+                    self.m_ec(x) != self.m_ec(y)
+                        || p.set >> self.m_leaf(x) & 1 == 0
+                        || p.set >> self.m_leaf(y) & 1 == 0
+                        || root(&to, x) == root(&to, y),
+                    "columns {x} and {y} of one class are compared nowhere in the join's plan: {:?}",
+                    self.clauses.iter().map(|c| &c.expr).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    /// The pairs of class members path `p` compares (`konst`: the place of its class's constant).
+    #[cfg(debug_assertions)]
+    fn class_pairs(&self, p: &JP, konst: &dyn Fn(usize) -> usize, out: &mut Vec<(usize, usize)>) {
+        // (An equality over the group's row.)
+        let equality = |e: &Expr, out: &mut Vec<(usize, usize)>| {
+            if let Expr::Call(d, a, _) = e
+                && d.name == "="
+                && a.len() == 2
+            {
+                match (self.mem_id(&a[0]), self.mem_id(&a[1])) {
+                    (Some(x), Some(y)) => out.push((x, y)),
+                    (Some(x), None) if a[1].columns().is_empty() => out.push((x, konst(x))),
+                    (None, Some(x)) if a[0].columns().is_empty() => out.push((x, konst(x))),
+                    _ => {}
+                }
+            }
+        };
+        // (Items planned elsewhere, by plans this doesn't read: taken as comparing.)
+        let all_of = |set: u32, out: &mut Vec<(usize, usize)>| {
+            let m: Vec<usize> = self.ec_members().iter().copied().filter(|&g| set >> self.m_leaf(g) & 1 == 1).collect();
+            for (i, &x) in m.iter().enumerate() {
+                out.extend(m[i + 1..].iter().filter(|&&y| self.m_ec(x) == self.m_ec(y)).map(|&y| (x, y)));
+            }
+        };
+        // (An item's restrictions, over its row; None: not to be read off its plan.)
+        fn quals(p: &Plan) -> Option<Vec<Expr>> {
+            let mut out = Vec::new();
+            match p {
+                Plan::Scan(sp) => sp.filter.iter().for_each(|f| conjuncts(f.clone(), &mut out)),
+                Plan::Filter { input, pred } => {
+                    out = quals(input)?;
+                    conjuncts(pred.clone(), &mut out);
+                }
+                Plan::Append { inputs, inh: Some(_), .. } if !inputs.is_empty() => {
+                    out = quals(&inputs[0])?;
+                    for i in &inputs[1..] {
+                        let q = quals(i)?;
+                        out.retain(|e| q.iter().any(|x| x.same_as(e)));
+                    }
+                }
+                _ => return None,
+            }
+            Some(out)
+        }
+        let ids = |cs: &[usize], out: &mut Vec<(usize, usize)>| cs.iter().for_each(|&c| equality(&self.clauses[c].expr, out));
+        match &p.node {
+            JNode::Scan { leaf, enforced, rel, .. } => {
+                let off = self.leaves[*leaf].off as isize;
+                rel.quals.iter().for_each(|q| equality(&q.clone().shift_cols(off), out));
+                ids(enforced, out);
+            }
+            JNode::Opaque { leaf, .. } | JNode::Append { leaf, .. } => {
+                let l = &self.leaves[*leaf];
+                match quals(&l.plan) {
+                    Some(qs) => qs.into_iter().for_each(|q| equality(&q.shift_cols(l.off as isize), out)),
+                    None => all_of(p.set, out),
+                }
+                l.moved.iter().for_each(|m| equality(&m.2, out));
+                if let JNode::Append { enforced, .. } = &p.node {
+                    ids(enforced, out);
+                }
+            }
+            JNode::Material(i) | JNode::Memoize { input: i, .. } | JNode::Unique { input: i, .. } => self.class_pairs(i, konst, out),
+            JNode::Pre { .. } | JNode::Foreign { .. } => all_of(p.set, out),
+            JNode::Join { outer, inner, quals, keys, enforced, .. } => {
+                self.class_pairs(outer, konst, out);
+                self.class_pairs(inner, konst, out);
+                ids(quals, out);
+                ids(keys, out);
+                ids(enforced, out);
+            }
+        }
+    }
+
     fn build(&self, p: &JP) -> (Plan, Vec<usize>) {
         let (plan, layout) = self.build_node(p);
         self.with_phvs(plan, layout, p.set)
@@ -11213,6 +11319,8 @@ impl Planner<'_, '_> {
         // (Nothing the plan's nodes ask of the group changes while they are made either: the
         // classes' members and the clauses' reads asked once, as while the search ran.)
         s.memo.set(true);
+        #[cfg(debug_assertions)]
+        s.assert_classes_checked(&best);
         let (mut plan, layout) = s.build(&best);
         s.memo.set(false);
         if let Plan::Join { meta, .. } = &mut plan {
