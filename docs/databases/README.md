@@ -262,6 +262,58 @@ An imported SQLite file is looked at by SQLite in such a worker before it's comm
 
 This is read from the template, the image and the code. It hasn't been tried on an instance of the fleet.
 
+### What to watch
+
+rolld writes two metrics a minute (namespace `RollCloud`, dimension `service` = `rolld`; docs/cloud/README.md):
+
+- **`StoreWait`**: how long the oldest write has been waiting for object storage, in ms. Some milliseconds are
+  ordinary. From about 10,000 on, this node can't store commits: clients wait, and are then told that nobody
+  knows what became of theirs.
+- **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
+  failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
+
+**Proposed alarms.** They aren't in `deploy/cloud/aws/roll-alerts.yaml`, which deploys, until the products are on
+the fleet:
+
+```yaml
+  DatabaseStoreAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-databases-store
+      AlarmDescription: A node hasn't been able to store commits of roll sqlite or roll mysql for two minutes. All nodes at once is S3; one alone is that node.
+      Namespace: RollCloud
+      MetricName: StoreWait
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 10000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+  DatabaseGarbageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${Cloud}-databases-garbage
+      AlarmDescription: Garbage of roll sqlite or roll mysql hasn't been collected for a day (docs/databases/garbage.md). Storage grows; no hurry of hours.
+      Namespace: RollCloud
+      MetricName: GarbageStoppedHours
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 24
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+```
+
+**The balancer's `/healthz` says nothing of it, on purpose.** It speaks for every product of the node. When S3 is
+down all nodes would fail it together, and the fleet would replace nodes that are well. And it wouldn't help
+one node that is cut off alone: a database is served by whoever has its lease, whichever node the client's
+connection came in on, so what would have to go is the lease. Nothing gives it up for this yet.
+
 ### kv-store
 
 One ordered map with versions for each mysql database: a memtable fed by the log, and immutable tables in
