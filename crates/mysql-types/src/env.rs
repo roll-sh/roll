@@ -71,6 +71,8 @@ pub struct Env {
     pub row: u64,
     pub info: SessionInfo,
     pub warnings: Warnings,
+    /// How far each `RAND(n)` sequence is in this statement.
+    pub rand: std::collections::HashMap<u64, u64>,
     /// Set by `LAST_INSERT_ID(expr)`.
     pub set_last_insert_id: Option<u64>,
     /// Ends a long function early (`KILL QUERY`, a time limit): checked between bounded steps.
@@ -92,6 +94,7 @@ impl Default for Env {
             row: 1,
             info: SessionInfo::default(),
             warnings: Warnings::default(),
+            rand: Default::default(),
             set_last_insert_id: None,
             cancelled: None,
         }

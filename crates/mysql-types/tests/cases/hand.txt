@@ -1,0 +1,306 @@
+# Cases written by hand, by area.
+1 + 1
+(1/3)*3
+(2/3)*3
+(1/3)*30000000000
+1.0/3*3
+cast(1/3 as decimal(30,20))
+10.55/3.1
+1/3+1/3+1/3
+5 div 0
+1/0
+9223372036854775807 + 1
+5 - cast(6 as unsigned)
+18446744073709551615 + 1
+1e308 * 10
+-9223372036854775808
+- cast(9223372036854775808 as unsigned)
+2 between 1 and 3
+'b' between 'a' and null
+2 in (1, 2, null)
+3 in (1, 2, null)
+'a' in ('A', 'b')
+null in (1)
+1 and null
+0 and null
+1 or null
+0 or null
+1 xor null
+not null
+null is null
+1 is true
+'a' is false
+'abc' like 'a%c'
+'a%c' like 'a\\%c'
+'a%c' like 'a|%c' escape '|'
+'a' collate utf8mb4_general_ci = 'a '
+'a' = 'a '
+_latin1'a' = 'a'
+_latin1'a' collate latin1_bin = 'a' collate utf8mb4_bin
+'a' collate utf8mb4_bin = 'A'
+'a' collate latin1_bin
+_utf8mb4'x' collate nonsense
+concat(_latin1 x'E9', 'é')
+concat('a', 1, 2.50, null)
+concat('a', 1, 2.50)
+concat_ws(',', 'a', null, 'b')
+char(77, 121, 83, 81, '76')
+char(256)
+elt(2, 'a', 'b')
+elt(3, 'a', 'b')
+field('b', 'a', 'B')
+find_in_set('b', 'a,b,c')
+find_in_set('a,b', 'a,b,c')
+format(12332.123456, 4)
+format(12332.2, 0)
+format(-0.001, 2)
+format(12332.2, 2, 'de_DE')
+format(1234567.891, 2, 'xx')
+hex('abc')
+hex(255)
+hex(-1)
+unhex('4D7953514C')
+unhex('GG')
+insert('Quadratic', 3, 4, 'What')
+locate('É', 'xEy')
+locate('e', 'xÉy')
+locate('É', 'xéy')
+locate('ss' collate utf8mb4_unicode_ci, 'aß')
+locate('bar', 'foobarbar', 5)
+make_set(1 | 4, 'hello', 'nice', 'world')
+export_set(5, 'Y', 'N', ',', 4)
+oct(12)
+quote('Don\'t!')
+quote(null)
+replace('www.mysql.com', 'w', 'Ww')
+soundex('Quadratically')
+soundex('Tymczak')
+soundex('Pfister')
+soundex('Ashcraft')
+soundex('é1a')
+space(3)
+substring_index('www.mysql.com', '.', -2)
+trim('  bar  ')
+trim(leading 'x' from 'xxxbarxxx')
+trim(both 'x' from 'xxxbarxxx')
+trim(trailing 'xyz' from 'barxxyz')
+weight_string('Aé')
+conv('a', 16, 2)
+conv('6E', 18, 8)
+conv(-17, 10, -18)
+conv('zz', 36, 10)
+upper('ß')
+lower('ÀÉ')
+convert('é' using latin1)
+convert('日' using latin1)
+convert(x'E9' using utf8mb4)
+from_base64(to_base64('abc'))
+to_base64(repeat('a', 60))
+repeat('ab', 100000000)
+greatest('a', 'B')
+greatest(date'2024-01-01', '2023-01-01')
+interval(23, 1, 15, 17, 30, 44, 200)
+case when 1 > 2 then 'a' when 2 > 1 then 'b' else 'c' end
+case 3 when 1 then 'a' else 2.5 end
+case 3 when 1 then 'a' end
+if(1, 2, 'a')
+nullif(1, 1)
+atan(-2, 2)
+cot(12)
+degrees(pi())
+pi()
+pow(2, -2)
+pow(0, -1)
+log(2, 65536)
+log(1, 100)
+ln(0)
+mod(29, 9)
+mod(34.5, 3)
+truncate(-1.999, 1)
+round(150.000, 2)
+round(23.298, -1)
+round(2.5e0)
+round(-1.58)
+sha2('abc', 224)
+sha1('abc')
+sha2('abc', 1)
+crc32('MySQL')
+uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 1)
+bin_to_uuid(uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db'))
+uuid_to_bin('x')
+inet_aton('10.0.5.9')
+inet_aton('10.1')
+inet_aton('256.1.1.1')
+inet6_ntoa(inet6_aton('fdfe::5a55:caff:fefa:9089'))
+inet6_ntoa(inet6_aton('10.0.5.9'))
+is_ipv6('::1')
+is_ipv4_mapped(inet6_aton('::ffff:10.0.5.9'))
+uncompress(compress('any string'))
+uncompressed_length(compress(repeat('a', 30)))
+now()
+now(6)
+curdate()
+curtime(3)
+utc_timestamp()
+utc_time()
+unix_timestamp()
+now(7)
+addtime('2007-12-31 23:59:59.999999', '1 1:1:1.000002')
+addtime('01:59:59.999999', '10:11')
+convert_tz('2004-01-01 12:00:00', '+00:00', '+10:00')
+convert_tz('2004-01-01 12:00:00', 'nowhere', '+10:00')
+date_add('2018-05-01', interval 1 day)
+date_add('2018-12-31 23:59:59', interval 1 day)
+date_add('2010-12-31 23:59:59', interval '1:1' minute_second)
+date_sub('1998-01-02', interval 31 day)
+date_add('1992-12-31 23:59:59.000002', interval '1.999999' second_microsecond)
+date_add('1900-01-01 00:00:00', interval '-1 10' day_hour)
+date_add(date'2024-01-31', interval 1 month)
+adddate('2008-01-02', 31)
+date_format('2009-10-04 22:23:00', '%W %M %Y')
+date_format('2007-10-04 22:23:00', '%H:%i:%s %z')
+date_format('1999-01-01', '%X %V')
+time_format('100:00:00', '%H %k %h %I %l')
+str_to_date('01,5,2013', '%d,%m,%Y')
+str_to_date('May 1, 2013', '%M %d,%Y')
+str_to_date('a09:30:17', 'a%h:%i:%s')
+str_to_date('09:30:17a', '%h:%i:%s')
+str_to_date('abc', 'abc')
+str_to_date('9', '%m')
+str_to_date('9', '%s')
+str_to_date('200442 Monday', '%X%V %W')
+str_to_date('2024-02-30', '%Y-%m-%d')
+str_to_date('10:11 PM', '%h:%i %p')
+str_to_date('2024-060', '%Y-%j')
+get_format(date, 'EUR')
+from_days(730669)
+from_unixtime(1447430881)
+from_unixtime(1447430881.5)
+from_unixtime(1447430881, '%Y %D %M %h:%i:%s %x')
+from_unixtime(-1)
+last_day('2003-02-05')
+last_day('2003-03-32')
+makedate(2011, 31)
+makedate(2011, 0)
+maketime(12, 15, 30)
+maketime(12, 60, 30)
+period_add(200801, 2)
+period_diff(200802, 200703)
+sec_to_time(2378)
+sec_to_time(9999999)
+timediff('2000-01-01 00:00:00', '2000-01-01 00:00:00.000001')
+timediff('2008-12-31 23:59:59.000001', '2008-12-30 01:01:01.000002')
+timestamp('2003-12-31 12:00:00', '12:00:00')
+timestampadd(minute, 1, '2003-01-02')
+timestampdiff(month, '2003-02-01', '2003-05-01')
+timestampdiff(year, '2002-05-01', '2001-01-01')
+unix_timestamp('2015-11-13 10:20:19')
+unix_timestamp('2015-11-13 10:20:19.012')
+yearweek('1987-01-01')
+time'838:59:59' + interval 1 second
+cast('2024-01-02 03:04:05+02:00' as datetime)
+cast('2024/1/2' as date)
+cast('900:00:00' as time)
+date'2024-13-01'
+date'2024-01-01' = 'abc'
+date'2024-01-01' < '2024-1-2'
+json_array(1, 'abc', null, true, curtime())
+json_object('id', 87, 'name', 'carrot')
+json_object('a')
+json_object(null, 1)
+json_quote('"null"')
+json_unquote('"\\t\\u0032"')
+json_unquote('"abc')
+json_extract('[10, 20, [30, 40]]', '$[1]', '$[0]')
+json_extract('[10, 20, [30, 40]]', '$[2][*]')
+json_extract('{"a": 1}', '$.b')
+json_extract('{"a": 1', '$.b')
+json_extract('{"a": 1}', '$.')
+json_contains('{"a": 1, "b": 2, "c": {"d": 4}}', '1', '$.a')
+json_contains('{"a": 1, "b": 2, "c": {"d": 4}}', '{"d": 4}', '$.c')
+json_contains('[1, [2, 3]]', '[3]')
+json_contains_path('{"a": 1, "b": 2}', 'one', '$.a', '$.e')
+json_contains_path('{"a": 1, "b": 2}', 'all', '$.a', '$.e')
+json_contains_path('{"a": 1}', 'some', '$.a')
+json_keys('{"a": 1, "b": {"c": 30}}')
+json_keys('{"a": 1, "b": {"c": 30}}', '$.b')
+json_overlaps('[1,3,5,7]', '[2,5,7]')
+json_search('["abc", [{"k": "10"}, "def"], {"x":"abc"}, {"y":"bcd"}]', 'one', 'abc')
+json_search('["abc", [{"k": "10"}, "def"], {"x":"abc"}, {"y":"bcd"}]', 'all', 'abc')
+json_search('["abc", [{"k": "10"}, "def"], {"x":"abc"}, {"y":"bcd"}]', 'all', '%b%', null, '$[3]')
+json_set('{"a": 1, "b": [2, 3]}', '$.a', 10, '$.c', '[true, false]')
+json_insert('{"a": 1, "b": [2, 3]}', '$.a', 10, '$.c', '[true, false]')
+json_replace('{"a": 1, "b": [2, 3]}', '$.a', 10, '$.c', '[true, false]')
+json_remove('["a", ["b", "c"], "d"]', '$[1]')
+json_remove('[1]', '$')
+json_array_append('["a", ["b", "c"], "d"]', '$[1]', 1)
+json_array_append('{"a": 1}', '$', 'z')
+json_array_insert('["a", {"b": [1, 2]}, [3, 4]]', '$[1]', 'x')
+json_array_insert('["a", {"b": [1, 2]}, [3, 4]]', '$[100]', 'x')
+json_array_insert('[1]', '$.a', 'x')
+json_merge_preserve('[1, 2]', '[true, false]')
+json_merge_preserve('{"a": 1, "b": 2}', '{"a": 3, "c": 4}')
+json_merge_patch('{"a": 1, "b": 2}', '{"a": 3, "b": null, "c": 4}')
+json_merge_patch('{"a": 1}', null)
+json_depth('[10, {"a": 20}]')
+json_length('{"a": 1, "b": {"c": 30}}', '$.b')
+json_type(json_extract('{"a": [10, true]}', '$.a[1]'))
+json_type(cast(cast('2015-01-15' as date) as json))
+json_valid('hello')
+json_pretty('{"a":"10","b":[1,{}],"c":[]}')
+17 member of('[23, "abc", 17, "ab", 10]')
+'17' member of('[23, "abc", 17, "ab", 10]')
+cast('{"b":1,"aa":[1,2.0,1e3]}' as json)
+cast('{a}' as json)
+cast('[1 2]' as json)
+cast('' as json)
+cast('"abc' as json)
+cast('1 x' as json)
+cast('[1,]' as json)
+cast('"\\x"' as json)
+cast('1.' as json)
+cast(x'4142' as json)
+cast('[1,2]' as json) < cast('[1,3]' as json)
+cast('"b"' as json) > cast('1' as json)
+cast('1' as json) = 1
+cast('"a"' as json) = 'a'
+'abc' regexp '^a.c$'
+'ABC' regexp 'abc'
+'ABC' regexp 'abc' collate utf8mb4_bin
+regexp_replace('a1b2', '[0-9]', 'x')
+regexp_replace('abc def', '(\\w+) (\\w+)', '$2 $1')
+regexp_replace('abc', 'b', '$2')
+regexp_substr('abc def ghi', '[a-z]+', 1, 3)
+regexp_instr('dog cat dog', 'dog', 2)
+regexp_instr('dog cat', 'cat', 1, 1, 1)
+regexp_like('a\nb', 'a.b')
+regexp_like('a\nb', 'a.b', 'n')
+regexp_like('ABC', 'abc', 'c')
+regexp_like('a', 'a', 'q')
+'a' regexp '('
+'a' regexp '['
+'a' regexp '*'
+'a' regexp ''
+'a' regexp 'a{2,1}'
+nosuch(1)
+abs(1, 2)
+'a' + 1
+x'41' + 0
+x'41' | 1
+b'101' + 0
+~0
+1 << 64
+charset(convert('a' using latin1))
+collation(user())
+coercibility('a' collate utf8mb4_bin)
+truncate(1.5e0, 0)
+0.1e0 + 0.2e0
+cast(1234567 as float)
+1e15
+1e-16
+123456789012345678e0
+cast(16777217 as float) + 0
+'10' > '9'
+'10' > 9
+time'10:00:00' = '10:00'
+18446744073709551615 = -1

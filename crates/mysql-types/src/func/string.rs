@@ -1,0 +1,821 @@
+//! String functions.
+
+use super::{Call, Def, Volatility, def};
+use crate::cast;
+use crate::charset::Charset;
+use crate::collation::Collation;
+use crate::compare::{Coercibility, mix};
+use crate::env::Env;
+use crate::error::{Error, Result};
+use crate::types::{Kind, Type};
+use crate::value::Value;
+use base64::Engine;
+use bytes::Bytes;
+
+pub(super) static DEFS: &[Def] = &[
+    def("ascii", 1, 1, small_int::<3>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).first().copied().unwrap_or(0) as i64))),
+    def("ord", 1, 1, small_int::<21>, ord),
+    def("bin", 1, 1, |c, e| ascii(c, 64, e), |c, a, e| Ok(Value::str(&format!("{:b}", cast::to_i128(&a[0], c.arg(0), e)? as u64)))),
+    def("oct", 1, 1, |c, e| ascii(c, 64, e), |c, a, e| Ok(Value::str(&format!("{:o}", cast::to_i128(&a[0], c.arg(0), e)? as u64)))),
+    def("hex", 1, 1, |c, e| { let n = width(c, 0); ascii(c, n.saturating_mul(2 * c.arg(0).charset().max_len()), e) }, hex),
+    def("unhex", 1, 1, |c, _| { let n = width(c, 0).div_ceil(2); string(c, n, Collation::BINARY) }, unhex),
+    def("bit_length", 1, 1, small_int::<11>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).len() as i64 * 8))),
+    def("char_length", 1, 1, small_int::<10>, char_length),
+    def("character_length", 1, 1, small_int::<10>, char_length),
+    def("length", 1, 1, small_int::<10>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).len() as i64))),
+    def("octet_length", 1, 1, small_int::<10>, |c, a, e| Ok(Value::Int(bytes(c, a, 0, e).len() as i64))),
+    def("char", 1, usize::MAX, |c, _| { let n = c.args.len() as u32 * 4; string(c, n, Collation::BINARY) }, char).nulls(),
+    def("concat", 1, usize::MAX, concat_type, concat),
+    def("concat_ws", 2, usize::MAX, concat_type, concat_ws).nulls(),
+    def("elt", 2, usize::MAX, |c, e| widest(c, 1, e), elt).nulls(),
+    def("field", 2, usize::MAX, field_type, field).nulls(),
+    def("find_in_set", 2, 2, |c, e| { small_int::<3>(c, e)?; c.mix_args(&[0, 1], e) }, find_in_set),
+    def("format", 2, 3, |c, e| { let n = width(c, 0); ascii(c, n + n.div_ceil(3) + 31, e) }, format).nulls(),
+    def("from_base64", 1, 1, |c, _| { let n = width(c, 0) / 4 * 3; string(c, n, Collation::BINARY) }, from_base64),
+    def("to_base64", 1, 1, |c, e| { let n = width(c, 0).saturating_mul(c.arg(0).charset().max_len()); let n = n.div_ceil(3).saturating_mul(4); ascii(c, n.saturating_add(n / 76), e) }, to_base64),
+    def("insert", 4, 4, |c, e| { c.mix_args(&[0, 3], e)?; let n = width(c, 0).saturating_add(width(c, 3)); let k = c.collation; string(c, n, k) }, insert),
+    def("instr", 2, 2, |c, e| { small_int::<11>(c, e)?; c.mix_args(&[0, 1], e) }, |c, a, e| locate_at(c, a, (1, 0), None, e)),
+    def("locate", 2, 3, |c, e| { small_int::<11>(c, e)?; c.mix_args(&[0, 1], e) }, |c, a, e| locate_at(c, a, (0, 1), a.get(2), e)),
+    def("position", 2, 2, |c, e| { small_int::<11>(c, e)?; c.mix_args(&[0, 1], e) }, |c, a, e| locate_at(c, a, (0, 1), None, e)),
+    def("lower", 1, 1, same_string, |c, a, e| Ok(Value::bytes(c.collation.lower(&bytes(c, a, 0, e))))),
+    def("lcase", 1, 1, same_string, |c, a, e| Ok(Value::bytes(c.collation.lower(&bytes(c, a, 0, e))))),
+    def("upper", 1, 1, same_string, |c, a, e| Ok(Value::bytes(c.collation.upper(&bytes(c, a, 0, e))))),
+    def("ucase", 1, 1, same_string, |c, a, e| Ok(Value::bytes(c.collation.upper(&bytes(c, a, 0, e))))),
+    def("left", 2, 2, first_chars, left),
+    def("right", 2, 2, first_chars, right),
+    def("lpad", 3, 3, pad_type, |c, a, e| pad(c, a, e, true)),
+    def("rpad", 3, 3, pad_type, |c, a, e| pad(c, a, e, false)),
+    def("ltrim", 1, 2, trim_type, |c, a, e| trim(c, a, e, true, false)),
+    def("rtrim", 1, 2, trim_type, |c, a, e| trim(c, a, e, false, true)),
+    def("trim", 1, 2, trim_type, |c, a, e| trim(c, a, e, true, true)),
+    def("make_set", 2, usize::MAX, |c, e| joined(c, 1, 1, e), make_set).nulls(),
+    def("export_set", 3, 5, |c, e| { c.mix_args(&[1, 2, 3], e)?; let n = width(c, 1).max(width(c, 2)).saturating_mul(64) + 63 * c.args.get(3).map_or(1, |a| cast::text_width(&a.ty)); let k = c.collation; string(c, n, k) }, export_set),
+    def("quote", 1, 1, |c, e| { c.mix_args(&[0], e)?; let (n, k) = (width(c, 0).saturating_mul(2).saturating_add(2), c.collation); string(c, n, k)?; c.nullable = c.args[0].nullable; Ok(()) }, quote).nulls(),
+    def("repeat", 2, 2, repeat_type, repeat),
+    def("space", 1, 1, |c, e| { let n = known(c, 0).unwrap_or(u32::MAX); ascii(c, n, e) }, space),
+    def("replace", 3, 3, replace_type, replace),
+    def("reverse", 1, 1, same_string, reverse),
+    def("soundex", 1, 1, |c, e| { c.mix_args(&[0], e)?; let (n, k) = (width(c, 0).max(4), c.collation); string(c, n, k) }, soundex),
+    def("strcmp", 2, 2, |c, e| { small_int::<2>(c, e)?; c.mix_args(&[0, 1], e) }, |c, a, e| Ok(Value::Int(c.collation.compare(&text(c, a, 0, e)?, &text(c, a, 1, e)?) as i64))),
+    def("substring", 2, 3, first_chars, substring),
+    def("substr", 2, 3, first_chars, substring),
+    def("mid", 2, 3, first_chars, substring),
+    def("substring_index", 3, 3, |c, e| { c.mix_args(&[0, 1], e)?; let (n, k) = (width(c, 0), c.collation); string(c, n, k) }, substring_index),
+    def("weight_string", 1, 1, |c, e| { c.mix_args(&[0], e)?; let n = width(c, 0).saturating_mul(16); string_only(c, n, Collation::BINARY) }, |c, a, e| Ok(Value::bytes(c.collation.weight_string(&text(c, a, 0, e)?)))),
+    def("conv", 3, 3, |c, e| ascii(c, 64, e), conv),
+    def("charset", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(c.args[0].collation(e).0.charset().name()))).nulls(),
+    def("collation", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(c.args[0].collation(e).0.name()))).nulls(),
+    def("coercibility", 1, 1, |c, e| { c.nullable = false; small_int::<10>(c, e) }, |c, _, _| Ok(Value::Int(c.args[0].coercibility as i64))).nulls(),
+    def("load_file", 1, 1, |c, _| string(c, u32::MAX, Collation::BINARY), |_, _, _| Ok(Value::Null)).vol(Volatility::Statement),
+];
+
+// Types.
+
+pub(super) fn small_int<const N: u32>(c: &mut Call, _: &Env) -> Result<()> {
+    c.ty = Type { length: N, ..Type::new(Kind::BigInt) };
+    Ok(())
+}
+
+/// The characters argument `i`'s text takes at most.
+pub(super) fn width(c: &Call, i: usize) -> u32 {
+    cast::text_width(c.arg(i))
+}
+
+/// A constant count's value.
+fn known(c: &Call, i: usize) -> Option<u32> {
+    match c.args[i].value {
+        Some(Value::Int(n)) => Some(n.clamp(0, u32::MAX as i64) as u32),
+        Some(Value::UInt(n)) => Some(n.min(u32::MAX as u64) as u32),
+        _ => None,
+    }
+}
+
+/// The result is a string of at most `chars` characters: VARCHAR while it fits a row, TEXT after.
+pub(super) fn string(c: &mut Call, chars: u32, collation: Collation) -> Result<()> {
+    let bytes = chars.saturating_mul(collation.charset().max_len());
+    c.ty = if bytes <= 65_535 { Type::varchar(chars, collation) } else { cast::text_type(bytes, collation) };
+    if c.coercibility > Coercibility::Literal {
+        c.coercibility = Coercibility::Literal;
+    }
+    Ok(())
+}
+
+/// [`string`], leaving [`Call::collation`]'s say over the arguments alone.
+fn string_only(c: &mut Call, chars: u32, collation: Collation) -> Result<()> {
+    string(c, chars, collation)
+}
+
+/// ASCII text the server makes: in the connection's collation.
+pub(super) fn ascii(c: &mut Call, chars: u32, env: &Env) -> Result<()> {
+    string(c, chars, env.collation)
+}
+
+/// Names the server gives: in utf8mb3_general_ci, as strong as a system constant.
+pub(super) fn system(c: &mut Call, chars: u32) -> Result<()> {
+    c.ty = Type::varchar(chars, Collation::UTF8MB3_GENERAL_CI);
+    c.coercibility = Coercibility::System;
+    c.nullable = false;
+    Ok(())
+}
+
+pub(super) fn same_string(c: &mut Call, env: &Env) -> Result<()> {
+    c.mix_args(&[0], env)?;
+    let (n, k) = (width(c, 0), c.collation);
+    string(c, n, k)
+}
+
+fn joined(c: &mut Call, from: usize, separators: u32, env: &Env) -> Result<()> {
+    let which: Vec<usize> = (from..c.args.len()).collect();
+    c.mix_args(&which, env)?;
+    let n = which.iter().map(|&i| width(c, i)).fold(0u32, u32::saturating_add);
+    let k = c.collation;
+    string(c, n.saturating_add(separators * which.len().saturating_sub(1) as u32), k)
+}
+
+fn concat_type(c: &mut Call, env: &Env) -> Result<()> {
+    let extra = if c.def.name == "concat_ws" { width(c, 0).saturating_mul(c.args.len().saturating_sub(3) as u32) } else { 0 };
+    joined(c, 0, 0, env)?;
+    let (n, k) = (cast::text_width(&c.ty).saturating_add(extra), c.collation);
+    string(c, n, k)?;
+    c.nullable = c.args.iter().take(if c.def.null_in { usize::MAX } else { 1 }).any(|a| a.nullable);
+    Ok(())
+}
+
+fn widest(c: &mut Call, from: usize, env: &Env) -> Result<()> {
+    let which: Vec<usize> = (from..c.args.len()).collect();
+    c.mix_args(&which, env)?;
+    let n = which.iter().map(|&i| width(c, i)).max().unwrap_or(0);
+    let k = c.collation;
+    string(c, n, k)
+}
+
+fn first_chars(c: &mut Call, env: &Env) -> Result<()> {
+    c.mix_args(&[0], env)?;
+    let count = if c.args.len() == 3 { 2 } else { 1 };
+    let mut n = width(c, 0);
+    if !matches!(c.def.name, "substring" | "substr" | "mid") || c.args.len() == 3 {
+        n = known(c, count).unwrap_or(n).min(n);
+    }
+    let k = c.collation;
+    string(c, n, k)
+}
+
+fn pad_type(c: &mut Call, env: &Env) -> Result<()> {
+    c.mix_args(&[0, 2], env)?;
+    let (n, k) = (known(c, 1).unwrap_or(u32::MAX), c.collation);
+    string(c, n, k)
+}
+
+fn trim_type(c: &mut Call, env: &Env) -> Result<()> {
+    c.mix_args(&[0, 1], env)?;
+    let (n, k) = (width(c, 0), c.collation);
+    string(c, n, k)
+}
+
+fn repeat_type(c: &mut Call, env: &Env) -> Result<()> {
+    c.mix_args(&[0], env)?;
+    let (n, k) = (known(c, 1).map_or(u32::MAX, |n| n.saturating_mul(width(c, 0))), c.collation);
+    string(c, n, k)
+}
+
+fn replace_type(c: &mut Call, env: &Env) -> Result<()> {
+    c.mix_args(&[0, 1, 2], env)?;
+    let (n, by, k) = (width(c, 0), width(c, 2), c.collation);
+    string(c, if by > 1 { n.saturating_mul(by) } else { n }, k)
+}
+
+fn field_type(c: &mut Call, env: &Env) -> Result<()> {
+    small_int::<3>(c, env)?;
+    c.nullable = false;
+    if c.args.iter().all(|a| a.ty.is_string() || matches!(a.ty.kind, Kind::Null | Kind::Enum | Kind::Set)) {
+        c.mix_args(&(0..c.args.len()).collect::<Vec<_>>(), env)?;
+    }
+    Ok(())
+}
+
+// Arguments.
+
+/// Argument `i`'s bytes, in its own character set.
+pub(super) fn bytes(c: &Call, a: &[Value], i: usize, env: &Env) -> Bytes {
+    cast::to_text(&a[i], c.arg(i), env)
+}
+
+/// Argument `i` as text in the call's collation.
+pub(super) fn text(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Bytes> {
+    cast::to_collation(&a[i], c.arg(i), c.collation, env)
+}
+
+pub(super) fn int(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<i64> {
+    cast::to_i64(&a[i], c.arg(i), env)
+}
+
+/// Text the server made, in the result's character set.
+pub(super) fn made(c: &Call, s: &str) -> Value {
+    let cs = c.ty.charset();
+    if cs.is_ascii_based() && s.is_ascii() { Value::str(s) } else { Value::bytes(cs.encode(s)) }
+}
+
+/// NULL and a warning when `len` passes max_allowed_packet.
+pub(super) fn too_long(c: &Call, len: usize, env: &mut Env) -> bool {
+    if len <= env.max_allowed_packet {
+        return false;
+    }
+    let name = c.def.name;
+    let max = env.max_allowed_packet;
+    env.warn(1301, format!("Result of {name}() was larger than max_allowed_packet ({max}) - truncated"));
+    true
+}
+
+// Functions.
+
+fn ord(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let b = bytes(c, a, 0, env);
+    let n = cast::text_collation(c.arg(0), env).charset().next(&b).map_or(1, |x| x.1).min(b.len());
+    Ok(Value::Int(b[..n].iter().fold(0, |v, x| v << 8 | *x as i64)))
+}
+
+fn hex(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let t = c.arg(0);
+    if t.is_numeric() && t.kind != Kind::Bit {
+        let n = cast::to_i128(&a[0], t, env)?;
+        return Ok(made(c, &format!("{:X}", n as u64)));
+    }
+    let b = bytes(c, a, 0, env);
+    if too_long(c, b.len() * 2, env) {
+        return Ok(Value::Null);
+    }
+    Ok(made(c, &hex_text(&b, true)))
+}
+
+pub(super) fn hex_text(b: &[u8], upper: bool) -> String {
+    let digits: &[u8; 16] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+    b.iter().flat_map(|x| [digits[(x >> 4) as usize] as char, digits[(x & 15) as usize] as char]).collect()
+}
+
+/// Hexadecimal digits as bytes; an odd one stands first.
+pub(super) fn from_hex(b: &[u8]) -> Option<Vec<u8>> {
+    let digit = |x: &u8| (*x as char).to_digit(16).map(|d| d as u8);
+    let (first, rest) = b.split_at(b.len() % 2);
+    let mut out = Vec::with_capacity(b.len().div_ceil(2));
+    if let Some(x) = first.first() {
+        out.push(digit(x)?);
+    }
+    for p in rest.chunks_exact(2) {
+        out.push(digit(&p[0])? << 4 | digit(&p[1])?);
+    }
+    Some(out)
+}
+
+fn unhex(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let b = bytes(c, a, 0, env);
+    match from_hex(&b) {
+        Some(v) => Ok(Value::bytes(v)),
+        None => {
+            env.strict(1411, format!("Incorrect string value: '{}' for function unhex", cast::shown(&b, c.arg(0))))?;
+            Ok(Value::Null)
+        }
+    }
+}
+
+fn char_length(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let b = bytes(c, a, 0, env);
+    Ok(Value::Int(cast::text_collation(c.arg(0), env).charset().chars(&b) as i64))
+}
+
+fn char(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let mut out = Vec::new();
+    for (i, v) in a.iter().enumerate().filter(|(_, v)| !v.is_null()) {
+        let n = cast::to_i128(v, c.arg(i), env)? as u32;
+        let b = n.to_be_bytes();
+        out.extend_from_slice(&b[(n.leading_zeros() as usize / 8).min(3)..]);
+    }
+    Ok(Value::bytes(out))
+}
+
+fn concat(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if let [_] = a {
+        return Ok(Value::Bytes(text(c, a, 0, env)?));
+    }
+    let mut out = Vec::new();
+    for i in 0..a.len() {
+        out.extend_from_slice(&text(c, a, i, env)?);
+        if too_long(c, out.len(), env) {
+            return Ok(Value::Null);
+        }
+    }
+    Ok(Value::bytes(out))
+}
+
+fn concat_ws(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if a[0].is_null() {
+        return Ok(Value::Null);
+    }
+    let sep = text(c, a, 0, env)?;
+    let mut out = Vec::new();
+    let mut first = true;
+    for i in (1..a.len()).filter(|&i| !a[i].is_null()) {
+        if !first {
+            out.extend_from_slice(&sep);
+        }
+        first = false;
+        out.extend_from_slice(&text(c, a, i, env)?);
+        if too_long(c, out.len(), env) {
+            return Ok(Value::Null);
+        }
+    }
+    Ok(Value::bytes(out))
+}
+
+fn elt(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if a[0].is_null() {
+        return Ok(Value::Null);
+    }
+    let n = int(c, a, 0, env)?;
+    match usize::try_from(n).ok().filter(|&n| n >= 1 && n < a.len() && !a[n].is_null()) {
+        Some(n) => Ok(Value::Bytes(text(c, a, n, env)?)),
+        None => Ok(Value::Null),
+    }
+}
+
+fn field(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if a[0].is_null() {
+        return Ok(Value::Int(0));
+    }
+    let kinds = |f: fn(&Type) -> bool| c.args.iter().all(|a| f(&a.ty) || a.ty.kind == Kind::Null);
+    let strings = kinds(|t| t.is_string() || matches!(t.kind, Kind::Enum | Kind::Set));
+    let exact = kinds(|t| t.is_integer() || t.kind == Kind::Decimal);
+    for i in (1..a.len()).filter(|&i| !a[i].is_null()) {
+        let same = if strings {
+            c.collation.eq(&text(c, a, 0, env)?, &text(c, a, i, env)?)
+        } else if exact {
+            cast::to_decimal(&a[0], c.arg(0), env)? == cast::to_decimal(&a[i], c.arg(i), env)?
+        } else {
+            cast::to_f64(&a[0], c.arg(0), env)? == cast::to_f64(&a[i], c.arg(i), env)?
+        };
+        if same {
+            return Ok(Value::Int(i as i64));
+        }
+    }
+    Ok(Value::Int(0))
+}
+
+fn find_in_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let (needle, set) = (text(c, a, 0, env)?, text(c, a, 1, env)?);
+    if set.is_empty() {
+        return Ok(Value::Int(0));
+    }
+    let cs = c.collation.charset();
+    let (mut start, mut at, mut n) = (0, 0, 1);
+    loop {
+        let next = if at < set.len() { cs.next(&set[at..]) } else { None };
+        let comma = matches!(next, Some((',', _)));
+        if at >= set.len() || comma {
+            if c.collation.eq(&set[start..at], &needle) {
+                // A needle with a comma in it is no member.
+                return Ok(Value::Int(if cs.iter(&needle).any(|c| c == ',') { 0 } else { n }));
+            }
+            if at >= set.len() {
+                return Ok(Value::Int(0));
+            }
+            n += 1;
+            at += next.map_or(1, |x| x.1);
+            start = at;
+        } else {
+            at += cs.step(&set[at..]);
+        }
+    }
+}
+
+/// The characters between groups of digits and before the fraction, by locale. `None` for one that
+/// doesn't group.
+fn separators(locale: &str) -> Option<(Option<char>, char)> {
+    Some(match locale.to_ascii_lowercase().as_str() {
+        "en_us" | "en_gb" | "en_au" | "en_ca" | "en_nz" | "en_za" | "en_ph" | "zh_cn" | "zh_tw" | "zh_hk" | "ja_jp" | "ko_kr" | "he_il" | "th_th" | "es_mx" => (Some(','), '.'),
+        "de_de" | "de_be" | "de_lu" | "nl_nl" | "nl_be" | "da_dk" | "id_id" | "tr_tr" | "vi_vn" | "es_ar" => (Some('.'), ','),
+        _ => return None,
+    })
+}
+
+fn format(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if a[0].is_null() || a[1].is_null() {
+        return Ok(Value::Null);
+    }
+    let digits = int(c, a, 1, env)?.clamp(0, 30) as u8;
+    let mut sep = (Some(','), '.');
+    if let Some(l) = a.get(2) {
+        let name = if l.is_null() { "NULL".into() } else { String::from_utf8_lossy(&bytes(c, a, 2, env)).into_owned() };
+        match separators(&name) {
+            Some(s) => sep = s,
+            None if name.len() == 5 && name.as_bytes()[2] == b'_' => return Err(Error::unsupported(format_args!("FORMAT with locale {name}"))),
+            None => env.warn(1649, format!("Unknown locale: '{name}'")),
+        }
+    }
+    let plain = if c.arg(0).is_real() || c.arg(0).is_string() {
+        let x = cast::to_f64(&a[0], c.arg(0), env)?;
+        super::math::fixed(x, digits)
+    } else {
+        cast::to_decimal(&a[0], c.arg(0), env)?.round(digits).map_err(|_| c.out_of_range("DECIMAL"))?.to_string()
+    };
+    let (sign, rest) = plain.strip_prefix('-').map_or(("", plain.as_str()), |r| ("-", r));
+    let (whole, frac) = rest.split_once('.').unwrap_or((rest, ""));
+    let mut out = String::from(sign);
+    for (i, d) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            out.extend(sep.0);
+        }
+        out.push(d);
+    }
+    if !frac.is_empty() {
+        out.push(sep.1);
+        out.push_str(frac);
+    }
+    Ok(made(c, &out))
+}
+
+fn from_base64(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let b: Vec<u8> = bytes(c, a, 0, env).iter().copied().filter(|x| !x.is_ascii_whitespace()).collect();
+    Ok(base64::engine::general_purpose::STANDARD.decode(b).map_or(Value::Null, Value::bytes))
+}
+
+fn to_base64(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let b = bytes(c, a, 0, env);
+    if too_long(c, b.len().div_ceil(3) * 4, env) {
+        return Ok(Value::Null);
+    }
+    let s = base64::engine::general_purpose::STANDARD.encode(&b);
+    // A line has 76 characters.
+    let lines: Vec<&str> = s.as_bytes().chunks(76).map(|l| std::str::from_utf8(l).unwrap_or("")).collect();
+    Ok(made(c, &lines.join("\n")))
+}
+
+fn insert(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let (s, new) = (text(c, a, 0, env)?, text(c, a, 3, env)?);
+    let (pos, len) = (int(c, a, 1, env)?, int(c, a, 2, env)?);
+    let cs = c.collation.charset();
+    let chars = cs.chars(&s) as i64;
+    if pos < 1 || pos > chars {
+        return Ok(Value::Bytes(s));
+    }
+    let len = if len < 0 || len > chars - pos + 1 { chars - pos + 1 } else { len };
+    let from = cs.offset(&s, pos as usize - 1);
+    let to = from + cs.offset(&s[from..], len as usize);
+    if too_long(c, s.len() - (to - from) + new.len(), env) {
+        return Ok(Value::Null);
+    }
+    Ok(Value::bytes([&s[..from], &new, &s[to..]].concat()))
+}
+
+/// `which` is where the needle and the text are among the arguments.
+fn locate_at(c: &Call, a: &[Value], which: (usize, usize), from: Option<&Value>, env: &mut Env) -> Result<Value> {
+    let (needle, hay) = (text(c, a, which.0, env)?, text(c, a, which.1, env)?);
+    let cs = c.collation.charset();
+    let start = match from {
+        Some(_) => int(c, a, 2, env)?,
+        None => 1,
+    };
+    let chars = cs.chars(&hay) as i64;
+    if start < 1 || start > chars + 1 {
+        return Ok(Value::Int(0));
+    }
+    let offset = cs.offset(&hay, start as usize - 1);
+    Ok(Value::Int(c.collation.find(&hay, &needle, offset).map_or(0, |(at, _)| cs.chars(&hay[..at]) as i64 + 1)))
+}
+
+fn left(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let (s, n) = (text(c, a, 0, env)?, int(c, a, 1, env)?.max(0) as usize);
+    let to = c.collation.charset().offset(&s, n);
+    Ok(Value::Bytes(s.slice(..to)))
+}
+
+fn right(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let (s, n) = (text(c, a, 0, env)?, int(c, a, 1, env)?.max(0) as usize);
+    let cs = c.collation.charset();
+    let from = cs.offset(&s, cs.chars(&s).saturating_sub(n));
+    Ok(Value::Bytes(s.slice(from..)))
+}
+
+fn substring(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let (s, pos) = (text(c, a, 0, env)?, int(c, a, 1, env)?);
+    let len = if a.len() == 3 { int(c, a, 2, env)? } else { i64::MAX };
+    let cs = c.collation.charset();
+    let chars = cs.chars(&s) as i64;
+    let start = if pos > 0 { pos - 1 } else { chars.saturating_add(pos) };
+    if pos == 0 || len <= 0 || start < 0 || start >= chars {
+        return Ok(Value::Bytes(Bytes::new()));
+    }
+    let from = cs.offset(&s, start as usize);
+    let to = from + cs.offset(&s[from..], usize::try_from(len).unwrap_or(usize::MAX));
+    Ok(Value::Bytes(s.slice(from..to)))
+}
+
+fn pad(c: &Call, a: &[Value], env: &mut Env, front: bool) -> Result<Value> {
+    let (s, n, with) = (text(c, a, 0, env)?, int(c, a, 1, env)?, text(c, a, 2, env)?);
+    let Ok(n) = usize::try_from(n) else { return Ok(Value::Null) };
+    let cs = c.collation.charset();
+    let have = cs.chars(&s);
+    if n <= have {
+        let to = cs.offset(&s, n);
+        return Ok(Value::Bytes(s.slice(..to)));
+    }
+    let each = cs.chars(&with);
+    if each == 0 {
+        return Ok(Value::Bytes(Bytes::new()));
+    }
+    let missing = n - have;
+    if too_long(c, s.len().saturating_add((missing / each).saturating_mul(with.len())), env) {
+        return Ok(Value::Null);
+    }
+    let mut fill = with.repeat(missing / each);
+    fill.extend_from_slice(&with[..cs.offset(&with, missing % each)]);
+    Ok(Value::bytes(if front { [&fill[..], &s].concat() } else { [&s, &fill[..]].concat() }))
+}
+
+fn trim(c: &Call, a: &[Value], env: &mut Env, front: bool, back: bool) -> Result<Value> {
+    let s = text(c, a, 0, env)?;
+    let cs = c.collation.charset();
+    let what = if a.len() == 2 { text(c, a, 1, env)? } else { Bytes::from(cs.encode(" ")) };
+    let (mut from, mut to) = (0, s.len());
+    if what.is_empty() {
+        return Ok(Value::Bytes(s));
+    }
+    while front && s[from..to].starts_with(&what) {
+        from += what.len();
+    }
+    while back && s[from..to].ends_with(&what) {
+        // The bytes must be whole characters: a character's end may look like another one.
+        if cs.max_len() > 1 && !cs.is_ascii_based() && (to - what.len() - from) % cs.min_len() != 0 {
+            break;
+        }
+        to -= what.len();
+    }
+    Ok(Value::Bytes(s.slice(from..to)))
+}
+
+fn make_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if a[0].is_null() {
+        return Ok(Value::Null);
+    }
+    let bits = cast::to_i128(&a[0], c.arg(0), env)? as u64;
+    let mut out = Vec::new();
+    let mut first = true;
+    for i in 1..a.len().min(65) {
+        if bits >> (i - 1) & 1 == 1 && !a[i].is_null() {
+            if !first {
+                c.collation.charset().push(',', &mut out);
+            }
+            first = false;
+            out.extend_from_slice(&text(c, a, i, env)?);
+        }
+    }
+    Ok(Value::bytes(out))
+}
+
+fn export_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let bits = cast::to_i128(&a[0], c.arg(0), env)? as u64;
+    let (on, off) = (text(c, a, 1, env)?, text(c, a, 2, env)?);
+    let sep = if a.len() > 3 { text(c, a, 3, env)? } else { Bytes::from(c.collation.charset().encode(",")) };
+    let n = if a.len() > 4 { int(c, a, 4, env)? } else { 64 };
+    let n = if (0..=64).contains(&n) { n } else { 64 };
+    let one = on.len().max(off.len()) + sep.len();
+    if too_long(c, one * n as usize, env) {
+        return Ok(Value::Null);
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        if i > 0 {
+            out.extend_from_slice(&sep);
+        }
+        out.extend_from_slice(if bits >> i & 1 == 1 { &on } else { &off });
+    }
+    Ok(Value::bytes(out))
+}
+
+fn quote(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if a[0].is_null() {
+        return Ok(made(c, "NULL"));
+    }
+    let s = text(c, a, 0, env)?;
+    let cs = c.collation.charset();
+    let mut out = cs.encode("'");
+    let mut at = 0;
+    while at < s.len() {
+        let n = cs.step(&s[at..]);
+        match cs.next(&s[at..]).map(|x| x.0) {
+            Some(q @ ('\'' | '\\')) => {
+                cs.push('\\', &mut out);
+                cs.push(q, &mut out);
+            }
+            Some('\0') => { cs.push('\\', &mut out); cs.push('0', &mut out); }
+            Some('\x1a') => { cs.push('\\', &mut out); cs.push('Z', &mut out); }
+            _ => out.extend_from_slice(&s[at..at + n]),
+        }
+        at += n;
+    }
+    cs.push('\'', &mut out);
+    if too_long(c, out.len(), env) { Ok(Value::Null) } else { Ok(Value::bytes(out)) }
+}
+
+fn repeat(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let (s, n) = (text(c, a, 0, env)?, int(c, a, 1, env)?.max(0) as usize);
+    if s.is_empty() || n == 0 {
+        return Ok(Value::Bytes(Bytes::new()));
+    }
+    if too_long(c, s.len().saturating_mul(n), env) {
+        return Ok(Value::Null);
+    }
+    Ok(Value::bytes(s.repeat(n)))
+}
+
+fn space(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let n = int(c, a, 0, env)?.max(0) as usize;
+    let one = c.ty.charset().encode(" ");
+    if too_long(c, one.len().saturating_mul(n), env) {
+        return Ok(Value::Null);
+    }
+    Ok(Value::bytes(one.repeat(n)))
+}
+
+/// Exact, whatever the collation.
+fn replace(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let (s, from, to) = (text(c, a, 0, env)?, text(c, a, 1, env)?, text(c, a, 2, env)?);
+    if from.is_empty() || s.is_empty() {
+        return Ok(Value::Bytes(s));
+    }
+    let cs = c.collation.charset();
+    let mut out = Vec::with_capacity(s.len());
+    let (mut done, mut at) = (0, 0);
+    while let Some(i) = memchr::memmem::find(&s[at..], &from) {
+        let i = at + i;
+        if i % cs.min_len() != 0 {
+            at = i + 1;
+            continue;
+        }
+        out.extend_from_slice(&s[done..i]);
+        out.extend_from_slice(&to);
+        done = i + from.len();
+        at = done;
+        if too_long(c, out.len(), env) {
+            return Ok(Value::Null);
+        }
+    }
+    if done == 0 {
+        return Ok(Value::Bytes(s));
+    }
+    out.extend_from_slice(&s[done..]);
+    if too_long(c, out.len(), env) { Ok(Value::Null) } else { Ok(Value::bytes(out)) }
+}
+
+fn reverse(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let s = text(c, a, 0, env)?;
+    let cs = c.collation.charset();
+    if cs.max_len() == 1 {
+        return Ok(Value::bytes(s.iter().rev().copied().collect::<Vec<u8>>()));
+    }
+    let mut out = vec![0; s.len()];
+    let (mut at, mut end) = (0, s.len());
+    while at < s.len() {
+        let n = cs.step(&s[at..]);
+        out[end - n..end].copy_from_slice(&s[at..at + n]);
+        at += n;
+        end -= n;
+    }
+    Ok(Value::bytes(out))
+}
+
+/// As the manual says it: the first letter, then the codes of the others without vowels, a code
+/// that repeats once, at least four characters and as many as there are.
+fn soundex(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let s = text(c, a, 0, env)?;
+    let code = |c: char| match c {
+        'B' | 'F' | 'P' | 'V' => b'1',
+        'C' | 'G' | 'J' | 'K' | 'Q' | 'S' | 'X' | 'Z' => b'2',
+        'D' | 'T' => b'3',
+        'L' => b'4',
+        'M' | 'N' => b'5',
+        'R' => b'6',
+        _ => b'0',
+    };
+    let cs = c.collation.charset();
+    let mut out = String::new();
+    // Vowels don't part two letters of one code.
+    let mut last = b'0';
+    for ch in cs.iter(&s).filter(|c| c.is_alphabetic()) {
+        let up = crate::unicode::upper(ch, c.collation.case_version());
+        let k = code(up);
+        if out.is_empty() {
+            out.push(up);
+            last = k;
+        } else if up.is_ascii() && k != b'0' && k != last {
+            out.push(k as char);
+            last = k;
+        }
+    }
+    if out.is_empty() {
+        return Ok(Value::Bytes(Bytes::new()));
+    }
+    while out.chars().count() < 4 {
+        out.push('0');
+    }
+    Ok(Value::bytes(cs.encode(&out)))
+}
+
+fn substring_index(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let (s, d, n) = (text(c, a, 0, env)?, text(c, a, 1, env)?, int(c, a, 2, env)?);
+    if n == 0 || d.is_empty() || s.is_empty() {
+        return Ok(Value::Bytes(Bytes::new()));
+    }
+    let step = c.collation.charset().min_len();
+    if n > 0 {
+        let (mut at, mut left) = (0, n);
+        while let Some(i) = memchr::memmem::find(&s[at..], &d) {
+            let i = at + i;
+            if i % step != 0 {
+                at = i + 1;
+                continue;
+            }
+            left -= 1;
+            if left == 0 {
+                return Ok(Value::Bytes(s.slice(..i)));
+            }
+            at = i + d.len();
+        }
+    } else {
+        let (mut end, mut left) = (s.len(), n);
+        while let Some(i) = memchr::memmem::rfind(&s[..end], &d) {
+            if i % step != 0 {
+                end = i + d.len() - 1;
+                continue;
+            }
+            left += 1;
+            if left == 0 {
+                return Ok(Value::Bytes(s.slice(i + d.len()..)));
+            }
+            end = i;
+        }
+    }
+    Ok(Value::Bytes(s))
+}
+
+fn conv(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let s = String::from_utf8_lossy(&bytes(c, a, 0, env)).trim_start().to_string();
+    let (from, to) = (int(c, a, 1, env)?, int(c, a, 2, env)?);
+    let ok = |b: i64| (2..=36).contains(&b.unsigned_abs());
+    if !ok(from) || !ok(to) || s.is_empty() {
+        return Ok(Value::Null);
+    }
+    let (neg, digits) = match s.as_bytes()[0] {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, &s[..]),
+    };
+    let base = from.unsigned_abs() as u32;
+    let n = digits.chars().map_while(|d| d.to_digit(base)).fold(0u128, |n, d| (n * base as u128 + d as u128).min(1 << 90));
+    let bits = if from < 0 {
+        let v = if neg { -(n as i128) } else { n as i128 };
+        v.clamp(i64::MIN as i128, i64::MAX as i128) as i64 as u64
+    } else if neg {
+        if n > u64::MAX as u128 { u64::MAX } else { (n as u64).wrapping_neg() }
+    } else {
+        n.min(u64::MAX as u128) as u64
+    };
+    let (sign, mut v) = if to < 0 && (bits as i64) < 0 { ("-", (bits as i64).unsigned_abs()) } else { ("", bits) };
+    let to = to.unsigned_abs();
+    let mut out = Vec::new();
+    loop {
+        out.push(char::from_digit((v % to) as u32, 36).unwrap_or('0').to_ascii_uppercase());
+        v /= to;
+        if v == 0 {
+            break;
+        }
+    }
+    Ok(made(c, &format!("{sign}{}", out.iter().rev().collect::<String>())))
+}
+
+/// `COLLATE`: 1253 for a collation of another character set.
+pub(super) fn collate(mut arg: super::Arg, collation: Collation, env: &Env) -> Result<super::Arg> {
+    let (have, _) = arg.collation(env);
+    if arg.ty.kind != Kind::Null && have.charset() != collation.charset() {
+        return Err(Error::new(1253, format!("COLLATION '{}' is not valid for CHARACTER SET '{}'", collation.name(), have.charset().name())));
+    }
+    if !arg.ty.is_string() {
+        arg.ty = Type::varchar(cast::text_width(&arg.ty), collation);
+        arg.value = None;
+    }
+    arg.ty.collation = collation;
+    arg.coercibility = Coercibility::Explicit;
+    Ok(arg)
+}
+
+/// The collation of all of these together, for the engine's own strings (GROUP_CONCAT, UNION).
+pub fn mix_all(parts: impl IntoIterator<Item = (Collation, Coercibility)>, what: &str) -> Result<Option<(Collation, Coercibility)>> {
+    let mut all = parts.into_iter();
+    let Some(first) = all.next() else { return Ok(None) };
+    all.try_fold(first, |a, b| mix(a, b, what)).map(Some)
+}
+
+/// `x` in UTF-8.
+pub(super) fn utf8(c: &Call, a: &[Value], i: usize, env: &Env) -> String {
+    let b = bytes(c, a, i, env);
+    let cs = cast::text_collation(c.arg(i), env).charset();
+    if cs == Charset::Binary { String::from_utf8_lossy(&b).into_owned() } else { cs.decode_lossy(&b).into_owned() }
+}

@@ -1,0 +1,399 @@
+//! Control flow, hashes, addresses, UUIDs, and what a session knows of itself.
+
+use super::string::{ascii, bytes, from_hex, hex_text, int, made, small_int, string, system, text, too_long, utf8};
+use super::{Call, Def, Volatility, def};
+use crate::cast;
+use crate::collation::Collation;
+use crate::compare::{As, Comparator, unify};
+use crate::env::Env;
+use crate::error::{Error, Result};
+use crate::types::{Kind, Type};
+use crate::value::Value;
+use bytes::Bytes;
+use roll_crypto::legacy::{Use, md5, sha1};
+use roll_crypto::sha2::Digest;
+use std::cmp::Ordering;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as Atomic};
+
+pub(super) static DEFS: &[Def] = &[
+    // The engine evaluates only the branch it needs and asks these for their type alone; called
+    // with every value they answer the same.
+    def("if", 3, 3, |c, e| unified(c, &[1, 2], e), |c, a, e| { let t = cast::to_bool(&a[0], c.arg(0), e)? == Some(true); give(c, a, if t { 1 } else { 2 }, e) }).nulls(),
+    def("ifnull", 2, 2, first_of, coalesce).nulls(),
+    def("coalesce", 1, usize::MAX, first_of, coalesce).nulls(),
+    def("nullif", 2, 2, nullif_type, nullif).nulls(),
+    def("case", 2, usize::MAX, case_type, case).nulls(),
+    def("greatest", 2, usize::MAX, extreme_type, |c, a, e| extreme(c, a, e, Ordering::Greater)),
+    def("least", 2, usize::MAX, extreme_type, |c, a, e| extreme(c, a, e, Ordering::Less)),
+    def("interval", 2, usize::MAX, |c, e| { c.nullable = false; small_int::<2>(c, e) }, interval).nulls(),
+    def("isnull", 1, 1, |c, _| { c.ty = super::op::boolean(); c.nullable = false; Ok(()) }, |_, a, _| Ok(Value::bool(a[0].is_null()))).nulls(),
+    def("any_value", 1, 1, |c, e| unified(c, &[0], e), |_, a, _| Ok(a[0].clone())).nulls(),
+    def("cast", 1, 1, |_, _| Ok(()), |c, a, e| cast::cast(&a[0], c.arg(0), &c.ty, e)).nulls(),
+    def("convert using", 1, 1, |_, _| Ok(()), |c, a, e| cast::convert_lossy(&a[0], c.arg(0), c.ty.collation, e).map(Value::Bytes)),
+    def("md5", 1, 1, |c, e| ascii(c, 32, e), |c, a, e| Ok(made(c, &hex_text(&md5(Use::Mysql, bytes(c, a, 0, e)), false)))),
+    def("sha1", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)), false)))),
+    def("sha", 1, 1, |c, e| ascii(c, 40, e), |c, a, e| Ok(made(c, &hex_text(&sha1(Use::Mysql, bytes(c, a, 0, e)), false)))),
+    def("sha2", 2, 2, |c, e| ascii(c, 128, e), sha2),
+    def("random_bytes", 1, 1, |c, _| string(c, 1024, Collation::BINARY), random_bytes).vol(Volatility::Volatile),
+    def("aes_encrypt", 2, 6, no_aes, |_, _, _| Ok(Value::Null)),
+    def("aes_decrypt", 2, 6, no_aes, |_, _, _| Ok(Value::Null)),
+    def("compress", 1, 1, |c, _| { let n = cast::text_width(c.arg(0)).saturating_mul(4).saturating_add(120); string(c, n, Collation::BINARY) }, compress),
+    def("uncompress", 1, 1, |c, _| string(c, u32::MAX, Collation::BINARY), uncompress),
+    def("uncompressed_length", 1, 1, small_int::<10>, |c, a, e| { let b = bytes(c, a, 0, e); Ok(Value::Int(b.first_chunk::<4>().filter(|_| b.len() > 4).map_or(0, |n| (u32::from_le_bytes(*n) & 0x3fff_ffff) as i64))) }),
+    def("uuid", 0, 0, |c, _| system(c, 36), |_, _, _| Ok(Value::str(&uuid_text(&uuid_v1())))).vol(Volatility::Volatile),
+    def("uuid_short", 0, 0, |c, _| { c.ty = Type::int(Kind::BigInt, true); c.nullable = false; Ok(()) }, |_, _, _| Ok(Value::UInt(uuid_short()))).vol(Volatility::Volatile),
+    def("is_uuid", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(parse_uuid(&bytes(c, a, 0, e)).is_some()))),
+    def("uuid_to_bin", 1, 2, |c, _| string(c, 16, Collation::BINARY), uuid_to_bin),
+    def("bin_to_uuid", 1, 2, |c, e| ascii(c, 36, e), bin_to_uuid),
+    def("inet_aton", 1, 1, |c, _| { c.ty = Type { length: 21, ..Type::int(Kind::BigInt, true) }; Ok(()) }, inet_aton),
+    def("inet_ntoa", 1, 1, |c, e| ascii(c, 15, e), |c, a, e| { let n = cast::to_i128(&a[0], c.arg(0), e)?; Ok(u32::try_from(n).map_or(Value::Null, |n| made(c, &Ipv4Addr::from(n).to_string()))) }),
+    def("inet6_aton", 1, 1, |c, _| string(c, 16, Collation::BINARY), inet6_aton),
+    def("inet6_ntoa", 1, 1, |c, e| ascii(c, 39, e), inet6_ntoa),
+    def("is_ipv4", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(utf8(c, a, 0, e).parse::<Ipv4Addr>().is_ok()))),
+    def("is_ipv6", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(utf8(c, a, 0, e).parse::<Ipv6Addr>().is_ok()))),
+    def("is_ipv4_compat", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(<[u8; 16]>::try_from(&bytes(c, a, 0, e)[..]).is_ok_and(|b| b[..12] == [0; 12] && u32::from_be_bytes([b[12], b[13], b[14], b[15]]) > 1)))),
+    def("is_ipv4_mapped", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(<[u8; 16]>::try_from(&bytes(c, a, 0, e)[..]).is_ok_and(|b| Ipv6Addr::from(b).to_ipv4_mapped().is_some())))),
+    def("connection_id", 0, 0, |c, _| { c.ty = Type { length: 21, ..Type::int(Kind::BigInt, true) }; c.nullable = false; Ok(()) }, |_, _, e| Ok(Value::UInt(e.info.connection_id))).vol(Volatility::Statement),
+    def("user", 0, 0, |c, _| system(c, 288), |_, _, e| Ok(Value::str(&e.info.user))).vol(Volatility::Statement),
+    def("session_user", 0, 0, |c, _| system(c, 288), |_, _, e| Ok(Value::str(&e.info.user))).vol(Volatility::Statement),
+    def("system_user", 0, 0, |c, _| system(c, 288), |_, _, e| Ok(Value::str(&e.info.user))).vol(Volatility::Statement),
+    def("current_user", 0, 0, |c, _| system(c, 288), |_, _, e| Ok(Value::str(&e.info.current_user))).vol(Volatility::Statement),
+    def("current_role", 0, 0, |c, _| system(c, 32_767), |_, _, e| Ok(Value::str(if e.info.current_role.is_empty() { "NONE" } else { &e.info.current_role }))).vol(Volatility::Statement),
+    def("database", 0, 0, |c, _| { system(c, 64)?; c.nullable = true; Ok(()) }, |_, _, e| Ok(e.info.database.as_deref().map_or(Value::Null, Value::str))).vol(Volatility::Statement),
+    def("schema", 0, 0, |c, _| { system(c, 64)?; c.nullable = true; Ok(()) }, |_, _, e| Ok(e.info.database.as_deref().map_or(Value::Null, Value::str))).vol(Volatility::Statement),
+    def("version", 0, 0, |c, e| system(c, e.info.version.len() as u32), |_, _, e| Ok(Value::str(&e.info.version))).vol(Volatility::Statement),
+    def("last_insert_id", 0, 1, |c, _| { c.ty = Type { length: 21, ..Type::int(Kind::BigInt, true) }; c.nullable = c.args.iter().any(|a| a.nullable); Ok(()) }, last_insert_id).nulls().vol(Volatility::Volatile),
+    def("row_count", 0, 0, |c, e| { c.nullable = false; small_int::<21>(c, e) }, |_, _, e| Ok(Value::Int(e.info.row_count))).vol(Volatility::Statement),
+    def("found_rows", 0, 0, |c, e| { c.nullable = false; small_int::<21>(c, e) }, |_, _, e| Ok(Value::Int(e.info.found_rows as i64))).vol(Volatility::Statement),
+];
+
+/// The result has the type these arguments have together.
+fn unified(c: &mut Call, which: &[usize], env: &Env) -> Result<()> {
+    if which.iter().any(|&i| c.arg(i).is_string() || matches!(c.arg(i).kind, Kind::Enum | Kind::Set)) {
+        c.mix_args(which, env)?;
+    }
+    c.ty = unify(which.iter().map(|&i| c.arg(i)), c.collation).unwrap_or_else(|| Type::new(Kind::Null));
+    if c.ty.is_numeric() || c.ty.is_temporal() {
+        c.coercibility = crate::compare::Coercibility::Numeric;
+    }
+    c.nullable = which.iter().any(|&i| c.args[i].nullable);
+    Ok(())
+}
+
+/// Argument `i` as a value of the result's type.
+fn give(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Value> {
+    if c.arg(i) == &c.ty { Ok(a[i].clone()) } else { cast::cast(&a[i], c.arg(i), &c.ty, env) }
+}
+
+fn first_of(c: &mut Call, env: &Env) -> Result<()> {
+    unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
+    c.nullable = c.args.iter().all(|a| a.nullable);
+    Ok(())
+}
+
+fn coalesce(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    match a.iter().position(|v| !v.is_null()) {
+        Some(i) => give(c, a, i, env),
+        None => Ok(Value::Null),
+    }
+}
+
+fn nullif_type(c: &mut Call, env: &Env) -> Result<()> {
+    c.mix_args(&[0, 1], env)?;
+    c.data = Some(Arc::new(Comparator::new(c.arg(0), c.arg(1), c.collation)));
+    unified(c, &[0], env)?;
+    if c.ty.is_integer() && c.ty.kind != Kind::BigInt {
+        c.ty.kind = Kind::BigInt;
+    }
+    c.nullable = true;
+    Ok(())
+}
+
+fn nullif(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let cmp = c.data::<Comparator>().expect("nullif binds it");
+    if cmp.compare(&a[0], &a[1], env)? == Some(Ordering::Equal) {
+        return Ok(Value::Null);
+    }
+    Ok(a[0].clone())
+}
+
+/// `case(condition, result, …[, else])`; `CASE x WHEN y` is a condition `x = y`.
+fn case_type(c: &mut Call, env: &Env) -> Result<()> {
+    let n = c.args.len();
+    let mut which: Vec<usize> = (1..n).step_by(2).collect();
+    if n % 2 == 1 {
+        which.push(n - 1);
+    }
+    unified(c, &which, env)?;
+    c.nullable |= n % 2 == 0;
+    Ok(())
+}
+
+fn case(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    for i in (0..a.len() - 1).step_by(2) {
+        if cast::to_bool(&a[i], c.arg(i), env)? == Some(true) {
+            return give(c, a, i + 1, env);
+        }
+    }
+    if a.len() % 2 == 1 { give(c, a, a.len() - 1, env) } else { Ok(Value::Null) }
+}
+
+/// GREATEST and LEAST compare as numbers when every argument is one, as strings when all are
+/// strings, and otherwise as the types together would be.
+fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
+    let all: Vec<usize> = (0..c.args.len()).collect();
+    let dates = c.args.iter().any(|a| a.ty.has_date()) && c.args.iter().all(|a| a.ty.is_temporal() || a.ty.is_string());
+    unified(c, &all, env)?;
+    c.nullable = c.args.iter().any(|a| a.nullable);
+    let by = if dates { Comparator::new(&Type::temporal(Kind::DateTime, 6), &Type::temporal(Kind::DateTime, 6), c.collation) } else { Comparator::same(&c.ty) };
+    c.data = Some(Arc::new(by));
+    Ok(())
+}
+
+fn extreme(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value> {
+    let by = c.data::<Comparator>().expect("extreme binds it");
+    if by.by == As::DateTime && !c.ty.is_temporal() {
+        // Dates among strings: compared as dates, given as text.
+        let dt = Type::temporal(Kind::DateTime, 6);
+        let mut best: Option<(usize, Value)> = None;
+        for i in 0..a.len() {
+            let v = cast::cast(&a[i], c.arg(i), &dt, env)?;
+            let better = match &best {
+                None => true,
+                Some((_, b)) => by.compare(&v, b, env)? == Some(want),
+            };
+            if better {
+                best = Some((i, v));
+            }
+        }
+        return best.map_or(Ok(Value::Null), |(i, _)| give(c, a, i, env));
+    }
+    let mut best = give(c, a, 0, env)?;
+    for i in 1..a.len() {
+        let v = give(c, a, i, env)?;
+        if by.compare(&v, &best, env)? == Some(want) {
+            best = v;
+        }
+    }
+    Ok(best)
+}
+
+fn interval(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if a[0].is_null() {
+        return Ok(Value::Int(-1));
+    }
+    let x = cast::to_f64(&a[0], c.arg(0), env)?;
+    for i in 1..a.len() {
+        if !a[i].is_null() && x < cast::to_f64(&a[i], c.arg(i), env)? {
+            return Ok(Value::Int(i as i64 - 1));
+        }
+    }
+    Ok(Value::Int(a.len() as i64 - 1))
+}
+
+fn sha2(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    use roll_crypto::sha2::{Sha224, Sha256, Sha384, Sha512};
+    let b = bytes(c, a, 0, env);
+    Ok(made(c, &match int(c, a, 1, env)? {
+        224 => hex_text(&Sha224::digest(&b), false),
+        0 | 256 => hex_text(&Sha256::digest(&b), false),
+        384 => hex_text(&Sha384::digest(&b), false),
+        512 => hex_text(&Sha512::digest(&b), false),
+        _ => return Ok(Value::Null),
+    }))
+}
+
+fn random_bytes(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let n = int(c, a, 0, env)?;
+    if !(1..=1024).contains(&n) {
+        return Err(Error::new(1690, "length value is out of range in 'random_bytes'"));
+    }
+    let mut out = vec![0; n as usize];
+    roll_crypto::random(&mut out);
+    Ok(Value::bytes(out))
+}
+
+/// roll-crypto has AES only with authentication, and ECB (MySQL's default) isn't worth adding.
+fn no_aes(c: &mut Call, _: &Env) -> Result<()> {
+    Err(Error::unsupported(c.def.name.to_ascii_uppercase()))
+}
+
+fn compress(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let b = bytes(c, a, 0, env);
+    if b.is_empty() {
+        return Ok(Value::Bytes(b));
+    }
+    let mut z = flate2::write::ZlibEncoder::new((b.len() as u32).to_le_bytes().to_vec(), flate2::Compression::default());
+    let done = z.write_all(&b).and_then(|_| z.finish());
+    Ok(done.map_or(Value::Null, |mut out| {
+        // One that would end in a space gets a dot, so that a CHAR column can't cut it.
+        if out.last() == Some(&b' ') {
+            out.push(b'.');
+        }
+        Value::bytes(out)
+    }))
+}
+
+fn uncompress(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let b = bytes(c, a, 0, env);
+    if b.is_empty() {
+        return Ok(Value::Bytes(b));
+    }
+    let Some((head, body)) = b.split_first_chunk::<4>().filter(|(_, body)| !body.is_empty()) else {
+        env.warn(1259, "ZLIB: Input data corrupted");
+        return Ok(Value::Null);
+    };
+    let n = (u32::from_le_bytes(*head) & 0x3fff_ffff) as usize;
+    if n > env.max_allowed_packet {
+        let max = env.max_allowed_packet;
+        env.warn(1256, format!("Uncompressed data size too large; the maximum size is {max} (probably, length of uncompressed data was corrupted)"));
+        return Ok(Value::Null);
+    }
+    let mut out = Vec::new();
+    // Never more than the header says, whatever the stream holds.
+    match flate2::read::ZlibDecoder::new(body).take(n as u64 + 1).read_to_end(&mut out) {
+        Ok(got) if got <= n => Ok(Value::bytes(out)),
+        _ => {
+            env.warn(1259, "ZLIB: Input data corrupted");
+            Ok(Value::Null)
+        }
+    }
+}
+
+fn uuid_v1() -> [u8; 16] {
+    // 100 ns since 15 October 1582, never the same twice in a process; the node is random.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static NODE: std::sync::LazyLock<[u8; 8]> = std::sync::LazyLock::new(roll_crypto::random_array);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| (d.as_nanos() / 100) as u64) + 0x01b2_1dd2_1381_4000;
+    let prev = LAST.fetch_max(now, Atomic::Relaxed);
+    let t = if prev >= now { LAST.fetch_add(1, Atomic::Relaxed) + 1 } else { now };
+    let mut u = [0; 16];
+    u[..4].copy_from_slice(&(t as u32).to_be_bytes());
+    u[4..6].copy_from_slice(&((t >> 32) as u16).to_be_bytes());
+    u[6..8].copy_from_slice(&((t >> 48) as u16 & 0x0fff | 0x1000).to_be_bytes());
+    u[8..].copy_from_slice(&*NODE);
+    u[8] = u[8] & 0x3f | 0x80;
+    u[10] |= 1;
+    u
+}
+
+fn uuid_short() -> u64 {
+    static NEXT: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        AtomicU64::new((roll_crypto::random_array::<1>()[0] as u64) << 56 | (secs & 0xffff_ffff) << 24)
+    });
+    NEXT.fetch_add(1, Atomic::Relaxed)
+}
+
+fn uuid_text(u: &[u8; 16]) -> String {
+    let h = hex_text(u, false);
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+/// With or without its dashes, or in braces.
+fn parse_uuid(b: &[u8]) -> Option<[u8; 16]> {
+    let b = match b {
+        [b'{', inner @ .., b'}'] if inner.len() == 36 => inner,
+        _ => b,
+    };
+    let digits: Vec<u8> = match b.len() {
+        32 => b.to_vec(),
+        36 if [8, 13, 18, 23].iter().all(|&i| b[i] == b'-') => b.iter().enumerate().filter(|(i, _)| ![8, 13, 18, 23].contains(i)).map(|x| *x.1).collect(),
+        _ => return None,
+    };
+    from_hex(&digits)?.try_into().ok()
+}
+
+fn uuid_to_bin(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let b = bytes(c, a, 0, env);
+    let Some(u) = parse_uuid(&b) else {
+        return Err(Error::new(1411, format!("Incorrect string value: '{}' for function uuid_to_bin", cast::shown(&b, c.arg(0)))));
+    };
+    let swap = a.len() == 2 && int(c, a, 1, env)? != 0;
+    Ok(Value::bytes(if swap { [&u[6..8], &u[4..6], &u[..4], &u[8..]].concat() } else { u.to_vec() }))
+}
+
+fn bin_to_uuid(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let b = bytes(c, a, 0, env);
+    let Ok(u) = <[u8; 16]>::try_from(&b[..]) else {
+        return Err(Error::new(1411, format!("Incorrect string value: '{}' for function bin_to_uuid", cast::shown(&b, c.arg(0)))));
+    };
+    let swap = a.len() == 2 && int(c, a, 1, env)? != 0;
+    let u = if swap { <[u8; 16]>::try_from([&u[4..8], &u[2..4], &u[..2], &u[8..]].concat()).unwrap_or(u) } else { u };
+    Ok(made(c, &uuid_text(&u)))
+}
+
+fn wrong_address(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let s = cast::shown(&bytes(c, a, 0, env), c.arg(0));
+    env.strict(1411, format!("Incorrect string value: '{s}' for function {}", c.def.name))?;
+    Ok(Value::Null)
+}
+
+/// `10.0.5.9`, and the short forms: `10.1` is 10.0.0.1.
+fn inet_aton(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let s = utf8(c, a, 0, env);
+    let parts: Option<Vec<u64>> = s.split('.').map(|p| p.parse::<u8>().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit())).map(u64::from)).collect();
+    match parts.as_deref() {
+        Some([init @ .., last]) if init.len() <= 3 => {
+            let head = init.iter().enumerate().fold(0, |n, (i, p)| n | p << (24 - 8 * i));
+            Ok(Value::UInt(head | last))
+        }
+        _ => wrong_address(c, a, env),
+    }
+}
+
+fn inet6_aton(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let s = utf8(c, a, 0, env);
+    if let Ok(v4) = s.parse::<Ipv4Addr>() {
+        return Ok(Value::bytes(v4.octets().to_vec()));
+    }
+    match s.parse::<Ipv6Addr>() {
+        Ok(v6) => Ok(Value::bytes(v6.octets().to_vec())),
+        Err(_) => wrong_address(c, a, env),
+    }
+}
+
+fn inet6_ntoa(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if !c.arg(0).is_binary() {
+        return wrong_address(c, a, env);
+    }
+    let b = bytes(c, a, 0, env);
+    if let Ok(v4) = <[u8; 4]>::try_from(&b[..]) {
+        return Ok(made(c, &Ipv4Addr::from(v4).to_string()));
+    }
+    match <[u8; 16]>::try_from(&b[..]) {
+        Ok(v6) => {
+            let ip = Ipv6Addr::from(v6);
+            // ::1.2.3.4, as C's inet_ntop writes an address that ends in an IPv4 one.
+            let compat = v6[..12] == [0; 12] && (v6[12], v6[13]) != (0, 0);
+            Ok(made(c, &if compat { format!("::{}", Ipv4Addr::new(v6[12], v6[13], v6[14], v6[15])) } else { ip.to_string() }))
+        }
+        Err(_) => wrong_address(c, a, env),
+    }
+}
+
+fn last_insert_id(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if a.is_empty() {
+        return Ok(Value::UInt(env.info.last_insert_id));
+    }
+    if a[0].is_null() {
+        env.set_last_insert_id = Some(0);
+        return Ok(Value::Null);
+    }
+    let n = cast::to_i128(&a[0], c.arg(0), env)? as u64;
+    env.set_last_insert_id = Some(n);
+    Ok(Value::UInt(n))
+}
+
+/// Text in the call's collation, or NULL when it passes max_allowed_packet.
+pub(super) fn bounded(c: &Call, b: Vec<u8>, env: &mut Env) -> Value {
+    if too_long(c, b.len(), env) { Value::Null } else { Value::Bytes(Bytes::from(b)) }
+}
+
+/// Argument `i` as UTF-8, by way of the call's collation.
+pub(super) fn as_utf8(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<String> {
+    Ok(c.collation.charset().decode_lossy(&text(c, a, i, env)?).into_owned())
+}

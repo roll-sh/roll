@@ -29,6 +29,8 @@ pub enum Use {
     /// CQL: name-based UUIDs (v3 and v5), prepared statements' ids and schema versions, as
     /// Cassandra makes them.
     Cql,
+    /// roll mysql's `MD5()` and `SHA1()`, which a query asked for by name.
+    Mysql,
     /// STOMP's destination hashing.
     Stomp,
     /// An identifier a protocol makes of a key, a certificate or a name: IAM's SSH key

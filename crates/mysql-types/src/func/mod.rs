@@ -4,7 +4,17 @@
 //! The binder asks [`resolve`] with a name (`"concat"`, or an operator: `"+"`, `"like"`) and what it
 //! knows of the arguments. What it gets says the result's type and evaluates it.
 
+mod date;
+mod json;
+mod math;
+mod misc;
 mod op;
+mod regexp;
+mod string;
+
+pub use date::Unit;
+pub use json::json_value;
+pub use string::mix_all;
 
 use crate::collation::Collation;
 use crate::compare::{Coercibility, mix};
@@ -97,7 +107,7 @@ impl Def {
 }
 
 static REGISTRY: LazyLock<HashMap<&'static str, &'static Def>> = LazyLock::new(|| {
-    [op::DEFS].into_iter().flatten().map(|d| (d.name, d)).collect()
+    [op::DEFS, string::DEFS, math::DEFS, date::DEFS, json::DEFS, misc::DEFS, regexp::DEFS].into_iter().flatten().map(|d| (d.name, d)).collect()
 });
 
 /// A function bound to its arguments.
@@ -144,6 +154,31 @@ pub fn resolve(name: &str, args: Vec<Arg>, env: &Env) -> Result<Call> {
     };
     (def.bind)(&mut call, env)?;
     Ok(call)
+}
+
+/// `CAST(x AS ty)`.
+pub fn cast_to(arg: Arg, ty: Type, env: &Env) -> Result<Call> {
+    let nullable = arg.nullable || ty.is_temporal() || ty.kind == Kind::Json;
+    let mut call = resolve("cast", vec![arg], env)?;
+    call.coercibility = if ty.is_string() { Coercibility::Implicit } else { Coercibility::Numeric };
+    call.ty = ty;
+    call.nullable = nullable;
+    Ok(call)
+}
+
+/// `CONVERT(x USING cs)`.
+pub fn using(arg: Arg, cs: crate::charset::Charset, env: &Env) -> Result<Call> {
+    let mut call = resolve("convert using", vec![arg], env)?;
+    let chars = crate::cast::text_width(call.arg(0));
+    string::string(&mut call, chars, Collation::default_of(cs))?;
+    call.coercibility = Coercibility::Implicit;
+    Ok(call)
+}
+
+/// `x COLLATE c`: the argument with that collation, explicitly. No call: the value stays, unless it
+/// wasn't a string, which must be cast to the returned type first.
+pub fn collate(arg: Arg, c: Collation, env: &Env) -> Result<Arg> {
+    string::collate(arg, c, env)
 }
 
 impl Call {
