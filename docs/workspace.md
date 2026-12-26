@@ -48,7 +48,7 @@ The answer:
   - what was made through the project, or set to it: the resource's **home** (`homes`, D6). A
     create the evaluator places with `X-Roll-Project` sets it; `PUT …/homes/{kind}/{ref}` moves it.
     Only kinds whose ids are never given out again have one (`HOME_KINDS`: postgres, redis,
-    stream, nosql, search, service, mcp_upstream); a product deleting the resource drops it
+    stream, nosql, search, service, mcp_upstream, sqlite, mysql); a product deleting the resource drops it
     (`Workspace::forget_resource`). A person homes or places only what `Owners` says is theirs;
   - what `Owners` (set by rolld) says is one of the project's **owners'** (role `owner`):
     - for the person who made the project, as before members: everything, when they're an admin
@@ -195,11 +195,11 @@ off the rest.
   `service` (a roll apps service, docs/apps/README.md; roll apps places a new service on its
   project's canvas itself) or `mcp_upstream` (an upstream MCP server roll's gateway fronts,
   docs/mcp.md "In a project"; registered in a project, it's at home there and placed on its
-  canvas by the gateway, and the project's members reach it by role).
+  canvas by the gateway, and the project's members reach it by role), `sqlite` or `mysql`.
 - **Ref**: the product's own id, 1–200 characters. It is a Postgres project id, a Redis database
   id, a stream id, a bucket name, a NoSQL database id, a search cluster id, a queues vhost name, a
   Tasks server's id (`tsk_…`, or its name when it was made at `/_roll/tenants`), `owner/name` for a repo, a service id (`svc_…`), or an upstream MCP server's id
-  (`mcpu_…`, never its name). In a path it is
+  (`mcpu_…`, never its name), or a SQLite (`sq-…`) or MySQL (`my-…`) database's id. In a path it is
   one percent-encoded segment (`acme%2Fsite`).
 
 ## Routes
@@ -607,7 +607,7 @@ and `Resource.provisioning` in every project read). Each product tells it where 
 | --- | --- | --- | --- |
 | `repo` (an import from GitHub or another host) | the repo is made with an import (`Code::on_provisioning`, rolld hands it on) | the import's `done` | the import's `error`, its words |
 | `service` (roll apps) | its first production deploy starts with nothing live | a deployment goes live in production | that first deploy failed or was canceled with nothing live (roll's words, never the build's output) |
-| `postgres`, `redis`, `nosql`, `search`, `stream`, `bucket`, `queue`, `tasks`, `mcp_upstream` | — | made in the create's own request: placed means ready | the create's own error |
+| `postgres`, `redis`, `nosql`, `search`, `stream`, `bucket`, `queue`, `tasks`, `mcp_upstream`, `sqlite`, `mysql` | — | made in the create's own request: placed means ready | the create's own error |
 
 roll apps says `ready` from the one place production's active deployment changes, right after
 `Store::switch_active` succeeds. A tell that's lost (a crash after the product's commit, before the
