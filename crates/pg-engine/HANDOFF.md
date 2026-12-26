@@ -49452,3 +49452,13 @@ The references are locked after `prepare_save`: a new object's rights by default
 AUTHORIZATION makes is its owner's, and the owner's rights are asked (a364-61d; they were the caller's).
 OPEN: ALTER LANGUAGE plpgsql OWNER is refused (built-in languages have no record that could hold an owner).
 Tests: tests/role_locks.rs. Open: COMMENT ON ROLE and ALTER ROLE take no lock yet (-51b).
+
+## The engine goes to main; Metaphone and Double Metaphone written anew (agent 372, cand/a372-1, 2026-12-26)
+
+roll's main (public, Apache-2.0) gets `crates/pg-engine`, `crates/pg-snowball`, `crates/pg-icu` and `vendor/crossbeam-skiplist` now and then.
+- `Cargo.toml` of the engine names hashbrown, prost, smallvec and syn by version itself: main's workspace holds others of them. No version in Cargo.lock moves.
+- `ext/fuzzystrmatch/dmetaphone.rs` and `metaphone.rs` were ports of PostgreSQL's dmetaphone.c and fuzzystrmatch.c, whose code for these comes from two Perl modules under "the same terms as Perl itself" (for
+  metaphone only the module says so). Both were deleted and written anew from roll search's port of Apache Commons Codec 1.15 (Apache-2.0); the differences to 18.6 come from the server's answers only.
+  Compared with 18.6: dmetaphone on 1,105,168 words, metaphone on 1,558,921 (real, random, accented, non-Latin): none differs. Don't port from those files again.
+- Not on main, waiting for the same treatment: the direct conversions between BIG5 and EUC_TW / MULE_INTERNAL (big5.c is partly from lv, GPL) and geqo (Genitor's notice allows copies "for free distribution").
+- A compiled Python file is gone.
