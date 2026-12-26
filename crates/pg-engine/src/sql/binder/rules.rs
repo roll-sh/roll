@@ -2326,7 +2326,8 @@ fn conflict_ruled_below(b: &Binder, n: &Node, mut oid: u32) -> bool {
             _ => return false,
         }
     }
-    b.cat.rules.values().any(|r| r.table == oid && matches!(r.event, '2' | '3'))
+    // (matchLocks' hasUpdate: one that is disabled, too. An INSERT rule that fires would have taken it.)
+    b.cat.rules.values().any(|r| r.table == oid && r.event == '2')
 }
 
 /// See `Binder::written_through`.

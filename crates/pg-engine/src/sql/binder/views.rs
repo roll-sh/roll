@@ -370,7 +370,8 @@ impl Binder<'_, '_> {
         lvl.scope = Scope { rels: vec![ScopeRel { target: true, ..rel }] };
         self.levels.push(lvl);
         let saved_reach = self.leave_statement();
-        let saved_target = (self.target_read, self.target_refs.replace(Vec::new()));
+        // (What it reads of the relation is the view's to read: noted, whatever is of the statement's target.)
+        let saved_target = (self.target_read, self.target_refs.replace(Vec::new()), std::mem::take(&mut self.target_noted));
         let r = (|| -> Result<_> {
             let (mut targets, mut reads) = (Vec::new(), BTreeSet::new());
             for item in &targets_list {
@@ -391,7 +392,7 @@ impl Binder<'_, '_> {
             Ok((targets, st, cond, reads))
         })();
         let refs = self.target_refs.take().unwrap_or_default();
-        (self.target_read, self.target_refs) = saved_target;
+        (self.target_read, self.target_refs, self.target_noted) = saved_target;
         self.back_in_statement(saved_reach);
         self.levels.pop();
         self.check_as = saved_as;

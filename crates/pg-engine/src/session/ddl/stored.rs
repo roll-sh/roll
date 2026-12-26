@@ -1466,6 +1466,23 @@ impl Ddl<'_, '_> {
                 self.cat.put_view(nv);
             }
         }
+        // Views' defaults.
+        for v in before.views.values().filter(|v| v.defaults.iter().flatten().any(|d| hit(d))) {
+            let Some(mut nv) = self.cat.views.get(&v.oid).map(|v| (**v).clone()) else { continue };
+            let (row, mut changed) = (v.as_table(), false);
+            for (i, d) in v.defaults.iter().enumerate() {
+                if let Some(d) = d.as_deref().filter(|d| hit(d))
+                    && let Some(new) = self.rewrite_table_expr(before, changes, &row, d, Clause::Default)
+                    && nv.defaults.get(i).is_some_and(|x| x.as_deref() == Some(d))
+                {
+                    nv.defaults[i] = Some(new);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.cat.put_view(nv);
+            }
+        }
         // Tables: defaults, generation expressions, CHECK constraints, partition keys.
         // (A column added or dropped changes only the column lists of FROM items, which these
         // expressions never have: no subqueries in defaults, constraints, keys or WHEN.)
@@ -2167,6 +2184,18 @@ impl Ddl<'_, '_> {
             }
             Ok(())
         })
+    }
+
+    /// A view's column default `sql`, its names qualified.
+    pub(super) fn qualified_view_default(&self, sql: String, ty: &crate::types::DataType, name: &str) -> Result<String> {
+        let cat = Arc::new(self.cat.clone());
+        let node = ast::parse_expr(&sql)?;
+        let new = self.qualified_as(&cat, &sql, true, |b| {
+            let e = b.bind_scalar(&node, Clause::Default)?;
+            b.coerce_default(e, ty, name)?;
+            Ok(())
+        })?;
+        Ok(new.unwrap_or(sql))
     }
 
     /// Whether two CHECK expressions over `table` are the same (as Postgres compares their

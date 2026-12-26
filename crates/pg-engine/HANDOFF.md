@@ -42253,7 +42253,12 @@ a ruled statement's WHERE stays a SubPlan where 18.6 joins it. Golden a365_rules
   deleted). ON CONFLICT is refused by an UPDATE rule of the table however many views above. An INSERT that rules take doesn't ask the views' check options.
 - A security barrier view's WHERE is a security qual there too (`WrittenThrough::barriers`): the statement's functions saw the rows it hides. **On purpose not 18.6's**: over a view with an INSTEAD
   rule 18.6 loses that condition altogether and the rule's action gets the hidden rows; here they stay hidden.
-- A view whose query gives its relation's columns other names (`FROM t q(x, y)`), or names them by schema, or whose relation was renamed since, is written through. Goldens a365_rules_rights, a365_rules_between.
+- A view whose query gives its relation's columns other names (`FROM t q(x, y)`), or names them by schema, or whose relation was renamed since, is written through.
+- **A view's column default** had its names as written (`ALTER VIEW .. SET DEFAULT f()`): it meant whichever f the writer's search path has, and a rename lost it. Qualified and followed now, as a
+  table's (`Ddl::qualified_view_default`, `follow_renames`). Its columns are no columns of the statement's, in a MERGE neither.
+- What a view's WHERE reads is noted for the view while the target is set aside, too. An UPDATE rule refuses ON CONFLICT even disabled (matchLocks' hasUpdate), an INSERT rule only if it fires.
+Goldens a365_rules_rights, a365_rules_between, a365_rules_defaults.
+Wrong still, with or without rules: INSERT .. SELECT and DEFAULT VALUES through a view don't take its column defaults, and no INSERT takes those of a view further down (cand/a365-36b).
 Open: a SQL function's DELETE on a relation with a DO ALSO rule is refused ("DO ALSO rules are not supported .."), it is bound as a WITH item; 18.6 runs it.
 
 ## Built-ins not everybody may run (agent 365, cand/a365-38, 2026-12-26)

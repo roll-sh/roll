@@ -1575,7 +1575,7 @@ impl Ddl<'_, '_> {
                                     let mut b = self.binder();
                                     let e = b.bind_scalar(d, crate::sql::binder::Clause::Default)?;
                                     b.coerce_default(e, &ty, &cmd.name)?;
-                                    Some(ast::deparse_expr(d)?)
+                                    Some(self.qualified_view_default(ast::deparse_expr(d)?, &ty, &cmd.name)?)
                                 }
                                 None => None,
                             };

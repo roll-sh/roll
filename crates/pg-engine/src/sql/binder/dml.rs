@@ -1175,7 +1175,9 @@ impl Binder<'_, '_> {
         match &view {
             Some(v) => {
                 let idx = self.require_target(v.view.oid, crate::catalog::acl::INSERT);
-                let given = &view_cols[..view_cols.len() - defaulted];
+                // (Rewritten through views above, whose defaults are in it too: as noted there.)
+                let noted: Option<Vec<usize>> = self.written_through.needs.as_ref().map(|p| p.insert_cols.iter().map(|c| *c as usize - 1).collect());
+                let given = noted.as_deref().unwrap_or(&view_cols[..view_cols.len() - defaulted]);
                 self.note_target_cols(idx, given, true);
                 self.require_view_layers(v, crate::catalog::acl::INSERT, Some((given, true)));
             }
@@ -3090,7 +3092,8 @@ impl Binder<'_, '_> {
             rules.view_checks = v.checks();
         }
         let mut actions = Vec::new();
-        for w in whens {
+        let as_written = merge_whens(s)?;
+        for (at, w) in whens.iter().enumerate() {
             let when = merge_when(w);
             let (visible, hidden) = match when {
                 MergeWhen::Matched => (full.rels.clone(), Vec::new()),
@@ -3210,7 +3213,8 @@ impl Binder<'_, '_> {
                     let (values, target) =
                         self.insert_row(vals, &target, &paths, t, &rules, over_system, over_user)?;
                     match view {
-                        Some(_) => self.note_merge_cols(t, view, &view_cols, true),
+                        // (Not a view's defaults, put in after the values given.)
+                        Some(_) => self.note_merge_cols(t, view, &view_cols[..view_cols.len().min(as_written[at].values.len())], true),
                         None => self.note_merge_cols(t, None, &target, true),
                     }
                     let mut rls_new = Vec::new();
