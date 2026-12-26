@@ -18,7 +18,7 @@ use std::sync::Arc;
 /// A string's characters as a message shows them.
 pub fn shown(b: &[u8], t: &Type) -> String {
     let s = t.charset().decode_lossy(b);
-    let mut s: String = if t.is_binary() { b.iter().map(|&x| if x.is_ascii() { (x as char).to_string() } else { format!("\\x{x:02X}") }).collect() } else { s.into_owned() };
+    let mut s: String = if t.is_binary() { b.iter().map(|&x| if (32..127).contains(&x) { (x as char).to_string() } else { format!("\\x{x:02X}") }).collect() } else { s.into_owned() };
     if s.chars().count() > 128 {
         s = s.chars().take(128).collect();
     }
@@ -337,7 +337,11 @@ fn datetime_for(v: &Value, t: &Type, kind: &str, env: &mut Env) -> Result<Option
 /// For a comparison with a date: a constant that isn't one is an error (1525), another value
 /// comes before every date. `kind` is the date's type.
 pub fn to_datetime_checked(v: &Value, t: &Type, kind: Kind, constant: bool, env: &mut Env) -> Result<DateTime> {
-    let (upper, lower) = if kind == Kind::Date { ("DATE", "date") } else { ("DATETIME", "datetime") };
+    let (upper, lower) = match kind {
+        Kind::Date => ("DATE", "date"),
+        Kind::Timestamp => ("TIMESTAMP", "datetime"),
+        _ => ("DATETIME", "datetime"),
+    };
     let read = read_datetime(v, t, env);
     if let Some((d, false)) = read {
         return Ok(d);
@@ -391,6 +395,7 @@ fn from_parsed(text: &[u8], env: &mut Env) -> Option<(DateTime, bool)> {
 fn read_datetime(v: &Value, t: &Type, env: &mut Env) -> Option<(DateTime, bool)> {
     match v {
         Value::Null => None,
+        Value::UInt(_) if matches!(t.kind, Kind::Enum | Kind::Set) => from_parsed(&ascii(&to_text(v, t, env), t), env),
         Value::DateTime(_) | Value::Timestamp(_) => Some((local(v, env), false)),
         // A time is of today.
         Value::Time(x) => DateTime::from_linear(env.now().date_part().linear() + x.0).map(|d| (d, false)),
@@ -448,6 +453,7 @@ pub fn to_time(v: &Value, t: &Type, env: &mut Env) -> Result<Option<Time>> {
 fn read_time(v: &Value, t: &Type, env: &Env) -> Option<(Time, bool)> {
     match v {
         Value::Null => None,
+        Value::UInt(_) if matches!(t.kind, Kind::Enum | Kind::Set) => temporal::parse_time(&ascii(&to_text(v, t, env), t)).map(|p| (p.value, p.truncated)),
         Value::Time(x) => Some((*x, false)),
         Value::DateTime(_) | Value::Timestamp(_) => Some((Time(local(v, env).time_part()), false)),
         Value::Bytes(b) => temporal::parse_time(&ascii(b, t)).map(|p| (p.value, p.truncated)),
@@ -528,7 +534,8 @@ pub fn text_width(t: &Type) -> u32 {
         Kind::Null => 0,
         Kind::Decimal => t.length + (t.scale > 0) as u32 + (!t.unsigned) as u32 + (t.length == t.scale as u32) as u32,
         Kind::Bit => t.length.div_ceil(8),
-        Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText => t.length / t.charset().max_len(),
+        // A computed one counts bytes of the widest characters; a column's bytes may each be one.
+        Kind::LongText if t.length != u32::MAX => t.length / t.charset().max_len(),
         _ => t.length,
     }
 }

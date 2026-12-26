@@ -5,7 +5,7 @@
 
 A case may also be `[loose] <column type> <- <expression>`: what a column of that type keeps of it, in
 strict mode or without one; or `<aggregate of c> <type> <- <a> | <b> | …`: over those values cast to
-the type.
+the type; or `<expression> @ <column type> <- <value>`: over a column `c` that holds the value.
 
 A file has a case a line: the expression, then (after the first tab) the server's answer, which this
 replaces. An answer is `= type flags collation length decimals <tab> value <tab> warnings`, or
@@ -85,8 +85,8 @@ SETUP = [b"set names utf8mb4", b"set character_set_results=NULL", b"set time_zon
 
 tables = {}
 
-def stored(c, expr):
-    """Puts the value in a table of one column and reads it back."""
+def stored(c, expr, read="c"):
+    """Puts the value in a table of one column and reads it (or an expression over it) back."""
     column, value = expr.split(" <- ")
     loose = column.startswith("loose ")
     column = column.removeprefix("loose ")
@@ -101,13 +101,20 @@ def stored(c, expr):
     c.query(b"set sql_mode=default")
     if len(r) == 3:
         return (r[0], r[1], r[2].replace(t.encode(), b"t")), warnings
-    return c.query(f"select c from t.{t}".encode()), warnings
+    r = c.query(f"select {read} from t.{t}".encode())
+    if read != "c":
+        warnings = [[a, b, m.replace(t.encode(), b"t")] for a, b, m in c.query(b"show warnings")[1]]
+        r = (r[0], r[1], r[2].replace(t.encode(), b"t")) if len(r) == 3 else r
+    return r, warnings
 
 AGGREGATE = re.compile(r"^([a-z_]+\(c(?:,c)?\)) (.*) <- (.*)$")
 
 def answer(c, expr):
     warnings = None
-    if m := AGGREGATE.match(expr):
+    if " @ " in expr:
+        read, column = expr.split(" @ ")
+        r, warnings = stored(c, column, read)
+    elif m := AGGREGATE.match(expr):
         rows = " union all ".join(f"select cast({v} as {m[2]}) c" for v in m[3].split(" | "))
         r = c.query(f"select {m[1]} from ({rows}) t".encode())
     elif " <- " in expr:

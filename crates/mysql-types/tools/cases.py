@@ -89,3 +89,14 @@ def gen(d):
         return rnd.choice(LEAF)
     return rnd.choice(rnd.choice([NUM, NUM, STR, STR, ANY, DAY]))(d - 1)
 write("nested", [gen(3) for _ in range(6000)], 2500)
+
+# Over columns: a constant beside one is read as its type, and texts name it.
+held = [("int", "5"), ("int unsigned", "7"), ("bigint", "9007199254740993"), ("decimal(10,2)", "1.50"), ("float", "0.1"), ("double", "2.5"), ("double(8,3)", "1.5"), ("bit(4)", "5"), ("year", "2024"), ("date", "'2024-02-29'"),
+        ("datetime", "'2024-02-29 13:14:15'"), ("datetime(2)", "'2024-02-29 13:14:15.25'"), ("timestamp", "'2024-02-29 13:14:15'"), ("time", "'10:00:00'"), ("char(5)", "'abc'"), ("varchar(20)", "'10:00'"), ("varchar(20)", "'2024-02-29'"),
+        ("varchar(20) character set latin1", "x'E961'"), ("varbinary(5)", "'ab'"), ("binary(4)", "'ab'"), ("text", "'12 apples'"), ("enum('b','a')", "'a'"), ("set('x','y')", "'x,y'"), ("json", "'{\"a\": [1, 2]}'"), ("int", "null"), ("varchar(9)", "null")]
+beside = ["0", "5", "1.5", "0.1", "'5'", "'10:00'", "'abc'", "'ABC'", "'2024-02-29'", "'2024-02-29 13:14:15'", "20240229", "240229", "100000", "null", "'b'", "2", "9007199254740992", "'9007199254740993'", "true", "'x,y'", "date'2024-02-29'", "time'10:00:00'"]
+alone = ["c + 0", "c * 1.5", "-c", "not c", "concat(c, '!')", "hex(c)", "length(c)", "upper(c)", "if(c, 1, 2)", "round(c, 1)", "abs(c)", "floor(c)", "cast(c as signed)", "cast(c as char)", "cast(c as decimal(8,1))", "cast(c as date)", "cast(c as time)", "cast(c as json)",
+         "c is null", "c like '%1%'", "year(c)", "hour(c)", "date_format(c, '%Y %H')", "extract(day_hour from c)", "c + interval 1 day", "unix_timestamp(c)", "to_days(c)", "charset(c)", "collation(c)", "coercibility(c)", "json_extract(c, '$.a')", "json_type(c)", "c div 2", "c % 2", "c / 3",
+         "c & 3", "c | 8", "~c", "bin(c)", "md5(c)", "quote(c)", "c regexp 'a'", "coalesce(c, 'z')", "coalesce(c, 1)", "ifnull(c, 1.25)", "nullif(c, 5)", "greatest(c, 3)", "least(c, 'm')", "left(c, 3)", "reverse(c)", "lpad(c, 12, '*')", "replace(c, 'a', 'b')", "convert(c using latin1)", "weight_string(c)", "sec_to_time(c)", "timestampdiff(day, c, '2024-03-01')", "concat(c, c)"]
+write("column", [f"{e} @ {t} <- {v}" for e, (t, v) in pairs(alone, held)] + [f"c {o} {b} @ {t} <- {v}" for o, b, (t, v) in itertools.product(["=", "<", ">=", "<=>"], beside, held)] +
+      [f"{e} @ {t} <- {v}" for e, (t, v) in pairs([f"c in ({a}, {b})" for a, b in zip(beside, beside[3:])] + [f"c between {a} and {b}" for a, b in zip(beside, beside[5:])], held)], 3000)

@@ -8,6 +8,8 @@ use mysql_types::{Charset, Coercibility, Collation, Decimal, Env, Error, Kind, R
 pub enum Expr {
     /// A constant, and its text as the server prints it.
     Const(Arg, String),
+    /// A table's column `c` and what it holds.
+    Column(Value, Type),
     Call(Call, Vec<Expr>),
 }
 
@@ -15,6 +17,7 @@ impl Expr {
     pub fn ty(&self) -> &Type {
         match self {
             Expr::Const(a, _) => &a.ty,
+            Expr::Column(_, t) => t,
             Expr::Call(c, _) => &c.ty,
         }
     }
@@ -22,6 +25,7 @@ impl Expr {
     pub fn nullable(&self) -> bool {
         match self {
             Expr::Const(a, _) => a.nullable,
+            Expr::Column(..) => true,
             Expr::Call(c, _) => c.nullable,
         }
     }
@@ -29,6 +33,7 @@ impl Expr {
     pub fn eval(&self, env: &mut Env) -> Result<Value> {
         let (c, args) = match self {
             Expr::Const(a, _) => return Ok(a.value.clone().unwrap_or_default()),
+            Expr::Column(v, _) => return Ok(v.clone()),
             Expr::Call(c, args) => (c, args),
         };
         // The branches a CASE doesn't take aren't evaluated: the engine's part.
@@ -82,6 +87,7 @@ impl Expr {
     fn arg(&self, env: &Env) -> Arg {
         match self {
             Expr::Const(a, _) => a.clone(),
+            Expr::Column(_, t) => Arg::column(t.clone(), true),
             Expr::Call(c, _) => {
                 let mut scratch = env.clone();
                 let value = if self.constant() { self.eval(&mut scratch).ok() } else { None };
@@ -93,6 +99,7 @@ impl Expr {
     fn constant(&self) -> bool {
         match self {
             Expr::Const(..) => true,
+            Expr::Column(..) => false,
             Expr::Call(c, a) => c.volatility() == Volatility::Immutable && a.iter().all(Expr::constant),
         }
     }
@@ -177,10 +184,16 @@ struct Parser<'a> {
     at: usize,
     env: &'a Env,
     source: &'a str,
+    column: Option<(Value, Type)>,
 }
 
 pub fn parse(s: &str, env: &Env) -> Result<Expr> {
-    let mut p = Parser { toks: lex(s), at: 0, env, source: s };
+    parse_over(s, None, env)
+}
+
+/// [`parse`], where `c` is a column that holds a value.
+pub fn parse_over(s: &str, column: Option<(Value, Type)>, env: &Env) -> Result<Expr> {
+    let mut p = Parser { toks: lex(s), at: 0, env, source: s, column };
     let e = p.expr(0)?;
     assert_eq!(p.at, p.toks.len(), "{s}: not read to its end");
     Ok(e)
@@ -346,6 +359,7 @@ impl Parser<'_> {
                 call.coercibility = a.coercibility;
                 Expr::Call(call, args)
             }
+            Expr::Column(v, _) if had.is_string() => Expr::Column(v, a.ty),
             e => {
                 let mut call = func::cast_to(e.arg(self.env), a.ty, self.env)?;
                 call.coercibility = Coercibility::Explicit;
@@ -358,6 +372,7 @@ impl Parser<'_> {
     fn shown(&self, e: &Expr) -> String {
         match e {
             Expr::Const(_, t) => t.clone(),
+            Expr::Column(..) => "`t`.`t`.`c`".into(),
             Expr::Call(c, _) => c.text.clone(),
         }
     }
@@ -436,6 +451,10 @@ impl Parser<'_> {
             return temporal_literal(&w, &b);
         }
         match w.as_str() {
+            "c" if self.column.is_some() => {
+                let (v, t) = self.column.clone().unwrap();
+                return Ok(Expr::Column(v, t));
+            }
             "null" => return Ok(Expr::Const(Arg::constant(Value::Null, Type::new(Kind::Null)), "NULL".into())),
             "true" | "false" => return Ok(Expr::Const(Arg::constant(Value::Int((w == "true") as i64), Type { length: 1, ..Type::new(Kind::BigInt) }), w)),
             "case" => {
@@ -490,9 +509,14 @@ impl Parser<'_> {
             "date_add" | "adddate" | "date_sub" | "subdate" => {
                 let d = self.expr(0)?;
                 self.need(",");
-                let (n, u) = if self.word("interval") { self.interval()? } else { (self.expr(0)?, self.named("day")) };
+                if !self.word("interval") {
+                    let n = self.expr(0)?;
+                    self.need(")");
+                    return self.call(name, vec![d, n]);
+                }
+                let (n, u) = self.interval()?;
                 self.need(")");
-                self.call(if name.contains("add") { "date_add" } else { "date_sub" }, vec![d, n, u])
+                self.call(name, vec![d, n, u])
             }
             "timestampadd" | "timestampdiff" | "get_format" => {
                 let u = self.name();
@@ -584,6 +608,7 @@ pub fn column_type(s: &str) -> Result<Type> {
         "double" => Type { length: n[0], scale: n[1] as u8, ..Type::double() },
         "bit" => Type { length: first, ..Type::new(Kind::Bit) },
         "year" => Type::new(Kind::Year),
+        "text" => Type::string(Kind::Text, 65_535, text),
         "date" => Type::new(Kind::Date),
         "datetime" => Type::temporal(Kind::DateTime, first as u8),
         "timestamp" => Type::temporal(Kind::Timestamp, first as u8),

@@ -31,6 +31,7 @@ pub(super) static DEFS: &[Def] = &[
     def("interval", 2, usize::MAX, |c, e| { c.nullable = false; small_int::<2>(c, e) }, interval).nulls(),
     def("isnull", 1, 1, |c, _| { c.ty = super::op::boolean(); c.nullable = false; Ok(()) }, |_, a, _| Ok(Value::bool(a[0].is_null()))).nulls(),
     def("any_value", 1, 1, |c, e| unified(c, &[0], e), |_, a, _| Ok(a[0].clone())).nulls(),
+    def("name_const", 2, 2, |c, e| unified(c, &[1], e), |_, a, _| Ok(a[1].clone())).nulls(),
     def("cast", 1, 1, |_, _| Ok(()), |c, a, e| cast::cast_as(&a[0], c.arg(0), c.data::<Type>().expect("cast_to binds it"), &c.text, e)).nulls(),
     def("convert using", 1, 1, |_, _| Ok(()), using),
     def("md5", 1, 1, |c, e| ascii(c, 32, e), |c, a, e| Ok(made(c, &hex_text(&md5(Use::Mysql, bytes(c, a, 0, e)), false)))),
@@ -124,14 +125,14 @@ fn nullif_type(c: &mut Call, env: &Env) -> Result<()> {
         super::string::string(c, cast::text_width(c.arg(0)), k)?;
         c.collation = k;
     }
-    if c.ty.is_integer() && c.ty.kind != Kind::BigInt {
-        c.ty.kind = Kind::BigInt;
-    }
     c.nullable = true;
     Ok(())
 }
 
 fn nullif(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    if a[0].is_null() {
+        return Ok(Value::Null);
+    }
     let cmp = c.data::<Comparator>().expect("nullif binds it");
     if cmp.compare(&a[0], &a[1], env)? == Some(Ordering::Equal) {
         return Ok(Value::Null);
@@ -161,7 +162,7 @@ fn case(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 }
 
 /// GREATEST and LEAST: as numbers when every argument is one, as dates when all are dates and
-/// times, otherwise as strings, two at a time, where one with a date is compared as a date.
+/// times, otherwise as strings, two at a time, where one with a DATE is compared as dates.
 fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
     c.nullable = c.args.iter().any(|a| a.nullable);
@@ -171,11 +172,12 @@ fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
 
 fn extreme(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value> {
     let by = c.data::<Comparator>().expect("extreme binds it");
-    let dates = !c.ty.is_temporal() && c.args.iter().any(|a| a.ty.has_date());
+    let day = |i: usize| c.arg(i).kind == Kind::Date;
+    let dates = !c.ty.is_temporal() && (0..a.len()).any(day);
     let (mut best, mut at) = (give(c, a, 0, env)?, 0);
     for i in 1..a.len() {
         let v = give(c, a, i, env)?;
-        let order = if dates && (c.arg(i).has_date() || c.arg(at).has_date()) {
+        let order = if dates && (day(i) || day(at)) {
             // What is no date comes before every date.
             let text = c.ty.clone();
             let mut date = |v: &Value| cast::to_datetime(v, &text, env).map(Option::unwrap_or_default);

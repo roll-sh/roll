@@ -142,19 +142,36 @@ impl fmt::Debug for Call {
     }
 }
 
+/// The server's functions that aren't here: some are the engine's own (it must take them before it
+/// asks), the others roll hasn't got.
+const ELSEWHERE: &str = "benchmark extractvalue get_lock grouping gtid_subset gtid_subtract icu_version is_free_lock is_used_lock \
+    json_schema_valid json_schema_validation_report json_storage_size json_value ps_current_thread_id ps_thread_id \
+    release_all_locks release_lock roles_graphml sleep statement_digest statement_digest_text updatexml validate_password_strength";
+
 /// Whether a name is a function (or operator) of the server's.
 pub fn exists(name: &str) -> bool {
-    REGISTRY.contains_key(name.to_ascii_lowercase().as_str())
+    let name = name.to_ascii_lowercase();
+    REGISTRY.contains_key(name.as_str()) || ELSEWHERE.split_whitespace().any(|n| n == name)
 }
 
-/// Finds a function and binds it. 1305 when there is none, 1582 for a wrong number of arguments.
+/// Finds a function and binds it. 1305 when there is none, 1235 when roll hasn't got it, 1582 for a
+/// wrong number of arguments.
 pub fn resolve(name: &str, args: Vec<Arg>, env: &Env) -> Result<Call> {
     let Some(&def) = REGISTRY.get(name.to_ascii_lowercase().as_str()) else {
+        if exists(name) {
+            return Err(Error::unsupported(format_args!("{}()", name.to_ascii_uppercase())));
+        }
         let db = env.info.database.as_deref().map(|d| format!("{d}.")).unwrap_or_default();
         return Err(Error::new(1305, format!("FUNCTION {db}{name} does not exist")));
     };
     if !(def.min..=def.max).contains(&args.len()) {
         return Err(Error::new(1582, format!("Incorrect parameter count in the call to native function '{name}'")));
+    }
+    // What can never be a document isn't one because it is NULL.
+    let document = matches!(def.name, "->" | "->>" | "json_extract" | "json_keys" | "json_length" | "json_depth" | "json_type" | "json_contains" | "json_contains_path" | "json_search" | "json_set"
+        | "json_insert" | "json_replace" | "json_remove" | "json_array_append" | "json_array_insert" | "json_merge" | "json_merge_patch" | "json_merge_preserve" | "json_pretty");
+    if document && args[0].value.is_none() && (args[0].ty.is_numeric() || args[0].ty.is_temporal()) {
+        return Err(json::no_document(def.name, 1));
     }
     let nullable = args.iter().any(|a| a.nullable) || def.null_in;
     let mut call = Call {

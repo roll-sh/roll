@@ -9,6 +9,7 @@ use super::{Call, Def, def};
 use crate::cast;
 use crate::env::Env;
 use crate::error::{Error, Result};
+use crate::types::Kind;
 use crate::value::Value;
 use regex::{Regex, RegexBuilder};
 use std::sync::Arc;
@@ -33,8 +34,11 @@ fn like_type(c: &mut Call, env: &Env) -> Result<()> {
 /// `flags` is where the match type is among the arguments. A constant pattern is compiled once.
 fn bind(c: &mut Call, flags: usize, env: &Env) -> Result<()> {
     c.mix_args(&[0, 1], env)?;
-    if c.collation == crate::collation::Collation::BINARY && c.args.iter().take(2).any(|a| a.ty.is_string() && !a.ty.is_binary()) {
-        return Err(Error::new(3995, format!("Character set '{}' cannot be used in conjunction with 'binary' in call to {}.", c.args.iter().take(2).find(|a| !a.ty.is_binary()).map_or("binary", |a| a.ty.charset().name()), if c.def.name.contains('_') { c.def.name } else { "regexp_like" })));
+    // Bytes and text don't match each other; a BINARY(n) does.
+    let bytes = |i: usize| c.arg(i).is_binary() && c.arg(i).kind != Kind::Char;
+    if c.arg(0).is_string() && c.arg(1).is_string() && bytes(0) != c.arg(1).is_binary() && (bytes(0) || !c.arg(0).is_binary()) {
+        let name = if c.def.name.contains('_') { c.def.name } else { "regexp_like" };
+        return Err(Error::new(3995, format!("Character set '{}' cannot be used in conjunction with '{}' in call to {name}.", c.arg(0).charset().name(), c.arg(1).collation.name())));
     }
     let constant = |i: usize| c.args.get(i).is_none_or(|a| a.value.as_ref().is_some_and(|v| !v.is_null()));
     if !constant(1) || !constant(flags) {

@@ -233,6 +233,7 @@ impl Type {
             Kind::Char => (254, 0, self.length.saturating_mul(wide)),
             Kind::VarChar => (253, 0, self.length.saturating_mul(wide)),
             // A computed text too long for a VARCHAR.
+            Kind::LongText if (65_536..1 << 24).contains(&self.length) => (250, 0, self.length),
             Kind::LongText if self.length != u32::MAX => (251, 0, self.length),
             Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText => (252, BLOB, self.length),
             Kind::Enum => (254, 256, self.length.saturating_mul(wide)),

@@ -7,7 +7,7 @@ use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::func::Arg;
 use crate::json::Json;
-use crate::types::{Kind, Type};
+use crate::types::{Kind, NOT_FIXED, Type};
 use crate::value::{Value, timestamp_local};
 use std::cmp::Ordering;
 
@@ -104,6 +104,8 @@ pub enum As {
     Str(Collation),
     DateTime,
     Time,
+    /// A YEAR beside a date or time, of which only the year counts.
+    Year,
     Json,
 }
 
@@ -121,6 +123,33 @@ impl Comparator {
     /// `collation` is what [`mix`] answered, for when both sides are strings.
     pub fn new(a: &Arg, b: &Arg, collation: Collation) -> Comparator {
         Comparator { by: by(a, b, collation), a: a.ty.clone(), b: b.ty.clone(), constant: [a.value.is_some(), b.value.is_some()] }
+    }
+
+    /// `x BETWEEN low AND high`: as the three are compared together. Numbers among texts make all of
+    /// them numbers, and so do numbers that are no dates beside a date.
+    pub fn between(x: &Arg, low: &Arg, high: &Arg, collation: Collation) -> [Comparator; 2] {
+        let all = [x, low, high];
+        let number = |a: &Arg| a.ty.is_numeric();
+        let text = |a: &Arg| a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set);
+        let dated = |a: &Arg| a.value.as_ref().is_some_and(cast::reads_as_date);
+        let as_numbers = if all.iter().any(|a| a.ty.kind == Kind::Null) {
+            false
+        } else if all.iter().any(|a| a.ty.kind == Kind::Json) {
+            true
+        } else if x.ty.has_date() {
+            [low, high].iter().any(|a| number(a) && !(x.column && dated(a))) && ![low, high].iter().any(|a| text(a) && dated(a))
+        } else {
+            all.iter().any(|a| number(a)) && (x.ty.kind == Kind::Time || all.iter().any(|a| text(a)))
+        };
+        [low, high].map(|b| {
+            let c = Comparator::new(x, b, collation).lenient();
+            if as_numbers { Comparator { by: As::Real, ..c } } else { c }
+        })
+    }
+
+    /// A constant that is no date comes before all dates, and is no error: in lists.
+    pub fn lenient(self) -> Comparator {
+        Comparator { constant: [false; 2], ..self }
     }
 
     /// Both sides of one type: ORDER BY, GROUP BY, DISTINCT, MIN and MAX.
@@ -181,6 +210,7 @@ impl Comparator {
                     _ => return Ok(None),
                 }
             }
+            As::Year => year_side(a, &self.a, env)?.cmp(&year_side(b, &self.b, env)?),
             As::Json => json_side(a, &self.a, env)?.compare(&*json_side(b, &self.b, env)?),
         }))
     }
@@ -204,6 +234,9 @@ fn by(a: &Arg, b: &Arg, collation: Collation) -> As {
         let (t, o) = if x.is_temporal() { (a, b) } else { (b, a) };
         // A constant beside a column is read as the column's type if it can be.
         let reads = |f: fn(&Value) -> bool| t.column && o.value.as_ref().is_some_and(f);
+        if o.ty.kind == Kind::Year && o.column {
+            return As::Year;
+        }
         if o.ty.is_numeric() {
             return match t.ty.kind {
                 Kind::Time if reads(cast::reads_as_time) => As::Time,
@@ -226,7 +259,8 @@ fn by(a: &Arg, b: &Arg, collation: Collation) -> As {
     }
     // An integer column and a constant text of an integer: exact, past 2^53 too.
     let whole = |c: &Arg, k: &Arg| c.column && c.ty.is_integer() && matches!(&k.value, Some(Value::Bytes(v)) if std::str::from_utf8(v).is_ok_and(|s| s.parse::<i128>().is_ok()));
-    if whole(a, b) || whole(b, a) { As::Decimal } else { numbers }
+    let decimal = |c: &Arg, k: &Arg| c.column && c.ty.kind == Kind::Decimal && k.ty.is_string() && k.value.is_some();
+    if whole(a, b) || whole(b, a) || decimal(a, b) || decimal(b, a) { As::Decimal } else { numbers }
 }
 
 fn date_side(v: &Value, t: &Type, other: Kind, constant: bool, env: &mut Env) -> Result<crate::temporal::DateTime> {
@@ -235,6 +269,10 @@ fn date_side(v: &Value, t: &Type, other: Kind, constant: bool, env: &mut Env) ->
         Value::Timestamp(x) => Ok(timestamp_local(*x, &env.zone)),
         _ => cast::to_datetime_checked(v, t, other, constant, env),
     }
+}
+
+fn year_side(v: &Value, t: &Type, env: &mut Env) -> Result<i128> {
+    if t.is_temporal() { Ok(cast::to_datetime(v, t, env)?.map_or(0, |d| d.year as i128)) } else { cast::to_i128(v, t, env) }
 }
 
 fn json_side(v: &Value, t: &Type, env: &mut Env) -> Result<std::sync::Arc<Json>> {
@@ -336,8 +374,10 @@ fn unify2(a: &Type, b: &Type, collation: Collation) -> Type {
         return t;
     }
     if a.is_numeric() && b.is_numeric() {
-        let both_float = a.kind == Kind::Float && b.kind == Kind::Float;
-        return if both_float { Type::new(Kind::Float) } else { Type::double() };
+        // A FLOAT holds the integers of few digits.
+        let float = |t: &Type| t.kind == Kind::Float || t.is_integer() && digits(t).0.min(t.length) <= 7;
+        let decimals = if a.scale == NOT_FIXED || b.scale == NOT_FIXED { NOT_FIXED } else { a.scale.max(b.scale) };
+        return Type { scale: decimals, ..Type::new(if float(a) && float(b) { Kind::Float } else { Kind::Double }) };
     }
     if a.is_temporal() && b.is_temporal() {
         if a.kind == b.kind {

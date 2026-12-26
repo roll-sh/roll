@@ -1,678 +1,678 @@
 # What differs from the server's answers (tests/server.rs): kind, expression, how. It may only shrink.
-warning	sum(c) char <- 'b' | 'A' | 'é' | null	theirs Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A' ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	sum(c) json <- '[1]' | '2' | '"x"'	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	sum(c) binary(2) <- 'ab' | 'cd'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'ab'; Warning 1292 Truncated incorrect DOUBLE value: 'cd'
-warning	avg(c) char <- 'b' | 'A' | 'é' | null	theirs Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A' ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	avg(c) json <- '[1]' | '2' | '"x"'	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	avg(c) binary(2) <- 'ab' | 'cd'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'ab'; Warning 1292 Truncated incorrect DOUBLE value: 'cd'
-warning	bit_and(c) json <- '[1]' | '2' | '"x"'	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1; Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1 ours Warning 3156 Invalid JSON value for CAST to INTEGER from column json at row 1; Warning 1292 Truncated incorrect INTEGER value: 'x'
-type	bit_and(c) binary(2) <- 'ab' | 'cd'	theirs 253 161 63 3 0 ours 253 129 63 2 31
-warning	bit_or(c) json <- '[1]' | '2' | '"x"'	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1; Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1 ours Warning 3156 Invalid JSON value for CAST to INTEGER from column json at row 1; Warning 1292 Truncated incorrect INTEGER value: 'x'
-type	bit_or(c) binary(2) <- 'ab' | 'cd'	theirs 253 161 63 3 0 ours 253 129 63 2 31
-warning	bit_xor(c) json <- '[1]' | '2' | '"x"'	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1; Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1 ours Warning 3156 Invalid JSON value for CAST to INTEGER from column json at row 1; Warning 1292 Truncated incorrect INTEGER value: 'x'
-type	bit_xor(c) binary(2) <- 'ab' | 'cd'	theirs 253 161 63 3 0 ours 253 129 63 2 31
-warning	std(c) char <- 'b' | 'A' | 'é' | null	theirs Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A' ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	std(c) json <- '[1]' | '2' | '"x"'	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	std(c) binary(2) <- 'ab' | 'cd'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'ab'; Warning 1292 Truncated incorrect DOUBLE value: 'cd'
-warning	stddev_samp(c) char <- 'b' | 'A' | 'é' | null	theirs Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A' ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	stddev_samp(c) json <- '[1]' | '2' | '"x"'	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	stddev_samp(c) binary(2) <- 'ab' | 'cd'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'ab'; Warning 1292 Truncated incorrect DOUBLE value: 'cd'
-warning	var_pop(c) char <- 'b' | 'A' | 'é' | null	theirs Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A' ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	var_pop(c) json <- '[1]' | '2' | '"x"'	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	var_pop(c) binary(2) <- 'ab' | 'cd'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'ab'; Warning 1292 Truncated incorrect DOUBLE value: 'cd'
-warning	var_samp(c) char <- 'b' | 'A' | 'é' | null	theirs Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A' ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'A'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	var_samp(c) json <- '[1]' | '2' | '"x"'	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	var_samp(c) binary(2) <- 'ab' | 'cd'	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'ab'; Warning 1292 Truncated incorrect DOUBLE value: 'cd'
-warning	' 12 ' div cast('"a"' as json)	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DECIMAL value: 'a'; Warning 1365 Division by 0
-warning	'10:11:12' div 1.7976931348623157e308	theirs Warning 1292 Truncated incorrect DECIMAL value: '10:11:12'; Warning 1292 Truncated incorrect DECIMAL value: '1.7976931348623157' ours Warning 1292 Truncated incorrect DECIMAL value: '10:11:12'
-warning	'12abc' * null	theirs Warning 1292 Truncated incorrect DOUBLE value: '12abc' ours 
-warning	'2024-02-29' div 1.7976931348623157e308	theirs Warning 1292 Truncated incorrect DECIMAL value: '2024-02-29'; Warning 1292 Truncated incorrect DECIMAL value: '1.7976931348623157' ours Warning 1292 Truncated incorrect DECIMAL value: '2024-02-29'
-warning	'é' div null	theirs Warning 1292 Truncated incorrect DECIMAL value: '\xc3\xa9' ours 
-warning	1.5e0 div cast('ab' as binary)	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'; Warning 1365 Division by 0
-warning	3.3333333333333335e0 div cast('ab' as binary)	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'; Warning 1365 Division by 0
-warning	99999999999999999999.99 div cast('ab' as binary)	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'; Warning 1365 Division by 0
-warning	cast('"a"' as json) div '12'	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect DECIMAL value: 'a'
-warning	cast('"a"' as json) div 0	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DECIMAL value: 'a'; Warning 1365 Division by 0
-warning	cast('"a"' as json) div 0e0	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DECIMAL value: 'a'; Warning 1365 Division by 0
-warning	cast('"a"' as json) div 1.5e0	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect DECIMAL value: 'a'
-warning	cast('ab' as binary) div 'abc'	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1; Warning 1292 Truncated incorrect DECIMAL value: 'abc'; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'; Warning 1292 Truncated incorrect DECIMAL value: 'abc'; Warning 1365 Division by 0
-warning	cast('ab' as binary) div 0e0	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'; Warning 1365 Division by 0
-warning	cast('ab' as binary) div b'101'	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'
-warning	cast('ab' as binary) div time'01:02:03.5'	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'
-warning	cast('ab' as binary) div timestamp'2024-02-29 13:14:15'	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'
-warning	date'1999-12-31' div cast('ab' as binary)	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'; Warning 1365 Division by 0
-warning	null * cast('"a"' as json)	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1 ours 
-warning	null - 'abc'	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours 
-warning	null - cast('{"a":1}' as json)	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1 ours 
-warning	null / '2024-02-29'	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours 
-warning	null / 'é'	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
-warning	true div cast('"a"' as json)	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DECIMAL value: 'a'; Warning 1365 Division by 0
-warning	'' & null	theirs Warning 1292 Truncated incorrect INTEGER value: '' ours 
-warning	'' ^ null	theirs Warning 1292 Truncated incorrect INTEGER value: '' ours 
-warning	'-3e2' & null	theirs Warning 1292 Truncated incorrect INTEGER value: '-3e2' ours 
-warning	'12abc' & null	theirs Warning 1292 Truncated incorrect INTEGER value: '12abc' ours 
-warning	'12abc' << null	theirs Warning 1292 Truncated incorrect INTEGER value: '12abc' ours 
-warning	'2024-02-29' & null	theirs Warning 1292 Truncated incorrect INTEGER value: '2024-02-29' ours 
-warning	'2024-02-29' >> null	theirs Warning 1292 Truncated incorrect INTEGER value: '2024-02-29' ours 
-warning	'ABC' & null	theirs Warning 1292 Truncated incorrect INTEGER value: 'ABC' ours 
-warning	'ABC' << null	theirs Warning 1292 Truncated incorrect INTEGER value: 'ABC' ours 
-warning	'ABC' | null	theirs Warning 1292 Truncated incorrect INTEGER value: 'ABC' ours 
-warning	99999999999999999999.99 & null	theirs Warning 1292 Truncated incorrect DECIMAL value: '99999999999999999999.99' ours 
-warning	99999999999999999999.99 << null	theirs Warning 1292 Truncated incorrect DECIMAL value: '99999999999999999999.99' ours 
-warning	cast('"a"' as json) << 1	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	cast('"a"' as json) >> 3	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	cast('"a"' as json) >> x'0F'	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	cast('"a"' as json) ^ 64	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	cast('"a"' as json) | 3	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	cast('[1,2]' as json) << null	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours 
-warning	cast('[1,2]' as json) | null	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours 
-warning	cast('null' as json) >> null	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours 
-warning	cast(-9223372036854775808 as decimal(10,2))	theirs Warning 1264 Out of range value for column 'cast(-9223372036854775808 as decimal(10,2))' at row 1 ours Warning 1264 Out of range value for column 'cast(-(9223372036854775808) as decimal(10,2))' at row 1
-warning	cast(18446744073709551615 as date)	theirs Warning 1292 Incorrect datetime value: '-1' ours Warning 1292 Incorrect datetime value: '18446744073709551615'
-warning	cast(18446744073709551615 as datetime)	theirs Warning 1292 Incorrect datetime value: '-1' ours Warning 1292 Incorrect datetime value: '18446744073709551615'
-warning	cast(18446744073709551615 as datetime(3))	theirs Warning 1292 Incorrect datetime value: '-1' ours Warning 1292 Incorrect datetime value: '18446744073709551615'
-warning	cast(18446744073709551615 as year)	theirs Warning 1292 Truncated incorrect YEAR value: '-1' ours Warning 1292 Truncated incorrect YEAR value: '18446744073709551615'
-warning	cast(-2.5 as year)	theirs Warning 1292 Truncated incorrect YEAR value: '-3' ours Warning 1292 Truncated incorrect YEAR value: '-2.5'
-warning	cast(123456.789 as year)	theirs Warning 1292 Truncated incorrect YEAR value: '123457' ours Warning 1292 Truncated incorrect YEAR value: '123456.789'
-warning	cast(99999999999999999999.99 as year)	theirs Warning 1292 Truncated incorrect DECIMAL value: '99999999999999999999.99'; Warning 1292 Truncated incorrect YEAR value: '9223372036854775807' ours Warning 1292 Truncated incorrect DECIMAL value: '99999999999999999999.99'; Warning 1292 Truncated incorrect YEAR value: '99999999999999999999.99'
-value	cast(-0.000001 as time)	theirs '-00:00:00' ours '00:00:00'
-value	cast(-0.000001 as time(2))	theirs '-00:00:00.00' ours '00:00:00.00'
-warning	cast(-2.5e0 as year)	theirs Warning 1292 Truncated incorrect YEAR value: '-2' ours Warning 1292 Truncated incorrect YEAR value: '-2.5'
-warning	cast(1.7976931348623157e308 as decimal(10,2))	theirs Warning 1292 Truncated incorrect DECIMAL value: '1.7976931348623157'; Warning 1264 Out of range value for column 'cast(1.7976931348623157e308 as decimal(10,2))' at row 1 ours Warning 1264 Out of range value for column 'cast(1.7976931348623157e308 as decimal(10,2))' at row 1
-warning	cast(1.7976931348623157e308 as decimal(65,30))	theirs Warning 1292 Truncated incorrect DECIMAL value: '1.7976931348623157'; Warning 1264 Out of range value for column 'cast(1.7976931348623157e308 as decimal(65,30))' at row 1 ours Warning 1264 Out of range value for column 'cast(1.7976931348623157e308 as decimal(65,30))' at row 1
-warning	cast(1.7976931348623157e308 as year)	theirs Warning 1292 Truncated incorrect YEAR value: '9223372036854775807' ours Warning 1292 Truncated incorrect YEAR value: '1.7976931348623157e308'
-warning	cast(' 12 ' as time)	theirs Warning 4096 Delimiter ' ' in position 0 in datetime value ' 12 ' at row 1 is superfluous and is deprecated. Please remove. ours 
-warning	cast(' 12 ' as time(2))	theirs Warning 4096 Delimiter ' ' in position 0 in datetime value ' 12 ' at row 1 is superfluous and is deprecated. Please remove. ours 
-warning	cast(' 12 ' as year)	theirs Warning 1292 Truncated incorrect YEAR value: ' 12 ' ours 
-warning	cast('-3e2' as unsigned)	theirs Warning 1292 Truncated incorrect INTEGER value: '-3e2'; Warning 1105 Cast to unsigned converted negative integer to its positive complement ours Warning 1292 Truncated incorrect INTEGER value: '-3e2'
-value	cast('-3e2' as time)	theirs NULL ours '-00:00:03'
-value	cast('-3e2' as time(2))	theirs NULL ours '-00:00:03.00'
-warning	cast(timestamp'2024-02-29 13:14:15' as decimal(10,2))	theirs Warning 1264 Out of range value for column 'cast(timestamp'2024-02-29 13:14:15' as decimal(10,2))' at row 1 ours Warning 1264 Out of range value for column 'cast(TIMESTAMP'2024-02-29 13:14:15' as decimal(10,2))' at row 1
-warning	cast(timestamp'2023-01-01 00:00:00.123456' as decimal(10,2))	theirs Warning 1264 Out of range value for column 'cast(timestamp'2023-01-01 00:00:00.123456' as decimal(10,2))' at row 1 ours Warning 1264 Out of range value for column 'cast(TIMESTAMP'2023-01-01 00:00:00.123456' as decimal(10,2))' at row 1
-value	cast(time'838:59:59' as json)	theirs '"06:59:59.000000"' ours '"838:59:59.000000"'
-warning	cast(cast('"a"' as json) as signed)	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	cast(cast('"a"' as json) as unsigned)	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	cast(cast('"a"' as json) as decimal(10,2))	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect DECIMAL value: 'a'
-warning	cast(cast('"a"' as json) as decimal(65,30))	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect DECIMAL value: 'a'
-warning	cast(cast('"a"' as json) as year)	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	cast(b'101' as date)	theirs Warning 1292 Incorrect datetime value: '\\x05' ours Warning 1292 Incorrect datetime value: '\x05'
-warning	cast(b'101' as datetime)	theirs Warning 1292 Incorrect datetime value: '\\x05' ours Warning 1292 Incorrect datetime value: '\x05'
-warning	cast(b'101' as datetime(3))	theirs Warning 1292 Incorrect datetime value: '\\x05' ours Warning 1292 Incorrect datetime value: '\x05'
-warning	cast(b'101' as time)	theirs Warning 1292 Truncated incorrect time value: '\\x05' ours Warning 1292 Truncated incorrect time value: '\x05'
-warning	cast(b'101' as time(2))	theirs Warning 1292 Truncated incorrect time value: '\\x05' ours Warning 1292 Truncated incorrect time value: '\x05'
-warning	cast(cast('ab' as binary) as decimal(10,2))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'
-warning	cast(cast('ab' as binary) as decimal(65,30))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'ab'
-warning	cast(cast(0.1 as float) as date)	theirs Warning 1292 Incorrect datetime value: '0.10000000149011612' ours Warning 1292 Incorrect datetime value: '0.1'
-warning	cast(cast(0.1 as float) as datetime)	theirs Warning 1292 Incorrect datetime value: '0.10000000149011612' ours Warning 1292 Incorrect datetime value: '0.1'
-warning	cast(cast(0.1 as float) as datetime(3))	theirs Warning 1292 Incorrect datetime value: '0.10000000149011612' ours Warning 1292 Incorrect datetime value: '0.1'
-warning	field('b', 'b', cast('[1]' as json))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'b'
-warning	field('b', 1, 'b')	theirs Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'b' ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'b'
-warning	field('b', 1, time'10:00:00')	theirs Warning 1292 Truncated incorrect DOUBLE value: 'b' ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'b'
-warning	field('b', 18446744073709551615, time'10:00:00')	theirs Warning 1292 Truncated incorrect DOUBLE value: 'b' ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'b'
-warning	field('b', 1e0, 2.50)	theirs Warning 1292 Truncated incorrect DOUBLE value: 'b' ours Warning 1292 Truncated incorrect DOUBLE value: 'b'; Warning 1292 Truncated incorrect DOUBLE value: 'b'
-warning	field(cast('[1]' as json), 1, 18446744073709551615)	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	field(cast('[1]' as json), 1, 2.50)	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	field(cast('[1]' as json), 1e0, time'10:00:00')	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	field(cast('[1]' as json), cast('[1]' as json), '10')	theirs  ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	field(cast('[1]' as json), date'2024-02-29', 1)	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1
-warning	field(date'2024-02-29', cast('[1]' as json), 'b')	theirs  ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 1292 Truncated incorrect DOUBLE value: 'b'
-warning	field(date'2024-02-29', null, 'b')	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'b'
-warning	field(time'10:00:00', cast('[1]' as json), 'b')	theirs  ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column json at row 1; Warning 1292 Truncated incorrect DOUBLE value: 'b'
-warning	greatest('10', cast('[1]' as json), 1e0)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest('10', cast('[1]' as json), date'2024-02-29')	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: '10' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '[1]'
-warning	greatest('b', '10', date'2024-02-29')	theirs Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '10' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: 'b'
-warning	greatest('b', 1e0, cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest('b', 1e0, date'2024-02-29')	theirs Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: 'b'
-warning	greatest('b', cast('[1]' as json), 'b')	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest('b', cast('[1]' as json), 18446744073709551615)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest('b', date'2024-02-29', cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: 'b'; Warning 1292 Incorrect datetime value: '[1]'
-warning	greatest(1, 'b', cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(1, 'b', date'2024-02-29')	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: 'b'
-warning	greatest(1, 1, date'2024-02-29')	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'
-warning	greatest(18446744073709551615, cast('[1]' as json), time'10:00:00')	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(18446744073709551615, time'10:00:00', cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(1e0, 2.50, cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(1e0, cast('[1]' as json), 1e0)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(1e0, cast('[1]' as json), 2.50)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(1e0, date'2024-02-29', 1)	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'; Warning 1292 Incorrect datetime value: '1'
-warning	greatest(1e0, date'2024-02-29', time'10:00:00')	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'; Warning 4095 Delimiter ':' in position 2 in datetime value '10:00:00' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Incorrect datetime value: '10:00:00'
-warning	greatest(1e0, null, cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(1e0, null, date'2024-02-29')	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours 
-warning	greatest(2.50, 1, date'2024-02-29')	theirs Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '2.50'
-warning	greatest(2.50, 1e0, cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(2.50, cast('[1]' as json), cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(2.50, date'2024-02-29', '10')	theirs Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '10' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '2.50'; Warning 1292 Incorrect datetime value: '10'
-warning	greatest(2.50, null, date'2024-02-29')	theirs Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1 ours 
-warning	greatest(2.50, time'10:00:00', cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(cast('[1]' as json), 'b', 18446744073709551615)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(cast('[1]' as json), 1, 1)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(cast('[1]' as json), 18446744073709551615, null)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(cast('[1]' as json), date'2024-02-29', 1)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '[1]'; Warning 1292 Incorrect datetime value: '1'
-warning	greatest(cast('[1]' as json), null, 'b')	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(cast('[1]' as json), null, 1)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(cast('[1]' as json), null, 2.50)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	greatest(date'2024-02-29', '10', cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: '10' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '10'; Warning 1292 Incorrect datetime value: '[1]'
-warning	greatest(date'2024-02-29', 'b', 1)	theirs Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: 'b'; Warning 1292 Incorrect datetime value: '1'
-warning	greatest(date'2024-02-29', 'b', cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: 'b'; Warning 1292 Incorrect datetime value: '[1]'
-warning	greatest(date'2024-02-29', 1, time'10:00:00')	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'; Warning 4095 Delimiter ':' in position 2 in datetime value '10:00:00' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Incorrect datetime value: '10:00:00'
-warning	greatest(date'2024-02-29', 18446744073709551615, 1e0)	theirs Warning 1292 Incorrect date value: '18446744073709551615' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '18446744073709551615'; Warning 1292 Incorrect datetime value: '1'
-warning	greatest(date'2024-02-29', 18446744073709551615, cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: '18446744073709551615' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '18446744073709551615'; Warning 1292 Incorrect datetime value: '[1]'
-warning	greatest(date'2024-02-29', 18446744073709551615, null)	theirs Warning 1292 Incorrect date value: '18446744073709551615' for column 'date'2024-02-29'' at row 1 ours 
-warning	greatest(date'2024-02-29', 1e0, cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'; Warning 1292 Incorrect datetime value: '[1]'
-warning	greatest(date'2024-02-29', 2.50, 1)	theirs Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '2.50'; Warning 1292 Incorrect datetime value: '1'
-warning	greatest(date'2024-02-29', 2.50, 2.50)	theirs Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '2.50'; Warning 1292 Incorrect datetime value: '2.50'
-warning	greatest(date'2024-02-29', cast('[1]' as json), '10')	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '10' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '[1]'; Warning 1292 Incorrect datetime value: '10'
-warning	greatest(null, 1e0, cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least('10', 1, cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least('10', cast('[1]' as json), 1e0)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least('10', date'2024-02-29', 1)	theirs Warning 1292 Incorrect date value: '10' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '10'
-warning	least('b', 'b', cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least('b', 2.50, cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least('b', cast('[1]' as json), null)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least('b', date'2024-02-29', 1)	theirs Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: 'b'
-warning	least('b', date'2024-02-29', 18446744073709551615)	theirs Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '18446744073709551615' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: 'b'
-value	least('b', date'2024-02-29', cast('[1]' as json))	theirs '2024-02-29' ours '[1]'
-warning	least('b', date'2024-02-29', cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: 'b'
-warning	least('b', null, cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least(1, cast('[1]' as json), 'b')	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least(1, date'2024-02-29', 2.50)	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'
-warning	least(1, time'10:00:00', cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least(18446744073709551615, cast('[1]' as json), 'b')	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least(18446744073709551615, date'2024-02-29', date'2024-02-29')	theirs Warning 1292 Incorrect date value: '18446744073709551615' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '18446744073709551615'; Warning 1292 Incorrect datetime value: '18446744073709551615'
-warning	least(1e0, 'b', date'2024-02-29')	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'
-warning	least(1e0, date'2024-02-29', 2.50)	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'
-warning	least(1e0, null, date'2024-02-29')	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours 
-warning	least(2.50, cast('[1]' as json), 1e0)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least(2.50, cast('[1]' as json), 2.50)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least(2.50, date'2024-02-29', '10')	theirs Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '10' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '2.50'
-warning	least(2.50, date'2024-02-29', 1)	theirs Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '2.50'
-warning	least(cast('[1]' as json), 'b', 'b')	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least(cast('[1]' as json), 18446744073709551615, 1e0)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least(cast('[1]' as json), date'2024-02-29', 1e0)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '[1]'
-warning	least(cast('[1]' as json), time'10:00:00', 1)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	least(date'2024-02-29', 1, 'b')	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: 'b' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'
-warning	least(date'2024-02-29', 1, 2.50)	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'
-warning	least(date'2024-02-29', 18446744073709551615, time'10:00:00')	theirs Warning 1292 Incorrect date value: '18446744073709551615' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '18446744073709551615'
-warning	least(date'2024-02-29', 1e0, '10')	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '10' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '1'
-warning	least(date'2024-02-29', 2.50, 1)	theirs Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '2.50'
-warning	least(date'2024-02-29', 2.50, date'2024-02-29')	theirs Warning 1292 Incorrect date value: '2.50' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '2.50'; Warning 1292 Incorrect datetime value: '2.50'
-warning	least(date'2024-02-29', cast('[1]' as json), '10')	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1; Warning 1292 Incorrect date value: '10' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '[1]'
-value	least(date'2024-02-29', date'2024-02-29', cast('[1]' as json))	theirs '2024-02-29' ours '[1]'
-warning	least(date'2024-02-29', date'2024-02-29', cast('[1]' as json))	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '[1]'
-warning	least(date'2024-02-29', time'10:00:00', 1e0)	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-02-29'' at row 1 ours Warning 4095 Delimiter ':' in position 2 in datetime value '10:00:00' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Incorrect datetime value: '10:00:00'
-warning	least(time'10:00:00', '10', date'2024-02-29')	theirs Warning 1292 Incorrect date value: '10' for column 'date'2024-02-29'' at row 1 ours Warning 1292 Incorrect datetime value: '10'
-warning	least(time'10:00:00', cast('[1]' as json), date'2024-02-29')	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators'; Warning 1292 Incorrect date value: '[1]' for column 'date'2024-02-29'' at row 1 ours Warning 4095 Delimiter ':' in position 2 in datetime value '10:00:00' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Incorrect datetime value: '10:00:00'
-warning	least(time'10:00:00', cast('[1]' as json), null)	theirs Warning 1235 This version of MySQL doesn't yet support 'comparison of JSON in the LEAST and GREATEST operators' ours 
-warning	last_day('2024-00-10')	theirs Warning 1292 Incorrect datetime value: '2024-00-10' ours 
-warning	last_day(0)	theirs Warning 1292 Incorrect datetime value: '0000-00-00' ours 
-warning	addtime('0000-00-00', '2024-00-10')	theirs Warning 1292 Truncated incorrect time value: '0000-00-00'; Warning 1292 Truncated incorrect time value: '2024-00-10' ours Warning 1292 Truncated incorrect time value: '2024-00-10'; Warning 1292 Truncated incorrect time value: '0000-00-00'
-warning	addtime('0000-00-00', 'garbage')	theirs Warning 1292 Truncated incorrect time value: '0000-00-00'; Warning 1292 Truncated incorrect time value: 'garbage' ours Warning 1292 Truncated incorrect time value: 'garbage'
-warning	addtime('0000-00-00', 20240229)	theirs Warning 1292 Truncated incorrect time value: '0000-00-00'; Warning 1292 Truncated incorrect time value: '20240229' ours Warning 1292 Truncated incorrect time value: '20240229'
-warning	addtime('0000-00-00', null)	theirs Warning 1292 Truncated incorrect time value: '0000-00-00' ours 
-warning	addtime('2024-00-10', 'garbage')	theirs Warning 1292 Truncated incorrect time value: '2024-00-10'; Warning 1292 Truncated incorrect time value: 'garbage' ours Warning 1292 Truncated incorrect time value: 'garbage'
-warning	addtime('2024-00-10', 20240229131415.5)	theirs Warning 1292 Truncated incorrect time value: '2024-00-10' ours 
-warning	addtime('2024-1-2', '2024-00-10')	theirs Warning 1292 Truncated incorrect time value: '2024-1-2'; Warning 1292 Truncated incorrect time value: '2024-00-10' ours Warning 1292 Truncated incorrect time value: '2024-00-10'; Warning 1292 Truncated incorrect time value: '2024-1-2'
-warning	addtime('garbage', '2023-02-30')	theirs Warning 1292 Truncated incorrect time value: 'garbage' ours Warning 1292 Truncated incorrect time value: '2023-02-30'; Warning 1292 Truncated incorrect time value: 'garbage'
-warning	addtime('garbage', 20240229)	theirs Warning 1292 Truncated incorrect time value: 'garbage' ours Warning 1292 Truncated incorrect time value: '20240229'
-warning	addtime(20240229, null)	theirs Warning 1292 Truncated incorrect time value: '20240229' ours 
-warning	addtime(time'838:59:59', timestamp'2023-01-01 00:00:00.123456')	theirs Warning 1292 Truncated incorrect time value: '838:59:59' ours Warning 1292 Truncated incorrect time value: '838:59:59.123456'
-warning	datediff('2023-02-30', null)	theirs Warning 1292 Incorrect datetime value: '2023-02-30' ours 
-warning	datediff(null, '11:12')	theirs Warning 1292 Incorrect datetime value: '11:12' ours 
-warning	datediff(null, '2023-02-30')	theirs Warning 1292 Incorrect datetime value: '2023-02-30' ours 
-warning	subtime('0000-00-00', '2024-00-10')	theirs Warning 1292 Truncated incorrect time value: '0000-00-00'; Warning 1292 Truncated incorrect time value: '2024-00-10' ours Warning 1292 Truncated incorrect time value: '2024-00-10'; Warning 1292 Truncated incorrect time value: '0000-00-00'
-warning	subtime('0000-00-00', null)	theirs Warning 1292 Truncated incorrect time value: '0000-00-00' ours 
-warning	subtime('2023-02-30', '2024-00-10')	theirs Warning 1292 Truncated incorrect time value: '2023-02-30'; Warning 1292 Truncated incorrect time value: '2024-00-10' ours Warning 1292 Truncated incorrect time value: '2024-00-10'; Warning 1292 Truncated incorrect time value: '2023-02-30'
-warning	subtime('2023-02-30', '2024-1-2')	theirs Warning 1292 Truncated incorrect time value: '2023-02-30'; Warning 1292 Truncated incorrect time value: '2024-1-2' ours Warning 1292 Truncated incorrect time value: '2024-1-2'; Warning 1292 Truncated incorrect time value: '2023-02-30'
-warning	subtime('2024-00-10', '0000-00-00')	theirs Warning 1292 Truncated incorrect time value: '2024-00-10'; Warning 1292 Truncated incorrect time value: '0000-00-00' ours Warning 1292 Truncated incorrect time value: '0000-00-00'; Warning 1292 Truncated incorrect time value: '2024-00-10'
-warning	subtime('2024-00-10', '2024-1-2')	theirs Warning 1292 Truncated incorrect time value: '2024-00-10'; Warning 1292 Truncated incorrect time value: '2024-1-2' ours Warning 1292 Truncated incorrect time value: '2024-1-2'; Warning 1292 Truncated incorrect time value: '2024-00-10'
-warning	subtime('2024-00-10', 'garbage')	theirs Warning 1292 Truncated incorrect time value: '2024-00-10'; Warning 1292 Truncated incorrect time value: 'garbage' ours Warning 1292 Truncated incorrect time value: 'garbage'
-warning	subtime('2024-00-10', 20240229)	theirs Warning 1292 Truncated incorrect time value: '2024-00-10'; Warning 1292 Truncated incorrect time value: '20240229' ours Warning 1292 Truncated incorrect time value: '20240229'
-warning	subtime('2024-1-2', '2024-02-29 01:02:03.45')	theirs Warning 1292 Truncated incorrect time value: '2024-1-2' ours 
-warning	subtime('garbage', '0000-00-00')	theirs Warning 1292 Truncated incorrect time value: 'garbage' ours Warning 1292 Truncated incorrect time value: '0000-00-00'; Warning 1292 Truncated incorrect time value: 'garbage'
-warning	subtime(20240229, null)	theirs Warning 1292 Truncated incorrect time value: '20240229' ours 
-warning	timediff('0000-00-00', 20240229131415.5)	theirs Warning 1292 Truncated incorrect time value: '0000-00-00' ours 
-warning	timediff('0000-00-00', timestamp'2024-02-29 13:14:15')	theirs Warning 1292 Incorrect datetime value: '0000-00-00' ours 
-warning	timediff('2024-00-10', '2024-02-29 01:02:03.45')	theirs Warning 1292 Truncated incorrect time value: '2024-00-10' ours 
-warning	timediff('2024-02-29 01:02:03.45', '0000-00-00')	theirs Warning 1292 Truncated incorrect time value: '0000-00-00' ours 
-warning	timediff('2024-02-29 01:02:03.45', '2024-1-2')	theirs Warning 1292 Truncated incorrect time value: '2024-1-2' ours 
-warning	timediff('2024-1-2', '2024-02-29 01:02:03.45')	theirs Warning 1292 Truncated incorrect time value: '2024-1-2' ours 
-warning	timediff('garbage', '2023-02-30')	theirs Warning 1292 Truncated incorrect time value: 'garbage' ours Warning 1292 Truncated incorrect time value: 'garbage'; Warning 1292 Truncated incorrect time value: '2023-02-30'
-warning	timediff('garbage', '2024-02-29 01:02:03.45')	theirs Warning 1292 Truncated incorrect time value: 'garbage' ours 
-warning	timediff('garbage', 'garbage')	theirs Warning 1292 Truncated incorrect time value: 'garbage' ours Warning 1292 Truncated incorrect time value: 'garbage'; Warning 1292 Truncated incorrect time value: 'garbage'
-warning	timediff('garbage', 20240229)	theirs Warning 1292 Truncated incorrect time value: 'garbage' ours Warning 1292 Truncated incorrect time value: 'garbage'; Warning 1292 Truncated incorrect time value: '20240229'
-warning	timediff('garbage', timestamp'2023-01-01 00:00:00.123456')	theirs Warning 1292 Incorrect datetime value: 'garbage' ours 
-warning	timediff(0, date'2024-02-29')	theirs  ours Warning 1292 Incorrect datetime value: '0'
-value	timediff(0, timestamp'2024-02-29 13:14:15')	theirs '-838:59:59' ours NULL
-warning	timediff(0, timestamp'2024-02-29 13:14:15')	theirs Warning 1292 Truncated incorrect time value: '-17743453:14:15' ours 
-warning	timediff(20240229, '2023-02-30')	theirs Warning 1292 Truncated incorrect time value: '20240229' ours Warning 1292 Truncated incorrect time value: '20240229'; Warning 1292 Truncated incorrect time value: '2023-02-30'
-warning	timediff(20240229, 20240229131415.5)	theirs Warning 1292 Truncated incorrect time value: '20240229' ours 
-warning	timediff(date'2024-02-29', 0)	theirs  ours Warning 1292 Incorrect datetime value: '0'
-warning	timediff(timestamp'2023-01-01 00:00:00.123456', '11:12')	theirs Warning 1292 Incorrect datetime value: '11:12' ours 
-warning	timediff(timestamp'2024-02-29 13:14:15', '11:12')	theirs Warning 1292 Incorrect datetime value: '11:12' ours 
-value	timestamp('2024-00-10', date'1999-12-31')	theirs '2023-12-10 00:00:00' ours NULL
-warning	timestamp('2024-00-10', date'1999-12-31')	theirs  ours Warning 1292 Incorrect datetime value: '2024-00-10'
-value	timestamp('2024-00-10', date'2024-02-29')	theirs '2023-12-10 00:00:00' ours NULL
-warning	timestamp('2024-00-10', date'2024-02-29')	theirs  ours Warning 1292 Incorrect datetime value: '2024-00-10'
-value	timestamp('2024-00-10', timestamp'2023-01-01 00:00:00.123456')	theirs '2023-12-10 00:00:00.123456' ours NULL
-warning	timestamp('2024-00-10', timestamp'2023-01-01 00:00:00.123456')	theirs  ours Warning 1292 Incorrect datetime value: '2024-00-10'
-value	timestamp('2024-00-10', timestamp'2024-02-29 13:14:15')	theirs '2023-12-10 13:14:15' ours NULL
-warning	timestamp('2024-00-10', timestamp'2024-02-29 13:14:15')	theirs  ours Warning 1292 Incorrect datetime value: '2024-00-10'
-warning	timestamp(0, '2024-1-2')	theirs Warning 1292 Truncated incorrect time value: '2024-1-2' ours Warning 1292 Incorrect datetime value: '0'
-warning	timestamp(0, 101112)	theirs  ours Warning 1292 Incorrect datetime value: '0'
-warning	timestamp(0, 20240229131415.5)	theirs  ours Warning 1292 Incorrect datetime value: '0'
-warning	timestamp(0, date'2024-02-29')	theirs  ours Warning 1292 Incorrect datetime value: '0'
-warning	timestamp(0, time'01:02:03.5')	theirs  ours Warning 1292 Incorrect datetime value: '0'
-warning	timestamp(0, timestamp'2023-01-01 00:00:00.123456')	theirs  ours Warning 1292 Incorrect datetime value: '0'
-warning	timestampdiff(hour, '0000-00-00', '0000-00-00')	theirs Warning 1292 Incorrect datetime value: '0000-00-00' ours Warning 1292 Incorrect datetime value: '0000-00-00'; Warning 1292 Incorrect datetime value: '0000-00-00'
-warning	timestampdiff(microsecond, '0000-00-00', '0000-00-00')	theirs Warning 1292 Incorrect datetime value: '0000-00-00' ours Warning 1292 Incorrect datetime value: '0000-00-00'; Warning 1292 Incorrect datetime value: '0000-00-00'
-warning	timestampdiff(year, '0000-00-00', '0000-00-00')	theirs Warning 1292 Incorrect datetime value: '0000-00-00' ours Warning 1292 Incorrect datetime value: '0000-00-00'; Warning 1292 Incorrect datetime value: '0000-00-00'
-value	extract(day_hour from timestamp'2023-01-01 00:00:00.123456')	theirs '0' ours '100'
-value	extract(day_hour from timestamp'2024-02-29 13:14:15')	theirs '13' ours '2913'
-value	extract(day_second from timestamp'2023-01-01 00:00:00.123456')	theirs '0' ours '1000000'
-value	extract(day_second from timestamp'2024-02-29 13:14:15')	theirs '131415' ours '29131415'
-value	extract(week from '2024-00-10')	theirs '613566753' ours NULL
-warning	extract(week from '2024-00-10')	theirs  ours Warning 1292 Incorrect datetime value: '2024-00-10'
-value	extract(week from 0)	theirs '613566757' ours NULL
-warning	extract(week from 0)	theirs  ours Warning 1292 Incorrect datetime value: '0'
-value	date_format('2024-00-00', '%U')	theirs '613566752' ours '00'
-value	date_format('2024-00-00', '%u')	theirs '613566753' ours '00'
-value	date_format('2024-00-00', '%V')	theirs '613566752' ours '48'
-value	date_format('2024-00-00', '%v')	theirs '01' ours '48'
-value	date_format('2024-00-00', '%X')	theirs '2024' ours '2023'
-value	date_format('2024-00-00', '%x')	theirs '2025' ours '2023'
-warning	('12' and ifnull(if(1.25, date'2024-01-31', time'10:20:30'), crc32(1)))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31 00:00:00'
-warning	('abc' / concat(truncate('12', 1), truncate('é', 3)))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	('é' or ifnull(ifnull('2024-02-29', 0.1), -3))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
-warning	(((-3 / 0) % left(true, 1)) * (trim(-3) + coalesce('2024-02-29', 1.25)))	theirs Warning 1365 Division by 0 ours Warning 1365 Division by 0; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	((1.25 / reverse('é')) <=> concat_ws('-', char_length(date'2024-01-31'), hex(time'10:20:30')))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1365 Division by 0; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1365 Division by 0
-warning	(-3 <=> truncate(greatest(2.50, 'é'), 3))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	(1.25 and lpad(abs(-3), 4, '*'))	theirs Warning 1292 Truncated incorrect DOUBLE value: '***3' ours 
-warning	(10 = greatest(cast(2.50 as double), 'é'))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	(2.50 = greatest(round('12', 2), (date'2024-02-29' + interval -36 hour)))	theirs Warning 1292 Incorrect datetime value: '12' for column '(date'2024-02-29' + interval -36 hour)' at row 1 ours Warning 1292 Incorrect datetime value: '12'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-27 12:00:00'
-warning	(2.50 and ifnull(concat_ws('-', -3, 'é'), left(7e0, 5)))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '-3-\xc3\xa9'
-warning	(bit_count(trim(null)) % case when lpad('2024-02-29', 9, '*') then 1 else 0.1 end)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-2'
-warning	(cast((date'2024-02-29' + interval -8 hour) as decimal(12,3)) % 10)	theirs Warning 1264 Out of range value for column '(null)' at row 1 ours Warning 1264 Out of range value for column 'cast(date_add(DATE'2024-02-29',-(8),'HOUR') as decimal(12,3))' at row 1
-warning	(cast(cast('abc' as signed) as char) = concat('é', greatest(date'2024-01-31', 2.50)))	theirs Warning 1292 Truncated incorrect INTEGER value: 'abc'; Warning 1292 Incorrect date value: '2.50' for column 'date'2024-01-31'' at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'abc'; Warning 1292 Incorrect datetime value: '2.50'
-warning	(cast(sec_to_time(0.1) as char) + round((1.25 / '2024-02-29'), 1))	theirs Warning 1292 Truncated incorrect DOUBLE value: '00:00:00.1'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '00:00:00.1'
-warning	(coalesce(case when 10 then 'é' else '12' end, cast(7e0 as decimal(12,3))) - cast('2024-02-29' as char))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	(coalesce(concat_ws('-', null, 'é'), reverse(1.25)) >= (greatest(0.1, 1) <=> concat_ws('-', 10, 1.25)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '10-1.25' ours Warning 1292 Truncated incorrect DOUBLE value: '10-1.25'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	(concat_ws('-', replace(2.50, 'abc', 'x'), ifnull(2.50, 1)) / round(concat(1.25, 2.50), 3))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2.50-2.50'; Warning 1292 Truncated incorrect DOUBLE value: '1.252.50' ours Warning 1292 Truncated incorrect DOUBLE value: '1.252.50'; Warning 1292 Truncated incorrect DOUBLE value: '2.50-2.50'
-warning	(concat_ws('-', truncate('é', 3), char_length(1)) or cast('10:11:12' as date))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '0-1'; Warning 4095 Delimiter ':' in position 2 in datetime value '10:11:12' at row 1 is deprecated. Prefer the standard '-'. ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 4095 Delimiter ':' in position 2 in datetime value '10:11:12' at row 1 is deprecated. Prefer the standard '-'.
-warning	(floor(ifnull('abc', 2.50)) and concat(replace('12', -3, 'x'), (10 = true)))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	(greatest(concat(10, time'10:20:30'), 0.1) and round(-3, 0))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '1010:20:30'
-warning	(greatest(floor(time'10:20:30'), cast('é' as date)) + (null % case when 'abc' then 10 else -3 end))	theirs Warning 1292 Incorrect date value: '102030' for column 'cast('\xc3\xa9' as date)' at row 1; Warning 1292 Incorrect datetime value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours Warning 1292 Incorrect datetime value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	(greatest(if(1.25, 7e0, true), cast(timestamp'2024-02-29 13:14:15' as date)) or lpad('2024-02-29', 5, '*'))	theirs Warning 1292 Incorrect date value: '7' for column 'cast(timestamp'2024-02-29 13:14:15' as date)' at row 1 ours Warning 1292 Incorrect datetime value: '7'
-warning	(if(cast('12' as char), upper('2024-02-29'), crc32(true)) + round(concat_ws('-', 1.25, 1), 2))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '1.25-1' ours Warning 1292 Truncated incorrect DOUBLE value: '1.25-1'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	(ifnull(cast(date'2024-02-29' as date), replace(1.25, 1, 'x')) + (replace('2024-02-29', 2.50, 'x') * cast(date'2024-01-31' as double)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	(makedate(2024, 268) + (nullif('é', 1.25) and (date'2024-02-29' + interval -23 month)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	(makedate(2024, 74) <=> ('é' - cast('ABC' as date)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Incorrect datetime value: 'ABC'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Incorrect datetime value: 'ABC' ours Warning 1292 Incorrect datetime value: 'ABC'
-warning	(null - lpad(truncate(-3, 4), 7, '*'))	theirs Warning 1292 Truncated incorrect DOUBLE value: '*****-3' ours 
-warning	(nullif(('12' <=> 1.25), makedate(2024, 97)) * ('é' and truncate(1.25, 1)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
-warning	(nullif(('abc' % date'2024-01-31'), 1) - 2.50)	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	(nullif((1.25 < null), 0) / (concat_ws('-', 1, 0) >= round(0.1, -2)))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '1-0'
-warning	(nullif(10, concat_ws('-', '12', 'abc')) <=> (case when 2.50 then null else date'2024-01-31' end - concat_ws('-', 'abc', true)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '12-abc'; Warning 1292 Truncated incorrect DOUBLE value: 'abc-1'; Warning 1292 Truncated incorrect DOUBLE value: 'abc-1' ours Warning 1292 Truncated incorrect DOUBLE value: '12-abc'
-warning	(nullif(cast('abc' as date), 1.25) = greatest((date'2024-02-29' + interval 7 month), '2024-02-29'))	theirs Warning 1292 Incorrect datetime value: 'abc'; Warning 1292 Incorrect datetime value: 'abc' ours Warning 1292 Incorrect datetime value: 'abc'
-warning	(repeat(lpad('abc', 8, '*'), 2) and concat(lpad('2024-02-29', 9, '*'), ifnull('é', null)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '*****abc*****abc' ours 
-warning	(replace(nullif('12', 0), case when 0.1 then '12' else 'é' end, 'x') / greatest(cast(null as char), nullif(1.25, true)))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'x' ours 
-warning	(reverse(nullif(2.50, 1)) < sec_to_time(replace(time'10:20:30', 'é', 'x')))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '10:20:30'
-warning	(reverse(sec_to_time('é')) % truncate(concat_ws('-', 1.25, 1), 0))	theirs Warning 1292 Truncated incorrect DECIMAL value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '000000.00:00:00'; Warning 1292 Truncated incorrect DOUBLE value: '1.25-1' ours Warning 1292 Truncated incorrect DECIMAL value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '1.25-1'; Warning 1292 Truncated incorrect DOUBLE value: '000000.00:00:00'
-warning	(sec_to_time(cast(time'10:20:30' as char)) >= cast('12' as char))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '10:20:30'
-warning	(sec_to_time(coalesce(date'2024-01-31', -3)) - true)	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '2024-01-31'
-warning	(sec_to_time(left(date'2024-01-31', 3)) % nullif(('abc' * 0), round(1.25, 2)))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1365 Division by 0
-warning	(substring(date'2024-01-31', 2) or replace(null, ceil(-3), 'x'))	theirs Warning 1292 Truncated incorrect DOUBLE value: '024-01-31' ours 
-warning	(trim(cast(' 12 ' as date)) <=> concat_ws('-', concat_ws('-', -3, -3), cast(10 as double)))	theirs Warning 1292 Incorrect datetime value: ' 12 '; Warning 1292 Incorrect datetime value: ' 12 ' ours Warning 1292 Incorrect datetime value: ' 12 '
-warning	(true - (repeat('é', 3) and makedate(2024, 346)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9\xc3\xa9\xc3\xa9' ours 
-value	(truncate((7e0 + 7e0), 4) + case when greatest(1, date'2024-01-31') then (date'2024-02-29' + interval -15 hour) else 10 end)	theirs '20240228090014' ours '2038'
-warning	(truncate((7e0 + 7e0), 4) + case when greatest(1, date'2024-01-31') then (date'2024-02-29' + interval -15 hour) else 10 end)	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-01-31'' at row 1 ours Warning 1292 Incorrect datetime value: '1'; Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-28 09:00:00'
-warning	(truncate(if(1, time'10:20:30', 'é'), 4) = (replace(time'10:20:30', time'10:20:30', 'x') < truncate(date'2024-01-31', 3)))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'x' ours Warning 1292 Truncated incorrect DOUBLE value: '10:20:30'; Warning 1292 Truncated incorrect DOUBLE value: 'x'
-warning	abs(ifnull('2024-02-29', ('2024-02-29' >= 2.50)))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	case when (('abc' or '12') < case when -3 then -3 else '2024-02-29' end) then 10 else cast((null % true) as char) end	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours 
-warning	case when (truncate(0, 1) >= '2024-02-29') then lpad(time'10:20:30', 6, '*') else ('é' or greatest(-3, 'abc')) end	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	case when 10 then nullif(('2024-02-29' % 2.50), reverse(date'2024-01-31')) else (0 / round('é', 2)) end	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '13-10-4202'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '13-10-4202'
-warning	case when cast('2024-02-29' as date) then hex(('abc' % null)) else nullif(10, substring('é', 2)) end	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours 
-warning	case when concat(makedate(2024, 60), (time'10:20:30' + 1.25)) then (cast('2024-02-29' as char) - '2024-02-29') else time'10:20:30' end	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29102031.25'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29102031.25'
-warning	case when concat_ws('-', concat(-3, true), 'é') then lpad(replace('abc', 0.1, 'x'), 5, '*') else replace(concat_ws('-', 'abc', 2.50), cast('ABC' as date), 'x') end	theirs Warning 1292 Incorrect datetime value: 'ABC'; Warning 1292 Truncated incorrect DOUBLE value: '-31-\xc3\xa9' ours Warning 1292 Truncated incorrect DOUBLE value: '-31-\xc3\xa9'
-warning	case when date'2024-01-31' then sec_to_time(lpad(7e0, 12, '*')) else truncate(repeat(0, 5), -1) end	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '***********7'
-value	case when floor(greatest(time'10:20:30', 'é')) then lpad(cast('2024-02-29' as date), 10, '*') else 10 end	theirs '2024-02-29' ours '10'
-warning	case when ifnull(if('2024-02-29', 'abc', 1), (1.25 = date'2024-01-31')) then sec_to_time(cast('abc' as double)) else cast(timestamp'2023-01-01 00:00:00.123456' as date) end	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	case when nullif(concat_ws('-', 0, 1), left(1, 5)) then nullif(bit_count(date'2024-01-31'), (-3 >= date'2024-01-31')) else if(concat_ws('-', null, date'2024-01-31'), sec_to_time(7e0), (null / 7e0)) end	theirs Warning 1292 Truncated incorrect DOUBLE value: '0-1'; Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'; Warning 1292 Truncated incorrect DOUBLE value: '0-1'
-warning	case when nullif(concat_ws('-', 1, 1), '2024-02-29') then (time'10:20:30' + (1 * 'abc')) else ifnull(7e0, (1.25 / date'2024-01-31')) end	theirs Warning 1292 Truncated incorrect DOUBLE value: '1-1'; Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '1-1'
-warning	case when replace('2024-02-29', case when date'2024-01-31' then 7e0 else time'10:20:30' end, 'x') then cast(substring('12', 0) as decimal(12,3)) else replace(ifnull('abc', 7e0), 7e0, 'x') end	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: ''; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	case when replace(truncate(0.1, 2), (null % 'é'), 'x') then makedate(2024, 83) else cast(sec_to_time(null) as decimal(12,3)) end	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
-warning	case when substring(replace('2024-02-29', 0, 'x'), 1) then (concat_ws('-', 0, null) % lpad(true, 7, '*')) else concat((date'2024-02-29' + interval -40 day), lpad('é', 7, '*')) end	theirs Warning 1292 Truncated incorrect DOUBLE value: '2x24-x2-29'; Warning 1292 Truncated incorrect DOUBLE value: '******1'; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DOUBLE value: '******1'; Warning 1365 Division by 0; Warning 1292 Truncated incorrect DOUBLE value: '2x24-x2-29'
-warning	cast((trim('2024-02-29') or -3) as char)	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours 
-warning	cast((trim('abc') and 2.50) as double)	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours 
-warning	cast((true >= case when 7e0 then date'2024-01-31' else 7e0 end) as char)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'
-warning	cast(cast(concat_ws('-', 0.1, 7e0) as char) as decimal(12,3))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '0.1-7'
-value	cast(cast(greatest(true, time'10:20:30') as decimal(12,3)) as char)	theirs '102030.000' ours '10.000'
-warning	cast(cast(greatest(true, time'10:20:30') as decimal(12,3)) as char)	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '10:20:30'
-warning	cast(coalesce(nullif('abc', 1), coalesce(0, 7e0)) as double)	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	cast(concat(coalesce(10, 2.50), 'é') as decimal(12,3))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '10.00\xc3\xa9'
-warning	cast(concat_ws('-', cast('10:11:12' as date), truncate('abc', 4)) as decimal(12,3))	theirs Warning 4095 Delimiter ':' in position 2 in datetime value '10:11:12' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours Warning 4095 Delimiter ':' in position 2 in datetime value '10:11:12' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DECIMAL value: '2010-11-12-0'
-warning	cast(concat_ws('-', greatest(0, date'2024-01-31'), null) as char)	theirs Warning 1292 Incorrect date value: '0' for column 'date'2024-01-31'' at row 1 ours Warning 1292 Incorrect datetime value: '0'
-warning	cast(concat_ws('-', lpad(2.50, 7, '*'), sec_to_time(7e0)) as decimal(12,3))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '***2.50-00:00:07.000000'
-warning	cast(concat_ws('-', truncate(2.50, -1), '12') as decimal(12,3))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '0-12'
-warning	cast(greatest(cast(date'1999-12-31' as date), (0 - date'2024-01-31')) as char)	theirs Warning 1292 Incorrect date value: '-20240131' for column 'cast(date'1999-12-31' as date)' at row 1 ours Warning 1292 Incorrect datetime value: '-20240131'
-warning	cast(greatest(makedate(2024, 247), if(-3, true, -3)) as char)	theirs Warning 1292 Incorrect date value: '1' for column 'makedate(2024, 247)' at row 1 ours Warning 1292 Incorrect datetime value: '1'
-warning	cast(hex(right('é', 1)) as decimal(12,3))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'C3A9'
-value	cast(if(1, cast(date'1999-12-31' as date), cast(7e0 as signed)) as decimal(12,3))	theirs '19991231.000' ours '1999.000'
-warning	cast(if(1, cast(date'1999-12-31' as date), cast(7e0 as signed)) as decimal(12,3))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '1999-12-31'
-value	cast(if(floor('abc'), greatest(null, 'abc'), (date'2024-02-29' + interval -24 day)) as double)	theirs '20240205' ours '2024'
-warning	cast(if(floor('abc'), greatest(null, 'abc'), (date'2024-02-29' + interval -24 day)) as double)	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-05'
-warning	cast(right(sec_to_time(-3), 5) as decimal(12,3))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '00:03'
-warning	cast(sec_to_time(concat(0.1, 'abc')) as char)	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '0.1abc'
-warning	cast(sec_to_time(concat_ws('-', time'10:20:30', null)) as double)	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '10:20:30'
-value	ceil(if(lpad('é', 8, '*'), 7e0, makedate(2024, 300)))	theirs '20241026' ours '2024'
-warning	ceil(if(lpad('é', 8, '*'), 7e0, makedate(2024, 300)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '*******\xc3\xa9' ours Warning 1292 Truncated incorrect DOUBLE value: '*******\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '2024-10-26'
-warning	ceil(sec_to_time(lpad('abc', 4, '*')))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '*abc'
-warning	ceil(sec_to_time(replace(-3, -3, 'x')))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'x'
-warning	char_length(cast(replace(true, 1, 'x') as decimal(12,3)))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'x'
-warning	coalesce(cast(' 12 ' as date), sec_to_time(coalesce('abc', 0)))	theirs Warning 1292 Incorrect datetime value: ' 12 '; Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Incorrect datetime value: ' 12 '; Warning 1292 Truncated incorrect DECIMAL value: 'abc'
-warning	coalesce(concat(cast('12' as double), round('2024-02-29', -1)), replace((date'2024-02-29' + interval 37 hour), cast('2024-02-29' as decimal(12,3)), 'x'))	theirs Warning 1292 Truncated incorrect DECIMAL value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	coalesce(greatest(round('abc', -1), makedate(2024, 168)), concat_ws('-', truncate('2024-02-29', 4), time'10:20:30'))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Incorrect date value: '0' for column 'makedate(2024, 168)' at row 1 ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Incorrect datetime value: '0'
-warning	coalesce(ifnull((10 >= 'é'), cast(7e0 as decimal(12,3))), replace(1, ('abc' * time'10:20:30'), 'x'))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-value	coalesce(sec_to_time(time'10:20:30'), (lpad(time'10:20:30', 9, '*') <=> (date'2024-02-29' + interval 0 month)))	theirs ! 1525 HY000 Incorrect DATE value: '*10:20:30' ours '28:20:30'
-warning	concat((cast('abc' as char) or truncate(0.1, 4)), 0)	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours 
-warning	concat(concat(reverse('12'), 1), greatest(case when '2024-02-29' then 7e0 else true end, (date'2024-02-29' + interval -37 month)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Incorrect date value: '7' for column '(date'2024-02-29' + interval -37 month)' at row 1 ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Incorrect datetime value: '7'
-warning	concat(concat(round(true, 0), 1), sec_to_time(coalesce('2024-02-29', date'2024-01-31')))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '2024-02-29'
-warning	concat(concat_ws('-', concat(null, true), sec_to_time(date'2024-01-31')), 1)	theirs Warning 1292 Truncated incorrect time value: '20240131' ours Warning 1292 Truncated incorrect time value: '2024-01-31'
-warning	concat(concat_ws('-', truncate(time'10:20:30', -1), null), ('abc' / cast('ABC' as date)))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Incorrect datetime value: 'ABC' ours Warning 1292 Incorrect datetime value: 'ABC'
-type	concat(lower(round(2.50)), lpad(nullif(null, date'2024-01-31'), 7, '*'))	theirs 253 0 255 40 31 ours 253 128 63 10 31
-warning	concat(lpad(null, 9, '*'), nullif(sec_to_time(0), cast(' 12 ' as date)))	theirs  ours Warning 1292 Incorrect datetime value: ' 12 '
-warning	concat(sec_to_time((date'2024-02-29' + interval -39 hour)), (date'2024-02-29' + interval -24 hour))	theirs Warning 1292 Truncated incorrect time value: '20240227090000' ours Warning 1292 Truncated incorrect time value: '2024-02-27 09:00:00'
-warning	concat(sec_to_time(concat_ws('-', '12', 'é')), cast(lpad(0.1, 2, '*') as double))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '12-\xc3\xa9'
-warning	concat(sec_to_time(greatest(null, 10)), cast('é' as date))	theirs  ours Warning 1292 Incorrect datetime value: '\xc3\xa9'
-warning	concat(true, greatest(makedate(2024, 216), concat(2.50, 2.50)))	theirs Warning 1292 Incorrect date value: '2.502.50' for column 'makedate(2024, 216)' at row 1 ours Warning 1292 Incorrect datetime value: '2.502.50'
-value	concat(truncate(greatest(date'2024-01-31', true), 3), '12')	theirs '2024013112' ours '202412'
-warning	concat(truncate(greatest(date'2024-01-31', true), 3), '12')	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-01-31'' at row 1 ours Warning 1292 Incorrect datetime value: '1'; Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'
-value	concat(truncate(lpad(-3, 12, '*'), -1), nullif(cast('1.9' as date), concat_ws('-', time'10:20:30', '2024-02-29')))	theirs ! 1525 HY000 Incorrect DATE value: '10:20:30-2024-02-29' ours NULL
-warning	concat_ws('-', (concat_ws('-', 10, 0) < if('é', 'abc', 0.1)), nullif(truncate('abc', -1), makedate(2024, 213)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	concat_ws('-', (greatest(date'2024-01-31', 0) = cast('abc' as date)), round(right(0, 1), 2))	theirs Warning 1292 Incorrect date value: '0' for column 'date'2024-01-31'' at row 1; Warning 1292 Incorrect datetime value: 'abc' ours Warning 1292 Incorrect datetime value: '0'; Warning 1292 Incorrect datetime value: 'abc'
-warning	concat_ws('-', (ifnull(time'10:20:30', 1.25) - round(time'10:20:30', 1)), if(replace(date'2024-01-31', 'é', 'x'), makedate(2024, 7), sec_to_time(1)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31' ours Warning 1292 Truncated incorrect DOUBLE value: '10:20:30'; Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'
-type	concat_ws('-', case when 1.25 then lpad(null, 8, '*') else 1 end, sec_to_time(true))	theirs 253 0 255 76 31 ours 253 129 63 19 31
-value	concat_ws('-', cast(case when -3 then date'2024-01-31' else true end as decimal(12,3)), null)	theirs '20240131.000' ours '2024.000'
-warning	concat_ws('-', cast(case when -3 then date'2024-01-31' else true end as decimal(12,3)), null)	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '2024-01-31'
-warning	concat_ws('-', if(concat_ws('-', 10, 10), concat(0, '2024-02-29'), 7e0), cast(concat(-3, 'é') as decimal(12,3)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '10-10' ours Warning 1292 Truncated incorrect DOUBLE value: '10-10'; Warning 1292 Truncated incorrect DECIMAL value: '-3\xc3\xa9'
-warning	concat_ws('-', round(greatest('abc', 7e0), 3), 'é')	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	concat_ws('-', trim(null), ('abc' = nullif(true, '2024-02-29')))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	concat_ws('-', truncate(concat_ws('-', 'é', true), 1), (lpad(7e0, 9, '*') and lpad('é', 11, '*')))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9-1'; Warning 1292 Truncated incorrect DOUBLE value: '********7' ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9-1'
-warning	concat_ws('-', truncate(greatest(true, '2024-02-29'), 4), substring(cast(2.50 as decimal(12,3)), 0))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-value	crc32((case when 'é' then date'2024-01-31' else 10 end / (date'2024-02-29' + interval 21 day)))	theirs '1789671056' ours '285971549'
-warning	crc32(substring(('é' or true), 5))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
-value	floor(if(upper(2.50), (date'2024-02-29' + interval 28 day), if(1.25, '2024-02-29', 10)))	theirs '20240328' ours '2024'
-warning	floor(if(upper(2.50), (date'2024-02-29' + interval 28 day), if(1.25, '2024-02-29', 10)))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-03-28'
-warning	greatest((ifnull('é', 'abc') = cast(1 as decimal(12,3))), upper(cast(0 as decimal(12,3))))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	greatest((replace(null, '12', 'x') / if(1.25, 'é', 'é')), lpad(true, 8, '*'))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
-warning	greatest(0.1, cast('' as date))	theirs Warning 1292 Incorrect date value: '0.1' for column 'cast('' as date)' at row 1; Warning 1292 Incorrect datetime value: '' ours Warning 1292 Incorrect datetime value: ''
-warning	greatest(10, makedate(2024, 192))	theirs Warning 1292 Incorrect date value: '10' for column 'makedate(2024, 192)' at row 1 ours Warning 1292 Incorrect datetime value: '10'
-warning	greatest(bit_count((0 % 2.50)), makedate(2024, 112))	theirs Warning 1292 Incorrect date value: '0' for column 'makedate(2024, 112)' at row 1 ours Warning 1292 Incorrect datetime value: '0'
-warning	greatest(case when concat_ws('-', 1, 10) then round('é', 3) else if('12', 1, 0) end, cast(cast('1.9' as date) as decimal(12,3)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '1-10'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Incorrect datetime value: '1.9' ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '1-10'; Warning 1292 Incorrect datetime value: '1.9'
-warning	greatest(cast('10:11:12' as date), concat_ws('-', (1 + 2.50), (-3 - date'2024-01-31')))	theirs Warning 4095 Delimiter ':' in position 2 in datetime value '10:11:12' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Incorrect date value: '3.50--20240134' for column 'cast('10:11:12' as date)' at row 1 ours Warning 4095 Delimiter ':' in position 2 in datetime value '10:11:12' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Incorrect datetime value: '3.50--20240134'
-warning	greatest(date'2024-01-31', cast(1 as char))	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-01-31'' at row 1 ours Warning 1292 Incorrect datetime value: '1'
-warning	greatest(makedate(2024, 162), (concat_ws('-', '12', true) / truncate(-3, 3)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '12-1'; Warning 1292 Incorrect date value: '-4' for column 'makedate(2024, 162)' at row 1 ours Warning 1292 Truncated incorrect DOUBLE value: '12-1'; Warning 1292 Incorrect datetime value: '-4'
-warning	greatest(makedate(2024, 180), 0.1)	theirs Warning 1292 Incorrect date value: '0.1' for column 'makedate(2024, 180)' at row 1 ours Warning 1292 Incorrect datetime value: '0.1'
-warning	greatest(makedate(2024, 50), char_length(round(time'10:20:30', 0)))	theirs Warning 1292 Incorrect date value: '6' for column 'makedate(2024, 50)' at row 1 ours Warning 1292 Incorrect datetime value: '6'
-warning	greatest(repeat(cast('ABC' as date), 4), cast(hex(10) as double))	theirs Warning 1292 Incorrect datetime value: 'ABC' ours Warning 1292 Incorrect datetime value: 'ABC'; Warning 1292 Truncated incorrect DOUBLE value: 'A'
-warning	greatest(replace((0.1 >= 0.1), 'abc', 'x'), cast('é' as date))	theirs Warning 1292 Incorrect date value: '1' for column 'cast('\xc3\xa9' as date)' at row 1; Warning 1292 Incorrect datetime value: '\xc3\xa9' ours Warning 1292 Incorrect datetime value: '\xc3\xa9'
-warning	greatest(reverse('abc'), greatest(makedate(2024, 206), greatest(7e0, '2024-02-29')))	theirs Warning 1292 Incorrect date value: '7' for column 'makedate(2024, 206)' at row 1 ours Warning 1292 Incorrect datetime value: '7'
-warning	greatest(reverse(('2024-02-29' + null)), round(cast('1.9' as date), 2))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Incorrect datetime value: '1.9'
-warning	greatest(round(-3, 1), (date'2024-02-29' + interval -22 month))	theirs Warning 1292 Incorrect date value: '-3' for column '(date'2024-02-29' + interval -22 month)' at row 1 ours Warning 1292 Incorrect datetime value: '-3'
-warning	greatest(round(nullif('12', 0), -2), greatest(makedate(2024, 17), true))	theirs Warning 1292 Incorrect date value: '1' for column 'makedate(2024, 17)' at row 1 ours Warning 1292 Incorrect datetime value: '1'
-value	greatest(round(replace(-3, 'é', 'x'), -1), cast(case when date'2024-01-31' then 'é' else 1.25 end as decimal(12,3)))	theirs '0' ours '-0'
-type	greatest(trim(ifnull('é', 0)), concat(7e0, nullif(null, 1.25)))	theirs 253 0 255 88 31 ours 253 128 63 8 31
-warning	hex(case when greatest(0, time'10:20:30') then cast(1 as char) else concat_ws('-', 0.1, 'abc') end)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '10:20:30'
-warning	if(((null + 'abc') / date'2024-01-31'), round(makedate(2024, 285), 4), (ifnull(0, 2.50) % (2.50 / null)))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours 
-warning	if((char_length(date'2024-01-31') <=> greatest(date'2024-01-31', 1)), cast(7e0 as signed), (0 + nullif('12', 0)))	theirs Warning 1292 Incorrect date value: '1' for column 'date'2024-01-31'' at row 1 ours Warning 1292 Incorrect datetime value: '1'; Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'
-warning	if((left(null, 1) and cast('é' as decimal(12,3))), lpad(sec_to_time(date'2024-01-31'), 6, '*'), lpad(-3, 12, '*'))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '\xc3\xa9'
-warning	if(1.25, coalesce(cast('abc' as char), time'10:20:30'), replace(time'10:20:30', cast('12abc' as date), 'x'))	theirs Warning 1292 Incorrect datetime value: '12abc' ours 
-warning	if(case when coalesce(time'10:20:30', '12') then date'2024-01-31' else '12' end, concat_ws('-', if('2024-02-29', 0.1, '2024-02-29'), substring(1, 3)), date'2024-01-31')	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '10:20:30'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'
-warning	if(cast(date'2024-01-31' as char), (sec_to_time(true) * cast('12abc' as date)), cast(' 12 ' as date))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'; Warning 1292 Incorrect datetime value: '12abc' ours Warning 1292 Incorrect datetime value: '12abc'; Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'
-warning	if(cast(lpad(7e0, 4, '*') as char), ifnull(concat_ws('-', null, -3), if('abc', true, time'10:20:30')), greatest(date'2024-01-31', case when null then '12' else 'abc' end))	theirs Warning 1292 Truncated incorrect DOUBLE value: '***7'; Warning 1292 Incorrect date value: 'abc' for column 'date'2024-01-31'' at row 1 ours Warning 1292 Incorrect datetime value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '***7'
-warning	if(concat(concat_ws('-', 2.50, time'10:20:30'), concat_ws('-', true, 1.25)), sec_to_time(lpad(7e0, 7, '*')), time'10:20:30')	theirs Warning 1292 Truncated incorrect DOUBLE value: '2.50-10:20:301-1.25'; Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '******7'; Warning 1292 Truncated incorrect DOUBLE value: '2.50-10:20:301-1.25'
-warning	if(greatest('2024-02-29', (date'2024-02-29' + interval -25 hour)), (date'2024-02-29' + interval -4 hour), if(concat('é', '12'), (time'10:20:30' and 1), 10))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	if(greatest(hex(0), (date'2024-02-29' + interval 17 hour)), (sec_to_time(7e0) <=> '12'), crc32(cast(timestamp'2023-01-01 00:00:00.123456' as date)))	theirs Warning 1292 Incorrect datetime value: '0' for column '(date'2024-02-29' + interval 17 hour)' at row 1 ours Warning 1292 Incorrect datetime value: '0'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29 17:00:00'
-warning	if(sec_to_time(reverse('abc')), greatest(concat('abc', -3), date'2024-01-31'), cast('' as date))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1; Warning 1292 Incorrect datetime value: '' ours Warning 1292 Truncated incorrect DECIMAL value: 'cba'; Warning 1292 Incorrect datetime value: ''
-warning	ifnull((round('12') <=> ('é' or 1)), (coalesce(2.50, time'10:20:30') or right(0.1, 0)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
-warning	ifnull(2.50, (concat_ws('-', date'2024-01-31', 1) = cast('abc' as date)))	theirs Warning 4095 Delimiter '-' in position 10 in datetime value '2024-01-31-1' at row 1 is deprecated. Prefer the standard ' '. ours 
-warning	ifnull(greatest(bit_count('2024-02-29'), (date'2024-02-29' + interval -19 month)), cast(10 as char))	theirs Warning 1292 Truncated incorrect INTEGER value: '2024-02-29'; Warning 1292 Incorrect date value: '7' for column '(date'2024-02-29' + interval -19 month)' at row 1 ours Warning 1292 Truncated incorrect INTEGER value: '2024-02-29'; Warning 1292 Incorrect datetime value: '7'
-value	ifnull(replace(if(2.50, '2024-02-29', '2024-02-29'), '12', 'x'), (makedate(2024, 44) <=> cast(10 as char)))	theirs ! 1525 HY000 Incorrect DATE value: '10' ours '2024-02-29'
-warning	ifnull(sec_to_time(coalesce('é', '2024-02-29')), (date'2024-02-29' + interval 4 month))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '\xc3\xa9'
-warning	ifnull(sec_to_time(greatest(true, 'abc')), truncate(bit_count('12'), -2))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'abc'
-warning	left(floor(greatest('abc', 'é')), 0)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	left(truncate(greatest('abc', 'é'), 4), 0)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	length(replace(sign('abc'), cast('abc' as date), 'x'))	theirs Warning 1292 Incorrect datetime value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Incorrect datetime value: 'abc'
-warning	length(truncate(ifnull('é', '2024-02-29'), -2))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	lower(length(('é' and 1)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
-warning	lower(replace(truncate('2024-02-29', 1), truncate('é', -1), 'x'))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	lpad(cast(lpad(-3, 12, '*') as decimal(12,3)), 6, '*')	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '**********-3'
-warning	lpad(sec_to_time(greatest('abc', 1)), 3, '*')	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'abc'
-warning	nullif(((10 and 2.50) + if(-3, '2024-02-29', 7e0)), coalesce((10 or 0), cast(time'10:20:30' as char)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-value	nullif((case when time'10:20:30' then date'2024-01-31' else '12' end - repeat(2.50, 4)), lpad(ceil('é'), 6, '*'))	theirs '20240128.498' ours '2021.498'
-warning	nullif((case when time'10:20:30' then date'2024-01-31' else '12' end - repeat(2.50, 4)), lpad(ceil('é'), 6, '*'))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2.502.502.502.50'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '*****0'; Warning 1292 Truncated incorrect DOUBLE value: '2.502.502.502.50' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'; Warning 1292 Truncated incorrect DOUBLE value: '2.502.502.502.50'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '*****0'
-warning	nullif((cast(0 as double) + ifnull('é', 7e0)), truncate(true, 0))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-type	nullif((date'2024-02-29' + interval 0 month), abs(cast('10:11:12' as date)))	theirs 253 0 8 10 31 ours 10 128 63 10 0
-type	nullif((date'2024-02-29' + interval 1 month), time'10:20:30')	theirs 253 0 8 10 31 ours 10 128 63 10 0
-type	nullif((date'2024-02-29' + interval 31 month), ((7e0 - 1) < makedate(2024, 127)))	theirs 253 0 8 10 31 ours 10 128 63 10 0
-warning	nullif((truncate('2024-02-29', -1) - (7e0 <=> 'abc')), hex(round('12', -2)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	nullif(1, case when ifnull('é', 'é') then coalesce(time'10:20:30', 0) else left(1.25, 3) end)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-value	nullif(cast('' as date), concat_ws('-', right(0.1, 3), (0.1 % true)))	theirs ! 1525 HY000 Incorrect DATE value: '0.1-0.1' ours NULL
-type	nullif(cast('12' as date), '2024-02-29')	theirs 253 0 8 10 31 ours 10 128 63 10 0
-warning	nullif(cast('12' as date), '2024-02-29')	theirs Warning 1292 Incorrect datetime value: '12'; Warning 1292 Incorrect datetime value: '12' ours Warning 1292 Incorrect datetime value: '12'
-warning	nullif(concat_ws('-', cast('-3e2' as date), replace(-3, 'abc', 'x')), (if(1, 0, '12') >= concat(2.50, 'é')))	theirs Warning 1292 Incorrect datetime value: '-3e2'; Warning 1292 Incorrect datetime value: '-3e2' ours Warning 1292 Incorrect datetime value: '-3e2'
-type	nullif(date'2024-01-31', cast(cast(timestamp'2024-02-29 13:14:15' as date) as decimal(12,3)))	theirs 253 0 8 10 31 ours 10 128 63 10 0
-warning	nullif(left('abc', 1), (hex(10) or replace(null, '12', 'x')))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'a'; Warning 1292 Truncated incorrect DOUBLE value: 'A' ours Warning 1292 Truncated incorrect DOUBLE value: 'A'
-type	nullif(makedate(2024, 104), cast((date'2024-02-29' + interval -2 month) as decimal(12,3)))	theirs 253 0 8 10 31 ours 10 128 63 10 0
-type	nullif(makedate(2024, 129), 7e0)	theirs 253 0 8 10 31 ours 10 128 63 10 0
-type	nullif(makedate(2024, 210), cast('-3e2' as date))	theirs 253 0 8 10 31 ours 10 128 63 10 0
-type	nullif(makedate(2024, 93), ceil(cast(time'10:20:30' as decimal(12,3))))	theirs 253 0 8 10 31 ours 10 128 63 10 0
-warning	nullif(nullif(coalesce(true, 10), concat_ws('-', 1, 1)), case when 'abc' then lower('12') else cast('' as date) end)	theirs Warning 1292 Truncated incorrect DOUBLE value: '1-1' ours Warning 1292 Truncated incorrect DOUBLE value: '1-1'; Warning 1292 Incorrect datetime value: ''; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	nullif(repeat(reverse(2.50), 3), ceil(null))	theirs Warning 1292 Truncated incorrect DOUBLE value: '05.205.205.2' ours 
-warning	nullif(replace(upper(1), (1 >= true), 'x'), length(cast(' 12 ' as date)))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'x'; Warning 1292 Incorrect datetime value: ' 12 ' ours Warning 1292 Incorrect datetime value: ' 12 '
-warning	nullif(round(concat('abc', true), -2), (true / lpad(1, 2, '*')))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc1'; Warning 1292 Truncated incorrect DOUBLE value: '*1'; Warning 1365 Division by 0; Warning 1292 Truncated incorrect DOUBLE value: 'abc1' ours Warning 1292 Truncated incorrect DOUBLE value: 'abc1'; Warning 1292 Truncated incorrect DOUBLE value: '*1'; Warning 1365 Division by 0
-type	nullif(sec_to_time(1), sec_to_time(replace(1.25, '2024-02-29', 'x')))	theirs 253 0 8 10 31 ours 11 128 63 10 0
-type	nullif(sec_to_time(bit_count(2.50)), trim(crc32(7e0)))	theirs 253 0 8 10 31 ours 11 128 63 10 0
-type	nullif(sec_to_time(concat_ws('-', 0.1, date'2024-01-31')), cast('é' as date))	theirs 253 0 8 17 31 ours 11 128 63 17 6
-warning	nullif(sec_to_time(concat_ws('-', 0.1, date'2024-01-31')), cast('é' as date))	theirs Warning 1292 Incorrect datetime value: '\xc3\xa9' ours Warning 1292 Truncated incorrect DECIMAL value: '0.1-2024-01-31'; Warning 1292 Incorrect datetime value: '\xc3\xa9'
-warning	nullif(substring(concat_ws('-', true, 0.1), 1), round(cast('' as date), -2))	theirs Warning 1292 Truncated incorrect DOUBLE value: '1-0.1'; Warning 1292 Incorrect datetime value: '' ours Warning 1292 Incorrect datetime value: ''
-warning	replace(cast('abc' as date), cast('ABC' as date), 'x')	theirs Warning 1292 Incorrect datetime value: 'ABC'; Warning 1292 Incorrect datetime value: 'abc' ours Warning 1292 Incorrect datetime value: 'abc'; Warning 1292 Incorrect datetime value: 'ABC'
-warning	replace(concat(0, concat(0.1, 1)), sec_to_time(lpad(10, 7, '*')), 'x')	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '*****10'
-warning	replace(concat_ws('-', cast(10 as char), lpad('é', 10, '*')), sign(ifnull('abc', 7e0)), 'x')	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	replace(concat_ws('-', replace(-3, 'é', 'x'), lpad(-3, 5, '*')), greatest(makedate(2024, 19), replace('abc', 1, 'x')), 'x')	theirs Warning 1292 Incorrect date value: 'abc' for column 'makedate(2024, 19)' at row 1 ours Warning 1292 Incorrect datetime value: 'abc'
-warning	replace(lower(sec_to_time('abc')), cast('10:11:12' as date), 'x')	theirs Warning 4095 Delimiter ':' in position 2 in datetime value '10:11:12' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Truncated incorrect DECIMAL value: 'abc' ours Warning 1292 Truncated incorrect DECIMAL value: 'abc'; Warning 4095 Delimiter ':' in position 2 in datetime value '10:11:12' at row 1 is deprecated. Prefer the standard '-'.
-warning	replace(round('é'), (replace(date'2024-01-31', 1, 'x') + truncate(2.50, 1)), 'x')	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-0x-3x'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '2024-0x-3x'
-warning	replace(round(('é' or date'2024-01-31')), reverse(upper(2.50)), 'x')	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
-value	replace(round(greatest(time'10:20:30', 'abc'), -2), replace(repeat(time'10:20:30', 3), nullif(7e0, -3), 'x'), 'x')	theirs '102000' ours '0'
-warning	replace(sec_to_time(replace('2024-02-29', time'10:20:30', 'x')), greatest(case when 0 then 1 else 0.1 end, round(date'2024-01-31', 3)), 'x')	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '2024-02-29'
-warning	reverse((concat_ws('-', 1, 1.25) / lpad(null, 5, '*')))	theirs Warning 1292 Truncated incorrect DOUBLE value: '1-1.25' ours 
-warning	reverse(truncate(ifnull(date'2024-01-31', '12'), 0))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-01-31'
-warning	right(case when greatest(0, 'abc') then case when date'2024-01-31' then date'2024-01-31' else time'10:20:30' end else lpad(-3, 10, '*') end, 5)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	round((cast('ABC' as date) <=> cast(' 12 ' as date)))	theirs Warning 1292 Incorrect datetime value: 'ABC'; Warning 1292 Incorrect datetime value: 'ABC'; Warning 1292 Incorrect datetime value: ' 12 ' ours Warning 1292 Incorrect datetime value: 'ABC'; Warning 1292 Incorrect datetime value: ' 12 '
-warning	round((concat(2.50, 7e0) - sec_to_time(date'2024-01-31')), -1)	theirs Warning 1292 Truncated incorrect time value: '20240131' ours Warning 1292 Truncated incorrect time value: '2024-01-31'
-warning	round((round('12', -2) or cast('2024-02-29' as char)))	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours 
-warning	round(cast(trim('abc') as decimal(12,3)), 3)	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'abc'
-type	round(ceil(ifnull(true, 1.25)), -1)	theirs 8 129 63 21 0 ours 246 128 63 21 0
-warning	round(coalesce(right(time'10:20:30', 5), trim(0.1)), 3)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '20:30'
-warning	round(concat(greatest(2.50, 1.25), ('abc' and true)), -1)	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours 
-warning	round(greatest(lpad(1, 7, '*'), '2024-02-29'), 4)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	round(greatest(replace('é', date'2024-01-31', 'x'), ifnull('2024-02-29', time'10:20:30')), 4)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	round(replace((date'2024-02-29' + interval -16 hour), ('abc' and 1), 'x'), -2)	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '2x24-x2-28 x8:xx:xx' ours Warning 1292 Truncated incorrect DOUBLE value: '2x24-x2-28 x8:xx:xx'
-warning	round(sec_to_time((date'2024-02-29' + interval -9 day)), 1)	theirs Warning 1292 Truncated incorrect time value: '20240220' ours Warning 1292 Truncated incorrect time value: '2024-02-20'
-warning	round(sec_to_time((null % '2024-02-29')), 0)	theirs Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours 
-warning	round(sec_to_time(lpad('12', 8, '*')), 1)	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '******12'
-value	round(truncate(case when 0 then 0.1 else 10 end, 4), 4)	theirs '10.0' ours '10'
-warning	sec_to_time((date'2024-02-29' + interval -21 hour))	theirs Warning 1292 Truncated incorrect time value: '20240228030000' ours Warning 1292 Truncated incorrect time value: '2024-02-28 03:00:00'
-warning	sec_to_time((date'2024-02-29' + interval -36 month))	theirs Warning 1292 Truncated incorrect time value: '20210228' ours Warning 1292 Truncated incorrect time value: '2021-02-28'
-warning	sec_to_time((date'2024-02-29' + interval 34 hour))	theirs Warning 1292 Truncated incorrect time value: '20240301100000' ours Warning 1292 Truncated incorrect time value: '2024-03-01 10:00:00'
-warning	sec_to_time(cast('10:11:12' as date))	theirs Warning 4095 Delimiter ':' in position 2 in datetime value '10:11:12' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Truncated incorrect time value: '20101112' ours Warning 4095 Delimiter ':' in position 2 in datetime value '10:11:12' at row 1 is deprecated. Prefer the standard '-'.; Warning 1292 Truncated incorrect time value: '2010-11-12'
-warning	sec_to_time(cast(lpad(1.25, 8, '*') as char))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '****1.25'
-warning	sec_to_time(coalesce(concat('abc', '2024-02-29'), ifnull(date'2024-01-31', 10)))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'abc2024-02-29'
-warning	sec_to_time(concat(cast(1 as char), makedate(2024, 17)))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '12024-01-17'
-warning	sec_to_time(concat(concat(1, 1.25), 0.1))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '11.250.1'
-warning	sec_to_time(concat(greatest(2.50, 7e0), cast('abc' as char)))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '7abc'
-warning	sec_to_time(concat_ws('-', '12', lpad(-3, 6, '*')))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '12-****-3'
-warning	sec_to_time(concat_ws('-', cast(2.50 as decimal(12,3)), makedate(2024, 166)))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '2.500-2024-06-14'
-warning	sec_to_time(concat_ws('-', coalesce(7e0, '12'), if(-3, 2.50, date'2024-01-31')))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '7-2.50'
-warning	sec_to_time(concat_ws('-', if(0, -3, '12'), concat_ws('-', '12', 7e0)))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '12-12-7'
-warning	sec_to_time(concat_ws('-', replace(-3, 'abc', 'x'), char_length('abc')))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '-3-3'
-warning	sec_to_time(concat_ws('-', round(date'2024-01-31'), ('abc' < '2024-02-29')))	theirs Warning 1292 Truncated incorrect time value: '20240131' ours Warning 1292 Truncated incorrect DECIMAL value: '20240131-0'; Warning 1292 Truncated incorrect time value: '20240131-0'
-warning	sec_to_time(date'2024-01-31')	theirs Warning 1292 Truncated incorrect time value: '20240131' ours Warning 1292 Truncated incorrect time value: '2024-01-31'
-value	sec_to_time(if(date'2024-01-31', nullif(date'2024-01-31', 1), (0.1 or -3)))	theirs '838:59:59.000000' ours '00:33:44.000000'
-warning	sec_to_time(if(date'2024-01-31', nullif(date'2024-01-31', 1), (0.1 or -3)))	theirs Warning 1292 Truncated incorrect time value: '20240131' ours Warning 1292 Truncated incorrect DECIMAL value: '2024-01-31'
-warning	sec_to_time(ifnull(if(2.50, 'é', -3), cast(true as char)))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '\xc3\xa9'
-warning	sec_to_time(ifnull(lower(date'2024-01-31'), 10))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '2024-01-31'
-warning	sec_to_time(lpad(('12' and 'é'), 6, '*'))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '*****0'
-warning	sec_to_time(lpad(case when date'2024-01-31' then 10 else 0 end, 10, '*'))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '********10'
-warning	sec_to_time(lpad(cast(true as char), 6, '*'))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '*****1'
-warning	sec_to_time(lpad(char_length(true), 5, '*'))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '****1'
-warning	sec_to_time(lpad(sec_to_time(0.1), 8, '*'))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '00:00:00'
-warning	sec_to_time(makedate(2024, 179))	theirs Warning 1292 Truncated incorrect time value: '20240627' ours Warning 1292 Truncated incorrect time value: '2024-06-27'
-warning	sec_to_time(makedate(2024, 248))	theirs Warning 1292 Truncated incorrect time value: '20240904' ours Warning 1292 Truncated incorrect time value: '2024-09-04'
-warning	sec_to_time(makedate(2024, 334))	theirs Warning 1292 Truncated incorrect time value: '20241129' ours Warning 1292 Truncated incorrect time value: '2024-11-29'
-warning	sec_to_time(makedate(2024, 351))	theirs Warning 1292 Truncated incorrect time value: '20241216' ours Warning 1292 Truncated incorrect time value: '2024-12-16'
-warning	sec_to_time(makedate(2024, 356))	theirs Warning 1292 Truncated incorrect time value: '20241221' ours Warning 1292 Truncated incorrect time value: '2024-12-21'
-warning	sec_to_time(makedate(2024, 357))	theirs Warning 1292 Truncated incorrect time value: '20241222' ours Warning 1292 Truncated incorrect time value: '2024-12-22'
-warning	sec_to_time(replace(lpad(time'10:20:30', 6, '*'), sec_to_time(10), 'x'))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '10:20:'
-warning	sec_to_time(reverse(time'10:20:30'))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '03:02:01'
-warning	sec_to_time(right(ifnull('abc', 0.1), 1))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: 'c'
-warning	sec_to_time(substring((date'2024-02-29' + interval -40 hour), 1))	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '2024-02-27 08:00:00'
-warning	substring((concat('abc', 7e0) and truncate(null, 1)), 2)	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc7' ours 
-value	substring(round(greatest(7e0, time'10:20:30'), 0), 2)	theirs '02030' ours ''
-warning	substring(sec_to_time(makedate(2024, 209)), 1)	theirs Warning 1292 Truncated incorrect time value: '20240727' ours Warning 1292 Truncated incorrect time value: '2024-07-27'
-warning	substring(truncate(ifnull('2024-02-29', null), 1), 3)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	trim((concat('abc', time'10:20:30') / (date'2024-01-31' and 'abc')))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc10:20:30'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DOUBLE value: 'abc10:20:30'; Warning 1365 Division by 0
-warning	trim(nullif(cast('-3e2' as date), true))	theirs Warning 1292 Incorrect datetime value: '-3e2'; Warning 1292 Incorrect datetime value: '-3e2' ours Warning 1292 Incorrect datetime value: '-3e2'
-warning	truncate((0.1 and 'abc'), 4)	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours 
-warning	truncate((coalesce('abc', 'é') / time'10:20:30'), 0)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-warning	truncate((round('12', 2) % greatest('12', 'é')), 1)	theirs Warning 1365 Division by 0 ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1365 Division by 0
-warning	truncate(cast(lpad(-3, 10, '*') as decimal(12,3)), 2)	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '********-3'
-warning	truncate(coalesce('é', coalesce(-3, 0)), 2)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-value	truncate(coalesce(makedate(2024, 43), time'10:20:30'), -2)	theirs '20240200' ours '20240212000000'
-warning	truncate(coalesce(null, 'abc'), 0)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'
-value	truncate(greatest((date'2024-02-29' + interval -34 day), greatest('é', 'abc')), -1)	theirs '20240120' ours '2020'
-warning	truncate(greatest((date'2024-02-29' + interval -34 day), greatest('é', 'abc')), -1)	theirs Warning 1292 Incorrect date value: '\xc3\xa9' for column '(date'2024-02-29' + interval -34 day)' at row 1 ours Warning 1292 Incorrect datetime value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: '2024-01-26'
-value	truncate(greatest(0.1, sec_to_time(1.25)), 0)	theirs '1' ours '0'
-warning	truncate(greatest(0.1, sec_to_time(1.25)), 0)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '00:00:01.25'
-warning	truncate(greatest(10, lower('é')), 2)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-value	truncate(greatest(hex(1.25), cast('2024-02-29' as date)), 2)	theirs '20240229' ours '2024'
-warning	truncate(greatest(hex(1.25), cast('2024-02-29' as date)), 2)	theirs Warning 1292 Incorrect date value: '1' for column 'cast('2024-02-29' as date)' at row 1 ours Warning 1292 Incorrect datetime value: '1'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-warning	truncate(greatest(replace(10, 1, 'x'), -3), 4)	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: 'x0'
-warning	truncate(replace(('abc' - true), ('é' = true), 'x'), 1)	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'; Warning 1292 Truncated incorrect DOUBLE value: 'abc' ours Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9'
-warning	truncate(sec_to_time(concat(time'10:20:30', 7e0)), -2)	theirs  ours Warning 1292 Truncated incorrect DECIMAL value: '10:20:307'
-warning	truncate(truncate(('é' and date'2024-01-31'), 3), 2)	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
-warning	upper(sec_to_time(lpad(true, 6, '*')))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '*****1'
-type	-(-1)	theirs 246 129 63 2 0 ours 8 128 63 3 0
-type	-(-128)	theirs 246 129 63 4 0 ours 8 128 63 5 0
-type	-(cast(-7 as signed))	theirs 246 129 63 21 0 ours 8 128 63 21 0
-warning	bin(99999999999999999999.99)	theirs Warning 1292 Truncated incorrect DECIMAL value: '99999999999999999999.99' ours 
-warning	bin(cast('"a"' as json))	theirs Warning 1292 Truncated incorrect DECIMAL value: '"a"' ours 
-warning	bin(cast('[1,2]' as json))	theirs Warning 1292 Truncated incorrect DECIMAL value: '[1, 2]' ours 
-warning	bin(cast('ab' as binary))	theirs Warning 1292 Truncated incorrect DECIMAL value: 'ab' ours 
-warning	bin(cast('true' as json))	theirs Warning 1292 Truncated incorrect DECIMAL value: 'true' ours 
-warning	bin(cast('{"a":1}' as json))	theirs Warning 1292 Truncated incorrect DECIMAL value: '{"a": 1}' ours 
-warning	bit_count(cast('"a"' as json))	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	from_days(cast('"a"' as json))	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	inet_ntoa(-1)	theirs Warning 1411 Incorrect integer value: '-(1)' for function inet_ntoa ours Warning 1411 Incorrect integer value: '-1' for function inet_ntoa
-warning	inet_ntoa(-2.5)	theirs Warning 1411 Incorrect integer value: '-(2.5)' for function inet_ntoa ours Warning 1411 Incorrect integer value: '-2.5' for function inet_ntoa
-warning	inet_ntoa(-9223372036854775808)	theirs Warning 1411 Incorrect integer value: '-(9223372036854775808)' for function inet_ntoa ours Warning 1411 Incorrect integer value: '-9223372036854775808' for function inet_ntoa
-warning	inet_ntoa(cast('"a"' as json))	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-warning	inet_ntoa(time'-12:34:56')	theirs Warning 1411 Incorrect integer value: 'TIME'-12:34:56'' for function inet_ntoa ours Warning 1411 Incorrect integer value: '-12:34:56' for function inet_ntoa
-warning	inet_ntoa(timestamp'2023-01-01 00:00:00.123456')	theirs Warning 1411 Incorrect integer value: 'TIMESTAMP'2023-01-01 00:00:00.123456'' for function inet_ntoa ours Warning 1411 Incorrect integer value: '2023-01-01 00:00:00.123456' for function inet_ntoa
-warning	oct('abc')	theirs Warning 1292 Truncated incorrect DECIMAL value: 'abc' ours 
-warning	oct('é')	theirs Warning 1292 Truncated incorrect DECIMAL value: '\xc3\xa9' ours 
-warning	oct(99999999999999999999.99)	theirs Warning 1292 Truncated incorrect DECIMAL value: '99999999999999999999.99' ours 
-warning	oct(cast('[1,2]' as json))	theirs Warning 1292 Truncated incorrect DECIMAL value: '[1, 2]' ours 
-warning	oct(cast('ab' as binary))	theirs Warning 1292 Truncated incorrect DECIMAL value: 'ab' ours 
-warning	oct(cast('null' as json))	theirs Warning 1292 Truncated incorrect DECIMAL value: 'null' ours 
-warning	oct(cast('true' as json))	theirs Warning 1292 Truncated incorrect DECIMAL value: 'true' ours 
-warning	oct(cast('{"a":1}' as json))	theirs Warning 1292 Truncated incorrect DECIMAL value: '{"a": 1}' ours 
-type	quote(b'101')	theirs 253 0 255 16 31 ours 253 129 63 4 31
-type	quote(x'41')	theirs 253 0 255 16 31 ours 253 129 63 4 31
-warning	sec_to_time(1.7976931348623157e308)	theirs Warning 1292 Truncated incorrect DECIMAL value: '1.7976931348623157'; Warning 1292 Truncated incorrect time value: '99999999999999999999999999999999999999999999999999999999999999999' ours Warning 1292 Truncated incorrect time value: '1.7976931348623157e308'
-warning	sec_to_time(cast('"a"' as json))	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect DECIMAL value: 'a'
-warning	sec_to_time(date'1999-12-31')	theirs Warning 1292 Truncated incorrect time value: '19991231' ours Warning 1292 Truncated incorrect time value: '1999-12-31'
-warning	sec_to_time(date'2024-02-29')	theirs Warning 1292 Truncated incorrect time value: '20240229' ours Warning 1292 Truncated incorrect time value: '2024-02-29'
-warning	sec_to_time(time'838:59:59')	theirs Warning 1292 Truncated incorrect time value: '8385959' ours Warning 1292 Truncated incorrect time value: '838:59:59'
-warning	sec_to_time(timestamp'2024-02-29 13:14:15')	theirs Warning 1292 Truncated incorrect time value: '20240229131415' ours Warning 1292 Truncated incorrect time value: '2024-02-29 13:14:15'
-warning	~(cast('"a"' as json))	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 1292 Truncated incorrect INTEGER value: 'a'
-type	round(-0.000001, null)	theirs 246 128 63 3 0 ours 246 128 63 8 6
-type	round(-2.5, null)	theirs 246 128 63 3 0 ours 246 128 63 4 1
-type	round(0.0, null)	theirs 246 128 63 3 0 ours 246 128 63 3 1
-type	round(0.005, null)	theirs 246 128 63 3 0 ours 246 128 63 5 3
-type	round(1.10, null)	theirs 246 128 63 3 0 ours 246 128 63 5 2
-type	round(1.5, null)	theirs 246 128 63 3 0 ours 246 128 63 4 1
-type	round(99999999999999999999.99, null)	theirs 246 128 63 22 0 ours 246 128 63 24 2
-type	truncate(0.0, null)	theirs 246 128 63 2 0 ours 246 128 63 3 1
-type	truncate(0.005, null)	theirs 246 128 63 2 0 ours 246 128 63 5 3
-type	truncate(1.10, null)	theirs 246 128 63 2 0 ours 246 128 63 5 2
-type	truncate(1.5, null)	theirs 246 128 63 2 0 ours 246 128 63 4 1
-type	truncate(99999999999999999999.99, null)	theirs 246 128 63 21 0 ours 246 128 63 24 2
-value	find_in_set(x'00FF', 'X' collate utf8mb4_bin)	theirs '0' ours ! 3854 HY000 Cannot convert string '\\x00\\xFF' from binary to utf8mb4
-value	find_in_set('X' collate utf8mb4_bin, x'00FF')	theirs '0' ours ! 3854 HY000 Cannot convert string '\\x00\\xFF' from binary to utf8mb4
-type	nullif(x'00FF', 'héllo wörld')	theirs 253 160 63 2 0 ours 253 128 63 2 31
-type	nullif(x'00FF', 'aXbXc')	theirs 253 160 63 2 0 ours 253 128 63 2 31
-type	nullif(x'00FF', '')	theirs 253 160 63 2 0 ours 253 128 63 2 31
-type	nullif(x'00FF', _latin1 x'E961')	theirs 253 160 63 2 0 ours 253 128 63 2 31
-type	nullif(x'00FF', x'00FF')	theirs 253 160 63 2 0 ours 253 128 63 2 31
-type	nullif(x'00FF', 12345)	theirs 253 160 63 2 0 ours 253 128 63 2 31
-type	nullif(x'00FF', null)	theirs 253 160 63 2 0 ours 253 128 63 2 31
-type	nullif(x'00FF', '日本語')	theirs 253 160 63 2 0 ours 253 128 63 2 31
-type	nullif(x'00FF', 'l')	theirs 253 160 63 2 0 ours 253 128 63 2 31
-type	nullif(x'00FF', 'É')	theirs 253 160 63 2 0 ours 253 128 63 2 31
-type	nullif(x'00FF', _latin1'x' collate latin1_bin)	theirs 253 160 63 2 0 ours 253 0 47 2 31
-value	bigint unsigned <- cast('[1]' as json)	theirs ! 3156 22018 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours ! 3156 22018 Invalid JSON value for CAST to INTEGER from column c at row 1
-warning	date <- '2024-02-29 23:59:59.9999'	theirs  ours Note 1265 Data truncated for column 'c' at row 1
-value	decimal(5,2) <- cast('[1]' as json)	theirs ! 3156 22018 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1 ours ! 3156 22018 Invalid JSON value for CAST to DECIMAL from column c at row 1
-value	decimal(5,2) unsigned <- cast('[1]' as json)	theirs ! 3156 22018 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1 ours ! 3156 22018 Invalid JSON value for CAST to DECIMAL from column c at row 1
-value	double <- cast('[1]' as json)	theirs ! 3156 22018 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1 ours ! 3156 22018 Invalid JSON value for CAST to DOUBLE from column c at row 1
-value	int <- cast('[1]' as json)	theirs ! 3156 22018 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours ! 3156 22018 Invalid JSON value for CAST to INTEGER from column c at row 1
-warning	loose bigint unsigned <- cast('[1]' as json)	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1
-value	loose bit(4) <- -1234.5678	theirs '\x00' ours '\x0f'
-warning	loose date <- 1e40	theirs Warning 1264 Out of range value for column 'c' at row 1 ours Warning 1265 Data truncated for column 'c' at row 1
-warning	loose date <- time'10:11:12'	theirs Note 1265 Data truncated for column 'c' at row 1 ours 
-warning	loose date <- timestamp'2024-02-29 13:14:15.5'	theirs Note 1265 Data truncated for column 'c' at row 1 ours Note 1292 Incorrect date value: '2024-02-29 13:14:16' for column 'c' at row 1
-warning	loose datetime <- 1e40	theirs Warning 1264 Out of range value for column 'c' at row 1 ours Warning 1265 Data truncated for column 'c' at row 1
-warning	loose datetime(3) <- 1e40	theirs Warning 1264 Out of range value for column 'c' at row 1 ours Warning 1265 Data truncated for column 'c' at row 1
-warning	loose decimal(5,2) <- cast('[1]' as json)	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to DECIMAL from column c at row 1
-warning	loose decimal(5,2) unsigned <- cast('[1]' as json)	theirs Warning 3156 Invalid JSON value for CAST to DECIMAL from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to DECIMAL from column c at row 1
-warning	loose double <- cast('[1]' as json)	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1
-warning	loose float <- cast('[1]' as json)	theirs Warning 3156 Invalid JSON value for CAST to DOUBLE from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to DOUBLE from column c at row 1
-warning	loose int <- cast('[1]' as json)	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1
-warning	loose time <- ' 7 '	theirs Warning 4096 Delimiter ' ' in position 0 in datetime value ' 7 ' at row 1 is superfluous and is deprecated. Please remove. ours 
-warning	loose time <- '2024-02-29 23:59:59.9999'	theirs Note 1265 Data truncated for column 'c' at row 1 ours 
-warning	loose time <- 'a,c'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: 'a,c' for column 'c' at row 1
-warning	loose time <- 'abc  '	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: 'abc  ' for column 'c' at row 1
-warning	loose time <- 'abc'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: 'abc' for column 'c' at row 1
-warning	loose time <- 'garbage'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: 'garbage' for column 'c' at row 1
-warning	loose time <- '日本'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-warning	loose time <- 18446744073709551615	theirs Warning 1264 Out of range value for column 'c' at row 1 ours 
-warning	loose time <- 1e40	theirs Warning 1264 Out of range value for column 'c' at row 1 ours 
-warning	loose time <- 70	theirs Warning 1264 Out of range value for column 'c' at row 1 ours Warning 1265 Data truncated for column 'c' at row 1
-warning	loose time <- x'41'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: 'A' for column 'c' at row 1
-warning	loose time(1) <- ' 7 '	theirs Warning 4096 Delimiter ' ' in position 0 in datetime value ' 7 ' at row 1 is superfluous and is deprecated. Please remove. ours 
-warning	loose time(1) <- '1969-12-31'	theirs Warning 1264 Out of range value for column 'c' at row 1 ours Warning 1292 Incorrect time value: '1969-12-31' for column 'c' at row 1
-warning	loose time(1) <- '2024-02-29 23:59:59.9999'	theirs Note 1265 Data truncated for column 'c' at row 1 ours 
-warning	loose time(1) <- '99'	theirs Warning 1264 Out of range value for column 'c' at row 1 ours Warning 1292 Incorrect time value: '99' for column 'c' at row 1
-warning	loose time(1) <- 'a,c'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: 'a,c' for column 'c' at row 1
-warning	loose time(1) <- 'a,x'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: 'a,x' for column 'c' at row 1
-warning	loose time(1) <- 'abc  '	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: 'abc  ' for column 'c' at row 1
-warning	loose time(1) <- 'abc'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: 'abc' for column 'c' at row 1
-warning	loose time(1) <- '{a}'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: '{a}' for column 'c' at row 1
-warning	loose time(1) <- '日本'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: '\xe6\x97\xa5\xe6\x9c\xac' for column 'c' at row 1
-warning	loose time(1) <- 18446744073709551615	theirs Warning 1264 Out of range value for column 'c' at row 1 ours 
-warning	loose time(1) <- 1e40	theirs Warning 1264 Out of range value for column 'c' at row 1 ours 
-warning	loose time(1) <- 20240229	theirs Warning 1264 Out of range value for column 'c' at row 1 ours 
-warning	loose time(1) <- 999.995	theirs Warning 1264 Out of range value for column 'c' at row 1 ours Warning 1265 Data truncated for column 'c' at row 1
-warning	loose time(1) <- x'41'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: 'A' for column 'c' at row 1
-warning	loose time(1) <- x'FF41'	theirs Warning 1265 Data truncated for column 'c' at row 1 ours Warning 1292 Incorrect time value: '\\xFFA' for column 'c' at row 1
-warning	loose timestamp <- '900:00:00'	theirs Warning 1264 Out of range value for column 'c' at row 1 ours Warning 4095 Delimiter ':' in position 3 in datetime value '900:00:00' at row 1 is deprecated. Prefer the standard '-'.; Warning 1264 Out of range value for column 'c' at row 1
-warning	loose tinyint <- cast('[1]' as json)	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1
-warning	loose tinyint unsigned <- cast('[1]' as json)	theirs Warning 3156 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours Warning 3156 Invalid JSON value for CAST to INTEGER from column c at row 1
-warning	loose year <- '900:00:00'	theirs Warning 1264 Out of range value for column 'c' at row 1 ours Warning 1265 Data truncated for column 'c' at row 1; Warning 1264 Out of range value for column 'c' at row 1
-warning	time <- '2024-02-29 23:59:59.9999'	theirs Note 1292 Incorrect time value: '2024-02-29 23:59:59.9999' for column 'c' at row 1 ours 
-warning	time <- timestamp'2024-02-29 13:14:15.5'	theirs  ours Note 1265 Data truncated for column 'c' at row 1
-warning	time(1) <- ' 7 '	theirs Warning 4096 Delimiter ' ' in position 0 in datetime value ' 7 ' at row 1 is superfluous and is deprecated. Please remove. ours 
-warning	time(1) <- timestamp'2024-02-29 13:14:15.5'	theirs  ours Note 1265 Data truncated for column 'c' at row 1
-value	tinyint unsigned <- cast('[1]' as json)	theirs ! 3156 22018 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours ! 3156 22018 Invalid JSON value for CAST to INTEGER from column c at row 1
-type	repeat(null, -2)	theirs 253 128 63 0 31 ours 251 128 63 4294967292 31
-type	quote(null)	theirs 253 0 255 16 31 ours 253 128 63 2 31
-value	nosuch(1)	theirs ! 1046 3D000 No database selected ours ! 1305 42000 FUNCTION nosuch does not exist
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+warning	! 1054 42S22 Unknown column 'warning' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+type	! 1054 42S22 Unknown column 'type' in 'field list'
+value	! 1054 42S22 Unknown column 'value' in 'field list'

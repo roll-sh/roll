@@ -61,7 +61,7 @@ pub(super) static DEFS: &[Def] = &[
     def("substr", 2, 3, first_chars, substring),
     def("mid", 2, 3, first_chars, substring),
     def("substring_index", 3, 3, |c, e| { c.take_collation(0, e); let (n, k) = (width(c, 0), c.collation); string(c, n, k) }, substring_index),
-    def("weight_string", 1, 1, |c, e| { c.mix_args(&[0], e)?; let n = width(c, 0).saturating_mul(16); string_only(c, n, Collation::BINARY) }, |c, a, e| Ok(Value::bytes(c.collation.weight_string(&text(c, a, 0, e)?)))),
+    def("weight_string", 1, 1, |c, e| { c.mix_args(&[0], e)?; let n = width(c, 0).saturating_mul(16); string_only(c, n, Collation::BINARY) }, weight_string),
     def("conv", 3, 3, |c, e| ascii(c, 64, e), conv),
     def("charset", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(own_collation(c, e).charset().name()))).nulls(),
     def("collation", 1, 1, |c, _| system(c, 64), |c, _, e| Ok(Value::str(own_collation(c, e).name()))).nulls(),
@@ -226,9 +226,22 @@ pub(super) fn too_long(c: &Call, len: usize, env: &mut Env) -> bool {
     true
 }
 
+/// Numbers weigh as they sort; DECIMAL and DOUBLE have no weight.
+fn weight_string(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
+    let t = c.arg(0);
+    match &a[0] {
+        Value::Int(n) => Ok(Value::bytes((*n as u64 ^ 1 << 63).to_be_bytes().to_vec())),
+        Value::UInt(n) if t.kind != Kind::Enum => Ok(Value::bytes(n.to_be_bytes().to_vec())),
+        Value::Decimal(_) | Value::Real(_) => Ok(Value::Null),
+        _ if t.is_string() || t.kind == Kind::Enum => Ok(Value::bytes(c.collation.weight_string(&text(c, a, 0, env)?))),
+        _ => Err(Error::unsupported("WEIGHT_STRING of a date or a document")),
+    }
+}
+
 /// What CHARSET() and COLLATION() say: numbers and dates are `binary`.
 fn own_collation(c: &Call, env: &Env) -> Collation {
-    if c.arg(0).is_numeric() || c.arg(0).is_temporal() { Collation::BINARY } else { c.args[0].collation(env).0 }
+    // A JSON column says binary too.
+    if c.arg(0).is_numeric() || c.arg(0).is_temporal() || c.arg(0).kind == Kind::Json && c.arg(0).collation == Collation::BINARY { Collation::BINARY } else { c.args[0].collation(env).0 }
 }
 
 // Functions.
@@ -791,6 +804,7 @@ fn conv(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 /// The first argument as the text of a number: CONV, BIN and OCT read its leading digits.
 fn number_text(c: &Call, a: &[Value], env: &Env) -> String {
     match &a[0] {
+        Value::UInt(n) if c.arg(0).kind == Kind::Bit => n.to_string(),
         Value::Bytes(b) if c.arg(0).literal_bits => b[b.len().saturating_sub(8)..].iter().fold(0u64, |n, x| n << 8 | *x as u64).to_string(),
         _ => String::from_utf8_lossy(&bytes(c, a, 0, env)).trim_start().to_string(),
     }

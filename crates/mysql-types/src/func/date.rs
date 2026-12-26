@@ -7,7 +7,7 @@ use crate::decimal::Decimal;
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::temporal::{self, DateTime, MAX_TIME, MICROS, Time, date_of_day, day_number, days_in_month};
-use crate::types::{Kind, Type};
+use crate::types::{Kind, NOT_FIXED, Type};
 use crate::value::Value;
 use crate::zone::Zone;
 use std::sync::Arc;
@@ -64,6 +64,9 @@ pub(super) static DEFS: &[Def] = &[
     def("convert_tz", 3, 3, |c, _| { c.ty = Type::temporal(Kind::DateTime, fsp(c, 0)); Ok(()) }, convert_tz),
     def("date_add", 3, 3, add_type, |c, a, e| add(c, a, e, 1)).nulls(),
     def("date_sub", 3, 3, add_type, |c, a, e| add(c, a, e, -1)).nulls(),
+    // With two arguments they count days.
+    def("adddate", 2, 3, add_type, |c, a, e| add(c, a, e, 1)).nulls(),
+    def("subdate", 2, 3, add_type, |c, a, e| add(c, a, e, -1)).nulls(),
     def("timestampadd", 3, 3, add_type, timestampadd),
     def("timestampdiff", 3, 3, |c, e| { unit_arg(c, 0)?; small_int::<21>(c, e) }, timestampdiff),
     def("extract", 2, 2, |c, e| { unit_arg(c, 0)?; small_int::<21>(c, e) }, extract),
@@ -92,6 +95,7 @@ fn fsp(c: &Call, i: usize) -> u8 {
     match (&c.args[i].value, t.kind) {
         // A constant text says how many; one that says no time has them all.
         (Some(Value::Bytes(b)), _) if t.is_string() && (temporal::parse_datetime(b).is_some_and(|p| p.value.is_real()) || temporal::parse_time(b).is_some()) => b.iter().rposition(|x| *x == b'.').map_or(0, |p| b[p + 1..].iter().take_while(|x| x.is_ascii_digit()).count().min(6) as u8),
+        (_, Kind::Float | Kind::Double) if t.scale != NOT_FIXED => t.scale.min(6),
         (_, Kind::Decimal | Kind::Time | Kind::DateTime | Kind::Timestamp) => t.scale.min(6),
         _ if t.is_integer() || t.literal_bits || matches!(t.kind, Kind::Date | Kind::Null) => 0,
         _ => 6,
@@ -421,8 +425,12 @@ fn unit_arg(c: &mut Call, i: usize) -> Result<Unit> {
         _ => String::new(),
     };
     let u = Unit::parse(&name).ok_or_else(|| Error::new(1064, format!("You have an error in your SQL syntax near '{name}'")))?;
+    Ok(bind_unit(c, u))
+}
+
+fn bind_unit(c: &mut Call, u: Unit) -> Unit {
     c.data = Some(Arc::new(u));
-    Ok(u)
+    u
 }
 
 fn unit(c: &Call) -> Unit {
@@ -432,7 +440,7 @@ fn unit(c: &Call) -> Unit {
 /// `date_add(date, amount, unit)`: a DATE stays one while the unit has no time in it.
 fn add_type(c: &mut Call, env: &Env) -> Result<()> {
     let stamp = c.def.name == "timestampadd";
-    let (d, n, u) = if stamp { (2, 1, unit_arg(c, 0)?) } else { (0, 1, unit_arg(c, 2)?) };
+    let (d, n, u) = if stamp { (2, 1, unit_arg(c, 0)?) } else if c.args.len() == 2 { (0, 1, bind_unit(c, Unit::Day)) } else { (0, 1, unit_arg(c, 2)?) };
     let t = c.arg(d).clone();
     c.nullable = true;
     let amount = match u {

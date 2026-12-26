@@ -111,8 +111,12 @@ fn doc(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Arc<Json>> {
             e
         }),
         Value::Bytes(_) if t.is_binary() => Err(Error::new(3144, "Cannot create a JSON value from a string with CHARACTER SET 'binary'.")),
-        _ => Err(Error::new(3146, format!("Invalid data type for JSON data in argument {} to function {}; a JSON string or JSON type is required.", i + 1, c.def.name))),
+        _ => Err(no_document(c.def.name, i + 1)),
     }
+}
+
+pub(super) fn no_document(name: &str, argument: usize) -> Error {
+    Error::new(3146, format!("Invalid data type for JSON data in argument {argument} to function {name}; a JSON string or JSON type is required."))
 }
 
 /// An SQL value put into a document.

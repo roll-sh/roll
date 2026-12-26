@@ -2,7 +2,8 @@
 //! values, types, warnings and errors.
 //!
 //! `known.txt` lists what differs, a line each: `value|type|warning <tab> expression <tab> why`. It
-//! may only shrink: a listed case that is right fails the test too. `ROLL_CASES=write` rewrites it.
+//! may only shrink: a listed case that is right fails the test too. `ROLL_CASES=write` rewrites it, and
+//! `ROLL_CASES=lengths` prints the column lengths that differ.
 
 mod sql;
 
@@ -49,6 +50,13 @@ fn session() -> Env {
 
 /// A case's value, its type, and whether it may be NULL.
 fn run(expr: &str, env: &mut Env) -> Result<(Value, Type, bool)> {
+    if let Some((over, column)) = expr.split_once(" @ ") {
+        let (v, t, _) = run(column, env)?;
+        env.warnings.clear();
+        env.writing = false;
+        let e = sql::parse_over(over, Some((v, t)), env)?;
+        return Ok((e.eval(env)?, e.ty().clone(), e.nullable()));
+    }
     let Some((what, from)) = expr.split_once(" <- ") else {
         let e = sql::parse(expr, env)?;
         return Ok((e.eval(env)?, e.ty().clone(), e.nullable()));
@@ -84,7 +92,7 @@ fn ours(expr: &str) -> Outcome {
     match run(expr, &mut env) {
         Err(e) => Outcome { ty: String::new(), value: format!("! {} {} {}", e.code, e.sqlstate(), escape(e.message.as_bytes())), warnings: String::new() },
         Ok((v, ty, nullable)) => {
-            let w = if expr.contains(" <- ") && !expr.contains("(c") { ty.column_wire(None) } else { ty.wire(None) };
+            let w = if expr.contains(" <- ") && !expr.contains("(c") && !expr.contains(" @ ") { ty.column_wire(None) } else { ty.wire(None) };
             let flags = w.flags | !nullable as u16;
             let value = mysql_types::value::text(&v, &ty, &env.zone).map_or("NULL".into(), |b| format!("'{}'", escape(&b)));
             let warnings: Vec<String> = env.warnings.kept.iter().map(|w| format!("{:?} {} {}", w.level, w.code, escape(w.message.as_bytes()))).collect();
@@ -104,7 +112,7 @@ fn same_type(ours: &str, theirs: &str) -> bool {
 
 /// JSON's conversion warnings name the column, which the engine knows and this test doesn't.
 fn anonymous(warnings: &str) -> String {
-    warnings.replace("from column cast_as_json at", "from column json at")
+    warnings.replace("from column cast_as_json at", "from column json at").replace("from column c at", "from column json at")
 }
 
 #[test]
@@ -118,6 +126,7 @@ fn answers_are_the_servers() {
         let mut next = || f.next().unwrap_or("").to_string();
         ((next(), next()), next())
     }).collect();
+    let mode = std::env::var("ROLL_CASES").unwrap_or_default();
     let (mut total, mut lengths, mut not_null) = (0, 0, 0);
     let mut off: Vec<(&str, String, String)> = Vec::new();
     let mut by_file = String::new();
@@ -152,6 +161,9 @@ fn answers_are_the_servers() {
                 off.push(("type", expr.into(), format!("theirs {ty} ours {}", o.ty)));
             } else if o.ty.split(' ').nth(3) != ty.split(' ').nth(3) {
                 lengths += 1;
+                if mode == "lengths" {
+                    println!("length: {expr}: theirs {ty} ours {}", o.ty);
+                }
             }
             let null = |t: &str| t.split(' ').nth(1).and_then(|f| f.parse::<u32>().ok()).unwrap_or(0) & 1;
             not_null += (null(&o.ty) != null(ty)) as usize;
@@ -167,7 +179,7 @@ fn answers_are_the_servers() {
         writeln!(by_file, "{:<18} {:>5} cases, off: {:>4} values {:>4} types {:>4} warnings", f.file_name().unwrap().to_string_lossy(), cases.len(), count("value"), count("type"), count("warning")).unwrap();
     }
     println!("{by_file}{total} cases; besides: {lengths} lengths and {not_null} NOT NULL flags differ");
-    if std::env::var("ROLL_CASES").is_ok_and(|v| v == "write") {
+    if mode == "write" {
         let mut s = String::from("# What differs from the server's answers (tests/server.rs): kind, expression, how. It may only shrink.\n");
         for (k, e, how) in &off {
             writeln!(s, "{k}\t{e}\t{how}").unwrap();

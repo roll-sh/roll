@@ -99,7 +99,6 @@ fn arithmetic(c: &mut Call, env: &Env) -> Result<()> {
         let mut t = real_type();
         if a.scale != NOT_FIXED && b.scale != NOT_FIXED {
             t.scale = match op {
-                "*" => a.scale + b.scale,
                 "/" => a.scale + env.div_precision_increment,
                 _ => a.scale.max(b.scale),
             }.min(NOT_FIXED);
@@ -158,6 +157,9 @@ fn compute(c: &Call, a: &[Value], env: &mut Env, ints: Ints, reals: Reals, decim
     if c.ty.is_real() {
         let (x, y) = (cast::to_f64(&a[0], c.arg(0), env)?, cast::to_f64(&a[1], c.arg(1), env)?);
         return real(c, reals(x, y));
+    }
+    if let (Value::Int(x), Value::Int(y), true) = (&a[0], &a[1], c.ty.is_integer()) {
+        return integer(c, ints(*x as i128, *y as i128));
     }
     let (x, y) = (cast::to_decimal(&a[0], c.arg(0), env)?, cast::to_decimal(&a[1], c.arg(1), env)?);
     if c.ty.is_integer() {
@@ -357,7 +359,7 @@ fn null_safe(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn between_type(c: &mut Call, env: &Env) -> Result<()> {
     c.ty = boolean();
     c.mix_args(&[0, 1, 2], env)?;
-    c.data = Some(Arc::new([comparator(c, 0, 1), comparator(c, 0, 2)]));
+    c.data = Some(Arc::new(Comparator::between(&c.args[0], &c.args[1], &c.args[2], c.collation)));
     Ok(())
 }
 
@@ -375,7 +377,7 @@ fn between(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn in_type(c: &mut Call, env: &Env) -> Result<()> {
     c.ty = boolean();
     c.mix_args(&(0..c.args.len()).collect::<Vec<_>>(), env)?;
-    c.data = Some(Arc::new((1..c.args.len()).map(|i| comparator(c, 0, i)).collect::<Vec<_>>()));
+    c.data = Some(Arc::new((1..c.args.len()).map(|i| if c.args.len() > 2 { comparator(c, 0, i).lenient() } else { comparator(c, 0, i) }).collect::<Vec<_>>()));
     Ok(())
 }
 

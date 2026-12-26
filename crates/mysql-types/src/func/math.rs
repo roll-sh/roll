@@ -7,7 +7,7 @@ use crate::cast;
 use crate::decimal::{Decimal, MAX_PRECISION};
 use crate::env::Env;
 use crate::error::Result;
-use crate::types::{Kind, Type};
+use crate::types::{Kind, NOT_FIXED, Type};
 use crate::value::Value;
 
 pub(super) static DEFS: &[Def] = &[
@@ -81,6 +81,8 @@ fn abs_type(c: &mut Call, _: &Env) -> Result<()> {
         Type { kind: Kind::BigInt, zerofill: false, ..t.clone() }
     } else if t.kind == Kind::Decimal {
         t.clone()
+    } else if t.is_real() && t.scale != NOT_FIXED {
+        Type { length: 17 + t.scale as u32, unsigned: false, kind: Kind::Double, ..t.clone() }
     } else if t.literal_bits || t.kind == Kind::Null || t.is_temporal() {
         Type { length: 17 + t.scale as u32, scale: t.scale, unsigned: t.unsigned, ..Type::double() }
     } else {
