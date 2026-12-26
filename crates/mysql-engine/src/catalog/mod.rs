@@ -248,14 +248,15 @@ impl StoredType {
 
     pub fn to_type(&self) -> Result<Type, Error> {
         let unknown = |what: &str| Error::new(1033, format!("Incorrect information in the catalog: {what}"));
+        let kind = KINDS.iter().find(|(_, n)| *n == self.kind).ok_or_else(|| unknown("a type"))?.0;
         Ok(Type {
-            kind: KINDS.iter().find(|(_, n)| *n == self.kind).ok_or_else(|| unknown("a type"))?.0,
             unsigned: self.unsigned,
             zerofill: self.zerofill,
             length: self.length,
             scale: self.scale,
             collation: Collation::by_id(self.collation).ok_or_else(|| unknown("a collation"))?,
             members: (!self.members.is_empty()).then(|| self.members.iter().map(|m| Arc::from(&m[..])).collect()),
+            ..Type::new(kind)
         })
     }
 }

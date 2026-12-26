@@ -171,6 +171,19 @@ impl Block<'_> {
     }
 }
 
+/// Expressions beside a query: what INSERT and UPDATE give their columns.
+pub struct Expressions<'q>(Block<'q>);
+
+impl<'q> Expressions<'q> {
+    pub fn new(subqueries: &'q [plan::Subquery]) -> Expressions<'q> {
+        Expressions(Block { subqueries, answers: vec![None; subqueries.len()] })
+    }
+
+    pub async fn value(&mut self, cx: &mut Cx<'_>, e: &plan::Expr, row: &[Value]) -> Result<Value> {
+        self.0.value(cx, e, row).await
+    }
+}
+
 /// A node at work. `base` is the row its leaves begin with.
 struct Cursor<'q> {
     node: &'q Node,
