@@ -1,10 +1,12 @@
 //! Transaction coordinator: transactional ids → producer id/epoch, the partitions and groups in
 //! the open transaction, and the two-phase end (persist `Prepare*`, write markers, persist
-//! `Complete*`) so a crash between the phases is finished on restart.
+//! `Complete*`) so a crash between the phases is finished on restart. Offsets committed in a
+//! transaction wait in the catalog (`txn_offsets`) and become the groups' in the write that
+//! completes it.
 
 use crate::broker::Broker;
 use crate::ids::now_ms;
-use crate::store::TxnRow;
+use crate::store::{OffsetRow, TxnRow, is_fenced};
 use kafka_protocol::ResponseError;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -50,7 +52,7 @@ impl Txns {
         if b.fleet.is_some() {
             return Ok(());
         }
-        let unfinished = self.load(b.store.txns()?);
+        let unfinished = self.load(b, b.store.txns()?);
         self.finish(b, unfinished).await;
         Ok(())
     }
@@ -60,12 +62,24 @@ impl Txns {
     /// write-ahead log). Until then requests for them wait.
     pub fn recover_stream(&self, b: &Broker, stream: &str) -> anyhow::Result<Vec<(String, String)>> {
         self.drop_stream(stream);
-        Ok(self.load(b.store.txns_of(stream)?))
+        Ok(self.load(b, b.store.txns_of(stream)?))
     }
 
-    fn load(&self, rows: Vec<TxnRow>) -> Vec<Key> {
+    fn load(&self, b: &Broker, rows: Vec<TxnRow>) -> Vec<Key> {
         let mut unfinished = Vec::new();
-        for row in rows {
+        for mut row in rows {
+            if row.offsets_missing && !row.groups.is_empty() {
+                // Its offsets were in the memory of a server from before `txn_offsets`. Committed
+                // without them, its input would be read again: it's aborted, as if it had run
+                // out, and its producer starts it over. One that is half committed can't be.
+                if row.state == ONGOING {
+                    warn!(stream = %row.stream_id, txn = %row.txn_id, "aborting a transaction whose offsets an older server had in memory");
+                    self.bump(b, &mut row);
+                    row.state = PREPARE_ABORT.into();
+                } else if row.state == PREPARE_COMMIT {
+                    warn!(stream = %row.stream_id, txn = %row.txn_id, groups = ?row.groups, "completing a transaction an older server was committing: its offsets may be missing");
+                }
+            }
             let key = (row.stream_id.clone(), row.txn_id.clone());
             self.by_pid.lock().unwrap().insert((row.stream_id.clone(), row.producer_id), row.txn_id.clone());
             if row.state == PREPARE_COMMIT || row.state == PREPARE_ABORT {
@@ -76,11 +90,15 @@ impl Txns {
         unfinished
     }
 
-    /// Write the markers of transactions left mid-commit/abort, and complete them.
+    /// Write the markers of transactions left mid-commit/abort, and complete them. Its client may
+    /// have done so since they were listed, and be in the next transaction already.
     pub async fn finish(&self, b: &Broker, unfinished: Vec<Key>) {
         for (stream, id) in unfinished {
             if let Some(e) = self.entry(&stream, &id) {
                 let mut t = e.lock().await;
+                if t.state != PREPARE_COMMIT && t.state != PREPARE_ABORT {
+                    continue;
+                }
                 let commit = t.state == PREPARE_COMMIT;
                 info!(%stream, txn = %id, commit, "finishing transaction interrupted by restart");
                 if let Err(e) = self.complete(b, &mut t, commit).await {
@@ -125,6 +143,7 @@ impl Txns {
                         groups: vec![],
                         started_at: 0,
                         updated_at: now_ms(),
+                        offsets_missing: false,
                     };
                     let e = Arc::new(tokio::sync::Mutex::new(row));
                     m.insert(key, e.clone());
@@ -275,6 +294,26 @@ impl Txns {
         Ok(())
     }
 
+    /// Keep offsets of a TxnOffsetCommit with the transaction, until it ends.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_offsets(&self, b: &Broker, stream: &str, txn_id: &str, pid: i64, epoch: i16, group: &str, rows: &[OffsetRow]) -> Result<(), ResponseError> {
+        // Checked and written under the transaction's lock: it can't end in between.
+        let t = self.locked(stream, txn_id, pid, epoch).await?;
+        if t.state != ONGOING || !t.groups.iter().any(|g| g == group) {
+            return Err(ResponseError::InvalidTxnState);
+        }
+        match b.store.stage_offsets(&t, group, rows) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ResponseError::InvalidCommitOffsetSize),
+            Err(e) if is_fenced(&e) => Err(ResponseError::NotCoordinator),
+            Err(e) => {
+                warn!(error = %e, "keeping a transaction's offsets");
+                // Clients try again after this one.
+                Err(ResponseError::CoordinatorNotAvailable)
+            }
+        }
+    }
+
     pub async fn end(&self, b: &Broker, stream: &str, txn_id: &str, pid: i64, epoch: i16, commit: bool) -> Result<(), ResponseError> {
         let mut t = self.locked(stream, txn_id, pid, epoch).await?;
         match (t.state.as_str(), commit) {
@@ -293,7 +332,8 @@ impl Txns {
         })
     }
 
-    /// Phase two: markers on every partition, then the group offsets, then `Complete*`.
+    /// Phase two: markers on every partition, then the group offsets and `Complete*` in one
+    /// write. If that fails nothing of it happened, and ending the transaction again does it.
     async fn complete(&self, b: &Broker, t: &mut TxnRow, commit: bool) -> anyhow::Result<()> {
         let stream = b.stream(&t.stream_id).ok_or_else(|| anyhow::anyhow!("stream is gone"))?;
         let mut waits = Vec::new();
@@ -315,20 +355,21 @@ impl Txns {
                 waits.push((log.subscribe(), offset + 1));
             }
         }
-        for g in &t.groups {
-            b.groups.end_txn_offsets(b, &t.stream_id, g, t.producer_id, commit)?;
-        }
         if b.acks_wait() {
             for (mut rx, target) in waits {
                 let _ = tokio::time::timeout(Duration::from_secs(30), rx.wait_for(|hw| *hw >= target)).await;
             }
         }
-        t.state = if commit { COMPLETE_COMMIT } else { COMPLETE_ABORT }.into();
+        let mut done = t.clone();
+        done.state = if commit { COMPLETE_COMMIT } else { COMPLETE_ABORT }.into();
         // Markers are down; like Kafka, a completed transaction lists no partitions.
-        t.partitions.clear();
-        t.groups.clear();
-        t.updated_at = now_ms();
-        self.persist(b, t)?;
+        done.partitions.clear();
+        done.groups.clear();
+        done.updated_at = now_ms();
+        for g in b.store.complete_txn(&done, commit)? {
+            b.groups.got_offsets(b, &t.stream_id, &g);
+        }
+        *t = done;
         debug!(stream = %t.stream_id, txn = %t.txn_id, commit, "transaction completed");
         Ok(())
     }

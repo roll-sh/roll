@@ -1060,6 +1060,123 @@ async fn transactional_offsets_commit_with_the_transaction() {
     assert_eq!(c.call(7, &fetch_offsets(true)).await.topics[0].partitions[0].committed_offset, 42);
 }
 
+/// A transaction with an offset of `src` for group `g`, up to its end: its identity.
+async fn until_the_end(c: &mut Conn, init: &InitProducerIdRequest, id: TransactionalId) -> (ProducerId, i16) {
+    let r = c.call(3, init).await;
+    assert_eq!(r.error_code, 0);
+    let (pid, epoch) = (r.producer_id, r.producer_epoch);
+    let add = AddOffsetsToTxnRequest::default().with_transactional_id(id.clone()).with_producer_id(pid).with_producer_epoch(epoch).with_group_id(GroupId(s("g")));
+    assert_eq!(c.call(3, &add).await.error_code, 0);
+    let partition = txn_offset_commit_request::TxnOffsetCommitRequestPartition::default().with_partition_index(0).with_committed_offset(42).with_committed_leader_epoch(-1);
+    let commit = TxnOffsetCommitRequest::default()
+        .with_transactional_id(id)
+        .with_group_id(GroupId(s("g")))
+        .with_producer_id(pid)
+        .with_producer_epoch(epoch)
+        .with_generation_id(-1)
+        .with_topics(vec![txn_offset_commit_request::TxnOffsetCommitRequestTopic::default().with_name(tn("src")).with_partitions(vec![partition])]);
+    assert_eq!(c.call(3, &commit).await.topics[0].partitions[0].error_code, 0);
+    (pid, epoch)
+}
+
+/// A server from before `txn_offsets` had an open transaction's offsets in memory, and stopped. The
+/// next one doesn't commit it without them: its producer is fenced, and starts it over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_whose_offsets_an_older_server_had_is_aborted() {
+    let tb = TestBroker::start("proto-txoff-older").await;
+    let mut c = Conn::connect(&tb.addr).await;
+    create(&mut c, "src", 1, &[]).await;
+    let id = || TransactionalId(s("eos"));
+    let init = InitProducerIdRequest::default().with_transactional_id(Some(id())).with_transaction_timeout_ms(30_000).with_producer_id(ProducerId(-1)).with_producer_epoch(-1);
+    let end = |(pid, epoch): (ProducerId, i16)| EndTxnRequest::default().with_transactional_id(id()).with_producer_id(pid).with_producer_epoch(epoch).with_committed(true);
+    let stored = OffsetFetchRequest::default()
+        .with_group_id(GroupId(s("g")))
+        .with_require_stable(true)
+        .with_topics(Some(vec![offset_fetch_request::OffsetFetchRequestTopic::default().with_name(tn("src")).with_partition_indexes(vec![0])]));
+
+    let before = until_the_end(&mut c, &init, id()).await;
+    let (dir, ids) = tb.stop().await;
+    // As such a server leaves it.
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("streams/stream.db")), "streams").unwrap();
+    db.write(|c| c.execute_batch("DELETE FROM txn_offsets; UPDATE txns SET kept_at = NULL")).unwrap();
+    drop(db);
+    let config = common::test_config(&dir);
+    let tb = TestBroker::boot(dir, config, Some(ids)).await;
+    let mut c = Conn::connect(&tb.addr).await;
+    assert_eq!(c.call(3, &end(before)).await.error_code, code(ResponseError::ProducerFenced));
+    let p = c.call(7, &stored).await.topics[0].partitions[0].clone();
+    assert_eq!((p.error_code, p.committed_offset), (0, -1), "nobody waits for it");
+
+    let again = until_the_end(&mut c, &init, id()).await;
+    assert_eq!(c.call(3, &end(again)).await.error_code, 0);
+    assert_eq!(c.call(7, &stored).await.topics[0].partitions[0].committed_offset, 42);
+}
+
+/// What a takeover left to finish can have been finished by its client since, who may be in the next
+/// transaction already. Neither the one that runs nor the one that's committed is aborted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finishing_late_leaves_the_next_transaction_alone() {
+    let tb = TestBroker::start("proto-tx-late").await;
+    let mut c = Conn::connect(&tb.addr).await;
+    create(&mut c, "src", 1, &[]).await;
+    let id = || TransactionalId(s("eos"));
+    let init = InitProducerIdRequest::default().with_transactional_id(Some(id())).with_transaction_timeout_ms(30_000).with_producer_id(ProducerId(-1)).with_producer_epoch(-1);
+    let (pid, epoch) = until_the_end(&mut c, &init, id()).await;
+    let end = EndTxnRequest::default().with_transactional_id(id()).with_producer_id(pid).with_producer_epoch(epoch).with_committed(true);
+    // The second time it's committed already, and its client asks again.
+    for state in ["open", "committed"] {
+        tb.broker.txns.finish(&tb.broker, vec![(tb.stream_id.clone(), "eos".into())]).await;
+        assert_eq!(c.call(3, &end).await.error_code, 0, "{state}: it isn't aborted");
+    }
+}
+
+/// Storing a transaction's offsets fails once: it isn't complete, whoever asks for them goes on being
+/// told to wait, and ending it again stores what was staged for each group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transactional_offsets_that_could_not_be_stored_are_when_the_transaction_ends_again() {
+    let tb = TestBroker::start("proto-txoff-again").await;
+    let mut c = Conn::connect(&tb.addr).await;
+    create(&mut c, "src", 1, &[]).await;
+    let id = || TransactionalId(s("eos"));
+    let init = c.call(3, &InitProducerIdRequest::default().with_transactional_id(Some(id())).with_transaction_timeout_ms(30_000).with_producer_id(ProducerId(-1)).with_producer_epoch(-1)).await;
+    let (pid, epoch) = (init.producer_id, init.producer_epoch);
+    for (group, offset) in [("g1", 41), ("g2", 42)] {
+        let r = c.call(3, &AddOffsetsToTxnRequest::default().with_transactional_id(id()).with_producer_id(pid).with_producer_epoch(epoch).with_group_id(GroupId(s(group)))).await;
+        assert_eq!(r.error_code, 0);
+        let partition = txn_offset_commit_request::TxnOffsetCommitRequestPartition::default().with_partition_index(0).with_committed_offset(offset).with_committed_leader_epoch(-1);
+        let commit = TxnOffsetCommitRequest::default()
+            .with_transactional_id(id())
+            .with_group_id(GroupId(s(group)))
+            .with_producer_id(pid)
+            .with_producer_epoch(epoch)
+            .with_generation_id(-1)
+            .with_topics(vec![txn_offset_commit_request::TxnOffsetCommitRequestTopic::default().with_name(tn("src")).with_partitions(vec![partition])]);
+        assert_eq!(c.call(3, &commit).await.topics[0].partitions[0].error_code, 0);
+    }
+    let end = EndTxnRequest::default().with_transactional_id(id()).with_producer_id(pid).with_producer_epoch(epoch).with_committed(true);
+    let stored = |group: &str| {
+        OffsetFetchRequest::default()
+            .with_group_id(GroupId(s(group)))
+            .with_require_stable(true)
+            .with_topics(Some(vec![offset_fetch_request::OffsetFetchRequestTopic::default().with_name(tn("src")).with_partition_indexes(vec![0])]))
+    };
+
+    // They can't be stored: their table has another name for a moment.
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(tb.dir.join("streams/stream.db")), "streams").unwrap();
+    let sql = |q: &str| db.write(|c| c.execute_batch(q)).unwrap();
+    sql("ALTER TABLE offsets RENAME TO offsets_away");
+    assert_ne!(c.call(3, &end).await.error_code, 0, "it isn't said to be committed");
+    sql("ALTER TABLE offsets_away RENAME TO offsets");
+    for group in ["g1", "g2"] {
+        assert_eq!(c.call(7, &stored(group)).await.topics[0].partitions[0].error_code, code(ResponseError::UnstableOffsetCommit), "{group}: not stored yet");
+    }
+
+    assert_eq!(c.call(3, &end).await.error_code, 0);
+    for (group, offset) in [("g1", 41), ("g2", 42)] {
+        assert_eq!(c.call(7, &stored(group)).await.topics[0].partitions[0].committed_offset, offset, "{group}");
+    }
+}
+
 
 /// Requests with real content for the main APIs, at every supported version, against a broker
 /// with topics, data, committed offsets and a finished transaction. Any response field set

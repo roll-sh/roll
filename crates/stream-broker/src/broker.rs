@@ -683,7 +683,6 @@ impl Broker {
             m.by_name.remove(&topic.name);
             m.by_id.remove(&topic.id);
         }
-        self.groups.topic_deleted(&stream.id, &topic.name);
         for p in topic.partitions() {
             p.log.lock().unwrap().take();
         }

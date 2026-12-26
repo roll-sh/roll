@@ -218,7 +218,10 @@ type Committed = (i32, i64, i32, String, i16);
 /// Committed offsets of one group, per topic.
 fn group_offsets(ctx: &Ctx, group: &str, topics: Option<Vec<(String, Vec<i32>)>>, require_stable: bool) -> Result<Vec<(String, Vec<Committed>)>, ResponseError> {
     let rows = ctx.b.store.offsets(&ctx.stream.id, group).map_err(|_| ResponseError::CoordinatorNotAvailable)?;
-    let unstable: HashSet<(String, i32)> = if require_stable { ctx.b.groups.unstable(&ctx.stream.id, group).into_iter().collect() } else { HashSet::new() };
+    let unstable: HashSet<(String, i32)> = match require_stable {
+        true => ctx.b.store.unstable_offsets(&ctx.stream.id, group).map_err(|_| ResponseError::CoordinatorNotAvailable)?.into_iter().collect(),
+        false => HashSet::new(),
+    };
     let mut by_topic: BTreeMap<String, HashMap<i32, OffsetRow>> = BTreeMap::new();
     for r in rows {
         by_topic.entry(r.topic.clone()).or_default().insert(r.partition, r);
