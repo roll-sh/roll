@@ -1,0 +1,174 @@
+What was refused:
+SHOW CREATE DATABASE shop
+  = Database | Create Database
+  shop | CREATE DATABASE `shop` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci */ /*!80016 DEFAULT ENCRYPTION='N' */
+  rows 1
+SHOW FULL TABLES
+  = Tables_in_shop | Table_type
+  a_top | VIEW
+  customers | BASE TABLE
+  empty_one | BASE TABLE
+  legacy | BASE TABLE
+  log | BASE TABLE
+  orders | BASE TABLE
+  people | VIEW
+  totals | VIEW
+  rows 8
+SHOW CREATE TABLE `customers`
+  = Table | Create Table
+  customers | CREATE TABLE `customers` (\n  `id` int unsigned NOT NULL AUTO_INCREMENT,\n  `name` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT '',\n  `email` varchar(190) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,\n  `kind` enum('person','company','it''s') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'person',\n  `tags` set('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,\n  `bio` text CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci,\n  `photo` longblob,\n  `born` date DEFAULT NULL,\n  `seen` datetime(6) DEFAULT NULL,\n  `made` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,\n  `wake` time(3) DEFAULT NULL,\n  `y` year DEFAULT NULL,\n  `balance` decimal(12,2) NOT NULL DEFAULT '0.00',\n  `ratio` double DEFAULT NULL,\n  `small` float DEFAULT NULL,\n  `bits` bit(5) DEFAULT b'101',\n  `active` tinyint(1) NOT NULL DEFAULT '1',\n  `raw` binary(4) DEFAULT NULL,\n  `key16` varbinary(16) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `email` (`email`),\n  KEY `name_born` (`name`(10),`born`),\n  FULLTEXT KEY `about` (`name`,`bio`)\n) ENGINE=InnoDB AUTO_INCREMENT=8 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='who buys; it''s "them"'
+  rows 1
+SHOW CREATE TABLE `orders`
+  = Table | Create Table
+  orders | CREATE TABLE `orders` (\n  `id` bigint NOT NULL AUTO_INCREMENT,\n  `customer` int unsigned NOT NULL,\n  `net` decimal(10,2) NOT NULL,\n  `vat` decimal(4,3) NOT NULL DEFAULT '0.200',\n  `gross` decimal(12,2) GENERATED ALWAYS AS ((`net` * (1 + `vat`))) VIRTUAL,\n  `cents` bigint GENERATED ALWAYS AS ((`net` * 100)) STORED,\n  `note` varchar(200) CHARACTER SET latin1 COLLATE latin1_swedish_ci DEFAULT NULL COMMENT 'say; what',\n  `data` json DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `customer` (`customer`),\n  KEY `cents` (`cents`),\n  CONSTRAINT `orders_customer` FOREIGN KEY (`customer`) REFERENCES `customers` (`id`) ON DELETE CASCADE ON UPDATE CASCADE\n) ENGINE=InnoDB AUTO_INCREMENT=1006 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC
+  rows 1
+SHOW CREATE TABLE `legacy`
+  = Table | Create Table
+  legacy | CREATE TABLE `legacy` (\n  `code` int(8) unsigned zerofill NOT NULL,\n  `at` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  `what` char(10) NOT NULL DEFAULT '',\n  KEY `code` (`code`)\n) ENGINE=InnoDB DEFAULT CHARSET=latin1
+  rows 1
+SHOW CREATE TABLE `we``ird "t"`
+  error 1146 42S02 Table 'shop.we`ird "t"' doesn't exist
+SHOW CREATE TABLE `log`
+  = Table | Create Table
+  log | CREATE TABLE `log` (\n  `what` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  rows 1
+SHOW CREATE TABLE `empty_one`
+  = Table | Create Table
+  empty_one | CREATE TABLE `empty_one` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+  rows 1
+SHOW CREATE VIEW totals
+  = View | Create View | character_set_client | collation_connection
+  totals | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `totals` AS select `c`.`id` AS `id`,`c`.`name` AS `name`,sum(`o`.`net`) AS `total` from (`customers` `c` join `orders` `o` on((`o`.`customer` = `c`.`id`))) group by `c`.`id`,`c`.`name` | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+SHOW CREATE VIEW a_top
+  = View | Create View | character_set_client | collation_connection
+  a_top | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `a_top` AS select `totals`.`name` AS `name`,`totals`.`total` AS `total` from `totals` where (`totals`.`total` > 1) | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+SHOW CREATE VIEW people
+  = View | Create View | character_set_client | collation_connection
+  people | CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW `people` AS select `customers`.`id` AS `id`,`customers`.`name` AS `name` from `customers` where (`customers`.`kind` = 'person') WITH CASCADED CHECK OPTION | utf8mb4 | utf8mb4_0900_ai_ci
+  rows 1
+SHOW CREATE TRIGGER orders_bi
+  = Trigger | sql_mode | SQL Original Statement | character_set_client | collation_connection | Database Collation | Created
+  orders_bi | NO_AUTO_VALUE_ON_ZERO | CREATE DEFINER=`root`@`%` TRIGGER `orders_bi` BEFORE INSERT ON `orders` FOR EACH ROW BEGIN\n  \n  IF NEW.net < 0 THEN SET NEW.net = 0; END IF;\nEND | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_unicode_ci | *
+  rows 1
+SHOW CREATE TRIGGER orders_ai
+  = Trigger | sql_mode | SQL Original Statement | character_set_client | collation_connection | Database Collation | Created
+  orders_ai | NO_AUTO_VALUE_ON_ZERO | CREATE DEFINER=`root`@`%` TRIGGER `orders_ai` AFTER INSERT ON `orders` FOR EACH ROW INSERT INTO log VALUES (CONCAT('order ', NEW.id)) | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_unicode_ci | *
+  rows 1
+SHOW CREATE PROCEDURE total_of
+  = Procedure | sql_mode | Create Procedure | character_set_client | collation_connection | Database Collation
+  total_of | NO_AUTO_VALUE_ON_ZERO | CREATE DEFINER=`root`@`%` PROCEDURE `total_of`(IN `who` INT, OUT `sum` DECIMAL(12,2))\n    READS SQL DATA\nBEGIN\n  SELECT COALESCE(SUM(net), 0) INTO sum FROM orders WHERE customer = who;\nEND | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_unicode_ci
+  rows 1
+SHOW CREATE FUNCTION with_vat
+  = Function | sql_mode | Create Function | character_set_client | collation_connection | Database Collation
+  with_vat | NO_AUTO_VALUE_ON_ZERO | CREATE DEFINER=`root`@`%` FUNCTION `with_vat`(`n` DECIMAL(10,2)) RETURNS decimal(10,2)\n    DETERMINISTIC\n    COMMENT 'it''s simple'\nRETURN n * 1.2 | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_unicode_ci
+  rows 1
+SHOW CREATE EVENT nightly
+  = Event | sql_mode | time_zone | Create Event | character_set_client | collation_connection | Database Collation
+  nightly | NO_AUTO_VALUE_ON_ZERO | +00:00 | CREATE DEFINER=`root`@`%` EVENT `nightly` ON SCHEDULE EVERY 1 DAY STARTS '2030-01-01 00:00:00' ON COMPLETION PRESERVE DISABLE DO DELETE FROM log | utf8mb4 | utf8mb4_0900_ai_ci | utf8mb4_unicode_ci
+  rows 1
+SELECT * FROM `customers`
+  = id | name | email | kind | tags | bio | photo | born | seen | made | wake | y | balance | ratio | small | bits | active | raw | key16
+  1 | Ada | ada@example.com | person | a,c | O'Brien said "hi"\\ and\nleft;\u{d}\n-- not a comment /* nor this */ 100% _x | 0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff | 1815-12-10 | 2020-02-29 23:59:59.123456 | 2020-01-01 10:00:00 | -12:30:01.500 | 2020 | 12345678.90 | 0.1 | 1.5 | 0x15 | 1 | 0x61620000 | 0x00ff00
+  2 | Zoë 🎉 漢字 | \N | it's |  |  |  | 0000-00-00 | 1000-01-01 00:00:00.000000 | 2021-06-15 12:00:00 | 838:59:59.000 | 1901 | -0.01 | -1.7976931348623157e308 | 3.40282e38 | 0x00 | 0 | 0x00000000 | 
+  7 | NULL | x@y | company | \N | \N | \N | \N | \N | 1970-01-02 00:00:00 | \N | \N | 0.00 | \N | \N | \N | 1 | \N | \N
+  rows 3
+SELECT * FROM `orders`
+  = id | customer | net | vat | gross | cents | note | data
+  1000 | 1 | 10.00 | 0.200 | 12.00 | 1000 | cafxE9? é | {"a": [1, 2.5, null, "é\\n"], "b": {"c": true}}
+  1001 | 1 | 0.05 | 0.200 | 0.06 | 5 | \N | \N
+  1005 | 7 | 99.99 | 0.200 | 119.99 | 9999 | x | []
+  rows 3
+SELECT * FROM `legacy`
+  = code | at | what
+  00000042 | 0000-00-00 00:00:00 | old
+  00000042 | 2001-02-03 04:05:06 | é
+  99999999 | 2010-10-10 10:10:10 | 
+  rows 3
+SELECT * FROM `we``ird "t"`
+  error 1146 42S02 Table 'shop.we`ird "t"' doesn't exist
+SELECT * FROM `log`
+  = what
+  rows 0
+SELECT * FROM `empty_one`
+  = id
+  rows 0
+SELECT id, HEX(name), HEX(bio), MD5(photo), LENGTH(photo), HEX(bits), HEX(raw), HEX(key16), ratio, small FROM customers ORDER BY id
+  = id | HEX(name) | HEX(bio) | MD5(photo) | LENGTH(photo) | HEX(bits) | HEX(raw) | HEX(key16) | ratio | small
+  1 | 416461 | 4F27427269656E207361696420226869225C20616E640A6C6566743B0D0A2D2D206E6F74206120636F6D6D656E74202F2A206E6F722074686973202A2F2031303025205F78 | e2c865db4162bed963bfaa9ef6ac18f0 | 256 | 15 | 61620000 | 00FF00 | 0.1 | 1.5
+  2 | 5A6FC3AB20F09F8E8920E6BCA2E5AD97 |  | d41d8cd98f00b204e9800998ecf8427e | 0 | 0 | 00000000 |  | -1.7976931348623157e308 | 3.40282e38
+  7 | 4E554C4C | \N | \N | \N | \N | \N | \N | \N | \N
+  rows 3
+SELECT id, HEX(note), JSON_TYPE(data), data->'$.a[3]' FROM orders ORDER BY id
+  = id | HEX(note) | JSON_TYPE(data) | data->'$.a[3]'
+  1000 | 6361667845393F20E9 | OBJECT | "é\\n"
+  1001 | \N | \N | \N
+  1005 | 78 | ARRAY | \N
+  rows 3
+SELECT code, HEX(what) FROM legacy ORDER BY at
+  = code | HEX(what)
+  00000042 | 6F6C64
+  00000042 | E9
+  99999999 | 
+  rows 3
+SELECT * FROM totals ORDER BY id
+  = id | name | total
+  1 | Ada | 10.05
+  7 | NULL | 99.99
+  rows 2
+SELECT * FROM a_top ORDER BY name
+  = name | total
+  Ada | 10.05
+  NULL | 99.99
+  rows 2
+SELECT * FROM people ORDER BY id
+  = id | name
+  1 | Ada
+  rows 1
+SELECT with_vat(10)
+  = with_vat(10)
+  12.00
+  rows 1
+CALL total_of(1, @sum)
+  ok 1
+SELECT @sum
+  = @sum
+  10.05
+  rows 1
+INSERT INTO orders (customer, net) VALUES (7, -5)
+  ok 1 id 1006
+SELECT id, net, gross, cents FROM orders WHERE id > 1005
+  = id | net | gross | cents
+  1006 | 0.00 | 0.00 | 0
+  rows 1
+SELECT * FROM log
+  = what
+  order 1006
+  rows 1
+INSERT INTO customers (name) VALUES ('next')
+  ok 1 id 8
+INSERT INTO people (id, name) VALUES (50, 'Bob')
+  ok 1 id 50
+INSERT INTO orders (customer, net) VALUES (12345, 1)
+  error 1452 23000 Cannot add or update a child row: a foreign key constraint fails (`shop`.`orders`, CONSTRAINT `orders_customer` FOREIGN KEY (`customer`) REFERENCES `customers` (`id`) ON DELETE CASCADE ON UPDATE CASCADE)
+DELETE FROM customers WHERE id = 1
+  ok 1
+SELECT COUNT(*) FROM orders
+  = COUNT(*)
+  2
+  rows 1
+SELECT index_name, seq_in_index, column_name, sub_part, index_type FROM information_schema.statistics WHERE table_schema = 'shop' ORDER BY table_name, index_name, seq_in_index
+  = INDEX_NAME | SEQ_IN_INDEX | COLUMN_NAME | SUB_PART | INDEX_TYPE
+  about | 1 | name | \N | FULLTEXT
+  about | 2 | bio | \N | FULLTEXT
+  email | 1 | email | \N | BTREE
+  name_born | 1 | name | 10 | BTREE
+  name_born | 2 | born | \N | BTREE
+  PRIMARY | 1 | id | \N | BTREE
+  PRIMARY | 1 | id | \N | BTREE
+  code | 1 | code | \N | BTREE
+  cents | 1 | cents | \N | BTREE
+  customer | 1 | customer | \N | BTREE
+  PRIMARY | 1 | id | \N | BTREE
+  rows 11

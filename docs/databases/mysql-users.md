@@ -90,18 +90,33 @@ who may do nothing. It runs first, so a refusal doesn't tell whether a table is 
 names is asked about by the binder, with the same `Rights`, before the table is looked up, and
 column by column where the user has no more.
 
+- **A name is made whole once.** `t` may be a table of the current database, or of the one its trigger or
+  foreign key is in. `Rights::allow` says which it is, asks about that one, and answers the names it
+  asked about (`access/named.rs`); locks and changes take a name from there and nowhere else. One that
+  nobody asked about is an error.
+- **A temporary table** is its session's, and gives no right to the table that everybody calls so: GRANT,
+  RENAME, CREATE VIEW and all else that acts on the shared one asks for grants on that. A view, a
+  foreign key and the lists never mean a session's own table.
+- **A table's definition** has no stored functions (3770, 3763, 3814): they would run as whoever writes a row.
 - **A view** is read with its definer's rights (its account's grants and default roles), or the
   reader's with `SQL SECURITY INVOKER`. EXPLAIN of a view asks for SHOW VIEW and for all that is behind
   it.
 - **A change through a view** is asked about twice: of the user, on the view and its columns, and of the
   view's definer, on the table and the columns behind them (and so on for a view of a view).
 - **Stored programs** run with their definer's rights, or the caller's with `SQL SECURITY INVOKER`;
-  triggers always with their definer's. In a view it is the view's definer who calls a function. Who
+  triggers always with their definer's, who needs TRIGGER on the table and rights on the columns of OLD and
+  NEW whenever one fires. In a view it is the view's definer who calls a function. Who
   makes a routine may call and change it, and what was granted on it goes when it is dropped.
-- `DEFINER = somebody else` asks for SET_ANY_DEFINER.
+- `DEFINER = somebody else` asks for SET_ANY_DEFINER. An account that a view or program runs as is made,
+  dropped or renamed only by who has ALLOW_NONEXISTENT_DEFINER (4006), with a warning.
+- **A role is an account, not a name**: a grant of one keeps its id, and the next of that name isn't granted.
+- **roll's own user** is in no account statement, neither changed nor given as a role.
 - **A request that only reads** (`Access::ReadOnly`) writes nothing at all, through a view's function
-  either: `Session::may_write` says no whoever's rights are at work.
-- **Lists** (`SHOW`, information_schema, `mysql.*`) have what the user may see and no more.
+  either, nor a setting: `Session::may_write` says no whoever's rights are at work. It sees and ends no
+  other request, though all of them are the user `roll`.
+- **Lists** (`SHOW`, information_schema, `mysql.*`) have what the user may see and no more. `SHOW DATABASES`
+  leaves `mysql` out for everybody, though it can be read: `mysqldump --all-databases` takes what is
+  listed, and a server the dump is loaded into would lose its own accounts to ones without passwords.
 - **Nobody gives more than they have**: GRANT asks for the privilege WITH GRANT OPTION at that level, and
   a schema that is closed to the giver by a partial revoke stays closed to who receives it.
 
@@ -114,8 +129,8 @@ MySQL says:
 | --- | --- | --- |
 | FILE | `SELECT … INTO OUTFILE`, `LOAD DATA INFILE`, `DATA DIRECTORY` | 1227, 1045 |
 | SHUTDOWN, SUPER, SYSTEM_VARIABLES_ADMIN | `SHUTDOWN`, `SET GLOBAL`, `SET PERSIST` | 1227 |
-| REPLICATION SLAVE, REPLICATION CLIENT, the binlog's | `SHOW BINARY LOGS`, `SHOW REPLICA STATUS` | 1227 |
-| CREATE TABLESPACE, BACKUP_ADMIN, CLONE_ADMIN and the like | their statements | 1227, 1235 |
+| REPLICATION SLAVE, the binlog's | `SHOW REPLICAS`, `SHOW BINLOG EVENTS` | 1227 |
+| CREATE TABLESPACE, CLONE_ADMIN and the like | their statements | 1227, 1235 |
 | SYSTEM_USER | changing an account that has it | 1227 |
 
 So `GRANT ALL ON *.* TO x` answers 1045, as it does on every managed MySQL: `` GRANT ALL ON `%`.* TO x ``

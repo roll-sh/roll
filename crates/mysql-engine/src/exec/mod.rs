@@ -35,6 +35,7 @@ use mysql_types::codec::{KeyPart, encode_key};
 use mysql_types::compare::As;
 use mysql_types::{Env, Error, Result, Row, Type, Value, cast};
 use scan::ScanCursor;
+pub use scan::{Place, place};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -83,13 +84,25 @@ impl<'a> Cx<'a> {
         Charge::new(&self.budget)
     }
 
-    /// All rows of a query, each as wide as its columns.
+    /// All rows of a query, each as wide as its columns and with values of their types.
     pub fn all<'s>(&'s mut self, q: &'s Query) -> Deep<'s, Result<Arc<Kept>>> {
+        self.collect(q, true)
+    }
+
+    /// The rows that UPDATE and DELETE change: the tables' own, which the query's columns say nothing of.
+    pub fn joined<'s>(&'s mut self, q: &'s Query) -> Deep<'s, Result<Arc<Kept>>> {
+        self.collect(q, false)
+    }
+
+    fn collect<'s>(&'s mut self, q: &'s Query, results: bool) -> Deep<'s, Result<Arc<Kept>>> {
         nested(async move {
             let mut run = Run::new(q);
             let mut out = List::new(&self.budget);
             while let Some(batch) = run.next(self).await? {
-                for r in batch {
+                for mut r in batch {
+                    if results {
+                        r.iter_mut().zip(&q.columns).for_each(|(v, c)| stored(v, &c.ty));
+                    }
                     out.push(r).await?;
                 }
             }
@@ -111,6 +124,16 @@ impl<'a> Cx<'a> {
             }
             Ok((out, charge))
         })
+    }
+}
+
+/// What a row that is kept has of a value: a number has the digits of its type, a quotient no more.
+pub fn stored(v: &mut Value, ty: &Type) {
+    if let Value::Decimal(d) = v
+        && d.scale() != ty.scale
+        && let Ok(all) = d.round(ty.scale)
+    {
+        *d = all;
     }
 }
 
@@ -151,16 +174,6 @@ enum Ask<'a> {
     All(&'a [plan::Expr]),
 }
 
-impl Ask<'_> {
-    fn assigns(self) -> bool {
-        let mut is = |e: &plan::Expr| matches!(e.kind, plan::ExprKind::AssignUserVar(..));
-        match self {
-            Ask::Value(e) => e.any(&mut is),
-            Ask::All(on) => on.iter().any(|e| e.any(&mut is)),
-        }
-    }
-}
-
 impl Block {
     fn new(subqueries: Arc<[plan::Subquery]>) -> Block {
         Block { answers: subqueries.iter().map(|_| None).collect(), subqueries, derived: HashMap::new() }
@@ -173,19 +186,27 @@ impl Block {
                 *a = None;
             }
         }
-        let mut called = Vec::new();
+        let mut done = Vec::new();
         loop {
-            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, called: &called, met: 0 };
+            // What is evaluated again warns again.
+            let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
+            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0 };
             let out = match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
             };
-            match out {
+            let stop = match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
-                Err(Stop::Lock(call, name, seconds)) => {
+                Err(stop) => stop,
+            };
+            cx.env.warnings.kept.truncate(warned.0);
+            cx.env.warnings.count = warned.1;
+            match stop {
+                Stop::Failed(e) => return Err(e),
+                Stop::Lock(call, name, seconds) => {
                     let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
-                    called.push(match all.call(call, name, seconds, cx.killer).await {
+                    done.push(match all.call(call, name, seconds, cx.killer).await {
                         Err(e) if e.code == 1317 && call == LockCall::Sleep && cx.naps && !cx.killer.connection_killed() => {
                             cx.killer.begin();
                             Value::Int(1)
@@ -193,15 +214,11 @@ impl Block {
                         answer => answer?,
                     });
                 }
-                Err(Stop::Call(call, args)) => {
-                    // Evaluation begins again after each call, and would assign again.
-                    if what.assigns() {
-                        return Err(Error::unsupported("a stored function and := in one expression"));
-                    }
-                    called.push(cx.call(&call, args).await?);
+                Stop::Call(call, args) => {
+                    done.push(cx.call(&call, args).await?);
                 }
-                Err(Stop::Search(s)) => drop(self.search(cx, &s, row).await?),
-                Err(Stop::Needs(n, want)) => {
+                Stop::Search(s) => drop(self.search(cx, &s, row).await?),
+                Stop::Needs(n, want) => {
                     let query = self.subqueries[n].query.clone();
                     cx.outer.push(row.to_vec());
                     let answer = answer(cx, &query, want).await;
@@ -533,8 +550,8 @@ impl Cursor {
                         break;
                     };
                     let mut out = Vec::new();
-                    for r in rows {
-                        let key = self_describing_key(&r[..*columns], &node)?;
+                    for mut r in rows {
+                        let key = self_describing_key(&mut r[..*columns], &node)?;
                         out.extend(seen.offer(key, r).await?);
                     }
                     if !out.is_empty() {
@@ -665,11 +682,14 @@ pub fn row_key(row: &[Value], types: &[Type]) -> Result<Vec<u8>> {
 }
 
 /// DISTINCT's key: it stands on the projection that says what the columns are.
-fn self_describing_key(row: &[Value], n: &Node) -> Result<Vec<u8>> {
+fn self_describing_key(row: &mut [Value], n: &Node) -> Result<Vec<u8>> {
     let Op::Distinct { input, .. } = &n.op else { unreachable!("DISTINCT's node") };
     let Op::Project { exprs, .. } = &input.op else { unreachable!("DISTINCT stands on a projection") };
     let mut out = Vec::new();
-    row.iter().zip(exprs).try_for_each(|(v, e)| one_key(v, &e.ty, &mut out))?;
+    row.iter_mut().zip(exprs).try_for_each(|(v, e)| {
+        stored(v, &e.ty);
+        one_key(v, &e.ty, &mut out)
+    })?;
     Ok(out)
 }
 
@@ -688,7 +708,8 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
             }
         }
         while let Some(rows) = run.next(cx).await? {
-            for r in rows {
+            for mut r in rows {
+                r.iter_mut().zip(types).for_each(|(v, t)| stored(v, t));
                 let new = if all { Some(r) } else { seen.offer(row_key(&r, types)?, r).await? };
                 if let Some(r) = new {
                     out.push(r).await?;
@@ -705,7 +726,8 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
     let mut charge = cx.charge();
     let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
     while let Some(rows) = run.next(cx).await? {
-        for r in rows {
+        for mut r in rows {
+            r.iter_mut().zip(types).for_each(|(v, t)| stored(v, t));
             let key = row_key(&r, types)?;
             match counts.get_mut(&key) {
                 Some(n) => *n += 1,
