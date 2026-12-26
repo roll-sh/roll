@@ -21,6 +21,7 @@ pub mod pmap;
 pub mod relindex;
 pub mod reldir;
 pub mod pglz;
+pub mod planepoch;
 pub mod identify;
 pub mod names;
 pub mod onwrite;
@@ -2318,6 +2319,10 @@ pub struct Catalog {
     /// (`freeze`).
     #[serde(skip)]
     lookups: Lookups,
+    /// Which changes since another catalog its plans may pass over (`planepoch`): the version of
+    /// the first one of the epoch.
+    #[serde(skip)]
+    pub plan_epoch: u64,
     /// A view of a catalog leaving out partitions pending detach (`detach_view`); None for
     /// the catalog itself.
     #[serde(skip)]
@@ -4957,6 +4962,7 @@ impl Catalog {
             match LAST.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => {
                     self.version = next;
+                    self.plan_epoch = next;
                     return;
                 }
                 Err(c) => cur = c,

@@ -91,6 +91,7 @@ fn resolve_inner(
         });
     }
     let (mut ty, domain) = type_from_names(cat, search_path, &parts, tn.location)?;
+    crate::catalog::planepoch::note_type(cat, &ty);
     // Modifiers.
     if !tn.typmods.is_empty() {
         if domain.is_some() || matches!(ty, DataType::Enum(..)) {

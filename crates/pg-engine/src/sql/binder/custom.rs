@@ -261,6 +261,7 @@ impl Analyzed {
             param_domains: Vec::new(),
             gathers: (plan.clone(), crate::exec::parallel_part::of_explain(&plan, Vec::new(), ctx).into()).into(),
             found: Default::default(),
+            reads: Default::default(),
             cost: (plan.clone(), total).into(),
             procs: kept.procs.clone(),
             plan,
