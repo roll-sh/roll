@@ -1,12 +1,18 @@
-//! Counts what goes to object storage ([`Stats`]).
+//! What lies between the log and object storage: it counts the requests ([`Stats`]), and gives one up
+//! that gets no answer. Whoever waits for it sends it again, on another connection: the one it was
+//! on is closed with it.
 
 use crate::Stats;
+use crate::tuning::tuning;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::path::Path;
-use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart};
+use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 
 #[derive(Debug, Default)]
 pub struct Counters {
@@ -16,6 +22,8 @@ pub struct Counters {
     lists: AtomicU64,
     bytes_put: AtomicU64,
     bytes_got: AtomicU64,
+    /// Requests in a row that got no answer in time, up to three.
+    silent: AtomicU32,
 }
 
 impl Counters {
@@ -36,6 +44,9 @@ impl Counters {
     }
 }
 
+/// The sizes of objects no manifest names yet, by key: put in here with 0 when the key is given out.
+pub type Sizes = Mutex<HashMap<String, u64>>;
+
 /// Keys S3 returns for one LIST request.
 const PAGE: u64 = 1000;
 
@@ -43,6 +54,13 @@ const PAGE: u64 = 1000;
 pub struct Counted {
     pub inner: Arc<dyn ObjectStore>,
     pub counters: Arc<Counters>,
+    pub sizes: Arc<Sizes>,
+}
+
+fn sized(sizes: &Sizes, key: &str, bytes: u64) {
+    if let Some(s) = sizes.lock().get_mut(key) {
+        *s = bytes;
+    }
 }
 
 impl std::fmt::Display for Counted {
@@ -66,27 +84,58 @@ impl Counted {
     }
 }
 
+/// How often a request is sent that may be: reads, and writes that don't depend on what is there. The
+/// store under this one has its own patience with answers that say to come again.
+const TRIES: u32 = 4;
+
+impl Counters {
+    /// Wait for `answer` as long as `bytes` may take. After one that didn't come the next may take twice as
+    /// long, and so on up to eight times: a line that is only slow must not be asked for ever.
+    async fn within<T>(&self, bytes: usize, answer: impl Future<Output = Result<T>>) -> Option<Result<T>> {
+        let silent = self.silent.load(Relaxed);
+        let limit = (tuning().answer + Duration::from_micros(bytes as u64)) * (1 << silent);
+        let r = tokio::time::timeout(limit, answer).await.ok();
+        self.silent.store(if r.is_some() { 0 } else { (silent + 1).min(3) }, Relaxed);
+        r
+    }
+}
+
+fn silent(location: &Path) -> object_store::Error {
+    object_store::Error::Generic { store: "log", source: format!("no answer about {location}").into() }
+}
+
 #[async_trait::async_trait]
 impl ObjectStore for Counted {
     async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
-        self.counters.put(payload.content_length());
-        self.inner.put_opts(location, payload, opts).await
+        let bytes = payload.content_length();
+        sized(&self.sizes, location.as_ref(), bytes as u64);
+        for _ in 0..if matches!(opts.mode, PutMode::Overwrite) { TRIES } else { 1 } {
+            self.counters.put(bytes);
+            if let Some(r) = self.counters.within(bytes, self.inner.put_opts(location, payload.clone(), opts.clone())).await {
+                return r;
+            }
+        }
+        Err(silent(location))
     }
 
     async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
         self.counters.put(0);
         let inner = self.inner.put_multipart_opts(location, opts).await?;
-        Ok(Box::new(CountedUpload { inner, counters: self.counters.clone() }))
+        Ok(Box::new(CountedUpload { inner, counters: self.counters.clone(), sizes: self.sizes.clone(), key: location.to_string(), bytes: 0 }))
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        self.counters.gets.fetch_add(1, Relaxed);
-        let head = options.head;
-        let r = self.inner.get_opts(location, options).await?;
-        if !head {
-            self.counters.bytes_got.fetch_add(r.range.end - r.range.start, Relaxed);
+        for _ in 0..TRIES {
+            self.counters.gets.fetch_add(1, Relaxed);
+            if let Some(r) = self.counters.within(0, self.inner.get_opts(location, options.clone())).await {
+                let r = r?;
+                if !options.head {
+                    self.counters.bytes_got.fetch_add(r.range.end - r.range.start, Relaxed);
+                }
+                return Ok(r);
+            }
         }
-        Ok(r)
+        Err(silent(location))
     }
 
     fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
@@ -117,17 +166,22 @@ impl ObjectStore for Counted {
 struct CountedUpload {
     inner: Box<dyn MultipartUpload>,
     counters: Arc<Counters>,
+    sizes: Arc<Sizes>,
+    key: String,
+    bytes: u64,
 }
 
 #[async_trait::async_trait]
 impl MultipartUpload for CountedUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         self.counters.put(data.content_length());
+        self.bytes += data.content_length() as u64;
         self.inner.put_part(data)
     }
 
     async fn complete(&mut self) -> Result<PutResult> {
         self.counters.put(0);
+        sized(&self.sizes, &self.key, self.bytes);
         self.inner.complete().await
     }
 
