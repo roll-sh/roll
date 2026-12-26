@@ -25,8 +25,11 @@ pub struct From {
     pub used: BTreeSet<usize>,
     /// The order asked for, by slot, when an index might give it.
     pub order: Vec<(usize, bool)>,
-    /// Not all rows are wanted: an order without sorting is worth more.
-    pub limited: bool,
+    /// No more rows than these are wanted, as far as is known now: an order without sorting is worth
+    /// more then.
+    pub limit: Option<f64>,
+    /// The first table is to be read in `order`, whatever that costs.
+    pub led: bool,
     /// STRAIGHT_JOIN: the order written is the order.
     pub straight: bool,
 }
@@ -78,11 +81,27 @@ pub fn join(mut f: From) -> Planned {
     let mut rejected = BTreeSet::new();
     conditions.iter().for_each(|c| rejects(c, &mut rejected));
     let tree = simplify(&f, tree, &rejected);
-    let single = matches!(tree, Tree::Item(_));
-    let order = if single { std::mem::take(&mut f.order) } else { vec![] };
-    let node = tree_node(&f, tree, conditions, &BTreeSet::new(), &order);
-    let ordered = !order.is_empty() && gives_order(&node, &order);
-    Planned { node, ordered }
+    let order = std::mem::take(&mut f.order);
+    let none = BTreeSet::new();
+    if matches!(tree, Tree::Item(_)) {
+        let node = tree_node(&f, tree, conditions, &none, &order);
+        let ordered = !order.is_empty() && gives_order(&node, &order);
+        return Planned { node, ordered };
+    }
+    // The newest twenty of a join: one table read by its index of that order, the others looked up for
+    // each row, and all of it ended after so many. Or everything joined, and sorted.
+    if let Some(limit) = f.limit.filter(|_| !order.is_empty()) {
+        f.led = true;
+        let led = tree_node(&f, tree.clone(), conditions.clone(), &none, &order);
+        f.led = false;
+        let whole = tree_node(&f, tree, conditions, &none, &[]);
+        let sorted = whole.cost + whole.rows * whole.rows.max(2.0).log2() * 0.1;
+        if gives_order(&led, &order) && led.cost * (limit / led.rows.max(1.0)).min(1.0) < sorted {
+            return Planned { node: led, ordered: true };
+        }
+        return Planned { node: whole, ordered: false };
+    }
+    Planned { node: tree_node(&f, tree, conditions, &none, &[]), ordered: false }
 }
 
 /// Slots of which a NULL makes the condition false or NULL.
@@ -387,7 +406,9 @@ fn tree_node_here(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<
             // A condition of WHERE can go into the left side; one on the right side looks at the
             // rows NULLs were put in, so it waits. ON's go to the right side, or stay with the join.
             let (to_left, after): (Vec<_>, Vec<_>) = conditions.into_iter().partition(|c| movable(c) && reads_only(c, &ls));
-            let left = tree_node(f, *left, to_left, known, &[]);
+            // (An order by the right side's columns is none of the left's.)
+            let its = order.iter().all(|(s, _)| ls.contains(s));
+            let left = tree_node(f, *left, to_left, known, if its { order } else { &[] });
             let join = join_pair(f, left, *right, &rs, on, Join::Left, &ls);
             filter(join, after)
         }
@@ -397,7 +418,7 @@ fn tree_node_here(f: &From, tree: Tree, conditions: Vec<Expr>, known: &BTreeSet<
             all.extend(on);
             flatten(f, *left, &mut pieces, &mut all);
             flatten(f, *right, &mut pieces, &mut all);
-            inner_join(f, pieces, all, known)
+            inner_join(f, pieces, all, known, order)
         }
     }
 }
@@ -438,9 +459,10 @@ fn lateral_reads(f: &From, t: &Tree, out: &mut BTreeSet<usize>) {
 
 /// Joins from the left: the cheapest first piece, then always the one that keeps the most work off
 /// what follows. Greedy, and tried from each of the first pieces: no exponential search.
-fn inner_join(f: &From, pieces: Vec<Piece>, mut conditions: Vec<Expr>, known: &BTreeSet<usize>) -> Node {
+fn inner_join(f: &From, pieces: Vec<Piece>, mut conditions: Vec<Expr>, known: &BTreeSet<usize>, by: &[(usize, bool)]) -> Node {
     implied(&mut conditions);
-    let order = if f.straight { (0..pieces.len()).collect() } else { join_order(f, &pieces, &conditions, known) };
+    let leads = pieces.iter().position(|p| !by.is_empty() && by.iter().all(|(s, _)| p.slots.contains(s)));
+    let order = if f.straight { (0..pieces.len()).collect() } else { join_order(f, &pieces, &conditions, known, leads) };
     let mut slots = known.clone();
     let mut node: Option<Node> = None;
     let mut pieces: Vec<Option<Piece>> = pieces.into_iter().map(Some).collect();
@@ -451,7 +473,7 @@ fn inner_join(f: &From, pieces: Vec<Piece>, mut conditions: Vec<Expr>, known: &B
         let (now, later): (Vec<_>, Vec<_>) = conditions.into_iter().partition(|c| movable(c) && reads_only(c, &after));
         conditions = later;
         node = Some(match node {
-            None => tree_node(f, p.tree, now, known, &[]),
+            None => tree_node(f, p.tree, now, known, if leads == Some(at) { by } else { &[] }),
             Some(left) => join_pair(f, left, p.tree, &p.slots, now, Join::Inner, &slots),
         });
         slots = after;
@@ -459,11 +481,12 @@ fn inner_join(f: &From, pieces: Vec<Piece>, mut conditions: Vec<Expr>, known: &B
     filter(node.expect("a join has pieces"), conditions)
 }
 
-fn join_order(f: &From, pieces: &[Piece], conditions: &[Expr], known: &BTreeSet<usize>) -> Vec<usize> {
+/// `leads`: the one that is to be first, if it can be.
+fn join_order(f: &From, pieces: &[Piece], conditions: &[Expr], known: &BTreeSet<usize>, leads: Option<usize>) -> Vec<usize> {
     let mut best: Option<(f64, Vec<usize>)> = None;
     for first in 0..pieces.len() {
         let ready = |p: &Piece, slots: &BTreeSet<usize>| p.needs.iter().all(|s| slots.contains(s) || !pieces.iter().any(|q| q.slots.contains(s)));
-        if !ready(&pieces[first], known) {
+        if !ready(&pieces[first], known) || leads.is_some_and(|l| l != first) {
             continue;
         }
         let mut order = vec![first];
@@ -547,7 +570,8 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
     match hashed {
         // Reading the whole right side again for each left row is never worth it: a wrong count of the
         // left side would cost minutes, and a hash table costs one reading.
-        Some((whole, cost)) if cost < loop_cost || reads_whole(&looked_up) => {
+        // (A hash table that doesn't fit goes to disk by pieces, and its rows come in no order.)
+        Some((whole, cost)) if cost < loop_cost && !f.led || reads_whole(&looked_up) => {
             let op = Op::HashJoin { left: Arc::new(left), right: Arc::new(whole), kind, keys, on: rest };
             Node { op, rows, cost: cost + rows }
         }
@@ -611,7 +635,7 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
         Item::Table { table, alias, first_slot, lock, hints, key_slot } => {
             let own = item_slots(&f.items[i]);
             let columns: Vec<usize> = own.clone().filter(|s| f.used.contains(s)).map(|s| s - first_slot).collect();
-            let ask = Ask { table, first: *first_slot, own: &own, conditions: &conditions, known, columns: &columns, order, limited: f.limited };
+            let ask = Ask { table, first: *first_slot, own: &own, conditions: &conditions, known, columns: &columns, order, limit: f.limit, led: f.led && !order.is_empty() };
             let allowed = |n: usize| usable(table, n, hints);
             let forced = hints.iter().any(|h| h.kind == IndexHintKind::Force);
             let mut best: Option<Choice> = None;
@@ -677,7 +701,9 @@ struct Ask<'a> {
     known: &'a BTreeSet<usize>,
     columns: &'a [usize],
     order: &'a [(usize, bool)],
-    limited: bool,
+    limit: Option<f64>,
+    /// Only what gives the order will do.
+    led: bool,
 }
 
 /// A way to read a table.
@@ -711,6 +737,14 @@ impl Ask<'_> {
             ExprKind::In(..) => 0.2,
             _ => 0.33,
         }).product::<f64>().max(1e-6)
+    }
+
+    /// What it costs to read on in the order asked for until LIMIT has its rows, of the `out` there are.
+    fn until_enough(&self, cost: f64, out: f64) -> f64 {
+        match self.limit.filter(|_| !self.led) {
+            Some(l) => cost * (l / out.max(1.0)).min(1.0) + SEEK,
+            None => cost,
+        }
     }
 
     /// Does the index give the order asked for, once its first `fixed` parts have one value? The
@@ -823,17 +857,18 @@ impl Ask<'_> {
         let rows = self.table_rows();
         if prefix.is_empty() && several.is_none() && !ranged {
             // Read whole: for its order, or because it's narrower than the table.
-            if index != 0 && !covering && !(ordered && self.limited) {
+            if index != 0 && !covering && !(ordered && (self.led || self.limit.is_some())) || self.led && !ordered {
                 return None;
             }
             let per_row = if index == 0 { 1.0 } else if covering { 0.7 } else { 1.0 + SEEK };
             let mut cost = rows * per_row + WHOLE;
-            if ordered && self.limited {
-                cost *= 0.1;
-            } else if !ordered && !self.order.is_empty() {
+            let out = rows * self.passes(&[]);
+            if ordered {
+                cost = self.until_enough(cost, out);
+            } else if !self.order.is_empty() {
                 cost += rows * rows.log2().max(1.0) * 0.1;
             }
-            return Some(Choice { index, access: Access::Full, covering, reverse, answered: vec![], rows: rows * self.passes(&[]), cost });
+            return Some(Choice { index, access: Access::Full, covering, reverse, answered: vec![], rows: out, cost });
         }
         // Conditions a unique key answers, `<=>` of a NULL apart, find one row.
         let whole_key = |fixed: usize| i.is_unique() && fixed == i.parts.len() && i.parts.iter().all(|p| p.prefix.is_none()) && !null_safe.contains(&true);
@@ -873,7 +908,12 @@ impl Ask<'_> {
         };
         let per_row = if covering { 0.7 } else { 1.0 + SEEK };
         let mut cost = SEEK * ranges + found * per_row;
-        if !ordered && !self.order.is_empty() {
+        let one_row = matches!(&access, Access::Points(p) if p.len() == 1);
+        if ordered {
+            cost = self.until_enough(cost, found * self.passes(&answered));
+        } else if self.led && !one_row {
+            return None;
+        } else if !self.order.is_empty() {
             cost += found * found.log2().max(1.0) * 0.1;
         }
         Some(Choice { index, access, covering, reverse, rows: (found * self.passes(&answered)).max(0.01), answered, cost })
@@ -910,10 +950,18 @@ impl Ask<'_> {
 
 /// The scan reads in the order asked for.
 fn gives_order(n: &Node, order: &[(usize, bool)]) -> bool {
-    let Op::Scan(s) = &n.op else { return false };
+    let s = match &n.op {
+        Op::Scan(s) => s,
+        // A left row's matches come where it was.
+        Op::NestedLoop { left: input, .. } | Op::Filter { input, .. } => return gives_order(input, order),
+        _ => return false,
+    };
+    if order.iter().any(|(slot, _)| !(s.first_slot..s.first_slot + s.table.columns.len()).contains(slot)) {
+        return false;
+    }
     let none = BTreeSet::new();
     let own = s.first_slot..s.first_slot + s.table.columns.len();
-    let ask = Ask { table: &s.table, first: s.first_slot, own: &own, conditions: &[], known: &none, columns: &[], order, limited: false };
+    let ask = Ask { table: &s.table, first: s.first_slot, own: &own, conditions: &[], known: &none, columns: &[], order, limit: None, led: false };
     let fixed = match &s.access {
         Access::Full => 0,
         Access::Points(p) if p.len() == 1 => return true,

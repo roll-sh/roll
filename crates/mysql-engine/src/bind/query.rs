@@ -5,6 +5,7 @@ use crate::planner::{self, From, Item, Tree};
 use crate::plan::{Join, Plain, Limit, Lock, Node, Op, Order, Output, SetOp, Wait};
 use crate::{typing, walk};
 use mysql_parser::ast::{JoinKind, JoinOn, Literal, QueryBody, SelectItem, TableRefKind};
+use mysql_types::agg::Kinds;
 use mysql_types::{Kind, Value};
 use std::ops::Range;
 
@@ -292,7 +293,7 @@ impl Binder<'_> {
         self.place_keys(&mut from.items)?;
         let b = self.blocks.last_mut().unwrap();
         from.width = b.width;
-        from.limited = limit.is_some();
+        from.limit = limit.as_ref().map(wanted);
         from.straight = s.options.straight_join;
         let (mut keys, mut aggregates) = (std::mem::take(&mut b.keys), std::mem::take(&mut b.aggregates));
         let mut windows = std::mem::take(&mut b.windows);
@@ -318,6 +319,23 @@ impl Binder<'_> {
                 _ => None,
             }).collect::<Option<Vec<_>>>().unwrap_or_default();
         }
+        // `SELECT MAX(id) FROM t` is the last entry of an index, where there is one of that order.
+        let mut first = false;
+        if let ([a], [], false, [Item::Table { .. }], true) = (&aggregates[..], &keys[..], s.rollup, &from.items[..], windows.is_empty()) {
+            let desc = a.func.as_ref().and_then(|f| match f.0.kind {
+                Kinds::Min => Some(false),
+                Kinds::Max => Some(true),
+                _ => None,
+            });
+            if let (Some(desc), [Expr { kind: ExprKind::Slot(n), nullable, .. }]) = (desc, &a.args[..]) {
+                first = true;
+                (from.order, from.limit) = (vec![(*n, desc)], Some(1.0));
+                if *nullable {
+                    let null = typing::truth(ExprKind::IsNull(Box::new(a.args[0].clone())), false);
+                    from.filter.push(typing::truth(ExprKind::Not(Box::new(null)), false));
+                }
+            }
+        }
         window::settle(&mut exprs, &mut windows, if groups { keys.len() + aggregates.len() } else { b.width });
 
         // A block that names this one in FROM may take it in, when it is a join and nothing more.
@@ -329,6 +347,10 @@ impl Binder<'_> {
         let plain = (simple && alone && !self.rereads).then(|| Arc::new(Plain { from: from.clone(), exprs: exprs.clone() }));
 
         let planner::Planned { mut node, ordered } = planner::join(from);
+        if first && ordered {
+            let one = Limit { offset: None, count: typing::constant(Value::UInt(1), Type::int(Kind::BigInt, true)) };
+            node = planner::sort_and_limit(node, vec![], Some(one));
+        }
         if groups {
             node = planner::aggregate(node, keys, aggregates, s.rollup);
         }
@@ -877,6 +899,16 @@ pub(super) fn renamed(mut q: Query, names: &[Ident]) -> Result<Query, Error> {
         }
     }
     Ok(q)
+}
+
+/// How many rows a LIMIT lets through and passes over, when it says so by itself.
+pub(super) fn wanted(l: &Limit) -> f64 {
+    let n = |e: &Expr| match e.kind {
+        ExprKind::Const(Value::Int(n)) => n.max(0) as f64,
+        ExprKind::Const(Value::UInt(n)) => n as f64,
+        _ => 100.0,
+    };
+    n(&l.count) + l.offset.as_ref().map_or(0.0, n)
 }
 
 /// `ORDER BY 2`: a column's place, from 0.
