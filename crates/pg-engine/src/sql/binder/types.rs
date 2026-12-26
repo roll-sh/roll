@@ -140,6 +140,7 @@ fn resolve_inner(
         Some(b) => b,
         None => type_from_names(cat, search_path, &parts, tn.location)?,
     };
+    crate::catalog::planepoch::note_type(cat, &ty);
     // Modifiers.
     if !tn.typmods.is_empty() {
         if domain.is_some() || matches!(ty, DataType::Enum(..)) {
