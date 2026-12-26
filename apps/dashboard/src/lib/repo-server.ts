@@ -9,6 +9,7 @@ import { readFilter, type CommitFilter } from "./commit-filter";
 import { createServerFn } from "@tanstack/react-start";
 import { createBotsApi } from "./bots-api";
 import { serverCode } from "./code-server";
+import { firstOf } from "./diff-later";
 import { createReleasesApi } from "./releases-api";
 import { serverApi } from "./roll-api";
 import type { RunFilter } from "./code-api";
@@ -53,11 +54,17 @@ export const loadBranches = createServerFn({ method: "GET" })
 
 export const loadCompare = createServerFn({ method: "GET" })
   .validator((d: { repo: string; base: string; head: string }) => d)
-  .handler(({ data: { repo, base, head } }) => readCompare(serverCode(), repo, base, head));
+  .handler(async ({ data: { repo, base, head } }) => {
+    const read = await readCompare(serverCode(), repo, base, head);
+    return { ...read, cmp: firstOf(read.cmp) };
+  });
 
 export const loadChangeset = createServerFn({ method: "GET" })
   .validator((d: { repo: string; id: string }) => d)
-  .handler(({ data: { repo, id } }) => readChangeset(serverCode(), repo, id));
+  .handler(async ({ data: { repo, id } }) => {
+    const read = await readChangeset(serverCode(), repo, id);
+    return { ...read, cs: firstOf(read.cs) };
+  });
 
 export const loadChanges = createServerFn({ method: "GET" })
   .validator((d: { repo: string; tab: ChangeTab; before?: number; page?: number; q?: string }) => d)
@@ -65,7 +72,10 @@ export const loadChanges = createServerFn({ method: "GET" })
 
 export const loadChange = createServerFn({ method: "GET" })
   .validator((d: { repo: string; number: string }) => d)
-  .handler(({ data: { repo, number } }) => readChange(serverCode(), repo, number));
+  .handler(async ({ data: { repo, number } }) => {
+    const read = await readChange(serverCode(), repo, number);
+    return read && { ...read, diff: firstOf(read.diff) };
+  });
 
 export const loadWork = createServerFn({ method: "GET" })
   .validator((d: { repo: string; tab: WorkTab; before?: number; page?: number; q?: string }) => d)
