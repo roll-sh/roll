@@ -1,0 +1,10 @@
+//! mysql-server against a made-up engine. (Memory while asleep: `tests/idle.rs`.)
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod asleep;
+mod clients;
+mod commands;
+mod hostile;
+mod login;

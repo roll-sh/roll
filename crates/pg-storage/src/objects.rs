@@ -88,6 +88,11 @@ impl Objects {
         Self { store, signer: None, description: description.into(), durable: true, local: false }
     }
 
+    /// The same storage with every request going through `layer` (one that counts them, say).
+    pub fn wrap(&self, layer: impl FnOnce(Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>) -> Self {
+        Self { store: layer(self.store.clone()), ..self.clone() }
+    }
+
     /// Whether a write is on stable storage when it returns.
     pub fn durable(&self) -> bool {
         self.durable
@@ -285,9 +290,17 @@ impl Objects {
 
     /// All objects under `prefix` as `(key, size)`.
     pub async fn list(&self, prefix: &str) -> anyhow::Result<Vec<(String, u64)>> {
-        let prefix = ObjPath::from(prefix.trim_end_matches('/'));
+        Self::listed(self.store.list(Some(&ObjPath::from(prefix.trim_end_matches('/'))))).await
+    }
+
+    /// The objects under `prefix` whose keys sort after `after`, as `(key, size)`: on S3 only they
+    /// are listed (`start-after`).
+    pub async fn list_after(&self, prefix: &str, after: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        Self::listed(self.store.list_with_offset(Some(&ObjPath::from(prefix.trim_end_matches('/'))), &ObjPath::from(after))).await
+    }
+
+    async fn listed(mut stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> anyhow::Result<Vec<(String, u64)>> {
         let mut out = Vec::new();
-        let mut stream = self.store.list(Some(&prefix));
         while let Some(meta) = stream.next().await {
             match meta {
                 Ok(m) => out.push((m.location.to_string(), m.size)),
@@ -424,6 +437,8 @@ pub(crate) mod tests {
         listed.sort();
         assert_eq!(listed, vec![("a/b".to_string(), 5), ("a/c/d".to_string(), 1)]);
         assert_eq!(o.list("missing/").await.unwrap(), vec![]);
+        assert_eq!(o.list_after("a/", "a/b").await.unwrap(), vec![("a/c/d".to_string(), 1)]);
+        assert_eq!(o.list_after("missing/", "missing/x").await.unwrap(), vec![]);
         assert_eq!(o.delete_prefix("a/").await.unwrap(), 2);
         assert!(o.get("a/b").await.unwrap().is_none());
         assert!(o.get("z").await.unwrap().is_some());

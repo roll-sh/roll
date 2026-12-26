@@ -1,0 +1,142 @@
+//! Who gets in, and that nobody else costs a database anything.
+
+use crate::common::*;
+use mysql_proto::{auth, cap};
+use mysql_server::Config;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
+
+#[tokio::test]
+async fn a_wrong_password_is_refused_without_the_database() {
+    let s = server(quick(), None).await;
+    let denied = |user: &str, using| (1045, format!("#28000Access denied for user '{user}'@'127.0.0.1' (using password: {using})"));
+    // A wrong password, a user and a database that don't exist: nobody can tell them apart.
+    for (full, user) in [("app.my-1", "app"), ("nobody.my-1", "nobody"), ("app.other", "app")] {
+        let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
+        let (_, nonce) = greeting(&c.recv().await.unwrap());
+        c.send(&login(CAPS, full, &scramble("rlmy_wrong", &nonce), None, auth::CACHING_SHA2)).await;
+        assert_eq!(error(&c.recv().await.unwrap()), denied(user, "YES"));
+        assert_eq!(c.recv().await, None);
+    }
+    let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
+    c.recv().await.unwrap();
+    c.send(&login(CAPS, "app.my-1", b"", None, auth::CACHING_SHA2)).await;
+    assert_eq!(error(&c.recv().await.unwrap()), denied("app", "NO"));
+    // Which database, a client without TLS has to say in its user.
+    let (code, message) = error(&Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS, "app", None).await.err().unwrap());
+    assert!(code == 1045 && message.ends_with("or give the user as <user>.<database id>"), "{message}");
+    assert_eq!((s.counts.opened.load(SeqCst), s.node.loaded()), (0, 0));
+
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    assert_eq!(c.query("get").await.unwrap()[2..], ["app", "false"]);
+    let mut c = Client::connect(s.addr, "reader.my-1").await;
+    assert_eq!(c.query("get").await.unwrap()[2..], ["reader", "true"]);
+    assert_eq!(s.counts.opened.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_client_starting_with_another_plugin_is_asked_again() {
+    let s = server(quick(), None).await;
+    let raw = async |plugin: &str, answer: Vec<u8>| {
+        let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
+        let (_, nonce) = greeting(&c.recv().await.unwrap());
+        c.send(&login(CAPS, "app.my-1", &answer, None, plugin)).await;
+        (c, nonce)
+    };
+    let (mut c, _) = raw("dialog", b"x".to_vec()).await;
+    let ask = c.recv().await.unwrap();
+    assert!(ask.starts_with(b"\xfecaching_sha2_password\0") && ask.ends_with(b"\0"));
+    let nonce = &ask[ask.len() - 21..ask.len() - 1];
+    c.send(&scramble(PASSWORD, nonce)).await;
+    assert_eq!((c.recv().await.unwrap(), c.recv().await.unwrap()[0]), (vec![1, 3], 0));
+    assert_eq!(c.query("select 5").await.unwrap(), ["5"]);
+
+    // mysql_native_password, for clients that begin with it: its answer needs the greeting's
+    // nonce, so the login is made here.
+    use roll_crypto::legacy::{Protects::MysqlNativePassword as Native, sha1_protecting as sha1};
+    let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
+    let (_, nonce) = greeting(&c.recv().await.unwrap());
+    let once = sha1(Native, PASSWORD.as_bytes()).unwrap();
+    let mask = sha1(Native, &[&nonce[..], &sha1(Native, &once).unwrap()].concat()).unwrap();
+    let answer: Vec<u8> = once.iter().zip(mask).map(|(a, b)| a ^ b).collect();
+    c.send(&login(CAPS, "app.my-1", &answer, None, auth::NATIVE)).await;
+    assert_eq!(c.recv().await.unwrap()[0], 0);
+    let (mut c, _) = raw(auth::NATIVE, vec![7; 20]).await;
+    assert_eq!(error(&c.recv().await.unwrap()).0, 1045);
+}
+
+#[tokio::test]
+async fn a_schema_that_isnt_there_and_a_broken_database_end_the_login() {
+    let s = server(quick(), None).await;
+    let connect = async || TcpStream::connect(s.addr).await.unwrap();
+    let e = Client::with(connect().await, CAPS, "app.my-1", Some("nosuch")).await.err().unwrap();
+    assert_eq!(error(&e), (1049, "#42000Unknown database 'nosuch'".into()));
+    let mut c = Client::with(connect().await, CAPS, "app.my-1", Some("shop")).await.unwrap();
+    assert_eq!(c.query("get").await.unwrap()[1], "shop");
+    let e = Client::with(connect().await, CAPS, "app.my-broken", None).await.err().unwrap();
+    assert_eq!(error(&e), (1105, "#HY000The database couldn't be opened just now: try again".into()));
+    until("only my-1 is loaded", || s.node.loaded() == 1).await;
+}
+
+#[tokio::test]
+async fn old_clients_plain_ones_and_silent_ones_are_told() {
+    let s = server(Config { handshake_timeout: Duration::from_millis(100), ..quick() }, None).await;
+    let old = Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS & !cap::PLUGIN_AUTH, "app.my-1", None).await.err().unwrap();
+    assert_eq!(error(&old).0, 1251);
+    let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
+    c.recv().await.unwrap();
+    let began = Instant::now();
+    assert_eq!(error(&c.recv().await.unwrap()), (1159, "#08S01Got timeout reading communication packets".into()));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!(c.recv().await, None);
+
+    let s = server(Config { require_tls: true, ..quick() }, None).await;
+    let e = Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS, "app.my-1", None).await.err().unwrap();
+    assert_eq!(error(&e).0, 3159);
+}
+
+#[tokio::test]
+async fn connections_and_logins_are_limited() {
+    let s = server(Config { max_handshakes: 2, ..quick() }, None).await;
+    *s.users.max_connections.lock() = Some(2);
+    let (_a, b) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    let e = Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS, "app.my-1", None).await.err().unwrap();
+    assert_eq!(error(&e), (1040, "#08004Too many connections".into()));
+    // Another database has its own.
+    let _other = Client::connect(s.addr, "app.my-2").await;
+    drop(b);
+    until("the place is free", || s.node.connections("my-1") == 1).await;
+    Client::connect(s.addr, "app.my-1").await;
+
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let mut c = TcpStream::connect(s.addr).await.unwrap();
+        c.read_u8().await.unwrap();
+        waiting.push(c);
+    }
+    let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
+    // Before the greeting there is no SQLSTATE.
+    assert_eq!(error(&c.recv().await.unwrap()), (1040, "Too many connections".into()));
+}
+
+#[tokio::test]
+async fn com_change_user_logs_in_again() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    c.query("set 5").await.unwrap();
+    let change = async |c: &mut Client, user: &str, password: &str| {
+        let ask = c.ask(&[b"\x11", user.as_bytes(), b"\0\0shop\0\xff\0caching_sha2_password\0\0"].concat()).await;
+        let nonce = ask[ask.len() - 21..ask.len() - 1].to_vec();
+        c.send(&scramble(password, &nonce)).await;
+        c.recv().await.unwrap()
+    };
+    assert_eq!(change(&mut c, "reader", PASSWORD).await, [1, 3]);
+    let ok = c.recv().await.unwrap();
+    assert!(ok.ends_with(b"\x01\x05\x04shop"), "{ok:?}");
+    assert_eq!(c.query("get").await.unwrap(), ["", "shop", "reader", "true"]);
+    assert_eq!(c.query("list").await.unwrap(), ["reader:Query:list"]);
+    assert_eq!(error(&change(&mut c, "app", "wrong").await).0, 1045);
+    assert_eq!(c.recv().await, None);
+}

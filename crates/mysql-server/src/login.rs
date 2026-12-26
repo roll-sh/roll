@@ -1,0 +1,263 @@
+//! From a fresh socket to a logged-in client: greeting, TLS, which database, the password. All of
+//! it without the database.
+
+use crate::engine::{Engine, SqlError};
+use crate::io::{Broken, Io, Wire};
+use crate::node::{Account, Node};
+use crate::resume::{Resume, Rest};
+use bytes::{Bytes, BytesMut};
+use mysql_proto::auth::{self, Nonce, Secret};
+use mysql_proto::handshake::{Answer, Greeting, Login};
+use mysql_proto::{Error, Writer, cap, response};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+
+/// The most a login may hold: names, a password, the client's attributes (64 KB of them).
+const MAX_LOGIN: usize = 80 << 10;
+/// utf8mb4_0900_ai_ci, as MySQL 8.4 greets.
+pub(crate) const CHARSET: u8 = 255;
+
+/// The database and the user a client means. The user may name the database (`app.my-…`), which
+/// is the only way without a server name; else the server name does (`my-….mysql.example.com`,
+/// `domain` being what follows its first label).
+pub fn identify(user: &str, sni: Option<&str>, domain: Option<&str>) -> Option<(String, String)> {
+    if let Some((name, db)) = user.rsplit_once('.')
+        && !db.is_empty()
+    {
+        return Some((db.to_string(), name.to_string()));
+    }
+    let sni = sni?.to_ascii_lowercase();
+    let label = match domain {
+        Some(d) => sni.strip_suffix(d)?.strip_suffix('.')?,
+        None => sni.split('.').next()?,
+    };
+    (!label.is_empty() && !label.contains('.')).then(|| (label.to_string(), user.to_string()))
+}
+
+pub(crate) fn denied(user: &str, peer: SocketAddr, password: bool) -> SqlError {
+    SqlError::new(1045, "28000", format!("Access denied for user '{user}'@'{}' (using password: {})", peer.ip(), if password { "YES" } else { "NO" }))
+}
+
+fn broken(e: Broken) -> Option<SqlError> {
+    match e {
+        Broken::Gone => None,
+        Broken::Protocol(e) => Some(protocol(e)),
+    }
+}
+
+pub(crate) fn protocol(e: Error) -> SqlError {
+    let (code, state) = e.code();
+    SqlError::new(code, state, e.to_string())
+}
+
+/// Why a login ends: with something to tell the client, or nobody there.
+type Refusal = Option<SqlError>;
+
+impl<E: Engine> Node<E> {
+    /// Log a client in on a socket it just opened (the PROXY header, if any, already read).
+    /// `None`: it couldn't, and was told why. Give what comes back to [`Node::serve`], here or on
+    /// the database's owner.
+    pub async fn accept(self: &Arc<Self>, io: Io, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Option<(Io, Resume)> {
+        let mut io = Some(io);
+        let mut greeted = None;
+        // Its own allocation: a login takes far more room than the connection does later.
+        let login = Box::pin(self.login(&mut io, &mut greeted, peer, tls));
+        let refusal = match tokio::time::timeout(self.cfg.handshake_timeout, login).await {
+            Ok(Ok(done)) => return Some(done),
+            Ok(Err(refusal)) => refusal,
+            Err(_) => Some(SqlError::new(1159, "08S01", "Got timeout reading communication packets")),
+        };
+        if let (Some(e), Some(io)) = (refusal, io) {
+            let mut w = Writer { out: Vec::new(), seq: greeted.unwrap_or(0) };
+            let state = greeted.is_some().then_some(&*e.state);
+            w.packet(|o| response::error(o, e.code, state, &e.message));
+            let mut wire = Wire::new(io, CancellationToken::new());
+            wire.output.packets = w;
+            Box::pin(wire.farewell()).await;
+        }
+        None
+    }
+
+    /// `io` is taken only to put another in its place or to give it back, so that there is one to
+    /// refuse the client on; `seq` is the number of the next packet to it, once it is greeted.
+    async fn login(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Result<(Io, Resume), Refusal> {
+        let busy = || SqlError::new(1040, "08004", "Too many connections");
+        let Ok(_place) = self.handshakes.try_acquire() else { return Err(Some(busy())) };
+        let nonce = auth::nonce();
+        // Not a counter: a connection keeps its id wherever its database goes.
+        let id = u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1;
+        let offered = cap::SERVER | if tls.is_some() { cap::SSL } else { 0 };
+        let mut greeting = Writer::default();
+        greeting.packet(|o| Greeting { version: &self.cfg.version, connection_id: id, nonce: &nonce, capabilities: offered, charset: CHARSET }.encode(o));
+        let first = io.as_mut().ok_or(None)?;
+        first.write_all(&greeting.out).await.map_err(|_| None)?;
+        first.flush().await.map_err(|_| None)?;
+        *seq = Some(1);
+        let mut answer = first_packet(first, 1).await?;
+        *seq = Some(2);
+        let mut sni = None;
+        let mut secure = false;
+        if Answer::decode(&answer, offered) == Ok(Answer::Tls) {
+            let (Some(tls), Some(plain)) = (tls, io.take()) else { return Err(None) };
+            let stream = tls.accept(plain).await.map_err(|e| {
+                tracing::debug!(%peer, error = %e, "mysql: TLS failed");
+                None
+            })?;
+            sni = stream.get_ref().1.server_name().map(str::to_string);
+            secure = true;
+            let first = io.insert(Box::new(stream));
+            answer = first_packet(first, 2).await?;
+            *seq = Some(3);
+        }
+        let login = match Answer::decode(&answer, offered) {
+            Ok(Answer::Login(login)) => login,
+            Ok(Answer::TooOld) => return Err(Some(SqlError::new(1251, "08004", "Client does not support authentication protocol requested by server; consider upgrading MySQL client"))),
+            Ok(Answer::Tls) | Err(_) => return Err(Some(SqlError::new(1043, "08S01", "Bad handshake"))),
+        };
+        if self.cfg.require_tls && !secure {
+            return Err(Some(SqlError::new(3159, "HY000", "Connections using insecure transport are prohibited while --require_secure_transport=ON.")));
+        }
+        let Some((db, user)) = identify(&login.user, sni.as_deref(), self.cfg.domain.as_deref()) else {
+            let mut e = denied(&login.user, peer, !login.auth.is_empty());
+            e.message.push_str(": which database? Connect to its own host name over TLS, or give the user as <user>.<database id>");
+            return Err(Some(e));
+        };
+        let Login { capabilities, charset, auth: had, database, plugin, zstd_level, .. } = login;
+        let mut wire = Wire::new(io.take().ok_or(None)?, CancellationToken::new());
+        wire.input.get_mut().packets.seq = seq.unwrap_or(0);
+        wire.output.packets.seq = seq.unwrap_or(0);
+        let checked = self.check(&mut wire, secure, peer, &db, &user, Some((&plugin, &had, &nonce))).await;
+        *seq = Some(wire.output.packets.seq);
+        let unsent = std::mem::take(&mut wire.output.packets.out);
+        let (mut stream, unread) = wire.into_io();
+        let account = match checked {
+            Ok(account) => account,
+            Err(refusal) => {
+                *io = Some(stream);
+                return Err(refusal);
+            }
+        };
+        stream.write_all(&unsent).await.map_err(|_| None)?;
+        stream.flush().await.map_err(|_| None)?;
+        Ok((
+            stream,
+            Resume {
+                id,
+                db,
+                user,
+                peer,
+                secure,
+                read_only: account.read_only,
+                max_connections: account.max_connections,
+                capabilities,
+                zstd_level,
+                session: Rest::New { charset, schema: database },
+                command: Bytes::new(),
+                seq: seq.unwrap_or(0),
+                frames: 0,
+                plain: unread.plain,
+                raw: BytesMut::new(),
+            },
+        ))
+    }
+
+    /// Check a client's password against the catalog. `had` is what it sent with its login: the
+    /// plugin it answered as, its answer, and the nonce that was for. What the client must see
+    /// before the OK is left unsent in `wire`.
+    pub(crate) async fn check(&self, wire: &mut Wire, secure: bool, peer: SocketAddr, db: &str, user: &str, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
+        let account = self.catalog.lookup(db, user).await.map_err(|e| {
+            tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
+            Some(SqlError::new(1105, "HY000", "The database's users couldn't be read just now: try again"))
+        })?;
+        // Nobody learns whether the database or the user exists: both look like a wrong password.
+        let secret = account.as_ref().map_or(Secret::Digests { sha2: [0; 32], sha1: Some([0; 20]) }, |a| a.secret.clone());
+        let no = |password| Some(denied(user, peer, password));
+        if let (Some((auth::NATIVE, answer, nonce)), Secret::Digests { sha1: Some(kept), .. }) = (had, &secret)
+            && answer.len() == 20
+            && let Ok(right) = auth::check_native(kept, nonce, answer)
+        {
+            return account.filter(|_| right).ok_or(no(true));
+        }
+        let new;
+        let (nonce, answer) = match had {
+            Some((auth::CACHING_SHA2, answer, nonce)) => (nonce, Bytes::copy_from_slice(answer)),
+            _ => {
+                new = auth::nonce();
+                let answer = wire.ask(|o| auth::switch(o, auth::CACHING_SHA2, &new), MAX_LOGIN).await.map_err(broken)?;
+                (&new, answer)
+            }
+        };
+        if answer.is_empty() || answer[..] == [0] {
+            return Err(no(false));
+        }
+        let right = match secret {
+            Secret::Digests { sha2, .. } => auth::check_sha2(&sha2, nonce, &answer) && account.is_some(),
+            Secret::Hash(hash) => {
+                let password = self.whole_password(wire, secure, nonce).await?.ok_or(no(true))?;
+                // One at a time on each of a few threads: these hashes are slow on purpose.
+                let _turn = self.hashing.acquire().await.map_err(|_| None)?;
+                tokio::task::spawn_blocking(move || roll_crypto::password::verify(&password, &hash).matches).await.unwrap_or(false)
+            }
+        };
+        if !right {
+            return Err(no(true));
+        }
+        if matches!(account, Some(Account { secret: Secret::Digests { .. }, .. })) {
+            wire.output.packets.packet(|o| o.extend_from_slice(auth::FAST_OK));
+        }
+        account.ok_or(None)
+    }
+
+    /// The full path of `caching_sha2_password`: the password itself, over TLS or under this
+    /// node's RSA key. `None`: the client sent something else.
+    async fn whole_password(&self, wire: &mut Wire, secure: bool, nonce: &Nonce) -> Result<Option<Vec<u8>>, Refusal> {
+        let sent = wire.ask(|o| o.extend_from_slice(auth::FULL), MAX_LOGIN).await.map_err(broken)?;
+        if secure {
+            return Ok(auth::clear(&sent).map(<[u8]>::to_vec));
+        }
+        if sent[..] != *auth::KEY_REQUEST {
+            return Ok(None);
+        }
+        let Ok(key) = self.rsa_key().await else { return Ok(None) };
+        let sealed = wire.ask(|o| auth::public_key(o, key.public_pem()), MAX_LOGIN).await.map_err(broken)?;
+        Ok(key.open(&sealed).and_then(|p| auth::unmask(p, nonce)))
+    }
+}
+
+/// One packet of a login, and not a byte more: what follows may be a TLS handshake.
+async fn first_packet(io: &mut Io, seq: u8) -> Result<Vec<u8>, Refusal> {
+    let mut header = [0; 4];
+    io.read_exact(&mut header).await.map_err(|_| None)?;
+    let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+    if header[3] != seq {
+        return Err(Some(protocol(Error::OutOfOrder)));
+    }
+    if len > MAX_LOGIN {
+        return Err(Some(protocol(Error::TooLarge)));
+    }
+    let mut payload = Vec::new();
+    io.take(len as u64).read_to_end(&mut payload).await.map_err(|_| None)?;
+    if payload.len() < len { Err(None) } else { Ok(payload) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_user_or_the_server_name_says_which_database() {
+        let id = |user: &str, sni: Option<&str>, domain: Option<&str>| identify(user, sni, domain).map(|(db, user)| format!("{db}/{user}"));
+        let domain = Some("mysql.eu.roll.sh");
+        assert_eq!(id("app", Some("MY-1.mysql.eu.roll.sh"), domain).as_deref(), Some("my-1/app"));
+        assert_eq!(id("app.my-2", None, domain).as_deref(), Some("my-2/app"));
+        assert_eq!(id("app.my-2", Some("my-1.mysql.eu.roll.sh"), domain).as_deref(), Some("my-2/app"));
+        assert_eq!(id("app", Some("a.my-1.mysql.eu.roll.sh"), domain), None);
+        assert_eq!(id("app", Some("mysql.eu.roll.sh"), domain), None);
+        assert_eq!(id("app", Some("my-1.elsewhere"), domain), None);
+        assert_eq!(id("app", Some("my-1.localhost"), None).as_deref(), Some("my-1/app"));
+        assert_eq!((id("app", None, None), id("app.", None, None)), (None, None));
+    }
+}

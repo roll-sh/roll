@@ -1,0 +1,332 @@
+//! Reading a table by one of its indexes.
+
+use super::{BATCH, Block, Cx};
+use crate::error::from_store;
+use crate::plan::{self, Access, Scan, Wait};
+use crate::rows::{Entries, Rows};
+use bytes::Bytes;
+use kv_store::{Cursor, Direction, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
+use mysql_types::codec::{KeyPart, encode_key};
+use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, cast};
+use std::collections::VecDeque;
+use std::ops::Bound;
+
+pub struct ScanCursor<'q> {
+    scan: &'q Scan,
+    rows: Rows,
+    base: Row,
+    /// What is still to be read, in the order it is given.
+    ranges: VecDeque<KeyRange>,
+    open: Option<Open>,
+    lock: Option<plan::Lock>,
+}
+
+enum Open {
+    Plain(Cursor),
+    Locked(LockCursor),
+}
+
+impl<'q> ScanCursor<'q> {
+    pub async fn open(scan: &'q Scan, base: &Row, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<ScanCursor<'q>> {
+        let rows = Rows::new(scan.table.clone())?;
+        let base = base.clone();
+        let e = &rows.indexes[scan.index];
+        let mut ranges = Vec::new();
+        match &scan.access {
+            Access::Full => ranges.push(KeyRange::from(e.span.clone())),
+            Access::Points(points) => {
+                for p in points {
+                    let values = block.values(cx, p, &base).await?;
+                    if let Some(k) = prefix(e, &values, p, &[], cx.env)? {
+                        // A whole unique key is one entry's key: what is behind it is another's.
+                        ranges.push(KeyRange::point(k));
+                    }
+                }
+            }
+            Access::Ranges(list) => {
+                for r in list {
+                    let values = block.values(cx, &r.prefix, &base).await?;
+                    let Some(k) = prefix(e, &values, &r.prefix, &r.null_safe, cx.env)? else { continue };
+                    let mut bounds = [None, None];
+                    for (out, b) in bounds.iter_mut().zip([&r.low, &r.high]) {
+                        if let Bound::Included(x) | Bound::Excluded(x) = b {
+                            *out = Some((block.value(cx, x, &base).await?, &x.ty, matches!(b, Bound::Included(_))));
+                        }
+                    }
+                    let [low, high] = bounds;
+                    ranges.extend(range(k, e.parts.get(r.prefix.len()).map(|(_, p)| p), low, high, cx.env)?);
+                }
+            }
+        }
+        // `IN (1, 1)` and texts that are equal in the collation are one range.
+        ranges.sort_by(|a, b| a.from.cmp(&b.from));
+        ranges.dedup();
+        if scan.reverse {
+            ranges.reverse();
+        }
+        let lock = scan.lock.or(cx.lock_reads.then_some(plan::Lock { exclusive: false, wait: Wait::Yes }));
+        Ok(ScanCursor { scan, rows, base, ranges: ranges.into(), open: None, lock })
+    }
+
+    /// The next rows, at least one; `None` at the end.
+    pub async fn next(&mut self, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Option<Vec<Row>>> {
+        loop {
+            cx.killer.check()?;
+            let out = match &mut self.open {
+                None => {
+                    let Some(range) = self.ranges.pop_front() else { return Ok(None) };
+                    self.open = Some(self.begin(range, cx)?);
+                    continue;
+                }
+                Some(Open::Plain(c)) => {
+                    let batch = cx.killer.guard(c.next_batch()).await?.map_err(from_store)?;
+                    if batch.is_empty() {
+                        self.open = None;
+                        continue;
+                    }
+                    self.plain(batch, cx, block).await?
+                }
+                Some(Open::Locked(_)) => self.locked(cx, block).await?,
+            };
+            if !out.is_empty() {
+                return Ok(Some(out));
+            }
+        }
+    }
+
+    fn begin(&self, range: KeyRange, cx: &Cx<'_>) -> Result<Open> {
+        let direction = if self.scan.reverse { Direction::Backward } else { Direction::Forward };
+        let Some(lock) = self.lock else {
+            let options = ScanOptions { direction, limit_hint: 0, keys_only: false };
+            return cx.tx.scan(range, options).map(Open::Plain).map_err(from_store);
+        };
+        cx.tx.scan_locked(LockScan {
+            index: self.rows.indexes[self.scan.index].span.clone(),
+            range,
+            direction,
+            mode: mode(lock),
+            on_locked: on_locked(lock),
+            semi_consistent: false,
+        }).map(Open::Locked).map_err(from_store)
+    }
+
+    async fn plain(&self, batch: kv_store::Batch, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Vec<Row>> {
+        let mut out = Vec::with_capacity(batch.len());
+        let mut found = Vec::new();
+        if self.scan.index != 0 && !self.scan.covering {
+            let keys = batch.iter().map(|(k, v)| self.rows.key_of_entry(k, v).map(Bytes::from)).collect::<Result<Vec<_>>>()?;
+            found = cx.killer.guard(cx.tx.multi_get(&keys)).await?.map_err(from_store)?;
+        }
+        for (n, (key, value)) in batch.iter().enumerate() {
+            let mut row = self.base.clone();
+            match found.get(n) {
+                Some(Some(stored)) => self.fill(stored, &mut row)?,
+                // An entry without its row: both are written in one transaction, and read in one snapshot.
+                Some(None) => return Err(Error::new(1712, format!("Index {} is corrupted", self.scan.table.indexes[self.scan.index].name))),
+                None => self.fill_from(key, value, &mut row)?,
+            }
+            if let Some(slot) = self.scan.key_slot {
+                row[slot] = Value::bytes(if self.scan.index == 0 { key.to_vec() } else { self.rows.key_of_entry(key, value)? });
+            }
+            if block.all_hold(cx, &self.scan.filter, &row).await? {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rows one at a time: none is locked that nobody asks for.
+    async fn locked(&mut self, cx: &mut Cx<'_>, block: &mut Block<'q>) -> Result<Vec<Row>> {
+        let lock = self.lock.expect("a locking scan");
+        let mut out = Vec::new();
+        while out.len() < BATCH {
+            let Some(Open::Locked(c)) = &mut self.open else { unreachable!("a locking scan") };
+            let Some(entry) = cx.killer.guard(c.next()).await?.map_err(from_store)? else {
+                self.open = None;
+                break;
+            };
+            let mut row = self.base.clone();
+            let mut row_key = entry.key.clone();
+            if self.scan.index == 0 {
+                self.fill(&entry.value, &mut row)?;
+            } else {
+                // The entry is locked, and then its row, whatever the index has.
+                let key = self.rows.key_of_entry(&entry.key, &entry.value)?;
+                let found = cx.tx.get_locked(&self.rows.indexes[0].span, &key, mode(lock), on_locked(lock));
+                match cx.killer.guard(found).await?.map_err(from_store)? {
+                    Some(stored) => self.fill(&stored, &mut row)?,
+                    None => continue,
+                }
+                row_key = key.into();
+            }
+            if let Some(slot) = self.scan.key_slot {
+                row[slot] = Value::Bytes(row_key);
+            }
+            if block.all_hold(cx, &self.scan.filter, &row).await? {
+                out.push(row);
+            } else if let Some(Open::Locked(c)) = &mut self.open {
+                c.release_current();
+            }
+        }
+        Ok(out)
+    }
+
+    fn fill(&self, stored: &Bytes, row: &mut Row) -> Result<()> {
+        self.rows.decode(stored, &self.scan.columns, &mut row[self.scan.first_slot..])
+    }
+
+    fn fill_from(&self, key: &[u8], value: &Bytes, row: &mut Row) -> Result<()> {
+        let own = &mut row[self.scan.first_slot..];
+        match self.scan.index {
+            0 => self.rows.decode(value, &self.scan.columns, own),
+            n => self.rows.decode_entry(n, key, value, &self.scan.columns, own),
+        }
+    }
+}
+
+fn mode(l: plan::Lock) -> LockMode {
+    if l.exclusive { LockMode::Exclusive } else { LockMode::Shared }
+}
+
+fn on_locked(l: plan::Lock) -> OnLocked {
+    match l.wait {
+        Wait::Yes => OnLocked::Wait,
+        Wait::No => OnLocked::NoWait,
+        Wait::Skip => OnLocked::SkipLocked,
+    }
+}
+
+/// Where a value lies among those a key part can have.
+enum Place {
+    At(Value),
+    /// Under all of them, above all of them.
+    Under,
+    Over,
+}
+
+/// A value as the part's type has it. The planner only asks where that keeps the order; what is
+/// left is a value outside of the type's range.
+fn place(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Place> {
+    if to.is_integer() {
+        let n = cast::to_i128(v, from, env)?;
+        let (low, high) = to.int_range();
+        return Ok(match () {
+            _ if n < low as i128 => Place::Under,
+            _ if n > high as i128 => Place::Over,
+            _ if to.unsigned => Place::At(Value::UInt(n as u64)),
+            _ => Place::At(Value::Int(n as i64)),
+        });
+    }
+    Ok(match to.kind {
+        Kind::Decimal => {
+            let d = cast::to_decimal(v, from, env)?;
+            match d.fits(to.length, to.scale) {
+                true => Place::At(Value::Decimal(d.round(to.scale).unwrap_or(d))),
+                false if d.is_negative() => Place::Under,
+                false => Place::Over,
+            }
+        }
+        _ if to.is_string() => Place::At(Value::Bytes(cast::to_collation(v, from, to.collation, env)?)),
+        Kind::Double => Place::At(Value::Real(cast::to_f64(v, from, env)?)),
+        _ if from.kind == to.kind => Place::At(v.clone()),
+        _ => match cast::cast(v, from, to, env)? {
+            Value::Null => Place::Under,
+            v => Place::At(v),
+        },
+    })
+}
+
+/// The key of a range's equal parts; `None` when no entry can have it.
+fn prefix(e: &Entries, values: &[Value], exprs: &[plan::Expr], null_safe: &[bool], env: &mut Env) -> Result<Option<Vec<u8>>> {
+    let mut key = e.span.start.to_vec();
+    for (n, ((v, x), (_, part))) in values.iter().zip(exprs).zip(&e.parts).enumerate() {
+        let v = match v.is_null() {
+            true if null_safe.get(n) == Some(&true) => Value::Null,
+            true => return Ok(None),
+            false => match place(v, &x.ty, &part.ty, env)? {
+                Place::At(v) => v,
+                _ => return Ok(None),
+            },
+        };
+        encode_key(&v, part, &mut key)?;
+    }
+    Ok(Some(key))
+}
+
+/// The entries under `prefix` whose next part is within the bounds: a value, its type, and whether
+/// it is in the range itself. NULL is in none.
+fn range(prefix: Vec<u8>, part: Option<&KeyPart>, low: Option<(Value, &Type, bool)>, high: Option<(Value, &Type, bool)>, env: &mut Env) -> Result<Option<KeyRange>> {
+    let all = kv_store::Span::prefix(prefix.clone());
+    let Some(part) = part.filter(|_| low.is_some() || high.is_some()) else { return Ok(Some(all.into())) };
+    // The bytes before every entry of a value, and those after them.
+    let mut edge = |b: Option<(Value, &Type, bool)>, is_low: bool| -> Result<Option<Option<(Vec<u8>, bool)>>> {
+        let Some((v, ty, included)) = b else { return Ok(Some(None)) };
+        if v.is_null() {
+            return Ok(None);
+        }
+        Ok(match place(&v, ty, &part.ty, env)? {
+            Place::At(v) => {
+                let mut k = prefix.clone();
+                encode_key(&v, part, &mut k)?;
+                Some(Some((k, included)))
+            }
+            // Under all: no bound for a lower one, and nothing is left for an upper one.
+            Place::Under if is_low => Some(None),
+            Place::Over if !is_low => Some(None),
+            _ => None,
+        })
+    };
+    let (Some(low), Some(high)) = (edge(low, true)?, edge(high, false)?) else { return Ok(None) };
+    // A descending part has its values the other way round, and its NULLs last.
+    let (first, last) = if part.desc { (high, low) } else { (low, high) };
+    let mut null = prefix.clone();
+    encode_key(&Value::Null, part, &mut null)?;
+    let after = |k: Vec<u8>| kv_store::Span::prefix(k).end;
+    let from = match first {
+        Some((k, true)) => k.into(),
+        Some((k, false)) => after(k),
+        None if part.desc => all.start.clone(),
+        None => after(null.clone()),
+    };
+    let to = match last {
+        Some((k, true)) => after(k),
+        Some((k, false)) => k.into(),
+        None if part.desc => null.into(),
+        None => all.end.clone(),
+    };
+    Ok((from < to).then_some(KeyRange { from, to }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Which of 1 to 5 and NULL an index of integers finds for the bounds.
+    fn found(desc: bool, low: Option<(i64, bool)>, high: Option<(i64, bool)>) -> Vec<Value> {
+        let part = KeyPart { ty: Type::new(Kind::TinyInt), prefix: None, desc };
+        let big = Type::new(Kind::BigInt);
+        let bound = |b: Option<(i64, bool)>| b.map(|(n, i)| (Value::Int(n), &big, i));
+        let r = range(vec![16, 7], Some(&part), bound(low), bound(high), &mut Env::default()).unwrap();
+        [Value::Null].into_iter().chain((1..=5).map(Value::Int)).filter(|v| {
+            let mut k = vec![16, 7];
+            encode_key(v, &part, &mut k).unwrap();
+            // What follows the part in a key.
+            k.extend_from_slice(b"more");
+            r.as_ref().is_some_and(|r| r.from[..] <= k[..] && k[..] < r.to[..])
+        }).collect()
+    }
+
+    #[test]
+    fn ranges_find_their_values_and_never_null() {
+        let ints = |r: std::ops::RangeInclusive<i64>| r.map(Value::Int).collect::<Vec<_>>();
+        for desc in [false, true] {
+            assert_eq!(found(desc, Some((2, true)), Some((4, false))), ints(2..=3));
+            assert_eq!(found(desc, Some((2, false)), None), ints(3..=5));
+            assert_eq!(found(desc, None, Some((2, true))), ints(1..=2));
+            // Values a TINYINT hasn't got: all of them are under 300, and none is over it.
+            assert_eq!(found(desc, None, Some((300, false))), ints(1..=5));
+            assert_eq!(found(desc, Some((300, false)), None), vec![]);
+            assert_eq!(found(desc, Some((4, false)), Some((4, false))), vec![]);
+        }
+    }
+}

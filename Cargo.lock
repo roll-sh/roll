@@ -5217,6 +5217,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "tenant-log",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -6151,10 +6152,15 @@ name = "mysql-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "bytes",
+ "futures",
  "kv-store",
  "mysql-parser",
  "mysql-types",
  "mysql_async",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -6169,8 +6175,12 @@ dependencies = [
 name = "mysql-proto"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bytes",
+ "flate2",
+ "hex",
+ "roll-crypto",
+ "thiserror 2.0.21",
+ "zstd 0.14.3",
 ]
 
 [[package]]
@@ -6178,9 +6188,21 @@ name = "mysql-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
+ "futures",
+ "libc",
  "mysql-engine",
  "mysql-proto",
+ "mysql_async",
+ "parking_lot",
+ "rcgen",
+ "roll-crypto",
+ "roll-tls",
+ "tempfile",
  "tokio",
+ "tokio-rustls 0.26.6",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -11235,11 +11257,23 @@ dependencies = [
 name = "sqlite-server"
 version = "0.1.0"
 dependencies = [
- "anyhow",
+ "async-trait",
  "axum",
- "sqlite-store",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "http-body-util",
+ "parking_lot",
+ "reqwest",
+ "roll-crypto",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "sqlite-worker",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]
@@ -11253,6 +11287,7 @@ dependencies = [
  "crc32c",
  "futures",
  "libc",
+ "lz4_flex 0.11.6",
  "object_store",
  "parking_lot",
  "pg-storage",
@@ -11286,7 +11321,18 @@ name = "sqlite-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "bytes",
+ "cc",
+ "libc",
+ "libsqlite3-sys",
+ "parking_lot",
+ "postcard",
+ "rand 0.8.8",
  "rusqlite",
+ "rustix 1.1.5",
+ "serde",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -11691,10 +11737,14 @@ name = "tenant-log"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures",
+ "object_store",
  "parking_lot",
  "pg-storage",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "tempfile",

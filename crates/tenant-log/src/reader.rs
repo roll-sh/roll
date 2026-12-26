@@ -1,0 +1,214 @@
+//! Reading another owner's log: which of its segments hold a tenant's frames, and where it ends for
+//! that tenant (the crate's documentation, "Who may commit").
+
+use crate::manifest::{Piece, Place, READ_AHEAD, Run};
+use crate::segment::{self, BLOCK, Entry, Fence, Header, Index};
+use crate::{Error, Lsn, Result};
+use anyhow::Context;
+use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt};
+use parking_lot::Mutex;
+use pg_storage::Objects;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// Read of a segment at first: its header, and all of a small one.
+const HEAD: u64 = 64 << 10;
+
+/// One log as far as it has been read. The opens and branches that need it at a time share it, so a
+/// node that takes ten thousand tenants of a dead one over reads that log once.
+pub struct LogReader {
+    objects: Objects,
+    log: String,
+    view: tokio::sync::Mutex<View>,
+    /// Takeovers that wait for a fence: the next one put names them all.
+    fences: Mutex<Vec<Fence>>,
+}
+
+#[derive(Default)]
+struct View {
+    /// Up to here the segments are described by index objects.
+    indexed: u64,
+    blocks: HashMap<u64, Arc<Block>>,
+    /// The segments after `max(indexed, from)`.
+    tail: BTreeMap<u64, Arc<Segment>>,
+    from: Option<u64>,
+}
+
+struct Block {
+    entries: HashMap<String, Vec<(u64, Entry)>>,
+    fences: Vec<(u64, Fence)>,
+}
+
+struct Segment {
+    header: Header,
+    /// All of it, when it's small.
+    data: Option<Bytes>,
+}
+
+/// Where a tenant's part of a log ends.
+enum End {
+    /// Before this segment, for good.
+    Fenced(u64),
+    /// Its writer may still put something here.
+    Open(u64),
+}
+
+impl LogReader {
+    pub fn new(objects: Objects, log: &str) -> Self {
+        Self { objects, log: log.into(), view: Default::default(), fences: Default::default() }
+    }
+
+    /// Every frame of `run` that was acknowledged before this call.
+    pub async fn read(&self, tenant: &str, run: &Run) -> Result<Vec<Piece>> {
+        let mut v = self.view.lock().await;
+        self.refresh(&mut v, run.after).await?;
+        let (End::Fenced(end) | End::Open(end)) = self.end(&v, tenant, run);
+        self.pieces(&v, tenant, run, end)
+    }
+
+    /// Every frame of `run` there will ever be: its writer finds the tenant fenced in its log
+    /// before it can acknowledge another. `epoch` is the new owner's.
+    pub async fn seal(&self, tenant: &str, run: &Run, epoch: u64) -> Result<Vec<Piece>> {
+        let me = Fence { tenant: tenant.into(), epoch };
+        self.fences.lock().push(me.clone());
+        let mut v = self.view.lock().await;
+        let mut fresh = false;
+        loop {
+            // What another takeover just read will do, if it goes back far enough.
+            if fresh || v.from.is_some_and(|f| f <= v.indexed.max(run.after)) {
+                self.load_blocks(&mut v, run.after).await?;
+                match self.end(&v, tenant, run) {
+                    End::Fenced(end) => return self.pieces(&v, tenant, run, end),
+                    End::Open(hole) if fresh => {
+                        let mut fences = std::mem::take(&mut *self.fences.lock());
+                        if !fences.contains(&me) {
+                            fences.push(me.clone());
+                        }
+                        let data = segment::encode_fence(fences.clone())?;
+                        let put = self.objects.put_new(&segment::segment_key(&self.log, hole), data).await;
+                        if let Ok(Some(_)) = put {
+                            v.tail.insert(hole, Arc::new(Segment { header: Header { entries: Vec::new(), fences }, data: None }));
+                            continue;
+                        }
+                        // Its writer was first, or the answer is lost: look again.
+                        self.fences.lock().extend(fences);
+                        put?;
+                    }
+                    End::Open(_) => {}
+                }
+            }
+            self.refresh(&mut v, run.after).await?;
+            fresh = true;
+        }
+    }
+
+    /// Read what was added to the log.
+    async fn refresh(&self, v: &mut View, after: u64) -> Result<()> {
+        let from = v.from.map_or(after, |f| f.min(after));
+        let known = segment::index_key(&self.log, v.indexed.max(from / BLOCK * BLOCK));
+        let blocks = self.objects.list_after(&segment::index_prefix(&self.log), &known).await?;
+        v.indexed = blocks.iter().filter_map(|(k, _)| segment::seq_of(k)).max().unwrap_or(0).max(v.indexed);
+        let base = v.indexed.max(from);
+        v.tail = v.tail.split_off(&(base + 1));
+        let listed = self.objects.list_after(&segment::segment_prefix(&self.log), &segment::segment_key(&self.log, base)).await?;
+        let new: Vec<u64> = listed.iter().filter_map(|(k, _)| segment::seq_of(k)).filter(|s| *s > base && !v.tail.contains_key(s)).collect();
+        let read = futures::stream::iter(new.into_iter().map(|seq| async move { anyhow::Ok((seq, Arc::new(self.segment(seq).await?))) }));
+        let read: Vec<_> = read.buffer_unordered(4 * READ_AHEAD).try_collect().await?;
+        v.tail.extend(read);
+        v.from = Some(from);
+        self.load_blocks(v, after).await
+    }
+
+    async fn load_blocks(&self, v: &mut View, after: u64) -> Result<()> {
+        let missing = (after / BLOCK + 1..=v.indexed / BLOCK).map(|b| b * BLOCK).filter(|b| !v.blocks.contains_key(b));
+        let read = futures::stream::iter(missing.collect::<Vec<_>>().into_iter().map(|end| async move {
+            let key = segment::index_key(&self.log, end);
+            let index: Index = crate::manifest::get_json(&self.objects, &key).await?;
+            let mut block = Block { entries: HashMap::new(), fences: index.fences };
+            for (seq, e) in index.entries {
+                block.entries.entry(e.tenant.clone()).or_default().push((seq, e));
+            }
+            anyhow::Ok((end, Arc::new(block)))
+        }));
+        let read: Vec<_> = read.buffer_unordered(4 * READ_AHEAD).try_collect().await?;
+        v.blocks.extend(read);
+        Ok(())
+    }
+
+    async fn segment(&self, seq: u64) -> anyhow::Result<Segment> {
+        let key = segment::segment_key(&self.log, seq);
+        let gone = || format!("{key} is missing");
+        let (mut data, size) = self.objects.get_range_sized(&key, 0..HEAD).await?.with_context(gone)?;
+        let header = match segment::decode_header(&data)? {
+            Ok(h) => h,
+            Err(need) => {
+                data = self.objects.get_range(&key, 0..need).await?.with_context(gone)?;
+                segment::decode_header(&data)?.ok().with_context(|| format!("{key} is cut off"))?
+            }
+        };
+        Ok(Segment { header, data: (data.len() as u64 == size).then_some(data) })
+    }
+
+    fn end(&self, v: &View, tenant: &str, run: &Run) -> End {
+        let ends = |f: &Fence| f.tenant == tenant && f.epoch > run.epoch;
+        let indexed = (run.after / BLOCK + 1..=v.indexed / BLOCK).filter_map(|b| v.blocks.get(&(b * BLOCK)));
+        if let Some(seq) = indexed.flat_map(|b| &b.fences).filter(|(s, f)| *s > run.after && ends(f)).map(|(s, _)| *s).min() {
+            return End::Fenced(seq);
+        }
+        let mut next = v.indexed.max(run.after) + 1;
+        for (seq, s) in v.tail.range(next..) {
+            if *seq != next {
+                break;
+            }
+            if s.header.fences.iter().any(ends) {
+                return End::Fenced(next);
+            }
+            next += 1;
+        }
+        End::Open(next)
+    }
+
+    /// The tenant's frames in the segments of `run` before `end`.
+    fn pieces(&self, v: &View, tenant: &str, run: &Run, end: u64) -> Result<Vec<Piece>> {
+        let blocks = (run.after / BLOCK + 1..=v.indexed / BLOCK).filter_map(|b| v.blocks.get(&(b * BLOCK)));
+        let indexed = blocks.filter_map(|b| b.entries.get(tenant)).flatten().map(|(s, e)| (*s, e, None));
+        let tail = v.tail.iter().flat_map(|(s, seg)| seg.header.entries.iter().filter(|e| e.tenant == tenant).map(|e| (*s, e, seg.data.as_ref())));
+        let mut pieces = Vec::new();
+        for (seq, e, data) in indexed.chain(tail) {
+            if e.epoch != run.epoch || seq <= run.after || seq >= end {
+                continue;
+            }
+            let kept = match data {
+                Some(d) => {
+                    let packed = d.get(e.at.offset as usize..(e.at.offset.saturating_add(e.at.packed)) as usize).context("a segment is cut off")?;
+                    crate::manifest::Kept::new(&e.at.cut(packed)?, &Default::default(), usize::MAX)
+                }
+                None => None,
+            };
+            let place = Place::Segment { log: self.log.clone(), seq, at: e.at };
+            pieces.push(Piece { first: e.first, last: e.last, ms: e.ms, bytes: e.at.len, place, kept });
+        }
+        pieces.sort_by_key(|p| p.first);
+        Ok(pieces)
+    }
+}
+
+/// `new` after `pieces`, which end at `end`, as far as there is no gap: a frame after one was never
+/// acknowledged (its log's writer stores the missing one again before it acknowledges either).
+pub fn join(pieces: &mut Vec<Piece>, mut end: Lsn, new: Vec<Piece>) -> Result<()> {
+    for p in new {
+        if p.last <= end {
+            continue;
+        }
+        if p.first > end + 1 {
+            break;
+        }
+        if p.first <= end {
+            return Err(Error::Storage(anyhow::anyhow!("the log holds frame {} twice", p.first)));
+        }
+        end = p.last;
+        pieces.push(p);
+    }
+    Ok(())
+}
