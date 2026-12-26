@@ -135,8 +135,10 @@ pub fn with_legacy_index_keys<R>(f: impl FnOnce() -> R) -> R {
 /// composite, an array or a range (`Collation::enumeration`), bpchar values inside one without
 /// their trailing spaces (`Collation::blank_trimmed`), the strings of a range inside one under
 /// its subtype's collation, jsonb in jsonb_cmp's order (`put_jsonb`), and an array's dimensions
-/// and lower bounds after its elements (`put_shape`: `{1,2}` and `[2:3]={1,2}` shared a key).
-pub const INDEX_KEY_FORMAT: u32 = 5;
+/// and lower bounds after its elements (`put_shape`: `{1,2}` and `[2:3]={1,2}` shared a key); 6
+/// keeps beside the entries what their writers computed (`exec::byrow`), and has none that a
+/// DELETE or UPDATE left behind because the index's function was another by then.
+pub const INDEX_KEY_FORMAT: u32 = 6;
 
 thread_local! {
     /// Store tables with a primary key the way builds before storage format 1
@@ -546,6 +548,10 @@ pub fn rowid_of(key: &[u8]) -> Option<i64> {
     }
     Some((u64::from_be_bytes(key[9..17].try_into().ok()?) ^ (1 << 63)) as i64)
 }
+
+/// The space of a table's keys where its indexes keep their writers' values by row (`exec::byrow`), beside the
+/// out-of-line values' (`toast::SPACE`) and the ones the storage upgrade works in: no index's id.
+pub const BY_ROW: u32 = u32::MAX - 4;
 
 pub fn index_prefix(table: u32, index: u32) -> Vec<u8> {
     let mut k = Vec::with_capacity(32);

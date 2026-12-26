@@ -21,6 +21,7 @@ fn open_with(dir: &Path, sync: bool) -> Arc<Engine> {
         idle_close: Duration::from_secs(600),
         superuser: "postgres".into(),
         settings: vec![("autovacuum".into(), "off".into())],
+        max_prepared_transactions: 2,
         ..Default::default()
     })
     .unwrap()
@@ -30,16 +31,40 @@ fn connect(e: &Engine, pid: i32) -> Session {
     e.connect(pid, "postgres", "postgres", "t").unwrap()
 }
 
+/// `from`, the data directory of a server that is running, copied to `to` as a kill -9 would leave it: again until no file
+/// came, went or changed meanwhile (a flush or a compaction behind the last statement).
 fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let to = to.join(e.file_name());
-        match e.file_type().unwrap().is_dir() {
-            true => copy_dir(&e.path(), &to),
-            false => drop(std::fs::copy(e.path(), &to).unwrap()),
+    fn files(d: &Path, out: &mut Vec<(std::path::PathBuf, u64, std::time::SystemTime)>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(d)? {
+            let e = e?;
+            match e.file_type()?.is_dir() {
+                true => files(&e.path(), out)?,
+                false => out.push((e.path(), e.metadata()?.len(), e.metadata()?.modified()?)),
+            }
         }
+        out.sort();
+        Ok(())
     }
+    let once = || -> std::io::Result<bool> {
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        files(from, &mut before)?;
+        std::fs::create_dir_all(to)?;
+        for (f, ..) in &before {
+            let to = to.join(f.strip_prefix(from).unwrap());
+            std::fs::create_dir_all(to.parent().unwrap())?;
+            std::fs::copy(f, to)?;
+        }
+        files(from, &mut after)?;
+        Ok(before == after)
+    };
+    for _ in 0..200 {
+        if once().is_ok_and(|same| same) {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(to);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{} doesn't come to rest", from.display());
 }
 
 fn first(s: &mut Session, sql: &str) -> String {
@@ -271,4 +296,204 @@ fn a_model_an_older_snapshots_row_stops_fails_no_statement() {
     assert_eq!(first(&mut old, "SELECT count(*) FROM t"), "Int8(301)");
     drop((s, old));
     e.shutdown();
+}
+
+/// What a row's writer computed is there after a crash, whatever its function says since.
+#[test]
+fn a_replaced_functions_entries_go_after_a_crash() {
+    let f = |body: &str| format!("CREATE OR REPLACE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN {body}; END $$");
+    let (now, then) = (f("RETURN $1 * 10"), f("RAISE EXCEPTION 'f of %', $1"));
+    let (_dir, from) = crashed(&[
+        &now,
+        "CREATE TABLE t (a int, b int); CREATE UNIQUE INDEX t_f ON t (f(b)); INSERT INTO t SELECT g, g FROM generate_series(1, 50) g; UPDATE t SET b = 60 WHERE a = 7",
+        "BEGIN; UPDATE t SET b = 70 WHERE a = 8; ROLLBACK",
+        &then,
+    ]);
+    let e = open_with(&from, false);
+    let mut s = connect(&e, 2);
+    s.query("DELETE FROM t WHERE a IN (1, 7, 8)").unwrap();
+    s.query(&now).unwrap();
+    s.query("INSERT INTO t VALUES (1, 1), (7, 7), (8, 8), (60, 60), (70, 70); SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+    assert_eq!(first(&mut s, "SELECT count(f(b)) FROM t WHERE f(b) > 0"), "Int8(52)");
+    drop(s);
+    e.shutdown();
+}
+
+/// An index on a function keeps one entry a row of what the writers computed, whatever wrote, moved, rewrote or took the
+/// row, and none for a row that is gone; an index whose values are always the same keeps none.
+#[test]
+fn each_row_has_one_entry_of_what_its_writer_computed() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_with(dir.path(), false);
+    let mut s = connect(&e, 1);
+    let made = "CREATE INDEX t_f ON t (f(b)); CREATE INDEX t_p ON t (a) WHERE p(b); CREATE INDEX t_h ON t USING hash (f(b)); CREATE INDEX t_l ON t (abs(b))";
+    s.query("CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN $1 * 10; END $$; CREATE FUNCTION p(int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN $1 % 3 = 0; END $$").unwrap();
+    let mut left = Vec::new();
+    for (with, first) in [("", true), ("", false), (" WITH (roll_pk_clustered = true)", true)] {
+        let fill = "INSERT INTO t SELECT g, g, g FROM generate_series(1, 500) g";
+        let (one, two) = if first { (made, fill) } else { (fill, made) };
+        s.query(&format!("CREATE TABLE t (a int PRIMARY KEY, b int, c int){with}; {one}; {two}")).unwrap();
+        for q in [
+            "SELECT 1",
+            "INSERT INTO t VALUES (1000, 1000, 0) ON CONFLICT DO NOTHING; INSERT INTO t VALUES (1000, 1000, 0) ON CONFLICT (a) DO UPDATE SET b = 1001",
+            "UPDATE t SET b = b + 1 WHERE a % 5 = 0",
+            "UPDATE t SET a = a + 5000 WHERE a % 7 = 0",
+            "UPDATE t SET c = 0 WHERE a % 4 = 0",
+            "DELETE FROM t WHERE a % 11 = 0",
+            "DELETE FROM t WHERE b = 13 RETURNING a",
+            "BEGIN; DELETE FROM t WHERE a < 100; SAVEPOINT x; UPDATE t SET b = 7; ROLLBACK TO x; INSERT INTO t VALUES (2000, 3, 3); COMMIT",
+            "BEGIN; DELETE FROM t; INSERT INTO t VALUES (3000, 3, 3); ROLLBACK",
+            "ALTER TABLE t ALTER COLUMN c TYPE bigint",
+            "ALTER TABLE t ALTER COLUMN b TYPE int USING b + 1, ADD COLUMN d int DEFAULT random()",
+            "ALTER TABLE t ADD COLUMN x int DEFAULT random(), ADD COLUMN y int DEFAULT random()",
+            "CLUSTER t USING t_f",
+            "VACUUM FULL t",
+            "VACUUM t",
+            "REINDEX TABLE t",
+            "REINDEX TABLE CONCURRENTLY t",
+            "ALTER TABLE t SET (roll_pk_clustered = true)",
+            "ALTER TABLE t RESET (roll_pk_clustered)",
+            "DELETE FROM t WHERE a % 2 = 0",
+            "TRUNCATE t",
+            "INSERT INTO t (a, b) SELECT g, g FROM generate_series(1, 50) g",
+        ] {
+            s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+            let n: usize = first_int(&mut s, "SELECT count(*) FROM t");
+            for (ix, want) in [("t_f", n), ("t_p", n), ("t_h", n), ("t_l", 0)] {
+                let (kept, missing, stray) = e.index_values_for_test("postgres", ix).unwrap();
+                if (kept, stray) != (want, 0) || (want != 0 && missing != 0) {
+                    left.push(format!("{with} {first} {ix} after {q}: {kept} kept of {n} rows, {missing} missing, {stray} stray"));
+                }
+            }
+        }
+        s.query("DROP TABLE t").unwrap();
+    }
+    assert!(left.is_empty(), "{left:#?}");
+    // Indexes made without a build, of tables that are empty.
+    s.query(
+        "CREATE TABLE x1 (a int, b int, CONSTRAINT x1_f EXCLUDE USING btree (f(b) WITH =)); CREATE INDEX x1_p ON x1 (a) WHERE p(b); \
+         CREATE TABLE x2 (LIKE x1 INCLUDING INDEXES); CREATE TABLE x3 (a int, b int) PARTITION BY RANGE (a); CREATE INDEX x3_f ON x3 (f(b)); CREATE TABLE x4 PARTITION OF x3 FOR VALUES FROM (0) TO (1000)",
+    )
+    .unwrap();
+    for t in ["x1", "x2", "x4"] {
+        s.query(&format!("INSERT INTO {t} SELECT g, g FROM generate_series(1, 20) g; DELETE FROM {t} WHERE a = 3")).unwrap();
+        let ixs = s.query(&format!("SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = '{t}'::regclass")).unwrap();
+        let ixs: Vec<String> = ixs.last().unwrap().rows.iter().map(|r| format!("{:?}", r[0]).replace("Text(\"", "").replace("\")", "")).collect();
+        assert!(!ixs.is_empty());
+        for ix in ixs {
+            assert_eq!(e.index_values_for_test("postgres", &ix).unwrap(), (19, 0, 0), "{ix} of {t}");
+        }
+    }
+    // One that is dropped leaves nothing.
+    let ix = s.state.db.catalog().indexes.values().find(|i| i.name == "x1_p").cloned().unwrap();
+    assert_eq!(e.kept_values_for_test("postgres", ix.table, ix.id).unwrap(), 19);
+    s.query("DROP INDEX x1_p").unwrap();
+    assert_eq!(e.kept_values_for_test("postgres", ix.table, ix.id).unwrap(), 0);
+    // One built beside writers has what they left, and no more.
+    s.query("CREATE TABLE c (a int PRIMARY KEY, b int); INSERT INTO c SELECT g, g FROM generate_series(1, 20000) g").unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let mut w = connect(&e, 9);
+            for i in 1..5000 {
+                if done.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                w.query(&format!("UPDATE c SET b = -b WHERE a = {i}; DELETE FROM c WHERE a = {}; INSERT INTO c VALUES ({}, {i}); UPDATE c SET b = 7 WHERE a = {}", 10000 + i, 50000 + i, 50000 + i / 2)).unwrap();
+            }
+        });
+        for q in ["CREATE INDEX CONCURRENTLY c_f ON c (f(b))", "REINDEX INDEX CONCURRENTLY c_f"] {
+            s.query(q).unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let n = first_int(&mut s, "SELECT count(*) FROM c");
+    assert_eq!(e.index_values_for_test("postgres", "c_f").unwrap(), (n, 0, 0), "built beside writers, of {n} rows");
+    drop(s);
+    e.shutdown();
+}
+
+fn first_int(s: &mut Session, sql: &str) -> usize {
+    first(s, sql).trim_start_matches("Int8(").trim_end_matches(')').parse().unwrap()
+}
+
+/// What an index keeps of a transaction's new rows is written late (`txn::newkept`): whatever has to see it before finds it,
+/// and it is there when the transaction is, once a row.
+#[test]
+fn the_values_of_new_rows_are_held_back_and_never_missed() {
+    held_back(64 << 20);
+}
+
+/// The same where every transaction spills.
+#[test]
+fn the_values_of_new_rows_are_never_missed_by_a_transaction_that_spills() {
+    held_back(64 << 10);
+}
+
+fn held_back(spill: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let e = pg_engine::storage::with_txn_spill_bytes(spill, || open(&live));
+    let mut s = connect(&e, 1);
+    s.query(
+        "CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN $1 * 10; END $$; \
+         CREATE TABLE t (a int, b int); CREATE UNIQUE INDEX t_f ON t (f(b)); CREATE TABLE u (a int, b int); CREATE UNIQUE INDEX u_f ON u (f(b)); \
+         CREATE FUNCTION less() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF TG_LEVEL = 'STATEMENT' THEN DELETE FROM t WHERE a % 100 = 7; ELSIF new.a % 100 = 9 THEN DELETE FROM t WHERE a = new.a - 1; UPDATE t SET b = -b WHERE a = new.a - 2; END IF; RETURN NULL; END $$; \
+         CREATE FUNCTION tries(n int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE k int := 0; BEGIN FOR i IN 1..n LOOP BEGIN INSERT INTO t VALUES (i, i); IF i % 3 = 0 THEN RAISE EXCEPTION 'no'; END IF; k := k + 1; EXCEPTION WHEN raise_exception THEN NULL; END; END LOOP; RETURN k; END $$",
+    )
+    .unwrap();
+    // (Every value is another one's now, or none: only what was kept tells the entries.)
+    let other = "CREATE OR REPLACE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE EXCEPTION 'f of %', $1; END $$";
+    let same = "CREATE OR REPLACE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN $1 * 10; END $$";
+    let runs = || pg_engine::txn::newkept::NEW_KEPT_RUNS.load(std::sync::atomic::Ordering::Relaxed);
+    let check = |s: &mut Session, e: &Engine, after: &str| {
+        for (t, ix) in [("t", "t_f"), ("u", "u_f")] {
+            let n = first_int(s, &format!("SELECT count(*) FROM {t}"));
+            assert_eq!(e.index_values_for_test("postgres", ix).unwrap(), (n, 0, 0), "{ix} after {after}: kept, missing, stray of {n} rows");
+        }
+        // Each row's entry is found by what is kept: all go, and their values are free.
+        s.query(&format!("BEGIN; CREATE TEMP TABLE was AS SELECT * FROM t; {other}; DELETE FROM t; {same}; INSERT INTO t SELECT * FROM was; ROLLBACK")).unwrap_or_else(|e| panic!("after {after}: {e:?}"));
+        s.query(&format!("BEGIN; {other}; DELETE FROM t WHERE a = (SELECT min(a) FROM t); {same}; ROLLBACK")).unwrap_or_else(|e| panic!("one row after {after}: {e:?}"));
+    };
+    let fill = |from: usize, n: usize| format!("INSERT INTO t SELECT g, g FROM generate_series({from}, {}) g", from + n - 1);
+    let big = 6000;
+    let was = runs();
+    for (what, sql) in [
+        ("one row", "INSERT INTO t VALUES (1, 1)".to_string()),
+        ("many", fill(1, big)),
+        ("two tables", format!("BEGIN; {}; INSERT INTO u SELECT * FROM t; {}; COMMIT", fill(1, 50), fill(100, big))),
+        ("a savepoint, rolled back", format!("BEGIN; {}; SAVEPOINT x; {}; ROLLBACK TO x; {}; COMMIT", fill(1, 40), fill(100, big), fill(200, 40))),
+        ("savepoints in each other", format!("BEGIN; {}; SAVEPOINT x; {}; SAVEPOINT y; {}; RELEASE y; {}; ROLLBACK TO x; {}; SAVEPOINT z; {}; RELEASE z; COMMIT", fill(1, 9), fill(10, 9), fill(20, 9), fill(30, 9), fill(40, 9), fill(50, 9))),
+        ("a savepoint before anything", format!("BEGIN; SAVEPOINT x; {}; ROLLBACK TO x; {}; RELEASE x; COMMIT", fill(1, 40), fill(20, 40))),
+        ("blocks with exceptions", "SELECT tries(50)".to_string()),
+        ("its own rows changed", format!("BEGIN; {}; UPDATE t SET b = b + 1000000 WHERE a % 3 = 0; DELETE FROM t WHERE a % 5 = 0; UPDATE t SET b = -b WHERE a = 7; {}; DELETE FROM t WHERE a = 7001; COMMIT", fill(1, big), fill(7000, 30))),
+        ("a trigger for each row", format!("CREATE TRIGGER r AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION less(); {}; DROP TRIGGER r ON t", fill(1, 1000))),
+        ("a trigger for the statement", format!("CREATE TRIGGER r AFTER INSERT ON t EXECUTE FUNCTION less(); {}; DROP TRIGGER r ON t", fill(1, big))),
+        ("a query with two writes", format!("WITH x AS (INSERT INTO t SELECT g, g FROM generate_series(1, 3000) g RETURNING a, b), y AS (INSERT INTO u SELECT a, b FROM x RETURNING a) SELECT count(*) FROM y")),
+        ("a conflict", format!("{}; INSERT INTO t SELECT g, g FROM generate_series(1, 3500) g ON CONFLICT (f(b)) DO UPDATE SET a = -t.a, b = -t.b; INSERT INTO t VALUES (1, 77), (2, 77) ON CONFLICT DO NOTHING", fill(1, 3000))),
+        ("a cursor", format!("BEGIN; {}; DECLARE c CURSOR FOR SELECT * FROM t; FETCH 5 FROM c; {}; UPDATE t SET b = -1 WHERE CURRENT OF c; FETCH 5 FROM c; DELETE FROM t WHERE CURRENT OF c; CLOSE c; COMMIT", fill(1, 20), fill(100, 20))),
+        ("emptied and filled", format!("BEGIN; {}; TRUNCATE t; {}; SAVEPOINT x; TRUNCATE t; ROLLBACK TO x; COMMIT", fill(1, 50), fill(1, big))),
+        ("rewritten", format!("BEGIN; {}; ALTER TABLE t ALTER COLUMN a TYPE bigint; ALTER TABLE t ALTER COLUMN a TYPE int; {}; REINDEX INDEX t_f; {}; COMMIT", fill(1, 50), fill(100, big), fill(9000, 50))),
+        ("a big transaction", format!("BEGIN; {}; {}; UPDATE t SET b = b + 1000000 WHERE a % 2 = 0; COMMIT", fill(1, 10_000), fill(20_000, 10_000))),
+    ] {
+        s.query("TRUNCATE t, u").unwrap();
+        s.query(&sql).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        check(&mut s, &e, what);
+    }
+    assert!(spill > 1 << 20 || runs() > was, "many go in as a run where the transaction spills");
+    // Prepared, and committed by a server started again; and what a crash leaves.
+    s.query("TRUNCATE t, u").unwrap();
+    s.query(&format!("BEGIN; {}; SAVEPOINT x; {}; PREPARE TRANSACTION 'p'", fill(1, 3000), fill(5000, 40))).unwrap();
+    s.query("INSERT INTO u VALUES (1, 1)").unwrap();
+    s.query("INSERT INTO u SELECT g, g FROM generate_series(10, 5000) g").unwrap();
+    copy_dir(&live, &dir.path().join("crashed"));
+    let e2 = open(&dir.path().join("crashed"));
+    let mut s2 = connect(&e2, 2);
+    s2.query("COMMIT PREPARED 'p'").unwrap();
+    check(&mut s2, &e2, "a crash and a prepared transaction");
+    assert_eq!(first_int(&mut s2, "SELECT count(*) FROM t"), 3040);
+    drop((s, s2));
+    e.shutdown();
+    e2.shutdown();
 }

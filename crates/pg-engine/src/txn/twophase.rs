@@ -515,6 +515,7 @@ impl crate::txn::TxnState {
     pub fn prepare_checks(&mut self) -> Result<()> {
         // (A table's rewrite, `storage::rewrite`, goes in with a commit of this process alone.)
         self.rewrite = None;
+        self.settle_new_kept()?;
         // (Compact locks are recorded and moved as the rest: `expand_compact_locks`.)
         self.expand_compact_locks();
         if self.sxact

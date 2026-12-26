@@ -49218,8 +49218,7 @@ Also: an IMMUTABLE SQL function over a STABLE one isn't inlined (`immutable_unac
 stored; regconfig, regdictionary, regproc literals are stored qualified. Goldens `a369_index_names`, `a369_reader_values`,
 `a369_no_structure`; session_state.rs. `tests/immutable_functions.rs` runs every IMMUTABLE function under two sets of settings: pg_proc calls
 some IMMUTABLE that follow TimeZone (age of two timestamptz, timezone(text, ..)); one it finds goes on `derive::FOLLOW_SETTINGS`.
-- Open until a369-3a: DELETE and UPDATE compute a row's OLD index entry with the function as it is now. After replacing an index's function (or one
-  it calls), REINDEX before rows written under the old one are changed: else old entries stay (false duplicates, wrong index-only counts).
+- DELETE and UPDATE computed a row's OLD entry with the function as it is now, and left entries behind once it was another: a369-3a, below.
 
 **Maintenance of a table runs as its owner** (a369-0e, 2026-12-25). SECURITY: any login could become a superuser by waiting:
 a table with `CREATE STATISTICS ON (own_function(a))` was analyzed by autovacuum's worker, which connects as the bootstrap
@@ -49669,3 +49668,18 @@ A filter over a UNION ALL, a set operation, a VALUES list, a function, a CTE or 
 out (wide joins 1798274696/1222: 42P22 for a row of NULLs; the comparison has no collation in 18.6 either, no row reaches it there). They are ordered by cost now (`order_filter`: order_qual_clauses), as over a table or a join. A filter that
 holds a row-security policy's conditions stays as it is. Golden `a368_filter_order`.
 - OPEN, speed: 18.6 gives a condition with a correlated sub-select to each arm of a flat UNION ALL (its own index); ours keeps it above.
+
+**Indexes keep what their writers computed, by row** (a369-3a, 2026-12-26). DELETE and UPDATE computed an old entry's key with the index's
+function as it is now: once that (or one it calls, or a table or setting it reads) gave another value, the old entry stayed: false
+duplicates, wrong index-only counts, VACUUM didn't help. Once it raised, the statement failed. 18.6 never computes an old row's.
+- `Index::by_row` (exec/byrow.rs): an entry `[table][BY_ROW][index][row]` with the writer's values, or empty for a row the predicate left out.
+  Only where the values may be others another time (`derive::varies`: a user's function, or a literal the settings read). An index of columns,
+  `lower(email)`, `WHERE deleted_at IS NULL` pays nothing.
+- The flag says what is on disk: set by the build that wrote every row's (`Ddl::settle_by_row`), never from the expression alone. Whoever writes or
+  deletes an entry of an index does it through `byrow::keep`, `old_values`, `forget`. Clear both key spaces (`byrow::computed`).
+- A row without its entry: computed as before, with a warning in the log; no DELETE fails for it.
+- A new row's values are held in the transaction (txn/newkept.rs) and go into the commit as they are: through the buffer they were a quarter of an
+  INSERT. Only byrow reads them; a savepoint, a range deletion, PREPARE and a spill put them in first, ROLLBACK TO drops them.
+- Index key format 6 rebuilds computed indexes once and so cleans what was left behind. One whose rebuild fails goes on as before, without.
+- Differs still: an UPDATE of no indexed column that finds its page full makes new entries in 18.6, with the function as it is; ours keeps the old.
+Tests: golden `a369_replaced_function`, index_key_format.rs (an old directory, killed half way; lost values), index_functions.rs.

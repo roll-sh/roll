@@ -1018,11 +1018,11 @@ fn a_prepared_transaction_stops_only_its_databases_upgrade() {
         let mut s = engine.connect(2, "other", "postgres", "t").unwrap();
         check(&mut s);
     }
-    assert_eq!(engine.catalog_format_for_test("other").unwrap(), 6);
+    assert_eq!(engine.catalog_format_for_test("other").unwrap(), 7);
     engine.drop_prepared_for_test("postgres").unwrap();
     let mut s = engine.connect(3, "postgres", "postgres", "t").unwrap();
     check(&mut s);
-    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), 6);
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), 7);
     {
         let mut c = engine.connect(4, "clean", "postgres", "t").unwrap();
         assert_eq!(rows(&mut c, "SELECT count(*) FROM plain"), ["Int8(0)"]);
@@ -1143,4 +1143,65 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
     assert_eq!(rows(&mut s, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'q_i'::regclass"), ["Bool(true)"]);
     // (All were looked at and follow the type's order.)
     assert_eq!(rows(&mut s, "SELECT partrelid::regclass::text FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts"), [""; 0]);
+}
+
+/// Format 6: an index whose values may be others another time keeps what its writers computed, by row (`Index::by_row`);
+/// what older builds' DELETEs and UPDATEs left behind goes with the rebuild, also when that was killed half way. An index
+/// whose rebuild fails goes on as before, without. One that has lost a row's values says so in the log and computes them.
+#[test]
+fn what_an_indexs_writers_computed_is_kept_by_row() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let tgz = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/index_by_row.tar.gz");
+    assert!(std::process::Command::new("tar").arg("xzf").arg(tgz).arg("-C").arg(dir.path()).status().unwrap().success());
+    assert!(half_an_upgrade(dir.path()));
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), 6);
+    assert_eq!(rows(&mut s, "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid"), [""; 0]);
+    let by_row = |s: &Session| {
+        let mut v: Vec<String> = s.state.db.catalog().indexes.values().filter(|i| i.by_row).map(|i| i.name.clone()).collect();
+        v.sort();
+        v.join(" ")
+    };
+    assert_eq!(by_row(&s), "t_f t_h t_p");
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    assert!(text.lines().any(|l| l.contains("index kept as it was") && l.contains("public.m_n")), "{text}");
+    let to = |s: &mut Session, f: &str, p: &str| {
+        s.query(&format!(
+            "CREATE OR REPLACE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN {f}; END $$; \
+             CREATE OR REPLACE FUNCTION p(int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN $1 % 2 = {p}; END $$"
+        ))
+        .unwrap();
+    };
+    let count = |s: &mut Session| {
+        s.query("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+        let n = [rows(s, "SELECT count(f(b)) FROM t WHERE f(b) > 0"), rows(s, "SELECT count(b) FROM t WHERE p(b)")].concat().join(" ");
+        s.query("RESET ALL").unwrap();
+        n
+    };
+    // What the old build left behind is gone: the values are free, and counted once.
+    s.query("INSERT INTO t VALUES (43, 3), (44, 4), (45, 5), (46, 6)").unwrap();
+    assert_eq!(count(&mut s), "Int8(42) Int8(21)");
+    // And nothing more is.
+    to(&mut s, "RAISE EXCEPTION 'f of %', $1", "1");
+    s.query("DELETE FROM t WHERE id IN (7, 8)").unwrap();
+    to(&mut s, "RETURN $1 * 10", "0");
+    s.query("INSERT INTO t VALUES (47, 7), (48, 8)").unwrap();
+    assert_eq!(count(&mut s), "Int8(42) Int8(21)");
+    assert_eq!(s.query("INSERT INTO t VALUES (49, 8)").unwrap_err().code, "23505");
+    // The index that couldn't be built again, and then can.
+    s.query("DELETE FROM m WHERE id = 1; INSERT INTO m VALUES (1, 'm1')").unwrap();
+    assert_eq!(s.query("INSERT INTO m VALUES (99, 'm2 ')").unwrap_err().code, "23505");
+    s.query("ALTER FUNCTION norm SET search_path = public; REINDEX INDEX m_n").unwrap();
+    assert_eq!(by_row(&s), "m_n t_f t_h t_p");
+    // Lost values: computed, as before, and said.
+    engine.lose_index_values_for_test("postgres", "t_f").unwrap();
+    s.query("DELETE FROM t WHERE id = 9; UPDATE t SET b = 900 WHERE id = 10; INSERT INTO t VALUES (50, 9), (51, 10)").unwrap();
+    // (And beside rows that have theirs, which a bulk DELETE reads by one scan.)
+    s.query("DELETE FROM t WHERE id IN (11, 12); INSERT INTO t VALUES (52, 11), (53, 12)").unwrap();
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    assert!(text.lines().any(|l| l.contains("WARN") && l.contains("aren't kept: REINDEX it")), "{text}");
+    s.query("REINDEX INDEX t_f").unwrap();
+    assert_eq!(count(&mut s), "Int8(43) Int8(22)");
 }

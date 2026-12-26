@@ -2,6 +2,7 @@
 //! unique and primary keys, index maintenance, foreign keys (both sides, with referential
 //! actions), ON CONFLICT, row locking with READ COMMITTED re-checks, and RETURNING.
 
+use super::byrow;
 use super::ri::{self, Asked, Does, Query};
 use super::scan::{
     Locked, NUM_SYS_COLS, data_key, decode_table_row, index_entry_key,
@@ -1216,7 +1217,7 @@ pub(crate) fn committed_conflict(
             if own == Some(dkey.as_slice()) {
                 continue;
             }
-            let Some(other) = index_values(bix, &decode_table_row(t, &bytes)?, ctx)? else {
+            let Some(other) = byrow::old_values(t, bix, &decode_table_row(t, &bytes)?, &dkey, ctx)? else {
                 continue;
             };
             if crate::types::collation::keys_equal(
@@ -1274,7 +1275,7 @@ fn index_prefix_conflict(
             if image {
                 let latest = ctx.txn.borrow().get_latest(&dkey)?;
                 if let Some((_, Some(bytes))) = latest
-                    && let Some(other) = index_values(bix, &decode_table_row(t, &bytes)?, ctx)?
+                    && let Some(other) = byrow::old_values(t, bix, &decode_table_row(t, &bytes)?, &dkey, ctx)?
                     && !vals.iter().zip(&other).zip(&bix.index.columns).all(|((a, b), col)| {
                         if col.opclass == RECORD_IMAGE_OPS {
                             crate::sql::func::ops::record_image_equal(a, b)
@@ -1463,7 +1464,7 @@ pub fn exclusion_conflict(
         if own == Some(dkey) {
             return Ok(None);
         }
-        let Some(other) = index_values(bix, row, ctx)? else {
+        let Some(other) = byrow::old_values(t, bix, row, dkey, ctx)? else {
             return Ok(None);
         };
         Ok(conflicts(&other)?.then_some(other))
@@ -1714,6 +1715,7 @@ fn recheck_row(t: &Table, bix: &BoundIndex, dkey: &[u8], ctx: &ExecCtx) -> Resul
         return Ok(());
     };
     let row = decode_table_row(t, &bytes)?;
+    // (Computed once more: unique_key_recheck's FormIndexDatum.)
     let Some(vals) = index_values(bix, &row, ctx)? else {
         return Ok(());
     };
@@ -1760,6 +1762,27 @@ pub(crate) fn validate_entry(t: &Table, bix: &BoundIndex, vals: &[Value], dkey: 
     Ok(true)
 }
 
+/// Row `dkey`'s entry in an index built again in place (VACUUM FULL): `vals`, where its writer computed others.
+pub(crate) fn renew_entry(t: &Table, bix: &BoundIndex, row: &[Value], vals: Option<&[Value]>, dkey: &[u8], ctx: &ExecCtx) -> Result<()> {
+    if !bix.index.by_row {
+        return Ok(());
+    }
+    let key = |v: &[Value]| index_entry_key(t, &bix.index, v, dkey, &bix.colls);
+    let old = byrow::old_values(t, bix, row, dkey, ctx)?;
+    byrow::keep(t, bix, vals, dkey, false, ctx)?;
+    let (was, is) = (old.as_deref().map(key), vals.map(key));
+    if was != is {
+        let mut txn = ctx.txn.borrow_mut();
+        if let Some(k) = was {
+            txn.delete(k)?;
+        }
+        if let Some(k) = is {
+            txn.put(k, dkey.to_vec())?;
+        }
+    }
+    Ok(())
+}
+
 /// Write a row's index entries.
 pub fn put_index_entries(
     t: &Table,
@@ -1793,6 +1816,7 @@ fn put_index_entries_with(
         if am_insert(t, bix, vals.as_deref(), dkey, false, ctx)? {
             continue;
         }
+        byrow::keep(t, bix, vals.as_deref(), dkey, fresh, ctx)?;
         if let Some(vals) = vals {
             let tracked = ctx.txn.borrow().serializable_tracked();
             let stored = super::scan::stores_entries(bix);
@@ -1939,7 +1963,7 @@ fn quad_root_of(t: &Table, bix: &BoundIndex, ctx: &ExecCtx) -> Result<SpgistRoot
         for d in &dkeys {
             let Some(bytes) = ctx.txn.borrow().get(d)? else { continue };
             let row = decode_table_row(t, &bytes)?;
-            if index_values(bix, &row, ctx)?.as_ref().and_then(|v| v.first()).is_some_and(nan_point) {
+            if byrow::old_values(t, bix, &row, d, ctx)?.as_ref().and_then(|v| v.first()).is_some_and(nan_point) {
                 root.nan = true;
                 break;
             }
@@ -1998,6 +2022,7 @@ pub(crate) fn delete_index_entries(
         // (A deferred entry of an index of columns made from the row's values in place, as
         // `index_values` would take them: no list of values a row.)
         if defer
+            && !bix.index.by_row
             && bix.keys.iter().all(|k| matches!(k, Expr::Col(i, _) if *i < row.len()))
             && bix.index.columns.iter().all(|c| c.opclass < crate::catalog::FIRST_USER_OID)
         {
@@ -2014,7 +2039,9 @@ pub(crate) fn delete_index_entries(
             ctx.txn.borrow_mut().defer_entry_delete_with(put)?;
             continue;
         }
-        if let Some(vals) = index_values(bix, row, ctx)? {
+        let vals = byrow::old_values(t, bix, row, dkey, ctx)?;
+        byrow::forget(t, bix, dkey, defer, ctx)?;
+        if let Some(vals) = vals {
             let k = index_entry_key(t, &bix.index, &vals, dkey, &bix.colls);
             if defer {
                 ctx.txn.borrow_mut().defer_entry_delete(k)?;
@@ -3725,7 +3752,7 @@ fn ssi_change(
     };
     // A HOT update (no indexed column changed) adds no index entries.
     let pages = match new {
-        Some(r) if !hot_update(indexes, old, r, ctx)? => {
+        Some(r) if !hot_update(t, indexes, dkey, old, r, ctx)? => {
             super::sizing::entry_pages(t, indexes, r, ctx)?
         }
         _ => Vec::new(),
@@ -3734,12 +3761,12 @@ fn ssi_change(
 }
 
 /// Whether an update keeps every index's values (heap_update's HOT test).
-fn hot_update(indexes: &[BoundIndex], old: &[Value], new: &[Value], ctx: &ExecCtx) -> Result<bool> {
+fn hot_update(t: &Table, indexes: &[BoundIndex], dkey: &[u8], old: &[Value], new: &[Value], ctx: &ExecCtx) -> Result<bool> {
     for bix in indexes {
         if bix.index.id == 0 {
             continue;
         }
-        let (a, b) = (index_values(bix, old, ctx)?, index_values(bix, new, ctx)?);
+        let (a, b) = (byrow::old_values(t, bix, old, dkey, ctx)?, index_values(bix, new, ctx)?);
         let same = match (&a, &b) {
             (Some(a), Some(b)) => super::agg::cmp_rows(a, b) == std::cmp::Ordering::Equal,
             (None, None) => true,
@@ -3809,7 +3836,7 @@ pub fn update_row_rls(
     };
     // An index none of whose columns changed keeps its entry, its expressions not run again
     // (heap_update's HOT test is by column: index expressions are immutable).
-    let changed: Vec<bool> = rules
+    let mut changed: Vec<bool> = rules
         .indexes
         .iter()
         .map(|bix| {
@@ -3825,12 +3852,16 @@ pub fn update_row_rls(
             !any || differ
         })
         .collect();
+    // (No HOT update once one index's column changed: 18.6 makes an entry in every index then, its function as it is now.)
+    if changed.contains(&true) {
+        rules.indexes.iter().zip(&mut changed).for_each(|(b, c)| *c |= b.index.by_row);
+    }
     let mut new_vals: Vec<Option<Option<Vec<Value>>>> = vec![None; rules.indexes.len()];
     let mut old_vals: Vec<Option<Option<Vec<Value>>>> = vec![None; rules.indexes.len()];
     // The new version went into the heap before its index entries found a clash or an
     // entry too big (`rowsize`): it stays, dead, where it was put (its TID the error's).
     let dead = || match new_key == dkey {
-        true => super::sizing::updated(t, &rules.indexes, dkey, old, &new_key, &new, ctx).ok().and_then(|u| u.tid),
+        true => super::sizing::updated(t, &rules.indexes, dkey, old, &new_key, &new, [&[], &[]], ctx).ok().and_then(|u| u.tid),
         false => None,
     };
     // Indexes whose key changed: an entry's size as it is formed, a unique or exclusion
@@ -3848,7 +3879,7 @@ pub fn update_row_rls(
             if !checks_rows(bix) {
                 break 'unique;
             }
-            let ov = index_values(bix, old, ctx)?;
+            let ov = byrow::old_values(t, bix, old, dkey, ctx)?;
             old_vals[i] = Some(ov.clone());
             let Some(nv) = nv.as_deref() else {
                 break 'unique;
@@ -3877,7 +3908,7 @@ pub fn update_row_rls(
             return Err(super::rowsize::btree_error(t, bix, size, tid, ctx));
         }
     }
-    let upd = super::sizing::updated(t, &rules.indexes, dkey, old, &new_key, &new, ctx)?;
+    let upd = super::sizing::updated(t, &rules.indexes, dkey, old, &new_key, &new, [&new_vals, &old_vals], ctx)?;
     let tid = upd.tid;
     super::pgstat::count_update(ctx, t.oid, upd.hot, upd.newpage);
     if new_key != dkey {
@@ -3889,7 +3920,7 @@ pub fn update_row_rls(
         }
         let ov = match old_vals[i].take() {
             Some(v) => v,
-            None => index_values(bix, old, ctx)?,
+            None => byrow::old_values(t, bix, old, dkey, ctx)?,
         };
         let nv = match new_vals[i].take() {
             Some(v) => v,
@@ -3904,6 +3935,10 @@ pub fn update_row_rls(
         if am_insert(t, bix, nv.as_deref(), &new_key, new_key == dkey, ctx)? || !super::scan::stores_entries(bix) {
             continue;
         }
+        if new_key != dkey {
+            byrow::forget(t, bix, dkey, false, ctx)?;
+        }
+        byrow::keep(t, bix, nv.as_deref(), &new_key, false, ctx)?;
         if let Some(ov) = ov {
             ctx.txn
                 .borrow_mut()
@@ -7328,6 +7363,8 @@ struct IxDels {
     /// ints`), each column's place in `BulkDels::read` with its direction and NULLs' place.
     ints: Option<Vec<(usize, bool, bool)>>,
     dels: Dels,
+    /// What it keeps by row (`byrow`), read beside the rows, and those deletions.
+    kept: Option<(byrow::Reader, Dels)>,
 }
 
 /// A bulk DELETE's deletions of its rows and their index entries, kept apart by keyspace
@@ -7376,6 +7413,7 @@ impl BulkDels {
                 bix: bix.clone(),
                 ints: ints.map(|cols| cols.into_iter().zip(&bix.index.columns).map(|(c, ic)| (c, ic.desc, ic.nulls_first)).collect()),
                 dels: Dels::default(),
+                kept: bix.index.by_row.then(|| (byrow::Reader::new(t, bix), Dels::default())),
             });
         }
         read.sort_unstable();
@@ -7435,7 +7473,30 @@ impl BulkDels {
         for ix in &mut self.ixs {
             let start = ix.dels.buf.len();
             let out = &mut ix.dels.buf;
+            let kept = match &mut ix.kept {
+                None => None,
+                Some((reader, dels)) => {
+                    dels.buf.extend_from_slice(&byrow::key(t, &ix.bix, key));
+                    dels.ends.push(dels.buf.len() as u32);
+                    self.bytes += key.len() + 36;
+                    let read = if old.is_none() { reader.get(key, ctx)? } else { None };
+                    Some(match read {
+                        Some(vals) => vals,
+                        None => {
+                            let row = old.map_or_else(|| super::scan::decode_table_row(t, bytes), |r| Ok(r.to_vec()))?;
+                            byrow::old_values(t, &ix.bix, &row, key, ctx)?
+                        }
+                    })
+                }
+            };
             let put = match (&ix.ints, ints) {
+                _ if let Some(vals) = &kept => match vals {
+                    Some(v) => {
+                        super::scan::index_entry_key_into(out, t, &ix.bix.index, v, key, &ix.bix.colls);
+                        true
+                    }
+                    None => false,
+                },
                 (Some(cols), true) => {
                     crate::storage::keys::put_u32(out, t.oid);
                     crate::storage::keys::put_u32(out, ix.bix.index.id);
@@ -7488,10 +7549,21 @@ impl BulkDels {
             }
             keys.extend(ks);
         }
+        // (After every index's: `keys::BY_ROW`, then by their ids.)
+        for (_, dels) in self.ixs.iter().filter_map(|ix| ix.kept.as_ref()) {
+            let mut ks: Vec<&[u8]> = dels.keys().collect();
+            if !ks.is_sorted() {
+                crate::txn::sort_by_key_after(&mut ks, 12, |k| k);
+            }
+            keys.extend(ks);
+        }
         let r = ctx.txn.borrow_mut().put_sorted_deletes(keys, self.bytes);
         self.rows.clear();
         for ix in &mut self.ixs {
             ix.dels.clear();
+            if let Some((_, dels)) = &mut ix.kept {
+                dels.clear();
+            }
         }
         self.bytes = 0;
         r
@@ -7561,6 +7633,10 @@ impl BulkDelete {
         let mut need = vec![false; t.columns.len()];
         for bix in &plan.indexes {
             if !super::scan::stores_entries(bix) {
+                continue;
+            }
+            // (Its values are read, not made from the rows.)
+            if bix.index.by_row {
                 continue;
             }
             for e in bix.keys.iter().chain(&bix.predicate) {
@@ -7815,6 +7891,8 @@ impl DeleteNode {
     /// keys: false when it can't (nothing was read).
     fn delete_bulk(&mut self, mut bulk: BulkDelete, ctx: &ExecCtx) -> Result<bool> {
         let mut source = std::mem::replace(&mut self.source, Box::new(super::nodes::VecNode::new(Vec::new())));
+        // (What indexes keep of the transaction's own new rows is read by a scan here.)
+        ctx.txn.borrow_mut().settle_new_kept()?;
         // The rows it leaves written as the table's file while it reads them, where the
         // compaction its deletions force would read the table again to write them
         // (`storage::rewrite`: a statement of its own snapshot, the table's files as they
@@ -7822,7 +7900,7 @@ impl DeleteNode {
         let rewriting: Rewriting = std::cell::RefCell::new({
             let rows = crate::storage::keys::index_prefix(self.plan.table.oid, 0);
             // (A deleted row's deletions: its own and one an index over all the rows.)
-            let per_row = 1 + self.plan.indexes.iter().filter(|b| super::scan::stores_entries(b) && b.predicate.is_none()).count() as u64;
+            let per_row = 1 + self.plan.indexes.iter().filter(|b| super::scan::stores_entries(b) && b.predicate.is_none()).map(|b| 1 + u64::from(b.index.by_row)).sum::<u64>();
             let txn = ctx.txn.borrow();
             match ctx.snapshot() {
                 Some(s) if !self.plan.table.temporary => txn.start_rewrite(&rows, &crate::storage::keys::prefix_end(&rows), s.ts(), per_row)?,
@@ -8301,6 +8379,10 @@ pub(crate) fn delete_table_entries(t: &Table, ctx: &ExecCtx) -> Result<()> {
         {
             let start = index_prefix(t.oid, ix.id);
             txn.delete_range(start.clone(), prefix_end(&start))?;
+            if byrow::computed(ix) {
+                let start = byrow::prefix(t.oid, ix.id);
+                txn.delete_range(start.clone(), prefix_end(&start))?;
+            }
         }
     }
     Ok(())

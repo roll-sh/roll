@@ -1,0 +1,837 @@
+> create extension if not exists btree_gist
+-- CREATE EXTENSION
+
+> create schema a369_v
+-- CREATE SCHEMA
+
+> set search_path = a369_v, public
+-- SET
+
+> create function f(int) returns int language plpgsql immutable as $$ begin return $1 * 10; end $$
+-- CREATE FUNCTION
+
+> create function p(int) returns bool language plpgsql immutable as $$ begin return $1 % 2 = 0; end $$
+-- CREATE FUNCTION
+
+> create function ix(q text) returns text language plpgsql as $$ declare r text; begin set local enable_seqscan = off; set local enable_bitmapscan = off; execute 'select string_agg(x::text, '' '' order by x::text) from (' || q || ') x' into r; return r; end $$
+-- CREATE FUNCTION
+
+> create function to_f(body text) returns void language plpgsql as $$ begin execute 'create or replace function f(int) returns int language plpgsql immutable as $f$ begin ' || body || ' end $f$'; end $$
+-- CREATE FUNCTION
+
+> create function to_p(body text) returns void language plpgsql as $$ begin execute 'create or replace function p(int) returns bool language plpgsql immutable as $f$ begin ' || body || ' end $f$'; end $$
+-- CREATE FUNCTION
+
+> create table z(id int primary key, b int, n int)
+-- CREATE TABLE
+
+> insert into z select g, g, 0 from generate_series(1, 20) g
+-- INSERT 0 20
+
+> create unique index zf on z (f(b))
+-- CREATE INDEX
+
+> analyze z
+-- ANALYZE
+
+> select to_f('return $1 * 10 + 1;')
+to_f:void
+
+-- SELECT 1
+
+> delete from z where id = 3
+-- DELETE 1
+
+> update z set b = 1004 where id = 4
+-- UPDATE 1
+
+> update z set n = 1 where id = 5
+-- UPDATE 1
+
+> update z set n = 2 where id = 5
+-- UPDATE 1
+
+> insert into z values (30, 1003, 0)
+-- INSERT 0 1
+
+> select to_f('return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> insert into z values (600, 3, 9)
+-- INSERT 0 1
+
+> insert into z values (601, 4, 9)
+-- INSERT 0 1
+
+> insert into z values (602, 5, 9)
+ERROR 23505: duplicate key value violates unique constraint "zf"
+DETAIL: Key (f(b))=(50) already exists.
+OBJECTS: schema=a369_v table=z constraint=zf
+
+> select id, b, n from z where id > 20 or id < 7 order by id
+id:int4 | b:int4 | n:int4
+1 | 1 | 0
+2 | 2 | 0
+4 | 1004 | 0
+5 | 5 | 2
+6 | 6 | 0
+30 | 1003 | 0
+600 | 3 | 9
+601 | 4 | 9
+-- SELECT 8
+
+> explain (costs off) select count(f(b)) from z where f(b) > 0
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on z
+        Filter: (f(b) > 0)
+-- EXPLAIN
+
+> set enable_seqscan = off
+-- SET
+
+> select count(f(b)) from z where f(b) > 0
+count:int8
+22
+-- SELECT 1
+
+> vacuum z
+-- VACUUM
+
+> select count(f(b)) from z where f(b) > 0
+count:int8
+22
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> select to_f('if $1 in (7, 8) then raise exception ''no %'', $1; end if; return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> delete from z where id = 7
+-- DELETE 1
+
+> update z set n = 1 where id = 8
+-- UPDATE 1
+
+> update z set b = 9000 where id = 8
+-- UPDATE 1
+
+> insert into z values (31, 8, 0)
+ERROR P0001: no 8
+CONTEXT: PL/pgSQL function f(integer) line 1 at RAISE
+
+> select to_f('return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> insert into z values (32, 7, 0), (33, 8, 0)
+-- INSERT 0 2
+
+> select ix('select id, b from z where f(b) in (70, 80, 90000)')
+ix:text
+(32,7) (33,8) (8,9000)
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> update z set b = 500 where id = 9
+-- UPDATE 1
+
+> select to_f('return $1 * 10 + 3;')
+to_f:void
+
+-- SELECT 1
+
+> savepoint s
+-- SAVEPOINT
+
+> update z set b = 501 where id = 9
+-- UPDATE 1
+
+> delete from z where id = 10
+-- DELETE 1
+
+> select ix('select id from z where f(b) between 100 and 103 or f(b) > 4000 and f(b) < 6000')
+ix:text
+(9)
+-- SELECT 1
+
+> rollback to s
+-- ROLLBACK
+
+> delete from z where id = 9
+-- DELETE 1
+
+> rollback
+-- ROLLBACK
+
+> select ix('select id from z where f(b) in (90, 100, 5000, 5013)')
+ix:text
+(10) (9)
+-- SELECT 1
+
+> delete from z where id = 9
+-- DELETE 1
+
+> insert into z values (34, 9, 0)
+-- INSERT 0 1
+
+> select ix('select id from z where f(b) = 90')
+ix:text
+(34)
+-- SELECT 1
+
+> create function g(int) returns int language plpgsql immutable as $$ begin return $1; end $$
+-- CREATE FUNCTION
+
+> select to_f('return a369_v.g($1);')
+to_f:void
+
+-- SELECT 1
+
+> reindex index zf
+-- REINDEX
+
+> create or replace function g(int) returns int language plpgsql immutable as $$ begin return $1 + 100000; end $$
+-- CREATE FUNCTION
+
+> insert into z values (11, 11, 0) on conflict (id) do update set b = 700
+-- INSERT 0 1
+
+> delete from z where id = 12
+-- DELETE 1
+
+> create or replace function g(int) returns int language plpgsql immutable as $$ begin return $1; end $$
+-- CREATE FUNCTION
+
+> insert into z values (35, 11, 0), (36, 12, 0)
+-- INSERT 0 2
+
+> insert into z values (37, 12, 0)
+ERROR 23505: duplicate key value violates unique constraint "zf"
+DETAIL: Key (f(b))=(12) already exists.
+OBJECTS: schema=a369_v table=z constraint=zf
+
+> select to_f('return $1 + length(current_setting(''DateStyle''));')
+to_f:void
+
+-- SELECT 1
+
+> alter function f(int) set datestyle = 'ISO, DMY'
+-- ALTER FUNCTION
+
+> reindex index zf
+-- REINDEX
+
+> alter function f(int) set datestyle = 'German'
+-- ALTER FUNCTION
+
+> delete from z where id = 13
+-- DELETE 1
+
+> alter function f(int) set datestyle = 'ISO, DMY'
+-- ALTER FUNCTION
+
+> insert into z values (38, 13, 0)
+-- INSERT 0 1
+
+> select ix('select id from z where f(b) = 21')
+ix:text
+(38)
+-- SELECT 1
+
+> alter function f(int) reset all
+-- ALTER FUNCTION
+
+> create table k(v int)
+-- CREATE TABLE
+
+> insert into k values (1000)
+-- INSERT 0 1
+
+> select to_f('return $1 + (select v from a369_v.k);')
+to_f:void
+
+-- SELECT 1
+
+> reindex index zf
+-- REINDEX
+
+> update k set v = 5000
+-- UPDATE 1
+
+> delete from z where id = 14
+-- DELETE 1
+
+> update z set b = 15000 where id = 15
+-- UPDATE 1
+
+> update k set v = 1000
+-- UPDATE 1
+
+> insert into z values (39, 14, 0), (40, 15, 0)
+-- INSERT 0 2
+
+> select ix('select id, b from z where f(b) in (1014, 1015, 16000, 20000)')
+ix:text
+(15,15000) (39,14) (40,15)
+-- SELECT 1
+
+> set enable_seqscan = off
+-- SET
+
+> select count(f(b)) from z where f(b) > 0
+count:int8
+25
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> drop table z, k
+-- DROP TABLE
+
+> select to_f('return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> create table z(id int primary key, b int)
+-- CREATE TABLE
+
+> insert into z select g, g from generate_series(1, 20) g
+-- INSERT 0 20
+
+> create unique index zp on z (b) where p(b)
+-- CREATE INDEX
+
+> select to_p('return $1 % 2 = 1;')
+to_p:void
+
+-- SELECT 1
+
+> delete from z where id in (2, 3)
+-- DELETE 2
+
+> update z set b = b + 100 where id in (4, 5)
+-- UPDATE 2
+
+> update z set id = 60 where id = 6
+-- UPDATE 1
+
+> select to_p('return $1 % 2 = 0;')
+to_p:void
+
+-- SELECT 1
+
+> insert into z values (70, 2), (71, 3), (72, 4), (73, 5), (74, 6)
+-- INSERT 0 5
+
+> insert into z values (75, 70), (76, 70)
+ERROR 23505: duplicate key value violates unique constraint "zp"
+DETAIL: Key (b)=(70) already exists.
+OBJECTS: schema=a369_v table=z constraint=zp
+
+> insert into z values (77, 104)
+-- INSERT 0 1
+
+> set enable_seqscan = off
+-- SET
+
+> explain (costs off) select count(b) from z where p(b)
+QUERY PLAN:text
+Aggregate
+  ->  Index Only Scan using zp on z
+-- EXPLAIN
+
+> select count(b) from z where p(b)
+count:int8
+12
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> select b, count(*) from z group by b having count(*) > 1 order by b
+b:int4 | count:int8
+6 | 2
+104 | 2
+-- SELECT 2
+
+> drop table z
+-- DROP TABLE
+
+> create table z(id int, b int)
+-- CREATE TABLE
+
+> insert into z select g, g from generate_series(1, 20) g
+-- INSERT 0 20
+
+> create index zh on z using hash (f(b))
+-- CREATE INDEX
+
+> create index zd on z (f(b) desc) include (id)
+-- CREATE INDEX
+
+> alter table z add exclude using gist (f(b) with =, int4range(id, id + 1) with &&)
+-- ALTER TABLE
+
+> create function pt(int) returns point language plpgsql immutable as $$ begin return point($1, 0); end $$
+-- CREATE FUNCTION
+
+> create index zs on z using spgist (pt(b))
+-- CREATE INDEX
+
+> select to_f('return $1 * 10 + 1;')
+to_f:void
+
+-- SELECT 1
+
+> create or replace function pt(int) returns point language plpgsql immutable as $$ begin return point($1, 7); end $$
+-- CREATE FUNCTION
+
+> delete from z where id = 3
+-- DELETE 1
+
+> update z set b = 99 where id = 4
+-- UPDATE 1
+
+> select to_f('return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> create or replace function pt(int) returns point language plpgsql immutable as $$ begin return point($1, 0); end $$
+-- CREATE FUNCTION
+
+> insert into z values (3, 3), (4, 4)
+-- INSERT 0 2
+
+> insert into z values (3, 3)
+ERROR 23P01: conflicting key value violates exclusion constraint "z_f_int4range_excl"
+DETAIL: Key (f(b), int4range(id, id + 1))=(30, [3,4)) conflicts with existing key (f(b), int4range(id, id + 1))=(30, [3,4)).
+OBJECTS: schema=a369_v table=z constraint=z_f_int4range_excl
+
+> select ix('select id, b from z where f(b) = 30')
+ix:text
+(3,3)
+-- SELECT 1
+
+> select ix('select id, b from z where f(b) = 40')
+ix:text
+(4,4)
+-- SELECT 1
+
+> select ix('select id, b from z where pt(b) ~= point ''(3,0)''')
+ix:text
+(3,3)
+-- SELECT 1
+
+> set enable_seqscan = off
+-- SET
+
+> select count(id) from (select id from z where f(b) > 0 order by f(b) desc) x
+count:int8
+21
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> drop table z
+-- DROP TABLE
+
+> create table pk(id int primary key)
+-- CREATE TABLE
+
+> insert into pk select generate_series(1, 9)
+-- INSERT 0 9
+
+> create table z(id int references pk on update cascade on delete cascade, b int)
+-- CREATE TABLE
+
+> insert into z select g, g from generate_series(1, 9) g
+-- INSERT 0 9
+
+> create unique index zf on z (f(id))
+-- CREATE INDEX
+
+> select to_f('return $1 * 10 + 1;')
+to_f:void
+
+-- SELECT 1
+
+> delete from pk where id = 1
+-- DELETE 1
+
+> update pk set id = 20 where id = 2
+-- UPDATE 1
+
+> select to_f('return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> insert into pk values (1), (2)
+-- INSERT 0 2
+
+> insert into z values (1, 0), (2, 0)
+-- INSERT 0 2
+
+> set enable_seqscan = off
+-- SET
+
+> select count(f(id)) from z where f(id) > 0
+count:int8
+10
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> drop table z, pk
+-- DROP TABLE
+
+> create table z(id int, b int) partition by range (id)
+-- CREATE TABLE
+
+> create table z1 partition of z for values from (0) to (10)
+-- CREATE TABLE
+
+> create table z2 partition of z for values from (10) to (20)
+-- CREATE TABLE
+
+> create index zf on z (f(b))
+-- CREATE INDEX
+
+> insert into z select g, g from generate_series(1, 9) g
+-- INSERT 0 9
+
+> select to_f('return $1 * 10 + 1;')
+to_f:void
+
+-- SELECT 1
+
+> update z set id = id + 10 where id < 4
+-- UPDATE 3
+
+> delete from z where id = 5
+-- DELETE 1
+
+> select to_f('return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> insert into z values (1, 1), (5, 5)
+-- INSERT 0 2
+
+> set enable_seqscan = off
+-- SET
+
+> select count(f(b)) from z1 where f(b) > 0
+count:int8
+7
+-- SELECT 1
+
+> select count(f(b)) from z2 where f(b) > 0
+count:int8
+3
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> drop table z
+-- DROP TABLE
+
+> create table z(id int, b int, c text)
+-- CREATE TABLE
+
+> create unique index zf on z (f(b))
+-- CREATE INDEX
+
+> insert into z select g, g, 'x' from generate_series(1, 9) g
+-- INSERT 0 9
+
+> select to_f('return $1 * 10 + 1;')
+to_f:void
+
+-- SELECT 1
+
+> alter table z alter column c type varchar(9)
+-- ALTER TABLE
+
+> alter table z add column d int default 5
+-- ALTER TABLE
+
+> alter table z drop column c
+-- ALTER TABLE
+
+> alter table z alter column id type bigint
+-- ALTER TABLE
+
+> delete from z where id = 1
+-- DELETE 1
+
+> select to_f('return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> insert into z values (1, 1), (2, 2)
+-- INSERT 0 2
+
+> cluster z using zf
+-- CLUSTER
+
+> select to_f('return $1 * 10 + 1;')
+to_f:void
+
+-- SELECT 1
+
+> delete from z where id = 3
+-- DELETE 1
+
+> vacuum full z
+-- VACUUM
+
+> select to_f('return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> delete from z where id = 4
+-- DELETE 1
+
+> insert into z values (3, 3), (4, 4)
+-- INSERT 0 2
+
+> reindex table z
+ERROR 23505: could not create unique index "zf"
+DETAIL: Key (a369_v.f(b))=(20) is duplicated.
+OBJECTS: schema=a369_v table=z constraint=zf
+
+> delete from z where id = 5
+-- DELETE 1
+
+> insert into z values (5, 5)
+-- INSERT 0 1
+
+> set enable_seqscan = off
+-- SET
+
+> select count(f(b)) from z where f(b) > 0
+count:int8
+10
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> truncate z
+-- TRUNCATE TABLE
+
+> insert into z values (1, 1), (2, 2)
+-- INSERT 0 2
+
+> delete from z where id = 1
+-- DELETE 1
+
+> insert into z values (1, 1)
+-- INSERT 0 1
+
+> select ix('select id, b from z where f(b) in (10, 20)')
+ix:text
+(1,1) (2,2)
+-- SELECT 1
+
+> drop table z
+-- DROP TABLE
+
+> set timezone = 'UTC'
+-- SET
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> create table z(id int, ts timestamptz, d date)
+-- CREATE TABLE
+
+> create unique index zp on z (id) where ts > '2026-06-01 00:00'
+-- CREATE INDEX
+
+> create index zd on z ((d - '02/03/2026'::date))
+-- CREATE INDEX
+
+> insert into z select g, '2026-05-31 12:00+00'::timestamptz + g * interval '1 hour', '2026-02-01'::date + g from generate_series(1, 24) g
+-- INSERT 0 24
+
+> analyze z
+-- ANALYZE
+
+> set timezone = 'America/New_York'
+-- SET
+
+> set datestyle = 'ISO, DMY'
+-- SET
+
+> delete from z where id in (13, 14, 20)
+-- DELETE 3
+
+> set timezone = 'UTC'
+-- SET
+
+> set datestyle = 'ISO, MDY'
+-- SET
+
+> insert into z values (13, '2026-06-01 09:00+00', '2026-02-14'), (14, '2026-06-01 09:00+00', '2026-02-15'), (20, '2026-06-01 09:00+00', '2026-02-21')
+-- INSERT 0 3
+
+> insert into z values (15, '2026-06-01 09:00+00', '2026-02-14')
+ERROR 23505: duplicate key value violates unique constraint "zp"
+DETAIL: Key (id)=(15) already exists.
+OBJECTS: schema=a369_v table=z constraint=zp
+
+> set enable_seqscan = off
+-- SET
+
+> select count(id) from z where ts > '2026-06-01 00:00'
+count:int8
+12
+-- SELECT 1
+
+> select count(d - '02/03/2026'::date) from z where d - '02/03/2026'::date > 0
+count:int8
+22
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> drop table z
+-- DROP TABLE
+
+> reset timezone
+-- RESET
+
+> reset datestyle
+-- RESET
+
+> select to_f('return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> create table z(id int, b int)
+-- CREATE TABLE
+
+> insert into z select g, g from generate_series(1, 9) g
+-- INSERT 0 9
+
+> create index zf on z (f(b))
+-- CREATE INDEX
+
+> select to_f('return $1 * 10 + 1;')
+to_f:void
+
+-- SELECT 1
+
+> vacuum full z
+-- VACUUM
+
+> select ix('select id from z where f(b) in (30, 31)')
+ix:text
+(3)
+-- SELECT 1
+
+> set enable_seqscan = off
+-- SET
+
+> explain (costs off) select count(f(b)) from z where f(b) = 31
+QUERY PLAN:text
+Aggregate
+  ->  Index Scan using zf on z
+        Index Cond: (f(b) = 31)
+-- EXPLAIN
+
+> select count(f(b)) from z where f(b) = 31
+count:int8
+1
+-- SELECT 1
+
+> select to_f('return $1 * 10 + 2;')
+to_f:void
+
+-- SELECT 1
+
+> cluster z using zf
+-- CLUSTER
+
+> select count(f(b)) from z where f(b) = 32
+count:int8
+1
+-- SELECT 1
+
+> reset enable_seqscan
+-- RESET
+
+> drop table z
+-- DROP TABLE
+
+> select to_f('return $1 * 10;')
+to_f:void
+
+-- SELECT 1
+
+> create table z(id int, b int)
+-- CREATE TABLE
+
+> insert into z values (1, 1), (2, 2)
+-- INSERT 0 2
+
+> create index zf on z (f(b))
+-- CREATE INDEX
+
+> select to_f('raise notice ''f(%)'', $1; return $1;')
+to_f:void
+
+-- SELECT 1
+
+> delete from z where id = 1
+-- DELETE 1
+
+> update z set b = 3 where id = 2
+NOTICE 00000: f(3)
+CONTEXT: PL/pgSQL function f(integer) line 1 at RAISE
+-- UPDATE 1
+
+> update z set id = 3 where id = 2
+-- UPDATE 1
+
+> reset search_path
+-- RESET
+
+> drop schema a369_v cascade
+NOTICE 00000: drop cascades to 8 other objects
+DETAIL: drop cascades to function a369_v.f(integer)
+DETAIL: drop cascades to function a369_v.p(integer)
+DETAIL: drop cascades to function a369_v.ix(text)
+DETAIL: drop cascades to function a369_v.to_f(text)
+DETAIL: drop cascades to function a369_v.to_p(text)
+DETAIL: drop cascades to function a369_v.g(integer)
+DETAIL: drop cascades to function a369_v.pt(integer)
+DETAIL: drop cascades to table a369_v.z
+-- DROP SCHEMA
+
+> drop extension btree_gist
+-- DROP EXTENSION
+

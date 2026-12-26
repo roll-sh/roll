@@ -1154,10 +1154,11 @@ impl Ddl<'_, '_> {
             let mut n = 0u64;
             for r in self.scan_rows(t) {
                 self.ctx.check()?;
-                let (_, r) = r?;
+                let (dkey, r) = r?;
                 n += 1;
                 progress.scanned(n);
-                super::table::index_values(b, &r, self)?;
+                let vals = super::table::index_values(b, &r, self)?;
+                crate::exec::dml::renew_entry(t, b, &r, vals.as_deref(), &dkey, self.ctx)?;
             }
             progress.scanned_all(n);
         }
@@ -1701,8 +1702,9 @@ impl Ddl<'_, '_> {
                     continue;
                 }
                 // (An INVALID one that is ready may be over duplicates: a rewrite checks none, reindex_index's
-                // skip_constraint_checks. A valid one's rows were checked as they came.)
-                let ix = crate::catalog::Index { unique: b.index.unique && b.index.valid, ..(*b.index).clone() };
+                // skip_constraint_checks. A valid one's rows were checked as they came, but by what its function gave then.)
+                let checked = b.index.valid && !crate::exec::byrow::computed(&b.index);
+                let ix = crate::catalog::Index { unique: b.index.unique && checked, ..(*b.index).clone() };
                 let built = self.build_index_from(t, &ix, given.as_ref())?;
                 match (&mut measured, built) {
                     (Some(m), Some(ix)) => m.indexes.extend(ix.indexes),
@@ -2165,7 +2167,7 @@ impl Ddl<'_, '_> {
         &self,
         t: &Table,
         indexes: Option<Option<u32>>,
-        each: Option<&mut dyn FnMut(&[u8], &[Value], &[Value]) -> Result<()>>,
+        each: Option<&mut dyn FnMut(&[u8], Option<&[Value]>, &[Value]) -> Result<()>>,
     ) -> Result<Option<RowMeasure>> {
         self.measure_rows_from(t, indexes, each, None, None)
     }
@@ -2179,7 +2181,7 @@ impl Ddl<'_, '_> {
         &self,
         t: &Table,
         indexes: Option<Option<u32>>,
-        mut each: Option<&mut dyn FnMut(&[u8], &[Value], &[Value]) -> Result<()>>,
+        mut each: Option<&mut dyn FnMut(&[u8], Option<&[Value]>, &[Value]) -> Result<()>>,
         rows_in: Option<super::table::RewrittenRows>,
         mut repack: Option<Box<crate::exec::sizing::Repack>>,
     ) -> Result<Option<RowMeasure>> {
@@ -2362,12 +2364,13 @@ impl Ddl<'_, '_> {
         macro_rules! measure_indexes {
             ($dkey:expr, $row:expr, $tid:expr) => {
                 for ix in &mut ixs {
-                    let Some(mut vals) = super::table::index_values(&ix.bix, &$row, self)? else {
+                    let vals = super::table::index_values(&ix.bix, &$row, self)?;
+                    if let Some(f) = each.as_mut() {
+                        f($dkey, vals.as_deref(), &$row)?;
+                    }
+                    let Some(mut vals) = vals else {
                         continue;
                     };
-                    if let Some(f) = each.as_mut() {
-                        f($dkey, &vals, &$row)?;
-                    }
                     ix.tuples += 1;
                     if let Some(own) = &mut ix.own {
                         own.row(&vals, $tid);

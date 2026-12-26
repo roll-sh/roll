@@ -9,6 +9,8 @@ pub mod locks;
 pub mod multixact;
 pub mod procs;
 pub mod sharedlocks;
+#[doc(hidden)]
+pub mod newkept;
 mod sink;
 pub(crate) mod spill;
 pub mod ssi;
@@ -808,6 +810,7 @@ impl Database {
             rdels: Vec::new(),
             gen_fresh: true,
             sink: None,
+            new_kept: Default::default(),
             stale_segs: Vec::new(),
             loads: Vec::new(),
             held: None,
@@ -1493,6 +1496,8 @@ pub struct TxnState {
     gen_fresh: bool,
     /// A bulk load's sink for its fresh writes, while open (`open_sink`).
     sink: Option<Box<Sink>>,
+    /// What indexes keep of the rows it made, not written yet (`newkept`).
+    new_kept: newkept::NewKept,
     /// The tables' and indexes' key prefixes (`seg_of`) the buffer holds writes of that
     /// aren't fresh, since the last spill: the buffer's writes in the others are linked at
     /// commit as a run of their own (`link_fresh_buffer`).
@@ -2667,6 +2672,9 @@ impl TxnState {
         }
         if !self.loads.is_empty() {
             self.drop_load_of(&start);
+        }
+        if self.has_new_kept(&start) {
+            self.settle_new_kept()?;
         }
         let gone: Vec<Vec<u8>> = self
             .writes
@@ -5191,6 +5199,7 @@ impl TxnState {
     }
 
     pub fn savepoint(&mut self, name: &str) {
+        self.buffer_all_new_kept();
         self.savepoints.push(Savepoint {
             name: name.to_string(),
             journal_len: self.position(),
@@ -5233,6 +5242,7 @@ impl TxnState {
         // (What a load measured may be rolled back.)
         self.loads.clear();
         let i = self.find_savepoint(name, ("RollbackToSavepoint", 4593))?;
+        self.drop_new_kept();
         // The change records written since stay, as the aborted subtransactions' (read
         // before the writes are undone, written again after).
         let aborted_log = match &self.log {
@@ -5488,6 +5498,9 @@ impl TxnState {
             }
         }
         self.close_sink()?;
+        if self.runs.is_some() {
+            self.settle_new_kept()?;
+        }
         if self.sxact
             && !self.prepared
             && let Err(e) = self.db.ssi.pre_commit(self.id)
@@ -5539,6 +5552,7 @@ impl TxnState {
                         writes.push((k.0, e.v));
                     }
                 }
+                self.take_new_kept(&mut writes);
             }
             Some(mut runs) => {
                 new_catalog = self.writes.contains_key(WK::of(CATALOG_KEY))

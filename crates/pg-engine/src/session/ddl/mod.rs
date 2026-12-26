@@ -1287,6 +1287,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         extension::prune_members(&mut self.cat);
         let before = self.synced.clone();
         self.qualify_new_exprs(&before)?;
+        self.settle_new_by_row(&before)?;
         self.add_toast_tables(&before);
         self.apply_default_privileges(&before);
         self.prune_acls(&before);

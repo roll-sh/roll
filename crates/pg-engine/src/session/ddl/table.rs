@@ -314,6 +314,8 @@ struct RewriteEntries {
     data: Vec<u8>,
     ends: Vec<usize>,
     counts: Vec<usize>,
+    /// What the indexes that keep their values by row (`exec::byrow`) keep.
+    by_row: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl RewriteEntries {
@@ -2571,6 +2573,7 @@ impl Ddl<'_, '_> {
                         replident: false,
                         not_ready: false,
                         check_xmin: 0,
+                        by_row: false,
                     };
                     for c in &cols {
                         if matches!(t.columns[*c].ty, DataType::Json | DataType::Xid) {
@@ -2910,6 +2913,7 @@ impl Ddl<'_, '_> {
             replident: false,
             not_ready: false,
             check_xmin: 0,
+            by_row: false,
         };
         t.indexes.push(ix_oid);
         let con_oid = self.cat.alloc_con_oid(x.deferrable);
@@ -3781,10 +3785,17 @@ impl Ddl<'_, '_> {
         for dkey in changed {
             self.ctx.check()?;
             // (As the transaction's snapshot sees it: a version newer than that, the one before.)
-            let Some(bytes) = self.ctx.txn.borrow().get(dkey)? else { continue };
+            let bytes = self.ctx.txn.borrow().get(dkey)?;
+            let Some(bytes) = bytes else {
+                // (Gone since the build: what that kept of it, too.)
+                crate::exec::byrow::forget(t, &bix, dkey, false, self.ctx)?;
+                continue;
+            };
             let row = crate::exec::scan::decode_table_row(t, &bytes)?;
             crate::exec::pgstat::count_returned(self.ctx, t.oid, 1);
-            if let Some(vals) = index_values(&bix, &row, self)? {
+            let vals = index_values(&bix, &row, self)?;
+            crate::exec::byrow::keep(t, &bix, vals.as_deref(), dkey, false, self.ctx)?;
+            if let Some(vals) = vals {
                 crate::exec::dml::validate_entry(t, &bix, &vals, dkey, self.ctx)?;
             }
         }
@@ -3806,7 +3817,35 @@ impl Ddl<'_, '_> {
         given: Option<&super::parbuild::ClusterRows>,
     ) -> Result<Option<super::vacuum::RowMeasure>> {
         self.qualify_index(ix.oid)?;
+        self.settle_by_row(t, ix.oid);
         self.as_owner(t.owner, |d| d.build_index_rows(t, ix, given))
+    }
+
+    /// Whether index `oid` of `t`, all of whose entries are made now, keeps each row's values too (`Index::by_row`).
+    pub(super) fn settle_by_row(&mut self, t: &Table, oid: u32) {
+        let Some(ix) = self.cat.index(oid).cloned() else { return };
+        let by_row = crate::exec::byrow::computed(&ix) && {
+            let cat = Arc::new(self.cat.clone());
+            crate::exec::derive::varies(t, &ix, &cat, self.ctx)
+        };
+        if by_row != ix.by_row {
+            self.cat.put_index(Index { by_row, ..(*ix).clone() });
+        }
+    }
+
+    /// `settle_by_row` of the indexes this statement made without a build: an empty table's.
+    pub(super) fn settle_new_by_row(&mut self, before: &Catalog) -> Result<()> {
+        let made: Vec<Arc<Index>> = (before.indexes.changes(&self.cat.indexes).into_iter())
+            .filter_map(|(_, old, new)| new.filter(|n| old.is_none() && !n.by_row && crate::exec::byrow::computed(n)).cloned())
+            .collect();
+        for ix in made {
+            if let Some(t) = self.cat.index_table(ix.table).filter(|t| t.partkey.is_none())
+                && !self.has_rows(&t)?
+            {
+                self.settle_by_row(&t, ix.oid);
+            }
+        }
+        Ok(())
     }
 
     fn build_index_rows(
@@ -3864,7 +3903,23 @@ impl Ddl<'_, '_> {
         let counts = self.ctx;
         let mut sizes = crate::exec::rowsize::BuildSizes::default();
         let mut duplicate = None;
-        let mut step = |dkey: &[u8], vals: &[Value], row: &[Value]| -> Result<()> {
+        // (What the rows' values are, for an index that keeps them: `exec::byrow`.)
+        let kept_start = crate::exec::byrow::prefix(t.oid, ix.id);
+        let kept_end = crate::storage::keys::prefix_end(&kept_start);
+        let mut kept: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let (mut kept_bytes, mut kept_direct) = (0usize, None);
+        let mut step = |dkey: &[u8], vals: Option<&[Value]>, row: &[Value]| -> Result<()> {
+            if bix.index.by_row {
+                let e = (crate::exec::byrow::key(t, &bix, dkey), crate::exec::byrow::entry(vals));
+                kept_bytes += e.0.len() + e.1.len() + 64;
+                kept.push(e);
+                if kept_bytes >= run_bytes {
+                    let b = std::mem::take(&mut kept);
+                    kept_direct = Some(self.ctx.txn.borrow_mut().put_new_index_entries(b, &kept_start, &kept_end, kept_direct)?);
+                    kept_bytes = 0;
+                }
+            }
+            let Some(vals) = vals else { return Ok(()) };
             crate::exec::pgstat::count_returned(counts, t.oid, 1);
             entries += 1;
             progress.scanned(entries);
@@ -3913,7 +3968,7 @@ impl Ddl<'_, '_> {
         let ctx = self.ctx;
         let measures = self.measures_in_build(t, ix);
         let writes = (ix.method == "btree").then(|| crate::exec::sizing::heap_writes(t.oid, &ctx.sess.db)).flatten();
-        let parallel = match ((measures && ix.method == "btree") || (writes.is_some() && ix.id != 0)) && !quad {
+        let parallel = match ((measures && ix.method == "btree") || (writes.is_some() && ix.id != 0)) && !quad && !bix.index.by_row {
             true => match super::parbuild::index_workers(self, t, blocks.unwrap_or(0)) {
                 // A modelled row-id heap of at least 1 MiB can amortize a linked
                 // run even below the worker threshold. Keep small builds buffered.
@@ -3970,8 +4025,9 @@ impl Ddl<'_, '_> {
                 self.ctx.check()?;
                 let (dkey, row) = r?;
                 rows += 1;
-                if let Some(vals) = index_values(&bix, &row, self)? {
-                    step(&dkey, &vals, &row)?;
+                let vals = index_values(&bix, &row, self)?;
+                step(&dkey, vals.as_deref(), &row)?;
+                if let Some(vals) = vals {
                     if let Some((_, keys)) = &mut model_keys {
                         keys.push((crate::exec::sizing::btree_key(t, &bix, vals, &row, ctx), dkey));
                     }
@@ -3980,6 +4036,9 @@ impl Ddl<'_, '_> {
         }
         if serial {
             progress.scanned_all(entries);
+        }
+        if !kept.is_empty() {
+            self.ctx.txn.borrow_mut().put_new_index_entries(kept, &kept_start, &kept_end, kept_direct)?;
         }
         if direct.is_some() {
             self.ctx
@@ -4178,6 +4237,7 @@ impl Ddl<'_, '_> {
         }
         for i in new.indexes.iter().chain(&new.pkey_index) {
             self.qualify_index(*i)?;
+            self.settle_by_row(new, *i);
         }
         let mut cat2 = self.cat.clone();
         // A scratch copy: oids it would give out aren't taken from the cluster's counter.
@@ -4229,7 +4289,7 @@ impl Ddl<'_, '_> {
             return Ok(());
         }
         // With new row ids the heap and all its index entries are fresh.
-        let entries = self.rewrite_rows(new, &mut rows, stay, &checked, &bixs, &owner, written.as_mut())?;
+        let mut entries = self.rewrite_rows(new, &mut rows, stay, &checked, &bixs, &owner, written.as_mut())?;
         // ATRewriteTables has drained the pending rewrites by the time it
         // materializes missing values or adopts a newer snapshot. It already
         // marked the new storage, but the old estimate is still here.
@@ -4292,6 +4352,9 @@ impl Ddl<'_, '_> {
         if direct {
             entries.write_runs(bixs.len(), &rows[0].0, ctx)?;
         }
+        for (k, v) in std::mem::take(&mut entries.by_row) {
+            ctx.txn.borrow_mut().put(k, v)?;
+        }
         drop(entries);
         if fresh {
             self.laid_out.push((new.oid, Arc::new(new.clone())));
@@ -4317,7 +4380,7 @@ impl Ddl<'_, '_> {
         mut written: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
     ) -> Result<RewriteEntries> {
         let rowid_seq = rowid_sequence(new);
-        let mut entries = RewriteEntries { data: Vec::new(), ends: Vec::new(), counts: Vec::with_capacity(rows.len()) };
+        let mut entries = RewriteEntries { data: Vec::new(), ends: Vec::new(), counts: Vec::with_capacity(rows.len()), by_row: Vec::new() };
         let mut indexes: Vec<_> = bixs.iter().map(|b| {
             let stores = crate::exec::scan::stores_entries(b) && !crate::ext::index_am::is_native(&self.cat, &b.index.method);
             let columns = if stores && b.predicate.is_none() {
@@ -4367,7 +4430,11 @@ impl Ddl<'_, '_> {
                     entries.ends.push(end);
                     continue;
                 }
-                let Some(vals) = owner.index_values(bix, &nr)? else {
+                let vals = owner.index_values(bix, &nr)?;
+                if ix.by_row {
+                    entries.by_row.push((crate::exec::byrow::key(new, bix, &dkey), crate::exec::byrow::entry(vals.as_deref())));
+                }
+                let Some(vals) = vals else {
                     continue;
                 };
                 if let Some(colls) = dup
@@ -4432,6 +4499,7 @@ impl Ddl<'_, '_> {
         }
         for i in new.indexes.iter().chain(&new.pkey_index) {
             self.qualify_index(*i)?;
+            self.settle_by_row(new, *i);
         }
         let mut cat2 = self.cat.clone();
         // A scratch copy: oids it would give out aren't taken from the cluster's counter.
@@ -4479,7 +4547,9 @@ impl Ddl<'_, '_> {
                 dkey
             };
             for bix in bixs.iter().filter(|b| crate::exec::scan::stores_entries(b) && !crate::ext::index_am::is_native(&self.cat, &b.index.method)) {
-                if let Some(vals) = owner.index_values(bix, &row)? {
+                let vals = owner.index_values(bix, &row)?;
+                crate::exec::byrow::keep(new, bix, vals.as_deref(), &dkey, false, self.ctx)?;
+                if let Some(vals) = vals {
                     self.ctx
                         .txn
                         .borrow_mut()
@@ -10660,7 +10730,9 @@ impl Ddl<'_, '_> {
                         if super::BUILD_UNCHECKED.with(std::cell::Cell::get) {
                             d.delete_index_storage(&t, &ix)?;
                             d.build_index(&t, &Index { unique: false, ..ix.clone() })?;
-                            d.cat.put_index(Index { valid: false, not_ready: false, ..ix });
+                            if let Some(ix) = d.cat.index(i).cloned() {
+                                d.cat.put_index(Index { valid: false, not_ready: false, ..(*ix).clone() });
+                            }
                             continue;
                         }
                         // (`build_index` lays its size model out afresh and takes its statistics,
@@ -10673,7 +10745,9 @@ impl Ddl<'_, '_> {
                             d.build_index(&t, &ix)?;
                         }
                         let oid = ix.oid;
-                        d.cat.put_index(Index { valid: true, not_ready: false, ..ix });
+                        if let Some(ix) = d.cat.index(oid).cloned() {
+                            d.cat.put_index(Index { valid: true, not_ready: false, ..(*ix).clone() });
+                        }
                         if !was_valid {
                             d.check_xmin_after_build(&t, oid, (!concurrently).then_some(false).or(Some(true)))?;
                         }

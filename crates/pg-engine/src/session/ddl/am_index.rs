@@ -16,6 +16,10 @@ impl Ddl<'_, '_> {
         if ix.id != 0 {
             let start = index_prefix(t.oid, ix.id);
             self.ctx.txn.borrow_mut().delete_range(start.clone(), prefix_end(&start))?;
+            if crate::exec::byrow::computed(ix) {
+                let kept = crate::exec::byrow::prefix(t.oid, ix.id);
+                self.ctx.txn.borrow_mut().delete_range(kept.clone(), prefix_end(&kept))?;
+            }
             crate::ext::index_am::evict(self.ctx.sess.db.instance, &start);
         }
         Ok(())
@@ -41,7 +45,9 @@ impl Ddl<'_, '_> {
                 self.delete_index_storage(t, &ix)?;
                 self.build_index(t, &ix)?;
             }
-            self.cat.put_index(Index { valid: true, not_ready: false, ..ix });
+            if let Some(ix) = self.cat.index(i).cloned() {
+                self.cat.put_index(Index { valid: true, not_ready: false, ..(*ix).clone() });
+            }
         }
         Ok(())
     }

@@ -1899,6 +1899,10 @@ impl Engine {
     fn keeps_its_entries(s: &mut Session, db: &Arc<Database>, oid: u32, from: u32) -> bool {
         use crate::sql::expr::Expr;
         use crate::types::DataType as T;
+        // (Format 6 changed no entry: it keeps something beside them, `Index::by_row`.)
+        if from >= 5 {
+            return true;
+        }
         let cat = db.catalog();
         let Some(ix) = cat.index(oid).cloned() else { return false };
         let Some(t) = cat.index_table(ix.table) else { return false };
@@ -1966,7 +1970,8 @@ impl Engine {
                 continue;
             }
             let computed = ix.predicate.is_some() || ix.columns.iter().any(|c| matches!(c.key, crate::catalog::IndexKey::Expr(_)));
-            if (from < 5 && computed) || Self::rekeyed(cat, &t, ix, from) {
+            // (Format 6 too: `Index::by_row`.)
+            if (from < 6 && computed) || Self::rekeyed(cat, &t, ix, from) {
                 out.push((
                     format!("{}.{}", crate::catalog::quote_ident(schema), crate::catalog::quote_ident(&ix.name)),
                     ix.oid,
@@ -2351,6 +2356,41 @@ impl Engine {
     }
 
     /// Testing: `dbname` as one whose index entries are in `format`, and its catalog of a build before.
+    /// What index `index` keeps by row (`exec::byrow`): how many, and how many rows of its table have none, or none are of.
+    #[doc(hidden)]
+    pub fn index_values_for_test(&self, dbname: &str, index: &str) -> Result<(usize, usize, usize)> {
+        use crate::storage::keys::{index_prefix, prefix_end};
+        let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
+        let db = self.open_db(&entry)?;
+        let ix = db.catalog().indexes.values().find(|i| i.name == index).cloned().ok_or_else(|| internal("no such index"))?;
+        let txn = db.begin(Isolation::ReadCommitted, true, Arc::new(AtomicBool::new(false)));
+        let of = |start: Vec<u8>| -> Result<std::collections::BTreeSet<Vec<u8>>> {
+            txn.scan(&start, &prefix_end(&start)).map(|e| Ok(e?.0[start.len()..].to_vec())).collect()
+        };
+        let (kept, rows) = (of(crate::exec::byrow::prefix(ix.table, ix.id))?, of(index_prefix(ix.table, 0))?);
+        Ok((kept.len(), rows.difference(&kept).count(), kept.difference(&rows).count()))
+    }
+
+    /// The values kept by row for storage id `index` of table `table`, dropped or not.
+    #[doc(hidden)]
+    pub fn kept_values_for_test(&self, dbname: &str, table: u32, index: u32) -> Result<usize> {
+        let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
+        let db = self.open_db(&entry)?;
+        let start = crate::exec::byrow::prefix(table, index);
+        let txn = db.begin(Isolation::ReadCommitted, true, Arc::new(AtomicBool::new(false)));
+        Ok(txn.scan(&start, &crate::storage::keys::prefix_end(&start)).count())
+    }
+
+    /// Take away what the writers of index `index` computed, by row (`exec::byrow`), as if it had been lost.
+    #[doc(hidden)]
+    pub fn lose_index_values_for_test(&self, dbname: &str, index: &str) -> Result<()> {
+        let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
+        let db = self.open_db(&entry)?;
+        let ix = db.catalog().indexes.values().find(|i| i.name == index).cloned().ok_or_else(|| internal("no such index"))?;
+        let start = crate::exec::byrow::prefix(ix.table, ix.id);
+        Self::upgrade_batch(&db, &mut |txn| txn.delete_range(start.clone(), crate::storage::keys::prefix_end(&start)))
+    }
+
     #[doc(hidden)]
     pub fn set_index_key_format_for_test(&self, dbname: &str, format: u32) -> Result<()> {
         let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;

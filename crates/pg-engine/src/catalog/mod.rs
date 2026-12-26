@@ -464,6 +464,10 @@ pub struct Index {
     /// plans without the index (get_relation_info).
     #[serde(default, skip_serializing_if = "compact::zero64")]
     pub check_xmin: u64,
+    /// Each row's values are kept as its writer computed them (`exec::byrow`): what is on disk, not what its
+    /// expressions say now. Set by the build that wrote them all.
+    #[serde(default, skip_serializing_if = "compact::falsy")]
+    pub by_row: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

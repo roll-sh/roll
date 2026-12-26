@@ -57,7 +57,7 @@ fn judged(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Arc<Judged>> {
     {
         return j.clone();
     }
-    let j = judge(t, ix, ctx).map(Arc::new);
+    let j = judge(t, ix, ctx, None).map(Arc::new);
     let mut kept = ctx.sess.judged.borrow_mut();
     if kept.len() >= 256 {
         kept.clear();
@@ -66,11 +66,51 @@ fn judged(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Arc<Judged>> {
     j
 }
 
-fn judge(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Judged> {
+/// Whether index `ix` of `t`, both as the catalog `cat` a command is making has them, stores entries whose values may
+/// be others another time (`exec::byrow`), so that each row's are to be kept.
+pub fn varies(t: &Table, ix: &Arc<Index>, cat: &Arc<Catalog>, ctx: &ExecCtx) -> bool {
+    match judge(t, ix, ctx, Some((cat, None))) {
+        Some(j) if super::scan::stores_entries(&j.written) => !(j.keys.is_some() && j.predicate && reads_alike(t, ix, cat, ctx)),
+        Some(_) => false,
+        None => matches!(ix.method.as_str(), "btree" | "hash"),
+    }
+}
+
+/// Whether the literals in index `ix` are the same values under any settings: `ts > '2026-06-01 00:00'` isn't, nor is
+/// 'now'. (They are read again by every statement.)
+fn reads_alike(t: &Table, ix: &Arc<Index>, cat: &Arc<Catalog>, ctx: &ExecCtx) -> bool {
+    use crate::types::datetime::{DateStyle, TimeZone};
+    use crate::types::text::IntervalStyle;
+    let under = |zone: i32, style: &str, interval_style: IntervalStyle, abbrevs: &'static str, now: i64| {
+        let set = move |f: &mut crate::types::text::FormatCtx| {
+            (f.tz, f.date_style, f.interval_style, f.tz_abbrevs, f.clock.now) = (TimeZone::fixed(zone), DateStyle::parse(style), interval_style, abbrevs, now);
+        };
+        judge(t, ix, ctx, Some((cat, Some(&set)))).filter(|j| j.keys.is_some()).map(|j| j.form)
+    };
+    let one = under(5 * 3600, "ISO, DMY", IntervalStyle::Postgres, "Default", 0);
+    one.is_some() && one == under(-7 * 3600, "ISO, MDY", IntervalStyle::SqlStandard, "Australia", 86_400_000_000 * 400)
+}
+
+/// A command's catalog, and what to change of the settings its literals are read under.
+type Over<'a> = (&'a Arc<Catalog>, Option<&'a dyn Fn(&mut crate::types::text::FormatCtx)>);
+
+/// (`over`: None, the statement's own.)
+fn judge(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx, over: Option<Over>) -> Option<Judged> {
     // (What a user made is stored with its schema. A name without one is pg_catalog's, whatever the reader's path.)
-    let own = ctx.child_with_path(&[], Arc::from(["pg_catalog".to_string()]));
+    let path: crate::catalog::names::SearchPath = Arc::<[String]>::from(["pg_catalog".to_string()]).into();
+    let mut own = ctx.child_with_path(&[], path.clone());
+    if let Some((cat, set)) = over {
+        own.fmt.names = Some(Arc::new(crate::catalog::names::CatalogNames::over(cat.clone(), path)));
+        if let Some(set) = set {
+            set(&mut own.fmt);
+        }
+    }
+    let over = over.map(|o| o.0);
     let t = Arc::new(t.clone());
     let mut b = Binder::new(&own, Vec::new());
+    if let Some(cat) = over {
+        b.cat = cat.clone();
+    }
     b.deparse = true;
     let written = b.bound_index(&t, ix.oid).ok()??;
     let clean = |e: &Expr| {
@@ -85,7 +125,7 @@ fn judge(t: &Table, ix: &Arc<Index>, ctx: &ExecCtx) -> Option<Judged> {
         let mut only = (**ix).clone();
         only.predicate = only.predicate.filter(|_| j.written.predicate.as_ref().is_some_and(clean));
         let mut b = Binder::new(&own, Vec::new());
-        let mut cat = (*b.cat).clone();
+        let mut cat = (**over.unwrap_or(&b.cat)).clone();
         cat.put_index(only);
         b.cat = Arc::new(cat);
         let bix = b.bound_index(&t, ix.oid).ok()??;
