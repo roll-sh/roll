@@ -49773,12 +49773,18 @@ for IS NULL on a leaf only: an inner entry is the box of what isn't NULL under i
 ## A join item that is passed a row reads the query around through it, all of it (agent 368, cand/a368-19, 2026-12-26)
 
 `SELECT n.id, (SELECT count(*) FROM b z, (SELECT n.y v, c.id FROM c WHERE c.id < 5) q JOIN LATERAL (SELECT z.x w) r ON q.v > r.w) FROM n` gave 0 for 80, silently, under default settings. A join written as one FROM item, whose right side reads an item further left
-(z), runs in a row that is passed to it; what the rest of the item reads of the query around has to come through that row too. Four ways it didn't (binder/select.rs):
+(z), runs in a row that is passed to it; what the rest of the item reads of the query around has to come through that row too. Five ways it didn't (binder/select.rs):
 - the left side was switched to reading the enclosing row directly (values of the queries around only; 74461cc72d) before the right side was known: the switch is made after it, and not where the right side reads such an item;
-- a join on the left whose own ON clause reads the enclosing row directly had no list of values to rewrite: it gets one then (`deepen::read_of_nearest`, `deepen::placed`);
+- a join on the left whose own ON clause reads the enclosing row directly had no list of values to rewrite: it gets one then (`deepen::listed`);
 - `reassociate_lateral` put the item's right side's values in, not its ON clause's nor its hash keys': they read a value of a list that is gone.
 - there too, a clause of one side alone, pushed into that side's scan, still read the row the item was passed, which is gone: `passed_on` gives a side the enclosing query's values by their own places, or a list if it reads `left`'s.
-Golden `a368_item_passed_a_row` (11 of its 12 statements were wrong). No area of the random queries wrote such an item: `items` does now (any side and any ON clause reads the query around, any LATERAL side an item further left; tables, views, sub-selects, groupings, VALUES, UNION ALL, functions;
+- a right side that is a parenthesized join and reads the enclosing row by itself had no list either (`listed`, as the left side); cand/a368-19 alone made such a statement wrong where it had been right: `passed_on` took the enclosing
+  row's numbers for the item's.
+- what a side reads was listed by one traversal and renumbered by another, which also goes into a CTE's plan (`WITH w AS (SELECT n.y ..) SELECT * FROM w` as a side: XX000 after cand/a368-19, 0 rows before it): one pass does both now
+  (`deepen::listed`; the clauses kept as written too: an EXISTS on the left side was XX000 after -19). An item is flattened only if all its sides run is in its list, asked before anything is changed.
+  A clause an EXISTS left behind in its scan's written order, made the semi join's since, has numbers of a list that is gone: it is dropped first, or its type would be taken for that of a value the side does read (found by the assertion below).
+- Checked builds: as each level is bound, every value of a row outside has to be in the list it is read by, and of its type (`deepen::assert_numbered`), whether the plan runs or not. The area gives most seeds a type a column, so that it can tell.
+Golden `a368_item_passed_a_row`. No area of the random queries wrote such an item: `items` does now (any side and any ON clause reads the query around, any LATERAL side an item further left; tables, views, sub-selects, groupings, VALUES, UNION ALL, functions;
 chains of two to four): 251 wrong answers in 6,926 queries on d1c80f04e3's code, in 45 s. Its tables are small and mostly analyzed: without statistics 18.6 compiles every query (JIT) and the area is a hundred times slower.
 **A transaction's own large values, read by parts** (a370-13, 2026-12-26). A scan reads a range its transaction wrote much in by parts (a363-27), each with a source of
 out-of-line values that holds the transaction's own writes of that part. A batch of rows can reach over the end of a part (or of a range), and its rows of the part before then looked for
