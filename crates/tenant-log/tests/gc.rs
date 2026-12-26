@@ -279,3 +279,59 @@ async fn parents_and_branches_deleted_together_leave_nothing_even_if_passes_die(
     }
     assert_eq!(log.objects().list("dblog/t/").await.unwrap(), []);
 }
+
+/// Its manifest names the log from a late segment on, and has a frame in an early one. The index of
+/// the early ones tells whose that is.
+#[tokio::test]
+async fn a_segment_a_manifest_names_stays_however_far_the_log_went_on() {
+    let b = Bucket::new(10, Faults::default());
+    // Slow uploads leave a frame on its way while the state is stored: the tenant stays in the log.
+    let cfg = LogConfig { quarantine: Duration::ZERO, min_gap: Duration::from_millis(300), ..Default::default() };
+    let log = Log::start("n", b.objects(), cfg).await.unwrap();
+    for id in ["kv/a", "kv/busy"] {
+        log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
+    }
+    let (a, busy) = (log.open("kv/a").await.unwrap().tenant, log.open("kv/busy").await.unwrap().tenant);
+    for s in ["a", "b", "c"] {
+        futures::join!(say(&a, s), say(&busy, s));
+    }
+    // Both in one segment. Whoever writes next waits for the other.
+    futures::join!(say(&a, "d"), say(&busy, "d"));
+    let last = a.append(&[b"e"]).unwrap();
+    a.advance(state(1, &[])).await.unwrap();
+    let manifest = String::from_utf8(log.objects().get("dblog/t/kv/a/manifest.json").await.unwrap().unwrap().to_vec()).unwrap();
+    assert!(manifest.contains("\"segment\""), "it is to have a frame in a segment: {manifest}");
+    a.durable(last).await.unwrap();
+    for i in 0..600 {
+        say(&busy, &i.to_string()).await;
+    }
+    let end = say(&busy, "end").await;
+    busy.advance(state(end, &[])).await.unwrap();
+    for _ in 0..4 {
+        log.collect_garbage().await.unwrap();
+    }
+    drop(a);
+    let next = node("m", &b, Duration::ZERO).await;
+    assert_eq!(texts(&mut next.open("kv/a").await.unwrap()).await, ["b", "c", "d", "e"]);
+}
+
+/// A day of a node that writes without a break is 1.7 million segments.
+#[tokio::test]
+async fn the_book_stays_small_however_many_segments_wait() {
+    let b = Bucket::new(11, Faults::default());
+    let log = node("n", &b, LONG).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    let mut last = 0;
+    for i in 0..1500 {
+        last = say(&t, &i.to_string()).await;
+    }
+    t.advance(state(last, &[])).await.unwrap();
+    t.close().await.unwrap();
+    for _ in 0..2 {
+        log.collect_garbage().await.unwrap();
+    }
+    assert!(count(&log, "dblog/seg/").await > 1400);
+    let book = log.objects().size("dblog/gc/book.zst").await.unwrap().unwrap();
+    assert!(book < 1000, "{book} bytes");
+}

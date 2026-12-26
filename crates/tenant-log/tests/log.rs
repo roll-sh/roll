@@ -352,3 +352,35 @@ async fn fencing_a_tenant_stops_whoever_has_it() {
         assert_eq!(texts(&mut two.open(T).await.unwrap()).await.len(), had + n);
     }
 }
+
+/// The owner's epoch is the same when it's back in its log: that isn't what tells.
+#[tokio::test]
+async fn a_branch_misses_nothing_of_a_tenant_that_left_its_log_and_came_back() {
+    let b = Bucket::new(12, Faults::default());
+    let slow = b.another();
+    let (one, two) = (node("n1", &b).await, Log::start("n2", slow.objects(), quick()).await.unwrap());
+    for id in [T, "sqlite/other"] {
+        one.create(id, state(0, &[]), HOUR).await.unwrap();
+    }
+    let (t, other) = (one.open(T).await.unwrap().tenant, one.open("sqlite/other").await.unwrap().tenant);
+    say_abc(&t).await;
+    say(&t, "d").await;
+    // It has read the manifest that names the log, and is about to look there.
+    slow.hold(Some("dblog/idx"));
+    let branch = tokio::spawn(async move { two.branch(T, "sqlite/b", At::Now, HOUR).await.map(|()| two) });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // With all in the manifest the tenant isn't in the log any more. Then it is again.
+    t.advance(state(0, &[])).await.unwrap();
+    for s in ["e", "f", "g"] {
+        say(&t, s).await;
+    }
+    for i in 0..300 {
+        say(&other, &format!("{i}")).await;
+    }
+    while b.objects().list("dblog/idx/").await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    slow.hold(None);
+    let two = branch.await.unwrap().unwrap();
+    assert_eq!(texts(&mut two.open("sqlite/b").await.unwrap()).await, ["a", "b", "c", "d", "e", "f", "g"]);
+}

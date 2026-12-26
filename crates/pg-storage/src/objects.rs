@@ -299,16 +299,38 @@ impl Objects {
         Self::listed(self.store.list_with_offset(Some(&ObjPath::from(prefix.trim_end_matches('/'))), &ObjPath::from(after))).await
     }
 
-    async fn listed(mut stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> anyhow::Result<Vec<(String, u64)>> {
+    /// [`Objects::list`] for more keys than belong in memory: each goes to `f` with its size.
+    pub async fn list_each(&self, prefix: &str, f: impl FnMut(&str, u64)) -> anyhow::Result<()> {
+        Self::each(self.store.list(Some(&ObjPath::from(prefix.trim_end_matches('/')))), f).await
+    }
+
+    async fn listed(stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> anyhow::Result<Vec<(String, u64)>> {
         let mut out = Vec::new();
+        Self::each(stream, |key, size| out.push((key.to_string(), size))).await?;
+        Ok(out)
+    }
+
+    async fn each(mut stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>, mut f: impl FnMut(&str, u64)) -> anyhow::Result<()> {
         while let Some(meta) = stream.next().await {
             match meta {
-                Ok(m) => out.push((m.location.to_string(), m.size)),
+                Ok(m) => f(m.location.as_ref(), m.size),
                 Err(object_store::Error::NotFound { .. }) => break,
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Delete many objects, on S3 a thousand to a request. Those that aren't there are fine.
+    pub async fn delete_all(&self, keys: impl Iterator<Item = String> + Send + 'static) -> anyhow::Result<()> {
+        let mut gone = self.store.delete_stream(futures::stream::iter(keys.map(|k| Ok(ObjPath::from(k)))).boxed());
+        while let Some(r) = gone.next().await {
+            match r {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     pub async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<usize> {
@@ -443,6 +465,9 @@ pub(crate) mod tests {
         assert!(o.get("a/b").await.unwrap().is_none());
         assert!(o.get("z").await.unwrap().is_some());
         o.delete("never-existed").await.unwrap();
+        o.put("a/x", Bytes::from_static(b"!")).await.unwrap();
+        o.delete_all(["a/x", "a/never", "z"].map(String::from).into_iter()).await.unwrap();
+        assert_eq!(o.list("").await.unwrap(), vec![]);
     }
 
     #[tokio::test]

@@ -106,7 +106,7 @@
 //!   itself: before a manifest names a log, the log's next segment is told to list the tenant. So a
 //!   pass that sees any segment after the named one knows the tenant. And since readers take the
 //!   first free number for the end of a log, no segment without an index goes while a manifest names
-//!   its log from before it.
+//!   its log from before it. An index stays as long as any segment in it is needed: it tells whose.
 //! - *History* that ends while its tenant sleeps is let go by a pass; that it will end was noted when
 //!   it began.
 //! - *A deleted tenant's* manifest stays, without a state, until nothing branched from it exists.
@@ -119,6 +119,7 @@
 mod count;
 mod gc;
 mod manifest;
+mod ranges;
 mod reader;
 mod segment;
 mod tenant;
@@ -334,10 +335,11 @@ impl Log {
                 Some(fresh) => Ok(fresh),
                 None => self.reader(&run.log).read(id, &run).await,
             };
-            // Closed meanwhile, its frames aren't found by way of the log's index any more.
+            // If its owner left the log meanwhile, its frames aren't found by way of the log's index any
+            // more, also if it's back by now: then the manifest names the log from a later segment on.
             if self.objects().version(&manifest::manifest_key(id)).await?.as_ref() != Some(&version) {
                 let (now, _) = manifest::read(self.objects(), id).await?;
-                if !remote || now.run.is_none_or(|r| r.epoch != run.epoch) {
+                if !remote || now.run.as_ref() != Some(&run) {
                     continue;
                 }
             }
