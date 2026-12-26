@@ -23,6 +23,7 @@ mod exec;
 mod explain;
 mod family;
 mod info;
+mod kept;
 mod names;
 mod processes;
 mod plan;
@@ -45,6 +46,7 @@ pub use api::{
     Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status,
 };
 pub use engine::{Engine, Options};
+pub use kept::Room;
 pub use processes::{Process, Sleepers};
 pub use session::Session;
 

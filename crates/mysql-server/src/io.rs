@@ -41,6 +41,8 @@ pub(crate) struct Input {
     pub compression: Option<Algorithm>,
     /// What all of it takes of the database's memory; nothing before a login.
     pub share: Option<Share>,
+    /// The length of the command that runs: counted until [`Input::restart`], or until the next is read.
+    pub taken: usize,
 }
 
 impl Input {
@@ -65,7 +67,7 @@ impl Input {
 
     /// Count the buffers and `more`, unless they are small: every connection may have small ones.
     fn count(&mut self, more: usize) -> Result<(), Broken> {
-        let n = self.raw.capacity() + self.plain.capacity() + self.packets.held() + more;
+        let n = self.raw.capacity() + self.plain.capacity() + self.packets.held() + self.taken + more;
         let counted = self.share.as_mut().is_none_or(|s| s.set(if n <= 3 * READ { 0 } else { n }));
         if counted { Ok(()) } else { Err(Broken::Full) }
     }
@@ -85,6 +87,9 @@ impl Input {
                 self.packets.seq = *seq;
             }
             if let Some(payload) = self.packets.next(&mut self.plain, max).map_err(Broken::Protocol)? {
+                self.taken = payload.len();
+                // It is here already, and what held it was counted.
+                let _ = self.count(0);
                 return Ok(payload);
             }
             if let Some(algorithm) = self.compression {
@@ -104,6 +109,7 @@ impl Input {
     /// A new command begins: numbers start again. (Not the frames', if it came in the last one's frame.)
     pub fn restart(&mut self) {
         self.packets.seq = 0;
+        self.taken = 0;
         if self.plain.is_empty() {
             self.frames = 0;
         }
@@ -175,7 +181,7 @@ impl Wire {
     pub fn new(io: Io, close: CancellationToken) -> Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
-            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None }),
+            input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0 }),
             output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false },
         }
     }

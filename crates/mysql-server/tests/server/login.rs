@@ -1,11 +1,14 @@
 //! Who gets in, and that nobody else costs a database anything.
 
 use crate::common::*;
-use mysql_proto::{auth, cap};
-use mysql_server::Config;
-use std::sync::atomic::Ordering::SeqCst;
+use futures::future::BoxFuture;
+use mysql_proto::{Writer, auth, cap};
+use mysql_server::{Config, Owner, Refused, Tenure};
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 #[tokio::test]
@@ -209,4 +212,57 @@ async fn one_ipv6_network_cant_keep_everybody_else_out() {
     }
     let first = open("198.51.100.7:1000".into()).recv().await.unwrap();
     assert_eq!(first[0], 10, "somebody else is refused: {:?}", error(&first));
+}
+
+/// An owner that takes its time to say that a database is here.
+struct Slow;
+struct Stay;
+
+impl Tenure for Stay {
+    fn ending(&self) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+impl Owner for Slow {
+    fn claim<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Box<dyn Tenure>, Refused>> {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok(Box::new(Stay) as Box<dyn Tenure>)
+        })
+    }
+}
+
+/// Deleted while its database loads, a user's connection is closed; what it sent early isn't run.
+#[tokio::test]
+async fn a_connection_closed_while_its_database_loads_runs_nothing() {
+    let s = server(quick(), None).await;
+    s.node.set_owner(Arc::new(Slow));
+    let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
+    let (_, nonce) = greeting(&c.recv().await.unwrap());
+    c.send(&login(CAPS, "app.my-1", &scramble(PASSWORD, &nonce), None, "caching_sha2_password")).await;
+    let mut early = Writer::default();
+    early.packet(|o| o.extend_from_slice(b"\x03rows 1 1"));
+    c.io.write_all(&early.out).await.unwrap();
+    until("it is listed", || s.node.connections("my-1") == 1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    s.users.gone.lock().push("app".into());
+    s.node.disconnect("my-1", Some("app"));
+    until("it is closed", || s.node.connections("my-1") == 0).await;
+    assert_eq!(s.counts.rows.load(SeqCst), 0, "the deleted user's statement ran");
+}
+
+/// The same of a session that slept: its statement came before it was closed, and doesn't begin after.
+#[tokio::test]
+async fn a_statement_whose_connection_closes_while_it_wakes_doesnt_run() {
+    let s = server(quick(), None).await;
+    s.node.set_owner(Arc::new(Slow));
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    until("it sleeps", || s.node.loaded() == 0).await;
+    c.command(b"\x03rows 1 1").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    s.node.disconnect("my-1", None);
+    assert_eq!(c.recv().await, None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.counts.rows.load(SeqCst), 0);
 }
