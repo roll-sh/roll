@@ -67,6 +67,7 @@ fn say(e: &store::Error) -> String {
     match e {
         Busy | Stale | TooBig => e.to_string(),
         Fenced | Closed => "the database is moving to another node".into(),
+        Unknown => "the database moved to another node: the last change may be kept or not, look before you make it again".into(),
         NotFound | Exists | OutOfHistory(_) | Invalid(_) | Corrupt(_) | Storage(_) => "the database's storage doesn't work right now: whether the last change is kept isn't known".into(),
     }
 }
@@ -314,6 +315,7 @@ impl Db {
         };
         let version = match writer.commit(pages, count).await {
             Ok(c) => c.version,
+            Err(e @ store::Error::Unknown) => return Err(unsure(e)),
             Err(e) => return Ok(Err(refused(e))),
         };
         (self.meter)(Used { commits: 1, ..Used::default() });

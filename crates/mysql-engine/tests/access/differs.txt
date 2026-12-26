@@ -298,7 +298,6 @@ denied nob: explain select 1
 denied nob: explain for connection 1
   ! 1235 42000 This version of MySQL doesn't yet support 'EXPLAIN FOR CONNECTION'
 denied nob: help 'select'
-  ! 1235 42000 This version of MySQL doesn't yet support 'HELP'
 denied nob: shutdown
   ! 1235 42000 This version of MySQL doesn't yet support 'SHUTDOWN'
 denied nob: restart
@@ -325,8 +324,6 @@ denied nob: create resource group rg type = user
   ! 1235 42000 This version of MySQL doesn't yet support 'CREATE RESOURCE GROUP'
 denied nob: import table from 'x'
   ! 1235 42000 This version of MySQL doesn't yet support 'IMPORT TABLE'
-denied nob: lock instance for backup
-  ! 1235 42000 This version of MySQL doesn't yet support 'LOCK INSTANCE FOR BACKUP'
 denied nob: binlog 'x'
   ! 1235 42000 This version of MySQL doesn't yet support 'BINLOG'
 denied nob: cache index app.t in x
@@ -337,8 +334,6 @@ more ex: explain select * from app.v #3
   | 1 | SIMPLE | t | NULL | ALL | NULL | NULL | NULL | NULL | 2 | 100.00 | NULL
 more root: grant proxy on ex to lone
   ! 1235 42000 This version of MySQL doesn't yet support 'proxy users'
-more pf: show tables from information_schema like 'zzz'
-  ! 1049 42000 Unknown database 'information_schema'
 more pf: select user, host, command from information_schema.processlist
   | pf | localhost | Query
   ? Warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead

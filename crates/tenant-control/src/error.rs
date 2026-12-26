@@ -28,6 +28,9 @@ pub enum Error {
     Late(String),
     #[error("{0}")]
     Busy(String),
+    /// It may have been done. Never with a word of trying again.
+    #[error("{0}")]
+    Uncertain(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -50,6 +53,7 @@ impl Error {
             Error::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
             Error::Late(_) => (StatusCode::REQUEST_TIMEOUT, "timeout"),
             Error::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+            Error::Uncertain(_) => (StatusCode::INTERNAL_SERVER_ERROR, "uncertain"),
             Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }
@@ -65,6 +69,7 @@ impl From<tenant_log::Error> for Error {
     fn from(e: tenant_log::Error) -> Self {
         match e {
             tenant_log::Error::OutOfHistory(m) => Error::OutOfHistory(m),
+            e @ tenant_log::Error::Unknown(_) => Error::Uncertain(e.to_string()),
             tenant_log::Error::Fenced(_) => Error::Busy("the database is moving to another node; try again".into()),
             e => Error::Internal(e.into()),
         }

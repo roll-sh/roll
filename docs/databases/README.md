@@ -94,6 +94,7 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
   segments are needed by open tenants only, whatever the retention.
 - **Garbage collection** reads notes: who stops needing an object says so in the log first. A pass
   looks at tenants that changed or are open, never at those that sleep.
+  It stops rather than guess: [garbage.md](garbage.md) is for whoever hears of that.
 - **Branch and restore** copy a manifest at a position: no data is copied. History is kept for the
   tenant's retention.
 
