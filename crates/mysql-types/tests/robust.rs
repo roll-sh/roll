@@ -50,7 +50,7 @@ impl Random {
             11 => (Type { length: 12, ..Type::new(Kind::Bit) }, Value::UInt(self.below(4096) as u64)),
             12 => (Type::members(Kind::Set, vec![b"x".to_vec(), b"y".to_vec()], Collation::DEFAULT), Value::UInt(self.below(4) as u64)),
             13 => {
-                let j = Json::parse(*self.pick(&["null", "[]", r#"{"a":[1,{"b":"x"}],"é":true}"#, "1.5", "\"12\""])).unwrap();
+                let j = Json::parse(self.pick(&["null", "[]", r#"{"a":[1,{"b":"x"}],"é":true}"#, "1.5", "\"12\""])).unwrap();
                 (Type::new(Kind::Json), Value::Json(Arc::new(j)))
             }
             14 => {

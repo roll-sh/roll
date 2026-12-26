@@ -282,7 +282,7 @@ fn period(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<i64> {
 }
 
 fn of_period(m: i64) -> i64 {
-    if m <= 0 { 0 } else { m / 12 * 100 + m % 12 + 1 }
+    if m <= 0 { 0 } else { (m / 12).saturating_mul(100).saturating_add(m % 12 + 1) }
 }
 
 fn unix_type(c: &mut Call, _: &Env) -> Result<()> {

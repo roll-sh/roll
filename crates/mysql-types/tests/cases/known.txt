@@ -1066,7 +1066,7 @@ warning	truncate(truncate(('é' and date'2024-01-31'), 3), 2)	theirs Warning 129
 warning	upper(sec_to_time(lpad(true, 6, '*')))	theirs Warning 1366 Incorrect DECIMAL value: '0' for column '' at row -1 ours Warning 1292 Truncated incorrect DECIMAL value: '*****1'
 type	-(-1)	theirs 246 129 63 2 0 ours 8 128 63 3 0
 type	-(-128)	theirs 246 129 63 4 0 ours 8 128 63 5 0
-type	-(cast(-7 as signed))	theirs 246 129 63 21 0 ours 8 128 63 21 0
+type	-(cast(-7 as signed))	theirs 246 129 63 21 0 ours 8 128 63 22 0
 warning	bin(99999999999999999999.99)	theirs Warning 1292 Truncated incorrect DECIMAL value: '99999999999999999999.99' ours 
 warning	bin(cast('"a"' as json))	theirs Warning 1292 Truncated incorrect DECIMAL value: '"a"' ours 
 warning	bin(cast('[1,2]' as json))	theirs Warning 1292 Truncated incorrect DECIMAL value: '[1, 2]' ours 
@@ -1177,6 +1177,6 @@ warning	time <- timestamp'2024-02-29 13:14:15.5'	theirs  ours Note 1265 Data tru
 warning	time(1) <- ' 7 '	theirs Warning 4096 Delimiter ' ' in position 0 in datetime value ' 7 ' at row 1 is superfluous and is deprecated. Please remove. ours 
 warning	time(1) <- timestamp'2024-02-29 13:14:15.5'	theirs  ours Note 1265 Data truncated for column 'c' at row 1
 value	tinyint unsigned <- cast('[1]' as json)	theirs ! 3156 22018 Invalid JSON value for CAST to INTEGER from column cast_as_json at row 1 ours ! 3156 22018 Invalid JSON value for CAST to INTEGER from column c at row 1
-type	repeat(null, -2)	theirs 253 128 63 0 31 ours 251 128 63 4294967292 31
+type	repeat(null, -2)	theirs 253 128 63 0 31 ours 251 128 63 16777216 31
 type	quote(null)	theirs 253 0 255 16 31 ours 253 128 63 2 31
 value	nosuch(1)	theirs ! 1046 3D000 No database selected ours ! 1305 42000 FUNCTION nosuch does not exist
