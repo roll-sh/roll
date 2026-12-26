@@ -56,18 +56,9 @@ async fn a_client_starting_with_another_plugin_is_asked_again() {
     assert_eq!((c.recv().await.unwrap(), c.recv().await.unwrap()[0]), (vec![1, 3], 0));
     assert_eq!(c.query("select 5").await.unwrap(), ["5"]);
 
-    // mysql_native_password, for clients that begin with it: its answer needs the greeting's
-    // nonce, so the login is made here.
-    use roll_crypto::legacy::{Protects::MysqlNativePassword as Native, sha1_protecting as sha1};
-    let mut c = Client { io: TcpStream::connect(s.addr).await.unwrap(), seq: 0, id: 0, caps: CAPS };
-    let (_, nonce) = greeting(&c.recv().await.unwrap());
-    let once = sha1(Native, PASSWORD.as_bytes()).unwrap();
-    let mask = sha1(Native, &[&nonce[..], &sha1(Native, &once).unwrap()].concat()).unwrap();
-    let answer: Vec<u8> = once.iter().zip(mask).map(|(a, b)| a ^ b).collect();
-    c.send(&login(CAPS, "app.my-1", &answer, None, auth::NATIVE)).await;
-    assert_eq!(c.recv().await.unwrap()[0], 0);
-    let (mut c, _) = raw(auth::NATIVE, vec![7; 20]).await;
-    assert_eq!(error(&c.recv().await.unwrap()).0, 1045);
+    // mysql_native_password too: nothing here keeps a SHA-1 of a password.
+    let (mut c, _) = raw("mysql_native_password", vec![7; 20]).await;
+    assert!(c.recv().await.unwrap().starts_with(b"\xfecaching_sha2_password\0"));
 }
 
 #[tokio::test]
