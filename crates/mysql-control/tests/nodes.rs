@@ -565,7 +565,8 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
     wrong
 }
 
-async fn storm(seed: u64, length: Duration) -> Vec<String> {
+/// `first`: what happens to nodes, in any order, before it goes on with any of these.
+async fn storm(seed: u64, length: Duration, first: &[usize]) -> Vec<String> {
     let flaky = if seed % 2 == 0 { 0.0 } else { 0.003 };
     let w = World::new(&format!("mysql_nodes_{seed}"), seed, Faults { latency: MS * 12, jitter: MS * 9, slow: 0.02, refused: flaky, unanswered: flaky, ..Default::default() });
     let mut rng = StdRng::seed_from_u64(seed);
@@ -595,11 +596,10 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
 
     let (began, mut names, mut did) = (Instant::now(), 3, BTreeMap::<&str, u32>::new());
     let mut happened = Vec::new();
-    // One of each, then as it comes.
-    let mut first = vec![0, 1, 2, 2, 2, 3, 4];
+    let (kinds, mut first) = (first, first.to_vec());
     while began.elapsed() < length || !first.is_empty() {
         sleep(MS * rng.gen_range(300..1200)).await;
-        let what = if first.is_empty() { rng.gen_range(0..5) } else { first.remove(rng.gen_range(0..first.len())) };
+        let what = if first.is_empty() { kinds[rng.gen_range(0..kinds.len())] } else { first.remove(rng.gen_range(0..first.len())) };
         let at = rng.gen_range(0..all.len());
         let what = match what {
             0 | 1 => {
@@ -682,16 +682,26 @@ async fn storm(seed: u64, length: Duration) -> Vec<String> {
 
 /// `ROLL_NODES_SEEDS=from-to` runs others, `ROLL_NODES_SECONDS` longer. (Real time and real sockets: a
 /// seed says what happens, not exactly when.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nobody_is_told_what_isnt_so_whatever_happens_to_nodes() {
+async fn storms(from: u64, to: u64, first: &'static [usize]) {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
-    let (from, to) = std::env::var("ROLL_NODES_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((0, 2));
-    let seconds = std::env::var("ROLL_NODES_SECONDS").map_or(15, |s| s.parse().unwrap());
-    let seeds: Vec<_> = (from..to).map(|s| tokio::spawn(storm(s, Duration::from_secs(seconds)))).collect();
+    let (from, to) = std::env::var("ROLL_NODES_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((from, to));
+    let seconds = std::env::var("ROLL_NODES_SECONDS").map_or(12, |s| s.parse().unwrap());
+    let seeds: Vec<_> = (from..to).map(|s| tokio::spawn(storm(s, Duration::from_secs(seconds), first))).collect();
     let mut wrong = Vec::new();
     for s in seeds {
         wrong.extend(s.await.unwrap());
     }
     let shown: Vec<_> = wrong.iter().take(12).collect();
     assert!(wrong.is_empty(), "{} things: {shown:#?}", wrong.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_is_told_what_isnt_so_whatever_happens_to_nodes() {
+    storms(0, 2, &[0, 1, 2, 2, 3, 4]).await
+}
+
+/// Nodes that lose what they serve, again and again, and don't notice for a while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_is_told_what_isnt_so_by_a_node_that_freezes() {
+    storms(10, 11, &[2, 2, 2]).await
 }
