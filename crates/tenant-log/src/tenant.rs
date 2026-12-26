@@ -234,6 +234,9 @@ impl Shared {
             }
         }
         m.run = run.map(|r| Run { epoch: m.epoch, ..r });
+        if m.run.is_none() && m.loose() > 0 {
+            return Err(Error::Storage(anyhow::anyhow!("{id} would have frames in a log that it doesn't name")));
+        }
         Ok(())
     }
 }

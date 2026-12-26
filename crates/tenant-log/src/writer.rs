@@ -528,6 +528,11 @@ impl Log {
         let (mut wait, began) = (Duration::from_millis(50), Instant::now());
         let outcome = loop {
             let failed = match self.twice(data.len(), || self.objects.put_new(&key, data.clone())).await {
+                // So late that a fence may have been here and gone (a process that stood still).
+                Ok(Some(_)) if !self.cfg.quarantine.is_zero() && began.elapsed() > self.cfg.quarantine * 3 / 4 => {
+                    tracing::error!(key, "a log segment was stored too late to count, and all open tenants are given up");
+                    break Outcome::Lost;
+                }
                 Ok(Some(_)) => break Outcome::Stored(entries),
                 Ok(None) => match self.objects.get(&key).await {
                     Ok(Some(there)) => match segment::decode_header(&there) {

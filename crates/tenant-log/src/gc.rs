@@ -175,6 +175,16 @@ impl Manifests<'_> {
         Ok(children.into_iter().filter(|c| self.get(c).is_some()).collect())
     }
 
+    /// Whoever a tenant shares objects with knows of it.
+    async fn agree(&mut self, id: &str, m: &Manifest) -> Result<()> {
+        let Some(parent) = &m.parent else { return Ok(()) };
+        self.load([parent.clone()]).await?;
+        if !self.get(parent).is_some_and(|(p, _)| p.branched) || !self.objects.exists(&child_key(parent, id)).await? {
+            return Err(stop(format!("{id} was branched from {parent}, which doesn't know that")));
+        }
+        Ok(())
+    }
+
     async fn needs(&mut self, id: &str) -> Result<&HashSet<String>> {
         if !self.needs.contains_key(id) {
             let (mut keys, mut next) = (HashSet::new(), vec![id.to_string()]);
@@ -208,6 +218,13 @@ struct Needs {
     after: Option<u64>,
 }
 
+/// Two lists that have to agree don't (the crate's documentation, "What has to agree"). What is left
+/// of them can't say who needs what, so nothing goes until someone has looked.
+fn stop(why: String) -> Error {
+    tracing::error!(why, "garbage collection stopped before it deleted anything");
+    Error::Storage(anyhow::anyhow!("garbage collection stopped: {why}"))
+}
+
 struct Reader<'a> {
     objects: &'a Objects,
     named: HashMap<String, Option<Named>>,
@@ -231,15 +248,15 @@ impl Reader<'_> {
         });
         self.named.extend(read.buffer_unordered(AT_ONCE).try_collect::<Vec<_>>().await?);
         let run = |id: &String| self.named[id].as_ref().and_then(|n| n.run.as_ref()).filter(|r| r.log == log);
+        for r in entries.iter().map(|e| &e.1.tenant).chain(fences.iter().map(|f| &f.1.tenant)).filter_map(run) {
+            needs.after = Some(needs.after.map_or(r.after, |a| a.min(r.after)));
+        }
         for (seq, e) in entries {
             if self.named[&e.tenant].as_ref().is_some_and(|n| n.segments.contains(&(log.to_string(), *seq))) {
                 needs.segments.add(*seq, *seq);
             }
-            if let Some(r) = run(&e.tenant).filter(|r| r.epoch == e.epoch) {
-                needs.after = Some(needs.after.map_or(r.after, |a| a.min(r.after)));
-                if *seq > r.after {
-                    needs.segments.add(*seq, *seq);
-                }
+            if run(&e.tenant).is_some_and(|r| r.epoch == e.epoch && *seq > r.after) {
+                needs.segments.add(*seq, *seq);
             }
         }
         for (seq, f) in fences {
@@ -261,7 +278,13 @@ impl Reader<'_> {
         let mut mine = book.logs.remove(log).unwrap_or_default();
         mine.segments.keep(segments);
         mine.indexes.keep(indexes);
-        let open = mine.segments.open(segments);
+        // Also those that settled while there was no room for their notes.
+        let mut open = mine.segments.open(segments);
+        open.extend(&segments.without(&mine.segments.read));
+        let indexed = indexes.last().unwrap_or(0) * block;
+        if let Some(s) = open.iter().take_while(|s| *s <= indexed).find(|s| !indexes.contains((s - 1) / block + 1)) {
+            return Err(stop(format!("the index of segment {s} of {log} is gone, and it alone says who needs that")));
+        }
         let mut needs = Needs::default();
         let touches = |r: &Ranges, b: u64| r.next(of_block(b).0).is_some_and(|s| s <= of_block(b).1);
         let read: Vec<u64> = indexes.iter().filter(|b| !mine.indexes.read.contains(*b) || touches(&open, *b)).collect();
@@ -277,7 +300,6 @@ impl Reader<'_> {
         }
         drop(read);
         // Those that no index describes yet.
-        let indexed = indexes.last().unwrap_or(0) * block;
         let read: Vec<u64> = open.after(indexed).iter().collect();
         let mut read = futures::stream::iter(read).map(|seq| async move { anyhow::Ok((seq, segment::read_header(objects, &segment_key(log, seq)).await?.0)) }).buffer_unordered(AT_ONCE);
         while let Some(r) = read.next().await {
@@ -292,6 +314,13 @@ impl Reader<'_> {
         }
         drop(read);
         if let Some(after) = needs.after {
+            let mut read = Ranges::default();
+            if after < indexed {
+                read.add(after / block + 1, indexed / block);
+            }
+            if let Some(b) = read.without(indexes).next(0) {
+                return Err(stop(format!("a tenant writes to {log} from segment {after} on, and index {b} is gone")));
+            }
             // Whoever looks for the end of the log takes the first number that is free.
             needs.segments.extend(&segments.after(after.max(indexed)));
         }
@@ -302,6 +331,28 @@ impl Reader<'_> {
         let go = (mine.segments.judge(segments, &needs.segments, now, quarantine), mine.indexes.judge(indexes, &blocks, now, quarantine));
         book.logs.insert(log.into(), mine);
         Ok(go)
+    }
+}
+
+impl Reader<'_> {
+    /// What the manifests read in this pass name is there, and stays.
+    async fn agree(&self, logs: &BTreeMap<String, (Ranges, Ranges)>, doomed: &Doomed) -> Result<()> {
+        let block = tuning().block;
+        for (id, named) in self.named.iter().filter_map(|(id, n)| Some((id, n.as_ref()?))) {
+            if named.run.is_none() && !named.segments.is_empty() {
+                return Err(stop(format!("{id} has frames in segments, but names no log")));
+            }
+            for (log, seq) in &named.segments {
+                if doomed.logs.get(log).is_some_and(|(s, i)| s.contains(*seq) || i.contains((seq - 1) / block + 1)) {
+                    return Err(stop(format!("{id} needs segment {seq} of {log}, which nothing else says")));
+                }
+                // One that isn't listed came later, if all is well.
+                if logs.get(log).is_none_or(|l| !l.0.contains(*seq)) && !self.objects.exists(&segment_key(log, *seq)).await? {
+                    return Err(stop(format!("{id} needs segment {seq} of {log}, which is gone")));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -339,6 +390,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
             book.doomed.logs.insert(log.clone(), go);
         }
     }
+    reader.agree(&logs, &book.doomed).await?;
     drop(reader);
 
     // Keys whose time is over, by whose they are: only it and its branches can need them.
@@ -410,10 +462,15 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
             }
             continue;
         }
+        manifests.agree(&id, &m).await?;
         if list {
             // What was under way when its owner died is named by now, or never will be.
             let listed = objects.list(&format!("{TENANTS}{id}/")).await?;
             let needs = manifests.needs(&id).await?;
+            let there: HashSet<&String> = listed.iter().map(|(k, _)| k).collect();
+            if let Some(k) = m.keys().iter().find(|k| parse_key(k).is_some_and(|k| k.0 == id) && !there.contains(k)) {
+                return Err(stop(format!("{id} needs {k}, which is gone")));
+            }
             let young = listed.iter().any(|(k, _)| made_ms(k).is_some_and(|at| at > old) && !needs.contains(k));
             for (k, _) in listed.into_iter().filter(|(k, _)| made_ms(k).is_some_and(|at| at <= old) && !needs.contains(k)) {
                 book.drop(k, now);
@@ -441,6 +498,12 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
         book.look(&id, now, false);
     }
 
+    for (id, m) in manifests.read.iter().filter_map(|(id, m)| Some((id, &m.as_ref()?.0))) {
+        if let Some(k) = m.keys().into_iter().find(|k| book.doomed.keys.contains(k)) {
+            return Err(stop(format!("{id} needs {k}, which its owner doesn't know")));
+        }
+    }
+
     // First what is known, then what follows from it.
     let gone = book.doomed.count() + removed.len() as u64;
     if book != before && objects.put_if(BOOK, segment::pack_json(&book)?, version.as_ref()).await?.is_none() {
@@ -454,6 +517,11 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<u64> {
     }
     book.doomed.delete(objects).await?;
     for (rest, manifest) in removed {
+        // Another pass may have been faster, and the name be in use again.
+        let still = objects.get(&manifest).await?.is_some_and(|raw| serde_json::from_slice::<Manifest>(&raw).is_ok_and(|m| m.deleted_ms.is_some()));
+        if !still {
+            continue;
+        }
         objects.delete_all(rest.into_iter()).await?;
         objects.delete(&manifest).await?;
     }

@@ -63,6 +63,9 @@ struct World {
     made: Cell<usize>,
     /// Branches asked for: one that seems to have failed may be there.
     asked: RefCell<Vec<String>>,
+    /// Tenants that stay open and untouched for some quarantines, while others write and garbage
+    /// is collected.
+    held: RefCell<HashSet<String>>,
     counts: RefCell<BTreeMap<&'static str, usize>>,
 }
 
@@ -101,13 +104,13 @@ impl World {
     fn some_db(&self) -> Option<Rc<Db>> {
         let node = self.node();
         let open = node.open.borrow();
-        let mut ids: Vec<_> = open.keys().collect();
+        let mut ids: Vec<_> = open.keys().filter(|id| !self.held.borrow().contains(*id)).collect();
         ids.sort();
         ids.into_iter().choose(&mut *self.rng.borrow_mut()).map(|id| open[id].clone())
     }
 
     fn some_tenant(&self) -> Option<String> {
-        self.truth.borrow().iter().filter(|(_, t)| !t.deleted).map(|(id, _)| id.clone()).choose(&mut *self.rng.borrow_mut())
+        self.truth.borrow().iter().filter(|(id, t)| !t.deleted && !self.held.borrow().contains(*id)).map(|(id, _)| id.clone()).choose(&mut *self.rng.borrow_mut())
     }
 
     async fn create(&self) {
@@ -290,6 +293,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         truth: Default::default(),
         made: Cell::new(0),
         asked: Default::default(),
+        held: Default::default(),
         counts: Default::default(),
     });
     for i in 0..3 {
@@ -313,9 +317,32 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         }
     });
     let mut busy = Vec::new();
-    for _ in 0..900 {
+    for step in 0..900 {
         let wait = w.below(pause as usize * 2) as u64;
         sleep(Duration::from_millis(wait)).await;
+        match step {
+            // Some with a state stored while a commit is on its way, so that the manifest names segments.
+            200 | 600 => {
+                for _ in 0..4 {
+                    let Some(db) = w.some_db() else { continue };
+                    let Some(node) = w.nodes.borrow().iter().find(|n| n.open.borrow().get(&db.id).is_some_and(|d| Rc::ptr_eq(d, &db))).cloned() else { continue };
+                    w.held.borrow_mut().insert(db.id.clone());
+                    w.count("held");
+                    for _ in 0..3 {
+                        let (w2, db) = (w.clone(), db.clone());
+                        busy.push(spawn_local(async move { w2.append(db).await }));
+                        sleep(Duration::from_millis(w.below(60) as u64)).await;
+                    }
+                    if w.chance(0.7) {
+                        let w2 = w.clone();
+                        busy.push(spawn_local(async move { w2.advance(node, db).await }));
+                    }
+                }
+            }
+            201..300 | 601..700 => sleep(QUARANTINE / 25).await,
+            300 | 700 => w.held.borrow_mut().clear(),
+            _ => {}
+        }
         let (w2, node) = (w.clone(), w.node());
         let Some(id) = w.some_tenant() else { continue };
         busy.push(match w.below(100) {
@@ -325,7 +352,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
                 None => continue,
             },
             72..=81 => {
-                let db = { let open = node.open.borrow(); let mut ids: Vec<_> = open.keys().cloned().collect(); ids.sort(); ids.first().map(|i| open[i].clone()) };
+                let db = { let open = node.open.borrow(); let mut ids: Vec<_> = open.keys().filter(|id| !w.held.borrow().contains(*id)).cloned().collect(); ids.sort(); ids.first().map(|i| open[i].clone()) };
                 match db {
                     Some(db) => spawn_local(async move { w2.advance(node, db).await }),
                     None => continue,

@@ -335,3 +335,44 @@ async fn the_book_stays_small_however_many_segments_wait() {
     let book = log.objects().size("dblog/gc/book.zst").await.unwrap().unwrap();
     assert!(book < 1000, "{book} bytes");
 }
+
+/// What is left when one of two lists that have to agree is gone can't say who needs what.
+#[tokio::test]
+async fn a_pass_that_finds_something_missing_deletes_nothing_and_says_so() {
+    let b = Bucket::new(12, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    for id in ["kv/a", "kv/busy"] {
+        log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
+    }
+    let (a, busy) = (log.open("kv/a").await.unwrap().tenant, log.open("kv/busy").await.unwrap().tenant);
+    for s in ["a", "b", "c", "d"] {
+        say(&a, s).await;
+    }
+    let mut last = 0;
+    for i in 0..600 {
+        last = say(&busy, &i.to_string()).await;
+    }
+    let shared = layer(&log, &busy, last).await;
+    log.branch("kv/busy", "kv/branch", At::Now, LONG).await.unwrap();
+    log.flush().await.unwrap();
+    let index = log.objects().list("dblog/idx/").await.unwrap().into_iter().map(|o| o.0).min().unwrap();
+    for (key, said) in [(index, "is gone"), ("dblog/t/kv/busy/b/kv/branch".to_string(), "doesn't know")] {
+        let was = log.objects().get(&key).await.unwrap().unwrap();
+        log.objects().delete(&key).await.unwrap();
+        // The branch is looked at because it changed.
+        log.set_retention("kv/branch", LONG).await.unwrap();
+        layer(&log, &busy, last).await;
+        log.flush().await.unwrap();
+        let there = count(&log, "dblog/seg/").await + count(&log, "dblog/t/").await;
+        for _ in 0..3 {
+            let e = log.collect_garbage().await.unwrap_err().to_string();
+            assert!(e.contains(said), "{e}");
+        }
+        assert_eq!(count(&log, "dblog/seg/").await + count(&log, "dblog/t/").await, there);
+        log.objects().put(&key, was).await.unwrap();
+        log.collect_garbage().await.unwrap();
+    }
+    assert!(log.objects().exists(&shared).await.unwrap(), "the branch needs it");
+    drop(a);
+    assert_eq!(texts(&mut node("m", &b, Duration::ZERO).await.open("kv/a").await.unwrap()).await, ["a", "b", "c", "d"]);
+}

@@ -111,6 +111,26 @@
 //!   it began.
 //! - *A deleted tenant's* manifest stays, without a state, until nothing branched from it exists.
 //!
+//! # What has to agree
+//!
+//! Who needs an object is written where it's needed, and found from where it lies. For each such pair,
+//! both sides are there or neither is needed:
+//!
+//! | Names it | Leads there | Holds because |
+//! | --- | --- | --- |
+//! | a manifest's frames in a segment | the entry in the segment's header, then in its index | an index goes only when nothing in its block is needed, and its block's segments with it or before |
+//! | a manifest's log, from a segment on | the entry the next segment of that log has for it | the log is told before the manifest is stored, and says it even if the tenant is gone or a fence comes first |
+//! | the same | every index from there on, and every later number | they stay for the earliest of those who name the log |
+//! | a manifest without a log | nothing: it has no frame in a segment | such a manifest is only written with all frames in storage of the tenant's own |
+//! | a branch's shared keys | the note at its parent, the parent's mark that there are branches, and the parent's manifest | made in that order before the branch, and gone after it |
+//! | a list of the log's own (`h/`) | the keys in it | both are judged in one pass, and written down before either goes |
+//! | a note of what isn't needed any more | the segment it's in | that goes only once the note is in the book |
+//!
+//! A pass checks what it comes across of this, before it deletes anything: a segment whose index
+//! is gone, a named log, segment or object that isn't there, one it is about to delete although some
+//! manifest it read names it, a branch its parent doesn't know. Then it **stops with an error and
+//! deletes nothing**, and so does every pass after it until someone has looked.
+//!
 //! # What it costs while nothing happens
 //!
 //! Nothing: there is no task, timer or request unless frames wait to be stored. A tenant that isn't
@@ -371,6 +391,11 @@ impl Log {
         let key = manifest::manifest_key(to);
         if self.objects().put_new(&key, m.json()?).await?.is_none() {
             return Err(Error::Exists(to.into()));
+        }
+        // One of the same name that went just now took its note along.
+        let note = manifest::child_key(from, to);
+        if !self.objects().exists(&note).await? {
+            self.objects().put(&note, Bytes::new()).await?;
         }
         let quarantine = self.config().quarantine;
         if !quarantine.is_zero() && began.elapsed() > quarantine / 2 {
