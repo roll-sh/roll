@@ -280,7 +280,7 @@ pub(crate) async fn handle(ctx: &mut Ctx, body: Body) -> Response {
 }
 
 async fn run(ctx: &mut Ctx, body: Body, request_id: &str) -> Result<String, StsError> {
-    let (p, body) = Params::read(ctx, body).await?;
+    let (p, body, _held) = Params::read(ctx, body).await?;
     let action = p.get("Action").ok_or_else(|| StsError::new("MissingAction", 400, "Missing Action"))?.to_string();
     if let Some(v) = p.get("Version")
         && v != VERSION

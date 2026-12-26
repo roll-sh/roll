@@ -1678,7 +1678,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             biased;
             r = &mut api => (None, r.map_err(anyhow::Error::from)),
             (r, ..) = futures::future::select_all(serving) => (None, r),
-            (grace, asked) = stop(code.as_ref(), queues.as_ref(), &cluster, &args, &hand, &mut signals) => {
+            (grace, left, asked) = stop(code.as_ref(), queues.as_ref(), &cluster, &args, &hand, &mut signals) => {
                 metrics.flush();
                 // Queue clients go while the API finishes its requests: gradually, so they don't
                 // all reconnect at once (a node alone closes them quickly, as it always did).
@@ -1688,7 +1688,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                         q.close_clients(if clustered { grace } else { std::time::Duration::from_secs(2) }).await;
                     }
                 };
-                let (finished, ()) = tokio::join!(finish_requests(api, &close, grace), close_clients);
+                let finish_storage = async {
+                    if let Some(st) = &storage_svc {
+                        st.node.finish(left).await;
+                    }
+                };
+                let (finished, (), ()) = tokio::join!(finish_requests(api, &close, grace), close_clients, finish_storage);
                 if postgres.is_some() {
                     info!("computes keep running and are adopted on next start");
                 }
@@ -1818,17 +1823,22 @@ impl CodeNode {
     }
 }
 
+/// How long after the signal a process that handed over to the next one on its node may stay for
+/// requests that wait for storage: a deploy waits for it on every node.
+const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Wait for Ctrl-C or SIGTERM; then, in a cluster, hand everything this node owns to the others
 /// (the API keeps serving meanwhile) before the process exits. With the edge, that runs once the
 /// load balancer has let go and the public listeners stopped accepting (`edge::stopping`).
 /// Returns how long the API may then take to finish the requests it still has in flight: what's
 /// left of the drain timeout, between 5 and 10 s (an open event stream holds the API until then);
-/// and when it was asked to stop.
+/// how long storage may take for the requests that wait for its next owner: all that's left; and
+/// when it was asked to stop.
 ///
 /// SIGUSR2 is the supervisor's handover (`rolld supervise`): the next process already takes
 /// connections on the shared listeners, so this one stops accepting there at once (`hand`) and
 /// drains as on SIGTERM, without waiting for the load balancer, which keeps sending to the instance.
-async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Instant) {
+async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
     let handover = signals.next().await == Signal::Handover;
     let started = std::time::Instant::now();
     if handover {
@@ -1873,7 +1883,14 @@ async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster:
         // serving until the load balancer has stopped sending to it (docs/code/cluster.md).
         tokio::time::sleep(cluster::DEREGISTER.saturating_sub(started.elapsed())).await;
     }
-    (grace(), started)
+    let grace = grace();
+    // A node alone has no next owner.
+    let all = match (clustered, handover) {
+        (false, _) => std::time::Duration::ZERO,
+        (_, true) => timeout.min(SWITCH_WAIT),
+        _ => timeout,
+    };
+    (grace, all.saturating_sub(started.elapsed()).max(grace), started)
 }
 
 /// Stop taking connections and let the requests in flight finish, for up to `grace`: requests

@@ -34,13 +34,22 @@ use s3_proto::{Code, S3Error};
 use s3_store::sts::{self as st, OidcProvider, Role, Session, SessionRole, WebIdentity};
 use s3_store::{AccessKey, Permission, Store};
 use roll_crypto::sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const XMLNS: &str = "https://sts.amazonaws.com/doc/2011-06-15/";
 const VERSION: &str = "2011-06-15";
 /// Largest request body: a 100 000-character SAML assertion (AWS's limit) and IAM's larger
 /// documents (SAML metadata, certificates) fit; read whole, at most this.
 pub(crate) const MAX_BODY: usize = 1024 * 1024;
+/// How many bytes of calls' bodies are held at once: of signed STS calls, of signed IAM calls and of
+/// unsigned ones (`AssumeRoleWithWebIdentity`, `AssumeRoleWithSAML`) each. These are read whole,
+/// for the signature or the parameters.
+const CALLS: usize = 32 << 20;
+/// … and of the calls that name one key. Its id is all that's known of the caller by then.
+const KEY_CALLS: usize = 4 << 20;
 /// A role session assuming a role (role chaining) gets at most an hour, as on AWS.
 const CHAINED_MAX_S: i64 = 3600;
 /// The root user's GetSessionToken and GetFederationToken sessions: at most an hour.
@@ -60,6 +69,72 @@ pub(crate) fn is_sts(ctx: &Ctx) -> bool {
         Method::GET => ctx.has("Action"),
         Method::OPTIONS => ctx.h("access-control-request-method").is_some_and(|m| m.trim().eq_ignore_ascii_case("POST")),
         _ => false,
+    }
+}
+
+/// Room for calls' bodies ([`CALLS`], [`KEY_CALLS`]).
+pub(crate) struct Calls {
+    sts: Arc<Semaphore>,
+    iam: Arc<Semaphore>,
+    unsigned: Arc<Semaphore>,
+    keys: Mutex<HashMap<String, Weak<Semaphore>>>,
+}
+
+impl Default for Calls {
+    fn default() -> Self {
+        let room = || Arc::new(Semaphore::new(CALLS));
+        Self { sts: room(), iam: room(), unsigned: room(), keys: Default::default() }
+    }
+}
+
+/// The room a call's body takes, as long as this is held.
+pub(crate) type Held = Vec<OwnedSemaphorePermit>;
+
+impl Calls {
+    /// The room of the calls that name `key`, as long as there are any.
+    fn of_key(&self, key: &str) -> Arc<Semaphore> {
+        let mut keys = self.keys.lock().unwrap();
+        if let Some(room) = keys.get(key).and_then(Weak::upgrade) {
+            return room;
+        }
+        keys.retain(|_, room| room.strong_count() > 0);
+        let room = Arc::new(Semaphore::new(KEY_CALLS));
+        keys.insert(key.to_string(), Arc::downgrade(&room));
+        room
+    }
+
+    /// Read a body (at most [`MAX_BODY`]) that's there `within` a time. It takes room as it comes,
+    /// not as it says it will: with none left, a call that brought nothing yet is told to come
+    /// again, and one that's being read waits.
+    async fn read(rooms: &[Arc<Semaphore>], body: Body, within: Duration) -> Result<(Vec<u8>, Held), StsError> {
+        let full = || StsError::new("SlowDown", 503, "Please reduce your request rate.");
+        let until = tokio::time::Instant::now() + within;
+        let mut body = body.into_data_stream();
+        let (mut got, mut held) = (Vec::new(), Held::new());
+        loop {
+            let piece = match tokio::time::timeout_at(until, futures::StreamExt::next(&mut body)).await {
+                Err(_) => return Err(StsError::new("RequestTimeout", 400, "Your socket connection to the server was not read from or written to within the timeout period.")),
+                Ok(None) => return Ok((got, held)),
+                Ok(Some(Err(_))) => return Err(validation("The request body couldn't be read.")),
+                Ok(Some(Ok(piece))) => piece,
+            };
+            if got.len() + piece.len() > MAX_BODY {
+                return Err(validation(format!("The request body is larger than {MAX_BODY} bytes.")));
+            }
+            let n = piece.len() as u32;
+            for (i, room) in rooms.iter().enumerate() {
+                let more = if got.is_empty() {
+                    room.clone().try_acquire_many_owned(n).map_err(|_| full())?
+                } else {
+                    tokio::time::timeout_at(until, room.clone().acquire_many_owned(n)).await.ok().and_then(Result::ok).ok_or_else(full)?
+                };
+                match held.get_mut(i) {
+                    Some(h) => h.merge(more),
+                    None => held.push(more),
+                }
+            }
+            got.extend_from_slice(&piece);
+        }
     }
 }
 
@@ -185,13 +260,20 @@ pub(crate) fn form(raw: &str) -> Vec<(String, String)> {
 pub(crate) struct Params(pub Vec<(String, String)>);
 
 impl Params {
-    /// Read the body (at most [`MAX_BODY`]) and the query string.
-    pub(crate) async fn read(ctx: &Ctx, body: Body) -> Result<(Self, bytes::Bytes), StsError> {
-        let body = axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| validation(format!("The request body is larger than {MAX_BODY} bytes.")))?;
+    /// Read the body (at most [`MAX_BODY`]) and the query string. Before the body, a signed call's
+    /// key must be one there is. Keep what's held as long as the body.
+    pub(crate) async fn read(ctx: &Ctx, body: Body) -> Result<(Self, Vec<u8>, Held), StsError> {
+        let calls = &ctx.server.calls;
+        let iam = crate::iam::is_iam(ctx);
+        let rooms = match key_named(ctx, if iam { "iam" } else { "sts" })? {
+            Some(key) => vec![calls.of_key(&key), if iam { calls.iam.clone() } else { calls.sts.clone() }],
+            None => vec![calls.unsigned.clone()],
+        };
+        let (body, held) = Calls::read(&rooms, body, ctx.server.cfg.call_time).await?;
         let text = std::str::from_utf8(&body).map_err(|_| validation("The request body isn't UTF-8."))?;
         let mut params = form(&ctx.raw_query);
         params.extend(form(text));
-        Ok((Self(params), body))
+        Ok((Self(params), body, held))
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&str> {
@@ -286,7 +368,7 @@ impl Params {
 }
 
 async fn run(ctx: &mut Ctx, body: Body, request_id: &str) -> Result<String, StsError> {
-    let (p, body) = Params::read(ctx, body).await?;
+    let (p, body, _held) = Params::read(ctx, body).await?;
     let action = p.get("Action").ok_or_else(|| StsError::new("MissingAction", 400, "Missing Action"))?.to_string();
     if let Some(v) = p.get("Version")
         && v != VERSION
@@ -317,8 +399,30 @@ async fn run(ctx: &mut Ctx, body: Body, request_id: &str) -> Result<String, StsE
     ))
 }
 
+/// The key a call names, one there is, told from its headers (`None`: it isn't signed). The
+/// signature covers the body: it's checked once that's in ([`authenticate`]).
+fn key_named(ctx: &Ctx, service: &str) -> Result<Option<String>, StsError> {
+    match verify(ctx, b"", service) {
+        (Some(k), Ok(())) => Ok(Some(k.id)),
+        (Some(k), Err(e)) if e.code == Code::SignatureDoesNotMatch => Ok(Some(k.id)),
+        (_, Err(e)) => Err(auth_error(e)),
+        (None, Ok(())) => Ok(None),
+    }
+}
+
 /// Verify a signed query API call (SigV4, service `service`). The payload is the body.
 pub(crate) fn authenticate(ctx: &Ctx, body: &[u8], service: &str) -> Result<AccessKey, StsError> {
+    let (k, verified) = verify(ctx, body, service);
+    verified.map_err(auth_error)?;
+    let k = k.ok_or_else(|| StsError::new("MissingAuthenticationToken", 403, "Request is missing Authentication Token"))?;
+    if let Some(id) = k.acting_key() {
+        ctx.store().touch_key(id);
+    }
+    Ok(k)
+}
+
+/// The key a call is signed with (`None`: it isn't signed), and whether the signature holds.
+fn verify(ctx: &Ctx, body: &[u8], service: &str) -> (Option<AccessKey>, Result<(), S3Error>) {
     let pairs = ctx.header_pairs();
     let headers: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let req = s3_proto::sigv4::Request { method: ctx.method.as_str(), path: &ctx.raw_path, query: &ctx.raw_query, headers: &headers };
@@ -338,18 +442,14 @@ pub(crate) fn authenticate(ctx: &Ctx, body: &[u8], service: &str) -> Result<Acce
         }
     });
     match r {
-        Ok(Some(_)) => {
-            let k = found.ok_or_else(|| StsError::new("InternalFailure", 500, "no key"))?;
-            if let Some(id) = k.acting_key() {
-                ctx.store().touch_key(id);
-            }
-            Ok(k)
-        }
-        Ok(None) => Err(StsError::new("MissingAuthenticationToken", 403, "Request is missing Authentication Token")),
-        Err(e) => Err(auth_error(match failure {
-            Some(f) if e.code == Code::InvalidAccessKeyId => f,
-            _ => e,
-        })),
+        Ok(_) => (found, Ok(())),
+        Err(e) => (
+            found,
+            Err(match failure {
+                Some(f) if e.code == Code::InvalidAccessKeyId => f,
+                _ => e,
+            }),
+        ),
     }
 }
 

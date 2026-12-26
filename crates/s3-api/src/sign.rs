@@ -201,6 +201,17 @@ pub(crate) async fn sign_upload(r: &Req, rest: &str) -> ApiResult<Response> {
     Ok(json_response(&json!({ "url": format!("/object/upload/sign/{url}?token={token}"), "token": token })))
 }
 
+/// Whether a request's headers and address show a caller whose body may be kept: a key or a token
+/// that holds, or a signed upload URL.
+pub(crate) async fn known(r: &Req) -> bool {
+    if auth::required(r).await.is_ok() {
+        return true;
+    }
+    let Some(Ok((bucket, key))) = r.path.strip_prefix("object/upload/sign/").map(object_path) else { return false };
+    let Some(token) = r.q("token") else { return false };
+    verify_token(r, token, &format!("{bucket}/{key}"), UPLOAD).await.is_ok()
+}
+
 /// `PUT /object/upload/sign/{bucket}/{key}?token=`: the upload, as the signer.
 pub(crate) async fn signed_upload(r: &Req, rest: &str, body: Body) -> ApiResult<Response> {
     let (bucket, key) = object_path(rest)?;

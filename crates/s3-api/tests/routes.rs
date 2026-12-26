@@ -350,3 +350,32 @@ async fn roll_extras() {
     assert_eq!(t.get("/object/public/ext-b/gone.txt", As::Nobody).await.body, b"bye");
     assert_error(&t.json(Method::POST, "/roll/rules/ext-b", As::Service, json!({ "preset": "nope" })).await, "400", "InvalidRequest");
 }
+
+/// Asked whether a request's headers show a caller whose body may be kept, the router says so and
+/// runs nothing.
+#[tokio::test]
+async fn a_known_caller_is_told_from_the_headers() {
+    let t = start().await;
+    t.json(Method::POST, "/bucket", As::Service, json!({ "name": "known-a" })).await;
+    let url = t.json(Method::POST, "/object/upload/sign/known-a/new.txt", As::Service, json!({})).await.json()["url"].as_str().unwrap().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let asked = format!("http://{}/storage/v1", listener.local_addr().unwrap());
+    let app = s3_api::router(t.api.clone()).layer(axum::Extension(s3_server::cluster::Asked));
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let put = |path: &str, key: Option<&str>| {
+        let r = t.http.put(format!("{asked}{path}"));
+        let r = match key {
+            Some(k) => r.header("authorization", format!("Bearer {k}")),
+            None => r,
+        };
+        async move { r.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(put("/object/known-a/a.txt", Some(t.service.as_str())).await, 204);
+    assert_eq!(put("/object/known-a/a.txt", Some("nobody")).await, 403);
+    assert_eq!(put("/object/known-a/a.txt", None).await, 403);
+    assert_eq!(put(&url, None).await, 204);
+    assert_eq!(put(&url.replace("new.txt", "other.txt"), None).await, 403);
+    serving.abort();
+    // Nothing was written.
+    assert_error(&t.get("/object/info/known-a/a.txt", As::Service).await, "404", "NoSuchKey");
+}

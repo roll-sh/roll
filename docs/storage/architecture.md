@@ -1698,7 +1698,20 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   (`StorageNode::anyone_reads`), and the owner answers `{"public": bool}` (`null` when there's no
   such bucket). rolld's gate waits up to 2 s for it, and counts the bucket as public when no
   answer comes, or any other answer (a 404 from a node without the route, mid-deploy).
-- **Riding out a move.** The node a client reached keeps a body of up to 4 MiB and sends the
+- **Small bodies.** Before a node reads a body of up to 4 MiB it asks the owner, with the
+  request's headers and no body (`/internal/storage/{s3,api}/known`), whether they show a caller
+  the owner knows: a signature, a token or a signed upload URL that holds. Such a body is kept, as
+  long as the node keeps less than `NodeConfig::keep` (256 MiB) of them. Any other request goes to
+  the owner once, its body as it's read, so one refused from its headers is answered without it.
+  The owner's answer is marked (`Asked::answer`): any other (a node from before the question
+  refuses it at its gate) doesn't tell, and the body is kept. The control plane's callers are known
+  when rolld's gate found them; others (a sign-in, a console session) are kept in a room of their
+  own (64 KiB each, 16 MiB in all, read within 30 s), and without room wait for an owner before
+  their body is read. STS and IAM calls are read whole on the owner, for their signature, within
+  30 s (`Config::call_time`): signed ones only for a key there is, 4 MiB at once for one key.
+  Signed STS calls, IAM calls and unsigned calls have 32 MiB each. The room is taken by the bytes
+  that came, not those announced; without any left a call gets `503 SlowDown`.
+- **Riding out a move.** The node a client reached keeps a small body and sends the
   request again while the metadata has no owner that can serve it (a handoff, or an owner that
   died and whose lease hasn't run out), for as long as a whole handoff may take, counted from the
   first refusal; a bigger body waits until the owner says it takes requests (a signed question
