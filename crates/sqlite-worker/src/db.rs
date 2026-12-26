@@ -428,7 +428,10 @@ pub struct Conn {
 /// What a client can have heard of: the newest version that each connection made for it ([`Db::connect_for`]) read or wrote. They
 /// write it here themselves, so it stays whatever becomes of them.
 #[derive(Clone, Default)]
-pub struct Told(Arc<Mutex<Vec<(Arc<Db>, Version)>>>);
+pub struct Told(Arc<Mutex<Newest>>);
+
+/// (More than one if the database slept in between, and is another [`Db`] since.)
+type Newest = Vec<(Arc<Db>, Version)>;
 
 impl Told {
     fn add(&self, db: &Arc<Db>, version: Version) {

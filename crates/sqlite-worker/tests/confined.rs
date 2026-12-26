@@ -289,7 +289,8 @@ async fn a_client_that_leaves_during_its_commit() {
 #[tokio::test]
 async fn storage_that_fails() {
     let bucket = common::new_bucket(Duration::from_millis(20));
-    let store = common::create(&common::node(&bucket).await, "sqlite/a").await;
+    let first = bucket.another();
+    let store = common::create(&common::node(&first).await, "sqlite/a").await;
     let pool = pool(|c| c.settle = Duration::from_millis(400));
     let db = Db::open(&pool, store, |_| {}).unwrap();
     let mut c = db.connect().await.unwrap();
@@ -302,6 +303,7 @@ async fn storage_that_fails() {
     assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "1");
     assert_eq!(c.settle().await.unwrap_err().to_string(), "object storage didn't answer in time: whether the last changes are kept isn't known");
     // The node is gone. Another finds what was acknowledged.
+    first.die();
     drop((c, db));
     bucket.faults.lock().refused = 0.0;
     let db = Db::open(&pool, common::node(&bucket).await.open("sqlite/a").await.unwrap(), |_| {}).unwrap();

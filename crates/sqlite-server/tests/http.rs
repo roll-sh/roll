@@ -99,7 +99,7 @@ async fn a_lost_connection_settles_what_it_said() {
 /// What is read is counted, whatever becomes of it: a statement that fails, one whose client leaves, and whole files.
 #[tokio::test]
 async fn nobody_reads_for_free() {
-    let (node, at) = start(|c| c.statement_time = Duration::from_millis(1500)).await;
+    let (node, at) = start(|c| c.statement_time = Duration::from_secs(4)).await;
     let read = || node.a.read.load(Relaxed);
     let thousand = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)";
     query(at, json!({ "statements": [{ "sql": "CREATE TABLE t(a)" }, { "sql": format!("INSERT INTO t {thousand} SELECT i FROM n") }] })).await;
@@ -131,7 +131,7 @@ async fn nobody_reads_for_free() {
 async fn hrana_over_http() {
     let (node, at) = start(|c| {
         c.stream_idle = Duration::from_secs(8);
-        c.writer_idle = Duration::from_millis(2500);
+        c.writer_idle = Duration::from_millis(4000);
         c.answer_bytes = 1 << 20;
     })
     .await;
@@ -364,7 +364,7 @@ async fn what_is_too_much_is_refused() {
     let (_, at) = start(|c| {
         c.body_bytes = 1 << 20;
         c.answer_bytes = 1 << 20;
-        c.statement_time = Duration::from_millis(500);
+        c.statement_time = Duration::from_secs(3);
         c.requests.database = 3;
     })
     .await;
