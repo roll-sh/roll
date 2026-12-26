@@ -347,19 +347,16 @@ impl Control {
         }
         if self.catalog.garbage_due()? {
             let began = code_sql::now_ms();
-            match self.log.collect_garbage().await {
-                Ok(c) => {
-                    self.catalog.collected(began, c.next_ms)?;
-                    tracing::info!(product = self.product().name, objects = c.gone, "garbage collected");
-                }
-                Err(e) => {
-                    if let tenant_log::Error::Stopped(why) = &e {
-                        self.catalog.garbage_stopped()?;
-                        tracing::error!(why, "garbage collection of roll sqlite and roll mysql stopped until someone has looked: docs/databases/garbage.md");
-                    }
-                    return Err(e.into());
-                }
+            let done = self.log.collect_garbage().await;
+            if done.as_ref().map_or(true, |c| !c.held.is_empty()) {
+                self.catalog.garbage_stopped()?;
             }
+            let c = done?;
+            for why in &c.held {
+                tracing::error!(why, "garbage of roll sqlite or roll mysql stays until someone has looked: docs/databases/garbage.md");
+            }
+            self.catalog.collected(began, c.next_ms, c.held.is_empty())?;
+            tracing::info!(product = self.product().name, objects = c.gone, held = c.held.len(), "garbage collected");
         }
         Ok(())
     }

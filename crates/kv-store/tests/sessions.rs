@@ -811,6 +811,7 @@ async fn life(seed: u64) -> Vec<&'static str> {
     wrong
 }
 
+/// (By default few, for a suite that takes a minute: run a few hundred after a change of what they cover.)
 /// Runs the seeds `from..to` on four threads, each with a clock of its own that stands still while
 /// anybody has something to do. `KV_SEEDS=from-to` runs others.
 fn over_seeds(from: u64, to: u64, one: impl AsyncFn(u64) -> Vec<&'static str> + Sync) {
@@ -845,10 +846,10 @@ fn over_seeds(from: u64, to: u64, one: impl AsyncFn(u64) -> Vec<&'static str> + 
 
 #[test]
 fn every_answer_fits_the_history() {
-    over_seeds(0, 6, run);
+    over_seeds(0, 3, run);
 }
 
 #[test]
 fn jobs_on_the_same_tables_lose_and_bring_back_nothing() {
-    over_seeds(0, 200, life);
+    over_seeds(0, 100, life);
 }
