@@ -47,7 +47,8 @@ AWS_ACCESS_KEY_ID=rollmain AWS_SECRET_ACCESS_KEY=rollmainsecret0123456789 \
 
 **Not run yet. It needs the user's yes, and a bucket and a key of its own.** Never the fleet's bucket or keys.
 
-A new, empty bucket without versions, in the region the fleet is in, and a machine in that region: from elsewhere the
+A new, empty bucket without versions that blocks all public access (all four settings), in the region the fleet is in,
+and a machine in that region: from elsewhere the
 latencies are those of the way there. The policy of the key (`BUCKET` twice):
 
 ```json
