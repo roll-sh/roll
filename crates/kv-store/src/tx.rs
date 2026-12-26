@@ -371,7 +371,7 @@ async fn on_disk(runs: &[(u32, crate::merge::Run)], ask: &Ask) -> Result<Vec<Byt
             if let Some(f) = free {
                 between(&f.from, &f.to, f.last).await?;
             }
-            if let Some((from, _)) = gap {
+            if let Some(((from, _), _)) = gap {
                 between(from, key, true).await?;
             }
         }
@@ -588,7 +588,7 @@ impl Tx {
             if own.is_none() {
                 let theirs = tx.db.locks.lock().held_by_other(tx.id, &key);
                 if theirs || tx.db.tree().get(&key, NEWEST).await?.is_some() {
-                    let gap = if duplicate.gap { Some(tx.gap_before(index, &key).await?) } else { None };
+                    let gap = if duplicate.gap { Some((tx.gap_before(index, &key).await?, (key.clone(), true))) } else { None };
                     let ask = Ask::Row { key: key.clone(), mode: duplicate.mode, gap, write: false, free: None };
                     if let Got::Changed = tx.lock_as_read(ask, OnLocked::Wait, before).await? {
                         continue;
@@ -811,6 +811,8 @@ pub struct LockCursor {
     want: usize,
     began: bool,
     done: bool,
+    /// The row passed last was skipped.
+    skipped: bool,
     /// The row given last, and whether its lock is this cursor's.
     current: Option<(Bytes, bool)>,
 }
@@ -820,7 +822,7 @@ impl LockCursor {
         let backward = scan.direction == Direction::Backward;
         let at = if backward { scan.range.to.clone() } else { scan.range.from.clone() };
         let done = scan.range.from >= scan.range.to;
-        Self { tx, scan, at, gap: None, rows: VecDeque::new(), read_at: 0, own_at: 0, want: 1, began: false, done, current: None }
+        Self { tx, scan, at, gap: None, rows: VecDeque::new(), read_at: 0, own_at: 0, want: 1, began: false, done, skipped: false, current: None }
     }
 
     pub async fn next(&mut self) -> Result<Option<LockedRow>> {
@@ -899,14 +901,14 @@ impl LockCursor {
         self.read_at = u64::MAX;
         // As last committed there is no such row.
         if self.scan.semi_consistent {
-            self.pass(&key);
+            self.skip(&key);
             return Ok(());
         }
         let ask = Ask::Row { key: key.clone(), mode: self.scan.mode, gap: None, write: false, free: None };
         match self.tx.lock(ask, self.scan.on_locked).await? {
             // (If it is one now, its lock stays whether or not it matches, as InnoDB's does.)
             Got::Lock { new: true } if self.tx.newest(&key).await?.is_none() => self.unlock(&key),
-            Got::Skipped => self.pass(&key),
+            Got::Skipped => self.skip(&key),
             _ => {}
         }
         Ok(())
@@ -936,7 +938,13 @@ impl LockCursor {
         Ok(Some(LockedRow { key, value, locked: true }))
     }
 
+    fn skip(&mut self, key: &Bytes) {
+        self.pass(key);
+        self.skipped = true;
+    }
+
     fn pass(&mut self, key: &Bytes) {
+        self.skipped = false;
         match self.scan.direction {
             Direction::Forward => {
                 self.at = after(key);
@@ -950,7 +958,7 @@ impl LockCursor {
 
     /// Lock the first row at hand, and the `gap` before it, if nobody has written in what was
     /// `free` before it. `None`: look again, or go on with the next.
-    async fn take(&mut self, key: Bytes, gap: Option<Cut>, free: Free) -> Result<Option<LockedRow>> {
+    async fn take(&mut self, key: Bytes, gap: Option<(Cut, Cut)>, free: Free) -> Result<Option<LockedRow>> {
         let on = if self.scan.semi_consistent { OnLocked::SkipLocked } else { self.scan.on_locked };
         let ask = Ask::Row { key: key.clone(), mode: self.scan.mode, gap, write: false, free: Some(free) };
         match self.tx.lock_as_read(ask, on, self.read_at).await? {
@@ -962,7 +970,7 @@ impl LockCursor {
             Got::Lock { new } => self.give(key, new).await,
             Got::Skipped => {
                 let (_, value) = self.rows.pop_front().expect("it was just looked at");
-                self.pass(&key);
+                self.skip(&key);
                 if !self.scan.semi_consistent {
                     return Ok(None);
                 }
@@ -1001,6 +1009,7 @@ impl LockCursor {
             };
             let free = Free { from: self.at.clone(), to: row.clone().unwrap_or_else(|| self.scan.range.to.clone()), last: false };
             if let Some(key) = row {
+                let gap = gap.map(|from| (from, (key.clone(), true)));
                 if let Some(row) = self.take(key, gap, free).await? {
                     return Ok(Some(row));
                 }
@@ -1030,14 +1039,20 @@ impl LockCursor {
                 self.began = self.nothing(free, Some(below), above).await?;
                 continue;
             }
+            // Up to here everything is locked, or was when it was passed: but where another one had
+            // written a row, which this one waited for and which was undone, there is a hole. Not
+            // so after a row that was skipped: that one's gap isn't wanted.
+            let hole = gaps && !self.skipped;
             let Some(key) = next else {
-                self.done = self.nothing(free, None, self.at.clone()).await?;
+                self.done = self.nothing(free, hole.then(|| (index.start.clone(), false)), self.at.clone()).await?;
                 if self.done {
                     return Ok(None);
                 }
                 continue;
             };
-            let gap = gaps.then(|| self.rows.get(1).map_or_else(|| (index.start.clone(), false), |r| (r.0.clone(), true)));
+            let from = self.rows.get(1).map_or_else(|| (index.start.clone(), false), |r| (r.0.clone(), true));
+            let to = if hole { (self.at.clone(), false) } else { (key.clone(), true) };
+            let gap = gaps.then_some((from, to));
             // InnoDB locks the row below the range too: it finds the end by looking at it.
             let end = key < self.scan.range.from;
             let row = self.take(key.clone(), gap, free).await?;

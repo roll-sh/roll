@@ -2320,3 +2320,108 @@ C commit
   B ok
 B commit
   B ok
+
+# backwards: an insert that is waited for and undone leaves no hole
+A begin
+  A ok
+A insert 15
+  A ok
+B begin
+  B ok
+B read pk .. x desc
+  B waits
+  | B PRIMARY X,REC_NOT_GAP GRANTED 15
+  | B PRIMARY X WAITING 15
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+A rollback
+  A ok
+  B ok 30:0 20:0 10:0
+  | A PRIMARY X,GAP GRANTED 20
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+C insert 12
+  C waits
+  | A PRIMARY X,GAP GRANTED 20
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 20
+B commit
+  B ok
+  C ok
+
+# backwards: nor one before the first row
+A begin
+  A ok
+A insert 5
+  A ok
+B begin
+  B ok
+B read pk .. x desc
+  B waits
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X,REC_NOT_GAP GRANTED 5
+  | B PRIMARY X WAITING 5
+  | B PRIMARY X GRANTED supremum pseudo-record
+A rollback
+  A ok
+  B ok 30:0 20:0 10:0
+  | A PRIMARY X,GAP GRANTED 10
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+C insert 3
+  C waits
+  | A PRIMARY X,GAP GRANTED 10
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 20
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 10
+B commit
+  B ok
+  C ok
+
+# backwards: skipped rows and their gaps stay free
+A begin
+  A ok
+A update pk 20
+  A ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B begin
+  B ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+B read pk .. x desc skip
+  B ok 30:0 10:0
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+C insert 25
+  C waits
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 30
+D insert 15
+  D ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+  | B PRIMARY X GRANTED 10
+  | B PRIMARY X GRANTED 30
+  | B PRIMARY X GRANTED supremum pseudo-record
+  | C PRIMARY X,GAP,INSERT_INTENTION WAITING 30
+B commit
+  B ok
+  C ok
+  | A PRIMARY X,REC_NOT_GAP GRANTED 20
+A commit
+  A ok

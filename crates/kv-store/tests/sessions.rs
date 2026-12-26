@@ -277,6 +277,10 @@ fn check(commits: &[Committed]) -> (Vec<(Version, Map)>, Vec<&'static str>) {
                 Seen::Locked { all, range, rows } => {
                     let want = overlay(&before, own, range);
                     if *all && *rows != want {
+                        let keys = |rows: &[(Bytes, Bytes)]| rows.iter().map(|r| (r.0.to_vec(), r.1.len())).collect::<Vec<_>>();
+                        let last = |k: &[u8]| commits.iter().filter(|o| o.version < c.version && o.changes.contains_key(k)).map(|o| o.version).max();
+                        let (only_read, only_there): (Vec<_>, Vec<_>) = (rows.iter().filter(|r| !want.contains(r)).cloned().collect(), want.iter().filter(|r| !rows.contains(r)).cloned().collect());
+                        eprintln!("commit {} read {:?}..{:?}: only read {:?}, only there {:?} (by commits {:?}); own changes {:?}, locks {:?}", c.version, range.from, range.to, keys(&only_read), keys(&only_there), only_there.iter().map(|r| last(&r.0)).collect::<Vec<_>>(), own.keys().collect::<Vec<_>>(), c.locks.iter().map(|l| (&l.0, l.1)).collect::<Vec<_>>());
                         wrong.push("a locked range isn't what the commit before left");
                     } else if rows.iter().any(|r| !want.contains(r)) {
                         wrong.push("a locked row isn't what the commit before left");

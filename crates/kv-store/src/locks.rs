@@ -46,9 +46,10 @@ pub struct Free {
 
 #[derive(Clone, Debug)]
 pub enum Ask {
-    /// `gap`: the keys from there up to the row too, or from the last one there that another
-    /// transaction has written. `write`: the row is about to change.
-    Row { key: Bytes, mode: LockMode, gap: Option<Cut>, write: bool, free: Option<Free> },
+    /// `gap`: a stretch around the row too, from before it (or from the last key there that another
+    /// transaction has written) to just after it, or for a scan that comes from above to where
+    /// that stands. `write`: the row is about to change.
+    Row { key: Bytes, mode: LockMode, gap: Option<(Cut, Cut)>, write: bool, free: Option<Free> },
     /// No row: only that `free` is, and the gap `from` there `to` the next row, or up to the first
     /// key after `free` that another transaction has written. Nobody is ever in the way.
     Gap { free: Free, from: Option<Cut>, to: Bytes, mode: LockMode },
@@ -62,7 +63,7 @@ impl Ask {
         let start = |(key, past): &Cut| if *past { crate::after(key) } else { key.clone() };
         let whole = |f: &Free| (f.from.clone(), f.to.clone());
         match self {
-            Ask::Row { key, gap, free, .. } => [gap.as_ref().map(|g| (start(g), key.clone())), free.as_ref().map(whole)],
+            Ask::Row { key, gap, free, .. } => [gap.as_ref().map(|g| (start(&g.0), key.clone())), free.as_ref().map(whole)],
             Ask::Gap { from: Some(from), to, .. } => [Some((start(from), to.clone())), None],
             Ask::Gap { free, .. } => [Some(whole(free)), None],
             _ => [None, None],
@@ -242,7 +243,7 @@ impl Locks {
                 }
                 return Answer::Now(Verdict::Granted { new: true });
             }
-            Ask::Row { key, gap, .. } => *gap = gap.take().map(|from| self.clip(tx, from, key)),
+            Ask::Row { key, gap, .. } => *gap = gap.take().map(|(from, to)| (self.clip(tx, from, key), to)),
             _ => {}
         }
         let seq = self.next_wait;
@@ -322,7 +323,7 @@ impl Locks {
         // before it gets both, and has seen that the gap was empty.
         if insert && self.gap_waits > 0 {
             out.behind = self.waits.iter().rev().find_map(|(_, w)| match &w.ask {
-                Ask::Row { key: to, gap: Some(from), .. } if w.tx != tx && *from <= (key.clone(), false) && key < to => Some(w.tx),
+                Ask::Row { gap: Some((from, to)), .. } if w.tx != tx && *from <= (key.clone(), false) && (key.clone(), true) <= *to => Some(w.tx),
                 _ => None,
             });
         }
@@ -390,8 +391,8 @@ impl Locks {
                 debug_assert!(self.holders(tx, key, *mode).is_empty(), "somebody else holds what {tx} is given: {ask:?}");
                 let before = self.rows.get(key).and_then(|r| r.holders.iter().find(|h| h.0 == tx)).map(|h| h.1);
                 let own = before.max(self.owners.get(&tx).and_then(|o| o.range_mode(key)));
-                if let Some(from) = gap {
-                    self.add_range(tx, from.clone(), (key.clone(), true), *mode);
+                if let Some((from, to)) = gap {
+                    self.add_range(tx, from.clone(), to.clone(), *mode);
                 }
                 if *write || (gap.is_none() && own < Some(*mode)) {
                     self.hold(tx, key, *mode, *write);
