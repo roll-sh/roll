@@ -1,0 +1,373 @@
+//! What the binder and the planner make, and the executor runs.
+//!
+//! **Rows.** A query block has one row layout: every table in FROM has a range of slots, given when
+//! its names are bound and the same whatever order the planner joins in. A scan fills its table's
+//! range, a join fills the ranges of both sides, and an expression reads a slot by number. Grouping
+//! and windows begin a new layout.
+//!
+//! **Subqueries.** Evaluation is synchronous and the store isn't. An expression that meets a
+//! subquery whose answer it hasn't got stops and names it; the executor runs that subquery for the
+//! row and evaluates again. So a subquery runs only when it is reached (`CASE`, `AND`), and one that
+//! reads nothing of the outer row runs once.
+
+use crate::catalog::Table;
+use mysql_types::compare::Comparator;
+use mysql_types::func::Call;
+use mysql_types::{Coercibility, Type, Value};
+use std::ops::{Bound, Range};
+use std::sync::Arc;
+
+/// A bound expression: every name is a slot, every node has its type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub ty: Type,
+    /// It can be NULL.
+    pub nullable: bool,
+    /// How strongly it holds on to its collation.
+    pub strength: Coercibility,
+}
+
+/// How two expressions' values are compared. Their types decide it, so two are equal whenever
+/// what they stand between is.
+#[derive(Clone, Debug)]
+pub struct By(pub Comparator);
+
+impl PartialEq for By {
+    fn eq(&self, _: &By) -> bool {
+        true
+    }
+}
+
+/// A function of mysql-types' registry, bound to its arguments' types: they and its name say all.
+#[derive(Clone, Debug)]
+pub struct Function(pub Arc<Call>);
+
+impl PartialEq for Function {
+    fn eq(&self, o: &Function) -> bool {
+        self.0.name() == o.0.name()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprKind {
+    Const(Value),
+    /// A slot of the block's row.
+    Slot(usize),
+    /// A slot of the row an enclosing block is at: 1 is the next one out.
+    Outer(usize, usize),
+    /// A parameter of a prepared statement.
+    Param(usize),
+    UserVar(String),
+    AssignUserVar(String, Box<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+    Not(Box<Expr>),
+    IsNull(Box<Expr>),
+    IsTrue(Box<Expr>),
+    IsFalse(Box<Expr>),
+    Compare(Compare, Box<Expr>, Box<Expr>, By),
+    /// Pairs compared from the left, as `(a, b) < (c, d)` is.
+    CompareRows(Compare, Vec<(Expr, Expr, By)>),
+    In(Box<Expr>, Vec<(Expr, By)>),
+    /// `CASE WHEN a THEN b`: the values have this node's type.
+    Case { whens: Vec<(Expr, Expr)>, otherwise: Option<Box<Expr>> },
+    /// `CASE operand WHEN a THEN b`: the operand is evaluated once.
+    Switch { operand: Box<Expr>, whens: Vec<(Expr, By, Expr)>, otherwise: Option<Box<Expr>> },
+    /// To this node's type.
+    Cast(Box<Expr>),
+    Call { function: Function, args: Vec<Expr> },
+    /// The one value of [`Query::subqueries`]' nth: NULL without a row, 1242 with two.
+    Scalar(usize),
+    Exists(usize),
+    /// `(left…) op ANY` or `ALL (nth)`; IN is `= ANY`.
+    Quantified { op: Compare, all: bool, left: Vec<(Expr, By)>, query: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compare {
+    Eq,
+    NullSafeEq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Compare {
+    pub fn sql(self) -> &'static str {
+        match self {
+            Compare::Eq => "=",
+            Compare::NullSafeEq => "<=>",
+            Compare::Ne => "<>",
+            Compare::Lt => "<",
+            Compare::Le => "<=",
+            Compare::Gt => ">",
+            Compare::Ge => ">=",
+        }
+    }
+
+    /// The operator with its sides changed: `a < b` is `b > a`.
+    pub fn flipped(self) -> Compare {
+        match self {
+            Compare::Lt => Compare::Gt,
+            Compare::Le => Compare::Ge,
+            Compare::Gt => Compare::Lt,
+            Compare::Ge => Compare::Le,
+            same => same,
+        }
+    }
+
+    pub fn holds(self, o: std::cmp::Ordering) -> bool {
+        match self {
+            Compare::Eq | Compare::NullSafeEq => o.is_eq(),
+            Compare::Ne => o.is_ne(),
+            Compare::Lt => o.is_lt(),
+            Compare::Le => o.is_le(),
+            Compare::Gt => o.is_gt(),
+            Compare::Ge => o.is_ge(),
+        }
+    }
+}
+
+/// A whole query, or a subquery.
+#[derive(Clone, Debug)]
+pub struct Query {
+    pub root: Node,
+    /// The columns it answers, from slot 0 on. The row may have more after them (sort keys).
+    pub columns: Vec<Output>,
+    pub subqueries: Vec<Subquery>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Subquery {
+    pub query: Arc<Query>,
+    /// It reads nothing of the rows around it, and is the same each time: run once.
+    pub once: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Output {
+    pub name: String,
+    pub ty: Type,
+    pub nullable: bool,
+    /// The table column it is, unchanged: its alias, its table, and its position there.
+    pub source: Option<Source>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub alias: String,
+    pub table: Arc<Table>,
+    pub column: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub op: Op,
+    /// Rows it is expected to give, for the planner and EXPLAIN.
+    pub rows: f64,
+    pub cost: f64,
+}
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    /// One row with nothing in it: `SELECT 1`.
+    One,
+    /// No row: a filter that can't be true.
+    Nothing,
+    Scan(Scan),
+    /// A list of rows: VALUES, and tables made in memory (information_schema).
+    Rows { first_slot: usize, rows: Arc<Vec<Vec<Value>>> },
+    /// A derived table, view or CTE, filling `slots`.
+    Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
+    Filter { input: Box<Node>, on: Vec<Expr> },
+    /// For each row of `left`, the rows of `right`, which may read the left row's slots (an index
+    /// lookup, a lateral table).
+    NestedLoop { left: Box<Node>, right: Box<Node>, kind: Join, on: Vec<Expr> },
+    /// `right` is read whole, into a table by `right_keys`.
+    HashJoin { left: Box<Node>, right: Box<Node>, kind: Join, keys: Vec<(Expr, Expr)>, null_safe: Vec<bool>, on: Vec<Expr> },
+    /// Out: the keys, then the aggregates. `ordered`: the input comes grouped already.
+    Aggregate { input: Box<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, ordered: bool },
+    /// Adds a slot for each function, after the input's.
+    Window { input: Box<Node>, windows: Vec<Window> },
+    Project { input: Box<Node>, exprs: Vec<Expr> },
+    /// Rows that differ in their first `columns` slots.
+    Distinct { input: Box<Node>, columns: usize },
+    Sort { input: Box<Node>, by: Vec<Order>, top: Option<Limit> },
+    Limit { input: Box<Node>, limit: Limit },
+    /// Its arms are blocks beside this one, not inside it: they see the same rows around them.
+    Set { first: Arc<Query>, rest: Vec<(SetOp, bool, Arc<Query>)> },
+    /// `WITH RECURSIVE`: `step` reads what the round before gave through [`Op::Working`].
+    Recursive { base: Arc<Query>, step: Arc<Query>, distinct: bool, id: usize },
+    Working { slots: Range<usize>, id: usize },
+}
+
+/// Which rows of a pair a join keeps besides the matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    Inner,
+    /// The left row with NULLs when nothing matches.
+    Left,
+    /// The left row once, when something matches (EXISTS, IN).
+    Semi,
+    /// The left row, when nothing matches (NOT EXISTS).
+    Anti,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    Except,
+    Intersect,
+}
+
+#[derive(Clone, Debug)]
+pub struct Scan {
+    pub table: Arc<Table>,
+    pub alias: String,
+    /// The slot of the table's first column. Only `columns` are filled; nobody reads the others.
+    pub first_slot: usize,
+    pub columns: Vec<usize>,
+    /// A place in [`Table::indexes`].
+    pub index: usize,
+    pub access: Access,
+    /// The index has every column asked for: no look at the row itself.
+    pub covering: bool,
+    pub reverse: bool,
+    /// What is left to check of the row, before it leaves the scan.
+    pub filter: Vec<Expr>,
+    pub lock: Option<Lock>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Access {
+    Full,
+    /// Whole unique keys, one row each at most.
+    Points(Vec<Vec<Expr>>),
+    /// Ranges in the index's order that don't meet.
+    Ranges(Vec<KeyRange>),
+}
+
+/// Entries whose first parts equal `prefix`, and whose next is within the bounds. A NULL in
+/// `prefix` matches NULL only where `null_safe` says so.
+#[derive(Clone, Debug)]
+pub struct KeyRange {
+    pub prefix: Vec<Expr>,
+    pub null_safe: Vec<bool>,
+    pub low: Bound<Expr>,
+    pub high: Bound<Expr>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lock {
+    pub exclusive: bool,
+    pub wait: Wait,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    Yes,
+    No,
+    Skip,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aggregate {
+    /// `None` is the group's first value: of a column that is the same in all of it.
+    pub func: Option<mysql_parser::ast::AggregateFunc>,
+    pub distinct: bool,
+    /// Empty for `COUNT(*)`.
+    pub args: Vec<Expr>,
+    pub order: Vec<Order>,
+    pub separator: Vec<u8>,
+    pub ty: Type,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Order {
+    pub expr: Expr,
+    pub desc: bool,
+}
+
+/// Bound at the start of the run: a parameter may be either.
+#[derive(Clone, Debug)]
+pub struct Limit {
+    pub offset: Option<Expr>,
+    pub count: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub struct Window {
+    pub partition: Vec<Expr>,
+    pub order: Vec<Order>,
+    pub functions: Vec<WindowFunction>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WindowFunction {
+    pub func: WindowKind,
+    pub frame: Frame,
+    pub ty: Type,
+}
+
+#[derive(Clone, Debug)]
+pub enum WindowKind {
+    Aggregate(Aggregate),
+    Ranking(mysql_parser::ast::WindowFunc, Vec<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Frame {
+    /// By rows; without it, by the value of the one ORDER BY expression.
+    pub rows: bool,
+    pub start: Edge,
+    pub end: Edge,
+}
+
+#[derive(Clone, Debug)]
+pub enum Edge {
+    Unbounded,
+    Current,
+    Preceding(Expr),
+    Following(Expr),
+}
+
+impl Expr {
+    /// The expressions right under this one.
+    pub fn children(&self) -> Vec<&Expr> {
+        use ExprKind::*;
+        match &self.kind {
+            Const(_) | Slot(_) | Outer(..) | Param(_) | UserVar(_) | Scalar(_) | Exists(_) => vec![],
+            AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) => vec![e],
+            And(l) | Or(l) | Call { args: l, .. } => l.iter().collect(),
+            Quantified { left, .. } => left.iter().map(|(e, _)| e).collect(),
+            Compare(_, a, b, _) => vec![a, b],
+            CompareRows(_, pairs) => pairs.iter().flat_map(|(a, b, _)| [a, b]).collect(),
+            In(e, l) => std::iter::once(&**e).chain(l.iter().map(|(e, _)| e)).collect(),
+            Case { whens, otherwise } => whens.iter().flat_map(|(a, b)| [a, b]).chain(otherwise.as_deref()).collect(),
+            Switch { operand, whens, otherwise } => std::iter::once(&**operand)
+                .chain(whens.iter().flat_map(|(a, _, b)| [a, b]))
+                .chain(otherwise.as_deref())
+                .collect(),
+        }
+    }
+
+    /// This expression and everything under it. Its height is the parser's to bound.
+    pub fn any(&self, f: &mut impl FnMut(&Expr) -> bool) -> bool {
+        f(self) || self.children().into_iter().any(|c| c.any(f))
+    }
+
+    /// The slots of the block's own row it reads.
+    pub fn slots(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.any(&mut |e| {
+            if let ExprKind::Slot(n) = e.kind {
+                out.push(n);
+            }
+            false
+        });
+        out
+    }
+}

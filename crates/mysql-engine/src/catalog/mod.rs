@@ -1,0 +1,314 @@
+//! What the database holds, as definitions: schemas, tables, views and their parts.
+//!
+//! Definitions are kept in the store beside the rows, one entry each and by name, so that a woken
+//! database reads those a statement names and no others. Rows find their columns by [`Column::id`],
+//! never by position: adding, dropping and moving a column changes the definition alone.
+
+pub mod store;
+
+use serde::{Deserialize, Serialize};
+
+/// `CREATE DATABASE`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Schema {
+    pub name: String,
+    /// The default collation's id: its character set is the schema's.
+    pub collation: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+/// A base table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Table {
+    /// Never used again. TRUNCATE and a rebuilding ALTER give the table a new one, and the old
+    /// one's rows are dropped as a range.
+    pub id: u32,
+    pub schema: String,
+    pub name: String,
+    /// In the order `SELECT *` has them.
+    pub columns: Vec<Column>,
+    /// The clustered index first: the primary key; without one, the first UNIQUE of NOT NULL columns;
+    /// without that, [`Index::hidden`].
+    pub indexes: Vec<Index>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub foreign_keys: Vec<ForeignKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Check>,
+    pub collation: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    /// Options that change nothing here and that SHOW CREATE TABLE repeats: `ROW_FORMAT=DYNAMIC`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<(String, String)>,
+    /// The next ids. A dropped column's or index's is never given again: old rows still hold it.
+    pub next_column: u32,
+    pub next_index: u32,
+    /// Moves with every change of the definition: a prepared plan made for another is made again.
+    pub version: u64,
+    pub created_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Column {
+    pub id: u32,
+    pub name: String,
+    pub ty: StoredType,
+    pub nullable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<DefaultValue>,
+    /// `ON UPDATE CURRENT_TIMESTAMP`, with its digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_update_now: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_increment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated: Option<Generated>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invisible: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    /// What a row written before the column was added has: the value as `row` stores it. `None` is
+    /// NULL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absent: Option<Vec<u8>>,
+}
+
+/// A [`mysql_types::Type`] as the catalog keeps it: names and ids that outlive a release.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredType {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsigned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zerofill: bool,
+    pub length: u32,
+    pub scale: u8,
+    pub collation: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Vec<u8>>,
+    /// The table's own collation was taken: SHOW CREATE TABLE doesn't repeat it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited_collation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultValue {
+    /// `DEFAULT NULL`, written or because the column takes NULL.
+    Null,
+    /// As SHOW CREATE TABLE has it between its quotes, in UTF-8; `literal` is a BIT's or a binary
+    /// string's `b'1'` or `0x41`.
+    Text { text: String, literal: bool },
+    /// `CURRENT_TIMESTAMP(n)`
+    Now(u8),
+    /// `DEFAULT (expr)`, as the server prints it.
+    Expr(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Generated {
+    /// As the server prints it.
+    pub expr: String,
+    pub stored: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Index {
+    pub id: u32,
+    pub name: String,
+    pub kind: IndexKind,
+    pub parts: Vec<IndexPart>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invisible: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    /// `USING BTREE`, when it was written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub using_written: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexKind {
+    Primary,
+    Unique,
+    Plain,
+    /// A table with no key of its own: rows are kept by a number nobody sees.
+    Hidden,
+    FullText,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IndexPart {
+    /// A functional part is a hidden generated column.
+    pub column: u32,
+    /// Characters of a string, bytes of a binary one: `KEY (a(10))`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desc: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForeignKey {
+    pub name: String,
+    pub columns: Vec<u32>,
+    pub parent_schema: String,
+    pub parent_table: String,
+    /// By name: the parent may be made later (`foreign_key_checks = 0`).
+    pub parent_columns: Vec<String>,
+    pub on_delete: Action,
+    pub on_update: Action,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// Nothing written: refuses as RESTRICT does.
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: String,
+    /// As the server prints it.
+    pub expr: String,
+    pub enforced: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct View {
+    pub schema: String,
+    pub name: String,
+    /// As SHOW CREATE VIEW prints it: every name in full.
+    pub query: String,
+    pub columns: Vec<String>,
+    /// `UNDEFINED`, `MERGE`, `TEMPTABLE`
+    pub algorithm: String,
+    /// `user@host`
+    pub definer: String,
+    pub invoker: bool,
+    /// `CASCADED` or `LOCAL`.
+    pub check_option: Option<String>,
+    pub version: u64,
+}
+
+/// What a name in FROM means. Tables and views share their names.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    Table(Table),
+    View(View),
+}
+
+impl Index {
+    /// No two rows have the same whole key, unless there's a NULL in it.
+    pub fn is_unique(&self) -> bool {
+        matches!(self.kind, IndexKind::Primary | IndexKind::Unique | IndexKind::Hidden)
+    }
+}
+
+impl Table {
+    pub fn clustered(&self) -> &Index {
+        &self.indexes[0]
+    }
+
+    /// Column names are the same whatever their case.
+    pub fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.iter().find(|c| same_name(&c.name, name))
+    }
+
+    pub fn column_by_id(&self, id: u32) -> Option<&Column> {
+        self.columns.iter().find(|c| c.id == id)
+    }
+
+    pub fn index(&self, name: &str) -> Option<&Index> {
+        self.indexes.iter().find(|i| i.kind != IndexKind::Hidden && same_name(&i.name, name))
+    }
+
+    pub fn auto_increment(&self) -> Option<&Column> {
+        self.columns.iter().find(|c| c.auto_increment)
+    }
+
+    /// The columns of the clustered key that `index` doesn't have itself: its entries end with
+    /// them, and so an entry finds its row, and answers for those columns too.
+    pub fn key_suffix<'a>(&'a self, index: &'a Index) -> impl Iterator<Item = &'a IndexPart> {
+        self.clustered().parts.iter().filter(|p| !index.parts.iter().any(|q| q.column == p.column && q.prefix.is_none()))
+    }
+
+    /// The name the server gives an index without one: its first column's, then `_2`, `_3`….
+    pub fn free_index_name(&self, first_column: &str) -> String {
+        let taken = |n: &str| same_name(n, "PRIMARY") || self.index(n).is_some();
+        if !taken(first_column) {
+            return first_column.to_string();
+        }
+        (2..).map(|n| format!("{first_column}_{n}")).find(|n| !taken(n)).unwrap()
+    }
+}
+
+/// Names of columns, indexes and constraints compare without case. Those of schemas and tables
+/// compare byte by byte: `lower_case_table_names` is 0, as on every Linux server.
+pub fn same_name(a: &str, b: &str) -> bool {
+    a == b || a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Where things are in the store. All numbers are big-endian, so that keys sort as they do.
+pub mod keys {
+    const SCHEMA: u8 = 1;
+    const RELATION: u8 = 2;
+    const COUNTER: u8 = 3;
+    const STATS: u8 = 4;
+    const ROWS: u8 = 16;
+
+    pub fn schema(name: &str) -> Vec<u8> {
+        [&[SCHEMA], name.as_bytes()].concat()
+    }
+
+    pub fn schemas() -> Vec<u8> {
+        vec![SCHEMA]
+    }
+
+    /// A name has no NUL (the parser refuses it), so a schema's relations are one range.
+    pub fn relation(schema: &str, name: &str) -> Vec<u8> {
+        [&[RELATION], schema.as_bytes(), &[0], name.as_bytes()].concat()
+    }
+
+    pub fn relations(schema: &str) -> Vec<u8> {
+        [&[RELATION], schema.as_bytes(), &[0]].concat()
+    }
+
+    /// The next table id.
+    pub fn next_table() -> Vec<u8> {
+        vec![COUNTER, 0]
+    }
+
+    pub fn stats(table: u32) -> Vec<u8> {
+        [&[STATS][..], &table.to_be_bytes()].concat()
+    }
+
+    pub fn index(table: u32, index: u32) -> Vec<u8> {
+        [&[ROWS][..], &table.to_be_bytes(), &index.to_be_bytes()].concat()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_schemas_relations_are_one_range_of_keys() {
+        let all = kv_store::Span::prefix(keys::relations("app"));
+        let inside = |k: Vec<u8>| k >= all.start && k < all.end;
+        assert!(inside(keys::relation("app", "users")) && inside(keys::relation("app", "é")));
+        assert!(!inside(keys::relation("app2", "users")) && !inside(keys::relation("ap", "users")));
+    }
+
+    #[test]
+    fn names_differ_by_case_only_where_the_server_says_so() {
+        assert!(same_name("Straße", "STRAßE") && same_name("ID", "id") && !same_name("id", "id2"));
+    }
+}

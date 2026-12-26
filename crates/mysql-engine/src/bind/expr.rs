@@ -1,0 +1,425 @@
+//! Expressions.
+
+use super::*;
+use crate::plan::{self, Compare, Order};
+use crate::{typing, walk};
+use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
+use mysql_types::func::Volatility;
+use mysql_types::{Collation, Decimal, Kind, Value};
+
+impl Binder<'_> {
+    pub(super) fn exprs(&mut self, list: &[ast::Expr]) -> Bound<Vec<Expr>> {
+        list.iter().map(|e| self.expr(e)).collect()
+    }
+
+    /// A value: one column. A row is only good for comparisons.
+    pub(super) fn expr(&mut self, e: &ast::Expr) -> Bound<Expr> {
+        use ast::ExprKind as A;
+        if let Some(key) = self.group_key(e)? {
+            return Ok(key);
+        }
+        Ok(match &e.kind {
+            A::Literal(l) => self.literal(l)?,
+            A::Param(n) => {
+                let n = *n as usize;
+                let ty = self.params.get(n).cloned().unwrap_or_else(|| Type::varchar(0, self.types.env.collation));
+                typing::of(ExprKind::Param(n), ty, true)
+            }
+            A::Column(name) => self.column(name)?,
+            A::UserVar(name) => {
+                self.varying += 1;
+                let name = name.name.to_lowercase();
+                let ty = self.settings.user_vars.get(&name).map_or(Type::string(Kind::LongText, u32::MAX, Collation::BINARY), |(_, t)| t.clone());
+                typing::of(ExprKind::UserVar(name), ty, true)
+            }
+            A::AssignUserVar { name, value } => {
+                let v = self.expr(value)?;
+                self.varying += 1;
+                Expr { ty: v.ty.clone(), nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
+            }
+            A::SystemVar { scope, base, name } => {
+                let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
+                let (value, ty) = (self.settings.system)(*scope, &full)?;
+                typing::constant(value, ty)
+            }
+
+            A::And(list) => logic(ExprKind::And, self.exprs(list)?),
+            A::Or(list) => logic(ExprKind::Or, self.exprs(list)?),
+            A::Not(a) => self.not(a)?,
+            A::Unary { op: UnaryOp::Neg, expr } => match &expr.kind {
+                // The one integer whose positive half doesn't fit.
+                A::Literal(Literal::Int(n)) if *n == 1 << 63 => typing::constant(Value::Int(i64::MIN), typing::int_type(20)),
+                A::Literal(Literal::Int(n)) if *n < 1 << 63 => typing::constant(Value::Int(-(*n as i64)), typing::int_type(digits(*n) + 1)),
+                _ => {
+                    let a = self.expr(expr)?;
+                    self.types.call("neg", vec![a])?
+                }
+            },
+            A::Unary { op: UnaryOp::BitNot, expr } => {
+                let a = self.expr(expr)?;
+                self.types.call("~", vec![a])?
+            }
+            A::Binary { op, left, right } => match comparison(*op) {
+                Some(op) => self.compare(op, left, right)?,
+                None => {
+                    let (a, b) = (self.expr(left)?, self.expr(right)?);
+                    self.types.call(operator(*op), vec![a, b])?
+                }
+            },
+            A::Quantified { op, all, left, query } => {
+                let op = comparison(*op).ok_or_else(|| Error::unsupported("this operator before ANY or ALL"))?;
+                self.quantified(op, *all, left, query)?
+            }
+            A::InQuery { expr, query, not } => {
+                let found = self.quantified(Compare::Eq, false, expr, query)?;
+                negate(found, *not)
+            }
+            A::IsNull { expr, not } => {
+                let a = self.expr(expr)?;
+                negate(sure(ExprKind::IsNull(Box::new(a))), *not)
+            }
+            A::IsTruth { expr, value, not } => {
+                let a = Box::new(self.expr(expr)?);
+                negate(sure(match value {
+                    Some(true) => ExprKind::IsTrue(a),
+                    Some(false) => ExprKind::IsFalse(a),
+                    None => ExprKind::IsNull(a),
+                }), *not)
+            }
+            // `a BETWEEN b AND c` is both comparisons, each by its own two types.
+            A::Between { expr, low, high, not } => {
+                let (a, l, h) = (self.expr(expr)?, self.expr(low)?, self.expr(high)?);
+                let (l, h) = (self.types.compare(Compare::Ge, a.clone(), l)?, self.types.compare(Compare::Le, a, h)?);
+                negate(logic(ExprKind::And, vec![l, h]), *not)
+            }
+            A::InList { expr, list, not } => {
+                let found = if let A::Row(_) = expr.kind {
+                    let pairs = list.iter().map(|r| self.compare(Compare::Eq, expr, r)).collect::<Bound<Vec<_>>>()?;
+                    if pairs.len() == 1 { pairs.into_iter().next().unwrap() } else { logic(ExprKind::Or, pairs) }
+                } else {
+                    let (a, list) = (self.expr(expr)?, self.exprs(list)?);
+                    self.types.in_list(a, list)?
+                };
+                negate(found, *not)
+            }
+            A::Like { expr, pattern, escape, not } => {
+                let mut args = vec![self.expr(expr)?, self.expr(pattern)?];
+                if let Some(e) = escape {
+                    args.push(self.expr(e)?);
+                }
+                negate(self.types.call("like", args)?, *not)
+            }
+            A::MemberOf { value, array } => {
+                let args = vec![self.expr(value)?, self.expr(array)?];
+                self.types.call("member of", args)?
+            }
+            A::Row(_) => return Err(one_column().into()),
+            A::Subquery(q) => {
+                let (n, columns) = self.subquery(q)?;
+                if columns.len() != 1 {
+                    return Err(one_column().into());
+                }
+                typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true)
+            }
+            A::Exists(q) => {
+                let (n, _) = self.subquery(q)?;
+                sure(ExprKind::Exists(n))
+            }
+            A::Case { operand, whens, otherwise } => {
+                let operand = operand.as_ref().map(|o| self.expr(o)).transpose()?;
+                let whens = whens.iter().map(|(a, b)| Ok((self.expr(a)?, self.expr(b)?))).collect::<Bound<Vec<_>>>()?;
+                let otherwise = otherwise.as_ref().map(|o| self.expr(o)).transpose()?;
+                self.types.case(operand, whens, otherwise)?
+            }
+
+            A::Cast { array: true, .. } => return Err(Error::unsupported("CAST-ing data to array of values").into()),
+            A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
+            A::Cast { expr, ty, .. } => {
+                let a = self.expr(expr)?;
+                self.types.cast(a, self.types.cast_type(ty)?)?
+            }
+            A::ConvertUsing { expr, charset } => {
+                let a = self.expr(expr)?;
+                let cs = typing::charset(&charset.name)?;
+                self.types.convert(a, Collation::default_of(cs))?
+            }
+            A::Collate { expr, collation } => {
+                let a = self.expr(expr)?;
+                self.types.collate(a, Collation::by_name(&collation.name)?)?
+            }
+
+            A::DateAdd { date, amount, unit, subtract } => {
+                let (d, n) = (self.expr(date)?, self.expr(amount)?);
+                self.types.with_unit(if *subtract { "date_sub" } else { "date_add" }, *unit, vec![d, n])?
+            }
+            A::TimestampDiff { unit, from, to } => {
+                let args = vec![self.expr(from)?, self.expr(to)?];
+                self.types.with_unit("timestampdiff", *unit, args)?
+            }
+            A::Extract { unit, expr } => {
+                let a = self.expr(expr)?;
+                self.types.with_unit("extract", *unit, vec![a])?
+            }
+            A::GetFormat { kind, locale } => {
+                let l = self.expr(locale)?;
+                self.types.call("get_format", vec![self.word(match kind {
+                    ast::FormatKind::Date => "DATE",
+                    ast::FormatKind::Time => "TIME",
+                    ast::FormatKind::DateTime => "DATETIME",
+                }), l])?
+            }
+            A::Trim { side, remove, expr } => {
+                let mut args = vec![self.expr(expr)?];
+                if let Some(r) = remove {
+                    args.push(self.expr(r)?);
+                }
+                self.types.call(match side {
+                    ast::TrimSide::Both => "trim",
+                    ast::TrimSide::Leading => "ltrim",
+                    ast::TrimSide::Trailing => "rtrim",
+                }, args)?
+            }
+            A::Char { args, charset } => {
+                let args = self.exprs(args)?;
+                let made = self.types.call("char", args)?;
+                match charset {
+                    Some(c) => self.types.convert(made, Collation::default_of(typing::charset(&c.name)?))?,
+                    None => made,
+                }
+            }
+            A::WeightString { expr, cast: None } => {
+                let a = self.expr(expr)?;
+                self.types.call("weight_string", vec![a])?
+            }
+            A::WeightString { .. } => return Err(Error::unsupported("WEIGHT_STRING with AS").into()),
+            A::Match { .. } => return Err(Error::unsupported("MATCH ... AGAINST").into()),
+            A::JsonValue(_) => return Err(Error::unsupported("JSON_VALUE").into()),
+            A::Values(_) => return Err(Error::unsupported("VALUES() outside ON DUPLICATE KEY UPDATE").into()),
+            A::Default(_) => return Err(Error::unsupported("DEFAULT() here").into()),
+
+            A::Func { name, args } => self.function(name, args)?,
+            A::Aggregate(a) => self.aggregate(a)?,
+            A::Window(_) => return Err(Error::unsupported("window functions").into()),
+        })
+    }
+
+    /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
+    fn not(&mut self, a: &ast::Expr) -> Bound<Expr> {
+        let a = self.expr(a)?;
+        Ok(negate(a, true))
+    }
+
+    /// In a block's groups: an expression that is a key as a whole. Columns find theirs by slot.
+    fn group_key(&mut self, e: &ast::Expr) -> Bound<Option<Expr>> {
+        let b = self.block();
+        if b.phase != Phase::Group || b.keys.iter().all(|k| matches!(k.kind, ExprKind::Slot(_))) {
+            return Ok(None);
+        }
+        if matches!(e.kind, ast::ExprKind::Column(_) | ast::ExprKind::Literal(_)) || !walk::is_plain(e) {
+            return Ok(None);
+        }
+        let clause = b.clause;
+        // A name of an enclosing block, or none: it isn't a key then, and is an error soon enough.
+        let input = match self.during(clause, Phase::Input, |s| s.expr(e)) {
+            Ok(input) => input,
+            Err(Fail::Error(_)) => return Ok(None),
+            Err(missing) => return Err(missing),
+        };
+        let at = self.block().keys.iter().position(|k| *k == input);
+        Ok(at.map(|n| Expr { kind: ExprKind::Slot(n), ..input }))
+    }
+
+    pub(super) fn literal(&self, l: &Literal) -> Bound<Expr> {
+        let text = |v: &[u8], c: Collation| {
+            typing::constant(Value::bytes(v.to_vec()), Type::varchar(c.charset().chars(v) as u32, c))
+        };
+        let of = |c: &Option<Ident>, none: Collation| -> Bound<Collation> {
+            Ok(match c {
+                Some(c) => Collation::default_of(typing::charset(&c.name)?),
+                None => none,
+            })
+        };
+        Ok(match l {
+            Literal::Null => typing::constant(Value::Null, Type::new(Kind::Null)),
+            Literal::Bool(b) => typing::constant(Value::bool(*b), typing::int_type(1)),
+            Literal::Int(n) => match i64::try_from(*n) {
+                Ok(i) => typing::constant(Value::Int(i), typing::int_type(digits(*n))),
+                Err(_) => typing::constant(Value::UInt(*n), Type::int(Kind::BigInt, true)),
+            },
+            Literal::Decimal(s) => {
+                let (d, _) = Decimal::parse(s.as_bytes()).ok_or_else(|| Error::new(1367, format!("Illegal DECIMAL '{s}' value found during parsing")))?;
+                let scale = d.scale();
+                let ty = Type::decimal((d.int_digits() + scale as u32).max(1), scale);
+                typing::constant(Value::Decimal(d), ty)
+            }
+            Literal::Float(s) => {
+                let v = s.parse().map_err(|_| Error::new(1367, format!("Illegal double '{s}' value found during parsing")))?;
+                typing::constant(Value::Real(v), Type::double())
+            }
+            Literal::String { value, charset } => {
+                let c = of(charset, self.types.env.collation)?;
+                if !c.charset().is_valid(value) {
+                    let hex: String = value.iter().take(6).map(|b| format!("{b:02X}")).collect();
+                    return Err(Error::new(1300, format!("Invalid {} character string: '{hex}'", c.charset().name())).into());
+                }
+                text(value, c)
+            }
+            Literal::Hex { value, charset } | Literal::Bit { value, charset, .. } => text(value, of(charset, Collation::BINARY)?),
+            Literal::Temporal { kind, value } => self.types.temporal(*kind, value)?,
+        })
+    }
+
+    fn word(&self, w: &str) -> Expr {
+        typing::constant(Value::str(w), Type::varchar(w.len() as u32, Collation::DEFAULT))
+    }
+
+    /// `a op b`, where both may be rows.
+    fn compare(&mut self, op: Compare, a: &ast::Expr, b: &ast::Expr) -> Bound<Expr> {
+        use ast::ExprKind as A;
+        match (&a.kind, &b.kind) {
+            (A::Row(l), A::Row(r)) => {
+                if l.len() != r.len() {
+                    return Err(Error::new(1241, format!("Operand should contain {} column(s)", l.len())).into());
+                }
+                let pairs = l.iter().zip(r).map(|(x, y)| Ok((self.expr(x)?, self.expr(y)?))).collect::<Bound<Vec<_>>>()?;
+                Ok(self.types.compare_rows(op, pairs)?)
+            }
+            // A row beside a subquery of one row: `= ANY` says the same but for two rows (1242).
+            (A::Row(l), _) | (_, A::Row(l)) if !matches!((&a.kind, &b.kind), (A::Subquery(_), _) | (_, A::Subquery(_))) => {
+                Err(Error::new(1241, format!("Operand should contain {} column(s)", l.len())).into())
+            }
+            (A::Row(_), _) | (_, A::Row(_)) => Err(Error::unsupported("a row compared with a subquery").into()),
+            _ => {
+                let (a, b) = (self.expr(a)?, self.expr(b)?);
+                Ok(self.types.compare(op, a, b)?)
+            }
+        }
+    }
+
+    fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query) -> Bound<Expr> {
+        let left = match &left.kind {
+            ast::ExprKind::Row(l) => self.exprs(l)?,
+            _ => vec![self.expr(left)?],
+        };
+        let (query, columns) = self.subquery(query)?;
+        if columns.len() != left.len() {
+            return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
+        }
+        let right: Vec<Expr> = columns.iter().enumerate().map(|(n, c)| typing::column(n, c.ty.clone(), c.nullable)).collect();
+        Ok(self.types.quantified(op, all, left, &right, query)?)
+    }
+
+    /// Bind a query inside this block's expression: its place, and what it answers.
+    fn subquery(&mut self, q: &ast::Query) -> Bound<(usize, Vec<plan::Output>)> {
+        let before = self.varying;
+        let (query, reads) = self.nested(q)?;
+        let columns = query.columns.clone();
+        let me = self.blocks.len() - 1;
+        let once = !reads.contains(&me) && self.varying == before;
+        let b = self.block();
+        b.reads.extend(reads.into_iter().filter(|r| *r < me));
+        b.subqueries.push(Subquery { query: Arc::new(query), once });
+        Ok((b.subqueries.len() - 1, columns))
+    }
+
+    fn function(&mut self, name: &ast::ObjectName, args: &[ast::Expr]) -> Bound<Expr> {
+        let args = self.exprs(args)?;
+        if name.schema.is_none() {
+            if let Some(found) = self.types.builtin(&name.name.name, args)? {
+                if let ExprKind::Call { function, .. } = &found.kind {
+                    self.varying += (function.0.volatility() == Volatility::Volatile) as usize;
+                }
+                return Ok(found);
+            }
+        }
+        let n = self.name(name)?;
+        Err(Error::new(1305, format!("FUNCTION {}.{} does not exist", n.schema, n.name)).into())
+    }
+
+    fn aggregate(&mut self, a: &ast::Aggregate) -> Bound<Expr> {
+        if a.over.is_some() {
+            return Err(Error::unsupported("window functions").into());
+        }
+        // Under another aggregate, in WHERE, ON or GROUP BY there are no groups yet.
+        if self.block().phase != Phase::Group {
+            return Err(Error::new(1111, "Invalid use of group function").into());
+        }
+        let clause = self.block().clause;
+        let (args, order) = self.during(clause, Phase::Input, |s| {
+            let args = s.exprs(&a.args)?;
+            let order = a.order_by.iter().map(|o| Ok(Order { expr: s.expr(&o.expr)?, desc: o.desc })).collect::<Bound<Vec<_>>>()?;
+            Ok((args, order))
+        })?;
+        // `(SELECT SUM(outer.a))` sums the outer query's rows, not this one's.
+        let reads = |f: fn(&ExprKind) -> bool| args.iter().any(|a| a.any(&mut |e| f(&e.kind)));
+        if reads(|k| matches!(k, ExprKind::Outer(..))) && !reads(|k| matches!(k, ExprKind::Slot(_))) {
+            return Err(Error::unsupported("an aggregate function of an outer query's columns alone").into());
+        }
+        let ty = self.types.aggregate(a.func, &args)?;
+        let nullable = !matches!(a.func, AggregateFunc::Count | AggregateFunc::BitAnd | AggregateFunc::BitOr | AggregateFunc::BitXor);
+        let separator = a.separator.clone().unwrap_or_else(|| b",".to_vec());
+        // Twice the same value changes nothing in these.
+        let distinct = a.distinct && !matches!(a.func, AggregateFunc::Min | AggregateFunc::Max);
+        let made = plan::Aggregate { func: Some(a.func), distinct, args, order, separator, ty: ty.clone() };
+        let b = self.block();
+        let n = b.keys.len() + b.aggregate(made);
+        Ok(typing::column(n, ty, nullable))
+    }
+}
+
+fn comparison(op: BinaryOp) -> Option<Compare> {
+    Some(match op {
+        BinaryOp::Eq => Compare::Eq,
+        BinaryOp::NullSafeEq => Compare::NullSafeEq,
+        BinaryOp::Ne => Compare::Ne,
+        BinaryOp::Lt => Compare::Lt,
+        BinaryOp::Le => Compare::Le,
+        BinaryOp::Gt => Compare::Gt,
+        BinaryOp::Ge => Compare::Ge,
+        _ => return None,
+    })
+}
+
+fn operator(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Xor => "xor",
+        BinaryOp::BitOr => "|",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::BitXor => "^",
+        BinaryOp::Shl => "<<",
+        BinaryOp::Shr => ">>",
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::IntDiv => "div",
+        BinaryOp::Mod => "%",
+        _ => unreachable!("comparisons are bound by themselves"),
+    }
+}
+
+fn logic(kind: impl FnOnce(Vec<Expr>) -> ExprKind, list: Vec<Expr>) -> Expr {
+    let nullable = list.iter().any(|e| e.nullable);
+    typing::truth(kind(list), nullable)
+}
+
+/// A truth that is never NULL.
+fn sure(kind: ExprKind) -> Expr {
+    typing::truth(kind, false)
+}
+
+fn negate(e: Expr, not: bool) -> Expr {
+    if !not {
+        return e;
+    }
+    let nullable = e.nullable;
+    typing::truth(ExprKind::Not(Box::new(e)), nullable)
+}
+
+fn digits(n: u64) -> u32 {
+    n.checked_ilog10().unwrap_or(0) + 1
+}
+
+fn one_column() -> Error {
+    Error::new(1241, "Operand should contain 1 column(s)")
+}

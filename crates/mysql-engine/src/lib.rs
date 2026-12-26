@@ -11,8 +11,17 @@
 //! connection. Behaviour comes from the reference manual and from asking a real 8.4.13 server.
 
 mod api;
+mod bind;
+mod catalog;
 mod engine;
+mod error;
+mod exec;
+mod names;
+mod plan;
+mod planner;
 mod session;
+mod typing;
+mod walk;
 
 pub use api::{
     Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status,

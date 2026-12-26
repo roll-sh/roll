@@ -1,0 +1,308 @@
+//! From the syntax tree to a plan's expressions: every name found, every node typed.
+//!
+//! Binding is synchronous. A table it hasn't got is [`Fail::Missing`]: the caller locks and reads
+//! it, and binds again (a statement's next run finds them all).
+//!
+//! **Phases.** In a block that groups, names mean two things: under an aggregate and in WHERE the
+//! rows that come in ([`Phase::Input`]), elsewhere the groups that go out ([`Phase::Group`]): the
+//! keys, then the aggregates, in the order they were met.
+
+mod expr;
+mod query;
+
+use crate::catalog::{Relation, same_name};
+use crate::names::Name;
+use crate::plan::{Aggregate, Expr, ExprKind, Output, Query, Source, Subquery};
+use crate::typing::{self, Typing};
+use mysql_parser::ast::{self, Ident};
+use mysql_types::{Env, Error, Type, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+pub enum Fail {
+    /// Relations to load, all that were met so far.
+    Missing(Vec<Name>),
+    Error(Error),
+}
+
+impl From<Error> for Fail {
+    fn from(e: Error) -> Fail {
+        Fail::Error(e)
+    }
+}
+
+pub type Bound<T> = Result<T, Fail>;
+
+/// What of the session changes what a statement means.
+#[derive(Clone, Copy)]
+pub struct Settings<'a> {
+    pub env: &'a Env,
+    pub database: Option<&'a str>,
+    pub only_full_group_by: bool,
+    pub user_vars: &'a HashMap<String, (Value, Type)>,
+    /// A system variable's value now: 1193 for a name that is none.
+    pub system: &'a (dyn Fn(Option<ast::Scope>, &str) -> Result<(Value, Type), Error> + Sync),
+}
+
+/// The relations read so far. `None`: there is none of that name.
+pub type Relations = HashMap<Name, Option<Arc<Relation>>>;
+
+pub struct Binder<'a> {
+    settings: Settings<'a>,
+    types: Typing<'a>,
+    pub relations: &'a Relations,
+    /// The types a prepared statement's parameters were bound with, or are guessed to have.
+    pub params: &'a [Type],
+    /// The blocks around what is being bound, the outermost first.
+    blocks: Vec<Block>,
+    /// Common table expressions in sight, the nearest last.
+    ctes: Vec<Cte>,
+    missing: Vec<Name>,
+    /// How many views deep.
+    views: u32,
+    /// Things met so far that may differ at every evaluation (`RAND()`, `@a := 1`).
+    varying: usize,
+}
+
+struct Cte {
+    name: String,
+    what: CteIs,
+}
+
+#[derive(Clone)]
+enum CteIs {
+    Query(Arc<Query>),
+    /// Inside a recursive one: the rows of the round before.
+    Working(usize, Arc<Vec<Output>>),
+}
+
+/// One SELECT while it's bound.
+#[derive(Default)]
+struct Block {
+    tables: Vec<Table>,
+    /// Slots of an input row.
+    width: usize,
+    /// Slots something reads: a scan fills no others.
+    used: BTreeSet<usize>,
+    phase: Phase,
+    /// The clause names are looked up for, as the server's errors call it.
+    clause: &'static str,
+    keys: Vec<Expr>,
+    aggregates: Vec<Aggregate>,
+    subqueries: Vec<Subquery>,
+    /// The select list, for names in GROUP BY, HAVING and ORDER BY: alias, and what it stands for.
+    aliases: Vec<(String, ast::Expr)>,
+    /// Blocks further out that something in this one reads.
+    reads: BTreeSet<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Input,
+    Group,
+}
+
+/// A table in FROM.
+struct Table {
+    schema: Option<String>,
+    alias: String,
+    columns: Vec<Column>,
+    first_slot: usize,
+    /// It is the side of an outer join that may be missing: all its columns can be NULL.
+    optional: bool,
+}
+
+#[derive(Clone)]
+struct Column {
+    name: String,
+    ty: Type,
+    nullable: bool,
+    source: Option<Source>,
+    /// Not in `*`: an invisible column.
+    hidden: bool,
+    /// USING made it one with another table's: the name alone doesn't mean this one.
+    joined: bool,
+}
+
+impl<'a> Binder<'a> {
+    pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [Type]) -> Binder<'a> {
+        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, varying: 0 }
+    }
+
+    fn block(&mut self) -> &mut Block {
+        self.blocks.last_mut().expect("an expression is bound in a block")
+    }
+
+    /// The database a name is in: its own, or the session's.
+    fn name(&self, name: &ast::ObjectName) -> Bound<Name> {
+        let schema = match (&name.schema, self.settings.database) {
+            (Some(s), _) => s.name.clone(),
+            (None, Some(d)) => d.to_string(),
+            (None, None) => return Err(Error::new(1046, "No database selected").into()),
+        };
+        Ok(Name { schema, name: name.name.name.clone() })
+    }
+
+    /// `f` with names looked up as `clause` and `phase` say.
+    fn during<T>(&mut self, clause: &'static str, phase: Phase, f: impl FnOnce(&mut Self) -> Bound<T>) -> Bound<T> {
+        let b = self.block();
+        let before = (b.clause, b.phase);
+        (b.clause, b.phase) = (clause, phase);
+        let out = f(self);
+        let b = self.block();
+        (b.clause, b.phase) = before;
+        out
+    }
+
+    /// The slot of a column, looked for from the innermost block out.
+    fn column(&mut self, name: &ast::ColumnName) -> Bound<Expr> {
+        let clause = self.block().clause;
+        for at in (0..self.blocks.len()).rev() {
+            let own = at + 1 == self.blocks.len();
+            if own && matches!(clause, "having clause" | "order clause") {
+                if let Some(found) = self.listed(name, clause)? {
+                    return Ok(found);
+                }
+                if clause == "having clause" {
+                    continue;
+                }
+            }
+            let Some((table, column)) = find(&self.blocks[at], name, clause)? else { continue };
+            let t = &self.blocks[at].tables[table];
+            let c = &t.columns[column];
+            let (slot, ty, nullable) = (t.first_slot + column, c.ty.clone(), c.nullable || t.optional);
+            let up = self.blocks.len() - 1 - at;
+            for inner in &mut self.blocks[at + 1..] {
+                inner.reads.insert(at);
+            }
+            let b = &mut self.blocks[at];
+            b.used.insert(slot);
+            let input = typing::column(slot, ty, nullable);
+            let found = if b.phase == Phase::Group { b.of_group(input, self.settings.only_full_group_by, name)? } else { input };
+            return Ok(match (up, found.kind) {
+                (0, kind) => Expr { kind, ..found },
+                (up, ExprKind::Slot(n)) => Expr { kind: ExprKind::Outer(up, n), ..found },
+                _ => unreachable!("a column is a slot"),
+            });
+        }
+        Err(unknown_column(name, clause).into())
+    }
+}
+
+impl Binder<'_> {
+    /// HAVING and ORDER BY look in the select list first, by alias. HAVING takes nothing but that and
+    /// the keys of GROUP BY.
+    fn listed(&mut self, name: &ast::ColumnName, clause: &'static str) -> Bound<Option<Expr>> {
+        let b = self.blocks.last().unwrap();
+        let place = find(b, name, clause)?;
+        let slot = |(t, c): (usize, usize)| b.tables[t].first_slot + c;
+        let is_key = place.is_some_and(|p| b.keys.iter().any(|k| k.kind == ExprKind::Slot(slot(p))));
+        if clause == "having clause" && is_key {
+            return self.during("field list", self.blocks.last().unwrap().phase, |s| s.column(name)).map(Some);
+        }
+        let item = b.aliases.iter().find(|(alias, item)| {
+            name.table.is_none() && same_name(alias, &name.name.name)
+                || matches!(&item.kind, ast::ExprKind::Column(c) if place.is_some() && find(b, c, clause).ok() == Some(place))
+        });
+        let Some(item) = item.map(|(_, e)| e.clone()) else { return Ok(None) };
+        let phase = b.phase;
+        self.during("field list", phase, |s| s.expr(&item)).map(Some)
+    }
+}
+
+impl Block {
+    /// An input expression as the groups have it: a key, or the group's first value.
+    fn of_group(&mut self, input: Expr, strict: bool, name: &ast::ColumnName) -> Result<Expr, Error> {
+        if let Some(n) = self.keys.iter().position(|k| k.kind == input.kind) {
+            return Ok(Expr { kind: ExprKind::Slot(n), ..input });
+        }
+        if strict && !self.depends_on_keys(&input) {
+            return Err(self.not_grouped(&input, name));
+        }
+        let (ty, nullable, strength) = (input.ty.clone(), input.nullable || self.keys.is_empty(), input.strength);
+        let first = Aggregate { func: None, distinct: false, args: vec![input], order: vec![], separator: vec![], ty: ty.clone() };
+        Ok(Expr { kind: ExprKind::Slot(self.keys.len() + self.aggregate(first)), ty, nullable, strength })
+    }
+
+    /// The place of an aggregate: equal ones are computed once.
+    fn aggregate(&mut self, a: Aggregate) -> usize {
+        self.aggregates.iter().position(|b| *b == a).unwrap_or_else(|| {
+            self.aggregates.push(a);
+            self.aggregates.len() - 1
+        })
+    }
+
+    /// The table a slot is of.
+    fn table_of(&self, slot: usize) -> &Table {
+        self.tables.iter().rfind(|t| t.first_slot <= slot).expect("a slot is a table's")
+    }
+
+    /// The groups' keys decide the column: they have a whole unique key, without NULLs, of its table.
+    fn depends_on_keys(&self, e: &Expr) -> bool {
+        let ExprKind::Slot(slot) = e.kind else { return false };
+        let t = self.table_of(slot);
+        let Some(source) = t.columns[slot - t.first_slot].source.as_ref() else { return false };
+        let table = &source.table;
+        table.indexes.iter().any(|i| {
+            i.is_unique() && i.parts.iter().all(|p| {
+                let Some(at) = table.columns.iter().position(|c| c.id == p.column) else { return false };
+                p.prefix.is_none() && !table.columns[at].nullable
+                    && self.keys.iter().any(|k| k.kind == ExprKind::Slot(t.first_slot + at))
+            })
+        })
+    }
+
+    fn not_grouped(&self, e: &Expr, name: &ast::ColumnName) -> Error {
+        let column = match e.kind {
+            ExprKind::Slot(slot) => {
+                let t = self.table_of(slot);
+                let schema = t.schema.as_ref().map_or(String::new(), |s| format!("{s}."));
+                format!("{schema}{}.{}", t.alias, t.columns[slot - t.first_slot].name)
+            }
+            _ => written(name),
+        };
+        if self.keys.is_empty() {
+            return Error::new(1140, format!("In aggregated query without GROUP BY, expression {} contains nonaggregated column '{column}'; this is incompatible with sql_mode=only_full_group_by", NTH));
+        }
+        Error::new(1055, format!("Expression {} is not in GROUP BY clause and contains nonaggregated column '{column}' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by", NTH))
+    }
+}
+
+/// Where a message names the select item: the binder of the list puts it in.
+const NTH: &str = "{nth}";
+
+/// The table and the column of a name in one block.
+fn find(b: &Block, name: &ast::ColumnName, clause: &str) -> Result<Option<(usize, usize)>, Error> {
+    let mut found = None;
+    for (i, t) in b.tables.iter().enumerate() {
+        let its = match (&name.table, &name.schema) {
+            (Some(n), None) => n.name == t.alias,
+            (Some(n), Some(s)) => n.name == t.alias && t.schema.as_ref() == Some(&s.name),
+            _ => true,
+        };
+        if !its {
+            continue;
+        }
+        for (j, c) in t.columns.iter().enumerate() {
+            if !same_name(&c.name, &name.name.name) || c.joined && name.table.is_none() {
+                continue;
+            }
+            if found.is_some() {
+                return Err(Error::new(1052, format!("Column '{}' in {clause} is ambiguous", written(name))));
+            }
+            found = Some((i, j));
+        }
+    }
+    Ok(found)
+}
+
+fn written(name: &ast::ColumnName) -> String {
+    let part = |i: &Option<Ident>| i.as_ref().map_or(String::new(), |i| format!("{}.", i.name));
+    format!("{}{}{}", part(&name.schema), part(&name.table), name.name.name)
+}
+
+/// The server puts quotes round the clause here, and none in 1052.
+fn unknown_column(name: &ast::ColumnName, clause: &str) -> Error {
+    Error::new(1054, format!("Unknown column '{}' in '{clause}'", written(name)))
+}

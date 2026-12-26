@@ -6157,7 +6157,6 @@ dependencies = [
  "mysql-types",
  "serde",
  "serde_json",
- "tenant-log",
  "tokio",
 ]
 

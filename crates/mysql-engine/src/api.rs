@@ -256,7 +256,7 @@ impl Killer {
     }
 }
 
-pub(crate) fn interrupted() -> Error {
+fn interrupted() -> Error {
     Error::new(1317, "Query execution was interrupted")
 }
 
