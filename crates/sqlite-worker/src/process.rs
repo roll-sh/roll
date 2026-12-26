@@ -75,6 +75,8 @@ struct Kept {
     last: Weak<Nursery>,
     /// The same, for a while after the last start.
     warm: Option<Arc<Nursery>>,
+    /// Until when, if a timer runs for it.
+    warm_until: Option<Instant>,
     /// How many workers were started.
     started: u64,
 }
@@ -111,16 +113,25 @@ impl Pool {
         };
         if !self.cfg.warm.is_zero() {
             kept.warm = Some(worker.nursery.clone());
-            let (pool, started) = (Arc::downgrade(self), kept.started);
-            let warm = self.cfg.warm;
-            tokio::spawn(async move {
-                tokio::time::sleep(warm).await;
-                let Some(pool) = pool.upgrade() else { return };
-                let mut kept = pool.nursery.lock().await;
-                if kept.started == started {
-                    kept.warm = None;
-                }
-            });
+            let mut until = Instant::now() + self.cfg.warm;
+            // (One timer for all of them, which goes on while there are more.)
+            if kept.warm_until.replace(until).is_none() {
+                let pool = Arc::downgrade(self);
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep_until(until).await;
+                        let Some(pool) = pool.upgrade() else { return };
+                        let mut kept = pool.nursery.lock().await;
+                        match kept.warm_until {
+                            Some(later) if later > until => until = later,
+                            _ => {
+                                (kept.warm, kept.warm_until) = (None, None);
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
         }
         worker.slot = Some(slot);
         Ok(worker)
@@ -200,12 +211,10 @@ impl Worker {
 
     /// End it, now. Nothing it says counts any more.
     pub fn kill(&self) {
-        if !self.dead.swap(true, Ordering::Relaxed) {
-            if control::send(&self.nursery.orders, Order::End { id: self.id }, None).is_err() {
-                // It's gone, or as good as: its workers go with it, this one for certain. (It isn't reaped before it's dropped, so the
-                // number is still its own.)
-                unsafe { libc::kill(self.nursery.pid as libc::pid_t, libc::SIGKILL) };
-            }
+        if !self.dead.swap(true, Ordering::Relaxed) && control::send(&self.nursery.orders, Order::End { id: self.id }, None).is_err() {
+            // The nursery is gone, or as good as: its workers go with it, this one for certain. (It isn't reaped before it's dropped,
+            // so the number is still its own.)
+            unsafe { libc::kill(self.nursery.pid as libc::pid_t, libc::SIGKILL) };
         }
     }
 

@@ -242,7 +242,7 @@ async fn a_large_import_is_there() {
     to.put(file.chunks(PAGE).enumerate().map(|(i, p)| (i as u32 + 1, p.to_vec().into())).collect()).await.unwrap();
     // (So many more pages that the last layer is written by now, and only merges are left to wait for.)
     let mut count = file.len() / PAGE;
-    while count % 4 != 0 {
+    while !count.is_multiple_of(4) {
         count += 1;
         to.put(vec![(count as u32, vec![0; PAGE].into())]).await.unwrap();
     }

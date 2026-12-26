@@ -40,7 +40,7 @@ pub struct Stored {
 }
 
 impl Stored {
-    fn put(&mut self, id: i32, sql: Sql, memory: &Arc<Budget>, who: &Who) -> Result<(), Failure> {
+    pub fn put(&mut self, id: i32, sql: Sql, memory: &Arc<Budget>, who: &Who) -> Result<(), Failure> {
         if self.all.contains_key(&id) {
             return Err(Failure::new("SQL_EXISTS", format!("SQL is stored as {id} already")));
         }

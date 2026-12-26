@@ -258,7 +258,8 @@ async fn a_slow_reader_costs_only_itself() {
     let _turn = TURN.lock().await;
     let (_node, at) = start(|c| c.statement_time = Duration::from_secs(1)).await;
     post(at, "/query", "full", json!({ "sql": "CREATE TABLE t(n)" })).await;
-    let sql = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT zeroblob(3000) FROM s";
+    // (Rows so large that a few fill every buffer on the way: the statement does wait for its reader.)
+    let sql = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT zeroblob(3000000) FROM s";
     for leaves in [false, true] {
         let slow = reqwest::Client::new().post(format!("http://{at}/v3/cursor")).bearer_auth("reader").body(json!({ "baton": null, "batch": { "steps": [{ "stmt": { "sql": sql } }] } }).to_string()).send().await.unwrap();
         let mut slow = slow.bytes_stream();

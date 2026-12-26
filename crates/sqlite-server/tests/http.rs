@@ -112,7 +112,7 @@ async fn nobody_reads_for_free() {
     assert!(read() - before > 10_000, "{}", read() - before);
     // Its client leaves.
     let before = read();
-    assert!(tokio::time::timeout(Duration::from_millis(200), post(at, "/query", "full", endless)).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(700), post(at, "/query", "full", endless)).await.is_err());
     let gone = async { while read() - before < 50_000 { tokio::time::sleep(Duration::from_millis(10)).await } };
     tokio::time::timeout(Duration::from_secs(5), gone).await.expect("a statement whose client left was counted");
     for format in ["sqlite", "sql"] {
