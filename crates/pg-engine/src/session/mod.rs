@@ -545,6 +545,8 @@ pub struct Session {
     /// The statement's generic binding failed the last `describe` (an error planning would
     /// raise, which analysis doesn't): a Bind plans it then (`bind_inner`).
     generic_failed: bool,
+    /// How often a prepared statement's binding stayed over a change of the catalog.
+    passed_over: u64,
     /// The plan a portal's Bind made, for the `run_query` of its Execute.
     portal_plan: Option<Arc<BoundQuery>>,
     /// What a chain gave the block's transaction (isolation, read-only, deferrable), set
@@ -740,6 +742,7 @@ impl Session {
             exec_ended_txn: false,
             extended: false,
             generic_failed: false,
+            passed_over: 0,
             portal_plan: None,
             chain_base: None,
             top_aborted: false,
@@ -2149,6 +2152,13 @@ impl Session {
         // (Planning ran PL/pgSQL calls and only objects its plan doesn't depend on changed
         // since, the search path resolving to the same schemas (SearchPathMatcher): PostgreSQL's
         // plan is still valid, its calls don't run again.)
+        if version != UNKEPT
+            && let Some(b) = self.passed_over(p, version, &path, who)
+        {
+            #[cfg(debug_assertions)]
+            self.check_passed_over(p, stmt, params, &b);
+            return Ok(b);
+        }
         let memo = if cursor {
             None
         } else {
@@ -2183,7 +2193,7 @@ impl Session {
         });
         let keep_unplanned = self.infer_params && !cursor;
         let defer_procs = self.defer_procs;
-        let (b, unplanned) = self.with_ctx_path(params, Some(path.clone()), |ctx| {
+        let (bound, named) = crate::catalog::planepoch::naming(|| self.with_ctx_path(params, Some(path.clone()), |ctx| {
             let mut b = Binder::new(ctx, types);
             b.no_params = no_params;
             b.defer_procs = defer_procs;
@@ -2211,7 +2221,8 @@ impl Session {
                 bq.procs.ends |= waited.end;
                 (bq, u)
             })
-        })?;
+        }));
+        let (b, unplanned) = bound?;
         // (An analysis only, its calls left for planning: the values still valid go with it
         // to the planning that follows.)
         let mut b = b;
@@ -2242,9 +2253,69 @@ impl Session {
             });
         }
         if version != UNKEPT {
+            // (A simple query's names are looked up each time: its plan is kept by the version.)
+            if p.lit.is_none()
+                && let Some(r) = self.txn.as_ref().unwrap().borrow().with_catalog(|cat| {
+                    (cat.version == version).then(|| plandeps::Reads::of(cat, &b, named)).flatten()
+                })
+            {
+                let _ = b.reads.set(Arc::new(r));
+            }
             *p.bound.lock() = Some((version, path, who, b.clone()));
         }
         Ok(b)
+    }
+
+    /// The binding of `p`, if what others changed in the catalog since is none of what it reads
+    /// (`plandeps::Reads`): it is the catalog's of `version` then.
+    #[inline(never)]
+    fn passed_over(&mut self, p: &Prepared, version: u64, path: &crate::catalog::names::SearchPath, who: (u32, bool)) -> Option<Arc<BoundQuery>> {
+        let mut slot = p.bound.lock();
+        let (v, .., b) = slot.as_mut().filter(|(_, sp, w, b)| sp == path && *w == who && !b.procs.deferred && !b.procs.ends)?;
+        let reads = b.reads.get()?.downcast_ref::<plandeps::Reads>()?;
+        if !self.txn.as_ref()?.borrow().with_catalog(|cat| cat.version == version && reads.hold(cat)) {
+            return None;
+        }
+        *v = version;
+        b.perms.bound_over(version);
+        let b = b.clone();
+        drop(slot);
+        self.passed_over += 1;
+        Some(b)
+    }
+
+    /// How often a prepared statement's binding stayed over a change of the catalog.
+    pub fn passed_over_uses(&self) -> u64 {
+        self.passed_over
+    }
+
+    /// Debug builds: binding `p` again reads what `b`, passed over, does.
+    #[cfg(debug_assertions)]
+    fn check_passed_over(&mut self, p: &Prepared, stmt: &Node, params: &[Value], b: &BoundQuery) {
+        let (types, path) = (p.param_types.clone(), self.state.shared_search_path());
+        let (no_params, domains) = (!self.infer_params && params.is_empty() && types.is_empty(), p.plans.lock().param_oids.clone());
+        let version = self.txn.as_ref().unwrap().borrow().catalog_version();
+        let notices = self.notices.len();
+        let own = crate::exec::collected_notices(|| {
+            crate::sql::literals::uncounted(|| {
+                self.with_ctx_path(params, Some(path), |ctx| {
+                    let mut b = Binder::new(ctx, types);
+                    (b.no_params, b.param_domains) = (no_params, domains);
+                    b.bind_statement(stmt)
+                })
+            })
+        });
+        self.notices.truncate(notices);
+        if self.txn.as_ref().unwrap().borrow().catalog_version() != version {
+            return;
+        }
+        let of = |b: &BoundQuery| {
+            let mut l: Vec<_> = b.perms.locks[..b.perms.named_locks].iter().map(|l| (l.0, l.1.name())).collect();
+            l.sort_unstable();
+            (l, b.perms.funcs.clone(), format!("{:?}", b.cols))
+        };
+        let own = own.unwrap_or_else(|e| panic!("a plan of {:?} passed over DDL that breaks it: {e:?}", p.sql));
+        assert_eq!(of(&own), of(b), "a plan of {:?} passed over DDL that changes it", p.sql);
     }
 
     /// A statement being prepared (PREPARE, a Parse message) whose planned binding failed

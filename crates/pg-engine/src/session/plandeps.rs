@@ -9,7 +9,9 @@
 
 use crate::catalog::{Catalog, ColStats, Function, Index, Operator, Policy, RelStats, Schema, Sequence, Table, Trigger, ViewDef};
 use crate::catalog::acl::ObjAcl;
+use crate::catalog::planepoch::Named;
 use crate::sql::binder::BoundQuery;
+use crate::txn::locks::LockMode;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -102,5 +104,92 @@ impl Deps {
             && same_all(&self.operators, &cat.operators.values().cloned().collect::<Vec<_>>())
             && self.funcs.iter().all(|(f, d)| same(d, &cat.functions.get(f).cloned()))
             && self.rels.iter().all(|(o, r)| r.same(&Rel::of(cat, *o)))
+    }
+}
+
+/// What of the catalog a kept plan rests on, for its next execution after others' DDL: the epoch it
+/// was made in (`Catalog::plan_epoch`), and the relations it reads, as they were. (The schemas its names
+/// were looked up in are the same ones: any change of a schema begins an epoch.)
+pub(super) struct Reads {
+    epoch: u64,
+    rels: Vec<Read>,
+}
+
+/// A relation a plan reads: what planning takes from the catalog of it. (A table's indexes are locked
+/// with it, all of them, so each is one too.)
+#[derive(PartialEq)]
+struct Read {
+    oid: u32,
+    kind: Entry,
+    stats: Option<RelStats>,
+    filenode: Option<u32>,
+    cols: Option<ByPtr<Vec<ColStats>>>,
+}
+
+/// A relation's entry in the catalog, which every change of it replaces.
+#[derive(PartialEq)]
+enum Entry {
+    Table(ByPtr<Table>),
+    View(ByPtr<ViewDef>),
+    Index(ByPtr<Index>),
+    Sequence(ByPtr<Sequence>),
+    None,
+}
+
+/// An `Arc`, equal only to itself. (Held, so no other takes its place.)
+struct ByPtr<T>(Arc<T>);
+
+impl<T> PartialEq for ByPtr<T> {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+impl Read {
+    fn of(cat: &Catalog, oid: u32) -> Read {
+        let kind = if let Some(t) = cat.tables.get(&oid) {
+            Entry::Table(ByPtr(t.clone()))
+        } else if let Some(i) = cat.indexes.get(&oid) {
+            Entry::Index(ByPtr(i.clone()))
+        } else if let Some(v) = cat.views.get(&oid) {
+            Entry::View(ByPtr(v.clone()))
+        } else if let Some(s) = cat.sequences.get(&oid) {
+            Entry::Sequence(ByPtr(s.clone()))
+        } else {
+            Entry::None
+        };
+        let cols = cat.colstats.get(&oid).cloned().map(ByPtr);
+        Read { oid, kind, stats: cat.relstats.get(&oid).copied(), filenode: cat.filenodes.get(&oid).copied(), cols }
+    }
+}
+
+impl Reads {
+    /// `b`'s, bound over `cat`, naming `named` besides. None: it is bound again after any DDL.
+    pub(super) fn of(cat: &Catalog, b: &BoundQuery, named: Named) -> Option<Reads> {
+        if named.row_types || cat.view.is_some() {
+            return None;
+        }
+        // (Rows routed to partitions, and an SQL function's own statements, go by the version they were
+        // bound over (`PartRouting::over`, their `Perms`): they would be bound again at each execution.)
+        let routed = |(o, m): &(u32, LockMode)| *m >= LockMode::RowExclusive && cat.tables.get(o).is_some_and(|t| t.partkey.is_some());
+        if b.perms.locks.iter().any(routed) || b.perms.funcs.iter().any(|f| cat.functions.get(f).is_some_and(|f| f.language == "sql")) {
+            return None;
+        }
+        let mut rels: Vec<u32> = (b.perms.locks.iter().map(|l| l.0)).chain(b.perms.rels.iter().map(|r| r.oid)).chain(named.rels).collect();
+        rels.retain(|o| *o >= crate::catalog::FIRST_USER_OID);
+        rels.sort_unstable();
+        rels.dedup();
+        debug_assert!(
+            (rels.iter().filter_map(|o| cat.tables.get(o))).all(|t| t.indexes.iter().chain(&t.pkey_index).all(|i| rels.binary_search(i).is_ok())),
+            "a plan whose tables' indexes aren't all locked: {:?}",
+            b.perms
+        );
+        Some(Reads { epoch: cat.plan_epoch, rels: rels.into_iter().map(|o| Read::of(cat, o)).collect() })
+    }
+
+    /// Whether the plan is what binding the statement again over `cat` would make (but
+    /// for what the sizes of its relations have become, which make no plan stale).
+    pub(super) fn hold(&self, cat: &Catalog) -> bool {
+        self.epoch == cat.plan_epoch && cat.view.is_none() && self.rels.iter().all(|r| *r == Read::of(cat, r.oid))
     }
 }

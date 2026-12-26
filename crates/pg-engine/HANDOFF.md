@@ -49452,3 +49452,21 @@ The references are locked after `prepare_save`: a new object's rights by default
 AUTHORIZATION makes is its owner's, and the owner's rights are asked (a364-61d; they were the caller's).
 OPEN: ALTER LANGUAGE plpgsql OWNER is refused (built-in languages have no record that could hold an owner).
 Tests: tests/role_locks.rs. Open: COMMENT ON ROLE and ALTER ROLE take no lock yet (-51b).
+
+**A kept plan stays when what others changed is none of what it reads** (a364-66, 2026-12-26). Every plan was kept
+by the catalog's version: another session's temporary table made each session plan each statement again (a prepared
+point select beside 400 ALTER TABLE a second: 207 us, now 119). A catalog now has a `plan_epoch` (catalog/planepoch.rs), which stays over a
+change only if all of it is on a list: a plain table, view, sequence or index made, changed or dropped, without
+parent, child, partition, foreign key or row security, whose name nothing else has; statistics; comments. **Anything
+else begins a new epoch and every plan is made again**: rights, roles, memberships, policies, owners, functions, types,
+triggers, rules, schemas. What isn't known to be harmless is not on the list. A binding notes the epoch and its relations with
+their indexes and statistics (`session::plandeps::Reads`, by pointer), and stays if all are as they were: a prepared
+statement's (`Prepared::bound`), a text's sent again (`ParamEntry`) and a simple query's template (`Kept`). Debug
+builds bind it again each time and compare. OPEN, planned again after any DDL as before:
+PL/pgSQL's plans, statements that write to a partitioned table (`PartRouting::over`) or call an SQL function (its body's own `Perms::over`).
+Different from 18.6 on purpose: a prepared statement looks its names up again after any DDL. 18.6 keeps what they
+meant until something of the plan is invalidated, so a table, view, sequence, function or type made later in a schema earlier in
+the search_path is found by ours and not by 18.6 (12 of 19 cases, among them a session's second temporary table that takes a
+permanent one's name). That gives nobody a new way in: in 18.6 the same table made before the first call is found too, and after it once
+anything invalidates the plan, an ANALYZE of the table by autovacuum say (asked of both with a SECURITY DEFINER function and with
+a statement prepared before SET ROLE). `SET search_path = app, pg_temp` is safe in both.
