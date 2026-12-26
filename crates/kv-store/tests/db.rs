@@ -107,7 +107,7 @@ async fn counters_are_never_rolled_back() {
     assert_eq!(c.take(1, 1, 1, 11), Some(11));
     // Every tenth, from the third.
     assert_eq!(c.take(2, 10, 3, u64::MAX), Some(13));
-    assert_eq!(c.next(), 24);
+    assert_eq!(c.next(), 33);
     // Any commit keeps them; then a crash.
     let tx = begin(&db);
     insert(&tx, 1, "a").await.unwrap();
@@ -116,12 +116,12 @@ async fn counters_are_never_rolled_back() {
     let (_, store) = node(&bucket, StoreOptions::default()).await;
     let db = store.open("mysql/a").await.unwrap();
     let c = db.counter(7).await.unwrap();
-    assert_eq!(c.next(), 24);
+    assert_eq!(c.next(), 33);
     // Without a commit, closing does.
     c.take(1, 1, 1, u64::MAX);
     db.close().await.unwrap();
     let db = store.open("mysql/a").await.unwrap();
-    assert_eq!(db.counter(7).await.unwrap().next(), 25);
+    assert_eq!(db.counter(7).await.unwrap().next(), 34);
 }
 
 #[tokio::test]

@@ -3,7 +3,6 @@
 use crate::cache::{Cache, CacheStats};
 use crate::codec::{Value, put_bytes};
 use crate::locks::{Locks, TxId};
-use crate::mem::Mem;
 use crate::merge::{Dropped, Head, NEWEST, Run};
 use crate::table::{Table, TableRef};
 use crate::tree::*;
@@ -429,9 +428,8 @@ impl DbInner {
     /// The moments a merge has to keep, newest first.
     fn moments(&self) -> Vec<u64> {
         let s = self.snapshots.lock();
-        let mut out = vec![self.visible()];
-        out.extend(s.keys().rev().filter(|v| **v < out[0]));
-        out
+        let now = self.visible();
+        std::iter::once(now).chain(s.keys().rev().copied().filter(|v| *v < now)).collect()
     }
 
     /// Wait while the node or this database is behind with writing.
@@ -793,9 +791,10 @@ impl Counter {
         // MySQL ignores an offset over the increment.
         let offset = if offset > step { 0 } else { offset };
         let first = |next: u64| if next <= offset { Some(offset.max(1)) } else { (next - offset).div_ceil(step).checked_mul(step)?.checked_add(offset) };
-        let took = self.c.next.fetch_update(SeqCst, SeqCst, |next| {
+        let took = self.c.next.try_update(SeqCst, SeqCst, |next| {
             let last = first(next)?.checked_add(n.checked_sub(1)?.checked_mul(step)?)?;
-            (last <= max).then(|| last.saturating_add(1))
+            // As MySQL shows it: the next value of the same series.
+            (last <= max).then(|| last.saturating_add(step))
         });
         let before = took.ok()?;
         self.changed();
