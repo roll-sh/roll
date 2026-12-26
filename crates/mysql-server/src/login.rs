@@ -86,15 +86,12 @@ impl<E: Engine> Node<E> {
 
     /// [`Node::login_now`], in its turn.
     async fn login(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Result<(Io, Resume), Refusal> {
-        let mut place = self.logins.enter(peer.ip());
-        let out = place.out.clone();
+        let refused = || Err(Some(SqlError::new(1040, "08004", "Too many connections")));
+        let Some(place) = self.logins.enter(peer.ip()).await else { return refused() };
         tokio::select! {
             biased;
-            _ = out.cancelled() => Err(Some(SqlError::new(1040, "08004", "Too many connections"))),
-            done = async {
-                place.turn().await;
-                self.login_now(io, seq, peer, tls).await
-            } => done,
+            _ = place.out.cancelled() => refused(),
+            done = self.login_now(io, seq, peer, tls) => done,
         }
     }
 

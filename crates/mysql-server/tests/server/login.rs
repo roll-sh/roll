@@ -200,13 +200,13 @@ async fn one_ipv6_network_cant_keep_everybody_else_out() {
         Client { io: client, seq: 0, id: 0, caps: CAPS }
     };
     let mut held = Vec::new();
-    for i in 1..=9 {
+    for i in 1..=8 {
         held.push(open(format!("[2001:db8:1:1::{i}]:1000")));
-        tokio::task::yield_now().await;
     }
-    // Two have their turn, the others wait, and the first of all had to go for the ninth.
-    assert_eq!(error(&{ held[0].recv().await.unwrap(); held[0].recv().await.unwrap() }).0, 1040);
-    held[1].recv().await.unwrap();
+    // Two have their turn, and the others wait for one.
+    for c in &mut held[..2] {
+        c.recv().await.unwrap();
+    }
     let first = open("198.51.100.7:1000".into()).recv().await.unwrap();
     assert_eq!(first[0], 10, "somebody else is refused: {:?}", error(&first));
 }

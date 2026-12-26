@@ -39,8 +39,11 @@ impl TableLocks {
         self.tables.is_empty() && self.all.is_none()
     }
 
-    pub fn clear(&mut self) {
-        *self = TableLocks::default();
+    /// LOCK TABLES' go. (The lock on all tables stays until UNLOCK TABLES: a dump takes it, begins its
+    /// transaction and only then lets the others write again.)
+    pub fn release_tables(&mut self) {
+        self.tables.clear();
+        self.held.clear();
     }
 
     /// The session has the table already: a statement needs no lock of its own on it.
@@ -113,19 +116,24 @@ impl Session {
 
     /// Lock these instead of what was locked before.
     async fn take(&mut self, mut wanted: Vec<Locked>) -> Result<()> {
+        if self.locked.all.is_some() && wanted.iter().any(|l| l.write) {
+            return Err(conflicting());
+        }
         self.commit().await?;
-        self.locked.clear();
+        self.locked.release_tables();
         // A view brings the tables it is made of, by their own names.
         let mut at = 0;
         while let Some(l) = wanted.get(at) {
             at += 1;
             let write = l.write;
+            let missing = || Error::new(1146, format!("Table '{}.{}' doesn't exist", l.table.schema, l.table.name));
             if crate::info::is_system(&l.table.schema) {
+                if !crate::info::exists(&l.table) {
+                    return Err(missing());
+                }
                 continue;
             }
-            let Some(relation) = self.engine.catalog.relation(&l.table.schema, &l.table.name).await? else {
-                return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", l.table.schema, l.table.name)));
-            };
+            let Some(relation) = self.engine.catalog.relation(&l.table.schema, &l.table.name).await? else { return Err(missing()) };
             let Relation::View(v) = &*relation else { continue };
             for table in tables_of(&v.query)? {
                 let alias = table.name.clone();
@@ -155,11 +163,11 @@ impl Session {
     }
 
     pub(crate) async fn unlock_tables(&mut self) -> Result<()> {
-        // It ends a transaction only when there was something to unlock.
-        if !self.locked.is_empty() {
+        // It ends a transaction only if tables were locked with LOCK TABLES.
+        if !self.locked.tables.is_empty() {
             self.commit().await?;
-            self.locked.clear();
         }
+        self.locked = TableLocks::default();
         Ok(())
     }
 
@@ -168,7 +176,7 @@ impl Session {
             match f {
                 ast::Flush::Tables { tables, lock: Some(ast::FlushLock::ReadLock) } if tables.is_empty() => {
                     self.commit().await?;
-                    self.locked.clear();
+                    self.locked.release_tables();
                     self.locked.all = Some(self.lock_name(everything(), Mode::Read).await?);
                 }
                 ast::Flush::Tables { tables, lock: Some(ast::FlushLock::ReadLock) } => {
@@ -200,16 +208,32 @@ impl Session {
             S::CreateIndex(c) => vec![&c.table],
             S::DropIndex { table, .. } => vec![table],
             S::CreateView(v) | S::AlterView(v) => vec![&v.name],
-            // A lock doesn't follow a table to its new name.
-            S::RenameTable(_) => return Err(Error::unsupported("RENAME TABLE while tables are locked")),
+            S::RenameTable(pairs) => pairs.iter().map(|(from, _)| from).collect(),
             _ if self.locked.all.is_some() => return Err(conflicting()),
             _ => return Err(Error::new(1192, "Can't execute the given command because you have active locked tables or an active transaction")),
         };
         names.into_iter().try_for_each(|n| self.locked.check_definition(&self.full_name(n)?))
     }
 
-    /// What was dropped isn't locked any more.
-    pub(crate) fn defined(&mut self, s: &S) -> Result<()> {
+    /// What was dropped isn't locked any more, and what has a new name is locked by that.
+    pub(crate) async fn defined(&mut self, s: &S) -> Result<()> {
+        if self.locked.tables.is_empty() {
+            return Ok(());
+        }
+        if let S::RenameTable(pairs) = s {
+            for (from, to) in pairs {
+                let (from, to) = (self.full_name(from)?, self.full_name(to)?);
+                let held = self.lock_name(to.clone(), Mode::Alone).await?;
+                self.locked.held.retain(|h| *h.name() != from);
+                self.locked.held.push(held);
+                for l in self.locked.tables.iter_mut().filter(|l| l.table == from) {
+                    if l.alias == from.name {
+                        l.alias = to.name.clone();
+                    }
+                    l.table = to.clone();
+                }
+            }
+        }
         if let S::DropTable { names, .. } | S::DropView { names, .. } = s {
             for n in names {
                 let n = self.full_name(n)?;

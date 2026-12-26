@@ -42,6 +42,11 @@ pub fn is_system(schema: &str) -> bool {
     ["information_schema", "mysql", "performance_schema"].iter().any(|s| s.eq_ignore_ascii_case(schema))
 }
 
+/// Whether there is such a table of the server's own.
+pub fn exists(name: &Name) -> bool {
+    TABLES.iter().chain(SYSTEM.iter()).any(|t| t.schema.eq_ignore_ascii_case(&name.schema) && t.name.eq_ignore_ascii_case(&name.name))
+}
+
 /// What a row is made of before its columns' types are known.
 fn s(v: impl AsRef<str>) -> Value {
     Value::str(v.as_ref())

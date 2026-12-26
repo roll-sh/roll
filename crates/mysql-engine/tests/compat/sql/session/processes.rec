@@ -9,7 +9,7 @@
   = 1
   1
   rows 1
->>> fba8c602 s1 SELECT * FROM performance_schema.processlist WHERE USER = 'root' ORDER BY ID
+>>> dca6c31c s1 SELECT * FROM performance_schema.processlist WHERE USER = 'root' ORDER BY COMMAND
 # ID longlong(20) charset 63 not_null pri_key unsigned no_default_value part_key from performance_schema.processlist
 # USER var_string(128) charset 255 from performance_schema.processlist
 # HOST var_string(1044) charset 255 from performance_schema.processlist
@@ -20,10 +20,10 @@
 # INFO blob(4294967295) charset 255 blob from performance_schema.processlist
 # EXECUTION_ENGINE string(36) charset 255 enum from performance_schema.processlist
   = ID | USER | HOST | DB | COMMAND | TIME | STATE | INFO | EXECUTION_ENGINE
-  * | root | * | test | Query | * | executing | SELECT * FROM performance_schema.processlist WHERE USER = 'root' ORDER BY ID | PRIMARY
+  * | root | * | test | Query | * | executing | SELECT * FROM performance_schema.processlist WHERE USER = 'root' ORDER BY COMMAND | PRIMARY
   * | root | * | other | Sleep | * |  | \N | PRIMARY
   rows 2
->>> 993f60fa s1 SELECT * FROM information_schema.PROCESSLIST WHERE USER = 'root' ORDER BY ID
+>>> b3dc85d4 s1 SELECT * FROM information_schema.PROCESSLIST WHERE USER = 'root' ORDER BY COMMAND
 # ID longlong(22) charset 63 not_null unsigned
 # USER var_string(128) charset 255 not_null
 # HOST var_string(1044) charset 255 not_null
@@ -33,7 +33,7 @@
 # STATE var_string(256) charset 255
 # INFO blob(786420) charset 255 blob
   = ID | USER | HOST | DB | COMMAND | TIME | STATE | INFO
-  * | root | * | test | Query | * | executing | SELECT * FROM information_schema.PROCESSLIST WHERE USER = 'root' ORDER BY ID
+  * | root | * | test | Query | * | executing | SELECT * FROM information_schema.PROCESSLIST WHERE USER = 'root' ORDER BY COMMAND
   * | root | * | other | Sleep | * |  | \N
   rows 2
   warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead

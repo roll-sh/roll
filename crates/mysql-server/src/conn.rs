@@ -495,6 +495,7 @@ impl<E: Engine> Conn<E> {
         };
         match r {
             Ok(()) => {}
+            Err(Stop::Sql(e)) if e.code == CONNECTION_KILLED => return Next::Close(None),
             Err(Stop::Sql(e)) => self.error(&e),
             Err(Stop::Close(e)) => return Next::Close(e),
             Err(Stop::Elsewhere(node)) => return Next::Elsewhere(node, payload),

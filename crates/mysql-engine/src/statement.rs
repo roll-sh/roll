@@ -68,7 +68,7 @@ impl Session {
 
             S::Begin { snapshot, access } => {
                 self.commit().await?;
-                self.locked.clear();
+                self.locked.release_tables();
                 self.transaction.begun = true;
                 let next = self.transaction.next.1;
                 self.transaction.read_only = access.map(|a| a == ast::Access::ReadOnly).or(next).unwrap_or(self.vars.on("transaction_read_only"));
@@ -191,7 +191,7 @@ impl Session {
                 self.commit().await?;
                 let _writes = self.lock_name(everything(), Mode::Write).await?;
                 let done = self.define(s, text, more).await?;
-                self.defined(&s.kind)?;
+                self.defined(&s.kind).await?;
                 self.row_count = done.affected_rows as i64;
                 sink.done(&done).await
             }
