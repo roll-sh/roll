@@ -1,7 +1,7 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { notifyTokenChanged } from "./code-token";
-import { useInPlace, usePlace, type Is } from "./kept-place";
+import { useInPlace, useLinesPlace, usePlace, type Is } from "./kept-place";
 
 /** How high what's in it is, and how wide the page. */
 let [high, wide] = [0, 900];
@@ -61,6 +61,32 @@ test("what had nothing to show gets no place the next time, and what couldn't be
   // Somebody else signed in, with other things.
   notifyTokenChanged();
   expect(visit(["grey", 315])).toEqual([315]);
+});
+
+test("a view that's switched to has its lines' place from the last time, though some of them come late", () => {
+  vi.useFakeTimers();
+  function Lines({ view, lines }: { view: string; lines: number }) {
+    return <ul ref={useLinesPlace<HTMLUListElement>(`${view}/wants`, "a line\n".repeat(lines), true)} aria-label="wants" />;
+  }
+  high = 40;
+  const page = render(<Lines view="personal" lines={1} />);
+  const at = (view: string, lines: number, wait = 0) => {
+    high = lines * 40;
+    page.rerender(<Lines view={view} lines={lines} />);
+    act(() => void vi.advanceTimersByTime(wait));
+    return screen.getByLabelText("wants").offsetHeight;
+  };
+  expect([at("personal", 1, 3_000), at("acme", 1), at("acme", 2, 3_000)]).toEqual([40, 40, 80]);
+  expect([at("personal", 1, 3_000), at("acme", 0), at("acme", 1), at("acme", 2, 3_000)]).toEqual([40, 80, 80, 80]);
+  // Left before its lines came: that says nothing of them.
+  expect([at("personal", 1, 3_000), at("acme", 0, 500), at("personal", 1, 3_000), at("acme", 0)]).toEqual([40, 80, 40, 80]);
+  // One that took longer still, and fitted in its place, counts the next time too.
+  expect([at("acme", 1, 3_000), at("acme", 2), at("personal", 1, 3_000), at("acme", 0)]).toEqual([80, 80, 40, 80]);
+  // There and back at once, before its lines are read again.
+  expect([at("personal", 1, 3_000), at("acme", 0, 500), at("personal", 0, 500), at("personal", 1, 3_000)]).toEqual([40, 80, 40, 40]);
+  // One that went away while it was open leaves no room behind.
+  expect([at("acme", 2, 3_000), at("acme", 1), at("personal", 1, 3_000)]).toEqual([80, 80, 40]);
+  expect([at("acme", 1, 3_000), at("personal", 1, 3_000), at("acme", 1)]).toEqual([40, 40, 40]);
 });
 
 test("a window made wider keeps the height its part has there, not the narrow one's", () => {

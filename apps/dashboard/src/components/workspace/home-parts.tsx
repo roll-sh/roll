@@ -134,8 +134,9 @@ export function NextSteps({ steps, act, whole, grey }: { steps: Step[]; act: Rec
             {grey ? (
               // As wide as it will be, so it breaks where it will.
               <span className="grid h-8 items-center *:[grid-area:1/1]">
-                <span className="invisible flex items-center gap-2">
+                <span className={`invisible flex items-center ${s.done ? "gap-1.5" : "gap-2"} ${s.key === next ? "font-medium" : ""}`}>
                   {mark(s)} {s.title}
+                  {s.key === next && <ArrowRight className="size-3.5" />}
                 </span>
                 <Skeleton className="h-3" />
               </span>

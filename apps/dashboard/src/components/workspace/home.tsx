@@ -7,7 +7,7 @@ import { approvalPills, invitePills, NOTHING, pills, reviewPills, useInviteAsks,
 import type { ProjectFindings } from "@roll/secrets/types";
 import { toFix } from "@/lib/secrets-health";
 import { loadWorkspace, useWorkspace } from "@/lib/workspace-store";
-import { useInPlace, usePlace } from "@/lib/kept-place";
+import { useInPlace, useLinesPlace } from "@/lib/kept-place";
 import { inContext, projectInScope, useOrgs } from "@/lib/org-scope";
 import { productName } from "@/lib/access-approvals";
 import { KIND_PRODUCT } from "@/lib/workspace-resources";
@@ -124,8 +124,7 @@ export function Home() {
   const watched = new Set(projects.flatMap((p) => (p.role === "viewer" ? [`fix:${p.id}`] : [])));
   const theirWants = wants.filter((w) => !watched.has(w.key));
   const needed = waiting > 0 || theirWants.length > 0;
-  const settled = useSettled(known && !ws.coming);
-  const lines = usePlace<HTMLUListElement>(`${orgs.scope}/wants`, wants.length || waiting ? (settled ? "here" : "partly") : settled ? "none" : "grey");
+  const lines = useLinesPlace<HTMLUListElement>(`${orgs.scope}/wants`, [...(waiting ? [waiting] : []), ...wants.map((w) => w.text)].join("\n"), known && !ws.coming);
   const counted = needed ? theirWants : wants;
   const steps = nextSteps(projects, inventory, worked || !!bots?.length || !!numbers.value?.days.some((d) => d.runs > 0), ws.kinds.has("service"));
   // Only once it's known what's there, so no step that's done stands there open for a moment.
@@ -248,16 +247,6 @@ function useSetUp(scope: string, done: boolean | undefined): boolean {
     } catch {}
   }, [done, over, scope]);
   return !!done || over.includes(scope);
-}
-
-/** Whether what's asked for once `all` is there has had its time too. */
-function useSettled(all: boolean) {
-  const [settled, set] = useState(all);
-  useEffect(() => {
-    const id = all && !settled && setTimeout(() => set(true), 2_000);
-    return () => void (id && clearTimeout(id));
-  }, [all, settled]);
-  return settled;
 }
 
 const ORDER = { danger: 0, accent: 1, plain: 2 };
