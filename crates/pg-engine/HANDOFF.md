@@ -49710,6 +49710,7 @@ meanwhile has to be rebuilt (REINDEX).** Three gaps, all in `Ddl::validate_built
 2. Rows left out. CREATE INDEX CONCURRENTLY read them at a snapshot from before its wait for the last writers. The validation has a transaction of its own after the wait, as REINDEX's had.
 3. Writers that maintain the index and commit between the validation's snapshot and its commit. They aren't blocked: `Txn::patch_entry` marks each change, and the commit, under its lock, leaves out the ones
    whose entry somebody has written since. That one is newer, and right.
+An index's function that does DDL of its own moves the snapshot on while the rows are read: the validation then looks at every entry of a row changed since (`BuiltAt::since` 0).
 A unique check in an INVALID index looks at the row it finds (`index_prefix_conflict`: `unvalidated`): a leftover isn't a duplicate, for the validation or for a writer.
 Isolation specs roll-cic-phases and roll-reindex-cc-phases: four permutations more in each (rows changed before the index is maintained; by a transaction that ends after; while the validation has read them;
 by an UPDATE waiting for a row of one that maintains it). Without 1's second half, or without 3, a permutation of each fails.

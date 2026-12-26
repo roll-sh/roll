@@ -3775,7 +3775,19 @@ impl Ddl<'_, '_> {
             // The rows with a version committed after the build's snapshot, and the entries
             // committed after the build's: a writer that didn't maintain the index can have
             // changed a row after one that did.
-            let (rows, entries) = (since(0, built.read.ts)?, since(ix.id, built.committed)?);
+            let (rows, mut entries) = (since(0, built.read.ts)?, since(ix.id, built.since)?);
+            // (All of them: those of rows that haven't changed are right, and nothing is computed for them.)
+            if built.since == 0 {
+                let changed: HashSet<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+                let txn = self.ctx.txn.borrow();
+                let mut of_changed = Vec::new();
+                for k in entries {
+                    if txn.get(&k)?.is_some_and(|dkey| changed.contains(&dkey[..])) {
+                        of_changed.push(k);
+                    }
+                }
+                entries = of_changed;
+            }
             let work = rows.chunks(ROWS).map(Validate::Built).chain(entries.chunks(ROWS).map(Validate::Since)).chain(rows.chunks(ROWS).map(Validate::Lacking));
             let mut n = 0;
             for w in work {
@@ -3864,12 +3876,12 @@ impl Ddl<'_, '_> {
         let at = |d: &Self| d.ctx.txn.borrow().snapshot_ts();
         let read = self.ctx.sess.db.store.pin(at(self));
         self.build_index(t, ix)?;
-        if at(self) != read.ts {
-            return Err(crate::error::internal("a concurrent build's snapshot moved while it read the rows"));
-        }
+        // (An index's function that does DDL of its own moves the snapshot on while the rows are read:
+        // some of them can be newer than the first snapshot, so any entry may be one of theirs.)
+        let moved = at(self) != read.ts;
         self.cat.put_index(Index { not_ready: false, ..(*self.cat.indexes[&ix.oid]).clone() });
         let committed = self.next_phase(relock)?.max(read.ts);
-        Ok(BuiltAt { read, committed })
+        Ok(BuiltAt { read, since: if moved { 0 } else { committed } })
     }
 
     /// Fill a new index from the table's rows, checking uniqueness.
@@ -11222,11 +11234,12 @@ pub(super) fn key_bytes_into(out: &mut Vec<u8>, vals: &[Value]) {
     }
 }
 
-/// The snapshot a concurrent build read the rows at, held until its validation has compared
-/// them with the rows then, and its commit's time.
+/// The snapshot a concurrent build read the rows at (the first, if it moved on), held until its
+/// validation has compared them with the rows then; and the time its validation looks at the
+/// index's entries from: the build's commit, or 0, all of them.
 pub(super) struct BuiltAt {
     read: crate::storage::SnapshotPin,
-    committed: u64,
+    since: u64,
 }
 
 /// What a step of a concurrent build's validation looks at (`Ddl::validate_built`).
