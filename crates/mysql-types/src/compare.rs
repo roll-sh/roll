@@ -322,7 +322,7 @@ pub fn unify<'a>(types: impl IntoIterator<Item = &'a Type>, collation: Collation
 fn digits(t: &Type) -> (u32, u8) {
     match t.kind {
         Kind::Decimal => (t.length - t.scale as u32, t.scale),
-        Kind::Bit => (20, 0),
+        Kind::Bit => (t.length, 0),
         _ => (t.length.saturating_sub((!t.unsigned) as u32).max(1), 0),
     }
 }
@@ -333,6 +333,9 @@ fn unify2(a: &Type, b: &Type, collation: Collation) -> Type {
     }
     if b.kind == Kind::Null || a == b {
         return a.clone();
+    }
+    if a.kind == Kind::Bit && b.kind == Kind::Bit {
+        return if a.length >= b.length { a.clone() } else { b.clone() };
     }
     let nullless = |k: Kind| -> u8 {
         match k {

@@ -10,7 +10,7 @@ use crate::error::{Error, Level, Result};
 use crate::json::Json;
 use crate::temporal::{self, DateTime, MAX_TIME, MICROS, Time, days_in_month};
 use crate::types::{Kind, NOT_FIXED, Type};
-use crate::value::{Value, text, timestamp_local};
+use crate::value::{Value, part, text, timestamp_local};
 use bytes::Bytes;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -91,6 +91,12 @@ fn literal_number(b: &[u8]) -> u64 {
     b[b.len().saturating_sub(8)..].iter().fold(0, |n, x| n << 8 | *x as u64)
 }
 
+/// The number that a date's or a time's text is: its digits.
+fn undated(b: &[u8]) -> Value {
+    let marks = |(at, c): &(usize, u8)| !(matches!(c, b':' | b' ') || *c == b'-' && *at > 0);
+    Value::bytes(b.iter().copied().enumerate().filter(marks).map(|x| x.1).collect::<Vec<u8>>())
+}
+
 /// A number as the arithmetic of doubles sees it. NULL is 0: ask [`Value::is_null`] first.
 pub fn to_f64(v: &Value, t: &Type, env: &mut Env) -> Result<f64> {
     Ok(match v {
@@ -102,6 +108,7 @@ pub fn to_f64(v: &Value, t: &Type, env: &mut Env) -> Result<f64> {
         Value::Decimal(d) => d.to_f64(),
         Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_) => to_decimal(v, t, env)?.to_f64(),
         Value::Bytes(b) if t.literal_bits => literal_number(b) as f64,
+        Value::Bytes(b) if t.dated => return to_f64(&undated(b), &Type { dated: false, ..t.clone() }, env),
         Value::Bytes(b) => {
             let (r, all) = parse_real(&ascii(b, t));
             if !all && !b.is_empty() {
@@ -146,6 +153,7 @@ pub fn to_decimal(v: &Value, t: &Type, env: &mut Env) -> Result<Decimal> {
             Decimal::from_i128(x.number() as i128 * MICROS as i128 + us, 6).truncate(t.scale).unwrap_or(Decimal::ZERO)
         }
         Value::Bytes(b) if t.literal_bits => literal_number(b).into(),
+        Value::Bytes(b) if t.dated => return to_decimal(&undated(b), &Type { dated: false, ..t.clone() }, env),
         Value::Bytes(b) => {
             let a = ascii(b, t);
             let s = a.trim_ascii_start();
@@ -192,6 +200,7 @@ pub fn to_i128(v: &Value, t: &Type, env: &mut Env) -> Result<i128> {
             c
         }
         Value::Bytes(b) if t.literal_bits => literal_number(b) as i128,
+        Value::Bytes(b) if t.dated => return to_i128(&undated(b), &Type { dated: false, ..t.clone() }, env),
         Value::Bytes(b) => {
             let (n, all) = parse_int(&ascii(b, t));
             if !all {
@@ -662,7 +671,7 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
             if limit < out.len() {
                 let what = if to.is_binary() { format!("BINARY({})", to.length) } else { format!("CHAR({})", to.length) };
                 incorrect(env, &what, &out, to)?;
-                out = out.slice(..limit);
+                out = part(&out, ..limit);
             }
             // CAST(x AS BINARY(n)) fills up with zero bytes; CHAR(n) doesn't fill up.
             if to.is_binary() && to.kind == Kind::Char && out.len() < to.length as usize {
@@ -712,6 +721,26 @@ fn hex_plain(b: &[u8]) -> String {
 }
 
 /// 1901 to 2155 and 0; one or two digits are 1970 to 2069 (0 as a number is 0000, as text 2000).
+/// The year a constant stands for beside a column of years: `1` is 2001, as if it were stored there.
+/// `None` for one that no such column holds: that compares as it is.
+pub fn year_beside(v: &Value, t: &Type, env: &Env) -> Option<u64> {
+    let (n, text) = match v {
+        Value::Null => return None,
+        Value::Json(_) => return year_beside(&Value::Bytes(to_text(v, t, env)), &Type::varchar(0, Collation::UTF8MB4_BIN), env),
+        _ if t.is_temporal() => return None,
+        Value::Real(r) if *r >= 0.0 => (r.trunc() as i128, false),
+        Value::Real(_) => return None,
+        Value::Bytes(b) if !t.literal_bits => {
+            let a = ascii(b, t);
+            let s = a.trim_ascii_start();
+            let (d, _, _) = Decimal::parse_clamped(&s[..Some(number_len(s)).filter(|n| *n > 0)?])?;
+            (Some(d).filter(|d| !d.is_negative()).map(|d| whole(&d))?, trim(b).len() < 4)
+        }
+        _ => (to_decimal(v, t, &mut env.clone()).ok().filter(|d| !d.is_negative()).map(|d| whole(&d))?, false),
+    };
+    year_of(n, text)
+}
+
 fn year_of(n: i128, text: bool) -> Option<u64> {
     match n {
         0 if text => Some(2000),
@@ -809,7 +838,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                     (Decimal::parse_clamped(&s[..len]).map_or(0, |(d, _, _)| whole(&d)), trim(b).len() < 4)
                 }
                 _ if from.is_temporal() => (read_datetime(v, from, env).map_or(0, |(d, _)| d.year as i128), false),
-                _ => (cut_to_whole(v, from, env)?, false),
+                _ => (rounded(v, from, env)?, false),
             };
             match year_of(n, text) {
                 _ if zero => Value::UInt(0),
@@ -822,11 +851,15 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
         }
         Kind::Bit => {
             let n = match v {
+                Value::Decimal(d) if whole(d) < 0 => {
+                    range(env)?;
+                    Some(0)
+                }
                 Value::Bytes(b) => {
                     let sig = b.iter().skip_while(|x| **x == 0).count();
                     if sig > 8 { None } else { Some(b[b.len() - sig..].iter().fold(0u64, |n, x| n << 8 | *x as u64)) }
                 }
-                _ => Some(cut_to_whole(v, from, env)? as u64),
+                _ => Some(rounded(v, from, env)? as u64),
             };
             let max = to.int_range().1;
             match n.filter(|n| *n <= max) {
@@ -1100,7 +1133,15 @@ fn json_is_no_date(env: &mut Env) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// A number without its fraction: what ENUM, SET, BIT and YEAR take of it.
+/// What BIT and YEAR take of a number: a decimal rounded, a double without its fraction.
+fn rounded(v: &Value, from: &Type, env: &mut Env) -> Result<i128> {
+    match v {
+        Value::Decimal(d) => Ok(whole(d)),
+        _ => cut_to_whole(v, from, env),
+    }
+}
+
+/// A number without its fraction: what ENUM and SET take of it.
 fn cut_to_whole(v: &Value, from: &Type, env: &mut Env) -> Result<i128> {
     match v {
         Value::Real(r) => Ok(r.trunc() as i128),
@@ -1203,7 +1244,7 @@ fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) ->
         if ok < out.len() {
             let m = format!("Incorrect string value: '{}' for column '{name}' at row {}", hex_shown(&out[ok..]), env.row);
             env.strict(1366, m)?;
-            out = out.slice(..ok);
+            out = part(&out, ..ok);
         }
     }
     let limit = if to.is_blob() {
@@ -1227,7 +1268,7 @@ fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) ->
             };
             env.strict(code, m)?;
         }
-        out = out.slice(..limit);
+        out = part(&out, ..limit);
     }
     if to.kind == Kind::Char {
         if to.is_binary() {
@@ -1239,7 +1280,7 @@ fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) ->
         } else if !env.mode.pad_char_to_full_length {
             // CHAR comes back without the spaces it was filled up with.
             let end = trimmed(&out, target);
-            return Ok(out.slice(..end));
+            return Ok(part(&out, ..end));
         }
     }
     Ok(out)

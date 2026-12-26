@@ -78,6 +78,19 @@ static ALL: LazyLock<Vec<Collation>> = LazyLock::new(|| {
     all
 });
 
+/// MariaDB's collations of Unicode 14, as its dumps name them, are these of Unicode 9 here: the same rules
+/// for the same characters, but for those that Unicode got since. (MariaDB's fill with spaces, unless
+/// they are `nopad`.)
+fn mariadbs(name: &str) -> Option<&'static str> {
+    let rest = name.strip_prefix("utf8mb4_").unwrap_or(name).strip_prefix("uca1400_")?;
+    match rest.strip_prefix("nopad_").unwrap_or(rest) {
+        "ai_ci" => Some("utf8mb4_0900_ai_ci"),
+        "as_ci" => Some("utf8mb4_0900_as_ci"),
+        "as_cs" => Some("utf8mb4_0900_as_cs"),
+        _ => None,
+    }
+}
+
 impl Collation {
     /// `utf8mb4_0900_ai_ci`, 8.4's default.
     pub const DEFAULT: Collation = Collation(&UNICODE[0]);
@@ -108,6 +121,9 @@ impl Collation {
         let mut lower = name.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("utf8_") {
             lower = format!("utf8mb3_{rest}");
+        }
+        if let Some(own) = mariadbs(&lower) {
+            lower = own.into();
         }
         ALL.iter().copied().find(|c| c.name() == lower).ok_or_else(|| {
             let set = lower.split('_').next().unwrap_or("");

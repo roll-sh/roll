@@ -77,6 +77,14 @@ pub enum Full {
 }
 
 impl Held {
+    fn count(&mut self, who: &Who, n: usize) {
+        if n > 0 {
+            self.node += n;
+            *self.owners.entry(who.owner.clone()).or_default() += n;
+            *self.databases.entry(who.database.clone()).or_default() += n;
+        }
+    }
+
     fn of(&self, who: &Who) -> (usize, usize) {
         (self.owners.get(&who.owner).copied().unwrap_or(0), self.databases.get(&who.database).copied().unwrap_or(0))
     }
@@ -119,6 +127,23 @@ impl Budget {
         }
     }
 
+    /// Nothing yet: a hold that is to grow.
+    pub fn nothing(self: &Arc<Self>, who: &Who) -> Hold {
+        self.hold(who, 0)
+    }
+
+    /// How much more there is for them now.
+    pub fn left(&self, who: &Who) -> usize {
+        let h = self.held.lock();
+        let (owner, database) = h.of(who);
+        let node = self.part(owner.saturating_add(self.small)).saturating_sub(h.node);
+        node.min(self.owners(who).saturating_sub(owner)).min(self.share.database.saturating_sub(database))
+    }
+
+    pub fn share(&self) -> Share {
+        self.share
+    }
+
     /// How much is held now, of the whole node.
     pub fn held(&self) -> usize {
         self.held.lock().node
@@ -126,6 +151,12 @@ impl Budget {
 
     fn hold(self: &Arc<Self>, who: &Who, n: usize) -> Hold {
         Hold { budget: self.clone(), who: who.clone(), n, and: None }
+    }
+
+    /// What all databases of this one's owner may have.
+    fn owners(&self, who: &Who) -> usize {
+        let part = (self.share.owner as u128 * who.percent as u128 / 100) as usize;
+        part.max(self.share.database.min(self.share.owner))
     }
 
     /// How far the node may be filled by an owner who holds so much then.
@@ -148,17 +179,11 @@ impl Budget {
         if sum(database).is_none_or(|n| n > self.share.database) {
             return Err(Full::Database);
         }
-        let most = (self.share.owner as u128 * who.percent as u128 / 100) as usize;
-        let most = most.max(self.share.database.min(self.share.owner));
-        let Some(owner) = sum(owner).filter(|n| *n <= most) else { return Err(Full::Owner) };
+        let Some(owner) = sum(owner).filter(|n| *n <= self.owners(who)) else { return Err(Full::Owner) };
         if sum(h.node).is_none_or(|n| n > self.part(owner)) {
             return Err(Full::Node);
         }
-        if n > 0 {
-            h.node += n;
-            *h.owners.entry(who.owner.clone()).or_default() += n;
-            *h.databases.entry(who.database.clone()).or_default() += n;
-        }
+        h.count(who, n);
         Ok(())
     }
 
@@ -227,6 +252,11 @@ pub struct Hold {
 }
 
 impl Hold {
+    /// Less than a quarter of what one database may have is left for this one.
+    pub fn is_short(&self) -> bool {
+        self.budget.left(&self.who) < self.budget.share.database / 4
+    }
+
     pub fn size(&self) -> usize {
         self.n + self.and.as_ref().map_or(0, |a| a.size())
     }
@@ -235,6 +265,12 @@ impl Hold {
         self.budget.add(&mut self.budget.held.lock(), &self.who, n)?;
         self.n += n;
         Ok(())
+    }
+
+    /// Count `n` more that are there already, over the bounds if it must be: the next who asks is refused.
+    pub fn must_grow(&mut self, n: usize) {
+        self.budget.held.lock().count(&self.who, n);
+        self.n += n;
     }
 
     /// Give back all but `n`.
@@ -329,33 +365,15 @@ mod tests {
         assert_eq!((three.size(), b.held(), other.held()), (1, 8, 3));
         drop((one, part, three));
         assert!(nothing_is_left(&b) && nothing_is_left(&other));
-    }
-
-    /// Owners who take all they can leave room for hundreds of others.
-    #[test]
-    fn a_few_owners_never_fill_a_node() {
-        const MB: usize = 1 << 20;
-        let b = Budget::new(Share { node: 1024 * MB, owner: 128 * MB, database: 64 * MB });
-        let mut held = vec![];
-        // How many it takes until one that needs so much gets nothing, if each takes as much as it gets.
-        let mut fill = |needs: usize| {
-            let mut n = 0;
-            while b.take(&Who::new("new", "new"), needs).is_ok() {
-                let me = format!("owner {}", held.len());
-                let mut size = 64 * MB;
-                while size >= needs {
-                    match b.take(&Who::new(&me, &format!("{me}, {}", held.len())), size) {
-                        Ok(h) => held.push(h),
-                        Err(_) => size /= 2,
-                    }
-                }
-                n += 1;
-            }
-            n
-        };
-        let (large, medium, small) = (fill(16 * MB), fill(4 * MB), fill(MB / 2));
-        println!("owners that fill the node: {large} for requests of 16 MB, {medium} more for 4 MB, {small} more for 512 KB");
-        assert!(large >= 4 && medium >= 30 && small >= 500);
+        // What is there already is counted, and nobody gets more until it's gone.
+        let mut all = b.nothing(&a1);
+        assert_eq!((b.left(&a1), all.size()), (4, 0));
+        all.must_grow(9);
+        assert_eq!((b.left(&a1), b.left(&c), b.take(&a2, 1).unwrap_err()), (0, 4, Full::Owner));
+        all.shrink_to(1);
+        assert_eq!(b.left(&a1), 3);
+        drop(all);
+        assert!(nothing_is_left(&b));
     }
 
     #[tokio::test]

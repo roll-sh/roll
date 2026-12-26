@@ -3,7 +3,7 @@
 use futures::future::BoxFuture;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, Over, Query, QueryBody, SelectItem, TableRef, TableRefKind, WindowSpec};
+use mysql_parser::ast::{ColumnName, Expr, ExprKind as A, Join, JoinOn, NamedTable, ObjectName, Over, Query, QueryBody, SelectItem, TableRef, TableRefKind, WindowSpec};
 
 /// Calls `f`, which goes one level deeper into something, on more stack if little is left. A tree is at
 /// most 256 levels high (`mysql_parser::Mode::max_depth`), and some of our frames are large.
@@ -139,8 +139,12 @@ pub trait Names {
     fn items(&mut self, items: &mut Vec<SelectItem>);
     /// A join, before its condition is.
     fn join(&mut self, join: &mut Join);
+    /// `TABLE t`
+    fn whole(&mut self, _: &ObjectName) {}
     /// A variable or a parameter.
     fn variable(&mut self) {}
+    /// Any expression, before those under it.
+    fn expression(&mut self, _: &mut Expr) {}
 }
 
 pub fn names(q: &mut Query, f: &mut impl Names) {
@@ -169,7 +173,7 @@ fn body(b: &mut QueryBody, f: &mut impl Names) {
             s.windows.iter_mut().for_each(|(_, w)| window(w, f));
         }
         QueryBody::Values(rows) => rows.iter_mut().flatten().for_each(|e| expr(e, f)),
-        QueryBody::Table(_) => {}
+        QueryBody::Table(n) => f.whole(n),
         QueryBody::SetOperation(s) => {
             body(&mut s.first, f);
             s.rest.iter_mut().for_each(|a| body(&mut a.body, f));
@@ -205,6 +209,7 @@ pub fn expr(e: &mut Expr, f: &mut impl Names) {
 }
 
 fn expr_here(e: &mut Expr, f: &mut impl Names) {
+    f.expression(e);
     match &mut e.kind {
         A::Column(name) | A::Values(name) => f.column(name),
         A::Default(name) => name.iter_mut().for_each(|n| f.column(n)),

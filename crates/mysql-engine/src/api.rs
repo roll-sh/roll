@@ -141,6 +141,8 @@ pub struct Status {
     pub no_backslash_escapes: bool,
     pub no_index_used: bool,
     pub no_good_index_used: bool,
+    /// The rows were the OUT parameters of a prepared CALL.
+    pub out_params: bool,
 }
 
 /// How a result ended: an OK packet's fields, and an EOF's after rows.

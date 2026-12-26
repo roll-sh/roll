@@ -16,7 +16,7 @@ roll sqlite shell shop
 ```
 
 - **Connecting**: any libSQL client (`@libsql/client`, Drizzle, Prisma's adapter, the Python and Go
-  clients) with the URL and a token, or `curl` with plain JSON. [http-api.md](http-api.md) has the
+  clients; Go over `https://` only) with the URL and a token, or `curl` with plain JSON. [http-api.md](http-api.md) has the
   examples and the whole contract.
 - **Agents**: roll's MCP server has it all as `sqlite_…` tools (docs/mcp.md): create, describe the
   schema, query, change, branch, restore, tokens.

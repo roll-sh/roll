@@ -39,6 +39,7 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
 | `too_large` | 413 | a body or an answer over its limit |
 | `timeout` | 408 | the request's body took over 30 seconds to arrive: nothing ran |
 | `busy` | 503 | the database is moving to another node or too many requests wait for it: `Retry-After` |
+| `uncertain` | 500 | the database moved to another node while the request ran, and what it did may be stored or not: look before sending it again |
 
 | Route | Body | Answer |
 | --- | --- | --- |
@@ -228,12 +229,18 @@ and then follow it. Until then they aren't in the list, and `KILL` with such an 
 
 What limits a connection:
 
-- A connection that sends nothing for `wait_timeout` closes: 8 hours unless set, and a day at most,
-  however much more it is set to. A client that vanished without closing its connection is noticed within about two minutes, and its locks and its
+- A connection that sends nothing for `wait_timeout` closes: 8 hours unless set. One that holds
+  something meanwhile (a transaction, `LOCK TABLES`, `GET_LOCK`) closes after a day at most, however
+  much more that is set to. A client that vanished without closing its connection is noticed within about two minutes, and its locks and its
   transaction go with it.
-- The connections of a database share 256 MB for what they keep between and during statements: the
-  statement's own text, user variables, prepared statements, parameters sent ahead, names of locks.
-  What doesn't fit is refused with error 1041, and the connection goes on.
+- The connections of a database share up to 192 MB (less on small servers) for what they keep between and
+  during statements: a statement's text and all that is made of it, user variables, prepared statements,
+  parameters sent ahead, changes that aren't committed, names of locks. All databases of an account share
+  a part of the server too. What doesn't fit is refused with error 1041, and the connection goes on. An
+  `INSERT` of very many rows takes much more than its text: send a few megabytes at a time, as
+  `mysqldump` does.
+- When a database moves to another server while a statement runs, the statement may end with error 1053 and
+  the connection closes. Connect again. A change that wasn't acknowledged may be stored or not.
 
 ## Who may do what
 

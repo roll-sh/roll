@@ -58,6 +58,8 @@ pub struct Table {
     /// Types of the columns that were dropped, by id: rows written before still have them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<(u32, StoredType)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitioning: Option<crate::partitions::Partitioning>,
     /// What was counted last, read beside the definition.
     #[serde(skip)]
     pub stats: Option<Arc<Stats>>,
@@ -331,7 +333,7 @@ impl Table {
     pub const NONE: Table = Table {
         id: 0, schema: String::new(), name: String::new(), columns: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(),
         collation: 255, comment: String::new(), options: Vec::new(), next_column: 0, next_index: 0, version: 0, created_ms: 0,
-        triggers: Vec::new(), dropped: Vec::new(), stats: None,
+        triggers: Vec::new(), dropped: Vec::new(), stats: None, partitioning: None,
     };
 }
 
@@ -380,12 +382,16 @@ impl Table {
 
     /// The name the server gives an index without one: its first column's, then `_2`, `_3`….
     pub fn free_index_name(&self, first_column: &str) -> String {
-        let taken = |n: &str| same_name(n, "PRIMARY") || self.index(n).is_some();
-        if !taken(first_column) {
-            return first_column.to_string();
-        }
-        (2..).map(|n| format!("{first_column}_{n}")).find(|n| !taken(n)).unwrap()
+        free_index_name(first_column, |n| self.index(n).is_some())
     }
+}
+
+pub fn free_index_name(first_column: &str, taken: impl Fn(&str) -> bool) -> String {
+    let taken = |n: &str| same_name(n, "PRIMARY") || taken(n);
+    if !taken(first_column) {
+        return first_column.to_string();
+    }
+    (2..).map(|n| format!("{first_column}_{n}")).find(|n| !taken(n)).expect("there are more numbers than names")
 }
 
 /// Names of columns, indexes and constraints compare without case. Those of schemas and tables
