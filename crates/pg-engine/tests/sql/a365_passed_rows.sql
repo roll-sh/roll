@@ -206,4 +206,38 @@ DECLARE cu CURSOR FOR SELECT 1 FROM h r1 JOIN t2 r4 ON r1.s1 <= r4.s1 JOIN h r5 
 FETCH ALL FROM cu;
 COMMIT;
 DROP TABLE t2, t6, h, h1;
+-- An ordered sub-select under a WITH, in a level that is planned twice (found by the test farm).
+CREATE TABLE o (id int, x int, z int); INSERT INTO o SELECT i, i % 5, i * 3 % 7 FROM generate_series(1, 6) i;
+CREATE TABLE t (id int PRIMARY KEY, a int, b int); INSERT INTO t SELECT i, i % 4, i % 3 FROM generate_series(1, 24) i; CREATE INDEX ON t (a);
+CREATE TABLE u (id int PRIMARY KEY, a int); INSERT INTO u SELECT i, i % 4 FROM generate_series(1, 7) i;
+SELECT sum (l.y) FROM o LEFT JOIN LATERAL (WITH n1 AS MATERIALIZED (SELECT y FROM t n2 LEFT JOIN LATERAL (SELECT n5.a y FROM t n4 JOIN u n5 ON n5.id <= n4.id) n3 ON n3.y = n2.a) SELECT n7.a y FROM t n7 JOIN n1 n8 ON n8.y < o.x ORDER BY 1 LIMIT 2) l ON l.y <> o.x GROUP BY o.id ORDER BY o.id;
+SELECT sum (y) FROM o LEFT JOIN LATERAL (SELECT DISTINCT (SELECT x) y FROM u n1 JOIN LATERAL (WITH n3 AS MATERIALIZED (SELECT max (n8.id) y FROM u n8) SELECT n12.a y FROM n3 n9 LEFT JOIN LATERAL (SELECT y) n10 ON n10.y = 3 JOIN t n12 ON n12.a <= n9.y ORDER BY 1 LIMIT 2) n2 ON n2.y <= o.x LEFT JOIN LATERAL (SELECT y) n13 ON n13.y = id) l ON true GROUP BY id ORDER BY id;
+ANALYZE u;
+SELECT sum (l.y) FROM o LEFT JOIN LATERAL (SELECT y FROM LATERAL (WITH n2 AS (SELECT n5.id y FROM t n3 JOIN u n5 ON o.z >= n3.a ORDER BY 1 LIMIT 2) SELECT sum (n6.y) y FROM LATERAL (SELECT n18.id y FROM u n17 JOIN u n18 ON n17.a >= n17.id) n6 JOIN n2 n19 ON n19.y <= o.id) n1) l ON true GROUP BY o.id ORDER BY o.id;
+SELECT o.id, sum (l.y) FROM o JOIN LATERAL (WITH n1 AS MATERIALIZED (SELECT n15.id y FROM LATERAL (SELECT count (n12.a + n12.a) y FROM t n12) LEFT JOIN t n15 ON n15.a = 2) SELECT n33.id y FROM LATERAL (SELECT o.id y) n16 JOIN LATERAL (SELECT o.z y FROM LATERAL (WITH n22 AS (SELECT max (n27.id) y FROM u n27 LEFT JOIN t n28 ON n28.a = o.id JOIN t n29 ON n29.a = n16.y WHERE n28.a = n27.a) SELECT o.z y FROM t n30 WHERE 2 >= n16.y) n21 JOIN t n31 ON n31.a = o.id WHERE (SELECT count (n32.y) FROM n1 n32 WHERE n32.y <= n31.a) < n31.id) n20 ON n20.y = o.z JOIN t n33 ON n33.a = o.x ORDER BY 1 LIMIT 2) l ON true GROUP BY o.id ORDER BY o.id;
+ANALYZE t; SET enable_hashjoin = off; SET enable_nestloop = off; SET enable_sort = off;
+SELECT x.n FROM t LEFT JOIN (SELECT id, count(*) n FROM u GROUP BY id) x ON x.id = t.id ORDER BY t.id DESC LIMIT 2; SELECT x.n FROM t LEFT JOIN (SELECT id, count(*) n FROM u GROUP BY id) x ON x.id = t.id ORDER BY t.id LIMIT 2;
+RESET ALL;
+SET search_path = a365p;
+DROP TABLE o, t, u;
+-- A filter ends at the first condition that isn't true, a NULL one too: what follows isn't evaluated. An AND's value goes on.
+CREATE TABLE a (id int PRIMARY KEY, u int, v text COLLATE "C", w text COLLATE "POSIX"); INSERT INTO a SELECT i, i, 'x', 'x' FROM generate_series(1, 5) i; CREATE TABLE b (id int, u int); INSERT INTO b VALUES (1, 1), (2, NULL); ANALYZE a; ANALYZE b;
+SET plan_cache_mode = force_generic_plan;
+PREPARE nul1(int) AS SELECT 1 FROM a WHERE u < $1 AND 1 / (id - id) = 1; EXECUTE nul1(NULL);
+PREPARE nul2(int) AS SELECT 1 FROM a WHERE u < $1 AND v = (SELECT max(w) FROM a z WHERE z.id = a.id); EXECUTE nul2(NULL); EXECUTE nul2(9);
+PREPARE nul3(int) AS SELECT 1 FROM a WHERE u < $1 AND id = (SELECT 1 / (z.id - z.id) FROM a z WHERE z.id = a.id); EXECUTE nul3(NULL); EXECUTE nul3(9);
+-- The same with an index condition, a join filter and HAVING, planned for the value and for any.
+SET enable_seqscan = off; SET enable_bitmapscan = off; PREPARE nul4(int) AS SELECT 1 FROM a WHERE id < $1 AND 1 / (u - u) = 1; EXPLAIN (COSTS OFF) EXECUTE nul4(3); EXECUTE nul4(NULL); EXECUTE nul4(3); RESET enable_seqscan; RESET enable_bitmapscan;
+SET enable_hashjoin = off; SET enable_mergejoin = off; PREPARE nul5(int) AS SELECT 1 FROM a LEFT JOIN b ON a.u < $1 AND 1 / (b.id - b.id + a.u - a.u) = 1; EXPLAIN (COSTS OFF) EXECUTE nul5(9); EXECUTE nul5(NULL); EXECUTE nul5(9); PREPARE nul6(int) AS SELECT 1 FROM a JOIN b ON a.u + b.id < $1 AND 1 / (b.id - b.id + a.u - a.u) = 1; EXECUTE nul6(NULL); EXECUTE nul6(9); RESET enable_hashjoin; RESET enable_mergejoin;
+PREPARE nul7(int) AS SELECT u FROM b GROUP BY u HAVING max(id) < $1 AND 1 / (count(*) - 1) = 1; EXPLAIN (COSTS OFF) EXECUTE nul7(9); EXECUTE nul7(NULL); EXECUTE nul7(9);
+SET plan_cache_mode = force_custom_plan; EXECUTE nul1(NULL); EXECUTE nul4(NULL); EXECUTE nul5(NULL); EXECUTE nul6(NULL); EXECUTE nul7(NULL); EXECUTE nul7(9); SET plan_cache_mode = force_generic_plan;
+SELECT 1 FROM b WHERE u < 5 AND id = 2 AND 1 / (id - 2) = 1; SELECT 1 FROM b WHERE u < 5 AND 1 / (id - 2) = 1 AND id = 2; SELECT (u < 5 AND 1 / (id - 2) = 1) FROM b WHERE id = 2;
+SELECT 1 FROM a JOIN b ON a.id = b.id AND a.u < b.u AND 1 / (b.id - 2) = 1; SELECT 1 FROM a LEFT JOIN b ON a.id = b.id AND a.u < b.u AND 1 / (b.id - 2 + a.u - a.u) = 1; SET enable_hashjoin = off; SELECT 1 FROM a LEFT JOIN b ON a.id = b.id AND a.u < b.u AND 1 / (b.id - 2 + a.u - a.u) = 1; SET enable_mergejoin = off; SELECT 1 FROM a LEFT JOIN b ON a.id = b.id AND a.u < b.u AND 1 / (b.id - 2 + a.u - a.u) = 1; RESET enable_hashjoin; RESET enable_mergejoin;
+SELECT u, count(*) FROM b GROUP BY u HAVING max(u) > 0 AND 1 / (count(*) - 1) = 1; SELECT CASE WHEN u < 5 AND 1 / (id - 2) = 1 THEN 1 END FROM b; SELECT count(*) FILTER (WHERE u < 5 AND 1 / (id - 2) = 1) FROM b;
+SELECT 1 FROM b, LATERAL (SELECT b.u x, 1 OFFSET 0) l WHERE x < 5 AND 1 / (id - 2) = 1; SELECT 1 FROM (SELECT * FROM b UNION ALL SELECT * FROM b OFFSET 0) l WHERE u < 5 AND 1 / (id - 2) = 1; SELECT 1 FROM b WHERE (u < 5 AND 1 / (id - 2) = 1) OR id = 9; UPDATE b SET u = u WHERE u < 5 AND 1 / (id - 2) = 1; DELETE FROM b WHERE u < 5 AND 1 / (id - 2) = 1;
+SELECT 1 FROM b WHERE u < 5 AND EXISTS (SELECT 1 FROM a WHERE a.id = 1 / (b.id - 2)); MERGE INTO b USING a ON a.id = b.id WHEN MATCHED AND b.u < 5 AND 1 / (b.id - 2) = 1 THEN DELETE;
+RESET ALL;
+SET search_path = a365p;
+DEALLOCATE ALL;
+DROP TABLE a, b;
 DROP SCHEMA a365p CASCADE;

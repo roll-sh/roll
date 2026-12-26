@@ -2647,7 +2647,7 @@ fn feed_held(
 
 pub fn feed(call: &AggCall, st: &mut AggState, row: &[Value], ctx: &ExecCtx) -> Result<()> {
     if let Some(f) = &call.filter
-        && !crate::sql::expr::eval_bool(f, row, ctx)?
+        && !crate::sql::expr::eval_true(f, row, ctx)?
     {
         return Ok(());
     }

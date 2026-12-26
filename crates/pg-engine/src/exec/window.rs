@@ -2094,7 +2094,7 @@ impl Moving<'_> {
     #[inline(always)]
     fn inputs(&self, row: &Row, ctx: &ExecCtx) -> Result<Option<Vec<Value>>> {
         if let Some(f) = &self.agg.filter
-            && !crate::sql::expr::eval_bool(f, row, ctx)?
+            && !crate::sql::expr::eval_true(f, row, ctx)?
         {
             return Ok(None);
         }

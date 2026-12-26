@@ -220,7 +220,7 @@ macro_rules! node_walker {
                     }
                 }
                 Plan::Sort { input: _, keys } => sort_keys(keys, f),
-                Plan::Limit { input: _, limit, offset, with_ties } => {
+                Plan::Limit { input: _, limit, offset, with_ties, sorted: _ } => {
                     limit.into_iter().chain(offset).for_each(&mut *f);
                     with_ties.into_iter().for_each(|k| sort_keys(k, f));
                 }

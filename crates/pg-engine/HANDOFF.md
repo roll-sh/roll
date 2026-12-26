@@ -8365,6 +8365,16 @@ tools/farm/collect.py <dir> take r.jsonl v.jsonl  # <dir>/found.md, worst first
 - Areas beside random-joins.py's and gen.py's: `ctes`, `kept` (kept plans with other values), `types` (every common type through 18.6's
   own catalog), `nodes` (what coverage.py says no other area plans); sessions (`random-sessions/run.py`): `ddl`, `beside`, `unique`,
   `writers`, `policies`. One schedule again: `run.py <port> again <area> <seed> <n>`.
+- `everyday` (random-queries/everyday.py, a371-3): queries as people and ORMs write them, on a small shop's tables, under the default
+  settings, very many; two of random-queries.py's default shards. A column a query has already comes up again half of the time, and four of
+  ten are one LEFT JOIN with its ON and WHERE over the same three columns: `r LEFT JOIN t ON x = id AND id > a WHERE x = a` had lost
+  `x = id` since before November (F383), and no generator compared two columns after an outer join. It shows that bug within 100 queries.
+- `owners` (random-queries/owners.py): parent, child and grandchild by foreign keys with different owners, random grants, policies, views,
+  owner's-rights functions, functions with EXECUTE revoked in defaults, checks, indexes, trigger conditions and policies, maintenance,
+  a reader's own temporary tables and schema in front; the answer, an error's text and every row are compared after each step.
+- `rights` (random-sessions): one session changes grants, policies, owners and views' and functions' rights beside others that read and
+  write under a role with kept plans, cursors, views and functions with their owner's rights.
+- `collect.py <dir> again` / `gone`: the judge runs every open find on a new build, and found.md says what is gone.
 - `random-joins.py` and `random-queries.py` take `--ports <18.6's>,<the engine's>`. 18.6 itself crashes on some queries: they say so and go on.
   A seed or shard that compared less than half of its queries fails (exit status 1, `FAILS: only ..`): two servers that give nothing
   differ nowhere. On the farm such a turn is a find (`broke`), and `collect.py <dir> hours` counts them by machine.
@@ -42182,6 +42192,11 @@ the view's owner (the caller with security_invoker). Now each output and each WH
 `require_view_bodies` adds it once the statement is bound:
 - an output's, where the statement reads it (`note_col` of the view says so): RETURNING, WHERE, SET, EXCLUDED, a MERGE's ON and actions, a view above;
 - a WHERE's, for UPDATE, DELETE and MERGE; for an INSERT only with a check option. Functions as whoever runs the statement.
+**And it read the table under the view** (cand/a365-34b, found by agent 371): with INSERT, UPDATE and DELETE on a table but no SELECT, `DELETE FROM v RETURNING secret`
+through a view of one's own gave its rows. `require_view_reads` was called by ON CONFLICT DO UPDATE only, since the engine's first commit. The rule is
+`new_perminfo->requiredPerms = view_perminfo->requiredPerms`: a statement that needs SELECT on the view (it reads a column, a MERGE does nothing, a conflict target names one) needs
+it on every relation under it, on all the columns that view's query reads (`ViewBase::reads`, noted as it is bound; they were taken from the names in its text, a
+sub-select's too). Golden a365_view_reads.
 Golden a365_view_needs. A plain SELECT of a view, INSTEAD OF triggers and rules were right (they bind the view's query whole). Different still: 18.6 doesn't
 ask for an output with a sub-select that a SELECT doesn't read; we refuse the statement.
 
@@ -42240,6 +42255,13 @@ From its review (cand/a365-28c):
 - **`SELECT y FROM (SELECT y FROM (SELECT .. JOIN .. ORDER BY 1 LIMIT 2) x) l` gave 1, 1 for 0, 0** (old, default settings): x is planned with l
   and again with the query l is pulled up into, the second time without the Sort the first had left out for an index's order. The
   join keeps the keys (`JoinMeta::sort_left_out`), `sorts_again` puts the Sort back first. 3,000 nested orders and 2,400 random ones as 18.6.
+  Since cand/a365-33 anywhere in the level (under a WITH, four finds of the farm: `left_out` at the start of `plan_level_ordered`), and a checked
+  build stops a LIMIT whose query has an ORDER BY (`Plan::Limit::sorted`) when nothing below makes an order, or a join is
+  taken for ordered by its inner side (`widths::still_sorted`, `may_order`), whatever the data.
+  Never planning such a level by itself would end the family: tried (`~/.cache/a365/33-plan-once.patch`), 3 of 913 goldens change, all
+  plan shape: the passes for IN / EXISTS (`pull_up_semi_trees`) and constant sub-selects (`pull_up_consts`) look at planned levels only.
+- **Quals went on after a NULL** (cand/a365-33): `u < $1 AND 1 / (id - id) = 1` with $1 NULL failed where 18.6 has no rows. `eval_bool` ends at the
+  first conjunct that isn't true (ExecQual); a FILTER is one expression and doesn't (`eval_true`).
 - Golden cases for the mutants of the Incremental Sort and of the semi join's unseen side; `movable` alone makes no difference any more
   (`inline_phvs_by` covers it; 9,000 aimed queries).
 Open: a statement whose values are all of the queries around plans a Memoize where 18.6 has a Materialize (rows right);
@@ -42318,6 +42340,11 @@ Tests: golden `a365_ctid_kept`, `big_tables` `alters_without_a_rewrite_keep_the_
 UPDATE and CURRENT OF find rows by key, not ctid; the last two are in the golden with MERGE.
 `tools/full-suite.sh` runs `tools/random-joins.py` on each head: 5,000 queries, new seeds, about two minutes. What
 differs is in the result's first line and `random-joins.tsv`. It reverts nothing: a new seed finds old bugs too.
+A query whose answer 18.6 gives itself under another plan is listed as "also" and not counted. The list is still
+to be read: a difference of ours can be there too (18.6 raises an error only under the other plan).
+**18.6 is wrong here, don't follow it** (random joins 1798217662 query 308; right in 18.7): `SELECT r2.v FROM t2 r0 RIGHT JOIN t4 r1 ON r1.id = r0.id
+LEFT JOIN vw r2 ON r2.id = r0.id AND r2.u = 3 AND r2.w > r0.w AND (..) WHERE r1.id = 68`, vw a view over a LEFT JOIN: 18.6 gives r2.v = 'v3_t1' with r2.id,
+k, u and w of the same row NULL. With join_collapse_limit = 1, enable_nestloop = off or an OFFSET 0 it gives NULL, as we do.
 From its review (cand/a365-27b; 145,580 random statements, no row or NULL lost): an index with an expression or a
 predicate over the column is built again (CheckIndexCompatible), and USING isn't evaluated for a partitioned table.
 The `stay` path (int4 to oid, ADD of a virtual column) takes 3 times as long as storing the rows anew did (no bulk
@@ -49160,7 +49187,9 @@ A Memoize in binary mode (LATERAL references, clauses whose operator isn't hasha
 floats apart: `SELECT .. FROM v, LATERAL jsonb_path_query(v.j, '$')` gave a row the answer of the first equal one, with default
 settings, for numeric, jsonb, interval and the arrays, rows and domains of them. Now `Value::image_key` (datum_image_eq): the
 value as `storage::row` stores it, except for kinds whose equality is their image (`equal_is_image`), so a type added later is
-right without a line here. Logical mode stays equality; the mode is chosen as in 18.6 (11 shapes compared). A STABLE call bound
+right without a line here. A numeric of up to 96 bits with its scale, and an interval, are their 16 bytes in a uuid's place: no
+allocation (a371-3: user instructions a probe, 1M probes over 100 keys, lane C: numeric 4,678 with equality, 5,214 with the stored
+bytes, 4,436 so; interval 4,155, 4,946, 4,174; int and text the same throughout). Logical mode stays equality; the mode is chosen as in 18.6 (11 shapes compared). A STABLE call bound
 as a scan key (`bound_calls`) compares its arguments so, too. Found by tools/farm; its area `images` (random-queries/ctes.py)
 has such values in every table and sums their scales. Golden `a371_equal_not_same`.
 Compared too, and as 18.6: hashed SubPlans and `memo_rows` (exact types only), kept literal plans, PL/pgSQL, prepared and SQL
@@ -49255,7 +49284,7 @@ order, an incremental sort kept an enum's first key as it came. The question is 
 jsonb, bare or inside another type), asked in the places that give an order from an index: `paths::index_pathkeys`,
 `paths::index_order_collated`, `ScanNode::key_order`. No node asks it. Index key format 5 (a370-1b) keys both in the type's order: then
 the question goes, or answers yes.
-Checked builds have `nodes::in_order` over every input a sorted INTERSECT / EXCEPT or an incremental sort takes as sorted already:
+Checked builds have `widths::in_order` over every input a sorted INTERSECT / EXCEPT or an incremental sort takes as sorted already:
 only a merged UNION's arms were checked before, so F170 passed there.
 Until format 5 such an index gives no merge join or grouping its order either (they were right, equal values being together): a hash
 or a sort instead. 1,239 queries over plain, partitioned and inherited tables in seven settings equal 18.6 (63 differed), but for ORDER BY of an

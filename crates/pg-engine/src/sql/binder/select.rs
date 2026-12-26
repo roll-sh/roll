@@ -1888,11 +1888,17 @@ impl Binder<'_, '_> {
                 optimize::push_limit(&mut plan, (*l + o) as usize);
             }
         }
+        let mut q = &plan;
+        while let Plan::Project { input, .. } | Plan::LockRows { input, .. } | Plan::Filter { input, .. } = q {
+            q = input;
+        }
+        let sorted = matches!(q, Plan::Sort { .. });
         Ok(Plan::Limit {
             input: Arc::new(plan),
             limit,
             offset,
             with_ties,
+            sorted,
         })
     }
 
@@ -5879,6 +5885,7 @@ impl Binder<'_, '_> {
                     limit: Some(Expr::Const(Value::Int8(1), DataType::Int8)),
                     offset: None,
                     with_ties: None,
+                    sorted: false,
                 };
             }
             let n = cols.len();
@@ -6467,6 +6474,7 @@ impl Binder<'_, '_> {
                 limit: Some(Expr::Const(Value::Int8(1), DataType::Int8)),
                 offset: None,
                 with_ties: None,
+                sorted: false,
             };
             body = Plan::Join {
                 kind: JoinKind::Left,

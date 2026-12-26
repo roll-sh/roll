@@ -376,6 +376,7 @@ fn split_target(plan: &Plan) -> Option<(Plan, Vec<Expr>)> {
                 limit,
                 offset,
                 with_ties,
+                sorted,
             } if with_ties.is_none() => {
                 let (inner, exprs) = go(input)?;
                 Some((
@@ -384,6 +385,7 @@ fn split_target(plan: &Plan) -> Option<(Plan, Vec<Expr>)> {
                         limit: limit.clone(),
                         offset: offset.clone(),
                         with_ties: None,
+                        sorted: *sorted,
                     },
                     exprs,
                 ))
@@ -429,6 +431,7 @@ fn split_qual(
             limit,
             offset,
             with_ties: None,
+            sorted: _,
         } if !under_limit => {
             let (scan, qual, _) = split_qual(input, true)?;
             Some((scan, qual, Some((limit.clone(), offset.clone()))))
@@ -1775,6 +1778,7 @@ pub fn keyed_plan(plan: &Plan) -> Option<(Plan, u32)> {
                 limit,
                 offset,
                 with_ties,
+                sorted,
             } => {
                 let (i, oid, key, sh) = go(input)?;
                 (
@@ -1783,6 +1787,7 @@ pub fn keyed_plan(plan: &Plan) -> Option<(Plan, u32)> {
                         limit: limit.clone(),
                         offset: offset.clone(),
                         with_ties: with_ties.clone(),
+                        sorted: *sorted,
                     },
                     oid,
                     key,
@@ -1962,6 +1967,7 @@ fn marked_keyed_plan(plan: &Plan) -> Option<(Plan, u32)> {
                 limit,
                 offset,
                 with_ties: None,
+                sorted,
             } => {
                 let (i, map, keys) = go(input)?;
                 (
@@ -1970,6 +1976,7 @@ fn marked_keyed_plan(plan: &Plan) -> Option<(Plan, u32)> {
                         limit: limit.clone(),
                         offset: offset.clone(),
                         with_ties: None,
+                        sorted: *sorted,
                     },
                     map,
                     keys,

@@ -8902,6 +8902,7 @@ impl Builder<'_, '_> {
                 limit: None,
                 offset: offset @ (None | Some(Expr::Const(crate::types::Value::Int8(0) | crate::types::Value::Null, _))),
                 with_ties: None,
+                sorted: _,
             } => {
                 let mut c = self.node(input);
                 if matches!(offset, Some(Expr::Const(crate::types::Value::Int8(0), _))) {
@@ -19045,6 +19046,7 @@ fn inlined_row(p: &Plan) -> Option<Vec<Expr>> {
             limit: Some(Expr::Const(Value::Int8(1), _)),
             offset: None,
             with_ties: None,
+            sorted: _,
         } => inlined_row(input),
         Plan::Project { input, exprs } => {
             let base = inlined_row(input)?;
@@ -21732,6 +21734,7 @@ pub(crate) fn exists_hashed_from(
                 limit: Some(Expr::Const(v, _)),
                 offset: None,
                 with_ties: None,
+                sorted: _,
             } if match v {
                 crate::types::Value::Null => true,
                 crate::types::Value::Int8(n) => *n > 0,
@@ -24613,6 +24616,7 @@ fn input_computes(p: &Plan, j: usize) -> bool {
             limit: None,
             offset: None | Some(Expr::Const(crate::types::Value::Int8(0) | crate::types::Value::Null, _)),
             with_ties: None,
+            sorted: _,
         } => input_computes(input, j),
         p => agg_result(p, j),
     }

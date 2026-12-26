@@ -16,6 +16,10 @@ partial indexes) and other queries: groupings, DISTINCT, windows and set operati
 select list, CTEs, statements prepared and run with several values, and changes by a join (UPDATE FROM, DELETE USING,
 MERGE, INSERT SELECT), each with the table after it. Rows are compared in order where the query asks for one.
 
+Where a query differs, 18.6 runs it again with other plans (PGSETS). When one of those gives the
+engine's answer, 18.6 has more than one (a run-time error only the rows of one plan reach, a bug of
+18.6): the query is listed as "also", with the setting, and isn't counted.
+
 Both servers run in containers of their own (removed at the end) with autovacuum off. Exit
 status 1 when some query differs (each is printed with its settings, to run by hand), and when a seed compared less than
 half of its queries, because 18.6 was gone or refused them.
@@ -356,6 +360,22 @@ class W(Q):
         return s.select() if x < .62 else s.setop() if x < .76 else s.dml() if x < .90 else s.prepared()
 
 
+# Settings that give 18.6 other plans for a query that differs.
+PGSETS = ["enable_hashjoin = off; SET enable_hashagg = off", "enable_mergejoin = off; SET enable_sort = off", "enable_nestloop = off",
+          "enable_nestloop = off; SET enable_indexscan = off", "enable_seqscan = off; SET enable_hashjoin = off; SET enable_mergejoin = off",
+          "join_collapse_limit = 1; SET from_collapse_limit = 1", "enable_material = off; SET enable_memoize = off"]
+
+
+def others(queries, bad, shapes, pg, cpus):
+    """What 18.6 gives for each of the `bad` queries under each of PGSETS: {query: [(setting, rows)]}."""
+    lines, n = schema() + (wide_schema() if shapes == "wide" else []), len(PGSETS)
+    for at, i in enumerate(bad):
+        for k, s in enumerate(PGSETS):
+            lines += queries[i][0] + [f"SET {s};", f"\\qecho @@{at * n + k}", queries[i][1]]
+    rows = answers(pg, "\n".join(lines) + "\n", cpus) if bad else {}
+    return {i: [(s, rows.get(at * n + k, ["none"])) for k, s in enumerate(PGSETS)] for at, i in enumerate(bad)}
+
+
 def script(seed, n, shapes="joins"):
     """The queries of a seed: the schema, and per query its settings, its text (psql's) and
     whether its rows have one order."""
@@ -456,7 +476,7 @@ def main():
     if opts["--ports"]:
         one, two = map(int, opts["--ports"].split(","))
         args.insert(0, "")
-    elif args and os.access(args[0], os.X_OK):
+    elif args and os.path.isfile(args[0]) and os.access(args[0], os.X_OK):
         one, two = None, os.path.realpath(args[0])
     else:
         sys.exit(__doc__)
@@ -477,16 +497,22 @@ def main():
             counts["pg-gone"] += 1
         same = lambda i, a, b: a == b if queries[i][2] else sorted(a) == sorted(b)
         bad = [i for i in range(there) if i not in slow and not same(i, want.get(i, ["none"]), got.get(i, ["none"]))]
+        also = {}
+        for i, o in others(queries, bad, opts["--shapes"], one, opts["--cpus"]).items():
+            also.update({i: s for s, x in o if same(i, x, got.get(i, ["none"]))})
+        bad = [i for i in bad if i not in also]
         rows = sum(bool(want.get(i)) for i in range(len(queries)))
         print(f"seed {seed}: {len(queries)} queries, {rows} with rows, {len(slow)} left out as slow, {len(bad)} different", flush=True)
         for i in bad:
             print(f"-- query {i}\n" + "\n".join(queries[i][0]) + f"\n{queries[i][1]}\n--   18.6   {want.get(i, [])[:4]}\n--   engine {got.get(i, [])[:4]}")
+        for i, s in also.items():
+            print(f"-- also query {i}: 18.6 itself gives the engine's {got.get(i, [])[:2]} with SET {s}; {want.get(i, [])[:2]} without\n--   {queries[i][1][:300]}")
         # (Two servers that give nothing, or the same error to everything, differ nowhere.)
         full = sum(i not in slow and not any("ERROR:" in x for x in want.get(i, [])) for i in range(there))
         if 2 * full < len(queries):
             print(f"FAILS: only {full} of the {len(queries)} queries of seed {seed} were compared (18.6 {'gave nothing at all' if not want else f'was gone from query {there} on' if there < len(queries) else 'refused or ran into the time limit at the others'})", flush=True)
             counts["short"] += 1
-        counts.update({"queries": len(queries), "compared": full, "with-rows": rows, "different": len(bad), "pg-slow": sum("57014" in str(want.get(i)) for i in slow)})
+        counts.update({"queries": len(queries), "compared": full, "with-rows": rows, "different": len(bad), "also": len(also), "pg-slow": sum("57014" in str(want.get(i)) for i in slow)})
         if keep:
             late = [i for i in sorted(slow) if "57014" not in str(want.get(i))]
             lost = [i for i in bad if gone(got.get(i))]
