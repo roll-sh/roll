@@ -544,8 +544,9 @@ of its own.
 
 **When it's down.** Each deploy that compiles Rust also runs `builder/provision.sh ensure`: a
 stopped or failed VM is started, and one that won't start is replaced by a new one (at most one
-in six hours; its disk holds only caches). A builder that runs but published nothing while GitHub
-built the whole image is stopped, and the next deploy starts it. If none of that works, an issue
+in six hours; its disk holds only caches). A builder that only waits for a host with room
+is left to it. One that runs but published nothing while GitHub built the whole image is stopped,
+unless it's compiling, and the next deploy starts it. If none of that works, an issue
 labelled `fleet-builder` stays open until a deploy takes the builder's image again. The dead VM
 stays two days for whoever looks into it, then a deploy deletes it.
 
