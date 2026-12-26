@@ -179,6 +179,7 @@ interface Queue { name: string; vhost: string; type: "classic" | "quorum" | "str
   messages_ready: number; messages_unacked: number; messages: number; consumers: number; bytes: number;
   rates: { publish: number; deliver: number; ack: number; redeliver: number };
   dead_letter_exchange: string | null; dead_lettered: number; is_dlq: boolean;   // something dead-letters into it
+  messages_leaving?: number;   // dead letters that haven't arrived in the next queue yet
   first_offset?: number; next_offset?: number }                                   // streams
 interface Consumer { consumer_tag: string; channel: number; connection: number; ack_required: boolean; exclusive: boolean; priority: number; active: boolean; prefetch: number }
 interface Exchange { name: string; vhost: string; type: string; durable: boolean; auto_delete: boolean; internal: boolean;

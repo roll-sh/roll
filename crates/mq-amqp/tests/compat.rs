@@ -230,6 +230,57 @@ async fn dead_lettering_ttl_and_reject() {
     assert_eq!(m.delivery.data, b"bad");
 }
 
+/// Dead-letter headers a message is sent with are for its consumers. Where it goes from a queue is
+/// decided by where it has been here, before and after a restart.
+#[tokio::test]
+async fn sent_death_headers_are_no_history() {
+    for crash in [false, true] {
+        let h = Harness::start().await;
+        let death = args(&[
+            ("queue", lstr("work")),
+            ("reason", lstr("expired")),
+            ("count", AMQPValue::LongLongInt(3)),
+            ("exchange", lstr("")),
+            ("routing-keys", AMQPValue::FieldArray(vec![lstr("work")].into())),
+        ]);
+        let sent = args(&[
+            ("x-death", AMQPValue::FieldArray(vec![AMQPValue::FieldTable(death)].into())),
+            ("x-first-death-queue", lstr("work")),
+            ("x-first-death-reason", lstr("expired")),
+            ("x-first-death-exchange", lstr("")),
+        ]);
+        {
+            let (c, ch) = h.channel().await;
+            ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+            declare(&ch, "work", FieldTable::default()).await;
+            declare(&ch, "plain", FieldTable::default()).await;
+            publish(&ch, "", "plain", b"plain", persistent().with_headers(sent.clone())).await;
+            for kind in ["classic", "quorum"] {
+                let a = [("x-queue-type", lstr(kind)), ("x-message-ttl", AMQPValue::LongInt(2000)), ("x-dead-letter-exchange", lstr("")), ("x-dead-letter-routing-key", lstr("work"))];
+                declare(&ch, kind, args(&a)).await;
+                publish(&ch, "", kind, kind.as_bytes(), persistent().with_headers(sent.clone())).await;
+            }
+            c.close(200, s("bye")).await.unwrap();
+        }
+        let h = if crash { h.crash_restart().await } else { h.restart().await };
+        let (_c, ch) = h.channel().await;
+        assert_eq!(wait_get(&ch, "plain").await.delivery.properties.headers().as_ref(), Some(&sent));
+        let mut arrived = vec![];
+        for _ in 0..2 {
+            let m = wait_get(&ch, "work").await.delivery;
+            let from = String::from_utf8(m.data).unwrap();
+            let headers = m.properties.headers().clone().unwrap();
+            let Some(AMQPValue::FieldArray(deaths)) = headers.inner().get("x-death") else { panic!("no x-death") };
+            let [AMQPValue::FieldTable(death)] = deaths.as_slice() else { panic!("not one death: {deaths:?}") };
+            assert_eq!((death.inner().get("queue"), death.inner().get("count")), (Some(&lstr(&from)), Some(&AMQPValue::LongLongInt(1))));
+            assert_eq!(headers.inner().get("x-first-death-queue"), Some(&lstr(&from)));
+            arrived.push(from);
+        }
+        arrived.sort();
+        assert_eq!(arrived, ["classic", "quorum"]);
+    }
+}
+
 #[tokio::test]
 async fn max_length_overflow_modes() {
     let h = Harness::start().await;

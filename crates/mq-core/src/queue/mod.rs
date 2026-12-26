@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod letters;
 pub mod partitioned;
 pub mod stream;
 
@@ -150,6 +151,21 @@ impl ConfirmTicket {
         self.finish(ok);
     }
 
+    /// Call `f(ok)` right before the publisher is told.
+    pub(crate) fn also(&self, f: impl FnOnce(bool) + Send + 'static) {
+        let mut done = self.state.done.lock();
+        if let Some(tell) = done.take() {
+            *done = Some(Box::new(move |ok| {
+                f(ok);
+                tell(ok);
+            }));
+        } else {
+            drop(done);
+            // It's been told no: it took too long.
+            f(false);
+        }
+    }
+
     fn finish(&mut self, ok: bool) {
         if self.settled {
             return;
@@ -187,6 +203,10 @@ pub struct QueueShared {
     pub got: AtomicU64,
     pub dead_lettered: AtomicU64,
     pub dropped: AtomicU64,
+    /// Dead letters that haven't arrived yet: still in this queue's log, but nobody gets them here.
+    pub leaving: AtomicU64,
+    /// Those of them that have been tried in vain for a while.
+    pub stuck: AtomicU64,
     /// Bytes this queue holds in its log (persistent messages, stream segments).
     pub log_bytes: AtomicU64,
     /// Unix ms of the last publish/deliver/ack.
@@ -308,6 +328,8 @@ pub enum PublishResult {
     Rejected,
     /// Deduplicated.
     Duplicate,
+    /// It couldn't be stored.
+    Failed,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -367,6 +389,10 @@ impl QueueHandle {
 
     pub fn name(&self) -> &str {
         &self.meta.name
+    }
+
+    pub(crate) fn has_room(&self) -> bool {
+        self.tx.capacity() > 0
     }
 
     pub async fn send(&self, cmd: QueueCmd) -> Result<()> {

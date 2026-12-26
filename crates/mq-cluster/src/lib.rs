@@ -622,6 +622,7 @@ impl Cluster {
                         match rrx.await {
                             Ok(PublishResult::Rejected) => "rejected",
                             Ok(PublishResult::Duplicate) => "duplicate",
+                            Ok(PublishResult::Failed) => "failed",
                             _ => "accepted",
                         }
                     } else {
