@@ -250,6 +250,9 @@ pub enum Code {
         path: Option<String>,
         #[arg(short = 'n', long, default_value_t = 100)]
         limit: usize,
+        /// Go on where an earlier search stopped (it says where).
+        #[arg(long)]
+        after: Option<String>,
     },
 }
 
@@ -1443,7 +1446,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: Code) -> anyhow::Result<()> {
         Code::Billing { owner, cap, on_cap } => return reviewer::billing(&c, json_out, &owner, cap, on_cap).await,
         Code::Provider(cmd) => return reviewer::provider(&c, json_out, cmd).await,
         Code::Learnings(cmd) => return reviewer::learnings(&c, json_out, cmd).await,
-        Code::Search { repo, query, regex, case, path, limit } => return reviewer::search(&c, json_out, &repo, &query, regex, case, path.as_deref(), limit).await,
+        Code::Search { repo, query, regex, case, path, limit, after } => return reviewer::search(&c, json_out, &repo, &query, regex, case, path.as_deref(), limit, after.as_deref()).await,
         Code::Webhooks(cmd) => return ops::webhooks(&c, json_out, cmd).await,
         Code::Bot(cmd) => return bots::bot(&c, json_out, cmd).await,
         Code::Status { repo, rev, state, context, url, description } => return ops::status(&c, json_out, &repo, &rev, state, context, url, description).await,

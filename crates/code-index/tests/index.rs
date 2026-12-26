@@ -1,17 +1,25 @@
 //! The index over a small real repo: build, incremental updates, every query.
 
 use async_trait::async_trait;
-use code_index::{Index, Query, Source, Update};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use code_index::{Index, Look, Query, RepoIndex, SearchResult, Source, Update};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 struct Files(Mutex<HashMap<String, Vec<u8>>>);
 
 #[async_trait]
 impl Source for Files {
-    async fn read(&self, path: &str) -> Option<Vec<u8>> {
-        self.0.lock().unwrap().get(path).cloned()
+    async fn read(&self, paths: &[&str]) -> anyhow::Result<Vec<Vec<u8>>> {
+        assert!(paths.len() <= 16, "{paths:?}");
+        let files = self.0.lock().unwrap();
+        paths.iter().map(|p| files.get(*p).cloned().ok_or_else(|| anyhow::anyhow!("{p} isn't there"))).collect()
     }
+}
+
+/// A search of the index alone, to its end or its limit.
+async fn search(r: &Arc<RepoIndex>, q: &Query, source: &dyn Source, path_ok: &(dyn Fn(&str) -> bool + Send + Sync)) -> anyhow::Result<SearchResult> {
+    code_index::search(Some(r.snapshot()?), q, Look { path_ok, changed: &BTreeMap::new(), source, after: None, until: None }).await
 }
 
 fn repo() -> Vec<(&'static str, &'static str)> {
@@ -27,7 +35,10 @@ fn repo() -> Vec<(&'static str, &'static str)> {
 }
 
 async fn build(dir: &std::path::Path) -> (Index, Files) {
-    let idx = Index::open(dir).unwrap();
+    build_in(Index::open(dir).unwrap())
+}
+
+fn build_in(idx: Index) -> (Index, Files) {
     let files = Files(Mutex::new(repo().into_iter().map(|(p, c)| (p.to_string(), c.as_bytes().to_vec())).collect()));
     let r = idx.repo("repo_1").unwrap();
     let updates: Vec<Update> = repo().into_iter().map(|(p, c)| Update { path: p.into(), content: Some(c.as_bytes().to_vec()) }).collect();
@@ -38,7 +49,7 @@ async fn build(dir: &std::path::Path) -> (Index, Files) {
 #[tokio::test]
 async fn queries() {
     let dir = tempfile::tempdir().unwrap();
-    let (idx, files) = build(dir.path()).await;
+    let (idx, _) = build(dir.path()).await;
     let r = idx.repo("repo_1").unwrap();
     assert_eq!(r.head().unwrap().as_deref(), Some("cs_1"));
     let st = r.stats().unwrap();
@@ -73,8 +84,11 @@ async fn queries() {
 
     // Literal search (case-insensitive by default), confirmed on content.
     let all = |_: &str| true;
+    let none = Files(Mutex::default());
     let q = Query { text: "PARSE_HEADER(".into(), regex: false, case_sensitive: false, limit: 50, context: 0 };
-    let res = r.search(&q, &files, &all).await.unwrap();
+    // Every text is in the index: nothing is read.
+    let res = search(&r, &q, &none, &all).await.unwrap();
+    assert_eq!((res.truncated, &res.next), (false, &None));
     let hits: Vec<(String, u64)> = res.matches.iter().map(|m| (m.path.clone(), m.line)).collect();
     assert!(hits.contains(&("src/client.rs".into(), 2)) && hits.contains(&("src/client.rs".into(), 3)));
     assert!(hits.contains(&("src/parse.rs".into(), 1)));
@@ -82,26 +96,26 @@ async fn queries() {
     assert_eq!(res.head.as_deref(), Some("cs_1"));
     // Case-sensitive misses the upper-case query.
     let cs = Query { case_sensitive: true, ..q.clone() };
-    assert!(r.search(&cs, &files, &all).await.unwrap().matches.is_empty());
+    assert!(search(&r, &cs, &none, &all).await.unwrap().matches.is_empty());
     // Regex, with a path filter.
     let re = Query { text: r"fn\s+\w+_header".into(), regex: true, case_sensitive: true, limit: 50, context: 0 };
     let only_src = |p: &str| p.starts_with("src/");
-    let res = r.search(&re, &files, &only_src).await.unwrap();
+    let res = search(&r, &re, &none, &only_src).await.unwrap();
     let hits: Vec<&str> = res.matches.iter().map(|m| m.path.as_str()).collect();
     assert_eq!(hits, ["src/parse.rs", "src/server.rs"]);
     // A regex without literals scans everything; a limit truncates.
     let any = Query { text: r"\w+".into(), regex: true, case_sensitive: false, limit: 3, context: 0 };
-    let res = r.search(&any, &files, &all).await.unwrap();
+    let res = search(&r, &any, &none, &all).await.unwrap();
     assert_eq!(res.matches.len(), 3);
     assert!(res.truncated);
-    assert!(r.search(&Query { text: "(".into(), regex: true, case_sensitive: false, limit: 3, context: 0 }, &files, &all).await.is_err());
+    assert!(search(&r, &Query { text: "(".into(), regex: true, case_sensitive: false, limit: 3, context: 0 }, &none, &all).await.is_err());
     assert_eq!(r.paths().unwrap().len(), 6);
 }
 
 #[tokio::test]
 async fn incremental_updates_and_removal() {
     let dir = tempfile::tempdir().unwrap();
-    let (idx, files) = build(dir.path()).await;
+    let (idx, _) = build(dir.path()).await;
     let r = idx.repo("repo_1").unwrap();
     let before = r.stats().unwrap();
     // Rename the function in parse.rs, delete client.rs, add a new caller.
@@ -116,12 +130,6 @@ async fn incremental_updates_and_removal() {
         ],
     )
     .unwrap();
-    {
-        let mut f = files.0.lock().unwrap();
-        f.insert("src/parse.rs".into(), parse2.as_bytes().to_vec());
-        f.remove("src/client.rs");
-        f.insert("src/main.rs".into(), new.as_bytes().to_vec());
-    }
     assert_eq!(r.head().unwrap().as_deref(), Some("cs_2"));
     assert!(r.definitions("parse_header", 5).unwrap().is_empty());
     assert_eq!(r.definitions("read_header", 5).unwrap()[0].path, "src/parse.rs");
@@ -130,13 +138,18 @@ async fn incremental_updates_and_removal() {
     assert!(refs.contains(&"src/main.rs".to_string()));
     assert!(!r.references("parse_header", 10).unwrap().iter().any(|h| h.path == "src/client.rs"));
     let q = Query { text: "read_header".into(), regex: false, case_sensitive: true, limit: 10, context: 0 };
-    let res = r.search(&q, &files, &|_: &str| true).await.unwrap();
+    let res = search(&r, &q, &Files(Mutex::default()), &|_: &str| true).await.unwrap();
     assert_eq!(res.matches.len(), 2);
     // Deleting a file removes its trigram postings too.
     let after = r.stats().unwrap();
     assert_eq!(after.files, before.files);
-    let (cands, _) = r.candidates(&Query { text: "again".into(), regex: false, case_sensitive: false, limit: 1, context: 0 }).unwrap();
-    assert!(cands.is_empty(), "client.rs's trigrams are gone: {cands:?}");
+    let again = Query { text: "again".into(), regex: false, case_sensitive: false, limit: 1, context: 0 };
+    let res = search(&r, &again, &Files(Mutex::default()), &|_: &str| true).await.unwrap();
+    assert_eq!(res.files_scanned, 0, "client.rs's trigrams are gone");
+    // And its text: one a file, for the files there are.
+    assert_eq!(after.texts, after.files);
+    let kept: i64 = rusqlite::Connection::open(dir.path().join("repo_1.db")).unwrap().query_row("SELECT SUM(length(body)) FROM texts", [], |r| r.get(0)).unwrap();
+    assert_eq!(after.text_bytes, kept as u64);
     // Persisted, and reopened by another Index.
     drop(r);
     let idx2 = Index::open(dir.path()).unwrap();
@@ -146,4 +159,52 @@ async fn incremental_updates_and_removal() {
     idx.remove("repo_1");
     assert!(!dir.path().join("repo_1.db").exists());
     assert!(idx.repo("../x").is_err());
+}
+
+/// A search with no time left, or a small limit, stops, says so, and goes on from there: in all it
+/// finds what one search to the end finds. With the texts in the index, and with no room for them.
+#[tokio::test]
+async fn a_search_goes_on_where_it_stopped() {
+    let all = |_: &str| true;
+    let q = Query { text: "header".into(), regex: false, case_sensitive: false, limit: 50, context: 1 };
+    // As another revision has them: one file changed, one gone, one new.
+    let changed = BTreeMap::from([("src/parse.rs".to_string(), true), ("src/client.rs".to_string(), false), ("src/z.rs".to_string(), true)]);
+    for room in [code_index::TEXT_ROOM, 0] {
+        let dir = tempfile::tempdir().unwrap();
+        let (idx, files) = build_in(Index::open(dir.path()).unwrap().text_room(room));
+        let r = idx.repo("repo_1").unwrap();
+        assert_eq!(r.stats().unwrap().texts, if room == 0 { 0 } else { 6 });
+        files.0.lock().unwrap().extend([("src/parse.rs".to_string(), b"no such word\n// a header\n".to_vec()), ("src/z.rs".to_string(), b"the last header\n".to_vec())]);
+        let look = || Look { path_ok: &all, changed: &changed, source: &files, after: None, until: None };
+        let whole = code_index::search(Some(r.snapshot().unwrap()), &q, look()).await.unwrap();
+        assert!(!whole.truncated && whole.matches.len() > 6, "{whole:?}");
+        assert!(whole.matches.is_sorted_by_key(|m| (m.path.clone(), m.line)));
+        assert!(!whole.matches.iter().any(|m| m.path == "src/client.rs"));
+        assert_eq!(whole.matches.iter().filter(|m| m.path == "src/parse.rs").map(|m| m.line).collect::<Vec<_>>(), [2]);
+        for (limit, until) in [(50, Some(Instant::now())), (1, None), (2, None)] {
+            let q = Query { limit, ..q.clone() };
+            let (mut found, mut after) = (Vec::new(), None::<String>);
+            for _ in 0..50 {
+                let part = code_index::search(Some(r.snapshot().unwrap()), &q, Look { after: after.as_deref(), until, ..look() }).await.unwrap();
+                assert_eq!(part.truncated, part.next.is_some());
+                found.extend(part.matches);
+                after = part.next;
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(found, whole.matches, "{limit} at a time, until {until:?}");
+        }
+        assert!(code_index::search(None, &q, Look { after: Some("src/parse.rs"), ..look() }).await.is_err(), "not an answer's next");
+    }
+}
+
+#[tokio::test]
+async fn an_index_of_another_format_is_built_again() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(build(dir.path()).await);
+    let head = || Index::open(dir.path()).unwrap().repo("repo_1").unwrap().head().unwrap();
+    assert!(head().is_some());
+    rusqlite::Connection::open(dir.path().join("repo_1.db")).unwrap().pragma_update(None, "user_version", 0).unwrap();
+    assert_eq!(head(), None);
 }

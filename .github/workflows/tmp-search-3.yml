@@ -1,0 +1,30 @@
+name: tmp-search-3
+
+on:
+  push:
+    branches: [tmp/search-in-index-3]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tmp-search-3
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  MAIN: 58e90af2769c0753a041d2bec67284178693d8f7
+
+jobs:
+  small:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
+      - run: cargo clippy --locked --no-deps -p code-index --all-targets -- -D warnings
+      - if: always()
+        run: cargo test --locked --no-fail-fast -p code-index
