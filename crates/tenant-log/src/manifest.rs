@@ -1,6 +1,7 @@
 //! What a tenant is: its state, the frames after it, and the history a branch can go back to.
 
 use crate::segment::{self, Span, pack, pack_json, unpack, unpack_json};
+use crate::tuning::tuning;
 use crate::{At, Error, Lsn, Result, State};
 use anyhow::{Context, ensure};
 use base64::Engine;
@@ -13,24 +14,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// Frames up to this size (packed) are kept in the manifest itself.
-const INLINE: usize = 32 << 10;
-/// An object of a tenant's own frames holds about this much of them, unpacked.
-const OBJECT: usize = 4 << 20;
-/// A state stays in the history once this many bytes of frames lie between it and the one before:
-/// the most a restore replays, up to a 64th of a long history.
-const BASE_GAP: u64 = 32 << 20;
-/// A state up to this size stays in the manifest when it becomes history.
-const INLINE_STATE: usize = 2 << 10;
-/// So many pieces of one level are folded into one of the next, the older half of them.
-const FOLD: usize = 256;
-/// So many dropped keys are moved out of the manifest.
-const DROPPED: usize = 256;
 /// Requests at once when frames are read.
 pub const READ_AHEAD: usize = 16;
 
 pub fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    (tuning().clock)()
 }
 
 pub const TENANTS: &str = "dblog/t/";
@@ -55,7 +43,17 @@ pub fn own_key(id: &str, ext: &str) -> String {
 
 /// `child` was made from `parent`: who may share the parent's objects.
 pub fn child_key(parent: &str, child: &str) -> String {
-    format!("{TENANTS}{parent}/b/{}", child.replace('/', "~"))
+    format!("{TENANTS}{parent}/b/{child}")
+}
+
+/// Whose a key under [`TENANTS`] is, the directory it's in there (`o`, `h`, `b`, or none for the
+/// manifest) and the rest.
+pub fn parse_key(key: &str) -> Option<(&str, &str, &str)> {
+    let key = key.strip_prefix(TENANTS)?;
+    let (i, _) = key.match_indices('/').nth(1)?;
+    let (id, rest) = (&key[..i], &key[i + 1..]);
+    let (dir, rest) = rest.split_once('/').unwrap_or(("", rest));
+    Some((id, dir, rest))
 }
 
 /// One owner's frames in a log, not all known to the manifest: those of its epoch after `after`.
@@ -299,13 +297,13 @@ impl Manifest {
         let old_ms = std::mem::replace(&mut self.state_ms, state_ms);
         let between = |pieces: &[Piece], a: Lsn, b: Lsn| pieces.iter().filter(|p| p.last > a && p.first <= b).map(|p| p.bytes).sum::<u64>();
         let far = match self.bases.last() {
-            Some(b) => between(&self.pieces, b.covered, old.covered) >= BASE_GAP.max(between(&self.pieces, 0, old.covered) / 64),
+            Some(b) => between(&self.pieces, b.covered, old.covered) >= tuning().base_gap.max(between(&self.pieces, 0, old.covered) / 64),
             None => true,
         };
         if self.retention_ms > 0 && old.covered < self.state.covered && far {
             let covered = old.covered;
             let state = match pack_json(&old)? {
-                z if z.len() > INLINE_STATE => {
+                z if z.len() > tuning().inline_state => {
                     let key = own_key(id, "base");
                     objects.put(&key, z).await?;
                     Stored::Key(key)
@@ -369,7 +367,7 @@ impl Manifest {
             let (o, buf) = open.get_or_insert_with(|| (Piece { bytes: 0, kept: None, ..p.clone() }, Vec::new()));
             buf.extend_from_slice(&raw[..whole]);
             (o.last, o.ms, o.bytes) = (p.last, p.ms, o.bytes + whole as u64);
-            if buf.len() >= OBJECT {
+            if buf.len() >= tuning().object {
                 let (o, buf) = open.take().unwrap();
                 out.push(store(objects, id, o, buf).await?);
             }
@@ -396,17 +394,17 @@ impl Manifest {
                 }
                 break;
             };
-            if self.pieces.iter().filter(|p| of_level(p)).count() < FOLD {
+            if self.pieces.iter().filter(|p| of_level(p)).count() < tuning().fold {
                 continue;
             }
-            let of = &self.pieces[first..first + FOLD / 2];
+            let of = &self.pieces[first..first + tuning().fold / 2];
             let key = own_key(id, "index");
             put_json(objects, &key, &of).await?;
             let last = of.last().unwrap();
             let folded = Piece { first: of[0].first, last: last.last, ms: last.ms, bytes: of.iter().map(|p| p.bytes).sum(), place: Place::Index { key, level: level + 1 }, kept: None };
-            self.pieces.splice(first..first + FOLD / 2, [folded]);
+            self.pieces.splice(first..first + tuning().fold / 2, [folded]);
         }
-        if self.dropped.iter().map(|d| d.keys.len()).sum::<usize>() > DROPPED {
+        if self.dropped.iter().map(|d| d.keys.len()).sum::<usize>() > tuning().dropped {
             let ms = self.dropped.iter().map(|d| d.ms).max().unwrap_or(0);
             // Lists of them written before stay beside the new one.
             let (lists, keys): (Vec<_>, Vec<_>) = self.dropped.drain(..).partition(|d| d.keys.len() == 1 && d.keys[0].ends_with(".keys"));
@@ -483,8 +481,8 @@ impl Manifest {
 
 /// The keys an object of the log's own names, by what its key says it is.
 pub async fn keys_in(objects: &Objects, key: &str) -> anyhow::Result<Vec<String>> {
-    Ok(match key.rsplit_once('.').map(|k| k.1) {
-        _ if !key.contains("/h/") => Vec::new(),
+    let Some((_, "h", name)) = parse_key(key) else { return Ok(Vec::new()) };
+    Ok(match name.rsplit_once('.').map(|k| k.1) {
         Some("base") => get_json::<State>(objects, key).await?.refs,
         Some("index") => get_json::<Vec<Piece>>(objects, key).await?.iter().filter_map(Piece::key).cloned().collect(),
         Some("keys") => get_json(objects, key).await?,
@@ -500,7 +498,7 @@ fn whole_len(raw: &Bytes, p: &Piece) -> anyhow::Result<usize> {
 async fn store(objects: &Objects, id: &str, mut p: Piece, raw: Vec<u8>) -> anyhow::Result<Piece> {
     let len = raw.len() as u64;
     let packed = if raw.len() > 256 << 10 { tokio::task::spawn_blocking(move || pack(&raw)).await?? } else { pack(&raw)? };
-    p.place = if packed.len() <= INLINE {
+    p.place = if packed.len() <= tuning().inline {
         Place::Inline { data: base64::engine::general_purpose::STANDARD.encode(&packed), raw: len }
     } else {
         let key = own_key(id, "frames");

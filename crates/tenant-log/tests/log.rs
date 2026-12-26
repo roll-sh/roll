@@ -174,3 +174,67 @@ async fn a_branch_has_the_parent_at_any_moment_of_its_history() {
     assert!(matches!(one.branch(T, "sqlite/x", At::Ms(i64::MAX), HOUR).await, Err(Error::OutOfHistory(_))));
     assert_eq!(say(&t, "7").await, 7);
 }
+
+#[tokio::test]
+async fn a_frame_is_acknowledged_only_with_those_before_it() {
+    let b = Bucket::new(7, Faults::default());
+    let (first, second) = (b.another(), b.another());
+    let one = Log::start("n1", first.objects(), quick()).await.unwrap();
+    let two = Log::start("n2", second.objects(), quick()).await.unwrap();
+    for id in [T, "sqlite/other"] {
+        one.create(id, state(0, &[]), HOUR).await.unwrap();
+    }
+    let (lost, t) = (one.open(T).await.unwrap().tenant, one.open("sqlite/other").await.unwrap().tenant);
+    // The first segment is on its way for long, the second is stored.
+    first.hold(Some("/0000000000000001.zst"));
+    lost.append(&[b"lost"]).unwrap();
+    t.append(&[b"a"]).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let b2 = t.append(&[b"b"]).unwrap();
+    while b.objects().list("dblog/seg/").await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(tokio::time::timeout(Duration::from_millis(30), t.durable(b2)).await.is_err(), "acknowledged with a frame before it on its way");
+    // Another node takes one tenant: its fence gets the first segment's number.
+    assert_eq!(texts(&mut two.open(T).await.unwrap()).await.len(), 0);
+    // Were the node to die now, neither frame of the other tenant counts.
+    two.branch("sqlite/other", "sqlite/then", At::Now, HOUR).await.unwrap();
+    assert_eq!(texts(&mut two.open("sqlite/then").await.unwrap()).await.len(), 0);
+    // What the fence kept out goes up again, behind the second segment. Until it's there the second's
+    // frame isn't acknowledged either.
+    first.hold(Some("/0000000000000003.zst"));
+    assert!(tokio::time::timeout(Duration::from_millis(100), t.durable(b2)).await.is_err(), "acknowledged with a frame before it on its way again");
+    first.hold(None);
+    tokio::time::timeout(Duration::from_secs(10), t.durable(b2)).await.unwrap().unwrap();
+    assert!(matches!(lost.durable(1).await, Err(Error::Fenced(_))));
+    first.die();
+    assert_eq!(texts(&mut two.open("sqlite/other").await.unwrap()).await, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn a_branch_of_a_tenant_closed_meanwhile_misses_nothing() {
+    let b = Bucket::new(8, Faults::default());
+    let slow = b.another();
+    let (one, two) = (node("n1", &b).await, Log::start("n2", slow.objects(), quick()).await.unwrap());
+    for id in [T, "sqlite/other"] {
+        one.create(id, state(0, &[]), HOUR).await.unwrap();
+    }
+    let (t, other) = (one.open(T).await.unwrap().tenant, one.open("sqlite/other").await.unwrap().tenant);
+    say(&t, "a").await;
+    // It has read that the tenant is open, and is about to look into the owner's log.
+    slow.hold(Some("dblog/idx"));
+    let branch = tokio::spawn(async move { two.branch(T, "sqlite/b", At::Now, HOUR).await.map(|()| two) });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The log's index is written without the tenant, which is closed.
+    t.close().await.unwrap();
+    for i in 0..300 {
+        say(&other, &format!("{i}")).await;
+    }
+    while b.objects().list("dblog/idx/").await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    slow.hold(None);
+    let two = branch.await.unwrap().unwrap();
+    assert_eq!(texts(&mut two.open("sqlite/b").await.unwrap()).await, ["a"]);
+}
