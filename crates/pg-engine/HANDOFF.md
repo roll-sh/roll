@@ -50137,3 +50137,11 @@ Tests app_concurrency::an_imported_snapshot_sees_its_rows (also `against_referen
 - Area `selfjoins`: self-joins on a key in LATERAL sub-selects (rv-a368-4's latgen.py), a two-column key joined on one column only, and a merged copy that brings a sub-select. On 2ffc12b6ab, before a368-25 to -28, 253 finds in 45 seconds. In the full suite's list.
 - The suite's bar for a shard counts what was asked of both servers: since cand/a368-22 it took the queries without a row, which run.py leaves out, for not compared, and said "did not run".
 Ranges and multiranges had the same fault, made in a query too (a370-20): `range::format_as` writes their bounds by the subtype, and `ArrayValue::elem_as` is the one place that says which type an array's elements have. Golden `a370_range_bounds`.
+**A unique index by a made btree operator class** (a370-15, 2026-12-26). Its entries are in their values' own order, and that was asked for duplicates too: by a class of absolute values 5 and -5 both went in, CREATE UNIQUE INDEX
+took them, and ON CONFLICT found nothing. `BoundIndex::by_class` has the class's comparison now (`Catalog::index_made_order`: a made function, not one in C or an internal one: an extension's class has keys of its own), and
+such an index is checked as an exclusion constraint is (`dml::exclusion_conflict`, entries in progress under the index's oid): it waits for other writers of an equal key, whatever their value.
+The build and a rewrite sort all keys by the function (`dml::class_duplicate`; its own merge sort, since the function can fail or be no order at all).
+Each row written reads the table, unless the first column has one of Postgres's classes. The index doesn't prove uniqueness to the planner (`Catalog::proves_unique`). `tools/damaged-tables.sql` names duplicates taken before.
+To keep such an index in its class's order: a dictionary per index from value to a label, made by a binary search with the function and written outside the transaction as a sequence's state is; entries keyed by the label then work as
+a collation's sort keys do, for the check, ranges and order alike. About 20 calls of the function a row at a million rows. Not done.
+Open (next, a370-16): ORDER BY, GROUP BY and DISTINCT by a type's made default class; a foreign key to such a key compares the values.

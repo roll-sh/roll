@@ -1936,6 +1936,13 @@ impl Ddl<'_, '_> {
                     if !b.index.nulls_not_distinct && vals.iter().any(Value::is_null) {
                         continue;
                     }
+                    if b.by_class.is_some() {
+                        let wait = crate::exec::dml::ExclWait::Wait;
+                        if crate::exec::dml::exclusion_conflict(t, b, &vals, None, None, wait, self.ctx)?.is_some() {
+                            return Err(crate::exec::dml::unique_violation(t, b, &vals, self.ctx));
+                        }
+                        continue;
+                    }
                     let prefix = crate::exec::scan::index_value_prefix(t, &b.index, &vals, &b.colls);
                     let end = crate::storage::keys::prefix_end(&prefix);
                     if self

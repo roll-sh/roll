@@ -198,8 +198,20 @@ impl Binder<'_, '_> {
             };
             // (A clustered primary key's entries are its rows' data keys: by bytes.)
             let colls = if ix.id == 0 { Vec::new() } else { key_colls(&self.cat, t, &ix, &keys) };
+            let by_class = if ix.unique && ix.method == "btree" && !self.cat.opclasses.is_empty() {
+                let by: Vec<_> = ix
+                    .columns
+                    .iter()
+                    .zip(&keys)
+                    .map(|(c, k)| crate::catalog::partition::comparator(self.cat.index_made_order(c, &k.ty())?))
+                    .collect();
+                by.iter().any(Option::is_some).then(|| by.into())
+            } else {
+                None
+            };
             out.push(BoundIndex {
                 colls,
+                by_class,
                 index: ix,
                 keys,
                 predicate,

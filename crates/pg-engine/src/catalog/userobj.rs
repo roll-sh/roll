@@ -811,6 +811,27 @@ impl Catalog {
         self.functions.contains_key(&m.object).then_some(m.object)
     }
 
+    /// The comparison function (FUNCTION 1 for its input type) of made btree operator class `class`, when it is
+    /// a made one in a language of users: values it finds equal needn't have the same index key. (An extension's in C
+    /// is its type's order, or has keys of its own; one that names an internal function, as isn's do, is Postgres's.)
+    pub fn made_order(&self, class: u32) -> Option<u32> {
+        let c = self.opclasses.get(&class).filter(|c| c.method == 403)?;
+        let m = self.opmembers.values().find(|m| {
+            m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype
+        })?;
+        self.functions.get(&m.object).filter(|f| !matches!(f.language.as_str(), "c" | "internal")).map(|_| m.object)
+    }
+
+    /// `made_order` of an index column of type `ty`. (A key made before its class was written down, on a type
+    /// without a class of its own, has the type's default one.)
+    pub fn index_made_order(&self, c: &super::IndexColumn, ty: &crate::types::DataType) -> Option<u32> {
+        match c.opclass {
+            _ if self.opclasses.is_empty() => None,
+            0 if super::system::default_opclass(403, ty) == 0 => self.made_order(self.default_opclass(403, ty)),
+            class => self.made_order(class),
+        }
+    }
+
     /// The hash support function (FUNCTION 2 for the class's input type) of hash partition
     /// key column `k` when its operator class is a made one: a made or a built-in function.
     pub fn hash_support_oid(&self, t: &super::Table, k: usize) -> Option<u32> {
