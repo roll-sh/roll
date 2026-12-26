@@ -1,13 +1,12 @@
-//! The connections of each database this node serves: their limit, KILL, SHOW PROCESSLIST.
+//! The connections of each database this node serves: their limits, their end, and their sessions
+//! while these sleep.
 
 use crate::engine::Interrupt;
-use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// One database's connections on this node.
@@ -75,29 +74,25 @@ pub(crate) struct Handle {
     pub id: u32,
     /// COM_CHANGE_USER changes it.
     pub user: Mutex<String>,
-    pub peer: SocketAddr,
     pub close: CancellationToken,
     /// Its session holds the database open.
     pub awake: AtomicBool,
+    /// Its session, asleep since then.
+    pub asleep: Mutex<Option<(Instant, Arc<Asleep>)>>,
     now: Mutex<Now>,
 }
 
+#[derive(Default)]
 struct Now {
-    command: &'static str,
-    since: Instant,
-    sql: Bytes,
+    /// Ends the statement that runs.
     interrupt: Option<Interrupt>,
     why: Option<Why>,
 }
 
 impl Handle {
-    pub fn begin(&self, command: &'static str, sql: Bytes, interrupt: Option<Interrupt>) {
-        let mut now = self.now.lock();
-        (now.command, now.since, now.sql, now.interrupt) = (command, Instant::now(), sql, interrupt);
-    }
-
-    pub fn end(&self) {
-        self.begin("Sleep", Bytes::new(), None);
+    /// What a statement about to run is interrupted by; `None` when it is over.
+    pub fn runs(&self, interrupt: Option<Interrupt>) {
+        self.now.lock().interrupt = interrupt;
     }
 
     pub fn why(&self) -> Option<Why> {
@@ -115,45 +110,14 @@ impl Handle {
     }
 }
 
-/// A connection as SHOW PROCESSLIST lists it.
-#[derive(Clone, Debug)]
-pub struct Peer {
-    pub id: u32,
-    pub user: String,
-    pub peer: SocketAddr,
-    /// `Query`, `Execute`, `Sleep` and so on.
-    pub command: &'static str,
-    /// Since when it does that.
-    pub since: Instant,
-    /// What runs, in the client's character set; empty if nothing.
-    pub sql: Bytes,
-}
-
 impl Connections {
-    pub fn list(&self) -> Vec<Peer> {
-        let mut all: Vec<Peer> = self
-            .by_id
-            .lock()
-            .values()
-            .map(|h| {
-                let now = h.now.lock();
-                Peer { id: h.id, user: h.user.lock().clone(), peer: h.peer, command: now.command, since: now.since, sql: now.sql.clone() }
-            })
-            .collect();
-        all.sort_by_key(|p| p.id);
-        all
+    /// Every session that sleeps, and for how long.
+    pub fn asleep(&self) -> Vec<(Duration, Arc<Asleep>)> {
+        let all = self.by_id.lock();
+        all.values().filter_map(|h| h.asleep.lock().as_ref().map(|(since, a)| (since.elapsed(), a.clone()))).collect()
     }
 
-    /// `KILL QUERY id`. `false`: there is no such connection here (1094).
-    pub fn kill_query(&self, id: u32) -> bool {
-        let Some(h) = self.by_id.lock().get(&id).cloned() else { return false };
-        if let Some(i) = &h.now.lock().interrupt {
-            i();
-        }
-        true
-    }
-
-    /// `KILL id`.
+    /// Close a connection. `false`: there is none of this id.
     pub fn kill(&self, id: u32) -> bool {
         let Some(h) = self.by_id.lock().get(&id).cloned() else { return false };
         h.shut(Why::Killed);
@@ -171,13 +135,12 @@ impl Connections {
     }
 
     /// `None`: the database has `max` connections already, or one with this id.
-    pub(crate) fn add(self: &Arc<Self>, id: u32, user: &str, peer: SocketAddr, close: CancellationToken, max: usize) -> Option<Entry> {
+    pub(crate) fn add(self: &Arc<Self>, id: u32, user: &str, close: CancellationToken, max: usize) -> Option<Entry> {
         let mut map = self.by_id.lock();
         if map.len() >= max || map.contains_key(&id) {
             return None;
         }
-        let now = Now { command: "Connect", since: Instant::now(), sql: Bytes::new(), interrupt: None, why: None };
-        let handle = Arc::new(Handle { id, user: Mutex::new(user.to_string()), peer, close, awake: AtomicBool::new(false), now: Mutex::new(now) });
+        let handle = Arc::new(Handle { id, user: Mutex::new(user.to_string()), close, awake: AtomicBool::new(false), asleep: Mutex::default(), now: Mutex::default() });
         map.insert(id, handle.clone());
         drop(map);
         Some(Entry { handle, of: self.clone() })
@@ -185,25 +148,24 @@ impl Connections {
 }
 
 /// A session asleep: a small value, counted among its database's.
-pub(crate) struct Asleep {
-    pub state: Box<[u8]>,
+pub struct Asleep {
+    state: Box<[u8]>,
     of: Arc<Connections>,
 }
 
 impl Asleep {
-    pub fn new(state: Vec<u8>, of: &Arc<Connections>) -> Asleep {
+    /// What [`crate::Session::sleep`] made.
+    pub fn state(&self) -> &[u8] {
+        &self.state
+    }
+
+    pub(crate) fn new(state: Vec<u8>, of: &Arc<Connections>) -> Asleep {
         of.asleep_bytes.fetch_add(state.len() as u64, Ordering::Relaxed);
         Asleep { state: state.into(), of: of.clone() }
     }
 
-    /// The state, to go to another node.
-    pub fn take(&mut self) -> Vec<u8> {
-        self.of.asleep_bytes.fetch_sub(self.state.len() as u64, Ordering::Relaxed);
-        std::mem::take(&mut self.state).into_vec()
-    }
-
     /// Whether all of the database's together hold more than `max`.
-    pub fn too_much(&self, max: u64) -> bool {
+    pub(crate) fn too_much(&self, max: u64) -> bool {
         self.of.asleep_bytes.load(Ordering::Relaxed) > max
     }
 }

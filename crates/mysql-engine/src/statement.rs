@@ -12,6 +12,7 @@ use crate::family::{Family, Member, name_of, parent_of};
 use crate::names::{Mode, Name};
 use crate::plan::{Output, Query};
 use crate::session::{Session, unknown_statement};
+use crate::table_locks::everything;
 use kv_store::{Counter, Isolation};
 use mysql_parser::ast::{self, SetItem, StatementKind as S};
 use mysql_types::types::NOT_FIXED;
@@ -35,6 +36,7 @@ impl Session {
         if !asks {
             self.warnings = Warnings { max: self.vars.number("max_error_count") as usize, ..Warnings::default() };
         }
+        self.count_statement(&s.kind);
         let out = self.dispatch(s, text, params, more, sink).await;
         if let Err(e) = &out {
             self.note(e);
@@ -116,11 +118,7 @@ impl Session {
                 self.ok(more, sink).await
             }
             S::UnlockTables => {
-                // It ends a transaction only when there was something to unlock.
-                if !self.locked.is_empty() {
-                    self.commit().await?;
-                    self.locked.clear();
-                }
+                self.unlock_tables().await?;
                 self.ok(more, sink).await
             }
 
@@ -129,6 +127,7 @@ impl Session {
                 for i in items {
                     self.set(i, params, &mut changes).await?;
                 }
+                self.tracked(&mut changes);
                 let done = Done { changes, ..self.done(more) };
                 self.row_count = 0;
                 sink.done(&done).await
@@ -166,11 +165,15 @@ impl Session {
                 self.ok(more, sink).await
             }
             S::Kill { query, id } => {
+                if !crate::walk::is_plain(id) {
+                    return Err(Error::unsupported("Usage of subqueries or stored function calls as part of this statement"));
+                }
                 let (v, ty) = self.values(std::slice::from_ref(id), params).await?.pop().expect("one value");
-                let n = mysql_types::cast::to_i64(&v, &ty, &mut self.env())?;
-                let found = u32::try_from(n).ok().and_then(|n| self.engine.killer(n));
-                let k = found.ok_or_else(|| Error::new(1094, format!("Unknown thread id: {n}")))?;
-                if *query { k.kill_query() } else { k.kill_connection() }
+                // Any value is a number, and what isn't one is 0. The id is its last 32 bits.
+                let n = if v.is_null() { 0 } else { mysql_types::cast::to_i64(&v, &ty, &mut self.env())? as u32 };
+                self.engine.processes.kill(n, *query, &self.login)?;
+                // It may have been its own.
+                self.killer.check()?;
                 self.ok(more, sink).await
             }
 
@@ -182,8 +185,11 @@ impl Session {
             | S::CreateView(_) | S::AlterView(_) | S::DropView { .. } => {
                 self.may_write()?;
                 // DDL ends the transaction, whatever becomes of it.
+                self.may_define(&s.kind)?;
                 self.commit().await?;
+                let _writes = self.lock_name(everything(), Mode::Write).await?;
                 let done = self.define(s, text, more).await?;
+                self.defined(&s.kind)?;
                 self.row_count = done.affected_rows as i64;
                 sink.done(&done).await
             }
@@ -193,7 +199,10 @@ impl Session {
             | S::SetRole(_) | S::SetDefaultRole { .. } | S::SetPassword(_) | S::Grant(_) | S::Revoke(_) => {
                 Err(Error::new(1227, "Access denied; users of this database are managed in roll (the dashboard, `roll mysql` or the API), not in SQL"))
             }
-            S::Flush { .. } => self.ok(more, sink).await,
+            S::Flush { what, .. } => {
+                self.flush(what).await?;
+                self.ok(more, sink).await
+            }
             S::Unsupported(what) => Err(Error::unsupported(what)),
             S::LoadData(_) => Err(Error::unsupported("LOAD DATA")),
             S::Call { .. } => Err(Error::unsupported("CALL")),
@@ -248,6 +257,7 @@ impl Session {
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
                     system: &system,
+                    locked: &self.locked,
                 };
                 match what.bind(&mut Binder::new(settings, &relations, params)) {
                     Ok(out) => return Ok(out),
@@ -270,15 +280,12 @@ impl Session {
         if n.schema.eq_ignore_ascii_case("sys") {
             return Err(Error::unsupported(format!("the table {}.{}", n.schema, n.name)));
         }
-        // Between LOCK TABLES and UNLOCK TABLES a session has those tables and no others.
-        if !self.locked.is_empty() {
-            match self.locked.iter().filter(|h| h.name() == n).map(|h| h.mode()).max() {
-                None => return Err(Error::new(1100, format!("Table '{}' was not locked with LOCK TABLES", n.name))),
-                Some(Mode::Read) if mode == Mode::Write => {
-                    return Err(Error::new(1099, format!("Table '{}' was locked with a READ lock and can't be updated", n.name)));
-                }
-                Some(_) => {}
-            }
+        if self.locked.covers(n) {
+            return self.engine.catalog.relation(&n.schema, &n.name).await;
+        }
+        if mode == Mode::Write && !self.transaction.names.iter().any(|h| *h.name() == everything()) {
+            let writes = self.lock_name(everything(), Mode::Write).await?;
+            self.transaction.names.push(writes);
         }
         let held = self.lock_name(n.clone(), mode).await?;
         let found = self.engine.catalog.relation(&n.schema, &n.name).await?;
@@ -287,31 +294,6 @@ impl Session {
         }
         self.transaction.names.push(held);
         Ok(found)
-    }
-
-    async fn lock_tables(&mut self, list: &[ast::TableLock]) -> Result<()> {
-        self.commit().await?;
-        self.locked.clear();
-        let mut wanted = Vec::with_capacity(list.len());
-        for l in list {
-            let write = l.kind == ast::TableLockKind::Write;
-            if write {
-                self.may_write()?;
-            }
-            wanted.push((self.full_name(&l.table)?, if write { Mode::Alone } else { Mode::Read }));
-        }
-        // In the names' order, whatever was written: two sessions can't wait for each other.
-        wanted.sort();
-        let mut held = Vec::with_capacity(wanted.len());
-        for (n, mode) in wanted {
-            let lock = self.lock_name(n.clone(), mode).await?;
-            if self.engine.catalog.relation(&n.schema, &n.name).await?.is_none() {
-                return Err(Error::new(1146, format!("Table '{}.{}' doesn't exist", n.schema, n.name)));
-            }
-            held.push(lock);
-        }
-        self.locked = held;
-        Ok(())
     }
 
     /// Values of expressions beside no table: SET, DO, KILL.
@@ -397,6 +379,7 @@ impl Session {
         let tx = self.transaction.tx.as_ref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, MEMORY);
         cx.locks = Some(&mut self.user_locks);
+        cx.naps = matches!(&q.body, ast::QueryBody::Select(s) if s.from.is_empty());
         cx.lock_reads = self.transaction.begun && tx.isolation() == Isolation::Serializable;
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
         let start = tx.statement();
@@ -617,6 +600,13 @@ impl Session {
             set("transaction_read_only", if r { "ON" } else { "OFF" })?;
         }
         Ok(())
+    }
+
+    /// Of what a SET changed, a client is told what `session_track_system_variables` lists.
+    fn tracked(&self, changes: &mut Vec<Change>) {
+        let list = self.variable("session_track_system_variables").unwrap_or_default();
+        let on = |name: &str| list.trim() == "*" || list.split(',').any(|n| n.trim().eq_ignore_ascii_case(name));
+        changes.retain(|c| !matches!(c, Change::Variable(name, _) if !on(name)));
     }
 
     async fn set(&mut self, i: &SetItem, params: &Params, changes: &mut Vec<Change>) -> Result<()> {

@@ -3,7 +3,7 @@
 
 use crate::api::Killer;
 use crate::names::{Held, Mode, Name, Names};
-use mysql_types::{Error, Result, Value};
+use mysql_types::{Error, Kind, Result, Type, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +18,9 @@ pub enum LockCall {
     Sleep,
 }
 
+/// A year.
+const FOR_EVER: f64 = 31_536_000.0;
+
 impl LockCall {
     /// By name, with how many arguments it takes.
     pub fn by_name(name: &str) -> Option<(LockCall, usize)> {
@@ -30,6 +33,23 @@ impl LockCall {
             "sleep" => (LockCall::Sleep, 1),
             _ => return None,
         })
+    }
+
+    pub fn ty(self) -> Type {
+        let long = |unsigned| Type { length: 21, ..Type::int(Kind::BigInt, unsigned) };
+        match self {
+            LockCall::Get | LockCall::Release | LockCall::IsFree => crate::typing::int_type(1),
+            LockCall::ReleaseAll | LockCall::IsUsed => long(true),
+            LockCall::Sleep => long(false),
+        }
+    }
+
+    pub fn nullable(self, argument: bool) -> bool {
+        match self {
+            LockCall::ReleaseAll => false,
+            LockCall::Sleep => argument,
+            _ => true,
+        }
     }
 }
 
@@ -54,25 +74,25 @@ impl UserLocks {
         if call == LockCall::ReleaseAll {
             let n = self.held.len();
             self.held.clear();
-            return Ok(Value::Int(n as i64));
+            return Ok(Value::UInt(n as u64));
         }
         if call == LockCall::Sleep {
-            if !(0.0..=31_536_000.0).contains(&seconds) {
-                return Err(Error::new(1210, "Incorrect arguments to sleep."));
-            }
-            killer.guard(std::pin::pin!(tokio::time::sleep(Duration::from_secs_f64(seconds)))).await?;
+            killer.wait("User sleep", std::pin::pin!(tokio::time::sleep(Duration::from_secs_f64(seconds.clamp(0.0, FOR_EVER))))).await?;
             return Ok(Value::Int(0));
         }
-        // They compare without case, and are at most 64 characters.
-        let name = name.unwrap_or_default().to_lowercase();
-        if name.is_empty() || name.chars().count() > 64 {
-            return Err(Error::new(3057, format!("Incorrect user-level lock name '{name}'.")));
+        let shown = if name.is_some() { "" } else { "NULL" };
+        let Some(name) = name.filter(|n| !n.is_empty()) else {
+            return Err(Error::new(3057, format!("Incorrect user-level lock name '{shown}'. The name is empty, NULL, or can not be expressed in the current character-set.")));
+        };
+        if name.chars().count() > 64 {
+            return Err(Error::new(4163, format!("User-level lock name '{name}' should not exceed 64 characters.")));
         }
-        let name = Name { schema: String::new(), name };
+        // They compare without case, and with everything else.
+        let name = Name { schema: String::new(), name: name.to_lowercase() };
         let owner = self.all.holder(&name);
         Ok(match call {
             LockCall::Get => {
-                let wait = if seconds < 0.0 { Duration::from_secs(31_536_000) } else { Duration::from_secs_f64(seconds.min(31_536_000.0)) };
+                let wait = if seconds < 0.0 { Duration::from_secs_f64(FOR_EVER) } else { Duration::from_secs_f64(seconds.min(FOR_EVER)) };
                 match self.all.lock(self.owner, name, Mode::Alone, wait, killer).await {
                     Ok(held) => {
                         self.held.push(held);

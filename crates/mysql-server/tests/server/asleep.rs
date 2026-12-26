@@ -117,7 +117,7 @@ async fn a_node_that_stops_ends_what_must_end() {
     running.command(b"\x03sleep 15000").await;
     open.query("begin").await.unwrap();
     soon.command(b"\x03sleep 200").await;
-    while open.query("list").await.unwrap()[0].matches(":Query:sleep").count() < 2 {}
+    while open.query("list").await.unwrap()[0].matches("sleep").count() < 2 {}
     let node = s.node.clone();
     let stop = tokio::spawn(async move { node.shutdown().await });
     assert_eq!(idle.recv().await, None);

@@ -280,6 +280,12 @@ CREATE TABLE performance_schema.session_connect_attrs (
   `ATTR_VALUE` varchar(1024) COLLATE utf8mb4_bin,
   `ORDINAL_POSITION` int
 );
+CREATE TABLE performance_schema.session_account_connect_attrs (
+  `PROCESSLIST_ID` bigint unsigned NOT NULL,
+  `ATTR_NAME` varchar(32) COLLATE utf8mb4_bin NOT NULL,
+  `ATTR_VALUE` varchar(1024) COLLATE utf8mb4_bin,
+  `ORDINAL_POSITION` int
+);
 CREATE TABLE performance_schema.session_status (
   `VARIABLE_NAME` varchar(64) COLLATE utf8mb4_0900_ai_ci NOT NULL,
   `VARIABLE_VALUE` varchar(1024) COLLATE utf8mb4_0900_ai_ci

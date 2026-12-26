@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::sync::CancellationToken;
 
 /// The most a login may hold: names, a password, the client's attributes (64 KB of them).
@@ -98,7 +99,7 @@ impl<E: Engine> Node<E> {
         let mut answer = first_packet(first, 1).await?;
         *seq = Some(2);
         let mut sni = None;
-        let mut secure = false;
+        let mut secured = None;
         if Answer::decode(&answer, offered) == Ok(Answer::Tls) {
             let (Some(tls), Some(plain)) = (tls, io.take()) else { return Err(None) };
             let stream = tls.accept(plain).await.map_err(|e| {
@@ -106,7 +107,10 @@ impl<E: Engine> Node<E> {
                 None
             })?;
             sni = stream.get_ref().1.server_name().map(str::to_string);
-            secure = true;
+            let session = stream.get_ref().1;
+            let version = session.protocol_version().map_or("", |v| if v == ProtocolVersion::TLSv1_2 { "TLSv1.2" } else { "TLSv1.3" });
+            let cipher = session.negotiated_cipher_suite().map(|s| openssl_name(s.suite().as_str().unwrap_or_default()));
+            secured = Some((version.to_string(), cipher.unwrap_or_default()));
             let first = io.insert(Box::new(stream));
             answer = first_packet(first, 2).await?;
             *seq = Some(3);
@@ -116,7 +120,7 @@ impl<E: Engine> Node<E> {
             Ok(Answer::TooOld) => return Err(Some(SqlError::new(1251, "08004", "Client does not support authentication protocol requested by server; consider upgrading MySQL client"))),
             Ok(Answer::Tls) | Err(_) => return Err(Some(SqlError::new(1043, "08S01", "Bad handshake"))),
         };
-        if self.cfg.require_tls && !secure {
+        if self.cfg.require_tls && secured.is_none() {
             return Err(Some(SqlError::new(3159, "HY000", "Connections using insecure transport are prohibited while --require_secure_transport=ON.")));
         }
         let default = || Some((self.cfg.default_database.clone()?, login.user.clone()));
@@ -125,11 +129,11 @@ impl<E: Engine> Node<E> {
             e.message.push_str(": which database? Connect to its own host name over TLS, or give the user as <user>.<database id>");
             return Err(Some(e));
         };
-        let Login { capabilities, charset, auth: had, database, plugin, zstd_level, .. } = login;
+        let Login { capabilities, charset, auth: had, database, plugin, attributes, zstd_level, .. } = login;
         let mut wire = Wire::new(io.take().ok_or(None)?, CancellationToken::new());
         wire.input.get_mut().packets.seq = seq.unwrap_or(0);
         wire.output.packets.seq = seq.unwrap_or(0);
-        let checked = self.check(&mut wire, secure, peer, &db, &user, Some((&plugin, &had, &nonce))).await;
+        let checked = self.check(&mut wire, secured.is_some(), peer, &db, &user, Some((&plugin, &had, &nonce))).await;
         *seq = Some(wire.output.packets.seq);
         let unsent = std::mem::take(&mut wire.output.packets.out);
         let (mut stream, unread) = wire.into_io();
@@ -149,12 +153,12 @@ impl<E: Engine> Node<E> {
                 db,
                 user,
                 peer,
-                secure,
+                tls: secured,
                 read_only: account.read_only,
                 max_connections: account.max_connections,
                 capabilities,
                 zstd_level,
-                session: Rest::New { charset, schema: database },
+                session: Rest::New { charset, schema: database, attributes },
                 command: Bytes::new(),
                 seq: seq.unwrap_or(0),
                 frames: 0,
@@ -227,6 +231,16 @@ impl<E: Engine> Node<E> {
     }
 }
 
+/// A cipher suite as OpenSSL calls it, and with it every tool that shows `Ssl_cipher`: rustls has the
+/// RFCs' names.
+fn openssl_name(suite: &str) -> String {
+    if let Some(rest) = suite.strip_prefix("TLS13_") {
+        return format!("TLS_{rest}");
+    }
+    let name = suite.trim_start_matches("TLS_").replace("_WITH_", "_").replace("AES_", "AES").replace('_', "-");
+    name.strip_suffix("-POLY1305-SHA256").map_or(name.clone(), |n| format!("{n}-POLY1305"))
+}
+
 /// One packet of a login, and not a byte more: what follows may be a TLS handshake.
 async fn first_packet(io: &mut Io, seq: u8) -> Result<Vec<u8>, Refusal> {
     let mut header = [0; 4];
@@ -246,6 +260,17 @@ async fn first_packet(io: &mut Io, seq: u8) -> Result<Vec<u8>, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ciphers_have_openssls_names() {
+        for (rfc, name) in [
+            ("TLS13_AES_256_GCM_SHA384", "TLS_AES_256_GCM_SHA384"),
+            ("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "ECDHE-RSA-AES128-GCM-SHA256"),
+            ("TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", "ECDHE-ECDSA-CHACHA20-POLY1305"),
+        ] {
+            assert_eq!(openssl_name(rfc), name);
+        }
+    }
 
     #[test]
     fn the_user_or_the_server_name_says_which_database() {

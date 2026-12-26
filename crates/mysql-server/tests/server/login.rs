@@ -140,7 +140,7 @@ async fn com_change_user_logs_in_again() {
     let ok = c.recv().await.unwrap();
     assert!(ok.ends_with(b"\x01\x05\x04shop"), "{ok:?}");
     assert_eq!(c.query("get").await.unwrap(), ["", "shop", "reader", "true"]);
-    assert_eq!(c.query("list").await.unwrap(), ["reader:Query:list"]);
+    assert_eq!(c.query("list").await.unwrap(), ["list"]);
     assert_eq!(s.counts.ended.load(SeqCst), 1);
     assert_eq!(error(&change(&mut c, "app", "wrong").await).0, 1045);
     assert_eq!(c.recv().await, None);

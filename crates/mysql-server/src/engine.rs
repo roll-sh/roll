@@ -37,8 +37,8 @@ impl std::error::Error for SqlError {}
 pub trait Engine: Send + Sync + 'static {
     type Database: Database;
 
-    /// Load the database `id`. `connections` are those of it this node serves (for KILL and SHOW
-    /// PROCESSLIST).
+    /// Load the database `id`. `connections` are those of it this node serves: whose sessions sleep,
+    /// the engine can't know otherwise.
     fn open(&self, id: &str, connections: Arc<Connections>) -> impl Future<Output = anyhow::Result<Self::Database>> + Send;
 }
 
@@ -67,8 +67,10 @@ pub struct Start<'a> {
     /// The engine refuses every write.
     pub read_only: bool,
     pub peer: SocketAddr,
-    /// TLS is on.
-    pub secure: bool,
+    /// TLS's version and cipher suite, as OpenSSL names them.
+    pub tls: Option<&'a (String, String)>,
+    /// What the client says of itself. Not when waking.
+    pub attributes: &'a [(String, String)],
     /// Of [`mysql_proto::cap`]: FOUND_ROWS, IGNORE_SPACE, INTERACTIVE and LOCAL_FILES change what a
     /// session does.
     pub capabilities: u32,

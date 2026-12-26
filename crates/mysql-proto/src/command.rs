@@ -48,7 +48,7 @@ impl<'a> Command<'a> {
             0x09 => Command::Statistics,
             0x0d => Command::Debug,
             0x0e => Command::Ping,
-            0x11 => Command::ChangeUser(ChangeUser::decode(c.rest())?),
+            0x11 => Command::ChangeUser(ChangeUser::decode(c.rest(), capabilities)?),
             0x16 => Command::Prepare(c.rest()),
             0x17 => Command::Execute { statement: c.u32()?, body: c.rest() },
             0x18 => Command::LongData { statement: c.u32()?, param: c.u16()?, data: c.rest() },

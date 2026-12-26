@@ -1,0 +1,161 @@
+>>> 3cdd6f73 s1 CREATE USER peer IDENTIFIED BY 'x'
+  ok 0
+>>> 2f20ab1b s1 CREATE DATABASE other
+  ok 1
+>>> d14754d0 s2 USE other
+  ok 0
+>>> 0f2323b4 s2 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> fba8c602 s1 SELECT * FROM performance_schema.processlist WHERE USER = 'root' ORDER BY ID
+# ID longlong(20) charset 63 not_null pri_key unsigned no_default_value part_key from performance_schema.processlist
+# USER var_string(128) charset 255 from performance_schema.processlist
+# HOST var_string(1044) charset 255 from performance_schema.processlist
+# DB var_string(256) charset 255 from performance_schema.processlist
+# COMMAND var_string(64) charset 255 from performance_schema.processlist
+# TIME longlong(20) charset 63 from performance_schema.processlist
+# STATE var_string(256) charset 255 from performance_schema.processlist
+# INFO blob(4294967295) charset 255 blob from performance_schema.processlist
+# EXECUTION_ENGINE string(36) charset 255 enum from performance_schema.processlist
+  = ID | USER | HOST | DB | COMMAND | TIME | STATE | INFO | EXECUTION_ENGINE
+  * | root | * | test | Query | * | executing | SELECT * FROM performance_schema.processlist WHERE USER = 'root' ORDER BY ID | PRIMARY
+  * | root | * | other | Sleep | * |  | \N | PRIMARY
+  rows 2
+>>> 993f60fa s1 SELECT * FROM information_schema.PROCESSLIST WHERE USER = 'root' ORDER BY ID
+# ID longlong(22) charset 63 not_null unsigned
+# USER var_string(128) charset 255 not_null
+# HOST var_string(1044) charset 255 not_null
+# DB var_string(256) charset 255
+# COMMAND var_string(64) charset 255 not_null
+# TIME long(8) charset 63 not_null
+# STATE var_string(256) charset 255
+# INFO blob(786420) charset 255 blob
+  = ID | USER | HOST | DB | COMMAND | TIME | STATE | INFO
+  * | root | * | test | Query | * | executing | SELECT * FROM information_schema.PROCESSLIST WHERE USER = 'root' ORDER BY ID
+  * | root | * | other | Sleep | * |  | \N
+  rows 2
+  warning 1287 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1287 | 'INFORMATION_SCHEMA.PROCESSLIST' is deprecated and will be removed in a future release. Please use performance_schema.processlist instead
+  rows 1
+>>> 38ee1b28 s2 SELECT SLEEP(20) /* a statement longer than a hundred characters, of which SHOW PROCESSLIST shows no
+  waits
+>>> ac43f8b4 s1 SELECT * FROM performance_schema.processlist WHERE INFO LIKE '%SLEEP(20)%' AND ID <> CONNECTION_ID()
+# ID longlong(20) charset 63 not_null pri_key unsigned no_default_value part_key from performance_schema.processlist
+# USER var_string(128) charset 255 from performance_schema.processlist
+# HOST var_string(1044) charset 255 from performance_schema.processlist
+# DB var_string(256) charset 255 from performance_schema.processlist
+# COMMAND var_string(64) charset 255 from performance_schema.processlist
+# TIME longlong(20) charset 63 from performance_schema.processlist
+# STATE var_string(256) charset 255 from performance_schema.processlist
+# INFO blob(4294967295) charset 255 blob from performance_schema.processlist
+# EXECUTION_ENGINE string(36) charset 255 enum from performance_schema.processlist
+  = ID | USER | HOST | DB | COMMAND | TIME | STATE | INFO | EXECUTION_ENGINE
+  * | root | * | other | Query | * | User sleep | SELECT SLEEP(20) /* a statement longer than a hundred characters, of which SHOW PROCESSLIST shows no more than that, unless FULL */ | PRIMARY
+  rows 1
+>>> ddda6946 s1 KILL QUERY (SELECT ID FROM performance_schema.processlist WHERE STATE = 'User sleep')
+  error 1235 42000 This version of MySQL doesn't yet support 'Usage of subqueries or stored function calls as part of this statement'
+>>> 4dc2c3ab s1 SET @sleeper = (SELECT ID FROM performance_schema.processlist WHERE STATE = 'User sleep')
+  ok 0
+>>> 23c00ff8 s1 KILL QUERY @sleeper
+  ok 0
+>>> 8b7079fd s2 
+# SLEEP(20) longlong(21) charset 63 not_null binary
+  = SLEEP(20)
+  1
+  rows 1
+>>> 4552a365 s2 SELECT GET_LOCK('held', 0)
+# GET_LOCK('held', 0) longlong(1) charset 63 binary
+  = GET_LOCK('held', 0)
+  1
+  rows 1
+>>> 8a99c113 s3 SELECT GET_LOCK('held', 20)
+  waits
+>>> 474b4f7e s1 SELECT * FROM performance_schema.processlist WHERE STATE = 'User lock'
+# ID longlong(20) charset 63 not_null pri_key unsigned no_default_value part_key from performance_schema.processlist
+# USER var_string(128) charset 255 from performance_schema.processlist
+# HOST var_string(1044) charset 255 from performance_schema.processlist
+# DB var_string(256) charset 255 from performance_schema.processlist
+# COMMAND var_string(64) charset 255 from performance_schema.processlist
+# TIME longlong(20) charset 63 from performance_schema.processlist
+# STATE var_string(256) charset 255 from performance_schema.processlist
+# INFO blob(4294967295) charset 255 blob from performance_schema.processlist
+# EXECUTION_ENGINE string(36) charset 255 enum from performance_schema.processlist
+  = ID | USER | HOST | DB | COMMAND | TIME | STATE | INFO | EXECUTION_ENGINE
+  * | root | * | test | Query | * | User lock | SELECT GET_LOCK('held', 20) | PRIMARY
+  rows 1
+>>> 80ade05d s1 SET @waiter = (SELECT ID FROM performance_schema.processlist WHERE STATE = 'User lock')
+  ok 0
+>>> 4dafc156 s1 KILL @waiter
+  ok 0
+>>> 996e46da s3 
+  connection lost: Input/output error: Input/output error: connection closed
+>>> 18fadb6c s1 SELECT COUNT(*) FROM performance_schema.processlist WHERE ID = @waiter
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 300d197f s1 KILL 999999999
+  error 1094 HY000 Unknown thread id: 999999999
+>>> 2a8fa0d1 s1 KILL NULL
+  error 1094 HY000 Unknown thread id: 0
+>>> 3c3ae624 s1 KILL 'x'
+  error 1094 HY000 Unknown thread id: 0
+>>> 5a8ef9f6 s1 KILL -1
+  error 1094 HY000 Unknown thread id: 4294967295
+>>> 27dd12f8 s1 KILL QUERY 0
+  error 1094 HY000 Unknown thread id: 0
+>>> 27bb74aa s1 KILL 1.5
+  error 1094 HY000 Unknown thread id: 2
+>>> 5c4268c6 s1 SELECT CONNECTION_ID() = (SELECT ID FROM performance_schema.processlist WHERE STATE = 'executing')
+# CONNECTION_ID() = (SELECT ID FROM performance_schema.processlist WHERE STATE = 'executing') longlong(1) charset 63 binary
+  = CONNECTION_ID() = (SELECT ID FROM performance_schema.processlist WHERE STATE = 'executing')
+  1
+  rows 1
+>>> 4ead3987 s1 KILL CONNECTION_ID()
+  error 1317 70100 Query execution was interrupted
+>>> 27601f90 s4 SELECT CONNECTION_ID() > 0
+# CONNECTION_ID() > 0 longlong(1) charset 63 not_null binary
+  = CONNECTION_ID() > 0
+  1
+  rows 1
+>>> 9589046e s4 SELECT * FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID()
+# THREAD_ID longlong(20) charset 63 not_null pri_key unsigned no_default_value part_key from performance_schema.threads
+# NAME var_string(512) charset 255 not_null multiple_key no_default_value part_key from performance_schema.threads
+# TYPE var_string(40) charset 255 not_null no_default_value from performance_schema.threads
+# PROCESSLIST_ID longlong(20) charset 63 multiple_key unsigned part_key from performance_schema.threads
+# PROCESSLIST_USER var_string(128) charset 255 multiple_key part_key from performance_schema.threads
+# PROCESSLIST_HOST var_string(1020) charset 255 multiple_key part_key from performance_schema.threads
+# PROCESSLIST_DB var_string(256) charset 255 from performance_schema.threads
+# PROCESSLIST_COMMAND var_string(64) charset 255 from performance_schema.threads
+# PROCESSLIST_TIME longlong(20) charset 63 from performance_schema.threads
+# PROCESSLIST_STATE var_string(256) charset 255 from performance_schema.threads
+# PROCESSLIST_INFO blob(4294967295) charset 255 blob from performance_schema.threads
+# PARENT_THREAD_ID longlong(20) charset 63 unsigned from performance_schema.threads
+# ROLE var_string(256) charset 255 from performance_schema.threads
+# INSTRUMENTED string(12) charset 255 not_null enum no_default_value from performance_schema.threads
+# HISTORY string(12) charset 255 not_null enum no_default_value from performance_schema.threads
+# CONNECTION_TYPE var_string(64) charset 255 from performance_schema.threads
+# THREAD_OS_ID longlong(20) charset 63 multiple_key unsigned part_key from performance_schema.threads
+# RESOURCE_GROUP var_string(256) charset 255 multiple_key part_key from performance_schema.threads
+# EXECUTION_ENGINE string(36) charset 255 enum from performance_schema.threads
+# CONTROLLED_MEMORY longlong(20) charset 63 not_null unsigned no_default_value from performance_schema.threads
+# MAX_CONTROLLED_MEMORY longlong(20) charset 63 not_null unsigned no_default_value from performance_schema.threads
+# TOTAL_MEMORY longlong(20) charset 63 not_null unsigned no_default_value from performance_schema.threads
+# MAX_TOTAL_MEMORY longlong(20) charset 63 not_null unsigned no_default_value from performance_schema.threads
+# TELEMETRY_ACTIVE string(12) charset 255 not_null enum no_default_value from performance_schema.threads
+  = THREAD_ID | NAME | TYPE | PROCESSLIST_ID | PROCESSLIST_USER | PROCESSLIST_HOST | PROCESSLIST_DB | PROCESSLIST_COMMAND | PROCESSLIST_TIME | PROCESSLIST_STATE | PROCESSLIST_INFO | PARENT_THREAD_ID | ROLE | INSTRUMENTED | HISTORY | CONNECTION_TYPE | THREAD_OS_ID | RESOURCE_GROUP | EXECUTION_ENGINE | CONTROLLED_MEMORY | MAX_CONTROLLED_MEMORY | TOTAL_MEMORY | MAX_TOTAL_MEMORY | TELEMETRY_ACTIVE
+  * | thread/sql/one_connection | FOREGROUND | * | root | * | test | Query | * | executing | SELECT * FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID() | \N | \N | YES | YES | * | * | USR_default | PRIMARY | * | * | * | * | NO
+  rows 1
+>>> 07cfac70 s4 SELECT PS_CURRENT_THREAD_ID() = PS_THREAD_ID(CONNECTION_ID()), PS_THREAD_ID(0)
+# PS_CURRENT_THREAD_ID() = PS_THREAD_ID(CONNECTION_ID()) longlong(1) charset 63 binary
+# PS_THREAD_ID(0) longlong(21) charset 63 unsigned binary
+  = PS_CURRENT_THREAD_ID() = PS_THREAD_ID(CONNECTION_ID()) | PS_THREAD_ID(0)
+  1 | \N
+  rows 1

@@ -150,7 +150,7 @@ async fn a_statement_can_be_killed_and_so_can_a_connection() {
     let began = Instant::now();
     a.command(b"\x03sleep 15000").await;
     until("it runs", || s.node.connections("my-1") == 2).await;
-    while !b.query("list").await.unwrap()[0].contains("app:Query:sleep 15000") {}
+    while !b.query("list").await.unwrap()[0].contains("sleep 15000") {}
     assert_eq!(b.query(&format!("kill query {}", a.id)).await, Ok(vec![]));
     assert_eq!(error(&a.recv().await.unwrap()), (1317, "#70100Query execution was interrupted".into()));
     // One that comes between statements ends none.

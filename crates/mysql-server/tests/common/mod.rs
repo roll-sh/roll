@@ -39,7 +39,11 @@ pub struct Counts {
     pub ended: AtomicUsize,
     /// Another node takes every database over.
     pub lost: CancellationToken,
+    /// Statements that run, by connection, and what stops them.
+    pub running: Mutex<BTreeMap<u32, (String, Stop)>>,
 }
+
+type Stop = Arc<(AtomicBool, Notify)>;
 
 pub struct FakeDb {
     counts: Arc<Counts>,
@@ -56,7 +60,8 @@ pub struct FakeSession {
     transaction: bool,
     statements: BTreeMap<u32, String>,
     last: u32,
-    stop: Arc<(AtomicBool, Notify)>,
+    stop: Stop,
+    id: u32,
 }
 
 impl Engine for Fake {
@@ -81,6 +86,7 @@ impl FakeDb {
             statements: BTreeMap::new(),
             last: 0,
             stop: Arc::default(),
+            id: start.connection_id,
         }
     }
 }
@@ -201,12 +207,19 @@ impl FakeSession {
                 return Ok(());
             }
             Some("list") => {
-                let all: Vec<String> = self.connections.list().iter().map(|p| format!("{}:{}:{}", p.user, p.command, String::from_utf8_lossy(&p.sql))).collect();
-                self.one(out, &[("connections", all.join(" "))], more);
+                let mut all: Vec<String> = self.counts.running.lock().values().map(|(sql, _)| sql.clone()).collect();
+                all.extend(self.connections.asleep().iter().map(|_| "asleep".to_string()));
+                self.one(out, &[("connections", all.join(","))], more);
                 return Ok(());
             }
             Some("kill") => {
-                let found = if words[1] == "query" { self.connections.kill_query(n(2) as u32) } else { self.connections.kill(n(1) as u32) };
+                let found = if words[1] == "query" {
+                    let running = self.counts.running.lock().get(&(n(2) as u32)).map(|r| r.1.clone());
+                    running.iter().for_each(stop);
+                    self.connections.count() > 0
+                } else {
+                    self.connections.kill(n(1) as u32)
+                };
                 if !found {
                     return Err(SqlError::new(1094, "HY000", format!("Unknown thread id: {}", words.last().unwrap())));
                 }
@@ -233,6 +246,11 @@ impl FakeSession {
     }
 }
 
+fn stop(s: &Stop) {
+    s.0.store(true, Ordering::SeqCst);
+    s.1.notify_one();
+}
+
 impl Session for FakeSession {
     fn settings(&self) -> Settings {
         // `set wait=…` and `set packet=…` are the two variables a connection obeys.
@@ -247,10 +265,7 @@ impl Session for FakeSession {
 
     fn interrupt(&self) -> engine::Interrupt {
         let stop = self.stop.clone();
-        Arc::new(move || {
-            stop.0.store(true, Ordering::SeqCst);
-            stop.1.notify_one();
-        })
+        Arc::new(move || self::stop(&stop))
     }
 
     fn killed(&self) -> BoxFuture<'static, ()> {
@@ -264,10 +279,16 @@ impl Session for FakeSession {
         if parts.is_empty() {
             return self.run("", 0, out).await;
         }
+        self.counts.running.lock().insert(self.id, (sql.clone(), self.stop.clone()));
+        let mut r = Ok(());
         for (i, part) in parts.iter().enumerate() {
-            self.run(part.trim(), if i + 1 < parts.len() { status::MORE_RESULTS } else { 0 }, out).await?;
+            r = self.run(part.trim(), if i + 1 < parts.len() { status::MORE_RESULTS } else { 0 }, out).await;
+            if r.is_err() {
+                break;
+            }
         }
-        Ok(())
+        self.counts.running.lock().remove(&self.id);
+        r
     }
 
     async fn prepare(&mut self, sql: &[u8]) -> Result<Prepared, SqlError> {
