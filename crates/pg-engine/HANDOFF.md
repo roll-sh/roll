@@ -49562,14 +49562,15 @@ rows equal under the new keys (jsonb 1 and 1.0): built with them (`ddl::building
 concerned. pg_dump leaves INVALID indexes out, with the constraint, as 18.6's does. `tools/damaged-tables.sql` lists them.
 
 **What stands around the upgrade of the index keys** (a370-1d, 2026-12-26; the review of a370-1b, ~/.cache/rv-a370-1b). There is no way back:
-`--downgrade-catalog` refuses, changing nothing, while a database is in index key format 5 (every new one is); an older build took its
+`--downgrade-catalog` refuses, changing nothing, while a database is in index key format 5 (every new one is) or on its way there (catalog format 6); an older build took its
 keys for its own and let duplicates in. A partitioned table left in the order before (`Catalog::partition_old_order`) shows hash enum_ops
 in `pg_partitioned_table.partclass`: that is what pg_dump asks before it loads rows through the root, by their own partitions' bounds
 they were refused and lost. The upgrade runs as the bootstrap superuser by oid (`Engine::internal_session`), and its session is made
 before anything is written. An error an index's function raises is that index's, whatever its code (`Engine::passing`: it has a
 CONTEXT; the engine's own have none). A killed upgrade goes on where it was, and the log says how far it is every 5 s.
 An index whose rebuild fails for a reason of its own (mostly a function that finds another by its writers' path: the build has pg_catalog,
-pg_temp) is kept as it was, valid, with a warning, where no key's type changed its form (`Engine::keeps_its_entries`): an entry is the
-encoded key values and the row's key, nothing else. The mark and the refusal of a370-1c are for the others and for duplicates.
+pg_temp) is kept as it was, valid, with a warning, where no key's type changed its form and nothing its expressions or predicate compare
+inside changed its order (`Engine::keeps_its_entries`; a370-1e: `WHERE ARRAY[s] > ARRAY['small'::size] AND live(st)` was kept, and
+lacked rows that belong in now). An entry is the encoded key values and the row's key, nothing else. The mark and the refusal of a370-1c are for the others and for duplicates.
 What a marked index reads comes from its bound expressions (`Binder::index_as_written`, calls not inlined), all columns where they
 aren't known. CLUSTER rebuilds an INVALID index without its check, a foreign key can't refer to one (as 18.6, both).

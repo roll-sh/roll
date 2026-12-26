@@ -1892,11 +1892,13 @@ impl Engine {
         nulls || collated || composite || bpchar || ordered
     }
 
-    /// Whether the entries index `oid` had before the upgrade from format `from` are read as they
-    /// are by this build: an entry is its key values and its row's key, and none of the key types'
-    /// form changed. (It was rebuilt because what its expressions or its predicate compare inside may
-    /// have.) No, where the types can't be told.
+    /// Whether the entries index `oid` had before the upgrade from format `from` are those this build
+    /// would make: an entry is its key values and its row's key, none of the key types' form changed,
+    /// and nothing its expressions or its predicate compare inside compares otherwise than before (a
+    /// row left out by the predicate then belongs in now). No, where the types can't be told.
     fn keeps_its_entries(s: &mut Session, db: &Arc<Database>, oid: u32, from: u32) -> bool {
+        use crate::sql::expr::Expr;
+        use crate::types::DataType as T;
         let cat = db.catalog();
         let Some(ix) = cat.index(oid).cloned() else { return false };
         let Some(t) = cat.index_table(ix.table) else { return false };
@@ -1904,16 +1906,34 @@ impl Engine {
         if from < 4 || Self::rekeyed(&cat, &t, &ix, from) {
             return false;
         }
+        let rekeyed = |ty: &T| crate::types::collation::rekeyed(&cat, ty) || matches!(ty, T::Record | T::Unknown);
+        // (An enum, a jsonb and a bpchar by themselves always compared right; only their keys changed.)
+        let reordered = |ty: &T| !matches!(ty, T::Enum(..) | T::Jsonb | T::Bpchar(_)) && rekeyed(ty);
+        let settled = |e: &Expr| {
+            // (The list of an `= ANY` is no array that is compared: its elements are.)
+            let mut lists = Vec::new();
+            e.walk(&mut |x| {
+                if let Expr::ArrayOp { right, .. } = x
+                    && right.ty().elem().is_some_and(|ty| !reordered(ty) && !matches!(ty, T::Array(_)))
+                {
+                    right.walk(&mut |y| {
+                        if y.ty() == right.ty() {
+                            lists.push(std::ptr::from_ref(y));
+                        }
+                    });
+                }
+            });
+            let mut ok = true;
+            e.walk(&mut |x| ok &= lists.contains(&std::ptr::from_ref(x)) || !reordered(&x.ty()));
+            ok
+        };
         s.apply_begin();
-        let types = s.apply_step(|ctx| {
-            let (keys, _) = crate::sql::binder::Binder::new(ctx, Vec::new()).index_as_written(&t, &ix)?;
-            Ok(keys.iter().map(|k| k.ty()).collect::<Vec<_>>())
+        let kept = s.apply_step(|ctx| {
+            let (keys, predicate) = crate::sql::binder::Binder::new(ctx, Vec::new()).index_as_written(&t, &ix)?;
+            Ok(!keys.iter().any(|k| rekeyed(&k.ty())) && keys.iter().chain(&predicate).all(settled))
         });
         let done = s.apply_commit();
-        done.is_ok()
-            && types.is_ok_and(|types| {
-                types.iter().all(|ty| !crate::types::collation::rekeyed(&cat, ty) && !matches!(ty, crate::types::DataType::Record | crate::types::DataType::Unknown))
-            })
+        done.is_ok() && kept.is_ok_and(|k| k)
     }
 
     /// The indexes whose entries changed since index key format `from`: format 1, those with a
@@ -2134,7 +2154,7 @@ impl Engine {
                                     c.put_index(crate::catalog::Index { valid: true, not_ready: false, ..ix });
                                 }
                             })?;
-                            warn!(database = %db.name, index = %n, error = %e.message, detail = ?e.detail, "index kept as it was: it could not be built again. That matters only if its expression or its predicate compares enums, arrays, jsonb or values holding them: then mend what the error says ({FIND_NAMES}) and REINDEX it");
+                            warn!(database = %db.name, index = %n, error = %e.message, detail = ?e.detail, "index kept as it was: it could not be built again. That matters only if a function it calls compares enums or char(n) values inside an array, a row or a range: then mend what the error says ({FIND_NAMES}) and REINDEX it");
                             kept += 1;
                             continue;
                         }
@@ -2762,7 +2782,9 @@ impl Engine {
         // and take duplicates. Asked of all before one is written.)
         let mut ahead = Vec::new();
         for entry in &entries {
-            if self.open_db(entry)?.catalog().index_key_format >= 5 {
+            // (Catalog format 6: an upgrade begun, some of its indexes rebuilt, whether it ended or not.)
+            let cat = self.open_db(entry)?.catalog();
+            if cat.index_key_format >= 5 || cat.catalog_format >= 6 {
                 ahead.push(format!("\"{}\"", entry.name));
             }
         }
