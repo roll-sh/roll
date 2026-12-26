@@ -34,6 +34,8 @@ pub struct Counts {
     /// Rows statements have made.
     pub rows: AtomicUsize,
     pub interrupted: AtomicUsize,
+    /// Sessions that were ended, not put to sleep.
+    pub ended: AtomicUsize,
     /// Another node takes every database over.
     pub lost: Notify,
 }
@@ -135,7 +137,9 @@ impl FakeSession {
             } else {
                 cells.iter().for_each(|(_, v)| value::text(o, Some(v.as_bytes())));
             }
-        });
+            Ok::<_, ()>(())
+        })
+        .unwrap();
         out.done(&Done { status: self.status() | more, ..Done::default() });
     }
 
@@ -163,7 +167,9 @@ impl FakeSession {
                         } else {
                             value::text(o, Some(v.as_bytes()));
                         }
-                    });
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
                     self.counts.rows.fetch_add(1, Ordering::SeqCst);
                     out.room().await.map_err(|e| SqlError::new(1158, "08S01", e.to_string()))?;
                     self.check()?;
@@ -206,9 +212,9 @@ impl FakeSession {
                 self.check()?;
             }
             Some("load") => {
-                let mut file = out.local_file("/some/file").await.map_err(|e| SqlError::new(1158, "08S01", e.to_string()))?;
+                out.open_file(b"/some/file").await.map_err(|e| SqlError::new(1158, "08S01", e.to_string()))?;
                 let mut bytes = 0;
-                while let Some(chunk) = file.chunk().await.map_err(|e| SqlError::new(1158, "08S01", e.to_string()))? {
+                while let Some(chunk) = out.file_chunk().await.map_err(|e| SqlError::new(1158, "08S01", e.to_string()))? {
                     bytes += chunk.len();
                     if n(1) > 0 && bytes >= n(1) {
                         return Err(SqlError::new(1062, "23000", "Duplicate entry"));
@@ -244,6 +250,10 @@ impl Session for FakeSession {
             stop.0.store(true, Ordering::SeqCst);
             stop.1.notify_one();
         })
+    }
+
+    fn killed(&self) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
     }
 
     async fn query(&mut self, sql: &[u8], multi: bool, out: &mut Results<'_>) -> Result<(), SqlError> {
@@ -303,6 +313,10 @@ impl Session for FakeSession {
         (self.variable, self.transaction) = (String::new(), false);
         self.statements.clear();
         Ok(())
+    }
+
+    async fn end(self) {
+        self.counts.ended.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn sleep(self) -> Result<Vec<u8>, Self> {

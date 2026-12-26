@@ -84,8 +84,7 @@ impl<E: Engine> Node<E> {
     /// `io` is taken only to put another in its place or to give it back, so that there is one to
     /// refuse the client on; `seq` is the number of the next packet to it, once it is greeted.
     async fn login(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>) -> Result<(Io, Resume), Refusal> {
-        let busy = || SqlError::new(1040, "08004", "Too many connections");
-        let Ok(_place) = self.handshakes.try_acquire() else { return Err(Some(busy())) };
+        let Some(_place) = self.handshake(peer.ip()) else { return Err(Some(SqlError::new(1040, "08004", "Too many connections"))) };
         let nonce = auth::nonce();
         // Not a counter: a connection keeps its id wherever its database goes.
         let id = u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1;
