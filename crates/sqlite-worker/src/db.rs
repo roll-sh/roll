@@ -740,8 +740,9 @@ impl Drop for Conn {
     fn drop(&mut self) {
         let Some(link) = self.link.take() else { return };
         if self.busy {
-            // Nobody waits for the answer. The request has until its end to stop, and keeps its place among the connections until then.
-            let left = Left { link, kill_at: self.kill_at, _user: User::new(&self.user.0), _slot: self.slot.take() };
+            // Nobody waits for the answer. The request has until its end to stop (or a moment, if that is over: others use its worker),
+            // and keeps its place among the connections until then.
+            let left = Left { link, kill_at: self.kill_at.max(Instant::now() + GRACE), _user: User::new(&self.user.0), _slot: self.slot.take() };
             self.cut_off();
             match tokio::runtime::Handle::try_current() {
                 Ok(rt) => drop(rt.spawn(left.end())),

@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 use sqlite_worker::Hold;
 use std::collections::HashMap;
 use std::io;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -98,7 +99,7 @@ struct Who {
 }
 
 /// What a socket has sent that isn't a message yet.
-struct Reading(Mutex<Unread>);
+struct Reading(Mutex<(Unread, Option<Instant>)>);
 
 enum Unread {
     /// Before hello: how much may still come.
@@ -109,7 +110,9 @@ enum Unread {
 impl Reading {
     /// Something was read. False: it's more than there is room for.
     fn more(&self, n: usize) -> bool {
-        match &mut *self.0.lock() {
+        let (unread, began) = &mut *self.0.lock();
+        began.get_or_insert_with(Instant::now);
+        match unread {
             Unread::Greeting(left) => left.checked_sub(n).map(|l| *left = l).is_some(),
             Unread::Counted(held) => held.grow(n).is_ok(),
         }
@@ -117,12 +120,13 @@ impl Reading {
 
     /// The client said who it is: what comes from now on is counted there.
     fn count(&self, held: Hold) {
-        *self.0.lock() = Unread::Counted(held);
+        *self.0.lock() = (Unread::Counted(held), None);
     }
 
     /// `n` of it was a message; what counts it goes with it. (A ping between two parts of one isn't: `whole` is false.)
     fn message(&self, n: usize, whole: bool) -> Option<Hold> {
-        match &mut *self.0.lock() {
+        let (unread, began) = &mut *self.0.lock();
+        match unread {
             Unread::Greeting(_) => None,
             Unread::Counted(held) => {
                 let its = held.split(n);
@@ -130,9 +134,19 @@ impl Reading {
                     // (At most this is left of the next one. What is over was the frames' headers.)
                     held.shrink_to(READ);
                 }
+                if held.size() <= READ {
+                    *began = None;
+                }
                 Some(its)
             }
         }
+    }
+}
+
+impl Reading {
+    /// Since when the message is coming that isn't whole yet, if there is one.
+    fn began(&self) -> Option<Instant> {
+        self.0.lock().1
     }
 }
 
@@ -187,7 +201,7 @@ pub async fn upgrade(State(s): S, mut request: axum::extract::Request) -> HttpRe
         // (It gets as long as for hello altogether.)
         let until = Instant::now() + s.cfg.hello_time;
         let Ok(Ok(io)) = tokio::time::timeout_at(until, upgrade).await else { return };
-        let reading = Arc::new(Reading(Mutex::new(Unread::Greeting(GREETING))));
+        let reading = Arc::new(Reading(Mutex::new((Unread::Greeting(GREETING), None))));
         // (Small buffers: most sockets wait most of the time.)
         let config = WebSocketConfig::default().read_buffer_size(READ).write_buffer_size(0).max_message_size(Some(s.cfg.body_bytes)).max_frame_size(Some(s.cfg.body_bytes));
         let socket = Socket::from_raw_socket(Counted { io: TokioIo::new(io), reading: reading.clone() }, Role::Server, Some(config)).await;
@@ -259,7 +273,18 @@ impl Client {
     /// The next message, whole; pings are answered on the way.
     async fn message(&mut self) -> Result<(Bytes, Option<Hold>), End> {
         loop {
-            let b: Bytes = match self.from.next().await {
+            // One that has begun has to be here as soon as a request's body. (A socket that says nothing needs no timer.)
+            let (mut late, reading, time) = (None, &self.reading, self.s.cfg.body_time);
+            let next = std::future::poll_fn(|cx| {
+                if let Poll::Ready(m) = self.from.poll_next_unpin(cx) {
+                    return Poll::Ready(Some(m));
+                }
+                let Some(began) = reading.began() else { return Poll::Pending };
+                let late = late.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(began + time)));
+                late.as_mut().poll(cx).map(|()| None)
+            });
+            let Some(next) = next.await else { return Err(close(1008, "a message took too long to arrive")) };
+            let b: Bytes = match next {
                 Some(Ok(Frame::Text(t))) if self.encoding == Encoding::Json => t.into(),
                 Some(Ok(Frame::Binary(b))) if self.encoding == Encoding::Protobuf => b,
                 Some(Ok(Frame::Ping(b) | Frame::Pong(b))) => {

@@ -252,25 +252,60 @@ async fn the_write_lock_has_a_time() {
     assert!(got < Duration::from_secs(4), "{got:?}");
 }
 
-/// A client that reads slowly costs only itself.
+/// A client that reads slowly costs only itself, whether it reads on in the end or leaves.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_reader_costs_only_itself() {
     let _turn = TURN.lock().await;
     let (_node, at) = start(|c| c.statement_time = Duration::from_secs(1)).await;
     post(at, "/query", "full", json!({ "sql": "CREATE TABLE t(n)" })).await;
     let sql = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s) SELECT zeroblob(3000) FROM s";
-    let slow = reqwest::Client::new().post(format!("http://{at}/v3/cursor")).bearer_auth("reader").body(json!({ "baton": null, "batch": { "steps": [{ "stmt": { "sql": sql } }] } }).to_string()).send().await.unwrap();
-    let mut slow = slow.bytes_stream();
-    slow.next().await.unwrap().unwrap();
-    let (_, a) = post(at, "/v3/pipeline", "full", json!({ "baton": null, "requests": [execute("BEGIN"), execute("SELECT * FROM t")] })).await;
-    tokio::time::sleep(Duration::from_millis(4500)).await;
-    let mut end = String::new();
-    while let Some(Ok(b)) = slow.next().await {
-        end = String::from_utf8_lossy(&b[b.len().saturating_sub(200)..]).into_owned();
+    for leaves in [false, true] {
+        let slow = reqwest::Client::new().post(format!("http://{at}/v3/cursor")).bearer_auth("reader").body(json!({ "baton": null, "batch": { "steps": [{ "stmt": { "sql": sql } }] } }).to_string()).send().await.unwrap();
+        let mut slow = slow.bytes_stream();
+        slow.next().await.unwrap().unwrap();
+        let (_, a) = post(at, "/v3/pipeline", "full", json!({ "baton": null, "requests": [execute("BEGIN"), execute("SELECT * FROM t")] })).await;
+        // (Longer than its statement may run and its worker may take to stop.)
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        if leaves {
+            drop(slow);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        } else {
+            while let Some(Ok(_)) = slow.next().await {}
+        }
+        let (status, e) = post(at, "/v3/pipeline", "full", json!({ "baton": a["baton"], "requests": [execute("INSERT INTO t VALUES (1)"), execute("COMMIT"), { "type": "close" }] })).await;
+        assert_eq!((status, &e["results"][0]["type"], &e["results"][1]["type"]), (200, &json!("ok"), &json!("ok")), "leaves: {leaves}: {e}");
     }
-    let (status, e) = post(at, "/v3/pipeline", "full", json!({ "baton": a["baton"], "requests": [execute("INSERT INTO t VALUES (1)"), execute("COMMIT")] })).await;
-    println!("slow: its end: …{end}\nslow: the other's transaction: {status} {e}");
-    assert_eq!(e["results"][0]["type"], "ok");
+}
+
+/// A message that stops halfway doesn't keep what it holds. A socket that says nothing at all may stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn half_a_message_is_given_up() {
+    let _turn = TURN.lock().await;
+    let (_node, at) = start(|c| c.body_time = Duration::from_secs(1)).await;
+    let mut quiet = socket(at).await.unwrap();
+    let hello = r#"{"type":"hello","jwt":"full"}"#;
+    quiet.send(Message::text(hello)).await.unwrap();
+    quiet.send(Message::Ping(vec![1; 100].into())).await.unwrap();
+    let mut half = tokio::net::TcpStream::connect(at).await.unwrap();
+    half.write_all(b"GET / HTTP/1.1\r\nhost: x\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-protocol: hrana3\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+    // (Frames masked with zeros: hello, and a text of 1 MB of which half comes.)
+    let mut frames = vec![0x81, 0x80 | hello.len() as u8, 0, 0, 0, 0];
+    frames.extend(hello.as_bytes());
+    frames.extend([0x81, 0x80 | 127]);
+    frames.extend((1u64 << 20).to_be_bytes());
+    frames.extend([0; 4]);
+    frames.extend(vec![b' '; 1 << 19]);
+    half.write_all(&frames).await.unwrap();
+    let mut all = vec![];
+    tokio::time::timeout(Duration::from_secs(5), half.read_to_end(&mut all)).await.expect("the socket is closed").unwrap();
+    assert!(String::from_utf8_lossy(&all).contains("took too long"), "{}", String::from_utf8_lossy(&all));
+    // The other one has been silent for longer than that by now.
+    quiet.send(Message::text(json!({ "type": "request", "request_id": 1, "request": { "type": "open_stream", "stream_id": 1 } }).to_string())).await.unwrap();
+    let mut heard = vec![];
+    while heard.len() < 3 {
+        heard.push(tokio::time::timeout(Duration::from_secs(5), quiet.next()).await.unwrap().unwrap().unwrap());
+    }
+    assert!(heard.iter().any(|m| m.to_text().is_ok_and(|t| t.contains("response_ok"))), "{heard:?}");
 }
 
 /// One database's streams don't take the places of the others' transactions.

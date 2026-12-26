@@ -119,7 +119,7 @@ own.
 | Wait | Until |
 | --- | --- |
 | Hello on a WebSocket | 10 s after it opened |
-| A request's body | 30 s after its head |
+| A request's body, or a WebSocket's message | 30 s after it began |
 | A statement | 30 s; then it's told to stop, and 2 s later its worker is ended: a function that runs on in one step (a long LIKE) hears nothing else |
 | All statements of a request, or a cursor | 120 s |
 | The write lock in an interactive transaction | 5 s without a request, 30 s in all, within a request too |
