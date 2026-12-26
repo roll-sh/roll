@@ -6,10 +6,12 @@ use crate::Address;
 use crate::tokens::{self, Access, Tokens};
 use futures::FutureExt;
 use parking_lot::Mutex;
+use roll_cluster::{Cluster, Route};
 use sqlite_server::{Caller, Databases, Refused, Server};
 use sqlite_store::Store;
 use sqlite_worker::{Awake, Db, PAGE, Pool, Who};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tenant_control::{Catalog, Control, Database, Error, Fut, Payer, Result, Usage, Used, count};
@@ -22,6 +24,11 @@ pub const IDLE: Duration = Duration::from_secs(10);
 /// How long its process stays after its last request, at most: it holds SQLite's memory, and another
 /// is forked in milliseconds.
 const PROCESS_IDLE: Duration = Duration::from_secs(3);
+/// The lease of a database (docs/code/cluster.md).
+fn db_key(id: &str) -> String {
+    tenant_control::lease_key(crate::PRODUCT, id)
+}
+
 /// How long a request waits for its database to open.
 const OPENING: Duration = Duration::from_secs(30);
 
@@ -35,6 +42,8 @@ struct Open {
     asked: Arc<Notify>,
     /// As found when it was opened.
     payer: Arc<Payer>,
+    /// The epoch of the lease it was opened under ([`Engine::lease`]).
+    lease: i64,
 }
 
 impl Open {
@@ -74,8 +83,7 @@ impl Engine {
 
     /// Who pays for database `id`. Looked up when it's opened, and by the requests that come before it is.
     fn payer(&self, id: &str) -> Arc<Payer> {
-        let open = self.open.lock().get(id).cloned();
-        if let Some(p) = open.and_then(|slot| Some(slot.try_lock().ok()?.as_ref()?.payer.clone())) {
+        if let Some(p) = self.look(id, |o| Some(o.payer.clone())) {
             return p;
         }
         match self.control.get().and_then(Weak::upgrade) {
@@ -84,9 +92,15 @@ impl Engine {
         }
     }
 
+    /// For whom what database `id` takes of the node is counted.
+    pub(crate) fn who(&self, id: &str) -> Who {
+        let payer = self.payer(id);
+        Who::new(&payer.account, id).with_percent(payer.percent)
+    }
+
     /// The data API of every database.
-    pub(crate) fn router(self: &Arc<Self>, address: &Address) -> axum::Router {
-        Server::new(Arc::new(Here(self.clone(), address.clone())), &self.pool, self.cfg.clone()).router()
+    pub(crate) fn server(self: &Arc<Self>, address: &Address) -> Arc<Server> {
+        Server::new(Arc::new(Here(self.clone(), address.clone())), &self.pool, self.cfg.clone())
     }
 
     /// SQLite's processes here, and the one they are forked from.
@@ -118,12 +132,36 @@ impl Engine {
         drop(slot);
     }
 
+    /// The epoch of the lease this node serves database `id` under, as far as it knows without asking
+    /// anybody; `None`: it has none. Always 0 on a node of its own. It's another one whenever another node
+    /// had the lease in between. (One that is given up is deleted, and begins at 1 again; but only while the
+    /// database isn't open here, when there is nothing from before.)
+    fn lease(&self, id: &str) -> Option<i64> {
+        match self.cluster() {
+            Some(c) => c.epoch(&db_key(id)),
+            None => Some(0),
+        }
+    }
+
+    fn cluster(&self) -> Option<Arc<Cluster>> {
+        self.control.get()?.upgrade()?.cluster().cloned()
+    }
+
     /// Database `id` if it is open and nobody is opening or closing it. (Whatever puts its data elsewhere
-    /// or deletes it closes it before it's done.)
-    fn ready(&self, id: &str) -> Option<Awake> {
-        let slot = self.open.lock().get(id)?.clone();
-        let place = slot.try_lock().ok()?;
-        place.as_ref()?.ask().ok()
+    /// or deletes it closes it before it's done.) One that was opened under an older lease isn't: another
+    /// node may have written to it since.
+    fn ready(&self, id: &str) -> Option<(Awake, i64)> {
+        let lease = self.lease(id)?;
+        self.look(id, |o| if o.lease == lease { Some((o.ask().ok()?, lease)) } else { None })
+    }
+
+    /// `what` of database `id`, if it is open and nobody is opening or closing it. The map is held
+    /// meanwhile, so `what` is quick and asks nobody: whoever tidies just then would take a place held
+    /// for a moment for one that somebody waits for, and leave it, and with it the lease, for good.
+    fn look<T>(&self, id: &str, what: impl FnOnce(&Open) -> Option<T>) -> Option<T> {
+        let open = self.open.lock();
+        let place = open.get(id)?.try_lock().ok()?;
+        what(place.as_ref()?)
     }
 
     /// Database `id`, opened if it isn't. A request that leaves meanwhile, or waited long enough,
@@ -133,6 +171,11 @@ impl Engine {
     /// body, for a place) may be over. Where the data is, and whether there is any, is read once the
     /// database's place is held.
     pub(crate) async fn db(&self, id: &str) -> Result<Awake> {
+        Ok(self.held(id).await?.0)
+    }
+
+    /// The same, and the epoch of the lease it is open under.
+    async fn held(&self, id: &str) -> Result<(Awake, i64)> {
         if let Some(db) = self.ready(id) {
             return Ok(db);
         }
@@ -145,18 +188,35 @@ impl Engine {
         }
     }
 
-    async fn opened(&self, id: &str) -> Result<Awake> {
+    async fn opened(&self, id: &str) -> Result<(Awake, i64)> {
         let slot = self.slot(id);
         let mut place = slot.lock().await;
-        if let Some(o) = place.as_ref() {
-            return o.ask();
+        // A WebSocket that said nothing for a while finds the lease given back: it's taken again, or the
+        // database is another node's.
+        let guard = match self.cluster() {
+            None => None,
+            Some(c) => match c.route_async(&db_key(id)).await {
+                Ok(Route::Local(guard)) => Some(guard),
+                _ => {
+                    drop(place);
+                    self.tidy(id, slot);
+                    return Err(Error::Busy("the database is moving to another node; try again".into()));
+                }
+            },
+        };
+        let lease = guard.as_ref().map_or(0, |g| g.epoch());
+        if let Some(o) = place.as_ref().filter(|o| o.lease == lease) {
+            return Ok((o.ask()?, lease));
+        }
+        if let Some(old) = place.take() {
+            self.let_go(id, old, true).await;
         }
         let opening = async {
             let d = self.tokens.catalog().live(id)?;
             let payer = self.payer(id);
             let store = self.store.open(&d.tenant).await.map_err(stored)?;
             let db = self.over(id, &payer, store)?;
-            Ok(Open { db, asked: Arc::default(), payer })
+            Ok(Open { db, asked: Arc::default(), payer, lease })
         };
         let opened: Result<Open> = opening.await;
         let o = match opened {
@@ -173,14 +233,17 @@ impl Engine {
         if let Some(me) = self.me.upgrade() {
             tokio::spawn(me.watch(id.to_string(), db));
         }
-        asked
+        drop(guard);
+        Ok((asked?, lease))
     }
 
     /// SQL for database `id` over its open `store`. Its process starts with the first request.
     fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db) -> Result<Arc<Db>> {
         let who = Who::new(&payer.account, id).with_percent(payer.percent);
         let (usage, id) = (self.usage.clone(), id.to_string());
-        let meter = move |u: sqlite_worker::Used| usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
+        let meter = move |u: sqlite_worker::Used| {
+            usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
+        };
         Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))
     }
 
@@ -321,7 +384,7 @@ impl Databases for Here {
             return Err(Refused::unauthorized());
         }
         let payer = self.0.payer(&d.id);
-        Ok(Caller { database: Arc::new(One { engine: self.0.clone(), id: d.id, token: token.to_string(), payer }), read_only: access != Access::Full })
+        Ok(Caller { database: Arc::new(One { engine: self.0.clone(), id: d.id, token: token.to_string(), payer, under: AtomicI64::new(NEVER) }), read_only: access != Access::Full })
     }
 }
 
@@ -331,7 +394,12 @@ struct One {
     id: String,
     token: String,
     payer: Arc<Payer>,
+    /// The epoch of the lease it was last opened under for this caller.
+    under: AtomicI64,
 }
+
+/// (Before the first time.)
+const NEVER: i64 = i64::MIN;
 
 #[async_trait::async_trait]
 impl sqlite_server::Database for One {
@@ -353,7 +421,15 @@ impl sqlite_server::Database for One {
         if !self.engine.tokens.opens(&self.token, &self.id).map_err(refused)? {
             return Err(Refused::unauthorized());
         }
-        self.engine.db(&self.id).await.map_err(refused)
+        let (db, lease) = self.engine.held(&self.id).await.map_err(refused)?;
+        self.under.store(lease, Relaxed);
+        Ok(db)
+    }
+
+    /// (Not a lease that came after what it has open: that was read under the one before.)
+    fn lease(&self) -> Option<i64> {
+        let under = self.under.load(Relaxed);
+        self.engine.lease(&self.id).filter(|now| under == NEVER || under == *now)
     }
 }
 

@@ -53,8 +53,6 @@ pub enum Protects {
     Md5Crypt,
     /// CQL's `mask_hash` with MD5 or SHA-1.
     Masking,
-    /// MySQL's `mysql_native_password`: a password's double SHA-1, and the exchange over it.
-    MysqlNativePassword,
 }
 
 impl Protects {
@@ -65,7 +63,6 @@ impl Protects {
             Protects::Saml => "SAML signed with RSA-SHA1 or SHA-1 digests: have the identity provider sign with SHA-256",
             Protects::Md5Crypt => "MD5-crypt password hashes",
             Protects::Masking => "mask_hash with MD5 or SHA-1: use SHA-256",
-            Protects::MysqlNativePassword => "mysql_native_password: use caching_sha2_password",
         }
     }
 }

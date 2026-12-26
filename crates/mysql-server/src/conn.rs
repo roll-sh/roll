@@ -10,6 +10,7 @@ use crate::resume::{Resume, Rest};
 use budget::Full;
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use mysql_proto::auth;
 use mysql_proto::command::{BadExecute, Command, Execute};
 use mysql_proto::compress::Algorithm;
 use mysql_proto::handshake::ChangeUser;
@@ -55,7 +56,10 @@ struct Conn<E: Engine> {
     user: String,
     peer: SocketAddr,
     tls: Option<(String, String)>,
-    read_only: bool,
+    /// The account that is: its host, its id, and how many connections it may have itself.
+    host: String,
+    account: u64,
+    most: u32,
     max_connections: u32,
     capabilities: u32,
     zstd_level: u8,
@@ -171,14 +175,17 @@ impl<E: Engine> Node<E> {
     pub async fn serve(self: &Arc<Self>, io: Io, resume: Resume) -> End {
         let close = CancellationToken::new();
         let mut wire = Wire::new(io, close.clone());
-        let Resume { id, db, who, user, peer, tls, stamp, read_only, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw } = resume;
+        let Resume { id, db, who, user, peer, tls, stamp, host, account, most, max_connections, capabilities, zstd_level, session, command, seq, frames, plain, raw } = resume;
         wire.output.answer(seq, frames);
         let input = wire.input.get_mut();
         (input.plain, input.raw) = (plain, raw);
-        let Some(entry) = self.peers.of(&db, who).add(id, &user, close, max_connections as usize) else {
-            wire.output.packets.packet(|o| response::error(o, 1040, Some("08004"), "Too many connections"));
-            Box::pin(wire.farewell()).await;
-            return End::Closed;
+        let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max_connections as usize, most as usize) {
+            Ok(entry) => entry,
+            Err(e) => {
+                wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
+                Box::pin(wire.farewell()).await;
+                return End::Closed;
+            }
         };
         wire.input.get_mut().share = Some(entry.of.memory());
         wire.output.share = Some(entry.of.memory());
@@ -198,7 +205,7 @@ impl<E: Engine> Node<E> {
                 Life::Asleep(asleep)
             }
         };
-        let mut conn = Box::new(Conn { life, node: self.clone(), entry, db, user, peer, tls, read_only, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() });
+        let mut conn = Box::new(Conn { life, node: self.clone(), entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() });
         // What a command needs is allocated for as long as it runs: a waiting connection is little
         // more than `conn`.
         let mut next = Box::pin(conn.begin()).await;
@@ -263,7 +270,10 @@ impl<E: Engine> Conn<E> {
             Next::Go => End::Closed,
             Next::Close(e) => {
                 self.end_session(Life::None).await;
-                let e = if self.wire.output.take_lost() { Some(moved()) } else { e };
+                // What is wrong the database may have said: that is an answer like any.
+                let ours = !self.wire.output.lost && (e.is_none() || self.wire.output.is_ours());
+                let e = if ours { e } else { self.wire.output.take_lost().then(moved) };
+                self.wire.output.tenure = None;
                 if let Some(e) = e {
                     self.error(&e);
                     self.wire.farewell().await;
@@ -295,7 +305,9 @@ impl<E: Engine> Conn<E> {
                     peer: me.peer,
                     tls: me.tls,
                     stamp: me.stamp,
-                    read_only: me.read_only,
+                    host: me.host,
+                    account: me.account,
+                    most: me.most,
                     max_connections: me.max_connections,
                     capabilities: me.capabilities,
                     zstd_level: me.zstd_level,
@@ -437,15 +449,16 @@ impl<E: Engine> Conn<E> {
         // Days may have passed since the password was checked, or as long as the client took to answer:
         // whoever it is may not be a user any more. The connection is listed under that user by now, so
         // whoever deletes them after this look finds it and closes it.
-        let account = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
+        let known = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
             SqlError::new(1105, "HY000", "The database's users couldn't be read just now: try again")
         })?;
         // (And with another password: `Node::disconnect` closes only what is on its own node.)
-        let Some(account) = account.filter(|a| a.secret.stamp() == self.stamp) else {
+        let account = known.account(self.peer.ip(), self.tls.is_some());
+        let Some(account) = account.filter(|a| a.id == self.account && auth::stamp(&a.verifier) == self.stamp) else {
             return Err(Stop::Close(Some(denied(&self.user, self.peer, true))));
         };
-        (self.read_only, self.max_connections) = (account.read_only, account.max_connections);
+        (self.most, self.max_connections) = (account.most, account.max_connections);
         self.entry.of.belongs_to(account.who);
         let closed = self.entry.handle.close.clone();
         let opened = tokio::select! {
@@ -460,7 +473,9 @@ impl<E: Engine> Conn<E> {
                 Stop::Sql(SqlError::new(1105, "HY000", "The database couldn't be opened just now: try again"))
             }
         })?;
-        let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, read_only: self.read_only, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, charset: 0, schema: None };
+        // From here on it is the database that answers, also that there is no such schema.
+        self.wire.output.tenure = lease.tenure();
+        let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, host: &self.host, account: self.account, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, charset: 0, schema: None };
         let mut session = match &self.life {
             Life::Asleep(asleep) => lease.wake(start, asleep.state()).await?,
             Life::New { charset, schema, attributes } => {
@@ -473,7 +488,6 @@ impl<E: Engine> Conn<E> {
         self.obey(session.settings());
         self.entry.handle.awake.store(true, Ordering::SeqCst);
         *self.entry.handle.asleep.lock() = None;
-        self.wire.output.tenure = lease.tenure();
         self.life = Life::Awake { session: Box::new(session), lease };
         // Whoever closed it meanwhile found no statement to interrupt, and none is to begin.
         if closed.is_cancelled() { Err(Stop::Close(None)) } else { Ok(()) }
@@ -529,6 +543,11 @@ impl<E: Engine> Conn<E> {
             return Next::Close(None);
         }
         drop(payload);
+        let went = &mut self.wire.output.went;
+        match &self.life {
+            Life::Awake { lease, .. } => lease.traffic(std::mem::take(&mut self.wire.input.get_mut().came), std::mem::take(went)),
+            _ => self.wire.output.tenure = None,
+        }
         self.wire.shrink(false);
         if !asks_nothing {
             self.used = Instant::now();
@@ -815,19 +834,19 @@ impl<E: Engine> Conn<E> {
             _ => who.user,
         };
         // Whatever goes wrong from here ends the connection, as MySQL does.
-        let asked = self.node.check(&mut self.wire, self.peer, &self.db, &user, None);
+        let asked = self.node.check(&mut self.wire, self.peer, self.tls.is_some(), &self.db, &user, None);
         let account = match tokio::time::timeout(self.node.cfg.handshake_timeout, asked).await {
             Ok(checked) => checked.map_err(Stop::Close)?,
             Err(_) => return Err(Stop::Close(Some(SqlError::new(1159, "08S01", "Got timeout reading communication packets")))),
         };
-        self.stamp = account.secret.stamp();
         self.statements.clear();
         self.long.clear();
         self.forgotten.clear();
         self.end_session(Life::New { charset: who.charset.unwrap_or(CHARSET.into()), schema: who.database, attributes: who.attributes }).await;
-        *self.entry.handle.user.lock() = user.clone();
+        self.stamp = auth::stamp(&account.verifier);
         self.user = user;
-        (self.read_only, self.max_connections) = (account.read_only, account.max_connections);
+        (self.host, self.account, self.most, self.max_connections) = (account.host, account.id, account.most, account.max_connections);
+        self.entry.becomes(&self.user, self.account, self.most as usize).map_err(|e| Stop::Close(Some(e)))?;
         self.enter().await.map_err(|e| match e {
             Stop::Sql(e) => Stop::Close(Some(e)),
             // The new session can't be handed over half way through the exchange.

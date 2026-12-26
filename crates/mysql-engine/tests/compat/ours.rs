@@ -1,19 +1,8 @@
 //! roll mysql in this process: an empty database in memory behind mysql-server, on a port of its own.
 
-use futures::future::BoxFuture;
-use mysql_proto::auth::Secret;
-use mysql_server::{Account, Catalog, Config, Mysql, Node};
+use mysql_server::{Config, LocalUsers, Mysql, Node};
 use std::sync::Arc;
 use std::time::Duration;
-
-struct Root(Secret);
-
-impl Catalog for Root {
-    fn lookup<'a>(&'a self, _: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Account>>> {
-        let account = (user == "root").then(|| Account { secret: self.0.clone(), read_only: false, who: None, max_connections: 500 });
-        Box::pin(async move { Ok(account) })
-    }
-}
 
 /// Stops when it is dropped.
 pub struct Server {
@@ -28,7 +17,10 @@ impl Server {
         let store = kv_store::Store::new(log, Default::default()).expect("a store");
         store.create("mysql/one", Duration::from_secs(3600)).await.expect("a database");
         let config = Config { default_database: Some("one".into()), ..Config::default() };
-        let node = Node::new(config, Arc::new(Root(Secret::digests("root"))), Mysql { store, work: mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).unwrap() });
+        // (`tools` is whose programs the recorded dumps have.)
+        let users = LocalUsers::new([("root", "root", false), ("tools", "tools", false)]);
+        let work = mysql_engine::Work::new(mysql_engine::WorkOptions::new(std::env::temp_dir())).expect("a directory");
+        let node = Node::new(config, users.clone(), Mysql { store, work, directory: Box::new(move |db| users.directory(db)) });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let url = format!("mysql://root:root@{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {

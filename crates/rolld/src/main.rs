@@ -152,6 +152,10 @@ struct Args {
     /// sorts and temporary results too, and all its cursors half of it. One of them may take half.
     #[arg(long, env = "ROLL_MYSQL_SCRATCH_MB", default_value_t = 4_096)]
     mysql_scratch_mb: u64,
+    /// Start roll sqlite and roll mysql on a node with less than 8 GB of memory, which rolld refuses
+    /// otherwise: for trying them out.
+    #[arg(long, env = "ROLL_DATABASES_ON_SMALL_NODES", default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+    databases_on_small_nodes: bool,
     /// This node's name in object storage (unique per host).
     #[arg(long, env = "ROLL_NODE", default_value = "local")]
     node: String,

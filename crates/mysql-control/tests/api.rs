@@ -6,6 +6,7 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use mysql_control::sql::{Answer, Query, Rows, Value as Sql, refused};
 use mysql_control::users::Access;
+use mysql_engine::Verifier;
 use mysql_control::{Address, Engine, Mysql, PRODUCT};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -56,6 +57,9 @@ impl Engine for Told {
             }
             Ok(Answer { results, ms: 0.0 })
         })
+    }
+    fn users_changed<'a>(&'a self, _: &'a str) -> Fut<'a, ()> {
+        Box::pin(async {})
     }
     fn end_user<'a>(&'a self, id: &'a str, user: &'a str) -> Fut<'a, ()> {
         Box::pin(async move { self.ended.lock().unwrap().push(format!("{user}.{id}")) })
@@ -115,19 +119,25 @@ async fn a_user_is_let_in_by_its_password_until_it_changes() {
     let password = d["user"]["password"].as_str().unwrap();
     assert_eq!(d["user"]["url"], format!("mysql://app:{password}@{id}.mysql.eu.roll.sh:3306/app"));
     assert_eq!(d["connection"], json!({ "host": format!("{id}.mysql.eu.roll.sh"), "port": 3306, "tls": true, "schema": "app" }));
-    let login = |user: &str| n.mysql.users.login(id, user).unwrap();
-    assert_eq!(login("app").unwrap().verifier, verifier(password));
-    assert_eq!(login("app").unwrap().database.id, id);
-    assert!(n.mysql.users.login("my-other", "app").unwrap().is_none());
+    // What a login is checked with, and whether it may write.
+    let login = |user: &str| {
+        let users = &n.mysql.users;
+        let (_, records) = users.records(id, user).unwrap()?;
+        Some((records.first()?.verifier, users.access_of(id, user).unwrap()?))
+    };
+    assert!(login("app").unwrap() == (Verifier::Is(verifier(password)), Access::Full));
+    assert!(n.mysql.users.records("my-other", "app").unwrap().is_none());
 
     let users = format!("/v1/mysql/databases/{id}/users");
     let r = n.ok("POST", &users, json!({ "name": "report", "access": "read_only" })).await;
-    assert_eq!((login("report").unwrap().access, &r["login"]), (Access::ReadOnly, &json!("report")));
+    assert_eq!((login("report").unwrap().1, &r["login"]), (Access::ReadOnly, &json!("report")));
     assert_eq!(n.call("POST", &users, json!({ "name": "report" })).await.1["code"], "exists");
-    assert_eq!(n.call("POST", &users, json!({ "name": "a.b" })).await.1["code"], "invalid");
+    for name in ["a.b", "roll", ""] {
+        assert_eq!(n.call("POST", &users, json!({ "name": name })).await.1["code"], "invalid");
+    }
     let new = n.ok("POST", &format!("{users}/report/password"), Value::Null).await;
     assert_ne!(new["password"], r["password"]);
-    assert_eq!(login("report").unwrap().verifier, verifier(new["password"].as_str().unwrap()));
+    assert!(login("report").unwrap().0 == Verifier::Is(verifier(new["password"].as_str().unwrap())));
     let detail = n.ok("GET", &format!("/v1/mysql/databases/{id}"), Value::Null).await;
     assert_eq!((detail["users"][1]["name"].as_str(), detail["users"][1].get("password")), (Some("report"), None));
 
@@ -193,4 +203,54 @@ async fn queries_run_in_app_and_the_schema_is_put_together() {
     assert_eq!(table["columns"][0], json!({ "name": "id", "type": "bigint", "nullable": false, "default": null, "extra": "auto_increment", "key": "PRI", "comment": "" }));
     assert_eq!(table["indexes"][1], json!({ "name": "two", "unique": false, "type": "BTREE", "columns": ["x", null] }));
     assert_eq!(table["foreign_keys"][0]["on_delete"], "CASCADE");
+}
+
+/// One made in SQL is in the same list, gets a new password the same way, and keeps the one it has when
+/// something else about it changes. A branch has nobody of its parent's who could log in.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_made_in_sql_are_the_same_records() {
+    use mysql_control::users::Logins;
+    use mysql_engine::{Directory, LoginRecord};
+    let n = Node::start(shared(), vec![("DROP USER", vec![])]).await;
+    let d = n.ok("POST", "/v1/mysql/databases", json!({ "name": "shop" })).await;
+    let id = d["id"].as_str().unwrap();
+    let users = format!("/v1/mysql/databases/{id}/users");
+    let sql = Logins { users: n.mysql.users.clone(), db: id.into() };
+    let record = |verifier, locked| LoginRecord { id: 7, user: "o'neil".into(), host: "10.%".into(), verifier, locked, require_tls: true, max_connections: 3 };
+    sql.put(record(Verifier::Is([9; 32]), false)).await.unwrap();
+    // Locked, with the password it had.
+    sql.put(record(Verifier::Unchanged, true)).await.unwrap();
+    let (_, kept) = n.mysql.users.records(id, "o'neil").unwrap().unwrap();
+    assert!(kept == [record(Verifier::Is([9; 32]), true)]);
+    let listed = n.ok("GET", &users, Value::Null).await;
+    assert_eq!((&listed[1]["name"], &listed[1]["access"], &listed[1]["host"], &listed[1]["can_log_in"]), (&json!("o'neil@10.%"), &Value::Null, &json!("10.%"), &json!(false)));
+
+    // A name is somebody's, whoever made them.
+    sql.put(LoginRecord { id: 8, user: "ann".into(), host: "%".into(), ..record(Verifier::None, false) }).await.unwrap();
+    assert_eq!(n.call("POST", &users, json!({ "name": "ann" })).await.1["code"], "exists");
+    let taken = sql.put(LoginRecord { id: 9, user: "app".into(), host: "%".into(), ..record(Verifier::None, false) }).await;
+    assert_eq!(taken.unwrap_err().code, 1396);
+
+    let new = n.ok("POST", &format!("{users}/ann@%25/password"), Value::Null).await;
+    let (_, ann) = n.mysql.users.records(id, "ann").unwrap().unwrap();
+    assert!(ann[0].verifier == Verifier::Is(verifier(new["password"].as_str().unwrap())) && ann[0].id == 8);
+
+    // It is dropped where its account is.
+    n.ok("DELETE", &format!("{users}/ann@%25"), Value::Null).await;
+    assert_eq!(n.told.asked.lock().unwrap().last().unwrap().1.statements[0].sql, "DROP USER `ann`@`%`");
+    sql.remove(8).await.unwrap();
+    assert_eq!(n.ok("GET", &users, Value::Null).await.as_array().unwrap().len(), 2);
+
+    n.ok("POST", &users, json!({ "name": "report" })).await;
+    let b = n.ok("POST", &format!("/v1/mysql/databases/{id}/branches"), json!({})).await;
+    // (What the real engine is told: `a_user_made_in_sql_logs_in_until_its_password_changes`.)
+    n.mysql.users.inherit(id, b["id"].as_str().unwrap()).unwrap();
+    let branch = Logins { users: n.mysql.users.clone(), db: b["id"].as_str().unwrap().into() };
+    let mut known: Vec<String> = branch.managed().await.unwrap().into_iter().map(|m| m.name).collect();
+    known.sort();
+    assert_eq!(known, ["app", "report"], "a view that report made is read as report");
+    assert!(n.mysql.users.records(&branch.db, "report").unwrap().unwrap().1.is_empty());
+    assert_eq!(n.ok("GET", &format!("/v1/mysql/databases/{}/users", branch.db), Value::Null).await.as_array().unwrap().len(), 1);
+    // The name is free there.
+    n.ok("POST", &format!("/v1/mysql/databases/{}/users", branch.db), json!({ "name": "report" })).await;
 }

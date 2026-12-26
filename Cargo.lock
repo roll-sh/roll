@@ -5226,6 +5226,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "crc32c",
  "crossbeam-skiplist",
