@@ -241,7 +241,7 @@ export function parseInline(src: string): Inline[] {
     }
     if (ch === "\n") {
       // Two trailing spaces (or a backslash) make a hard break; otherwise a newline is a space.
-      if (text.endsWith("  ")) {
+      if (i > 1 && src[i - 1] === " " && src[i - 2] === " ") {
         text = dropEnd(text, " ");
         flush();
         out.push({ t: "br" });
