@@ -399,6 +399,7 @@ impl Sink for ToClient<'_, '_> {
     }
 
     async fn rows(&mut self, rows: &[Vec<Value>]) -> mysql_types::Result<()> {
+        self.out.given(rows.iter().flatten().map(Value::heap_size).sum());
         for row in rows {
             // A TIMESTAMP comes as a date and time in the session's zone.
             let (columns, zone, as_binary) = (&self.columns, &Zone::utc(), self.out.binary());
@@ -414,6 +415,7 @@ impl Sink for ToClient<'_, '_> {
             })?;
             self.out.room().await.map_err(gone)?;
         }
+        self.out.given(0);
         Ok(())
     }
 

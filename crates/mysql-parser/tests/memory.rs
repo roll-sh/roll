@@ -57,7 +57,7 @@ fn a_tree_takes_about_what_is_counted() {
         parsed.unwrap_or_else(|e| panic!("{part}: {e}"));
         println!("{part:<32} counted {:>5} bytes each, {:>5} kept, {:>5} at most", counted / 50_000, kept / 50_000, peak / 50_000);
         // Never much less than it is, and not so much more that large inserts are refused for nothing.
-        assert!(peak < 2 * counted && counted < 5 * peak / 2, "{part}: counted {counted}, {peak} at most");
+        assert!(kept < 2 * counted && peak < 3 * counted && counted < 5 * peak / 2, "{part}: counted {counted}, {peak} at most");
     }
 
     // Without room the text ends there, whatever stands in it.

@@ -181,7 +181,6 @@ async fn a_kill_is_never_lost() {
 
 /// "A transaction nobody uses for ten minutes is rolled back: it would keep the database awake."
 #[tokio::test]
-#[ignore = "the session still counts a transaction as open that the store ended: mysql-engine's transactions"]
 async fn a_forgotten_transaction_of_the_real_engine_lets_its_database_go() {
     let (node, _log, addr) = node_with(kv_store::StoreOptions { tx_idle: Duration::from_millis(300), ..Default::default() }).await;
     let mut c = Client::connect(addr, "app.my-1").await;

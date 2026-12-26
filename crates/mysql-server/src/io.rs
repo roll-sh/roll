@@ -155,6 +155,8 @@ pub(crate) struct Output {
     pub gone: bool,
     /// What waits to be sent, if it is much.
     pub share: Option<Counted>,
+    /// The rows it is made of, which whoever sends them has until all are sent.
+    pub beside: usize,
 }
 
 impl Output {
@@ -200,7 +202,7 @@ impl Output {
         let n = self.packets.out.capacity().max(self.packets.out.len());
         // Compressed, it is there twice.
         let n = if self.compression.is_some() { 2 * n } else { n };
-        self.share.as_mut().map_or(Ok(()), |s| s.set(if n <= LARGE { 0 } else { n }))
+        self.share.as_mut().map_or(Ok(()), |s| s.set(if n + self.beside <= LARGE { 0 } else { n + self.beside }))
     }
 
     /// Answer the command whose last packet had the number before `seq`, its last frame that before
@@ -223,7 +225,7 @@ impl Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
             input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, whole: [0; 2] }),
-            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false, share: None },
+            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), patience: Duration::from_secs(60), close, gone: false, share: None, beside: 0 },
         }
     }
 

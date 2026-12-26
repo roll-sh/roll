@@ -104,6 +104,11 @@ impl<'c> Results<'c> {
         r
     }
 
+    /// The rows that are about to be given take so many bytes themselves.
+    pub fn given(&mut self, bytes: usize) {
+        self.out.beside = bytes;
+    }
+
     /// Wait until there is room for more rows: at once, or when the client has taken those before.
     pub async fn room(&mut self) -> Result<(), Gone> {
         if let Some(stash) = &mut self.cursor {

@@ -90,17 +90,25 @@ impl Drop for Connections {
     }
 }
 
-/// Bytes counted in the node's memory for a database, until this is dropped.
-pub(crate) struct Counted(Hold);
+/// Bytes counted in the node's memory for a database, until this is dropped. While there are none it is two
+/// words: every sleeping connection has some of these.
+pub(crate) struct Counted {
+    of: Arc<Connections>,
+    hold: Option<Box<Hold>>,
+}
 
 impl Counted {
     /// It is `n` bytes now, or stays what it was if there is no room for so many.
     pub fn set(&mut self, n: usize) -> Result<(), Full> {
-        match n.checked_sub(self.0.size()) {
-            Some(0) => Ok(()),
-            Some(more) => self.0.grow(more),
+        if n == 0 {
+            self.hold = None;
+            return Ok(());
+        }
+        let hold = self.hold.get_or_insert_with(|| Box::new(self.of.hold()));
+        match n.checked_sub(hold.size()) {
+            Some(more) => hold.grow(more),
             None => {
-                self.0.shrink_to(n);
+                hold.shrink_to(n);
                 Ok(())
             }
         }
@@ -171,8 +179,8 @@ impl Connections {
     }
 
     /// Nothing yet, of the node's memory.
-    pub(crate) fn memory(&self) -> Counted {
-        Counted(self.hold())
+    pub(crate) fn memory(self: &Arc<Self>) -> Counted {
+        Counted { of: self.clone(), hold: None }
     }
 
     pub(crate) fn hold(&self) -> Hold {

@@ -137,7 +137,7 @@ async fn cursors_are_fetched_from() {
         c.recv().await.unwrap();
     }
     let (code, message) = error(&c.ask(&execute(3, 1, b"")).await);
-    assert!(code == 1114 && message.contains("over 3 MB"), "{message}");
+    assert!(code == 1114 && message.contains("no room for more of a cursor's rows"), "{message}");
     // A statement without rows opens none.
     c.ask(b"\x16begin").await;
     assert_eq!(c.ask(&execute(4, 1, b"")).await[0], 0);

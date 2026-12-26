@@ -681,6 +681,11 @@ impl Tx {
         matches!(self.0.state.lock().over, Some(Over::Ended(_)))
     }
 
+    /// The memory its changes take: those that aren't on disk.
+    pub fn memory(&self) -> usize {
+        self.0.state.lock().writes.bytes()
+    }
+
     /// Whether it changed anything.
     pub fn has_writes(&self) -> bool {
         !self.0.state.lock().writes.is_empty()
