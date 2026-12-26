@@ -45,7 +45,7 @@ impl Session {
     }
 
     /// The default collation of a schema that is there.
-    pub(super) async fn collation_of(&self, schema: &str) -> Result<Collation> {
+    pub(crate) async fn collation_of(&self, schema: &str) -> Result<Collation> {
         Ok(Collation::by_id(self.schema(schema).await?.collation).unwrap_or(Collation::DEFAULT))
     }
 

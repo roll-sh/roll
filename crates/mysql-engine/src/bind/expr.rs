@@ -35,7 +35,13 @@ impl Binder<'_> {
             A::UserVar(name) => {
                 self.varying += 1;
                 let name = name.name.to_lowercase();
-                let ty = self.settings.user_vars.get(&name).map_or(Type::string(Kind::LongText, u32::MAX, Collation::BINARY), |(_, t)| t.clone());
+                // Of the lengths the server says of one.
+                let mut ty = self.settings.user_vars.get(&name).map_or(Type::varchar(65_532, Collation::BINARY), |(_, t)| t.clone());
+                match ty.kind {
+                    Kind::BigInt => ty.length = 21,
+                    Kind::LongText => ty.length = 50_331_645,
+                    _ => {}
+                }
                 typing::of(ExprKind::UserVar(name), ty, true)
             }
             A::AssignUserVar { name, value } => {
@@ -348,7 +354,12 @@ impl Binder<'_> {
                 self.varying += 1;
                 return Ok(typing::of(ExprKind::UserLock(call, args), typing::int_type(1), true));
             }
-            if let Some(found) = self.types.builtin(&name.name.name, args)? {
+            if Typing::is_builtin(&name.name.name) {
+                let mut found = self.types.call(&name.name.name, args)?;
+                // In a view it's who made it.
+                if let (Some(user), true) = (self.settings.user, name.name.name.eq_ignore_ascii_case("current_user")) {
+                    found.kind = ExprKind::Const(Value::str(user));
+                }
                 if let ExprKind::Call { function, .. } = &found.kind {
                     self.varying += (function.0.volatility() == Volatility::Volatile) as usize;
                 }

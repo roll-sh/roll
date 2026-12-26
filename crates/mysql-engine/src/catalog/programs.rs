@@ -1,7 +1,7 @@
 //! Stored programs as the catalog keeps them: their text, and beside it everything of the session
 //! that made them which changes what the text means. They run with that, never with their caller's.
 
-use super::{StoredType, View};
+use super::StoredType;
 use crate::names::Name;
 use crate::programs::Program;
 use serde::{Deserialize, Serialize};
@@ -189,13 +189,6 @@ impl Kind {
 /// A name [`Kind::name`] made of a function.
 pub fn is_function(n: &Name) -> bool {
     n.name.starts_with("\0f")
-}
-
-impl View {
-    /// The session it was made with.
-    pub fn made(&self) -> Made {
-        Made { definer: self.definer.clone(), sql_mode: self.sql_mode.clone(), client: self.client.clone(), connection: self.connection.clone(), ..Made::default() }
-    }
 }
 
 /// What a text was compiled to, the first time it ran: every copy of its definition shares it.

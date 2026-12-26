@@ -5,8 +5,9 @@ use crate::catalog::{DefaultValue, IndexKind, Relation, Table};
 use crate::error::from_store;
 use crate::names::{Mode, Name};
 use crate::session::{Session, unknown_database};
-use crate::statement::{int_column, text_column};
+use crate::statement::{apart, int_column, text_column};
 use mysql_parser::ast::{self, DescribeColumn, Show, ShowFilter};
+use futures::future::BoxFuture;
 use mysql_types::collation::Like;
 use mysql_types::error::Level;
 use mysql_types::{Charset, Collation, Error, Kind, Result, Row, Value};
@@ -77,14 +78,14 @@ impl Session {
                         let row = vec![text(&t.name), text(&create_table(t, next)?)];
                         self.table(&[text_column("Table", 64), text_column("Create Table", 1024)], vec![row], more, sink).await
                     }
-                    Relation::View(v) => self.show_create_view(v, more, sink).await,
+                    Relation::View(v) => apart(|| self.show_create_view(v, more, sink)).await,
                     Relation::Made(..) => Err(Error::unsupported("SHOW CREATE TABLE of a system table")),
                 }
             }
             Show::CreateView(name) => {
                 let n = self.full_name(name)?;
                 match &*self.relation_named(&n).await? {
-                    Relation::View(v) => self.show_create_view(v, more, sink).await,
+                    Relation::View(v) => apart(|| self.show_create_view(v, more, sink)).await,
                     _ => Err(Error::new(1347, format!("'{}.{}' is not VIEW", n.schema, n.name))),
                 }
             }
@@ -198,16 +199,16 @@ impl Session {
             }
             Show::Triggers { schema, filter, .. } => {
                 let schema = self.schema_of(schema.as_ref()).await?;
-                self.show_triggers(&schema, filter.as_ref(), more, sink).await
+                apart(|| self.show_triggers(&schema, filter.as_ref(), more, sink)).await
             }
             Show::Events { schema, filter } => {
                 let schema = self.schema_of(schema.as_ref()).await?;
-                self.show_events(&schema, filter.as_ref(), more, sink).await
+                apart(|| self.show_events(&schema, filter.as_ref(), more, sink)).await
             }
-            Show::RoutineStatus { kind, filter } => self.show_routines((*kind).into(), filter.as_ref(), more, sink).await,
-            Show::CreateTrigger(name) => self.show_create_trigger(name, more, sink).await,
-            Show::CreateRoutine { kind, name } => self.show_create_routine((*kind).into(), name, more, sink).await,
-            Show::CreateEvent(name) => self.show_create_event(name, more, sink).await,
+            Show::RoutineStatus { kind, filter } => apart(|| self.show_routines((*kind).into(), filter.as_ref(), more, sink)).await,
+            Show::CreateTrigger(name) => apart(|| self.show_create_trigger(name, more, sink)).await,
+            Show::CreateRoutine { kind, name } => apart(|| self.show_create_routine((*kind).into(), name, more, sink)).await,
+            Show::CreateEvent(name) => apart(|| self.show_create_event(name, more, sink)).await,
             _ => Err(Error::unsupported("this SHOW")),
         }
     }
@@ -235,16 +236,18 @@ impl Session {
         self.filtered(&column_titles(false), column_rows(&t, false)?, filter.as_ref(), more, sink).await
     }
 
-    async fn filtered(&mut self, columns: &[Column], mut rows: Vec<Row>, f: Option<&ShowFilter>, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        match f {
-            None => {}
-            Some(ShowFilter::Like(p)) => {
-                let like = Like::new(p, Some('\\'), Collation::by_name("utf8mb4_general_ci")?);
-                rows.retain(|r| r[0].as_bytes().is_some_and(|b| like.matches(b)));
+    fn filtered<'s>(&'s mut self, columns: &'s [Column], mut rows: Vec<Row>, f: Option<&'s ShowFilter>, more: bool, sink: &'s mut dyn Sink) -> BoxFuture<'s, Result<()>> {
+        Box::pin(async move {
+            match f {
+                None => {}
+                Some(ShowFilter::Like(p)) => {
+                    let like = Like::new(p, Some('\\'), Collation::by_name("utf8mb4_general_ci")?);
+                    rows.retain(|r| r[0].as_bytes().is_some_and(|b| like.matches(b)));
+                }
+                Some(ShowFilter::Where(e)) => rows = self.rows_where(columns, rows, e).await?,
             }
-            Some(ShowFilter::Where(e)) => rows = self.rows_where(columns, rows, e).await?,
-        }
-        self.table(columns, rows, more, sink).await
+            self.table(columns, rows, more, sink).await
+        })
     }
 
     /// `SHOW … WHERE`: its rows are a table for a moment, and the condition a query's.

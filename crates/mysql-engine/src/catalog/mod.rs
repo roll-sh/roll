@@ -218,9 +218,12 @@ pub struct Check {
 pub struct View {
     pub schema: String,
     pub name: String,
-    /// As SHOW CREATE VIEW prints it: every name in full.
+    /// Every table's name in full, as `print::query` writes it.
     pub query: String,
+    /// Its columns' names; and whether they were given beside the query (`v (a, b)`).
     pub columns: Vec<String>,
+    #[serde(default)]
+    pub named: bool,
     /// `UNDEFINED`, `MERGE`, `TEMPTABLE`
     pub algorithm: String,
     /// `user@host`
@@ -229,9 +232,11 @@ pub struct View {
     /// `CASCADED` or `LOCAL`.
     pub check_option: Option<String>,
     pub version: u64,
-    /// What its text was read with, as for a stored program ([`Made`]).
+    /// Rows could be changed through it when it was made.
     #[serde(default)]
-    pub sql_mode: String,
+    pub updatable: bool,
+    /// `character_set_client` and `collation_connection` when it was made: its strings are read with
+    /// them. (Of `sql_mode` nothing is left to know: `query` means the same in any.)
     #[serde(default = "utf8mb4")]
     pub client: String,
     #[serde(default = "default_collation")]

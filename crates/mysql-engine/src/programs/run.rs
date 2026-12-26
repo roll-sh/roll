@@ -90,7 +90,9 @@ impl<T> Future for Deep<'_, T> {
     type Output = T;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        crate::walk::deeper(|| self.0.as_mut().poll(cx))
+        // One program's statement at work is many futures in each other, hundreds of kilobytes in a debug
+        // build. The next program begins with as much again.
+        stacker::maybe_grow(1 << 20, 4 << 20, || self.0.as_mut().poll(cx))
     }
 }
 
@@ -158,6 +160,7 @@ impl Session {
         let program = r.compiled()?;
         let entry = Entry { name: key, procedure: Some(&r.name), made: &r.made, schema: &r.schema, invoker: r.invoker, returns: None, held: Some(held) };
         self.enter(entry, program, Frame::with(given)?)?;
+        self.row_count = 0;
         let mut answers = Answers { to: To::Client(sink), open: false, gone: false };
         let out = self.steps(&mut answers).await;
         let mut frame = self.leave();
@@ -274,7 +277,10 @@ impl Session {
                 let warned = !asks_about_the_last(&s.kind) && self.warnings.count > 0;
                 return Ok(Next::Step(next, warned));
             }
-            _ => std::mem::replace(&mut self.warnings, self.fresh_warnings()),
+            _ => {
+                let fresh = self.fresh_warnings();
+                std::mem::replace(&mut self.warnings, fresh)
+            }
         };
         let mut to = next;
         match &step.what {

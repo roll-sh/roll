@@ -3,6 +3,7 @@
 //! The rows a statement changes are found first and changed after: it never meets its own changes.
 //! An error leaves the statement's savepoint to the session, which undoes all of it.
 
+use crate::bind::ViewCheck;
 use crate::bind::change::{Changing, Given, Insert, Source, Target};
 use crate::catalog::{DefaultValue, IndexKind, RowEvent, Table};
 use crate::error::from_store;
@@ -232,6 +233,19 @@ fn required(t: &Table, types: &[Type], row: &mut [Value], single: bool, env: &mu
     Ok(())
 }
 
+/// `WITH CHECK OPTION`: the row is one the view would show. NULL isn't true.
+async fn passes(cx: &mut Cx<'_>, check: Option<&ViewCheck>, row: &[Value]) -> Result<()> {
+    let Some(c) = check else { return Ok(()) };
+    let mut expressions = Expressions::new(c.subqueries.clone());
+    for e in &c.on {
+        let v = expressions.value(cx, e, row).await?;
+        if cast::to_bool(&v, &e.ty, cx.env)? != Some(true) {
+            return Err(Error::new(1369, format!("CHECK OPTION failed '{}'", c.view)));
+        }
+    }
+    Ok(())
+}
+
 pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, counter: Option<Counter>, hidden: Option<Counter>, mode: OnDuplicate, step: (u64, u64)) -> Result<Changed> {
     let table = i.table.clone();
     let tx = cx.tx;
@@ -316,9 +330,13 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             row[at] = number(&row[at], &types[at], counter, step, &mut out)?;
         }
 
-        if let Err(e) = derive(cx, &me.rows, &me.rules, &mut row).await {
-            // IGNORE leaves a row out that its CHECK refuses.
-            if mode == OnDuplicate::Ignore && e.code == 3819 {
+        let mut derived = derive(cx, &me.rows, &me.rules, &mut row).await;
+        if derived.is_ok() {
+            derived = passes(cx, i.check.as_ref(), &row).await;
+        }
+        if let Err(e) = derived {
+            // IGNORE leaves a row out that its CHECK refuses, or its view's.
+            if mode == OnDuplicate::Ignore && matches!(e.code, 1369 | 3819) {
                 cx.env.warn(e.code, e.message);
                 continue;
             }
@@ -379,6 +397,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             touch(&table, types, &set, &old, &mut both, cx.env)?;
             about_to_update(cx, me, &old, &mut both).await?;
             derive(cx, &me.rows, &me.rules, &mut both).await?;
+            passes(cx, i.check.as_ref(), &both).await?;
             if both != old {
                 if let Err(d) = w.update(&old, &both, &d.key).await? {
                     return Err(w.duplicate(&d, &both, cx.env));
@@ -575,8 +594,13 @@ pub async fn update(cx: &mut Cx<'_>, t: &Target, family: &Family, ignore: bool) 
             about_to_update(cx, s.me, &old, &mut new).await?;
             if new != old {
                 let here = tx.savepoint();
-                if let Err(e) = change_row(cx, family, s.me, &old, &mut new, &key).await {
-                    if !ignore || !matches!(e.code, 1062 | 1451 | 1452 | 3819) {
+                let mut done = change_row(cx, family, s.me, &old, &mut new, &key).await;
+                if done.is_ok() && s.at.check.is_some() {
+                    joined[first..first + new.len()].clone_from_slice(&new);
+                    done = passes(cx, s.at.check.as_ref(), &joined).await;
+                }
+                if let Err(e) = done {
+                    if !ignore || !matches!(e.code, 1062 | 1369 | 1451 | 1452 | 3819) {
                         return Err(e);
                     }
                     tx.rollback_to(here).map_err(from_store)?;

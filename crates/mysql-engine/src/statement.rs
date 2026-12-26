@@ -14,10 +14,12 @@ use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
 use crate::plan::{Output, Query};
 use crate::session::{Session, unknown_statement};
+use futures::future::BoxFuture;
 use kv_store::{Counter, Isolation};
 use mysql_parser::ast::{self, SetItem, StatementKind as S};
 use mysql_types::types::NOT_FIXED;
 use crate::rows::Rows;
+use std::pin::Pin;
 use std::sync::Arc;
 use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value, Warnings, value};
 
@@ -52,22 +54,22 @@ impl Session {
         }
         match &s.kind {
             S::Query(q) => match &q.into {
-                None => self.select(q, params, more, sink).await,
+                None => apart(|| self.select(q, params, more, sink)).await,
                 Some(into) => {
-                    let n = self.select_into(q, into, params).await?;
+                    let n = apart(|| self.select_into(q, into, params)).await?;
                     self.row_count = n as i64;
                     sink.done(&Done { affected_rows: n, ..self.done(more) }).await
                 }
             },
             S::Insert(_) | S::Update(_) | S::Delete(_) => {
                 self.may_write()?;
-                let done = self.change(s, params, more).await?;
+                let done = apart(|| self.change(s, params, more)).await?;
                 sink.done(&done).await
             }
             S::Do(list) => {
                 // A text of comments alone is this too, of nothing.
                 if !list.is_empty() {
-                    self.values(list, params).await?;
+                    apart(|| self.values(list, params)).await?;
                 }
                 self.ok(more, sink).await
             }
@@ -120,7 +122,7 @@ impl Session {
                 self.ok(more, sink).await
             }
             S::LockTables(list) => {
-                self.lock_tables(list).await?;
+                apart(|| self.lock_tables(list)).await?;
                 self.ok(more, sink).await
             }
             S::UnlockTables => {
@@ -135,7 +137,7 @@ impl Session {
             S::Set(items) => {
                 let mut changes = Vec::new();
                 for i in items {
-                    self.set(i, params, &mut changes).await?;
+                    apart(|| self.set(i, params, &mut changes)).await?;
                 }
                 let done = Done { changes, ..self.done(more) };
                 self.row_count = 0;
@@ -162,7 +164,7 @@ impl Session {
                         None => b"NULL".to_vec(),
                     },
                 };
-                let (count, _) = self.describe(&text).await?;
+                let (count, _) = apart(|| self.describe(&text)).await?;
                 self.keep(Some(name.name.clone()), text, count)?;
                 let done = Done { info: "Statement prepared".into(), ..self.done(more) };
                 sink.done(&done).await
@@ -173,7 +175,7 @@ impl Session {
                     let (value, ty) = self.user_vars.get(&v.name.to_lowercase()).cloned().unwrap_or((Value::Null, Type::new(Kind::Null)));
                     crate::api::Param { value, ty }
                 }).collect();
-                self.run_prepared(id, params, "EXECUTE", sink).await
+                apart(|| self.run_prepared(id, params, "EXECUTE", sink)).await
             }
             S::Deallocate(name) => {
                 let id = self.named(&name.name).ok_or_else(|| unknown_statement(&name.name, "DEALLOCATE PREPARE"))?;
@@ -181,7 +183,7 @@ impl Session {
                 self.ok(more, sink).await
             }
             S::Kill { query, id } => {
-                let (v, ty) = self.values(std::slice::from_ref(id), params).await?.pop().expect("one value");
+                let (v, ty) = apart(|| self.values(std::slice::from_ref(id), params)).await?.pop().expect("one value");
                 let n = mysql_types::cast::to_i64(&v, &ty, &mut self.env())?;
                 let found = u32::try_from(n).ok().and_then(|n| self.engine.killer(n));
                 let k = found.ok_or_else(|| Error::new(1094, format!("Unknown thread id: {n}")))?;
@@ -189,8 +191,8 @@ impl Session {
                 self.ok(more, sink).await
             }
 
-            S::Show(show) => self.show(show, params, more, sink).await,
-            S::Describe { table, column } => self.describe_table(table, column.as_ref(), more, sink).await,
+            S::Show(show) => apart(|| self.show(show, params, more, sink)).await,
+            S::Describe { table, column } => apart(|| self.describe_table(table, column.as_ref(), more, sink)).await,
 
             S::CreateDatabase { .. } | S::AlterDatabase { .. } | S::DropDatabase { .. } | S::CreateTable(_) | S::AlterTable(_)
             | S::DropTable { .. } | S::TruncateTable(_) | S::RenameTable(_) | S::CreateIndex(_) | S::DropIndex { .. }
@@ -200,7 +202,7 @@ impl Session {
                 self.may_write()?;
                 // DDL ends the transaction, whatever becomes of it.
                 self.commit().await?;
-                let done = self.define(s, text, more).await?;
+                let done = apart(|| self.define(s, text, more)).await?;
                 self.row_count = done.affected_rows as i64;
                 sink.done(&done).await
             }
@@ -213,18 +215,18 @@ impl Session {
             S::Flush { .. } => self.ok(more, sink).await,
             S::Unsupported(what) => Err(Error::unsupported(what)),
             S::LoadData(_) => Err(Error::unsupported("LOAD DATA")),
-            S::Call { name, args } => self.call(name, args, params, more, sink).await,
+            S::Call { name, args } => apart(|| self.call(name, args, params, more, sink)).await,
             S::Handler(_) => Err(Error::unsupported("HANDLER")),
             S::Xa(_) => Err(Error::unsupported("XA")),
-            S::Explain(e) => self.explain(e, params, more, sink).await,
+            S::Explain(e) => apart(|| self.explain(e, params, more, sink)).await,
             S::Help(_) => Err(Error::unsupported("HELP")),
-            S::TableMaintenance(m) => self.maintain(m, more, sink).await,
+            S::TableMaintenance(m) => apart(|| self.maintain(m, more, sink)).await,
             S::Signal { resignal, condition, items } => {
-                self.signal(*resignal, condition.as_ref(), items, params).await?;
+                apart(|| self.signal(*resignal, condition.as_ref(), items, params)).await?;
                 self.ok(more, sink).await
             }
             S::GetDiagnostics(g) => {
-                self.get_diagnostics(g, params).await?;
+                apart(|| self.get_diagnostics(g, params)).await?;
                 sink.done(&self.done(more)).await
             }
             // The parser takes these in a program's body alone, and there they are steps.
@@ -257,7 +259,7 @@ impl Session {
     async fn bind_with(&mut self, env: &Env, params: &Params, mode: Mode, what: What<'_>, mut relations: Relations) -> Result<Meant> {
         let mut functions = Functions::new();
         // A table's rules and a view are the same whoever uses them.
-        let own = matches!(what, What::Rules(_) | What::View(_));
+        let own = matches!(what, What::Rules(_) | What::View(_) | What::Updatable(_));
         loop {
             let missing = {
                 let vars = &self.vars;
@@ -276,6 +278,7 @@ impl Session {
                     system: &system,
                     locals: if own { None } else { self.programs.locals() },
                     functions: &functions,
+                    user: None,
                 };
                 match what.bind(&mut Binder::new(settings, &relations, params)) {
                     Ok(out) => {
@@ -524,7 +527,8 @@ impl Session {
         let warnings = self.warnings.count;
         let info = match &s.kind {
             S::Update(_) => format!("Rows matched: {}  Changed: {}  Warnings: {warnings}", c.found, c.changed),
-            S::Insert(i) if c.found > 1 || matches!(i.source, ast::InsertSource::Query(_)) => {
+            // However many of them went in.
+            S::Insert(i) if !matches!(&i.source, ast::InsertSource::Values(rows) if rows.len() == 1) => {
                 format!("Records: {}  Duplicates: {}  Warnings: {warnings}", c.found, c.duplicates)
             }
             _ => String::new(),
@@ -611,6 +615,14 @@ impl Session {
     pub(crate) async fn bind_view(&mut self, env: &Env, q: &ast::Query) -> Result<(Vec<Output>, Resolved)> {
         match self.bind(env, &[], Mode::Use, What::View(q)).await? {
             Meant::View(columns, found) => Ok((columns, found)),
+            _ => unreachable!("a view was bound"),
+        }
+    }
+
+    /// Whether rows can be changed through a view.
+    pub(crate) async fn bind_updatable(&mut self, env: &Env, v: &crate::catalog::View) -> Result<bool> {
+        match self.bind(env, &[], Mode::Use, What::Updatable(v)).await? {
+            Meant::Updatable(is) => Ok(is),
             _ => unreachable!("a view was bound"),
         }
     }
@@ -785,15 +797,24 @@ impl Session {
     // -- answers made here
 
     /// A result of rows the engine made up: SHOW and its like.
-    pub(crate) async fn table(&mut self, columns: &[Column], rows: Vec<Row>, more: bool, sink: &mut dyn Sink) -> Result<()> {
-        sink.columns(columns).await?;
-        self.found_rows = rows.len() as u64;
-        self.row_count = -1;
-        for part in rows.chunks(crate::exec::BATCH) {
-            sink.rows(part).await?;
-        }
-        sink.done(&self.done(more)).await
+    pub(crate) fn table<'s>(&'s mut self, columns: &'s [Column], rows: Vec<Row>, more: bool, sink: &'s mut dyn Sink) -> BoxFuture<'s, Result<()>> {
+        Box::pin(async move {
+            sink.columns(columns).await?;
+            self.found_rows = rows.len() as u64;
+            self.row_count = -1;
+            for part in rows.chunks(crate::exec::BATCH) {
+                sink.rows(part).await?;
+            }
+            sink.done(&self.done(more)).await
+        })
     }
+}
+
+/// A future on the heap that was made in a frame of its own. A match of many arms would keep room for
+/// each arm's in its own frame otherwise, and one statement is inside another when programs run.
+#[inline(never)]
+pub(crate) fn apart<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
 }
 
 /// The rows of a query that the client gets.
@@ -871,6 +892,8 @@ pub(crate) enum What<'a> {
     Delete(&'a ast::Delete),
     Rules(&'a Arc<Table>),
     View(&'a ast::Query),
+    /// Can rows be changed through it?
+    Updatable(&'a crate::catalog::View),
 }
 
 /// What it became.
@@ -880,6 +903,7 @@ pub(crate) enum Meant {
     Target(Target),
     Rules(Rules),
     View(Vec<Output>, Resolved),
+    Updatable(bool),
 }
 
 impl What<'_> {
@@ -890,6 +914,7 @@ impl What<'_> {
             What::Update(u) => Meant::Target(b.update(u)?),
             What::Delete(d) => Meant::Target(b.delete(d)?),
             What::Rules(t) => Meant::Rules(b.rules(t)?),
+            What::Updatable(v) => Meant::Updatable(b.updatable(v)?),
             What::View(q) => {
                 b.resolved = Some(Resolved::default());
                 let columns = b.query(q)?.columns;
@@ -967,6 +992,9 @@ fn column(o: &Output, results: Option<Charset>) -> Column {
         let t = &s.table;
         let c = &t.columns[s.column];
         (schema, table, org_table, org_name) = (t.schema.clone(), s.alias.clone(), t.name.clone(), c.name.clone());
+        if let Some(v) = &s.view {
+            (schema, org_table, org_name) = v.clone();
+        }
         let first = |i: &crate::catalog::Index| i.parts.first().is_some_and(|p| p.column == c.id);
         let has = |i: &crate::catalog::Index| i.parts.iter().any(|p| p.column == c.id);
         let of = |kind| t.indexes.iter().filter(move |i| i.kind == kind);

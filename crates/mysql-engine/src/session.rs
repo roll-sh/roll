@@ -2,7 +2,7 @@
 
 use crate::api::{Access, Asleep, Awake, Column, Done, Killer, Login, Param, Prepared, Sink, Status, StoredVariable};
 use crate::engine::Engine;
-use crate::error::{from_parser, from_store};
+use crate::error::{from_parser, from_parser_in, from_store};
 use crate::names::{Held, Mode, Name};
 use crate::userlocks::UserLocks;
 use crate::vars::Vars;
@@ -135,7 +135,8 @@ impl Session {
         let sql = self.statement_text(sql).into_owned();
         let mut at = 0;
         loop {
-            let parsed = mysql_parser::parse(&sql[at..], &self.parser()).map_err(from_parser).inspect_err(|e| self.note(e))?;
+            let parsed = mysql_parser::parse(&sql[at..], &self.parser());
+            let parsed = parsed.map_err(|e| from_parser_in(e, self.database())).inspect_err(|e| self.note(e))?;
             if parsed.params > 0 {
                 return Err(Error::new(1064, "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '?' at line 1"));
             }

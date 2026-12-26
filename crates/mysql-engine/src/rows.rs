@@ -14,7 +14,7 @@ use crate::catalog::{Index, IndexKind, IndexPart, Table, keys};
 use bytes::Bytes;
 use kv_store::Span;
 use mysql_types::codec::{self, KeyPart};
-use mysql_types::{Error, Result, Row, Type, Value};
+use mysql_types::{Error, Result, Type, Value};
 use std::sync::Arc;
 
 /// A table with what reading and writing it needs worked out once.
@@ -214,6 +214,7 @@ fn split<'a>(key: &'a [u8], value: &'a [u8]) -> Result<(&'a [u8], &'a [u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mysql_types::Row;
     use crate::catalog::{Column, StoredType};
     use mysql_types::{Collation, Kind};
 
@@ -232,7 +233,7 @@ mod tests {
             // `b` was moved before `a`: the row's order isn't the ids'.
             columns: vec![column(1, "b", text.clone()), column(0, "a", Type::new(Kind::Int)), column(2, "c", text)],
             indexes: vec![index(0, IndexKind::Primary, &[(0, false)]), index(1, IndexKind::Unique, &[(1, false)]), index(2, IndexKind::Plain, &[(2, true), (1, false)])],
-            foreign_keys: vec![], checks: vec![], collation: Collation::DEFAULT.id(), comment: String::new(), options: vec![],
+            foreign_keys: vec![], checks: vec![], triggers: vec![], collation: Collation::DEFAULT.id(), comment: String::new(), options: vec![],
             next_column: 3, next_index: 3, version: 1, created_ms: 0, dropped: vec![], stats: None,
         })).unwrap()
     }

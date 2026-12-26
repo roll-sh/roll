@@ -166,6 +166,8 @@ pub struct Source {
     pub alias: String,
     pub table: Arc<Table>,
     pub column: usize,
+    /// The view it is a column of: its schema, its name, and the column's there.
+    pub view: Option<(String, String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -401,7 +403,7 @@ impl Expr {
         match &mut self.kind {
             Const(_) | Slot(_) | Outer(..) | UserVar(_) | Scalar(_) | Exists(_) => {}
             AssignUserVar(_, e) | Not(e) | IsNull(e) | IsTrue(e) | IsFalse(e) | Cast(e) => e.change(f),
-            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) => l.iter_mut().for_each(|e| e.change(f)),
+            And(l) | Or(l) | Call { args: l, .. } | UserLock(_, l) | Stored(_, l) => l.iter_mut().for_each(|e| e.change(f)),
             Quantified { left, .. } => left.iter_mut().for_each(|(e, _)| e.change(f)),
             Compare(_, a, b, _) => [a, b].into_iter().for_each(|e| e.change(f)),
             CompareRows(_, pairs) => pairs.iter_mut().flat_map(|(a, b, _)| [a, b]).for_each(|e| e.change(f)),

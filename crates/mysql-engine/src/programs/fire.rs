@@ -61,7 +61,8 @@ impl Session {
         Box::pin(async move {
             let table = row.table.clone();
             let (id, rows) = (self.last_insert_id, self.row_count);
-            for t in table.triggers.iter().filter(|t| t.before == row.before && t.event == row.event) {
+            let (before, event) = (row.before, row.event);
+            for t in table.triggers.iter().filter(|t| t.before == before && t.event == event) {
                 self.warnings = self.fresh_warnings();
                 let program = t.compiled()?;
                 let entry = Entry {

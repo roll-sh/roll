@@ -268,6 +268,11 @@ impl State {
         }
     }
 
+    /// The statement bound last names this relation itself, or through a view.
+    pub fn uses(&self, n: &Name) -> bool {
+        self.used.contains(n)
+    }
+
     fn handling(&self) -> Option<&Handling> {
         self.calls.last()?.frame.handling.last()
     }

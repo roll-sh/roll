@@ -67,6 +67,8 @@ pub trait Names {
     fn items(&mut self, items: &mut Vec<SelectItem>);
     /// A join, before its condition is.
     fn join(&mut self, join: &mut Join);
+    /// A variable or a parameter.
+    fn variable(&mut self) {}
 }
 
 pub fn names(q: &mut Query, f: &mut impl Names) {
@@ -134,13 +136,18 @@ fn expr_here(e: &mut Expr, f: &mut impl Names) {
     match &mut e.kind {
         A::Column(name) | A::Values(name) => f.column(name),
         A::Default(name) => name.iter_mut().for_each(|n| f.column(n)),
-        A::Literal(_) | A::Param(_) | A::UserVar(_) | A::SystemVar { .. } => {}
+        A::Literal(_) => {}
+        A::Param(_) | A::UserVar(_) | A::SystemVar { .. } => f.variable(),
         A::Subquery(q) | A::Exists(q) => names(q, f),
         A::InQuery { expr: e, query, .. } | A::Quantified { left: e, query, .. } => {
             expr(e, f);
             names(query, f);
         }
-        A::AssignUserVar { value: e, .. } | A::Not(e) | A::Unary { expr: e, .. } | A::IsNull { expr: e, .. } | A::IsTruth { expr: e, .. }
+        A::AssignUserVar { value: e, .. } => {
+            f.variable();
+            expr(e, f);
+        }
+        A::Not(e) | A::Unary { expr: e, .. } | A::IsNull { expr: e, .. } | A::IsTruth { expr: e, .. }
         | A::Cast { expr: e, .. } | A::ConvertUsing { expr: e, .. } | A::Collate { expr: e, .. } | A::Extract { expr: e, .. }
         | A::GetFormat { locale: e, .. } | A::WeightString { expr: e, .. } => expr(e, f),
         A::Match { columns, against, .. } => {

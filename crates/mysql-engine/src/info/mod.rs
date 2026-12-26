@@ -266,10 +266,7 @@ impl Session {
                 for (_, relations) in self.everything().await? {
                     for r in &relations {
                         if let Relation::View(v) = r {
-                            out.push(vec![
-                                s("def"), s(&v.schema), s(&v.name), s(&v.query), s(v.check_option.as_deref().unwrap_or("NONE")), s("NO"), s(&v.definer),
-                                s(if v.invoker { "INVOKER" } else { "DEFINER" }), s("utf8mb4"), s("utf8mb4_0900_ai_ci"),
-                            ]);
+                            out.push(crate::views::row(v)?);
                         }
                     }
                 }

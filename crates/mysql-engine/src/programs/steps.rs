@@ -27,7 +27,6 @@ pub enum Place {
     Procedure,
     Function,
     Trigger,
-    Event,
 }
 
 #[derive(Debug)]
@@ -41,8 +40,6 @@ pub struct Step {
     pub what: What,
     /// Blocks open where it stands.
     pub depth: usize,
-    /// Handlers at work where it stands: more than none only in a handler's own statement.
-    pub handling: usize,
     /// Where a CONTINUE handler goes on when this one fails: after the statement it is a part of.
     pub after: usize,
     /// The handlers of the innermost block that has any.
@@ -54,7 +51,7 @@ pub struct Step {
 pub struct Group {
     /// Blocks open in its block, itself counted.
     pub depth: usize,
-    /// As [`Step::handling`], where the block stands.
+    /// Handlers at work where the block stands: more than none only in a handler's own statement.
     pub handling: usize,
     pub handlers: Vec<Handler>,
     /// That of the next block out with any.
@@ -165,7 +162,7 @@ impl Compiler {
     /// One more step; alone, it is a statement by itself.
     fn step(&mut self, what: What) -> usize {
         let at = self.here();
-        self.out.steps.push(Step { what, depth: self.depth, handling: self.handling, after: at + 1, group: self.group });
+        self.out.steps.push(Step { what, depth: self.depth, after: at + 1, group: self.group });
         at
     }
 
@@ -542,7 +539,6 @@ mod tests {
         let h = &s.groups[0].handlers[0];
         assert_eq!((h.start, h.end, h.exit), (3, 8, true));
         assert_eq!(s.steps.iter().map(|s| s.depth).collect::<Vec<_>>(), [0, 1, 1, 1, 1, 1, 2, 1]);
-        assert_eq!(s.steps.iter().map(|s| s.handling).collect::<Vec<_>>(), [0, 0, 0, 1, 1, 0, 0, 0]);
         // The handler's own statement isn't handled by it, the inner block's is.
         assert_eq!((s.steps[3].group, s.steps[6].group), (None, Some(0)));
     }
