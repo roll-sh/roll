@@ -246,7 +246,17 @@ async fn run(code: Arc<Code>, target: Arc<dyn Target>, repo_id: String, mut rx: 
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 cmd = rx.recv() => match cmd {
-                    Some(Cmd::Observed(sha)) => m.remote_observed(sha.as_deref(), &anc),
+                    // What was seen is where the host has the branch that's the default one now:
+                    // after a rename that says nothing about the one this run is on.
+                    Some(Cmd::Observed(sha)) => match code.db.repo_by_id(&repo_id) {
+                        Ok(Some(r)) if code_store::full_ref(&r.default_branch) == default_ref => m.remote_observed(sha.as_deref(), &anc),
+                        Ok(None) => return,
+                        // Another one, or nobody can say: the host is asked from the start.
+                        Ok(Some(_)) | Err(_) => {
+                            renamed = true;
+                            continue 'start;
+                        }
+                    },
                     None => break,
                 },
                 _ = tokio::time::sleep(wait.unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(if code.cluster().is_some() { 1 } else { 3600 }))) => {}
@@ -362,7 +372,9 @@ impl Status {
         if !(force || changed_state || (changed && due)) {
             return;
         }
+        let mut held = false;
         target.update(code, repo, &mut |mirror, _, connected| {
+            held = false;
             // A disconnected repo keeps the state the disconnect set; a mirror task still winding
             // down mustn't report it as ok.
             if !connected {
@@ -371,6 +383,7 @@ impl Status {
             mirror.behind = view.behind;
             // A pause holds until roll knows it's over, not until roll can't tell.
             if unsure && mirror.state == "paused" && mirror.error.is_some() {
+                held = true;
                 return;
             }
             // A block the webhook side explained (which files overlap) keeps its explanation.
@@ -380,7 +393,10 @@ impl Status {
             }
             mirror.state = view.state.clone();
         });
-        self.last = Some(view);
+        // What the pause held back wasn't said: it is once roll knows.
+        if !held {
+            self.last = Some(view);
+        }
         self.written_at = Some(Instant::now());
     }
 }

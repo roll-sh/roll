@@ -340,7 +340,8 @@ async fn writes_binary_content_deletes_and_blob_caching() {
     assert!(axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap().is_empty());
     assert_eq!(a.send(Request::head(format!("{p}/blob/main/nope.txt")).body(Body::empty()).unwrap()).await.status(), StatusCode::NOT_FOUND);
     let r = a.send(Request::get(format!("{p}/blob/{cs_id}/logo.png")).body(Body::empty()).unwrap()).await;
-    assert_eq!(r.headers()["cache-control"], "public, max-age=31536000, immutable", "a full changeset id never moves");
+    // A full changeset id never moves, but a repo can close: a CDN asks again after a minute.
+    assert_eq!(r.headers()["cache-control"], "public, max-age=31536000, s-maxage=60, proxy-revalidate, immutable");
     assert_eq!(r.headers()["etag"].to_str().unwrap(), etag);
     let tree = a.ok("GET", &format!("{p}/tree/main/"), None).await;
     let kinds: Vec<(&str, &str, &str)> =

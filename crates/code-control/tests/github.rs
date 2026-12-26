@@ -1390,7 +1390,16 @@ async fn a_push_heard_but_not_brought_in_is_kept_through_a_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_default_branch_is_mirrored_from_where_github_has_it() {
     let t = Apart::new(fast_mirror()).await;
-    let main = t.github_has("main");
+    // Where GitHub has it is no word about the old one: nothing stops.
+    t.a.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "default_branch": "feature" }))).await;
+    t.a.code.github_reconcile_now(&t.repo_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(mirror_state(&t.a.ok("GET", "/v1/code/repos/acme/app", None).await), "ok");
+    t.a.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "default_branch": "main" }))).await;
+    land_file(&t.a, "back.txt", "back\n").await;
+    let main = t.a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"].as_str().unwrap().to_string();
+    until("main is mirrored again", || async { t.github_has("main") == main }).await;
+
     let (_, theirs) = t.on_github("feature", "docs/theirs.md", "theirs\n");
     let sent = t.pushes();
     t.a.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "default_branch": "feature" }))).await;
@@ -3083,6 +3092,18 @@ async fn automation_steps_comment_label_status_and_open_a_pull_request() {
     assert_eq!(linked["github_pr"], pr["number"]);
     run("github.pr", json!({ "change": n }), "p2").await;
     assert_eq!(calls("POST", "/repos/acme/app/pulls"), 1, "one pull request per change");
+
+    // A change whose branch is the default one on GitHub, not in roll: nothing is pushed over it.
+    let body = json!({ "title": "Over it", "message": "Over it", "base": "main", "author": "agent", "files": { "over.txt": { "content": "over\n" } } });
+    let (s, c) = a.req("POST", "/v1/code/repos/acme/app/changes", Some(body), Some("admin-secret")).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    a.code.db.sql().execute("UPDATE changes SET branch = 'feature' WHERE id = ?", [c["id"].as_str().unwrap()]).unwrap();
+    let feature = || async { g.gh.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"].clone() };
+    g.gh.ok("PATCH", "/v1/code/repos/acme/app", Some(json!({ "default_branch": "feature" }))).await;
+    let before = feature().await;
+    let out = run("github.pr", json!({ "change": c["number"] }), "p3").await;
+    assert!(matches!(&out, StepOutcome::Fail(m) if m.contains("the default branch on GitHub")), "{out:?}");
+    assert_eq!(feature().await, before);
 }
 
 // ── pickers (agents::lookup::github) ──
