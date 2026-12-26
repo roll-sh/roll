@@ -140,18 +140,71 @@ async fn a_transaction_nobody_uses_ends() {
     assert_eq!(all(&begin(&db)).await, [(key(1), "b".into())]);
 }
 
+/// A statement may take longer than the limit without asking the store anything (SLEEP, a client that
+/// reads slowly), or wait for a lock: the time starts when it's over.
+#[tokio::test(start_paused = true)]
+async fn a_transaction_in_use_is_not_idle() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    let pass = async |minutes: u64| tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
+    let tx = begin(&db);
+    insert(&tx, 1, "a").await.unwrap();
+    let (statement, nested) = (tx.in_use().unwrap(), tx.in_use().unwrap());
+    pass(30).await;
+    drop(nested);
+    pass(30).await;
+    // A wait for a lock is use too.
+    let other = db.begin(TxOptions { lock_wait: Duration::from_secs(86_400), ..Default::default() }).unwrap();
+    let waits = tokio::spawn(async move { insert(&other, 1, "b").await.map(|_| other) });
+    pass(30).await;
+    assert!(!waits.is_finished());
+    drop(statement);
+    // It has only just ended.
+    pass(5).await;
+    assert_eq!(tx.get(&key(1)).await.unwrap(), Some("a".into()));
+    pass(30).await;
+    assert!(matches!(tx.in_use(), Err(Error::Ended(_))));
+    waits.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn a_database_taken_over_is_gone_here() {
     let (bucket, _store, db) = database(StoreOptions::default()).await;
     fill(&db, 10).await;
     let (_, there) = node(&bucket, StoreOptions::default()).await;
     let new = there.open("mysql/a").await.unwrap();
+    // Whoever writes first has it.
+    fill(&new, 11).await;
     let tx = begin(&db);
     insert(&tx, 100, "lost").await.unwrap();
     assert!(matches!(tx.commit().await, Err(Error::Gone(_))));
     tokio::time::timeout(Duration::from_secs(5), db.gone()).await.unwrap();
     assert!(matches!(db.begin(TxOptions::default()), Err(Error::Gone(_))));
-    assert_eq!(all(&begin(&new)).await.len(), 10);
+    assert_eq!(all(&begin(&new)).await.len(), 11);
+}
+
+/// What most databases do most of the time.
+#[tokio::test]
+async fn a_wake_writes_once_for_a_commit_and_never_for_reads() {
+    let (bucket, _store, db) = database(StoreOptions::default()).await;
+    db.close().await.unwrap();
+    let (log, store) = node(&bucket, StoreOptions::default()).await;
+    for i in 1..=5u32 {
+        let before = log.stats();
+        let db = store.open("mysql/a").await.unwrap();
+        assert_eq!(all(&begin(&db)).await.len(), i as usize - 1);
+        let tx = begin(&db);
+        insert(&tx, i, "a").await.unwrap();
+        tx.commit().await.unwrap();
+        db.close().await.unwrap();
+        let now = log.stats();
+        assert_eq!((now.puts - before.puts, now.gets - before.gets), (1, 1), "wake {i}");
+    }
+    let before = log.stats();
+    let db = store.open("mysql/a").await.unwrap();
+    assert_eq!(all(&begin(&db)).await.len(), 5);
+    db.close().await.unwrap();
+    let now = log.stats();
+    assert_eq!((now.puts - before.puts, now.gets - before.gets), (0, 1));
 }
 
 /// 5 MB of changes with 256 KB of memory: undone in part, seen by itself, locked for others, and
@@ -411,7 +464,7 @@ async fn table_locks_exclude_each_other_and_take_part_in_deadlocks() {
 #[tokio::test]
 async fn a_row_an_insert_failed_on_is_found() {
     let (bucket, _s, db) = database(StoreOptions::default()).await;
-    bucket.hold(Some("dblog/seg"));
+    bucket.hold(Some("dblog/"));
     let one = begin(&db);
     insert(&one, 1, "there").await.unwrap();
     let stores = tokio::spawn(one.commit());

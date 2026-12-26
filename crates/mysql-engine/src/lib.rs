@@ -25,6 +25,7 @@ mod family;
 mod fulltext;
 mod info;
 mod json;
+mod kept;
 mod names;
 mod partitions;
 mod processes;
@@ -50,6 +51,7 @@ pub use api::{
 };
 pub use engine::{Engine, Options};
 pub use exec::work::{Work, WorkOptions};
+pub use kept::Room;
 pub use processes::{Process, Sleepers};
 pub use session::Session;
 

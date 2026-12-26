@@ -32,7 +32,7 @@ Each has a test that measures it: "The budget" below.
 | 10,000 databases made, used once and idle | under 2 MB of memory over an empty node, no request to object storage in 60 s | `sqlite-control/tests/idle.rs`, `mysql-control/tests/idle.rs` |
 | A connection of a sleeping mysql database | stays open, under 16 KB, and keeps nothing loaded | `mysql-server/tests/idle.rs` |
 | First point read of a sleeping database | at most 3 sequential round trips, under 25 ms of our own time | the same files |
-| Commits by 100 databases in one second | at most the uploads one busy database makes | `tenant-log/tests/cost.rs` |
+| Commits by 100 busy databases in one second (after the first two of a wake) | at most the uploads one busy database makes | `tenant-log/tests/cost.rs` |
 
 ## The layers
 
@@ -62,6 +62,9 @@ every open tenant, and uploads what came while the previous upload ran as one zs
 create-only. There is no fixed interval: the first commit after a pause goes up at once, and
 `min_gap` spaces uploads under load, which bounds their price whatever the traffic. A segment holds
 about `flush_bytes`, filled by the tenants in turns, so one that loads much doesn't hold the others up.
+The gap holds on average: a node that was quiet has up to 500 uploads to spare, 250 of them for one
+tenant, and spends them only when everybody who was in the last upload waits again, since then
+waiting gathers nobody. So a client that commits row after row goes at the speed of storage for a while.
 
 ```text
 dblog/seg/<node>.<random>/<seq>.zst     segments: frames of many tenants, or a fence
@@ -73,19 +76,24 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 ```
 
 - A manifest holds the product's `state` (opaque), `covered` (the log position `state` includes),
-  the segments that hold later frames, and `refs`: every object it needs, a branch's parent's
-  included. Garbage collection deletes only what no manifest's `refs` or segments name, after a
-  quarantine.
-- **Opening** a tenant swaps its manifest (compare-and-swap, the epoch goes up), fences it in the log
-  its last owner wrote, and returns the frames after `covered`. A former owner's next manifest
-  write or segment fails; what it hasn't acknowledged is an error to its clients, never a silent
-  loss. The fence is an object at the log's next number that names the tenant: the old owner drops
-  it and goes on in the same log with its others. The argument is in `tenant-log/src/lib.rs`.
-- Opening one that was closed takes two round trips (its manifest, the swap). `Log::open_with` hands
-  the state over after the first, for the product to start on the third.
-- **Closing** writes a manifest that names no segment (frames `state` doesn't cover go into it up to
-  32 KiB packed, into an object beyond), and forgets the tenant. **Advancing** does the same with the
-  frames kept as history. So segments are needed by open tenants only, whatever the retention.
+  the frames after it, what history keeps, and which log may hold more, if any. Every write of it is
+  a compare-and-swap, and that alone decides who may commit.
+- **Opening** a tenant that sleeps reads its manifest and writes nothing. The handle is a reader
+  until its first write makes it the owner, or fails because another node wrote first. **Its answers
+  are only as current as the node's lease: the product answers, reads and commits alike, only while
+  it still holds it** (`tenant-control/src/cluster.rs`). `Log::fence` takes a tenant from whoever has
+  it without a lease to go by.
+- **The first two commits of a wake** are written into the manifest, one PUT each; from the third on
+  the manifest names the node's log and frames go there. A tenant of a dead node whose manifest names
+  a log is fenced in it: an object at the log's next number names the tenant, the old owner drops it
+  if it still lives, and goes on in the same log with its others. The argument is in
+  `tenant-log/src/lib.rs`.
+- **Closing** writes nothing if the manifest has everything and names no log (`Tenant::rests`).
+  Otherwise it takes the log's name out, with the frames `state` doesn't cover in the manifest up to
+  32 KiB packed, or in an object. **Advancing** does the same with the frames kept as history. So
+  segments are needed by open tenants only, whatever the retention.
+- **Garbage collection** reads notes: who stops needing an object says so in the log first. A pass
+  looks at tenants that changed or are open, never at those that sleep.
 - **Branch and restore** copy a manifest at a position: no data is copied. History is kept for the
   tenant's retention.
 
@@ -173,20 +181,35 @@ The products must report their requests to object storage (`Log::stats`), and th
 dollars per million commits at 1, 100 and 10,000 active databases.
 
 `cargo run -p tenant-log --example cost`, on a modelled S3 (25 ms ± 10 a request, virtual time, so
-without the CPU's part; 2026-12-26):
+without the CPU's part; 2026-12-26). What one wake costs, alone on its node:
+
+| A database wakes, … and sleeps | $ a million | PUTs |
+| --- | ---: | ---: |
+| reads | 0.40 | 0 |
+| commits once | 5.40 | 1 |
+| commits twice, one after the other | 10.40 | 2 |
+| three times | 20.40 | 4 |
+| five times | 30.40 | 6 |
+| twenty times | 105.40 | 21 |
+
+From the third commit on they go through the node's log, which on a busy node all databases share.
+Databases that stay awake:
 
 | databases | each commits every | commits/s | p50 | p99 | uploads/s | $ a million commits |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | at once | 20 | 50 ms | 63 ms | 20.1 | 5.01 |
 | 1 | 10 s | 0.1 | 24 ms | 31 ms | 0.1 | 5.00 |
 | 100 | at once | 2,005 | 50 ms | 63 ms | 20.1 | 0.050 |
-| 100 | 10 s | 10 | 30 ms | 76 ms | 9.1 | 4.53 |
-| 10,000 | 1 s | 9,550 | 50 ms | 79 ms | 20.1 | 0.011 |
-| 10,000 | 60 s | 170 | 50 ms | 79 ms | 20.1 | 0.59 |
+| 100 | 10 s | 10 | 31 ms | 77 ms | 8.8 | 4.43 |
+| 10,000 | 1 s | 9,536 | 50 ms | 79 ms | 20.1 | 0.011 |
+| 10,000 | 60 s | 171 | 51 ms | 79 ms | 20.1 | 0.59 |
 
-A wake for one commit and back to sleep is three PUTs and a GET: $15.40 a million. 2,000 databases taken from a node
-that died at once take 127 ms and share one fence. If 2 in 100 uploads take 250 ms, p99 is about
-165 ms: a slow segment is sent a second time after 100 ms (277 ms without).
+One client that waits for each commit: 100 in 2.6 s, 500 in 13 s, 5,000 in 238 s (a tenant's share
+lasts for about 500; from then on 20 a second).
+
+500 databases taken from a node that died take 148 ms: a read and a swap each, and one fence for
+all. If 2 in 100 uploads take 250 ms, p99 is about 165 ms: a slow one is sent a second time after
+100 ms (277 ms without). Faster storage for the log: [express-log.md](express-log.md).
 
 ## Rules for the code
 
