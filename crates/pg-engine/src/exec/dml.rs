@@ -1174,10 +1174,9 @@ pub(crate) fn row_tid(t: &Table, key: &[u8], ctx: &ExecCtx) -> (u32, u16) {
 
 /// How many rows of `leaf` the bounds of the partition of `parent` it is in (or is) don't hold,
 /// as the key's type compares: for the index key format 5 upgrade
-/// (`Engine::check_partition_order`).
+/// (`Engine::check_partition_order`), as `parent`'s owner, whose expressions its key is.
 pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> Result<u64> {
-    let levels = crate::sql::binder::Binder::new(ctx, Vec::new()).partition_levels(leaf, None)?;
-    let Some(level) = levels.iter().flat_map(|l| l.iter()).find(|l| l.parent.oid == parent) else {
+    let Some(level) = crate::sql::binder::Binder::new(ctx, Vec::new()).partition_level_in(leaf, parent)? else {
         return Ok(0);
     };
     let start = index_prefix(leaf.oid, 0);
@@ -1186,7 +1185,7 @@ pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> R
     for r in rows {
         ctx.check()?;
         let row = decode_table_row(leaf, &r?.1)?;
-        let fits = crate::sql::binder::partition::check_levels(std::slice::from_ref(level), &mut |key| {
+        let fits = crate::sql::binder::partition::check_levels(std::slice::from_ref(&level), &mut |key| {
             key.iter().map(|e| crate::sql::expr::eval(e, &row, ctx)).collect()
         })?;
         n += u64::from(!fits);

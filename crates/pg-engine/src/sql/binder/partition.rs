@@ -191,28 +191,47 @@ impl Binder<'_, '_> {
             else {
                 break;
             };
-            let Some(key) = &parent.partkey else { break };
-            let siblings = self
-                .cat
-                .partitions(parent.oid)
-                .into_iter()
-                .filter(|o| *o != cur.oid)
-                .filter_map(|o| self.cat.table(o).and_then(|s| s.partbound.clone()))
-                .collect();
-            out.push(PartLevel {
-                strategy: key.strategy,
-                key: self.partition_key(&parent, t)?,
-                types: self.partition_types(&parent),
-                bound,
-                siblings,
-                colls: crate::catalog::partition::key_collations(&self.cat, &parent),
-                old_order: self.cat.partition_old_order.contains(&parent.oid),
-                raw: self.raw_key(&parent, t)?,
-                parent: parent.clone(),
-            });
+            let Some(level) = self.partition_level(t, &cur, bound, &parent)? else { break };
+            out.push(level);
             cur = parent;
         }
         Ok((!out.is_empty()).then(|| Arc::new(out)))
+    }
+
+    /// The level of `partition_levels` of `t` that its ancestor (or itself) `cur` is in `parent` by.
+    fn partition_level(&mut self, t: &Arc<Table>, cur: &Table, bound: crate::catalog::partition::PartBound, parent: &Arc<Table>) -> Result<Option<PartLevel>> {
+        let Some(key) = &parent.partkey else { return Ok(None) };
+        let siblings = self
+            .cat
+            .partitions(parent.oid)
+            .into_iter()
+            .filter(|o| *o != cur.oid)
+            .filter_map(|o| self.cat.table(o).and_then(|s| s.partbound.clone()))
+            .collect();
+        Ok(Some(PartLevel {
+            strategy: key.strategy,
+            key: self.partition_key(parent, t)?,
+            types: self.partition_types(parent),
+            bound,
+            siblings,
+            colls: crate::catalog::partition::key_collations(&self.cat, parent),
+            old_order: self.cat.partition_old_order.contains(&parent.oid),
+            raw: self.raw_key(parent, t)?,
+            parent: parent.clone(),
+        }))
+    }
+
+    /// `partition_level` of `leaf` in `parent`, an ancestor of its: no other ancestor's key is bound.
+    pub(crate) fn partition_level_in(&mut self, leaf: &Arc<Table>, parent: u32) -> Result<Option<PartLevel>> {
+        let mut cur = leaf.clone();
+        loop {
+            let Some(up) = cur.inherits.first().and_then(|p| self.cat.table(*p)).cloned() else { return Ok(None) };
+            if up.oid == parent {
+                let Some(bound) = cur.partbound.clone() else { return Ok(None) };
+                return self.partition_level(leaf, &cur, bound, &up);
+            }
+            cur = up;
+        }
     }
 
     /// Routing for inserts into the partitioned table `root`.

@@ -1929,7 +1929,9 @@ impl Engine {
         };
         s.apply_begin();
         let kept = s.apply_step(|ctx| {
-            let (keys, predicate) = crate::sql::binder::Binder::new(ctx, Vec::new()).index_as_written(&t, &ix)?;
+            let (keys, predicate) = crate::session::maintain::as_owner(ctx, t.owner, |ctx| {
+                crate::sql::binder::Binder::new(ctx, Vec::new()).index_as_written(&t, &ix)
+            })?;
             Ok(!keys.iter().any(|k| rekeyed(&k.ty())) && keys.iter().chain(&predicate).all(settled))
         });
         let done = s.apply_commit();
@@ -2211,13 +2213,15 @@ impl Engine {
             // thread's statement for it.)
             let mut s = self.upgrade_session(db)?;
             s.apply_begin();
-            let agree = s.apply_step(|_| Ok(partition::bounds_agree(&cat, t, partition::key_collations(&cat, t))))?;
+            let agree = s.apply_step(|ctx| {
+                crate::session::maintain::as_owner(ctx, t.owner, |_| Ok(partition::bounds_agree(&cat, t, partition::key_collations(&cat, t))))
+            })?;
             if agree {
                 for leaf in cat.inheritors(t.oid).into_iter().skip(1).filter_map(|o| cat.table(o)) {
                     if leaf.partkey.is_some() || leaf.foreign.is_some() {
                         continue;
                     }
-                    match s.apply_step(|ctx| crate::exec::dml::misplaced_rows(leaf, t.oid, ctx)) {
+                    match s.apply_step(|ctx| crate::session::maintain::as_owner(ctx, t.owner, |ctx| crate::exec::dml::misplaced_rows(leaf, t.oid, ctx))) {
                         Ok(n) => misplaced += n,
                         Err(e) if self.passing(&e) => return Err(e),
                         // (A key's expression that fails: nothing says where the row belongs. The

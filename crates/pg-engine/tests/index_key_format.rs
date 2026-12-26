@@ -736,7 +736,7 @@ fn an_index_the_format_doesnt_touch_outlives_a_failed_rebuild() {
              CREATE FUNCTION trim_mail(t text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN btrim(t); END $$; \
              CREATE FUNCTION plus(a int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a + 1'; \
              CREATE FUNCTION norm_pl(t text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN lower(trim_mail(t)); END $$; \
-             CREATE FUNCTION norm_sql(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower(trim_mail(t))'; \
+             CREATE FUNCTION norm_sql(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower(public.trim_mail(t))'; \
              CREATE FUNCTION live(t text) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN trim_mail(t) = 'live'; END $$; \
              CREATE TABLE users (id int PRIMARY KEY, email text, st text, n int); \
              CREATE UNIQUE INDEX u_pl ON users (norm_pl(email)); CREATE UNIQUE INDEX u_sql ON users (norm_sql(st), n) INCLUDE (id); CREATE UNIQUE INDEX u_live ON users (n) WHERE live(st); \
@@ -753,7 +753,8 @@ fn an_index_the_format_doesnt_touch_outlives_a_failed_rebuild() {
              CREATE UNIQUE INDEX c_array ON cmp (k) WHERE ARRAY[s] > ARRAY['z'::e] AND live(st); CREATE UNIQUE INDEX c_row ON cmp (k) WHERE ARRAY[b] = ARRAY['x '::char(3)] AND live(st); \
              CREATE UNIQUE INDEX c_value ON cmp ((CASE WHEN ARRAY[s] > ARRAY['z'::e] AND live(st) THEN k END)); CREATE UNIQUE INDEX c_rec ON cmp (k) WHERE rf(id) IS NOT NULL AND live(st); \
              CREATE UNIQUE INDEX c_bare ON cmp (k) WHERE s > 'z' AND b = 'x' AND live(st); CREATE UNIQUE INDEX c_list ON cmp (k) WHERE st IN ('live', 'gone') AND st = ANY ('{{live,gone}}') AND live(st); \
-             INSERT INTO cmp VALUES (1, 'a', 'x', 'live', 7), (2, 'z', 'y', 'live', 8), (3, 'a', 'x', 'gone', 7)"
+             INSERT INTO cmp VALUES (1, 'a', 'x', 'live', 7), (2, 'z', 'y', 'live', 8), (3, 'a', 'x', 'gone', 7); \
+             CREATE OR REPLACE FUNCTION norm_sql(t text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT lower(trim_mail(t))'"
         ))
         .unwrap();
         for t in ["xw", "w1", "xq", "xp", "xe"] {
@@ -1091,4 +1092,55 @@ fn partitions_in_the_labels_text_order_are_found() {
     let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
     let warned = |t: &str| text.lines().filter(|l| l.contains("left in the order") && l.contains(t)).count();
     assert_eq!((warned("public.misplaced"), warned("public.crossed"), warned("public.fine")), (1, 1, 0), "{text}");
+}
+
+/// What an upgrade computes of a table's, it computes as the table's owner and by restricted names, as a REINDEX does:
+/// an index's expression and a partition key's. Neither runs as the superuser whose session the upgrade is.
+#[test]
+fn an_upgrade_runs_an_owners_functions_as_the_owner() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let f = |name: &str, body: &str| {
+        format!("CREATE OR REPLACE FUNCTION {name}(x int) RETURNS e LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN {body} RETURN CASE x WHEN 1 THEN 'a' ELSE 'm' END; END $$; ")
+    };
+    {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE TYPE e AS ENUM ('a', 'z', 'm'); CREATE ROLE upg_one; CREATE ROLE upg_two").unwrap();
+        s.query(&(f("one", "") + &f("two", ""))).unwrap();
+        pg_engine::storage::keys::with_legacy_index_keys(|| {
+            s.query(
+                "CREATE TABLE p (v int) PARTITION BY RANGE (one(v)); \
+                 CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM ('a') TO ('m') PARTITION BY RANGE (two(v)); \
+                 CREATE TABLE p_1_1 PARTITION OF p_1 FOR VALUES FROM ('a') TO ('m'); \
+                 CREATE TABLE p_d PARTITION OF p DEFAULT; \
+                 INSERT INTO p VALUES (1), (2); \
+                 CREATE TABLE q (v int); INSERT INTO q VALUES (1), (2); CREATE INDEX q_i ON q (one(v)); \
+                 CREATE FUNCTION by_one(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN btint4cmp($1, $2); END $$; \
+                 CREATE OPERATOR CLASS one_ops FOR TYPE int USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 by_one(int, int); \
+                 CREATE TABLE o (v e, n int) PARTITION BY RANGE (v, n one_ops); \
+                 CREATE TABLE o_1 PARTITION OF o FOR VALUES FROM ('a', 1) TO ('a', 5); CREATE TABLE o_2 PARTITION OF o FOR VALUES FROM ('a', 5) TO ('a', 9); \
+                 INSERT INTO o VALUES ('a', 1), ('a', 8); ALTER TABLE o OWNER TO upg_one; ALTER TABLE p OWNER TO upg_one; ALTER TABLE p_1 OWNER TO upg_two; ALTER TABLE q OWNER TO upg_one",
+            )
+            .unwrap();
+        });
+        let only = |who: &str| {
+            format!("IF current_user <> '{who}' OR current_setting('search_path') <> 'pg_catalog, pg_temp' THEN RAISE EXCEPTION 'owner function run by % with %', current_user, current_setting('search_path'); END IF;")
+        };
+        s.query(&(f("one", &only("upg_one")) + &f("two", &only("upg_two")))).unwrap();
+        // (An operator class's function: what it says to anybody else is wrong, and its table stays in the old order.)
+        s.query("CREATE OR REPLACE FUNCTION by_one(int, int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN \
+                 RETURN CASE WHEN current_user = 'upg_one' AND current_setting('search_path') = 'pg_catalog, pg_temp' AND to_regclass('q') IS NULL THEN btint4cmp($1, $2) ELSE btint4cmp($2, $1) END; END $$").unwrap();
+    }
+    engine.downgrade_index_keys_for_test("postgres").unwrap();
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    let wrong: Vec<&str> = text.lines().filter(|l| l.contains("owner function run by")).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(rows(&mut s, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'q_i'::regclass"), ["Bool(true)"]);
+    // (All were looked at and follow the type's order.)
+    assert_eq!(rows(&mut s, "SELECT partrelid::regclass::text FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts"), [""; 0]);
 }
