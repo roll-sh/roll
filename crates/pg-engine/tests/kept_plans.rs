@@ -868,6 +868,153 @@ fn restarted_trees_follow_another_sessions_ddl() {
     assert_eq!(one(&mut a, "SELECT bal FROM acc WHERE id = 5"), Some(Value::Int8(5)));
 }
 
+/// A prepared statement keeps its plan when others' DDL changes nothing it reads, a temporary table of
+/// another session say, and is planned again after everything else. (Debug builds bind it again each
+/// time it stays and compare.)
+#[test]
+fn prepared_plans_stay_beside_ddl_that_is_not_theirs() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    let mut b = Session::new(SessionState::new(a.state.db.clone(), a.state.cluster.clone(), "postgres", 4245));
+    b.query("CREATE TABLE t (id int PRIMARY KEY, v int, c text); INSERT INTO t SELECT g, g, 'c' FROM generate_series(1, 20) g;
+        CREATE TABLE other (i int, j text); CREATE TABLE par (i int) PARTITION BY RANGE (i); CREATE SEQUENCE sq; CREATE ROLE r").unwrap();
+    a.query("PREPARE s AS SELECT v FROM t WHERE id = 7; PREPARE q AS SELECT nextval('sq') > 0").unwrap();
+    // (Whether the plan stays; `mine`: the session's own change.)
+    let mut after = |mine: bool, ddl: &str, stays: bool| {
+        a.query("EXECUTE s; EXECUTE q").unwrap();
+        if mine { a.query(ddl) } else { b.query(ddl) }.unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
+        let was = a.passed_over_uses();
+        assert_eq!(one(&mut a, "EXECUTE s"), Some(Value::Int4(7)), "{ddl}");
+        assert_eq!(a.passed_over_uses() > was, stays, "{ddl}");
+        assert_eq!(one(&mut a, "EXECUTE q"), Some(Value::Bool(true)), "{ddl}");
+    };
+    for (ddl, stays) in [
+        ("CREATE TABLE n (a int PRIMARY KEY, b text UNIQUE)", true),
+        ("ALTER TABLE n ALTER b SET DEFAULT 'x'", true),
+        ("CREATE INDEX ni ON n (b)", true),
+        ("ANALYZE n", true),
+        ("COMMENT ON TABLE t IS 'x'", true),
+        ("DROP TABLE n", true),
+        ("CREATE VIEW w AS SELECT 1 AS a", true),
+        ("CREATE SEQUENCE sq2", true),
+        // Something of the statement's.
+        ("CREATE INDEX ti ON t (v)", false),
+        ("ALTER INDEX ti RENAME TO tj", false),
+        ("ALTER INDEX tj SET (fillfactor = 50)", false),
+        ("ANALYZE t", false),
+        ("ALTER TABLE t ALTER c SET DEFAULT 'x'", false),
+        ("CREATE TABLE k (t int REFERENCES t)", false),
+        ("CREATE TABLE kid () INHERITS (t)", false),
+        ("DROP TABLE kid", false),
+        ("CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()", false),
+        // Rights and whom they are of, on whatever.
+        ("GRANT SELECT ON t TO r", false),
+        ("REVOKE SELECT ON t FROM r", false),
+        ("GRANT SELECT ON other TO r", false),
+        ("CREATE ROLE m; GRANT r TO m", false),
+        ("ALTER ROLE r BYPASSRLS", false),
+        ("REVOKE r FROM m", false),
+        ("ALTER TABLE other OWNER TO r", false),
+        ("CREATE POLICY p ON other USING (true)", false),
+        ("ALTER TABLE other ENABLE ROW LEVEL SECURITY", false),
+        ("ALTER TABLE other FORCE ROW LEVEL SECURITY", false),
+        ("ALTER TABLE other NO FORCE ROW LEVEL SECURITY; ALTER TABLE other DISABLE ROW LEVEL SECURITY; DROP POLICY p ON other", false),
+        ("CREATE POLICY p ON t USING (true); DROP POLICY p ON t", false),
+        ("ALTER TABLE t ENABLE ROW LEVEL SECURITY; ALTER TABLE t DISABLE ROW LEVEL SECURITY", false),
+        // Something any statement may read.
+        ("CREATE TABLE par1 PARTITION OF par FOR VALUES FROM (0) TO (9)", false),
+        ("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'", false),
+        ("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'", false),
+        ("ALTER FUNCTION f() SECURITY DEFINER", false),
+        ("CREATE TYPE e AS ENUM ('a')", false),
+        ("ALTER TABLE other ADD k int", false),
+        // A name something else has.
+        ("ALTER TABLE other RENAME TO int4", false),
+        ("CREATE SCHEMA ns", false),
+        ("CREATE TABLE ns.t (id int)", false),
+        ("DROP TABLE ns.t", false),
+    ] {
+        after(false, ddl, stays);
+    }
+    after(true, "SET search_path = ns, public", false);
+    after(true, "RESET search_path", false);
+    after(true, "SET ROLE postgres", false);
+    // Two sessions' temporary tables of one name; one with a table's name is found before that.
+    after(false, "CREATE TEMP TABLE tmp (a int)", false);
+    after(false, "CREATE TEMP TABLE tmp2 (a int)", true);
+    after(true, "CREATE TEMP TABLE tmp2 (a int)", false);
+    after(true, "CREATE TEMP TABLE tmp (a int)", true);
+    after(true, "BEGIN; CREATE TEMP TABLE own (a int)", true);
+    // (Published as it is: the plan's catalog.)
+    after(true, "COMMIT", false);
+    a.query("CREATE TEMP TABLE t AS SELECT 7 AS id, 70 AS v").unwrap();
+    assert_eq!(one(&mut a, "EXECUTE s"), Some(Value::Int4(70)));
+    // A table whose row type it names, which is none of its relations.
+    b.query("CREATE TABLE rt (i int); CREATE TABLE rt2 (i int)").unwrap();
+    a.query("PREPARE w AS SELECT NULL::rt; EXECUTE w").unwrap();
+    b.query("DROP TABLE rt").unwrap();
+    assert!(a.query("EXECUTE w").is_err());
+    // An index that a statement only fills.
+    a.query("PREPARE i AS INSERT INTO public.t VALUES (0, 0, 'i') ON CONFLICT DO NOTHING; EXECUTE i").unwrap();
+    let was = a.passed_over_uses();
+    b.query("ALTER INDEX tj SET (fillfactor = 60)").unwrap();
+    a.query("EXECUTE i").unwrap();
+    assert_eq!(a.passed_over_uses(), was);
+    b.query("ALTER TABLE rt2 ADD j int").unwrap();
+    a.query("EXECUTE i").unwrap();
+    b.query("ANALYZE rt2").unwrap();
+    a.query("EXECUTE i").unwrap();
+    assert_eq!(a.passed_over_uses(), was + 1);
+    // The sequence of a constant, made again.
+    a.query("DROP TABLE t; EXECUTE q; DROP SEQUENCE sq; CREATE SEQUENCE sq MINVALUE -9").unwrap();
+    assert_eq!(one(&mut a, "EXECUTE q"), Some(Value::Bool(false)));
+}
+
+/// So do the bindings kept for a text sent again (an unnamed statement) and the plans kept for a simple
+/// query's template: another session's temporary table costs neither a new plan, and what does change
+/// their table is seen. (Debug builds plan each kept template's query again and compare.)
+#[test]
+fn kept_bindings_and_templates_stay_beside_ddl_that_is_not_theirs() {
+    use pg_engine::session::{Session, state::SessionState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = engine_session(open_store(dir.path()), "kept");
+    let mut b = Session::new(SessionState::new(a.state.db.clone(), a.state.cluster.clone(), "postgres", 4246));
+    b.query("CREATE TABLE t (id int PRIMARY KEY, v int NOT NULL); INSERT INTO t SELECT g, g FROM generate_series(1, 50) g; CREATE TABLE other (i int)").unwrap();
+    // (A session's first one makes its schema, which any plan may rest on.)
+    b.query("CREATE TEMP TABLE tmp (i int); DROP TABLE tmp").unwrap();
+    let (sel, upd) = ("SELECT v FROM t WHERE id = $1", "UPDATE t SET v = v + 1 WHERE id = $1");
+    let round = |a: &mut Session, i: i32| {
+        let id = i.to_string();
+        let v = ext(a, "", sel, &[Some(&id)]).unwrap();
+        ext(a, "", upd, &[Some(&id)]).unwrap();
+        ext(a, "", &upd.replace("+ 1", "- 1"), &[Some(&id)]).unwrap();
+        assert_eq!(v, format!("{:?}", Value::Int4(i)));
+        assert_eq!(one(a, &format!("SELECT v FROM t WHERE id = {i}")), Some(Value::Int4(i)));
+    };
+    for i in 1..=12 {
+        round(&mut a, i);
+    }
+    let was = (a.passed_over_uses(), a.kept_plan_uses(), a.generic_custom_uses());
+    for i in 13..=22 {
+        b.query(if i % 2 == 0 { "DROP TABLE pg_temp.tmp" } else { "CREATE TEMP TABLE tmp (i int)" }).unwrap();
+        b.query(&format!("ALTER TABLE other ALTER i SET DEFAULT {i}")).unwrap();
+        round(&mut a, i);
+    }
+    let now = (a.passed_over_uses(), a.kept_plan_uses(), a.generic_custom_uses());
+    // (Three texts and a template a round.)
+    assert!(now.0 - was.0 >= 30 && now.1 - was.1 >= 10 && now.2 - was.2 >= 30, "{was:?} {now:?}");
+    // Its own table: a column's type, a new column before the row's end, the key gone.
+    b.query("ALTER TABLE t ALTER v TYPE bigint").unwrap();
+    assert_eq!(ext(&mut a, "", sel, &[Some("7")]).unwrap(), format!("{:?}", Value::Int8(7)));
+    assert_eq!(one(&mut a, "SELECT v FROM t WHERE id = 7"), Some(Value::Int8(7)));
+    b.query("ALTER TABLE t DROP CONSTRAINT t_pkey; INSERT INTO t VALUES (7, 70); DELETE FROM t WHERE v = 7").unwrap();
+    assert_eq!(ext(&mut a, "", sel, &[Some("7")]).unwrap(), format!("{:?}", Value::Int8(70)));
+    assert_eq!(one(&mut a, "SELECT v FROM t WHERE id = 7"), Some(Value::Int8(70)));
+    b.query("DROP TABLE t").unwrap();
+    assert_eq!(ext(&mut a, "", sel, &[Some("7")]).unwrap_err(), "relation \"t\" does not exist");
+}
+
 /// An execution bound again counts its plan once (`Session::planned_again`), as PostgreSQL's
 /// GetCachedPlan does: a prepared statement that waits for its table's lock while another
 /// transaction changes the table is bound under the catalog it finds when it has the lock.
