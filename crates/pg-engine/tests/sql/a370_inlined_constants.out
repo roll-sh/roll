@@ -1,0 +1,158 @@
+> create table t (k int, s text)
+-- CREATE TABLE
+
+> create function f1(int) returns int language sql immutable as 'select abs($1)'
+-- CREATE FUNCTION
+
+> create function f2(int, int) returns bool language sql immutable as 'select abs($1) = abs($2)'
+-- CREATE FUNCTION
+
+> create function f3(int) returns int language sql immutable as 'select f1($1) + 1'
+-- CREATE FUNCTION
+
+> create operator |=| (leftarg = int, rightarg = int, function = f2)
+-- CREATE OPERATOR
+
+> explain (costs off) select * from t where k = f1(-5)
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (k = 5)
+-- EXPLAIN
+
+> explain (costs off) select * from t where f2(k, -5)
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (abs(k) = 5)
+-- EXPLAIN
+
+> explain (costs off) select * from t where k |=| -5
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (abs(k) = 5)
+-- EXPLAIN
+
+> explain (costs off) select * from t where f3(k) = f3(-1)
+QUERY PLAN:text
+Seq Scan on t
+  Filter: ((abs(k) + 1) = 2)
+-- EXPLAIN
+
+> explain (verbose, costs off) select f1(-5), f2(k, -5), f3(-5), f2(1, -1) from t
+QUERY PLAN:text
+Seq Scan on public.t
+  Output: 5, (abs(k) = 5), 6, true
+-- EXPLAIN
+
+> explain (costs off) select * from t where f2(k, -5) and f2(1, -1)
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (abs(k) = 5)
+-- EXPLAIN
+
+> create function f4(text) returns text language sql immutable as 'select lower($1) || ''x'''
+-- CREATE FUNCTION
+
+> explain (costs off) select * from t where s = f4('ABC')
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (s = 'abcx'::text)
+-- EXPLAIN
+
+> prepare p_f2(int) as select * from t where f2(k, $1)
+-- PREPARE
+
+> set plan_cache_mode = force_custom_plan
+-- SET
+
+> explain (costs off) execute p_f2(-7)
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (abs(k) = 7)
+-- EXPLAIN
+
+> set plan_cache_mode = force_generic_plan
+-- SET
+
+> explain (costs off) execute p_f2(-7)
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (abs(k) = abs($1))
+-- EXPLAIN
+
+> create function f5(int) returns int language sql stable as 'select $1 + extract(epoch from now())::int * 0'
+-- CREATE FUNCTION
+
+> explain (costs off) select * from t where k = f5(3)
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (k = (3 + ((EXTRACT(epoch FROM now()))::integer * 0)))
+-- EXPLAIN
+
+> create function f6(int) returns int language sql immutable as 'select 10 / $1'
+-- CREATE FUNCTION
+
+> explain (costs off) select * from t where f6(0) = k and k = 1
+ERROR 22012: division by zero
+CONTEXT: SQL function "f6" statement 1
+
+> create function f7(int) returns int language sql immutable as 'select case when $1 = 0 then 0 else 10 / $1 end'
+-- CREATE FUNCTION
+
+> explain (costs off) select * from t where k = f7(0)
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (k = 0)
+-- EXPLAIN
+
+> explain (costs off) select * from t where f7(k) = f7(2)
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (CASE WHEN (k = 0) THEN 0 ELSE (10 / k) END = 5)
+-- EXPLAIN
+
+> create function f8(int, int) returns int language sql immutable as 'select case when $2 = 0 then $1 else $1 / $2 end'
+-- CREATE FUNCTION
+
+> insert into t values (4, 'a')
+-- INSERT 0 1
+
+> select f8(k, 0) from t
+f8:int4
+4
+-- SELECT 1
+
+> explain (verbose, costs off) select f8(k, 2) from t
+QUERY PLAN:text
+Seq Scan on public.t
+  Output: (k / 2)
+-- EXPLAIN
+
+> create function f9(text, text) returns bool language sql immutable as 'select lower($1) = lower($2)'
+-- CREATE FUNCTION
+
+> explain (costs off) select * from t where f9(s, 'ABC')
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (lower(s) = 'abc'::text)
+-- EXPLAIN
+
+> create function f10(int, text) returns bool language sql immutable as 'select $1 = $2::int'
+-- CREATE FUNCTION
+
+> explain (costs off) select * from t where f10(k, '12')
+QUERY PLAN:text
+Seq Scan on t
+  Filter: (k = 12)
+-- EXPLAIN
+
+> select * from t where f10(k, 'x')
+ERROR 22P02: invalid input syntax for type integer: "x"
+CONTEXT: SQL function "f10" during inlining
+
+> create function f11(int, int) returns int language sql immutable as 'select $1 + 10 / $2'
+-- CREATE FUNCTION
+
+> explain (costs off) select * from t where f11(k, 0) = 1
+ERROR 22012: division by zero
+CONTEXT: SQL function "f11" during inlining
+

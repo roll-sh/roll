@@ -1,0 +1,306 @@
+> create table iv (v varchar(6) collate "en-x-icu", c char(6) collate "en-x-icu", d varchar(6), n int)
+-- CREATE TABLE
+
+> insert into iv select 'v' || i % 400, 'c' || i % 400, 'd' || i % 400, i from generate_series(1, 3000) i
+-- INSERT 0 3000
+
+> create index iv_v on iv (v, n)
+-- CREATE INDEX
+
+> create index iv_c on iv (c, n)
+-- CREATE INDEX
+
+> create index iv_d on iv (d, n)
+-- CREATE INDEX
+
+> analyze iv
+-- ANALYZE
+
+> explain (costs off) select min(v), max(v) from iv
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Only Scan using iv_v on iv
+                Index Cond: (v IS NOT NULL)
+  InitPlan 2
+    ->  Limit
+          ->  Index Only Scan Backward using iv_v on iv iv_1
+                Index Cond: (v IS NOT NULL)
+-- EXPLAIN
+
+> select min(v), max(v) from iv
+min:text | max:text
+v0 | v99
+-- SELECT 1
+
+> explain (costs off) select min(c), max(c) from iv
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Only Scan using iv_c on iv
+                Index Cond: (c IS NOT NULL)
+  InitPlan 2
+    ->  Limit
+          ->  Index Only Scan Backward using iv_c on iv iv_1
+                Index Cond: (c IS NOT NULL)
+-- EXPLAIN
+
+> select min(c), max(c) from iv
+min:bpchar | max:bpchar
+c0     | c99   
+-- SELECT 1
+
+> explain (costs off) select min(d) from iv
+QUERY PLAN:text
+Result
+  InitPlan 1
+    ->  Limit
+          ->  Index Only Scan using iv_d on iv
+                Index Cond: (d IS NOT NULL)
+-- EXPLAIN
+
+> explain (costs off) select v::text from iv order by v::text limit 1
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan using iv_v on iv
+-- EXPLAIN
+
+> explain (costs off) select v::text from iv order by v::text collate "en-x-icu" desc limit 1
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan Backward using iv_v on iv
+-- EXPLAIN
+
+> explain (costs off) select v from iv order by v::text collate "C" limit 1
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: v COLLATE "C"
+        ->  Seq Scan on iv
+-- EXPLAIN
+
+> explain (costs off) select max(v::text collate "C") from iv
+QUERY PLAN:text
+Aggregate
+  ->  Seq Scan on iv
+-- EXPLAIN
+
+> explain (costs off) select c from iv order by c::text limit 1
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: ((c)::text) COLLATE "en-x-icu"
+        ->  Seq Scan on iv
+-- EXPLAIN
+
+> explain (costs off) select v from iv order by v::varchar(3) limit 1
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: ((v)::character varying(3)) COLLATE "en-x-icu"
+        ->  Seq Scan on iv
+-- EXPLAIN
+
+> explain (costs off) select d from iv order by d::text limit 1
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan using iv_d on iv
+-- EXPLAIN
+
+> explain (costs off) select n from iv where v::text is null order by v::text limit 3
+QUERY PLAN:text
+Limit
+  ->  Index Only Scan using iv_v on iv
+        Index Cond: (v IS NULL)
+-- EXPLAIN
+
+> explain (costs off) select n from iv where v::text = 'v7' and n = 7
+QUERY PLAN:text
+Index Only Scan using iv_v on iv
+  Index Cond: ((v = 'v7'::text) AND (n = 7))
+-- EXPLAIN
+
+> select n from iv where v::text = 'v7' and n < 500
+n:int4
+407
+7
+-- SELECT 2
+
+> explain (costs off) select n from iv where d::text = any ('{d3,d4}') and n < 5
+QUERY PLAN:text
+Index Only Scan using iv_d on iv
+  Index Cond: ((d = ANY ('{d3,d4}'::text[])) AND (n < 5))
+-- EXPLAIN
+
+> select n from iv where d::text = any ('{d3,d4}') and n < 5 order by n
+n:int4
+3
+4
+-- SELECT 2
+
+> explain (costs off) select n from iv where 'd9' > d::text and d::text > 'd8' order by d::text
+QUERY PLAN:text
+Sort
+  Sort Key: ((d)::text)
+  ->  Bitmap Heap Scan on iv
+        Recheck Cond: (('d9'::text > (d)::text) AND ((d)::text > 'd8'::text))
+        ->  Bitmap Index Scan on iv_d
+              Index Cond: (((d)::text < 'd9'::text) AND ((d)::text > 'd8'::text))
+-- EXPLAIN
+
+> explain (costs off) select n from iv where d::text like 'd39%'
+QUERY PLAN:text
+Bitmap Heap Scan on iv
+  Filter: ((d)::text ~~ 'd39%'::text)
+  ->  Bitmap Index Scan on iv_d
+        Index Cond: (((d)::text >= 'd39'::text) AND ((d)::text < 'd3:'::text))
+-- EXPLAIN
+
+> explain (costs off) select n from iv where d::varchar = 'd7'
+QUERY PLAN:text
+Bitmap Heap Scan on iv
+  Recheck Cond: ((d)::text = 'd7'::text)
+  ->  Bitmap Index Scan on iv_d
+        Index Cond: ((d)::text = 'd7'::text)
+-- EXPLAIN
+
+> explain (costs off) select n from iv where d::varchar(3) = 'd7'
+QUERY PLAN:text
+Seq Scan on iv
+  Filter: (((d)::character varying(3))::text = 'd7'::text)
+-- EXPLAIN
+
+> explain (costs off) select n from iv where c::text = 'c7'
+QUERY PLAN:text
+Seq Scan on iv
+  Filter: ((c)::text = 'c7'::text)
+-- EXPLAIN
+
+> explain (costs off) select n from iv where v::text = 'v7' collate "C" and n = 7
+QUERY PLAN:text
+Seq Scan on iv
+  Filter: (((v)::text = 'v7'::text COLLATE "C") AND (n = 7))
+-- EXPLAIN
+
+> create table ix (t text, v varchar(8))
+-- CREATE TABLE
+
+> insert into ix select 't' || i, 'v' || i from generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> create index ix_t on ix (t)
+-- CREATE INDEX
+
+> create index ix_e on ix (lower(v))
+-- CREATE INDEX
+
+> create index ix_p on ix (v varchar_pattern_ops)
+-- CREATE INDEX
+
+> analyze ix
+-- ANALYZE
+
+> explain (costs off) select * from ix where t::varchar = 't5'
+QUERY PLAN:text
+Index Scan using ix_t on ix
+  Index Cond: (t = 't5'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from ix where lower(v::text) = 'v5'
+QUERY PLAN:text
+Index Scan using ix_e on ix
+  Index Cond: (lower((v)::text) = 'v5'::text)
+-- EXPLAIN
+
+> explain (costs off) select * from ix where v::text like 'v55%'
+QUERY PLAN:text
+Index Scan using ix_p on ix
+  Index Cond: (((v)::text ~>=~ 'v55'::text) AND ((v)::text ~<~ 'v56'::text))
+  Filter: ((v)::text ~~ 'v55%'::text)
+-- EXPLAIN
+
+> select v from ix where v::text like 'v55%' order by v
+v:varchar
+v55
+v550
+v551
+v552
+v553
+v554
+v555
+v556
+v557
+v558
+v559
+-- SELECT 11
+
+> explain (costs off) update ix set t = 'x' where v::text ~>=~ 'v1' and v::text ~<~ 'v10'
+QUERY PLAN:text
+Update on ix
+  ->  Bitmap Heap Scan on ix
+        Recheck Cond: (((v)::text ~>=~ 'v1'::text) AND ((v)::text ~<~ 'v10'::text))
+        ->  Bitmap Index Scan on ix_p
+              Index Cond: (((v)::text ~>=~ 'v1'::text) AND ((v)::text ~<~ 'v10'::text))
+-- EXPLAIN
+
+> create role a370_mv
+-- CREATE ROLE
+
+> grant create on schema public to a370_mv
+-- GRANT
+
+> create table mt (a int, b int)
+-- CREATE TABLE
+
+> insert into mt values (1, 2)
+-- INSERT 0 1
+
+> create materialized view mq as select * from mt
+-- SELECT 1
+
+> create unique index on mq (a)
+-- CREATE INDEX
+
+> alter table mt owner to a370_mv
+-- ALTER TABLE
+
+> alter materialized view mq owner to a370_mv
+-- ALTER MATERIALIZED VIEW
+
+> set role a370_mv
+-- SET
+
+> refresh materialized view concurrently mq
+-- REFRESH MATERIALIZED VIEW
+
+> revoke select on mq from a370_mv
+-- REVOKE
+
+> do $$ begin refresh materialized view concurrently mq; exception when others then raise notice '% %', sqlstate, sqlerrm; end $$
+NOTICE 00000: 42501 permission denied for materialized view mq
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> insert into mt values (1, 2)
+-- INSERT 0 1
+
+> refresh materialized view concurrently mq
+ERROR 21000: new data for materialized view "mq" contains duplicate rows without any null columns
+DETAIL: Row: (1,2)
+
+> refresh materialized view mq
+ERROR 23505: could not create unique index "mq_a_idx"
+DETAIL: Duplicate keys exist.
+OBJECTS: schema=public table=mq constraint=mq_a_idx
+
+> reset role
+-- RESET
+
+> drop owned by a370_mv cascade
+-- DROP OWNED
+
+> drop role a370_mv
+-- DROP ROLE
+
