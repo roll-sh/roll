@@ -38,7 +38,9 @@ pub fn calculate_min_should_match(optional: usize, spec: &str) -> Result<i64> {
             if count <= upper {
                 return Ok(result);
             }
-            result = calculate_min_should_match(optional, rest)?;
+            // A condition's own value is a number or a percentage: like Elasticsearch, what
+            // follows another `<` isn't read.
+            result = calculate_min_should_match(optional, rest.split('<').next().unwrap_or_default())?;
         }
         return Ok(result);
     }
@@ -452,6 +454,7 @@ mod tests {
         assert_eq!(c("5<1"), 5);
         assert_eq!(c("150%"), 7);
         assert!(calculate_min_should_match(5, "x").is_err());
+        assert_eq!(c("2<3<4"), 3);
     }
 
     #[test]
