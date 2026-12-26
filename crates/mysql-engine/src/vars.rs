@@ -104,6 +104,8 @@ static VARS: &[Var] = &[
     var("interactive_timeout", "28800", Int(1, 31536000), Both),
     var("join_buffer_size", "262144", Int(128, BIG), Both),
     var("last_insert_id", "0", Fixed, ReadOnly),
+    // roll's own, not MySQL's GPL. Connector/J asks for it before anything else.
+    var("license", "Apache-2.0", Fixed, ReadOnly),
     var("local_infile", "OFF", Bool, Global),
     var("lock_wait_timeout", "31536000", Int(1, 31536000), Both),
     var("log_bin", "OFF", Fixed, ReadOnly),

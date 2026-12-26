@@ -1,7 +1,7 @@
 //! What a statement costs through the socket, and where the time goes:
 //! `cargo run --release -p mysql-server --example bench`. Everything is in this process and object
 //! storage is in memory, so there is no network in the times; a commit waits for the log's upload.
-//! Under a minute.
+//! Under a minute; with arguments, only the lines that contain one of them.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -43,12 +43,77 @@ fn some(i: usize) -> usize {
     i * 7_368_787 % ROWS
 }
 
+/// Only the lines that contain one of the arguments, if there are any.
+fn wanted(what: &str) -> bool {
+    std::env::args().len() == 1 || std::env::args().skip(1).any(|a| what.contains(&a))
+}
+
+/// Point reads by `sessions` of the engine at once, without a socket. `woken`: each on a task that
+/// waits for the one that asks, as a connection's does.
+async fn engine_reads(what: &str, engine: &Arc<mysql_engine::Engine>, sessions: usize, n: usize, prepared: bool, woken: bool) {
+    if !wanted(what) {
+        return;
+    }
+    let mut tasks = Vec::new();
+    let began = Instant::now();
+    for c in 0..sessions {
+        let mut s = engine.connect(login(c as u32 + 10)).await.unwrap();
+        let id = s.prepare(POINT.as_bytes()).await.unwrap().id;
+        tasks.push(tokio::spawn(async move {
+            let (ask, mut asked) = tokio::sync::mpsc::channel::<usize>(1);
+            let (answer, mut answered) = tokio::sync::mpsc::channel::<()>(1);
+            let mut one = async move |i: usize| match prepared {
+                true => s.execute_prepared(id, vec![Param { value: Value::Int(some(i) as i64), ty: Type::int(Kind::BigInt, false) }], &mut Nobody).await.unwrap(),
+                false => s.execute(format!("SELECT n, s FROM t WHERE id = {}", some(i)).as_bytes(), &mut Nobody).await.unwrap(),
+            };
+            let mut took = Vec::with_capacity(n);
+            if !woken {
+                for i in 0..n {
+                    let t = Instant::now();
+                    one(c * n + i).await;
+                    took.push(t.elapsed());
+                }
+                return took;
+            }
+            let serves = tokio::spawn(async move {
+                while let Some(i) = asked.recv().await {
+                    one(i).await;
+                    answer.send(()).await.unwrap();
+                }
+            });
+            for i in 0..n {
+                let t = Instant::now();
+                ask.send(c * n + i).await.unwrap();
+                answered.recv().await.unwrap();
+                took.push(t.elapsed());
+            }
+            drop(ask);
+            serves.await.unwrap();
+            took
+        }));
+    }
+    let took: Vec<_> = futures::future::join_all(tasks).await.into_iter().flat_map(|t| t.unwrap()).collect();
+    say(what, took, began.elapsed());
+}
+
+const POINT: &str = "SELECT n, s FROM t WHERE id = ?";
+
+fn login(id: u32) -> Login {
+    Login { connection_id: id, user: "app".into(), access: Access::Full, database: Some("bench".into()), collation: 255, ..Login::default() }
+}
+
 /// `n` commands each by `clients` connections, one after the other on each.
 async fn socket(what: &str, addr: SocketAddr, clients: usize, n: usize, prepare: Option<&str>, command: impl Fn(usize) -> Vec<u8> + Send + Sync + 'static) {
+    if !wanted(what) {
+        return;
+    }
     let command = Arc::new(command);
     let mut all = Vec::new();
     for c in 0..clients {
-        let mut client = Client::connect(addr, "app.my-1").await;
+        // Buffered, as every driver reads: else the client's reads are most of what is measured.
+        let io = tokio::net::TcpStream::connect(addr).await.unwrap();
+        io.set_nodelay(true).unwrap();
+        let mut client = Client::with(tokio::io::BufStream::new(io), CAPS, "app.my-1", None).await.unwrap();
         client.ask(b"\x02bench").await;
         if let Some(sql) = prepare {
             client.command(&[b"\x16", sql.as_bytes()].concat()).await;
@@ -115,8 +180,7 @@ async fn main() {
     socket("SELECT 1 + 1", addr, 1, n, None, |_| b"\x03SELECT 1 + 1".to_vec()).await;
     let point = |i| format!("\x03SELECT n, s FROM t WHERE id = {}", some(i)).into_bytes();
     let prepared = |i| execute(some(i));
-    const POINT: &str = "SELECT n, s FROM t WHERE id = ?";
-    for clients in [1, 16] {
+    for clients in [1, 16, 16] {
         socket("point read, text", addr, clients, n / if clients == 1 { 1 } else { 4 }, None, point).await;
         socket("point read, prepared", addr, clients, n / if clients == 1 { 1 } else { 4 }, Some(POINT), prepared).await;
     }
@@ -132,7 +196,12 @@ async fn main() {
     drop(_node.open("my-1").await.unwrap());
     _node.evict("my-1").await;
     let engine = mysql_engine::Engine::open(Options { store, tenant: "mysql/my-1".into(), sleepers: None }).await.unwrap();
-    let mut s = engine.connect(Login { connection_id: 1, user: "app".into(), access: Access::Full, database: Some("bench".into()), collation: 255, ..Login::default() }).await.unwrap();
+    let mut s = engine.connect(login(1)).await.unwrap();
+    for _ in 0..2 {
+        engine_reads("engine: point reads, text, each after a wake-up", &engine, 1, n, false, true).await;
+        engine_reads("engine: point reads, text, 16 sessions", &engine, 16, n / 4, false, false).await;
+        engine_reads("engine: point reads, prepared, 16 sessions", &engine, 16, n / 4, true, false).await;
+    }
     let texts: Vec<Vec<u8>> = (0..n).map(|i| point(i)[1..].to_vec()).collect();
     let timed = |what: &str, f: &mut dyn FnMut(usize)| {
         let began = Instant::now();
@@ -142,6 +211,9 @@ async fn main() {
     timed("parse the point read", &mut |i| drop(mysql_parser::parse(&texts[i], &Default::default()).unwrap()));
     let id = s.prepare(POINT.as_bytes()).await.unwrap().id;
     for (what, kind) in [("SELECT 1 + 1", 0), ("point read, text", 1), ("point read, prepared", 2), ("insert", 3)] {
+        if !wanted(&format!("engine: {what}")) {
+            continue;
+        }
         let began = Instant::now();
         let mut took = Vec::with_capacity(n);
         for (i, text) in texts.iter().enumerate().take(if kind == 3 { 2000 } else { n }) {
