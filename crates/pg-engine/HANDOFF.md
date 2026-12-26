@@ -49780,3 +49780,7 @@ for IS NULL on a leaf only: an inner entry is the box of what isn't NULL under i
 - there too, a clause of one side alone, pushed into that side's scan, still read the row the item was passed, which is gone: `passed_on` gives a side the enclosing query's values by their own places, or a list if it reads `left`'s.
 Golden `a368_item_passed_a_row` (11 of its 12 statements were wrong). No area of the random queries wrote such an item: `items` does now (any side and any ON clause reads the query around, any LATERAL side an item further left; tables, views, sub-selects, groupings, VALUES, UNION ALL, functions;
 chains of two to four): 251 wrong answers in 6,926 queries on d1c80f04e3's code, in 45 s. Its tables are small and mostly analyzed: without statistics 18.6 compiles every query (JIT) and the area is a hundred times slower.
+**A transaction's own large values, read by parts** (a370-13, 2026-12-26). A scan reads a range its transaction wrote much in by parts (a363-27), each with a source of
+out-of-line values that holds the transaction's own writes of that part. A batch of rows can reach over the end of a part (or of a range), and its rows of the part before then looked for
+their values in the next one's: "an out-of-line value is missing", from 65 rows of its own on, in any statement that read such a column by a table scan. Nothing stored was wrong.
+`txn::toast::Reader::after` keeps the sources before and asks them when a value is missing. Who makes a new `Reader` in the middle of a scan has to use it (`scan::values_from`).

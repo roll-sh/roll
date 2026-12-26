@@ -4460,6 +4460,17 @@ fn backward_order(s: &ScanPlan, key: &[u8], run: &mut Vec<(Vec<u8>, bytes::Bytes
     }
 }
 
+/// The out-of-line values of the rows a scan reads from here on come from `src`; those of the rows it
+/// has read and not decoded yet from where they came (`Reader::after`).
+fn values_from(toast: &mut Option<std::cell::RefCell<crate::txn::toast::Reader>>, src: &std::sync::Arc<crate::txn::toast::Source>) {
+    use crate::txn::toast::Reader;
+    let r = match toast.take() {
+        Some(last) => Reader::after(src.clone(), last.into_inner()),
+        None => Reader::new(src.clone()),
+    };
+    *toast = Some(std::cell::RefCell::new(r));
+}
+
 /// The transaction's own writes a range's first part holds at most, where a scan reads the
 /// range in parts (`ScanNode::seek`); each further part four times as many, `PART_MAX` at most.
 const PART_WRITES: u32 = 64;
@@ -4715,6 +4726,9 @@ impl ScanNode {
         self.stat = bound.stat;
         self.cur_range = 0;
         self.range_rest = None;
+        if let Some(t) = &mut self.toast {
+            t.get_mut().restart();
+        }
         self.probe = Probe::Not;
         // (The last range's iterator kept: the new one reads on with it, `seek`.)
         self.spare = self.iter.take().or(self.spare.take());
@@ -4798,7 +4812,7 @@ impl ScanNode {
             if self.toast.is_some()
                 && let Some(src) = it.source()
             {
-                self.toast = Some(std::cell::RefCell::new(crate::txn::toast::Reader::new(src.clone())));
+                values_from(&mut self.toast, src);
             }
             self.iter = Some(StoreIter::Fwd(it));
             drop(txn);
@@ -4829,7 +4843,7 @@ impl ScanNode {
                 && !matches!(self.plan.access, Access::Tid { .. } | Access::TidRange(_));
             StoreIter::Fwd(Box::new(match it.source() {
                 Some(src) if plain => {
-                    self.toast = Some(std::cell::RefCell::new(crate::txn::toast::Reader::new(src.clone())));
+                    values_from(&mut self.toast, src);
                     it.raw()
                 }
                 _ => it,
