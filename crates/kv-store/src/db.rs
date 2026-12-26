@@ -666,7 +666,8 @@ impl DbInner {
     async fn rests(&self) -> Result<bool> {
         let tenant = self.tenant()?;
         tenant.durable(self.committed.load(Acquire)).await.map_err(|e| self.fail(&e.to_string()))?;
-        Ok(tenant.rests() && tenant.backlog().0 <= ASLEEP && self.tree().levels.change <= *self.published.lock().await)
+        // A counter that went on without a commit is only in memory.
+        Ok(tenant.rests() && tenant.backlog().0 <= ASLEEP && self.dirty.lock().is_empty() && self.tree().levels.change <= *self.published.lock().await)
     }
 
     /// Flush in the background if it's time to.
