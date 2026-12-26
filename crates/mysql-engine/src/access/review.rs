@@ -122,3 +122,77 @@ async fn rv_a_new_password_is_kept_or_refused() {
     let said = code(&mut root, "ALTER USER shop IDENTIFIED BY 'another horse battery' DEFAULT ROLE NONE").await;
     assert!(said != 0 || kept() != before, "OK, and the old password still opens the database");
 }
+
+// -- the second look
+
+async fn compare(name: &str) {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/access/{name}.txt"))).unwrap();
+    let mut wrong = vec![];
+    for (line, theirs, ours) in play(name, &text).await {
+        if !same(line.split_once(": ").unwrap().1, theirs.clone(), ours.clone()) {
+            wrong.push(format!("{line}\n  theirs: {}\n  ours:   {}", theirs.join("\n          "), ours.join("\n          ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{} lines:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rv2_two_tables_of_one_name_are_two() {
+    compare("rv2_same").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rv2_every_column_a_trigger_reads_is_asked_about() {
+    compare("rv2_triggers").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rv2_patterns_roles_and_built_in_functions() {
+    compare("rv2_more").await
+}
+
+/// A control plane whose users change while a statement about accounts is being stored.
+#[derive(Default)]
+struct Meanwhile {
+    records: Records,
+    engine: std::sync::OnceLock<Arc<Engine>>,
+    now: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl Directory for Meanwhile {
+    async fn managed(&self) -> Result<Vec<Managed>> {
+        self.records.managed().await
+    }
+
+    async fn put(&self, login: LoginRecord) -> Result<()> {
+        if self.now.swap(false, Ordering::AcqRel) {
+            self.records.managed.lock().unwrap().retain(|m| m.name != "bob");
+            self.engine.get().unwrap().users_changed();
+        }
+        self.records.put(login).await
+    }
+
+    async fn remove(&self, id: u64) -> Result<()> {
+        self.records.remove(id).await
+    }
+}
+
+/// A user of the API is deleted while another statement stores an account: the user is gone all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn rv2_a_user_deleted_during_a_grant_is_gone() {
+    let d = Arc::new(Meanwhile::default());
+    d.records.managed.lock().unwrap().extend([
+        Managed { name: "app".into(), read_only: false, created_ms: 5 }, Managed { name: "bob".into(), read_only: false, created_ms: 6 },
+    ]);
+    let s = Server::start_with(Some(d.clone())).await;
+    assert!(d.engine.set(s.engine.clone()).is_ok());
+    let mut app = log_in(&s.engine, "app", None).await.unwrap();
+    let mut bob = log_in(&s.engine, "bob", None).await.unwrap();
+    assert_eq!(code(&mut app, "CREATE USER alice").await, 0);
+    d.now.store(true, Ordering::Release);
+    assert_eq!(code(&mut app, "ALTER USER alice ACCOUNT LOCK").await, 0);
+    assert!(!d.now.load(Ordering::Acquire), "bob was deleted meanwhile");
+    assert_eq!(code(&mut bob, "SELECT 1").await, 1045, "a session of a user that is gone");
+    assert_eq!(log_in(&s.engine, "bob", None).await.err().map(|e| e.code), Some(1045));
+}
