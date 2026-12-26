@@ -401,4 +401,29 @@ mod tests {
         assert_eq!(here.find(Some(&host(0)), Some(&made[1].1)).await.err().unwrap().code, "unauthorized");
         assert_eq!(s.engine.open_now(), 0);
     }
+
+    /// Its idle time may be over between a request finding a database open and using it. The request is
+    /// slow here; the database waits for it, and sleeps right after.
+    #[tokio::test]
+    async fn a_database_waits_for_the_request_that_found_it_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("sqlite.db")), "sqlite_awake").unwrap();
+        let catalog = Catalog::open(db, crate::PRODUCT).unwrap();
+        let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
+        let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
+        let s = crate::Sqlite::new(catalog, store, worker, Duration::ZERO, "eu", Address::Shared("http://127.0.0.1:1".into())).unwrap();
+        let d = s.control.create(Settings { name: Some("a".into()), ..Default::default() }).await.unwrap();
+        let found = s.engine.db(&d.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // (An import uses it without a process.)
+        assert!(found.rewrite().await.is_ok(), "it was closed under the request");
+        drop(found);
+        let asleep = async {
+            while s.engine.open_now() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), asleep).await.expect("it sleeps once nobody has it");
+    }
 }
