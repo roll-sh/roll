@@ -1,17 +1,16 @@
 //! The databases in use on this node: mysql-server's connections and the console's queries, both on
 //! mysql-engine. A database is opened by its first use and let go a few seconds after its last.
 
-use crate::users::{self, Access, Users};
+use crate::users::{self, Users};
 use crate::{SCHEMA, console};
 use crate::sql::{Answer, Query};
 use budget::Who;
 use futures::future::BoxFuture;
 use kv_store::Store;
-use mysql_engine::{Options, Verifier, Work};
-use mysql_proto::auth::Secret;
+use mysql_engine::{Options, Work};
 use mysql_proto::response::Change;
 use mysql_server::engine::Interrupt;
-use mysql_server::{Account, Config, Connections, Field, Node, OpenError, Prepared, Results, Served, Settings, SqlError, Start};
+use mysql_server::{Config, Connections, Field, Known, Node, OpenError, Prepared, Results, Served, Settings, SqlError, Start};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -37,7 +36,7 @@ type Pays = Arc<OnceLock<Box<dyn Fn(&str) -> Payer + Send + Sync>>>;
 impl Engine {
     /// `work` is what all statements of the node sort and keep rows in; `cfg` says where clients connect and what they are told; `usage` counts what databases did.
     pub fn start(log: Arc<Log>, store: Arc<Store>, work: Arc<Work>, cfg: Config, catalog: Catalog, usage: Arc<Usage>, users: Users) -> Arc<Self> {
-        let stored = Stored { log: log.clone(), store: store.clone(), work: work.clone(), catalog, usage };
+        let stored = Stored { log: log.clone(), store: store.clone(), work: work.clone(), catalog, usage, users: users.clone() };
         let pays = Pays::default();
         Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays })
     }
@@ -48,20 +47,18 @@ impl Engine {
     }
 }
 
-/// Who may connect: the control plane's users.
+/// Who may connect: the control plane's users, and those made in SQL.
 struct Logins {
     users: Users,
     pays: Pays,
 }
 
 impl mysql_server::Catalog for Logins {
-    fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Account>>> {
+    fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
         Box::pin(async move {
-            // (Those made in SQL need mysql-server to choose by the client's address, and to say who it is.)
-            let (Some((_, records)), Some(access)) = (self.users.records(db, user)?, self.users.access_of(db, user)?) else { return Ok(None) };
-            let Some(Verifier::Is(sha2)) = records.iter().find(|r| r.host == "%" && !r.locked).map(|r| r.verifier) else { return Ok(None) };
+            let Some((_, logins)) = self.users.records(db, user)? else { return Ok(Known::default()) };
             let who = self.pays.get().map(|f| f(db)).map(|p| Who::new(&p.account, db).with_percent(p.percent));
-            Ok(Some(Account { secret: Secret { sha2, sha1: None }, read_only: access != Access::Full, who, max_connections: MAX_CONNECTIONS }))
+            Ok(Known { logins, who, max_connections: MAX_CONNECTIONS })
         })
     }
 }
@@ -73,6 +70,7 @@ pub struct Stored {
     work: Arc<Work>,
     catalog: Catalog,
     usage: Arc<Usage>,
+    users: Users,
 }
 
 impl mysql_server::Engine for Stored {
@@ -80,7 +78,8 @@ impl mysql_server::Engine for Stored {
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Open> {
         let tenant = self.catalog.live(id)?.tenant;
-        let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections).await?;
+        let directory = Arc::new(users::Logins { users: self.users.clone(), db: id.to_string() });
+        let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections, directory).await?;
         let (usage, of) = (self.usage.clone(), id.to_string());
         let changed: Arc<AtomicBool> = Arc::default();
         let told = changed.clone();

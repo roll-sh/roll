@@ -6,6 +6,9 @@
 #[allow(clippy::duplicate_mod)]
 mod support;
 
+#[path = "review.rs"]
+mod review;
+
 use super::account::{Account, LoginRecord, Managed, Verifier, Who, root};
 use crate::api::{Access, ClientOptions, Login};
 use crate::session::Session;
@@ -137,6 +140,10 @@ async fn play(name: &str, text: &str) -> Vec<(String, Vec<String>, Vec<String>)>
             }
         }
         let ours = answer(sessions.get_mut(&key).unwrap(), sql).await;
+        // A new password ends the connections of the old one, on purpose. Whoever it was connects again.
+        if let Some((user, _)) = sql.strip_prefix("alter user ").and_then(|s| s.split_once(" identified by ")) {
+            sessions.retain(|k, _| *k == key || k.split('/').next() != Some(user));
+        }
         out.push((format!("{name} {line}"), theirs, ours));
     }
     out
@@ -147,18 +154,21 @@ const HEADER: &str = "\
 # On purpose (docs/databases/mysql-users.md):
 # - a weak password is refused (1819), and what of a user's options isn't kept, by name (1235);
 # - what changes of an account is felt at once, by those who are connected too;
-# - who granted what isn't kept, and there are no proxy users.
+# - who granted what isn't kept, and there are no proxy users;
+# - mysql isn't among the databases that are shown, and there is no sys;
+# - a column that isn't one's own to read isn't compared in USING and NATURAL either: the server does;
+# - an account that was granted a role with SYSTEM_USER has it, whether the role is active or not.
 # Not there yet, so that this list gets shorter with them:
-# - stored programs, triggers and events, and grants on them;
-# - changes of rows through a view; mysql, performance_schema and sys among the databases that are shown;
-# - keys of the system's tables in DESCRIBE; EXPLAIN's note; the deprecation of PROCESSLIST.
+# - EXPLAIN's note; anonymous users; CHECKSUM TABLE and HELP; temporary tables made in functions.
 ";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn users_and_privileges_are_the_servers() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/access");
     let mut plays = vec![];
-    for name in ["grants", "users", "roles", "columns", "partial", "meta", "denied", "more"] {
+    for name in [
+        "grants", "users", "roles", "columns", "partial", "meta", "denied", "more", "names", "siblings", "temporary", "triggers", "functions", "hidden", "definers", "givers", "patterns",
+    ] {
         let text = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap();
         plays.push(tokio::spawn(async move { play(name, &text).await }));
     }

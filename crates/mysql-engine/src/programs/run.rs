@@ -3,10 +3,12 @@
 use super::conditions::{NO_DATA, class_of};
 use super::steps::{self, Condition, Place, Step, What};
 use super::{Cursor, Entry, Frame, Handling, Program, Scope, Variable, read};
+use crate::access::privilege::Privileges;
 use crate::api::{Column, Done, Sink};
 use crate::catalog::programs::Kind;
 use crate::catalog::{ParamMode, Routine};
 use crate::ddl;
+use crate::family::name_of;
 use crate::names::Mode;
 use crate::plan::{Output, StoredCall};
 use crate::session::Session;
@@ -111,7 +113,7 @@ impl Routine {
             let StatementKind::CreateRoutine(c) = read(&source, &self.made)?.kind else { return Err(broken()) };
             let names: Vec<String> = self.params.iter().map(|p| p.name.clone()).collect();
             let place = if self.returns.is_some() { Place::Function } else { Place::Procedure };
-            Ok(Program { steps: steps::compile(&c.body, place, &names)?, source })
+            Ok(Program { steps: steps::compile(&c.body, place, &names)?, source, row: vec![] })
         })
     }
 }
@@ -146,6 +148,9 @@ impl Session {
             let ty = p.ty.to_type()?;
             if p.mode != ParamMode::In {
                 let target = self.target(a).ok_or_else(|| Error::new(1414, format!("OUT or INOUT argument {} for routine {} is not a variable or NEW pseudo-variable in BEFORE trigger", at + 1, r.full_name())))?;
+                if let (Target::Local(Some(_), column), Some(row)) = (&target, self.programs.locals().and_then(|f| f.row.as_ref())) {
+                    self.rights.shared_column(&name_of(&row.table), &column.name, Privileges::UPDATE)?;
+                }
                 back.push((at, target));
             }
             let value = match p.mode {

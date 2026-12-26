@@ -1,7 +1,7 @@
 //! Window functions: the rows of each partition in the window's order, and a value for each.
 
 use super::sort::compare;
-use super::{Block, Cx, one_key};
+use super::{Block, Cx, one_key, stored};
 use crate::plan::{Edge, Order, Window, WindowFunction, WindowKind};
 use mysql_types::agg::{State, Window as Ranking};
 use mysql_types::{Error, Result, Row, Value, cast};
@@ -61,7 +61,12 @@ pub async fn run(windows: &[Window], mut rows: Vec<Row>, cx: &mut Cx<'_>, block:
             let len = asked[from..].iter().take_while(|a| a.partition == asked[from].partition).count();
             for (n, f) in w.functions.iter().enumerate() {
                 let values = partition(&asked[from..from + len], &w.order, n, f, cx)?;
-                for (a, v) in asked[from..from + len].iter_mut().zip(values) {
+                let ty = match &f.kind {
+                    WindowKind::Aggregate(a) => &a.func.as_ref().expect("a function").0.ty,
+                    WindowKind::Ranking(_, _, ty) => ty,
+                };
+                for (a, mut v) in asked[from..from + len].iter_mut().zip(values) {
+                    stored(&mut v, ty);
                     a.row[f.slot] = v;
                 }
             }

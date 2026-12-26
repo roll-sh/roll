@@ -59,7 +59,15 @@ impl Session {
 
     async fn dispatch(&mut self, s: &ast::Statement, text: &[u8], params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         self.renew_rights().await?;
-        self.rights.allow(&s.kind, self.database.as_deref())?;
+        let named = self.rights.allow(&s.kind, self.database.as_deref())?;
+        // A program's statements have theirs while the CALL has its own.
+        let around = std::mem::replace(&mut self.named, named);
+        let out = self.run_allowed(s, text, params, more, sink).await;
+        self.named = around;
+        out
+    }
+
+    async fn run_allowed(&mut self, s: &ast::Statement, text: &[u8], params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         if self.programs.nested.is_some() && programs::steps::commits(&s.kind) {
             return Err(programs::ends_transaction());
         }
@@ -74,9 +82,6 @@ impl Session {
             },
             S::Insert(_) | S::Update(_) | S::Delete(_) => {
                 self.may_write()?;
-                // What a transaction changes is counted after each statement: one that has too much already
-                // gets no more.
-                self.rest.set(self.rest.bytes() + ENTRY)?;
                 let done = apart(|| self.change(s, params, more)).await?;
                 sink.done(&done).await
             }
@@ -143,6 +148,7 @@ impl Session {
                 self.ok(more, sink).await
             }
             S::LockInstance | S::UnlockInstance => {
+                self.may_change()?;
                 self.lock_instance(matches!(s.kind, S::LockInstance)).await?;
                 self.ok(more, sink).await
             }
@@ -374,35 +380,36 @@ impl Session {
                 }
             };
             for n in missing {
-                if crate::catalog::programs::is_function(&n) {
-                    let found = self.load_routine(&n, ProgramKind::Function).await?;
-                    functions.insert(n, found);
+                if crate::catalog::programs::is_function(&n.name) {
+                    let found = self.load_routine(&n.name, ProgramKind::Function).await?;
+                    functions.insert(n.name, found);
                     continue;
                 }
                 let found = match what {
                     // (In a stored program a name may be a variable, not a column.)
-                    What::Query(q) if crate::info::is_system(&n.schema) && self.programs.locals().is_none() => Some(Arc::new(self.information(&n, Some((q, params))).await?)),
+                    What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(self.information(&n.name, Some((q, params))).await?)),
                     // What a view is doesn't depend on rows; and the rows of COLUMNS depend on every view.
-                    What::View(..) | What::Updatable(_) if crate::info::is_system(&n.schema) => Some(Arc::new(crate::info::shape(&n)?)),
-                    _ => self.load(&n, mode).await?,
+                    What::View(..) | What::Updatable(_) if crate::info::is_system(&n.name.schema) => Some(Arc::new(crate::info::shape(&n.name)?)),
+                    _ => self.load(&n.name, mode, n.shared).await?,
                 };
                 if let (Some(at), true) = (self.transaction.snapshot_at, found.is_some()) {
-                self.engine.catalog.seen_since(&n, at)?;
+                self.engine.catalog.seen_since(&n.name, at)?;
             }
             relations.insert(n, found);
             }
         }
     }
 
-    /// A relation, its name locked. 1049 when its database isn't there.
-    pub(crate) async fn load(&mut self, n: &Name, mode: Mode) -> Result<Option<Arc<Relation>>> {
+    /// A relation, its name locked. 1049 when its database isn't there. The session's temporary table
+    /// goes before another of its name, unless that one is meant (`shared`).
+    pub(crate) async fn load(&mut self, n: &Name, mode: Mode, shared: bool) -> Result<Option<Arc<Relation>>> {
         if crate::info::is_system(&n.schema) {
             return self.information(n, None).await.map(|r| Some(Arc::new(r)));
         }
         if n.schema.eq_ignore_ascii_case("sys") {
             return Err(Error::unsupported(format!("the table {}.{}", n.schema, n.name)));
         }
-        if let Some(t) = self.temporary.get(n) {
+        if let Some(t) = self.temporary.get(n).filter(|_| !shared) {
             return Ok(Some(t.clone()));
         }
         if self.locked.covers(n) {
@@ -761,6 +768,7 @@ impl Session {
         let checks = self.vars.on("foreign_key_checks");
         let changed: Vec<Name> = tables.iter().map(|t| name_of(t)).collect();
         let mut family = Family { checks, ..Family::default() };
+        let hides = |rights: &crate::access::rights::Rights, n: &Name| !rights.sees_table(n);
         // With each, whether its rows change: only then do its own children matter. A table met as a
         // parent first and as a child later is gone through again.
         let mut seen: std::collections::HashMap<Name, bool> = tables.iter().map(|t| (name_of(t), true)).collect();
@@ -771,15 +779,19 @@ impl Session {
                 continue;
             }
             // (A temporary table has no children: they are those of the table it hides.)
-            let children = if checks && changes && self.temporary.get(&me).is_none() { self.engine.catalog.children(&me).await?.to_vec() } else { vec![] };
+            let temporary = self.temporary.table(&me).is_some_and(|own| own.id == t.id);
+            let children = if checks && changes && !temporary { self.engine.catalog.children(&me).await?.to_vec() } else { vec![] };
             if checks {
                 for (n, changes) in children.iter().map(|n| (n.clone(), true)).chain(t.foreign_keys.iter().map(|f| (parent_of(f), false))) {
                     if seen.get(&n).is_some_and(|before| *before || !changes) {
                         continue;
                     }
                     seen.insert(n.clone(), changes);
+                    if hides(&self.rights, &n) {
+                        family.hidden.insert(n.clone());
+                    }
                     let mode = if changes { Mode::Write } else { Mode::Use };
-                    if let Some(Relation::Table(other)) = self.load(&n, mode).await?.as_deref() {
+                    if let Some(Relation::Table(other)) = self.load(&n, mode, true).await?.as_deref() {
                         next.push((other.clone(), changes));
                     }
                 }
@@ -918,6 +930,7 @@ impl Session {
                         Some(value::text(&v, &ty, &mysql_types::Zone::utc()).map_or(String::new(), |b| String::from_utf8_lossy(&b).into_owned()))
                     }
                 };
+                self.may_change()?;
                 Box::pin(self.set_account_setting(&name.name, given.as_deref())).await
             }
             SetItem::Variable { scope, base: None, name, value } => {
@@ -1108,6 +1121,7 @@ impl What<'_> {
             What::Updatable(v) => Meant::Updatable(b.updatable(v)?),
             What::Alone(e) => Meant::Alone(b.alone(e)?),
             What::View(q, naming) => {
+                b.shared = naming == Naming::Free;
                 b.naming = naming;
                 b.resolved = Some(Resolved::default());
                 let columns = b.query(q)?.columns;

@@ -243,6 +243,8 @@ async fn users_made_in_sql_are_the_same_records() {
 
     n.ok("POST", &users, json!({ "name": "report" })).await;
     let b = n.ok("POST", &format!("/v1/mysql/databases/{id}/branches"), json!({})).await;
+    // (What the real engine is told: `a_user_made_in_sql_logs_in_until_its_password_changes`.)
+    n.mysql.users.inherit(id, b["id"].as_str().unwrap()).unwrap();
     let branch = Logins { users: n.mysql.users.clone(), db: b["id"].as_str().unwrap().into() };
     let mut known: Vec<String> = branch.managed().await.unwrap().into_iter().map(|m| m.name).collect();
     known.sort();

@@ -28,6 +28,10 @@ pub enum Error {
     /// rolled back.
     #[error("the changes of open transactions are too large: more than {0} bytes")]
     TooLarge(u64),
+    /// 1041: the database's part of the node's memory is used up ([`crate::Db::counts_in`]). The statement
+    /// is to be rolled back; the transaction can go on.
+    #[error("Out of memory: {0}")]
+    NoMemory(budget::Full),
     /// All databases' open transactions together changed more than the node keeps. This one is to be
     /// rolled back, and may go through later.
     #[error("this server has no room for a large transaction at the moment")]

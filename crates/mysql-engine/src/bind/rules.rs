@@ -37,13 +37,16 @@ impl Binder<'_> {
             self.add_table(table, table.name.clone(), Some(table.schema.clone()))?;
             for (at, c) in table.columns.iter().enumerate() {
                 if let Some(DefaultValue::Expr(text)) = &c.default {
+                    self.refuses = Some((3770, format!("Default value expression of column '{}' contains a disallowed function", c.name)));
                     out.defaults.push((at, self.kept(text, "default value expression")?));
                 }
                 if let Some(g) = &c.generated {
+                    self.refuses = Some((3763, format!("Expression of generated column '{}' contains a disallowed function", c.name)));
                     out.generated.push((at, self.kept(&g.expr, "generated column function")?));
                 }
             }
-            for c in table.checks.iter().filter(|c| c.enforced) {
+            for c in &table.checks {
+                self.refuses = Some((3814, format!("An expression of a check constraint '{}' contains disallowed function", c.name)));
                 let e = self.kept(&c.expr, CHECK).map_err(|e| match e {
                     Fail::Error(e) if e.code == 1054 => {
                         let column = e.message.split('\'').nth(1).unwrap_or_default().to_string();
@@ -51,10 +54,13 @@ impl Binder<'_> {
                     }
                     e => e,
                 })?;
-                out.checks.push((c.name.clone(), e));
+                if c.enforced {
+                    out.checks.push((c.name.clone(), e));
+                }
             }
             Ok(())
         })();
+        self.refuses = None;
         let b = self.blocks.pop().unwrap();
         bound?;
         if !b.subqueries.is_empty() {

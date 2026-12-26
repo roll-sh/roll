@@ -10,3 +10,6 @@ publish.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

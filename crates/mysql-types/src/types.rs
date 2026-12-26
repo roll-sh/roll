@@ -68,6 +68,8 @@ pub struct Type {
     pub members: Option<Arc<[Arc<[u8]>]>>,
     /// An `x'…'` or `b'…'` literal (a VARBINARY): its bytes are a number where one is wanted.
     pub literal_bits: bool,
+    /// The text of a date or a time, NULLIF's: a number is made of its digits, `10:20:30` is 102030.
+    pub dated: bool,
 }
 
 impl Type {
@@ -93,7 +95,7 @@ impl Type {
             Kind::Null | Kind::VarChar | Kind::Enum | Kind::Set => (0, 0),
         };
         // A YEAR column is filled up to four digits; one that was computed isn't.
-        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false }
+        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false, dated: false }
     }
 
     pub fn int(kind: Kind, unsigned: bool) -> Type {
@@ -162,6 +164,16 @@ impl Type {
 
     pub fn is_numeric(&self) -> bool {
         self.is_integer() || self.is_real() || self.kind == Kind::Decimal
+    }
+
+    /// Of a value that was chosen or computed: the year 0 is `0`, and `0000` only as a column has it.
+    pub fn computed(self) -> Type {
+        Type { zerofill: self.zerofill && self.kind != Kind::Year, ..self }
+    }
+
+    /// A BIT that COALESCE, GREATEST or a window hands on is the number, no longer its bytes.
+    pub fn counted(self) -> Type {
+        if self.kind == Kind::Bit { Type { length: self.length, ..Type::int(Kind::Int, true) } } else { self.computed() }
     }
 
     pub fn is_temporal(&self) -> bool {
