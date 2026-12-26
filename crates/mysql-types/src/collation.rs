@@ -844,10 +844,14 @@ mod tests {
                 let n = 1 + d.below(25);
                 text(&mut d, c, n)
             };
+            // (An empty one is everywhere.)
+            if needle.is_empty() {
+                continue;
+            }
             let from = c.charset().offset(&hay, d.below(5));
             let mut start = from;
             let mut wanted = None;
-            while !needle.is_empty() && start + needle.len() <= hay.len() {
+            while start + needle.len() <= hay.len() {
                 if c.eq(&hay[start..start + needle.len()], &needle) {
                     wanted = Some((start, start + needle.len()));
                     break;
@@ -858,10 +862,8 @@ mod tests {
             let work = &mut Work::default();
             assert_eq!(c.find(&hay, &needle, from, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}");
             // Both ways, and one after the other.
-            if !needle.is_empty() {
-                assert_eq!(c.search(&hay, &needle, from, 0, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}, impatient");
-                assert_eq!(c.search_by_sums(&hay, &needle, from, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}, by sums");
-            }
+            assert_eq!(c.search(&hay, &needle, from, 0, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}, impatient");
+            assert_eq!(c.search_by_sums(&hay, &needle, from, work).unwrap(), wanted, "{c:?} {hay:?} {needle:?} from {from}, by sums");
         }
         assert!((1000..5000).contains(&found), "{found} were there");
     }

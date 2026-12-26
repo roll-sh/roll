@@ -32,6 +32,7 @@ mod json;
 mod kept;
 mod load;
 mod names;
+mod online;
 mod partitions;
 mod processes;
 mod plan;

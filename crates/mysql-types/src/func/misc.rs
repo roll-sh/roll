@@ -4,7 +4,7 @@ use super::string::{ascii, bytes, from_hex, hex_text, int, made, small_int, stri
 use super::{Call, Def, Volatility, def};
 use crate::cast;
 use crate::collation::Collation;
-use crate::compare::{Comparator, unify};
+use crate::compare::{Coercibility, Comparator, unify};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::types::{Kind, NOT_FIXED, Type};
@@ -41,7 +41,7 @@ pub(super) static DEFS: &[Def] = &[
     def("compress", 1, 1, |c, _| { let n = cast::text_width(c.arg(0)).saturating_mul(4).saturating_add(120); string(c, n, Collation::BINARY) }, compress),
     def("uncompress", 1, 1, |c, _| string(c, super::string::LONGEST, Collation::BINARY), uncompress),
     def("uncompressed_length", 1, 1, small_int::<10>, |c, a, e| { let b = bytes(c, a, 0, e)?; Ok(Value::Int(b.first_chunk::<4>().filter(|_| b.len() > 4).map_or(0, |n| (u32::from_le_bytes(*n) & 0x3fff_ffff) as i64))) }),
-    def("uuid", 0, 0, |c, _| system(c, 36), |_, _, _| Ok(Value::str(&uuid_text(&uuid_v1())))).vol(Volatility::Volatile),
+    def("uuid", 0, 0, |c, _| { system(c, 36)?; c.coercibility = Coercibility::Literal; c.nullable = true; Ok(()) }, |_, _, _| Ok(Value::str(&uuid_text(&uuid_v1())))).vol(Volatility::Volatile),
     def("uuid_short", 0, 0, |c, _| { c.ty = Type::int(Kind::BigInt, true); c.nullable = false; Ok(()) }, |_, _, _| Ok(Value::UInt(uuid_short()))).vol(Volatility::Volatile),
     def("is_uuid", 1, 1, small_int::<1>, |c, a, e| Ok(Value::bool(parse_uuid(&bytes(c, a, 0, e)?).is_some()))),
     def("uuid_to_bin", 1, 2, |c, _| string(c, 16, Collation::BINARY), uuid_to_bin),

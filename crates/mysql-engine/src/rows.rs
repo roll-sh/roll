@@ -25,6 +25,8 @@ pub struct Rows {
     /// By column id, the dropped ones too: how a stored row is laid out.
     stored: Vec<Type>,
     pub indexes: Vec<Entries>,
+    /// Where a writer notes the rows it changes, for an ALTER TABLE at work, and its connection.
+    pub noted: Option<(Arc<crate::online::Notes>, u32)>,
 }
 
 /// One index's entries.
@@ -55,7 +57,14 @@ impl Rows {
             stored[*id as usize] = t.to_type()?;
         }
         let indexes = table.indexes.iter().map(|i| Entries::new(&table, i, &types)).collect::<Result<_>>()?;
-        Ok(Rows { table, types, stored, indexes })
+        Ok(Rows { table, types, stored, indexes, noted: None })
+    }
+
+    /// The row with this clustered key is about to change.
+    pub fn note(&self, key: &[u8]) {
+        if let Some((notes, connection)) = &self.noted {
+            notes.add(*connection, key);
+        }
     }
 
     /// The row as the clustered index stores it.

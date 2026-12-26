@@ -192,6 +192,9 @@ pub fn encode_key(v: &Value, part: &KeyPart, out: &mut Vec<u8>) -> Result<()> {
         out.push(1);
         match v {
             Value::Null => {}
+            // Cut to its width it would be another number's key.
+            Value::Int(n) if n << (64 - 8 * int_width(t)) >> (64 - 8 * int_width(t)) != *n => return Err(no_key(n)),
+            Value::UInt(n) if int_width(t) < 8 && n >> (8 * int_width(t)) != 0 => return Err(no_key(n)),
             Value::Int(n) => {
                 let w = int_width(t);
                 out.extend_from_slice(&((*n as u64) ^ 1 << (w * 8 - 1)).to_be_bytes()[8 - w..]);
@@ -229,6 +232,10 @@ pub fn encode_key(v: &Value, part: &KeyPart, out: &mut Vec<u8>) -> Result<()> {
         out[from..].iter_mut().for_each(|b| *b = !*b);
     }
     Ok(())
+}
+
+fn no_key(n: impl std::fmt::Display) -> Error {
+    Error::new(1264, format!("Out of range value for a key: {n}"))
 }
 
 fn int_width(t: &Type) -> usize {
