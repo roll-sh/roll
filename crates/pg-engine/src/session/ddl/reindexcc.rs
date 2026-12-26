@@ -194,6 +194,7 @@ impl Ddl<'_, '_> {
                 self.cat.colstats.insert(copy, s);
             }
             self.cat.bpchar_legacy_keys.remove(&old);
+            self.cat.unbuilt_indexes.remove(&old);
         }
         self.cat.put_storage(t);
         if toast_rel != 0

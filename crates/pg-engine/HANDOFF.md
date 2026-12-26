@@ -49365,3 +49365,11 @@ Open: composites with a made default btree operator class compare by record_cmp,
 partitions and stored expression texts (views, defaults, predicates) don't follow a RENAME VALUE; hash_record and friends hash under no
 collation; CHECKs and stored generated columns over nested values keep what they computed; REINDEX doesn't check an
 exclusion constraint's rows again (18.6 does); `--downgrade-catalog` leaves format 5 indexes, which an older build misreads; generator: ~/.cache/a370/gen.py, shards.sh.
+
+**A unique index an upgrade can't make valid lets no duplicate in unseen** (a370-1c, 2026-12-26). The upgrade of the index keys left such
+an index INVALID and not kept up, so duplicates went in. Two states now, each with a warning in the server's log that says what to do:
+rows equal under the new keys (jsonb 1 and 1.0): built with them (`ddl::building_unchecked`), INVALID but ready, so writers check against it,
+18.6's state before the validation of a concurrent build; its expression fails or no longer binds: no entries, so its error is kept in
+`Catalog::unbuilt_indexes` and rows it would have to check (an insert, an update of a column it reads) are refused with 55000 by
+`dml::refuse_unbuilt`, which every write path passes. REINDEX or DROP INDEX ends it. An index a failed concurrent build left is not
+concerned. pg_dump leaves INVALID indexes out, with the constraint, as 18.6's does. `tools/damaged-tables.sql` lists them.

@@ -2083,6 +2083,12 @@ pub struct Catalog {
     /// and still kept up on those keys, until a REINDEX of it (on the new keys) succeeds.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub bpchar_legacy_keys: std::collections::BTreeSet<u32>,
+    /// Unique and exclusion indexes an index key upgrade could not build again (its expression
+    /// fails for a row, or no longer binds), each with the error: INVALID, without entries.
+    /// Rows that need one are refused (`dml::refuse_unbuilt`) until a REINDEX of it succeeds or
+    /// it is dropped.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unbuilt_indexes: BTreeMap<u32, String>,
     /// Partitioned tables whose bounds and rows are in the order builds before index key format
     /// 5 gave their key (an enum's by its labels' text, a composite's by its fields' bytes) and
     /// not in the key type's own: the upgrade found bounds that contradict it or rows in another
@@ -4762,6 +4768,7 @@ impl Catalog {
         for i in &t.indexes {
             self.relstats.remove(i);
             self.colstats.remove(i);
+            self.unbuilt_indexes.remove(i);
             if let Some(idx) = self.indexes.remove(i) {
                 self.remove_name(t.schema, &idx.name);
             }

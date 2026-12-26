@@ -6984,6 +6984,7 @@ impl Ddl<'_, '_> {
             }
             t.indexes.retain(|i| i != oid);
             if let Some(ix) = self.cat.indexes.remove(oid) {
+                self.cat.unbuilt_indexes.remove(oid);
                 self.cat.remove_name(t.schema, &ix.name);
                 self.delete_index_entries(&old, &ix)?;
             }
@@ -7571,6 +7572,7 @@ impl Ddl<'_, '_> {
             | ConstraintKind::Unique { index }
             | ConstraintKind::Exclusion { index, .. } => {
                 if let Some(ix) = self.cat.indexes.remove(&index) {
+                    self.cat.unbuilt_indexes.remove(&index);
                     let old = t.clone();
                     self.cat.remove_name(t.schema, &ix.name);
                     t.indexes.retain(|i| *i != ix.oid);
@@ -9967,6 +9969,9 @@ impl Ddl<'_, '_> {
     pub(super) fn renumber_index(&mut self, tb: &mut Table, ix: u32) -> Option<u32> {
         let old = self.cat.indexes.remove(&ix)?;
         let new = self.cat.alloc_oid();
+        if let Some(why) = self.cat.unbuilt_indexes.remove(&ix) {
+            self.cat.unbuilt_indexes.insert(new, why);
+        }
         for i in tb.indexes.iter_mut().chain(tb.pkey_index.iter_mut()) {
             if *i == ix {
                 *i = new;
@@ -10603,6 +10608,14 @@ impl Ddl<'_, '_> {
                     // binds the index from the transaction's catalog. A failed build rolls it back.)
                     if self.cat.bpchar_legacy_keys.remove(&ix.oid) {
                         self.save()?;
+                    }
+                    self.cat.unbuilt_indexes.remove(&ix.oid);
+                    // (The upgrade's, of a unique index over duplicates: `building_unchecked`.)
+                    if super::BUILD_UNCHECKED.with(std::cell::Cell::get) {
+                        self.delete_index_storage(&t, &ix)?;
+                        self.build_index(&t, &Index { unique: false, ..ix.clone() })?;
+                        self.cat.put_index(Index { valid: false, not_ready: false, ..ix });
+                        continue;
                     }
                     // (`build_index` lays its size model out afresh and takes its statistics,
                     // as index_build's index_update_stats.)

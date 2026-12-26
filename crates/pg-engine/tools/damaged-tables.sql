@@ -7,6 +7,8 @@
 --   not null?  a NOT NULL constraint named after one column stands on another: it may be damage, or the
 --              column was renamed and its old name given to a new one.
 --   partition  a partition without an index its parent has.
+--   invalid    an index no query reads: an upgrade of the index keys or a CREATE INDEX CONCURRENTLY could
+--              not finish it. REINDEX says why, and makes it valid once that is mended.
 --   values     a column holds values that aren't of its type: it was moved to the end, and the columns
 --              after it one to the left. (A column of any text type takes any value, so it is its
 --              neighbours that show it.)
@@ -42,7 +44,14 @@ FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid AND c.relkind = 'p' JOIN p
   JOIN pg_class part ON part.oid = h.inhrelid AND part.relkind <> 'f'
 WHERE i.indisvalid AND NOT h.inhdetachpending
   AND NOT EXISTS (SELECT FROM pg_index x JOIN pg_inherits p ON p.inhrelid = x.indexrelid
-                  WHERE x.indrelid = h.inhrelid AND p.inhparent = i.indexrelid);
+                  WHERE x.indrelid = h.inhrelid AND p.inhparent = i.indexrelid)
+UNION ALL
+SELECT 'invalid', indrelid::regclass, NULL, 'index ' || indexrelid::regclass || CASE
+         WHEN indisunique AND indisready THEN ', unique: rows hold duplicates, new ones are refused'
+         WHEN indisunique THEN ', unique: it has no entries to find duplicates by'
+         ELSE '' END
+FROM pg_index JOIN pg_class ON oid = indexrelid
+WHERE NOT indisvalid AND relkind = 'i' AND oid >= 16384;
 
 DO $$
 DECLARE c record; n bigint;

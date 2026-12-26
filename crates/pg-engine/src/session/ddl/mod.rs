@@ -105,6 +105,16 @@ thread_local! {
     /// While a client's utility statement runs on this thread: whether it is inside a
     /// transaction block. None: not at top level (inside a function).
     static TOP_LEVEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Whether a REINDEX on this thread is `building_unchecked`.
+    static BUILD_UNCHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, whose REINDEX of a unique index builds it with the duplicates its rows hold and leaves
+/// it INVALID but ready: no query reads it, but writers keep it up and new rows are checked
+/// against it (as a CREATE UNIQUE INDEX CONCURRENTLY has it before its validation).
+pub(crate) fn building_unchecked<T>(f: impl FnOnce() -> T) -> T {
+    let _g = crate::scoped::set(&BUILD_UNCHECKED, true, "ddl::BUILD_UNCHECKED");
+    f()
 }
 
 /// Run `f` as a client's top-level utility statement, `in_block` or not.
@@ -124,6 +134,9 @@ pub(crate) fn unsettled(out: &mut Vec<&'static str>) {
     extension::unsettled(out);
     if TOP_LEVEL.get().is_some() {
         out.push("ddl::TOP_LEVEL");
+    }
+    if BUILD_UNCHECKED.get() {
+        out.push("ddl::BUILD_UNCHECKED");
     }
 }
 
