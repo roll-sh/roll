@@ -253,3 +253,31 @@ async fn an_update_that_fails_changes_nothing() {
     put(heads[0]).await;
     assert_eq!((found("calm").await, found("needle").await), (60, 0));
 }
+
+/// A first build reads several files at once: with 25 ms a read, 400 files take far less than one
+/// after the other would.
+#[tokio::test]
+async fn a_first_build_reads_files_together() {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    const READ: std::time::Duration = std::time::Duration::from_millis(25);
+    let (dir, bucket) = (tempfile::tempdir().unwrap(), std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let open = |objects| {
+        let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+        App { router: code_control::api::router(code.clone()), code, dir: tempfile::tempdir().unwrap() }
+    };
+    {
+        let a = open(pg_storage::Objects::over(bucket.clone(), "memory"));
+        a.repo("acme", "many").await;
+        let files: Map<String, Value> = (0..400).map(|i| (format!("src/file_{i}.txt"), json!({ "content": format!("file {i}\n") }))).collect();
+        a.ok("POST", "/v1/code/repos/acme/many/land", Some(json!({ "message": "files", "files": files }))).await;
+    }
+    // Another server, which has read nothing yet.
+    let slow = ThrottledStore::new(bucket.clone(), ThrottleConfig { wait_get_per_call: READ, ..Default::default() });
+    let a = open(pg_storage::Objects::over(std::sync::Arc::new(slow), "slow"));
+    let r = a.code.find_repo("acme", "many").unwrap();
+    let t = Instant::now();
+    a.code.index_repo(&r).await.unwrap();
+    println!("400 files at {READ:?} a read: {:?}", t.elapsed());
+    assert!(t.elapsed() < READ * 200, "{:?}", t.elapsed());
+    assert_eq!(a.code.ai.index.as_ref().unwrap().repo(&r.id).unwrap().stats().unwrap().files, 400);
+}

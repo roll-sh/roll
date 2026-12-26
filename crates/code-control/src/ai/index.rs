@@ -6,6 +6,7 @@
 
 use crate::model::RepoRow;
 use crate::{Code, Error, Result, cs_id};
+use anyhow::Context as _;
 use async_trait::async_trait;
 use code_index::{CatchUp, Look, Posting, Query, RepoIndex, Update};
 use code_store::{ChangesetId, FileStatus, Oid, Store};
@@ -17,6 +18,9 @@ use std::time::Duration;
 /// Files an index is given in one step at most, and their bytes together.
 const BATCH: usize = 25;
 const BATCH_BYTES: usize = 512 << 10;
+/// Files a first build reads from object storage together at most, and their bytes together.
+const READS: usize = 16;
+const READ_BYTES: u64 = 4 << 20;
 /// Trigrams (16 bytes each) a first build keeps before it writes them, and per transaction.
 const POSTINGS: usize = 2_000_000;
 const POST: usize = 20_000;
@@ -177,6 +181,11 @@ async fn off_the_runtime<T: Send + 'static>(work: impl Future<Output = T> + Send
     Ok(rx.await?)
 }
 
+/// Runs `work` in a task of its own: if it panics, it has failed, and whoever waits goes on.
+async fn caught(work: impl Future<Output = anyhow::Result<()>> + Send + 'static) -> anyhow::Result<()> {
+    tokio::spawn(work).await?
+}
+
 /// Whether an index's work under way worked, once it's done.
 pub(crate) type Done = tokio::sync::watch::Receiver<Option<bool>>;
 
@@ -269,33 +278,57 @@ impl Code {
                 }
                 out.finish(target).await?;
             }
-            None => {
-                let _first = self.ai.first_builds.acquire().await?;
-                let (store, repo, i) = (self.store.clone(), r.id.clone(), idx.clone());
-                let files = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, Oid, u64)>> {
-                    i.clear()?;
-                    let mut out = Vec::new();
-                    crate::reads::walk(&store, &repo, &head, MAX_BUILD_FILES * 2, |e| {
-                        if e.kind == code_store::EntryKind::File && out.len() < MAX_BUILD_FILES && e.size.unwrap_or(0) <= code_index::MAX_FILE_BYTES as u64 {
-                            out.push((e.path.clone(), e.oid, e.size.unwrap_or(0)));
-                        }
-                    })?;
-                    Ok(out)
-                })
-                .await??;
-                let mut out = Writer::new(idx, true);
-                for (path, oid, size) in files {
-                    // It moved to another node, which builds its own.
-                    if !self.owns_repo(&r.id) {
-                        return Ok(());
-                    }
-                    let content = self.store.read_blob(&r.id, &oid, size).await?.to_vec();
-                    out.add(path, Some(content)).await?;
-                }
-                out.finish(target).await?;
-            }
+            None => self.first_index(r, idx, head).await?,
         }
         Ok(())
+    }
+
+    /// A repo's first index, from every file at `head`. How it goes is in the log: it takes a while,
+    /// and searches wait for it. (One that fails is logged by who asked for it.)
+    async fn first_index(&self, r: &RepoRow, idx: Arc<RepoIndex>, head: ChangesetId) -> anyhow::Result<()> {
+        let _first = self.ai.first_builds.acquire().await?;
+        let started = std::time::Instant::now();
+        let (store, repo, i) = (self.store.clone(), r.id.clone(), idx.clone());
+        let files = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, Oid, u64)>> {
+            i.clear()?;
+            let mut out = Vec::new();
+            crate::reads::walk(&store, &repo, &head, MAX_BUILD_FILES * 2, |e| {
+                if e.kind == code_store::EntryKind::File && out.len() < MAX_BUILD_FILES && e.size.unwrap_or(0) <= code_index::MAX_FILE_BYTES as u64 {
+                    out.push((e.path.clone(), e.oid, e.size.unwrap_or(0)));
+                }
+            })?;
+            Ok(out)
+        })
+        .await??;
+        let (repo, all) = (r.full_name(), files.len());
+        tracing::info!(%repo, files = all, mb = files.iter().map(|f| f.2).sum::<u64>() >> 20, "building a codebase index");
+        let (mut out, mut done) = (Writer::new(idx, true), 0);
+        let mut files = files.into_iter().peekable();
+        while files.peek().is_some() {
+            // It moved to another node, which builds its own.
+            if !self.owns_repo(&r.id) {
+                tracing::info!(%repo, done, files = all, seconds = started.elapsed().as_secs(), "a codebase index's build stopped: the repository moved");
+                return Ok(());
+            }
+            // The next few are read together, to their end before any is written: a read that waits
+            // for the writing could run out of its own time.
+            let (mut reads, mut bytes) = (Vec::with_capacity(READS), 0);
+            while let Some((path, oid, size)) = files.next_if(|f| reads.is_empty() || (reads.len() < READS && bytes + f.2 <= READ_BYTES)) {
+                bytes += size;
+                reads.push(self.read_for_index(&r.id, path, oid, size));
+            }
+            for (path, content) in futures::future::try_join_all(reads).await.with_context(|| format!("after {done} of {all} files"))? {
+                out.add(path, Some(content)).await.with_context(|| format!("after {done} of {all} files"))?;
+                done += 1;
+            }
+        }
+        out.finish(cs_id(&head)).await.with_context(|| format!("after all {all} files"))?;
+        tracing::info!(%repo, files = all, seconds = started.elapsed().as_secs(), "built a codebase index");
+        Ok(())
+    }
+
+    async fn read_for_index(&self, repo: &str, path: String, oid: Oid, size: u64) -> anyhow::Result<(String, Vec<u8>)> {
+        Ok((path, self.store.read_blob(repo, &oid, size).await?.to_vec()))
     }
 
     /// Is the repo's index usable now, at its default head? If not, it's brought there in the
@@ -341,7 +374,9 @@ impl Code {
         building.insert(r.id.clone(), rx.clone());
         let r = r.clone();
         tokio::spawn(async move {
-            let done = me.index_repo(&r).await;
+            let started = std::time::Instant::now();
+            let (code, repo) = (me.clone(), r.clone());
+            let done = caught(async move { code.index_repo(&repo).await }).await;
             let worked = done.is_ok();
             match done {
                 Ok(()) => drop(me.ai.build_failed.lock().remove(&r.id)),
@@ -350,7 +385,7 @@ impl Code {
                     let times = failed.get(&r.id).map_or(0, |f| f.0);
                     let wait = (RETRY * (1 << times.min(6))).min(RETRY_MAX);
                     failed.insert(r.id.clone(), (times + 1, std::time::Instant::now() + wait));
-                    tracing::warn!(repo = %r.full_name(), error = %e, wait = ?wait, "building the codebase index");
+                    tracing::warn!(repo = %r.full_name(), error = format!("{e:#}"), seconds = started.elapsed().as_secs(), wait = ?wait, "building the codebase index");
                 }
             }
             me.ai.building.lock().remove(&r.id);
@@ -508,4 +543,13 @@ fn query(q: &str, regex: bool, case_sensitive: bool, limit: usize, context: usiz
 
 fn search_error(e: anyhow::Error) -> Error {
     if ["bad regex", "bad after"].iter().any(|b| e.to_string().starts_with(b)) { Error::Invalid(e.to_string()) } else { Error::Internal(e) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn work_that_panics_has_failed() {
+        assert!(super::caught(async { panic!("on purpose") }).await.is_err());
+        assert!(super::caught(async { Ok(()) }).await.is_ok());
+    }
 }
