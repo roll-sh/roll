@@ -284,6 +284,17 @@ async fn pings_dont_keep_a_database_loaded() {
     assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (0, 1), "after 1.5 s of nothing but pings (sleep_after is 60 ms)");
 }
 
+/// A new password ends what the old one opened, also where nobody closed it.
+#[tokio::test]
+async fn a_session_that_slept_through_a_new_password_doesnt_wake() {
+    let s = server(quick(), None).await;
+    let mut c = Client::connect(s.addr, "app.my-1").await;
+    asleep(&s).await;
+    *s.users.password.lock() = Some("another".into());
+    assert_eq!(c.query("get").await.unwrap_err().0, 1045);
+    assert_eq!(c.recv().await, None);
+}
+
 /// The database is here until `lost`; whoever holds it doesn't notice.
 struct Until(Arc<AtomicBool>);
 

@@ -441,8 +441,8 @@ impl<E: Engine> Conn<E> {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
             SqlError::new(1105, "HY000", "The database's users couldn't be read just now: try again")
         })?;
-        let new = matches!(self.life, Life::New { .. });
-        let Some(account) = account.filter(|a| !new || a.secret.stamp() == self.stamp) else {
+        // (And with another password: `Node::disconnect` closes only what is on its own node.)
+        let Some(account) = account.filter(|a| a.secret.stamp() == self.stamp) else {
             return Err(Stop::Close(Some(denied(&self.user, self.peer, true))));
         };
         (self.read_only, self.max_connections) = (account.read_only, account.max_connections);
