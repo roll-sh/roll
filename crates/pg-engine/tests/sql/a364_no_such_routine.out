@@ -1,0 +1,48 @@
+> ALTER ROUTINE nosuch RENAME TO b
+ERROR 42883: could not find a function named "nosuch"
+
+> ALTER ROUTINE nosuch(int) RENAME TO b
+ERROR 42883: function nosuch(integer) does not exist
+
+> ALTER PROCEDURE nosuch RENAME TO b
+ERROR 42883: could not find a procedure named "nosuch"
+
+> ALTER PROCEDURE nosuch(int) OWNER TO postgres
+ERROR 42883: procedure nosuch(integer) does not exist
+
+> ALTER ROUTINE nosuch(int) SET SCHEMA public
+ERROR 42883: function nosuch(integer) does not exist
+
+> ALTER FUNCTION nosuch OWNER TO postgres
+ERROR 42883: could not find a function named "nosuch"
+
+> ALTER AGGREGATE nosuch(*) OWNER TO postgres
+ERROR 42883: aggregate nosuch(*) does not exist
+
+> ALTER AGGREGATE nosuch(int) SET SCHEMA public
+ERROR 42883: aggregate nosuch(integer) does not exist
+
+> GRANT EXECUTE ON FUNCTION nosuch TO postgres
+ERROR 42883: could not find a function named "nosuch"
+
+> GRANT EXECUTE ON ROUTINE nosuch(int) TO postgres
+ERROR 42883: function nosuch(integer) does not exist
+
+> GRANT EXECUTE ON PROCEDURE nosuch TO postgres
+ERROR 42883: could not find a procedure named "nosuch"
+
+> GRANT EXECUTE ON PROCEDURE nosuch(int) TO postgres
+ERROR 42883: procedure nosuch(integer) does not exist
+
+> DROP ROUTINE nosuch(int)
+ERROR 42883: function nosuch(integer) does not exist
+
+> COMMENT ON ROUTINE nosuch(int) IS 'x'
+ERROR 42883: function nosuch(integer) does not exist
+
+> ALTER ROUTINE nosuch(int) COST 5
+ERROR 42883: function nosuch(integer) does not exist
+
+> DROP ROUTINE nosuch
+ERROR 42883: could not find a function named "nosuch"
+

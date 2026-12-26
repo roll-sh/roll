@@ -123,7 +123,7 @@ fn def_string(d: &pb::DefElem) -> Option<String> {
 
 impl Ddl<'_, '_> {
     /// The oid of installed extension `name`.
-    fn extension_oid(&self, name: &str) -> Option<u32> {
+    pub(super) fn extension_oid(&self, name: &str) -> Option<u32> {
         if name == "plpgsql" {
             return Some(PLPGSQL_EXT);
         }

@@ -757,6 +757,7 @@ impl Ddl<'_, '_> {
                 .detail(deps.join("\n")));
             }
             self.cat.roles.remove(&role.oid);
+            self.cat.drop_comments(role.oid);
             self.cat
                 .members
                 .retain(|m| m.role != role.oid && m.member != role.oid);
@@ -1679,11 +1680,6 @@ impl Ddl<'_, '_> {
                     O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine,
                     Some(NodeEnum::ObjectWithArgs(owa)),
                 ) => {
-                    let word = match objtype {
-                        O::ObjectProcedure => "procedure",
-                        O::ObjectRoutine => "routine",
-                        _ => "function",
-                    };
                     match self.find_function(owa)? {
                         Some(f) => {
                             if objtype == O::ObjectProcedure && !f.procedure {
@@ -1707,12 +1703,7 @@ impl Ddl<'_, '_> {
                                 Some(d) => Some((d.oid, d.name.to_string())),
                                 None => self.builtin_proc(owa)?,
                             };
-                            let (oid, name) = def.ok_or_else(|| {
-                                Error::new(
-                                    code::UNDEFINED_FUNCTION,
-                                    format!("{word} {} does not exist", self.function_sig(owa)),
-                                )
-                            })?;
+                            let (oid, name) = def.ok_or_else(|| self.no_routine(owa, objtype))?;
                             out.push(Target {
                                 kind: ObjKind::Function,
                                 oid,
@@ -2698,10 +2689,7 @@ impl Ddl<'_, '_> {
             None => self.builtin_proc(owa)?,
         };
         let Some((oid, name)) = def else {
-            return Err(Error::new(
-                code::UNDEFINED_FUNCTION,
-                format!("{} {} does not exist", super::object_type_word(kind).to_lowercase(), self.function_sig(owa)),
-            ));
+            return Err(self.no_routine(owa, kind));
         };
         let old = self.cat.builtin_proc_owners.get(&oid).copied().unwrap_or(BOOTSTRAP_SUPERUSER_OID);
         if old == new {

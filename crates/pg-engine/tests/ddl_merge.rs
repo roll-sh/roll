@@ -817,9 +817,9 @@ fn rights_have_a_grantor_who_may_grant_them() {
                     let mut said: Vec<String> = beside.split("; ").map(|sql| ask(&mut b, sql)).collect();
                     said.extend([between, "COMMIT"].iter().filter(|s| !s.is_empty()).map(|sql| ask(&mut a, sql)));
                     let _ = ask(&mut a, "ROLLBACK PREPARED 'r'");
-                    // (A table's owner changes under its lock.)
-                    let refused = said.iter().any(|r| r.contains("ERR"));
-                    if refused && one.contains("OWNER TO bob") && !name.starts_with("TABLE") {
+                    // (The second waits for the first one's catalog row, as in 18.6: 55P03 here. Nothing else refuses either.)
+                    let refused = said.iter().any(|r| r.contains("ERR") && !r.contains("ERR 55P03"));
+                    if refused && one.contains("OWNER TO bob") {
                         failed.push(format!("{held} // {beside} // {between}: not both: {said:?}"));
                     }
                     let left = ask(&mut ctl, &loose);

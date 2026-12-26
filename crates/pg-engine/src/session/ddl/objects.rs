@@ -3105,13 +3105,18 @@ impl Ddl<'_, '_> {
 
     pub(super) fn alter_enum(&mut self, s: &pb::AlterEnumStmt) -> Result<String> {
         let oid = self.type_oid(&s.type_name)?;
-        let Some(e) = self.cat.enums.get(&oid).cloned() else {
+        if !self.cat.enums.contains_key(&oid) {
             return Err(Error::new(
                 code::WRONG_OBJECT_TYPE,
                 format!("\"{}\" is not an enum", dotted(&s.type_name)),
             ));
-        };
+        }
         self.require_type_owner(oid)?;
+        // (AddEnumLabel's and RenameEnumLabel's lock: the labels are read under it.)
+        self.lock_enum(oid)?;
+        let Some(e) = self.cat.enums.get(&oid).cloned() else {
+            return Err(Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", dotted(&s.type_name))));
+        };
         let mut e = (*e).clone();
         if !s.old_val.is_empty() {
             // RENAME VALUE
@@ -4586,13 +4591,9 @@ impl Ddl<'_, '_> {
             pb::ObjectType::ObjectAggregate => (2471, 2476, 2481),
             _ => (2491, 2496, 2496),
         };
-        let word = object_type_word(kind).to_lowercase();
+        // (A routine is a function in all of them.)
+        let word = if kind == pb::ObjectType::ObjectRoutine { "function".into() } else { object_type_word(kind).to_lowercase() };
         if owa.args_unspecified {
-            let word = if kind == pb::ObjectType::ObjectRoutine {
-                "function"
-            } else {
-                &word
-            };
             let article = if kind == pb::ObjectType::ObjectAggregate {
                 "an"
             } else {
@@ -6843,7 +6844,7 @@ impl Ddl<'_, '_> {
 
     /// The type a DROP TYPE / DOMAIN names, checked droppable by the current user: its OID
     /// and name as written. None: missing, IF EXISTS.
-    fn type_to_drop(
+    pub(super) fn type_to_drop(
         &self,
         kind: pb::ObjectType,
         tn: &pb::TypeName,

@@ -4,7 +4,7 @@
 //!
 //!     <first> | <second> | ok, waits, ok, ERR <code> <message> or waits, ERR ...
 //!
-//! They are pairs that differed before DDL locked what it names as 18.6 does, and every
+//! They are pairs that differed before DDL locked what it names and changes as 18.6 does, and every
 //! statement of `tools/ddl-pairs.py` at least once first and once second; that script runs all
 //! 10,655 pairs of its groups against any server. Record them again from a reference:
 //!
@@ -74,6 +74,8 @@ fn outcome(addr: &str, password: &str, ctl: &mut PgClient, db: &str, p: &Pair) -
     }
     let (mut a, mut b) = (connect(addr, password, db), connect(addr, password, db));
     let pid = text(&mut b, "SELECT pg_backend_pid()");
+    // (A notice comes before the wait: what is readable is to be the end.)
+    run(&mut b, "SET client_min_messages = error");
     run(&mut a, "BEGIN");
     if let Some(e) = error(&a.simple_query(&p.first).unwrap()) {
         return format!("first: {e}");

@@ -8284,14 +8284,7 @@ impl Ddl<'_, '_> {
                     return Ok(Done::unchanged(tag));
                 };
                 let Some(f) = self.find_routine(owa, kind)? else {
-                    return Err(Error::new(
-                        code::UNDEFINED_FUNCTION,
-                        format!(
-                            "{} {} does not exist",
-                            super::object_type_word(kind).to_lowercase(),
-                            self.function_sig(owa)
-                        ),
-                    ));
+                    return Err(self.no_routine(owa, kind));
                 };
                 let may = self.may_rename(f.owner, Some(f.schema), "function", &f.name)?;
                 if self.cat.functions_named(&newname).any(|o| o.schema == f.schema && o.same_params(&f)) {
@@ -8583,14 +8576,7 @@ impl Ddl<'_, '_> {
                         ));
                         return Ok(Done::unchanged(tag));
                     }
-                    return Err(Error::new(
-                        code::UNDEFINED_FUNCTION,
-                        format!(
-                            "{} {} does not exist",
-                            super::object_type_word(kind).to_lowercase(),
-                            self.function_sig(owa)
-                        ),
-                    ));
+                    return Err(self.no_routine(owa, kind));
                 };
                 let owns = |d: &Self| d.require_owner(f.owner, "function", &f.name);
                 let Some((new_schema, may)) = self.may_move(f.schema, &s.newschema, owns)? else {
