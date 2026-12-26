@@ -370,7 +370,7 @@ mod tests {
 
     /// An idle client whose database's node is gone hears of it then, not at its next command. And an
     /// owner hears that the client is gone, and may still finish.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_connection_ends_when_its_owner_does() {
         let ((mut client, a), (b, owner)) = (tokio::io::duplex(64), tokio::io::duplex(64));
         let carried = tokio::spawn(between(a, b));
@@ -383,6 +383,7 @@ mod tests {
         let carried = tokio::spawn(between(a, b));
         drop(client);
         assert_eq!(owner.read(&mut [0; 9]).await.unwrap(), 0);
+        tokio::task::yield_now().await;
         assert!(!carried.is_finished());
         drop(owner);
         carried.await.unwrap();
