@@ -336,9 +336,13 @@ async fn how_long_a_wake_up_takes() {
         let opened = start.elapsed();
         let mut c = db.connect().await.unwrap();
         assert_eq!(one(&mut c, "SELECT id FROM t WHERE name = 'name 41234'").await, "41234");
-        let first = start.elapsed();
+        let (first, before) = (start.elapsed(), node.log().stats());
         run(&mut c, "SELECT count(*) FROM t WHERE v LIKE 'A%B'").await.unwrap();
-        println!("{round}: opened after {opened:?}, point read after {first:?}, a scan of 11 MB took {:?}", start.elapsed() - first);
+        let (took, after) = (start.elapsed() - first, node.log().stats());
+        println!("{round}: opened after {opened:?}, point read after {first:?} with {} GETs of {} KB in all", before.gets, before.bytes_got >> 10);
+        let again = Instant::now();
+        run(&mut c, "SELECT count(*) FROM t WHERE v LIKE 'A%B'").await.unwrap();
+        println!("    a scan of 11 MB took {took:?} with {} GETs of {} KB, and from memory {:?}", after.gets - before.gets, (after.bytes_got - before.bytes_got) >> 10, again.elapsed());
         drop(c);
         assert!(db.try_close());
         db.store().close().await.unwrap();

@@ -123,7 +123,8 @@ impl From<tenant_log::Error> for Error {
 
 #[derive(Clone, Debug)]
 pub struct StoreConfig {
-    /// Pages kept in memory, for all databases of the node together.
+    /// Pages kept in memory, for all databases of the node together. Up to a quarter as much is on
+    /// its way ahead of scans, and a quarter of that for one database.
     pub memory_bytes: usize,
     /// The node's disk cache: a directory for this process alone, and how much it may hold.
     pub disk: Option<(PathBuf, u64)>,
@@ -150,6 +151,9 @@ pub struct Store {
     pages: cache::Pages,
     fetch: fetch::Fetcher,
     merges: Semaphore,
+    /// Pages that may be on their way ahead of scans, all databases together.
+    ahead: Arc<Semaphore>,
+    ahead_pages: usize,
     /// The next open database's number in the caches.
     next: AtomicU64,
 }
@@ -161,7 +165,17 @@ impl Store {
             None => None,
         };
         let fetch = fetch::Fetcher::new(log.objects().clone(), disk);
-        Ok(Arc::new(Store { pages: cache::Pages::new(cfg.memory_bytes), fetch, merges: Semaphore::new(cfg.merges.max(1)), next: AtomicU64::new(1), log, cfg }))
+        let ahead_pages = cfg.memory_bytes / 4 / PAGE;
+        Ok(Arc::new(Store {
+            pages: cache::Pages::new(cfg.memory_bytes),
+            fetch,
+            merges: Semaphore::new(cfg.merges.max(1)),
+            ahead: Arc::new(Semaphore::new(ahead_pages)),
+            ahead_pages,
+            next: AtomicU64::new(1),
+            log,
+            cfg,
+        }))
     }
 
     /// Make an empty database. `id` is the tenant's name in the log, `sqlite/<database id>`.
