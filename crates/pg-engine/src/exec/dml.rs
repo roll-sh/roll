@@ -2406,7 +2406,7 @@ fn period_agg(
     parent: &Arc<Table>,
     cols: &[usize],
     vals: &[Value],
-    from: &[DataType],
+    from: &[&DataType],
     period: &Value,
     ctx: &ExecCtx,
 ) -> Result<Option<Vec<crate::types::range::Range>>> {
@@ -2695,7 +2695,7 @@ fn fk_parents(parent: &Arc<Table>, cols: &[usize], vals: &[Value], same: bool, c
 }
 
 /// find_parent over a partitioned table's partitions.
-fn find_parent_tree(parent: &Arc<Table>, cols: &[usize], vals: &[Value], from: &[DataType], xact_snapshot: bool, ctx: &ExecCtx) -> Result<bool> {
+fn find_parent_tree(parent: &Arc<Table>, cols: &[usize], vals: &[Value], from: &[&DataType], xact_snapshot: bool, ctx: &ExecCtx) -> Result<bool> {
     for (leaf, lcols) in fk_leaves(parent, cols, ctx) {
         if find_parent(&leaf, &lcols, vals, from, xact_snapshot, ctx)? {
             return Ok(true);
@@ -2710,7 +2710,7 @@ fn scan_tree(
     t: &Arc<Table>,
     cols: &[usize],
     vals: &[Value],
-    from: &[DataType],
+    from: &[&DataType],
     ctx: &ExecCtx,
     first_only: bool,
 ) -> Result<Vec<(Arc<Table>, Vec<usize>, Vec<(Vec<u8>, Row)>)>> {
@@ -2778,7 +2778,7 @@ fn share_row(t: &Table, dkey: &[u8], still: impl FnOnce(&Row) -> Result<bool>, c
 }
 
 /// Whether `row` of `t` has the key `vals`, of types `from`, in its columns `cols`, as the RI queries compare it.
-fn has_key(t: &Table, cols: &[usize], vals: &[Value], from: &[DataType], row: &Row, ctx: &ExecCtx) -> Result<bool> {
+fn has_key(t: &Table, cols: &[usize], vals: &[Value], from: &[&DataType], row: &Row, ctx: &ExecCtx) -> Result<bool> {
     has_key_under(ri_colls(t, cols, ctx).as_deref(), t, cols, vals, from, row, ctx)
 }
 
@@ -2788,13 +2788,13 @@ fn has_key_under(
     t: &Table,
     cols: &[usize],
     vals: &[Value],
-    from: &[DataType],
+    from: &[&DataType],
     row: &Row,
     ctx: &ExecCtx,
 ) -> Result<bool> {
     for (i, (c, v)) in cols.iter().zip(vals).enumerate() {
         let coll = nondet.and_then(|n| n[i].as_deref());
-        if !keys_equal(coll, &from[i], v, &t.columns[*c].ty, &row[*c], ctx)? {
+        if !keys_equal(coll, from[i], v, &t.columns[*c].ty, &row[*c], ctx)? {
             return Ok(false);
         }
     }
@@ -2810,15 +2810,15 @@ fn find_parent(
     parent: &Table,
     cols: &[usize],
     vals: &[Value],
-    from: &[DataType],
+    from: &[&DataType],
     xact_snapshot: bool,
     ctx: &ExecCtx,
 ) -> Result<bool> {
     let cat = ctx.catalog();
     // The values of the referenced columns' types that are equal to these, so that keys encode
     // alike: with none, no row has the key (5000000000 in a smallint, 10:00 in a date).
-    let types: Vec<DataType> = cols.iter().map(|c| parent.columns[*c].ty.clone()).collect();
-    let mut keys = Vec::with_capacity(vals.len());
+    let types = column_types(parent, cols);
+    let mut keys = smallvec::SmallVec::<[Value; 4]>::new();
     for ((v, f), t) in vals.iter().zip(from).zip(&types) {
         match referenced_value(v, f, t, ctx)? {
             Some(k) => keys.push(k),
@@ -2920,8 +2920,9 @@ fn find_parent(
     Ok(false)
 }
 
-fn column_types(t: &Table, cols: &[usize]) -> Vec<DataType> {
-    cols.iter().map(|c| t.columns[*c].ty.clone()).collect()
+/// The types of `cols` (for each row a foreign key is checked for: not copied).
+fn column_types<'t>(t: &'t Table, cols: &[usize]) -> smallvec::SmallVec<[&'t DataType; 4]> {
+    cols.iter().map(|c| &t.columns[*c].ty).collect()
 }
 
 /// `v` cast to `to`, as an implicit or assignment cast does it; None where `to` has no such value.
@@ -3050,7 +3051,7 @@ fn scan_matching(
     t: &Table,
     cols: &[usize],
     vals: &[Value],
-    from: &[DataType],
+    from: &[&DataType],
     ctx: &ExecCtx,
     first_only: bool,
 ) -> Result<Vec<(Vec<u8>, Row)>> {
@@ -3059,7 +3060,7 @@ fn scan_matching(
     let nondet = ri_colls(t, cols, ctx);
     let matches = |row: &Row| has_key_under(nondet.as_deref(), t, cols, vals, from, row, ctx);
     // The key as `t`'s columns hold it, for an index on them (None: no index finds it).
-    let mut key = Some(Vec::with_capacity(vals.len()));
+    let mut key = Some(smallvec::SmallVec::<[Value; 4]>::new());
     for ((v, f), c) in vals.iter().zip(from).zip(cols) {
         match referencing(v, f, &t.columns[*c].ty, ctx)? {
             Referencing::Key(v) => {
@@ -3556,6 +3557,13 @@ fn ri_casts(pk: &crate::catalog::Column, fk: &crate::catalog::Column) -> (String
         T::Text | T::Varchar(_) | T::Name => 4,
         t => t.oid(),
     };
+    // (The usual key: its operator is of its types. The text is made for every row, an error or not.)
+    let plain = |c: &crate::catalog::Column| {
+        c.domain.is_none() && !matches!(c.ty, T::Varchar(_) | T::Cidr | T::Enum(..) | T::Array(_) | T::Range(_) | T::Multirange(_) | T::Row(_))
+    };
+    if plain(pk) && plain(fk) && family(&pk.ty) == family(&fk.ty) {
+        return (String::new(), String::new());
+    }
     // (The type the operator class is declared for.)
     let operand = |t: &T| match t {
         T::Varchar(_) => "text".to_string(),
