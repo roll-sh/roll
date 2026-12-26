@@ -1,0 +1,55 @@
+//! Sizes nobody has to choose, in one place because tests make them small enough to be reached.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    /// Unix ms.
+    pub clock: fn() -> i64,
+    /// Uploads at a time. A slow one doesn't hold up the start of the next, only its acknowledgement.
+    pub window: usize,
+    /// A segment not stored after this long (and 50 ms a MB) is sent a second time.
+    pub patience: Duration,
+    /// Segment numbers one index object covers. Part of the format: every node needs the same.
+    pub block: u64,
+    /// Frames up to this size (packed) are kept in the manifest itself.
+    pub inline: usize,
+    /// An object of a tenant's own frames holds about this much of them, unpacked.
+    pub object: usize,
+    /// A state up to this size stays in the manifest when it becomes history.
+    pub inline_state: usize,
+    /// A state stays in the history once this many bytes of frames lie between it and the one
+    /// before: the most a restore replays, up to a 64th of a long history.
+    pub base_gap: u64,
+    /// So many pieces of one level are folded into one of the next, the older half of them.
+    pub fold: usize,
+    /// So many dropped keys are moved out of the manifest.
+    pub dropped: usize,
+}
+
+impl Tuning {
+    pub const DEFAULT: Self = Self {
+        clock: || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64),
+        window: 4,
+        patience: Duration::from_millis(100),
+        block: 256,
+        inline: 32 << 10,
+        object: 4 << 20,
+        inline_state: 2 << 10,
+        base_gap: 32 << 20,
+        fold: 256,
+        dropped: 256,
+    };
+
+    /// For the whole process, before its first log. Tests only.
+    pub fn set(self) {
+        let _ = TUNING.set(self);
+    }
+}
+
+static TUNING: OnceLock<Tuning> = OnceLock::new();
+
+pub fn tuning() -> &'static Tuning {
+    TUNING.get_or_init(|| Tuning::DEFAULT)
+}

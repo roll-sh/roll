@@ -1,0 +1,148 @@
+//! The budget of docs/databases/README.md: requests go by the node, a sleeping tenant is nothing.
+//! Time is virtual where it says so, on S3 as the benchmarks model it: 25 ms ± 10 a request.
+
+mod common;
+
+use common::*;
+use pg_storage::{Objects, StorageConfig};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::time::Duration;
+use tenant_log::*;
+use tokio::time::Instant;
+
+const S3: Faults = Faults { latency: Duration::from_millis(25), jitter: Duration::from_millis(10), refused: 0.0, unanswered: 0.0, slow: 0.0, speed: 0 };
+
+struct Live;
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+unsafe impl GlobalAlloc for Live {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        LIVE.fetch_add(l.size() as isize, Relaxed);
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        LIVE.fetch_sub(l.size() as isize, Relaxed);
+        unsafe { System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Live = Live;
+
+async fn node(b: &Arc<Bucket>) -> Arc<Log> {
+    Log::start("n", b.objects(), LogConfig::default()).await.unwrap()
+}
+
+/// `n` databases that each commit again as soon as they can for a second. Uploads, and commits.
+async fn a_second_of(n: usize) -> (u64, usize) {
+    let log = node(&Bucket::new(1, S3)).await;
+    let mut open = Vec::new();
+    for i in 0..n {
+        log.create(&format!("kv/{i}"), state(0, &[]), Duration::ZERO).await.unwrap();
+        open.push(log.open(&format!("kv/{i}")).await.unwrap().tenant);
+    }
+    let (before, end) = (log.stats().puts, Instant::now() + Duration::from_secs(1));
+    let commits = futures::future::join_all(open.iter().map(|t| async move {
+        let mut n = 0;
+        while Instant::now() < end {
+            t.durable(t.append(&[b"a small commit"]).unwrap()).await.unwrap();
+            n += 1;
+        }
+        n
+    }))
+    .await;
+    (log.stats().puts - before, commits.iter().sum())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hundred_busy_databases_upload_no_more_than_one() {
+    let ((one, _), (hundred, commits)) = (a_second_of(1).await, a_second_of(100).await);
+    assert!(hundred <= one + 1, "{hundred} uploads for a hundred, {one} for one");
+    assert!(one <= 1 + 1000 / 50);
+    assert!(commits > 1000, "{commits}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_node_asks_nothing_and_waking_takes_two_round_trips() {
+    let b = Bucket::new(2, Faults { jitter: Duration::ZERO, ..S3 });
+    let log = node(&b).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    // A first commit waits for its own upload only.
+    let began = Instant::now();
+    t.durable(t.append(&[b"x"]).unwrap()).await.unwrap();
+    assert!(began.elapsed() < Duration::from_millis(30), "{:?}", began.elapsed());
+    let before = log.stats();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(log.stats(), before);
+    assert_eq!(tokio::runtime::Handle::current().metrics().num_alive_tasks(), 0);
+    t.close().await.unwrap();
+    let before = log.stats();
+    let (began, mut found) = (Instant::now(), None);
+    let mut o = log.open_with("kv/a", |_| found = Some(began.elapsed())).await.unwrap();
+    let opened = began.elapsed();
+    assert_eq!(frames(&mut o).await.len(), 1);
+    // What it hadn't stored in objects of its own came with the manifest.
+    assert_eq!(began.elapsed(), opened);
+    assert!(found.unwrap() < Duration::from_millis(30) && opened < Duration::from_millis(60), "{found:?} {opened:?}");
+    let now = log.stats();
+    assert_eq!((now.gets - before.gets, now.puts - before.puts, now.lists - before.lists), (1, 1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_database_that_loads_much_does_not_hold_the_others_up() {
+    // Sizes are a 50th of the real ones: 80 MB/s a request, segments of 4 MB, 64 MB may wait.
+    let b = Bucket::new(3, Faults { speed: 1_600_000, ..S3 });
+    let log = Log::start("n", b.objects(), LogConfig { flush_bytes: 80 << 10, max_pending_bytes: 1280 << 10, ..Default::default() }).await.unwrap();
+    for id in ["kv/load", "kv/small"] {
+        log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
+    }
+    let (load, small) = (log.open("kv/load").await.unwrap().tenant, log.open("kv/small").await.unwrap().tenant);
+    let loading = async {
+        loop {
+            load.ready().await.unwrap();
+            load.append(&[&std::array::from_fn::<u8, 4096, _>(|_| rand::random())]).unwrap();
+        }
+    };
+    let committing = async {
+        let mut worst = Duration::ZERO;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let began = Instant::now();
+            let lsn = small.append(&[b"a small commit"]).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), small.durable(lsn)).await.expect("held up by the load").unwrap();
+            worst = worst.max(began.elapsed());
+        }
+        worst
+    };
+    tokio::select! {
+        _ = loading => unreachable!(),
+        worst = committing => assert!(worst < Duration::from_millis(300), "{worst:?}"),
+    }
+}
+
+/// Real files, for what is stored not to count as memory.
+#[tokio::test]
+async fn databases_used_once_leave_nothing_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Log::start("n", Objects::new(&StorageConfig::Local(dir.path().into())).unwrap(), quick()).await.unwrap();
+    let use_once = |i: usize| {
+        let log = &log;
+        async move {
+            let id = format!("kv/{i:036}");
+            log.create(&id, state(0, &[]), Duration::from_secs(86_400)).await.unwrap();
+            let t = log.open(&id).await.unwrap().tenant;
+            t.durable(t.append(&[b"hello"]).unwrap()).await.unwrap();
+            t.close().await.unwrap();
+        }
+    };
+    futures::StreamExt::for_each_concurrent(futures::stream::iter(0..200), 64, use_once).await;
+    let before = LIVE.load(Relaxed);
+    futures::StreamExt::for_each_concurrent(futures::stream::iter(200..2200), 64, use_once).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let grown = LIVE.load(Relaxed) - before;
+    println!("2,000 databases used once: {grown} bytes");
+    assert!(grown < 64 << 10, "{grown} bytes for databases nobody uses");
+}

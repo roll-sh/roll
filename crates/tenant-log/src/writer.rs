@@ -2,9 +2,12 @@
 
 use crate::manifest::{Kept, Manifest, Piece, Place, now_ms, put_json};
 use crate::reader::LogReader;
-use crate::segment::{self, BLOCK, Batch, Entry, Fence, Index};
+use crate::segment::{self, Batch, Entry, Fence, Index};
+use crate::tuning::tuning;
 use crate::{Error, LogConfig, Lsn, MAX_FRAME, Result, Stats, count};
 use bytes::Bytes;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use parking_lot::Mutex;
 use pg_storage::Objects;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -14,8 +17,6 @@ use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 
-/// Uploads at a time. A slow one doesn't hold up the start of the next, only its acknowledgement.
-const WINDOW: usize = 4;
 /// Stored frames kept in memory for all tenants, so that closing one doesn't read them back.
 const KEEP: usize = 16 << 20;
 
@@ -40,8 +41,10 @@ pub struct Log {
 #[derive(Default)]
 struct Inner {
     tenants: HashMap<Arc<str>, Local>,
-    /// Frames that wait for the next upload, by tenant.
-    pending: HashMap<Arc<str>, Batch<Vec<u8>>>,
+    /// Frames that wait for an upload, by tenant, in batches of a quarter of a segment at most.
+    pending: HashMap<Arc<str>, VecDeque<Batch<Vec<u8>>>>,
+    /// The tenants of `pending`, whose turn is first first.
+    turns: VecDeque<Arc<str>>,
     pending_bytes: usize,
     /// Bytes of frames not stored: pending, and in slots.
     unstored: usize,
@@ -112,7 +115,7 @@ impl Log {
             inner: Default::default(),
             kick: Notify::new(),
             room: Notify::new(),
-            window: Arc::new(Semaphore::new(WINDOW)),
+            window: Arc::new(Semaphore::new(tuning().window)),
             kept: Default::default(),
             readers: Default::default(),
             opening: Default::default(),
@@ -219,7 +222,8 @@ impl Log {
     }
 
     /// Runs while frames wait: one segment for all there are, `min_gap` after the last at the
-    /// earliest unless there are many.
+    /// earliest. If there are many the next doesn't wait, and the tenants take turns: who loads much
+    /// holds nobody else up by more than what is on its way.
     async fn upload_pending(self: Arc<Self>) {
         loop {
             // Those who append at this very moment come along.
@@ -244,14 +248,35 @@ impl Log {
             let permit = self.window.clone().acquire_owned().await.expect("never closed");
             let (seq, batches) = {
                 let mut i = self.inner.lock();
-                let batches: Vec<Batch> = std::mem::take(&mut i.pending).into_values().map(Batch::freeze).collect();
+                let batches = i.take(self.cfg.flush_bytes);
                 if batches.is_empty() {
                     continue;
                 }
-                (i.pending_bytes, i.urgent, i.last_start) = (0, false, Some(Instant::now()));
+                i.urgent &= !i.pending.is_empty();
+                i.last_start = Some(Instant::now());
                 i.start(batches, permit)
             };
             tokio::spawn(self.clone().upload(seq, batches));
+        }
+    }
+
+    /// Create `key`, or find what is there instead: `None`. A request that takes long gets company:
+    /// the bytes are the same, so it doesn't matter which one arrives first, or that both do.
+    async fn put_segment(&self, key: &str, data: &Bytes) -> anyhow::Result<Option<()>> {
+        let patience = tuning().patience + Duration::from_micros(data.len() as u64 / 20);
+        let mut sent = FuturesUnordered::from_iter([self.objects.put_new(key, data.clone())]);
+        loop {
+            let answer = match tokio::time::timeout(patience, sent.next()).await {
+                Ok(a) => a.expect("one is on its way"),
+                Err(_) if sent.len() == 1 => {
+                    sent.push(self.objects.put_new(key, data.clone()));
+                    continue;
+                }
+                Err(_) => sent.next().await.expect("two are on their way"),
+            };
+            if answer.is_ok() || sent.is_empty() {
+                return Ok(answer?.map(|_| ()));
+            }
         }
     }
 
@@ -265,8 +290,8 @@ impl Log {
         let key = segment::segment_key(&self.name, seq);
         let mut wait = Duration::from_millis(50);
         let outcome = loop {
-            let failed = match self.objects.put_new(&key, data.clone()).await {
-                Ok(Some(_)) => break Outcome::Stored(entries),
+            let failed = match self.put_segment(&key, &data).await {
+                Ok(Some(())) => break Outcome::Stored(entries),
                 Ok(None) => match self.objects.get(&key).await {
                     Ok(Some(there)) => match segment::decode_header(&there) {
                         Ok(Ok(h)) if h.entries.is_empty() && !h.fences.is_empty() => break Outcome::Fenced(h.fences),
@@ -354,13 +379,36 @@ impl Inner {
         }
         let l = self.tenants.remove(id).expect("just seen");
         l.status.send_modify(|s| s.gone = true);
-        if let Some(b) = self.pending.remove(id) {
+        for b in self.pending.remove(id).into_iter().flatten() {
             self.pending_bytes -= b.raw.len();
             self.unstored -= b.raw.len();
         }
         if self.tenants.capacity() > 1024 && self.tenants.len() < self.tenants.capacity() / 8 {
             self.tenants.shrink_to_fit();
         }
+    }
+
+    /// What goes into the next segment: `limit` bytes, or a batch more.
+    fn take(&mut self, limit: usize) -> Vec<Batch> {
+        let (mut batches, mut bytes) = (Vec::new(), 0);
+        while bytes < limit
+            && let Some(id) = self.turns.pop_front()
+        {
+            // Not there: the tenant is gone, or came back and has a later turn.
+            let Some(of) = self.pending.get_mut(&id) else { continue };
+            batches.extend(of.pop_front().map(Batch::freeze).inspect(|b| bytes += b.raw.len()));
+            if of.is_empty() {
+                self.pending.remove(&id);
+            } else {
+                self.turns.push_back(id);
+            }
+        }
+        self.pending_bytes -= bytes;
+        if self.pending.is_empty() {
+            self.pending = HashMap::new();
+            self.turns = VecDeque::new();
+        }
+        batches
     }
 
     fn start(&mut self, batches: Vec<Batch>, permit: OwnedSemaphorePermit) -> (u64, Arc<Vec<Batch>>) {
@@ -404,7 +452,7 @@ impl Inner {
                     }
                 }
             }
-            if seq % BLOCK == 0 {
+            if seq % tuning().block == 0 {
                 let entries = std::mem::take(&mut self.block).into_values().flatten().collect();
                 self.indexes.push_back((seq, Index { entries, fences: std::mem::take(&mut self.block_fences) }));
             }
@@ -487,7 +535,14 @@ impl Claim {
         let lsn = l.next;
         l.next += 1;
         l.ms = l.ms.max(now_ms());
-        let b = i.pending.entry(self.id.clone()).or_insert_with(|| Batch { id: self.id.clone(), epoch: self.epoch, first: lsn, last: lsn, ms: l.ms, raw: Vec::new() });
+        let of = i.pending.entry(self.id.clone()).or_default();
+        if of.is_empty() {
+            i.turns.push_back(self.id.clone());
+        }
+        if of.back().is_none_or(|b| b.raw.len() >= self.log.cfg.flush_bytes / 4) {
+            of.push_back(Batch { id: self.id.clone(), epoch: self.epoch, first: lsn, last: lsn, ms: l.ms, raw: Vec::new() });
+        }
+        let b = of.back_mut().expect("just added");
         segment::put_frame(&mut b.raw, l.ms, len, parts);
         (b.last, b.ms) = (lsn, l.ms);
         i.pending_bytes += 12 + len;
