@@ -9,7 +9,7 @@
 //! Only this process commits to the database while it lives, so the worker knows the newest version and which pages changed
 //! since an older one without asking.
 
-use super::sys;
+use super::{Running, sys};
 use crate::Limits;
 use crate::wire::{self, FromWorker, MAX_READ, PAGE, ToWorker, Version};
 use libsqlite3_sys as ffi;
@@ -20,7 +20,6 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 type Page = Box<[u8]>;
@@ -123,8 +122,10 @@ pub struct Connection {
     pub id: u64,
     pub socket: Arc<UnixStream>,
     pub shared: Arc<Shared>,
-    pub cancelled: Arc<AtomicBool>,
+    pub running: Arc<Running>,
     pub deadline: Instant,
+    /// The request may not write.
+    pub read_only: bool,
     /// How long a write waits for the write lock.
     pub lock_wait: Duration,
     /// SQLite is running a statement: SQL it prepares now is its own.
@@ -157,10 +158,10 @@ pub struct Connection {
 const OK: c_int = ffi::SQLITE_OK;
 
 impl Connection {
-    pub fn new(id: u64, socket: Arc<UnixStream>, shared: Arc<Shared>, cancelled: Arc<AtomicBool>) -> Self {
+    pub fn new(id: u64, socket: Arc<UnixStream>, shared: Arc<Shared>, running: Arc<Running>) -> Self {
         let lock_wait = Duration::from_millis(shared.limits.lock_wait_ms);
         Connection {
-            id, socket, shared, cancelled, deadline: Instant::now() + Duration::from_secs(60), lock_wait, stepping: false, tenant: false, session: false, error: None, pragma: None, cost: Default::default(), version: 0,
+            id, socket, shared, running, deadline: Instant::now() + Duration::from_secs(60), read_only: false, lock_wait, stepping: false, tenant: false, session: false, error: None, pragma: None, cost: Default::default(), version: 0,
             lock: ffi::SQLITE_LOCK_NONE, snapshot: None, pages: 0, dirty: HashMap::new(), staged: HashSet::new(), writer: false, again: false, expected: 0, window: 1,
         }
     }
@@ -171,7 +172,7 @@ impl Connection {
     }
 
     pub fn stop(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+        self.running.stopped() || Instant::now() >= self.deadline
     }
 
     /// A statement is over. The write lock isn't kept for a transaction that couldn't use it.
@@ -263,6 +264,10 @@ impl Connection {
             if s.same(n, version) && let Some(page) = s.cache.get(n) {
                 out.copy_from_slice(&page[at..at + out.len()]);
                 return Ok(());
+            }
+            // (Pages are what a statement may wait longest for, and some of them look for nothing else.)
+            if self.stop() {
+                return Err("the statement was stopped".into());
             }
             // One that reads on gets more each time.
             self.window = if n == self.expected { (self.window * 2).min(MAX_READ) } else { (self.window / 2).max(1) };
@@ -404,6 +409,10 @@ impl Connection {
         if level <= self.lock {
             return OK;
         }
+        // (SQLite takes some statements for reads that write after all: PRAGMA optimize.)
+        if level >= ffi::SQLITE_LOCK_RESERVED && self.read_only {
+            return ffi::SQLITE_READONLY;
+        }
         if self.snapshot.is_none() {
             self.begin();
         }
@@ -434,7 +443,7 @@ impl Connection {
                 self.writer = true;
                 return true;
             }
-            if self.cancelled.load(Ordering::Relaxed) || self.shared.freed.wait_until(&mut s, until).timed_out() {
+            if self.running.stopped() || self.shared.freed.wait_until(&mut s, until).timed_out() {
                 s.waiting.retain(|id| *id != self.id);
                 drop(s);
                 self.shared.freed.notify_all();

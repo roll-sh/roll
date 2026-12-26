@@ -6,7 +6,7 @@ use crate::tokens::{self, Access, Tokens};
 use parking_lot::Mutex;
 use sqlite_server::{Caller, Databases, Refused, Server};
 use sqlite_store::Store;
-use sqlite_worker::{Db, PAGE, Pool};
+use sqlite_worker::{Db, PAGE, Pool, Who};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -45,7 +45,7 @@ impl Engine {
 
     /// The data API of every database.
     pub(crate) fn router(self: &Arc<Self>) -> axum::Router {
-        Server::new(Arc::new(Here(self.clone())), self.cfg.clone()).router()
+        Server::new(Arc::new(Here(self.clone())), &self.pool, self.cfg.clone()).router()
     }
 
     /// How many databases are open here.
@@ -81,7 +81,7 @@ impl Engine {
             Ok(store) => {
                 let (usage, id) = (self.usage.clone(), d.id.clone());
                 let meter = move |u: sqlite_worker::Used| usage.add(&id, Used { queries: u.queries as i64, rows_read: u.rows_read as i64, rows_written: u.rows_written as i64, ..Default::default() });
-                Db::open(&self.pool, store, meter).map_err(|e| Error::Busy(e.to_string()))
+                Db::open_of(&self.pool, Who::new(&d.id, &d.id), store, meter).map_err(|e| Error::Busy(e.to_string()))
             }
             Err(e) => Err(stored(e)),
         };

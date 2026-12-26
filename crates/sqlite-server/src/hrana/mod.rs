@@ -7,11 +7,15 @@ pub mod protobuf;
 pub mod ws;
 
 use crate::Config;
-use crate::stream::{Batch, Condition, Entry, Failure, Run, Step, Stream};
+use crate::room::Counted;
+use crate::stream::{Asked, Batch, Condition, Entry, Failure, Run, Step, Stream};
 use serde::Deserialize;
-use sqlite_worker::{Column, Description, Ran, Statement, Value};
+use sqlite_worker::{Budget, Column, Description, Hold, Ran, Value, Who, row_size};
 use std::collections::HashMap;
+use std::sync::Arc;
 
+/// A cursor's rows aren't gathered: its time bounds them.
+const CURSOR: usize = 1 << 40;
 /// The most SQL a client may store on a stream or a WebSocket.
 const STORED: usize = 8 << 20;
 
@@ -21,43 +25,86 @@ pub enum Encoding {
     Protobuf,
 }
 
+/// SQL, once for all that name it: a client can store a long text and name it in a few bytes, many times.
+pub type Sql = Arc<str>;
+
+pub fn sql<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Sql>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.map(Sql::from))
+}
+
+/// The SQL that a client stored, and what counts it.
+#[derive(Default)]
+pub struct Stored {
+    all: HashMap<i32, Sql>,
+    held: Option<Hold>,
+}
+
+impl Stored {
+    pub fn put(&mut self, id: i32, sql: Sql, memory: &Arc<Budget>, who: &Who) -> Result<(), Failure> {
+        if self.all.contains_key(&id) {
+            return Err(Failure::new("SQL_EXISTS", format!("SQL is stored as {id} already")));
+        }
+        let size = sql.len() + 64;
+        if self.held.as_ref().map_or(0, Hold::size) + size > STORED {
+            return Err(Failure::new("SQL_STORE_FULL", format!("more than {} MB of SQL is stored: close some of it", STORED >> 20)));
+        }
+        let more = memory.take(who, size).map_err(crate::Refused::from)?;
+        match &mut self.held {
+            Some(held) => held.join(more),
+            none => *none = Some(more),
+        }
+        self.all.insert(id, sql);
+        Ok(())
+    }
+
+    fn remove(&mut self, id: i32) {
+        if let (Some(sql), Some(held)) = (self.all.remove(&id), &mut self.held) {
+            drop(held.split(sql.len() + 64));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+}
+
 /// A statement as a client sends it.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct Stmt {
-    pub sql: Option<String>,
+    #[serde(default, deserialize_with = "sql")]
+    pub sql: Option<Sql>,
     pub sql_id: Option<i32>,
     #[serde(default)]
     pub args: Vec<json::In>,
     #[serde(default)]
-    pub named_args: Vec<NamedArg>,
+    pub named_args: Vec<Counted<NamedArg>>,
     pub want_rows: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct NamedArg {
     pub name: String,
     pub value: json::In,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct BatchIn {
-    pub steps: Vec<StepIn>,
+    pub steps: Vec<Counted<StepIn>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct StepIn {
     pub condition: Option<Condition>,
     pub stmt: Stmt,
 }
 
 /// A request that a stream serves.
-#[derive(Debug)]
 pub enum Request {
     Execute(Stmt),
     Batch(BatchIn),
-    Sequence { sql: Option<String>, sql_id: Option<i32> },
-    Describe { sql: Option<String>, sql_id: Option<i32> },
-    StoreSql { sql_id: i32, sql: String },
+    Sequence { sql: Option<Sql>, sql_id: Option<i32> },
+    Describe { sql: Option<Sql>, sql_id: Option<i32> },
+    StoreSql { sql_id: i32, sql: Sql },
     CloseSql { sql_id: i32 },
     GetAutocommit,
     Close,
@@ -81,71 +128,76 @@ pub struct StmtResult {
     pub rows: Vec<Vec<Value>>,
     pub ran: Ran,
     pub ms: f64,
+    /// What counts it.
+    pub held: Option<Hold>,
 }
 
-fn text(sql: Option<String>, sql_id: Option<i32>, stored: &HashMap<i32, String>) -> Result<String, Failure> {
+/// A statement ran, and its answer is lost: not an error that says to try again.
+fn untold() -> Failure {
+    Failure::new("ANSWER_LOST", "this ran, but the node had no room for its answer")
+}
+
+fn text(sql: Option<Sql>, sql_id: Option<i32>, stored: &Stored) -> Result<Sql, Failure> {
     match (sql, sql_id) {
         (Some(sql), None) => Ok(sql),
-        (None, Some(id)) => stored.get(&id).cloned().ok_or_else(|| Failure::new("SQL_NOT_FOUND", format!("no SQL is stored as {id}"))),
+        (None, Some(id)) => stored.all.get(&id).cloned().ok_or_else(|| Failure::new("SQL_NOT_FOUND", format!("no SQL is stored as {id}"))),
         _ => Err(Failure::new("INVALID", "a statement needs either sql or sql_id")),
     }
 }
 
 impl Stmt {
-    fn resolve(self, stored: &HashMap<i32, String>) -> Result<Statement, Failure> {
-        Ok(Statement {
+    fn resolve(self, stored: &Stored) -> Result<Asked, Failure> {
+        Ok(Asked {
             sql: text(self.sql, self.sql_id, stored)?,
             args: self.args.into_iter().map(|v| v.0).collect(),
-            named: self.named_args.into_iter().map(|a| (a.name, a.value.0)).collect(),
+            named: self.named_args.into_iter().map(|Counted(a)| (a.name, a.value.0)).collect(),
             want_rows: self.want_rows.unwrap_or(true),
         })
     }
 }
 
 impl BatchIn {
-    fn resolve(self, stored: &HashMap<i32, String>) -> Result<Batch, Failure> {
-        let steps = self.steps.into_iter().map(|s| Ok(Step { condition: s.condition, statement: s.stmt.resolve(stored)? })).collect::<Result<_, Failure>>()?;
+    fn resolve(self, stored: &Stored) -> Result<Batch, Failure> {
+        let steps = self.steps.into_iter().map(|Counted(s)| Ok(Step { condition: s.condition, asked: s.stmt.resolve(stored)? })).collect::<Result<_, Failure>>()?;
         Ok(Batch { steps })
     }
-}
-
-/// Keep a client's SQL, within bounds.
-fn store(stored: &mut HashMap<i32, String>, id: i32, sql: String) -> Result<(), Failure> {
-    if stored.contains_key(&id) {
-        return Err(Failure::new("SQL_EXISTS", format!("SQL is stored as {id} already")));
-    }
-    if stored.values().map(|s| s.len() + 64).sum::<usize>() + sql.len() > STORED {
-        return Err(Failure::new("SQL_STORE_FULL", format!("more than {} MB of SQL is stored: close some of it", STORED >> 20)));
-    }
-    stored.insert(id, sql);
-    Ok(())
 }
 
 /// Serve one request of a stream.
 async fn serve(stream: &mut Stream, request: Request, cfg: &Config) -> Result<Response, Failure> {
     Ok(match request {
         Request::Execute(stmt) => {
-            let statement = stmt.resolve(&stream.stored)?;
+            let statement = stmt.resolve(&stream.stored)?.statement();
             let start = std::time::Instant::now();
             let a = stream.execute(statement, cfg).await?;
-            Response::Execute(StmtResult { columns: a.columns, rows: a.rows, ran: a.ran, ms: start.elapsed().as_secs_f64() * 1000.0 })
+            Response::Execute(StmtResult { columns: a.columns, rows: a.rows, ran: a.ran, ms: start.elapsed().as_secs_f64() * 1000.0, held: a.hold })
         }
-        Request::Batch(batch) => Response::Batch(gather(Run::new(batch.resolve(&stream.stored)?), stream, cfg).await?),
+        Request::Batch(batch) => {
+            let run = Run::new(batch.resolve(&stream.stored)?);
+            match gather(run, stream, cfg).await {
+                Ok(results) => Response::Batch(results),
+                Err(e) => {
+                    // (Something of it may still run on the stream's connection.)
+                    stream.expire();
+                    return Err(e);
+                }
+            }
+        }
         Request::Sequence { sql, sql_id } => {
             let sql = text(sql, sql_id, &stream.stored)?;
-            stream.sequence(sql, cfg).await?;
+            stream.sequence(sql.to_string(), cfg).await?;
             Response::Sequence
         }
         Request::Describe { sql, sql_id } => {
             let sql = text(sql, sql_id, &stream.stored)?;
-            Response::Describe(stream.describe(sql).await?)
+            Response::Describe(stream.describe(sql.to_string(), cfg).await?)
         }
         Request::StoreSql { sql_id, sql } => {
-            store(&mut stream.stored, sql_id, sql)?;
+            stream.store(sql_id, sql)?;
             Response::StoreSql
         }
         Request::CloseSql { sql_id } => {
-            stream.stored.remove(&sql_id);
+            stream.stored.remove(sql_id);
             Response::CloseSql
         }
         Request::GetAutocommit => Response::GetAutocommit(stream.autocommit()),
@@ -161,10 +213,13 @@ async fn gather(mut run: Run, stream: &mut Stream, cfg: &Config) -> Result<Vec<O
         match entry {
             Entry::Begin { step, columns } => {
                 (at, start) = (step as usize, std::time::Instant::now());
-                results[at] = Some(Ok(StmtResult { columns, ..Default::default() }));
+                results[at] = Some(Ok(StmtResult { columns, held: Some(stream.hold(0)?), ..Default::default() }));
             }
             Entry::Row(row) => {
                 if let Some(Ok(r)) = &mut results[at] {
+                    if let Some(held) = &mut r.held {
+                        held.grow(row_size(&row)).map_err(crate::Refused::from)?;
+                    }
                     r.rows.push(row);
                 }
             }
@@ -175,6 +230,10 @@ async fn gather(mut run: Run, stream: &mut Stream, cfg: &Config) -> Result<Vec<O
             }
             Entry::StepError { step, error } => results[step as usize] = Some(Err(error)),
             Entry::Error(e) => return Err(e),
+        }
+        // (Each result and each error takes something, also one without rows.)
+        if stream.room() == 0 {
+            return Err(Failure::new("SQLITE_TOOBIG", format!("the batch's answer is larger than {} MB: if it had a transaction open, that was rolled back", cfg.answer_bytes >> 20)));
         }
     }
     Ok(results)
