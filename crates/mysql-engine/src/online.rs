@@ -175,7 +175,7 @@ fn needs(old: &Table, x: &Altered, action: &A, a: &ast::AlterTable, checks: bool
         A::AddCheck(c) if c.enforced != Some(false) => of(Level::Copy),
         A::AlterCheck { enforced: true, .. } => of(Level::Copy),
         A::ConvertCharset { .. } if x.copy => (Level::Copy, Some(RETYPES), None),
-        A::OrderBy(_) => of(Level::Copy),
+        A::OrderBy(_) | A::PartitionBy(_) | A::RemovePartitioning => of(Level::Copy),
         A::RenameColumn { .. } | A::SetDefault { .. } | A::DropDefault(_) | A::SetVisible { .. } | A::AddCheck(_) | A::AlterCheck { .. }
         | A::DropCheck(_) | A::Rename(_) => of(Level::Instant),
         _ => of(Level::InPlace),
@@ -357,9 +357,8 @@ impl<'a> Maker<'a> {
         let (row, key) = match &self.copy {
             Some(c) => {
                 let row = self.copied(c, cx, stored).await?;
-                let number = &key[self.from.indexes[0].span.start.len()..];
                 let hidden = match self.from.table.clustered().kind {
-                    IndexKind::Hidden => number.try_into().ok().map(u64::from_be_bytes),
+                    IndexKind::Hidden => key.last_chunk().map(|n| u64::from_be_bytes(*n)),
                     _ if self.to.table.clustered().kind == IndexKind::Hidden => c.hidden.take(1, 1, 1, u64::MAX),
                     _ => None,
                 };

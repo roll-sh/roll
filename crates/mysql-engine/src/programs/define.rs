@@ -357,55 +357,6 @@ impl RowNames<'_> {
         Ok(())
     }
 
-    fn expr(&mut self, e: &ast::Expr) {
-        walk::expr(&mut e.clone(), self);
-    }
-
-    fn query(&mut self, q: &ast::Query) {
-        walk::names(&mut q.clone(), self);
-    }
-
-    /// The statements a trigger is made of. One of another kind says so when it runs.
-    fn statement(&mut self, s: &S) {
-        match s {
-            S::Query(q) => self.query(q),
-            S::Set(items) => {
-                for i in items {
-                    match i {
-                        SetItem::UserVar { value, .. } => self.expr(value),
-                        SetItem::Variable { base, name, value, .. } => {
-                            if let Some(b) = base {
-                                let out = self.look(&b.name, name, true);
-                                self.keep(out);
-                            }
-                            value.iter().for_each(|e| self.expr(e));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            S::Do(list) | S::Call { args: list, .. } => list.iter().for_each(|e| self.expr(e)),
-            S::Signal { items, .. } => items.iter().for_each(|(_, e)| self.expr(e)),
-            S::Insert(i) => {
-                match &i.source {
-                    InsertSource::Values(rows) => rows.iter().flatten().for_each(|e| self.expr(e)),
-                    InsertSource::Query(q) => self.query(q),
-                }
-                i.on_duplicate.iter().for_each(|a| self.expr(&a.value));
-            }
-            S::Update(u) => {
-                u.tables.iter().for_each(|t| walk::table(&mut t.clone(), self));
-                u.set.iter().for_each(|a| self.expr(&a.value));
-                u.filter.iter().chain(&u.limit).chain(u.order_by.iter().map(|o| &o.expr)).for_each(|e| self.expr(e));
-            }
-            S::Delete(d) => {
-                d.from.iter().for_each(|t| walk::table(&mut t.clone(), self));
-                d.filter.iter().chain(&d.limit).chain(d.order_by.iter().map(|o| &o.expr)).for_each(|e| self.expr(e));
-            }
-            _ => {}
-        }
-    }
-
     fn keep(&mut self, out: Result<()>) {
         if let (Err(e), None) = (out, &self.wrong) {
             self.wrong = Some(e);
@@ -432,15 +383,69 @@ impl Names for RowNames<'_> {
 fn check_rows(steps: &Steps, table: &Table, before: bool, event: RowEvent) -> Result<()> {
     let mut names = RowNames { table, before, event, wrong: None };
     for s in &steps.steps {
+        if let What::Run(ast::Statement { kind: S::Set(items), .. }) = &s.what {
+            for i in items {
+                if let SetItem::Variable { base: Some(b), name, .. } = i {
+                    let out = names.look(&b.name, name, true);
+                    names.keep(out);
+                }
+            }
+        }
+    }
+    names_of(steps, &mut names);
+    names.wrong.map_or(Ok(()), Err)
+}
+
+/// Every name in a program's statements and expressions.
+pub(crate) fn names_of(steps: &Steps, f: &mut impl Names) {
+    for s in &steps.steps {
         match &s.what {
-            What::Run(s) => names.statement(&s.kind),
-            What::Declare(d) => d.default.iter().for_each(|e| names.expr(e)),
-            What::Operand(e) | What::Unless(e, _) | What::Return(e) => names.expr(e),
-            What::Open(_, q) => names.query(q),
+            What::Run(s) => names_in(&s.kind, f),
+            What::Declare(d) => d.default.iter().for_each(|e| walk::expr(&mut e.clone(), f)),
+            What::Operand(e) | What::Unless(e, _) | What::Return(e) => walk::expr(&mut e.clone(), f),
+            What::Open(_, q) => walk::names(&mut (**q).clone(), f),
             _ => {}
         }
     }
-    names.wrong.map_or(Ok(()), Err)
+}
+
+/// Of the statements that triggers and functions are made of. One of another kind says so when it runs.
+fn names_in(s: &S, f: &mut impl Names) {
+    fn exprs<'a>(list: impl IntoIterator<Item = &'a ast::Expr>, f: &mut impl Names) {
+        list.into_iter().for_each(|e| walk::expr(&mut e.clone(), f));
+    }
+    let written = |t: &ast::ObjectName| NamedTable { name: t.clone(), partitions: vec![], alias: None, index_hints: vec![] };
+    match s {
+        S::Query(q) => walk::names(&mut q.clone(), f),
+        S::Set(items) => {
+            for i in items {
+                match i {
+                    SetItem::UserVar { value, .. } => exprs([value], f),
+                    SetItem::Variable { value, .. } => exprs(value, f),
+                    _ => {}
+                }
+            }
+        }
+        S::Do(list) | S::Call { args: list, .. } => exprs(list, f),
+        S::Signal { items, .. } => exprs(items.iter().map(|(_, e)| e), f),
+        S::Insert(i) => {
+            f.table(&mut written(&i.table));
+            match &i.source {
+                InsertSource::Values(rows) => exprs(rows.iter().flatten(), f),
+                InsertSource::Query(q) => walk::names(&mut q.clone(), f),
+            }
+            exprs(i.on_duplicate.iter().map(|a| &a.value), f);
+        }
+        S::Update(u) => {
+            u.tables.iter().for_each(|t| walk::table(&mut t.clone(), f));
+            exprs(u.set.iter().map(|a| &a.value).chain(&u.filter).chain(&u.limit).chain(u.order_by.iter().map(|o| &o.expr)), f);
+        }
+        S::Delete(d) => {
+            d.from.iter().for_each(|t| walk::table(&mut t.clone(), f));
+            exprs(d.filter.iter().chain(&d.limit).chain(d.order_by.iter().map(|o| &o.expr)), f);
+        }
+        _ => {}
+    }
 }
 
 impl std::fmt::Debug for Program {

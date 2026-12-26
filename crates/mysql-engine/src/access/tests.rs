@@ -214,12 +214,12 @@ const EVERY_KIND: &[(&str, Option<u16>)] = &[
     ("CREATE ROLE x", Some(1227)), ("DROP ROLE other", Some(1227)), ("SET ROLE other", Some(3530)), ("SET DEFAULT ROLE NONE TO other", Some(1227)),
     ("SET PASSWORD FOR other = 'x'", Some(1044)), ("GRANT SELECT ON app.t TO nobody", Some(1142)), ("REVOKE SELECT ON app.t FROM other", Some(1142)),
     ("BEGIN", Some(0)), ("COMMIT", Some(0)), ("ROLLBACK", Some(0)), ("SAVEPOINT a", Some(0)), ("ROLLBACK TO a", Some(1305)), ("RELEASE SAVEPOINT a", Some(1305)),
-    ("SET GLOBAL TRANSACTION READ ONLY", Some(1227)), ("SET TRANSACTION READ ONLY", Some(0)), ("XA RECOVER", Some(1401)), ("LOCK TABLES app.t READ", Some(1044)), ("UNLOCK TABLES", Some(0)),
+    ("SET GLOBAL TRANSACTION READ ONLY", Some(1227)), ("SET TRANSACTION READ ONLY", Some(0)), ("XA RECOVER", Some(1401)), ("LOCK TABLES app.t READ", Some(1044)), ("UNLOCK TABLES", Some(0)), ("LOCK INSTANCE FOR BACKUP", Some(1227)), ("UNLOCK INSTANCE", Some(1227)),
     ("SET GLOBAL sql_mode = ''", Some(1227)), ("SET GLOBAL partial_revokes = 1", Some(1227)), ("SET SESSION sql_log_bin = 0", Some(1227)), ("SET @a = 1", Some(0)),
     ("USE app", Some(1044)), ("PREPARE s FROM 'SELECT * FROM app.t'", Some(1142)), ("PREPARE s FROM 'DROP TABLE app.t'", Some(1142)), ("EXECUTE s", Some(1243)),
     ("DEALLOCATE PREPARE s", Some(1243)), ("KILL 1", Some(1095)),
     ("SHOW TABLES FROM app", Some(1044)), ("SHOW CREATE TABLE app.t", Some(1142)), ("SHOW GRANTS FOR other", Some(1142)), ("SHOW CREATE USER other", Some(1044)),
-    ("EXPLAIN SELECT * FROM app.t", Some(1142)), ("DESCRIBE app.t", Some(1142)), ("HELP 'x'", None),
+    ("EXPLAIN SELECT * FROM app.t", Some(1142)), ("DESCRIBE app.t", Some(1142)), ("HELP 'x'", Some(0)),
     ("ANALYZE TABLE app.t", Some(1142)), ("CHECK TABLE app.t", Some(1142)), ("FLUSH PRIVILEGES", Some(1227)), ("FLUSH TABLES", Some(1227)),
     ("SIGNAL SQLSTATE '45000'", Some(1644)), ("GET DIAGNOSTICS @a = NUMBER", Some(0)), ("SHUTDOWN", None), ("INSTALL PLUGIN x SONAME 'x'", None),
 ];
@@ -267,7 +267,9 @@ async fn the_first_user_has_what_a_customer_may_have() {
         // Files, the server itself, replication, and what a managed MySQL keeps too.
         ("SELECT 1 INTO OUTFILE '/tmp/x'", 1227), ("LOAD DATA INFILE '/etc/passwd' INTO TABLE app.t", 1045), ("GRANT FILE ON *.* TO shop", 1045), ("GRANT ALL ON *.* TO shop", 1045),
         ("GRANT SUPER ON *.* TO shop", 1045), ("GRANT SYSTEM_USER ON *.* TO shop", 1227), ("GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO shop", 1227),
-        ("SET GLOBAL max_connections = 5", 1227), ("SET PERSIST sql_mode = ''", 1227), ("SHOW BINARY LOGS", 1227), ("SHOW REPLICA STATUS", 1227),
+        ("SET GLOBAL max_connections = 5", 1227), ("SET PERSIST sql_mode = ''", 1227), ("SHOW BINLOG EVENTS", 1227), ("GRANT REPLICATION SLAVE ON *.* TO shop", 1045),
+        // Backups' tools ask about replicas, and there are none; and they lock the definitions, which are the customer's own.
+        ("SHOW REPLICA STATUS", 0), ("SHOW BINARY LOGS", 1381), ("LOCK INSTANCE FOR BACKUP", 0), ("UNLOCK INSTANCE", 0),
         ("CREATE TABLE app.d (a INT) DATA DIRECTORY = '/tmp'", 1045),
         // Its name and password are the API's.
         ("ALTER USER app IDENTIFIED BY 'correct horse battery'", 1396), ("SET PASSWORD = 'correct horse battery'", 1396), ("DROP USER reader", 1396),

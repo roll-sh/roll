@@ -77,6 +77,7 @@ impl Privileges {
     pub const LOCK_TABLES: Privileges = Privileges(1 << 16);
     pub const EXECUTE: Privileges = Privileges(1 << 17);
     pub const REPLICATION: Privileges = Privileges(1 << 18 | 1 << 19);
+    pub const REPLICATION_SLAVE: Privileges = Privileges(1 << 18);
     pub const CREATE_VIEW: Privileges = Privileges(1 << 20);
     pub const SHOW_VIEW: Privileges = Privileges(1 << 21);
     pub const CREATE_ROUTINE: Privileges = Privileges(1 << 22);

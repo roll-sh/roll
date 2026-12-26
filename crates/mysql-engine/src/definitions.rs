@@ -59,7 +59,10 @@ impl Session {
             S::AlterView(v) => self.create_view(v, true).await?,
             S::AlterTable(a) => {
                 let copied = deep(self.alter_table(a)).await?;
-                let info = format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count);
+                let info = match &a.actions[..] {
+                    [ast::AlterAction::ExchangePartition { .. } | ast::AlterAction::Partitions { what: ast::PartitionTask::Truncate, .. }] => String::new(),
+                    _ => format!("Records: {copied}  Duplicates: 0  Warnings: {}", self.warnings.count),
+                };
                 return Ok(Done { affected_rows: copied, info, ..self.done(more) });
             }
             _ => {
@@ -108,9 +111,8 @@ impl Session {
         }
     }
 
-    /// 1831 for the index added last when another is just like it.
-    fn warn_of_twins(&mut self, t: &Table) {
-        let Some((new, others)) = t.indexes.split_last() else { return };
+    /// 1831 for an index when another is just like it.
+    fn warn_of_twin(&mut self, t: &Table, new: &crate::catalog::Index, others: &[crate::catalog::Index]) {
         if others.iter().any(|o| o.kind == new.kind && o.parts == new.parts) {
             self.warnings.warn(1831, format!("Duplicate index '{}' defined on the table '{}.{}'. This is deprecated and will be disallowed in a future release.", new.name, t.schema, t.name));
         }
@@ -234,6 +236,9 @@ impl Session {
         let like = c.like.as_ref().map(|n| self.full_name(n)).transpose()?;
         // A temporary table is nobody else's: its name needs no lock, and may be another table's too.
         let _held = if c.temporary { vec![] } else { self.lock_names(std::slice::from_ref(&name)).await? };
+        if c.temporary && c.partitioning.is_some() {
+            return Err(Error::new(1562, "Cannot create temporary table with partitions"));
+        }
         if c.temporary && c.elements.iter().any(|e| matches!(e, ast::TableElement::ForeignKey(_))) {
             return Err(Error::new(1215, "Cannot add foreign key constraint"));
         }
@@ -276,6 +281,9 @@ impl Session {
                     c.name = format!("{}_chk_{}", name.name, n + 1);
                 }
                 t.name = name.name.clone();
+                if c.temporary && t.partitioning.is_some() {
+                    return Err(Error::new(1562, "Cannot create temporary table with partitions"));
+                }
                 t
             }
             None => {
@@ -294,7 +302,14 @@ impl Session {
                 for w in env.warnings.kept {
                     self.warnings.push(w.level, w.code, w.message);
                 }
-                made?
+                let made = made?;
+                for (n, i) in made.indexes.iter().enumerate() {
+                    self.warn_of_twin(&made, i, &made.indexes[..n]);
+                }
+                match &c.partitioning {
+                    Some(p) => self.partitioned(made, p).await?,
+                    None => made,
+                }
             }
         };
         if self.vars.on("sql_require_primary_key") && table.clustered().kind != IndexKind::Primary {
@@ -561,7 +576,7 @@ impl Session {
         }
         let mut names = vec![name.clone()];
         for action in &a.actions {
-            if let ast::AlterAction::Rename(to) = action {
+            if let ast::AlterAction::Rename(to) | ast::AlterAction::ExchangePartition { table: to, .. } = action {
                 names.push(self.full_name(to)?);
             }
         }
@@ -578,6 +593,9 @@ impl Session {
         let checks = self.vars.on("foreign_key_checks");
         let _parents = self.lock_others(parents, &name, if checks { Mode::Read } else { Mode::Use }).await?;
         let old = self.base_table(&name).await?;
+        if self.alter_partitions(a, &old).await? {
+            return Ok(0);
+        }
         let schema = self.schema(&name.schema).await?;
         let mut env = self.env();
         env.writing = true;
@@ -587,11 +605,20 @@ impl Session {
         let mut x = made?;
         let way = online::way(&old, &x, a, checks)?;
 
+        for action in &a.actions {
+            if let ast::AlterAction::PartitionBy(p) = action {
+                if !self.engine.catalog.children(&name).await?.is_empty() {
+                    return Err(crate::partitions::no_foreign_keys());
+                }
+                x.table = self.partitioned(x.table, p).await?;
+            }
+        }
         self.check_children(&name, &x.table).await?;
         self.check_parents(&x.table, Some(&x.new_keys)).await?;
         let rules = self.rules_of(&x.table).await?;
-        if a.actions.iter().any(|x| matches!(x, ast::AlterAction::AddIndex(_))) {
-            self.warn_of_twins(&x.table);
+        for i in x.table.indexes.iter().filter(|i| i.id >= old.next_index) {
+            let others: Vec<_> = x.table.indexes.iter().filter(|o| o.id < i.id).cloned().collect();
+            self.warn_of_twin(&x.table, i, &others);
         }
         if let Some(to) = x.rename.take().filter(|to| *to != name) {
             self.schema(&to.schema).await?;
@@ -783,7 +810,7 @@ impl Session {
     }
 
     /// Its expressions, bound: a definition that can't be is refused.
-    async fn rules_of(&mut self, t: &Table) -> Result<Rules> {
+    pub(crate) async fn rules_of(&mut self, t: &Table) -> Result<Rules> {
         let env = self.env();
         self.bind_rules(&env, &Arc::new(t.clone())).await
     }

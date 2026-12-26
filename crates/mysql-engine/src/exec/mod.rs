@@ -35,6 +35,7 @@ use mysql_types::codec::{KeyPart, encode_key};
 use mysql_types::compare::As;
 use mysql_types::{Env, Error, Result, Row, Type, Value, cast};
 use scan::ScanCursor;
+pub use scan::{Place, place};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -151,16 +152,6 @@ enum Ask<'a> {
     All(&'a [plan::Expr]),
 }
 
-impl Ask<'_> {
-    fn assigns(self) -> bool {
-        let mut is = |e: &plan::Expr| matches!(e.kind, plan::ExprKind::AssignUserVar(..));
-        match self {
-            Ask::Value(e) => e.any(&mut is),
-            Ask::All(on) => on.iter().any(|e| e.any(&mut is)),
-        }
-    }
-}
-
 impl Block {
     fn new(subqueries: Arc<[plan::Subquery]>) -> Block {
         Block { answers: subqueries.iter().map(|_| None).collect(), subqueries, derived: HashMap::new() }
@@ -173,19 +164,27 @@ impl Block {
                 *a = None;
             }
         }
-        let mut called = Vec::new();
+        let mut done = Vec::new();
         loop {
-            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, called: &called, met: 0 };
+            // What is evaluated again warns again.
+            let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
+            let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0 };
             let out = match what {
                 Ask::Value(e) => scope.eval(e, row),
                 Ask::All(on) => scope.all(on, row).map(Value::bool),
             };
-            match out {
+            let stop = match out {
                 Ok(v) => return Ok(v),
                 Err(Stop::Failed(e)) => return Err(e),
-                Err(Stop::Lock(call, name, seconds)) => {
+                Err(stop) => stop,
+            };
+            cx.env.warnings.kept.truncate(warned.0);
+            cx.env.warnings.count = warned.1;
+            match stop {
+                Stop::Failed(e) => return Err(e),
+                Stop::Lock(call, name, seconds) => {
                     let Some(all) = &mut cx.locks else { return Err(Error::unsupported("a user lock here")) };
-                    called.push(match all.call(call, name, seconds, cx.killer).await {
+                    done.push(match all.call(call, name, seconds, cx.killer).await {
                         Err(e) if e.code == 1317 && call == LockCall::Sleep && cx.naps && !cx.killer.connection_killed() => {
                             cx.killer.begin();
                             Value::Int(1)
@@ -193,15 +192,11 @@ impl Block {
                         answer => answer?,
                     });
                 }
-                Err(Stop::Call(call, args)) => {
-                    // Evaluation begins again after each call, and would assign again.
-                    if what.assigns() {
-                        return Err(Error::unsupported("a stored function and := in one expression"));
-                    }
-                    called.push(cx.call(&call, args).await?);
+                Stop::Call(call, args) => {
+                    done.push(cx.call(&call, args).await?);
                 }
-                Err(Stop::Search(s)) => drop(self.search(cx, &s, row).await?),
-                Err(Stop::Needs(n, want)) => {
+                Stop::Search(s) => drop(self.search(cx, &s, row).await?),
+                Stop::Needs(n, want) => {
                     let query = self.subqueries[n].query.clone();
                     cx.outer.push(row.to_vec());
                     let answer = answer(cx, &query, want).await;
