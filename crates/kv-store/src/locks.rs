@@ -589,7 +589,7 @@ impl Locks {
         self.gap_waits = 0;
     }
 
-    #[cfg(test)]
+    /// Without transactions it has to be.
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty() && self.tables.is_empty() && self.owners.is_empty() && self.waits.is_empty() && self.rangers.is_empty()
     }

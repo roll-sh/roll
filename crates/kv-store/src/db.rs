@@ -330,6 +330,7 @@ impl Db {
             if !txs.is_empty() {
                 return Err(Error::Busy(txs.len()));
             }
+            debug_assert!(db.locks.lock().is_empty(), "locks outlived their transactions");
             // From here on nothing begins.
             db.is_gone.store(true, Release);
             *db.gone.lock() = Some("it was closed".into());
