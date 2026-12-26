@@ -40,8 +40,10 @@ enum Over {
 }
 
 /// When little of the database's memory is left, a transaction goes to disk with so much of what it may
-/// keep (1 MB of 8).
-const EARLY: usize = 8;
+/// keep (256 KB of 8 MB).
+const EARLY: usize = 32;
+/// And with so much (64 KB) before it is refused for want of memory.
+const AT_ONCE: usize = 128;
 
 #[derive(Default)]
 struct TxState {
@@ -356,13 +358,13 @@ impl TxInner {
             st.writes.put(key, value);
             let bytes = st.writes.bytes();
             // Many transactions, each smaller than it may be, are too much together.
-            let early = options.spill_dir.is_some() && bytes >= options.tx_memory / EARLY;
-            let short = match st.counted.grow(self.db.room.get(), bytes) {
-                Ok(short) => short,
-                Err(_) if early => true,
+            let may = |part| options.spill_dir.is_some() && bytes >= options.tx_memory / part;
+            let spills = match st.counted.grow(self.db.room.get(), bytes) {
+                Ok(short) => short && may(EARLY),
+                Err(_) if may(AT_ONCE) => true,
                 Err(full) => return Err(Error::NoMemory(full)),
             };
-            if bytes <= options.tx_memory && !(short && early) {
+            if bytes <= options.tx_memory && !spills {
                 return Ok(());
             }
             (st.writes.sorted(), st.writes.n)

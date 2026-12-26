@@ -173,7 +173,7 @@ one budget holds everything that clients make the node keep in memory:
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
-| A transaction's changes in memory | with each row, in steps of 64 KB, until they are committed and stored; with 8 MB they go to disk, and with 1 MB when a quarter of the database's part is left |
+| A transaction's changes in memory | with each row, in steps of 64 KB, until they are committed and stored; with 8 MB they go to disk; with 256 KB when a quarter of the database's part is left, and with 64 KB when nothing is |
 | Row locks | before each is given, for the whole database, 64 MB at most (1206) |
 | Temporary tables' definitions, warnings | after each statement |
 
