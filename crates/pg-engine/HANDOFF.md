@@ -49361,3 +49361,12 @@ Now whatever goes wrong on the way fails the command. Not so where nothing is st
 a definition over a tree of tables can't be bound between two of its tables' renames (cand/a367-57 does them together).
 Open until -57: defaults of functions' arguments, of domains and of views' columns aren't given schemas.
 Test: `session/ddl/stored_tests.rs`, where another session commits between a command's catalog and the look-up.
+
+## A partial GiST or SP-GiST index's scan keeps the condition its index implies (agent 371, cand/a371-6, 2026-12-26)
+
+Wrong rows since 57e20d0b11 (2026-12-12): `WHERE r && '[58,61)' AND a < 60` by an index `USING gist (r) WHERE a < 60` returned rows with a >= 60. `scan::pred_reduced` leaves out of the scan's filter what
+the index's predicate implies, as create_indexscan_plan does. That is right where the scan reads the index's entries (btree, hash). A GiST or SP-GiST scan reads the rows its search structure names, and every
+row of the table where there is none for it: under SERIALIZABLE, when the snapshot is older than the structure (REPEATABLE READ and another session's commit), and always for a class without one, SP-GiST
+over text among them (wrong in one session, no transaction). It keeps the whole filter now. GIN and BRIN only have bitmap scans, whose heap side was never reduced. Golden `a371_partial_access`.
+`random-sessions/run.py <port> indexes <seed> <secs> <out>` (work-a371, for the farm): eight sessions write a table with seven indexes of every method, half of them partial, and compare each index scan or
+bitmap with a sequential scan under the same snapshot: 3 to 5 differences in 12 s before, none in 16 turns after; 18.6 itself: none in 7.

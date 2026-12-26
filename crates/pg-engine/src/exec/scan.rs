@@ -3877,7 +3877,9 @@ pub static PRED_IMPLIED_LEFT_OUT: crate::counter::Counter = crate::counter::Coun
 fn pred_reduced(s: &ScanPlan) -> Option<ScanPlan> {
     let (oid, implied) = &**s.pred_implied.as_ref()?;
     let (ix, _) = s.index.as_ref()?;
-    if ix.oid != *oid || s.mark.is_some() || s.with_key || s.current_of.is_some() {
+    // (Only where the scan reads the index's entries. A GiST or SP-GiST index's may read every row
+    // of the table, those the index leaves out too: `search`.)
+    if ix.oid != *oid || !reads_entries(ix) || s.mark.is_some() || s.with_key || s.current_of.is_some() {
         return None;
     }
     let all = conjuncts(s.filter.as_ref()?);
